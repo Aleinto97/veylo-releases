@@ -414,7 +414,22 @@ void main() {
         if (frameworkErrors.length > before) {
           throw StateError('framework errors: ${frameworkErrors.sublist(before).take(3).join(' | ')}');
         }
-        if (reveal == null) throw StateError('Home showed no content during the watch');
+        if (reveal == null) {
+          // Say what Home had, so a failure in CI explains itself in Sentry.
+          var state = 'app state not found';
+          final scope = find.byType(AppStateScope);
+          if (scope.evaluate().isNotEmpty) {
+            final inside = find.descendant(of: scope, matching: find.byWidgetPredicate((_) => true));
+            final a = AppStateScope.read(t.element(inside.first));
+            final loaded = a.homeRows.where((r) => a.shelfNotifier(r.key).value?.isNotEmpty == true).length;
+            final failed = a.homeRows.where((r) => a.shelfErrorNotifier(r.key).value != null).length;
+            state = 'initialized=${a.initialized} loading=${a.homeLoading} rows=${a.homeRows.length} '
+                'shelves_loaded=$loaded shelves_failed=$failed tonight=${a.tonightPicks.length} '
+                'error=${a.homeError == null ? 'none' : _redact(a.homeError!)} '
+                'view=${t.view.physicalSize}/${t.view.devicePixelRatio}';
+          }
+          throw StateError('Home showed no content during the watch ($state)');
+        }
         return {'shifts': 0, 'home_reveal_ms': reveal, 'home_hero_reveal_ms': _lastRevealMs};
       });
     }
