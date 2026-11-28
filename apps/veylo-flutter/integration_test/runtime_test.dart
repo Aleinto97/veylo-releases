@@ -51,6 +51,8 @@ Future<void> _initSentry() async {
     o.release = _release;
     o.environment = 'ci-runtime';
     o.tracesSampleRate = 1.0;
+    // SDK 10 defaults to streamed spans, where startTransaction (one per step) does nothing.
+    o.traceLifecycle = SentryTraceLifecycle.static;
     o.sendDefaultPii = false;
     o.beforeSend = (event, hint) {
       event.serverName = null;
