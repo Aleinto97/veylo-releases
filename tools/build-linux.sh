@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build a self-contained Veylo bundle for Linux (x86_64 or ARM64) for release and install.sh:
+# Build a self-contained Veylo bundle for Linux (x86_64 or ARM64) of the DX app (apps/veylo-dx) for CI's packaged checks
+# (.github/workflows/ci.yml) and install.sh. Releases ship the Flutter app: tools/release.sh.
 #
 #   tools/build-linux.sh            -> dist/veylo-linux-<arch>.tar.gz (or VEYLO_OUT)
 #

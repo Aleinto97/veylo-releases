@@ -344,6 +344,18 @@ class VeyloBridge {
   Future<Map<String, dynamic>> addonsOverview() => call('addons_overview');
   Future<Map<String, dynamic>> addonsCheck() => call('addons_check');
   Future<Map<String, dynamic>> addonInstall(String url) => call('addon_install', {'url': url});
+  /// {url, host}: the normalized manifest URL of a `stremio://` / `veylo://` link (both null for
+  /// anything else). Never touches the network.
+  Future<Map<String, dynamic>> deepLinkParse(String raw) => call('deep_link_parse', {'raw': raw});
+
+  /// Fetches the manifest and returns {url, host, name, version, description, offers}.
+  Future<Map<String, dynamic>> addonPreview(String url) {
+    previewCalls++;
+    return call('addon_preview', {'url': url});
+  }
+
+  /// How many manifest previews were requested (tests check that a link is never fetched unasked).
+  int previewCalls = 0;
   Future<void> addonRemove(int idx) => call('addon_remove', {'idx': idx});
   Future<void> addonUpdate(int idx) => call('addon_update', {'idx': idx});
   Future<void> addonConfigure(int idx) => call('addon_configure', {'idx': idx});

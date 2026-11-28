@@ -1,6 +1,8 @@
 # Veylo for Windows: install, or update to, the latest release. In PowerShell or Windows Terminal:
 #   irm https://raw.githubusercontent.com/Aleinto97/veylo-releases/main/install.ps1 | iex
-# Installs to %LOCALAPPDATA%\Programs\Veylo (no admin rights) with Start menu and desktop shortcuts.
+# Installs to %LOCALAPPDATA%\Programs\Veylo (no admin rights) with Start menu and desktop shortcuts,
+# and opens stremio:// and veylo:// links with Veylo (the link arrives as its first argument).
+# The bundle starts as veylo-dx.exe, the name the DX app had, so its shortcuts and updater keep working.
 # Later versions arrive through the Update button inside Veylo.
 # Testing: $env:VEYLO_ZIP = <local zip> installs that file; $env:VEYLO_NO_LAUNCH = 1 doesn't open the app.
 $ErrorActionPreference = 'Stop'

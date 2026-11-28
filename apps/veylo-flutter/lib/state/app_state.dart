@@ -26,7 +26,7 @@ class AppState extends ChangeNotifier {
 
   bool initialized = false;
   String? initError;
-  String version = '0.13.7';
+  String version = '';
   String demoStream = '';
   bool aiFailed = false;
   bool accountsAvailable = false;
@@ -40,6 +40,15 @@ class AppState extends ChangeNotifier {
   String searchDraft = '';
   String? pendingSearchQuery;
   bool shortcutsOpen = false;
+  /// Normalized add-on manifest URL from an OS link, waiting for the user to inspect and confirm.
+  String? deepLinkUrl;
+  String deepLinkHost = '';
+  /// Bumped when an add-on is installed from outside Settings so an open Settings list refreshes.
+  final ValueNotifier<int> addonsRevision = ValueNotifier<int>(0);
+  /// True while Android shows the app in its picture-in-picture window.
+  final ValueNotifier<bool> pipNotifier = ValueNotifier<bool>(false);
+  /// Bumped when the user closes the picture-in-picture window (playback should pause).
+  final ValueNotifier<int> pipDismissedNotifier = ValueNotifier<int>(0);
   bool picksSavedOnly = false;
 
   // Fine-grained notifiers: keep hot-path updates isolated to tiny subtrees!
@@ -142,7 +151,7 @@ class AppState extends ChangeNotifier {
     try {
       final info = await bridge.init();
       if (_disposed) return;
-      version = info['version'] as String? ?? '0.13.7';
+      version = info['version'] as String? ?? '';
       demoStream = info['demo_stream'] as String? ?? '';
       aiFailed = info['ai_failed'] as bool? ?? false;
       accountsAvailable = info['accounts_available'] as bool? ?? false;
@@ -419,6 +428,24 @@ class AppState extends ChangeNotifier {
     }
     searchDraft = '';
     searchOpen = false;
+    notifyListeners();
+  }
+
+  /// Opens the "Install add-on?" dialog for an OS link. Nothing is fetched until the user asks.
+  Future<void> openDeepLink(String raw) async {
+    try {
+      final res = await bridge.deepLinkParse(raw);
+      final url = res['url'] as String?;
+      if (_disposed || url == null || url.isEmpty) return;
+      deepLinkUrl = url;
+      deepLinkHost = res['host'] as String? ?? '';
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  void closeDeepLink() {
+    if (deepLinkUrl == null) return;
+    deepLinkUrl = null;
     notifyListeners();
   }
 

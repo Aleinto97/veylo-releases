@@ -9,10 +9,14 @@ on:
   pull_request:
     paths: ["apps/veylo-flutter/rust/**", "apps/veylo-dx/src/**", "crates/**", ".github/workflows/flutter-backend.yml"]
   workflow_dispatch:
+  # release.yml runs it as the app's self-test: nothing publishes unless it passes.
+  workflow_call:
 permissions:
   contents: read
 concurrency:
-  group: flutter-backend-${{ github.ref }}
+  # github.workflow is the caller's name when release.yml runs this: a push's own run and the
+  # release's don't cancel each other.
+  group: flutter-backend-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   smoke:

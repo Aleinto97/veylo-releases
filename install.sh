@@ -67,8 +67,8 @@ if [ "$os" = Darwin ]; then
     ditto -x -k "$work/$asset" "$work/unpacked"
     [ -d "$work/unpacked/Veylo.app" ] || fail "The download isn't a Veylo app."
 
-    # A running Veylo from this folder holds its files: close it first.
-    pkill -f "$app/Contents/MacOS/veylo-dx" 2>/dev/null && sleep 1 || true
+    # A running Veylo from this folder holds its files: close it first (whatever its executable's name).
+    pkill -f "$app/Contents/MacOS/" 2>/dev/null && sleep 1 || true
     rm -rf "$app"
     mv "$work/unpacked/Veylo.app" "$app"
     xattr -dr com.apple.quarantine "$app" 2>/dev/null || true
@@ -112,14 +112,17 @@ else
     rm -rf "$backup"
 
     if command -v ldd >/dev/null 2>&1; then
-        missing=$(ldd "$dest/veylo" 2>/dev/null | awk '/=> not found/{print $1}' | sort -u)
+        # The app and the libraries it ships (the player's needs the system's libmpv); a library the
+        # bundle itself carries in lib/ isn't missing even when ldd can't see it from another one.
+        missing=$(for f in "$dest/veylo" "$dest"/lib/*.so*; do [ -f "$f" ] && ldd "$f" 2>/dev/null; done \
+            | awk '/=> not found/{print $1}' | sort -u | while read -r lib; do [ -e "$dest/lib/$lib" ] || echo "$lib"; done)
         if [ -n "$missing" ]; then
             echo "Missing runtime system libraries for Veylo:" >&2
             printf '  %s\n' "$missing" >&2
             echo "Install the required system libraries first:" >&2
-            echo "  Arch / Omarchy: sudo pacman -S mpv webkit2gtk-4.1" >&2
-            echo "  Debian / Ubuntu: sudo apt install libmpv2 libwebkit2gtk-4.1-0" >&2
-            echo "  Fedora:          sudo dnf install mpv-libs webkit2gtk4.1" >&2
+            echo "  Arch / Omarchy: sudo pacman -S mpv gtk3" >&2
+            echo "  Debian / Ubuntu: sudo apt install libmpv2 libgtk-3-0" >&2
+            echo "  Fedora:          sudo dnf install mpv-libs gtk3" >&2
             exit 1
         fi
     fi

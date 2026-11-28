@@ -105,7 +105,7 @@ Veylo checks the latest GitHub release at launch, verifies downloads against `SH
 | `crates/media-proxy/` | Token-scoped loopback media relay and header-safe stream prober |
 | `crates/video-surface/` | Desktop video surface bridges (Wayland subsurface / GTK GL area, Windows D3D11, macOS Core Animation EDR) |
 | `crates/picture-check/` | Colour-bar picture verification test used by CI |
-| `tools/` | `release.sh`, `build-linux.sh`, `build-macos.sh`, `picks-ai/fetch.py`, and CI launch checks (`tools/ci/`) |
+| `tools/` | `release.sh` (release builds of the Flutter app), `build-linux.sh` / `build-macos.sh` (DX packaging for CI), `picks-ai/fetch.py`, and CI launch checks (`tools/ci/`) |
 | `branding/` | App icon and Android TV banner sources |
 
 ---
@@ -177,7 +177,7 @@ It validates bundled model/runtime/libmpv assets, store persistence, on-device P
 
 ## Releases
 
-Every push to `main` that raises `version` in `apps/veylo-dx/Cargo.toml` triggers `.github/workflows/release.yml`, building signed Android (`arm64` + `armv7`), Windows (`x64`), macOS (`arm64`), and Linux (`x64` + `arm64`) binaries plus `SHA256SUMS.txt` and publishing them automatically. `tools/release.sh` runs the same build locally (`VEYLO_PUBLISH=0` builds into `dist/` without publishing) and runs a privacy check ensuring no local paths or API keys appear in release artifacts.
+Releases ship the Flutter app (`apps/veylo-flutter`, over the same Rust backend). Every push to `main` that raises `version` in `apps/veylo-flutter/pubspec.yaml` (kept equal to `apps/veylo-flutter/rust/Cargo.toml`) triggers `.github/workflows/release.yml`, building signed Android (`arm64` + `armv7`), Windows (`x64`), macOS (`arm64`), and Linux (`x64` + `arm64`) packages plus `SHA256SUMS.txt`; it publishes them only after the backend smoke (`flutter-backend.yml`) and an install-and-launch check on every desktop pass. The files keep the DX app's names, Android id (`dev.veylo.dx`) and signing key, so installed DX copies take the Flutter app as their next in-app update and keep their library. `tools/release.sh` runs the same build locally (`VEYLO_PUBLISH=0` builds into `dist/` without publishing; `VEYLO_TARGET=android-armv7` etc. builds one platform) and runs a privacy check ensuring no local paths or API keys appear in release artifacts. `tools/build-linux.sh` and `tools/build-macos.sh` still package the DX app for `ci.yml`.
 
 <details>
 <summary><strong>How on-device Picks AI works</strong></summary>

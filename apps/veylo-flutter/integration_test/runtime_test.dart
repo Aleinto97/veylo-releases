@@ -300,9 +300,13 @@ Future<List<String>> _watchShifts(
       continue;
     }
     if (home && _lastHomeContentMs == null) {
+      // A poster shelf, or the hero's title and text: on a short screen (TV at 960x540 dp) the
+      // hero fills the view and the lazily built shelves below it don't exist yet.
       final content = find.descendant(
         of: root.first,
-        matching: find.byKey(const ValueKey('home.content')),
+        matching: find.byWidgetPredicate((w) =>
+            w.key == const ValueKey('home.content') ||
+            w.key == const ValueKey('shift.home.hero-content')),
       );
       if (content.evaluate().any((e) {
         final ro = e.renderObject;
@@ -449,6 +453,29 @@ void main() {
         'near': (res['near'] as num?)?.toStringAsFixed(3),
         'far': (res['far'] as num?)?.toStringAsFixed(3),
       };
+    });
+
+    // An add-on link opens the "Install add-on?" dialog showing only the host, and nothing is
+    // fetched until the user presses Inspect (no network here: the host does not resolve).
+    await _step('deeplink.dialog', (tx) async {
+      final bridge = VeyloBridge.instance;
+      final before = bridge.previewCalls;
+      await app.openDeepLink('junk');
+      if (app.deepLinkUrl != null) throw StateError('a non-add-on link opened the dialog');
+      await app.openDeepLink('stremio://deeplink-test.invalid/secret-path/manifest.json');
+      await _until(t, () => find.byKey(const ValueKey('deep-link-modal')).evaluate().isNotEmpty,
+          const Duration(seconds: 10), 'deep link dialog');
+      await _settle(t, const Duration(milliseconds: 600));
+      if (find.text('Install add-on?').evaluate().isEmpty) throw StateError('dialog title missing');
+      if (find.textContaining('deeplink-test.invalid').evaluate().isEmpty) throw StateError('host not shown');
+      if (find.text('Inspect add-on').evaluate().isEmpty) throw StateError('Inspect button missing');
+      if (find.textContaining('secret-path').evaluate().isNotEmpty) throw StateError('dialog shows the link path');
+      if (bridge.previewCalls != before) throw StateError('the link was fetched before Inspect');
+      await _shot(t, 'deeplink-dialog');
+      app.closeDeepLink();
+      await _settle(t, const Duration(milliseconds: 400));
+      if (find.byKey(const ValueKey('deep-link-modal')).evaluate().isNotEmpty) throw StateError('dialog did not close');
+      return null;
     });
 
     Future<void> screen(String name, Future<void> Function() go, {Duration settle = const Duration(seconds: 3)}) =>

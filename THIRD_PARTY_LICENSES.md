@@ -29,6 +29,14 @@ repository):
   - Upstream formula recipes & source tarballs: https://formulae.brew.sh/formula/mpv
   - Per-formula license texts are copied into `Veylo.app/Contents/Resources/licenses/`.
 
+- **libmpv & FFmpeg in the Flutter app's releases** (all platforms except Linux, which
+  uses the system's libmpv): the prebuilt libraries of the `media_kit_libs_*_video` packages
+  (`apps/veylo-flutter/pubspec.lock` pins their versions).
+  - Upstream source & build scripts: https://github.com/media-kit/libmpv-android-video-build,
+    https://github.com/media-kit/libmpv-win32-video-build, https://github.com/media-kit/libmpv-darwin-build
+  - Flutter's own notices (every Dart package, the engine) travel in the app's
+    `flutter_assets/NOTICES.Z`.
+
 ## Fonts & Icons
 
 - **Outfit** (`apps/veylo-dx/assets/fonts/outfit*.woff2`)

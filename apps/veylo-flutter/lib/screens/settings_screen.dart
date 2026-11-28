@@ -67,8 +67,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _scroll.addListener(_onScroll);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      _addonsWatch = AppStateScope.read(context).addonsRevision..addListener(_onAddonsChanged);
       unawaited(_load());
     });
+  }
+
+  ValueNotifier<int>? _addonsWatch;
+
+  /// An add-on was installed from an outside link: refresh the list shown here.
+  void _onAddonsChanged() {
+    if (mounted) unawaited(_load());
   }
 
   void _onFocus() {
@@ -92,6 +100,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _addonUrlCtrl.dispose();
     _addonUrlFocus.dispose();
     _stremioEmailCtrl.dispose();
+    _addonsWatch?.removeListener(_onAddonsChanged);
     _stremioPassCtrl.dispose();
     _bundleCtrl.dispose();
     _dirUrlCtrl.dispose();

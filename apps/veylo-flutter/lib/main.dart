@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 import 'bridge/veylo_bridge.dart';
+import 'platform/app_channel.dart';
 import 'screens/home_screen.dart';
 import 'screens/library_screen.dart';
 import 'screens/picks_screen.dart';
@@ -15,13 +16,15 @@ import 'screens/theatre_screen.dart';
 import 'screens/title_screen.dart';
 import 'state/app_state.dart';
 import 'theme/veylo_theme.dart';
+import 'widgets/deep_link_modal.dart';
 import 'widgets/finding_runner.dart';
 import 'widgets/glass.dart';
 import 'widgets/shortcuts_modal.dart';
 import 'widgets/top_bar.dart';
+import 'widgets/update_notice.dart';
 import 'widgets/veylo_icons.dart';
 
-void main() {
+void main(List<String> args) {
   WidgetsFlutterBinding.ensureInitialized();
   if (Platform.isAndroid) {
     unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
@@ -35,7 +38,7 @@ void main() {
   }
   _installErrorReporting();
   MediaKit.ensureInitialized();
-  runApp(const VeyloApp());
+  runApp(VeyloApp(args: args));
 }
 
 /// Every uncaught Flutter/Dart error goes to the Rust bridge, which redacts it, keeps it in the
@@ -60,7 +63,9 @@ void _installErrorReporting() {
 }
 
 class VeyloApp extends StatefulWidget {
-  const VeyloApp({super.key});
+  /// [args]: the command line on desktop; its first entry may be a `stremio://` / `veylo://` link.
+  const VeyloApp({super.key, this.args = const []});
+  final List<String> args;
 
   @override
   State<VeyloApp> createState() => _VeyloAppState();
@@ -72,7 +77,15 @@ class _VeyloAppState extends State<VeyloApp> {
   @override
   void initState() {
     super.initState();
-    unawaited(_state.bootstrap());
+    AppChannel.attach(_state);
+    unawaited(_state.bootstrap().then((_) => _openLaunchLink()));
+  }
+
+  /// A link the app was started with: the first command-line argument (desktop) or the launching
+  /// intent / URL event (Android, macOS). It only opens the confirmation dialog.
+  Future<void> _openLaunchLink() async {
+    final raw = widget.args.isNotEmpty ? widget.args.first : await AppChannel.initialLink();
+    if (raw != null && raw.isNotEmpty) await _state.openDeepLink(raw);
   }
 
   @override
@@ -190,6 +203,10 @@ class _VeyloShell extends StatelessWidget {
                 title: app.pendingPlayerTitle!,
                 media: app.pendingPlayerMedia,
                 onCancel: app.cancelPendingPlay,
+              ),
+            if (app.deepLinkUrl != null)
+              BackdropGroup(
+                child: Stack(children: [DeepLinkInstallModal(url: app.deepLinkUrl!, host: app.deepLinkHost)]),
               ),
             if (app.toastMessage != null) _buildToast(context, app),
           ],
@@ -317,6 +334,10 @@ class _VeyloShell extends StatelessWidget {
                   session: app.activeTheatre!,
                 ),
 
+              // "Veylo x.y is available" (in-app updates), hidden under Theatre, Search and Finding.
+              if (app.activeTheatre == null && !app.searchOpen && app.pendingPlayerTitle == null)
+                UpdateNotice(raised: app.toastMessage != null),
+
               // Breathing PendingPlayer overlay (motion.css:83-85)
               if (app.pendingPlayerTitle != null)
                 _PendingOverlay(
@@ -334,6 +355,15 @@ class _VeyloShell extends StatelessWidget {
                   maintainBottomViewPadding: true,
                   child: BackdropGroup(
                     child: const Stack(children: [ShortcutsModal()]),
+                  ),
+                ),
+
+              // "Install add-on?" for an stremio:// or veylo:// link
+              if (app.deepLinkUrl != null && app.activeTheatre == null)
+                SafeArea(
+                  maintainBottomViewPadding: true,
+                  child: BackdropGroup(
+                    child: Stack(children: [DeepLinkInstallModal(url: app.deepLinkUrl!, host: app.deepLinkHost)]),
                   ),
                 ),
 

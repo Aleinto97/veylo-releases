@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build Veylo.app for macOS on Apple Silicon and zip it for release and install.sh:
+# Build Veylo.app for macOS on Apple Silicon and zip it of the DX app (apps/veylo-dx) for CI's packaged checks
+# (.github/workflows/ci.yml) and install.sh. Releases ship the Flutter app: tools/release.sh.
 #
 #   tools/build-macos.sh            -> dist/veylo-macos-arm64.zip (or VEYLO_OUT)
 #

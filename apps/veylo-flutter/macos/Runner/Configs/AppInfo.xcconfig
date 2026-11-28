@@ -8,7 +8,9 @@
 PRODUCT_NAME = veylo_flutter
 
 // The application's bundle identifier
-PRODUCT_BUNDLE_IDENTIFIER = app.veylo.veyloFlutter
+// The DX app's identifier: the app it replaces in /Applications (Veylo.app; tools/release.sh renames
+// the built veylo_flutter.app and its menu name).
+PRODUCT_BUNDLE_IDENTIFIER = dev.veylo.dx
 
 // The copyright displayed in application information
 PRODUCT_COPYRIGHT = Copyright © 2026 app.veylo. All rights reserved.

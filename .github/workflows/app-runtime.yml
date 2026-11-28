@@ -25,7 +25,7 @@ env:
   SENTRY_PROJECT: veylo-flutter
   RUNTIME_DEFINES: >-
     --dart-define=SENTRY_DSN=${{ secrets.VEYLO_SENTRY_DSN }}
-    --dart-define=VEYLO_RELEASE=veylo-flutter@0.13.7
+    --dart-define=VEYLO_RELEASE=veylo-flutter@0.14.0
     --dart-define=RUN_ID=${{ github.run_id }}
     --dart-define=CLIP_BASE=http://127.0.0.1:8765
 jobs:

@@ -1,8 +1,12 @@
 package app.veylo.veylo_flutter
 
+import android.app.PictureInPictureParams
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.os.Build
 import android.os.CancellationSignal
+import android.util.Rational
 import androidx.credentials.CredentialManager
 import androidx.credentials.CredentialManagerCallback
 import androidx.credentials.CustomCredential
@@ -27,8 +31,34 @@ import java.io.IOException
 import java.util.concurrent.Executor
 
 class MainActivity : FlutterActivity() {
+    private var appChannel: MethodChannel? = null
+    private var pipPlaying = false
+    private var pipAspect = 16.0 / 9.0
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        // Add-on links (stremio:// and veylo://) and picture-in-picture, shared with the Dart side.
+        val app = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "veylo/app")
+        appChannel = app
+        app.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "initialLink" -> result.success(takeLink(intent))
+                "pipSupported" -> result.success(pipSupported())
+                "playback" -> {
+                    pipPlaying = call.argument<Boolean>("playing") == true
+                    val aspect = call.argument<Double>("aspect") ?: 0.0
+                    if (aspect > 0.0) pipAspect = aspect
+                    updatePipParams()
+                    result.success(null)
+                }
+                "enterPip" -> {
+                    val aspect = call.argument<Double>("aspect") ?: 0.0
+                    if (aspect > 0.0) pipAspect = aspect
+                    result.success(enterPip())
+                }
+                else -> result.notImplemented()
+            }
+        }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "veylo/account").setMethodCallHandler { call, result ->
             when (call.method) {
                 "googleIdToken" -> {
@@ -43,6 +73,8 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+        // In-app updates: the verified APK goes to Android's installer (VeyloUpdate.kt).
+        VeyloUpdate.attach(flutterEngine, this)
         // Picks AI: the shared Rust backend needs a real model folder and the ONNX Runtime path.
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "veylo/picks").setMethodCallHandler { call, result ->
             if (call.method != "paths") { result.notImplemented(); return@setMethodCallHandler }
@@ -55,6 +87,70 @@ class MainActivity : FlutterActivity() {
                 }
             }.start()
         }
+    }
+
+    /** The add-on link carried by [source] (stremio:// or veylo://), cleared so it is handled once. */
+    private fun takeLink(source: Intent?): String? {
+        val data = source?.data ?: return null
+        source.data = null
+        val scheme = data.scheme?.lowercase()
+        return if (scheme == "stremio" || scheme == "veylo") data.toString() else null
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        takeLink(intent)?.let { appChannel?.invokeMethod("link", it) }
+    }
+
+    private fun pipSupported(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        val uiMode = resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK
+        if (uiMode == Configuration.UI_MODE_TYPE_TELEVISION ||
+            packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+        ) return false
+        return packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+    }
+
+    private fun pipParams(): PictureInPictureParams.Builder {
+        // Android only accepts ratios within [1/2.39, 2.39].
+        val ratio = pipAspect.coerceIn(0.42, 2.38)
+        val builder = PictureInPictureParams.Builder().setAspectRatio(Rational((ratio * 1000).toInt(), 1000))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(pipPlaying)
+            builder.setSeamlessResizeEnabled(false)
+        }
+        return builder
+    }
+
+    /** Keep the system informed so leaving the app while a video plays shrinks it into a window. */
+    private fun updatePipParams() {
+        if (!pipSupported() || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        runCatching { setPictureInPictureParams(pipParams().build()) }
+    }
+
+    private fun enterPip(): Boolean {
+        if (!pipSupported()) return false
+        return runCatching { enterPictureInPictureMode(pipParams().build()) }.getOrDefault(false)
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // API 26-30 have no auto-enter: leaving while a video plays enters picture-in-picture.
+        if (pipPlaying && Build.VERSION.SDK_INT < Build.VERSION_CODES.S && pipSupported()) enterPip()
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        appChannel?.invokeMethod("pipChanged", isInPictureInPictureMode)
+    }
+
+    override fun onStop() {
+        // The PiP window was closed (an expand returns to the activity without stopping it).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode) {
+            appChannel?.invokeMethod("pipDismissed", null)
+        }
+        super.onStop()
     }
 
     private fun googleIdToken(webClientId: String, reply: MethodChannel.Result) {

@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart' show CircularProgressIndicator, In
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import '../bridge/veylo_bridge.dart';
+import '../platform/app_channel.dart';
 import '../player/mpv_profile.dart';
 import '../state/app_state.dart';
 import '../theme/veylo_theme.dart';
@@ -48,6 +49,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   bool _playing = true;
   bool _loaded = false;
+  // Android picture-in-picture: the activity shows a small window when you leave while playing.
+  bool _inPip = false;
+  bool _pipSupported = false;
+  AppState? _pipApp;
   bool _fullscreen = false;
   final ValueNotifier<Duration> _posN = ValueNotifier<Duration>(Duration.zero);
   final ValueNotifier<Duration> _durN = ValueNotifier<Duration>(Duration.zero);
@@ -195,6 +200,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       if (!mounted || !_monitorSource) return;
       if (p) _attachExternalAudio();
       if (_playing != p) setState(() => _playing = p);
+      unawaited(_syncPip());
       _updateStallWatchdog();
     }));
     _subs.add(_player.stream.position.listen(_onPosition));
@@ -310,7 +316,65 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _appRef = AppStateScope.read(context);
       _appRef!.onBeforeClosePlayer = _finishProgress;
       _focus.requestFocus();
+      if (Platform.isAndroid) _initPip(_appRef!);
     });
+  }
+
+  void _initPip(AppState app) {
+    _pipApp = app;
+    app.pipNotifier.addListener(_onPipChanged);
+    app.pipDismissedNotifier.addListener(_onPipDismissed);
+    _inPip = app.pipNotifier.value;
+    unawaited(AppChannel.pipSupported().then((ok) {
+      if (!mounted) return;
+      setState(() => _pipSupported = ok);
+      if (ok) unawaited(_syncPip());
+    }));
+  }
+
+  void _onPipChanged() {
+    if (!mounted) return;
+    final now = _pipApp?.pipNotifier.value ?? false;
+    if (now == _inPip) return;
+    setState(() {
+      _inPip = now;
+      if (now) _sheet = null;
+    });
+    if (!now) _pokeChrome();
+  }
+
+  /// The user closed the picture-in-picture window: stop the video cleanly.
+  void _onPipDismissed() {
+    if (!mounted) return;
+    unawaited(_player.pause());
+    _inPip = false;
+    unawaited(_syncPip());
+  }
+
+  /// The display aspect ratio of the picture (anamorphic and overridden pictures included).
+  Future<double> _pipAspectRatio() async {
+    final p = _player.platform;
+    if (p is NativePlayer) {
+      try {
+        final a = double.tryParse(await p.getProperty('video-params/aspect'));
+        if (a != null && a > 0) return a;
+      } catch (_) {}
+    }
+    final w = _player.state.width ?? 0;
+    final h = _player.state.height ?? 0;
+    return w > 0 && h > 0 ? w / h : 0;
+  }
+
+  /// Tells the activity whether a video is playing and its aspect, so leaving the app enters PiP.
+  Future<void> _syncPip() async {
+    if (!Platform.isAndroid || !_pipSupported) return;
+    final playing = _playing && _loaded && _error == null && !_player.state.completed;
+    await AppChannel.setPlayback(playing: playing, aspect: playing ? await _pipAspectRatio() : 0);
+  }
+
+  Future<void> _enterPipNow() async {
+    final ok = await AppChannel.enterPip(await _pipAspectRatio());
+    if (!ok && mounted) _say("Picture-in-picture isn't available");
   }
 
   static List<String> _langCodeList(String? lang) => switch (lang?.toLowerCase().trim()) {
@@ -620,6 +684,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _firstFrame = true;
       _firstFrameTimer?.cancel();
       setState(() => _loaded = true);
+      unawaited(_syncPip());
     }
     if (_firstFrame && _duration > Duration.zero) {
       if (_player.state.playing && !_player.state.buffering && !_seekPending &&
@@ -882,6 +947,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
   void dispose() {
     if (Platform.isAndroid) {
       unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
+      _pipApp?.pipNotifier.removeListener(_onPipChanged);
+      _pipApp?.pipDismissedNotifier.removeListener(_onPipDismissed);
+      if (_pipSupported) unawaited(AppChannel.setPlayback(playing: false));
     }
     if (_appRef?.onBeforeClosePlayer == _finishProgress) {
       _appRef?.onBeforeClosePlayer = null;
@@ -1562,6 +1630,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     ),
                   ),
 
+                // Every control and overlay; in picture-in-picture only the picture remains.
+                if (!_inPip) Positioned.fill(child: Stack(fit: StackFit.expand, children: [
                 // Top & Bottom shade gradients when chrome visible
                 IgnorePointer(
                   child: AnimatedOpacity(
@@ -1916,6 +1986,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                 tooltip: 'Playback speed ([ / ])',
                                 onTap: () => setState(() => _sheet = _sheet == _PlayerSheet.speed ? null : _PlayerSheet.speed),
                               ),
+                              if (Platform.isAndroid && _pipSupported)
+                                VeyloOrb(
+                                  icon: 'Pip',
+                                  glass: false,
+                                  tooltip: 'Picture in picture',
+                                  onTap: () => unawaited(_enterPipNow()),
+                                ),
                               VeyloOrb(
                                 icon: 'Moon',
                                 glass: false,
@@ -2233,6 +2310,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         : const SizedBox.shrink(),
                   ),
                 ),
+                ])),
               ],
             ),
           ),

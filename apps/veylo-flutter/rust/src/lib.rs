@@ -84,19 +84,10 @@ pub mod player {
     }
 }
 
-pub mod updater {
-    fn parse(v: &str) -> Vec<u32> {
-        v.trim().trim_start_matches(['v', 'V'])
-            .split(|c: char| !c.is_ascii_digit())
-            .filter(|p| !p.is_empty())
-            .filter_map(|p| p.parse::<u32>().ok())
-            .collect()
-    }
-    pub fn newer(latest: &str, current: &str) -> bool {
-        let (a, b) = (parse(latest), parse(current));
-        !a.is_empty() && a > b
-    }
-}
+/// DX's release check, verified download and desktop self-install (the notice is Dart's,
+/// lib/widgets/update_notice.dart; Android's installer is VeyloUpdate.kt).
+#[path = "../../../veylo-dx/src/updater/release.rs"]
+pub mod updater;
 
 /// The Flutter shell has no native window hooks into the shared backend: no HWND for DXGI's HDR
 /// query (Windows) and no EDR headroom (macOS), so the display reads as "unknown"/SDR there.
@@ -519,6 +510,29 @@ async fn handle_request(req: Value) -> Result<Value> {
             #[cfg(target_os = "android")]
             if let Some(dir) = req["path"].as_str() { let _ = android::DATA_DIR.set(dir.into()); }
             Ok(json!({}))
+        }
+        // In-app updates (DX parity): only a copy installed the way releases install asks GitHub.
+        "update_check" => {
+            if !updater::installed() { return Ok(json!({ "available": false })); }
+            Ok(match updater::check().await {
+                Some(release) => json!({ "available": true, "version": release.version }),
+                None => json!({ "available": false }),
+            })
+        }
+        // Desktop: download, verify, swap the bundle and restart (this process exits). Android: the
+        // verified APK's path, which Dart hands to the system installer (VeyloUpdate.kt).
+        "update_install" => {
+            let release = updater::check().await.ok_or_else(|| anyhow!("No update is available right now."))?;
+            #[cfg(target_os = "android")]
+            {
+                let apk = updater::download_apk(&release).await?;
+                Ok(json!({ "apk": apk.to_string_lossy() }))
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                updater::install(release).await?;
+                Ok(json!({}))
+            }
         }
         "init" => {
             backend::init()?;
@@ -1155,6 +1169,17 @@ async fn handle_request(req: Value) -> Result<Value> {
             let name = addons::install_custom(url).await?;
             Ok(json!({ "name": name }))
         }
+        "deep_link_parse" => {
+            let url = deep_link_target(req["raw"].as_str().unwrap_or(""));
+            Ok(json!({ "url": url, "host": url.as_deref().map(addons::host_of) }))
+        }
+        "addon_preview" => {
+            let p = addons::preview_manifest(req["url"].as_str().unwrap_or("")).await?;
+            Ok(json!({
+                "url": p.url, "host": p.host, "name": p.name,
+                "version": p.version, "description": p.description, "offers": p.offers,
+            }))
+        }
         "addon_remove" => {
             let idx = req["idx"].as_u64().ok_or_else(|| anyhow!("missing idx"))? as usize;
             let ov = addons::overview().await;
@@ -1771,6 +1796,10 @@ fn prepare_autoplay(req: &Value) -> Option<tokio::task::JoinHandle<Result<Value>
 
 /// Run one op in its own task so a panic can never leave the Dart future waiting forever: it
 /// becomes an ordinary error reply, and failures are logged (redacted) and reported to Sentry.
+/// The normalized add-on manifest URL carried by an OS deep link (`stremio://`, `veylo://install?url=`),
+/// or None when the text is not an add-on link. Never fetches anything.
+fn deep_link_target(raw: &str) -> Option<String> { addons::parse_deep_link(raw) }
+
 async fn run_op(v: Value) -> Value {
     let autoplay = prepare_autoplay(&v);
     run_prepared_op(v, autoplay).await
@@ -1993,5 +2022,29 @@ mod timings {
             }
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod deep_link_tests {
+    use super::*;
+
+    #[test]
+    fn parses_addon_links_and_rejects_junk() {
+        assert_eq!(deep_link_target("stremio://addons.example/my-addon/manifest.json").as_deref(),
+            Some("https://addons.example/my-addon/manifest.json"));
+        assert_eq!(deep_link_target("veylo://install?url=https%3A%2F%2Faddons.example%2Fcfg%2Fmanifest.json").as_deref(),
+            Some("https://addons.example/cfg/manifest.json"));
+        assert_eq!(deep_link_target("https://example.com/not-a-deep-link"), None);
+        assert_eq!(deep_link_target("--flag"), None);
+        assert_eq!(deep_link_target(""), None);
+    }
+
+    #[test]
+    fn op_returns_host_only_for_valid_links() {
+        let ok = rt().block_on(run_op(json!({"op": "deep_link_parse", "raw": "stremio://addons.example/a/manifest.json"})));
+        assert_eq!(ok["data"]["host"], "addons.example");
+        let none = rt().block_on(run_op(json!({"op": "deep_link_parse", "raw": "junk"})));
+        assert!(none["data"]["url"].is_null());
     }
 }

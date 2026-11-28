@@ -1,3 +1,11 @@
+// Android only updates an app to a higher versionCode. Releases use the DX app's scheme,
+// major*10000 + minor*100 + patch of pubspec.yaml's version (0.14.0 -> 1400; DX's last was 0.13.7 -> 1307),
+// for every ABI's APK alike (tools/release.sh), so a DX install updates in place to this app.
+fun veyloVersionCode(name: String?): Int {
+    val parts = (name ?: "0.0.0").substringBefore('-').substringBefore('+').split('.').map { it.toIntOrNull() ?: 0 }
+    return parts.getOrElse(0) { 0 } * 10000 + parts.getOrElse(1) { 0 } * 100 + parts.getOrElse(2) { 0 }
+}
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
@@ -15,17 +23,14 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = "app.veylo.veylo_flutter"
+        // The DX app's id: the same app to Android, so it updates in place and keeps getFilesDir()
+        // (library, settings, history), with the same release key. Kotlin keeps its own package.
+        applicationId = "dev.veylo.dx"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
-        // Uses the version code from pubspec.yaml. When using split APKs, 1000 * ABI_VERSION
-        // is added automatically by Flutter. (https://developer.android.com/studio/build/configure-apk-splits#configure-APK-versions)
-        // You can force using the value of versionCode by specifying the `-P force-version-code-ignoring-abi=true`
-        // flag during build.
-        versionCode = flutter.versionCode
+        versionCode = veyloVersionCode(flutter.versionName)
         versionName = flutter.versionName
     }
 
@@ -42,12 +47,43 @@ android {
         jniLibs { useLegacyPackaging = true }
     }
 
+    // Release builds are signed with Veylo's release key when this machine has it (VEYLO_KEYSTORE,
+    // default ~/.config/veylo/release.jks, alias "veylo"; password from VEYLO_KEYSTORE_PASS or
+    // VEYLO_KEYSTORE_PASS_FILE, default ~/.config/veylo/release.pass), so a local release build
+    // updates installed copies. Without it (CI) they're debug-signed here and tools/release.sh /
+    // release.yml re-sign them with apksigner.
+    val home = System.getProperty("user.home")
+    val releaseKey = File(System.getenv("VEYLO_KEYSTORE") ?: "$home/.config/veylo/release.jks")
+    val releasePass = System.getenv("VEYLO_KEYSTORE_PASS")?.takeIf { it.isNotEmpty() }
+        ?: File(System.getenv("VEYLO_KEYSTORE_PASS_FILE") ?: "$home/.config/veylo/release.pass")
+            .takeIf { it.isFile }?.readLines()?.firstOrNull()
+    if (releaseKey.isFile && !releasePass.isNullOrEmpty()) {
+        signingConfigs.create("veyloRelease") {
+            storeFile = releaseKey
+            storePassword = releasePass
+            keyAlias = "veylo"
+            // PKCS12: the key's password is the keystore's.
+            keyPassword = releasePass
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("veyloRelease") ?: signingConfigs.getByName("debug")
         }
+    }
+}
+
+// --split-per-abi would add 1000 * ABI to each APK's versionCode; keep the release scheme instead
+// (this runs after the Flutter plugin's own onVariants, so it wins).
+androidComponents {
+    onVariants { variant ->
+        val code = veyloVersionCode(flutter.versionName)
+        variant.outputs.forEach { it.versionCode.set(code) }
+        // Debug and profile builds (debug-signed, `flutter run` / CI's emulator tests) keep the
+        // development id: on a device with the released Veylo they would otherwise clash with its
+        // signature, and `flutter run` answers that by uninstalling it, library and all.
+        if (variant.buildType != "release") variant.applicationId.set("app.veylo.veylo_flutter")
     }
 }
 

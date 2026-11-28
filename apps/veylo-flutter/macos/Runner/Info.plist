@@ -28,5 +28,17 @@
 	<string>MainMenu</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>Stremio add-on link</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>stremio</string>
+				<string>veylo</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>
