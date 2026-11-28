@@ -2048,3 +2048,33 @@ mod deep_link_tests {
         assert!(none["data"]["url"].is_null());
     }
 }
+
+#[cfg(test)]
+mod fresh_picks {
+    use super::*;
+
+    /// A fresh store (no history) must still produce tonight picks once Home's catalogs have loaded.
+    #[test]
+    #[ignore = "network; run with --ignored"]
+    fn fresh_store_has_tonight_picks() {
+        let dir = std::env::temp_dir().join(format!("veylo-fresh-picks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("VEYLO_DX_DATA", &dir);
+        rt().block_on(async {
+            handle_request(json!({"op": "init"})).await.unwrap();
+            let rows = handle_request(json!({"op": "home_rows"})).await.unwrap();
+            let rows = rows["rows"].as_array().cloned().unwrap_or_default();
+            assert!(!rows.is_empty(), "no home rows");
+            let mut loaded = 0;
+            for r in &rows {
+                let res = handle_request(json!({"op": "catalog", "row": r})).await;
+                if res.map(|d| d["items"].as_array().is_some_and(|i| !i.is_empty())).unwrap_or(false) { loaded += 1; }
+            }
+            assert!(loaded > 0, "no catalog loaded");
+            let t = handle_request(json!({"op": "tonight_picks"})).await.unwrap();
+            let n = t["items"].as_array().map_or(0, Vec::len);
+            eprintln!("fresh store: {loaded}/{} shelves loaded, {n} tonight picks", rows.len());
+            assert!(n > 0, "fresh store produced no tonight picks after {loaded} shelves loaded");
+        });
+    }
+}

@@ -19,6 +19,9 @@ double _heroHeight(double width, double height) => (height * 0.64).clamp(
   660.0,
 );
 
+// The floating top bar's height below the status-bar inset.
+const double _barClearance = 116;
+
 // ShelfStrip pads 14 px on each side of the 2:3 art. Home uses PosterCard's
 // caption-free variant, with 4 px of clearance below the padded strip.
 double _shelfHeight(double posterWidth) => posterWidth * 1.5 + 32;
@@ -84,36 +87,46 @@ class _HomeScreenState extends State<HomeScreen> {
       scrollCacheExtent: const ScrollCacheExtent.pixels(600),
       slivers: [
         SliverToBoxAdapter(
-          child: SizedBox(
-            key: const ValueKey('shift.home.hero'),
-            height: height,
-            child: !app.initialized
-                ? _HeroSkeleton(gutter: gutter)
-                : ListenableBuilder(
-                    listenable: Listenable.merge([
-                      app.tonightPicksNotifier,
-                      app.homeHeroIndexNotifier,
-                      app.homeLoadingNotifier,
-                    ]),
-                    builder: (_, _) {
-                      final picks = app.tonightPicks
-                          .where((m) => !_initialDislikes!.contains(m.id))
-                          .take(4)
-                          .toList();
-                      return _HomeHero(
-                        items: picks,
-                        activeIndex: picks.isEmpty
-                            ? 0
-                            : app.homeHeroIndex % picks.length,
-                        loading: app.homeLoading,
-                        gutter: gutter,
-                        viewportWidth: size.width,
-                        onSelect: app.setHomeHeroIndex,
-                        onDislike: app.dislikeHero,
-                      );
-                    },
-                  ),
-          ),
+          child: !app.initialized
+              ? SizedBox(
+                  key: const ValueKey('shift.home.hero'),
+                  height: height,
+                  child: _HeroSkeleton(gutter: gutter),
+                )
+              : ListenableBuilder(
+                  listenable: Listenable.merge([
+                    app.tonightPicksNotifier,
+                    app.homeHeroIndexNotifier,
+                    app.homeLoadingNotifier,
+                  ]),
+                  builder: (_, _) {
+                    final picks = app.tonightPicks
+                        .where((m) => !_initialDislikes!.contains(m.id))
+                        .take(4)
+                        .toList();
+                    // Picks that stayed empty after a full refresh: shrink the hero to
+                    // just clear the floating top bar so the shelves start right below.
+                    final bare =
+                        picks.isEmpty && !app.homeLoading && app.homeSettled;
+                    return SizedBox(
+                      key: const ValueKey('shift.home.hero'),
+                      height: bare ? insets.top + _barClearance : height,
+                      child: bare
+                          ? const SizedBox.shrink()
+                          : _HomeHero(
+                              items: picks,
+                              activeIndex: picks.isEmpty
+                                  ? 0
+                                  : app.homeHeroIndex % picks.length,
+                              loading: app.homeLoading,
+                              gutter: gutter,
+                              viewportWidth: size.width,
+                              onSelect: app.setHomeHeroIndex,
+                              onDislike: app.dislikeHero,
+                            ),
+                    );
+                  },
+                ),
         ),
         if (app.initialized)
           SliverToBoxAdapter(
@@ -541,11 +554,7 @@ class _HomeHeroState extends State<_HomeHero> {
     final railWidth = thumbWidth * 4 + 46;
 
     if (shown == null) {
-      return widget.loading || widget.items.isNotEmpty
-          ? _HeroSkeleton(gutter: widget.gutter)
-          : const Center(
-              child: Text('No picks available', style: VeyloText.meta),
-            );
+      return _HeroSkeleton(gutter: widget.gutter);
     }
 
     return TweenAnimationBuilder<double>(

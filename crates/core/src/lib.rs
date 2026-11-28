@@ -304,6 +304,15 @@ impl Core {
             "refresh_addons" => self.refresh().await,
             "catalog" => self.catalog_request(&request).await,
             "meta" => self.meta_request(&request).await,
+            // Catalog titles fetched outside the add-on path (curated charts, release feeds) join the
+            // same local index add-on catalogs feed, so recommendations work before any history exists.
+            "index_metas" => {
+                let addon = addon::normalize(text(&request, "addon_url")?, true)?;
+                let kind = request["type"].as_str().unwrap_or("movie").to_owned();
+                let body = json!({"metas": request["metas"].clone()});
+                self.with_db(|db| db::cache_metas(db, &body, &kind, &addon))?;
+                Ok(json!({"indexed": body["metas"].as_array().map_or(0, Vec::len)}))
+            }
             "streams" => self.streams(&request).await,
             "streams_targets" => self.streams_targets(&request).await,
             "subtitles" => self.subtitles(&request).await,

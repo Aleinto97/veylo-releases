@@ -428,6 +428,22 @@ pub async fn home_rows() -> Result<Vec<CatalogRow>> {
     }).collect())
 }
 
+/// Titles shown on Home that did not come through an add-on's catalog request (BetterPosters
+/// charts, release feeds, TVmaze) still feed the local index, so Picks has candidates on a fresh
+/// store with no history. Best effort: a failed write never affects the shelf.
+async fn index_titles(titles: &[Media]) {
+    let mut by_addon: Vec<(String, String, Vec<Value>)> = Vec::new();
+    for m in titles.iter().filter(|m| !m.addon_url.is_empty() && m.raw.get("name").is_some()) {
+        match by_addon.iter_mut().find(|(a, k, _)| *a == m.addon_url && *k == m.kind) {
+            Some((_, _, metas)) => metas.push(m.raw.clone()),
+            None => by_addon.push((m.addon_url.clone(), m.kind.clone(), vec![m.raw.clone()])),
+        }
+    }
+    for (addon_url, kind, metas) in by_addon {
+        let _ = exec(json!({"op":"index_metas","addon_url":addon_url,"type":kind,"metas":metas})).await;
+    }
+}
+
 pub async fn catalog(row: CatalogRow) -> Result<Vec<Media>> {
     // A BetterPosters chart; Cinemeta's popular list of the same type when it can't answer.
     if row.key.starts_with(BP_ROW) {
@@ -438,18 +454,20 @@ pub async fn catalog(row: CatalogRow) -> Result<Vec<Media>> {
                 titles = filter_home_quality(titles).await;
             }
             if row.ranked { titles.truncate(10); }
-            if !titles.is_empty() { return Ok(titles); }
+            if !titles.is_empty() { index_titles(&titles).await; return Ok(titles); }
         }
         return Box::pin(catalog(CatalogRow { key: String::new(), id: "top".into(), ranked: false, ..row })).await;
     }
     if row.key == NEW_DIGITAL_RELEASES_ROW {
         let titles = new_digital_releases().await;
         anyhow::ensure!(!titles.is_empty(), "Release feed can't be reached right now");
+        index_titles(&titles).await;
         return Ok(titles);
     }
     if row.key == NEW_EPISODES_ROW {
         let titles = new_episodes().await;
         anyhow::ensure!(!titles.is_empty(), "TVmaze can't be reached right now");
+        index_titles(&titles).await;
         return Ok(titles);
     }
     let mut req = json!({"op":"catalog","addon_url":row.addon_url,"type":row.kind,"id":row.id});

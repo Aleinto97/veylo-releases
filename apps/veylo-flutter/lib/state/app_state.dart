@@ -122,6 +122,8 @@ class AppState extends ChangeNotifier {
   String? homeError;
   bool homeLibraryReady = false;
   bool _homeTonightShown = false;
+  /// True once a full Home refresh has finished, so an empty hero is known to stay empty.
+  bool homeSettled = false;
   Future<void>? _homeRefresh;
   bool _refreshHomeAgain = false;
   final Map<String, ArtworkModel> homeArtwork = {};
@@ -237,6 +239,7 @@ class AppState extends ChangeNotifier {
           homeRows.any((row) => shelfNotifier(row.key).value?.isNotEmpty == true)) {
         await _loadTonight();
       }
+      homeSettled = true;
       homeLoadingNotifier.value = false;
     } while (_refreshHomeAgain);
   }
