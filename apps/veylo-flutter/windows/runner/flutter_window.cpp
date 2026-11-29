@@ -2,6 +2,10 @@
 
 #include <optional>
 
+#include <flutter/standard_method_codec.h>
+
+#include <variant>
+
 #include "flutter/generated_plugin_registrant.h"
 #include "video_window.h"
 
@@ -29,6 +33,24 @@ bool FlutterWindow::OnCreate() {
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
   video_window_ = std::make_unique<VideoWindow>(
       GetHandle(), flutter_controller_->engine()->messenger());
+  window_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), "veylo/window",
+          &flutter::StandardMethodCodec::GetInstance());
+  window_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        if (call.method_name() == "setFullscreen") {
+          const auto* enable = std::get_if<bool>(call.arguments());
+          result->Success(
+              flutter::EncodableValue(SetFullscreen(enable && *enable)));
+        } else if (call.method_name() == "isFullscreen") {
+          result->Success(flutter::EncodableValue(fullscreen_));
+        } else {
+          result->NotImplemented();
+        }
+      });
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
@@ -42,7 +64,40 @@ bool FlutterWindow::OnCreate() {
   return true;
 }
 
+// Borderless over the whole monitor the window is on; the previous frame, size and
+// maximized state come back on exit. The video window follows through WM_SIZE/WM_MOVE.
+bool FlutterWindow::SetFullscreen(bool enable) {
+  HWND hwnd = GetHandle();
+  if (hwnd == nullptr || enable == fullscreen_) return fullscreen_;
+  if (enable) {
+    MONITORINFO monitor{sizeof(monitor)};
+    if (!GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                        &monitor)) {
+      return false;
+    }
+    restore_maximized_ = IsZoomed(hwnd) != FALSE;
+    if (restore_maximized_) ShowWindow(hwnd, SW_RESTORE);
+    GetWindowRect(hwnd, &restore_rect_);
+    restore_style_ = GetWindowLong(hwnd, GWL_STYLE);
+    SetWindowLong(hwnd, GWL_STYLE, restore_style_ & ~WS_OVERLAPPEDWINDOW);
+    const RECT& area = monitor.rcMonitor;
+    SetWindowPos(hwnd, HWND_TOP, area.left, area.top, area.right - area.left,
+                 area.bottom - area.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    fullscreen_ = true;
+  } else {
+    SetWindowLong(hwnd, GWL_STYLE, restore_style_);
+    SetWindowPos(hwnd, nullptr, restore_rect_.left, restore_rect_.top,
+                 restore_rect_.right - restore_rect_.left,
+                 restore_rect_.bottom - restore_rect_.top,
+                 SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    if (restore_maximized_) ShowWindow(hwnd, SW_MAXIMIZE);
+    fullscreen_ = false;
+  }
+  return fullscreen_;
+}
+
 void FlutterWindow::OnDestroy() {
+  window_channel_.reset();
   video_window_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;

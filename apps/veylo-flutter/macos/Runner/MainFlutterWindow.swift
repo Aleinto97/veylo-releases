@@ -5,6 +5,7 @@ import MediaPlayer
 class MainFlutterWindow: NSWindow {
   private var mediaSession: VeyloMediaSession?
   private var veyloVideo: VeyloVideo?
+  private var windowChannel: FlutterMethodChannel?
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -43,6 +44,24 @@ class MainFlutterWindow: NSWindow {
 
     RegisterGeneratedPlugins(registry: flutterViewController)
     mediaSession = VeyloMediaSession(messenger: flutterViewController.engine.binaryMessenger)
+    // "veylo/window": the player's fullscreen (F, double-click, the button), as macOS's own.
+    let windowChannel = FlutterMethodChannel(
+      name: "veylo/window", binaryMessenger: flutterViewController.engine.binaryMessenger)
+    windowChannel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else { result(FlutterMethodNotImplemented); return }
+      let isFullscreen = self.styleMask.contains(.fullScreen)
+      switch call.method {
+      case "setFullscreen":
+        let enable = call.arguments as? Bool ?? false
+        if enable != isFullscreen { self.toggleFullScreen(nil) }
+        result(enable)
+      case "isFullscreen":
+        result(isFullscreen)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+    self.windowChannel = windowChannel
     (NSApp.delegate as? AppDelegate)?.attachLinks(flutterViewController)
 
     super.awakeFromNib()

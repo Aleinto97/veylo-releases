@@ -2261,6 +2261,17 @@ class _PlayerScreenState extends State<PlayerScreen> {
           _say('Volume ${next.round()}%');
           return KeyEventResult.handled;
         }
+        // Picture brightness, on mpv's own keys (3 darker, 4 brighter); repeats while held.
+        if (k == LogicalKeyboardKey.digit3 ||
+            k == LogicalKeyboardKey.digit4 ||
+            k == LogicalKeyboardKey.numpad3 ||
+            k == LogicalKeyboardKey.numpad4) {
+          final up =
+              k == LogicalKeyboardKey.digit4 || k == LogicalKeyboardKey.numpad4;
+          _setPicture(brightness: _brightness + (up ? 5 : -5));
+          _say('Brightness ${_brightness > 0 ? '+' : ''}$_brightness');
+          return KeyEventResult.handled;
+        }
         if (k == LogicalKeyboardKey.bracketLeft) {
           final next = (_speed - 0.25).clamp(0.25, 3.0);
           unawaited(_player.setRate(next));
@@ -3876,6 +3887,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
               ('M', 'Mute / unmute'),
               ('F / Double-click', 'Toggle fullscreen'),
               ('[ / ]', 'Decrease / increase speed'),
+              ('3 / 4', 'Picture brightness down / up'),
               ('Z', 'Toggle fit / fill crop'),
               ('C', 'Toggle chapters sheet'),
               ('T', 'Sleep timer'),

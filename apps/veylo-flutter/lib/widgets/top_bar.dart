@@ -574,6 +574,12 @@ class _SlidingDockState extends State<_SlidingDock>
             left += width + _dockGap;
           }
           final active = widget.activeTab.index;
+          // The space reserved for the dock stays dockWidth (room for a hovered label, so
+          // nothing beside it moves), but the glass hugs its tabs and grows with the hover.
+          final pillWidth = math.min(
+            widget.dockWidth,
+            left - _dockGap + 2 * _dockPadding,
+          );
 
           return MouseRegion(
             onExit: (_) => _hover(null),
@@ -590,56 +596,67 @@ class _SlidingDockState extends State<_SlidingDock>
             },
             child: SizedBox(
               width: widget.dockWidth,
-              child: GlassBox(
-                borderRadius: 30,
-                padding: const EdgeInsets.all(_dockPadding),
+              child: Align(
+                alignment: Alignment.centerLeft,
                 child: SizedBox(
-                  height: widget.controlSize,
-                  child: Stack(
-                    children: [
-                      AnimatedPositioned(
-                        duration: _layout.isAnimating
-                            ? Duration.zero
-                            : const Duration(milliseconds: 260),
-                        curve: VeyloCurves.slider,
-                        left: offsets[active],
-                        top: 0,
-                        width: widths[active],
-                        height: widget.controlSize,
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            color: const Color.fromRGBO(255, 255, 255, 0.14),
-                            borderRadius: BorderRadius.circular(24),
-                            border: const Border(
-                              top: BorderSide(
-                                color: Color.fromRGBO(255, 255, 255, 0.18),
+                  width: pillWidth,
+                  child: GlassBox(
+                    borderRadius: 30,
+                    padding: const EdgeInsets.all(_dockPadding),
+                    child: SizedBox(
+                      height: widget.controlSize,
+                      child: Stack(
+                        children: [
+                          AnimatedPositioned(
+                            duration: _layout.isAnimating
+                                ? Duration.zero
+                                : const Duration(milliseconds: 260),
+                            curve: VeyloCurves.slider,
+                            left: offsets[active],
+                            top: 0,
+                            width: widths[active],
+                            height: widget.controlSize,
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: const Color.fromRGBO(
+                                  255,
+                                  255,
+                                  255,
+                                  0.14,
+                                ),
+                                borderRadius: BorderRadius.circular(24),
+                                border: const Border(
+                                  top: BorderSide(
+                                    color: Color.fromRGBO(255, 255, 255, 0.18),
+                                  ),
+                                ),
                               ),
                             ),
                           ),
-                        ),
+                          for (final tab in tabs)
+                            Positioned(
+                              left: offsets[tab.index],
+                              width: widths[tab.index],
+                              top: 0,
+                              bottom: 0,
+                              child: _DockTab(
+                                key: ValueKey('dock-tab-${tab.name}'),
+                                tab: tab,
+                                active: tab == widget.activeTab,
+                                highlighted: tab == highlighted,
+                                labelFraction: fractions[tab.index],
+                                controlSize: widget.controlSize,
+                                captionLink: _captionLinks[tab.index],
+                                hasDot:
+                                    tab == VeyloTab.settings &&
+                                    widget.addonUpdates > 0,
+                                onFocus: (focused) => _focus(tab, focused),
+                                onTap: () => widget.onSelect(tab),
+                              ),
+                            ),
+                        ],
                       ),
-                      for (final tab in tabs)
-                        Positioned(
-                          left: offsets[tab.index],
-                          width: widths[tab.index],
-                          top: 0,
-                          bottom: 0,
-                          child: _DockTab(
-                            key: ValueKey('dock-tab-${tab.name}'),
-                            tab: tab,
-                            active: tab == widget.activeTab,
-                            highlighted: tab == highlighted,
-                            labelFraction: fractions[tab.index],
-                            controlSize: widget.controlSize,
-                            captionLink: _captionLinks[tab.index],
-                            hasDot:
-                                tab == VeyloTab.settings &&
-                                widget.addonUpdates > 0,
-                            onFocus: (focused) => _focus(tab, focused),
-                            onTap: () => widget.onSelect(tab),
-                          ),
-                        ),
-                    ],
+                    ),
                   ),
                 ),
               ),
