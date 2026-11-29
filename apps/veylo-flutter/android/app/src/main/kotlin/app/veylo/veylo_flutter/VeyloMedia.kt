@@ -272,6 +272,8 @@ internal class VeyloMedia private constructor(
     @Suppress("DEPRECATION")
     private fun setFrameRate(rate: Float) {
         fps = rate
+        // The native picture's own Surface (VeyloVideo.kt) is what the display mode follows.
+        VeyloVideo.setVideoFrameRate(rate)
         val renderView = if (Build.VERSION.SDK_INT >= 30 && rate > 0f) {
             findFlutterRenderView(activity.window.decorView)
         } else null

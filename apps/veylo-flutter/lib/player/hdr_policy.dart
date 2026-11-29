@@ -18,6 +18,21 @@ class NativeScreen {
   final bool dolbyVision;
   final int peakNits;
   final double headroom;
+
+  @override
+  bool operator ==(Object other) =>
+      other is NativeScreen &&
+      other.known == known &&
+      other.hdr10 == hdr10 &&
+      other.hlg == hlg &&
+      other.hdr10Plus == hdr10Plus &&
+      other.dolbyVision == dolbyVision &&
+      other.peakNits == peakNits &&
+      other.headroom == headroom;
+
+  @override
+  int get hashCode =>
+      Object.hash(known, hdr10, hlg, hdr10Plus, dolbyVision, peakNits, headroom);
 }
 
 typedef AndroidModeDecision = ({bool direct, bool software});

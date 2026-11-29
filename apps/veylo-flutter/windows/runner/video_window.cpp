@@ -18,9 +18,11 @@ using Microsoft::WRL::ComPtr;
 
 constexpr wchar_t kWindowClass[] = L"VeyloVideo";
 constexpr char kPath[] = "windows-window";
-// A colour nothing else in the player paints, read back from the composed screen.
-constexpr COLORREF kProbeColour = RGB(40, 0, 40);
-constexpr int kProbeTolerance = 24;
+// A colour nothing else in the player paints, read back from the composed screen. Nearly black,
+// so the one-frame probe isn't seen; an opaque window shows black (Flutter clears to 0,0,0,0),
+// which the tolerance still tells apart (HDR desktops scale SDR colours a little).
+constexpr COLORREF kProbeColour = RGB(24, 0, 24);
+constexpr int kProbeTolerance = 10;
 // mpv's client.h: MPV_FORMAT_INT64.
 constexpr int kMpvFormatInt64 = 4;
 
@@ -409,7 +411,7 @@ bool VideoWindow::ProbeTransparency() {
     snprintf(sample, sizeof(sample), "%02x%02x%02x ", GetRValue(seen), GetGValue(seen), GetBValue(seen));
     detail += sample;
   }
-  probe_detail_ = "(probe 280028, saw " + detail + "on " + std::to_string(w) + "x" + std::to_string(h) +
+  probe_detail_ = "(probe 180018, saw " + detail + "on " + std::to_string(w) + "x" + std::to_string(h) +
                   (GetForegroundWindow() == runner_ ? ", foreground)" : ", not foreground)");
   return matches >= 2;
 }

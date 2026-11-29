@@ -363,9 +363,12 @@ class NativeVideoPlayback {
     if (readScreen && _path != null) {
       final screen = await NativeVideo.screen();
       if (!current()) return;
-      _screen = screen;
-      await onScreen(screen);
-      if (!current()) return;
+      // Polled every 2 s on Android: tell the backend only when the screen really changed.
+      if (screen != _screen) {
+        _screen = screen;
+        await onScreen(screen);
+        if (!current()) return;
+      }
     }
     final params = player.state.videoParams;
     final transfer = params.gamma ?? '';

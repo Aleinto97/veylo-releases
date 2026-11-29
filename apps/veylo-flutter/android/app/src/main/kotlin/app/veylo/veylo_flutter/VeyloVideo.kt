@@ -57,6 +57,7 @@ internal class VeyloVideo(
     private var fit = "contain"
 
     init {
+        current = java.lang.ref.WeakReference(this)
         displays.registerDisplayListener(this, mainHandler)
         // A channel without a task queue dispatches on Android's main thread, like SurfaceHolder.
         channel.setMethodCallHandler { call, result ->
@@ -315,6 +316,7 @@ internal class VeyloVideo(
     private fun dimension(pixels: Double): Int = pixels.roundToInt().coerceIn(1, View.MEASURED_SIZE_MASK)
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        if (holder === view?.holder) applyFrameRate()
         val size = holder.surfaceFrame
         attachSurface(holder, size.width(), size.height())
     }
@@ -447,7 +449,31 @@ internal class VeyloVideo(
     private external fun nativeSetMode(handle: Long, direct: Boolean, software: Boolean): Boolean
     private external fun nativeTransfer(handle: Long): String?
 
-    private companion object {
+    /** The video's frame rate for the display (Android 11+), so 24p content can get a 24 Hz mode. */
+    private fun applyFrameRate() {
+        val surface = view?.holder?.surface ?: return
+        if (!surface.isValid || Build.VERSION.SDK_INT < 30) return
+        val rate = frameRate
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 31) {
+                surface.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE, Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
+            } else {
+                surface.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+            }
+        }
+    }
+
+    companion object {
+        @Volatile private var frameRate = 0f
+        private var current: java.lang.ref.WeakReference<VeyloVideo>? = null
+
+        /** From VeyloMedia (the player's frame rate, 0 to clear): applied to the video's own Surface. */
+        @JvmStatic
+        fun setVideoFrameRate(rate: Float) {
+            frameRate = if (rate.isFinite() && rate > 0f) rate else 0f
+            current?.get()?.let { video -> video.mainHandler.post { video.applyFrameRate() } }
+        }
+
         const val PATH = "android-surface"
         const val WATCHDOG = "VeyloWatchdog"
         const val TAG = "VeyloVideo"
