@@ -292,17 +292,19 @@ jobs:
             stall_dump() {
             local prev=-1 idle=0 n pid;
             while sleep 60; do
-            n=$(grep -c RUNTIME "$drive_log" 2>/dev/null || echo 0);
+            n=$(grep -c "RUNTIME " "$drive_log" 2>/dev/null || echo 0);
+            if (( n == 0 )); then continue; fi;
             if [[ "$n" == "$prev" ]]; then idle=$((idle + 60)); else idle=0; prev=$n; fi;
             if (( idle >= 240 )); then
-            echo "=== No runtime progress for 4 minutes: thread dumps of the app";
-            adb -s "$serial" root >/dev/null 2>&1; sleep 5; adb -s "$serial" wait-for-device;
+            echo "=== No runtime progress for 4 minutes";
+            echo "=== In-app watchdog (main thread stalls, Java stacks)";
+            adb -s "$serial" logcat -d -s VeyloWatchdog:E 2>&1 | tail -400;
             pid=$(adb -s "$serial" shell pidof app.veylo.veylo_flutter | tr -d "\r");
+            if [[ $(adb -s "$serial" shell getprop ro.debuggable | tr -d "\r") == 1 ]]; then
+            adb -s "$serial" root >/dev/null 2>&1; sleep 5; adb -s "$serial" wait-for-device;
             echo "=== debuggerd -b $pid";
             adb -s "$serial" shell debuggerd -b "$pid" 2>&1 | head -2500;
-            adb -s "$serial" shell kill -3 "$pid"; sleep 4;
-            echo "=== Java stacks";
-            adb -s "$serial" shell "ls -t /data/anr/ | head -1 | xargs -I{} cat /data/anr/{}" 2>&1 | head -1500;
+            fi;
             return;
             fi;
             done;

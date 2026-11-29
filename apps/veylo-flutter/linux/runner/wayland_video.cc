@@ -1016,10 +1016,13 @@ gboolean veylo_wayland_video_attach(VeyloWaylandVideo* self,
     eglSwapInterval(egl_dpy, 0);
 
     mpv_opengl_init_params gl_init = {mpv_egl_get_proc_address, nullptr};
+    // No MPV_RENDER_PARAM_WL_DISPLAY: with it libva-wayland initialises VA-API on GTK's
+    // display from this thread, racing GDK's event dispatch, and crashes in vaInitialize on
+    // compositors without wl_drm (CI's headless Weston). mpv then opens VA-API on the DRM
+    // render node instead, still zero-copy into EGL, or decodes without it.
     mpv_render_param create_params[] = {
         {MPV_RENDER_PARAM_API_TYPE, const_cast<char*>(MPV_RENDER_API_TYPE_OPENGL)},
         {MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &gl_init},
-        {MPV_RENDER_PARAM_WL_DISPLAY, wl_dpy},
         {MPV_RENDER_PARAM_INVALID, nullptr},
     };
     mpv_render_context* render = nullptr;

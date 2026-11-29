@@ -240,8 +240,13 @@ class NativeVideoPlayback {
       onUpdate();
       try {
         // Let the transparent player reach the screen before the native side looks behind it.
-        await WidgetsBinding.instance.endOfFrame;
-        await WidgetsBinding.instance.endOfFrame;
+        // Bounded: under a test binding frames only run while the test pumps.
+        for (var i = 0; i < 2; i++) {
+          await Future.any([
+            WidgetsBinding.instance.endOfFrame,
+            Future<void>.delayed(const Duration(milliseconds: 250)),
+          ]);
+        }
         if (_closed) return const NativeAttach();
         attach = await NativeVideo.attach(handle, hdrOutput: hdrOutput);
       } finally {
@@ -501,8 +506,10 @@ class NativeVideoPlayback {
       await subscription.cancel();
     }
     try {
-      await _attaching;
-      await _pending;
+      // Never let a stuck native call hold up the next player's start.
+      await _attaching?.timeout(const Duration(seconds: 5));
+      await _pending?.timeout(const Duration(seconds: 5));
+    } catch (_) {
     } finally {
       await NativeVideo.detach();
     }

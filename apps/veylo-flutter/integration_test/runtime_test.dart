@@ -97,8 +97,23 @@ Future<bool> _step(
   tags.forEach(tx.setTag);
   final sw = Stopwatch()..start();
   final row = <String, Object?>{'step': name, ...tags};
+  // A hung step becomes a failure with context instead of stalling the whole matrix; a heartbeat
+  // shows whether the app is still running (Dart's event loop) while a step waits.
+  final heartbeat = Timer.periodic(const Duration(seconds: 60), (_) {
+    final video = PlayerScreen.debugVideo;
+    debugPrint(
+      'HEARTBEAT $name ${sw.elapsed.inSeconds}s player=${PlayerScreen.debugActivePlayer.value != null} '
+      'native=${video?.attachedPath}/${video?.path} picture=${video?.picture?.toJson()}',
+    );
+  });
   try {
-    final extra = await body(tx);
+    final extra = await body(tx).timeout(
+      const Duration(minutes: 3),
+      onTimeout: () => throw TimeoutException(
+        'step did not finish in 3 minutes (native ${PlayerScreen.debugVideo?.attachedPath}/'
+        '${PlayerScreen.debugVideo?.path}, player open: ${PlayerScreen.debugActivePlayer.value != null})',
+      ),
+    );
     if (extra != null) row.addAll(extra);
     row['ok'] = true;
     await tx.finish(status: const SpanStatus.ok());
@@ -117,6 +132,8 @@ Future<bool> _step(
     );
     await tx.finish(status: const SpanStatus.internalError());
     debugPrint('RUNTIME FAIL $name: ${row['error']}');
+  } finally {
+    heartbeat.cancel();
   }
   row['ms'] = sw.elapsedMilliseconds;
   _results.add(row);
@@ -294,7 +311,9 @@ Future<Map<String, Object?>> _play(
       m.addAll(hdr);
       hdr.forEach(tx.setData);
       if (video.attachedPath != null && video.picture?.framesPresented == 0) {
-        throw StateError('Native video (${video.attachedPath}) presented no frames after playback started');
+        throw StateError(
+          'Native video (${video.attachedPath}) presented no frames after playback started',
+        );
       }
     }
     await _shot(t, 'player/$shotName');
@@ -737,8 +756,14 @@ void main() {
 
       for (var step = 0; step < 8 && !onHomeContent(); step++) {
         // Give the physical key too: the simulator can't map it on every host platform.
-        await simulateKeyDownEvent(LogicalKeyboardKey.arrowDown, physicalKey: PhysicalKeyboardKey.arrowDown);
-        await simulateKeyUpEvent(LogicalKeyboardKey.arrowDown, physicalKey: PhysicalKeyboardKey.arrowDown);
+        await simulateKeyDownEvent(
+          LogicalKeyboardKey.arrowDown,
+          physicalKey: PhysicalKeyboardKey.arrowDown,
+        );
+        await simulateKeyUpEvent(
+          LogicalKeyboardKey.arrowDown,
+          physicalKey: PhysicalKeyboardKey.arrowDown,
+        );
         await t.pump();
         await _settle(t, const Duration(milliseconds: 220));
       }

@@ -6,6 +6,8 @@ import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
 import android.view.Display
 import android.view.Gravity
 import android.view.Surface
@@ -35,6 +37,9 @@ internal class VeyloVideo(
     private val displays = activity.getSystemService(DisplayManager::class.java)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val mpvThread = Executors.newSingleThreadExecutor { Thread(it, "veylo-mpv-surface") }
+    @Volatile private var mainBeat = 0L
+    @Volatile private var watching = false
+    @Volatile private var watchdogGeneration = 0
     private val attachReplies = mutableListOf<MethodChannel.Result>()
     private val attachTimeout = Runnable { detach() }
     private var frame: FrameLayout? = null
@@ -93,6 +98,36 @@ internal class VeyloVideo(
         mpvThread.shutdown()
     }
 
+    /**
+     * While a video is attached: if Android's main thread (which also runs Flutter's Dart code)
+     * stops answering for 8 s, log every Java thread's stack once (tag VeyloWatchdog), so a hang
+     * on a device or emulator shows where it is without root.
+     */
+    private fun startWatchdog() {
+        if (watching) return
+        watching = true
+        val generation = ++watchdogGeneration
+        mainBeat = SystemClock.uptimeMillis()
+        Thread({
+            var reported = false
+            while (watching && generation == watchdogGeneration) {
+                mainHandler.post { mainBeat = SystemClock.uptimeMillis() }
+                runCatching { Thread.sleep(2_000) }
+                val stalled = SystemClock.uptimeMillis() - mainBeat
+                if (stalled > 8_000 && !reported) {
+                    reported = true
+                    Log.e(WATCHDOG, "main thread stalled for ${stalled} ms")
+                    for ((thread, stack) in Thread.getAllStackTraces()) {
+                        if (stack.isEmpty()) continue
+                        Log.e(WATCHDOG, "\"${thread.name}\" ${thread.state}\n" + stack.joinToString("\n") { "    at $it" })
+                    }
+                } else if (stalled < 4_000) {
+                    reported = false
+                }
+            }
+        }, "veylo-watchdog").apply { isDaemon = true }.start()
+    }
+
     /** Runs [work] on the mpv thread and waits for it (and everything queued before it). */
     private fun onMpvThreadAndWait(work: () -> Unit) {
         runCatching { mpvThread.submit(work).get() }
@@ -118,6 +153,7 @@ internal class VeyloVideo(
         attachReplies.add(reply)
         handle = player
         hdrOutput = hdr
+        startWatchdog()
         val box = FrameLayout(activity).apply { setBackgroundColor(Color.BLACK) }
         val surface = SurfaceView(activity)
         frame = box
@@ -162,6 +198,7 @@ internal class VeyloVideo(
         view = null
         frame = null
         handle = 0L
+        watching = false
         surfaceAttached = false
         attachFailed = false
         hdrOutput = false
@@ -355,6 +392,7 @@ internal class VeyloVideo(
 
     private companion object {
         const val PATH = "android-surface"
+        const val WATCHDOG = "VeyloWatchdog"
         const val ATTACH_TIMEOUT_MS = 2_000L
         const val MATCH = FrameLayout.LayoutParams.MATCH_PARENT
 
