@@ -266,7 +266,9 @@ internal class VeyloVideo(
 
     private fun setMode(requestedDirect: Boolean, software: Boolean, reply: MethodChannel.Result) {
         if (handle == 0L || attachFailed) { reply.success(false); return }
-        val direct = requestedDirect && hdrOutput
+        // Dart decides (HDR only to a panel that shows it, SDR whenever mpv needn't draw); the
+        // emulator's virtual decoders can't take direct output.
+        val direct = requestedDirect && !EMULATOR
         if (this.direct == direct && this.software == software) { reply.success(true); return }
         val (previousDirect, previousSoftware) = this.direct to this.software
         this.direct = direct

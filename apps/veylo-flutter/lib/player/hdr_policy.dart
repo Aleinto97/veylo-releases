@@ -37,28 +37,45 @@ class NativeScreen {
 
 typedef AndroidModeDecision = ({bool direct, bool software});
 
+/// How Android shows the picture. Direct: MediaCodec decodes straight onto the SurfaceView, zero
+/// copy (HDR10/HLG/HDR10+ reach an HDR panel untouched; the least power, the fewest dropped
+/// frames). Rendered: mpv draws (libass and image subtitles, picture adjustments, its own HDR
+/// tone mapping) from a copied-back decode; software: decoded on the CPU (Dolby Vision profile 5's
+/// reshaping only survives FFmpeg's own decoder). [directAllowed] is false once direct output
+/// failed for this title.
 AndroidModeDecision androidMode({
   required String transfer,
   required int dvProfile,
   required NativeScreen screen,
   required bool hdrOutput,
   required bool imageSubtitle,
+  bool pictureAdjusted = false,
+  bool directAllowed = true,
+  bool styledSubtitle = false,
 }) {
   final software = dvProfile == 5 && !screen.dolbyVision;
+  if (software) return (direct: false, software: true);
+  // Only mpv can draw image subtitles and brightness/contrast/... adjustments.
+  if (!directAllowed || imageSubtitle || pictureAdjusted) {
+    return (direct: false, software: false);
+  }
   final hdrTransfer = switch (dvProfile) {
     5 => 'pq',
     7 || 8 when transfer != 'hlg' => 'pq',
     _ => transfer,
   };
+  final hdr = hdrTransfer == 'pq' || hdrTransfer == 'hlg';
+  // A styled (ASS/SSA) subtitle needs libass, so SDR keeps mpv drawing it; on HDR the HDR
+  // wins and Flutter draws its text plainly (as the DX app does).
+  if (!hdr) return (direct: !styledSubtitle, software: false);
+  // HDR goes direct only to a panel that shows it (and isn't set to Always SDR); otherwise mpv
+  // tone-maps, more evenly than a system's fallback.
   final supported = switch (hdrTransfer) {
     'pq' => screen.hdr10,
     'hlg' => screen.hlg,
     _ => false,
   };
-  return (
-    direct: hdrOutput && supported && !imageSubtitle && !software,
-    software: software,
-  );
+  return (direct: hdrOutput && supported, software: false);
 }
 
 /// Names the actual picture and, where it differs, the source format.
@@ -130,6 +147,11 @@ int dolbyVisionProfile(
     }
   }
   return colorMatrix == 'dolbyvision' ? 5 : 0;
+}
+
+bool isStyledSubtitleCodec(String? codec) {
+  final name = codec?.toLowerCase() ?? '';
+  return name == 'ass' || name == 'ssa';
 }
 
 bool isImageSubtitleCodec(String? codec) {

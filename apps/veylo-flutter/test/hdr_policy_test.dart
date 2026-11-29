@@ -75,12 +75,18 @@ void main() {
       int profile = 0,
       bool hdrOutput = true,
       bool imageSubtitle = false,
+      bool adjusted = false,
+      bool allowed = true,
+      bool styled = false,
     }) => androidMode(
       transfer: transfer,
       dvProfile: profile,
       screen: screen,
       hdrOutput: hdrOutput,
       imageSubtitle: imageSubtitle,
+      pictureAdjusted: adjusted,
+      directAllowed: allowed,
+      styledSubtitle: styled,
     );
 
     const direct = (direct: true, software: false);
@@ -92,7 +98,17 @@ void main() {
     expect(mode('pq', const NativeScreen(hdr10Plus: true)), rendered);
     expect(mode('pq', hdr, hdrOutput: false), rendered);
     expect(mode('pq', hdr, imageSubtitle: true), rendered);
-    expect(mode('bt.1886', hdr), rendered);
+    // SDR plays direct (zero copy) unless mpv must draw something.
+    expect(mode('bt.1886', hdr), direct);
+    expect(mode('bt.1886', const NativeScreen()), direct);
+    expect(mode('bt.1886', hdr, imageSubtitle: true), rendered);
+    expect(mode('bt.1886', hdr, adjusted: true), rendered);
+    expect(mode('bt.1886', hdr, allowed: false), rendered);
+    expect(mode('bt.1886', hdr, styled: true), rendered);
+    expect(mode('pq', hdr, styled: true), direct);
+    expect(mode('pq', hdr, adjusted: true), rendered);
+    // HDR on a panel that can't show it: mpv tone-maps.
+    expect(mode('pq', const NativeScreen()), rendered);
     expect(mode('bt.1886', hdr10, profile: 5), software);
     expect(mode('bt.1886', hdr10, profile: 5, hdrOutput: false), software);
     expect(mode('bt.1886', dv, profile: 5), direct);

@@ -253,6 +253,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
         } catch (_) {}
       },
       sourceLabel: () => _sourceHdr,
+      pictureAdjusted: () =>
+          _brightness != 0 || _contrast != 0 || _saturation != 0 || _gamma != 0,
     );
     PlayerScreen.debugVideo = _video;
     PlayerScreen.debugActivePlayer.value = _player;
@@ -1382,6 +1384,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
         }
       }
     });
+    // Android: adjustments need mpv's renderer (direct output can't apply them), and back.
+    unawaited(_video.refresh());
   }
 
   Future<void> _setFullscreen(bool enable) async {

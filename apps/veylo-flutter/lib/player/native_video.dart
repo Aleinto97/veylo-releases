@@ -150,13 +150,20 @@ class NativeVideoPlayback {
     required this.onFallback,
     required this.onScreen,
     required this.sourceLabel,
+    this.pictureAdjusted = _notAdjusted,
   });
+
+  static bool _notAdjusted() => false;
 
   final Player player;
   final VoidCallback onUpdate;
   final VoidCallback onFallback;
   final Future<void> Function(NativeScreen) onScreen;
   final String? Function() sourceLabel;
+
+  /// Whether brightness, contrast, saturation or gamma differ from neutral (only mpv's renderer
+  /// applies them, so Android leaves direct output).
+  final bool Function() pictureAdjusted;
   final _subscriptions = <StreamSubscription<dynamic>>[];
   final _textureOptions = <String, String>{};
   NativeScreen _screen = const NativeScreen();
@@ -469,12 +476,23 @@ class NativeVideoPlayback {
               (track['image'] == true ||
                   isImageSubtitleCodec(track['codec'] as String?)),
         );
+    final styledSubtitle =
+        isStyledSubtitleCodec(subtitle.codec) ||
+        tracks.any(
+          (track) =>
+              track['type'] == 'sub' &&
+              track['selected'] == true &&
+              isStyledSubtitleCodec(track['codec'] as String?),
+        );
     final wanted = androidMode(
       transfer: transfer,
       dvProfile: dvProfile,
       screen: _screen,
-      hdrOutput: _hdrOutput && !_directFailed,
+      hdrOutput: _hdrOutput,
       imageSubtitle: imageSubtitle,
+      pictureAdjusted: pictureAdjusted(),
+      directAllowed: !_directFailed,
+      styledSubtitle: styledSubtitle,
     );
     if (_mode != wanted) {
       final applied = await NativeVideo.setMode(
