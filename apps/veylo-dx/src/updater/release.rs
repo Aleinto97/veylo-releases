@@ -375,6 +375,9 @@ $stage = Join-Path $work 'new'
 $backup = "$Dest.old"
 $exe = Join-Path $Dest 'veylo-dx.exe'
 $swapped = $false
+# Out of Veylo's folder: Windows can't move a folder that is any process's current directory, and
+# the shortcuts start Veylo (whose current directory this helper inherits) inside it.
+Set-Location -LiteralPath $work
 # Put the previous install back: whatever half-copied folder sits at $Dest goes, the backup returns.
 function Restore-Backup {
     if (-not (Test-Path (Join-Path $backup 'veylo-dx.exe'))) { return $false }
@@ -467,7 +470,7 @@ try {
 } finally {
     # Last resort: nothing runnable at $Dest but a backup exists.
     if (-not (Test-Path $exe)) { [void](Restore-Backup) }
-    if (Test-Path $exe) { Start-Process $exe }
+    if (Test-Path $exe) { Start-Process -FilePath $exe -WorkingDirectory $Dest }
     # A failed swap keeps its staging folder (the downloaded zip) for inspection or a retry.
     if ($swapped) { Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue }
 }
@@ -490,7 +493,9 @@ pub async fn install(release: Release) -> Result<Outcome> {
         .unwrap_or_else(|| PathBuf::from("powershell.exe"));
     let mut helper = std::process::Command::new(ps);
     helper.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"]).arg(&script)
-        .arg("-ProcessId").arg(std::process::id().to_string()).arg("-Zip").arg(&zip).arg("-Dest").arg(dest);
+        .arg("-ProcessId").arg(std::process::id().to_string()).arg("-Zip").arg(&zip).arg("-Dest").arg(dest)
+        // Not Veylo's folder (the shortcuts' working directory): the swap moves that folder.
+        .current_dir(&work);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
