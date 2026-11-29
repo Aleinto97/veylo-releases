@@ -62,10 +62,8 @@ internal class VeyloVideo(
                     val player = call.argument<Number>("handle")?.toLong() ?: 0L
                     attach(player, call.argument<Boolean>("hdrOutput") == true, result)
                 }
-                "detach" -> {
-                    detach()
-                    result.success(null)
-                }
+                // Answered once mpv has let go of the surface (Dart then disposes the player).
+                "detach" -> detach { result.success(null) }
                 "setMode" -> setMode(
                     call.argument<Boolean>("direct") == true,
                     call.argument<Boolean>("software") == true,
@@ -92,9 +90,10 @@ internal class VeyloVideo(
     }
 
     fun close() {
-        detach()
         displays.unregisterDisplayListener(this)
         channel.setMethodCallHandler(null)
+        // Queued after any detach already under way; the executor finishes its work, then stops.
+        detach()
         mpvThread.shutdown()
     }
 
@@ -143,7 +142,11 @@ internal class VeyloVideo(
             }
             return
         }
-        detach()
+        if (handle != 0L) {
+            // A previous video is still attached: release it first, then attach this one.
+            detach { attach(player, hdr, reply) }
+            return
+        }
         val content = activity.findViewById<FrameLayout>(android.R.id.content)
         if (content == null || player == 0L || !prepare(player)) {
             reply.success(attachResult(false))
@@ -189,10 +192,37 @@ internal class VeyloVideo(
         false
     }
 
-    private fun detach() {
-        if (handle == 0L) return
+    private val detachWaiters = mutableListOf<() -> Unit>()
+
+    /**
+     * Releases the video without blocking the main thread: mpv lets go of the Surface on the mpv
+     * thread (vo=null waits for mpv's render thread, which may need the main thread while the
+     * Surface is alive), then the views go and [done] runs. The SurfaceHolder callback stays until
+     * then, so a Surface destroyed meanwhile is still released in [surfaceDestroyed].
+     */
+    private fun detach(done: (() -> Unit)? = null) {
+        if (handle == 0L) { done?.invoke(); return }
+        if (done != null) detachWaiters.add(done)
+        if (detaching) return
+        detaching = true
         val player = handle
-        onMpvThreadAndWait { nativeDetach(player) }
+        mpvThread.execute {
+            nativeDetach(player)
+            mainHandler.post { finishDetach(player) }
+        }
+    }
+
+    private var detaching = false
+
+    private fun finishDetach(player: Long) {
+        detaching = false
+        if (handle == player) removeViews()
+        val waiters = detachWaiters.toList()
+        detachWaiters.clear()
+        waiters.forEach { it() }
+    }
+
+    private fun removeViews() {
         view?.holder?.removeCallback(this)
         frame?.let { (it.parent as? FrameLayout)?.removeView(it) }
         view = null
@@ -278,7 +308,7 @@ internal class VeyloVideo(
     private var attaching = false
 
     private fun attachSurface(holder: SurfaceHolder, width: Int, height: Int) {
-        if (holder !== view?.holder || surfaceAttached || attaching || attachFailed ||
+        if (holder !== view?.holder || surfaceAttached || attaching || attachFailed || detaching ||
             width <= 0 || height <= 0 || !holder.surface.isValid
         ) return
         attaching = true
