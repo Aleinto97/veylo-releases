@@ -26,6 +26,8 @@ import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.RenderMode
+import io.flutter.embedding.android.TransparencyMode
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
@@ -34,11 +36,20 @@ import java.util.concurrent.Executor
 
 class MainActivity : FlutterActivity() {
     private var appChannel: MethodChannel? = null
+    private var media: VeyloMedia? = null
+    private var video: VeyloVideo? = null
     private var pipPlaying = false
     private var pipAspect = 16.0 / 9.0
 
+    override fun getRenderMode() = RenderMode.surface
+
+    override fun getTransparencyMode() = TransparencyMode.transparent
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        // The HDR picture: a SurfaceView below the transparent Flutter surface (VeyloVideo.kt).
+        video?.close()
+        video = VeyloVideo(this, flutterEngine.dartExecutor.binaryMessenger)
         // Add-on links (stremio:// and veylo://) and picture-in-picture, shared with the Dart side.
         val app = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "veylo/app")
         appChannel = app
@@ -94,6 +105,8 @@ class MainActivity : FlutterActivity() {
         }
         // In-app updates: the verified APK goes to Android's installer (VeyloUpdate.kt).
         VeyloUpdate.attach(flutterEngine, this)
+        media?.destroy()
+        media = VeyloMedia.attach(flutterEngine, this, ::isTv)
         // Picks AI: the shared Rust backend needs a real model folder and the ONNX Runtime path.
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "veylo/picks").setMethodCallHandler { call, result ->
             if (call.method != "paths") { result.notImplemented(); return@setMethodCallHandler }
@@ -172,6 +185,14 @@ class MainActivity : FlutterActivity() {
             appChannel?.invokeMethod("pipDismissed", null)
         }
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        media?.destroy()
+        media = null
+        video?.close()
+        video = null
+        super.onDestroy()
     }
 
     private fun googleIdToken(webClientId: String, reply: MethodChannel.Result) {

@@ -150,7 +150,7 @@ licenses_into() {
 }
 
 # The LGPL libraries' corresponding source (tools/licenses/third-party-sources.txt): the exact
-# upstream archives, verified, with the build scripts that made media_kit's prebuilt libraries.
+# upstream archives, verified, with the build scripts that made the prebuilt libraries.
 build_sources() {
     local name="veylo-$version-third-party-sources"
     local dir="$work/sources/$name"
@@ -314,7 +314,8 @@ PY
 }
 
 # The APK must carry the DX app's id and the release versionCode (so it updates DX installs) and
-# this ABI's whole native stack: Flutter, the bridge, libmpv (media_kit) and ONNX Runtime (Picks);
+# this ABI's whole native stack: Flutter, the bridge, libmpv with its FFmpeg libraries (mpv-android,
+# third_party/media_kit_libs_android_video) and media_kit's helper, and ONNX Runtime (Picks);
 # a stripped libflutter.so; every licence (assets/licenses/); and DX's launcher component, so
 # shortcuts to the DX install keep working.
 check_apk() {
@@ -338,7 +339,9 @@ import sys, zipfile
 apk, abi, index = sys.argv[1:4]
 z = zipfile.ZipFile(apk)
 names = set(z.namelist())
-need = ["libflutter.so", "libapp.so", "libveylo_bridge.so", "libmpv.so", "libonnxruntime.so"]
+need = ["libflutter.so", "libapp.so", "libveylo_bridge.so", "libonnxruntime.so", "libmpv.so",
+        "libmediakitandroidhelper.so", "libc++_shared.so"] + [
+        f"lib{n}.so" for n in ("avcodec", "avdevice", "avfilter", "avformat", "avutil", "swresample", "swscale")]
 missing = [n for n in need if f"lib/{abi}/{n}" not in names]
 others = sorted({n.split("/")[1] for n in names if n.startswith("lib/") and n.count("/") >= 2} - {abi})
 licences = [l.strip() for l in open(index) if l.strip()]
@@ -438,6 +441,9 @@ build_macos() {
     ditto "$built" "$bundle"
     [ -f "$bundle/Contents/Frameworks/libveylo_bridge.dylib" ] && [ -f "$bundle/Contents/Resources/picks-ai/model.onnx" ] \
         || { echo "Veylo.app lacks the bridge or the Picks model" >&2; exit 1; }
+    # Homebrew's libmpv and its libraries (macos/bundle-mpv.sh, an Xcode build phase).
+    [ -f "$bundle/Contents/Frameworks/libmpv.2.dylib" ] && [ -d "$bundle/Contents/Resources/licenses/homebrew" ] \
+        || { echo "Veylo.app lacks the bundled libmpv or its Homebrew licences" >&2; exit 1; }
     # Everything it loads travels inside it: nothing may point into Homebrew.
     local leak
     leak=$(find "$bundle/Contents" -type f \( -name '*.dylib' -o -perm -u+x \) -exec otool -L {} + 2>/dev/null | grep -E '/(opt/homebrew|usr/local)/' || true)

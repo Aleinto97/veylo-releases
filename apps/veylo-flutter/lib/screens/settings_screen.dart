@@ -81,6 +81,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   _SettingsCat _cat = _SettingsCat.all;
   _AddonSetupTab _addonTab = _AddonSetupTab.link;
   Map<String, dynamic> _settings = {};
+  Map<String, dynamic> _screen = {};
   Map<String, dynamic> _accountState = {};
   List<Map<String, dynamic>> _languages = [];
   List<Map<String, dynamic>> _addons = [];
@@ -164,6 +165,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         app.bridge.addonsOverview(),
         app.bridge.accountState(),
         app.bridge.crashReporting().catchError((_) => <String, dynamic>{}),
+        app.bridge.screenSummary().catchError((_) => <String, dynamic>{}),
       ]);
       if (!mounted) return;
       final sRes = results[0];
@@ -179,6 +181,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       setState(() {
         _loading = false;
         _settings = (sRes['settings'] as Map<String, dynamic>?) ?? {};
+        _screen = results[4];
         _languages = (sRes['languages'] as List<dynamic>? ?? [])
             .cast<Map<String, dynamic>>();
         _addons = (aRes['addons'] as List<dynamic>? ?? [])
@@ -206,6 +209,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
           () => _settings =
               (res['settings'] as Map<String, dynamic>?) ?? _settings,
         );
+      }
+      if (patch.containsKey('hdr_output')) {
+        final screen = await app.bridge.screenSummary();
+        if (mounted) setState(() => _screen = screen);
       }
       if (patch.containsKey('better_posters')) {
         unawaited(app.loadHome(force: true));
@@ -1124,6 +1131,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   const SizedBox(height: 10),
                   _SettingsGroup(
                     children: [
+                      if (_screen['title'] case final String title)
+                        _SettingRow(
+                          name: title,
+                          about: _screen['about'] as String? ?? '',
+                        ),
+                      _SettingRow(
+                        name: 'HDR output',
+                        about: 'Use HDR on compatible displays.',
+                        control: VeyloSegmented<bool>(
+                          compact: true,
+                          value: _settings['hdr_output'] as bool? ?? true,
+                          options: const [
+                            (true, 'On', null),
+                            (false, 'Always SDR', null),
+                          ],
+                          onChanged: (v) => _patch({'hdr_output': v}),
+                        ),
+                      ),
                       _SettingRow(
                         name: 'BetterPosters & charts',
                         about: 'Use BetterPosters (btttr.cc) for tagged posters and Trakt/TMDB trending charts.',

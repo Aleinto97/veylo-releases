@@ -3,6 +3,7 @@
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "video_window.h"
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -26,6 +27,8 @@ bool FlutterWindow::OnCreate() {
   }
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
+  video_window_ = std::make_unique<VideoWindow>(
+      GetHandle(), flutter_controller_->engine()->messenger());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
@@ -40,6 +43,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  video_window_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -52,20 +56,20 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
   // Give Flutter, including plugins, an opportunity to handle window messages.
+  std::optional<LRESULT> result;
   if (flutter_controller_) {
-    std::optional<LRESULT> result =
-        flutter_controller_->HandleTopLevelWindowProc(hwnd, message, wparam,
-                                                      lparam);
-    if (result) {
-      return *result;
+    result = flutter_controller_->HandleTopLevelWindowProc(hwnd, message, wparam,
+                                                           lparam);
+    if (!result && message == WM_FONTCHANGE) {
+      flutter_controller_->engine()->ReloadSystemFonts();
     }
   }
 
-  switch (message) {
-    case WM_FONTCHANGE:
-      flutter_controller_->engine()->ReloadSystemFonts();
-      break;
+  if (!result) {
+    result = Win32Window::MessageHandler(hwnd, message, wparam, lparam);
   }
-
-  return Win32Window::MessageHandler(hwnd, message, wparam, lparam);
+  if (video_window_) {
+    video_window_->OnWindowMessage(message);
+  }
+  return *result;
 }

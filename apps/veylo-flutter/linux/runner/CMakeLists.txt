@@ -23,6 +23,28 @@ add_definitions(-DAPPLICATION_ID="${APPLICATION_ID}")
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(VEYLO_VIDEO REQUIRED IMPORTED_TARGET wayland-client wayland-egl egl mpv)
 
+find_program(WAYLAND_SCANNER wayland-scanner)
+if(WAYLAND_SCANNER)
+  enable_language(C)
+  # wayland-protocols 1.50, MIT, vendored with its licence header.
+  # https://gitlab.freedesktop.org/wayland/wayland-protocols/-/tree/1.50/staging/color-management
+  set(COLOR_XML "${CMAKE_CURRENT_SOURCE_DIR}/protocols/color-management-v1.xml")
+  set(COLOR_HEADER "${CMAKE_CURRENT_BINARY_DIR}/color-management-v1-client.h")
+  set(COLOR_CODE "${CMAKE_CURRENT_BINARY_DIR}/color-management-v1-protocol.c")
+  add_custom_command(
+    OUTPUT "${COLOR_HEADER}" "${COLOR_CODE}"
+    COMMAND "${WAYLAND_SCANNER}" client-header "${COLOR_XML}" "${COLOR_HEADER}"
+    COMMAND "${WAYLAND_SCANNER}" private-code "${COLOR_XML}" "${COLOR_CODE}"
+    DEPENDS "${COLOR_XML}" "${WAYLAND_SCANNER}"
+    VERBATIM
+  )
+  target_sources(${BINARY_NAME} PRIVATE "${COLOR_HEADER}" "${COLOR_CODE}")
+  target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+  target_compile_definitions(${BINARY_NAME} PRIVATE VEYLO_WAYLAND_COLOR_MANAGEMENT)
+else()
+  message(STATUS "wayland-scanner missing: building Wayland video with SDR output only")
+endif()
+
 # Force system libgcc_s before libflutter_linux_gtk.so so _Unwind_RaiseException
 # resolves to libgcc_s rather than Flutter's embedded unwinder (fixes LuaJIT/C++ SIGSEGV).
 target_link_libraries(${BINARY_NAME} PRIVATE -Wl,--no-as-needed gcc_s -Wl,--as-needed)

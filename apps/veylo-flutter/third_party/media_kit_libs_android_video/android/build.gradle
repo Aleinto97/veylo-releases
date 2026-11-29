@@ -1,0 +1,133 @@
+import java.security.MessageDigest
+
+group 'com.alexmercerind.media_kit_libs_android_video'
+version '1.0'
+
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.13.0'
+    }
+}
+
+rootProject.allprojects {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+apply plugin: 'com.android.library'
+
+android {
+    // Conditional for compatibility with AGP <4.2.
+    if (project.android.hasProperty("namespace")) {
+        namespace 'com.alexmercerind.media_kit_libs_android_video'
+    }
+
+    compileSdkVersion 36
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    defaultConfig {
+        minSdkVersion 16
+    }
+
+    sourceSets.main.jniLibs.srcDir(layout.buildDirectory.dir("mpv/jni").get().asFile)
+}
+
+def mpvTag = '2026-09-17'
+def helperTag = 'v1.1.7'
+def mpvHashes = [
+    'arm64-v8a': '0b0e0a534dd6b8d2b117f06952e0600064ad97702e48bff02543e3e32107803d',
+    'armeabi-v7a': '30c63f5528530f56cdece5d6466c749976f01bdcd8c8e67ae76e70a54b7243aa',
+    'x86_64': '347cef5d0c2fe76ec95e19685597ad5d208e5309cc0642d51ae656b125ce1d07',
+]
+def helperHashes = [
+    'arm64-v8a': '4363dfa5d3d415b91c1f16f6fb90c3fe59a77dfd3f9b824d2b24b492d6b09df9',
+    'armeabi-v7a': '8ead114fc5a43348d89dc0eb8f41823e549b15115c29f73ee26973f973620995',
+    'x86_64': '90268cd15f0766e07fb8e427388c621161177c9eb343c544f327bd63232bb236',
+]
+def mpvLibraries = ['mpv', 'avcodec', 'avdevice', 'avfilter', 'avformat', 'avutil',
+                    'swresample', 'swscale', 'c++_shared'].collect { "lib${it}.so".toString() }
+
+String sha256(File file) {
+    def digest = MessageDigest.getInstance('SHA-256')
+    file.withInputStream { stream ->
+        byte[] buffer = new byte[65536]
+        int count
+        while ((count = stream.read(buffer)) != -1) {
+            digest.update(buffer, 0, count)
+        }
+    }
+    return digest.digest().encodeHex().toString()
+}
+
+File downloadVerified(String url, File cached, String expected) {
+    if (cached.isFile() && sha256(cached) == expected) return cached
+
+    cached.parentFile.mkdirs()
+    def temp = File.createTempFile(cached.name, '.part', cached.parentFile)
+    try {
+        logger.lifecycle("Downloading ${url}")
+        def connection = new URL(url).openConnection()
+        connection.connectTimeout = 30000
+        connection.readTimeout = 120000
+        connection.inputStream.withCloseable { input ->
+            temp.withOutputStream { output -> output << input }
+        }
+        if (sha256(temp) != expected) {
+            throw new GradleException("SHA-256 verification failed for ${url}")
+        }
+        java.nio.file.Files.move(temp.toPath(), cached.toPath(),
+            java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        return cached
+    } finally {
+        temp.delete()
+    }
+}
+
+def outputDir = layout.buildDirectory.dir('mpv/jni')
+def archives = layout.buildDirectory.dir('mpv/archives')
+tasks.register('prepareMpvLibraries') {
+    inputs.properties(mpvTag: mpvTag, helperTag: helperTag, libraries: mpvLibraries,
+                      mpvHashes: mpvHashes, helperHashes: helperHashes)
+    outputs.dir(outputDir)
+    doLast {
+        def destination = outputDir.get().asFile
+        project.delete(destination)
+        mpvHashes.each { abi, hash ->
+            def apkName = "app-default-${abi}-release.apk"
+            def apk = downloadVerified(
+                "https://github.com/mpv-android/mpv-android/releases/download/${mpvTag}/${apkName}",
+                new File(archives.get().asFile, "${mpvTag}/${apkName}"), hash)
+            def jarName = "default-${abi}.jar"
+            def jar = downloadVerified(
+                "https://github.com/media-kit/libmpv-android-video-build/releases/download/${helperTag}/${jarName}",
+                new File(archives.get().asFile, "${helperTag}/${jarName}"), helperHashes[abi])
+            def libraries = mpvLibraries + 'libmediakitandroidhelper.so'
+            libraries.each { name ->
+                def archive = name == 'libmediakitandroidhelper.so' ? jar : apk
+                def member = "lib/${abi}/${name}"
+                new java.util.zip.ZipFile(archive).withCloseable { zip ->
+                    def entry = zip.getEntry(member)
+                    if (entry == null) throw new GradleException("${archive.name} lacks ${member}")
+                    def target = new File(destination, "${abi}/${name}")
+                    target.parentFile.mkdirs()
+                    zip.getInputStream(entry).withCloseable { input ->
+                        target.withOutputStream { output -> output << input }
+                    }
+                }
+            }
+        }
+    }
+}
+
+tasks.named('preBuild') { dependsOn(tasks.named('prepareMpvLibraries')) }

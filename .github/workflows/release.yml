@@ -234,7 +234,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev libmpv-dev \
-            libarchive-tools xvfb libgl1-mesa-dri
+            libwayland-dev libwayland-bin libegl-dev libarchive-tools xvfb libgl1-mesa-dri
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         if: matrix.arch == 'x64'
         with:
@@ -387,6 +387,9 @@ jobs:
         with:
           path: apps/veylo-dx/picks-ai/downloads
           key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
+      - name: macOS build dependencies
+        # The newest mpv (libplacebo, Dolby Vision reshaping): no stale bottle from the runner image.
+        run: brew update && brew install mpv dylibbundler && brew upgrade mpv
       - name: Build Veylo.app
         env:
           VEYLO_TARGET: macos

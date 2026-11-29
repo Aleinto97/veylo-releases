@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 import '../bridge/veylo_bridge.dart';
 import '../theme/veylo_theme.dart';
 import '../platform/app_channel.dart';
+import '../player/native_video.dart';
 
 enum VeyloTab { home, picks, library, settings }
 
@@ -183,6 +184,8 @@ class AppState extends ChangeNotifier {
       }
       final info = await bridge.init();
       if (_disposed) return;
+      // What this screen can show (HDR types, peak): Play's choice ranks Dolby Vision by it.
+      unawaited(NativeVideo.screen().then(bridge.setScreen).catchError((_) {}));
       version = info['version'] as String? ?? '';
       demoStream = info['demo_stream'] as String? ?? '';
       aiFailed = info['ai_failed'] as bool? ?? false;

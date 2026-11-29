@@ -16,7 +16,12 @@ pub mod picks_metadata;
 pub mod picks_rules;
 #[path = "../../../veylo-dx/src/tracks.rs"]
 pub mod tracks;
+#[cfg(target_os = "android")]
+mod android_video;
 mod crash;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod media_controls;
+mod screen;
 mod studios;
 mod home_store;
 mod title_store;
@@ -89,13 +94,12 @@ pub mod player {
 #[path = "../../../veylo-dx/src/updater/release.rs"]
 pub mod updater;
 
-/// The Flutter shell has no native window hooks into the shared backend: no HWND for DXGI's HDR
-/// query (Windows) and no EDR headroom (macOS), so the display reads as "unknown"/SDR there.
+/// Native window information used by the shared display backend.
 pub mod video {
     #[cfg(target_os = "windows")]
-    pub fn hwnd() -> Option<isize> { None }
+    pub fn hwnd() -> Option<isize> { crate::screen::hwnd() }
     #[cfg(target_os = "macos")]
-    pub fn potential_headroom() -> f64 { 0.0 }
+    pub fn potential_headroom() -> f64 { crate::screen::headroom() }
 }
 
 /// Android glue the shared backend expects. Flutter owns the activity, so the data folder comes
@@ -121,7 +125,9 @@ pub mod android {
         }
     }
 
-    pub fn screen() -> Result<crate::engine::Screen> { Err(anyhow!("screen capabilities unavailable in the Flutter shell")) }
+    pub fn screen() -> Result<crate::engine::Screen> {
+        crate::screen::capabilities().ok_or_else(|| anyhow!("screen capabilities unavailable"))
+    }
     /// (model dir, libonnxruntime.so) unpacked/located by MainActivity (Kotlin), set from Dart.
     pub static PICKS_AI: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
     pub fn picks_ai_paths() -> Result<(PathBuf, PathBuf)> {
@@ -527,6 +533,10 @@ impl PicksSession {
 async fn handle_request(req: Value) -> Result<Value> {
     let op = req.get("op").and_then(Value::as_str).unwrap_or("");
     match op {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        "media_start" | "media_update" | "media_stop" | "media_poll" => {
+            Ok(media_controls::request(req).await)
+        }
         "set_picks_ai_paths" => {
             #[cfg(target_os = "android")]
             if let (Some(model), Some(runtime)) = (req["model"].as_str(), req["runtime"].as_str()) {
@@ -1131,6 +1141,14 @@ async fn handle_request(req: Value) -> Result<Value> {
         "remove_download" => {
             if let Some(k) = req["key"].as_str() { backend::remove_download(k)?; }
             Ok(json!({"ok": true}))
+        }
+        "set_screen" => {
+            screen::set(&req);
+            Ok(json!({}))
+        }
+        "screen_summary" => {
+            let (title, about) = screen::summary(backend::load_settings().hdr_output);
+            Ok(json!({"title": title, "about": about}))
         }
         "settings_get" => {
             let s = backend::load_settings();

@@ -219,6 +219,7 @@ Future<Map<String, Object?>> _play(
   required String shotName,
   int? expectW,
   int? expectH,
+  bool reportPicture = false,
   Duration openTimeout = const Duration(seconds: 30),
 }) async {
   final sw = Stopwatch()..start();
@@ -276,6 +277,26 @@ Future<Map<String, Object?>> _play(
           int.tryParse(await _prop(p, 'decoder-frame-drop-count')) ?? -1,
       'notices': notices,
     };
+    if (reportPicture) {
+      final video = PlayerScreen.debugVideo!;
+      await video.refresh();
+      // Give a slow native renderer another polling interval after playback starts.
+      if (video.path != null && video.picture?.framesPresented == 0) {
+        await _settle(t, const Duration(seconds: 2));
+        await video.refresh();
+      }
+      final hdr = {
+        'native_path': video.attachedPath,
+        'active_path': video.path ?? 'texture',
+        'native_picture': video.picture?.toJson(),
+        'picture_label': video.label,
+      };
+      m.addAll(hdr);
+      hdr.forEach(tx.setData);
+      if (video.attachedPath != null && video.picture?.framesPresented == 0) {
+        throw StateError('Native video (${video.attachedPath}) presented no frames after playback started');
+      }
+    }
     await _shot(t, 'player/$shotName');
     // Real streams often open on black (a trailer's fade-in): look again before calling it blank.
     var varied = await _frameShot(t, p, shotName);
@@ -1075,11 +1096,14 @@ void main() {
             PlaySession(
               title: name,
               subtitle: 'Runtime matrix',
+              hdr: c['hdr'] as String?,
               url: '$_clipBase/${c['file']}',
             ),
             shotName: name,
             expectW: (c['width'] as num).toInt(),
             expectH: (c['height'] as num).toInt(),
+            // Every clip: the native picture path (HDR or SDR) must show frames, never black.
+            reportPicture: true,
           ),
           tags: {
             'vcodec': '${c['vcodec']}',

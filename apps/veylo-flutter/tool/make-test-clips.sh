@@ -52,6 +52,7 @@ x265="-preset ultrafast -x265-params log-level=error"
 clip hevc-1080p      mkv libx265 "$x265 -pix_fmt yuv420p -b:v 3M" aac "$stereo_aac" 1920 1080 24
 clip hevc-10bit-1080p mkv libx265 "$x265 -pix_fmt yuv420p10le -b:v 3M" eac3 "-b:a 640k -ac 6" 1920 1080 24
 clip hevc-hdr10-2160p mkv libx265 "-preset ultrafast -pix_fmt yuv420p10le -b:v 12M -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -x265-params log-level=error:hdr10=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400" eac3 "-b:a 640k -ac 6" 3840 2160 24 '"hdr":"hdr10"'
+clip hevc-hlg-1080p   mkv libx265 "-preset ultrafast -pix_fmt yuv420p10le -b:v 6M -color_primaries bt2020 -color_trc arib-std-b67 -colorspace bt2020nc -x265-params log-level=error:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc" aac "$stereo_aac" 1920 1080 25 '"hdr":"hlg"'
 clip hevc-mp4-1080p  mp4 libx265 "$x265 -pix_fmt yuv420p -tag:v hvc1 -b:v 3M" aac "$stereo_aac" 1920 1080 30
 # VP9 / AV1 (web/YouTube-style and modern releases).
 clip vp9-1080p  webm libvpx-vp9 "-deadline realtime -cpu-used 8 -row-mt 1 -b:v 3M" libopus "-b:a 128k" 1920 1080 30

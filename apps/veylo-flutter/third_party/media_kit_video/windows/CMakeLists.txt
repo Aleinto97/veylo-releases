@@ -21,8 +21,13 @@ set(ANGLE_SRC "${CMAKE_BINARY_DIR}/ANGLE")
 add_compile_definitions(_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
 
 if(MEDIA_KIT_LIBS_AVAILABLE)
+  # Keep the upstream layout supported when building the vendored example by itself.
+  if(NOT MEDIA_KIT_MPV_IMPORT_LIBRARY)
+    set(MEDIA_KIT_MPV_IMPORT_LIBRARY "${LIBMPV_SRC}/libmpv.dll.a")
+  endif()
   include_directories(
     "${LIBMPV_SRC}/include"
+    "${LIBMPV_SRC}/include/mpv"
     "${ANGLE_SRC}/include"
   )
 
@@ -59,7 +64,7 @@ if(MEDIA_KIT_LIBS_AVAILABLE)
     flutter_wrapper_plugin
 
     # Link to libmpv & ANGLE.
-    "${LIBMPV_SRC}/libmpv.dll.a"
+    "${MEDIA_KIT_MPV_IMPORT_LIBRARY}"
     "${ANGLE_SRC}/lib/libEGL.dll.lib"
     "${ANGLE_SRC}/lib/libGLESv2.dll.lib"
   )

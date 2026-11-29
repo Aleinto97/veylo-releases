@@ -1,0 +1,406 @@
+#include "video_window.h"
+
+#include <dwmapi.h>
+#include <dxgi1_6.h>
+#include <flutter/standard_method_codec.h>
+#include <wrl/client.h>
+
+#include <cmath>
+#include <cstdlib>
+#include <variant>
+
+namespace {
+
+using flutter::EncodableMap;
+using flutter::EncodableValue;
+using Microsoft::WRL::ComPtr;
+
+constexpr wchar_t kWindowClass[] = L"VeyloVideo";
+constexpr char kPath[] = "windows-window";
+// A colour nothing else in the player paints, read back from the composed screen.
+constexpr COLORREF kProbeColour = RGB(40, 0, 40);
+constexpr int kProbeTolerance = 24;
+// mpv's client.h: MPV_FORMAT_INT64.
+constexpr int kMpvFormatInt64 = 4;
+
+const EncodableValue* Find(const EncodableMap& map, const char* key) {
+  auto it = map.find(EncodableValue(key));
+  return it == map.end() ? nullptr : &it->second;
+}
+
+int64_t AsInt(const EncodableValue* value) {
+  if (!value) return 0;
+  if (auto v = std::get_if<int32_t>(value)) return *v;
+  if (auto v = std::get_if<int64_t>(value)) return *v;
+  return 0;
+}
+
+bool AsBool(const EncodableValue* value, bool fallback) {
+  if (!value) return fallback;
+  if (auto v = std::get_if<bool>(value)) return *v;
+  return fallback;
+}
+
+EncodableValue AttachResult(bool ok, const char* error = nullptr) {
+  EncodableMap map{{EncodableValue("ok"), EncodableValue(ok)},
+                   {EncodableValue("path"), EncodableValue(kPath)}};
+  if (error) map[EncodableValue("error")] = EncodableValue(error);
+  return EncodableValue(map);
+}
+
+// What Windows says about the monitor showing the runner: "Use HDR" is on when the output's
+// colour space is PQ/BT.2020; its peak luminance comes with it (apps/veylo-dx/src/display.rs).
+struct Output {
+  bool found = false;
+  bool hdr = false;
+  int peak_nits = 0;
+};
+
+Output ReadOutput(HMONITOR monitor) {
+  Output out;
+  ComPtr<IDXGIFactory1> factory;
+  if (!monitor || FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return out;
+  ComPtr<IDXGIAdapter1> adapter;
+  for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
+    ComPtr<IDXGIOutput> output;
+    for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o) {
+      ComPtr<IDXGIOutput6> output6;
+      DXGI_OUTPUT_DESC1 desc{};
+      if (FAILED(output.As(&output6)) || FAILED(output6->GetDesc1(&desc))) continue;
+      if (desc.Monitor != monitor) continue;
+      out.found = true;
+      out.hdr = desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+      out.peak_nits = out.hdr ? static_cast<int>(std::lround(desc.MaxLuminance)) : 0;
+      return out;
+    }
+  }
+  return out;
+}
+
+LRESULT CALLBACK VideoWindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+  switch (message) {
+    case WM_ERASEBKGND: {
+      RECT rect;
+      GetClientRect(hwnd, &rect);
+      auto colour = static_cast<COLORREF>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+      HBRUSH brush = CreateSolidBrush(colour);
+      FillRect(reinterpret_cast<HDC>(wparam), &rect, brush);
+      DeleteObject(brush);
+      return 1;
+    }
+    case WM_MOUSEACTIVATE:
+      return MA_NOACTIVATE;
+    case WM_NCHITTEST:
+      return HTTRANSPARENT;
+    default:
+      return DefWindowProcW(hwnd, message, wparam, lparam);
+  }
+}
+
+bool RegisterVideoClass() {
+  static bool registered = false;
+  if (registered) return true;
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = VideoWindowProc;
+  wc.hInstance = GetModuleHandleW(nullptr);
+  wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  wc.lpszClassName = kWindowClass;
+  registered = RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+  return registered;
+}
+
+bool Near(COLORREF a, COLORREF b) {
+  return std::abs(GetRValue(a) - GetRValue(b)) <= kProbeTolerance &&
+         std::abs(GetGValue(a) - GetGValue(b)) <= kProbeTolerance &&
+         std::abs(GetBValue(a) - GetBValue(b)) <= kProbeTolerance;
+}
+
+// One pixel of the composed desktop (GDI reads DWM's output on Windows 8 and later).
+COLORREF ScreenPixel(int x, int y) {
+  HDC screen = GetDC(nullptr);
+  HDC memory = CreateCompatibleDC(screen);
+  HBITMAP bitmap = CreateCompatibleBitmap(screen, 1, 1);
+  HGDIOBJ old = SelectObject(memory, bitmap);
+  BitBlt(memory, 0, 0, 1, 1, screen, x, y, SRCCOPY | CAPTUREBLT);
+  COLORREF pixel = GetPixel(memory, 0, 0);
+  SelectObject(memory, old);
+  DeleteObject(bitmap);
+  DeleteDC(memory);
+  ReleaseDC(nullptr, screen);
+  return pixel;
+}
+
+}  // namespace
+
+// mpv's C API from the libmpv-2.dll the app already loaded (Dart's media_kit and its plugin
+// share it): never a second copy.
+class VideoWindow::Mpv {
+ public:
+  using SetString = int (*)(void*, const char*, const char*);
+  using SetProperty = int (*)(void*, const char*, int, void*);
+  using GetString = char* (*)(void*, const char*);
+  using Free = void (*)(void*);
+
+  static std::unique_ptr<Mpv> Load(void* handle) {
+    HMODULE module = GetModuleHandleW(L"libmpv-2.dll");
+    if (!module || !handle) return nullptr;
+    auto mpv = std::unique_ptr<Mpv>(new Mpv());
+    mpv->handle_ = handle;
+    mpv->set_string_ = reinterpret_cast<SetString>(GetProcAddress(module, "mpv_set_property_string"));
+    mpv->set_property_ = reinterpret_cast<SetProperty>(GetProcAddress(module, "mpv_set_property"));
+    mpv->get_string_ = reinterpret_cast<GetString>(GetProcAddress(module, "mpv_get_property_string"));
+    mpv->free_ = reinterpret_cast<Free>(GetProcAddress(module, "mpv_free"));
+    if (!mpv->set_string_ || !mpv->set_property_ || !mpv->get_string_ || !mpv->free_) return nullptr;
+    return mpv;
+  }
+
+  bool Set(const char* name, const char* value) const { return set_string_(handle_, name, value) >= 0; }
+
+  bool SetInt(const char* name, int64_t value) const {
+    return set_property_(handle_, name, kMpvFormatInt64, &value) >= 0;
+  }
+
+  std::string Get(const char* name) const {
+    char* value = get_string_(handle_, name);
+    if (!value) return {};
+    std::string out(value);
+    free_(value);
+    return out;
+  }
+
+ private:
+  Mpv() = default;
+  void* handle_ = nullptr;
+  SetString set_string_ = nullptr;
+  SetProperty set_property_ = nullptr;
+  GetString get_string_ = nullptr;
+  Free free_ = nullptr;
+};
+
+VideoWindow::VideoWindow(HWND runner, flutter::BinaryMessenger* messenger) : runner_(runner) {
+  channel_ = std::make_unique<flutter::MethodChannel<EncodableValue>>(
+      messenger, "veylo/video", &flutter::StandardMethodCodec::GetInstance());
+  channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const std::string& method = call.method_name();
+    if (method == "screen") {
+      result->Success(Screen());
+    } else if (method == "attach") {
+      result->Success(Attach(call.arguments()));
+    } else if (method == "refresh") {
+      if (!mpv_) {
+        result->Error("not_attached", "The Windows video window isn't attached.");
+      } else {
+        result->Success(Refresh());
+      }
+    } else if (method == "detach") {
+      Detach();
+      result->Success();
+    } else {
+      result->NotImplemented();
+    }
+  });
+  monitor_ = MonitorFromWindow(runner_, MONITOR_DEFAULTTONEAREST);
+}
+
+VideoWindow::~VideoWindow() {
+  Detach();
+  channel_->SetMethodCallHandler(nullptr);
+}
+
+EncodableValue VideoWindow::Screen() const {
+  Output out = ReadOutput(MonitorFromWindow(runner_, MONITOR_DEFAULTTONEAREST));
+  return EncodableValue(EncodableMap{
+      {EncodableValue("known"), EncodableValue(out.found)},
+      {EncodableValue("hdr10"), EncodableValue(out.hdr)},
+      // HLG reaches an HDR10 screen as HDR10: mpv converts it.
+      {EncodableValue("hlg"), EncodableValue(out.hdr)},
+      {EncodableValue("hdr10Plus"), EncodableValue(false)},
+      {EncodableValue("dolbyVision"), EncodableValue(false)},
+      {EncodableValue("peakNits"), EncodableValue(out.peak_nits)},
+      {EncodableValue("headroom"), EncodableValue(0.0)},
+  });
+}
+
+EncodableValue VideoWindow::Attach(const EncodableValue* arguments) {
+  Detach();
+  int64_t handle = 0;
+  bool hdr_output = true;
+  if (arguments) {
+    if (auto map = std::get_if<EncodableMap>(arguments)) {
+      handle = AsInt(Find(*map, "handle"));
+      hdr_output = AsBool(Find(*map, "hdrOutput"), true);
+    } else {
+      handle = AsInt(arguments);
+    }
+  }
+  BOOL composition = FALSE;
+  if (FAILED(DwmIsCompositionEnabled(&composition)) || !composition) {
+    return AttachResult(false, "Desktop composition is off.");
+  }
+  if (transparent_.has_value() && !*transparent_) {
+    return AttachResult(false, "The window isn't transparent on this machine.");
+  }
+  auto mpv = Mpv::Load(reinterpret_cast<void*>(handle));
+  if (!mpv) return AttachResult(false, "libmpv isn't loaded.");
+  if (!CreateVideoWindow()) return AttachResult(false, "Couldn't create the video window.");
+
+  ExtendFrame(true);
+  PositionWindow();
+  if (!transparent_.has_value()) transparent_ = ProbeTransparency();
+  if (!*transparent_) {
+    DestroyVideoWindow();
+    ExtendFrame(false);
+    return AttachResult(false, "The window isn't transparent on this machine.");
+  }
+  SetWindowLongPtrW(video_, GWLP_USERDATA, static_cast<LONG_PTR>(RGB(0, 0, 0)));
+  InvalidateRect(video_, nullptr, TRUE);
+  UpdateWindow(video_);
+
+  // mpv draws into its own child window of ours with Direct3D 11 (apps/veylo-dx/src/engine.rs).
+  bool ok = mpv->SetInt("wid", reinterpret_cast<int64_t>(video_)) &&
+            mpv->Set("gpu-api", "d3d11") && mpv->Set("gpu-context", "d3d11") &&
+            mpv->Set("vo", "gpu-next");
+  if (!ok) {
+    mpv->Set("vo", "null");
+    mpv->SetInt("wid", 0);
+    DestroyVideoWindow();
+    ExtendFrame(false);
+    return AttachResult(false, "mpv refused the Direct3D 11 output.");
+  }
+  // Optional on some builds: a missing one doesn't stop the picture.
+  mpv->Set("d3d11-flip", "yes");
+  mpv->Set("force-window", "yes");
+  mpv->Set("keepaspect", "yes");
+  mpv->Set("input-cursor", "no");
+  mpv->Set("cursor-autohide", "no");
+  mpv->Set("input-vo-keyboard", "no");
+  mpv->Set("cursor-passthrough", "yes");
+  // HDR10 swapchain only when the video and the screen are HDR; "Always SDR" says no explicitly.
+  mpv->Set("target-colorspace-hint", hdr_output ? "yes" : "no");
+  mpv->Set("target-peak", "auto");
+  peak_ = "auto";
+  mpv_ = std::move(mpv);
+  monitor_ = MonitorFromWindow(runner_, MONITOR_DEFAULTTONEAREST);
+  return AttachResult(true);
+}
+
+EncodableValue VideoWindow::Refresh() {
+  std::string target = mpv_->Get("video-target-params/gamma");
+  Output out = ReadOutput(MonitorFromWindow(runner_, MONITOR_DEFAULTTONEAREST));
+  // HDR10 output is mapped to the panel's peak (read again: the window may have moved), SDR
+  // output goes back to mpv's own (apply_windows_target_peak in apps/veylo-dx/src/engine.rs).
+  std::string peak = "auto";
+  if (target == "pq" && out.hdr && out.peak_nits >= 300 && out.peak_nits <= 10000) {
+    peak = std::to_string(out.peak_nits);
+  }
+  if (peak != peak_ && mpv_->Set("target-peak", peak.c_str())) peak_ = peak;
+  return EncodableValue(EncodableMap{
+      {EncodableValue("hdr"), EncodableValue(target == "pq")},
+      {EncodableValue("transfer"), EncodableValue(target)},
+      {EncodableValue("peakNits"), EncodableValue(target == "pq" ? out.peak_nits : 0)},
+      {EncodableValue("framesPresented"), EncodableValue(-1)},
+  });
+}
+
+void VideoWindow::Detach() {
+  if (mpv_) {
+    // mpv lets go of the window (and its swapchain) before the window goes away.
+    mpv_->Set("vo", "null");
+    mpv_->SetInt("wid", 0);
+    mpv_->Set("target-peak", "auto");
+    mpv_.reset();
+  }
+  DestroyVideoWindow();
+  ExtendFrame(false);
+}
+
+bool VideoWindow::CreateVideoWindow() {
+  if (video_) return true;
+  if (!RegisterVideoClass()) return false;
+  video_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kWindowClass, L"Veylo video",
+                           WS_POPUP | WS_CLIPCHILDREN, 0, 0, 1, 1, nullptr, nullptr,
+                           GetModuleHandleW(nullptr), nullptr);
+  if (!video_) return false;
+  SetWindowLongPtrW(video_, GWLP_USERDATA, static_cast<LONG_PTR>(kProbeColour));
+  // Never takes input or focus: the Flutter window above keeps every click and key.
+  EnableWindow(video_, FALSE);
+  return true;
+}
+
+void VideoWindow::DestroyVideoWindow() {
+  if (!video_) return;
+  DestroyWindow(video_);
+  video_ = nullptr;
+}
+
+void VideoWindow::ExtendFrame(bool extend) {
+  if (frame_extended_ == extend) return;
+  MARGINS margins = extend ? MARGINS{-1, -1, -1, -1} : MARGINS{0, 0, 0, 0};
+  if (SUCCEEDED(DwmExtendFrameIntoClientArea(runner_, &margins))) frame_extended_ = extend;
+}
+
+void VideoWindow::PositionWindow() {
+  if (!video_) return;
+  if (IsIconic(runner_) || !IsWindowVisible(runner_)) {
+    ShowWindow(video_, SW_HIDE);
+    return;
+  }
+  RECT client;
+  GetClientRect(runner_, &client);
+  POINT origin{client.left, client.top};
+  ClientToScreen(runner_, &origin);
+  // Directly below the runner in z-order, over its client area.
+  SetWindowPos(video_, runner_, origin.x, origin.y, client.right - client.left,
+               client.bottom - client.top, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+}
+
+bool VideoWindow::ProbeTransparency() {
+  SetWindowLongPtrW(video_, GWLP_USERDATA, static_cast<LONG_PTR>(kProbeColour));
+  InvalidateRect(video_, nullptr, TRUE);
+  UpdateWindow(video_);
+  // Let DWM compose the probe colour with the (transparent) player above it.
+  for (int i = 0; i < 3; ++i) DwmFlush();
+  RECT client;
+  GetClientRect(runner_, &client);
+  const int w = client.right - client.left;
+  const int h = client.bottom - client.top;
+  if (w < 8 || h < 8) return false;
+  // Several points: the player's spinner or controls may cover some of them.
+  const double points[][2] = {{0.1, 0.5}, {0.9, 0.5}, {0.5, 0.3}, {0.3, 0.7}, {0.7, 0.3}};
+  int matches = 0;
+  for (const auto& p : points) {
+    POINT pt{client.left + static_cast<LONG>(w * p[0]), client.top + static_cast<LONG>(h * p[1])};
+    ClientToScreen(runner_, &pt);
+    if (Near(ScreenPixel(pt.x, pt.y), kProbeColour)) ++matches;
+  }
+  return matches >= 2;
+}
+
+void VideoWindow::Changed() { channel_->InvokeMethod("changed", nullptr); }
+
+void VideoWindow::OnWindowMessage(UINT message) {
+  if (!video_) return;
+  switch (message) {
+    case WM_MOVE:
+    case WM_SIZE:
+    case WM_WINDOWPOSCHANGED:
+    case WM_DPICHANGED:
+    case WM_ACTIVATE:
+    case WM_ACTIVATEAPP:
+    case WM_SHOWWINDOW:
+      PositionWindow();
+      break;
+    case WM_DISPLAYCHANGE:
+      PositionWindow();
+      Changed();
+      return;
+    default:
+      return;
+  }
+  HMONITOR monitor = MonitorFromWindow(runner_, MONITOR_DEFAULTTONEAREST);
+  if (monitor != monitor_) {
+    monitor_ = monitor;
+    Changed();
+  }
+}

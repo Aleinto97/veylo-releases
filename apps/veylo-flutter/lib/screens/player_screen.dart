@@ -11,7 +11,9 @@ import 'package:media_kit_video/media_kit_video.dart';
 
 import '../bridge/veylo_bridge.dart';
 import '../platform/app_channel.dart';
+import '../platform/media_session.dart';
 import '../player/mpv_profile.dart';
+import '../player/native_video.dart';
 import '../state/app_state.dart';
 import '../theme/veylo_theme.dart';
 import '../widgets/finding_runner.dart';
@@ -51,17 +53,30 @@ class PlayerScreen extends StatefulWidget {
   static final ValueNotifier<Player?> debugActivePlayer =
       ValueNotifier<Player?>(null);
 
+  @visibleForTesting
+  static NativeVideoPlayback? debugVideo;
+
   @override
   State<PlayerScreen> createState() => _PlayerScreenState();
 }
 
 class _PlayerScreenState extends State<PlayerScreen> {
   static const MethodChannel _windowChannel = MethodChannel('veylo/window');
-  static const MethodChannel _videoChannel = MethodChannel('veylo/video');
+  static Future<void> _videoTeardown = Future.value();
 
   late final Player _player;
+  final _mediaSession = MediaSession.instance;
+  late final int _mediaToken;
+  bool _playOnOpen = true;
+  int _mediaUpdatedAt = 0;
+  bool _checkingFrameRate = false;
+  bool _reportedFrameRate = false;
+  int _audioDeviceGraceUntil = 0;
+  Set<String>? _audioDevices;
   VideoController? _controller;
-  bool _nativeWaylandVideo = false;
+  late final NativeVideoPlayback _video;
+  String _hwdecMode = 'auto';
+  bool _closing = false;
   final FocusNode _focus = FocusNode(debugLabel: 'Player');
   final FocusNode _tvPlayFocus = FocusNode(debugLabel: 'Player play/pause');
   final FocusNode _tvBackFocus = FocusNode(debugLabel: 'Player back');
@@ -224,16 +239,61 @@ class _PlayerScreenState extends State<PlayerScreen> {
         logLevel: MPVLogLevel.warn,
       ),
     );
-    if (!Platform.isLinux) {
-      _controller = VideoController(_player);
-    }
+    _video = NativeVideoPlayback(
+      player: _player,
+      onUpdate: () {
+        if (mounted && !_closing) setState(() {});
+      },
+      onFallback: () {
+        if (mounted && !_closing) setState(_useTexture);
+      },
+      onScreen: (screen) async {
+        try {
+          await VeyloBridge.instance.setScreen(screen);
+        } catch (_) {}
+      },
+      sourceLabel: () => _sourceHdr,
+    );
+    PlayerScreen.debugVideo = _video;
     PlayerScreen.debugActivePlayer.value = _player;
+
+    final session = widget.session;
+    final episodeIndex = _episodeIndex;
+    final episode = episodeIndex < 0 ? null : session.episodes[episodeIndex];
+    final title =
+        session.media?.name ?? session.clipContextTitle ?? session.title;
+    final subtitle = episode != null
+        ? [
+            episode.label,
+            episode.title,
+          ].where((part) => part.isNotEmpty).join(' · ')
+        : (session.videoId != null && session.title != title
+              ? session.title
+              : '');
+    _mediaToken = _mediaSession.start(
+      title: title,
+      subtitle: subtitle,
+      hasNext: _hasNextMedia,
+      hasPrev: _hasPreviousEpisode,
+    );
+    _subs.add(_mediaSession.commands.listen(_onMediaCommand));
+    if (Platform.isLinux || Platform.isWindows || Platform.isMacOS) {
+      // media_kit already observes mpv's audio-device-list and emits typed devices.
+      _subs.add(_player.stream.audioDevices.listen(_onAudioDevices));
+    }
 
     _subs.add(
       _player.stream.playing.listen((p) {
         if (!mounted || !_monitorSource) return;
-        if (p) _attachExternalAudio();
+        if (p) {
+          _attachExternalAudio();
+          _watchFirstFrame(_sourceGeneration);
+        } else {
+          _firstFrameTimer?.cancel();
+          _firstFrameTimer = null;
+        }
         if (_playing != p) setState(() => _playing = p);
+        _updateMediaSession();
         unawaited(_syncPip());
         _updateStallWatchdog();
       }),
@@ -244,7 +304,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _player.stream.duration.listen((d) {
         if (!mounted || !_monitorSource) return;
         _durN.value = d;
+        _updateMediaSession();
         if (d <= Duration.zero) return;
+        unawaited(_readFrameRate());
         _attachExternalAudio();
         if (!_chaptersRequested) {
           _chaptersRequested = true;
@@ -264,39 +326,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _subs.add(
       _player.stream.completed.listen((done) {
         if (!done || !mounted || !_monitorSource || !_firstFrame) return;
+        _updateMediaSession(playing: false);
         if (_sleepEndOfItem) {
           unawaited(_player.pause());
           _say('Sleep timer finished');
           setState(() => _sleepEndOfItem = false);
           return;
         }
-        final s = widget.session;
-        if (_autoNext &&
-            !_upNextDismissed &&
-            s.nextEpisode != null &&
-            s.media != null) {
-          final app = AppStateScope.read(context);
-          unawaited(
-            app.autoplayMedia(
-              s.media!,
-              videoId: s.nextEpisode!.id,
-              episodeLabel: s.nextEpisode!.label,
-              seasonEpisodes: s.episodes,
-            ),
-          );
-        } else if (_autoNext &&
-            s.clips.length > 1 &&
-            s.clipIndex + 1 < s.clips.length &&
-            (s.clips[s.clipIndex + 1].youtube?.isEmpty ?? true)) {
-          final app = AppStateScope.read(context);
-          unawaited(
-            app.playTrailer(
-              title: s.clipContextTitle ?? s.title,
-              clips: s.clips,
-              startIndex: s.clipIndex + 1,
-            ),
-          );
-        }
+        if (_autoNext) _playNextMedia(automatic: true);
       }),
     );
     _subs.add(
@@ -319,7 +356,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
     _subs.add(
       _player.stream.rate.listen((r) {
-        if (mounted) setState(() => _speed = r);
+        if (!mounted) return;
+        setState(() => _speed = r);
+        if (_monitorSource) _updateMediaSession();
       }),
     );
     _subs.add(
@@ -396,6 +435,159 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _focus.requestFocus();
       if (Platform.isAndroid) _initPip(_appRef!);
     });
+  }
+
+  int get _episodeIndex {
+    final session = widget.session;
+    return session.episodes.indexWhere(
+      (episode) => episode.id == session.videoId,
+    );
+  }
+
+  bool get _hasPreviousEpisode =>
+      widget.session.media != null && _episodeIndex > 0;
+
+  bool get _hasNextClip {
+    final session = widget.session;
+    final next = session.clipIndex + 1;
+    if (next >= session.clips.length) return false;
+    final clip = session.clips[next];
+    return (clip.youtube?.isEmpty ?? true) && (clip.url?.isNotEmpty ?? false);
+  }
+
+  bool get _hasNextMedia =>
+      (widget.session.nextEpisode != null && widget.session.media != null) ||
+      _hasNextClip;
+
+  void _playEpisode(EpisodeItem episode) {
+    final session = widget.session;
+    unawaited(
+      AppStateScope.read(context).autoplayMedia(
+        session.media!,
+        videoId: episode.id,
+        episodeLabel: episode.label,
+        seasonEpisodes: session.episodes,
+      ),
+    );
+  }
+
+  void _playNextMedia({bool automatic = false}) {
+    final session = widget.session;
+    if (session.media != null &&
+        session.nextEpisode != null &&
+        (!automatic || !_upNextDismissed)) {
+      _playEpisode(session.nextEpisode!);
+    } else if (_hasNextClip) {
+      unawaited(
+        AppStateScope.read(context).playTrailer(
+          title: session.clipContextTitle ?? session.title,
+          clips: session.clips,
+          startIndex: session.clipIndex + 1,
+        ),
+      );
+    }
+  }
+
+  void _onMediaCommand(MediaCommand command) {
+    if (!mounted ||
+        _finalProgress != null ||
+        !_mediaSession.isCurrent(_mediaToken)) {
+      return;
+    }
+    switch (command.kind) {
+      case MediaCommandKind.play:
+      case MediaCommandKind.pause:
+      case MediaCommandKind.toggle:
+        final playing = switch (command.kind) {
+          MediaCommandKind.play => true,
+          MediaCommandKind.pause => false,
+          _ => !(_monitorSource ? _player.state.playing : _playOnOpen),
+        };
+        _playOnOpen = playing;
+        if (_monitorSource) {
+          unawaited(
+            (playing ? _player.play() : _player.pause()).catchError((_) {}),
+          );
+        }
+      case MediaCommandKind.seekFwd:
+        _seekBy(10);
+      case MediaCommandKind.seekBack:
+        _seekBy(-10);
+      case MediaCommandKind.seekTo:
+        final position = Duration(milliseconds: command.positionMs!);
+        _seekTo(
+          _duration > Duration.zero && position > _duration
+              ? _duration
+              : position,
+        );
+      case MediaCommandKind.next:
+        _playNextMedia();
+      case MediaCommandKind.prev:
+        if (_hasPreviousEpisode) {
+          _playEpisode(widget.session.episodes[_episodeIndex - 1]);
+        }
+      case MediaCommandKind.stop:
+        _back(closePlayer: true);
+    }
+  }
+
+  void _updateMediaSession({bool? playing}) {
+    _mediaUpdatedAt = _sourceClock.elapsedMilliseconds;
+    _mediaSession.update(
+      _mediaToken,
+      playing: playing ?? _playing,
+      positionMs: _sourcePosition.inMilliseconds,
+      durationMs: _duration.inMilliseconds,
+      speed: _speed,
+    );
+  }
+
+  Future<void> _readFrameRate() async {
+    final platform = _player.platform;
+    if (!Platform.isAndroid ||
+        platform is! NativePlayer ||
+        _checkingFrameRate ||
+        _reportedFrameRate) {
+      return;
+    }
+    final generation = _sourceGeneration;
+    _checkingFrameRate = true;
+    bool current() =>
+        mounted && _monitorSource && generation == _sourceGeneration;
+    try {
+      var fps = double.tryParse(await platform.getProperty('container-fps'));
+      if (!current()) return;
+      if (fps == null || !fps.isFinite || fps <= 0) {
+        fps = double.tryParse(await platform.getProperty('estimated-vf-fps'));
+      }
+      if (current() && fps != null && fps.isFinite && fps > 0) {
+        _reportedFrameRate = true;
+        _mediaSession.setFrameRate(_mediaToken, fps);
+      }
+    } catch (_) {
+      // mpv may not have frame-rate information for every source.
+    } finally {
+      if (current()) _checkingFrameRate = false;
+    }
+  }
+
+  void _onAudioDevices(List<AudioDevice> devices) {
+    if (!mounted || !_mediaSession.isCurrent(_mediaToken)) return;
+    final names = {
+      for (final device in devices)
+        if (device.name != 'auto') device.name,
+    };
+    final previous = _audioDevices;
+    _audioDevices = names;
+    if (previous == null ||
+        !_monitorSource ||
+        !_player.state.playing ||
+        _sourceClock.elapsedMilliseconds < _audioDeviceGraceUntil ||
+        names.containsAll(previous)) {
+      return;
+    }
+    unawaited(_player.pause().catchError((_) {}));
+    _say('Paused: audio output disconnected');
   }
 
   void _initPip(AppState app) {
@@ -691,14 +883,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   Future<void> _configureAndOpen() async {
-    String hwdecMode = 'auto';
+    bool hdrOutput = true;
     bool passthrough = false;
     bool nightMode = false;
     String streamLang = 'english';
     try {
       final res = await VeyloBridge.instance.settingsGet();
       final st = (res['settings'] as Map<String, dynamic>?) ?? {};
-      hwdecMode = st['hwdec_mode']?.toString() ?? 'auto';
+      _hwdecMode = st['hwdec_mode']?.toString() ?? 'auto';
+      hdrOutput = st['hdr_output'] as bool? ?? true;
       passthrough = st['audio_passthrough'] as bool? ?? false;
       nightMode = st['audio_night_mode'] as bool? ?? false;
       final savedLang = st['stream_language']?.toString();
@@ -724,26 +917,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (!mounted) return;
     final platform = _player.platform;
     if (platform is NativePlayer) {
-      if (Platform.isLinux) {
-        try {
-          final handle = await platform.handle;
-          if (!mounted) return;
-          final attached =
-              await _videoChannel.invokeMethod<bool>('attach', handle) ?? false;
-          if (!mounted) return;
-          if (attached) {
-            setState(() => _nativeWaylandVideo = true);
-          } else {
-            setState(() => _controller = VideoController(_player));
-          }
-        } catch (_) {
-          if (mounted) setState(() => _controller = VideoController(_player));
-        }
-      }
-      if (!mounted) return;
       await applyMpvProfile(
         platform,
-        hwdecMode: hwdecMode,
+        hwdecMode: _hwdecMode,
         fit: _fit,
         subColor: _subColor,
         subScale: _subScale,
@@ -780,7 +956,33 @@ class _PlayerScreenState extends State<PlayerScreen> {
       } catch (_) {}
     }
 
-    if (mounted) await _openStream();
+    await _videoTeardown;
+    if (!mounted || _closing) return;
+    final attach = await _video.start(hdrOutput: hdrOutput, fit: _fit);
+    if (!mounted || _closing) return;
+    if (!attach.ok && !Platform.isMacOS) await _video.restoreTextureOptions();
+    if (!mounted || _closing) return;
+    setState(() {
+      if (!attach.ok) _useTexture();
+    });
+    if (_error == null) await _openStream();
+  }
+
+  void _useTexture() {
+    if (Platform.isMacOS) {
+      _error = 'Native video output is unavailable.';
+      return;
+    }
+    final hwdec = switch (_hwdecMode) {
+      'no' => 'no',
+      _ when Platform.isAndroid || Platform.isIOS => null,
+      'copy' => 'auto-copy',
+      _ => 'auto-safe',
+    };
+    _controller = VideoController(
+      _player,
+      configuration: VideoControllerConfiguration(hwdec: hwdec),
+    );
   }
 
   void _attachExternalAudio() {
@@ -801,8 +1003,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final replacing = _sourceGeneration != 0;
     final generation = ++_sourceGeneration;
     _monitorSource = false;
+    if (replacing) {
+      _playOnOpen = true;
+      if (Platform.isAndroid) _mediaSession.setFrameRate(_mediaToken, 0);
+    }
+    _checkingFrameRate = false;
+    _reportedFrameRate = false;
     _firstFrame = false;
     _firstFrameTimer?.cancel();
+    _firstFrameTimer = null;
     _stallTimer?.cancel();
     _stallTimer = null;
     _decodeFailures.clear();
@@ -823,7 +1032,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _source = source ?? _source;
       _error = null;
       _loaded = false;
-      _playing = true;
+      _playing = _playOnOpen;
       _audioTracks = [];
       _subTracks = [];
       _activeAudio = AudioTrack.auto();
@@ -836,6 +1045,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _posN.value = _resumePosition;
     _durN.value = Duration.zero;
     _bufN.value = Duration.zero;
+    _updateMediaSession(playing: false);
     try {
       // Stop the old file before changing file-specific HTTP options or accepting its events.
       if (replacing) await _player.stop();
@@ -860,32 +1070,41 @@ class _PlayerScreenState extends State<PlayerScreen> {
           );
         }
       }
+      if (Platform.isAndroid && !replacing) await _mediaSession.waitForStart();
       if (!mounted ||
           _finalProgress != null ||
           generation != _sourceGeneration) {
         return;
       }
+      _video.beginSource();
       _monitorSource = true;
-      final slowStart =
-          (_sourceBytes ?? 0) > 40000000000 || (_source?.bitrateMbps ?? 0) > 60;
-      _firstFrameTimer = Timer(Duration(seconds: slowStart ? 20 : 12), () {
-        if (generation == _sourceGeneration && !_firstFrame) {
-          _failSource('first frame timed out');
-        }
-      });
+      _audioDeviceGraceUntil = _sourceClock.elapsedMilliseconds + 2000;
+      if (_playing != _playOnOpen) setState(() => _playing = _playOnOpen);
+      if (_playOnOpen) _watchFirstFrame(generation);
       await _player.open(
         Media(
           url,
           httpHeaders: headers,
           start: _resumePosition > Duration.zero ? _resumePosition : null,
         ),
-        play: true,
+        play: _playOnOpen,
       );
     } catch (_) {
       if (mounted && generation == _sourceGeneration && _error == null) {
         _failSource('could not open source');
       }
     }
+  }
+
+  void _watchFirstFrame(int generation) {
+    if (_firstFrame || _firstFrameTimer != null) return;
+    final slowStart =
+        (_sourceBytes ?? 0) > 40000000000 || (_source?.bitrateMbps ?? 0) > 60;
+    _firstFrameTimer = Timer(Duration(seconds: slowStart ? 20 : 12), () {
+      if (generation == _sourceGeneration && !_firstFrame) {
+        _failSource('first frame timed out');
+      }
+    });
   }
 
   void _onPosition(Duration position) {
@@ -901,6 +1120,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _firstFrame = true;
       _firstFrameTimer?.cancel();
       setState(() => _loaded = true);
+      unawaited(_readFrameRate());
       unawaited(_syncPip());
     }
     if (_firstFrame && _duration > Duration.zero) {
@@ -913,6 +1133,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
       }
       _recordPosition = position;
       _recordDuration = _duration;
+    }
+    if ((moved && _seekPending) ||
+        (_firstFrame &&
+            _sourceClock.elapsedMilliseconds - _mediaUpdatedAt >= 5000)) {
+      _updateMediaSession();
     }
     if (moved) {
       _seekPending = false;
@@ -996,6 +1221,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _error = 'This source could not be played.';
       _playing = false;
     });
+    _updateMediaSession();
     unawaited(_player.stop().catchError((_) {}));
   }
 
@@ -1215,22 +1441,25 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
   }
 
-  Future<void> _shutdownPlayer() async {
+  Future<void> _shutdownPlayer(Future<void> previous) async {
     if (identical(PlayerScreen.debugActivePlayer.value, _player)) {
+      PlayerScreen.debugVideo = null;
       PlayerScreen.debugActivePlayer.value = null;
     }
-    if (_nativeWaylandVideo || Platform.isLinux) {
+    await previous;
+    try {
+      await _video.close();
+    } catch (_) {
+    } finally {
       try {
-        await _videoChannel.invokeMethod<void>('detach');
+        await _player.dispose();
       } catch (_) {}
     }
-    try {
-      await _player.dispose();
-    } catch (_) {}
   }
 
   @override
   void dispose() {
+    _mediaSession.stop(_mediaToken);
     if (Platform.isAndroid) {
       unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
       _pipApp?.pipNotifier.removeListener(_onPipChanged);
@@ -1272,7 +1501,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _posN.dispose();
     _durN.dispose();
     _bufN.dispose();
-    unawaited(_shutdownPlayer());
+    _closing = true;
+    _videoTeardown = _shutdownPlayer(_videoTeardown);
     if (_appRef?.onPlayerBack == _back) _appRef?.onPlayerBack = null;
     _focus.dispose();
     _tvPlayFocus.dispose();
@@ -1761,11 +1991,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   void _seekBy(int secs, {bool showChrome = true}) {
-    final rawTarget = _position.inSeconds + secs;
-    final target = _duration > Duration.zero
-        ? rawTarget.clamp(0, _duration.inSeconds.clamp(0, 86400))
-        : rawTarget.clamp(0, 86400);
-    _seekTo(Duration(seconds: target));
+    final rawTarget = _position.inMilliseconds + secs * 1000;
+    const maxPosition = 86400000;
+    final limit = _duration > Duration.zero
+        ? _duration.inMilliseconds.clamp(0, maxPosition)
+        : maxPosition;
+    _seekTo(Duration(milliseconds: rawTarget.clamp(0, limit)));
     setState(() {
       if (secs < 0) {
         _rewKick++;
@@ -1780,6 +2011,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   void _toggleFit() {
     final next = _fit == BoxFit.contain ? BoxFit.cover : BoxFit.contain;
     setState(() => _fit = next);
+    _video.setFit(next);
     final platform = _player.platform;
     if (platform is NativePlayer) {
       unawaited(
@@ -1836,10 +2068,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
     return null;
   }
 
-  void _back() {
+  void _back({bool closePlayer = false}) {
     final app = _appRef;
-    if (app == null) return;
-    if (_sheet != null) {
+    if (closePlayer) {
+      unawaited((app ?? AppStateScope.read(context)).closePlayer());
+    } else if (app == null) {
+      return;
+    } else if (_sheet != null) {
       setState(() => _sheet = null);
     } else if (app.isTv && _chromeVisible) {
       _hideTimer?.cancel();
@@ -2063,15 +2298,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
           cursor: visible ? SystemMouseCursors.basic : SystemMouseCursors.none,
           onHover: (_) => _pokeChrome(),
           child: ColoredBox(
-            color: _nativeWaylandVideo
+            color: _video.transparent
                 ? const Color(0x00000000)
                 : const Color(0xFF000000),
             child: Stack(
               fit: StackFit.expand,
               children: [
-                // Native Wayland subsurface sits cleanly behind Flutter's transparent subsurface;
-                // on non-Wayland hosts, fall back to media_kit_video's Video widget.
-                if (_nativeWaylandVideo)
+                if (_video.path != null)
                   GestureDetector(
                     behavior: HitTestBehavior.translucent,
                     onTap: () {
@@ -2110,7 +2343,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     ),
                   ),
 
-                // Every control and overlay; in picture-in-picture only the picture remains.
+                if (_video.direct)
+                  NativeTextSubtitles(
+                    player: _player,
+                    color: _subColor,
+                    scale: _subScale,
+                    position: _subPos,
+                    background: _subBg,
+                  ),
+
+                // Hide the playback controls in picture-in-picture.
                 if (!_inPip)
                   Positioned.fill(
                     child: Stack(
@@ -2187,10 +2429,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                       const SizedBox(height: 6),
                                       _hudLine(
                                         'Engine',
-                                        _nativeWaylandVideo
-                                            ? 'libmpv (Wayland subsurface)'
-                                            : 'libmpv (GPU / media_kit)',
+                                        'libmpv (${_video.path ?? (_controller != null ? 'GPU / media_kit' : 'unavailable')})',
                                       ),
+                                      if (_video.label.isNotEmpty)
+                                        _hudLine('Picture', _video.label),
                                       _hudLine(
                                         'Position',
                                         '${_clock(_position)} / ${_clock(_duration)}',

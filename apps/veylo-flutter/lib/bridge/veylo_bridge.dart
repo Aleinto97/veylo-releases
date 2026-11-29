@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:ffi/ffi.dart';
 
 import '../platform/app_channel.dart';
+import '../player/hdr_policy.dart';
 
 typedef _AsyncCallbackNative = Void Function(
   Uint64 reqId,
@@ -415,6 +416,20 @@ class VeyloBridge {
       call('cancel_download', {'key': key});
   Future<void> removeDownload(String key) =>
       call('remove_download', {'key': key});
+
+  Future<void> setScreen(NativeScreen screen) async {
+    await call('set_screen', {
+      'known': screen.known,
+      'hdr10': screen.hdr10,
+      'hlg': screen.hlg,
+      'hdr10_plus': screen.hdr10Plus,
+      'dolby_vision': screen.dolbyVision,
+      'peak_nits': screen.peakNits,
+      'headroom': screen.headroom,
+    });
+  }
+
+  Future<Map<String, dynamic>> screenSummary() => call('screen_summary');
 
   Future<Map<String, dynamic>> settingsGet() => call('settings_get');
   Future<Map<String, dynamic>> settingsUpdate(Map<String, dynamic> patch) =>

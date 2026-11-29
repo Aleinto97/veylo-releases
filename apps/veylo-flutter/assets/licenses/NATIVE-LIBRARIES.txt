@@ -1,47 +1,58 @@
 Native libraries in Veylo's releases, and their licences
 =========================================================
 
-Veylo plays video with libmpv and FFmpeg, from the prebuilt libraries of the media_kit project
-(github.com/media-kit). Every one of them is built WITHOUT GPL-only parts: mpv with -Dgpl=false
-(LGPL-2.1-or-later) and FFmpeg 6.0 with --disable-gpl --disable-nonfree --enable-version3
-(LGPL-3.0-or-later), as each library's embedded build configuration states. Full texts:
-COPYING.LGPLv3 (with COPYING.GPLv3, which it builds on) and COPYING.LGPLv2.1.
+Veylo plays video with libmpv and FFmpeg. Each platform ships the newest upstream build:
 
-Your rights under the LGPL: you may replace these libraries with your own build of the same
-(or a modified) source, and Veylo will use it. They are separate shared libraries next to the
-app: libmpv.so (Android, inside the APK under lib/<abi>/), libmpv-2.dll (Windows, beside
-veylo-dx.exe) and the Mpv/Av*/Sw* frameworks (macOS, Veylo.app/Contents/Frameworks). Their
-exact source and build scripts: the veylo-<version>-third-party-sources.tar.gz file of every
-Veylo release (github.com/Aleinto97/veylo-releases/releases), or the upstream builds below.
-A written request through github.com/Aleinto97/veylo-releases/issues gets you the same
-source for at least three years after the release.
+- Windows: the official mpv release's LGPL libmpv (mpv -Dgpl=false, LGPL-2.1-or-later; FFmpeg
+  with --enable-version3 and no GPL parts, LGPL-3.0-or-later).
+- Android: mpv-android's libmpv and FFmpeg. These are GPL builds: mpv GPL-2.0-or-later, FFmpeg
+  configured with --enable-gpl --enable-version3 (GPL-3.0-or-later), so on Android these
+  libraries, and Veylo as distributed with them, are under the GPL version 3.
+- macOS: Homebrew's mpv and FFmpeg with their dependencies (GPL builds, as each formula states).
+- Linux releases ship no libmpv or FFmpeg: they use your system's libmpv.
 
-Linux releases ship no libmpv or FFmpeg: they use your system's libmpv.
+Full texts: COPYING.GPLv3, COPYING.LGPLv3 (which builds on COPYING.GPLv3) and COPYING.LGPLv2.1.
+Veylo's own code is MIT (LICENSE); combined with the GPL builds it is distributed under the
+GPL version 3, whose terms its own licence permits.
+
+Your rights: you may replace these libraries with your own build of the same (or a modified)
+source, and Veylo will use it. They are separate shared libraries next to the app:
+lib/<abi>/libmpv.so and lib<av*|sw*>.so (Android, inside the APK), libmpv-2.dll (Windows,
+beside veylo-dx.exe) and libmpv.2.dylib with its libraries (macOS,
+Veylo.app/Contents/Frameworks). Their exact source and build scripts: the
+veylo-<version>-third-party-sources.tar.gz file of every Veylo release
+(github.com/Aleinto97/veylo-releases/releases), or the upstream builds below. A written request
+through github.com/Aleinto97/veylo-releases/issues gets you the same source for at least three
+years after the release.
 
 Builds and versions
 -------------------
-Android   media-kit/libmpv-android-video-build v1.1.7, "default" flavour (default-<abi>.jar):
-          mpv v0.36.0-549-g78d43740f5, FFmpeg n6.0; also libmediakitandroidhelper.so (MIT).
-          Bundled into libmpv.so: FFmpeg, libass, FreeType, FriBidi, HarfBuzz, dav1d, Mbed TLS,
-          libxml2.
-Windows   media-kit/libmpv-win32-video-build 2023-09-24 (mpv-dev-x86_64-20230924-git-652a1dd.7z,
-          made with shinchiro/mpv-winbuild-cmake): mpv v0.36.0-403-g652a1dd907, FFmpeg n6.0.
-          Bundled into libmpv-2.dll: FFmpeg, libass, FreeType, FriBidi, HarfBuzz, dav1d, Mbed TLS,
-          libxml2, libjxl, libwebp, zimg, soxr, Speex, libbs2b, libmysofa, oneVPL/libmfx
-          dispatchers, AMF and NVIDIA codec headers, shaderc, SPIRV-Cross, Little CMS, MuJS,
-          libarchive, libjpeg-turbo, libunibreak, uchardet, zlib.
+Android   mpv-android release 2026-09-17 (github.com/mpv-android/mpv-android, MIT build scripts):
+          mpv v0.41.0-1049-g0b7ed670f, FFmpeg N-126627-g094a2f8a2a, libplacebo
+          v7.360.0-124-g3330a515, dav1d 1.5.4-9-g362bc113, and as buildscripts/include/depinfo.sh
+          pins them: libass, FreeType 2.14.3, FriBidi 1.0.16, HarfBuzz 14.4.0, libunibreak 8.0,
+          Fontconfig 2.18.3, libxml2 2.15.4, Mbed TLS 3.6.7, curl 8.21.0, Lua 5.2.4; LLVM's
+          libc++_shared.so (Apache-2.0 WITH LLVM-exception) from NDK r30.
+          Also libmediakitandroidhelper.so (MIT) from media-kit/libmpv-android-video-build v1.1.7.
+Windows   mpv v0.42.0 official release, libmpv-v0.42.0-x86_64-w64-mingw32-lgpl.zip: mpv v0.42.0,
+          FFmpeg git-2026-11-04-baa68e6, libplacebo v7.387.0, built in BtbN/FFmpeg-Builds'
+          win64-lgpl image (scripts at c63bb308a1de, which pin every library's revision). Bundled
+          into libmpv-2.dll: FFmpeg and its LGPL-compatible libraries as that image configures
+          them (libass, FreeType, FriBidi, HarfBuzz, Fontconfig, dav1d, libaom, libvpx, Opus,
+          Vorbis, libwebp, libjxl, OpenJPEG, OpenH264, SVT-AV1, zimg, soxr, Little CMS,
+          libplacebo, shaderc, SPIRV-Cross, Vulkan loader, LuaJIT, MuJS, libarchive, libbluray,
+          uchardet, curl, libxml2, zlib and others listed by its configuration).
           Beside it (media_kit_libs_windows_video 1.0.11, from alexmercerind/flutter-windows-ANGLE-OpenGL-ES
           v1.0.1): ANGLE (libEGL.dll, libGLESv2.dll), SwiftShader
           (vk_swiftshader.dll), the Vulkan loader (vulkan-1.dll), zlib (zlib.dll) and Microsoft's
           d3dcompiler_47.dll (see "Microsoft" below).
-macOS     media-kit/libmpv-darwin-build v0.6.0 (libmpv-xcframeworks_v0.6.0_macos-universal-video-default):
-          mpv 0.36.0, FFmpeg 6.0, as separate frameworks: Mpv, Avcodec, Avfilter, Avformat, Avutil,
-          Swresample, Swscale, Ass, Dav1d, Freetype, Fribidi, Harfbuzz, Mbedtls/Mbedcrypto/Mbedx509,
-          Png16, Uchardet, Xml2.
+macOS     Homebrew's mpv bottle and every library it loads, as current on the build machine;
+          Veylo.app/Contents/Resources/licenses/homebrew holds each formula's licence files and
+          its recipe (.rb: the exact source URL, version and SHA-256 it was built from).
 
 uchardet is offered under MPL-1.1, GPL-2.0-or-later or LGPL-2.1-or-later; Veylo uses it under
-the LGPL-2.1-or-later. Mbed TLS, SwiftShader, the Vulkan loader, shaderc and SPIRV-Cross are
-under the Apache License 2.0 (APACHE-2.0.txt).
+the LGPL-2.1-or-later. Mbed TLS, SwiftShader, the Vulkan loader, shaderc, SPIRV-Cross and LLVM's
+libc++ are under the Apache License 2.0 (APACHE-2.0.txt; libc++ adds the LLVM exception).
 
 Microsoft
 ---------
@@ -55,7 +66,7 @@ Licence texts and notices, per library
 --------------------------------------
 
 ==============================================================================
-mpv (LGPL-2.1-or-later as built here)
+mpv (LGPL-2.1-or-later on Windows; GPL on Android and macOS)
 ==============================================================================
 
 mpv is a fork of mplayer2, which is a fork of MPlayer.
@@ -138,7 +149,7 @@ LGPL. Linked libraries still can affect the final license (for example if
 FFmpeg was built as GPL).
 
 ==============================================================================
-FFmpeg (LGPL-3.0-or-later as built here)
+FFmpeg (LGPL-3.0-or-later on Windows; GPL-3.0-or-later on Android, GPL on macOS)
 ==============================================================================
 
 # License
@@ -268,6 +279,19 @@ unredistributable.
 The Fraunhofer FDK AAC and OpenSSL libraries are under licenses which are
 incompatible with the GPLv2 and v3. To the best of our knowledge, they are
 compatible with the LGPL.
+
+==============================================================================
+libplacebo (LGPL-2.1-or-later)
+==============================================================================
+
+libplacebo, the GPU video rendering library mpv uses (github.com/haasn/libplacebo).
+Copyright (C) 2017-2026 Niklas Haas and the libplacebo contributors.
+
+libplacebo is free software; you can redistribute it and/or modify it under the terms of the
+GNU Lesser General Public License as published by the Free Software Foundation; either version
+2.1 of the License, or (at your option) any later version (COPYING.LGPLv2.1). It is distributed
+in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty
+of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 
 ==============================================================================
 libass (ISC)

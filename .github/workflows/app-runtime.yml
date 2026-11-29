@@ -53,6 +53,8 @@ jobs:
       matrix:
         include:
           - { target: linux, os: ubuntu-24.04, device: linux, lib: libveylo_bridge.so, picks: linux-x64 }
+          # The Wayland subsurface picture path (X11 above uses media_kit's texture), in a headless Weston.
+          - { target: linux-wayland, os: ubuntu-24.04, device: linux, lib: libveylo_bridge.so, picks: linux-x64 }
           - { target: macos, os: macos-15, device: macos, lib: libveylo_bridge.dylib, picks: macos-arm64 }
           - { target: windows, os: windows-2022, device: windows, lib: veylo_bridge.dll, picks: windows-x64 }
     runs-on: ${{ matrix.os }}
@@ -78,11 +80,15 @@ jobs:
           workspaces: "apps/veylo-flutter/rust -> target"
           key: runtime-${{ matrix.target }}
       - name: Linux build dependencies
-        if: matrix.target == 'linux'
+        if: startsWith(matrix.target, 'linux')
         run: |
           sudo apt-get update
           sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev libmpv-dev \
-            libwayland-dev libegl-dev xvfb libgl1-mesa-dri mesa-utils
+            libwayland-dev libwayland-bin libegl-dev xvfb libgl1-mesa-dri mesa-utils weston
+      - name: macOS build dependencies
+        if: matrix.target == 'macos'
+        # The newest mpv (libplacebo, Dolby Vision reshaping): no stale bottle from the runner image.
+        run: brew update && brew install mpv dylibbundler && brew upgrade mpv
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: apps/veylo-dx/picks-ai/downloads
@@ -107,6 +113,8 @@ jobs:
       - name: Run the app (whole app + player matrix)
         run: |
           export VEYLO_DX_DATA="$RUNNER_TEMP/veylo-data" VEYLO_BRIDGE_LIB="$PWD/rust/target/release/${{ matrix.lib }}"
+          # CI's Macs have no HDR screen: pretend EDR headroom so HDR clips take the PQ/EDR layer path.
+          if [[ "${{ matrix.target }}" == macos ]]; then export VEYLO_EDR=4; fi
           PY=$(command -v python3 || command -v python)
           "$PY" tool/serve-clips.py build/test-clips 8765 &
           sleep 2
@@ -115,6 +123,13 @@ jobs:
                  $RUNTIME_DEFINES --dart-define=VEYLO_TARGET=${{ matrix.target }})
           if [[ "${{ matrix.target }}" == linux ]]; then
             xvfb-run -a -s "-screen 0 1920x1080x24" "${drive[@]}"
+          elif [[ "${{ matrix.target }}" == linux-wayland ]]; then
+            export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg" WAYLAND_DISPLAY=wayland-veylo GDK_BACKEND=wayland
+            mkdir -p -m 0700 "$XDG_RUNTIME_DIR"
+            weston --backend=headless --renderer=gl --width=1920 --height=1080 --socket="$WAYLAND_DISPLAY" \
+              --idle-time=0 > "$RUNNER_TEMP/weston.log" 2>&1 &
+            for i in $(seq 1 50); do [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ] && break; sleep 0.2; done
+            "${drive[@]}" || { cat "$RUNNER_TEMP/weston.log"; exit 1; }
           else
             "${drive[@]}"
           fi
@@ -148,7 +163,7 @@ jobs:
           if [[ "${{ matrix.target }}" == windows ]]; then
             powershell -NoProfile -Command "Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000,1001,1026} -MaxEvents 6 -ErrorAction SilentlyContinue | Format-List TimeCreated,Id,Message" || true
           fi
-          if [[ "${{ matrix.target }}" == linux ]]; then
+          if [[ "${{ matrix.target }}" == linux* ]]; then
             coredumpctl info --no-pager 2>/dev/null | head -80 || true
           fi
       - name: Upload debug symbols to Sentry (file:line for native crashes)
@@ -317,12 +332,12 @@ jobs:
               r = json.load(open(f)); rows = r["results"]
               bad = [x for x in rows if not x.get("ok")]
               print(f"### {r['target']}: {len(rows)-len(bad)}/{len(rows)} passed\n")
-              print("| step | ok | ms | codec | size | hwdec | ttff | dropped | error |\n|---|---|---|---|---|---|---|---|---|")
+              print("| step | ok | ms | codec | size | hwdec | ttff | dropped | picture | error |\n|---|---|---|---|---|---|---|---|---|---|")
               for x in rows:
                   drops = max(x.get("dropped_vo", 0) or 0, 0) + max(x.get("dropped_dec", 0) or 0, 0)
                   print(f"| {x['step']} | {'✅' if x.get('ok') else '❌'} | {x.get('ms','')} | {x.get('video_codec','')} | "
                         f"{x.get('resolution','')} | {x.get('hwdec','')} | {x.get('ttff_ms','')} | {drops if 'ttff_ms' in x else ''} | "
-                        f"{(x.get('error') or '')[:120]} |")
+                        f"{x.get('active_path','')} {x.get('picture_label','')} | {(x.get('error') or '')[:120]} |")
               print()
           PY
       - name: Upload screenshots to Sentry Snapshots (visual diff per OS)

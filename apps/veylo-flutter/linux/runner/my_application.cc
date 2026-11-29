@@ -69,19 +69,42 @@ static void video_channel_call_cb(FlMethodChannel* channel,
   const gchar* method = fl_method_call_get_name(method_call);
   g_autoptr(FlMethodResponse) response = nullptr;
 
-  if (std::strcmp(method, "attach") == 0) {
+  if (std::strcmp(method, "screen") == 0) {
+    g_autoptr(FlValue) result = veylo_wayland_video_screen(self->wayland_video);
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
+  } else if (std::strcmp(method, "attach") == 0) {
     FlValue* args = fl_method_call_get_args(method_call);
-    int64_t handle = (fl_value_get_type(args) == FL_VALUE_TYPE_INT)
-                         ? fl_value_get_int(args)
-                         : 0;
-    char* err = nullptr;
-    gboolean ok =
-        veylo_wayland_video_attach(self->wayland_video, handle, &err);
-    if (!ok && err != nullptr) {
-      g_printerr("veylo: Wayland video attach fallback: %s\n", err);
-      g_free(err);
+    FlValue* handle_value = args;
+    const bool legacy = args && fl_value_get_type(args) == FL_VALUE_TYPE_INT;
+    gboolean hdr_output = !legacy;
+    if (args && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      handle_value = fl_value_lookup_string(args, "handle");
+      FlValue* setting = fl_value_lookup_string(args, "hdrOutput");
+      if (setting && fl_value_get_type(setting) == FL_VALUE_TYPE_BOOL) {
+        hdr_output = fl_value_get_bool(setting);
+      }
     }
-    g_autoptr(FlValue) result = fl_value_new_bool(ok);
+    int64_t handle = handle_value && fl_value_get_type(handle_value) == FL_VALUE_TYPE_INT
+                         ? fl_value_get_int(handle_value)
+                         : 0;
+    g_autofree char* err = nullptr;
+    gboolean ok = veylo_wayland_video_attach(self->wayland_video, handle,
+                                            hdr_output, &err);
+    if (!ok && err) {
+      g_printerr("veylo: Wayland video attach fallback: %s\n", err);
+    }
+    // The existing Dart callers use invokeMethod<bool> with a bare handle.
+    g_autoptr(FlValue) result = legacy ? fl_value_new_bool(ok) : fl_value_new_map();
+    if (!legacy) {
+      fl_value_set_string_take(result, "ok", fl_value_new_bool(ok));
+      fl_value_set_string_take(result, "path",
+                               fl_value_new_string(ok ? "wayland-subsurface" : ""));
+      fl_value_set_string_take(result, "error",
+                               err ? fl_value_new_string(err) : fl_value_new_null());
+    }
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
+  } else if (std::strcmp(method, "refresh") == 0) {
+    g_autoptr(FlValue) result = veylo_wayland_video_refresh(self->wayland_video);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
   } else if (std::strcmp(method, "setRect") == 0) {
     FlValue* args = fl_method_call_get_args(method_call);
@@ -102,8 +125,7 @@ static void video_channel_call_cb(FlMethodChannel* channel,
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
   } else if (std::strcmp(method, "detach") == 0) {
     veylo_wayland_video_detach(self->wayland_video);
-    g_autoptr(FlValue) result = fl_value_new_bool(TRUE);
-    response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
   } else {
     response = FL_METHOD_RESPONSE(fl_method_not_implemented_response_new());
   }
@@ -177,10 +199,10 @@ static void my_application_activate(GApplication* application) {
   fl_method_channel_set_method_call_handler(
       self->window_channel, window_channel_call_cb, self, nullptr);
 
-  self->wayland_video = veylo_wayland_video_new(window, view);
   self->video_channel = fl_method_channel_new(
       fl_engine_get_binary_messenger(fl_view_get_engine(view)), "veylo/video",
       FL_METHOD_CODEC(codec));
+  self->wayland_video = veylo_wayland_video_new(window, view, self->video_channel);
   fl_method_channel_set_method_call_handler(
       self->video_channel, video_channel_call_cb, self, nullptr);
 

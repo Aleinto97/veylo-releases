@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:io' show Platform;
+import 'dart:io' show File, Platform;
 import 'dart:ui' show PlatformDispatcher;
 
 import 'package:flutter/services.dart';
@@ -44,7 +44,13 @@ Future<void> main(List<String> args) async {
     );
   }
   _installErrorReporting();
-  MediaKit.ensureInitialized();
+  String? libmpv;
+  if (Platform.isMacOS) {
+    final contents = File(Platform.resolvedExecutable).parent.parent;
+    final bundledMpv = File('${contents.path}/Frameworks/libmpv.2.dylib');
+    if (bundledMpv.existsSync()) libmpv = bundledMpv.path;
+  }
+  MediaKit.ensureInitialized(libmpv: libmpv);
   runApp(VeyloApp(args: args));
 }
 

@@ -1,11 +1,15 @@
 # Veylo's changes to media_kit_video
 
-This folder is `media_kit_video` 1.3.1 from pub.dev (https://github.com/media-kit/media-kit,
+This folder is `media_kit_video` 2.0.1 from pub.dev (https://github.com/media-kit/media-kit,
 MIT License, see `LICENSE`, copyright Hitesh Kumar Saini), vendored through
 `dependency_overrides` in `apps/veylo-flutter/pubspec.yaml`. Everything not listed here is
-unchanged; `diff -r ~/.pub-cache/hosted/pub.dev/media_kit_video-1.3.1 .` shows the exact changes.
+unchanged; `diff -r ~/.pub-cache/hosted/pub.dev/media_kit_video-2.0.1 .` shows the exact changes.
 
 ## Linux (`linux/`)
+
+The 2.0.1 upstream EGLImage renderer overlaps with Veylo's context management and
+teardown. Veylo keeps its GDK-managed renderer and software path in the files below;
+the rest of the package follows 2.0.1.
 
 - `video_output.cc`, `include/media_kit_video/video_output.h`: on GTK's X11/GLX backend, where
   textures can't be shared reliably with Flutter's raster context, mpv's software renderer is set
@@ -26,3 +30,7 @@ unchanged; `diff -r ~/.pub-cache/hosted/pub.dev/media_kit_video-1.3.1 .` shows t
 - `TextureHW.swift`: failable initializer: nil without a usable OpenGL renderer.
 - `common/VideoOutput.swift`: falls back to software rendering when `TextureHW` is nil, instead
   of crashing (EXC_BREAKPOINT).
+## Windows (`windows/`)
+
+- `CMakeLists.txt` uses the official archive's `include/mpv` layout and the
+  import library prepared by Veylo's vendored `media_kit_libs_windows_video`.
