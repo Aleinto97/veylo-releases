@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:io' show File, Platform;
+import 'dart:io' show Platform;
 import 'dart:ui' show PlatformDispatcher;
 
 import 'package:flutter/services.dart';
@@ -8,6 +8,7 @@ import 'package:media_kit/media_kit.dart';
 
 import 'bridge/veylo_bridge.dart';
 import 'platform/app_channel.dart';
+import 'player/mpv_profile.dart';
 import 'screens/home_screen.dart';
 import 'screens/library_screen.dart';
 import 'screens/picks_screen.dart';
@@ -44,13 +45,7 @@ Future<void> main(List<String> args) async {
     );
   }
   _installErrorReporting();
-  String? libmpv;
-  if (Platform.isMacOS) {
-    final contents = File(Platform.resolvedExecutable).parent.parent;
-    final bundledMpv = File('${contents.path}/Frameworks/libmpv.2.dylib');
-    if (bundledMpv.existsSync()) libmpv = bundledMpv.path;
-  }
-  MediaKit.ensureInitialized(libmpv: libmpv);
+  MediaKit.ensureInitialized(libmpv: bundledLibmpv());
   runApp(VeyloApp(args: args));
 }
 

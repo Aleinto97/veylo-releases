@@ -312,6 +312,7 @@ Future<Map<String, Object?>> _play(
       }
       final hdr = {
         'native_path': video.attachedPath,
+        'native_error': video.attachError,
         'active_path': video.path ?? 'texture',
         'native_picture': video.picture?.toJson(),
         'picture_label': video.label,
@@ -548,7 +549,7 @@ void main() {
       );
     };
 
-    MediaKit.ensureInitialized();
+    MediaKit.ensureInitialized(libmpv: bundledLibmpv());
     Future<void> watchHome(
       String pass,
       Duration window,

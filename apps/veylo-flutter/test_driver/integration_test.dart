@@ -27,6 +27,8 @@ Future<void> main() async {
     stdout.writeln('runtime report: ${root.path}/report.json, ${shots.length} screenshots');
   } else {
     stdout.writeln('runtime report: no data (the test did not reach its end)');
+    // A run that never got to report anything is a failure, whatever the binding says.
+    exit(1);
   }
   if (!response.allTestsPassed) {
     for (final f in response.failureDetails ?? const <Failure>[]) {

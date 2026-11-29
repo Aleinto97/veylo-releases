@@ -185,6 +185,9 @@ class NativeVideoPlayback {
   String? get attachedPath => _attachedPath;
   bool _attachingNative = false;
 
+  /// Why the native picture path didn't attach (null when it did, or before trying).
+  String? attachError;
+
   /// Whether the player must paint transparent: a native picture is (or is about to be) below
   /// it. While attaching, Windows checks that the window really is see-through.
   bool get transparent => _path != null || _attachingNative;
@@ -255,6 +258,8 @@ class NativeVideoPlayback {
       if (attach.ok) {
         _path = attach.path;
         _attachedPath = attach.path;
+      } else {
+        attachError = attach.error ?? (attach.path.isEmpty ? 'unavailable' : 'refused');
       }
     }
     if (_closed) return attach;

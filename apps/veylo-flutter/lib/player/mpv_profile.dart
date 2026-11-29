@@ -8,6 +8,16 @@ import 'package:path_provider/path_provider.dart';
 
 String? _caPath;
 
+/// The libmpv media_kit must load. macOS: Homebrew's, bundled in Veylo.app/Contents/Frameworks by
+/// macos/bundle-mpv.sh (media_kit's own macOS libraries aren't used); elsewhere media_kit's
+/// default lookup (null).
+String? bundledLibmpv() {
+  if (!Platform.isMacOS) return null;
+  final contents = File(Platform.resolvedExecutable).parent.parent;
+  final bundled = File('${contents.path}/Frameworks/libmpv.2.dylib');
+  return bundled.existsSync() ? bundled.path : null;
+}
+
 /// mpv's TLS on Android, Windows and macOS (media_kit's libmpv builds) has no system certificate
 /// store, so with `tls-verify=yes` every HTTPS stream fails to open. Like the DX app on Android,
 /// hand it Mozilla's CA bundle (curl's cacert.pem, assets/tls/), written once to app support.
