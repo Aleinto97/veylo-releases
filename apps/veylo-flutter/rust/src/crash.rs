@@ -307,6 +307,8 @@ mod tests {
         let transport = Arc::new(Collect(Mutex::new(Vec::new())));
         let mut options = sentry::apply_defaults(client_options());
         options.dsn = Some("https://public@sentry.invalid/1".parse().unwrap());
+        // Release builds sample 10% of transactions: this test needs every kind of envelope.
+        options = options.traces_sample_rate(1.0);
         let sink = transport.clone();
         options.transport = Some(Arc::new(move |_: &sentry::ClientOptions| sink.clone() as Arc<dyn sentry::Transport>));
         let client = Arc::new(sentry::Client::from(options));
