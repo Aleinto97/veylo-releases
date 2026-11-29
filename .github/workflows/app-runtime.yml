@@ -84,7 +84,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev libmpv-dev \
-            libwayland-dev libwayland-bin libegl-dev xvfb libgl1-mesa-dri mesa-utils weston
+            libwayland-dev libwayland-bin libegl-dev xvfb libgl1-mesa-dri mesa-utils weston gdb
       - name: macOS build dependencies
         if: matrix.target == 'macos'
         # The newest mpv (libplacebo, Dolby Vision reshaping): no stale bottle from the runner image.
@@ -115,6 +115,11 @@ jobs:
           export VEYLO_DX_DATA="$RUNNER_TEMP/veylo-data" VEYLO_BRIDGE_LIB="$PWD/rust/target/release/${{ matrix.lib }}"
           # CI's Macs have no HDR screen: pretend EDR headroom so HDR clips take the PQ/EDR layer path.
           if [[ "${{ matrix.target }}" == macos ]]; then export VEYLO_EDR=4; fi
+          # Linux: keep a core dump of a native crash for the crash-report step (gdb backtrace).
+          if [[ "${{ matrix.target }}" == linux* ]]; then
+            ulimit -c unlimited
+            sudo sysctl -w kernel.core_pattern="$RUNNER_TEMP/core.%e.%p" >/dev/null
+          fi
           PY=$(command -v python3 || command -v python)
           "$PY" tool/serve-clips.py build/test-clips 8765 &
           sleep 2
@@ -164,7 +169,12 @@ jobs:
             powershell -NoProfile -Command "Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000,1001,1026} -MaxEvents 6 -ErrorAction SilentlyContinue | Format-List TimeCreated,Id,Message" || true
           fi
           if [[ "${{ matrix.target }}" == linux* ]]; then
-            coredumpctl info --no-pager 2>/dev/null | head -80 || true
+            for core in "$RUNNER_TEMP"/core.*; do
+              [ -f "$core" ] || continue
+              echo "=== $core"
+              gdb -batch -nx -ex "info sharedlibrary" -ex "thread apply all bt 30" \
+                build/linux/x64/profile/bundle/veylo_flutter "$core" 2>&1 | grep -v "^warning:" | tail -250
+            done
           fi
       - name: Upload debug symbols to Sentry (file:line for native crashes)
         if: always() && env.HAS_SENTRY_TOKEN == 'true'
@@ -279,10 +289,30 @@ jobs:
             read -r -a runtime_defines <<< "$RUNTIME_DEFINES";
             drive_log=$(mktemp) || exit 1;
             trap "rm -f -- \"$drive_log\"" EXIT;
+            stall_dump() {
+            local prev=-1 idle=0 n pid;
+            while sleep 60; do
+            n=$(grep -c RUNTIME "$drive_log" 2>/dev/null || echo 0);
+            if [[ "$n" == "$prev" ]]; then idle=$((idle + 60)); else idle=0; prev=$n; fi;
+            if (( idle >= 240 )); then
+            echo "=== No runtime progress for 4 minutes: thread dumps of the app";
+            adb -s "$serial" root >/dev/null 2>&1; sleep 5; adb -s "$serial" wait-for-device;
+            pid=$(adb -s "$serial" shell pidof app.veylo.veylo_flutter | tr -d "\r");
+            echo "=== debuggerd -b $pid";
+            adb -s "$serial" shell debuggerd -b "$pid" 2>&1 | head -2500;
+            adb -s "$serial" shell kill -3 "$pid"; sleep 4;
+            echo "=== Java stacks";
+            adb -s "$serial" shell "ls -t /data/anr/ | head -1 | xargs -I{} cat /data/anr/{}" 2>&1 | head -1500;
+            return;
+            fi;
+            done;
+            };
             drive() {
+            stall_dump & local watcher=$!;
             timeout 1800 flutter drive --profile --no-enable-impeller --driver=test_driver/integration_test.dart
             --target=integration_test/runtime_test.dart -d "$serial" "${runtime_defines[@]}"
             --dart-define=VEYLO_TARGET=${{ matrix.target }} 2>&1 | tee "$drive_log";
+            local rc=$?; kill "$watcher" 2>/dev/null; return $rc;
             };
             wait_for_emulator || exit 1;
             if drive; then exit 0; else status=$?; fi;

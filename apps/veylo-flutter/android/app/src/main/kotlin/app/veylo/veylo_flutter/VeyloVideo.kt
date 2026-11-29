@@ -15,9 +15,18 @@ import android.view.View
 import android.widget.FrameLayout
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
-/** Owns the Android video surface below Flutter, including when the activity enters PiP. */
+/**
+ * Owns the Android video surface below Flutter, including when the activity enters PiP.
+ *
+ * mpv is driven from one background thread ([mpvThread]), never from Android's main thread:
+ * an mpv option that reconfigures the video output (surface size, vo) waits for mpv's render
+ * thread, which can itself wait for the main thread while a SurfaceView resizes (its buffers sync
+ * with the window's frame). Only [surfaceDestroyed] waits for that thread, because mpv must let
+ * go of the Surface before the callback returns.
+ */
 internal class VeyloVideo(
     private val activity: Activity,
     messenger: BinaryMessenger,
@@ -25,6 +34,7 @@ internal class VeyloVideo(
     private val channel = MethodChannel(messenger, "veylo/video")
     private val displays = activity.getSystemService(DisplayManager::class.java)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val mpvThread = Executors.newSingleThreadExecutor { Thread(it, "veylo-mpv-surface") }
     private val attachReplies = mutableListOf<MethodChannel.Result>()
     private val attachTimeout = Runnable { detach() }
     private var frame: FrameLayout? = null
@@ -51,11 +61,10 @@ internal class VeyloVideo(
                     detach()
                     result.success(null)
                 }
-                "setMode" -> result.success(
-                    setMode(
-                        call.argument<Boolean>("direct") == true,
-                        call.argument<Boolean>("software") == true,
-                    ),
+                "setMode" -> setMode(
+                    call.argument<Boolean>("direct") == true,
+                    call.argument<Boolean>("software") == true,
+                    result,
                 )
                 "layout" -> {
                     aspect = call.argument<Number>("aspect")?.toDouble()
@@ -68,7 +77,7 @@ internal class VeyloVideo(
                     if (attachFailed) {
                         result.error("surface_unavailable", "Couldn't attach the Android video surface.", null)
                     } else {
-                        result.success(refresh())
+                        refresh(result)
                     }
                 }
                 "screen" -> result.success(screen().toMap())
@@ -81,6 +90,12 @@ internal class VeyloVideo(
         detach()
         displays.unregisterDisplayListener(this)
         channel.setMethodCallHandler(null)
+        mpvThread.shutdown()
+    }
+
+    /** Runs [work] on the mpv thread and waits for it (and everything queued before it). */
+    private fun onMpvThreadAndWait(work: () -> Unit) {
+        runCatching { mpvThread.submit(work).get() }
     }
 
     private fun attach(player: Long, hdr: Boolean, reply: MethodChannel.Result) {
@@ -140,7 +155,8 @@ internal class VeyloVideo(
 
     private fun detach() {
         if (handle == 0L) return
-        nativeDetach(handle)
+        val player = handle
+        onMpvThreadAndWait { nativeDetach(player) }
         view?.holder?.removeCallback(this)
         frame?.let { (it.parent as? FrameLayout)?.removeView(it) }
         view = null
@@ -156,17 +172,28 @@ internal class VeyloVideo(
         completeAttach(false)
     }
 
-    private fun setMode(requestedDirect: Boolean, software: Boolean): Boolean {
-        if (handle == 0L || attachFailed) return false
+    private fun setMode(requestedDirect: Boolean, software: Boolean, reply: MethodChannel.Result) {
+        if (handle == 0L || attachFailed) { reply.success(false); return }
         val direct = requestedDirect && hdrOutput
-        if (this.direct == direct && this.software == software) return true
-        if (surfaceAttached && !nativeSetMode(handle, direct, software)) {
-            nativeSetMode(handle, this.direct, this.software)
-            return false
-        }
+        if (this.direct == direct && this.software == software) { reply.success(true); return }
+        val (previousDirect, previousSoftware) = this.direct to this.software
         this.direct = direct
         this.software = software
-        return true
+        relayout()
+        if (!surfaceAttached) { reply.success(true); return }
+        val player = handle
+        mpvThread.execute {
+            val ok = nativeSetMode(player, direct, software)
+            if (!ok) nativeSetMode(player, previousDirect, previousSoftware)
+            mainHandler.post {
+                if (!ok && handle == player) {
+                    this.direct = previousDirect
+                    this.software = previousSoftware
+                    relayout()
+                }
+                reply.success(ok)
+            }
+        }
     }
 
     private fun relayout() {
@@ -175,7 +202,9 @@ internal class VeyloVideo(
         val params = surface.layoutParams as FrameLayout.LayoutParams
         var width = MATCH
         var height = MATCH
-        if (aspect > 0 && box.width > 0 && box.height > 0 && fit != "fill") {
+        // Only MediaCodec's direct output stretches to the Surface; mpv's renderer letterboxes
+        // (keepaspect, panscan) itself, so the Surface keeps the window's size and rarely resizes.
+        if (direct && aspect > 0 && box.width > 0 && box.height > 0 && fit != "fill") {
             val boxIsWider = box.width.toDouble() / box.height > aspect
             if (boxIsWider == (fit != "cover")) {
                 height = box.height
@@ -201,29 +230,54 @@ internal class VeyloVideo(
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         if (holder !== view?.holder) return
-        if (surfaceAttached) nativeResize(handle, width, height)
-        else attachSurface(holder, width, height)
+        if (surfaceAttached) {
+            val player = handle
+            mpvThread.execute { nativeResize(player, width, height) }
+        } else {
+            attachSurface(holder, width, height)
+        }
     }
 
+    private var attaching = false
+
     private fun attachSurface(holder: SurfaceHolder, width: Int, height: Int) {
-        if (holder !== view?.holder || surfaceAttached || attachFailed ||
+        if (holder !== view?.holder || surfaceAttached || attaching || attachFailed ||
             width <= 0 || height <= 0 || !holder.surface.isValid
         ) return
-        surfaceAttached = nativeAttach(handle, holder.surface, width, height, direct, software)
-        attachFailed = !surfaceAttached
-        if (attachFailed && attachReplies.isNotEmpty()) {
-            // Leave SurfaceHolder's callback before removing the view.
-            mainHandler.post(attachTimeout)
-            return
+        attaching = true
+        val player = handle
+        val surface = holder.surface
+        val direct = this.direct
+        val software = this.software
+        mpvThread.execute {
+            val ok = nativeAttach(player, surface, width, height, direct, software)
+            mainHandler.post {
+                attaching = false
+                // Detached or replaced meanwhile: detach() already released mpv's hold on it.
+                if (handle != player || holder !== view?.holder) return@post
+                surfaceAttached = ok
+                attachFailed = !ok
+                if (attachFailed && attachReplies.isNotEmpty()) {
+                    detach()
+                    return@post
+                }
+                completeAttach(ok)
+                // The mode may have changed while the surface attached.
+                if (ok && (this.direct != direct || this.software != software)) {
+                    val (d, s) = this.direct to this.software
+                    mpvThread.execute { nativeSetMode(player, d, s) }
+                }
+                changed()
+            }
         }
-        completeAttach(surfaceAttached)
-        changed()
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         if (holder !== view?.holder) return
-        // Android can release the Surface as soon as this callback returns.
-        nativeDetach(handle)
+        // Android can release the Surface as soon as this callback returns: wait until mpv (and
+        // any attach still queued for this Surface) has let go of it.
+        val player = handle
+        onMpvThreadAndWait { nativeDetach(player) }
         surfaceAttached = false
         attachFailed = false
     }
@@ -250,15 +304,22 @@ internal class VeyloVideo(
         )
     }
 
-    private fun refresh(): Map<String, Any> {
+    private fun refresh(reply: MethodChannel.Result) {
         val screen = screen()
-        val transfer = if (direct) nativeTransfer(handle).orEmpty() else "bt.1886"
-        val hdr = surfaceAttached && direct && when (transfer) {
-            "pq" -> screen.hdr10
-            "hlg" -> screen.hlg
-            else -> false
+        val (player, direct, attached) = Triple(handle, this.direct, surfaceAttached)
+        fun answer(transfer: String) {
+            val hdr = attached && direct && when (transfer) {
+                "pq" -> screen.hdr10
+                "hlg" -> screen.hlg
+                else -> false
+            }
+            reply.success(mapOf("hdr" to hdr, "transfer" to transfer, "peakNits" to screen.peakNits, "framesPresented" to -1))
         }
-        return mapOf("hdr" to hdr, "transfer" to transfer, "peakNits" to screen.peakNits, "framesPresented" to -1)
+        if (!direct || !attached) { answer("bt.1886"); return }
+        mpvThread.execute {
+            val transfer = nativeTransfer(player).orEmpty()
+            mainHandler.post { answer(transfer) }
+        }
     }
 
     private class Screen(types: IntArray, val peakNits: Int) {

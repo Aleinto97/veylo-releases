@@ -102,7 +102,11 @@ impl Mpv {
         } else {
             (c"gpu-next", c"mediacodec-copy")
         };
-        self.set(handle, c"hwdec", hwdec) && self.set(handle, c"vo", vo)
+        // Direct output fills the Surface, which VeyloVideo.kt sizes to the picture; mpv's
+        // renderer gets the window-sized Surface and letterboxes the picture itself.
+        self.set(handle, c"keepaspect", if direct { c"no" } else { c"yes" })
+            && self.set(handle, c"hwdec", hwdec)
+            && self.set(handle, c"vo", vo)
     }
 
     fn clear_surface(&self, handle: i64) {
@@ -230,7 +234,6 @@ extern "system" fn Java_app_veylo_veylo_1flutter_VeyloVideo_nativeAttach(
         && mpv.resize(handle, width, height)
         && mpv.set(handle, c"gpu-context", c"android")
         && mpv.set(handle, c"opengl-es", c"yes")
-        && mpv.set(handle, c"keepaspect", c"no")
         && mpv.set(handle, c"target-colorspace-hint", c"no")
         && mpv.set(handle, c"hwdec-codecs", c"all")
         && mpv.set_mode(handle, direct != 0, software != 0)
