@@ -1,3 +1,4 @@
+import 'dart:ffi' show IntPtr, sizeOf;
 import 'dart:io';
 
 import 'package:flutter/services.dart' show rootBundle;
@@ -54,6 +55,7 @@ Future<void> applyMpvProfile(
   // Android/iOS: media_kit's video controller owns vo/wid/hwdec (vo=gpu on the Android surface);
   // forcing vo=libmpv there left every video black (found by the runtime CI on the emulators).
   final mobile = Platform.isAndroid || Platform.isIOS;
+  final lowEnd = Platform.isAndroid && sizeOf<IntPtr>() == 4;
   if (!mobile) await setProp('vo', 'libmpv');
   await setProp('vid', 'auto');
   await setProp('panscan', fit == BoxFit.cover ? '1.0' : '0.0');
@@ -73,8 +75,8 @@ Future<void> applyMpvProfile(
   // writable cache dir, so every playback logged "Failed to create file cache".
   await setProp('cache-on-disk', 'no');
   // Phones/TVs (as little as 1.8 GB RAM) get DX's Android budget instead of the desktop's.
-  await setProp('demuxer-max-bytes', mobile ? '96MiB' : '256MiB');
-  await setProp('demuxer-max-back-bytes', mobile ? '32MiB' : '64MiB');
+  await setProp('demuxer-max-bytes', lowEnd ? '48MiB' : (mobile ? '96MiB' : '256MiB'));
+  await setProp('demuxer-max-back-bytes', lowEnd ? '16MiB' : (mobile ? '32MiB' : '64MiB'));
   await setProp('demuxer-readahead-secs', '60');
   await setProp('network-timeout', '20');
   await setProp(
@@ -85,15 +87,20 @@ Future<void> applyMpvProfile(
   final ca = await caBundlePath();
   if (ca != null) await setProp('tls-ca-file', ca);
 
-  // Match DX GPU video quality & HDR-to-SDR tone-mapping (override media_kit's bilinear defaults).
+  // Keep the desktop GPU profile and use cheaper passes on mobile GPUs.
   if (!mobile || hwdecMode == 'no') await setProp('hwdec', mpvHwdec);
-  await setProp('hdr-compute-peak', 'yes');
-  await setProp('scale', 'lanczos');
-  await setProp('dscale', 'hermite');
-  await setProp('dither', 'auto');
-  await setProp('correct-downscaling', 'yes');
-  await setProp('linear-downscaling', 'yes');
-  await setProp('sigmoid-upscaling', 'yes');
+  final gpuPasses = mobile ? 'no' : 'yes';
+  await setProp('hdr-compute-peak', gpuPasses);
+  await setProp('scale', mobile ? 'bilinear' : 'lanczos');
+  await setProp('dscale', mobile ? 'bilinear' : 'hermite');
+  if (mobile) {
+    await setProp('dither-depth', 'no');
+  } else {
+    await setProp('dither', 'auto');
+  }
+  await setProp('correct-downscaling', gpuPasses);
+  await setProp('linear-downscaling', gpuPasses);
+  await setProp('sigmoid-upscaling', gpuPasses);
 
   // Native GPU-composited libass subtitles matching DX.
   await setProp('sid', 'no');

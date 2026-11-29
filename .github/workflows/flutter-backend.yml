@@ -30,13 +30,16 @@ jobs:
       run:
         working-directory: apps/veylo-flutter/rust
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: apps/veylo-flutter/rust -> target
       # Picks AI needs the bundled ONNX Runtime, which the bridge tests don't ship: skip those two.
       - name: Unit tests
-        run: cargo test --release --locked -- --skip picks_ai::tests::bundled_model --skip picks_ai::tests::long_synopses
+        # ci-reports: the Sentry envelope test needs forced reports (never in a shipped build).
+        run: cargo test --release --locked --features ci-reports -- --skip picks_ai::tests::bundled_model --skip picks_ai::tests::long_synopses
       - name: Backend smoke test (network)
-        run: cargo test --release --locked -- --ignored smoke --nocapture
+        run: cargo test --release --locked --features ci-reports -- --ignored smoke --nocapture

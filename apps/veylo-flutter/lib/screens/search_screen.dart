@@ -1,13 +1,16 @@
 import 'dart:async';
 import 'dart:ui';
+
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:material_ui/material_ui.dart' show InputDecoration, TextField;
 import 'package:flutter/widgets.dart';
+
 import '../bridge/veylo_bridge.dart';
 import '../state/app_state.dart';
 import '../theme/veylo_theme.dart';
 import '../widgets/finding_runner.dart';
 import '../widgets/glass.dart';
+import '../widgets/veylo_focus.dart';
 import '../widgets/veylo_icons.dart';
 
 class SearchOverlay extends StatefulWidget {
@@ -17,14 +20,18 @@ class SearchOverlay extends StatefulWidget {
   State<SearchOverlay> createState() => _SearchOverlayState();
 }
 
-class _SearchOverlayState extends State<SearchOverlay> with SingleTickerProviderStateMixin {
+class _SearchOverlayState extends State<SearchOverlay>
+    with SingleTickerProviderStateMixin {
   final TextEditingController _ctrl = TextEditingController();
   final FocusNode _focus = FocusNode();
   late final AnimationController _openCtrl = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 200),
   )..forward();
-  late final Animation<double> _openAnim = CurvedAnimation(parent: _openCtrl, curve: VeyloCurves.out);
+  late final Animation<double> _openAnim = CurvedAnimation(
+    parent: _openCtrl,
+    curve: VeyloCurves.out,
+  );
 
   bool _vibeMode = false;
   bool _searching = false;
@@ -82,7 +89,9 @@ class _SearchOverlayState extends State<SearchOverlay> with SingleTickerProvider
       final hist = await app.bridge.searchHistory();
       if (!mounted) return;
       setState(() {
-        _pastQueries = (hist['queries'] as List<dynamic>? ?? []).map((e) => e.toString()).toList();
+        _pastQueries = (hist['queries'] as List<dynamic>? ?? [])
+            .map((e) => e.toString())
+            .toList();
         _recentItems = (hist['items'] as List<dynamic>? ?? [])
             .map((e) => MediaItem.fromJson(e as Map<String, dynamic>))
             .toList();
@@ -120,7 +129,8 @@ class _SearchOverlayState extends State<SearchOverlay> with SingleTickerProvider
         _error = null;
       });
       try {
-        final res = await AppStateScope.read(context).bridge.search(trimmed, vibe: _vibeMode);
+        final res = await AppStateScope.read(context).bridge
+            .search(trimmed, vibe: _vibeMode);
         if (!mounted || _gen != id) return;
         if (_vibeMode) {
           final items = (res['items'] as List<dynamic>? ?? [])
@@ -135,7 +145,10 @@ class _SearchOverlayState extends State<SearchOverlay> with SingleTickerProvider
           final list = <(String, MediaItem)>[];
           for (final item in (res['results'] as List<dynamic>? ?? [])) {
             final map = item as Map<String, dynamic>;
-            list.add((map['addon']?.toString() ?? '', MediaItem.fromJson(map['media'] as Map<String, dynamic>)));
+            list.add((
+              map['addon']?.toString() ?? '',
+              MediaItem.fromJson(map['media'] as Map<String, dynamic>),
+            ));
           }
           setState(() {
             _searching = false;
@@ -143,7 +156,9 @@ class _SearchOverlayState extends State<SearchOverlay> with SingleTickerProvider
             _results = list;
             _topRank = (res['top_rank'] as num?)?.toInt() ?? 99;
             _catalogs = (res['catalogs'] as num?)?.toInt() ?? 1;
-            _failed = (res['failed'] as List<dynamic>? ?? []).map((e) => e.toString()).toList();
+            _failed = (res['failed'] as List<dynamic>? ?? [])
+                .map((e) => e.toString())
+                .toList();
             _vibeResults = null;
           });
         }
@@ -159,7 +174,10 @@ class _SearchOverlayState extends State<SearchOverlay> with SingleTickerProvider
     if (delayMs <= 0) {
       unawaited(execute());
     } else {
-      _debounce = Timer(Duration(milliseconds: delayMs), () => unawaited(execute()));
+      _debounce = Timer(
+        Duration(milliseconds: delayMs),
+        () => unawaited(execute()),
+      );
     }
   }
 
@@ -178,7 +196,9 @@ class _SearchOverlayState extends State<SearchOverlay> with SingleTickerProvider
     final insets = MediaQuery.viewPaddingOf(context);
     final q = _ctrl.text;
 
-    final top = (!_vibeMode && _results.isNotEmpty && _topRank <= 3) ? _results.first : null;
+    final top = (!_vibeMode && _results.isNotEmpty && _topRank <= 3)
+        ? _results.first
+        : null;
     final groups = <String, List<MediaItem>>{};
     for (final (_, m) in _results) {
       if (top != null && m.key == top.$2.key) continue;
@@ -186,198 +206,263 @@ class _SearchOverlayState extends State<SearchOverlay> with SingleTickerProvider
     }
     final orderedKinds = groups.keys.toList()
       ..sort((a, b) {
-        int order(String k) => switch (k) { 'movie' => 0, 'series' => 1, 'anime' => 2, _ => 3 };
+        int order(String k) => switch (k) {
+          'movie' => 0,
+          'series' => 1,
+          'anime' => 2,
+          _ => 3,
+        };
         return order(a).compareTo(order(b));
       });
-    final sideBySide = size.width - insets.horizontal >= 700 && groups.containsKey('movie') && groups.containsKey('series');
+    final sideBySide =
+        size.width - insets.horizontal >= 700 &&
+        groups.containsKey('movie') &&
+        groups.containsKey('series');
 
     return Positioned.fill(
-      child: AnimatedBuilder(
-        animation: _openAnim,
-        builder: (_, child) => Opacity(
-          opacity: _openAnim.value,
-          child: Transform.scale(
-            scale: 0.985 + 0.015 * _openAnim.value,
-            child: child,
+      child: VeyloModalFocus(
+        child: AnimatedBuilder(
+          animation: _openAnim,
+          builder: (_, child) => Opacity(
+            opacity: _openAnim.value,
+            child: Transform.scale(
+              scale: 0.985 + 0.015 * _openAnim.value,
+              child: child,
+            ),
           ),
-        ),
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            const ColoredBox(color: Color(0xFF000000)),
-            RepaintBoundary(
-              child: ValueListenableBuilder<String>(
-                valueListenable: app.ambientUrlNotifier,
-                builder: (_, url, _) => url.isNotEmpty
-                    ? IgnorePointer(
-                        child: ImageFiltered(
-                          imageFilter: ImageFilter.blur(sigmaX: 28, sigmaY: 28, tileMode: TileMode.clamp),
-                          child: Opacity(
-                            opacity: 0.36,
-                            child: CachedNetworkImage(
-                              imageUrl: url,
-                              fit: BoxFit.cover,
-                              width: double.infinity,
-                              height: double.infinity,
-                              memCacheWidth: 96,
-                              fadeInDuration: Duration.zero,
-                              errorWidget: (_, _, _) => const SizedBox.shrink(),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              const ColoredBox(color: Color(0xFF000000)),
+              RepaintBoundary(
+                child: ValueListenableBuilder<String>(
+                  valueListenable: app.ambientUrlNotifier,
+                  builder: (_, url, _) => url.isNotEmpty
+                      ? IgnorePointer(
+                          child: ImageFiltered(
+                            imageFilter: ImageFilter.blur(
+                              sigmaX: 28,
+                              sigmaY: 28,
+                              tileMode: TileMode.clamp,
+                            ),
+                            child: Opacity(
+                              opacity: 0.36,
+                              child: CachedNetworkImage(
+                                imageUrl: url,
+                                fit: BoxFit.cover,
+                                width: double.infinity,
+                                height: double.infinity,
+                                memCacheWidth: 96,
+                                fadeInDuration: Duration.zero,
+                                errorWidget: (_, _, _) =>
+                                    const SizedBox.shrink(),
+                              ),
                             ),
                           ),
-                        ),
-                      )
-                    : const SizedBox.shrink(),
+                        )
+                      : const SizedBox.shrink(),
+                ),
               ),
-            ),
-            const IgnorePointer(
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  gradient: RadialGradient(
-                    center: Alignment(0, -1),
-                    radius: 1.3,
-                    colors: [Color(0x00000000), Color.fromRGBO(0, 0, 0, 0.55), Color.fromRGBO(0, 0, 0, 0.90)],
+              const IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: RadialGradient(
+                      center: Alignment(0, -1),
+                      radius: 1.3,
+                      colors: [
+                        Color(0x00000000),
+                        Color.fromRGBO(0, 0, 0, 0.55),
+                        Color.fromRGBO(0, 0, 0, 0.90),
+                      ],
+                    ),
                   ),
                 ),
               ),
-            ),
 
-            Column(
-              children: [
-                // Search head (.search-head)
-                Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 1280),
-                    child: Padding(
-                      padding: EdgeInsets.fromLTRB(gutter + insets.left, 24 + insets.top, gutter + insets.right, 0),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: ValueListenableBuilder<Color>(
-                              valueListenable: app.lampColorNotifier,
-                              builder: (_, lamp, _) => SizedBox(
-                                height: 76,
-                                child: ClipRRect(
-                                  borderRadius: BorderRadius.circular(38),
-                                  // expand: the glass fills the whole 76 px field. Without it the
-                                  // glass shrank to ~50 px at the top (misaligned with the buttons
-                                  // and its corners cut by the 38 px clip).
-                                  child: Stack(
-                                    fit: StackFit.expand,
-                                    children: [
-                                      GlassBox(
-                                        borderRadius: 38,
-                                        borderColor: _focus.hasFocus ? lamp : VeyloColors.edge,
-                                        borderWidth: _focus.hasFocus ? 1.5 : 1,
-                                        padding: const EdgeInsets.fromLTRB(24, 0, 14, 0),
-                                        child: Row(
-                                          children: [
-                                            VeyloIcon(
-                                              _vibeMode ? 'Sparkles' : 'Search',
-                                              size: 28,
-                                              color: VeyloColors.bone,
-                                              filled: _vibeMode,
-                                            ),
-                                            const SizedBox(width: 14),
-                                            Expanded(
-                                              child: TextField(
-                                                controller: _ctrl,
-                                                focusNode: _focus,
-                                                style: VeyloText.display(34, weight: 700),
-                                                cursorColor: lamp,
-                                                decoration: InputDecoration.collapsed(
-                                                  hintText: _vibeMode ? 'Describe a vibe or plot…' : 'Search',
-                                                  hintStyle: VeyloText.display(
+              Column(
+                children: [
+                  // Search head (.search-head)
+                  Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 1280),
+                      child: Padding(
+                        padding: EdgeInsets.fromLTRB(
+                          gutter + insets.left,
+                          24 + insets.top,
+                          gutter + insets.right,
+                          0,
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: ValueListenableBuilder<Color>(
+                                valueListenable: app.lampColorNotifier,
+                                builder: (_, lamp, _) => SizedBox(
+                                  height: 76,
+                                  child: ClipRRect(
+                                    borderRadius: BorderRadius.circular(38),
+                                    // expand: the glass fills the whole 76 px field. Without it the
+                                    // glass shrank to ~50 px at the top (misaligned with the buttons
+                                    // and its corners cut by the 38 px clip).
+                                    child: Stack(
+                                      fit: StackFit.expand,
+                                      children: [
+                                        GlassBox(
+                                          borderRadius: 38,
+                                          borderColor: _focus.hasFocus
+                                              ? lamp
+                                              : VeyloColors.edge,
+                                          borderWidth: _focus.hasFocus
+                                              ? 1.5
+                                              : 1,
+                                          padding: const EdgeInsets.fromLTRB(
+                                            24,
+                                            0,
+                                            14,
+                                            0,
+                                          ),
+                                          child: Row(
+                                            children: [
+                                              VeyloIcon(
+                                                _vibeMode
+                                                    ? 'Sparkles'
+                                                    : 'Search',
+                                                size: 28,
+                                                color: VeyloColors.bone,
+                                                filled: _vibeMode,
+                                              ),
+                                              const SizedBox(width: 14),
+                                              Expanded(
+                                                child: TextField(
+                                                  controller: _ctrl,
+                                                  focusNode: _focus,
+                                                  style: VeyloText.display(
                                                     34,
                                                     weight: 700,
-                                                    color: const Color.fromRGBO(242, 239, 234, 0.35),
                                                   ),
+                                                  cursorColor: lamp,
+                                                  decoration:
+                                                      InputDecoration.collapsed(
+                                                        hintText: _vibeMode
+                                                            ? 'Describe a vibe or plot…'
+                                                            : 'Search',
+                                                        hintStyle:
+                                                            VeyloText.display(
+                                                              34,
+                                                              weight: 700,
+                                                              color:
+                                                                  const Color.fromRGBO(
+                                                                    242,
+                                                                    239,
+                                                                    234,
+                                                                    0.35,
+                                                                  ),
+                                                            ),
+                                                      ),
+                                                  onChanged: _onQueryChanged,
+                                                  onSubmitted: (v) {
+                                                    if (v.trim().length >= 2) {
+                                                      unawaited(
+                                                        app.bridge
+                                                            .rememberQuery(
+                                                              v.trim(),
+                                                            ),
+                                                      );
+                                                    }
+                                                    _runSearch(v, delayMs: 0);
+                                                  },
                                                 ),
-                                                onChanged: _onQueryChanged,
-                                                onSubmitted: (v) {
-                                                  if (v.trim().length >= 2) {
-                                                    unawaited(app.bridge.rememberQuery(v.trim()));
-                                                  }
-                                                  _runSearch(v, delayMs: 0);
-                                                },
                                               ),
-                                            ),
-                                            if (q.isNotEmpty)
-                                              VeyloOrb(
-                                                icon: 'Backspace',
-                                                size: 42,
-                                                glass: false,
-                                                tooltip: 'Clear',
-                                                onTap: () {
-                                                  _ctrl.clear();
-                                                  _onQueryChanged('');
-                                                },
-                                              ),
-                                          ],
+                                              if (q.isNotEmpty)
+                                                VeyloOrb(
+                                                  icon: 'Backspace',
+                                                  size: 42,
+                                                  glass: false,
+                                                  tooltip: 'Clear',
+                                                  onTap: () {
+                                                    _ctrl.clear();
+                                                    _onQueryChanged('');
+                                                  },
+                                                ),
+                                            ],
+                                          ),
                                         ),
-                                      ),
-                                      if (_searching)
-                                        Positioned(
-                                          left: 0,
-                                          right: 0,
-                                          bottom: 0,
-                                          child: _SweepBar(color: lamp),
-                                        ),
-                                    ],
+                                        if (_searching)
+                                          Positioned(
+                                            left: 0,
+                                            right: 0,
+                                            bottom: 0,
+                                            child: _SweepBar(color: lamp),
+                                          ),
+                                      ],
+                                    ),
                                   ),
                                 ),
                               ),
                             ),
-                          ),
-                          if (!app.aiFailed) ...[
-                            const SizedBox(width: 12),
-                            VeyloPill(
-                              label: 'Vibe',
-                              icon: 'Sparkles',
-                              accent: _vibeMode,
-                              tooltip: 'On-device semantic search by mood, plot or vibe',
-                              onTap: () {
-                                setState(() => _vibeMode = !_vibeMode);
-                                if (_ctrl.text.trim().isNotEmpty) {
-                                  _runSearch(_ctrl.text, delayMs: 0);
-                                }
-                              },
+                            if (!app.aiFailed) ...[
+                              const SizedBox(width: 12),
+                              VeyloPill(
+                                label: 'Vibe',
+                                icon: 'Sparkles',
+                                accent: _vibeMode,
+                                tooltip: 'On-device semantic search by mood, plot or vibe',
+                                onTap: () {
+                                  setState(() => _vibeMode = !_vibeMode);
+                                  if (_ctrl.text.trim().isNotEmpty) {
+                                    _runSearch(_ctrl.text, delayMs: 0);
+                                  }
+                                },
+                              ),
+                            ],
+                            const SizedBox(width: 10),
+                            VeyloOrb(
+                              icon: 'Keyboard',
+                              tooltip: 'Page shortcuts (?)',
+                              onTap: () => app.setShortcutsOpen(true),
+                            ),
+                            const SizedBox(width: 10),
+                            VeyloOrb(
+                              icon: 'Close',
+                              tooltip: 'Close (Esc)',
+                              onTap: app.closeSearch,
                             ),
                           ],
-                          const SizedBox(width: 10),
-                          VeyloOrb(
-                            icon: 'Keyboard',
-                            tooltip: 'Page shortcuts (?)',
-                            onTap: () => app.setShortcutsOpen(true),
-                          ),
-                          const SizedBox(width: 10),
-                          VeyloOrb(
-                            icon: 'Close',
-                            tooltip: 'Close (Esc)',
-                            onTap: app.closeSearch,
-                          ),
-                        ],
+                        ),
                       ),
                     ),
                   ),
-                ),
 
-                // Search body
-                Expanded(
-                  child: Center(
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 1280),
-                      child: SingleChildScrollView(
-                        padding: EdgeInsets.fromLTRB(gutter + insets.left, 20, gutter + insets.right, 48 + insets.bottom),
-                        child: q.trim().isEmpty
-                            ? _buildEmpty(app, gutter)
-                            : (_vibeMode ? _buildVibeResults() : _buildStandardResults(top, orderedKinds, groups, sideBySide)),
+                  // Search body
+                  Expanded(
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 1280),
+                        child: SingleChildScrollView(
+                          padding: EdgeInsets.fromLTRB(
+                            gutter + insets.left,
+                            20,
+                            gutter + insets.right,
+                            48 + insets.bottom,
+                          ),
+                          child: q.trim().isEmpty
+                              ? _buildEmpty(app, gutter)
+                              : (_vibeMode
+                                    ? _buildVibeResults()
+                                    : _buildStandardResults(
+                                        top,
+                                        orderedKinds,
+                                        groups,
+                                        sideBySide,
+                                      )),
+                        ),
                       ),
                     ),
                   ),
-                ),
-              ],
-            ),
-          ],
+                ],
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -385,7 +470,10 @@ class _SearchOverlayState extends State<SearchOverlay> with SingleTickerProvider
 
   Widget _buildEmpty(AppState app, double gutter) {
     final recentKeys = _recentItems.map((e) => e.key).toSet();
-    final ideaList = _ideas.where((m) => !recentKeys.contains(m.key)).take(10).toList();
+    final ideaList = _ideas
+        .where((m) => !recentKeys.contains(m.key))
+        .take(10)
+        .toList();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -401,7 +489,9 @@ class _SearchOverlayState extends State<SearchOverlay> with SingleTickerProvider
                   child: GestureDetector(
                     onTap: () {
                       _ctrl.text = past;
-                      _ctrl.selection = TextSelection.collapsed(offset: past.length);
+                      _ctrl.selection = TextSelection.collapsed(
+                        offset: past.length,
+                      );
                       _onQueryChanged(past);
                     },
                     child: Container(
@@ -415,7 +505,11 @@ class _SearchOverlayState extends State<SearchOverlay> with SingleTickerProvider
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          const VeyloIcon('History', size: 17, color: VeyloColors.dust),
+                          const VeyloIcon(
+                            'History',
+                            size: 17,
+                            color: VeyloColors.dust,
+                          ),
                           const SizedBox(width: 8),
                           Text(past, style: VeyloText.ui(14, weight: 600)),
                         ],
@@ -438,7 +532,11 @@ class _SearchOverlayState extends State<SearchOverlay> with SingleTickerProvider
                     await app.bridge.clearHistory();
                   },
                 ),
-                VeyloOrb(icon: 'Close', size: 36, onTap: () => setState(() => _armClear = false)),
+                VeyloOrb(
+                  icon: 'Close',
+                  size: 36,
+                  onTap: () => setState(() => _armClear = false),
+                ),
               ] else
                 VeyloOrb(
                   icon: 'Trash',
@@ -573,7 +671,13 @@ class _SearchOverlayState extends State<SearchOverlay> with SingleTickerProvider
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         if (top != null) ...[
-          LiftIn(child: _TopMatchCard(media: top.$2, source: top.$1, onTap: () => _openResult(top.$2))),
+          LiftIn(
+            child: _TopMatchCard(
+              media: top.$2,
+              source: top.$1,
+              onTap: () => _openResult(top.$2),
+            ),
+          ),
           const SizedBox(height: 24),
         ],
         if (sideBySide)
@@ -600,9 +704,19 @@ class _SearchOverlayState extends State<SearchOverlay> with SingleTickerProvider
               children: [
                 const VeyloIcon('Alert', size: 18, color: VeyloColors.amber),
                 const SizedBox(width: 10),
-                Text(_error != null ? 'Search unavailable' : '${_failed.join(', ')} offline', style: VeyloText.meta),
+                Text(
+                  _error != null
+                      ? 'Search unavailable'
+                      : '${_failed.join(', ')} offline',
+                  style: VeyloText.meta,
+                ),
                 const SizedBox(width: 8),
-                VeyloOrb(icon: 'Refresh', size: 36, glass: false, onTap: () => _runSearch(_ctrl.text, delayMs: 0)),
+                VeyloOrb(
+                  icon: 'Refresh',
+                  size: 36,
+                  glass: false,
+                  onTap: () => _runSearch(_ctrl.text, delayMs: 0),
+                ),
               ],
             ),
           ),
@@ -615,7 +729,8 @@ class _SearchOverlayState extends State<SearchOverlay> with SingleTickerProvider
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   ValueListenableBuilder<Color>(
-                    valueListenable: AppStateScope.read(context).lampColorNotifier,
+                    valueListenable: AppStateScope.read(context)
+                        .lampColorNotifier,
                     builder: (_, lamp, _) => FindingRunner(
                       lamp: lamp,
                       scene: CinemaScene.noir,
@@ -626,7 +741,11 @@ class _SearchOverlayState extends State<SearchOverlay> with SingleTickerProvider
                   const SizedBox(height: 10),
                   Text(
                     _catalogs == 0 ? 'No add-on can search' : 'No results',
-                    style: VeyloText.ui(15, weight: 500, color: VeyloColors.dust),
+                    style: VeyloText.ui(
+                      15,
+                      weight: 500,
+                      color: VeyloColors.dust,
+                    ),
                   ),
                 ],
               ),
@@ -647,7 +766,8 @@ class _SearchOverlayState extends State<SearchOverlay> with SingleTickerProvider
       'movie' => 'Films',
       'series' => 'Series',
       'anime' => 'Anime',
-      _ => kind.isEmpty ? 'Other' : '${kind[0].toUpperCase()}${kind.substring(1)}',
+      _ =>
+        kind.isEmpty ? 'Other' : '${kind[0].toUpperCase()}${kind.substring(1)}',
     };
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -687,7 +807,10 @@ class _SearchOverlayState extends State<SearchOverlay> with SingleTickerProvider
     return Wrap(
       spacing: 16,
       runSpacing: 22,
-      children: [for (int i = 0; i < 8; i++) const SkeletonBox(width: 132, height: 198, borderRadius: 12)],
+      children: [
+        for (int i = 0; i < 8; i++)
+          const SkeletonBox(width: 132, height: 198, borderRadius: 12),
+      ],
     );
   }
 }
@@ -701,7 +824,8 @@ class _SweepBar extends StatefulWidget {
   State<_SweepBar> createState() => _SweepBarState();
 }
 
-class _SweepBarState extends State<_SweepBar> with SingleTickerProviderStateMixin {
+class _SweepBarState extends State<_SweepBar>
+    with SingleTickerProviderStateMixin {
   late final AnimationController _ctrl = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 1000),
@@ -755,7 +879,11 @@ class _SweepBarState extends State<_SweepBar> with SingleTickerProviderStateMixi
 }
 
 class _TopMatchCard extends StatefulWidget {
-  const _TopMatchCard({required this.media, required this.source, required this.onTap});
+  const _TopMatchCard({
+    required this.media,
+    required this.source,
+    required this.onTap,
+  });
   final MediaItem media;
   final String source;
   final VoidCallback onTap;
@@ -780,7 +908,8 @@ class _TopMatchCardState extends State<_TopMatchCard> {
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 220),
           curve: VeyloCurves.out,
-          transform: Matrix4.identity()..translateByDouble(0.0, _hovered ? -2.0 : 0.0, 0.0, 1.0),
+          transform: Matrix4.identity()
+            ..translateByDouble(0.0, _hovered ? -2.0 : 0.0, 0.0, 1.0),
           child: ClipRRect(
             borderRadius: BorderRadius.circular(24),
             child: GlassBox(
@@ -816,7 +945,10 @@ class _TopMatchCardState extends State<_TopMatchCard> {
                           height: 150,
                           child: ClipRRect(
                             borderRadius: BorderRadius.circular(12),
-                            child: FallbackImage(sources: m.posters, cacheWidth: 240),
+                            child: FallbackImage(
+                              sources: m.posters,
+                              cacheWidth: 240,
+                            ),
                           ),
                         ),
                         const SizedBox(width: 20),
@@ -831,26 +963,63 @@ class _TopMatchCardState extends State<_TopMatchCard> {
                                   valueListenable: app.lampColorNotifier,
                                   builder: (_, lamp, _) => Container(
                                     height: 26,
-                                    padding: const EdgeInsets.fromLTRB(9, 0, 11, 0),
+                                    padding: const EdgeInsets.fromLTRB(
+                                      9,
+                                      0,
+                                      11,
+                                      0,
+                                    ),
                                     decoration: BoxDecoration(
-                                      color: VeyloColors.mixLamp(lamp, const Color.fromRGBO(16, 17, 22, 0.72), 0.20),
+                                      color: VeyloColors.mixLamp(
+                                        lamp,
+                                        const Color.fromRGBO(16, 17, 22, 0.72),
+                                        0.20,
+                                      ),
                                       borderRadius: BorderRadius.circular(13),
                                       border: Border.all(
-                                        color: VeyloColors.mixLamp(lamp, const Color.fromRGBO(255, 255, 255, 0.16), 0.45),
+                                        color: VeyloColors.mixLamp(
+                                          lamp,
+                                          const Color.fromRGBO(
+                                            255,
+                                            255,
+                                            255,
+                                            0.16,
+                                          ),
+                                          0.45,
+                                        ),
                                       ),
                                     ),
                                     child: Row(
                                       mainAxisSize: MainAxisSize.min,
                                       children: [
-                                        VeyloIcon('Star', size: 13, color: lamp, filled: true),
+                                        VeyloIcon(
+                                          'Star',
+                                          size: 13,
+                                          color: lamp,
+                                          filled: true,
+                                        ),
                                         const SizedBox(width: 6),
-                                        Text('Best match', style: VeyloText.ui(12, weight: 700, color: VeyloColors.bone)),
+                                        Text(
+                                          'Best match',
+                                          style: VeyloText.ui(
+                                            12,
+                                            weight: 700,
+                                            color: VeyloColors.bone,
+                                          ),
+                                        ),
                                       ],
                                     ),
                                   ),
                                 ),
                                 const SizedBox(height: 6),
-                                Text(m.name, style: VeyloText.display(34, weight: 800, height: 1.04)),
+                                Text(
+                                  m.name,
+                                  style: VeyloText.display(
+                                    34,
+                                    weight: 800,
+                                    height: 1.04,
+                                  ),
+                                ),
                                 const SizedBox(height: 4),
                                 Text(m.metaLineTyped, style: VeyloText.meta),
                                 if (m.description.isNotEmpty) ...[
@@ -859,7 +1028,11 @@ class _TopMatchCardState extends State<_TopMatchCard> {
                                     m.description,
                                     maxLines: 2,
                                     overflow: TextOverflow.ellipsis,
-                                    style: VeyloText.ui(15, weight: 400, color: VeyloColors.synopsis),
+                                    style: VeyloText.ui(
+                                      15,
+                                      weight: 400,
+                                      color: VeyloColors.synopsis,
+                                    ),
                                   ),
                                 ],
                               ],

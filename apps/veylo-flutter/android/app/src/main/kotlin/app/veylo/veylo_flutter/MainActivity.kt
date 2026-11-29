@@ -1,9 +1,11 @@
 package app.veylo.veylo_flutter
 
 import android.app.PictureInPictureParams
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.net.Uri
 import android.os.Build
 import android.os.CancellationSignal
 import android.util.Rational
@@ -43,6 +45,23 @@ class MainActivity : FlutterActivity() {
         app.setMethodCallHandler { call, result ->
             when (call.method) {
                 "initialLink" -> result.success(takeLink(intent))
+                "isTv" -> result.success(isTv())
+                "openExternal" -> {
+                    val url = call.arguments as? String
+                    val uri = url?.let(Uri::parse)
+                    if (uri == null || uri.scheme != "https" || uri.host.isNullOrBlank()) {
+                        result.error("invalid_url", "A secure web link is required.", null)
+                    } else {
+                        try {
+                            startActivity(Intent(Intent.ACTION_VIEW, uri))
+                            result.success(null)
+                        } catch (_: ActivityNotFoundException) {
+                            result.error("unavailable", "No app can open this link.", null)
+                        } catch (_: SecurityException) {
+                            result.error("unavailable", "The link could not be opened.", null)
+                        }
+                    }
+                }
                 "pipSupported" -> result.success(pipSupported())
                 "playback" -> {
                     pipPlaying = call.argument<Boolean>("playing") == true
@@ -103,12 +122,14 @@ class MainActivity : FlutterActivity() {
         takeLink(intent)?.let { appChannel?.invokeMethod("link", it) }
     }
 
-    private fun pipSupported(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+    private fun isTv(): Boolean {
         val uiMode = resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK
-        if (uiMode == Configuration.UI_MODE_TYPE_TELEVISION ||
+        return uiMode == Configuration.UI_MODE_TYPE_TELEVISION ||
             packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
-        ) return false
+    }
+
+    private fun pipSupported(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || isTv()) return false
         return packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
     }
 

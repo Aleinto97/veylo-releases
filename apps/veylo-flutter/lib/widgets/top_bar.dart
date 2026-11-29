@@ -1,11 +1,14 @@
 import 'dart:math' as math;
 import 'dart:ui';
+
 import 'package:flutter/widgets.dart';
+
 import '../bridge/veylo_bridge.dart';
 import '../state/app_state.dart';
 import '../theme/veylo_theme.dart';
 import 'glass.dart';
 import 'veylo_icons.dart';
+import 'veylo_focus.dart';
 
 const _barHeight = 84.0;
 const _smokeHeight = 32.0;
@@ -87,7 +90,10 @@ class _VeyloTopBarState extends State<VeyloTopBar> {
                     begin: Alignment.topCenter,
                     end: Alignment.bottomCenter,
                     stops: [insets.top / (insets.top + _barHeight), 1],
-                    colors: const [Color.fromRGBO(0, 0, 0, 0.55), Color(0x00000000)],
+                    colors: const [
+                      Color.fromRGBO(0, 0, 0, 0.55),
+                      Color(0x00000000),
+                    ],
                   ),
                 ),
               ),
@@ -117,8 +123,14 @@ class _VeyloTopBarState extends State<VeyloTopBar> {
                       child: ClipRect(
                         child: BackdropFilter(
                           filter: ImageFilter.compose(
-                            outer: const ColorFilter.matrix(veyloSaturate140Matrix),
-                            inner: ImageFilter.blur(sigmaX: 14, sigmaY: 14, tileMode: TileMode.clamp),
+                            outer: const ColorFilter.matrix(
+                              veyloSaturate140Matrix,
+                            ),
+                            inner: ImageFilter.blur(
+                              sigmaX: 14,
+                              sigmaY: 14,
+                              tileMode: TileMode.clamp,
+                            ),
                           ),
                           child: const SizedBox.expand(),
                         ),
@@ -131,7 +143,11 @@ class _VeyloTopBarState extends State<VeyloTopBar> {
                       height: 22,
                       child: ClipRect(
                         child: BackdropFilter(
-                          filter: ImageFilter.blur(sigmaX: 8, sigmaY: 8, tileMode: TileMode.clamp),
+                          filter: ImageFilter.blur(
+                            sigmaX: 8,
+                            sigmaY: 8,
+                            tileMode: TileMode.clamp,
+                          ),
                           child: const SizedBox.expand(),
                         ),
                       ),
@@ -143,7 +159,11 @@ class _VeyloTopBarState extends State<VeyloTopBar> {
                       height: 24,
                       child: ClipRect(
                         child: BackdropFilter(
-                          filter: ImageFilter.blur(sigmaX: 3, sigmaY: 3, tileMode: TileMode.clamp),
+                          filter: ImageFilter.blur(
+                            sigmaX: 3,
+                            sigmaY: 3,
+                            tileMode: TileMode.clamp,
+                          ),
                           child: const SizedBox.expand(),
                         ),
                       ),
@@ -182,12 +202,8 @@ class _VeyloTopBarState extends State<VeyloTopBar> {
               child: ValueListenableBuilder<SeenItem?>(
                 valueListenable: app.lastPlayedNotifier,
                 builder: (context, last, _) => LayoutBuilder(
-                  builder: (context, constraints) => _buildControls(
-                    context,
-                    app,
-                    last,
-                    constraints.maxWidth,
-                  ),
+                  builder: (context, constraints) =>
+                      _buildControls(context, app, last, constraints.maxWidth),
                 ),
               ),
             ),
@@ -203,19 +219,21 @@ class _VeyloTopBarState extends State<VeyloTopBar> {
     SeenItem? last,
     double width,
   ) {
+    final keyboardHints = showsKeyboardHints(context);
+    final trailingCount = keyboardHints ? 2 : 1;
+    final slots = VeyloTab.values.length + trailingCount + 1;
     final tabs = VeyloTab.values;
     final dockChrome = 2 * _dockPadding + (tabs.length - 1) * _dockGap;
-    final trailingChrome = _controlGap * 2 + _lastLeft + _lastCompactRight;
+    final trailingChrome =
+        _controlGap * trailingCount + _lastLeft + _lastCompactRight;
     // Keep the existing phone control sizes where possible. Use up the gutters
     // before shrinking below 32 px on a viewport reduced by display cutouts.
-    final preferredMinimum = dockChrome + trailingChrome + (tabs.length + 3) * 32;
-    final gutter = VeyloLayout.gutter(width).clamp(
-      0.0,
-      math.max(0.0, (width - preferredMinimum) / 2),
-    ).toDouble();
+    final preferredMinimum = dockChrome + trailingChrome + slots * 32;
+    final gutter = VeyloLayout.gutter(width)
+        .clamp(0.0, math.max(0.0, (width - preferredMinimum) / 2))
+        .toDouble();
     final available = width - 2 * gutter;
-    final controlSize = ((available - dockChrome - trailingChrome) /
-            (tabs.length + 3))
+    final controlSize = ((available - dockChrome - trailingChrome) / slots)
         .clamp(0.0, 48.0);
     final style = DefaultTextStyle.of(context).style;
     final scaler = MediaQuery.textScalerOf(context);
@@ -227,7 +245,9 @@ class _VeyloTopBarState extends State<VeyloTopBar> {
       final painter = TextPainter(
         text: TextSpan(
           text: text,
-          style: boldText ? effectiveStyle.copyWith(fontWeight: FontWeight.bold) : effectiveStyle,
+          style: boldText
+              ? effectiveStyle.copyWith(fontWeight: FontWeight.bold)
+              : effectiveStyle,
         ),
         maxLines: 1,
         textScaler: scaler,
@@ -243,8 +263,12 @@ class _VeyloTopBarState extends State<VeyloTopBar> {
       for (final tab in tabs)
         math.max(
           0.0,
-          _labelLeft + _iconSize + _labelGap + measure(tab.title, _dockLabelStyle) +
-              _labelRight - controlSize,
+          _labelLeft +
+              _iconSize +
+              _labelGap +
+              measure(tab.title, _dockLabelStyle) +
+              _labelRight -
+              controlSize,
         ),
     ];
     final activeExtra = labelWidths[app.tab.index];
@@ -258,25 +282,34 @@ class _VeyloTopBarState extends State<VeyloTopBar> {
         ? 0.0
         : math.min(
             _lastMaxWidth,
-            controlSize + _lastLeft + _lastTextRight + _lastTextGap +
+            controlSize +
+                _lastLeft +
+                _lastTextRight +
+                _lastTextGap +
                 math.max(
                   measure(last.media.name, _lastTitleStyle),
                   measure(_lastPlayedLine(last.media), _lastLineStyle),
                 ),
           );
-    final trailingWidth = 2 * controlSize + _controlGap +
+    final trailingWidth =
+        trailingCount * controlSize +
+        (keyboardHints ? _controlGap : 0) +
         (last == null ? 0 : _controlGap + lastIconWidth);
     final needs = [
       iconDock + trailingWidth,
       iconDock + trailingWidth + activeExtra,
       iconDock + trailingWidth + activeExtra + hoverExtra,
-      iconDock + trailingWidth + activeExtra + hoverExtra +
+      iconDock +
+          trailingWidth +
+          activeExtra +
+          hoverExtra +
           (last == null ? 0 : lastTextWidth - lastIconWidth),
     ];
     final previous = _mode;
     final mode = _DockMode.values.reversed.firstWhere(
       (mode) =>
-          available >= needs[mode.index] +
+          available >=
+          needs[mode.index] +
               (previous != null && mode.index > previous.index
                   ? _upgradeMargin
                   : 0),
@@ -285,11 +318,16 @@ class _VeyloTopBarState extends State<VeyloTopBar> {
     _mode = mode;
 
     final wordmarkWidth = measure('Veylo', VeyloText.wordmark) + _wordmarkGap;
-    final showWordmark = mode == _DockMode.hoverAndLastPlayed &&
-        available >= needs[mode.index] + wordmarkWidth +
-            (_showWordmark == false ? _upgradeMargin : 0);
+    final showWordmark =
+        mode == _DockMode.hoverAndLastPlayed &&
+        available >=
+            needs[mode.index] +
+                wordmarkWidth +
+                (_showWordmark == false ? _upgradeMargin : 0);
     _showWordmark = showWordmark;
-    final dockWidth = iconDock + (mode.showsActive ? activeExtra : 0) +
+    final dockWidth =
+        iconDock +
+        (mode.showsActive ? activeExtra : 0) +
         (mode.expandsOnHover ? hoverExtra : 0);
 
     return Padding(
@@ -306,7 +344,10 @@ class _VeyloTopBarState extends State<VeyloTopBar> {
                 switchOutCurve: Curves.easeIn,
                 layoutBuilder: (current, previous) => Stack(
                   alignment: Alignment.centerLeft,
-                  children: [...previous, ?current],
+                  children: [
+                    for (final old in previous) ExcludeFocus(child: old),
+                    ?current,
+                  ],
                 ),
                 transitionBuilder: (child, anim) => FadeTransition(
                   opacity: anim,
@@ -356,20 +397,24 @@ class _VeyloTopBarState extends State<VeyloTopBar> {
                 key: ValueKey(last.media.key),
                 seen: last,
                 showText: mode == _DockMode.hoverAndLastPlayed,
-                width: mode == _DockMode.hoverAndLastPlayed ? lastTextWidth : lastIconWidth,
+                width: mode == _DockMode.hoverAndLastPlayed
+                    ? lastTextWidth
+                    : lastIconWidth,
                 controlSize: controlSize,
               ),
             ),
             const SizedBox(width: _controlGap),
           ],
-          VeyloOrb(
-            key: const ValueKey('topbar-shortcuts'),
-            size: controlSize,
-            icon: 'Keyboard',
-            tooltip: 'Page shortcuts (?)',
-            onTap: () => app.setShortcutsOpen(true),
-          ),
-          const SizedBox(width: _controlGap),
+          if (keyboardHints) ...[
+            VeyloOrb(
+              key: const ValueKey('topbar-shortcuts'),
+              size: controlSize,
+              icon: 'Keyboard',
+              tooltip: 'Page shortcuts (?)',
+              onTap: () => app.setShortcutsOpen(true),
+            ),
+            const SizedBox(width: _controlGap),
+          ],
           VeyloOrb(
             key: const ValueKey('topbar-search'),
             size: controlSize,
@@ -425,7 +470,8 @@ class _SlidingDockState extends State<_SlidingDock>
   @override
   void didUpdateWidget(covariant _SlidingDock oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.mode != widget.mode || oldWidget.activeTab != widget.activeTab) {
+    if (oldWidget.mode != widget.mode ||
+        oldWidget.activeTab != widget.activeTab) {
       _expanded = _highlighted;
       _layout.value = 1;
     }
@@ -474,7 +520,8 @@ class _SlidingDockState extends State<_SlidingDock>
   Widget build(BuildContext context) {
     const tabs = VeyloTab.values;
     final highlighted = _highlighted;
-    final showCaption = highlighted != null &&
+    final showCaption =
+        highlighted != null &&
         !widget.mode.expandsOnHover &&
         !(widget.mode.showsActive && highlighted == widget.activeTab);
 
@@ -494,7 +541,10 @@ class _SlidingDockState extends State<_SlidingDock>
                     child: GlassBox(
                       strong: true,
                       borderRadius: 12,
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 7,
+                      ),
                       child: Text(highlighted.title, style: _dockLabelStyle),
                     ),
                   ),
@@ -514,7 +564,8 @@ class _SlidingDockState extends State<_SlidingDock>
           ];
           final widths = [
             for (final tab in tabs)
-              widget.controlSize + widget.labelWidths[tab.index] * fractions[tab.index],
+              widget.controlSize +
+                  widget.labelWidths[tab.index] * fractions[tab.index],
           ];
           var left = 0.0;
           final offsets = <double>[];
@@ -528,9 +579,13 @@ class _SlidingDockState extends State<_SlidingDock>
             onExit: (_) => _hover(null),
             onHover: (event) {
               final x = event.localPosition.dx - _dockPadding;
-              final tab = tabs.where((tab) =>
-                  x >= offsets[tab.index] &&
-                  x < offsets[tab.index] + widths[tab.index]).firstOrNull;
+              final tab = tabs
+                  .where(
+                    (tab) =>
+                        x >= offsets[tab.index] &&
+                        x < offsets[tab.index] + widths[tab.index],
+                  )
+                  .firstOrNull;
               _hover(tab);
             },
             child: SizedBox(
@@ -543,7 +598,9 @@ class _SlidingDockState extends State<_SlidingDock>
                   child: Stack(
                     children: [
                       AnimatedPositioned(
-                        duration: _layout.isAnimating ? Duration.zero : const Duration(milliseconds: 260),
+                        duration: _layout.isAnimating
+                            ? Duration.zero
+                            : const Duration(milliseconds: 260),
                         curve: VeyloCurves.slider,
                         left: offsets[active],
                         top: 0,
@@ -553,7 +610,11 @@ class _SlidingDockState extends State<_SlidingDock>
                           decoration: BoxDecoration(
                             color: const Color.fromRGBO(255, 255, 255, 0.14),
                             borderRadius: BorderRadius.circular(24),
-                            border: const Border(top: BorderSide(color: Color.fromRGBO(255, 255, 255, 0.18))),
+                            border: const Border(
+                              top: BorderSide(
+                                color: Color.fromRGBO(255, 255, 255, 0.18),
+                              ),
+                            ),
                           ),
                         ),
                       ),
@@ -571,7 +632,9 @@ class _SlidingDockState extends State<_SlidingDock>
                             labelFraction: fractions[tab.index],
                             controlSize: widget.controlSize,
                             captionLink: _captionLinks[tab.index],
-                            hasDot: tab == VeyloTab.settings && widget.addonUpdates > 0,
+                            hasDot:
+                                tab == VeyloTab.settings &&
+                                widget.addonUpdates > 0,
                             onFocus: (focused) => _focus(tab, focused),
                             onTap: () => widget.onSelect(tab),
                           ),
@@ -622,7 +685,9 @@ class _DockTabState extends State<_DockTab> {
   @override
   Widget build(BuildContext context) {
     final app = AppStateScope.read(context);
-    final fg = widget.active || widget.highlighted ? VeyloColors.bone : VeyloColors.dust;
+    final fg = widget.active || widget.highlighted
+        ? VeyloColors.bone
+        : VeyloColors.dust;
     final iconSize = math.min(_iconSize, widget.controlSize);
     final left = lerpDouble(
       (widget.controlSize - iconSize) / 2,
@@ -636,69 +701,77 @@ class _DockTabState extends State<_DockTab> {
         label: widget.tab.title,
         button: true,
         selected: widget.active,
-        child: FocusableActionDetector(
-          mouseCursor: SystemMouseCursors.click,
-          onShowFocusHighlight: widget.onFocus,
-          actions: {
-            ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) => widget.onTap()),
-          },
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTapDown: (_) => setState(() => _pressed = true),
-            onTapUp: (_) => setState(() => _pressed = false),
-            onTapCancel: () => setState(() => _pressed = false),
-            onTap: widget.onTap,
-            child: AnimatedScale(
-              scale: _pressed ? 0.92 : 1.0,
-              duration: Duration(milliseconds: _pressed ? 60 : 180),
-              curve: VeyloCurves.out,
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 180),
-                decoration: BoxDecoration(
-                  color: widget.highlighted && !widget.active
-                      ? const Color.fromRGBO(255, 255, 255, 0.07)
-                      : const Color(0x00FFFFFF),
-                  borderRadius: BorderRadius.circular(24),
-                ),
-                child: Stack(
-                  alignment: Alignment.centerLeft,
-                  children: [
-                    Positioned(
-                      left: left,
-                      child: VeyloIcon(widget.tab.iconName, size: iconSize, color: fg),
-                    ),
-                    if (widget.labelFraction > 0)
+        child: VeyloFocus(
+          radius: 24,
+          onHighlight: widget.onFocus,
+          onActivate: widget.onTap,
+          child: MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapDown: (_) => setState(() => _pressed = true),
+              onTapUp: (_) => setState(() => _pressed = false),
+              onTapCancel: () => setState(() => _pressed = false),
+              onTap: widget.onTap,
+              child: AnimatedScale(
+                scale: _pressed ? 0.92 : 1.0,
+                duration: Duration(milliseconds: _pressed ? 60 : 180),
+                curve: VeyloCurves.out,
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 180),
+                  decoration: BoxDecoration(
+                    color: widget.highlighted && !widget.active
+                        ? const Color.fromRGBO(255, 255, 255, 0.07)
+                        : const Color(0x00FFFFFF),
+                    borderRadius: BorderRadius.circular(24),
+                  ),
+                  child: Stack(
+                    alignment: Alignment.centerLeft,
+                    children: [
                       Positioned(
-                        left: left + iconSize + _labelGap,
-                        child: ExcludeSemantics(
-                          child: Opacity(
-                            opacity: widget.labelFraction.clamp(0.0, 1.0),
-                            child: Text(
-                              widget.tab.title,
-                              maxLines: 1,
-                              style: _dockLabelStyle.copyWith(color: fg),
+                        left: left,
+                        child: VeyloIcon(
+                          widget.tab.iconName,
+                          size: iconSize,
+                          color: fg,
+                        ),
+                      ),
+                      if (widget.labelFraction > 0)
+                        Positioned(
+                          left: left + iconSize + _labelGap,
+                          child: ExcludeSemantics(
+                            child: Opacity(
+                              opacity: widget.labelFraction.clamp(0.0, 1.0),
+                              child: Text(
+                                widget.tab.title,
+                                maxLines: 1,
+                                style: _dockLabelStyle.copyWith(color: fg),
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                    if (widget.hasDot)
-                      Positioned(
-                        top: 8,
-                        right: 8,
-                        child: ValueListenableBuilder<Color>(
-                          valueListenable: app.lampColorNotifier,
-                          builder: (_, lamp, _) => Container(
-                            width: 9,
-                            height: 9,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: lamp,
-                              border: Border.all(color: const Color.fromRGBO(0, 0, 0, 0.5), width: 1.5),
+                      if (widget.hasDot)
+                        Positioned(
+                          top: 8,
+                          right: 8,
+                          child: ValueListenableBuilder<Color>(
+                            valueListenable: app.lampColorNotifier,
+                            builder: (_, lamp, _) => Container(
+                              width: 9,
+                              height: 9,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: lamp,
+                                border: Border.all(
+                                  color: const Color.fromRGBO(0, 0, 0, 0.5),
+                                  width: 1.5,
+                                ),
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -741,78 +814,87 @@ class _LastPlayedPillState extends State<_LastPlayedPill> {
       message: '$line: ${m.name}',
       child: MouseRegion(
         cursor: SystemMouseCursors.click,
-        child: GestureDetector(
-          onTapDown: (_) => setState(() => _pressed = true),
-          onTapUp: (_) => setState(() => _pressed = false),
-          onTapCancel: () => setState(() => _pressed = false),
-          onTap: () => app.autoplayMedia(m),
-          child: AnimatedScale(
-            scale: _pressed ? 0.96 : 1.0,
-            duration: const Duration(milliseconds: 100),
-            child: SizedBox(
-              width: widget.width,
-              child: GlassBox(
-                borderRadius: 28,
-                child: Padding(
-                  padding: EdgeInsets.fromLTRB(
-                    _lastLeft,
-                    4,
-                    widget.showText ? _lastTextRight : _lastCompactRight,
-                    4,
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      SizedBox(
-                        width: widget.controlSize,
-                        height: widget.controlSize,
-                        child: TweenAnimationBuilder<double>(
-                          tween: Tween(begin: 0, end: frac),
-                          duration: const Duration(milliseconds: 550),
-                          curve: VeyloCurves.out,
-                          builder: (_, animatedFrac, child) => CustomPaint(
-                            painter: _RingPainter(progress: animatedFrac),
-                            child: child,
-                          ),
-                          child: Container(
-                            decoration: const BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: Color.fromRGBO(255, 255, 255, 0.06),
+        child: VeyloFocus(
+          radius: 28,
+          onActivate: () => app.autoplayMedia(m),
+          child: GestureDetector(
+            onTapDown: (_) => setState(() => _pressed = true),
+            onTapUp: (_) => setState(() => _pressed = false),
+            onTapCancel: () => setState(() => _pressed = false),
+            onTap: () => app.autoplayMedia(m),
+            child: AnimatedScale(
+              scale: _pressed ? 0.96 : 1.0,
+              duration: const Duration(milliseconds: 100),
+              child: SizedBox(
+                width: widget.width,
+                child: GlassBox(
+                  borderRadius: 28,
+                  child: Padding(
+                    padding: EdgeInsets.fromLTRB(
+                      _lastLeft,
+                      4,
+                      widget.showText ? _lastTextRight : _lastCompactRight,
+                      4,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        SizedBox(
+                          width: widget.controlSize,
+                          height: widget.controlSize,
+                          child: TweenAnimationBuilder<double>(
+                            tween: Tween(begin: 0, end: frac),
+                            duration: const Duration(milliseconds: 550),
+                            curve: VeyloCurves.out,
+                            builder: (_, animatedFrac, child) => CustomPaint(
+                              painter: _RingPainter(progress: animatedFrac),
+                              child: child,
                             ),
-                            alignment: Alignment.center,
-                            child: const Padding(
-                              padding: EdgeInsets.only(left: 2),
-                              child: VeyloIcon('Play', size: 17, color: VeyloColors.bone, filled: true),
+                            child: Container(
+                              decoration: const BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: Color.fromRGBO(255, 255, 255, 0.06),
+                              ),
+                              alignment: Alignment.center,
+                              child: const Padding(
+                                padding: EdgeInsets.only(left: 2),
+                                child: VeyloIcon(
+                                  'Play',
+                                  size: 17,
+                                  color: VeyloColors.bone,
+                                  filled: true,
+                                ),
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                      if (widget.showText) ...[
-                        const SizedBox(width: _lastTextGap),
-                        Flexible(
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                m.name,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: _lastTitleStyle,
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                line,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: _lastLineStyle,
-                              ),
-                            ],
+                        if (widget.showText) ...[
+                          const SizedBox(width: _lastTextGap),
+                          Flexible(
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  m.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: _lastTitleStyle,
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  line,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: _lastLineStyle,
+                                ),
+                              ],
+                            ),
                           ),
-                        ),
+                        ],
                       ],
-                    ],
+                    ),
                   ),
                 ),
               ),
@@ -854,5 +936,6 @@ class _RingPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_RingPainter oldDelegate) => oldDelegate.progress != progress;
+  bool shouldRepaint(_RingPainter oldDelegate) =>
+      oldDelegate.progress != progress;
 }

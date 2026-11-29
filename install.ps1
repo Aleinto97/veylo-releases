@@ -1,7 +1,8 @@
 # Veylo for Windows: install, or update to, the latest release. In PowerShell or Windows Terminal:
 #   irm https://raw.githubusercontent.com/Aleinto97/veylo-releases/main/install.ps1 | iex
 # Installs to %LOCALAPPDATA%\Programs\Veylo (no admin rights) with Start menu and desktop shortcuts,
-# and opens stremio:// and veylo:// links with Veylo (the link arrives as its first argument).
+# and opens veylo:// links (and stremio:// ones, unless another app already does) with Veylo (the
+# link arrives as its first argument).
 # The bundle starts as veylo-dx.exe, the name the DX app had, so its shortcuts and updater keep working.
 # Later versions arrive through the Update button inside Veylo.
 # Testing: $env:VEYLO_ZIP = <local zip> installs that file; $env:VEYLO_NO_LAUNCH = 1 doesn't open the app.
@@ -55,8 +56,20 @@ New-Item -ItemType Directory -Force -Path $dest | Out-Null
 Expand-Archive -Force -Path $zip -DestinationPath $dest
 Remove-Item -Force $zip
 
-# Register per-user stremio:// and veylo:// deep-link protocol handlers (no admin rights needed).
-foreach ($scheme in @('stremio', 'veylo')) {
+# Register per-user deep-link protocol handlers (no admin rights needed): veylo:// always;
+# stremio:// only when no other app (Stremio itself) handles it, or with $env:VEYLO_STREMIO_HANDLER = 1.
+$schemes = @('veylo')
+$stremioCmd = $null
+foreach ($root in @('HKCU:\Software\Classes', 'HKLM:\Software\Classes')) {
+    $key = "$root\stremio\shell\open\command"
+    if (-not $stremioCmd -and (Test-Path $key)) { $stremioCmd = (Get-ItemProperty $key).'(default)' }
+}
+if ($env:VEYLO_STREMIO_HANDLER -eq '1' -or -not $stremioCmd -or $stremioCmd -like '*veylo-dx.exe*') {
+    $schemes = @('stremio', 'veylo')
+} elseif ($env:VEYLO_STREMIO_HANDLER -ne '0') {
+    Write-Host 'stremio:// links stay with the app that already opens them (set VEYLO_STREMIO_HANDLER=1 to give them to Veylo).'
+}
+foreach ($scheme in $schemes) {
     $baseKey = "HKCU:\Software\Classes\$scheme"
     New-Item -Path "$baseKey\shell\open\command" -Force | Out-Null
     Set-ItemProperty -Path $baseKey -Name '(Default)' -Value "URL:$scheme Protocol"

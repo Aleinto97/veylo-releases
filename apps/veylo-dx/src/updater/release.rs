@@ -136,9 +136,22 @@ fn is_allowed_release_url(url: &str) -> bool {
     }
     let Some(host) = parsed.host_str() else { return false };
     let host = host.to_ascii_lowercase();
-    // Default https port only; the dot before the suffix keeps "evilgithubusercontent.com" out.
+    // Default https port only, and exactly the hosts GitHub serves release files from (the
+    // download link and its asset-CDN redirects); the API is called directly, never redirected to.
     parsed.port().is_none()
-        && (host == "github.com" || host == "api.github.com" || host.ends_with(".githubusercontent.com"))
+        && matches!(host.as_str(), "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com")
+}
+
+/// Quit right after the update helper started, so it can replace the files. Not
+/// `std::process::exit`: that runs C++ static destructors and atexit hooks while the UI engine's
+/// threads are still alive (a crash on the way out, which a crash reporter would then send).
+/// Everything worth keeping was flushed before the helper started.
+fn quit_for_update() -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // SAFETY: _exit ends the process at once; nothing runs after it.
+    unsafe { libc::_exit(0) }
 }
 
 /// Release files live on GitHub and its asset CDNs only: every redirect hop must stay on those
@@ -487,7 +500,7 @@ pub async fn install(release: Release) -> Result<Outcome> {
     crate::backend::flush_progress().await;
     crate::backend::flush_writes();
     helper.spawn().context("Couldn't start the updater")?;
-    std::process::exit(0);
+    quit_for_update();
 }
 
 /// macOS: waits for Veylo to close, stages on the same volume, swaps Veylo.app with rollback on failure, and relaunches.
@@ -527,7 +540,7 @@ pub async fn install(release: Release) -> Result<Outcome> {
     let parent = app.parent().context("Couldn't locate Veylo.app's folder")?;
     // Verify the target folder is writable before quitting so we don't fail silently after exit.
     let probe = parent.join(format!(".veylo-update-probe-{}", std::process::id()));
-    std::fs::File::create(&probe).context("Veylo doesn't have permission to update its Applications folder")?;
+    std::fs::File::create(&probe).context("Veylo doesn't have permission to update the folder Veylo.app is in")?;
     let _ = std::fs::remove_file(&probe);
     let work = update_work_dir(&release.version)?;
     let zip = work.join(ASSET.context("No update for this platform")?);
@@ -539,7 +552,7 @@ pub async fn install(release: Release) -> Result<Outcome> {
     std::process::Command::new("/bin/sh").arg(&script).arg(std::process::id().to_string()).arg(&zip).arg(&app)
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
         .spawn().context("Couldn't start the updater")?;
-    std::process::exit(0);
+    quit_for_update();
 }
 
 /// The folder holding `exe` when it is an installed release bundle (install.sh / install.ps1 unpack
@@ -613,7 +626,7 @@ pub async fn install(release: Release) -> Result<Outcome> {
     std::process::Command::new("/bin/sh").arg(&script).arg(std::process::id().to_string()).arg(&tarball).arg(&dest)
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
         .spawn().context("Couldn't start the updater")?;
-    std::process::exit(0);
+    quit_for_update();
 }
 
 /// Whether this copy can update itself, so whether the shell offers updates at all: a platform with
@@ -631,15 +644,29 @@ pub fn installed() -> bool {
     #[cfg(target_os = "windows")]
     return std::env::current_exe().ok().and_then(|exe| bundle_dir_for(&exe)).is_some();
     #[cfg(target_os = "macos")]
-    return app_bundle().is_some_and(|app| macos_installed_bundle(&app));
+    return app_bundle().is_some_and(|app| macos_installed_bundle(&app) && app.parent().is_some_and(writable_dir));
     false
 }
 
-/// install.sh puts Veylo.app in /Applications or ~/Applications; a build folder's .app isn't updated.
+/// A released Veylo.app wherever it was put (install.sh uses /Applications or ~/Applications, but
+/// people drag it anywhere, as 0.13.x allowed); a build folder's .app (Flutter's
+/// veylo_flutter.app, Xcode's Build/Products or DerivedData) isn't updated.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn macos_installed_bundle(app: &std::path::Path) -> bool {
-    app.file_name().is_some_and(|n| n == "Veylo.app")
-        && app.parent().and_then(|p| p.file_name()).is_some_and(|n| n == "Applications")
+    let in_build_output = app.ancestors().any(|a| {
+        a.file_name().is_some_and(|n| n == "DerivedData")
+            || (a.file_name().is_some_and(|n| n == "Products") && a.parent().and_then(|p| p.file_name()).is_some_and(|n| n == "Build"))
+    });
+    app.file_name().is_some_and(|n| n == "Veylo.app") && !in_build_output
+}
+
+/// Whether this user may create files in `dir` (where the update swaps Veylo.app).
+#[cfg(target_os = "macos")]
+fn writable_dir(dir: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return false };
+    // SAFETY: a valid NUL-terminated path; access only reads it.
+    unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
 }
 
 /// Fallback for unsupported targets.
@@ -668,6 +695,9 @@ mod tests {
         assert!(ok("https://github.com/Aleinto97/veylo-releases/releases/download/v1/a.zip"));
         assert!(ok("https://objects.githubusercontent.com/x"));
         assert!(ok("https://release-assets.githubusercontent.com/x"));
+        assert!(!ok("https://raw.githubusercontent.com/x"));
+        assert!(!ok("https://gist.githubusercontent.com/x"));
+        assert!(!ok("https://api.github.com/x"));
         assert!(!ok("http://github.com/x"));
         assert!(!ok("https://evilgithubusercontent.com/x"));
         assert!(!ok("https://github.com.evil.example/x"));
@@ -763,6 +793,9 @@ mod tests {
         assert!(super::macos_installed_bundle(std::path::Path::new("/Users/a/Applications/Veylo.app")));
         assert!(!super::macos_installed_bundle(std::path::Path::new("/src/build/macos/Build/Products/Release/Veylo.app")));
         assert!(!super::macos_installed_bundle(std::path::Path::new("/Applications/veylo_flutter.app")));
+        assert!(super::macos_installed_bundle(std::path::Path::new("/Users/a/Desktop/Veylo.app")));
+        assert!(super::macos_installed_bundle(std::path::Path::new("/Volumes/Apps/Media/Veylo.app")));
+        assert!(!super::macos_installed_bundle(std::path::Path::new("/Users/a/Library/Developer/Xcode/DerivedData/x/Veylo.app")));
     }
 
     #[test]

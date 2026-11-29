@@ -1797,8 +1797,8 @@ pub(super) const NO_MATCHING_TITLE: &str = "no-matching-title";
 /// What to say when no checked source worked (the Android app's wording).
 pub fn no_source_message(debrid: Option<&str>) -> &'static str {
     match debrid {
-        Some("downloading") => "Your debrid service is still downloading this file. Try again later or choose another source.",
-        Some("failed") => "Your debrid service could not provide this file. Choose another source.",
+        Some("downloading") => "This source is still preparing the file. Try again later or choose another source.",
+        Some("failed") => "This source could not provide the file. Choose another source.",
         Some("busy") => "Your sources are refusing requests for a moment (too many at once). Try again in a minute.",
         Some(BELOW_1080P) => "No source is 1080p or better, so Play didn't choose one. Pick one from the list.",
         Some(NO_MATCHING_TITLE) => "No source matched this title, so Play didn't start the wrong one. Pick one from the list.",

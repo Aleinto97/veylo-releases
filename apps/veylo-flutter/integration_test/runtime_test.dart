@@ -14,6 +14,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
@@ -24,13 +25,19 @@ import 'package:veylo_flutter/main.dart';
 import 'package:veylo_flutter/player/mpv_profile.dart';
 import 'package:veylo_flutter/screens/home_screen.dart';
 import 'package:veylo_flutter/screens/player_screen.dart';
+import 'package:veylo_flutter/screens/picks_screen.dart';
 import 'package:veylo_flutter/screens/title_screen.dart';
 import 'package:veylo_flutter/state/app_state.dart';
+import 'package:veylo_flutter/widgets/glass.dart';
+import 'package:veylo_flutter/widgets/veylo_icons.dart';
 
 const _dsn = String.fromEnvironment('SENTRY_DSN');
 const _target = String.fromEnvironment('VEYLO_TARGET', defaultValue: 'local');
 const _clipBase = String.fromEnvironment('CLIP_BASE');
-const _release = String.fromEnvironment('VEYLO_RELEASE', defaultValue: 'veylo-flutter@dev');
+const _release = String.fromEnvironment(
+  'VEYLO_RELEASE',
+  defaultValue: 'veylo-flutter@dev',
+);
 const _runId = String.fromEnvironment('RUN_ID', defaultValue: 'local');
 const _onlyScreens = bool.fromEnvironment('ONLY_SCREENS');
 
@@ -42,7 +49,10 @@ final _shotKey = GlobalKey();
 String _redact(String s) => s
     .replaceAll(RegExp(r'(?:https?|wss?)://[^\s"<>]+'), '[URL]')
     .replaceAll(RegExp(r'/(?:home|Users)/[^/\s"<>]+'), '[HOME]')
-    .replaceAll(RegExp(r'[A-Z]:\\Users\\[^\\\s"<>]+', caseSensitive: false), '[HOME]');
+    .replaceAll(
+      RegExp(r'[A-Z]:\\Users\\[^\\\s"<>]+', caseSensitive: false),
+      '[HOME]',
+    );
 
 Future<void> _initSentry() async {
   if (_dsn.isEmpty) return;
@@ -78,7 +88,11 @@ Future<bool> _step(
   Future<Map<String, Object?>?> Function(ISentrySpan tx) body, {
   Map<String, String> tags = const {},
 }) async {
-  final tx = Sentry.startTransaction('runtime.$name', 'test.step', bindToScope: true);
+  final tx = Sentry.startTransaction(
+    'runtime.$name',
+    'test.step',
+    bindToScope: true,
+  );
   tags.forEach(tx.setTag);
   final sw = Stopwatch()..start();
   final row = <String, Object?>{'step': name, ...tags};
@@ -90,31 +104,47 @@ Future<bool> _step(
   } catch (e, st) {
     row['ok'] = false;
     row['error'] = _redact(e.toString());
-    await Sentry.captureException(e, stackTrace: st, withScope: (s) async {
-      await s.setTag('step', name);
-      for (final t in tags.entries) {
-        await s.setTag(t.key, t.value);
-      }
-    });
+    await Sentry.captureException(
+      e,
+      stackTrace: st,
+      withScope: (s) async {
+        await s.setTag('step', name);
+        for (final t in tags.entries) {
+          await s.setTag(t.key, t.value);
+        }
+      },
+    );
     await tx.finish(status: const SpanStatus.internalError());
     debugPrint('RUNTIME FAIL $name: ${row['error']}');
   }
   row['ms'] = sw.elapsedMilliseconds;
   _results.add(row);
-  debugPrint('RUNTIME ${row['ok'] == true ? 'ok  ' : 'FAIL'} $name ${row['ms']}ms');
+  debugPrint(
+    'RUNTIME ${row['ok'] == true ? 'ok  ' : 'FAIL'} $name ${row['ms']}ms',
+  );
   return row['ok'] == true;
 }
 
 /// Pump real frames until [done] or [timeout] (the app does real network I/O).
-Future<void> _until(WidgetTester t, bool Function() done, Duration timeout, String what) async {
+Future<void> _until(
+  WidgetTester t,
+  bool Function() done,
+  Duration timeout,
+  String what,
+) async {
   final end = DateTime.now().add(timeout);
   while (!done()) {
-    if (DateTime.now().isAfter(end)) throw TimeoutException('timed out waiting for $what', timeout);
+    if (DateTime.now().isAfter(end)) {
+      throw TimeoutException('timed out waiting for $what', timeout);
+    }
     await t.pump(const Duration(milliseconds: 100));
   }
 }
 
-Future<void> _settle(WidgetTester t, [Duration d = const Duration(milliseconds: 1500)]) async {
+Future<void> _settle(
+  WidgetTester t, [
+  Duration d = const Duration(milliseconds: 1500),
+]) async {
   final end = DateTime.now().add(d);
   while (DateTime.now().isBefore(end)) {
     await t.pump(const Duration(milliseconds: 100));
@@ -123,7 +153,8 @@ Future<void> _settle(WidgetTester t, [Duration d = const Duration(milliseconds: 
 
 /// PNG of the app, scaled to at most 1280 px wide, kept for Sentry snapshots.
 Future<void> _shot(WidgetTester t, String name) async {
-  final boundary = _shotKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
+  final boundary =
+      _shotKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
   if (boundary == null) return;
   await t.runAsync(() async {
     final w = boundary.size.width;
@@ -131,7 +162,9 @@ Future<void> _shot(WidgetTester t, String name) async {
     final img = await boundary.toImage(pixelRatio: ratio);
     final data = await img.toByteData(format: ui.ImageByteFormat.png);
     img.dispose();
-    if (data != null) _shots['$_target/$name'] = base64Encode(data.buffer.asUint8List());
+    if (data != null) {
+      _shots['$_target/$name'] = base64Encode(data.buffer.asUint8List());
+    }
   });
 }
 
@@ -148,7 +181,9 @@ Future<bool> _frameShot(WidgetTester t, Player p, String name) async {
     if (rgba != null) varied = _isVaried(rgba.buffer.asUint8List());
     final png = await frame.toByteData(format: ui.ImageByteFormat.png);
     frame.dispose();
-    if (png != null) _shots['$_target/frames/$name'] = base64Encode(png.buffer.asUint8List());
+    if (png != null) {
+      _shots['$_target/frames/$name'] = base64Encode(png.buffer.asUint8List());
+    }
   });
   return varied;
 }
@@ -156,7 +191,9 @@ Future<bool> _frameShot(WidgetTester t, Player p, String name) async {
 bool _isVaried(Uint8List rgba) {
   final seen = <int>{};
   for (var i = 0; i < rgba.length; i += 4 * 97) {
-    seen.add((rgba[i] >> 4) << 8 | (rgba[i + 1] >> 4) << 4 | (rgba[i + 2] >> 4));
+    seen.add(
+      (rgba[i] >> 4) << 8 | (rgba[i + 1] >> 4) << 4 | (rgba[i + 2] >> 4),
+    );
     if (seen.length > 24) return true;
   }
   return false;
@@ -191,7 +228,12 @@ Future<Map<String, Object?>> _play(
   StreamSubscription<PlayerLog>? logSub;
   app.startPlaySession(session);
   try {
-    await _until(t, () => PlayerScreen.debugActivePlayer.value != null, const Duration(seconds: 10), 'player screen');
+    await _until(
+      t,
+      () => PlayerScreen.debugActivePlayer.value != null,
+      const Duration(seconds: 10),
+      'player screen',
+    );
     final p = PlayerScreen.debugActivePlayer.value!;
     logSub = p.stream.log.listen((l) {
       mpvLog.add(_redact('[${l.level}] ${l.prefix}: ${l.text.trim()}'));
@@ -204,7 +246,12 @@ Future<Map<String, Object?>> _play(
         notices.add(_redact(e));
       }
     });
-    await _until(t, () => playerError != null || (p.state.width ?? 0) > 0, openTimeout, 'first video frame');
+    await _until(
+      t,
+      () => playerError != null || (p.state.width ?? 0) > 0,
+      openTimeout,
+      'first video frame',
+    );
     if (playerError != null) throw StateError('player error: $playerError');
     final ttff = sw.elapsedMilliseconds;
     final startPos = p.state.position;
@@ -224,7 +271,8 @@ Future<Map<String, Object?>> _play(
       'channels': await _prop(p, 'audio-params/channel-count'),
       'fps_out': await _prop(p, 'estimated-vf-fps'),
       'dropped_vo': int.tryParse(await _prop(p, 'frame-drop-count')) ?? -1,
-      'dropped_dec': int.tryParse(await _prop(p, 'decoder-frame-drop-count')) ?? -1,
+      'dropped_dec':
+          int.tryParse(await _prop(p, 'decoder-frame-drop-count')) ?? -1,
       'notices': notices,
     };
     await _shot(t, 'player/$shotName');
@@ -235,13 +283,33 @@ Future<Map<String, Object?>> _play(
       varied = await _frameShot(t, p, shotName);
     }
     m['frame_varied'] = varied;
-    tx.setMeasurement('ttff', ttff, unit: DurationSentryMeasurementUnit.milliSecond);
-    tx.setMeasurement('advanced', advanced.inMilliseconds, unit: DurationSentryMeasurementUnit.milliSecond);
-    tx.setMeasurement('frames_dropped', ((m['dropped_vo'] as int).clamp(0, 1 << 30)) + ((m['dropped_dec'] as int).clamp(0, 1 << 30)));
+    tx.setMeasurement(
+      'ttff',
+      ttff,
+      unit: DurationSentryMeasurementUnit.milliSecond,
+    );
+    tx.setMeasurement(
+      'advanced',
+      advanced.inMilliseconds,
+      unit: DurationSentryMeasurementUnit.milliSecond,
+    );
+    tx.setMeasurement(
+      'frames_dropped',
+      ((m['dropped_vo'] as int).clamp(0, 1 << 30)) +
+          ((m['dropped_dec'] as int).clamp(0, 1 << 30)),
+    );
     tx.setTag('hwdec', '${m['hwdec']}'.isEmpty ? 'none' : '${m['hwdec']}');
-    if (expectW != null && m['width'] != expectW) throw StateError('decoded width ${m['width']} != $expectW');
-    if (expectH != null && m['height'] != expectH) throw StateError('decoded height ${m['height']} != $expectH');
-    if (advanced.inMilliseconds < 500) throw StateError('playback stalled (advanced ${advanced.inMilliseconds} ms in 3 s)');
+    if (expectW != null && m['width'] != expectW) {
+      throw StateError('decoded width ${m['width']} != $expectW');
+    }
+    if (expectH != null && m['height'] != expectH) {
+      throw StateError('decoded height ${m['height']} != $expectH');
+    }
+    if (advanced.inMilliseconds < 500) {
+      throw StateError(
+        'playback stalled (advanced ${advanced.inMilliseconds} ms in 3 s)',
+      );
+    }
     // Android decodes straight onto the display surface (MediaCodec): mpv's screenshot can't read
     // those frames and returns black, so there the pixel check is informational — first frame,
     // decoded size and advancing playback above still prove the video plays.
@@ -259,12 +327,19 @@ Future<Map<String, Object?>> _play(
     return m;
   } catch (e) {
     // The last mpv log lines say *why* (TLS, demuxer, decoder…): keep them with the failure.
-    throw StateError('$e${mpvLog.isEmpty ? '' : '\nmpv log:\n${mpvLog.join('\n')}'}');
+    throw StateError(
+      '$e${mpvLog.isEmpty ? '' : '\nmpv log:\n${mpvLog.join('\n')}'}',
+    );
   } finally {
     await logSub?.cancel();
     await errSub?.cancel();
     await app.closePlayer();
-    await _until(t, () => PlayerScreen.debugActivePlayer.value == null, const Duration(seconds: 10), 'player close');
+    await _until(
+      t,
+      () => PlayerScreen.debugActivePlayer.value == null,
+      const Duration(seconds: 10),
+      'player close',
+    );
     await _settle(t, const Duration(milliseconds: 600));
   }
 }
@@ -297,8 +372,10 @@ Future<List<String>> _watchShifts(
     }
     if (root.evaluate().isEmpty) {
       if (home) {
-      await Future<void>.delayed(Duration(milliseconds: _lastHomeContentMs == null ? 16 : 100));
-    }
+        await Future<void>.delayed(
+          Duration(milliseconds: _lastHomeContentMs == null ? 16 : 100),
+        );
+      }
       continue;
     }
     if (home && _lastHomeContentMs == null) {
@@ -306,9 +383,11 @@ Future<List<String>> _watchShifts(
       // hero fills the view and the lazily built shelves below it don't exist yet.
       final content = find.descendant(
         of: root.first,
-        matching: find.byWidgetPredicate((w) =>
-            w.key == const ValueKey('home.content') ||
-            w.key == const ValueKey('shift.home.hero-content')),
+        matching: find.byWidgetPredicate(
+          (w) =>
+              w.key == const ValueKey('home.content') ||
+              w.key == const ValueKey('shift.home.hero-content'),
+        ),
       );
       if (content.evaluate().any((e) {
         final ro = e.renderObject;
@@ -319,7 +398,11 @@ Future<List<String>> _watchShifts(
     }
     final keyed = find.descendant(
       of: root.first,
-      matching: find.byWidgetPredicate((w) => w.key is ValueKey<String> && (w.key! as ValueKey<String>).value.startsWith('shift.')),
+      matching: find.byWidgetPredicate(
+        (w) =>
+            w.key is ValueKey<String> &&
+            (w.key! as ValueKey<String>).value.startsWith('shift.'),
+      ),
     );
     for (final e in keyed.evaluate()) {
       final name = ((e.widget.key! as ValueKey<String>).value).substring(6);
@@ -332,7 +415,8 @@ Future<List<String>> _watchShifts(
       final tl = ro.localToGlobal(Offset.zero);
       final br = ro.localToGlobal(ro.size.bottomRight(Offset.zero));
       final r = Rect.fromPoints(tl, br);
-      if (const bool.fromEnvironment('SHIFT_TRACE') && name == 'title.actions') {
+      if (const bool.fromEnvironment('SHIFT_TRACE') &&
+          name == 'title.actions') {
         debugPrint('TRACE ${sw.elapsedMilliseconds} actions=$r');
       }
       final base = first[name];
@@ -345,14 +429,24 @@ Future<List<String>> _watchShifts(
         }
         continue;
       }
-      final dy = r.top - base.top, dx = r.left - base.left, dh = r.height - base.height, dw = r.width - base.width;
-      if ((dy.abs() > 1.5 || dx.abs() > 1.5 || dh.abs() > 1.5 || dw.abs() > 1.5) && !shifts.containsKey(name)) {
-        shifts[name] = '$name moved dy=${dy.round()} dx=${dx.round()} dh=${dh.round()} dw=${dw.round()} at ${sw.elapsedMilliseconds} ms '
+      final dy = r.top - base.top,
+          dx = r.left - base.left,
+          dh = r.height - base.height,
+          dw = r.width - base.width;
+      if ((dy.abs() > 1.5 ||
+              dx.abs() > 1.5 ||
+              dh.abs() > 1.5 ||
+              dw.abs() > 1.5) &&
+          !shifts.containsKey(name)) {
+        shifts[name] =
+            '$name moved dy=${dy.round()} dx=${dx.round()} dh=${dh.round()} dw=${dw.round()} at ${sw.elapsedMilliseconds} ms '
             '(appeared at ${firstAt[name]} ms)';
       }
     }
     if (home) {
-      await Future<void>.delayed(Duration(milliseconds: _lastHomeContentMs == null ? 16 : 100));
+      await Future<void>.delayed(
+        Duration(milliseconds: _lastHomeContentMs == null ? 16 : 100),
+      );
     }
   }
   return shifts.values.toList();
@@ -388,49 +482,87 @@ void main() {
     final previousOnError = FlutterError.onError;
     // Collect framework errors (overflows, build exceptions) per step instead of aborting the run.
     FlutterError.onError = (d) {
-      if (d.library == 'image resource service') return; // dead poster URLs are expected
+      if (d.library == 'image resource service') {
+        return; // dead poster URLs are expected
+      }
       final text = _redact(d.exceptionAsString());
       frameworkErrors.add(text);
-      unawaited(Sentry.captureException(d.exception, stackTrace: d.stack, withScope: (s) async {
-        await s.setTag('kind', 'flutter-error');
-        await s.setTag('library', d.library ?? 'framework');
-      }));
+      unawaited(
+        Sentry.captureException(
+          d.exception,
+          stackTrace: d.stack,
+          withScope: (s) async {
+            await s.setTag('kind', 'flutter-error');
+            await s.setTag('library', d.library ?? 'framework');
+          },
+        ),
+      );
     };
 
     MediaKit.ensureInitialized();
-    Future<void> watchHome(String pass, Duration window, Future<void> Function() enter) async {
+    Future<void> watchHome(
+      String pass,
+      Duration window,
+      Future<void> Function() enter,
+    ) async {
       await _step('shift.home-$pass', (tx) async {
         final before = frameworkErrors.length;
         final clock = Stopwatch()..start();
         await enter();
-        final shifts = await _watchShifts(t, find.byType(HomeScreen), window, clock: clock, home: true);
+        final shifts = await _watchShifts(
+          t,
+          find.byType(HomeScreen),
+          window,
+          clock: clock,
+          home: true,
+        );
         final reveal = _lastHomeContentMs;
         tx.setMeasurement('layout_shifts', shifts.length);
         if (reveal != null) {
-          tx.setMeasurement('home_reveal', reveal, unit: DurationSentryMeasurementUnit.milliSecond);
+          tx.setMeasurement(
+            'home_reveal',
+            reveal,
+            unit: DurationSentryMeasurementUnit.milliSecond,
+          );
         }
         await _shot(t, 'home-$pass');
-        if (shifts.isNotEmpty) throw StateError('layout shifts: ${shifts.join(' | ')}');
+        if (shifts.isNotEmpty) {
+          throw StateError('layout shifts: ${shifts.join(' | ')}');
+        }
         if (frameworkErrors.length > before) {
-          throw StateError('framework errors: ${frameworkErrors.sublist(before).take(3).join(' | ')}');
+          throw StateError(
+            'framework errors: ${frameworkErrors.sublist(before).take(3).join(' | ')}',
+          );
         }
         if (reveal == null) {
           // Say what Home had, so a failure in CI explains itself in Sentry.
           var state = 'app state not found';
           final scope = find.byType(AppStateScope);
           if (scope.evaluate().isNotEmpty) {
-            final inside = find.descendant(of: scope, matching: find.byWidgetPredicate((_) => true));
+            final inside = find.descendant(
+              of: scope,
+              matching: find.byWidgetPredicate((_) => true),
+            );
             final a = AppStateScope.read(t.element(inside.first));
-            final loaded = a.homeRows.where((r) => a.shelfNotifier(r.key).value?.isNotEmpty == true).length;
-            final failed = a.homeRows.where((r) => a.shelfErrorNotifier(r.key).value != null).length;
-            state = 'initialized=${a.initialized} loading=${a.homeLoading} rows=${a.homeRows.length} '
+            final loaded = a.homeRows
+                .where((r) => a.shelfNotifier(r.key).value?.isNotEmpty == true)
+                .length;
+            final failed = a.homeRows
+                .where((r) => a.shelfErrorNotifier(r.key).value != null)
+                .length;
+            state =
+                'initialized=${a.initialized} loading=${a.homeLoading} rows=${a.homeRows.length} '
                 'shelves_loaded=$loaded shelves_failed=$failed tonight=${a.tonightPicks.length} '
                 'error=${a.homeError == null ? 'none' : _redact(a.homeError!)} '
                 'view=${t.view.physicalSize}/${t.view.devicePixelRatio}';
           }
           throw StateError('Home showed no content during the watch ($state)');
         }
-        return {'shifts': 0, 'home_reveal_ms': reveal, 'home_hero_reveal_ms': _lastRevealMs};
+        return {
+          'shifts': 0,
+          'home_reveal_ms': reveal,
+          'home_hero_reveal_ms': _lastRevealMs,
+        };
       });
     }
 
@@ -443,16 +575,30 @@ void main() {
       addTearDown(t.view.resetDevicePixelRatio);
     }
     await watchHome('cold', const Duration(seconds: 8), () async {
-      await t.pumpWidget(RepaintBoundary(key: _shotKey, child: const VeyloApp()));
+      await t.pumpWidget(
+        RepaintBoundary(key: _shotKey, child: const VeyloApp()),
+      );
     });
     late AppState app;
 
     await _step('boot', (tx) async {
-      final inside = find.descendant(of: find.byType(AppStateScope), matching: find.byWidgetPredicate((_) => true));
+      final inside = find.descendant(
+        of: find.byType(AppStateScope),
+        matching: find.byWidgetPredicate((_) => true),
+      );
       app = AppStateScope.read(t.element(inside.first));
-      await _until(t, () => app.initialized || app.initError != null, const Duration(seconds: 60), 'backend init');
-      if (app.initError != null) throw StateError('init failed: ${app.initError}');
-      final f = await VeyloBridge.instance.call('force_reports', {'target': _target});
+      await _until(
+        t,
+        () => app.initialized || app.initError != null,
+        const Duration(seconds: 60),
+        'backend init',
+      );
+      if (app.initError != null) {
+        throw StateError('init failed: ${app.initError}');
+      }
+      final f = await VeyloBridge.instance.call('force_reports', {
+        'target': _target,
+      });
       return {'version': app.version, 'rust_sentry': f['available']};
     });
     if (!app.initialized) {
@@ -478,49 +624,114 @@ void main() {
       final bridge = VeyloBridge.instance;
       final before = bridge.previewCalls;
       await app.openDeepLink('junk');
-      if (app.deepLinkUrl != null) throw StateError('a non-add-on link opened the dialog');
-      await app.openDeepLink('stremio://deeplink-test.invalid/secret-path/manifest.json');
-      await _until(t, () => find.byKey(const ValueKey('deep-link-modal')).evaluate().isNotEmpty,
-          const Duration(seconds: 10), 'deep link dialog');
+      if (app.deepLinkUrl != null) {
+        throw StateError('a non-add-on link opened the dialog');
+      }
+      await app.openDeepLink(
+        'stremio://deeplink-test.invalid/secret-path/manifest.json',
+      );
+      await _until(
+        t,
+        () =>
+            find.byKey(const ValueKey('deep-link-modal')).evaluate().isNotEmpty,
+        const Duration(seconds: 10),
+        'deep link dialog',
+      );
       await _settle(t, const Duration(milliseconds: 600));
-      if (find.text('Install add-on?').evaluate().isEmpty) throw StateError('dialog title missing');
-      if (find.textContaining('deeplink-test.invalid').evaluate().isEmpty) throw StateError('host not shown');
-      if (find.text('Inspect add-on').evaluate().isEmpty) throw StateError('Inspect button missing');
-      if (find.textContaining('secret-path').evaluate().isNotEmpty) throw StateError('dialog shows the link path');
-      if (bridge.previewCalls != before) throw StateError('the link was fetched before Inspect');
+      if (find.text('Install add-on?').evaluate().isEmpty) {
+        throw StateError('dialog title missing');
+      }
+      if (find.textContaining('deeplink-test.invalid').evaluate().isEmpty) {
+        throw StateError('host not shown');
+      }
+      if (find.text('Inspect add-on').evaluate().isEmpty) {
+        throw StateError('Inspect button missing');
+      }
+      if (find.textContaining('secret-path').evaluate().isNotEmpty) {
+        throw StateError('dialog shows the link path');
+      }
+      if (bridge.previewCalls != before) {
+        throw StateError('the link was fetched before Inspect');
+      }
       await _shot(t, 'deeplink-dialog');
       app.closeDeepLink();
       await _settle(t, const Duration(milliseconds: 400));
-      if (find.byKey(const ValueKey('deep-link-modal')).evaluate().isNotEmpty) throw StateError('dialog did not close');
+      if (find.byKey(const ValueKey('deep-link-modal')).evaluate().isNotEmpty) {
+        throw StateError('dialog did not close');
+      }
       return null;
     });
 
-    Future<void> screen(String name, Future<void> Function() go, {Duration settle = const Duration(seconds: 3)}) =>
-        _step('screen.$name', (tx) async {
-          final before = frameworkErrors.length;
-          await go();
-          await _settle(t, settle);
-          await _shot(t, name);
-          if (frameworkErrors.length > before) {
-            throw StateError('framework errors: ${frameworkErrors.sublist(before).take(3).join(' | ')}');
-          }
-          return null;
-        });
+    Future<void> screen(
+      String name,
+      Future<void> Function() go, {
+      Duration settle = const Duration(seconds: 3),
+    }) => _step('screen.$name', (tx) async {
+      final before = frameworkErrors.length;
+      await go();
+      await _settle(t, settle);
+      await _shot(t, name);
+      if (frameworkErrors.length > before) {
+        throw StateError(
+          'framework errors: ${frameworkErrors.sublist(before).take(3).join(' | ')}',
+        );
+      }
+      return null;
+    });
 
     await screen('home', () async {
-      await _until(t, () => app.homeRows.isNotEmpty, const Duration(seconds: 45), 'home rows');
+      await _until(
+        t,
+        () => app.homeRows.isNotEmpty,
+        const Duration(seconds: 45),
+        'home rows',
+      );
     }, settle: const Duration(seconds: 5));
 
     app.setTab(VeyloTab.library);
     await _settle(t, const Duration(milliseconds: 600));
-    await watchHome('warm', const Duration(seconds: 6), () async => app.setTab(VeyloTab.home));
+    await watchHome(
+      'warm',
+      const Duration(seconds: 6),
+      () async => app.setTab(VeyloTab.home),
+    );
+
+    await _step('navigation.home-directional-focus', (tx) async {
+      final homeTabIcon = find.descendant(
+        of: find.byKey(const ValueKey('dock-tab-home')),
+        matching: find.byType(VeyloIcon),
+      );
+      Focus.of(t.element(homeTabIcon)).requestFocus();
+      await t.pump();
+      bool onHomeContent() {
+        final focused = FocusManager.instance.primaryFocus?.context;
+        final poster = focused?.findAncestorWidgetOfExactType<PosterCard>();
+        final play = focused?.findAncestorWidgetOfExactType<VeyloPill>();
+        return focused?.findAncestorWidgetOfExactType<HomeScreen>() != null &&
+            (poster != null || play?.key == const ValueKey('home-hero-play'));
+      }
+
+      for (var step = 0; step < 8 && !onHomeContent(); step++) {
+        await t.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await _settle(t, const Duration(milliseconds: 220));
+      }
+      expect(onHomeContent(), isTrue);
+      return null;
+    });
 
     // Picks AI on this platform: a vibe (plot) search only works with the on-device model loaded.
     await _step('ai.vibe-search', (tx) async {
-      final res = await t.runAsync(() => VeyloBridge.instance.search('a crew of thieves plans an elaborate heist', vibe: true));
+      final res = await t.runAsync(
+        () => VeyloBridge.instance.search(
+          'a crew of thieves plans an elaborate heist',
+          vibe: true,
+        ),
+      );
       final items = (res?['items'] as List<dynamic>? ?? []);
       tx.setMeasurement('vibe_results', items.length);
-      if (items.isEmpty) throw StateError('vibe search returned nothing (Picks AI not loaded?)');
+      if (items.isEmpty) {
+        throw StateError('vibe search returned nothing (Picks AI not loaded?)');
+      }
       return {'vibe_results': items.length};
     });
 
@@ -530,7 +741,10 @@ void main() {
       app.openSearch(query: 'The Matrix');
       final res = await VeyloBridge.instance.search('The Matrix');
       movie = _firstOf(res, 'movie');
-      series = _firstOf(await VeyloBridge.instance.search('Breaking Bad'), 'series');
+      series = _firstOf(
+        await VeyloBridge.instance.search('Breaking Bad'),
+        'series',
+      );
       if (movie == null) throw StateError('search found no film');
     }, settle: const Duration(seconds: 5));
 
@@ -543,20 +757,72 @@ void main() {
           app.closeTitle();
           await _settle(t, const Duration(milliseconds: 600));
           app.openTitle(m);
-          final shifts = await _watchShifts(t, find.byType(TitleScreen), const Duration(seconds: 7));
+          final shifts = await _watchShifts(
+            t,
+            find.byType(TitleScreen),
+            const Duration(seconds: 7),
+          );
           tx.setMeasurement('layout_shifts', shifts.length);
           if (_lastRevealMs != null) {
-            tx.setMeasurement('reveal', _lastRevealMs!, unit: DurationSentryMeasurementUnit.milliSecond);
+            tx.setMeasurement(
+              'reveal',
+              _lastRevealMs!,
+              unit: DurationSentryMeasurementUnit.milliSecond,
+            );
           }
           await _shot(t, '$name-$pass');
-          if (shifts.isNotEmpty) throw StateError('layout shifts: ${shifts.join(' | ')}');
+          if (shifts.isNotEmpty) {
+            throw StateError('layout shifts: ${shifts.join(' | ')}');
+          }
           return {'shifts': 0, 'reveal_ms': _lastRevealMs};
         });
       }
     }
+
     if (movie != null) await titlePage('title-movie', movie!);
     if (series != null) await titlePage('title-series', series!);
-    for (final tab in [VeyloTab.picks, VeyloTab.library, VeyloTab.settings, VeyloTab.home]) {
+    if (movie != null) {
+      await _step('navigation.back-from-title', (tx) async {
+        app.closeSearch();
+        app.setTab(VeyloTab.home);
+        app.openTitle(movie!);
+        await _settle(t, const Duration(milliseconds: 350));
+        expect(find.byType(TitleScreen), findsOneWidget);
+        expect(await t.binding.handlePopRoute(), isTrue);
+        await _settle(t, const Duration(milliseconds: 350));
+        expect(app.openedTitle, isNull);
+        expect(app.tab, VeyloTab.home);
+        expect(find.byType(VeyloApp), findsOneWidget);
+        expect(find.byType(HomeScreen), findsOneWidget);
+        return null;
+      });
+    }
+
+    await _step('screen.picks-390x844-no-overflow', (tx) async {
+      final size = t.view.physicalSize;
+      final ratio = t.view.devicePixelRatio;
+      final errorsBefore = frameworkErrors.length;
+      try {
+        t.view.devicePixelRatio = 1;
+        t.view.physicalSize = const Size(390, 844);
+        app.setTab(VeyloTab.picks);
+        await _settle(t, const Duration(seconds: 4));
+        expect(find.byType(PicksScreen), findsOneWidget);
+        expect(frameworkErrors.skip(errorsBefore), isEmpty);
+      } finally {
+        t.view.physicalSize = size;
+        t.view.devicePixelRatio = ratio;
+        app.setTab(VeyloTab.home);
+        await _settle(t);
+      }
+      return null;
+    });
+    for (final tab in [
+      VeyloTab.picks,
+      VeyloTab.library,
+      VeyloTab.settings,
+      VeyloTab.home,
+    ]) {
       await screen('tab-${tab.name}', () async {
         app.closeTitle();
         app.setTab(tab);
@@ -570,7 +836,12 @@ void main() {
       addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
       addTearDown(t.view.resetViewPadding);
       final viewPadding = t.view.viewPadding;
-      expect([viewPadding.left, viewPadding.top, viewPadding.right, viewPadding.bottom], everyElement(0));
+      expect([
+        viewPadding.left,
+        viewPadding.top,
+        viewPadding.right,
+        viewPadding.bottom,
+      ], everyElement(0));
       app.lastPlayedNotifier.value = SeenItem(
         media: MediaItem.fromJson(const {
           'id': 'dock-test',
@@ -586,6 +857,7 @@ void main() {
         for (final (width, scale) in const [
           (320, 1.0),
           (390, 1.0),
+          (390, 1.3),
           (560, 1.0),
           (608, 1.0),
           (760, 1.0),
@@ -603,7 +875,8 @@ void main() {
             t.platformDispatcher.textScaleFactorTestValue = scale;
             await _settle(t, const Duration(milliseconds: 350));
 
-            Finder tab(VeyloTab tab) => find.byKey(ValueKey('dock-tab-${tab.name}'));
+            Finder tab(VeyloTab tab) =>
+                find.byKey(ValueKey('dock-tab-${tab.name}'));
             List<Rect> controls() => [
               for (final id in ['last-played', 'shortcuts', 'search'])
                 t.getRect(find.byKey(ValueKey('topbar-$id'))),
@@ -624,13 +897,21 @@ void main() {
             checkGeometry(trailing);
             if (width >= 560) {
               final active = tab(VeyloTab.home);
-              final label = find.descendant(of: active, matching: find.text('Home'));
+              final label = find.descendant(
+                of: active,
+                matching: find.text('Home'),
+              );
               expect(label, findsOneWidget);
-              expect(t.getRect(label).right, lessThanOrEqualTo(t.getRect(active).right));
+              expect(
+                t.getRect(label).right,
+                lessThanOrEqualTo(t.getRect(active).right),
+              );
             }
             await _shot(t, name);
 
-            final mouse = await t.createGesture(kind: ui.PointerDeviceKind.mouse);
+            final mouse = await t.createGesture(
+              kind: ui.PointerDeviceKind.mouse,
+            );
             await mouse.addPointer(location: const Offset(2, 2));
             try {
               await mouse.moveTo(t.getCenter(tab(VeyloTab.picks)));
@@ -643,13 +924,20 @@ void main() {
               await mouse.removePointer();
             }
             if (frameworkErrors.length > before) {
-              throw StateError('framework errors: ${frameworkErrors.sublist(before).take(3).join(' | ')}');
+              throw StateError(
+                'framework errors: ${frameworkErrors.sublist(before).take(3).join(' | ')}',
+              );
             }
             return null;
           });
         }
         await screen('dock-608-insets', () async {
-          const insets = FakeViewPadding(top: 32, left: 24, right: 18, bottom: 24);
+          const insets = FakeViewPadding(
+            top: 32,
+            left: 24,
+            right: 18,
+            bottom: 24,
+          );
           t.view.physicalSize = const Size(608, 800);
           t.view.viewPadding = insets;
           t.platformDispatcher.textScaleFactorTestValue = 1.3;
@@ -664,8 +952,12 @@ void main() {
           expect(t.getRect(search).right, lessThan(608 - insets.right));
 
           final strategy = FocusManager.instance.highlightStrategy;
-          FocusManager.instance.highlightStrategy = FocusHighlightStrategy.alwaysTraditional;
-          final button = find.descendant(of: settings, matching: find.byType(GestureDetector));
+          FocusManager.instance.highlightStrategy =
+              FocusHighlightStrategy.alwaysTraditional;
+          final button = find.descendant(
+            of: settings,
+            matching: find.byType(GestureDetector),
+          );
           final focus = Focus.of(t.element(button));
           try {
             focus.requestFocus();
@@ -691,7 +983,12 @@ void main() {
     if (!Platform.isAndroid) {
       final original = t.view.physicalSize;
       final originalRatio = t.view.devicePixelRatio;
-      for (final s in const [Size(1024, 640), Size(1280, 720), Size(1920, 1080), Size(2560, 1440)]) {
+      for (final s in const [
+        Size(1024, 640),
+        Size(1280, 720),
+        Size(1920, 1080),
+        Size(2560, 1440),
+      ]) {
         final label = '${s.width.toInt()}x${s.height.toInt()}';
         await screen('size-$label-home', () async {
           t.view.devicePixelRatio = 1.0;
@@ -699,7 +996,11 @@ void main() {
           app.setTab(VeyloTab.home);
         });
         if (movie != null) {
-          await screen('size-$label-title', () async => app.openTitle(movie!), settle: const Duration(seconds: 4));
+          await screen(
+            'size-$label-title',
+            () async => app.openTitle(movie!),
+            settle: const Duration(seconds: 4),
+          );
           app.closeTitle();
         }
       }
@@ -715,9 +1016,21 @@ void main() {
 
     // Real streaming: the app's demo stream over the internet.
     if (app.demoStream.isNotEmpty && !_onlyScreens) {
-      await _step('player.demo-stream', (tx) => _play(t, app, tx,
-          PlaySession(title: 'Runtime test', subtitle: 'Demo stream', url: app.demoStream),
-          shotName: 'demo-stream', openTimeout: const Duration(seconds: 45)));
+      await _step(
+        'player.demo-stream',
+        (tx) => _play(
+          t,
+          app,
+          tx,
+          PlaySession(
+            title: 'Runtime test',
+            subtitle: 'Demo stream',
+            url: app.demoStream,
+          ),
+          shotName: 'demo-stream',
+          openTimeout: const Duration(seconds: 45),
+        ),
+      );
     }
 
     // Codec × size matrix over HTTP from the runner (like a real stream).
@@ -727,29 +1040,48 @@ void main() {
         manifest = await t.runAsync(() async {
           final client = HttpClient();
           try {
-            final req = await client.getUrl(Uri.parse('$_clipBase/manifest.json'));
+            final req = await client.getUrl(
+              Uri.parse('$_clipBase/manifest.json'),
+            );
             final resp = await req.close();
-            return jsonDecode(await resp.transform(utf8.decoder).join()) as Map<String, dynamic>;
+            return jsonDecode(await resp.transform(utf8.decoder).join())
+                as Map<String, dynamic>;
           } finally {
             client.close();
           }
         });
         if (manifest == null) throw StateError('clip manifest unavailable');
-        return {'clips': (manifest!['clips'] as List).length, 'skipped': manifest!['skipped']};
+        return {
+          'clips': (manifest!['clips'] as List).length,
+          'skipped': manifest!['skipped'],
+        };
       });
-      for (final c in (manifest?['clips'] as List<dynamic>? ?? []).cast<Map<String, dynamic>>()) {
+      for (final c
+          in (manifest?['clips'] as List<dynamic>? ?? [])
+              .cast<Map<String, dynamic>>()) {
         final name = c['name'] as String;
-        await _step('clip.$name', (tx) => _play(t, app, tx,
-            PlaySession(title: name, subtitle: 'Runtime matrix', url: '$_clipBase/${c['file']}'),
+        await _step(
+          'clip.$name',
+          (tx) => _play(
+            t,
+            app,
+            tx,
+            PlaySession(
+              title: name,
+              subtitle: 'Runtime matrix',
+              url: '$_clipBase/${c['file']}',
+            ),
             shotName: name,
             expectW: (c['width'] as num).toInt(),
-            expectH: (c['height'] as num).toInt()),
+            expectH: (c['height'] as num).toInt(),
+          ),
           tags: {
             'vcodec': '${c['vcodec']}',
             'acodec': '${c['acodec']}',
             'resolution': '${c['width']}x${c['height']}',
             if (c['hdr'] != null) 'hdr': '${c['hdr']}',
-          });
+          },
+        );
       }
     }
 
@@ -764,6 +1096,10 @@ void main() {
       await VeyloBridge.instance.flushReports();
       await Sentry.close();
     });
-    expect(failed, isEmpty, reason: failed.map((r) => '${r['step']}: ${r['error']}').join('\n'));
+    expect(
+      failed,
+      isEmpty,
+      reason: failed.map((r) => '${r['step']}: ${r['error']}').join('\n'),
+    );
   }, timeout: const Timeout(Duration(minutes: 25)));
 }

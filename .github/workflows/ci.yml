@@ -24,11 +24,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --all --check
       - run: cargo test --workspace --locked -- --test-threads=2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -37,6 +38,15 @@ jobs:
           sh -n install.sh
           bash -n tools/release.sh tools/build-linux.sh tools/build-macos.sh tools/ci/launch-check.sh apps/veylo-dx/android/fetch-mpv.sh install.sh
           python3 -m unittest discover -s tools/picks-ai -p 'test_*.py' -v
+      - name: Licence files every release carries are complete and current
+        run: |
+          bash -n tools/licenses/rust-notices.sh
+          for f in LICENSE PRIVACY.md THIRD_PARTY_LICENSES.md; do
+            cmp "$f" "apps/veylo-flutter/assets/licenses/$f" || { echo "::error::apps/veylo-flutter/assets/licenses/$f differs from $f: copy it over"; exit 1; }
+          done
+          while IFS= read -r f; do
+            [ -z "$f" ] || [ -s "apps/veylo-flutter/assets/licenses/$f" ] || { echo "::error::assets/licenses/INDEX.txt names a missing $f"; exit 1; }
+          done < apps/veylo-flutter/assets/licenses/INDEX.txt
 
   android:
     runs-on: ubuntu-24.04
@@ -45,20 +55,21 @@ jobs:
       run:
         working-directory: apps/veylo-dx
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
+          toolchain: stable
           components: clippy
           targets: aarch64-linux-android,armv7-linux-androideabi
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: apps/veylo-dx -> target
           shared-key: ci-android
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: apps/veylo-dx/picks-ai/downloads
           key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: apps/veylo-dx/android/mpv
           key: android-mpv-${{ hashFiles('apps/veylo-dx/android/fetch-mpv.sh') }}
@@ -90,17 +101,18 @@ jobs:
       run:
         working-directory: apps/veylo-dx
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
+          toolchain: stable
           components: clippy
       - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev libayatana-appindicator3-dev libmpv-dev xvfb x11-utils imagemagick
         working-directory: .
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: apps/veylo-dx -> target
       # Inference assets are pinned in pins.json; fetch.py verifies their SHA-256 checksums.
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: apps/veylo-dx/picks-ai/downloads
           key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
@@ -124,7 +136,7 @@ jobs:
       - name: Picture test, colour bars on screen
         continue-on-error: true
         run: xvfb-run -a -s "-screen 0 1440x900x24" ../../tools/ci/launch-check.sh target/debug/veylo-dx ../../screenshots/linux-bars.png 60 --bars
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: screenshots-linux
@@ -139,18 +151,19 @@ jobs:
         shell: pwsh
         working-directory: apps/veylo-dx
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: apps/veylo-dx -> target
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: apps/veylo-dx/picks-ai/downloads
           key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: apps/veylo-dx/windows/mpv
           key: windows-mpv-${{ hashFiles('apps/veylo-dx/windows/fetch-mpv.ps1') }}
@@ -194,13 +207,13 @@ jobs:
         continue-on-error: true
         working-directory: .
         run: ./tools/ci/launch-check.ps1 -Exe (Join-Path $env:LOCALAPPDATA 'Programs\Veylo\veylo-dx.exe') -Shot screenshots/windows-player.png -Seconds 30 -Demo
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: screenshots-windows
           path: screenshots/
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: veylo-windows-x64
           path: dist/veylo-windows-x64.zip
@@ -216,15 +229,16 @@ jobs:
       run:
         working-directory: apps/veylo-dx
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
+          toolchain: stable
           components: clippy
       - run: brew install mpv dylibbundler
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: apps/veylo-dx -> target
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: apps/veylo-dx/picks-ai/downloads
           key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
@@ -266,13 +280,13 @@ jobs:
         run: |
           mkdir -p screenshots
           for f in ~/Library/Logs/DiagnosticReports/veylo*; do [ -f "$f" ] && cp "$f" screenshots/ && head -c 12000 "$f"; done || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: screenshots-macos
           path: screenshots/
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: veylo-macos-arm64
           path: dist/veylo-macos-arm64.zip

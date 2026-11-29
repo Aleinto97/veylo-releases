@@ -1,65 +1,131 @@
 # Veylo Privacy Policy
 
-Last updated: 2026-11-25
+Last updated: 2026-11-29 (applies to Veylo 0.14.0 and later)
 
-Veylo is designed to be local-first and privacy-respecting. You can use Veylo
-without creating an account.
+Veylo is a local-first media app for Android, Android TV, Windows, macOS and Linux. You can use it
+without an account, and nothing is sent to the Veylo maintainer unless you turn on diagnostics or
+sign in to sync.
 
-## 1. Data Stored Locally on Your Device
+## 1. Who is responsible
 
-Veylo stores your library, watch progress, preferences, search history, learned
-Picks taste weights, and user-installed add-on URLs locally in your app data
-folder (`0700` directory / `0600` files on Unix; user-restricted ACLs on Windows).
+The controller for the data described in sections 3 and 4 (your optional account, synced data and
+opt-in diagnostics) is **the Veylo maintainer**, reachable through GitHub issues at
+https://github.com/Aleinto97/veylo-releases/issues (for anything you'd rather not post publicly,
+open an issue asking for a private contact and you will get one). Veylo has no representative in
+the EU/UK and no data protection officer.
 
-- **On-device AI Picks**: Recommendations run locally on your CPU via ONNX
-  Runtime. Your viewing history and taste profile are never sent to any AI cloud.
-- **Credentials & add-on links**: Masked in the UI, never printed in logs or
-  errors, and automatically stripped from diagnostics.
+The services in section 5 are contacted directly by your device. Each of them is responsible for
+what it does with your request under its own privacy policy; the Veylo maintainer receives none of
+it.
 
-## 2. Optional Account & End-to-End Encrypted Cloud Sync
+## 2. Data that stays on your device
 
-If you choose to sign in (Email/Password, Google Sign-In, or QR device linking)
-using Firebase Authentication & Firestore:
+Your library, watch progress and history, likes, search history, settings, Picks taste profile
+and installed add-on links are stored only in Veylo's app data folder (on Unix with owner-only
+permissions; user-only ACLs on Windows). Picks recommendations are computed on your device by a
+small bundled AI model (ONNX Runtime); your history and taste are never sent anywhere for them.
+Add-on links and credentials are masked in the interface and removed from logs and diagnostics.
 
-- **Zero-Knowledge Encryption (E2EE)**: Your synced watch history, episode
-  progress, saved titles, likes, preferences, and add-on URLs are
-  encrypted on your device with AES-256-GCM using a randomly generated 256-bit
-  Sync Key that never leaves your devices in plaintext. Neither Firebase nor the
-  project operator can decrypt your synced library, keys, or add-ons.
-- **QR Device Linking**: Transfers your session and Sync Key directly between
-  devices using a single-use random 256-bit ephemeral AES-256-GCM key embedded
-  in the QR code; the temporary Firestore link document is deleted immediately
-  after pickup.
-- **Account & Data Deletion**: You can export your watch history to JSON or
-  permanently delete your account and all cloud-synced documents at any time
-  under **Settings → Account → Delete account**.
+**Retention:** until you delete them (Settings, or by removing Veylo's data folder; uninstalling
+the Android app removes it).
 
-## 3. Diagnostics & Crash Reporting (Strictly Opt-In)
+## 3. Optional account and encrypted sync
 
-- Automatic issue and crash reporting is **OFF by default**.
-- If you explicitly turn it on in Settings, or submit a manual bug report, Veylo
-  sends only generic OS/architecture tags (never computer hostnames or device
-  serials), app version, display HDR capability, and redacted logs with URLs,
-  API keys, tokens, emails, and user home paths stripped.
+If you sign in (email and password, Google Sign-In, or by scanning a QR code from a signed-in
+device), Veylo uses **Google Firebase Authentication and Cloud Firestore** (Google LLC / Google
+Ireland Ltd.):
 
-## 4. Third-Party Services & User-Installed Add-ons
+- **Account data** Firebase holds in readable form: your email address, a user id, sign-in
+  timestamps, and the provider you used (with Google Sign-In, the Google account's id, name and
+  email that Google shares). **Google Sign-In** on Android goes through Google Play services
+  (Credential Manager); QR linking on Android uses the **Google Play services code scanner**, which
+  processes the camera image on the device.
+- **Synced data** (history, progress, saved titles, likes, preferences, add-on links) is encrypted
+  on your device with AES-256-GCM under a random 256-bit sync key before upload. The key never
+  leaves your devices unencrypted (QR linking hands it over encrypted with a one-time key in the
+  QR code; the temporary link document is deleted once picked up), so neither Google nor the
+  Veylo maintainer can read your synced library.
+- **Legal basis:** performance of the service you asked for (Art. 6(1)(b) GDPR).
+- **Transfers:** Google may process this data in the United States and elsewhere, under the EU-US
+  Data Privacy Framework and Google's Standard Contractual Clauses.
+- **Retention:** until you delete your account under **Settings → Account → Delete account**, which
+  deletes the account and every synced document. You can export your history to JSON first.
 
-Veylo connects directly from your device to:
-- **Metadata & artwork providers** you enable (Cinemeta, BetterPosters, TVmaze,
-  Wikidata/Wikimedia/Wikipedia, AniList, ElfHosted, JustWatch (title name only,
-  for backdrop images), OpenSubtitles / IntroDB / AniSkip during playback).
-- **User-installed add-ons**: Veylo ships with no third-party streaming add-ons.
-  Any add-on URL you install is contacted directly by your device according to
-  that add-on's own privacy policy. By default, Veylo does **not** prefetch
-  streams while browsing titles; stream add-ons are queried only when you press
-  Play (unless you enable browsing prefetch in Settings).
-- **Update checks**: Desktop/Android builds check the public GitHub Releases API
-  for newer versions and require verified SHA-256 checksums before installing.
+## 4. Optional diagnostics (off by default)
 
-## 5. Your Rights (GDPR / CCPA)
+Crash and error reporting is **off** until you turn on **Opt-in diagnostics** in Settings (or send a
+report yourself). While it is on, Veylo sends to **Sentry** (Functional Software, Inc., USA):
 
-You have full control over your data:
-- **Access & Portability**: Export your library and add-on bundle from Settings.
-- **Deletion**: Delete local data by removing Veylo's data folder; delete all
-  cloud data anytime via **Settings → Account → Delete account**.
-- **Consent**: Telemetry and cloud sync are strictly optional and off by default.
+- crash reports and errors (stack traces, the name of the failing operation, the app version, OS
+  name and version, CPU architecture, display/HDR capability), with web addresses, add-on links,
+  API keys, tokens, email addresses and home-folder paths removed first;
+- short log lines about failed or slow operations, redacted the same way;
+- performance timings of about 10% of the app's internal operations (operation name, duration and
+  outcome; no content).
+
+No account id, device name, computer name or serial number is sent. Sentry sees the IP address
+your device connects from, as any server does.
+
+- **Legal basis:** your consent (Art. 6(1)(a) GDPR), which you withdraw by turning the setting off;
+  reports queued at that moment are dropped.
+- **Transfers:** Sentry processes data in the United States, under the EU-US Data Privacy
+  Framework and Standard Contractual Clauses.
+- **Retention:** Sentry keeps reports for up to 90 days.
+
+## 5. Services your device contacts directly
+
+To show and play what you browse, Veylo's own code connects from your device to the services
+below. They receive your IP address, the request (usually a film or series id, a title name or an
+image address) and a generic app user agent; never your account, history or settings.
+
+- **Catalog and metadata add-ons:** Cinemeta (`v3-cinemeta.strem.io`) and Kitsu
+  (`anime-kitsu.strem.fun`), installed by default; ElfHosted's TMDB add-on (`tmdb.elfhosted.com`);
+  any add-on you install yourself.
+- **Artwork and details:** BetterPosters (`btttr.cc`, unless you turn it off in Settings), TMDB's
+  image server (`image.tmdb.org`), Metahub (`images.metahub.space`), TheTVDB artwork
+  (`artworks.thetvdb.com`), TVmaze (`api.tvmaze.com`, `static.tvmaze.com`), Wikidata and Wikimedia
+  Commons (`www.wikidata.org`, `query.wikidata.org`, `commons.wikimedia.org`,
+  `upload.wikimedia.org`), Wikipedia (`en.wikipedia.org`), AniList (`graphql.anilist.co`), and the
+  anime id maps `arm.haglund.dev` and `api.ani.zip`.
+- **During playback:** the stream addresses your add-ons return; subtitles from the OpenSubtitles
+  add-on (`opensubtitles-v3.strem.io`); intro/credits markers from IntroDB (`api.introdb.app`),
+  AniSkip (`api.aniskip.com`) and Kitsu (`kitsu.app`).
+- **YouTube:** title pages show trailer thumbnails from `i.ytimg.com`. A trailer itself is never
+  played inside Veylo: it opens on YouTube (`www.youtube.com`, in the YouTube app or your browser)
+  only when you choose to watch it, under YouTube's terms and Google's privacy policy.
+- **Stream add-ons:** Veylo ships none. Add-ons you install are contacted only when you press Play
+  (or, if you enable it in Settings, while browsing), under their own policies.
+- **Stremio import:** if you choose to import your add-ons from a Stremio account, the email and
+  password you type are sent once to Stremio's API (`api.strem.io`) to fetch your add-on list, then
+  Veylo logs that session out. Nothing is stored.
+- **Update checks:** at launch, Veylo asks GitHub's API (`api.github.com`) for the latest release,
+  and downloads updates only from GitHub (`github.com` and its release servers), refusing any file
+  whose SHA-256 checksum doesn't match.
+
+**Legal basis:** these requests are what you ask the app to do, made by your device; the Veylo
+maintainer does not receive or store them.
+
+## 6. Your rights
+
+Under the GDPR and similar laws (UK GDPR, CCPA/CPRA) you have the right to access, correct, export
+and delete your data, to restrict or object to processing, and to withdraw consent at any time
+without affecting earlier processing. In the app: export your library and add-on bundle in
+Settings, delete local data by removing the data folder, delete your account and synced data
+under **Settings → Account → Delete account**, and turn diagnostics off. For anything else, contact
+the maintainer (section 1). You also have the right to lodge a complaint with a data protection
+supervisory authority, in particular in the EU/EEA country where you live or work.
+
+Veylo does not sell or share personal data for advertising, and makes no automated decisions with
+legal effects about you.
+
+## 7. Children
+
+Veylo is not directed at children under 13, or under 16 where local law sets that age for consent
+to online services. Accounts and diagnostics are not meant for them; if you believe a child has
+created an account, ask for its deletion (section 1).
+
+## 8. Changes
+
+When this policy changes, the new version ships with the next release (in the app under licences)
+and in the repository, with the date above updated. Material changes, such as a new service that
+receives data, are named in the release notes.

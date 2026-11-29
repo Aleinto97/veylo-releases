@@ -5,10 +5,12 @@
 # either app see the release at launch and offer Update. Nothing publishes unless the bridge's
 # backend smoke (flutter-backend.yml) and every platform's install-and-launch check pass.
 # Run manually from Actions with "publish" off to only build (saved as an artifact).
-# Secrets: ANDROID_KEYSTORE_B64 (the release keystore, base64) and ANDROID_KEYSTORE_PASSWORD; for
-# accounts, the Firebase project and Google clients (apps/veylo-dx/firebase/README.md); for crash
-# reports VEYLO_SENTRY_DSN, and SENTRY_AUTH_TOKEN to upload debug symbols. A build without the
-# Firebase ones has no Account section.
+# Secrets: ANDROID_KEYSTORE_B64 (the release keystore, base64) and ANDROID_KEYSTORE_PASSWORD, seen
+# only by the signing job; for accounts, the Firebase project and Google clients
+# (apps/veylo-dx/firebase/README.md), seen by the build steps; for crash reports VEYLO_SENTRY_DSN,
+# and SENTRY_AUTH_TOKEN, seen only by the debug-symbol upload steps (and the privacy check, which
+# makes sure it is in no release file). A build without the Firebase ones has no Account section.
+# Third-party actions are pinned to full commit SHAs (the tag they were taken from in a comment).
 name: release
 on:
   push:
@@ -20,6 +22,10 @@ on:
       - "crates/**"
       - "tools/release.sh"
       - "tools/picks-ai/**"
+      - "tools/licenses/**"
+      - "LICENSE"
+      - "PRIVACY.md"
+      - "THIRD_PARTY_LICENSES.md"
       - "install.sh"
       - "install.ps1"
       - ".github/workflows/release.yml"
@@ -27,7 +33,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: "Publish the release (off: build only)"
+        description: "Publish the release (off: build only; only main ever publishes)"
         type: boolean
         default: true
 permissions:
@@ -38,15 +44,13 @@ concurrency:
 env:
   FLUTTER_VERSION: 3.50.1
   NDK_VERSION: 28.2.13676358
+  BUILD_TOOLS_VERSION: 36.0.0
   SENTRY_CLI_VERSION: 0.51.0
-  SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+  # Whether the token exists; the token itself reaches only the upload steps.
+  HAS_SENTRY_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN != '' }}
   SENTRY_ORG: veylo-sza
   SENTRY_PROJECT: veylo-flutter
   VEYLO_PUBLISH: "0"
-  VEYLO_FIREBASE_API_KEY: ${{ secrets.VEYLO_FIREBASE_API_KEY }}
-  VEYLO_FIREBASE_PROJECT: ${{ secrets.VEYLO_FIREBASE_PROJECT }}
-  VEYLO_GOOGLE_WEB_CLIENT: ${{ secrets.VEYLO_GOOGLE_WEB_CLIENT }}
-  VEYLO_SENTRY_DSN: ${{ secrets.VEYLO_SENTRY_DSN }}
 jobs:
   plan:
     runs-on: ubuntu-24.04
@@ -57,14 +61,15 @@ jobs:
       publish: ${{ steps.plan.outputs.publish }}
       notes_sha: ${{ steps.plan.outputs.notes_sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 20
       - name: Is this version new?
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
+          # Only main publishes; a manual run elsewhere just builds.
+          PUBLISH: ${{ (github.event_name == 'push' || inputs.publish) && github.ref == 'refs/heads/main' }}
         run: |
           version=$(sed -n 's/^version:[[:space:]]*\([0-9][^+[:space:]]*\).*/\1/p' apps/veylo-flutter/pubspec.yaml | head -1)
           bridge=$(sed -n 's/^version = "\(.*\)"/\1/p' apps/veylo-flutter/rust/Cargo.toml | head -1)
@@ -95,35 +100,37 @@ jobs:
     if: needs.plan.outputs.build == 'true'
     uses: ./.github/workflows/flutter-backend.yml
 
-  # 1. Android arm64 (phones/tablets) and armv7 (32-bit Android TVs) in one Gradle run, then signed.
+  # 1. Android arm64 (phones/tablets) and armv7 (32-bit Android TVs) in one Gradle run, unsigned;
+  #    the signing job below signs them.
   android:
     needs: plan
     if: needs.plan.outputs.build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: "17"
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           flutter-version: "${{ env.FLUTTER_VERSION }}"
           channel: stable
           cache: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
+          toolchain: stable
           targets: aarch64-linux-android,armv7-linux-androideabi
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: apps/veylo-flutter/rust -> target
           shared-key: release-android
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: apps/veylo-dx/picks-ai/downloads
           key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.gradle/caches
@@ -134,41 +141,76 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y libarchive-tools
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" "platforms;android-36" "build-tools;36.0.0" >/dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" "platforms;android-36" "build-tools;$BUILD_TOOLS_VERSION" >/dev/null
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-      - name: Sentry CLI (debug symbols)
-        if: env.SENTRY_AUTH_TOKEN != ''
-        run: npm install -g "sentry@$SENTRY_CLI_VERSION" >/dev/null
       - name: Build the APKs (unsigned)
         env:
           VEYLO_TARGET: android
           VEYLO_SIGN: "0"
+          VEYLO_SYMBOLS_DIR: ${{ runner.temp }}/symbols
+          VEYLO_FIREBASE_API_KEY: ${{ secrets.VEYLO_FIREBASE_API_KEY }}
+          VEYLO_FIREBASE_PROJECT: ${{ secrets.VEYLO_FIREBASE_PROJECT }}
+          VEYLO_GOOGLE_WEB_CLIENT: ${{ secrets.VEYLO_GOOGLE_WEB_CLIENT }}
+          VEYLO_SENTRY_DSN: ${{ secrets.VEYLO_SENTRY_DSN }}
         run: tools/release.sh
+      - name: Upload debug symbols to Sentry
+        if: env.HAS_SENTRY_TOKEN == 'true'
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        run: |
+          npm install -g "sentry@$SENTRY_CLI_VERSION" >/dev/null
+          sentry debug-files upload "$RUNNER_TEMP/symbols" || echo "::warning::debug symbol upload failed"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: android-unsigned
+          path: |
+            dist/unsigned-veylo-android-arm64.apk
+            dist/unsigned-veylo-android-armv7.apk
+          retention-days: 3
+
+  # 1b. Signing: only the unsigned APKs come in (no checkout, no project code runs here), signed by
+  #     the apksigner this job installs itself into a fresh SDK folder.
+  sign-android:
+    needs: [plan, android]
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: android-unsigned
+          path: dist
+      - name: Install apksigner
+        run: |
+          sdk="$RUNNER_TEMP/sign-sdk"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" --licenses >/dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" "build-tools;$BUILD_TOOLS_VERSION" >/dev/null
+          test -x "$sdk/build-tools/$BUILD_TOOLS_VERSION/apksigner"
+          echo "APKSIGNER=$sdk/build-tools/$BUILD_TOOLS_VERSION/apksigner" >> "$GITHUB_ENV"
       - name: Sign the APKs with the release key
         env:
           KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_B64 }}
-          VEYLO_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           set -euo pipefail
           [ -n "$KEYSTORE" ] || { echo "::error::The ANDROID_KEYSTORE_B64 secret is missing."; exit 1; }
-          build_tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           trap 'rm -f "$RUNNER_TEMP/release.jks" "$RUNNER_TEMP/keystore.pass"' EXIT
           ( umask 077
             printf '%s' "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/release.jks"
-            printf '%s' "$VEYLO_KEYSTORE_PASS" > "$RUNNER_TEMP/keystore.pass" )
+            printf '%s' "$KEYSTORE_PASS" > "$RUNNER_TEMP/keystore.pass" )
+          mkdir -p signed
           for asset in veylo-android-arm64.apk veylo-android-armv7.apk; do
-            "$build_tools/apksigner" sign --ks "$RUNNER_TEMP/release.jks" --ks-key-alias veylo \
+            "$APKSIGNER" sign --ks "$RUNNER_TEMP/release.jks" --ks-key-alias veylo \
               --ks-pass "file:$RUNNER_TEMP/keystore.pass" --v4-signing-enabled false \
-              --out "dist/$asset" "dist/unsigned-$asset"
-            rm -f "dist/unsigned-$asset"
-            "$build_tools/apksigner" verify --print-certs "dist/$asset" | grep 'SHA-256' | sed "s/^/$asset /"
+              --out "signed/$asset" "dist/unsigned-$asset"
+            "$APKSIGNER" verify --print-certs "signed/$asset" | grep 'SHA-256' | sed "s/^/$asset /"
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-android
           path: |
-            dist/veylo-android-arm64.apk
-            dist/veylo-android-armv7.apk
+            signed/veylo-android-arm64.apk
+            signed/veylo-android-armv7.apk
 
   # 2. Linux x64 and ARM64 bundles, installed with install.sh and launched before they ship.
   linux:
@@ -187,13 +229,13 @@ jobs:
             asset: veylo-linux-arm64.tar.gz
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Linux build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev libmpv-dev \
             libarchive-tools xvfb libgl1-mesa-dri
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         if: matrix.arch == 'x64'
         with:
           flutter-version: "${{ env.FLUTTER_VERSION }}"
@@ -206,26 +248,38 @@ jobs:
           git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/flutter/bin/flutter" --version
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: apps/veylo-flutter/rust -> target
           shared-key: release-linux-${{ matrix.arch }}
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: apps/veylo-dx/picks-ai/downloads
           key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
-      - name: Sentry CLI (debug symbols)
-        if: env.SENTRY_AUTH_TOKEN != ''
-        run: npm install -g "sentry@$SENTRY_CLI_VERSION" >/dev/null
       - name: Build the Linux bundle
         env:
           VEYLO_TARGET: linux
+          VEYLO_SYMBOLS_DIR: ${{ runner.temp }}/symbols
+          VEYLO_FIREBASE_API_KEY: ${{ secrets.VEYLO_FIREBASE_API_KEY }}
+          VEYLO_FIREBASE_PROJECT: ${{ secrets.VEYLO_FIREBASE_PROJECT }}
+          VEYLO_GOOGLE_WEB_CLIENT: ${{ secrets.VEYLO_GOOGLE_WEB_CLIENT }}
+          VEYLO_SENTRY_DSN: ${{ secrets.VEYLO_SENTRY_DSN }}
         run: tools/release.sh
+      - name: Upload debug symbols to Sentry
+        if: env.HAS_SENTRY_TOKEN == 'true'
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        run: |
+          npm install -g "sentry@$SENTRY_CLI_VERSION" >/dev/null
+          sentry debug-files upload "$RUNNER_TEMP/symbols" || echo "::warning::debug symbol upload failed"
       - name: Install with install.sh and launch the installed copy
         run: |
           VEYLO_TARBALL="dist/${{ matrix.asset }}" VEYLO_NO_LAUNCH=1 sh install.sh
           grep -q 'x-scheme-handler/stremio;x-scheme-handler/veylo;' ~/.local/share/applications/veylo.desktop
+          test -s "$HOME/.local/lib/veylo/licenses/NATIVE-LIBRARIES.txt"
           log="$RUNNER_TEMP/launch.log"
           status=0
           VEYLO_DX_DATA="$RUNNER_TEMP/veylo-data" timeout 30 xvfb-run -a -s "-screen 0 1280x720x24" \
@@ -236,7 +290,7 @@ jobs:
           if grep -Eq "Could not load|Failed to start Veylo backend|panicked" "$log"; then
             echo "::error::Veylo started with errors"; exit 1
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-linux-${{ matrix.arch }}
           path: dist/${{ matrix.asset }}
@@ -251,28 +305,39 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           flutter-version: "${{ env.FLUTTER_VERSION }}"
           channel: stable
           cache: true
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: apps/veylo-flutter/rust -> target
           shared-key: release-windows
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: apps/veylo-dx/picks-ai/downloads
           key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
-      - name: Sentry CLI (debug symbols)
-        if: env.SENTRY_AUTH_TOKEN != ''
-        run: npm install -g "sentry@$SENTRY_CLI_VERSION" >/dev/null
       - name: Build the Windows zip
         env:
           VEYLO_TARGET: windows
+          VEYLO_SYMBOLS_DIR: ${{ runner.temp }}/symbols
+          VEYLO_FIREBASE_API_KEY: ${{ secrets.VEYLO_FIREBASE_API_KEY }}
+          VEYLO_FIREBASE_PROJECT: ${{ secrets.VEYLO_FIREBASE_PROJECT }}
+          VEYLO_GOOGLE_WEB_CLIENT: ${{ secrets.VEYLO_GOOGLE_WEB_CLIENT }}
+          VEYLO_SENTRY_DSN: ${{ secrets.VEYLO_SENTRY_DSN }}
         run: tools/release.sh
+      - name: Upload debug symbols to Sentry
+        if: env.HAS_SENTRY_TOKEN == 'true'
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        run: |
+          npm install -g "sentry@$SENTRY_CLI_VERSION" >/dev/null
+          sentry debug-files upload "$RUNNER_TEMP/symbols" || echo "::warning::debug symbol upload failed"
       - name: Install with install.ps1 and launch the installed copy
         shell: pwsh
         run: |
@@ -285,12 +350,15 @@ jobs:
             if ($cmd -notlike "*veylo-dx.exe*") { throw "The ${scheme}:// handler isn't Veylo: $cmd" }
           }
           if (-not (Test-Path (Join-Path ([Environment]::GetFolderPath('Programs')) 'Veylo.lnk'))) { throw 'No Start menu shortcut' }
+          foreach ($f in @('licenses\NATIVE-LIBRARIES.txt', 'licenses\Microsoft-VC-Redist-License.rtf', 'msvcp140.dll')) {
+            if (-not (Test-Path (Join-Path $env:LOCALAPPDATA "Programs\Veylo\$f"))) { throw "The install lacks $f" }
+          }
           $env:VEYLO_DX_DATA = Join-Path $env:RUNNER_TEMP 'veylo-data'
           $p = Start-Process -FilePath $exe -PassThru
           Start-Sleep -Seconds 30
           if ($p.HasExited) { throw "Veylo exited ($($p.ExitCode)) before 30 s" }
           Stop-Process -Id $p.Id -Force
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-windows
           path: dist/veylo-windows-x64.zip
@@ -302,31 +370,43 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           flutter-version: "${{ env.FLUTTER_VERSION }}"
           channel: stable
           cache: true
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: apps/veylo-flutter/rust -> target
           shared-key: release-macos
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: apps/veylo-dx/picks-ai/downloads
           key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
-      - name: Sentry CLI (debug symbols)
-        if: env.SENTRY_AUTH_TOKEN != ''
-        run: npm install -g "sentry@$SENTRY_CLI_VERSION" >/dev/null
       - name: Build Veylo.app
         env:
           VEYLO_TARGET: macos
+          VEYLO_SYMBOLS_DIR: ${{ runner.temp }}/symbols
+          VEYLO_FIREBASE_API_KEY: ${{ secrets.VEYLO_FIREBASE_API_KEY }}
+          VEYLO_FIREBASE_PROJECT: ${{ secrets.VEYLO_FIREBASE_PROJECT }}
+          VEYLO_GOOGLE_WEB_CLIENT: ${{ secrets.VEYLO_GOOGLE_WEB_CLIENT }}
+          VEYLO_SENTRY_DSN: ${{ secrets.VEYLO_SENTRY_DSN }}
         run: tools/release.sh
+      - name: Upload debug symbols to Sentry
+        if: env.HAS_SENTRY_TOKEN == 'true'
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        run: |
+          npm install -g "sentry@$SENTRY_CLI_VERSION" >/dev/null
+          sentry debug-files upload "$RUNNER_TEMP/symbols" || echo "::warning::debug symbol upload failed"
       - name: Install with install.sh and launch the installed copy
         run: |
           VEYLO_ZIP=dist/veylo-macos-arm64.zip VEYLO_NO_LAUNCH=1 sh install.sh
+          test -s /Applications/Veylo.app/Contents/Resources/licenses/NATIVE-LIBRARIES.txt
           exe=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" /Applications/Veylo.app/Contents/Info.plist)
           log="$RUNNER_TEMP/launch.log"
           VEYLO_DX_DATA="$RUNNER_TEMP/veylo-data" "/Applications/Veylo.app/Contents/MacOS/$exe" >"$log" 2>&1 &
@@ -338,46 +418,83 @@ jobs:
           if grep -Eq "Could not load|Failed to start Veylo backend|panicked" "$log"; then
             echo "::error::Veylo started with errors"; exit 1
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-macos
           path: dist/veylo-macos-arm64.zip
 
-  # 5. Privacy check across all six files, SHA256SUMS.txt, and the release itself.
-  publish:
-    needs: [plan, smoke, android, linux, windows, macos]
+  # 5. The LGPL libraries' corresponding source (libmpv, FFmpeg and the build scripts),
+  #    downloaded and checked against tools/licenses/third-party-sources.txt.
+  sources:
+    needs: plan
     if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y libarchive-tools
+      - name: Pack the third-party sources
+        env:
+          VEYLO_TARGET: sources
+        run: tools/release.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-sources
+          path: dist/veylo-${{ needs.plan.outputs.version }}-third-party-sources.tar.gz
+
+  # 6. Privacy check across every file, SHA256SUMS.txt, and the release itself: created as a
+  #    draft, checked to hold every file, then published. Only main publishes.
+  publish:
+    needs: [plan, smoke, sign-android, linux, windows, macos, sources]
+    if: needs.plan.outputs.build == 'true' && github.ref == 'refs/heads/main'
     permissions:
       contents: write
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 20
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: release-*
           merge-multiple: true
           path: ${{ runner.temp }}/extra
       - name: Tools
         run: sudo apt-get update && sudo apt-get install -y libarchive-tools
-      - name: Verify all platform assets are present
+      - name: Verify all release assets are present
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          for asset in veylo-windows-x64.zip veylo-macos-arm64.zip veylo-linux-x64.tar.gz veylo-linux-arm64.tar.gz veylo-android-arm64.apk veylo-android-armv7.apk; do
-            [ -s "${{ runner.temp }}/extra/$asset" ] || { echo "::error::Missing release asset: $asset"; exit 1; }
+          for asset in veylo-windows-x64.zip veylo-macos-arm64.zip veylo-linux-x64.tar.gz veylo-linux-arm64.tar.gz \
+              veylo-android-arm64.apk veylo-android-armv7.apk "veylo-$VERSION-third-party-sources.tar.gz"; do
+            [ -s "$RUNNER_TEMP/extra/$asset" ] || { echo "::error::Missing release asset: $asset"; exit 1; }
           done
-          ls -lh "${{ runner.temp }}/extra"
-      - name: Privacy check, checksums, and publish
+          ls -lh "$RUNNER_TEMP/extra"
+      # The check looks for the values of every secret this workflow holds; it publishes nothing.
+      - name: Privacy check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          VEYLO_PRIVACY_REQUIRE_NEEDLES: "1"
+          VEYLO_TARGET: publish
+          VEYLO_PUBLISH: "0"
+          VEYLO_EXTRA_ASSETS: ${{ runner.temp }}/extra
+        run: tools/release.sh
+      - name: Checksums and publish
         env:
           GH_TOKEN: ${{ github.token }}
           VEYLO_REPO: ${{ github.repository }}
           VEYLO_TARGET: publish
+          VEYLO_PRIVACY_REQUIRE_NEEDLES: "1"
           VEYLO_PUBLISH: ${{ needs.plan.outputs.publish == 'true' && '1' || '0' }}
           VEYLO_EXTRA_ASSETS: ${{ runner.temp }}/extra
-        run: tools/release.sh "$(git log -1 --format=%B "${{ needs.plan.outputs.notes_sha }}")"
+          NOTES_SHA: ${{ needs.plan.outputs.notes_sha }}
+        run: tools/release.sh "$(git log -1 --format=%B "$NOTES_SHA")"
       - if: needs.plan.outputs.publish != 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: veylo-${{ needs.plan.outputs.version }}
           path: dist/

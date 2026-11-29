@@ -155,6 +155,25 @@ fn catalog_row_json(row: &backend::CatalogRow) -> Value {
 }
 
 fn media_to_json(m: &backend::Media) -> Value {
+    media_json(m, &m.raw)
+}
+
+// Dart renders the fields on the media object and passes raw back to Rust via toArg.
+// Carry only the extra metadata needed by follow-up artwork, Picks and playback calls.
+const LIST_RAW_FIELDS: &[&str] = &[
+    "imdb_id", "imdbRating", "tmdbRating", "tvmazeRating", "logo", "runtime",
+    "original_title", "original_name", "original_language", "language", "watched_ms",
+    "tmdb_id", "genre_ids", "show_type", "animated",
+];
+
+fn list_media_to_json(m: &backend::Media) -> Value {
+    let raw = Value::Object(LIST_RAW_FIELDS.iter().filter_map(|&key| {
+        Some((key.to_owned(), m.raw.get(key)?.clone()))
+    }).collect());
+    media_json(m, &raw)
+}
+
+fn media_json(m: &backend::Media, raw: &Value) -> Value {
     let ep_label = m.last_video_id.as_deref().and_then(backend::episode_label);
     let rating = ["imdbRating", "tmdbRating", "tvmazeRating"]
         .iter()
@@ -193,26 +212,35 @@ fn media_to_json(m: &backend::Media) -> Value {
         "rating": rating,
         "runtime": runtime,
         "logo": logo,
-        "raw": m.raw,
+        "raw": raw,
     })
 }
 
 fn media_from_arg(v: &Value) -> Result<backend::Media> {
-    if let Some(raw) = v.get("raw").filter(|r| r.is_object()) {
-        let origin = v.get("addon_url").and_then(Value::as_str).unwrap_or("");
-        if let Some(mut m) = backend::Media::from_json(raw, origin) {
-            if let Some(s) = v.get("saved").and_then(Value::as_bool) { m.saved = s; }
-            if let Some(w) = v.get("watched").and_then(Value::as_bool) { m.watched = w; }
-            if let Some(l) = v.get("liked").and_then(Value::as_i64) { m.liked = l; }
-            if let Some(p) = v.get("position_ms").and_then(Value::as_i64) { m.position_ms = p; }
-            if let Some(d) = v.get("duration_ms").and_then(Value::as_i64) { m.duration_ms = d; }
-            if let Some(vw) = v.get("video_watched").and_then(Value::as_bool) { m.video_watched = vw; }
-            if let Some(lv) = v.get("last_video_id").and_then(Value::as_str) { m.last_video_id = Some(lv.to_owned()); }
-            return Ok(m);
-        }
-    }
     let origin = v.get("addon_url").and_then(Value::as_str).unwrap_or("");
-    backend::Media::from_json(v, origin).ok_or_else(|| anyhow!("invalid media payload"))
+    let mut media = v.get("raw")
+        .and_then(|raw| backend::Media::from_json(raw, origin))
+        .or_else(|| {
+            // Lists and older Home cache records carry the base fields in the envelope.
+            let mut args = v.as_object()?.clone();
+            if let Some(raw) = args.remove("raw") {
+                for &key in LIST_RAW_FIELDS {
+                    if let Some(value) = raw.get(key) {
+                        args.insert(key.to_owned(), value.clone());
+                    }
+                }
+            }
+            args.retain(|_, value| value.as_str() != Some("") && !value.as_array().is_some_and(Vec::is_empty));
+            backend::Media::from_json(&Value::Object(args), origin)
+        }).ok_or_else(|| anyhow!("invalid media payload"))?;
+    if let Some(s) = v.get("saved").and_then(Value::as_bool) { media.saved = s; }
+    if let Some(w) = v.get("watched").and_then(Value::as_bool) { media.watched = w; }
+    if let Some(l) = v.get("liked").and_then(Value::as_i64) { media.liked = l; }
+    if let Some(p) = v.get("position_ms").and_then(Value::as_i64) { media.position_ms = p; }
+    if let Some(d) = v.get("duration_ms").and_then(Value::as_i64) { media.duration_ms = d; }
+    if let Some(vw) = v.get("video_watched").and_then(Value::as_bool) { media.video_watched = vw; }
+    if let Some(lv) = v.get("last_video_id").and_then(Value::as_str) { media.last_video_id = Some(lv.to_owned()); }
+    Ok(media)
 }
 
 fn artwork_to_json(a: &backend::Artwork) -> Value {
@@ -444,7 +472,7 @@ impl PicksSession {
             let id = brain::id(m);
             let _ = is_left;
             json!({
-                "media": media_to_json(m),
+                "media": list_media_to_json(m),
                 "matching": matching,
                 "why": self.brain.why(m, &self.kept).map(|w| w.text()),
                 "feels": self.brain.feels(m),
@@ -460,7 +488,7 @@ impl PicksSession {
         let shortlist: Vec<Value> = self.brain.ranked(&all_short).into_iter().take(8).map(|m| {
             let pct = (self.brain.match_of(&m, &reference) * 100.0).round().clamp(1.0, 99.0) as u8;
             let star = self.starred.iter().any(|x| x.key() == m.key());
-            json!({ "media": media_to_json(&m), "star": star, "pct": pct })
+            json!({ "media": list_media_to_json(&m), "star": star, "pct": pct })
         }).collect();
         let leaning: Vec<String> = self.brain.leaning().into_iter().map(|(l, _)| l).collect();
         let mut gcounts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -538,15 +566,6 @@ async fn handle_request(req: Value) -> Result<Value> {
             backend::init()?;
             crash::init();
             backend::start_sync();
-            // Warm the on-device Picks AI in the background (ONNX session, tokenizer and the mood
-            // anchors, all cached), so the first Vibe search or Picks load doesn't pay for it.
-            static WARMED: std::sync::Once = std::sync::Once::new();
-            WARMED.call_once(|| {
-                tokio::spawn(async {
-                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                    if !picks_ai::failed() { let _ = brain::anchors().await; }
-                });
-            });
             Ok(json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "demo_stream": backend::DEMO_STREAM,
@@ -596,11 +615,11 @@ async fn handle_request(req: Value) -> Result<Value> {
                 ranked: r["ranked"].as_bool().unwrap_or(false),
             };
             let items = backend::catalog(row).await?;
-            Ok(json!({ "items": items.iter().map(media_to_json).collect::<Vec<_>>() }))
+            Ok(json!({ "items": items.iter().map(list_media_to_json).collect::<Vec<_>>() }))
         }
         "library" => {
             let items = backend::library().await?;
-            Ok(json!({ "items": items.iter().map(media_to_json).collect::<Vec<_>>() }))
+            Ok(json!({ "items": items.iter().map(list_media_to_json).collect::<Vec<_>>() }))
         }
         "tonight_picks" => {
             let p = backend::picks().await?;
@@ -618,7 +637,7 @@ async fn handle_request(req: Value) -> Result<Value> {
                 scored.sort_by(|a, b| b.0.total_cmp(&a.0));
                 scored.into_iter().map(|(_, m)| m).take(6).collect::<Vec<_>>()
             }).await.unwrap_or_default();
-            Ok(json!({ "items": ranked.iter().map(media_to_json).collect::<Vec<_>>() }))
+            Ok(json!({ "items": ranked.iter().map(list_media_to_json).collect::<Vec<_>>() }))
         }
         "artwork" => {
             let m = media_from_arg(&req["media"])?;
@@ -640,7 +659,7 @@ async fn handle_request(req: Value) -> Result<Value> {
             let now = backend::now_secs();
             Ok(json!({
                 "items": list.iter().map(|s| json!({
-                    "media": media_to_json(&s.media),
+                    "media": list_media_to_json(&s.media),
                     "at": s.at,
                     "episode": s.episode,
                     "when_label": backend::when_label(s.at, now),
@@ -657,7 +676,7 @@ async fn handle_request(req: Value) -> Result<Value> {
                 "items": list.iter().map(|s| {
                     let (y, mo, _, _) = backend::civil(s.at);
                     json!({
-                        "media": media_to_json(&s.media),
+                        "media": list_media_to_json(&s.media),
                         "at": s.at,
                         "episode": s.episode,
                         "when_label": backend::when_label(s.at, now),
@@ -689,7 +708,7 @@ async fn handle_request(req: Value) -> Result<Value> {
             // Wikidata each come from their own op, so the slowest (a saga lookup can take
             // 10+ s) never holds the page back.
             let m = media_from_arg(&req["media"])?;
-            // Stills (JustWatch, up to 4 s cold) and free series art come from `title_art`.
+            // Stills and free series art come from `title_art`.
             let (meta_res, hero_art, stored, watched_eps, ep_prog) = tokio::join!(
                 backend::title_meta(&m),
                 backend::title_artwork_fast(&m),
@@ -820,7 +839,7 @@ async fn handle_request(req: Value) -> Result<Value> {
             let vibe = req["vibe"].as_bool().unwrap_or(false);
             if vibe {
                 let list = backend::semantic_search(query).await?;
-                Ok(json!({ "vibe": true, "items": list.iter().map(media_to_json).collect::<Vec<_>>() }))
+                Ok(json!({ "vibe": true, "items": list.iter().map(list_media_to_json).collect::<Vec<_>>() }))
             } else {
                 let out = backend::search(query.clone()).await?;
                 let top_rank = out.results.first().map(|(_, m)| backend::search_rank(&query, &m.name)).unwrap_or(99);
@@ -831,7 +850,7 @@ async fn handle_request(req: Value) -> Result<Value> {
                     "failed": out.failed,
                     "results": out.results.iter().map(|(addon, m)| json!({
                         "addon": addon,
-                        "media": media_to_json(m),
+                        "media": list_media_to_json(m),
                     })).collect::<Vec<_>>(),
                 }))
             }
@@ -840,7 +859,7 @@ async fn handle_request(req: Value) -> Result<Value> {
             let h = backend::load_history();
             Ok(json!({
                 "queries": h.queries,
-                "items": h.items.iter().map(media_to_json).collect::<Vec<_>>(),
+                "items": h.items.iter().map(list_media_to_json).collect::<Vec<_>>(),
             }))
         }
         "remember_query" => {
@@ -1254,7 +1273,7 @@ async fn handle_request(req: Value) -> Result<Value> {
             "enabled": crash::active() && backend::telemetry_enabled(),
         })),
         "force_reports" => {
-            crash::force_reports();
+            if !crash::force_reports() { return Err(anyhow!("force_reports needs a debug or ci-reports build")); }
             if let Some(t) = req["target"].as_str() {
                 let t = t.to_owned();
                 sentry::configure_scope(|scope| scope.set_tag("test_target", t));
@@ -1729,24 +1748,86 @@ async fn handle_request(req: Value) -> Result<Value> {
             if let Some(url) = req["url"].as_str() { open_external(url); }
             Ok(json!({"ok": true}))
         }
-        "youtube_stream" => {
-            let id = req["id"].as_str().unwrap_or("");
-            youtube::resolve(id).await
+        // Trailers open in YouTube itself: the watch page for the UI to hand to the system (and,
+        // with "open": true, opened right here on desktop; Android opens it from Dart).
+        "youtube_watch_url" => {
+            let url = youtube::watch_url(req["id"].as_str().unwrap_or(""))?;
+            let opened = req["open"].as_bool() == Some(true) && cfg!(not(target_os = "android"));
+            if opened { open_external(&url); }
+            Ok(json!({ "url": url, "opened": opened }))
         }
         _ => Err(anyhow!("unknown op: {op}")),
     }
 }
 
-static BRIDGE_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-
 fn rt() -> &'static tokio::runtime::Runtime {
-    BRIDGE_RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .enable_all()
-            .build()
-            .expect("bridge runtime")
-    })
+    backend::runtime().expect("bridge runtime")
+}
+
+#[cfg(not(target_pointer_width = "32"))]
+mod home_warmup {
+    use std::sync::{Mutex, Once};
+    use tokio::{sync::Notify, time::{Duration, Instant}};
+
+    static START: Once = Once::new();
+    static LAST_COMPLETION: Mutex<(usize, Option<Instant>)> = Mutex::new((0, None));
+    static HOME_IDLE: Notify = Notify::const_new();
+
+    pub(super) struct Request;
+
+    pub(super) fn track(op: &str) -> Option<Request> {
+        if !matches!(op, "home_cached" | "home_rows" | "catalog" | "tonight_picks" | "library") {
+            return None;
+        }
+        LAST_COMPLETION.lock().ok()?.0 += 1;
+        // Home refresh calls these operations even if it has no cached shelves to display.
+        if matches!(op, "home_rows" | "tonight_picks") {
+            START.call_once(|| { tokio::spawn(warm_when_idle()); });
+        }
+        Some(Request)
+    }
+
+    impl Drop for Request {
+        fn drop(&mut self) {
+            if let Ok(mut activity) = LAST_COMPLETION.lock() {
+                activity.0 -= 1;
+                if activity.0 == 0 {
+                    activity.1 = Some(Instant::now());
+                    HOME_IDLE.notify_one();
+                }
+            }
+        }
+    }
+
+    async fn warm_when_idle() {
+        loop {
+            let idle_since = LAST_COMPLETION.lock().ok()
+                .and_then(|activity| (activity.0 == 0).then_some(activity.1).flatten());
+            let Some(idle_since) = idle_since else {
+                HOME_IDLE.notified().await;
+                continue;
+            };
+            tokio::time::sleep_until(idle_since + Duration::from_secs(10)).await;
+            if LAST_COMPLETION.lock().is_ok_and(|activity| *activity == (0, Some(idle_since))) {
+                break;
+            }
+        }
+        if has_memory_for_warmup() && !crate::picks_ai::failed() {
+            let _ = crate::brain::anchors().await;
+        }
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    fn has_memory_for_warmup() -> bool {
+        const MIN_RAM_KIB: u64 = 3 * 1024 * 1024;
+        std::fs::read_to_string("/proc/meminfo").ok().and_then(|info| {
+            info.lines().find_map(|line| line.strip_prefix("MemTotal:"))?
+                .split_whitespace().next()?.parse::<u64>().ok()
+        }).is_some_and(|ram| ram >= MIN_RAM_KIB)
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    fn has_memory_for_warmup() -> bool { true }
 }
 
 fn to_cstring_ptr(v: Value) -> *mut c_char {
@@ -1875,6 +1956,8 @@ pub unsafe extern "C" fn veylo_call_async(req_id: u64, req_json: *const c_char, 
     let request = serde_json::from_str::<Value>(&req_str);
     let autoplay = request.as_ref().ok().and_then(prepare_autoplay);
     rt().spawn(async move {
+        #[cfg(not(target_pointer_width = "32"))]
+        let _home_request = request.as_ref().ok().and_then(|v| home_warmup::track(v["op"].as_str()?));
         let resp = match request {
             Ok(v) => run_prepared_op(v, autoplay).await,
             Err(e) => json!({ "ok": false, "error": format!("{e:#}") }),
@@ -2022,6 +2105,47 @@ mod timings {
             }
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+
+    #[test]
+    fn list_media_keeps_resume_display_and_follow_up_metadata() {
+        let media = backend::Media::from_json(&json!({
+            "id": "provider:123", "type": "series", "name": "Title", "releaseInfo": "2026",
+            "imdb_id": "tt1234567", "imdbRating": "7.3", "runtime": "45 min",
+            "original_language": "ko", "logo": "https://example.com/logo.png",
+            "video_id": "provider:123:2:5", "position_ms": 1_320_000, "duration_ms": 2_700_000,
+            "videos": [{"id": "provider:123:2:5", "season": 2, "episode": 5}],
+            "app_extras": {"cast": ["someone"]},
+        }), "https://addon.example/manifest.json").unwrap();
+
+        let list = list_media_to_json(&media);
+        let detail = media_to_json(&media);
+        for field in ["resume_context", "episode_label", "rating", "runtime", "logo", "posters", "meta_line"] {
+            assert_eq!(list[field], detail[field], "{field}");
+        }
+        assert_eq!(list["resume_context"], "S2 E5, 23 min left");
+        assert!(list["raw"].get("videos").is_none());
+        assert!(list["raw"].get("app_extras").is_none());
+        assert!(detail["raw"]["videos"].is_array());
+
+        // The Dart bridge sends these fields back through MediaItem.toArg.
+        let reply = media_from_arg(&json!({
+            "id": list["id"], "type": list["type"], "name": list["name"], "addon_url": list["addon_url"],
+            "releaseInfo": list["year"], "last_video_id": list["last_video_id"],
+            "position_ms": list["position_ms"], "duration_ms": list["duration_ms"], "raw": list["raw"],
+        })).unwrap();
+        assert_eq!(reply.key(), media.key());
+        assert_eq!(reply.year, media.year);
+        assert_eq!(reply.last_video_id, media.last_video_id);
+        assert_eq!(reply.position_ms, media.position_ms);
+        for field in ["imdb_id", "imdbRating", "original_language", "runtime"] {
+            assert_eq!(reply.raw[field], media.raw[field], "{field}");
+        }
     }
 }
 

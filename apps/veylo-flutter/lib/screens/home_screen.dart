@@ -9,6 +9,7 @@ import '../widgets/finding_runner.dart';
 import '../widgets/glass.dart';
 import '../widgets/title_prefetch.dart';
 import '../widgets/veylo_icons.dart';
+import '../widgets/veylo_focus.dart';
 
 double _heroHeight(double width, double height) => (height * 0.64).clamp(
   width < 400
@@ -25,6 +26,17 @@ const double _barClearance = 116;
 // ShelfStrip pads 14 px on each side of the 2:3 art. Home uses PosterCard's
 // caption-free variant, with 4 px of clearance below the padded strip.
 double _shelfHeight(double posterWidth) => posterWidth * 1.5 + 32;
+
+bool _canAutofocusHome(AppState app) =>
+    app.isTv &&
+    app.tab == VeyloTab.home &&
+    app.openedTitle == null &&
+    app.activePlayer == null &&
+    app.activeTheatre == null &&
+    app.pendingPlayerTitle == null &&
+    app.deepLinkUrl == null &&
+    !app.searchOpen &&
+    !app.shortcutsOpen;
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -63,7 +75,11 @@ class _HomeScreenState extends State<HomeScreen> {
     final posterW = VeyloLayout.posterWidth(size.width);
     final insets = MediaQuery.viewPaddingOf(context);
     final shelfInsets = insets.copyWith(top: 0, bottom: 0);
-    final height = _heroHeight(size.width, size.height) + insets.top;
+    final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
+    final height =
+        _heroHeight(size.width, size.height) +
+        insets.top +
+        (scale > 1 ? (scale - 1) * 270 : 0);
     if (app.initialized) {
       if (_showContinue == null) {
         if (app.homeLibraryReady) {
@@ -79,7 +95,9 @@ class _HomeScreenState extends State<HomeScreen> {
           .toSet();
     }
 
-    final rows = app.homeRows;
+    final rows = app.homeHasAddons == false
+        ? const <CatalogRowModel>[]
+        : app.homeRows;
     if (rows.isNotEmpty) _demoAfter ??= rows.length;
 
     return CustomScrollView(
@@ -107,7 +125,8 @@ class _HomeScreenState extends State<HomeScreen> {
                     // Picks that stayed empty after a full refresh: shrink the hero to
                     // just clear the floating top bar so the shelves start right below.
                     final bare =
-                        picks.isEmpty && !app.homeLoading && app.homeSettled;
+                        app.homeHasAddons == false ||
+                        (picks.isEmpty && !app.homeLoading && app.homeSettled);
                     return SizedBox(
                       key: const ValueKey('shift.home.hero'),
                       height: bare ? insets.top + _barClearance : height,
@@ -133,25 +152,65 @@ class _HomeScreenState extends State<HomeScreen> {
             child: _showContinue!
                 ? Padding(
                     padding: shelfInsets,
-                    child: _ContinueShelf(gutter: gutter, initial: _initialContinue),
+                    child: _ContinueShelf(
+                      gutter: gutter,
+                      initial: _initialContinue,
+                    ),
                   )
                 : const SizedBox(height: 8),
           ),
         if (app.initialized && rows.isEmpty)
           SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.only(bottom: 26) + shelfInsets,
-              child: Column(
-                children: [
-                  const SizedBox(height: 56),
-                  SizedBox(
+            child: ValueListenableBuilder<bool>(
+              valueListenable: app.homeLoadingNotifier,
+              builder: (_, loading, _) {
+                if (loading &&
+                    app.homeError == null &&
+                    app.homeHasAddons != false) {
+                  return SizedBox(
                     height: _shelfHeight(posterW),
-                    child: app.homeError == null
-                        ? _SkeletonShelf(gutter: gutter, posterWidth: posterW)
-                        : _ShelfMessage(gutter: gutter, error: app.homeError),
+                    child: _SkeletonShelf(gutter: gutter, posterWidth: posterW),
+                  );
+                }
+                return Padding(
+                  padding:
+                      EdgeInsets.fromLTRB(gutter, 24, gutter, 48) + shelfInsets,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        app.homeError != null
+                            ? 'Could not load Home'
+                            : app.homeHasAddons == true
+                            ? 'No catalogs to show'
+                            : 'No add-ons yet',
+                        style: VeyloText.section,
+                      ),
+                      const SizedBox(height: 12),
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 8,
+                        children: [
+                          if (app.homeError != null)
+                            VeyloPill(
+                              label: 'Retry',
+                              icon: 'Refresh',
+                              autofocus: _canAutofocusHome(app),
+                              onTap: () => unawaited(app.loadHome(force: true)),
+                            ),
+                          VeyloPill(
+                            label: 'Open add-ons',
+                            icon: 'Stack',
+                            autofocus:
+                                _canAutofocusHome(app) && app.homeError == null,
+                            onTap: app.openAddons,
+                          ),
+                        ],
+                      ),
+                    ],
                   ),
-                ],
-              ),
+                );
+              },
             ),
           ),
         SliverList.builder(
@@ -160,7 +219,8 @@ class _HomeScreenState extends State<HomeScreen> {
             if (i == _demoAfter) {
               return Padding(
                 key: const ValueKey('home-demo'),
-                padding: EdgeInsets.fromLTRB(gutter, 8, gutter, 56) + shelfInsets,
+                padding:
+                    EdgeInsets.fromLTRB(gutter, 8, gutter, 56) + shelfInsets,
                 child: Align(
                   alignment: Alignment.centerLeft,
                   child: _DemoRow(onTap: app.playDemo),
@@ -186,6 +246,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   _IsolatedShelfRow(
                     key: ValueKey('shift.home.strip.$index'),
                     row: row,
+                    autofocus: index == 0 && _canAutofocusHome(app),
                     gutter: gutter,
                     posterWidth: posterW,
                     disliked: _initialDislikes!,
@@ -286,11 +347,13 @@ class _IsolatedShelfRow extends StatelessWidget {
   const _IsolatedShelfRow({
     super.key,
     required this.row,
+    required this.autofocus,
     required this.gutter,
     required this.posterWidth,
     required this.disliked,
   });
   final CatalogRowModel row;
+  final bool autofocus;
   final double gutter;
   final double posterWidth;
   final Set<String> disliked;
@@ -332,6 +395,10 @@ class _IsolatedShelfRow extends StatelessWidget {
               for (final m in visible)
                 PosterCard(
                   key: ValueKey('${row.key}-${m.key}'),
+                  autofocus:
+                      autofocus &&
+                      m == visible.first &&
+                      app.tonightPicks.isEmpty,
                   media: m,
                   width: posterWidth,
                   animateMotion: false,
@@ -547,10 +614,9 @@ class _HomeHeroState extends State<_HomeHero> {
     final insets = MediaQuery.viewPaddingOf(context);
     final width = widget.viewportWidth - insets.horizontal;
     final narrow = width <= 960;
-    final phone = width < 400;
+    final phone = width <= 430;
     final railVisible = widget.items.length > 1;
-    final thumbWidth = ((width - 2 * widget.gutter - 46) / 4)
-        .clamp(32.0, 68.0);
+    final thumbWidth = ((width - 2 * widget.gutter - 46) / 4).clamp(32.0, 68.0);
     final railWidth = thumbWidth * 4 + 46;
 
     if (shown == null) {
@@ -693,12 +759,16 @@ class _HomeHeroState extends State<_HomeHero> {
       if (media.runtime.isNotEmpty) media.runtime,
     ];
     final logo = art.logo;
+    final scaler = MediaQuery.textScalerOf(context);
+    double scaledHeight(double height, double fontSize) =>
+        height *
+        (scaler.scale(fontSize) / fontSize).clamp(1.0, double.infinity);
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         SizedBox(
-          height: narrow ? 108 : 120,
+          height: scaledHeight(narrow ? 108 : 120, 40),
           width: 400,
           child: MouseRegion(
             cursor: SystemMouseCursors.click,
@@ -723,7 +793,7 @@ class _HomeHeroState extends State<_HomeHero> {
         ),
         const SizedBox(height: 8),
         SizedBox(
-          height: phone ? 42 : 22,
+          height: scaledHeight(phone ? 46 : 24, 14.5),
           child: Wrap(
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
@@ -770,7 +840,7 @@ class _HomeHeroState extends State<_HomeHero> {
         ),
         const SizedBox(height: 8),
         SizedBox(
-          height: 48,
+          height: scaledHeight(50, 16),
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 560),
             child: Text(
@@ -790,31 +860,43 @@ class _HomeHeroState extends State<_HomeHero> {
         ),
         const SizedBox(height: 12),
         SizedBox(
-          height: phone ? 106 : 56,
+          height:
+              phone &&
+                  widget.viewportWidth -
+                          MediaQuery.viewPaddingOf(context).horizontal <
+                      360
+              ? 88
+              : 56,
           child: Wrap(
-            spacing: 10,
-            runSpacing: 10,
+            spacing: phone ? 8 : 10,
+            runSpacing: 8,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               VeyloPill(
+                key: const ValueKey('home-hero-play'),
                 label: 'Play',
                 icon: 'Play',
                 accent: true,
-                big: true,
+                big: !phone,
+                small: phone,
+                autofocus: _canAutofocusHome(app),
                 onTap: () => app.autoplayMedia(media),
               ),
               VeyloPill(
                 label: 'Details',
                 icon: 'Info',
+                small: phone,
                 onTap: () => app.openTitle(media),
               ),
               VeyloOrb(
                 icon: 'ThumbDown',
+                size: phone ? 40 : 48,
                 tooltip: 'Not for me',
                 onTap: () => widget.onDislike(media),
               ),
               VeyloOrb(
                 icon: 'ArrowRight',
+                size: phone ? 40 : 48,
                 tooltip: 'More picks',
                 onTap: () => app.setTab(VeyloTab.picks),
               ),
@@ -823,7 +905,7 @@ class _HomeHeroState extends State<_HomeHero> {
         ),
         const SizedBox(height: 8),
         SizedBox(
-          height: 38,
+          height: scaledHeight(38, 13),
           child: media.reason.isEmpty
               ? null
               : ValueListenableBuilder<Color>(
@@ -945,52 +1027,56 @@ class _HeroRailThumbState extends State<_HeroRailThumb> {
         cursor: SystemMouseCursors.click,
         onEnter: (_) => setState(() => _hovered = true),
         onExit: (_) => setState(() => _hovered = false),
-        child: GestureDetector(
-          onTap: widget.onTap,
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 240),
-            curve: VeyloCurves.out,
-            width: widget.width,
-            height: 102,
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(11),
-              border: Border.all(
-                color: widget.active
-                    ? VeyloColors.bone
-                    : const Color.fromRGBO(255, 255, 255, 0.14),
-                width: 2,
+        child: VeyloFocus(
+          onActivate: widget.onTap,
+          radius: 12,
+          child: GestureDetector(
+            onTap: widget.onTap,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 240),
+              curve: VeyloCurves.out,
+              width: widget.width,
+              height: 102,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(11),
+                border: Border.all(
+                  color: widget.active
+                      ? VeyloColors.bone
+                      : const Color.fromRGBO(255, 255, 255, 0.14),
+                  width: 2,
+                ),
+                boxShadow: widget.active
+                    ? const [
+                        BoxShadow(
+                          color: Color.fromRGBO(0, 0, 0, 0.65),
+                          blurRadius: 30,
+                          offset: Offset(0, 14),
+                        ),
+                      ]
+                    : null,
               ),
-              boxShadow: widget.active
-                  ? const [
-                      BoxShadow(
-                        color: Color.fromRGBO(0, 0, 0, 0.65),
-                        blurRadius: 30,
-                        offset: Offset(0, 14),
-                      ),
-                    ]
-                  : null,
-            ),
-            child: AnimatedOpacity(
-              duration: const Duration(milliseconds: 200),
-              opacity: widget.active ? 1.0 : (_hovered ? 0.94 : 0.56),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(9.5),
-                child: FallbackImage(
-                  sources: widget.media.posters,
-                  cacheWidth: 160,
-                  fallback: Container(
-                    color: const Color.fromRGBO(255, 255, 255, 0.08),
-                    alignment: Alignment.center,
-                    padding: const EdgeInsets.all(6),
-                    child: Text(
-                      widget.media.name,
-                      textAlign: TextAlign.center,
-                      maxLines: 3,
-                      overflow: TextOverflow.ellipsis,
-                      style: VeyloText.display(
-                        11,
-                        weight: 700,
-                        color: VeyloColors.bone,
+              child: AnimatedOpacity(
+                duration: const Duration(milliseconds: 200),
+                opacity: widget.active ? 1.0 : (_hovered ? 0.94 : 0.56),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(9.5),
+                  child: FallbackImage(
+                    sources: widget.media.posters,
+                    cacheWidth: 160,
+                    fallback: Container(
+                      color: const Color.fromRGBO(255, 255, 255, 0.08),
+                      alignment: Alignment.center,
+                      padding: const EdgeInsets.all(6),
+                      child: Text(
+                        widget.media.name,
+                        textAlign: TextAlign.center,
+                        maxLines: 3,
+                        overflow: TextOverflow.ellipsis,
+                        style: VeyloText.display(
+                          11,
+                          weight: 700,
+                          color: VeyloColors.bone,
+                        ),
                       ),
                     ),
                   ),
@@ -1013,7 +1099,9 @@ class _HeroSkeleton extends StatelessWidget {
     final app = AppStateScope.read(context);
     final insets = MediaQuery.viewPaddingOf(context);
     return Container(
-      padding: EdgeInsets.fromLTRB(gutter, 108, gutter, 34) + insets.copyWith(bottom: 0),
+      padding:
+          EdgeInsets.fromLTRB(gutter, 108, gutter, 34) +
+          insets.copyWith(bottom: 0),
       decoration: const BoxDecoration(
         gradient: LinearGradient(
           begin: Alignment.topCenter,
@@ -1101,42 +1189,45 @@ class _ContinueCardState extends State<_ContinueCard> {
             child: Stack(
               fit: StackFit.expand,
               children: [
-                GestureDetector(
-                  onTap: () => app.openTitle(m),
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      ValueListenableBuilder<ArtworkModel?>(
-                        valueListenable: app.artworkNotifier(m.key),
-                        builder: (_, art, _) {
-                          final bgSources = <String>[
-                            if (art?.backdrop != null &&
-                                art!.backdrop!.isNotEmpty)
-                              art.backdrop!,
-                            if (m.backdrop.isNotEmpty) m.backdrop,
-                            if (m.poster.isNotEmpty) m.poster,
-                          ];
-                          return FallbackImage(
-                            sources: bgSources,
-                            cacheWidth: 640,
-                          );
-                        },
-                      ),
-                      const DecoratedBox(
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.topCenter,
-                            end: Alignment.bottomCenter,
-                            stops: [0.24, 0.64, 1.0],
-                            colors: [
-                              Color.fromRGBO(0, 0, 0, 0.04),
-                              Color.fromRGBO(0, 0, 0, 0.52),
-                              Color.fromRGBO(0, 0, 0, 0.92),
-                            ],
+                VeyloFocus(
+                  onActivate: () => app.openTitle(m),
+                  child: GestureDetector(
+                    onTap: () => app.openTitle(m),
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        ValueListenableBuilder<ArtworkModel?>(
+                          valueListenable: app.artworkNotifier(m.key),
+                          builder: (_, art, _) {
+                            final bgSources = <String>[
+                              if (art?.backdrop != null &&
+                                  art!.backdrop!.isNotEmpty)
+                                art.backdrop!,
+                              if (m.backdrop.isNotEmpty) m.backdrop,
+                              if (m.poster.isNotEmpty) m.poster,
+                            ];
+                            return FallbackImage(
+                              sources: bgSources,
+                              cacheWidth: 640,
+                            );
+                          },
+                        ),
+                        const DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              stops: [0.24, 0.64, 1.0],
+                              colors: [
+                                Color.fromRGBO(0, 0, 0, 0.04),
+                                Color.fromRGBO(0, 0, 0, 0.52),
+                                Color.fromRGBO(0, 0, 0, 0.92),
+                              ],
+                            ),
                           ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
                 if (ep != null)
@@ -1390,30 +1481,33 @@ class _DemoRow extends StatelessWidget {
   Widget build(BuildContext context) {
     return MouseRegion(
       cursor: SystemMouseCursors.click,
-      child: GestureDetector(
-        onTap: onTap,
-        child: GlassBox(
-          borderRadius: 32,
-          padding: const EdgeInsets.fromLTRB(14, 10, 22, 10),
-          child: const Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              VeyloIcon('PlayCircle', size: 36, color: VeyloColors.bone),
-              SizedBox(width: 14),
-              Flexible(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text('Test player', style: VeyloText.bodyStrong),
-                    Text(
-                      'Sintel, CC BY 3.0 Blender Foundation',
-                      style: VeyloText.credit,
-                    ),
-                  ],
+      child: VeyloFocus(
+        onActivate: onTap,
+        child: GestureDetector(
+          onTap: onTap,
+          child: GlassBox(
+            borderRadius: 32,
+            padding: const EdgeInsets.fromLTRB(14, 10, 22, 10),
+            child: const Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                VeyloIcon('PlayCircle', size: 36, color: VeyloColors.bone),
+                SizedBox(width: 14),
+                Flexible(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text('Test player', style: VeyloText.bodyStrong),
+                      Text(
+                        'Sintel, CC BY 3.0 Blender Foundation',
+                        style: VeyloText.credit,
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

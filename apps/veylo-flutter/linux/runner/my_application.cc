@@ -251,13 +251,12 @@ static void my_application_class_init(MyApplicationClass* klass) {
 static void my_application_init(MyApplication* self) {}
 
 MyApplication* my_application_new() {
-  // Set the program name to the application ID, which helps various systems
-  // like GTK and desktop environments map this running application to its
-  // corresponding .desktop file. This ensures better integration by allowing
-  // the application to be recognized beyond its binary name.
-  g_set_prgname(APPLICATION_ID);
+  // The program name is what desktops match to install.sh's veylo.desktop (StartupWMClass=veylo,
+  // the name the DX app ran under, so existing launchers and pinned docks keep their icon): it
+  // becomes the X11 WM_CLASS and, with no application id set, the Wayland app_id too (GTK
+  // prefers a GApplication's id there). NON_UNIQUE apps need no id.
+  g_set_prgname("veylo");
 
   return MY_APPLICATION(g_object_new(my_application_get_type(),
-                                     "application-id", APPLICATION_ID, "flags",
-                                     G_APPLICATION_NON_UNIQUE, nullptr));
+                                     "flags", G_APPLICATION_NON_UNIQUE, nullptr));
 }

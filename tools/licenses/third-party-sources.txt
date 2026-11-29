@@ -1,0 +1,17 @@
+# The exact upstream sources of the LGPL libraries in Veylo's releases (libmpv, FFmpeg and the
+# LGPL libraries built into them) and the build scripts that produced the prebuilt libraries
+# media_kit ships. tools/release.sh (VEYLO_TARGET=sources) downloads each file, checks its
+# SHA-256 and packs them as veylo-<version>-third-party-sources.tar.gz, attached to every release.
+# Update with the media_kit_libs_* versions in apps/veylo-flutter/pubspec.lock.
+#
+# file                                                   sha256                                                            url
+libmpv-android-video-build-v1.1.7.tar.gz                c278bc8789ebaad45a23afd9588bb77e051714892f7f0367356e1cc6ebfe4c62  https://github.com/media-kit/libmpv-android-video-build/archive/fe8c3ac1a91c09aa6fb1deccbc833f1bafa54768.tar.gz
+libmpv-win32-video-build-2023-09-24-scripts.tar.gz      5e6f7eee77922273b862ffecfe71a72fc3d8f2e3ce6037bc6ac529b2aac7b0ef  https://github.com/media-kit/libmpv-win32-video-build/archive/f5a6f879c9b8bef6a73e52c8c0f35e51636c96e5.tar.gz
+libmpv-darwin-build-v0.6.0.tar.gz                       092a4bc3dcabcd1d9f931e98664616093e6cad969ddf9be03bf259c1c23bd8e0  https://github.com/media-kit/libmpv-darwin-build/archive/4286f5557bdccc0747030e3c376ce5cd160a96a0.tar.gz
+mpv-78d43740f52db817d98bcf24fb30a76ab6fa13ff.tar.gz     678889728708141e97d283b2a7ef9953aa3102127a4c2aacefaf1adcb211915d  https://github.com/mpv-player/mpv/archive/78d43740f52db817d98bcf24fb30a76ab6fa13ff.tar.gz
+mpv-652a1dd90711839acdccc08004056d25514ef2d8.tar.gz     926dce4dfb918cbbac603ad5d453d453d0036d1e00e77baaf5d76ca99ce7a419  https://github.com/mpv-player/mpv/archive/652a1dd90711839acdccc08004056d25514ef2d8.tar.gz
+mpv-0.36.0.tar.gz                                       29abc44f8ebee013bb2f9fe14d80b30db19b534c679056e4851ceadf5a5e8bf6  https://github.com/mpv-player/mpv/archive/refs/tags/v0.36.0.tar.gz
+ffmpeg-6.0.tar.xz                                       57be87c22d9b49c112b6d24bc67d42508660e6b718b3db89c44e47e289137082  https://ffmpeg.org/releases/ffmpeg-6.0.tar.xz
+fribidi-1.0.12.tar.xz                                   0cd233f97fc8c67bb3ac27ce8440def5d3ffacf516765b91c2cc654498293495  https://github.com/fribidi/fribidi/releases/download/v1.0.12/fribidi-1.0.12.tar.xz
+fribidi-1.0.13.tar.xz                                   7fa16c80c81bd622f7b198d31356da139cc318a63fc7761217af4130903f54a2  https://github.com/fribidi/fribidi/releases/download/v1.0.13/fribidi-1.0.13.tar.xz
+uchardet-0.0.8.tar.xz                                   e97a60cfc00a1c147a674b097bb1422abd9fa78a2d9ce3f3fdcc2e78a34ac5f0  https://www.freedesktop.org/software/uchardet/releases/uchardet-0.0.8.tar.xz

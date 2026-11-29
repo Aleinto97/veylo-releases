@@ -1,22 +1,41 @@
 import 'dart:async';
 import 'dart:ui';
+
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:material_ui/material_ui.dart' show Tooltip;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_svg/flutter_svg.dart';
+
 import '../bridge/veylo_bridge.dart';
 import '../state/app_state.dart';
 import '../theme/veylo_theme.dart';
 import 'title_prefetch.dart';
 import 'veylo_icons.dart';
+import 'veylo_focus.dart';
 
 /// CSS `saturate(140%)` color matrix matching `.glass` (`backdrop-filter: blur(...) saturate(140%)`).
 const List<double> veyloSaturate140Matrix = <double>[
-  1.31496, -0.28608, -0.02888, 0, 0,
-  -0.08504, 1.11392, -0.02888, 0, 0,
-  -0.08504, -0.28608, 1.37112, 0, 0,
-  0, 0, 0, 1, 0,
+  1.31496,
+  -0.28608,
+  -0.02888,
+  0,
+  0,
+  -0.08504,
+  1.11392,
+  -0.02888,
+  0,
+  0,
+  -0.08504,
+  -0.28608,
+  1.37112,
+  0,
+  0,
+  0,
+  0,
+  0,
+  1,
+  0,
 ];
 
 /// Paints CSS `box-shadow: inset 0 1px 0 sheen, inset 0 0 0 1px edge` cleanly without muddying the fill.
@@ -37,7 +56,10 @@ class SpecularRimPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty) return;
     final rect = Offset.zero & size;
-    final rrect = RRect.fromRectAndRadius(rect.deflate(borderWidth / 2), Radius.circular(radius));
+    final rrect = RRect.fromRectAndRadius(
+      rect.deflate(borderWidth / 2),
+      Radius.circular(radius),
+    );
 
     final edgePaint = Paint()
       ..color = edgeColor
@@ -47,14 +69,28 @@ class SpecularRimPainter extends CustomPainter {
 
     if (sheenColor.a > 0) {
       canvas.save();
-      canvas.clipRect(Rect.fromLTWH(0, 0, size.width, (radius + 2).clamp(2.0, size.height * 0.45)));
+      canvas.clipRect(
+        Rect.fromLTWH(
+          0,
+          0,
+          size.width,
+          (radius + 2).clamp(2.0, size.height * 0.45),
+        ),
+      );
       final sheenPaint = Paint()
-        ..shader = LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          stops: const [0.0, 0.25, 1.0],
-          colors: [sheenColor, sheenColor.withValues(alpha: sheenColor.a * 0.35), const Color(0x00FFFFFF)],
-        ).createShader(Rect.fromLTWH(0, 0, size.width, (radius + 2).clamp(2.0, 14.0)))
+        ..shader =
+            LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              stops: const [0.0, 0.25, 1.0],
+              colors: [
+                sheenColor,
+                sheenColor.withValues(alpha: sheenColor.a * 0.35),
+                const Color(0x00FFFFFF),
+              ],
+            ).createShader(
+              Rect.fromLTWH(0, 0, size.width, (radius + 2).clamp(2.0, 14.0)),
+            )
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.0;
       canvas.drawRRect(
@@ -117,7 +153,9 @@ class GlassBox extends StatelessWidget {
   }
 
   Widget _buildWithLamp(Color l) {
-    final baseBg = backgroundOverride ?? (strong ? VeyloColors.glassStrong : VeyloColors.glass);
+    final baseBg =
+        backgroundOverride ??
+        (strong ? VeyloColors.glassStrong : VeyloColors.glass);
     final bg = VeyloColors.mixLamp(l, baseBg, 0.08);
     final br = BorderRadius.circular(borderRadius);
 
@@ -156,7 +194,11 @@ class GlassBox extends StatelessWidget {
           ? BoxDecoration(
               borderRadius: br,
               boxShadow: const [
-                BoxShadow(color: Color.fromRGBO(0, 0, 0, 0.28), blurRadius: 32, offset: Offset(0, 12)),
+                BoxShadow(
+                  color: Color.fromRGBO(0, 0, 0, 0.28),
+                  blurRadius: 32,
+                  offset: Offset(0, 12),
+                ),
               ],
             )
           : null,
@@ -193,7 +235,11 @@ class SurfaceBox extends StatelessWidget {
   }
 
   Widget _buildWithLamp(Color l) {
-    final bg = VeyloColors.mixLamp(l, hover ? VeyloColors.surfaceHover : VeyloColors.surface, hover ? 0.10 : 0.07);
+    final bg = VeyloColors.mixLamp(
+      l,
+      hover ? VeyloColors.surfaceHover : VeyloColors.surface,
+      hover ? 0.10 : 0.07,
+    );
     return CustomPaint(
       foregroundPainter: SpecularRimPainter(
         radius: borderRadius,
@@ -239,6 +285,8 @@ class VeyloOrb extends StatefulWidget {
     required this.icon,
     required this.onTap,
     this.tooltip,
+    this.autofocus = false,
+    this.focusNode,
     this.size = 48,
     this.iconSize,
     this.glass = true,
@@ -252,6 +300,8 @@ class VeyloOrb extends StatefulWidget {
   final String icon;
   final VoidCallback? onTap;
   final String? tooltip;
+  final bool autofocus;
+  final FocusNode? focusNode;
   final double size;
   final double? iconSize;
   final bool glass;
@@ -280,8 +330,12 @@ class _VeyloOrbState extends State<VeyloOrb> {
   }
 
   Widget _buildWithLamp(Color l) {
-    final iSize = widget.iconSize ?? (widget.size >= 56 ? 24 : (widget.size <= 40 ? 18 : 22));
-    final Color fg = (widget.accent || widget.active) ? const Color(0xFF000000) : VeyloColors.bone;
+    final iSize =
+        widget.iconSize ??
+        (widget.size >= 56 ? 24 : (widget.size <= 40 ? 18 : 22));
+    final Color fg = (widget.accent || widget.active)
+        ? const Color(0xFF000000)
+        : VeyloColors.bone;
 
     Color bg;
     if (widget.accent) {
@@ -290,7 +344,10 @@ class _VeyloOrbState extends State<VeyloOrb> {
       bg = VeyloColors.bone;
     } else if (widget.backgroundOverride != null) {
       bg = _hovered
-          ? Color.alphaBlend(const Color.fromRGBO(255, 255, 255, 0.12), widget.backgroundOverride!)
+          ? Color.alphaBlend(
+              const Color.fromRGBO(255, 255, 255, 0.12),
+              widget.backgroundOverride!,
+            )
           : widget.backgroundOverride!;
     } else if (widget.glass) {
       bg = VeyloColors.mixLamp(
@@ -299,7 +356,9 @@ class _VeyloOrbState extends State<VeyloOrb> {
         _hovered ? 0.14 : 0.08,
       );
     } else {
-      bg = _hovered ? const Color.fromRGBO(255, 255, 255, 0.12) : const Color(0x00000000);
+      bg = _hovered
+          ? const Color.fromRGBO(255, 255, 255, 0.12)
+          : const Color(0x00000000);
     }
 
     Widget circle = AnimatedContainer(
@@ -310,7 +369,10 @@ class _VeyloOrbState extends State<VeyloOrb> {
         shape: BoxShape.circle,
         color: bg,
         border: (widget.glass && !widget.accent && !widget.active)
-            ? Border.all(color: _hovered ? VeyloColors.sheen : VeyloColors.edge, width: 1)
+            ? Border.all(
+                color: _hovered ? VeyloColors.sheen : VeyloColors.edge,
+                width: 1,
+              )
             : null,
         boxShadow: widget.accent
             ? [
@@ -323,30 +385,43 @@ class _VeyloOrbState extends State<VeyloOrb> {
             : null,
       ),
       alignment: Alignment.center,
-      child: VeyloIcon(widget.icon, size: iSize, color: fg, filled: widget.active || widget.accent),
+      child: VeyloIcon(
+        widget.icon,
+        size: iSize,
+        color: fg,
+        filled: widget.active || widget.accent,
+      ),
     );
 
-    if (widget.glass && !widget.accent && !widget.active && widget.backgroundOverride == null) {
+    if (widget.glass &&
+        !widget.accent &&
+        !widget.active &&
+        widget.backgroundOverride == null) {
       circle = ClipOval(
         child: BackdropFilter.grouped(
-          filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14, tileMode: TileMode.clamp),
+          filter: ImageFilter.blur(
+            sigmaX: 14,
+            sigmaY: 14,
+            tileMode: TileMode.clamp,
+          ),
           child: circle,
         ),
       );
     }
 
     Widget body = AnimatedScale(
-      scale: widget.disabled ? 1.0 : (_pressed ? 0.94 : (_hovered ? 1.03 : 1.0)),
+      scale: widget.disabled
+          ? 1.0
+          : (_pressed ? 0.94 : (_hovered ? 1.03 : 1.0)),
       duration: Duration(milliseconds: _pressed ? 70 : 250),
       curve: _pressed ? Curves.easeOut : VeyloCurves.spring,
-      child: Opacity(
-        opacity: widget.disabled ? 0.4 : 1.0,
-        child: circle,
-      ),
+      child: Opacity(opacity: widget.disabled ? 0.4 : 1.0, child: circle),
     );
 
     body = MouseRegion(
-      cursor: widget.disabled ? SystemMouseCursors.basic : SystemMouseCursors.click,
+      cursor: widget.disabled
+          ? SystemMouseCursors.basic
+          : SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() {
         _hovered = false;
@@ -354,18 +429,29 @@ class _VeyloOrbState extends State<VeyloOrb> {
       }),
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTapDown: widget.disabled ? null : (_) => setState(() => _pressed = true),
-        onTapUp: widget.disabled ? null : (_) => setState(() => _pressed = false),
+        onTapDown: widget.disabled
+            ? null
+            : (_) => setState(() => _pressed = true),
+        onTapUp: widget.disabled
+            ? null
+            : (_) => setState(() => _pressed = false),
         onTapCancel: () => setState(() => _pressed = false),
         onTap: widget.disabled ? null : widget.onTap,
         child: body,
       ),
     );
 
+    final focusable = VeyloFocus(
+      onActivate: widget.disabled ? null : widget.onTap,
+      autofocus: widget.autofocus,
+      focusNode: widget.focusNode,
+      radius: widget.size / 2,
+      child: body,
+    );
     if (widget.tooltip != null && widget.tooltip!.isNotEmpty) {
-      return VeyloTooltip(message: widget.tooltip!, child: body);
+      return VeyloTooltip(message: widget.tooltip!, child: focusable);
     }
-    return body;
+    return focusable;
   }
 }
 
@@ -386,6 +472,7 @@ class VeyloPill extends StatefulWidget {
     this.disabled = false,
     this.lamp,
     this.tooltip,
+    this.autofocus = false,
   });
 
   final String label;
@@ -401,6 +488,7 @@ class VeyloPill extends StatefulWidget {
   final bool disabled;
   final Color? lamp;
   final String? tooltip;
+  final bool autofocus;
 
   @override
   State<VeyloPill> createState() => _VeyloPillState();
@@ -456,7 +544,9 @@ class _VeyloPillState extends State<VeyloPill> {
         _hovered ? 0.14 : 0.08,
       );
       fg = VeyloColors.bone;
-      edgeColor = widget.active ? VeyloColors.bone : (_hovered ? VeyloColors.sheen : VeyloColors.edge);
+      edgeColor = widget.active
+          ? VeyloColors.bone
+          : (_hovered ? VeyloColors.sheen : VeyloColors.edge);
       sheenColor = VeyloColors.sheen;
       useGlassBlur = true;
     }
@@ -477,13 +567,23 @@ class _VeyloPillState extends State<VeyloPill> {
           mainAxisSize: MainAxisSize.min,
           children: [
             if (widget.icon != null) ...[
-              VeyloIcon(widget.icon!, size: iconSize, color: fg, filled: widget.accent || widget.active),
+              VeyloIcon(
+                widget.icon!,
+                size: iconSize,
+                color: fg,
+                filled: widget.accent || widget.active,
+              ),
               if (widget.label.isNotEmpty) const SizedBox(width: 8),
             ],
             if (widget.label.isNotEmpty)
               Text(
                 widget.label,
-                style: VeyloText.ui(fontSize, weight: 600, color: fg, height: 1.0),
+                style: VeyloText.ui(
+                  fontSize,
+                  weight: 600,
+                  color: fg,
+                  height: 1.0,
+                ),
               ),
             if (widget.trailing != null) ...[
               const SizedBox(width: 6),
@@ -496,7 +596,11 @@ class _VeyloPillState extends State<VeyloPill> {
 
     if (useGlassBlur) {
       pillInner = BackdropFilter.grouped(
-        filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14, tileMode: TileMode.clamp),
+        filter: ImageFilter.blur(
+          sigmaX: 14,
+          sigmaY: 14,
+          tileMode: TileMode.clamp,
+        ),
         child: pillInner,
       );
     }
@@ -514,13 +618,24 @@ class _VeyloPillState extends State<VeyloPill> {
                   offset: const Offset(0, 10),
                 ),
               ]
-            : const [BoxShadow(color: Color.fromRGBO(0, 0, 0, 0.24), blurRadius: 20, offset: Offset(0, 8))],
+            : const [
+                BoxShadow(
+                  color: Color.fromRGBO(0, 0, 0, 0.24),
+                  blurRadius: 20,
+                  offset: Offset(0, 8),
+                ),
+              ],
       ),
-      child: ClipRRect(borderRadius: BorderRadius.circular(radius), child: pillInner),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(radius),
+        child: pillInner,
+      ),
     );
 
     Widget result = MouseRegion(
-      cursor: widget.disabled ? SystemMouseCursors.basic : SystemMouseCursors.click,
+      cursor: widget.disabled
+          ? SystemMouseCursors.basic
+          : SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() {
         _hovered = false;
@@ -528,12 +643,18 @@ class _VeyloPillState extends State<VeyloPill> {
       }),
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTapDown: widget.disabled ? null : (_) => setState(() => _pressed = true),
-        onTapUp: widget.disabled ? null : (_) => setState(() => _pressed = false),
+        onTapDown: widget.disabled
+            ? null
+            : (_) => setState(() => _pressed = true),
+        onTapUp: widget.disabled
+            ? null
+            : (_) => setState(() => _pressed = false),
         onTapCancel: () => setState(() => _pressed = false),
         onTap: widget.disabled ? null : widget.onTap,
         child: AnimatedScale(
-          scale: widget.disabled ? 1.0 : (_pressed ? 0.94 : (_hovered ? 1.03 : 1.0)),
+          scale: widget.disabled
+              ? 1.0
+              : (_pressed ? 0.94 : (_hovered ? 1.03 : 1.0)),
           duration: Duration(milliseconds: _pressed ? 70 : 250),
           curve: _pressed ? Curves.easeOut : VeyloCurves.spring,
           child: Opacity(opacity: widget.disabled ? 0.45 : 1.0, child: pill),
@@ -541,10 +662,16 @@ class _VeyloPillState extends State<VeyloPill> {
       ),
     );
 
+    final focusable = VeyloFocus(
+      onActivate: widget.disabled ? null : widget.onTap,
+      autofocus: widget.autofocus,
+      radius: radius,
+      child: result,
+    );
     if (widget.tooltip != null && widget.tooltip!.isNotEmpty) {
-      return VeyloTooltip(message: widget.tooltip!, child: result);
+      return VeyloTooltip(message: widget.tooltip!, child: focusable);
     }
-    return result;
+    return focusable;
   }
 }
 
@@ -568,7 +695,12 @@ class LiftIn extends StatelessWidget {
     return child
         .animate(delay: delay)
         .fadeIn(duration: duration, curve: VeyloCurves.out)
-        .moveY(begin: offsetY, end: 0, duration: duration, curve: VeyloCurves.out);
+        .moveY(
+          begin: offsetY,
+          end: 0,
+          duration: duration,
+          curve: VeyloCurves.out,
+        );
   }
 }
 
@@ -586,8 +718,10 @@ class KenBurnsImage extends StatelessWidget {
   final String url;
   final int cacheWidth;
   final Alignment alignment;
+
   /// The slow 1.045 → 1.0 zoom; off where nothing may move (the title page).
   final bool settle;
+
   /// Decode fade; zero when the image was precached before being shown.
   final Duration fadeIn;
 
@@ -606,11 +740,11 @@ class KenBurnsImage extends StatelessWidget {
     if (!settle) return RepaintBoundary(child: image);
     return RepaintBoundary(
       child: image.animate().scale(
-            begin: const Offset(1.045, 1.045),
-            end: const Offset(1.0, 1.0),
-            duration: const Duration(seconds: 9),
-            curve: const Cubic(0.16, 1.0, 0.3, 1.0),
-          ),
+        begin: const Offset(1.045, 1.045),
+        end: const Offset(1.0, 1.0),
+        duration: const Duration(seconds: 9),
+        curve: const Cubic(0.16, 1.0, 0.3, 1.0),
+      ),
     );
   }
 }
@@ -630,10 +764,14 @@ class Keycap extends StatelessWidget {
       padding: EdgeInsets.symmetric(horizontal: small ? 6 : 8),
       alignment: Alignment.center,
       decoration: BoxDecoration(
-        color: dark ? const Color.fromRGBO(0, 0, 0, 0.14) : const Color.fromRGBO(255, 255, 255, 0.12),
+        color: dark
+            ? const Color.fromRGBO(0, 0, 0, 0.14)
+            : const Color.fromRGBO(255, 255, 255, 0.12),
         borderRadius: BorderRadius.circular(small ? 6 : 7),
         border: Border.all(
-          color: dark ? const Color.fromRGBO(0, 0, 0, 0.25) : const Color.fromRGBO(255, 255, 255, 0.22),
+          color: dark
+              ? const Color.fromRGBO(0, 0, 0, 0.25)
+              : const Color.fromRGBO(255, 255, 255, 0.22),
           width: 1,
         ),
       ),
@@ -805,6 +943,7 @@ class PosterCard extends StatefulWidget {
     this.rimColor,
     this.overlayBuilder,
     this.onHoverChanged,
+    this.autofocus = false,
   });
 
   final MediaItem media;
@@ -816,6 +955,7 @@ class PosterCard extends StatefulWidget {
   final Color? rimColor;
   final Widget Function(BuildContext context, bool hovered)? overlayBuilder;
   final ValueChanged<bool>? onHoverChanged;
+  final bool autofocus;
 
   @override
   State<PosterCard> createState() => _PosterCardState();
@@ -851,7 +991,9 @@ class _PosterCardState extends State<PosterCard> {
           duration: Duration(milliseconds: _pressed ? 75 : 280),
           curve: _pressed ? Curves.easeOut : VeyloCurves.spring,
           child: AnimatedScale(
-            scale: widget.animateMotion ? (_pressed ? 0.965 : (raised ? 1.048 : 1.0)) : 1.0,
+            scale: widget.animateMotion
+                ? (_pressed ? 0.965 : (raised ? 1.048 : 1.0))
+                : 1.0,
             duration: Duration(milliseconds: _pressed ? 75 : 280),
             curve: _pressed ? Curves.easeOut : VeyloCurves.spring,
             child: Stack(
@@ -888,13 +1030,23 @@ class _PosterCardState extends State<PosterCard> {
                     child: ValueListenableBuilder<Color>(
                       valueListenable: app.lampColorNotifier,
                       builder: (_, lamp, _) {
-                        final targetEdge = widget.rimColor ??
+                        final targetEdge =
+                            widget.rimColor ??
                             (raised
-                                ? VeyloColors.mixLamp(lamp, VeyloColors.bone, 0.45).withValues(alpha: 0.34)
+                                ? VeyloColors.mixLamp(
+                                    lamp,
+                                    VeyloColors.bone,
+                                    0.45,
+                                  ).withValues(alpha: 0.34)
                                 : const Color.fromRGBO(255, 255, 255, 0.10));
                         final targetSheen = widget.rimColor != null
                             ? const Color(0x00FFFFFF)
-                            : Color.fromRGBO(255, 255, 255, raised ? 0.34 : 0.20);
+                            : Color.fromRGBO(
+                                255,
+                                255,
+                                255,
+                                raised ? 0.34 : 0.20,
+                              );
                         return TweenAnimationBuilder<Color?>(
                           tween: ColorTween(end: targetEdge),
                           duration: const Duration(milliseconds: 180),
@@ -914,9 +1066,12 @@ class _PosterCardState extends State<PosterCard> {
                               // Poster tap surface (sibling of overlayBuilder so overlay buttons never press/open the card!)
                               GestureDetector(
                                 behavior: HitTestBehavior.opaque,
-                                onTapDown: (_) => setState(() => _pressed = true),
-                                onTapUp: (_) => setState(() => _pressed = false),
-                                onTapCancel: () => setState(() => _pressed = false),
+                                onTapDown: (_) =>
+                                    setState(() => _pressed = true),
+                                onTapUp: (_) =>
+                                    setState(() => _pressed = false),
+                                onTapCancel: () =>
+                                    setState(() => _pressed = false),
                                 onTap: widget.onTap ?? () => app.openTitle(m),
                                 child: Stack(
                                   fit: StackFit.expand,
@@ -931,86 +1086,156 @@ class _PosterCardState extends State<PosterCard> {
                                         child: Text(
                                           m.name,
                                           textAlign: TextAlign.center,
-                                          style: VeyloText.display(18, weight: 700, height: 1.15, color: const Color.fromRGBO(255, 255, 255, 0.6)),
+                                          style: VeyloText.display(
+                                            18,
+                                            weight: 700,
+                                            height: 1.15,
+                                            color: const Color.fromRGBO(
+                                              255,
+                                              255,
+                                              255,
+                                              0.6,
+                                            ),
+                                          ),
                                         ),
                                       ),
                                     ),
                                     IgnorePointer(
                                       child: AnimatedOpacity(
                                         opacity: showGlare ? 1.0 : 0.0,
-                                        duration: const Duration(milliseconds: 220),
+                                        duration: const Duration(
+                                          milliseconds: 220,
+                                        ),
                                         curve: VeyloCurves.out,
-                                        child: ValueListenableBuilder<Alignment>(
-                                          valueListenable: _glare,
-                                          builder: (_, align, _) => DecoratedBox(
-                                            decoration: BoxDecoration(
-                                              gradient: RadialGradient(
-                                                center: align,
-                                                radius: 0.75,
-                                                colors: [
-                                                  VeyloColors.mixLamp(lamp, const Color(0xFFFFFFFF), 0.25).withValues(alpha: 0.24),
-                                                  const Color.fromRGBO(255, 255, 255, 0.05),
-                                                  const Color.fromRGBO(255, 255, 255, 0.0),
-                                                ],
-                                                stops: const [0.0, 0.32, 0.62],
+                                        child:
+                                            ValueListenableBuilder<Alignment>(
+                                              valueListenable: _glare,
+                                              builder: (_, align, _) =>
+                                                  DecoratedBox(
+                                                    decoration: BoxDecoration(
+                                                      gradient: RadialGradient(
+                                                        center: align,
+                                                        radius: 0.75,
+                                                        colors: [
+                                                          VeyloColors.mixLamp(
+                                                            lamp,
+                                                            const Color(
+                                                              0xFFFFFFFF,
+                                                            ),
+                                                            0.25,
+                                                          ).withValues(
+                                                            alpha: 0.24,
+                                                          ),
+                                                          const Color.fromRGBO(
+                                                            255,
+                                                            255,
+                                                            255,
+                                                            0.05,
+                                                          ),
+                                                          const Color.fromRGBO(
+                                                            255,
+                                                            255,
+                                                            255,
+                                                            0.0,
+                                                          ),
+                                                        ],
+                                                        stops: const [
+                                                          0.0,
+                                                          0.32,
+                                                          0.62,
+                                                        ],
+                                                      ),
+                                                    ),
+                                                  ),
+                                            ),
+                                      ),
+                                    ),
+                                    if (done)
+                                      Positioned(
+                                        top: 6,
+                                        right: 6,
+                                        child: Container(
+                                          width: 24,
+                                          height: 24,
+                                          decoration: BoxDecoration(
+                                            color: const Color.fromRGBO(
+                                              0,
+                                              0,
+                                              0,
+                                              0.72,
+                                            ),
+                                            borderRadius: BorderRadius.circular(
+                                              12,
+                                            ),
+                                            border: Border.all(
+                                              color: const Color.fromRGBO(
+                                                255,
+                                                255,
+                                                255,
+                                                0.16,
                                               ),
                                             ),
                                           ),
+                                          alignment: Alignment.center,
+                                          child: const VeyloIcon(
+                                            'Check',
+                                            size: 14,
+                                            color: VeyloColors.bone,
+                                          ),
                                         ),
                                       ),
-                                    ),
-                        if (done)
-                          Positioned(
-                            top: 6,
-                            right: 6,
-                            child: Container(
-                              width: 24,
-                              height: 24,
-                              decoration: BoxDecoration(
-                                color: const Color.fromRGBO(0, 0, 0, 0.72),
-                                borderRadius: BorderRadius.circular(12),
-                                border: Border.all(color: const Color.fromRGBO(255, 255, 255, 0.16)),
-                              ),
-                              alignment: Alignment.center,
-                              child: const VeyloIcon('Check', size: 14, color: VeyloColors.bone),
-                            ),
-                          ),
-                        if (frac > 0 && !done)
-                          Positioned(
-                            left: 0,
-                            right: 0,
-                            bottom: 0,
-                            child: Container(
-                              height: 3,
-                              color: const Color.fromRGBO(0, 0, 0, 0.55),
-                              alignment: Alignment.centerLeft,
-                              child: TweenAnimationBuilder<double>(
-                                tween: Tween(begin: widget.animateMotion ? 0 : frac.clamp(0.0, 1.0), end: frac.clamp(0.0, 1.0)),
-                                duration: const Duration(milliseconds: 450),
-                                curve: VeyloCurves.out,
-                                builder: (_, v, _) => FractionallySizedBox(
-                                  widthFactor: v,
-                                  child: const ColoredBox(color: VeyloColors.bone),
+                                    if (frac > 0 && !done)
+                                      Positioned(
+                                        left: 0,
+                                        right: 0,
+                                        bottom: 0,
+                                        child: Container(
+                                          height: 3,
+                                          color: const Color.fromRGBO(
+                                            0,
+                                            0,
+                                            0,
+                                            0.55,
+                                          ),
+                                          alignment: Alignment.centerLeft,
+                                          child: TweenAnimationBuilder<double>(
+                                            tween: Tween(
+                                              begin: widget.animateMotion
+                                                  ? 0
+                                                  : frac.clamp(0.0, 1.0),
+                                              end: frac.clamp(0.0, 1.0),
+                                            ),
+                                            duration: const Duration(
+                                              milliseconds: 450,
+                                            ),
+                                            curve: VeyloCurves.out,
+                                            builder: (_, v, _) =>
+                                                FractionallySizedBox(
+                                                  widthFactor: v,
+                                                  child: const ColoredBox(
+                                                    color: VeyloColors.bone,
+                                                  ),
+                                                ),
+                                          ),
+                                        ),
+                                      ),
+                                  ],
                                 ),
                               ),
-                            ),
+                              // Optional overlay mounted inside the transform & MouseRegion (e.g. Library discard control)
+                              if (widget.overlayBuilder != null)
+                                widget.overlayBuilder!(context, _hovered),
+                            ],
                           ),
-                      ],
+                        );
+                      },
                     ),
                   ),
-                  // Optional overlay mounted inside the transform & MouseRegion (e.g. Library discard control)
-                      if (widget.overlayBuilder != null) widget.overlayBuilder!(context, _hovered),
-                    ],
-                  ),
-                );
-              },
+                ),
+              ],
             ),
           ),
         ),
-      ],
-    ),
-  ),
-),
       ),
     );
 
@@ -1025,7 +1250,12 @@ class _PosterCardState extends State<PosterCard> {
             m.metaLine,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: VeyloText.ui(13, weight: 500, color: VeyloColors.dust, tabular: true),
+            style: VeyloText.ui(
+              13,
+              weight: 500,
+              color: VeyloColors.dust,
+              tabular: true,
+            ),
           ),
         ],
       ],
@@ -1057,12 +1287,23 @@ class _PosterCardState extends State<PosterCard> {
       onHover: (e) {
         final box = context.findRenderObject() as RenderBox?;
         if (box != null && box.size.width > 0 && box.size.height > 0) {
-          final nx = ((e.localPosition.dx / box.size.width) * 2 - 1).clamp(-1.0, 1.0);
-          final ny = ((e.localPosition.dy / box.size.height) * 2 - 1).clamp(-1.0, 1.0);
+          final nx = ((e.localPosition.dx / box.size.width) * 2 - 1).clamp(
+            -1.0,
+            1.0,
+          );
+          final ny = ((e.localPosition.dy / box.size.height) * 2 - 1).clamp(
+            -1.0,
+            1.0,
+          );
           _glare.value = Alignment(nx, ny);
         }
       },
-      child: content,
+      child: VeyloFocus(
+        autofocus: widget.autofocus,
+        onActivate: widget.onTap ?? () => app.openTitle(m),
+        radius: 12,
+        child: content,
+      ),
     );
   }
 }
@@ -1128,8 +1369,15 @@ class _ShelfStripState extends State<ShelfStrip> {
   void _page(int dir) {
     if (!_ctrl.hasClients) return;
     final step = (_ctrl.position.viewportDimension * 0.78).clamp(240.0, 1400.0);
-    final target = (_ctrl.offset + dir * step).clamp(0.0, _ctrl.position.maxScrollExtent);
-    _ctrl.animateTo(target, duration: const Duration(milliseconds: 340), curve: VeyloCurves.out);
+    final target = (_ctrl.offset + dir * step).clamp(
+      0.0,
+      _ctrl.position.maxScrollExtent,
+    );
+    _ctrl.animateTo(
+      target,
+      duration: const Duration(milliseconds: 340),
+      curve: VeyloCurves.out,
+    );
   }
 
   @override
@@ -1185,10 +1433,10 @@ class _ShelfStripState extends State<ShelfStrip> {
                   top: 0,
                   bottom: 0,
                   child: Center(
-                    child: AnimatedOpacity(
-                      opacity: _hovered ? 1.0 : 0.0,
-                      duration: const Duration(milliseconds: 180),
-                      child: _StripArrow(icon: 'ChevronLeft', onTap: () => _page(-1)),
+                    child: _StripArrow(
+                      icon: 'ChevronLeft',
+                      visible: _hovered,
+                      onTap: () => _page(-1),
                     ),
                   ),
                 ),
@@ -1198,10 +1446,10 @@ class _ShelfStripState extends State<ShelfStrip> {
                   top: 0,
                   bottom: 0,
                   child: Center(
-                    child: AnimatedOpacity(
-                      opacity: _hovered ? 1.0 : 0.0,
-                      duration: const Duration(milliseconds: 180),
-                      child: _StripArrow(icon: 'ChevronRight', onTap: () => _page(1)),
+                    child: _StripArrow(
+                      icon: 'ChevronRight',
+                      visible: _hovered,
+                      onTap: () => _page(1),
                     ),
                   ),
                 ),
@@ -1214,7 +1462,12 @@ class _ShelfStripState extends State<ShelfStrip> {
 }
 
 class _StripArrow extends StatefulWidget {
-  const _StripArrow({required this.icon, required this.onTap});
+  const _StripArrow({
+    required this.icon,
+    required this.onTap,
+    required this.visible,
+  });
+  final bool visible;
   final String icon;
   final VoidCallback onTap;
 
@@ -1225,37 +1478,59 @@ class _StripArrow extends StatefulWidget {
 class _StripArrowState extends State<_StripArrow> {
   bool _hovered = false;
   bool _pressed = false;
+  bool _focused = false;
 
   @override
   Widget build(BuildContext context) {
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() {
-        _hovered = false;
-        _pressed = false;
-      }),
-      child: GestureDetector(
-        onTapDown: (_) => setState(() => _pressed = true),
-        onTapUp: (_) => setState(() => _pressed = false),
-        onTapCancel: () => setState(() => _pressed = false),
-        onTap: widget.onTap,
-        child: AnimatedScale(
-          scale: _pressed ? 0.94 : (_hovered ? 1.08 : 1.0),
-          duration: const Duration(milliseconds: 160),
-          curve: VeyloCurves.out,
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 160),
-            width: 42,
-            height: 42,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: _hovered ? const Color.fromRGBO(242, 239, 234, 0.94) : const Color.fromRGBO(14, 15, 20, 0.80),
-              border: Border.all(color: VeyloColors.edge),
-              boxShadow: const [BoxShadow(color: Color.fromRGBO(0, 0, 0, 0.45), blurRadius: 16, offset: Offset(0, 6))],
+    return VeyloFocus(
+      radius: 21,
+      onActivate: widget.onTap,
+      onHighlight: (focused) => setState(() => _focused = focused),
+      child: AnimatedOpacity(
+        opacity: widget.visible || _focused ? 1 : 0,
+        duration: const Duration(milliseconds: 180),
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          onEnter: (_) => setState(() => _hovered = true),
+          onExit: (_) => setState(() {
+            _hovered = false;
+            _pressed = false;
+          }),
+          child: GestureDetector(
+            onTapDown: (_) => setState(() => _pressed = true),
+            onTapUp: (_) => setState(() => _pressed = false),
+            onTapCancel: () => setState(() => _pressed = false),
+            onTap: widget.onTap,
+            child: AnimatedScale(
+              scale: _pressed ? 0.94 : (_hovered ? 1.08 : 1.0),
+              duration: const Duration(milliseconds: 160),
+              curve: VeyloCurves.out,
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 160),
+                width: 42,
+                height: 42,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: _hovered
+                      ? const Color.fromRGBO(242, 239, 234, 0.94)
+                      : const Color.fromRGBO(14, 15, 20, 0.80),
+                  border: Border.all(color: VeyloColors.edge),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: Color.fromRGBO(0, 0, 0, 0.45),
+                      blurRadius: 16,
+                      offset: Offset(0, 6),
+                    ),
+                  ],
+                ),
+                alignment: Alignment.center,
+                child: VeyloIcon(
+                  widget.icon,
+                  size: 22,
+                  color: _hovered ? const Color(0xFF000000) : VeyloColors.bone,
+                ),
+              ),
             ),
-            alignment: Alignment.center,
-            child: VeyloIcon(widget.icon, size: 22, color: _hovered ? const Color(0xFF000000) : VeyloColors.bone),
           ),
         ),
       ),
@@ -1285,7 +1560,12 @@ class FactPill extends StatelessWidget {
           borderRadius: BorderRadius.circular(17),
         ),
         child: DefaultTextStyle(
-          style: VeyloText.ui(14, weight: 600, color: VeyloColors.bone, height: 1.0),
+          style: VeyloText.ui(
+            14,
+            weight: 600,
+            color: VeyloColors.bone,
+            height: 1.0,
+          ),
           child: child,
         ),
       ),
@@ -1308,37 +1588,54 @@ class ScoresPill extends StatelessWidget {
     }
     final items = <Widget>[];
     if (hasImdb) {
-      items.add(Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          SvgPicture.asset('assets/ratings/imdb.svg', height: 15),
-          const SizedBox(width: 6),
-          Text(imdb!, style: VeyloText.ui(14, weight: 700, tabular: true, height: 1.0)),
-        ],
-      ));
+      items.add(
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SvgPicture.asset('assets/ratings/imdb.svg', height: 15),
+            const SizedBox(width: 6),
+            Text(
+              imdb!,
+              style: VeyloText.ui(14, weight: 700, tabular: true, height: 1.0),
+            ),
+          ],
+        ),
+      );
     }
     if (tomatometer != null) {
-      items.add(Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          SvgPicture.asset(
-            tomatometer! >= 60 ? 'assets/ratings/rotten-tomatoes-fresh.svg' : 'assets/ratings/rotten-tomatoes-rotten.svg',
-            height: 15,
-          ),
-          const SizedBox(width: 6),
-          Text('$tomatometer%', style: VeyloText.ui(14, weight: 700, tabular: true, height: 1.0)),
-        ],
-      ));
+      items.add(
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SvgPicture.asset(
+              tomatometer! >= 60
+                  ? 'assets/ratings/rotten-tomatoes-fresh.svg'
+                  : 'assets/ratings/rotten-tomatoes-rotten.svg',
+              height: 15,
+            ),
+            const SizedBox(width: 6),
+            Text(
+              '$tomatometer%',
+              style: VeyloText.ui(14, weight: 700, tabular: true, height: 1.0),
+            ),
+          ],
+        ),
+      );
     }
     if (metascore != null) {
-      items.add(Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          SvgPicture.asset('assets/ratings/metacritic.svg', height: 15),
-          const SizedBox(width: 6),
-          Text('$metascore', style: VeyloText.ui(14, weight: 700, tabular: true, height: 1.0)),
-        ],
-      ));
+      items.add(
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SvgPicture.asset('assets/ratings/metacritic.svg', height: 15),
+            const SizedBox(width: 6),
+            Text(
+              '$metascore',
+              style: VeyloText.ui(14, weight: 700, tabular: true, height: 1.0),
+            ),
+          ],
+        ),
+      );
     }
 
     return FactPill(
@@ -1349,7 +1646,11 @@ class ScoresPill extends StatelessWidget {
           for (int i = 0; i < items.length; i++) ...[
             if (i > 0) ...[
               const SizedBox(width: 11),
-              Container(width: 1, height: 14, color: const Color.fromRGBO(255, 255, 255, 0.16)),
+              Container(
+                width: 1,
+                height: 14,
+                color: const Color.fromRGBO(255, 255, 255, 0.16),
+              ),
               const SizedBox(width: 11),
             ],
             items[i],
@@ -1362,7 +1663,13 @@ class ScoresPill extends StatelessWidget {
 
 /// Group section header (.group-head).
 class GroupHead extends StatelessWidget {
-  const GroupHead({super.key, required this.icon, required this.title, this.count, this.trailing});
+  const GroupHead({
+    super.key,
+    required this.icon,
+    required this.title,
+    this.count,
+    this.trailing,
+  });
   final String icon;
   final String title;
   final int? count;
@@ -1379,7 +1686,12 @@ class GroupHead extends StatelessWidget {
           const SizedBox(width: 8),
           Text(
             '$count',
-            style: VeyloText.ui(14, weight: 600, color: const Color.fromRGBO(242, 239, 234, 0.45), tabular: true),
+            style: VeyloText.ui(
+              14,
+              weight: 600,
+              color: const Color.fromRGBO(242, 239, 234, 0.45),
+              tabular: true,
+            ),
           ),
         ],
         const Spacer(),
@@ -1391,7 +1703,12 @@ class GroupHead extends StatelessWidget {
 
 /// GPU shimmer skeleton block powered by `flutter_animate`.
 class SkeletonBox extends StatelessWidget {
-  const SkeletonBox({super.key, this.width, this.height, this.borderRadius = 12});
+  const SkeletonBox({
+    super.key,
+    this.width,
+    this.height,
+    this.borderRadius = 12,
+  });
   final double? width;
   final double? height;
   final double borderRadius;
@@ -1399,13 +1716,13 @@ class SkeletonBox extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      width: width,
-      height: height,
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(borderRadius),
-        color: const Color.fromRGBO(255, 255, 255, 0.05),
-      ),
-    )
+          width: width,
+          height: height,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(borderRadius),
+            color: const Color.fromRGBO(255, 255, 255, 0.05),
+          ),
+        )
         .animate(onPlay: (c) => c.repeat())
         .shimmer(
           duration: const Duration(milliseconds: 1400),
@@ -1422,12 +1739,14 @@ class VeyloSegmented<T> extends StatefulWidget {
     required this.options,
     required this.onChanged,
     this.compact = false,
+    this.autofocus = false,
   });
 
   final T value;
   final List<(T, String, String?)> options; // (value, label, optional icon)
   final ValueChanged<T> onChanged;
   final bool compact;
+  final bool autofocus;
 
   @override
   State<VeyloSegmented<T>> createState() => _VeyloSegmentedState<T>();
@@ -1461,10 +1780,18 @@ class _VeyloSegmentedState<T> extends State<VeyloSegmented<T>> {
     final idx = widget.options.indexWhere((o) => o.$1 == widget.value);
     if (idx < 0 || idx >= _itemKeys.length) return;
     final rowBox = _rowKey.currentContext?.findRenderObject() as RenderBox?;
-    final itemBox = _itemKeys[idx].currentContext?.findRenderObject() as RenderBox?;
-    if (rowBox == null || itemBox == null || !rowBox.hasSize || !itemBox.hasSize) return;
+    final itemBox =
+        _itemKeys[idx].currentContext?.findRenderObject() as RenderBox?;
+    if (rowBox == null ||
+        itemBox == null ||
+        !rowBox.hasSize ||
+        !itemBox.hasSize) {
+      return;
+    }
     final pos = itemBox.localToGlobal(Offset.zero, ancestor: rowBox);
-    if ((pos.dx - _sliderLeft).abs() > 0.5 || (itemBox.size.width - _sliderWidth).abs() > 0.5 || !_measured) {
+    if ((pos.dx - _sliderLeft).abs() > 0.5 ||
+        (itemBox.size.width - _sliderWidth).abs() > 0.5 ||
+        !_measured) {
       setState(() {
         _sliderLeft = pos.dx;
         _sliderWidth = itemBox.size.width;
@@ -1497,8 +1824,19 @@ class _VeyloSegmentedState<T> extends State<VeyloSegmented<T>> {
                 decoration: BoxDecoration(
                   color: VeyloColors.bone,
                   borderRadius: BorderRadius.circular(20),
-                  border: const Border(top: BorderSide(color: Color.fromRGBO(255, 255, 255, 0.65), width: 1)),
-                  boxShadow: const [BoxShadow(color: Color(0x33000000), blurRadius: 8, offset: Offset(0, 2))],
+                  border: const Border(
+                    top: BorderSide(
+                      color: Color.fromRGBO(255, 255, 255, 0.65),
+                      width: 1,
+                    ),
+                  ),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: Color(0x33000000),
+                      blurRadius: 8,
+                      offset: Offset(0, 2),
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -1512,6 +1850,8 @@ class _VeyloSegmentedState<T> extends State<VeyloSegmented<T>> {
                   label: widget.options[i].$2,
                   icon: widget.options[i].$3,
                   active: widget.options[i].$1 == widget.value,
+                  autofocus:
+                      widget.autofocus && widget.options[i].$1 == widget.value,
                   height: h,
                   compact: widget.compact,
                   onTap: () => widget.onChanged(widget.options[i].$1),
@@ -1530,6 +1870,7 @@ class _SegItem extends StatefulWidget {
     required this.label,
     required this.icon,
     required this.active,
+    required this.autofocus,
     required this.height,
     required this.compact,
     required this.onTap,
@@ -1538,6 +1879,7 @@ class _SegItem extends StatefulWidget {
   final String label;
   final String? icon;
   final bool active;
+  final bool autofocus;
   final double height;
   final bool compact;
   final VoidCallback onTap;
@@ -1553,39 +1895,50 @@ class _SegItemState extends State<_SegItem> {
   Widget build(BuildContext context) {
     final targetFg = widget.active
         ? const Color(0xFF000000)
-        : (_hovered ? VeyloColors.bone.withValues(alpha: 0.78) : VeyloColors.dust);
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        child: Container(
-          height: widget.height,
-          padding: EdgeInsets.symmetric(horizontal: widget.compact ? 13 : 16),
-          alignment: Alignment.center,
-          child: TweenAnimationBuilder<Color?>(
-            tween: ColorTween(end: targetFg),
-            duration: const Duration(milliseconds: 180),
-            curve: VeyloCurves.out,
-            builder: (_, animFg, _) {
-              final fg = animFg ?? targetFg;
-              return Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (widget.icon != null) ...[
-                    VeyloIcon(widget.icon!, size: 16, color: fg),
-                    if (widget.label.isNotEmpty) const SizedBox(width: 6),
+        : (_hovered
+              ? VeyloColors.bone.withValues(alpha: 0.78)
+              : VeyloColors.dust);
+    return VeyloFocus(
+      onActivate: widget.onTap,
+      autofocus: widget.autofocus,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onTap,
+          child: Container(
+            height: widget.height,
+            padding: EdgeInsets.symmetric(horizontal: widget.compact ? 13 : 16),
+            alignment: Alignment.center,
+            child: TweenAnimationBuilder<Color?>(
+              tween: ColorTween(end: targetFg),
+              duration: const Duration(milliseconds: 180),
+              curve: VeyloCurves.out,
+              builder: (_, animFg, _) {
+                final fg = animFg ?? targetFg;
+                return Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (widget.icon != null) ...[
+                      VeyloIcon(widget.icon!, size: 16, color: fg),
+                      if (widget.label.isNotEmpty) const SizedBox(width: 6),
+                    ],
+                    if (widget.label.isNotEmpty)
+                      Text(
+                        widget.label,
+                        style: VeyloText.ui(
+                          widget.compact ? 13 : 14,
+                          weight: 600,
+                          color: fg,
+                          height: 1.0,
+                        ),
+                      ),
                   ],
-                  if (widget.label.isNotEmpty)
-                    Text(
-                      widget.label,
-                      style: VeyloText.ui(widget.compact ? 13 : 14, weight: 600, color: fg, height: 1.0),
-                    ),
-                ],
-              );
-            },
+                );
+              },
+            ),
           ),
         ),
       ),

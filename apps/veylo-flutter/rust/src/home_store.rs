@@ -40,7 +40,6 @@ fn public_image(value: &Value) -> bool {
                     | "images.metahub.space"
                     | "image.tmdb.org"
                     | "static.tvmaze.com"
-                    | "images.justwatch.com"
                     | "artworks.thetvdb.com"
                     | "cdn.myanimelist.net"
                     | "s4.anilist.co"
@@ -58,13 +57,12 @@ fn safe_text(value: &mut Value) {
     }
 }
 
-fn store_media(items: &Value) -> Vec<Value> {
+fn store_media(items: Value) -> Vec<Value> {
+    let Value::Array(items) = items else { return Vec::new() };
     items
-        .as_array()
         .into_iter()
-        .flatten()
         .filter_map(|item| {
-            let mut item = item.as_object()?.clone();
+            let Value::Object(mut item) = item else { return None };
             if ["id", "type"].iter().any(|field| {
                 item.get(*field)
                     .and_then(Value::as_str)
@@ -181,14 +179,14 @@ pub async fn snapshot() -> anyhow::Result<Value> {
         "shelves": shelves,
         "tonight": tonight,
         "artwork": artwork,
-        "library": library.iter().map(crate::media_to_json).collect::<Vec<_>>(),
+        "library": library.iter().map(crate::list_media_to_json).collect::<Vec<_>>(),
     }))
 }
 
 enum Update {
-    Rows(Vec<Value>),
-    Shelf(String, Vec<Value>),
-    Tonight(Vec<Value>),
+    Rows(Value),
+    Shelf(String, Value),
+    Tonight(Value),
     Artwork(String, Value),
 }
 
@@ -218,56 +216,32 @@ static WRITER: LazyLock<mpsc::Sender<Update>> = LazyLock::new(|| {
 
 fn apply(disk: &mut Value, update: Update) {
     match update {
-        Update::Rows(rows) => {
+        Update::Rows(data) => {
+            let rows: Vec<_> = data.as_array().into_iter().flatten().filter_map(|row| {
+                let mut title = row["title"].clone();
+                let mut subtitle = row["subtitle"].clone();
+                safe_text(&mut title);
+                safe_text(&mut subtitle);
+                Some(json!({ "key": hash(row["key"].as_str()?), "title": title, "subtitle": subtitle }))
+            }).collect();
             if let Some(shelves) = disk["shelves"].as_object_mut() {
                 shelves.retain(|key, _| rows.iter().any(|row| row["key"] == *key));
             }
             disk["rows"] = json!(rows);
         }
-        Update::Shelf(key, items) => disk["shelves"][key] = json!(items),
+        Update::Shelf(key, items) => disk["shelves"][hash(&key)] = json!(store_media(items)),
         Update::Tonight(items) => {
+            let items = store_media(items);
             if let Some(art) = disk["artwork"].as_object_mut() {
                 art.retain(|key, _| items.iter().any(|item| item["key"] == *key));
             }
             disk["tonight"] = json!(items);
         }
-        Update::Artwork(key, art) => {
-            if disk["tonight"]
-                .as_array()
-                .is_some_and(|items| items.iter().any(|item| item["key"] == key))
-            {
-                disk["artwork"][key] = art;
-            }
-        }
-    }
-}
-
-pub fn put(op: &str, key: Option<&str>, data: &Value) {
-    let update = match op {
-        "home_rows" => Update::Rows(
-            data["rows"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|row| {
-                    let mut title = row["title"].clone();
-                    let mut subtitle = row["subtitle"].clone();
-                    safe_text(&mut title);
-                    safe_text(&mut subtitle);
-                    Some(json!({ "key": hash(row["key"].as_str()?), "title": title, "subtitle": subtitle }))
-                })
-                .collect(),
-        ),
-        "catalog" => {
-            let Some(key) = key else { return };
-            Update::Shelf(hash(key), store_media(&data["items"]))
-        }
-        "tonight_picks" => Update::Tonight(store_media(&data["items"])),
-        "artwork" => {
-            let Some(key) = key else { return };
-            let Some(source) = data["artwork"].as_object() else {
+        Update::Artwork(key, source) => {
+            let key = hash(&key);
+            if !disk["tonight"].as_array().is_some_and(|items| items.iter().any(|item| item["key"] == key)) {
                 return;
-            };
+            }
             let mut art = Map::new();
             for name in ["backdrop", "logo"] {
                 if let Some(image) = source.get(name).filter(|image| public_image(image)) {
@@ -279,11 +253,19 @@ pub fn put(op: &str, key: Option<&str>, data: &Value) {
                 safe_text(&mut tagline);
                 art.insert("tagline".into(), tagline);
             }
-            if art.is_empty() {
-                return;
+            if !art.is_empty() {
+                disk["artwork"][key] = Value::Object(art);
             }
-            Update::Artwork(hash(key), Value::Object(art))
         }
+    }
+}
+
+pub fn put(op: &str, key: Option<&str>, data: &Value) {
+    let update = match (op, key) {
+        ("home_rows", _) => Update::Rows(data["rows"].clone()),
+        ("catalog", Some(key)) => Update::Shelf(key.to_owned(), data["items"].clone()),
+        ("tonight_picks", _) => Update::Tonight(data["items"].clone()),
+        ("artwork", Some(key)) => Update::Artwork(key.to_owned(), data["artwork"].clone()),
         _ => return,
     };
     let _ = WRITER.send(update);
@@ -292,6 +274,24 @@ pub fn put(op: &str, key: Option<&str>, data: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_tonight_and_artwork_updates_keep_arrival_order() {
+        let key = "movie|tt1234567|https://addon.example/manifest.json";
+        let item = json!({
+            "key": key, "addon_url": "https://addon.example/manifest.json",
+            "id": "tt1234567", "type": "movie", "name": "Title"
+        });
+        let art = || Update::Artwork(key.into(), json!({"tagline": "A tagline"}));
+        let mut disk = json!({"shelves": {}, "artwork": {}});
+        apply(&mut disk, art());
+        assert_eq!(disk["artwork"], json!({}));
+        apply(&mut disk, Update::Tonight(json!([item])));
+        apply(&mut disk, art());
+        assert_eq!(disk["artwork"][hash(key)]["tagline"], "A tagline");
+        apply(&mut disk, Update::Tonight(json!([])));
+        assert_eq!(disk["artwork"], json!({}));
+    }
 
     #[test]
     fn disk_media_keeps_public_art_and_recovers_private_routing_from_registry() {
@@ -306,7 +306,7 @@ mod tests {
             "raw": { "video": { "url": origin } },
         }]);
 
-        let stored = json!(store_media(&data));
+        let stored = json!(store_media(data));
         assert!(!stored.to_string().contains("private-example"));
         assert!(stored[0].get("raw").is_none());
         assert_eq!(stored[0]["key"], hash(&key));

@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io' show Platform;
+
 import 'package:flutter/services.dart';
+
 import '../state/app_state.dart';
 
 /// Native <-> Dart link for the host activity/app: add-on links (`stremio://`, `veylo://`) and
@@ -28,6 +30,20 @@ class AppChannel {
     });
   }
 
+  static Future<void> openExternal(String url) =>
+      _channel.invokeMethod<void>('openExternal', url);
+
+  static Future<bool> isTv() async {
+    if (!Platform.isAndroid) return false;
+    try {
+      return await _channel.invokeMethod<bool>('isTv') ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
   /// A link the app was launched with (Android intent data, macOS URL event), once.
   static Future<String?> initialLink() async {
     if (!(Platform.isAndroid || Platform.isMacOS)) return null;
@@ -42,10 +58,16 @@ class AppChannel {
 
   /// Tell the activity whether a video is playing (so leaving the app can enter picture-in-picture)
   /// and the picture's display aspect ratio (width / height; <= 0 when unknown).
-  static Future<void> setPlayback({required bool playing, double aspect = 0}) async {
+  static Future<void> setPlayback({
+    required bool playing,
+    double aspect = 0,
+  }) async {
     if (!Platform.isAndroid) return;
     try {
-      await _channel.invokeMethod<void>('playback', {'playing': playing, 'aspect': aspect});
+      await _channel.invokeMethod<void>('playback', {
+        'playing': playing,
+        'aspect': aspect,
+      });
     } on PlatformException {
       // No picture-in-picture on this device.
     } on MissingPluginException {
@@ -69,7 +91,10 @@ class AppChannel {
   static Future<bool> enterPip(double aspect) async {
     if (!Platform.isAndroid) return false;
     try {
-      return await _channel.invokeMethod<bool>('enterPip', {'aspect': aspect}) ?? false;
+      return await _channel.invokeMethod<bool>('enterPip', {
+            'aspect': aspect,
+          }) ??
+          false;
     } on PlatformException {
       return false;
     } on MissingPluginException {

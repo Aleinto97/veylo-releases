@@ -26,9 +26,8 @@ android {
         // The DX app's id: the same app to Android, so it updates in place and keeps getFilesDir()
         // (library, settings, history), with the same release key. Kotlin keeps its own package.
         applicationId = "dev.veylo.dx"
-        // You can update the following values to match your application needs.
-        // For more information, see: https://flutter.dev/to/review-gradle-config.
-        minSdk = flutter.minSdkVersion
+        // Android 8.0, the DX app's floor: the in-app updater (VeyloUpdate.kt) needs API 26.
+        minSdk = 26
         targetSdk = flutter.targetSdkVersion
         versionCode = veyloVersionCode(flutter.versionName)
         versionName = flutter.versionName
@@ -40,6 +39,8 @@ android {
     // Plain paths: AGP refuses Provider instances in the SourceSet API.
     sourceSets["main"].assets.srcDir(layout.buildDirectory.get().asFile.resolve("picks-ai/assets"))
     sourceSets["main"].jniLibs.srcDir(layout.buildDirectory.get().asFile.resolve("picks-ai/jni"))
+    // Every licence the app ships, as plain APK assets (assets/licenses/, see stageLicenses).
+    sourceSets["main"].assets.srcDir(layout.buildDirectory.get().asFile.resolve("licenses/assets"))
 
     // Extract native libs to nativeLibraryDir: the shared backend checks for a real
     // libonnxruntime.so file there (Picks AI), and modern APKs otherwise keep them compressed.
@@ -126,3 +127,20 @@ val stagePicksAi by tasks.registering(Sync::class) {
     }
 }
 tasks.named("preBuild") { dependsOn(stagePicksAi) }
+
+// The licence texts (apps/veylo-flutter/assets/licenses, listed in INDEX.txt: Veylo's MIT licence,
+// the privacy policy, third-party notices, the Rust crate notices, LGPL/GPL texts for libmpv and
+// FFmpeg, the fonts' OFL, Lucide's ISC, Apache-2.0, MPL-2.0) at assets/licenses/ in the APK, where
+// anyone unpacking it finds them; the Flutter asset copy feeds the in-app licence page.
+val licensesRoot = rootProject.file("../assets/licenses")
+val stageLicenses by tasks.registering(Sync::class) {
+    description = "Stage the licence texts as APK assets"
+    into(layout.buildDirectory.dir("licenses/assets/licenses"))
+    from(licensesRoot)
+    doFirst {
+        val index = File(licensesRoot, "INDEX.txt")
+        val missing = index.readLines().map { it.trim() }.filter { it.isNotEmpty() && !File(licensesRoot, it).isFile }
+        if (missing.isNotEmpty()) throw GradleException("Licence files missing from assets/licenses: $missing")
+    }
+}
+tasks.named("preBuild") { dependsOn(stageLicenses) }

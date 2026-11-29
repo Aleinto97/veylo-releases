@@ -43,6 +43,9 @@ flutter:
     - assets/ratings/
     - assets/branding/
     - assets/tls/
+    # Licence texts (INDEX.txt lists them) for the in-app licence page; tools/release.sh keeps
+    # the copies of the repo-root documents current.
+    - assets/licenses/
   fonts:
     - family: Outfit
       fonts:

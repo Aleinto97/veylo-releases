@@ -252,8 +252,10 @@ impl Embedder {
         ort::init_from(runtime.to_string_lossy()).with_name("Veylo Picks").commit()?;
         #[cfg(any(target_os = "android", target_os = "macos"))]
         register_shutdown();
-        let session = Session::builder()?.with_intra_threads(2)?.with_inter_threads(1)?
-            .commit_from_file(dir.join("model.onnx"))?;
+        let builder = Session::builder()?.with_intra_threads(2)?.with_inter_threads(1)?;
+        #[cfg(target_pointer_width = "32")]
+        let builder = builder.with_memory_pattern(false)?;
+        let session = builder.commit_from_file(dir.join("model.onnx"))?;
         let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| anyhow!("Tokenizer: {e}"))?;
         let special = |token: &str| tokenizer.token_to_id(token).map(i64::from).ok_or_else(|| anyhow!("Tokenizer lacks {token}"));
         let (cls, sep) = (special("[CLS]")?, special("[SEP]")?);

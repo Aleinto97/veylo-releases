@@ -27,39 +27,46 @@ fn dsn() -> Option<String> {
         .filter(|d| !d.is_empty())
 }
 
+/// The client options every report goes out with (the DSN and transport are added by the caller).
+fn client_options() -> sentry::ClientOptions {
+    let mut options = sentry::ClientOptions::default();
+    options.release = Some(concat!("veylo-flutter@", env!("CARGO_PKG_VERSION")).into());
+    options.environment = Some(if cfg!(debug_assertions) { "debug" } else { "release" }.into());
+    options.send_default_pii = false;
+    // A fixed name: left empty, the contexts integration fills in the machine's hostname, which
+    // then rides on every transaction (`server_name`) and log (`server.address`).
+    options.server_name = Some("veylo".into());
+    options.attach_stacktrace = false;
+    options.max_breadcrumbs = 40;
+    options.before_send = Some(Arc::new(|event| {
+        if !reports_on() { return None; }
+        Some(scrub(event))
+    }));
+    options.before_breadcrumb = Some(Arc::new(|mut b| {
+        if !reports_on() { return None; }
+        b.message = b.message.map(|m| backend::redact_diagnostic(&m));
+        b.data.clear();
+        Some(b)
+    }));
+    // Logs: redacted, and dropped like events when diagnostics are off.
+    options.before_send_log = Some(Arc::new(|mut log| {
+        if !reports_on() { return None; }
+        log.body = backend::redact_diagnostic(&log.body);
+        log.attributes.remove("server.address");
+        for attr in log.attributes.values_mut() { redact_value(&mut attr.0); }
+        Some(log)
+    }));
+    // Tracing: every bridge op is a transaction (op name + duration + status, no data).
+    // All of them locally/debug, 10% in release builds.
+    options.traces_sample_rate(if cfg!(debug_assertions) { 1.0 } else { 0.1 })
+}
+
 /// Start Sentry once. Call after `backend::init()` so Sentry's panic hook chains the backend's
 /// redacting hook (which still writes `last-panic.txt`) instead of being replaced by it.
 pub fn init() {
     GUARD.get_or_init(|| {
         let dsn = dsn()?;
-        let mut options = sentry::ClientOptions::default();
-        options.release = Some(concat!("veylo-flutter@", env!("CARGO_PKG_VERSION")).into());
-        options.environment = Some(if cfg!(debug_assertions) { "debug" } else { "release" }.into());
-        options.send_default_pii = false;
-        options.server_name = None;
-        options.attach_stacktrace = false;
-        options.max_breadcrumbs = 40;
-        options.before_send = Some(Arc::new(|event| {
-            if !reports_on() { return None; }
-            Some(scrub(event))
-        }));
-        options.before_breadcrumb = Some(Arc::new(|mut b| {
-            if !reports_on() { return None; }
-            b.message = b.message.map(|m| backend::redact_diagnostic(&m));
-            b.data.clear();
-            Some(b)
-        }));
-        // Logs: redacted, and dropped like events when diagnostics are off.
-        options.before_send_log = Some(Arc::new(|mut log| {
-            if !reports_on() { return None; }
-            log.body = backend::redact_diagnostic(&log.body);
-            for attr in log.attributes.values_mut() { redact_value(&mut attr.0); }
-            Some(log)
-        }));
-        // Tracing: every bridge op is a transaction (op name + duration + status, no data).
-        // All of them locally/debug, 10% in release builds.
-        let options = options.traces_sample_rate(if cfg!(debug_assertions) { 1.0 } else { 0.1 });
-        let guard = sentry::init((dsn, options));
+        let guard = sentry::init((dsn, client_options()));
         sentry::configure_scope(|scope| {
             scope.set_tag("os", std::env::consts::OS);
             scope.set_tag("arch", std::env::consts::ARCH);
@@ -75,15 +82,22 @@ pub fn active() -> bool {
 }
 
 /// Set by the `force_reports` op: CI runtime tests report without touching the user's setting.
+/// Only debug builds and bridges built with the `ci-reports` feature (app-runtime.yml) honour it
+/// (or `VEYLO_SENTRY_TEST`): a released app reports only when its user turned diagnostics on.
 static FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const FORCE_ALLOWED: bool = cfg!(any(debug_assertions, feature = "ci-reports"));
 
-pub fn force_reports() { FORCED.store(true, std::sync::atomic::Ordering::Relaxed); }
+/// Force reports on for a test run; false (and nothing changes) in a release build.
+pub fn force_reports() -> bool {
+    if FORCE_ALLOWED { FORCED.store(true, std::sync::atomic::Ordering::Relaxed); }
+    FORCE_ALLOWED
+}
 
-/// Opt-in diagnostics, a forced test run, or `VEYLO_SENTRY_TEST` in the environment.
+/// Opt-in diagnostics, or (test builds only) a forced run or `VEYLO_SENTRY_TEST` in the environment.
 fn reports_on() -> bool {
     backend::telemetry_enabled()
-        || FORCED.load(std::sync::atomic::Ordering::Relaxed)
-        || std::env::var_os("VEYLO_SENTRY_TEST").is_some()
+        || (FORCE_ALLOWED
+            && (FORCED.load(std::sync::atomic::Ordering::Relaxed) || std::env::var_os("VEYLO_SENTRY_TEST").is_some()))
 }
 
 fn sending() -> bool { active() && reports_on() }
@@ -263,6 +277,76 @@ mod tests {
         assert_eq!(out.event_id, id);
         let sentry::protocol::DebugImage::Symbolic(ref img) = out.debug_meta.images[0] else { panic!() };
         assert!(!img.name.contains("alice"), "{}", img.name);
+    }
+
+    struct Collect(Mutex<Vec<sentry::Envelope>>);
+    impl sentry::Transport for Collect {
+        fn send_envelope(&self, envelope: sentry::Envelope) { self.0.lock().unwrap().push(envelope); }
+    }
+
+    fn hostname() -> Option<String> {
+        #[cfg(unix)]
+        {
+            let mut buf = [0u8; 256];
+            // SAFETY: the buffer is valid for its length; gethostname NUL-terminates within it.
+            if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 { return None; }
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            String::from_utf8(buf[..end].to_vec()).ok()
+        }
+        #[cfg(not(unix))]
+        { std::env::var("COMPUTERNAME").ok() }
+    }
+
+    /// What really leaves the device: the envelopes of a log line, a transaction and an event,
+    /// through the same options (and default integrations) as `init`. Needs forced reports, so a
+    /// debug or `ci-reports` build (flutter-backend.yml tests the release build with the feature).
+    #[test]
+    #[cfg(any(debug_assertions, feature = "ci-reports"))]
+    fn envelopes_never_carry_the_hostname() {
+        assert!(force_reports(), "debug builds can force reports");
+        let transport = Arc::new(Collect(Mutex::new(Vec::new())));
+        let mut options = sentry::apply_defaults(client_options());
+        options.dsn = Some("https://public@sentry.invalid/1".parse().unwrap());
+        let sink = transport.clone();
+        options.transport = Some(Arc::new(move |_: &sentry::ClientOptions| sink.clone() as Arc<dyn sentry::Transport>));
+        let client = Arc::new(sentry::Client::from(options));
+        let hub = Arc::new(sentry::Hub::new(Some(client.clone()), Arc::new(sentry::Scope::default())));
+        sentry::Hub::run(hub, || {
+            sentry::logger_warn!(op = "test", "bridge op failed: {}", "nothing");
+            let tx = sentry::start_transaction(sentry::TransactionContext::new("bridge.test", "bridge.op"));
+            tx.finish();
+            sentry::capture_message("test event", Level::Warning);
+        });
+        assert!(client.flush(Some(Duration::from_secs(5))));
+        let envelopes = std::mem::take(&mut *transport.0.lock().unwrap());
+        let mut kinds = Vec::new();
+        let mut raw = Vec::new();
+        for env in &envelopes {
+            for item in env.items() {
+                match item {
+                    sentry::protocol::EnvelopeItem::Transaction(t) => {
+                        kinds.push("transaction");
+                        assert_eq!(t.server_name.as_deref(), Some("veylo"));
+                    }
+                    sentry::protocol::EnvelopeItem::Event(e) => {
+                        kinds.push("event");
+                        assert!(e.server_name.is_none());
+                    }
+                    sentry::protocol::EnvelopeItem::ItemContainer(sentry::protocol::ItemContainer::Logs(logs)) => {
+                        kinds.push("log");
+                        for l in logs { assert!(!l.attributes.contains_key("server.address"), "{:?}", l.attributes); }
+                    }
+                    _ => {}
+                }
+            }
+            env.to_writer(&mut raw).unwrap();
+        }
+        for k in ["log", "transaction", "event"] { assert!(kinds.contains(&k), "no {k} envelope in {kinds:?}"); }
+        let raw = String::from_utf8_lossy(&raw);
+        assert!(!raw.contains("server.address"));
+        if let Some(host) = hostname().filter(|h| h.len() >= 3 && h != "veylo") {
+            assert!(!raw.contains(&host), "the hostname reached an envelope");
+        }
     }
 
     #[test]

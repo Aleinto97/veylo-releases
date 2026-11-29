@@ -1,18 +1,60 @@
 import 'dart:async';
 import 'dart:io' show Platform;
+
 import 'package:flutter/services.dart';
+import 'package:flutter/foundation.dart'
+    show LicenseEntryWithLineBreaks, LicenseRegistry;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_svg/flutter_svg.dart';
-import 'package:material_ui/material_ui.dart' show InputDecoration, TextField;
+import 'package:material_ui/material_ui.dart'
+    show InputDecoration, TextField, showLicensePage;
+
 import '../bridge/veylo_bridge.dart';
 import '../state/app_state.dart';
 import '../theme/veylo_theme.dart';
 import '../widgets/glass.dart';
+import '../widgets/google_sign_in_button.dart';
+import '../widgets/veylo_focus.dart';
 import '../widgets/veylo_icons.dart';
 
 enum _SettingsCat { all, account, playback, addons, display, privacy }
+
 enum _AddonSetupTab { link, bundle, stremio, directory }
+
 enum _AccountPanel { choices, email, qr, linkSender }
+
+final _monoFont = Platform.isMacOS
+    ? 'Menlo'
+    : Platform.isWindows
+    ? 'Consolas'
+    : Platform.isLinux
+    ? 'DejaVu Sans Mono'
+    : 'monospace';
+
+bool _licencesRegistered = false;
+
+void _registerBundledLicences() {
+  if (_licencesRegistered) return;
+  _licencesRegistered = true;
+  LicenseRegistry.addLicense(() async* {
+    final String index;
+    try {
+      index = await rootBundle.loadString('assets/licenses/INDEX.txt');
+    } on FlutterError {
+      return;
+    }
+    for (final line in index.split('\n')) {
+      final file = line.trim();
+      if (file.isEmpty || file.startsWith('#')) continue;
+      try {
+        final text = await rootBundle.loadString('assets/licenses/$file');
+        yield LicenseEntryWithLineBreaks([file], text);
+      } on FlutterError {
+        // The rest of the bundled licences are still available.
+      }
+    }
+  });
+}
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -67,7 +109,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _scroll.addListener(_onScroll);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      _addonsWatch = AppStateScope.read(context).addonsRevision..addListener(_onAddonsChanged);
+      _addonsWatch = AppStateScope.read(context).addonsRevision
+        ..addListener(_onAddonsChanged);
       unawaited(_load());
     });
   }
@@ -127,14 +170,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
       final aRes = results[1];
       final accRes = results[2];
       app.setAddonUpdates((aRes['updates'] as num?)?.toInt() ?? 0);
-      app.accountsAvailable = accRes['accounts_available'] as bool? ?? app.accountsAvailable;
-      app.googleAvailable = accRes['google_available'] as bool? ?? app.googleAvailable;
-      app.syncKeyNeededNotifier.value = accRes['sync_key_needed'] as bool? ?? false;
+      app.accountsAvailable =
+          accRes['accounts_available'] as bool? ?? app.accountsAvailable;
+      app.googleAvailable =
+          accRes['google_available'] as bool? ?? app.googleAvailable;
+      app.syncKeyNeededNotifier.value =
+          accRes['sync_key_needed'] as bool? ?? false;
       setState(() {
         _loading = false;
         _settings = (sRes['settings'] as Map<String, dynamic>?) ?? {};
-        _languages = (sRes['languages'] as List<dynamic>? ?? []).cast<Map<String, dynamic>>();
-        _addons = (aRes['addons'] as List<dynamic>? ?? []).cast<Map<String, dynamic>>();
+        _languages = (sRes['languages'] as List<dynamic>? ?? [])
+            .cast<Map<String, dynamic>>();
+        _addons = (aRes['addons'] as List<dynamic>? ?? [])
+            .cast<Map<String, dynamic>>();
         _accountState = accRes;
         _crashReportsAvailable = results[3]['available'] as bool? ?? false;
       });
@@ -154,7 +202,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     try {
       final res = await app.bridge.settingsUpdate(patch);
       if (mounted) {
-        setState(() => _settings = (res['settings'] as Map<String, dynamic>?) ?? _settings);
+        setState(
+          () => _settings =
+              (res['settings'] as Map<String, dynamic>?) ?? _settings,
+        );
       }
       if (patch.containsKey('better_posters')) {
         unawaited(app.loadHome(force: true));
@@ -162,9 +213,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
     } catch (_) {}
   }
 
+  Future<void> _openLink(AppState app, String url) async {
+    try {
+      await app.bridge.openExternal(url);
+    } catch (_) {
+      if (mounted) app.showToast('Could not open the link.', isError: true);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    final app = AppStateScope.read(context);
+    final app = AppStateScope.of(context);
+    if (app.openAddonsOnEntry) {
+      _cat = _SettingsCat.addons;
+      app.openAddonsOnEntry = false;
+    }
     final gutter = VeyloLayout.gutter(MediaQuery.sizeOf(context).width);
     final insets = MediaQuery.viewPaddingOf(context);
     bool shows(_SettingsCat c) => _cat == _SettingsCat.all || _cat == c;
@@ -185,12 +248,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 children: [
                   const Text('Settings', style: VeyloText.title),
                   Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 4,
+                    ),
                     decoration: BoxDecoration(
                       color: const Color.fromRGBO(255, 255, 255, 0.06),
                       borderRadius: BorderRadius.circular(12),
                     ),
-                    child: Text('v${app.version}', style: VeyloText.ui(13, weight: 600, color: VeyloColors.dust, tabular: true)),
+                    child: Text(
+                      'v${app.version}',
+                      style: VeyloText.ui(
+                        13,
+                        weight: 600,
+                        color: VeyloColors.dust,
+                        tabular: true,
+                      ),
+                    ),
                   ),
                 ],
               ),
@@ -202,29 +276,36 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 builder: (_, updates, _) => ValueListenableBuilder<bool>(
                   valueListenable: app.syncKeyNeededNotifier,
                   builder: (_, keyNeeded, _) {
-                    return Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        for (final (cat, icon, label) in [
-                          (_SettingsCat.all, 'Sliders', 'All'),
-                          (_SettingsCat.account, 'Users', 'Account'),
-                          (_SettingsCat.playback, 'Play', 'Playback'),
-                          (_SettingsCat.addons, 'Stack', 'Add-ons'),
-                          (_SettingsCat.display, 'Tv', 'Display'),
-                          (_SettingsCat.privacy, 'Lock', 'Privacy & About'),
-                        ])
-                          _NavPill(
-                            icon: icon,
-                            label: label,
-                            active: _cat == cat,
-                            hasDot: (cat == _SettingsCat.addons && updates > 0) ||
-                                (cat == _SettingsCat.account && keyNeeded),
-                            dotColor: cat == _SettingsCat.account && keyNeeded ? VeyloColors.amber : null,
-                            onTap: () => setState(() => _cat = cat),
-                          ),
-                      ],
-                    );
+                    final chips = <Widget>[
+                      for (final (cat, icon, label) in [
+                        (_SettingsCat.all, 'Sliders', 'All'),
+                        (_SettingsCat.account, 'Users', 'Account'),
+                        (_SettingsCat.playback, 'Play', 'Playback'),
+                        (_SettingsCat.addons, 'Stack', 'Add-ons'),
+                        (_SettingsCat.display, 'Tv', 'Display'),
+                        (_SettingsCat.privacy, 'Lock', 'Privacy & About'),
+                      ])
+                        _NavPill(
+                          icon: icon,
+                          label: label,
+                          active: _cat == cat,
+                          hasDot:
+                              (cat == _SettingsCat.addons && updates > 0) ||
+                              (cat == _SettingsCat.account && keyNeeded),
+                          dotColor: cat == _SettingsCat.account && keyNeeded
+                              ? VeyloColors.amber
+                              : null,
+                          onTap: () => setState(() => _cat = cat),
+                        ),
+                    ];
+                    if (MediaQuery.sizeOf(context).width < 700) {
+                      return SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        padding: const EdgeInsets.symmetric(vertical: 2),
+                        child: Row(spacing: 8, children: chips),
+                      );
+                    }
+                    return Wrap(spacing: 8, runSpacing: 8, children: chips);
                   },
                 ),
               ),
@@ -240,7 +321,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     initialState: _accountState,
                     onStateChanged: (nextState, {bool reloadData = false}) {
                       if (!mounted) return;
-                      app.syncKeyNeededNotifier.value = nextState['sync_key_needed'] as bool? ?? false;
+                      app.syncKeyNeededNotifier.value =
+                          nextState['sync_key_needed'] as bool? ?? false;
                       setState(() => _accountState = nextState);
                       if (reloadData) {
                         unawaited(_load());
@@ -262,8 +344,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         name: 'Audio language',
                         about: 'Smart Play prefers streams and embedded audio tracks in this language.',
                         control: _GlassDropdown(
-                          value: _settings['stream_language']?.toString() ?? 'english',
-                          options: [for (final l in _languages) (l['key'].toString(), l['label'].toString())],
+                          value:
+                              _settings['stream_language']?.toString() ??
+                              'english',
+                          options: [
+                            for (final l in _languages)
+                              (l['key'].toString(), l['label'].toString()),
+                          ],
                           onChanged: (v) => _patch({'stream_language': v}),
                         ),
                       ),
@@ -271,7 +358,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         name: 'Max streaming bitrate',
                         about: _bitrateDesc(),
                         control: _GlassDropdown(
-                          value: _settings['max_bitrate_mbps'] == null ? 'auto' : _settings['max_bitrate_mbps'].toString(),
+                          value: _settings['max_bitrate_mbps'] == null
+                              ? 'auto'
+                              : _settings['max_bitrate_mbps'].toString(),
                           options: const [
                             ('auto', 'Auto (match speed)'),
                             ('0', 'Unlimited'),
@@ -280,7 +369,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             ('15', '15 Mbps (1080p high)'),
                             ('8', '8 Mbps (data saver)'),
                           ],
-                          onChanged: (v) => _patch({'max_bitrate_mbps': v == 'auto' ? null : int.tryParse(v)}),
+                          onChanged: (v) => _patch({
+                            'max_bitrate_mbps': v == 'auto'
+                                ? null
+                                : int.tryParse(v),
+                          }),
                         ),
                       ),
                       _SettingRow(
@@ -289,7 +382,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         control: VeyloSegmented<bool>(
                           compact: true,
                           value: _settings['auto_next'] as bool? ?? true,
-                          options: const [(true, 'On', null), (false, 'Off', null)],
+                          options: const [
+                            (true, 'On', null),
+                            (false, 'Off', null),
+                          ],
                           onChanged: (v) => _patch({'auto_next': v}),
                         ),
                       ),
@@ -299,7 +395,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         control: VeyloSegmented<bool>(
                           compact: true,
                           value: _settings['auto_skip_intro'] as bool? ?? true,
-                          options: const [(true, 'On', null), (false, 'Off', null)],
+                          options: const [
+                            (true, 'On', null),
+                            (false, 'Off', null),
+                          ],
                           onChanged: (v) => _patch({'auto_skip_intro': v}),
                         ),
                       ),
@@ -308,8 +407,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         about: 'Send Dolby Digital, DTS, and TrueHD bitstreams directly to an AVR or soundbar.',
                         control: VeyloSegmented<bool>(
                           compact: true,
-                          value: _settings['audio_passthrough'] as bool? ?? false,
-                          options: const [(true, 'On', null), (false, 'Off', null)],
+                          value:
+                              _settings['audio_passthrough'] as bool? ?? false,
+                          options: const [
+                            (true, 'On', null),
+                            (false, 'Off', null),
+                          ],
                           onChanged: (v) => _patch({'audio_passthrough': v}),
                         ),
                       ),
@@ -318,19 +421,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         about: 'Soften loud explosions and boost quiet dialogue using dynamic range normalization.',
                         control: VeyloSegmented<bool>(
                           compact: true,
-                          value: _settings['audio_night_mode'] as bool? ?? false,
-                          options: const [(true, 'On', null), (false, 'Off', null)],
+                          value:
+                              _settings['audio_night_mode'] as bool? ?? false,
+                          options: const [
+                            (true, 'On', null),
+                            (false, 'Off', null),
+                          ],
                           onChanged: (v) => _patch({'audio_night_mode': v}),
                         ),
                       ),
                       _SettingRow(
                         name: 'Prefetch sources while browsing',
                         about: 'When off, stream add-ons are only queried after you press Play.',
-                        badge: (_settings['prefetch_sources'] as bool? ?? false) ? null : 'Private default',
+                        badge: (_settings['prefetch_sources'] as bool? ?? false)
+                            ? null
+                            : 'Private default',
                         control: VeyloSegmented<bool>(
                           compact: true,
-                          value: _settings['prefetch_sources'] as bool? ?? false,
-                          options: const [(true, 'On', null), (false, 'Off', null)],
+                          value:
+                              _settings['prefetch_sources'] as bool? ?? false,
+                          options: const [
+                            (true, 'On', null),
+                            (false, 'Off', null),
+                          ],
                           onChanged: (v) => _patch({'prefetch_sources': v}),
                         ),
                       ),
@@ -369,7 +482,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         });
                         try {
                           final res = await app.bridge.addonsCheck();
-                          if (mounted) setState(() => _note = res['note']?.toString());
+                          if (mounted) {
+                            setState(() => _note = res['note']?.toString());
+                          }
                           await _load();
                         } catch (e) {
                           if (mounted) setState(() => _problem = e.toString());
@@ -387,9 +502,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           addon: a,
                           busy: _busy,
                           armed: _armRemoveAddon == a['idx'],
-                          onArm: () => setState(() => _armRemoveAddon = a['idx'] as int?),
-                          onCancelArm: () => setState(() => _armRemoveAddon = null),
-                          onConfigure: () => app.bridge.addonConfigure(a['idx'] as int),
+                          onArm: () => setState(
+                            () => _armRemoveAddon = a['idx'] as int?,
+                          ),
+                          onCancelArm: () =>
+                              setState(() => _armRemoveAddon = null),
+                          onConfigure: () =>
+                              app.bridge.addonConfigure(a['idx'] as int),
                           onUpdate: () async {
                             setState(() {
                               _busy = true;
@@ -399,7 +518,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               await app.bridge.addonUpdate(a['idx'] as int);
                               await _load();
                             } catch (e) {
-                              if (mounted) setState(() => _problem = e.toString());
+                              if (mounted) {
+                                setState(() => _problem = e.toString());
+                              }
                             } finally {
                               if (mounted) setState(() => _busy = false);
                             }
@@ -415,7 +536,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               await _load();
                               unawaited(app.loadHome(force: true));
                             } catch (e) {
-                              if (mounted) setState(() => _problem = e.toString());
+                              if (mounted) {
+                                setState(() => _problem = e.toString());
+                              }
                             } finally {
                               if (mounted) setState(() => _busy = false);
                             }
@@ -438,15 +561,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    Text(
-                                      switch (_addonTab) {
-                                        _AddonSetupTab.link => 'Add an add-on link',
-                                        _AddonSetupTab.bundle => 'Share or import a bundle',
-                                        _AddonSetupTab.stremio => 'Import from Stremio',
-                                        _AddonSetupTab.directory => 'Browse a community directory',
-                                      },
-                                      style: VeyloText.ui(15, weight: 600),
-                                    ),
+                                    Text(switch (_addonTab) {
+                                      _AddonSetupTab.link =>
+                                        'Add an add-on link',
+                                      _AddonSetupTab.bundle =>
+                                        'Share or import a bundle',
+                                      _AddonSetupTab.stremio =>
+                                        'Import from Stremio',
+                                      _AddonSetupTab.directory =>
+                                        'Browse a community directory',
+                                    }, style: VeyloText.ui(15, weight: 600)),
                                     const SizedBox(height: 3),
                                     Text(
                                       switch (_addonTab) {
@@ -455,7 +579,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                         _AddonSetupTab.stremio => 'One-time sign-in to copy your Stremio add-ons. Credentials are never saved.',
                                         _AddonSetupTab.directory => 'Load any user-supplied https:// Stremio directory JSON URL to browse and install.',
                                       },
-                                      style: VeyloText.ui(13.5, weight: 500, color: VeyloColors.dust),
+                                      style: VeyloText.ui(
+                                        13.5,
+                                        weight: 500,
+                                        color: VeyloColors.dust,
+                                      ),
                                     ),
                                   ],
                                 ),
@@ -466,7 +594,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     (_AddonSetupTab.link, 'Link', null),
                                     (_AddonSetupTab.bundle, 'Bundle', null),
                                     (_AddonSetupTab.stremio, 'Stremio', null),
-                                    (_AddonSetupTab.directory, 'Directory', null),
+                                    (
+                                      _AddonSetupTab.directory,
+                                      'Directory',
+                                      null,
+                                    ),
                                   ],
                                   onChanged: (v) => setState(() {
                                     _addonTab = v;
@@ -498,14 +630,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   VeyloPill(
                                     label: _showUrl ? 'Hide' : 'Show',
                                     small: true,
-                                    onTap: () => setState(() => _showUrl = !_showUrl),
+                                    onTap: () =>
+                                        setState(() => _showUrl = !_showUrl),
                                   ),
                                   VeyloPill(
                                     label: 'Install',
                                     icon: 'Plus',
                                     accent: true,
                                     small: true,
-                                    disabled: _busy || _addonUrlCtrl.text.trim().isEmpty,
+                                    disabled:
+                                        _busy ||
+                                        _addonUrlCtrl.text.trim().isEmpty,
                                     onTap: () async {
                                       final u = _addonUrlCtrl.text.trim();
                                       setState(() {
@@ -514,16 +649,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                         _note = null;
                                       });
                                       try {
-                                        final res = await app.bridge.addonInstall(u);
+                                        final res = await app.bridge
+                                            .addonInstall(u);
                                         unawaited(app.loadHome(force: true));
                                         if (!mounted) return;
                                         _addonUrlCtrl.clear();
-                                        setState(() => _note = 'Installed ${res['name']}.');
+                                        setState(
+                                          () => _note =
+                                              'Installed ${res['name']}.',
+                                        );
                                         await _load();
                                       } catch (e) {
-                                        if (mounted) setState(() => _problem = e.toString());
+                                        if (mounted) {
+                                          setState(
+                                            () => _problem = e.toString(),
+                                          );
+                                        }
                                       } finally {
-                                        if (mounted) setState(() => _busy = false);
+                                        if (mounted) {
+                                          setState(() => _busy = false);
+                                        }
                                       }
                                     },
                                   ),
@@ -552,7 +697,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     icon: 'Download',
                                     accent: true,
                                     small: true,
-                                    disabled: _busy || _bundleCtrl.text.trim().isEmpty,
+                                    disabled:
+                                        _busy ||
+                                        _bundleCtrl.text.trim().isEmpty,
                                     onTap: () async {
                                       final raw = _bundleCtrl.text.trim();
                                       setState(() {
@@ -561,20 +708,32 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                         _note = null;
                                       });
                                       try {
-                                        final res = await app.bridge.addonImportBundle(raw);
+                                        final res = await app.bridge
+                                            .addonImportBundle(raw);
                                         unawaited(app.loadHome(force: true));
                                         if (!mounted) return;
                                         _bundleCtrl.clear();
-                                        final ok = (res['ok'] as num?)?.toInt() ?? 0;
-                                        final failed = (res['failed'] as num?)?.toInt() ?? 0;
-                                        setState(() => _note = failed > 0
-                                            ? 'Imported $ok add-on(s); $failed failed.'
-                                            : 'Imported $ok add-on(s).');
+                                        final ok =
+                                            (res['ok'] as num?)?.toInt() ?? 0;
+                                        final failed =
+                                            (res['failed'] as num?)?.toInt() ??
+                                            0;
+                                        setState(
+                                          () => _note = failed > 0
+                                              ? 'Imported $ok add-on(s); $failed failed.'
+                                              : 'Imported $ok add-on(s).',
+                                        );
                                         await _load();
                                       } catch (e) {
-                                        if (mounted) setState(() => _problem = e.toString());
+                                        if (mounted) {
+                                          setState(
+                                            () => _problem = e.toString(),
+                                          );
+                                        }
                                       } finally {
-                                        if (mounted) setState(() => _busy = false);
+                                        if (mounted) {
+                                          setState(() => _busy = false);
+                                        }
                                       }
                                     },
                                   ),
@@ -590,15 +749,32 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                         _note = null;
                                       });
                                       try {
-                                        final res = await app.bridge.addonExportBundle();
-                                        final count = (res['count'] as num?)?.toInt() ?? 0;
-                                        final bundle = res['bundle']?.toString() ?? '';
-                                        await Clipboard.setData(ClipboardData(text: bundle));
-                                        if (mounted) setState(() => _note = 'Copied $count add-on(s) to clipboard.');
+                                        final res = await app.bridge
+                                            .addonExportBundle();
+                                        final count =
+                                            (res['count'] as num?)?.toInt() ??
+                                            0;
+                                        final bundle =
+                                            res['bundle']?.toString() ?? '';
+                                        await Clipboard.setData(
+                                          ClipboardData(text: bundle),
+                                        );
+                                        if (mounted) {
+                                          setState(
+                                            () => _note =
+                                                'Copied $count add-on(s) to clipboard.',
+                                          );
+                                        }
                                       } catch (e) {
-                                        if (mounted) setState(() => _problem = e.toString());
+                                        if (mounted) {
+                                          setState(
+                                            () => _problem = e.toString(),
+                                          );
+                                        }
                                       } finally {
-                                        if (mounted) setState(() => _busy = false);
+                                        if (mounted) {
+                                          setState(() => _busy = false);
+                                        }
                                       }
                                     },
                                   ),
@@ -634,15 +810,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     ),
                                   ),
                                   VeyloPill(
-                                    label: _busy ? 'Importing…' : 'Import add-ons',
+                                    label: _busy
+                                        ? 'Importing…'
+                                        : 'Import add-ons',
                                     icon: 'Download',
                                     accent: true,
                                     small: true,
-                                    disabled: _busy ||
+                                    disabled:
+                                        _busy ||
                                         _stremioEmailCtrl.text.trim().isEmpty ||
                                         _stremioPassCtrl.text.isEmpty,
                                     onTap: () async {
-                                      final email = _stremioEmailCtrl.text.trim();
+                                      final email = _stremioEmailCtrl.text
+                                          .trim();
                                       final pass = _stremioPassCtrl.text;
                                       setState(() {
                                         _busy = true;
@@ -650,22 +830,34 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                         _note = null;
                                       });
                                       try {
-                                        final res = await app.bridge.addonImportStremio(email, pass);
+                                        final res = await app.bridge
+                                            .addonImportStremio(email, pass);
                                         unawaited(app.loadHome(force: true));
                                         if (!mounted) return;
                                         _stremioEmailCtrl.clear();
                                         _stremioPassCtrl.clear();
-                                        final ok = (res['ok'] as num?)?.toInt() ?? 0;
-                                        final failed = (res['failed'] as num?)?.toInt() ?? 0;
+                                        final ok =
+                                            (res['ok'] as num?)?.toInt() ?? 0;
+                                        final failed =
+                                            (res['failed'] as num?)?.toInt() ??
+                                            0;
                                         final msg = failed > 0
                                             ? 'Imported $ok add-on(s); $failed could not be added.'
-                                            : (ok == 0 ? 'All your Stremio add-ons are already installed.' : 'Imported $ok add-on(s).');
+                                            : (ok == 0
+                                                  ? 'All your Stremio add-ons are already installed.'
+                                                  : 'Imported $ok add-on(s).');
                                         setState(() => _note = msg);
                                         await _load();
                                       } catch (e) {
-                                        if (mounted) setState(() => _problem = e.toString());
+                                        if (mounted) {
+                                          setState(
+                                            () => _problem = e.toString(),
+                                          );
+                                        }
                                       } finally {
-                                        if (mounted) setState(() => _busy = false);
+                                        if (mounted) {
+                                          setState(() => _busy = false);
+                                        }
                                       }
                                     },
                                   ),
@@ -678,7 +870,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   Wrap(
                                     spacing: 8,
                                     runSpacing: 8,
-                                    crossAxisAlignment: WrapCrossAlignment.center,
+                                    crossAxisAlignment:
+                                        WrapCrossAlignment.center,
                                     children: [
                                       ValueListenableBuilder<Color>(
                                         valueListenable: app.lampColorNotifier,
@@ -692,11 +885,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                         ),
                                       ),
                                       VeyloPill(
-                                        label: _busy ? 'Loading…' : 'Load directory',
+                                        label: _busy
+                                            ? 'Loading…'
+                                            : 'Load directory',
                                         icon: 'Globe',
                                         accent: true,
                                         small: true,
-                                        disabled: _busy || _dirUrlCtrl.text.trim().isEmpty,
+                                        disabled:
+                                            _busy ||
+                                            _dirUrlCtrl.text.trim().isEmpty,
                                         onTap: () async {
                                           final url = _dirUrlCtrl.text.trim();
                                           setState(() {
@@ -705,16 +902,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                             _note = null;
                                           });
                                           try {
-                                            final res = await app.bridge.addonFetchDirectory(url);
+                                            final res = await app.bridge
+                                                .addonFetchDirectory(url);
                                             if (!mounted) return;
                                             setState(() {
-                                              _dirEntries = (res['entries'] as List<dynamic>? ?? []).cast<Map<String, dynamic>>();
+                                              _dirEntries =
+                                                  (res['entries']
+                                                              as List<
+                                                                dynamic
+                                                              >? ??
+                                                          [])
+                                                      .cast<
+                                                        Map<String, dynamic>
+                                                      >();
                                               _dirLoaded = true;
                                             });
                                           } catch (e) {
-                                            if (mounted) setState(() => _problem = e.toString());
+                                            if (mounted) {
+                                              setState(
+                                                () => _problem = e.toString(),
+                                              );
+                                            }
                                           } finally {
-                                            if (mounted) setState(() => _busy = false);
+                                            if (mounted) {
+                                              setState(() => _busy = false);
+                                            }
                                           }
                                         },
                                       ),
@@ -723,35 +935,81 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   if (_dirLoaded) ...[
                                     const SizedBox(height: 12),
                                     if (_dirEntries.isEmpty)
-                                      Text('No add-ons found in that directory.', style: VeyloText.ui(13.5, weight: 500, color: VeyloColors.dust))
+                                      Text(
+                                        'No add-ons found in that directory.',
+                                        style: VeyloText.ui(
+                                          13.5,
+                                          weight: 500,
+                                          color: VeyloColors.dust,
+                                        ),
+                                      )
                                     else
                                       ConstrainedBox(
-                                        constraints: const BoxConstraints(maxHeight: 260),
+                                        constraints: const BoxConstraints(
+                                          maxHeight: 260,
+                                        ),
                                         child: ListView.separated(
                                           shrinkWrap: true,
                                           itemCount: _dirEntries.length,
-                                          separatorBuilder: (_, _) => Container(height: 1, color: VeyloColors.divider),
+                                          separatorBuilder: (_, _) => Container(
+                                            height: 1,
+                                            color: VeyloColors.divider,
+                                          ),
                                           itemBuilder: (_, idx) {
                                             final entry = _dirEntries[idx];
-                                            final installed = entry['installed'] as bool? ?? false;
-                                            final url = entry['manifest_url']?.toString() ?? '';
+                                            final installed =
+                                                entry['installed'] as bool? ??
+                                                false;
+                                            final url =
+                                                entry['manifest_url']
+                                                    ?.toString() ??
+                                                '';
                                             return Padding(
-                                              padding: const EdgeInsets.symmetric(vertical: 8),
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    vertical: 8,
+                                                  ),
                                               child: Row(
                                                 children: [
                                                   Expanded(
                                                     child: Column(
-                                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                                      crossAxisAlignment:
+                                                          CrossAxisAlignment
+                                                              .start,
                                                       children: [
-                                                        Text(entry['name']?.toString() ?? '', style: VeyloText.ui(14, weight: 600)),
-                                                        if ((entry['offers']?.toString() ?? '').isNotEmpty)
-                                                          Text(entry['offers'].toString(), style: VeyloText.ui(12.5, weight: 400, color: VeyloColors.dust)),
+                                                        Text(
+                                                          entry['name']
+                                                                  ?.toString() ??
+                                                              '',
+                                                          style: VeyloText.ui(
+                                                            14,
+                                                            weight: 600,
+                                                          ),
+                                                        ),
+                                                        if ((entry['offers']
+                                                                    ?.toString() ??
+                                                                '')
+                                                            .isNotEmpty)
+                                                          Text(
+                                                            entry['offers']
+                                                                .toString(),
+                                                            style: VeyloText.ui(
+                                                              12.5,
+                                                              weight: 400,
+                                                              color: VeyloColors
+                                                                  .dust,
+                                                            ),
+                                                          ),
                                                       ],
                                                     ),
                                                   ),
                                                   const SizedBox(width: 10),
                                                   if (installed)
-                                                    const _StatusPill(label: 'Installed', icon: 'Check', tone: 'ok')
+                                                    const _StatusPill(
+                                                      label: 'Installed',
+                                                      icon: 'Check',
+                                                      tone: 'ok',
+                                                    )
                                                   else
                                                     VeyloPill(
                                                       label: 'Install',
@@ -764,18 +1022,40 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                                           _problem = null;
                                                         });
                                                         try {
-                                                          final res = await app.bridge.addonInstall(url);
-                                                          unawaited(app.loadHome(force: true));
+                                                          final res = await app
+                                                              .bridge
+                                                              .addonInstall(
+                                                                url,
+                                                              );
+                                                          unawaited(
+                                                            app.loadHome(
+                                                              force: true,
+                                                            ),
+                                                          );
                                                           if (!mounted) return;
                                                           setState(() {
-                                                            _dirEntries[idx] = {...entry, 'installed': true};
-                                                            _note = 'Installed ${res['name']}.';
+                                                            _dirEntries[idx] = {
+                                                              ...entry,
+                                                              'installed': true,
+                                                            };
+                                                            _note =
+                                                                'Installed ${res['name']}.';
                                                           });
                                                           await _load();
                                                         } catch (e) {
-                                                          if (mounted) setState(() => _problem = e.toString());
+                                                          if (mounted) {
+                                                            setState(
+                                                              () => _problem = e
+                                                                  .toString(),
+                                                            );
+                                                          }
                                                         } finally {
-                                                          if (mounted) setState(() => _busy = false);
+                                                          if (mounted) {
+                                                            setState(
+                                                              () =>
+                                                                  _busy = false,
+                                                            );
+                                                          }
                                                         }
                                                       },
                                                     ),
@@ -794,20 +1074,42 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       if (_note != null)
                         Container(
                           width: double.infinity,
-                          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 20,
+                            vertical: 12,
+                          ),
                           color: const Color.fromRGBO(255, 255, 255, 0.05),
-                          child: Text(_note!, style: VeyloText.ui(13.5, weight: 500)),
+                          child: Text(
+                            _note!,
+                            style: VeyloText.ui(13.5, weight: 500),
+                          ),
                         ),
                       if (_problem != null)
                         Container(
                           width: double.infinity,
-                          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 20,
+                            vertical: 12,
+                          ),
                           color: const Color.fromRGBO(255, 110, 95, 0.14),
                           child: Row(
                             children: [
-                              const VeyloIcon('Alert', size: 17, color: Color(0xFFFFD2C8)),
+                              const VeyloIcon(
+                                'Alert',
+                                size: 17,
+                                color: Color(0xFFFFD2C8),
+                              ),
                               const SizedBox(width: 10),
-                              Expanded(child: Text(_problem!, style: VeyloText.ui(13.5, weight: 500, color: const Color(0xFFFFD2C8)))),
+                              Expanded(
+                                child: Text(
+                                  _problem!,
+                                  style: VeyloText.ui(
+                                    13.5,
+                                    weight: 500,
+                                    color: const Color(0xFFFFD2C8),
+                                  ),
+                                ),
+                              ),
                             ],
                           ),
                         ),
@@ -828,7 +1130,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         control: VeyloSegmented<bool>(
                           compact: true,
                           value: _settings['better_posters'] as bool? ?? true,
-                          options: const [(true, 'On', null), (false, 'Off', null)],
+                          options: const [
+                            (true, 'On', null),
+                            (false, 'Off', null),
+                          ],
                           onChanged: (v) => _patch({'better_posters': v}),
                         ),
                       ),
@@ -838,7 +1143,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         control: VeyloSegmented<String>(
                           compact: true,
                           value: _settings['hwdec_mode']?.toString() ?? 'auto',
-                          options: const [('auto', 'Auto', null), ('copy', 'Copy', null), ('no', 'Off', null)],
+                          options: const [
+                            ('auto', 'Auto', null),
+                            ('copy', 'Copy', null),
+                            ('no', 'Off', null),
+                          ],
                           onChanged: (v) => _patch({'hwdec_mode': v}),
                         ),
                       ),
@@ -847,8 +1156,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         about: 'Keep finished films and series out of Tonight\'s Picks duel.',
                         control: VeyloSegmented<bool>(
                           compact: true,
-                          value: _settings['picks_hide_watched'] as bool? ?? true,
-                          options: const [(true, 'On', null), (false, 'Off', null)],
+                          value:
+                              _settings['picks_hide_watched'] as bool? ?? true,
+                          options: const [
+                            (true, 'On', null),
+                            (false, 'Off', null),
+                          ],
                           onChanged: (v) => _patch({'picks_hide_watched': v}),
                         ),
                       ),
@@ -871,14 +1184,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     },
                                   ),
                                   const SizedBox(width: 6),
-                                  VeyloOrb(icon: 'Close', size: 36, onTap: () => setState(() => _armResetTaste = false)),
+                                  VeyloOrb(
+                                    icon: 'Close',
+                                    size: 36,
+                                    onTap: () =>
+                                        setState(() => _armResetTaste = false),
+                                  ),
                                 ],
                               )
                             : VeyloPill(
                                 label: 'Start over',
                                 icon: 'Undo',
                                 small: true,
-                                onTap: () => setState(() => _armResetTaste = true),
+                                onTap: () =>
+                                    setState(() => _armResetTaste = true),
                               ),
                       ),
                     ],
@@ -893,26 +1212,66 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   _SettingsGroup(
                     children: [
                       _SettingRow(
-                        name: 'Veylo Flutter (Linux preview)',
-                        about: 'GPU-rendered Flutter shell over Veylo\'s shared Rust core, SQLite library, Picks AI, and native libmpv.',
-                        control: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                          decoration: BoxDecoration(
-                            color: const Color.fromRGBO(46, 204, 113, 0.16),
-                            borderRadius: BorderRadius.circular(11),
+                        name: 'Veylo ${app.version}',
+                        about: 'Veylo is independent and not affiliated with or endorsed by Stremio.',
+                      ),
+                      _SettingRow(
+                        name: 'Open-source licences',
+                        about: 'Licence notices for software and assets distributed with Veylo.',
+                        control: VeyloPill(
+                          label: 'View licences',
+                          icon: 'List',
+                          small: true,
+                          onTap: () {
+                            _registerBundledLicences();
+                            showLicensePage(
+                              context: context,
+                              applicationName: 'Veylo',
+                              applicationVersion: app.version,
+                            );
+                          },
+                        ),
+                      ),
+                      _SettingRow(
+                        name: 'Privacy policy',
+                        about: 'How Veylo handles your data.',
+                        control: VeyloPill(
+                          label: 'Open policy',
+                          icon: 'Link',
+                          small: true,
+                          onTap: () => _openLink(
+                            app,
+                            'https://github.com/Aleinto97/veylo-releases/blob/main/PRIVACY.md',
                           ),
-                          child: Text('Rust + Flutter', style: VeyloText.ui(12, weight: 700, color: const Color(0xFF86EFAC))),
+                        ),
+                      ),
+                      _SettingRow(
+                        name: 'Metadata and ratings',
+                        about:
+                            'This product uses the TMDB API but is not endorsed or certified by TMDB.\n\n'
+                            'Ratings: IMDb, Rotten Tomatoes, Metacritic and their logos are trademarks of their owners, who do not endorse Veylo.\n\n'
+                            'TV data from TVmaze.com (CC BY-SA 4.0)',
+                        control: VeyloPill(
+                          label: 'TVmaze.com',
+                          icon: 'Link',
+                          small: true,
+                          onTap: () =>
+                              _openLink(app, 'https://www.tvmaze.com/'),
                         ),
                       ),
                       _SettingRow(
                         name: 'Opt-in diagnostics',
                         about: _crashReportsAvailable
-                            ? 'Off by default. Sends redacted crash and error reports (Sentry) so bugs get fixed. Add-on URLs, API keys, and tokens are never logged or sent.'
-                            : 'Off by default. Add-on URLs, API keys, and tokens are never logged or sent. (This build has no crash-report service configured.)',
+                            ? 'Off by default. Sends redacted crash and error reports, logs, and performance traces to Sentry. Add-on URLs, API keys, and tokens are never logged or sent.'
+                            : 'Off by default. Diagnostics can send redacted crash and error reports, logs, and performance traces. This build has no diagnostics service configured.',
                         control: VeyloSegmented<bool>(
                           compact: true,
-                          value: _settings['telemetry_enabled'] as bool? ?? false,
-                          options: const [(true, 'On', null), (false, 'Off', null)],
+                          value:
+                              _settings['telemetry_enabled'] as bool? ?? false,
+                          options: const [
+                            (true, 'On', null),
+                            (false, 'Off', null),
+                          ],
                           onChanged: (v) => _patch({'telemetry_enabled': v}),
                         ),
                       ),
@@ -932,9 +1291,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 setState(() => _busy = true);
                                 try {
                                   final res = await app.bridge.historyExport();
-                                  app.showToast('Saved history export to ${res['path']}');
+                                  app.showToast(
+                                    'Saved history export to ${res['path']}',
+                                  );
                                 } catch (e) {
-                                  app.showToast('Export failed: $e', isError: true);
+                                  app.showToast(
+                                    'Export failed: $e',
+                                    isError: true,
+                                  );
                                 } finally {
                                   if (mounted) setState(() => _busy = false);
                                 }
@@ -944,7 +1308,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               label: _histImportOpen ? 'Close' : 'Import',
                               icon: 'Upload',
                               small: true,
-                              onTap: () => setState(() => _histImportOpen = !_histImportOpen),
+                              onTap: () => setState(
+                                () => _histImportOpen = !_histImportOpen,
+                              ),
                             ),
                           ],
                         ),
@@ -975,21 +1341,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 icon: 'Check',
                                 accent: true,
                                 small: true,
-                                disabled: _busy || _histImportCtrl.text.trim().isEmpty,
+                                disabled:
+                                    _busy ||
+                                    _histImportCtrl.text.trim().isEmpty,
                                 onTap: () async {
                                   final raw = _histImportCtrl.text;
                                   setState(() => _busy = true);
                                   try {
-                                    final res = await app.bridge.historyImport(raw);
+                                    final res = await app.bridge.historyImport(
+                                      raw,
+                                    );
                                     app.bumpPicksDirty();
-                                    final n = (res['imported'] as num?)?.toInt() ?? 0;
-                                    app.showToast('Imported $n title(s) into Library.');
+                                    final n =
+                                        (res['imported'] as num?)?.toInt() ?? 0;
+                                    app.showToast(
+                                      'Imported $n title(s) into Library.',
+                                    );
                                     if (mounted) {
                                       _histImportCtrl.clear();
                                       setState(() => _histImportOpen = false);
                                     }
                                   } catch (e) {
-                                    app.showToast('Import failed: $e', isError: true);
+                                    app.showToast(
+                                      'Import failed: $e',
+                                      isError: true,
+                                    );
                                   } finally {
                                     if (mounted) setState(() => _busy = false);
                                   }
@@ -1005,7 +1381,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           spacing: 8,
                           children: [
                             VeyloPill(
-                              label: _diagReport != null ? 'Hide' : 'View report',
+                              label: _diagReport != null
+                                  ? 'Hide'
+                                  : 'View report',
                               icon: 'Info',
                               small: true,
                               onTap: () async {
@@ -1014,10 +1392,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                   return;
                                 }
                                 try {
-                                  final res = await app.bridge.diagnosticReport();
-                                  if (mounted) setState(() => _diagReport = res['report']?.toString() ?? '');
+                                  final res = await app.bridge
+                                      .diagnosticReport();
+                                  if (mounted) {
+                                    setState(
+                                      () => _diagReport =
+                                          res['report']?.toString() ?? '',
+                                    );
+                                  }
                                 } catch (e) {
-                                  app.showToast('Could not read diagnostics: $e', isError: true);
+                                  app.showToast(
+                                    'Could not read diagnostics: $e',
+                                    isError: true,
+                                  );
                                 }
                               },
                             ),
@@ -1027,8 +1414,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 icon: 'Copy',
                                 small: true,
                                 onTap: () async {
-                                  await Clipboard.setData(ClipboardData(text: _diagReport!));
-                                  app.showToast('Copied redacted diagnostic report.');
+                                  await Clipboard.setData(
+                                    ClipboardData(text: _diagReport!),
+                                  );
+                                  app.showToast(
+                                    'Copied redacted diagnostic report.',
+                                  );
                                 },
                               ),
                           ],
@@ -1044,8 +1435,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             child: SingleChildScrollView(
                               child: Text(
                                 _diagReport!,
-                                style: const TextStyle(
-                                  fontFamily: 'monospace',
+                                style: TextStyle(
+                                  fontFamily: _monoFont,
+                                  fontFamilyFallback: const [
+                                    'monospace',
+                                    'Liberation Mono',
+                                  ],
                                   fontSize: 12,
                                   color: VeyloColors.dust,
                                   height: 1.4,
@@ -1073,7 +1468,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ? 'Auto: matches your connection (~${mbps.round()} Mbps measured) so playback won\'t buffer.'
           : 'Auto: measures your connection speed and picks the highest quality that won\'t buffer.';
     }
-    if (cap == 0) return 'Unlimited: always picks the highest quality source regardless of connection speed.';
+    if (cap == 0) {
+      return 'Unlimited: always picks the highest quality source regardless of connection speed.';
+    }
     return 'Prefers sources up to $cap Mbps average bitrate.';
   }
 }
@@ -1104,52 +1501,70 @@ class _NavPillState extends State<_NavPill> {
   @override
   Widget build(BuildContext context) {
     final app = AppStateScope.read(context);
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 160),
-          height: 40,
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          decoration: BoxDecoration(
-            color: widget.active
-                ? VeyloColors.bone
-                : (_hovered ? const Color.fromRGBO(255, 255, 255, 0.11) : const Color.fromRGBO(255, 255, 255, 0.06)),
-            borderRadius: BorderRadius.circular(20),
-            border: widget.active ? null : Border.all(color: VeyloColors.edge),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              VeyloIcon(widget.icon, size: 16, color: widget.active ? const Color(0xFF000000) : (_hovered ? VeyloColors.bone : VeyloColors.dust)),
-              const SizedBox(width: 7),
-              Text(
-                widget.label,
-                style: VeyloText.ui(
-                  14,
-                  weight: 600,
-                  color: widget.active ? const Color(0xFF000000) : (_hovered ? VeyloColors.bone : VeyloColors.dust),
-                  height: 1.0,
+    return VeyloFocus(
+      radius: 20,
+      onActivate: widget.onTap,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: GestureDetector(
+          onTap: widget.onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 160),
+            height: 40,
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            decoration: BoxDecoration(
+              color: widget.active
+                  ? VeyloColors.bone
+                  : (_hovered
+                        ? const Color.fromRGBO(255, 255, 255, 0.11)
+                        : const Color.fromRGBO(255, 255, 255, 0.06)),
+              borderRadius: BorderRadius.circular(20),
+              border: widget.active
+                  ? null
+                  : Border.all(color: VeyloColors.edge),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                VeyloIcon(
+                  widget.icon,
+                  size: 16,
+                  color: widget.active
+                      ? const Color(0xFF000000)
+                      : (_hovered ? VeyloColors.bone : VeyloColors.dust),
                 ),
-              ),
-              if (widget.hasDot) ...[
-                const SizedBox(width: 6),
-                ValueListenableBuilder<Color>(
-                  valueListenable: app.lampColorNotifier,
-                  builder: (_, lamp, _) => Container(
-                    width: 7,
-                    height: 7,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: widget.active ? const Color(0xFF000000) : (widget.dotColor ?? lamp),
-                    ),
+                const SizedBox(width: 7),
+                Text(
+                  widget.label,
+                  style: VeyloText.ui(
+                    14,
+                    weight: 600,
+                    color: widget.active
+                        ? const Color(0xFF000000)
+                        : (_hovered ? VeyloColors.bone : VeyloColors.dust),
+                    height: 1.0,
                   ),
                 ),
+                if (widget.hasDot) ...[
+                  const SizedBox(width: 6),
+                  ValueListenableBuilder<Color>(
+                    valueListenable: app.lampColorNotifier,
+                    builder: (_, lamp, _) => Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: widget.active
+                            ? const Color(0xFF000000)
+                            : (widget.dotColor ?? lamp),
+                      ),
+                    ),
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
       ),
@@ -1169,7 +1584,11 @@ class _SettingsGroup extends StatelessWidget {
       child: Column(
         children: [
           for (int i = 0; i < children.length; i++) ...[
-            if (i > 0) Container(height: 1, color: const Color.fromRGBO(255, 255, 255, 0.075)),
+            if (i > 0)
+              Container(
+                height: 1,
+                color: const Color.fromRGBO(255, 255, 255, 0.075),
+              ),
             children[i],
           ],
         ],
@@ -1179,46 +1598,82 @@ class _SettingsGroup extends StatelessWidget {
 }
 
 class _SettingRow extends StatelessWidget {
-  const _SettingRow({required this.name, required this.about, required this.control, this.badge});
+  const _SettingRow({
+    required this.name,
+    required this.about,
+    this.control,
+    this.badge,
+  });
   final String name;
   final String about;
-  final Widget control;
+  final Widget? control;
   final String? badge;
 
   @override
   Widget build(BuildContext context) {
+    final copy = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Wrap(
+          spacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Text(name, style: VeyloText.ui(15, weight: 600)),
+            if (badge != null)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 2),
+                decoration: BoxDecoration(
+                  color: const Color.fromRGBO(255, 255, 255, 0.08),
+                  borderRadius: BorderRadius.circular(11),
+                ),
+                child: Text(
+                  badge!,
+                  style: VeyloText.ui(
+                    11.5,
+                    weight: 700,
+                    color: VeyloColors.dust,
+                  ),
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 3),
+        Text(
+          about,
+          style: VeyloText.ui(
+            13.5,
+            weight: 400,
+            height: 1.45,
+            color: VeyloColors.dust,
+          ),
+        ),
+      ],
+    );
+    final action = control;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 15),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          if (action == null) return copy;
+          if (constraints.maxWidth < 520) {
+            return Column(
               crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Wrap(
-                  spacing: 8,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    Text(name, style: VeyloText.ui(15, weight: 600)),
-                    if (badge != null)
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 2),
-                        decoration: BoxDecoration(
-                          color: const Color.fromRGBO(255, 255, 255, 0.08),
-                          borderRadius: BorderRadius.circular(11),
-                        ),
-                        child: Text(badge!, style: VeyloText.ui(11.5, weight: 700, color: VeyloColors.dust)),
-                      ),
-                  ],
+              children: [copy, const SizedBox(height: 10), action],
+            );
+          }
+          return Row(
+            children: [
+              Expanded(child: copy),
+              const SizedBox(width: 16),
+              ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: constraints.maxWidth * 0.64,
                 ),
-                const SizedBox(height: 3),
-                Text(about, style: VeyloText.ui(13.5, weight: 400, height: 1.45, color: VeyloColors.dust)),
-              ],
-            ),
-          ),
-          const SizedBox(width: 16),
-          control,
-        ],
+                child: action,
+              ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -1226,7 +1681,11 @@ class _SettingRow extends StatelessWidget {
 
 /// Real smoked-glass dropdown menu using OverlayPortal + CompositedTransformFollower.
 class _GlassDropdown extends StatefulWidget {
-  const _GlassDropdown({required this.value, required this.options, required this.onChanged});
+  const _GlassDropdown({
+    required this.value,
+    required this.options,
+    required this.onChanged,
+  });
   final String value;
   final List<(String, String)> options;
   final ValueChanged<String> onChanged;
@@ -1276,34 +1735,41 @@ class _GlassDropdownState extends State<_GlassDropdown> {
               followerAnchor: Alignment.topRight,
               offset: const Offset(0, 6),
               showWhenUnlinked: false,
-              child: LiftIn(
-                offsetY: -4,
-                duration: const Duration(milliseconds: 140),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(minWidth: 210, maxWidth: 260, maxHeight: 320),
-                  child: GlassBox(
-                    borderRadius: 18,
-                    strong: true,
-                    padding: const EdgeInsets.all(6),
-                    child: SingleChildScrollView(
-                      child: ValueListenableBuilder<Color>(
-                        valueListenable: app.lampColorNotifier,
-                        builder: (_, lamp, _) => Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            for (final (k, label) in widget.options)
-                              _DropdownItem(
-                                label: label,
-                                selected: k == widget.value,
-                                lamp: lamp,
-                                onTap: () {
-                                  _portal.hide();
-                                  setState(() {});
-                                  widget.onChanged(k);
-                                },
-                              ),
-                          ],
+              child: VeyloModalFocus(
+                onBack: _toggle,
+                child: LiftIn(
+                  offsetY: -4,
+                  duration: const Duration(milliseconds: 140),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      minWidth: 210,
+                      maxWidth: 260,
+                      maxHeight: 320,
+                    ),
+                    child: GlassBox(
+                      borderRadius: 18,
+                      strong: true,
+                      padding: const EdgeInsets.all(6),
+                      child: SingleChildScrollView(
+                        child: ValueListenableBuilder<Color>(
+                          valueListenable: app.lampColorNotifier,
+                          builder: (_, lamp, _) => Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              for (final (k, label) in widget.options)
+                                _DropdownItem(
+                                  label: label,
+                                  selected: k == widget.value,
+                                  lamp: lamp,
+                                  onTap: () {
+                                    _portal.hide();
+                                    setState(() {});
+                                    widget.onChanged(k);
+                                  },
+                                ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -1313,34 +1779,44 @@ class _GlassDropdownState extends State<_GlassDropdown> {
             ),
           ],
         ),
-        child: MouseRegion(
-          cursor: SystemMouseCursors.click,
-          onEnter: (_) => setState(() => _hovered = true),
-          onExit: (_) => setState(() => _hovered = false),
-          child: GestureDetector(
-            onTap: _toggle,
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 140),
-              height: 40,
-              constraints: const BoxConstraints(minWidth: 180),
-              padding: const EdgeInsets.fromLTRB(16, 0, 12, 0),
-              decoration: BoxDecoration(
-                color: (_hovered || _portal.isShowing)
-                    ? const Color.fromRGBO(255, 255, 255, 0.13)
-                    : const Color.fromRGBO(255, 255, 255, 0.08),
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(
-                  color: _portal.isShowing ? VeyloColors.sheen : const Color.fromRGBO(255, 255, 255, 0.11),
+        child: VeyloFocus(
+          radius: 20,
+          onActivate: _toggle,
+          child: MouseRegion(
+            cursor: SystemMouseCursors.click,
+            onEnter: (_) => setState(() => _hovered = true),
+            onExit: (_) => setState(() => _hovered = false),
+            child: GestureDetector(
+              onTap: _toggle,
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 140),
+                height: 40,
+                constraints: const BoxConstraints(minWidth: 180),
+                padding: const EdgeInsets.fromLTRB(16, 0, 12, 0),
+                decoration: BoxDecoration(
+                  color: (_hovered || _portal.isShowing)
+                      ? const Color.fromRGBO(255, 255, 255, 0.13)
+                      : const Color.fromRGBO(255, 255, 255, 0.08),
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(
+                    color: _portal.isShowing
+                        ? VeyloColors.sheen
+                        : const Color.fromRGBO(255, 255, 255, 0.11),
+                  ),
                 ),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(currentLabel, style: VeyloText.ui(14, weight: 600)),
-                  const SizedBox(width: 10),
-                  const VeyloIcon('Chevron', size: 16, color: VeyloColors.dust),
-                ],
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(currentLabel, style: VeyloText.ui(14, weight: 600)),
+                    const SizedBox(width: 10),
+                    const VeyloIcon(
+                      'Chevron',
+                      size: 16,
+                      color: VeyloColors.dust,
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -1351,7 +1827,12 @@ class _GlassDropdownState extends State<_GlassDropdown> {
 }
 
 class _DropdownItem extends StatefulWidget {
-  const _DropdownItem({required this.label, required this.selected, required this.lamp, required this.onTap});
+  const _DropdownItem({
+    required this.label,
+    required this.selected,
+    required this.lamp,
+    required this.onTap,
+  });
   final String label;
   final bool selected;
   final Color lamp;
@@ -1366,30 +1847,42 @@ class _DropdownItemState extends State<_DropdownItem> {
 
   @override
   Widget build(BuildContext context) {
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        onTap: widget.onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-          decoration: BoxDecoration(
-            color: widget.selected
-                ? widget.lamp.withValues(alpha: 0.16)
-                : (_hovered ? const Color.fromRGBO(255, 255, 255, 0.08) : const Color(0x00000000)),
-            borderRadius: BorderRadius.circular(12),
-          ),
-          child: Row(
-            children: [
-              Expanded(
-                child: Text(
-                  widget.label,
-                  style: VeyloText.ui(13.5, weight: widget.selected ? 700 : 500, color: VeyloColors.bone),
+    return VeyloFocus(
+      radius: 12,
+      onActivate: widget.onTap,
+      autofocus: widget.selected,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: GestureDetector(
+          onTap: widget.onTap,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            decoration: BoxDecoration(
+              color: widget.selected
+                  ? widget.lamp.withValues(alpha: 0.16)
+                  : (_hovered
+                        ? const Color.fromRGBO(255, 255, 255, 0.08)
+                        : const Color(0x00000000)),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    widget.label,
+                    style: VeyloText.ui(
+                      13.5,
+                      weight: widget.selected ? 700 : 500,
+                      color: VeyloColors.bone,
+                    ),
+                  ),
                 ),
-              ),
-              if (widget.selected) VeyloIcon('Check', size: 15, color: widget.lamp),
-            ],
+                if (widget.selected)
+                  VeyloIcon('Check', size: 15, color: widget.lamp),
+              ],
+            ),
           ),
         ),
       ),
@@ -1420,32 +1913,37 @@ class _SettingsField extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 140),
-      width: width,
-      height: 40,
-      padding: const EdgeInsets.symmetric(horizontal: 15),
-      alignment: Alignment.centerLeft,
-      decoration: BoxDecoration(
-        color: const Color.fromRGBO(255, 255, 255, 0.075),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(
-          color: focusNode.hasFocus ? lamp : const Color.fromRGBO(255, 255, 255, 0.11),
-          width: focusNode.hasFocus ? 1.5 : 1,
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxWidth: width),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        width: double.infinity,
+        height: 40,
+        padding: const EdgeInsets.symmetric(horizontal: 15),
+        alignment: Alignment.centerLeft,
+        decoration: BoxDecoration(
+          color: const Color.fromRGBO(255, 255, 255, 0.075),
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(
+            color: focusNode.hasFocus
+                ? lamp
+                : const Color.fromRGBO(255, 255, 255, 0.11),
+            width: focusNode.hasFocus ? 1.5 : 1,
+          ),
         ),
-      ),
-      child: TextField(
-        controller: controller,
-        focusNode: focusNode,
-        obscureText: obscureText,
-        style: VeyloText.ui(14, weight: 500),
-        cursorColor: lamp,
-        decoration: InputDecoration.collapsed(
-          hintText: hintText,
-          hintStyle: VeyloText.ui(13.5, weight: 500, color: VeyloColors.dust),
+        child: TextField(
+          controller: controller,
+          focusNode: focusNode,
+          obscureText: obscureText,
+          style: VeyloText.ui(14, weight: 500),
+          cursorColor: lamp,
+          decoration: InputDecoration.collapsed(
+            hintText: hintText,
+            hintStyle: VeyloText.ui(13.5, weight: 500, color: VeyloColors.dust),
+          ),
+          onChanged: onChanged,
+          onSubmitted: onSubmitted,
         ),
-        onChanged: onChanged,
-        onSubmitted: onSubmitted,
       ),
     );
   }
@@ -1460,13 +1958,19 @@ class _StatusPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final (bg, fg) = switch (tone) {
-      'ok' => (const Color.fromRGBO(46, 204, 113, 0.16), const Color(0xFF86EFAC)),
+      'ok' => (
+        const Color.fromRGBO(46, 204, 113, 0.16),
+        const Color(0xFF86EFAC),
+      ),
       'warn' => (const Color.fromRGBO(245, 197, 24, 0.18), VeyloColors.amber),
       _ => (const Color.fromRGBO(255, 255, 255, 0.08), VeyloColors.dust),
     };
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
-      decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(11)),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(11),
+      ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -1474,7 +1978,10 @@ class _StatusPill extends StatelessWidget {
             VeyloIcon(icon!, size: 12.5, color: fg),
             const SizedBox(width: 4),
           ],
-          Text(label, style: VeyloText.ui(11.5, weight: 700, color: fg, tabular: true)),
+          Text(
+            label,
+            style: VeyloText.ui(11.5, weight: 700, color: fg, tabular: true),
+          ),
         ],
       ),
     );
@@ -1504,41 +2011,28 @@ class _AccountPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return FocusableActionDetector(
-      enabled: !disabled,
-      actions: {
-        ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) => onTap()),
-      },
-      child: Builder(
-        builder: (context) => DecoratedBox(
-          position: DecorationPosition.foreground,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(19),
-            border: Focus.of(context).hasFocus
-                ? Border.all(color: VeyloColors.bone, width: 2)
-                : null,
-          ),
-          child: VeyloPill(
-            label: label,
-            icon: icon,
-            active: active,
-            accent: accent,
-            danger: danger,
-            confirmRed: confirmRed,
-            disabled: disabled,
-            small: true,
-            onTap: onTap,
-          ),
-        ),
-      ),
+    return VeyloPill(
+      label: label,
+      icon: icon,
+      active: active,
+      accent: accent,
+      danger: danger,
+      confirmRed: confirmRed,
+      disabled: disabled,
+      small: true,
+      onTap: onTap,
     );
   }
 }
 
 class _AccountBlock extends StatefulWidget {
-  const _AccountBlock({required this.initialState, required this.onStateChanged});
+  const _AccountBlock({
+    required this.initialState,
+    required this.onStateChanged,
+  });
   final Map<String, dynamic> initialState;
-  final void Function(Map<String, dynamic> state, {bool reloadData}) onStateChanged;
+  final void Function(Map<String, dynamic> state, {bool reloadData})
+  onStateChanged;
 
   @override
   State<_AccountBlock> createState() => _AccountBlockState();
@@ -1591,8 +2085,10 @@ class _AccountBlockState extends State<_AccountBlock> {
   void didUpdateWidget(covariant _AccountBlock oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.initialState != oldWidget.initialState) {
-      final oldUid = (oldWidget.initialState['account'] as Map<String, dynamic>?)?['uid'];
-      final newUid = (widget.initialState['account'] as Map<String, dynamic>?)?['uid'];
+      final oldUid =
+          (oldWidget.initialState['account'] as Map<String, dynamic>?)?['uid'];
+      final newUid =
+          (widget.initialState['account'] as Map<String, dynamic>?)?['uid'];
       _state = widget.initialState;
       if (oldUid != newUid) {
         _showKey = false;
@@ -1631,7 +2127,11 @@ class _AccountBlockState extends State<_AccountBlock> {
     super.dispose();
   }
 
-  Future<void> _run(String tag, Future<(Map<String, dynamic>?, String?)> Function() job, {bool reloadData = false}) async {
+  Future<void> _run(
+    String tag,
+    Future<(Map<String, dynamic>?, String?)> Function() job, {
+    bool reloadData = false,
+  }) async {
     if (_busy != null) return;
     setState(() {
       _busy = tag;
@@ -1658,7 +2158,10 @@ class _AccountBlockState extends State<_AccountBlock> {
       }
     } on PlatformException catch (e) {
       if (mounted && e.code != 'cancel') {
-        setState(() => _problem = e.message ?? 'The device could not complete the request.');
+        setState(
+          () => _problem =
+              e.message ?? 'The device could not complete the request.',
+        );
       }
     } catch (e) {
       if (mounted) {
@@ -1673,7 +2176,9 @@ class _AccountBlockState extends State<_AccountBlock> {
   String _syncedLabel() {
     final at = (_state['last_synced'] as num?)?.toInt() ?? 0;
     if (at <= 0) return 'Not synced yet';
-    final now = (_state['now_secs'] as num?)?.toInt() ?? (DateTime.now().millisecondsSinceEpoch ~/ 1000);
+    final now =
+        (_state['now_secs'] as num?)?.toInt() ??
+        (DateTime.now().millisecondsSinceEpoch ~/ 1000);
     final ago = (now - at).clamp(0, 999999999);
     if (ago < 60) return 'Synced just now';
     if (ago < 3600) return 'Synced ${ago ~/ 60} min ago';
@@ -1685,10 +2190,12 @@ class _AccountBlockState extends State<_AccountBlock> {
     final pass = _passCtrl.text;
     if (email.isEmpty || pass.isEmpty) return;
     final app = AppStateScope.read(context);
-    unawaited(_run('in', () async {
-      final s = await app.bridge.accountSignIn(email, pass);
-      return (s, null);
-    }, reloadData: true));
+    unawaited(
+      _run('in', () async {
+        final s = await app.bridge.accountSignIn(email, pass);
+        return (s, null);
+      }, reloadData: true),
+    );
   }
 
   @override
@@ -1744,22 +2251,28 @@ class _AccountBlockState extends State<_AccountBlock> {
                         icon: 'Copy',
                         onTap: () async {
                           try {
-                            await Clipboard.setData(ClipboardData(text: recoveryCode));
+                            await Clipboard.setData(
+                              ClipboardData(text: recoveryCode),
+                            );
                             if (mounted) setState(() => _keyCopied = true);
                           } catch (_) {
                             if (mounted) setState(() => _keyCopied = false);
                           }
                           _copyTimer?.cancel();
-                          _copyTimer = Timer(const Duration(milliseconds: 2200), () {
-                            if (mounted) setState(() => _keyCopied = null);
-                          });
+                          _copyTimer = Timer(
+                            const Duration(milliseconds: 2200),
+                            () {
+                              if (mounted) setState(() => _keyCopied = null);
+                            },
+                          );
                         },
                       ),
                     ],
                     _AccountPill(
                       label: _enterKeyOpen ? 'Close' : 'Enter key',
                       accent: keyNeeded && !_enterKeyOpen,
-                      onTap: () => setState(() => _enterKeyOpen = !_enterKeyOpen),
+                      onTap: () =>
+                          setState(() => _enterKeyOpen = !_enterKeyOpen),
                     ),
                   ],
                 ),
@@ -1774,12 +2287,19 @@ class _AccountBlockState extends State<_AccountBlock> {
                     children: [
                       Text(
                         'Your 256-bit Sync Recovery Key (never shared with Firebase):',
-                        style: VeyloText.ui(13.5, weight: 500, color: VeyloColors.dust),
+                        style: VeyloText.ui(
+                          13.5,
+                          weight: 500,
+                          color: VeyloColors.dust,
+                        ),
                       ),
                       const SizedBox(height: 10),
                       Container(
                         width: double.infinity,
-                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 12,
+                        ),
                         decoration: BoxDecoration(
                           color: const Color.fromRGBO(0, 0, 0, 0.45),
                           borderRadius: BorderRadius.circular(14),
@@ -1787,8 +2307,12 @@ class _AccountBlockState extends State<_AccountBlock> {
                         ),
                         child: Text(
                           recoveryCode,
-                          style: const TextStyle(
-                            fontFamily: 'monospace',
+                          style: TextStyle(
+                            fontFamily: _monoFont,
+                            fontFamilyFallback: const [
+                              'monospace',
+                              'Liberation Mono',
+                            ],
                             fontSize: 13.5,
                             fontWeight: FontWeight.w600,
                             color: VeyloColors.bone,
@@ -1822,25 +2346,34 @@ class _AccountBlockState extends State<_AccountBlock> {
                         ),
                       ),
                       _AccountPill(
-                        label: _busy == 'unlock' ? 'Unlocking…' : 'Unlock & sync',
+                        label: _busy == 'unlock'
+                            ? 'Unlocking…'
+                            : 'Unlock & sync',
                         icon: 'Unlock',
                         accent: true,
                         disabled: _busy != null || _keyCtrl.text.trim().isEmpty,
                         onTap: () {
                           final code = _keyCtrl.text.trim();
-                          unawaited(_run('unlock', () async {
-                            final s = await app.bridge.accountSetRecoveryCode(code);
-                            if (mounted) {
-                              _keyCtrl.clear();
-                              setState(() {
-                                _showKey = false;
-                                _enterKeyOpen = false;
-                              });
-                            }
-                            final took = (s['took'] as num?)?.toInt() ?? 0;
-                            final sent = (s['sent'] as num?)?.toInt() ?? 0;
-                            return (s, 'Recovery key applied ($took in, $sent out).');
-                          }, reloadData: true));
+                          unawaited(
+                            _run('unlock', () async {
+                              final s = await app.bridge.accountSetRecoveryCode(
+                                code,
+                              );
+                              if (mounted) {
+                                _keyCtrl.clear();
+                                setState(() {
+                                  _showKey = false;
+                                  _enterKeyOpen = false;
+                                });
+                              }
+                              final took = (s['took'] as num?)?.toInt() ?? 0;
+                              final sent = (s['sent'] as num?)?.toInt() ?? 0;
+                              return (
+                                s,
+                                'Recovery key applied ($took in, $sent out).',
+                              );
+                            }, reloadData: true),
+                          );
                         },
                       ),
                     ],
@@ -1877,20 +2410,28 @@ class _AccountBlockState extends State<_AccountBlock> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           _AccountPill(
-                            label: _busy == 'delete' ? 'Deleting…' : 'Confirm delete',
+                            label: _busy == 'delete'
+                                ? 'Deleting…'
+                                : 'Confirm delete',
                             icon: 'Trash',
                             confirmRed: true,
                             disabled: _busy != null,
                             onTap: () {
                               setState(() => _confirmDelete = false);
-                              unawaited(_run('delete', () async {
-                                final s = await app.bridge.accountDelete();
-                                return (s, 'Account deleted.');
-                              }));
+                              unawaited(
+                                _run('delete', () async {
+                                  final s = await app.bridge.accountDelete();
+                                  return (s, 'Account deleted.');
+                                }),
+                              );
                             },
                           ),
                           const SizedBox(width: 6),
-                          VeyloOrb(icon: 'Close', size: 36, onTap: () => setState(() => _confirmDelete = false)),
+                          VeyloOrb(
+                            icon: 'Close',
+                            size: 36,
+                            onTap: () => setState(() => _confirmDelete = false),
+                          ),
                         ],
                       )
                     else
@@ -1906,13 +2447,21 @@ class _AccountBlockState extends State<_AccountBlock> {
               ),
             ] else ...[
               Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 20,
+                  vertical: 16,
+                ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
                       'Sign in to end-to-end encrypt and sync your library, progress, likes, preferences and add-ons across devices.',
-                      style: VeyloText.ui(13.5, weight: 400, height: 1.45, color: VeyloColors.dust),
+                      style: VeyloText.ui(
+                        13.5,
+                        weight: 400,
+                        height: 1.45,
+                        color: VeyloColors.dust,
+                      ),
                     ),
                     if (!googleAvailable) ...[
                       const SizedBox(height: 8),
@@ -1924,20 +2473,29 @@ class _AccountBlockState extends State<_AccountBlock> {
                       runSpacing: 8,
                       children: [
                         if (googleAvailable)
-                          _AccountPill(
+                          GoogleSignInButton(
                             label: _busy == 'google'
-                                ? (Platform.isAndroid ? 'Signing in…' : 'Finish in browser…')
+                                ? (Platform.isAndroid
+                                      ? 'Signing in…'
+                                      : 'Finish in browser…')
                                 : 'Sign in with Google',
-                            icon: 'Globe',
-                            accent: true,
-                            disabled: _busy != null,
-                            onTap: () => _run('google', () async {
-                              if (_panel == _AccountPanel.qr) {
-                                setState(() => _panel = _AccountPanel.choices);
-                              }
-                              final state = await app.bridge.accountSignInGoogle();
-                              return (state, state == null ? null : 'Signed in with Google.');
-                            }, reloadData: true),
+                            onTap: _busy != null
+                                ? null
+                                : () => _run('google', () async {
+                                    if (_panel == _AccountPanel.qr) {
+                                      setState(
+                                        () => _panel = _AccountPanel.choices,
+                                      );
+                                    }
+                                    final state = await app.bridge
+                                        .accountSignInGoogle();
+                                    return (
+                                      state,
+                                      state == null
+                                          ? null
+                                          : 'Signed in with Google.',
+                                    );
+                                  }, reloadData: true),
                           ),
                         _AccountPill(
                           label: 'Email',
@@ -1966,7 +2524,9 @@ class _AccountBlockState extends State<_AccountBlock> {
                   child: ValueListenableBuilder<Color>(
                     valueListenable: app.lampColorNotifier,
                     builder: (_, lamp, _) {
-                      final credsEmpty = _emailCtrl.text.trim().isEmpty || _passCtrl.text.isEmpty;
+                      final credsEmpty =
+                          _emailCtrl.text.trim().isEmpty ||
+                          _passCtrl.text.isEmpty;
                       return Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -2002,21 +2562,30 @@ class _AccountBlockState extends State<_AccountBlock> {
                             crossAxisAlignment: WrapCrossAlignment.center,
                             children: [
                               _AccountPill(
-                                label: _busy == 'in' ? 'Signing in…' : 'Sign in',
+                                label: _busy == 'in'
+                                    ? 'Signing in…'
+                                    : 'Sign in',
                                 accent: true,
                                 disabled: _busy != null || credsEmpty,
                                 onTap: _submitSignIn,
                               ),
                               _AccountPill(
-                                label: _busy == 'up' ? 'Creating…' : 'Create account',
+                                label: _busy == 'up'
+                                    ? 'Creating…'
+                                    : 'Create account',
                                 disabled: _busy != null || credsEmpty,
                                 onTap: () {
                                   final email = _emailCtrl.text.trim();
                                   final pass = _passCtrl.text;
-                                  unawaited(_run('up', () async {
-                                    final s = await app.bridge.accountSignUp(email, pass);
-                                    return (s, 'Account created.');
-                                  }, reloadData: true));
+                                  unawaited(
+                                    _run('up', () async {
+                                      final s = await app.bridge.accountSignUp(
+                                        email,
+                                        pass,
+                                      );
+                                      return (s, 'Account created.');
+                                    }, reloadData: true),
+                                  );
                                 },
                               ),
                               MouseRegion(
@@ -2027,19 +2596,35 @@ class _AccountBlockState extends State<_AccountBlock> {
                                       : () {
                                           final email = _emailCtrl.text.trim();
                                           if (email.isEmpty) {
-                                            setState(() => _problem = 'Type your email first.');
+                                            setState(
+                                              () => _problem =
+                                                  'Type your email first.',
+                                            );
                                             return;
                                           }
-                                          unawaited(_run('reset', () async {
-                                            await app.bridge.accountResetPassword(email);
-                                            return (null, 'Check your email for a link to choose a new password.');
-                                          }));
+                                          unawaited(
+                                            _run('reset', () async {
+                                              await app.bridge
+                                                  .accountResetPassword(email);
+                                              return (
+                                                null,
+                                                'Check your email for a link to choose a new password.',
+                                              );
+                                            }),
+                                          );
                                         },
                                   child: Padding(
-                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 8,
+                                    ),
                                     child: Text(
                                       'Forgot password?',
-                                      style: VeyloText.ui(13.5, weight: 600, color: VeyloColors.dust),
+                                      style: VeyloText.ui(
+                                        13.5,
+                                        weight: 600,
+                                        color: VeyloColors.dust,
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -2073,26 +2658,58 @@ class _AccountBlockState extends State<_AccountBlock> {
             if (_problem != null)
               Container(
                 width: double.infinity,
-                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 20,
+                  vertical: 12,
+                ),
                 color: const Color.fromRGBO(255, 110, 95, 0.14),
                 child: Row(
                   children: [
-                    const VeyloIcon('Alert', size: 17, color: Color(0xFFFFD2C8)),
+                    const VeyloIcon(
+                      'Alert',
+                      size: 17,
+                      color: Color(0xFFFFD2C8),
+                    ),
                     const SizedBox(width: 10),
-                    Expanded(child: Text(_problem!, style: VeyloText.ui(13.5, weight: 500, color: const Color(0xFFFFD2C8)))),
+                    Expanded(
+                      child: Text(
+                        _problem!,
+                        style: VeyloText.ui(
+                          13.5,
+                          weight: 500,
+                          color: const Color(0xFFFFD2C8),
+                        ),
+                      ),
+                    ),
                   ],
                 ),
               ),
             if (_note != null)
               Container(
                 width: double.infinity,
-                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 20,
+                  vertical: 12,
+                ),
                 color: const Color.fromRGBO(46, 204, 113, 0.11),
                 child: Row(
                   children: [
-                    const VeyloIcon('Check', size: 17, color: Color(0xFF86EFAC)),
+                    const VeyloIcon(
+                      'Check',
+                      size: 17,
+                      color: Color(0xFF86EFAC),
+                    ),
                     const SizedBox(width: 10),
-                    Expanded(child: Text(_note!, style: VeyloText.ui(13.5, weight: 500, color: VeyloColors.bone))),
+                    Expanded(
+                      child: Text(
+                        _note!,
+                        style: VeyloText.ui(
+                          13.5,
+                          weight: 500,
+                          color: VeyloColors.bone,
+                        ),
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -2157,7 +2774,12 @@ class _AccountBlockState extends State<_AccountBlock> {
                     : Platform.isAndroid
                     ? 'Enter or scan the sign-in code shown on the other device.'
                     : 'Enter the sign-in code shown on the other device.',
-                style: VeyloText.ui(13.5, weight: 400, height: 1.45, color: VeyloColors.dust),
+                style: VeyloText.ui(
+                  13.5,
+                  weight: 400,
+                  height: 1.45,
+                  color: VeyloColors.dust,
+                ),
               ),
               const SizedBox(height: 8),
               Wrap(
@@ -2211,7 +2833,10 @@ class _AccountBlockState extends State<_AccountBlock> {
                       onTap: () => _run('answerLink', () async {
                         await app.bridge.accountAnswerLink(checked.code);
                         if (mounted) _togglePanel(_AccountPanel.linkSender);
-                        return (null, 'Sign-in approved. Check the other device.');
+                        return (
+                          null,
+                          'Sign-in approved. Check the other device.',
+                        );
                       }),
                     ),
                 ],
@@ -2223,11 +2848,17 @@ class _AccountBlockState extends State<_AccountBlock> {
     );
   }
 
-  Widget _buildSignedInHero(AppState app, Map<String, dynamic> account, bool keyNeeded) {
+  Widget _buildSignedInHero(
+    AppState app,
+    Map<String, dynamic> account,
+    bool keyNeeded,
+  ) {
     final name = account['name']?.toString() ?? '';
     final email = account['email']?.toString() ?? '';
     final provider = account['provider']?.toString() ?? '';
-    final display = name.isNotEmpty ? name : (email.isNotEmpty ? email : 'Signed in');
+    final display = name.isNotEmpty
+        ? name
+        : (email.isNotEmpty ? email : 'Signed in');
     final initial = display.isNotEmpty ? display[0].toUpperCase() : 'V';
     final subParts = <String>[
       if (email.isNotEmpty && name.isNotEmpty) email,
@@ -2250,7 +2881,14 @@ class _AccountBlockState extends State<_AccountBlock> {
                 color: lamp.withValues(alpha: 0.22),
                 border: Border.all(color: lamp.withValues(alpha: 0.55)),
               ),
-              child: Text(initial, style: VeyloText.display(19, weight: 700, color: VeyloColors.bone)),
+              child: Text(
+                initial,
+                style: VeyloText.display(
+                  19,
+                  weight: 700,
+                  color: VeyloColors.bone,
+                ),
+              ),
             ),
           ),
           const SizedBox(width: 14),
@@ -2264,15 +2902,28 @@ class _AccountBlockState extends State<_AccountBlock> {
                   children: [
                     Text(display, style: VeyloText.ui(15.5, weight: 650)),
                     if (keyNeeded)
-                      const _StatusPill(label: 'Key needed', icon: 'Alert', tone: 'warn')
+                      const _StatusPill(
+                        label: 'Key needed',
+                        icon: 'Alert',
+                        tone: 'warn',
+                      )
                     else
-                      const _StatusPill(label: 'E2EE active', icon: 'Lock', tone: 'ok'),
+                      const _StatusPill(
+                        label: 'E2EE active',
+                        icon: 'Lock',
+                        tone: 'ok',
+                      ),
                   ],
                 ),
                 const SizedBox(height: 3),
                 Text(
                   subParts.join(' · '),
-                  style: VeyloText.ui(13.5, weight: 400, color: VeyloColors.dust, tabular: true),
+                  style: VeyloText.ui(
+                    13.5,
+                    weight: 400,
+                    color: VeyloColors.dust,
+                    tabular: true,
+                  ),
                 ),
               ],
             ),
@@ -2286,7 +2937,9 @@ class _AccountBlockState extends State<_AccountBlock> {
               final s = await app.bridge.accountSyncNow();
               final took = (s['took'] as num?)?.toInt() ?? 0;
               final sent = (s['sent'] as num?)?.toInt() ?? 0;
-              final msg = (took + sent == 0) ? 'Everything is up to date.' : 'Synced: $took in, $sent out.';
+              final msg = (took + sent == 0)
+                  ? 'Everything is up to date.'
+                  : 'Synced: $took in, $sent out.';
               return (s, msg);
             }, reloadData: true),
           ),
@@ -2383,7 +3036,8 @@ class _QrLinkPanelState extends State<_QrLinkPanel> {
       try {
         final poll = await _bridge.accountTakeLink(offerId: offerId);
         if (!mounted || myRound != _round) return;
-        if (poll['signed_in'] == true && poll['state'] is Map<String, dynamic>) {
+        if (poll['signed_in'] == true &&
+            poll['state'] is Map<String, dynamic>) {
           _offerId = null;
           widget.onSignedIn(poll['state'] as Map<String, dynamic>);
           return;
@@ -2405,13 +3059,16 @@ class _QrLinkPanelState extends State<_QrLinkPanel> {
 
   @override
   Widget build(BuildContext context) {
+    final isTv = AppStateScope.read(context).isTv;
+    final showCode = isTv || _showCode;
+    final qrSize = isTv ? 240.0 : 176.0;
     final svg = _svg;
     final code = _code;
     final qr = svg == null
         ? null
         : Container(
-            width: 176,
-            height: 176,
+            width: qrSize,
+            height: qrSize,
             padding: const EdgeInsets.all(8),
             decoration: BoxDecoration(
               color: const Color(0xFFFFFFFF),
@@ -2424,7 +3081,12 @@ class _QrLinkPanelState extends State<_QrLinkPanel> {
       children: [
         Text(
           'On a signed-in device, open Settings → Account → Sign in another device. Enter or scan this code and confirm the verification code matches.',
-          style: VeyloText.ui(13.5, weight: 400, height: 1.45, color: VeyloColors.dust),
+          style: VeyloText.ui(
+            13.5,
+            weight: 400,
+            height: 1.45,
+            color: VeyloColors.dust,
+          ),
         ),
         if (_checkCode != null) ...[
           const SizedBox(height: 10),
@@ -2434,7 +3096,7 @@ class _QrLinkPanelState extends State<_QrLinkPanel> {
             tone: 'ok',
           ),
         ],
-        if (code != null && _showCode) ...[
+        if (code != null && showCode) ...[
           const SizedBox(height: 10),
           Text(code, style: VeyloText.ui(13.5, weight: 500)),
         ],
@@ -2442,7 +3104,11 @@ class _QrLinkPanelState extends State<_QrLinkPanel> {
           const SizedBox(height: 10),
           Text(
             _problem!,
-            style: VeyloText.ui(13, weight: 500, color: const Color(0xFFFFD2C8)),
+            style: VeyloText.ui(
+              13,
+              weight: 500,
+              color: const Color(0xFFFFD2C8),
+            ),
           ),
         ],
         const SizedBox(height: 14),
@@ -2450,19 +3116,20 @@ class _QrLinkPanelState extends State<_QrLinkPanel> {
           spacing: 8,
           runSpacing: 8,
           children: [
-            if (code != null)
+            if (code != null && !isTv)
               _AccountPill(
                 label: _showCode ? 'Hide sign-in code' : 'Show sign-in code',
                 onTap: () => setState(() => _showCode = !_showCode),
               ),
-            if (code != null && _showCode)
+            if (code != null && showCode)
               _AccountPill(
                 label: 'Copy code',
                 onTap: () async {
                   try {
                     await Clipboard.setData(ClipboardData(text: code));
                     if (context.mounted) {
-                      AppStateScope.read(context).showToast('Sign-in code copied.');
+                      AppStateScope.read(context)
+                          .showToast('Sign-in code copied.');
                     }
                   } catch (_) {
                     if (context.mounted) {
@@ -2487,7 +3154,7 @@ class _QrLinkPanelState extends State<_QrLinkPanel> {
     if (qr == null) return details;
     return LayoutBuilder(
       builder: (context, constraints) {
-        if (constraints.maxWidth < 440) {
+        if (constraints.maxWidth < qrSize + 265) {
           return Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [qr, const SizedBox(height: 16), details],
@@ -2495,7 +3162,11 @@ class _QrLinkPanelState extends State<_QrLinkPanel> {
         }
         return Row(
           crossAxisAlignment: CrossAxisAlignment.start,
-          children: [qr, const SizedBox(width: 20), Expanded(child: details)],
+          children: [
+            qr,
+            const SizedBox(width: 20),
+            Expanded(child: details),
+          ],
         );
       },
     );
@@ -2547,21 +3218,55 @@ class _AddonRow extends StatelessWidget {
                     Text(name, style: VeyloText.ui(15, weight: 600)),
                     if (ver.isNotEmpty)
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                        decoration: BoxDecoration(color: const Color.fromRGBO(255, 255, 255, 0.08), borderRadius: BorderRadius.circular(10)),
-                        child: Text('v$ver', style: VeyloText.ui(11.5, weight: 600, color: VeyloColors.dust, tabular: true)),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color.fromRGBO(255, 255, 255, 0.08),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          'v$ver',
+                          style: VeyloText.ui(
+                            11.5,
+                            weight: 600,
+                            color: VeyloColors.dust,
+                            tabular: true,
+                          ),
+                        ),
                       ),
                     if (!removable)
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                        decoration: BoxDecoration(color: const Color.fromRGBO(255, 255, 255, 0.08), borderRadius: BorderRadius.circular(10)),
-                        child: Text('Core', style: VeyloText.ui(11.5, weight: 600, color: VeyloColors.dust)),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color.fromRGBO(255, 255, 255, 0.08),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          'Core',
+                          style: VeyloText.ui(
+                            11.5,
+                            weight: 600,
+                            color: VeyloColors.dust,
+                          ),
+                        ),
                       ),
                   ],
                 ),
                 if (offers.isNotEmpty) ...[
                   const SizedBox(height: 2),
-                  Text(offers, style: VeyloText.ui(13, weight: 400, color: VeyloColors.dust)),
+                  Text(
+                    offers,
+                    style: VeyloText.ui(
+                      13,
+                      weight: 400,
+                      color: VeyloColors.dust,
+                    ),
+                  ),
                 ],
               ],
             ),
@@ -2570,20 +3275,47 @@ class _AddonRow extends StatelessWidget {
             spacing: 8,
             children: [
               if (update != null)
-                VeyloPill(label: 'Update $update', icon: 'Refresh', accent: true, small: true, disabled: busy, onTap: onUpdate),
+                VeyloPill(
+                  label: 'Update $update',
+                  icon: 'Refresh',
+                  accent: true,
+                  small: true,
+                  disabled: busy,
+                  onTap: onUpdate,
+                ),
               if (configurable)
-                VeyloPill(label: 'Configure', icon: 'Sliders', small: true, disabled: busy, onTap: onConfigure),
+                VeyloPill(
+                  label: 'Configure',
+                  icon: 'Sliders',
+                  small: true,
+                  disabled: busy,
+                  onTap: onConfigure,
+                ),
               if (removable)
                 armed
                     ? Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          VeyloPill(label: 'Confirm', icon: 'Trash', confirmRed: true, small: true, disabled: busy, onTap: onRemove),
+                          VeyloPill(
+                            label: 'Confirm',
+                            icon: 'Trash',
+                            confirmRed: true,
+                            small: true,
+                            disabled: busy,
+                            onTap: onRemove,
+                          ),
                           const SizedBox(width: 6),
                           VeyloOrb(icon: 'Close', size: 36, onTap: onCancelArm),
                         ],
                       )
-                    : VeyloPill(label: 'Remove', icon: 'Trash', danger: true, small: true, disabled: busy, onTap: onArm),
+                    : VeyloPill(
+                        label: 'Remove',
+                        icon: 'Trash',
+                        danger: true,
+                        small: true,
+                        disabled: busy,
+                        onTap: onArm,
+                      ),
             ],
           ),
         ],

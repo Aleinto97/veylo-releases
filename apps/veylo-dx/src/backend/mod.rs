@@ -13,11 +13,12 @@ use crate::picks_rules::Style;
 use anyhow::{anyhow, Context, Result};
 use rustmedia_core::Core;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
     path::PathBuf,
-    sync::{Mutex, OnceLock},
+    sync::{LazyLock, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::runtime::Runtime;
@@ -59,10 +60,19 @@ struct Backend {
     proxy: rustmedia_media_proxy::MediaProxy,
     data_dir: PathBuf,
     http: reqwest::Client,
-    accents: Mutex<HashMap<String, Option<String>>>,
+    accents: OnceLock<Mutex<AccentCache>>,
 }
 
-static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+static RUNTIME: OnceLock<&'static Runtime> = OnceLock::new();
+static SHARED_RUNTIME: LazyLock<std::io::Result<Runtime>> = LazyLock::new(|| {
+    let workers = std::thread::available_parallelism().map(|n| n.get().clamp(2, 4)).unwrap_or(2);
+    tokio::runtime::Builder::new_multi_thread().worker_threads(workers).enable_all().build()
+});
+
+/// The Flutter bridge also needs the runtime for configuration ops sent before backend init.
+pub(crate) fn runtime() -> Result<&'static Runtime> {
+    SHARED_RUNTIME.as_ref().map_err(|err| anyhow!("Couldn't start backend runtime: {err}"))
+}
 static BACKEND: OnceLock<Backend> = OnceLock::new();
 
 /// The app's own store (library, settings, caches). Override with VEYLO_DX_DATA.
@@ -96,11 +106,7 @@ fn data_dir() -> PathBuf {
 pub fn init() -> Result<()> {
     // Android can launch the UI again in the same process (activity recreated): keep the backend.
     if BACKEND.get().is_some() { return Ok(()); }
-    let workers = std::thread::available_parallelism().map(|n| n.get().clamp(2, 4)).unwrap_or(2);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
-        .enable_all()
-        .build()?;
+    let runtime = runtime()?;
     let dir = data_dir();
     std::fs::create_dir_all(&dir).context("Couldn't create the data folder")?;
     #[cfg(unix)]
@@ -140,7 +146,7 @@ pub fn init() -> Result<()> {
     set_stream_language(Some(audio_language(&saved)));
     RUNTIME.set(runtime).map_err(|_| anyhow!("Backend already started"))?;
     BACKEND
-        .set(Backend { core, proxy, data_dir: dir, http, accents: Mutex::new(HashMap::new()) })
+        .set(Backend { core, proxy, data_dir: dir, http, accents: OnceLock::new() })
         .map_err(|_| anyhow!("Backend already started"))?;
     // Half-finished downloads nobody will resume (a week old) are swept, off the startup path.
     if let Some(runtime) = RUNTIME.get() { runtime.spawn_blocking(downloads::sweep_stale_parts); }
@@ -431,17 +437,24 @@ pub async fn home_rows() -> Result<Vec<CatalogRow>> {
 /// Titles shown on Home that did not come through an add-on's catalog request (BetterPosters
 /// charts, release feeds, TVmaze) still feed the local index, so Picks has candidates on a fresh
 /// store with no history. Best effort: a failed write never affects the shelf.
-async fn index_titles(titles: &[Media]) {
-    let mut by_addon: Vec<(String, String, Vec<Value>)> = Vec::new();
-    for m in titles.iter().filter(|m| !m.addon_url.is_empty() && m.raw.get("name").is_some()) {
-        match by_addon.iter_mut().find(|(a, k, _)| *a == m.addon_url && *k == m.kind) {
-            Some((_, _, metas)) => metas.push(m.raw.clone()),
-            None => by_addon.push((m.addon_url.clone(), m.kind.clone(), vec![m.raw.clone()])),
+fn index_titles(titles: Vec<Media>) {
+    let Some(runtime) = RUNTIME.get() else { return };
+    runtime.spawn_blocking(move || {
+        let mut by_addon: Vec<(String, Vec<Value>)> = Vec::new();
+        for m in titles.into_iter().filter(|m| !m.addon_url.is_empty() && m.raw.get("name").is_some()) {
+            let mut raw = m.raw;
+            // Core honors an item's own type inside each add-on batch.
+            if !raw["type"].is_string() { raw["type"] = json!(m.kind); }
+            match by_addon.iter_mut().find(|(addon, _)| *addon == m.addon_url) {
+                Some((_, metas)) => metas.push(raw),
+                None => by_addon.push((m.addon_url, vec![raw])),
+            }
         }
-    }
-    for (addon_url, kind, metas) in by_addon {
-        let _ = exec(json!({"op":"index_metas","addon_url":addon_url,"type":kind,"metas":metas})).await;
-    }
+        for (addon_url, metas) in by_addon {
+            let request = json!({"op":"index_metas","addon_url":addon_url,"metas":metas});
+            let _ = runtime.block_on(backend().core.execute(request));
+        }
+    });
 }
 
 pub async fn catalog(row: CatalogRow) -> Result<Vec<Media>> {
@@ -454,20 +467,20 @@ pub async fn catalog(row: CatalogRow) -> Result<Vec<Media>> {
                 titles = filter_home_quality(titles).await;
             }
             if row.ranked { titles.truncate(10); }
-            if !titles.is_empty() { index_titles(&titles).await; return Ok(titles); }
+            if !titles.is_empty() { index_titles(titles.clone()); return Ok(titles); }
         }
         return Box::pin(catalog(CatalogRow { key: String::new(), id: "top".into(), ranked: false, ..row })).await;
     }
     if row.key == NEW_DIGITAL_RELEASES_ROW {
         let titles = new_digital_releases().await;
         anyhow::ensure!(!titles.is_empty(), "Release feed can't be reached right now");
-        index_titles(&titles).await;
+        index_titles(titles.clone());
         return Ok(titles);
     }
     if row.key == NEW_EPISODES_ROW {
         let titles = new_episodes().await;
         anyhow::ensure!(!titles.is_empty(), "TVmaze can't be reached right now");
-        index_titles(&titles).await;
+        index_titles(titles.clone());
         return Ok(titles);
     }
     let mut req = json!({"op":"catalog","addon_url":row.addon_url,"type":row.kind,"id":row.id});
@@ -511,7 +524,7 @@ fn remaining_label(m: &Media) -> Option<String> {
 
 /// "S2 E5, 23 min left", else "40% complete", else "In progress" (resumeContext in Kotlin).
 pub fn resume_context(m: &Media) -> String {
-    let episode = m.last_video_id.as_ref().and_then(|id| m.raw["videos"].as_array()?.iter().find(|v| v["id"] == id.as_str()).cloned())
+    let episode = m.last_video_id.as_ref().and_then(|id| m.raw["videos"].as_array()?.iter().find(|v| v["id"] == id.as_str()))
         .map(|v| episode_tag(v["season"].as_i64().unwrap_or(1), v["episode"].as_i64().unwrap_or(0)));
     let parts: Vec<String> = [episode, remaining_label(m)].into_iter().flatten().collect();
     if !parts.is_empty() { return parts.join(", "); }
@@ -1387,14 +1400,30 @@ async fn finished_title(m: &Media) -> bool {
 
 // ---------------------------------------------------------------- accent
 
+type AccentCache = HashMap<String, Option<String>>;
+const ACCENT_CACHE_FILE: &str = "artwork-accents-v1.json";
+const ACCENT_CACHE_LIMIT: usize = 2_000;
+
+fn accent_cache() -> &'static Mutex<AccentCache> {
+    let b = backend();
+    b.accents.get_or_init(|| {
+        let cache = std::fs::read(b.data_dir.join(ACCENT_CACHE_FILE)).ok()
+            .and_then(|bytes| serde_json::from_slice::<AccentCache>(&bytes).ok())
+            .filter(|cache| cache.len() <= ACCENT_CACHE_LIMIT)
+            .unwrap_or_default();
+        Mutex::new(cache)
+    })
+}
+
 /// The accent a title lends the interface, as CSS hex; None keeps Bone.
 pub async fn accent(url: String) -> Option<String> {
     if url.is_empty() { return None; }
-    if let Some(hit) = backend().accents.lock().ok()?.get(&url).cloned() { return hit; }
     // Artwork URLs come from add-ons and metadata services: only a public https address is fetched
     // (never a loopback, private-network or link-local host an add-on could aim this at).
     if !is_public_https_url(&url) { return None; }
-    let key = url.clone();
+    // Artwork routes can contain provider credentials. Persist the digest and the color only.
+    let key = format!("{:x}", Sha256::digest(url.as_bytes()));
+    if let Some(hit) = accent_cache().lock().ok()?.get(&key).cloned() { return hit; }
     // 48×48 pixels are all that is read: TMDB's small size is a tenth of the download.
     let url = small_tmdb_image(&url).unwrap_or(url);
     // Distinguish a decoded greyscale image (Ok(None) -> cacheable) from a transient network error (Err -> retry later).
@@ -1415,7 +1444,7 @@ pub async fn accent(url: String) -> Option<String> {
             let decoded = (|| {
                 let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
                 let mut limits = image::Limits::default();
-                limits.max_alloc = Some(256 * 1024 * 1024);
+                limits.max_alloc = Some(if cfg!(target_pointer_width = "32") { 64 } else { 256 } * 1024 * 1024);
                 limits.max_image_width = Some(12_000);
                 limits.max_image_height = Some(12_000);
                 reader.limits(limits);
@@ -1428,7 +1457,12 @@ pub async fn accent(url: String) -> Option<String> {
         }).await.map_err(|_| ()).map(|decoded| decoded.unwrap_or(None))
     }).await.ok().unwrap_or(Err(()));
     if let Ok(val) = computed {
-        if let Ok(mut cache) = backend().accents.lock() { cache_insert(&mut cache, 2000, key, val.clone()); }
+        if let Ok(mut cache) = accent_cache().lock() {
+            cache_insert(&mut cache, ACCENT_CACHE_LIMIT, key, val.clone());
+            if let Ok(text) = serde_json::to_string(&*cache) {
+                write_soon(backend().data_dir.join(ACCENT_CACHE_FILE), text);
+            }
+        }
         val
     } else {
         None
@@ -2085,36 +2119,6 @@ mod tests {
         let (r, g, b) = artwork_accent(&[[120, 20, 20, 255], [40, 40, 40, 255]]).unwrap();
         assert!(luminance(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0) >= 0.17);
         assert!(artwork_accent(&[[128, 128, 128, 255]]).is_none());
-    }
-
-    #[test]
-    fn justwatch_stills_require_exact_imdb_match() {
-        let payload = json!({
-            "data": {
-                "popularTitles": {
-                    "edges": [
-                        { "node": { "content": {
-                            "externalIds": { "imdbId": "tt7549996" },
-                            "backdrops": [{ "backdropUrl": "/backdrop/999/s1440/judy.jpg" }]
-                        }}},
-                        { "node": { "content": {
-                            "externalIds": { "imdbId": "tt31450459" },
-                            "backdrops": [
-                                { "backdropUrl": "/backdrop/1/s1440/digger.jpg" },
-                                { "backdropUrl": "/backdrop/2/s1440/digger.jpg" },
-                                { "backdropUrl": "/backdrop/2/s1440/digger.jpg" },
-                                { "backdropUrl": "/poster/3/s718/ignored.jpg" }
-                            ]
-                        }}}
-                    ]
-                }
-            }
-        });
-        assert_eq!(parse_justwatch_stills(&payload, "tt31450459"), [
-            "https://images.justwatch.com/backdrop/1/s1440/digger.jpg",
-            "https://images.justwatch.com/backdrop/2/s1440/digger.jpg",
-        ]);
-        assert!(parse_justwatch_stills(&payload, "tt0000000").is_empty());
     }
 
     #[test]

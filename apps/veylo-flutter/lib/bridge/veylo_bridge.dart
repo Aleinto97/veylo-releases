@@ -2,11 +2,17 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
+
 import 'package:flutter/services.dart' show MethodChannel;
 import 'package:path_provider/path_provider.dart';
 import 'package:ffi/ffi.dart';
 
-typedef _AsyncCallbackNative = Void Function(Uint64 reqId, Pointer<Utf8> respPtr);
+import '../platform/app_channel.dart';
+
+typedef _AsyncCallbackNative = Void Function(
+  Uint64 reqId,
+  Pointer<Utf8> respPtr,
+);
 typedef _VeyloCallAsyncNative = Void Function(
   Uint64 reqId,
   Pointer<Utf8> reqJson,
@@ -23,8 +29,14 @@ typedef _VeyloFreeStringDart = void Function(Pointer<Utf8> ptr);
 class VeyloBridge {
   VeyloBridge._() {
     _lib = _openLibrary();
-    _callAsync = _lib.lookupFunction<_VeyloCallAsyncNative, _VeyloCallAsyncDart>('veylo_call_async');
-    _freeString = _lib.lookupFunction<_VeyloFreeStringNative, _VeyloFreeStringDart>('veylo_free_string');
+    _callAsync = _lib
+        .lookupFunction<_VeyloCallAsyncNative, _VeyloCallAsyncDart>(
+          'veylo_call_async',
+        );
+    _freeString = _lib
+        .lookupFunction<_VeyloFreeStringNative, _VeyloFreeStringDart>(
+          'veylo_free_string',
+        );
     _callback = NativeCallable<_AsyncCallbackNative>.listener(_onResponse);
   }
 
@@ -70,9 +82,10 @@ class VeyloBridge {
     } catch (e) {
       errors.add('$name: $e');
     }
-    throw StateError('Could not load $name. Checked:\n${candidates.join('\n')}\n${errors.join('\n')}');
+    throw StateError(
+      'Could not load $name. Checked:\n${candidates.join('\n')}\n${errors.join('\n')}',
+    );
   }
-
 
   void _onResponse(int reqId, Pointer<Utf8> respPtr) {
     String raw = '{}';
@@ -90,9 +103,13 @@ class VeyloBridge {
     try {
       final decoded = jsonDecode(raw) as Map<String, dynamic>;
       if (decoded['ok'] == true) {
-        completer.complete((decoded['data'] as Map<String, dynamic>?) ?? <String, dynamic>{});
+        completer.complete(
+          (decoded['data'] as Map<String, dynamic>?) ?? <String, dynamic>{},
+        );
       } else {
-        completer.completeError(Exception(decoded['error']?.toString() ?? 'Unknown backend error'));
+        completer.completeError(
+          Exception(decoded['error']?.toString() ?? 'Unknown backend error'),
+        );
       }
     } catch (e) {
       completer.completeError(e);
@@ -121,8 +138,14 @@ class VeyloBridge {
       await call('set_data_dir', {'path': dir.path});
       // Picks AI: model unpacked from the APK + ONNX Runtime from the native libs (MainActivity).
       try {
-        final p = await const MethodChannel('veylo/picks').invokeMapMethod<String, String>('paths');
-        if (p != null) await call('set_picks_ai_paths', {'model': p['model'], 'runtime': p['runtime']});
+        final p = await const MethodChannel('veylo/picks')
+            .invokeMapMethod<String, String>('paths');
+        if (p != null) {
+          await call('set_picks_ai_paths', {
+            'model': p['model'],
+            'runtime': p['runtime'],
+          });
+        }
       } catch (_) {
         // Rules-only Picks when the model can't be unpacked (e.g. an emulator ABI without ONNX).
       }
@@ -139,10 +162,13 @@ class VeyloBridge {
       rows: (res['rows'] as List<dynamic>? ?? [])
           .map((e) => CatalogRowModel.fromJson(e as Map<String, dynamic>))
           .toList(),
-      shelves: (res['shelves'] as Map<String, dynamic>? ?? {}).map((key, value) => MapEntry(key, items(value))),
+      shelves: (res['shelves'] as Map<String, dynamic>? ?? {}).map(
+        (key, value) => MapEntry(key, items(value)),
+      ),
       tonight: items(res['tonight']),
       artwork: (res['artwork'] as Map<String, dynamic>? ?? {}).map(
-        (key, value) => MapEntry(key, ArtworkModel.fromJson(value as Map<String, dynamic>)),
+        (key, value) =>
+            MapEntry(key, ArtworkModel.fromJson(value as Map<String, dynamic>)),
       ),
       library: items(res['library']),
     );
@@ -177,7 +203,10 @@ class VeyloBridge {
   }
 
   Future<ArtworkModel?> artwork(MediaItem media, {bool home = false}) async {
-    final res = await call('artwork', {'media': media.toArg(), if (home) 'home': true});
+    final res = await call('artwork', {
+      'media': media.toArg(),
+      if (home) 'home': true,
+    });
     final a = res['artwork'];
     if (a is Map<String, dynamic>) return ArtworkModel.fromJson(a);
     return null;
@@ -242,7 +271,11 @@ class VeyloBridge {
   void titlePrefetch(MediaItem media) {
     if (!_prefetched.add(media.key)) return;
     if (_prefetched.length > 400) _prefetched.remove(_prefetched.first);
-    unawaited(call('title_prefetch', {'media': media.toArg()}).catchError((_) => <String, dynamic>{}));
+    unawaited(
+      call('title_prefetch', {
+        'media': media.toArg(),
+      }).catchError((_) => <String, dynamic>{}),
+    );
   }
 
   /// Slow enrichment layer (Wikidata credits/certificate/studios + studio idents).
@@ -254,19 +287,37 @@ class VeyloBridge {
 
   Future<Map<String, dynamic>> searchHistory() => call('search_history');
   Future<void> rememberQuery(String q) => call('remember_query', {'query': q});
-  Future<void> rememberItem(MediaItem m) => call('remember_item', {'media': m.toArg()});
+  Future<void> rememberItem(MediaItem m) =>
+      call('remember_item', {'media': m.toArg()});
   Future<void> clearHistory() => call('clear_history');
 
-  Future<Map<String, dynamic>> sources(MediaItem media, {String? videoId, int? pack}) =>
-      call('sources', {'media': media.toArg(), 'video_id': videoId ?? media.id, 'pack': pack});
+  Future<Map<String, dynamic>> sources(
+    MediaItem media, {
+    String? videoId,
+    int? pack,
+  }) => call('sources', {
+    'media': media.toArg(),
+    'video_id': videoId ?? media.id,
+    'pack': pack,
+  });
 
   Future<Map<String, dynamic>> playTarget(MediaItem media) =>
       call('play_target', {'media': media.toArg()});
 
-  Future<Map<String, dynamic>> autoplay(MediaItem media, {String? videoId, int? pack, int? ticket}) =>
-      call('autoplay', {'media': media.toArg(), 'video_id': videoId ?? media.id, 'pack': pack, 'ticket': ticket});
+  Future<Map<String, dynamic>> autoplay(
+    MediaItem media, {
+    String? videoId,
+    int? pack,
+    int? ticket,
+  }) => call('autoplay', {
+    'media': media.toArg(),
+    'video_id': videoId ?? media.id,
+    'pack': pack,
+    'ticket': ticket,
+  });
 
-  Future<void> cancelAutoplay(int ticket) => call('cancel_autoplay', {'ticket': ticket});
+  Future<void> cancelAutoplay(int ticket) =>
+      call('cancel_autoplay', {'ticket': ticket});
 
   Future<void> feedback(MediaItem media, int value) =>
       call('feedback', {'media': media.toArg(), 'value': value});
@@ -277,26 +328,47 @@ class VeyloBridge {
   Future<void> setWatched(MediaItem media, bool watched) =>
       call('set_watched', {'media': media.toArg(), 'watched': watched});
 
-  Future<void> setEpisodesWatched(MediaItem media, List<String> ids, bool watched) =>
-      call('set_episodes_watched', {'media': media.toArg(), 'video_ids': ids, 'watched': watched});
+  Future<void> setEpisodesWatched(
+    MediaItem media,
+    List<String> ids,
+    bool watched,
+  ) => call('set_episodes_watched', {
+    'media': media.toArg(),
+    'video_ids': ids,
+    'watched': watched,
+  });
 
-  Future<void> forget(MediaItem media) => call('forget', {'media': media.toArg()});
+  Future<void> forget(MediaItem media) =>
+      call('forget', {'media': media.toArg()});
 
-  Future<void> recordProgress(MediaItem media, {String? videoId, required int positionMs, required int durationMs, required int watchedMs, bool withMeta = false}) =>
-      call('record_progress', {
-        'media': media.toArg(),
-        'video_id': videoId,
-        'position_ms': positionMs,
-        'duration_ms': durationMs,
-        'watched_ms': watchedMs,
-        'with_meta': withMeta,
-      });
+  Future<void> recordProgress(
+    MediaItem media, {
+    String? videoId,
+    required int positionMs,
+    required int durationMs,
+    required int watchedMs,
+    bool withMeta = false,
+  }) => call('record_progress', {
+    'media': media.toArg(),
+    'video_id': videoId,
+    'position_ms': positionMs,
+    'duration_ms': durationMs,
+    'watched_ms': watchedMs,
+    'with_meta': withMeta,
+  });
 
   Future<void> flushProgress() => call('flush_progress');
 
-  Future<List<Map<String, dynamic>>> onlineSegments(String videoId, double duration) async {
-    final res = await call('online_segments', {'video_id': videoId, 'duration': duration});
-    return (res['segments'] as List<dynamic>? ?? []).cast<Map<String, dynamic>>();
+  Future<List<Map<String, dynamic>>> onlineSegments(
+    String videoId,
+    double duration,
+  ) async {
+    final res = await call('online_segments', {
+      'video_id': videoId,
+      'duration': duration,
+    });
+    return (res['segments'] as List<dynamic>? ?? [])
+        .cast<Map<String, dynamic>>();
   }
 
   /// Download and validate an online subtitle; returns the local file path for the player.
@@ -305,14 +377,20 @@ class VeyloBridge {
     return r['path'] as String;
   }
 
-  Future<List<Map<String, dynamic>>> onlineSubtitles(String kind, String videoId, {String? filename, int? fileSize}) async {
+  Future<List<Map<String, dynamic>>> onlineSubtitles(
+    String kind,
+    String videoId, {
+    String? filename,
+    int? fileSize,
+  }) async {
     final res = await call('online_subtitles', {
       'kind': kind,
       'video_id': videoId,
       'filename': filename,
       'file_size': fileSize,
     });
-    return (res['subtitles'] as List<dynamic>? ?? []).cast<Map<String, dynamic>>();
+    return (res['subtitles'] as List<dynamic>? ?? [])
+        .cast<Map<String, dynamic>>();
   }
 
   Future<Map<String, dynamic>> downloadsList() => call('downloads_list');
@@ -324,18 +402,19 @@ class VeyloBridge {
     required String url,
     required List<List<String>> headers,
     String? filename,
-  }) =>
-      call('start_download', {
-        'media': media.toArg(),
-        'video_id': videoId,
-        'title': title,
-        'subtitle': subtitle,
-        'url': url,
-        'headers': headers,
-        'filename': filename,
-      });
-  Future<void> cancelDownload(String key) => call('cancel_download', {'key': key});
-  Future<void> removeDownload(String key) => call('remove_download', {'key': key});
+  }) => call('start_download', {
+    'media': media.toArg(),
+    'video_id': videoId,
+    'title': title,
+    'subtitle': subtitle,
+    'url': url,
+    'headers': headers,
+    'filename': filename,
+  });
+  Future<void> cancelDownload(String key) =>
+      call('cancel_download', {'key': key});
+  Future<void> removeDownload(String key) =>
+      call('remove_download', {'key': key});
 
   Future<Map<String, dynamic>> settingsGet() => call('settings_get');
   Future<Map<String, dynamic>> settingsUpdate(Map<String, dynamic> patch) =>
@@ -343,10 +422,13 @@ class VeyloBridge {
 
   Future<Map<String, dynamic>> addonsOverview() => call('addons_overview');
   Future<Map<String, dynamic>> addonsCheck() => call('addons_check');
-  Future<Map<String, dynamic>> addonInstall(String url) => call('addon_install', {'url': url});
+  Future<Map<String, dynamic>> addonInstall(String url) =>
+      call('addon_install', {'url': url});
+
   /// {url, host}: the normalized manifest URL of a `stremio://` / `veylo://` link (both null for
   /// anything else). Never touches the network.
-  Future<Map<String, dynamic>> deepLinkParse(String raw) => call('deep_link_parse', {'raw': raw});
+  Future<Map<String, dynamic>> deepLinkParse(String raw) =>
+      call('deep_link_parse', {'raw': raw});
 
   /// Fetches the manifest and returns {url, host, name, version, description, offers}.
   Future<Map<String, dynamic>> addonPreview(String url) {
@@ -359,18 +441,29 @@ class VeyloBridge {
   Future<void> addonRemove(int idx) => call('addon_remove', {'idx': idx});
   Future<void> addonUpdate(int idx) => call('addon_update', {'idx': idx});
   Future<void> addonConfigure(int idx) => call('addon_configure', {'idx': idx});
-  Future<Map<String, dynamic>> addonImportStremio(String email, String password) =>
-      call('addon_import_stremio', {'email': email, 'password': password});
-  Future<Map<String, dynamic>> addonExportBundle() => call('addon_export_bundle');
-  Future<Map<String, dynamic>> addonImportBundle(String raw) => call('addon_import_bundle', {'raw': raw});
-  Future<Map<String, dynamic>> addonFetchDirectory(String url) => call('addon_fetch_directory', {'url': url});
+  Future<Map<String, dynamic>> addonImportStremio(
+    String email,
+    String password,
+  ) => call('addon_import_stremio', {'email': email, 'password': password});
+  Future<Map<String, dynamic>> addonExportBundle() =>
+      call('addon_export_bundle');
+  Future<Map<String, dynamic>> addonImportBundle(String raw) =>
+      call('addon_import_bundle', {'raw': raw});
+  Future<Map<String, dynamic>> addonFetchDirectory(String url) =>
+      call('addon_fetch_directory', {'url': url});
   Future<Map<String, dynamic>> historyExport() => call('history_export');
-  Future<Map<String, dynamic>> historyImport(String raw) => call('history_import', {'raw': raw});
+  Future<Map<String, dynamic>> historyImport(String raw) =>
+      call('history_import', {'raw': raw});
   Future<Map<String, dynamic>> diagnosticReport() => call('diagnostic_report');
 
   /// Forward a Dart/Flutter error to the Rust side: redacted, logged locally, and sent to Sentry
   /// only when Settings → Opt-in diagnostics is on.
-  Future<void> reportError(String source, Object error, StackTrace? stack, {bool fatal = false}) async {
+  Future<void> reportError(
+    String source,
+    Object error,
+    StackTrace? stack, {
+    bool fatal = false,
+  }) async {
     try {
       await call('report_error', {
         'source': source,
@@ -398,10 +491,9 @@ class VeyloBridge {
     if (config['available'] != true || webClient == null) {
       throw Exception("Google sign-in isn't set up in this build.");
     }
-    final token = await _accountChannel.invokeMethod<String>(
-      'googleIdToken',
-      {'webClientId': webClient},
-    );
+    final token = await _accountChannel.invokeMethod<String>('googleIdToken', {
+      'webClientId': webClient,
+    });
     if (token == null || token.isEmpty) {
       throw Exception("Google didn't return an account. Try signing in again.");
     }
@@ -423,7 +515,8 @@ class VeyloBridge {
       call('account_sign_in', {'email': email, 'password': password});
   Future<Map<String, dynamic>> accountSignUp(String email, String password) =>
       call('account_sign_up', {'email': email, 'password': password});
-  Future<void> accountResetPassword(String email) => call('account_reset_password', {'email': email});
+  Future<void> accountResetPassword(String email) =>
+      call('account_reset_password', {'email': email});
   Future<Map<String, dynamic>> accountSyncNow() => call('account_sync_now');
   Future<Map<String, dynamic>> accountSetRecoveryCode(String code) =>
       call('account_set_recovery_code', {'code': code});
@@ -434,10 +527,13 @@ class VeyloBridge {
       call('account_take_link', {'offer_id': ?offerId});
   Future<void> accountCancelLink({int? offerId}) =>
       call('account_cancel_link', {'offer_id': ?offerId});
-  Future<Map<String, dynamic>> accountTakeKeysArrived() => call('account_take_keys_arrived');
+  Future<Map<String, dynamic>> accountTakeKeysArrived() =>
+      call('account_take_keys_arrived');
 
-  Future<Map<String, dynamic>> picksLoad({bool savedOnly = false, bool force = false}) =>
-      call('picks_load', {'saved_only': savedOnly, 'force': force});
+  Future<Map<String, dynamic>> picksLoad({
+    bool savedOnly = false,
+    bool force = false,
+  }) => call('picks_load', {'saved_only': savedOnly, 'force': force});
   Future<Map<String, dynamic>> picksChoose({required bool left}) =>
       call('picks_choose', {'left': left});
   Future<Map<String, dynamic>> picksSkip({required bool neither}) =>
@@ -449,28 +545,36 @@ class VeyloBridge {
     String from = '',
     String to = '',
     bool savedOnly = false,
-  }) =>
-      call('picks_filters', {
-        'kind': kind,
-        'style': style,
-        'genres': genres,
-        'from': from,
-        'to': to,
-        'saved_only': savedOnly,
-      });
-  Future<Map<String, dynamic>> picksMood({String label = '', String? phrase, bool clear = false}) =>
-      call('picks_mood', {'label': label, 'phrase': phrase, 'clear': clear});
+  }) => call('picks_filters', {
+    'kind': kind,
+    'style': style,
+    'genres': genres,
+    'from': from,
+    'to': to,
+    'saved_only': savedOnly,
+  });
+  Future<Map<String, dynamic>> picksMood({
+    String label = '',
+    String? phrase,
+    bool clear = false,
+  }) => call('picks_mood', {'label': label, 'phrase': phrase, 'clear': clear});
   Future<Map<String, dynamic>> picksNewNight() => call('picks_new_night');
   Future<void> picksResetTaste() => call('picks_reset_taste');
-  Future<Map<String, dynamic>> picksUnstar(String key) => call('picks_unstar', {'key': key});
+  Future<Map<String, dynamic>> picksUnstar(String key) =>
+      call('picks_unstar', {'key': key});
   Future<Map<String, dynamic>> picksCardExtras(MediaItem media) =>
       call('picks_card_extras', {'media': media.toArg()});
   Future<Map<String, dynamic>> picksPlayed(MediaItem media) =>
       call('picks_played', {'media': media.toArg()});
   Future<Map<String, dynamic>> picksRate(MediaItem media, int value) =>
       call('picks_rate', {'media': media.toArg(), 'value': value});
-  Future<void> openExternal(String url) => call('open_external', {'url': url});
-  Future<Map<String, dynamic>> youtubeStream(String id) => call('youtube_stream', {'id': id});
+  Future<void> openExternal(String url) async {
+    if (Platform.isAndroid) {
+      await AppChannel.openExternal(url);
+    } else {
+      await call('open_external', {'url': url});
+    }
+  }
 }
 
 class MediaItem {
@@ -539,57 +643,61 @@ class MediaItem {
   final Map<String, dynamic> raw;
 
   factory MediaItem.fromJson(Map<String, dynamic> j) => MediaItem(
-        key: j['key'] as String? ?? '',
-        id: j['id'] as String? ?? '',
-        kind: j['type'] as String? ?? 'movie',
-        name: j['name'] as String? ?? 'Untitled',
-        addonUrl: j['addon_url'] as String? ?? '',
-        poster: j['poster'] as String? ?? '',
-        posters: (j['posters'] as List<dynamic>? ?? []).map((e) => e.toString()).toList(),
-        background: j['background'] as String? ?? '',
-        backdrop: j['backdrop'] as String? ?? '',
-        description: j['description'] as String? ?? '',
-        year: j['year'] as String? ?? '',
-        genres: (j['genres'] as List<dynamic>? ?? []).map((e) => e.toString()).toList(),
-        reason: j['reason'] as String? ?? '',
-        liked: (j['liked'] as num?)?.toInt() ?? 0,
-        watched: j['watched'] as bool? ?? false,
-        saved: j['saved'] as bool? ?? false,
-        videoWatched: j['video_watched'] as bool? ?? false,
-        positionMs: (j['position_ms'] as num?)?.toInt() ?? 0,
-        durationMs: (j['duration_ms'] as num?)?.toInt() ?? 0,
-        lastVideoId: j['last_video_id'] as String?,
-        inProgress: j['in_progress'] as bool? ?? false,
-        progressFraction: (j['progress_fraction'] as num?)?.toDouble() ?? 0.0,
-        resumeContext: j['resume_context'] as String? ?? '',
-        episodeLabel: j['episode_label'] as String?,
-        metaLine: j['meta_line'] as String? ?? '',
-        metaLineTyped: j['meta_line_typed'] as String? ?? '',
-        rating: j['rating'] as String? ?? '',
-        runtime: j['runtime'] as String? ?? '',
-        logo: j['logo'] as String? ?? '',
-        raw: (j['raw'] as Map<String, dynamic>?) ?? <String, dynamic>{},
-      );
+    key: j['key'] as String? ?? '',
+    id: j['id'] as String? ?? '',
+    kind: j['type'] as String? ?? 'movie',
+    name: j['name'] as String? ?? 'Untitled',
+    addonUrl: j['addon_url'] as String? ?? '',
+    poster: j['poster'] as String? ?? '',
+    posters: (j['posters'] as List<dynamic>? ?? [])
+        .map((e) => e.toString())
+        .toList(),
+    background: j['background'] as String? ?? '',
+    backdrop: j['backdrop'] as String? ?? '',
+    description: j['description'] as String? ?? '',
+    year: j['year'] as String? ?? '',
+    genres: (j['genres'] as List<dynamic>? ?? [])
+        .map((e) => e.toString())
+        .toList(),
+    reason: j['reason'] as String? ?? '',
+    liked: (j['liked'] as num?)?.toInt() ?? 0,
+    watched: j['watched'] as bool? ?? false,
+    saved: j['saved'] as bool? ?? false,
+    videoWatched: j['video_watched'] as bool? ?? false,
+    positionMs: (j['position_ms'] as num?)?.toInt() ?? 0,
+    durationMs: (j['duration_ms'] as num?)?.toInt() ?? 0,
+    lastVideoId: j['last_video_id'] as String?,
+    inProgress: j['in_progress'] as bool? ?? false,
+    progressFraction: (j['progress_fraction'] as num?)?.toDouble() ?? 0.0,
+    resumeContext: j['resume_context'] as String? ?? '',
+    episodeLabel: j['episode_label'] as String?,
+    metaLine: j['meta_line'] as String? ?? '',
+    metaLineTyped: j['meta_line_typed'] as String? ?? '',
+    rating: j['rating'] as String? ?? '',
+    runtime: j['runtime'] as String? ?? '',
+    logo: j['logo'] as String? ?? '',
+    raw: (j['raw'] as Map<String, dynamic>?) ?? <String, dynamic>{},
+  );
 
   Map<String, dynamic> toArg() => {
-        'id': id,
-        'type': kind,
-        'name': name,
-        'addon_url': addonUrl,
-        'poster': poster,
-        'background': background,
-        'description': description,
-        'releaseInfo': year,
-        'genres': genres,
-        'liked': liked,
-        'watched': watched,
-        'saved': saved,
-        'video_watched': videoWatched,
-        'position_ms': positionMs,
-        'duration_ms': durationMs,
-        'last_video_id': lastVideoId,
-        'raw': raw,
-      };
+    'id': id,
+    'type': kind,
+    'name': name,
+    'addon_url': addonUrl,
+    'poster': poster,
+    'background': background,
+    'description': description,
+    'releaseInfo': year,
+    'genres': genres,
+    'liked': liked,
+    'watched': watched,
+    'saved': saved,
+    'video_watched': videoWatched,
+    'position_ms': positionMs,
+    'duration_ms': durationMs,
+    'last_video_id': lastVideoId,
+    'raw': raw,
+  };
 }
 
 class HomeSnapshot {
@@ -630,26 +738,26 @@ class CatalogRowModel {
   final bool ranked;
 
   factory CatalogRowModel.fromJson(Map<String, dynamic> j) => CatalogRowModel(
-        key: j['key'] as String? ?? '',
-        title: j['title'] as String? ?? '',
-        subtitle: j['subtitle'] as String?,
-        addonUrl: j['addon_url'] as String? ?? '',
-        kind: j['kind'] as String? ?? '',
-        id: j['id'] as String? ?? '',
-        extra: (j['extra'] as List<dynamic>?)?.map((e) => e.toString()).toList(),
-        ranked: j['ranked'] as bool? ?? false,
-      );
+    key: j['key'] as String? ?? '',
+    title: j['title'] as String? ?? '',
+    subtitle: j['subtitle'] as String?,
+    addonUrl: j['addon_url'] as String? ?? '',
+    kind: j['kind'] as String? ?? '',
+    id: j['id'] as String? ?? '',
+    extra: (j['extra'] as List<dynamic>?)?.map((e) => e.toString()).toList(),
+    ranked: j['ranked'] as bool? ?? false,
+  );
 
   Map<String, dynamic> toJson() => {
-        'key': key,
-        'title': title,
-        'subtitle': subtitle,
-        'addon_url': addonUrl,
-        'kind': kind,
-        'id': id,
-        'extra': extra,
-        'ranked': ranked,
-      };
+    'key': key,
+    'title': title,
+    'subtitle': subtitle,
+    'addon_url': addonUrl,
+    'kind': kind,
+    'id': id,
+    'extra': extra,
+    'ranked': ranked,
+  };
 }
 
 class ArtworkModel {
@@ -694,13 +802,19 @@ class ArtworkModel {
       poster: j['poster'] as String?,
       tagline: j['tagline'] as String?,
       certificate: j['certificate'] as String?,
-      stills: (j['stills'] as List<dynamic>? ?? []).map((e) => e.toString()).toList(),
-      trailers: (j['trailers'] as List<dynamic>? ?? []).map((e) => e.toString()).toList(),
+      stills: (j['stills'] as List<dynamic>? ?? [])
+          .map((e) => e.toString())
+          .toList(),
+      trailers: (j['trailers'] as List<dynamic>? ?? [])
+          .map((e) => e.toString())
+          .toList(),
       seasonPosters: sp,
       cast: (j['cast'] as List<dynamic>? ?? []).cast<Map<String, dynamic>>(),
       crew: (j['crew'] as List<dynamic>? ?? []).cast<Map<String, dynamic>>(),
-      studios: (j['studios'] as List<dynamic>? ?? []).cast<Map<String, dynamic>>(),
-      videos: (j['videos'] as List<dynamic>? ?? []).cast<Map<String, dynamic>>(),
+      studios: (j['studios'] as List<dynamic>? ?? [])
+          .cast<Map<String, dynamic>>(),
+      videos: (j['videos'] as List<dynamic>? ?? [])
+          .cast<Map<String, dynamic>>(),
     );
   }
 }
@@ -727,15 +841,15 @@ class SeenItem {
   final String monthLabel;
 
   factory SeenItem.fromJson(Map<String, dynamic> j) => SeenItem(
-        media: MediaItem.fromJson(j['media'] as Map<String, dynamic>),
-        at: (j['at'] as num?)?.toInt() ?? 0,
-        episode: j['episode'] as String?,
-        whenLabel: j['when_label'] as String? ?? '',
-        isThisWeek: j['is_this_week'] as bool? ?? false,
-        year: (j['year'] as num?)?.toInt() ?? 0,
-        month: (j['month'] as num?)?.toInt() ?? 0,
-        monthLabel: j['month_label'] as String? ?? '',
-      );
+    media: MediaItem.fromJson(j['media'] as Map<String, dynamic>),
+    at: (j['at'] as num?)?.toInt() ?? 0,
+    episode: j['episode'] as String?,
+    whenLabel: j['when_label'] as String? ?? '',
+    isThisWeek: j['is_this_week'] as bool? ?? false,
+    year: (j['year'] as num?)?.toInt() ?? 0,
+    month: (j['month'] as num?)?.toInt() ?? 0,
+    monthLabel: j['month_label'] as String? ?? '',
+  );
 }
 
 class SourceItem {
@@ -787,7 +901,9 @@ class SourceItem {
       name: j['name'] as String? ?? '',
       description: j['description'] as String? ?? '',
       url: j['url'] as String? ?? '',
-      audioUrl: (j['audio_url'] as String?)?.isNotEmpty == true ? j['audio_url'] as String : null,
+      audioUrl: (j['audio_url'] as String?)?.isNotEmpty == true
+          ? j['audio_url'] as String
+          : null,
       filename: j['filename'] as String? ?? '',
       size: j['size'] as String?,
       sizeBytes: (j['size_bytes'] as num?)?.toInt(),
@@ -827,16 +943,16 @@ class EpisodeItem {
   final String label;
 
   factory EpisodeItem.fromJson(Map<String, dynamic> j) => EpisodeItem(
-        id: j['id'] as String? ?? '',
-        season: (j['season'] as num?)?.toInt() ?? 0,
-        number: (j['number'] as num?)?.toInt() ?? 0,
-        title: j['title'] as String? ?? '',
-        thumbnail: j['thumbnail'] as String? ?? '',
-        overview: j['overview'] as String? ?? '',
-        released: j['released'] as String? ?? '',
-        dateLabel: j['date_label'] as String? ?? '',
-        label: j['label'] as String? ?? '',
-      );
+    id: j['id'] as String? ?? '',
+    season: (j['season'] as num?)?.toInt() ?? 0,
+    number: (j['number'] as num?)?.toInt() ?? 0,
+    title: j['title'] as String? ?? '',
+    thumbnail: j['thumbnail'] as String? ?? '',
+    overview: j['overview'] as String? ?? '',
+    released: j['released'] as String? ?? '',
+    dateLabel: j['date_label'] as String? ?? '',
+    label: j['label'] as String? ?? '',
+  );
 }
 
 class TrailerClip {

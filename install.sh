@@ -3,7 +3,8 @@
 #   curl -fsSL https://raw.githubusercontent.com/Aleinto97/veylo-releases/main/install.sh | sh
 # - macOS: installs Veylo.app to /Applications (or ~/Applications when that isn't writable) and opens it.
 # - Linux: installs to ~/.local/lib/veylo, links ~/.local/bin/veylo, registers the desktop launcher and
-#   stremio:// / veylo:// deep links, and launches Veylo. No root rights needed.
+#   veylo:// deep links (stremio:// too unless another app already opens them), and launches Veylo.
+#   No root rights needed.
 # Later versions arrive through the Update button inside Veylo.
 # Testing: VEYLO_TARBALL / VEYLO_ZIP=<local archive> installs that file; VEYLO_NO_LAUNCH=1 doesn't open the app.
 set -eu
@@ -131,6 +132,18 @@ else
     [ -f "$dest/icons/veylo.png" ] && cp "$dest/icons/veylo.png" "$data_home/icons/hicolor/512x512/apps/veylo.png"
     [ -f "$dest/icons/veylo.svg" ] && cp "$dest/icons/veylo.svg" "$data_home/icons/hicolor/scalable/apps/veylo.svg"
 
+    # veylo:// always; stremio:// only when no other app (Stremio itself) handles it already, or
+    # with VEYLO_STREMIO_HANDLER=1.
+    schemes="x-scheme-handler/veylo"
+    stremio_handler=$(xdg-mime query default x-scheme-handler/stremio 2>/dev/null || true)
+    if [ "${VEYLO_STREMIO_HANDLER:-}" = 1 ] || [ -z "$stremio_handler" ] || [ "$stremio_handler" = veylo.desktop ]; then
+        schemes="x-scheme-handler/stremio $schemes"
+    elif [ "${VEYLO_STREMIO_HANDLER:-}" != 0 ]; then
+        echo "stremio:// links stay with $stremio_handler (VEYLO_STREMIO_HANDLER=1 gives them to Veylo)."
+    fi
+    # shellcheck disable=SC2086 # one word per scheme
+    mime_types=$(printf '%s;' $schemes)
+
     cat > "$data_home/applications/veylo.desktop" <<EOF
 [Desktop Entry]
 Type=Application
@@ -140,13 +153,14 @@ Exec=$bin_dir/veylo %u
 Icon=veylo
 Terminal=false
 Categories=AudioVideo;Video;Player;
-MimeType=x-scheme-handler/stremio;x-scheme-handler/veylo;
+MimeType=$mime_types
 StartupWMClass=veylo
 EOF
 
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$data_home/applications" >/dev/null 2>&1 || true
     command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f "$data_home/icons/hicolor" >/dev/null 2>&1 || true
-    command -v xdg-mime >/dev/null 2>&1 && xdg-mime default veylo.desktop x-scheme-handler/stremio x-scheme-handler/veylo >/dev/null 2>&1 || true
+    # shellcheck disable=SC2086 # one word per scheme
+    command -v xdg-mime >/dev/null 2>&1 && xdg-mime default veylo.desktop $schemes >/dev/null 2>&1 || true
 
     version=$(cat "$dest/.veylo-bundle" 2>/dev/null || echo "")
     echo "Veylo $version is installed in $dest (linked at $bin_dir/veylo)."

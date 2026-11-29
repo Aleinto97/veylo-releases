@@ -1,0 +1,177 @@
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform;
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+
+import '../state/app_state.dart';
+import '../theme/veylo_theme.dart';
+
+/// The same activation and keyboard highlight for glass and custom controls.
+class VeyloFocus extends StatefulWidget {
+  const VeyloFocus({
+    super.key,
+    required this.onActivate,
+    required this.child,
+    this.autofocus = false,
+    this.radius = 18,
+    this.focusNode,
+    this.onHighlight,
+  });
+
+  final VoidCallback? onActivate;
+  final Widget child;
+  final bool autofocus;
+  final double radius;
+  final FocusNode? focusNode;
+  final ValueChanged<bool>? onHighlight;
+
+  @override
+  State<VeyloFocus> createState() => _VeyloFocusState();
+}
+
+class _VeyloFocusState extends State<VeyloFocus> {
+  bool _highlight = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return FocusableActionDetector(
+      enabled: widget.onActivate != null,
+      autofocus: widget.autofocus,
+      focusNode: widget.focusNode,
+      shortcuts: const {
+        SingleActivator(LogicalKeyboardKey.select): ActivateIntent(),
+        SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
+        SingleActivator(LogicalKeyboardKey.numpadEnter): ActivateIntent(),
+        SingleActivator(LogicalKeyboardKey.gameButtonA): ActivateIntent(),
+        SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
+      },
+      actions: {
+        ActivateIntent: CallbackAction<ActivateIntent>(
+          onInvoke: (_) => widget.onActivate?.call(),
+        ),
+      },
+      onShowFocusHighlight: (show) {
+        if (!mounted) return;
+        setState(() => _highlight = show);
+        widget.onHighlight?.call(show);
+      },
+      child: AnimatedScale(
+        scale: _highlight && widget.onActivate != null ? 1.035 : 1,
+        duration: const Duration(milliseconds: 140),
+        child: DecoratedBox(
+          position: DecorationPosition.foreground,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(widget.radius),
+            border: _highlight && widget.onActivate != null
+                ? Border.all(color: VeyloColors.bone, width: 2)
+                : null,
+          ),
+          child: widget.child,
+        ),
+      ),
+    );
+  }
+}
+
+/// Spatial navigation, with visibility in both the page and any nested shelf.
+class VeyloTraversal extends StatefulWidget {
+  const VeyloTraversal({super.key, required this.child});
+  final Widget child;
+
+  @override
+  State<VeyloTraversal> createState() => _VeyloTraversalState();
+}
+
+class _VeyloTraversalState extends State<VeyloTraversal> {
+  final _policy = ReadingOrderTraversalPolicy(
+    requestFocusCallback:
+        (node, {alignmentPolicy, alignment, duration, curve}) {
+          node.requestFocus();
+          if (node.context case final context?) {
+            Scrollable.ensureVisible(
+              context,
+              alignmentPolicy:
+                  alignmentPolicy ?? ScrollPositionAlignmentPolicy.explicit,
+              alignment: alignment ?? 0.5,
+              duration: const Duration(milliseconds: 160),
+              curve: Curves.easeOut,
+            );
+          }
+        },
+  );
+
+  @override
+  Widget build(BuildContext context) =>
+      FocusTraversalGroup(policy: _policy, child: widget.child);
+}
+
+/// Page scopes remember their last control and can reach the dock at an edge.
+class VeyloPageScope extends StatefulWidget {
+  const VeyloPageScope({
+    super.key,
+    this.autofocus = false,
+    this.traversable = true,
+    required this.child,
+  });
+
+  final bool autofocus;
+  final bool traversable;
+  final Widget child;
+
+  @override
+  State<VeyloPageScope> createState() => _VeyloPageScopeState();
+}
+
+class _VeyloPageScopeState extends State<VeyloPageScope> {
+  final _scope = FocusScopeNode(
+    skipTraversal: true,
+    traversalEdgeBehavior: TraversalEdgeBehavior.parentScope,
+    directionalTraversalEdgeBehavior: TraversalEdgeBehavior.parentScope,
+  );
+
+  @override
+  void dispose() {
+    _scope.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => FocusScope(
+    node: _scope,
+    skipTraversal: true,
+    autofocus: widget.autofocus,
+    descendantsAreTraversable: widget.traversable,
+    child: widget.child,
+  );
+}
+
+/// A modal owns directional and tab traversal until it closes.
+class VeyloModalFocus extends StatelessWidget {
+  const VeyloModalFocus({super.key, required this.child, this.onBack});
+
+  final Widget child;
+  final VoidCallback? onBack;
+
+  static bool dismissFocused() {
+    final modal = FocusManager.instance.primaryFocus?.context
+        ?.findAncestorWidgetOfExactType<VeyloModalFocus>();
+    final dismiss = modal?.onBack;
+    if (dismiss == null) return false;
+    dismiss();
+    return true;
+  }
+
+  @override
+  Widget build(BuildContext context) => FocusScope(
+    autofocus: true,
+    skipTraversal: true,
+    child: VeyloTraversal(child: child),
+  );
+}
+
+bool showsKeyboardHints(BuildContext context) {
+  final app = AppStateScope.of(context);
+  return !app.isTv &&
+      defaultTargetPlatform != TargetPlatform.android &&
+      defaultTargetPlatform != TargetPlatform.iOS;
+}

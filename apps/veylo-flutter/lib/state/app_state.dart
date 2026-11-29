@@ -1,29 +1,33 @@
 import 'dart:async';
+
 import 'package:flutter/widgets.dart';
+
 import '../bridge/veylo_bridge.dart';
 import '../theme/veylo_theme.dart';
+import '../platform/app_channel.dart';
 
 enum VeyloTab { home, picks, library, settings }
 
 extension VeyloTabExt on VeyloTab {
   String get title => switch (this) {
-        VeyloTab.home => 'Home',
-        VeyloTab.picks => 'Picks',
-        VeyloTab.library => 'Library',
-        VeyloTab.settings => 'Settings',
-      };
+    VeyloTab.home => 'Home',
+    VeyloTab.picks => 'Picks',
+    VeyloTab.library => 'Library',
+    VeyloTab.settings => 'Settings',
+  };
 
   String get iconName => switch (this) {
-        VeyloTab.home => 'House',
-        VeyloTab.picks => 'Sparkles',
-        VeyloTab.library => 'Stack',
-        VeyloTab.settings => 'Sliders',
-      };
+    VeyloTab.home => 'House',
+    VeyloTab.picks => 'Sparkles',
+    VeyloTab.library => 'Stack',
+    VeyloTab.settings => 'Sliders',
+  };
 }
 
 class AppState extends ChangeNotifier {
   final VeyloBridge bridge = VeyloBridge.instance;
 
+  bool isTv = false;
   bool initialized = false;
   String? initError;
   String version = '';
@@ -33,6 +37,7 @@ class AppState extends ChangeNotifier {
   bool googleAvailable = false;
   final ValueNotifier<bool> syncKeyNeededNotifier = ValueNotifier<bool>(false);
 
+  bool openAddonsOnEntry = false;
   VeyloTab tab = VeyloTab.home;
   int tabDirection = 1;
   MediaItem? openedTitle;
@@ -40,23 +45,33 @@ class AppState extends ChangeNotifier {
   String searchDraft = '';
   String? pendingSearchQuery;
   bool shortcutsOpen = false;
+
   /// Normalized add-on manifest URL from an OS link, waiting for the user to inspect and confirm.
   String? deepLinkUrl;
+  Object? deepLinkIdentity;
+  bool installingDeepLink = false;
   String deepLinkHost = '';
+
   /// Bumped when an add-on is installed from outside Settings so an open Settings list refreshes.
   final ValueNotifier<int> addonsRevision = ValueNotifier<int>(0);
+
   /// True while Android shows the app in its picture-in-picture window.
   final ValueNotifier<bool> pipNotifier = ValueNotifier<bool>(false);
+
   /// Bumped when the user closes the picture-in-picture window (playback should pause).
   final ValueNotifier<int> pipDismissedNotifier = ValueNotifier<int>(0);
   bool picksSavedOnly = false;
 
   // Fine-grained notifiers: keep hot-path updates isolated to tiny subtrees!
   final ValueNotifier<bool> pageScrolledNotifier = ValueNotifier<bool>(false);
-  final ValueNotifier<Color> lampColorNotifier = ValueNotifier<Color>(VeyloColors.defaultLamp);
+  final ValueNotifier<Color> lampColorNotifier = ValueNotifier<Color>(
+    VeyloColors.defaultLamp,
+  );
   final ValueNotifier<String> ambientUrlNotifier = ValueNotifier<String>('');
   final ValueNotifier<int> homeHeroIndexNotifier = ValueNotifier<int>(0);
-  final ValueNotifier<SeenItem?> lastPlayedNotifier = ValueNotifier<SeenItem?>(null);
+  final ValueNotifier<SeenItem?> lastPlayedNotifier = ValueNotifier<SeenItem?>(
+    null,
+  );
   final ValueNotifier<int> addonUpdatesNotifier = ValueNotifier<int>(0);
 
   String lampSource = '';
@@ -80,6 +95,8 @@ class AppState extends ChangeNotifier {
   PlaySession? activePlayer;
   TheatreSession? activeTheatre;
   Future<void> Function()? onBeforeClosePlayer;
+  VoidCallback? onPlayerBack;
+  VoidCallback? onTheatreBack;
   String? toastMessage;
   bool toastIsError = false;
   Timer? _toastTimer;
@@ -99,7 +116,10 @@ class AppState extends ChangeNotifier {
     _syncPollTimer?.cancel();
     if (!accountsAvailable || !initialized) return;
     final interval = Duration(seconds: _fastSyncPollUsers > 0 ? 4 : 60);
-    _syncPollTimer = Timer.periodic(interval, (_) => unawaited(_pollSyncArrival()));
+    _syncPollTimer = Timer.periodic(
+      interval,
+      (_) => unawaited(_pollSyncArrival()),
+    );
   }
 
   @override
@@ -116,19 +136,22 @@ class AppState extends ChangeNotifier {
   List<CatalogRowModel> homeRows = [];
   final Map<String, ValueNotifier<List<MediaItem>?>> _shelfNotifiers = {};
   final Map<String, ValueNotifier<String?>> _shelfErrorNotifiers = {};
-  final ValueNotifier<List<MediaItem>> libraryItemsNotifier = ValueNotifier<List<MediaItem>>([]);
-  final ValueNotifier<List<MediaItem>> tonightPicksNotifier = ValueNotifier<List<MediaItem>>([]);
+  final ValueNotifier<List<MediaItem>> libraryItemsNotifier =
+      ValueNotifier<List<MediaItem>>([]);
+  final ValueNotifier<List<MediaItem>> tonightPicksNotifier =
+      ValueNotifier<List<MediaItem>>([]);
   final ValueNotifier<bool> homeLoadingNotifier = ValueNotifier<bool>(true);
   String? homeError;
+  bool? homeHasAddons;
   bool homeLibraryReady = false;
   bool _homeTonightShown = false;
+
   /// True once a full Home refresh has finished, so an empty hero is known to stay empty.
   bool homeSettled = false;
   Future<void>? _homeRefresh;
   bool _refreshHomeAgain = false;
   final Map<String, ArtworkModel> homeArtwork = {};
   final Map<String, Future<void>> _shelfLoads = {};
-
 
   // Per-title artwork cache with isolated notifiers
   final Map<String, ValueNotifier<ArtworkModel?>> _artworkNotifiers = {};
@@ -138,19 +161,21 @@ class AppState extends ChangeNotifier {
   List<MediaItem> get tonightPicks => tonightPicksNotifier.value;
   bool get homeLoading => homeLoadingNotifier.value;
 
-  ValueNotifier<List<MediaItem>?> shelfNotifier(String key) =>
-      _shelfNotifiers.putIfAbsent(key, () => ValueNotifier<List<MediaItem>?>(null));
+  ValueNotifier<List<MediaItem>?> shelfNotifier(String key) => _shelfNotifiers
+      .putIfAbsent(key, () => ValueNotifier<List<MediaItem>?>(null));
 
   ValueNotifier<String?> shelfErrorNotifier(String key) =>
       _shelfErrorNotifiers.putIfAbsent(key, () => ValueNotifier<String?>(null));
 
-  ValueNotifier<ArtworkModel?> artworkNotifier(String key) =>
-      _artworkNotifiers.putIfAbsent(key, () => ValueNotifier<ArtworkModel?>(null));
+  ValueNotifier<ArtworkModel?> artworkNotifier(String key) => _artworkNotifiers
+      .putIfAbsent(key, () => ValueNotifier<ArtworkModel?>(null));
 
   ArtworkModel? cachedArtwork(String key) => _artworkNotifiers[key]?.value;
 
   Future<void> bootstrap() async {
     try {
+      isTv = await AppChannel.isTv();
+      if (_disposed) return;
       final info = await bridge.init();
       if (_disposed) return;
       version = info['version'] as String? ?? '';
@@ -159,18 +184,19 @@ class AppState extends ChangeNotifier {
       accountsAvailable = info['accounts_available'] as bool? ?? false;
       googleAvailable = info['google_available'] as bool? ?? false;
       syncKeyNeededNotifier.value = info['sync_key_needed'] as bool? ?? false;
-      await _restoreHome();
+      await Future.wait([_restoreHome(), refreshAddonUpdates()]);
       if (_disposed) return;
       initialized = true;
       notifyListeners();
       unawaited(loadHome());
       unawaited(refreshLastPlayed());
-      unawaited(refreshAddonUpdates());
       if (accountsAvailable) {
-        _syncLifecycle ??= AppLifecycleListener(onResume: () {
-          _scheduleSyncPolling();
-          unawaited(_pollSyncArrival());
-        });
+        _syncLifecycle ??= AppLifecycleListener(
+          onResume: () {
+            _scheduleSyncPolling();
+            unawaited(_pollSyncArrival());
+          },
+        );
         _scheduleSyncPolling();
       }
     } catch (e) {
@@ -189,7 +215,6 @@ class AppState extends ChangeNotifier {
       final from = res['from'] as String?;
       if (from != null && from.isNotEmpty) {
         showToast('Synced settings & add-ons from $from', durationMs: 6500);
-        unawaited(refreshAddonUpdates());
         bumpPicksDirty();
         unawaited(loadHome(force: true));
       }
@@ -221,22 +246,22 @@ class AppState extends ChangeNotifier {
       _refreshHomeAgain |= force;
       return running;
     }
-    return _homeRefresh = _refreshHome().whenComplete(() => _homeRefresh = null);
+    return _homeRefresh = _refreshHome().whenComplete(
+      () => _homeRefresh = null,
+    );
   }
 
   Future<void> _refreshHome() async {
     do {
       _refreshHomeAgain = false;
       homeLoadingNotifier.value = true;
-      await Future.wait([
-        _refreshLibrarySilent(),
-        _loadRows(),
-        _loadTonight(),
-      ]);
+      await Future.wait([_refreshLibrarySilent(), _loadRows(), _loadTonight()]);
       // A fresh store may have no recommendation candidates until its first
       // catalogs have populated the backend's local index.
       if (!_homeTonightShown &&
-          homeRows.any((row) => shelfNotifier(row.key).value?.isNotEmpty == true)) {
+          homeRows.any(
+            (row) => shelfNotifier(row.key).value?.isNotEmpty == true,
+          )) {
         await _loadTonight();
       }
       homeSettled = true;
@@ -282,11 +307,11 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> _loadShelf(CatalogRowModel row) => _shelfLoads.putIfAbsent(
-        row.key,
-        () => _refreshShelf(row).whenComplete(() {
-          _shelfLoads.remove(row.key);
-        }),
-      );
+    row.key,
+    () => _refreshShelf(row).whenComplete(() {
+      _shelfLoads.remove(row.key);
+    }),
+  );
 
   Future<void> _refreshShelf(CatalogRowModel row) async {
     final shelf = shelfNotifier(row.key);
@@ -309,7 +334,10 @@ class AppState extends ChangeNotifier {
         _homeTonightShown = true;
         tonightPicksNotifier.value = picks;
       }
-      final disliked = libraryItems.where((m) => m.liked < 0).map((m) => m.id).toSet();
+      final disliked = libraryItems
+          .where((m) => m.liked < 0)
+          .map((m) => m.id)
+          .toSet();
       for (final pick in picks.where((m) => !disliked.contains(m.id)).take(4)) {
         unawaited(fetchArtwork(pick, home: true));
       }
@@ -321,20 +349,17 @@ class AppState extends ChangeNotifier {
   Future<ArtworkModel?> fetchArtwork(MediaItem m, {bool home = false}) {
     final notifier = artworkNotifier(m.key);
     if (notifier.value != null) return Future.value(notifier.value);
-    return _artworkInflight.putIfAbsent(
-      m.key,
-      () async {
-        try {
-          final art = await bridge.artwork(m, home: home);
-          if (art != null) notifier.value = art;
-          return art;
-        } catch (_) {
-          return null;
-        } finally {
-          _artworkInflight.remove(m.key);
-        }
-      },
-    );
+    return _artworkInflight.putIfAbsent(m.key, () async {
+      try {
+        final art = await bridge.artwork(m, home: home);
+        if (art != null) notifier.value = art;
+        return art;
+      } catch (_) {
+        return null;
+      } finally {
+        _artworkInflight.remove(m.key);
+      }
+    });
   }
 
   Future<Color?> fetchAccent(String url) async {
@@ -381,7 +406,15 @@ class AppState extends ChangeNotifier {
   Future<void> refreshAddonUpdates() async {
     try {
       final ov = await bridge.addonsOverview();
+      if (_disposed) return;
       addonUpdatesNotifier.value = (ov['updates'] as num?)?.toInt() ?? 0;
+      if (ov['addons'] case final List<dynamic> addons) {
+        final hasAddons = addons.isNotEmpty;
+        if (homeHasAddons != hasAddons) {
+          homeHasAddons = hasAddons;
+          if (initialized) notifyListeners();
+        }
+      }
     } catch (_) {}
   }
 
@@ -402,6 +435,11 @@ class AppState extends ChangeNotifier {
       }
     }
     notifyListeners();
+  }
+
+  void openAddons() {
+    openAddonsOnEntry = true;
+    setTab(VeyloTab.settings);
   }
 
   void openTitle(MediaItem media) {
@@ -439,16 +477,18 @@ class AppState extends ChangeNotifier {
     try {
       final res = await bridge.deepLinkParse(raw);
       final url = res['url'] as String?;
-      if (_disposed || url == null || url.isEmpty) return;
+      if (_disposed || installingDeepLink || url == null || url.isEmpty) return;
       deepLinkUrl = url;
+      deepLinkIdentity = Object();
       deepLinkHost = res['host'] as String? ?? '';
       notifyListeners();
     } catch (_) {}
   }
 
   void closeDeepLink() {
-    if (deepLinkUrl == null) return;
+    if (deepLinkUrl == null || installingDeepLink) return;
     deepLinkUrl = null;
+    deepLinkIdentity = null;
     notifyListeners();
   }
 
@@ -480,7 +520,9 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> dislikeHero(MediaItem m) async {
-    tonightPicksNotifier.value = tonightPicks.where((x) => x.key != m.key).toList();
+    tonightPicksNotifier.value = tonightPicks
+        .where((x) => x.key != m.key)
+        .toList();
     try {
       await bridge.feedback(m, -1);
       bumpPicksDirty();
@@ -488,14 +530,20 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> forgetTitle(MediaItem m) async {
-    libraryItemsNotifier.value = libraryItems.where((x) => x.key != m.key).toList();
+    libraryItemsNotifier.value = libraryItems
+        .where((x) => x.key != m.key)
+        .toList();
     try {
       await bridge.forget(m);
       bumpPicksDirty();
     } catch (_) {}
   }
 
-  void showToast(String message, {bool isError = false, int durationMs = 5000}) {
+  void showToast(
+    String message, {
+    bool isError = false,
+    int durationMs = 5000,
+  }) {
     _toastTimer?.cancel();
     toastMessage = message;
     toastIsError = isError;
@@ -517,7 +565,9 @@ class AppState extends ChangeNotifier {
   int _advancePlayTicket() {
     final previous = _autoplayTicket;
     _autoplayTicket = null;
-    if (previous != null) unawaited(bridge.cancelAutoplay(previous).catchError((_) {}));
+    if (previous != null) {
+      unawaited(bridge.cancelAutoplay(previous).catchError((_) {}));
+    }
     return ++_playTicket;
   }
 
@@ -541,6 +591,12 @@ class AppState extends ChangeNotifier {
 
   void openTheatre(TheatreSession session) {
     if (session.clips.isEmpty) return;
+    final clip =
+        session.clips[session.initialIndex.clamp(0, session.clips.length - 1)];
+    if (clip.youtube case final id? when id.isNotEmpty) {
+      unawaited(openYouTube(id));
+      return;
+    }
     _advancePlayTicket();
     _inflightPlayKey = null;
     pendingPlayerTitle = null;
@@ -581,15 +637,24 @@ class AppState extends ChangeNotifier {
       showToast('Test player stream is unavailable.', isError: true);
       return;
     }
-    startPlaySession(PlaySession(
-      title: 'Sintel trailer',
-      subtitle: 'Test player',
-      url: demoStream,
-    ));
+    startPlaySession(
+      PlaySession(
+        title: 'Sintel trailer',
+        subtitle: 'Test player',
+        url: demoStream,
+      ),
+    );
   }
 
-  /// Play a trailer or extra clip directly inside Veylo's own PlayerScreen (never an external browser).
-  /// Leaves `media: null` so watching trailers never affects Continue Watching or watch history.
+  Future<void> openYouTube(String id) async {
+    final url = Uri.https('www.youtube.com', '/watch', {'v': id});
+    try {
+      await bridge.openExternal(url.toString());
+    } catch (_) {
+      if (!_disposed) showToast('Could not open YouTube.', isError: true);
+    }
+  }
+
   Future<void> playTrailer({
     required String title,
     required List<TrailerClip> clips,
@@ -598,82 +663,34 @@ class AppState extends ChangeNotifier {
     if (clips.isEmpty) return;
     final idx = startIndex.clamp(0, clips.length - 1);
     final clip = clips[idx];
-    final requestKey = 'trailer|$title|${clip.id}';
-    if (pendingPlayerTitle != null && _inflightPlayKey == requestKey) return;
-
-    _inflightPlayKey = requestKey;
+    if (clip.youtube case final id? when id.isNotEmpty) {
+      await openYouTube(id);
+      return;
+    }
+    final url = clip.url;
+    if (url == null || url.isEmpty) {
+      showToast('Trailer stream is unavailable.', isError: true);
+      return;
+    }
     dismissToast();
-    final ticket = _advancePlayTicket();
-
-    final displayName = clip.name.isNotEmpty && clip.name.toLowerCase() != clip.label.toLowerCase()
+    final displayName =
+        clip.name.isNotEmpty &&
+            clip.name.toLowerCase() != clip.label.toLowerCase()
         ? clip.name
         : '$title · ${clip.label}';
     final subtitle = clips.length > 1
         ? '$title · ${clip.label} (${idx + 1}/${clips.length})'
         : '$title · ${clip.label}';
-
-    // Direct stream URL from an add-on needs no YouTube resolution.
-    if ((clip.youtube == null || clip.youtube!.isEmpty) && clip.url != null && clip.url!.isNotEmpty) {
-      startPlaySession(PlaySession(
+    startPlaySession(
+      PlaySession(
         title: displayName,
         subtitle: subtitle,
-        url: clip.url!,
+        url: url,
         clips: clips,
         clipIndex: idx,
         clipContextTitle: title,
-      ));
-      return;
-    }
-
-    final ytId = clip.youtube ?? '';
-    if (ytId.isEmpty) {
-      _inflightPlayKey = null;
-      showToast('Trailer stream is unavailable.', isError: true);
-      return;
-    }
-
-    pendingPlayerTitle = displayName;
-    pendingPlayerStep = 'Loading ${clip.label.toLowerCase()}';
-    notifyListeners();
-
-    try {
-      final res = await bridge.youtubeStream(ytId);
-      if (_playTicket != ticket) return;
-
-      final bestMap = res['best'] as Map<String, dynamic>?;
-      if (bestMap == null) {
-        throw Exception('No playable stream returned');
-      }
-      final best = SourceItem.fromJson(bestMap);
-      final sources = (res['sources'] as List<dynamic>? ?? const [])
-          .whereType<Map<String, dynamic>>()
-          .map(SourceItem.fromJson)
-          .toList();
-      final captions = (res['captions'] as List<dynamic>? ?? const [])
-          .whereType<Map<String, dynamic>>()
-          .toList();
-
-      startPlaySession(PlaySession(
-        title: displayName,
-        subtitle: subtitle,
-        url: best.url,
-        audioUrl: best.audioUrl,
-        headers: best.headers,
-        size: best.size,
-        hdr: best.hdr,
-        quality: best.quality,
-        sources: sources.isNotEmpty ? sources : [best],
-        initialSubtitles: captions,
-        clips: clips,
-        clipIndex: idx,
-        clipContextTitle: title,
-      ));
-    } catch (e) {
-      if (_playTicket != ticket) return;
-      _inflightPlayKey = null;
-      pendingPlayerTitle = null;
-      showToast('Could not load trailer: $e', isError: true, durationMs: 6000);
-    }
+      ),
+    );
   }
 
   Future<void> autoplayMedia(
@@ -692,9 +709,13 @@ class AppState extends ChangeNotifier {
     dismissToast();
 
     final ticket = _advancePlayTicket();
-    pendingPlayerTitle = episodeLabel != null ? '${media.name} $episodeLabel' : media.name;
+    pendingPlayerTitle = episodeLabel != null
+        ? '${media.name} $episodeLabel'
+        : media.name;
     pendingPlayerMedia = media;
-    pendingPlayerStep = (videoId == null && media.kind != 'movie') ? 'Resolving episode' : 'Finding a source';
+    pendingPlayerStep = (videoId == null && media.kind != 'movie')
+        ? 'Resolving episode'
+        : 'Finding a source';
     notifyListeners();
 
     String targetVideo = videoId ?? media.id;
@@ -702,7 +723,9 @@ class AppState extends ChangeNotifier {
     int? resolvedPack = pack;
     List<EpisodeItem> resolvedEpisodes = seasonEpisodes;
     EpisodeItem? resolvedNext = nextEpisode;
-    int resolvedStartMs = (media.inProgress && (media.lastVideoId == targetVideo || media.kind == 'movie'))
+    int resolvedStartMs =
+        (media.inProgress &&
+            (media.lastVideoId == targetVideo || media.kind == 'movie'))
         ? media.positionMs
         : 0;
 
@@ -718,12 +741,18 @@ class AppState extends ChangeNotifier {
         resolvedStartMs = (target['start_ms'] as num?)?.toInt() ?? 0;
         final epsRaw = target['season_episodes'] as List<dynamic>? ?? const [];
         if (epsRaw.isNotEmpty) {
-          resolvedEpisodes = epsRaw.map((e) => EpisodeItem.fromJson(e as Map<String, dynamic>)).toList();
+          resolvedEpisodes = epsRaw
+              .map((e) => EpisodeItem.fromJson(e as Map<String, dynamic>))
+              .toList();
         }
         if (target['next_episode'] is Map<String, dynamic>) {
-          resolvedNext = EpisodeItem.fromJson(target['next_episode'] as Map<String, dynamic>);
+          resolvedNext = EpisodeItem.fromJson(
+            target['next_episode'] as Map<String, dynamic>,
+          );
         }
-        pendingPlayerTitle = resolvedLabel != null ? '${media.name} $resolvedLabel' : media.name;
+        pendingPlayerTitle = resolvedLabel != null
+            ? '${media.name} $resolvedLabel'
+            : media.name;
         pendingPlayerStep = 'Finding a source';
         notifyListeners();
       }
@@ -735,12 +764,19 @@ class AppState extends ChangeNotifier {
         }
       }
 
-      final displayTitle = resolvedLabel != null ? '${media.name} $resolvedLabel' : media.name;
+      final displayTitle = resolvedLabel != null
+          ? '${media.name} $resolvedLabel'
+          : media.name;
       if (_playTicket != ticket) return;
       _autoplayTicket = ticket;
       final Map<String, dynamic> res;
       try {
-        res = await bridge.autoplay(media, videoId: targetVideo, pack: resolvedPack, ticket: ticket);
+        res = await bridge.autoplay(
+          media,
+          videoId: targetVideo,
+          pack: resolvedPack,
+          ticket: ticket,
+        );
       } finally {
         if (_autoplayTicket == ticket) _autoplayTicket = null;
       }
@@ -748,16 +784,18 @@ class AppState extends ChangeNotifier {
 
       if (res['offline'] is Map<String, dynamic>) {
         final off = res['offline'] as Map<String, dynamic>;
-        startPlaySession(PlaySession(
-          title: off['title'] as String? ?? displayTitle,
-          subtitle: 'Offline · ${off['subtitle'] ?? ''}',
-          url: off['path'] as String? ?? '',
-          startMs: resolvedStartMs,
-          media: media,
-          videoId: targetVideo != media.id ? targetVideo : null,
-          episodes: resolvedEpisodes,
-          nextEpisode: resolvedNext,
-        ));
+        startPlaySession(
+          PlaySession(
+            title: off['title'] as String? ?? displayTitle,
+            subtitle: 'Offline · ${off['subtitle'] ?? ''}',
+            url: off['path'] as String? ?? '',
+            startMs: resolvedStartMs,
+            media: media,
+            videoId: targetVideo != media.id ? targetVideo : null,
+            episodes: resolvedEpisodes,
+            nextEpisode: resolvedNext,
+          ),
+        );
         return;
       }
 
@@ -767,24 +805,28 @@ class AppState extends ChangeNotifier {
             .map((e) => SourceItem.fromJson(e as Map<String, dynamic>))
             .toList();
         final allSources = [best, ...rest];
-        startPlaySession(PlaySession(
-          title: resolvedLabel ?? media.name,
-          subtitle: targetVideo != media.id ? media.name : media.metaLineTyped,
-          url: best.url,
-          headers: best.headers,
-          startMs: resolvedStartMs,
-          size: best.size,
-          hdr: best.hdr,
-          quality: best.quality,
-          filename: best.filename.isNotEmpty ? best.filename : null,
-          fileSize: best.sizeBytes,
-          media: media,
-          videoId: targetVideo != media.id ? targetVideo : null,
-          sources: allSources,
-          episodes: resolvedEpisodes,
-          nextEpisode: resolvedNext,
-          originalLanguage: res['original_language'] as String?,
-        ));
+        startPlaySession(
+          PlaySession(
+            title: resolvedLabel ?? media.name,
+            subtitle: targetVideo != media.id
+                ? media.name
+                : media.metaLineTyped,
+            url: best.url,
+            headers: best.headers,
+            startMs: resolvedStartMs,
+            size: best.size,
+            hdr: best.hdr,
+            quality: best.quality,
+            filename: best.filename.isNotEmpty ? best.filename : null,
+            fileSize: best.sizeBytes,
+            media: media,
+            videoId: targetVideo != media.id ? targetVideo : null,
+            sources: allSources,
+            episodes: resolvedEpisodes,
+            nextEpisode: resolvedNext,
+            originalLanguage: res['original_language'] as String?,
+          ),
+        );
       } else {
         _inflightPlayKey = null;
         pendingPlayerTitle = null;
@@ -806,7 +848,11 @@ class AppState extends ChangeNotifier {
 }
 
 class AppStateScope extends InheritedNotifier<AppState> {
-  const AppStateScope({super.key, required AppState state, required super.child}) : super(notifier: state);
+  const AppStateScope({
+    super.key,
+    required AppState state,
+    required super.child,
+  }) : super(notifier: state);
 
   /// Subscribes to top-level navigation / overlay changes.
   static AppState of(BuildContext context) {
@@ -817,7 +863,8 @@ class AppStateScope extends InheritedNotifier<AppState> {
 
   /// Reads AppState WITHOUT registering a widget rebuild dependency (use with ValueListenableBuilder!).
   static AppState read(BuildContext context) {
-    final elem = context.getElementForInheritedWidgetOfExactType<AppStateScope>();
+    final elem = context
+        .getElementForInheritedWidgetOfExactType<AppStateScope>();
     assert(elem != null, 'AppStateScope not found');
     return (elem!.widget as AppStateScope).notifier!;
   }

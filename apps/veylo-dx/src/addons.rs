@@ -241,7 +241,13 @@ pub async fn remove(row: &Row) -> Result<()> {
 }
 
 /// Extract a Stremio manifest URL from an OS deep link (`stremio://...` or `veylo://install?url=...`).
+/// Only https manifests: any web page can fire a deep link, so the plain-http local add-ons a
+/// pasted link may name (`http://127.0.0.1:7000/...`) are never installed from one.
 pub fn parse_deep_link(raw: &str) -> Option<String> {
+    deep_link_manifest(raw).filter(|url| url.starts_with("https://"))
+}
+
+fn deep_link_manifest(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.starts_with("stremio://") {
         return normalize_custom_addon_url(trimmed).ok();
@@ -655,6 +661,8 @@ mod tests {
         assert_eq!(parse_deep_link("veylo://install?url=https%3A%2F%2Faddons.example%2Fcfg%2Fmanifest.json").as_deref(),
             Some("https://addons.example/cfg/manifest.json"));
         assert_eq!(parse_deep_link("https://example.com/not-a-deep-link"), None);
+        assert_eq!(parse_deep_link("veylo://install?url=http%3A%2F%2F127.0.0.1%3A7000%2Fmanifest.json"), None);
+        assert_eq!(parse_deep_link("veylo://install?manifest=http://localhost/manifest.json"), None);
 
         assert_eq!(derive_configure_url("https://addons.example/cfg/manifest.json").as_deref(),
             Some("https://addons.example/cfg/configure"));

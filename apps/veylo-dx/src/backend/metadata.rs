@@ -63,7 +63,6 @@ pub(super) static BP_CACHE: OnceLock<Mutex<Answers>> = OnceLock::new();
 type InflightMap<T> = OnceLock<Mutex<HashMap<String, std::sync::Arc<tokio::sync::OnceCell<T>>>>>;
 static BP_INFLIGHT: InflightMap<Option<Value>> = OnceLock::new();
 static ELF_INFLIGHT: InflightMap<Option<Value>> = OnceLock::new();
-static JW_INFLIGHT: InflightMap<Option<Vec<String>>> = OnceLock::new();
 
 async fn dedup_inflight<T: Clone + Send + Sync + 'static>(
     map: &'static InflightMap<T>,
@@ -320,10 +319,7 @@ pub struct Studio { pub name: String, pub logo: String }
 pub struct Video { pub youtube: String, pub name: String, pub kind: String, pub official: bool }
 
 const ELFHOSTED_BASE: &str = "https://tmdb.elfhosted.com";
-const JUSTWATCH_GRAPHQL: &str = "https://apis.justwatch.com/graphql";
-const JUSTWATCH_IMAGES: &str = "https://images.justwatch.com";
 pub(super) static ELF_CACHE: OnceLock<Mutex<Answers>> = OnceLock::new();
-pub(super) static JW_STILLS_CACHE: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
 pub(super) static ARTWORK: OnceLock<Mutex<HashMap<String, Artwork>>> = OnceLock::new();
 
 /// An IMDb id safe to put in a URL path or query: "tt" and 1-10 digits, nothing else.
@@ -515,89 +511,12 @@ fn art_entry_fresh(entry: &ArtEntry) -> bool {
     entry.0.elapsed() < if entry.1 { TITLE_ART_DEGRADED_TTL } else { TITLE_ART_TTL }
 }
 
-/// Parse a JustWatch GraphQL response into crisp, textless 1440px widescreen backdrops for the
-/// exact matching IMDb ID (never matching on title alone).
-pub(super) fn parse_justwatch_stills(v: &Value, imdb: &str) -> Vec<String> {
-    let edges = v["data"]["popularTitles"]["edges"].as_array();
-    let Some(content) = edges.into_iter().flatten().find_map(|e| {
-        let c = &e["node"]["content"];
-        (c["externalIds"]["imdbId"].as_str() == Some(imdb)).then_some(c)
-    }) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for b in content["backdrops"].as_array().into_iter().flatten() {
-        let Some(path) = b["backdropUrl"].as_str() else { continue };
-        if !path.starts_with("/backdrop/") { continue; }
-        let url = format!("{JUSTWATCH_IMAGES}{path}");
-        if !out.contains(&url) { out.push(url); }
-        if out.len() >= 5 { break; }
-    }
-    out
-}
-
-/// Keyless multi-frame widescreen backdrops (~60-90ms) from JustWatch's public GraphQL endpoint,
-/// matched strictly by IMDb ID and cached for the session.
-pub(super) async fn justwatch_stills(m: &Media) -> Vec<String> {
-    let Some(imdb) = imdb_of(m) else { return Vec::new() };
-    let obj_type = if m.kind == "movie" { "MOVIE" } else if m.kind == "series" { "SHOW" } else { return Vec::new() };
-    if m.name.trim().is_empty() { return Vec::new(); }
-    let cache = JW_STILLS_CACHE.get_or_init(Default::default);
-    if let Some(hit) = cache.lock().ok().and_then(|c| c.get(&imdb).cloned()) {
-        return hit;
-    }
-    let name = m.name.clone();
-    let key = imdb.clone();
-    let got = dedup_inflight(&JW_INFLIGHT, &key, async move {
-        if let Some(hit) = cache.lock().ok().and_then(|c| c.get(&imdb).cloned()) {
-            return Some(hit);
-        }
-        let query = r#"query GetBackdrops($country: Country!, $language: Language!, $first: Int!, $filter: TitleFilter) {
-  popularTitles(country: $country, first: $first, filter: $filter) {
-    edges {
-      node {
-        content(country: $country, language: $language) {
-          externalIds { imdbId }
-          backdrops(profile: S1440, format: JPG) { backdropUrl }
-        }
-      }
-    }
-  }
-}"#;
-        let body = json!({
-            "query": query,
-            "variables": {
-                "country": "US",
-                "language": "en",
-                "first": 8,
-                "filter": { "searchQuery": name, "objectTypes": [obj_type] }
-            }
-        });
-        let imdb_match = imdb.clone();
-        let res = on_runtime(async move {
-            let resp = backend().http
-                .post(JUSTWATCH_GRAPHQL)
-                .json(&body)
-                .timeout(Duration::from_secs(4))
-                .send().await.ok()?.error_for_status().ok()?;
-            let v = resp.json::<Value>().await.ok()?;
-            Some(parse_justwatch_stills(&v, &imdb_match))
-        }).await.ok().flatten();
-        if let Some(ref stills) = res {
-            if let Ok(mut c) = cache.lock() { cache_insert(&mut c, 600, imdb, stills.clone()); }
-        }
-        res
-    }).await;
-    got.unwrap_or_default()
-}
-
 /// Clear session artwork caches (called when the user toggles BetterPosters).
 pub fn clear_artwork_caches() {
     if let Some(c) = TITLE_ART_CACHE.get() { if let Ok(mut m) = c.lock() { m.clear(); } }
     if let Some(c) = ARTWORK.get() { if let Ok(mut m) = c.lock() { m.clear(); } }
     if let Some(c) = BP_CACHE.get() { if let Ok(mut m) = c.lock() { m.clear(); } }
     if let Some(c) = ELF_CACHE.get() { if let Ok(mut m) = c.lock() { m.clear(); } }
-    if let Some(c) = JW_STILLS_CACHE.get() { if let Ok(mut m) = c.lock() { m.clear(); } }
     // Title details merge BetterPosters' values: they follow the toggle too.
     clear_title_meta_cache();
     clear_quality_cache();
@@ -618,19 +537,19 @@ pub fn cached_artwork(m: &Media) -> Option<Artwork> {
     ARTWORK.get()?.lock().ok()?.get(&imdb).cloned()
 }
 
-/// Synchronously read cached JustWatch stills for a title (if already fetched in this session).
-pub fn cached_title_stills(m: &Media) -> Option<Vec<String>> {
-    let imdb = imdb_of(m)?;
-    JW_STILLS_CACHE.get()?.lock().ok()?.get(&imdb).cloned()
+/// Extra hero stills already known for a title. None: Veylo no longer queries a stills-only
+/// source (JustWatch's API was undocumented); the Metahub frame in `title_artwork_fast` and the
+/// add-ons' own backdrops fill the hero instead. Kept so callers need no change.
+pub fn cached_title_stills(_m: &Media) -> Option<Vec<String>> {
+    None
 }
 
-/// Optional keyless multi-frame backdrops from JustWatch, fetched independently so slow
-/// responses never delay the primary hero backdrop.
-pub async fn title_stills(m: &Media) -> Vec<String> {
-    justwatch_stills(m).await
+/// Optional extra hero stills fetched apart from the primary artwork: none (see above).
+pub async fn title_stills(_m: &Media) -> Vec<String> {
+    Vec::new()
 }
 
-/// Merge JustWatch stills into hero artwork without displacing an existing primary backdrop.
+/// Merge extra stills into hero artwork without displacing an existing primary backdrop.
 pub fn merge_title_stills(art: Option<Artwork>, stills: &[String]) -> Option<Artwork> {
     if stills.is_empty() {
         return art;
@@ -650,7 +569,7 @@ pub fn merge_title_stills(art: Option<Artwork>, stills: &[String]) -> Option<Art
 }
 
 /// Fast title hero artwork (~90-200ms): runs BetterPosters + keyless ElfHosted in parallel
-/// without waiting on optional JustWatch stills or slower TVmaze/AniList/Wikidata calls.
+/// without waiting on slower TVmaze/AniList/Wikidata calls.
 pub async fn title_artwork_fast(m: &Media) -> Option<Artwork> {
     if let Some(hit) = cached_title_artwork(m) {
         return Some(hit);

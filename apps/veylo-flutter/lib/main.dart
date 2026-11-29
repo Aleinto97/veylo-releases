@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:io' show Platform;
 import 'dart:ui' show PlatformDispatcher;
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
+
 import 'bridge/veylo_bridge.dart';
 import 'platform/app_channel.dart';
 import 'screens/home_screen.dart';
@@ -23,18 +25,21 @@ import 'widgets/shortcuts_modal.dart';
 import 'widgets/top_bar.dart';
 import 'widgets/update_notice.dart';
 import 'widgets/veylo_icons.dart';
+import 'widgets/veylo_focus.dart';
 
 void main(List<String> args) {
   WidgetsFlutterBinding.ensureInitialized();
   if (Platform.isAndroid) {
     unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
-    SystemChrome.setSystemUIOverlayStyle(SystemUiOverlayStyle.light.copyWith(
-      statusBarColor: Colors.transparent,
-      systemNavigationBarColor: Colors.transparent,
-      systemNavigationBarDividerColor: Colors.transparent,
-      systemStatusBarContrastEnforced: false,
-      systemNavigationBarContrastEnforced: false,
-    ));
+    SystemChrome.setSystemUIOverlayStyle(
+      SystemUiOverlayStyle.light.copyWith(
+        statusBarColor: Colors.transparent,
+        systemNavigationBarColor: Colors.transparent,
+        systemNavigationBarDividerColor: Colors.transparent,
+        systemStatusBarContrastEnforced: false,
+        systemNavigationBarContrastEnforced: false,
+      ),
+    );
   }
   _installErrorReporting();
   MediaKit.ensureInitialized();
@@ -50,11 +55,13 @@ void _installErrorReporting() {
     previous?.call(details);
     // Network image misses (dead poster/logo URLs) are expected and handled by fallbacks.
     if (details.library == 'image resource service') return;
-    unawaited(bridge.reportError(
-      'flutter:${details.library ?? 'framework'}',
-      details.exceptionAsString(),
-      details.stack,
-    ));
+    unawaited(
+      bridge.reportError(
+        'flutter:${details.library ?? 'framework'}',
+        details.exceptionAsString(),
+        details.stack,
+      ),
+    );
   };
   PlatformDispatcher.instance.onError = (error, stack) {
     unawaited(bridge.reportError('dart:uncaught', error, stack, fatal: true));
@@ -73,23 +80,39 @@ class VeyloApp extends StatefulWidget {
 
 class _VeyloAppState extends State<VeyloApp> {
   final AppState _state = AppState();
+  FocusHighlightStrategy? _previousHighlightStrategy;
 
   @override
   void initState() {
     super.initState();
     AppChannel.attach(_state);
-    unawaited(_state.bootstrap().then((_) => _openLaunchLink()));
+    unawaited(
+      _state.bootstrap().then<void>((_) async {
+        if (!mounted) return;
+        if (_state.isTv) {
+          final focus = FocusManager.instance;
+          _previousHighlightStrategy = focus.highlightStrategy;
+          focus.highlightStrategy = FocusHighlightStrategy.alwaysTraditional;
+        }
+        await _openLaunchLink();
+      }),
+    );
   }
 
   /// A link the app was started with: the first command-line argument (desktop) or the launching
   /// intent / URL event (Android, macOS). It only opens the confirmation dialog.
   Future<void> _openLaunchLink() async {
-    final raw = widget.args.isNotEmpty ? widget.args.first : await AppChannel.initialLink();
+    final raw = widget.args.isNotEmpty
+        ? widget.args.first
+        : await AppChannel.initialLink();
     if (raw != null && raw.isNotEmpty) await _state.openDeepLink(raw);
   }
 
   @override
   void dispose() {
+    if (_previousHighlightStrategy case final previous?) {
+      FocusManager.instance.highlightStrategy = previous;
+    }
     _state.dispose();
     super.dispose();
   }
@@ -117,7 +140,13 @@ class _VeyloAppState extends State<VeyloApp> {
           color: const Color.fromRGBO(16, 17, 22, 0.94),
           borderRadius: BorderRadius.circular(10),
           border: Border.all(color: VeyloColors.edge),
-          boxShadow: const [BoxShadow(color: Color.fromRGBO(0, 0, 0, 0.5), blurRadius: 14, offset: Offset(0, 4))],
+          boxShadow: const [
+            BoxShadow(
+              color: Color.fromRGBO(0, 0, 0, 0.5),
+              blurRadius: 14,
+              offset: Offset(0, 4),
+            ),
+          ],
         ),
         textStyle: VeyloText.ui(12.5, weight: 600, color: VeyloColors.bone),
       ),
@@ -130,7 +159,8 @@ class _VeyloAppState extends State<VeyloApp> {
         thickness: const WidgetStatePropertyAll(5),
         radius: const Radius.circular(3),
         thumbColor: WidgetStateProperty.resolveWith((states) {
-          if (states.contains(WidgetState.hovered) || states.contains(WidgetState.dragged)) {
+          if (states.contains(WidgetState.hovered) ||
+              states.contains(WidgetState.dragged)) {
             return const Color.fromRGBO(242, 239, 234, 0.34);
           }
           return const Color.fromRGBO(242, 239, 234, 0.14);
@@ -159,10 +189,104 @@ class _VeyloAppState extends State<VeyloApp> {
 class _VeyloShell extends StatelessWidget {
   const _VeyloShell();
 
+  bool _canLeaveHome(AppState app, {required bool updateVisible}) =>
+      !app.isTv &&
+      app.tab == VeyloTab.home &&
+      app.openedTitle == null &&
+      app.activePlayer == null &&
+      app.activeTheatre == null &&
+      app.pendingPlayerTitle == null &&
+      app.deepLinkUrl == null &&
+      !app.shortcutsOpen &&
+      !app.searchOpen &&
+      !updateVisible;
+
+  bool _back(AppState app, {required bool updateVisible}) {
+    if (app.deepLinkUrl != null) {
+      app.closeDeepLink();
+    } else if (app.shortcutsOpen) {
+      app.setShortcutsOpen(false);
+    } else if (app.searchOpen) {
+      app.closeSearch();
+    } else if (app.pendingPlayerTitle != null) {
+      app.cancelPendingPlay();
+    } else if (app.activePlayer != null) {
+      final back = app.onPlayerBack;
+      if (back != null) {
+        back();
+      } else {
+        unawaited(app.closePlayer());
+      }
+    } else if (app.activeTheatre != null) {
+      (app.onTheatreBack ?? app.closeTheatre)();
+    } else if (VeyloModalFocus.dismissFocused()) {
+      return true;
+    } else if (updateVisible) {
+      AppUpdater.instance.later();
+    } else if (app.openedTitle != null) {
+      app.closeTitle();
+    } else if (app.tab != VeyloTab.home) {
+      app.setTab(VeyloTab.home);
+    } else {
+      return app.isTv;
+    }
+    return true;
+  }
+
   @override
   Widget build(BuildContext context) {
     final app = AppStateScope.of(context);
+    final updater = AppUpdater.instance;
+    if (app.initialized) unawaited(updater.checkOnce());
+    return ListenableBuilder(
+      listenable: Listenable.merge([app.pipNotifier, updater.state]),
+      builder: (context, _) {
+        final inPip = app.pipNotifier.value;
+        final update = updater.state.value;
+        final updateVisible =
+            update != null &&
+            update.step != UpdateStep.later &&
+            !inPip &&
+            app.activePlayer == null &&
+            app.activeTheatre == null &&
+            app.pendingPlayerTitle == null &&
+            !app.searchOpen &&
+            !app.shortcutsOpen &&
+            app.deepLinkUrl == null;
+        final media = MediaQuery.of(context);
+        final overscan = app.isTv ? media.size.height * 0.03 : 0.0;
+        final insets =
+            media.viewPadding + EdgeInsets.symmetric(vertical: overscan);
+        return PopScope(
+          canPop: _canLeaveHome(app, updateVisible: updateVisible),
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop) _back(app, updateVisible: updateVisible);
+          },
+          child: MediaQuery(
+            data: media.copyWith(
+              viewPadding: insets,
+              padding: media.padding + EdgeInsets.symmetric(vertical: overscan),
+            ),
+            child: Builder(
+              builder: (context) => _buildShell(
+                context,
+                app,
+                inPip: inPip,
+                updateVisible: updateVisible,
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
 
+  Widget _buildShell(
+    BuildContext context,
+    AppState app, {
+    required bool inPip,
+    required bool updateVisible,
+  }) {
     if (app.initError != null) {
       return ColoredBox(
         color: VeyloColors.screen,
@@ -176,7 +300,10 @@ class _VeyloShell extends StatelessWidget {
               children: [
                 const VeyloIcon('Alert', size: 32, color: VeyloColors.amber),
                 const SizedBox(height: 12),
-                const Text('Failed to start Veylo backend', style: VeyloText.section),
+                const Text(
+                  'Failed to start Veylo backend',
+                  style: VeyloText.section,
+                ),
                 const SizedBox(height: 6),
                 Text(app.initError!, style: VeyloText.credit),
               ],
@@ -186,53 +313,20 @@ class _VeyloShell extends StatelessWidget {
       );
     }
 
-    if (app.activePlayer != null) {
-      return DefaultTextStyle(
-        style: VeyloText.body,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            BackdropGroup(
-              child: PlayerScreen(
-                key: ObjectKey(app.activePlayer),
-                session: app.activePlayer!,
-              ),
-            ),
-            if (app.pendingPlayerTitle != null)
-              _PendingOverlay(
-                title: app.pendingPlayerTitle!,
-                media: app.pendingPlayerMedia,
-                onCancel: app.cancelPendingPlay,
-              ),
-            if (app.deepLinkUrl != null)
-              BackdropGroup(
-                child: Stack(children: [DeepLinkInstallModal(url: app.deepLinkUrl!, host: app.deepLinkHost)]),
-              ),
-            if (app.toastMessage != null) _buildToast(context, app),
-          ],
-        ),
-      );
-    }
-
-    final Key pageKey = app.openedTitle != null
-        ? ValueKey('title-${app.openedTitle!.key}')
-        : ValueKey('tab-${app.tab.name}');
-    final Widget pageChild = app.openedTitle != null
-        ? TitleScreen(key: pageKey, media: app.openedTitle!)
-        : switch (app.tab) {
-            VeyloTab.home => HomeScreen(key: pageKey),
-            VeyloTab.picks => PicksScreen(key: pageKey),
-            VeyloTab.library => LibraryScreen(key: pageKey),
-            VeyloTab.settings => SettingsScreen(key: pageKey),
-          };
+    final Key pageKey = ValueKey('tab-${app.tab.name}');
+    final Widget pageChild = switch (app.tab) {
+      VeyloTab.home => HomeScreen(key: pageKey),
+      VeyloTab.picks => PicksScreen(key: pageKey),
+      VeyloTab.library => LibraryScreen(key: pageKey),
+      VeyloTab.settings => SettingsScreen(key: pageKey),
+    };
     final Widget activePage = AnimatedSwitcher(
       duration: const Duration(milliseconds: 260),
       reverseDuration: const Duration(milliseconds: 200),
       switchInCurve: VeyloCurves.out,
       switchOutCurve: Curves.easeIn,
       transitionBuilder: (child, anim) {
-        final isTitle = child.key.toString().contains('title-');
-        if (isTitle || child is HomeScreen) {
+        if (child.key == const ValueKey('tab-home')) {
           // Keep Home and title pages stationary for the entire transition.
           return FadeTransition(opacity: anim, child: child);
         }
@@ -250,50 +344,72 @@ class _VeyloShell extends StatelessWidget {
           ),
         );
       },
-      child: pageChild,
+      layoutBuilder: (current, previous) => Stack(
+        fit: StackFit.expand,
+        children: [
+          for (final page in previous) ExcludeFocus(child: page),
+          ?current,
+        ],
+      ),
+      child: VeyloTraversal(key: pageKey, child: pageChild),
     );
 
     return Focus(
+      skipTraversal: true,
       autofocus: true,
       onKeyEvent: (node, event) {
         if (event is! KeyDownEvent) return KeyEventResult.ignored;
-        if (app.activeTheatre != null) return KeyEventResult.ignored;
-        final ctrl = HardwareKeyboard.instance.isControlPressed || HardwareKeyboard.instance.isMetaPressed;
+        final ctrl =
+            HardwareKeyboard.instance.isControlPressed ||
+            HardwareKeyboard.instance.isMetaPressed;
         final k = event.logicalKey;
 
-        if (app.shortcutsOpen) {
-          if (k == LogicalKeyboardKey.escape || event.character == '?') {
-            app.setShortcutsOpen(false);
-            return KeyEventResult.handled;
-          }
-          return KeyEventResult.ignored;
+        if (k == LogicalKeyboardKey.escape) {
+          return _back(app, updateVisible: updateVisible)
+              ? KeyEventResult.handled
+              : KeyEventResult.ignored;
         }
-        if (app.pendingPlayerTitle != null && k == LogicalKeyboardKey.escape) {
-          app.cancelPendingPlay();
+        if (app.shortcutsOpen && event.character == '?') {
+          app.setShortcutsOpen(false);
           return KeyEventResult.handled;
+        }
+        if (app.deepLinkUrl != null ||
+            app.shortcutsOpen ||
+            app.activePlayer != null ||
+            app.activeTheatre != null ||
+            app.pendingPlayerTitle != null) {
+          return KeyEventResult.ignored;
         }
         if (ctrl && k == LogicalKeyboardKey.keyK) {
           app.openSearch();
           return KeyEventResult.handled;
         }
-        if (ctrl && k == LogicalKeyboardKey.digit1) { app.closeSearch(); app.setTab(VeyloTab.home); return KeyEventResult.handled; }
-        if (ctrl && k == LogicalKeyboardKey.digit2) { app.closeSearch(); app.setTab(VeyloTab.picks); return KeyEventResult.handled; }
-        if (ctrl && k == LogicalKeyboardKey.digit3) { app.closeSearch(); app.setTab(VeyloTab.library); return KeyEventResult.handled; }
-        if (ctrl && k == LogicalKeyboardKey.digit4) { app.closeSearch(); app.setTab(VeyloTab.settings); return KeyEventResult.handled; }
-
-        if (k == LogicalKeyboardKey.escape) {
-          if (app.searchOpen) {
-            app.closeSearch();
-            return KeyEventResult.handled;
-          }
-          if (app.openedTitle != null) {
-            app.closeTitle();
-            return KeyEventResult.handled;
-          }
+        if (ctrl && k == LogicalKeyboardKey.digit1) {
+          app.closeSearch();
+          app.setTab(VeyloTab.home);
+          return KeyEventResult.handled;
         }
+        if (ctrl && k == LogicalKeyboardKey.digit2) {
+          app.closeSearch();
+          app.setTab(VeyloTab.picks);
+          return KeyEventResult.handled;
+        }
+        if (ctrl && k == LogicalKeyboardKey.digit3) {
+          app.closeSearch();
+          app.setTab(VeyloTab.library);
+          return KeyEventResult.handled;
+        }
+        if (ctrl && k == LogicalKeyboardKey.digit4) {
+          app.closeSearch();
+          app.setTab(VeyloTab.settings);
+          return KeyEventResult.handled;
+        }
+
         final focusCtx = FocusManager.instance.primaryFocus?.context;
-        final editingText = focusCtx != null &&
-            (focusCtx.widget is EditableText || focusCtx.findAncestorWidgetOfExactType<EditableText>() != null);
+        final editingText =
+            focusCtx != null &&
+            (focusCtx.widget is EditableText ||
+                focusCtx.findAncestorWidgetOfExactType<EditableText>() != null);
         if (!editingText && !app.searchOpen && event.character == '?') {
           app.setShortcutsOpen(true);
           return KeyEventResult.handled;
@@ -304,73 +420,142 @@ class _VeyloShell extends StatelessWidget {
         }
         return KeyEventResult.ignored;
       },
-      child: ColoredBox(
-        color: app.activeTheatre != null ? const Color(0x00000000) : VeyloColors.screen,
-        child: DefaultTextStyle(
-          style: VeyloText.body,
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              // Keep the underlying page mounted (preserving Picks duel & scroll state)
-              // while painting zero opaque pixels behind the Wayland video cutout when Theatre is open.
-              Offstage(
-                offstage: app.activeTheatre != null,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    const AmbientBackground(),
-
-                    activePage,
-
-                    // Floating TopBar (owns its own BackdropGroup and 116px feathered frosted scroll smoke)
-                    const Positioned(top: 0, left: 0, right: 0, child: VeyloTopBar()),
-                  ],
+      child: DefaultTextStyle(
+        style: VeyloText.body,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            // Retain the page and its focus history under titles and playback.
+            Offstage(
+              offstage: app.activePlayer != null || app.activeTheatre != null,
+              child: TickerMode(
+                enabled: app.activePlayer == null && app.activeTheatre == null,
+                child: FocusScope(
+                  descendantsAreTraversable:
+                      app.activePlayer == null && app.activeTheatre == null,
+                  child: ColoredBox(
+                    color: VeyloColors.screen,
+                    child: Column(
+                      children: [
+                        Expanded(
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              const AmbientBackground(),
+                              Offstage(
+                                offstage: app.openedTitle != null,
+                                child: TickerMode(
+                                  enabled: app.openedTitle == null,
+                                  child: VeyloPageScope(
+                                    traversable: app.openedTitle == null,
+                                    child: activePage,
+                                  ),
+                                ),
+                              ),
+                              AnimatedSwitcher(
+                                duration: const Duration(milliseconds: 220),
+                                layoutBuilder: (current, previous) => Stack(
+                                  fit: StackFit.expand,
+                                  children: [
+                                    for (final page in previous)
+                                      ExcludeFocus(child: page),
+                                    ?current,
+                                  ],
+                                ),
+                                child: app.openedTitle == null
+                                    ? const SizedBox.shrink()
+                                    : VeyloPageScope(
+                                        key: ValueKey(
+                                          'title-${app.openedTitle!.key}',
+                                        ),
+                                        autofocus: true,
+                                        child: VeyloTraversal(
+                                          child: TitleScreen(
+                                            media: app.openedTitle!,
+                                          ),
+                                        ),
+                                      ),
+                              ),
+                              const Positioned(
+                                top: 0,
+                                left: 0,
+                                right: 0,
+                                child: VeyloTopBar(),
+                              ),
+                              if (!inPip &&
+                                  app.toastMessage != null &&
+                                  updateVisible)
+                                _buildToast(context, app),
+                            ],
+                          ),
+                        ),
+                        if (updateVisible)
+                          UpdateNotice(state: AppUpdater.instance.state.value!),
+                      ],
+                    ),
+                  ),
                 ),
               ),
-
-              if (app.activeTheatre != null)
-                TheatreScreen(
-                  key: ValueKey(app.activeTheatre),
-                  session: app.activeTheatre!,
-                ),
-
-              // "Veylo x.y is available" (in-app updates), hidden under Theatre, Search and Finding.
-              if (app.activeTheatre == null && !app.searchOpen && app.pendingPlayerTitle == null)
-                UpdateNotice(raised: app.toastMessage != null),
-
-              // Breathing PendingPlayer overlay (motion.css:83-85)
-              if (app.pendingPlayerTitle != null)
-                _PendingOverlay(
-                  title: app.pendingPlayerTitle!,
-                  media: app.pendingPlayerMedia,
-                  onCancel: app.cancelPendingPlay,
-                ),
-
-              // Search overlay
-              if (app.searchOpen && app.activeTheatre == null) BackdropGroup(child: const SearchOverlay()),
-
-              // Shortcuts modal
-              if (app.shortcutsOpen && app.activeTheatre == null)
-                SafeArea(
-                  maintainBottomViewPadding: true,
-                  child: BackdropGroup(
-                    child: const Stack(children: [ShortcutsModal()]),
+            ),
+            if (app.activeTheatre != null)
+              FocusScope(
+                autofocus: true,
+                child: VeyloTraversal(
+                  child: TheatreScreen(
+                    key: ValueKey(app.activeTheatre),
+                    session: app.activeTheatre!,
                   ),
                 ),
-
-              // "Install add-on?" for an stremio:// or veylo:// link
-              if (app.deepLinkUrl != null && app.activeTheatre == null)
-                SafeArea(
-                  maintainBottomViewPadding: true,
+              ),
+            if (app.activePlayer != null)
+              FocusScope(
+                autofocus: true,
+                child: VeyloTraversal(
                   child: BackdropGroup(
-                    child: Stack(children: [DeepLinkInstallModal(url: app.deepLinkUrl!, host: app.deepLinkHost)]),
+                    child: PlayerScreen(
+                      key: ObjectKey(app.activePlayer),
+                      session: app.activePlayer!,
+                    ),
                   ),
                 ),
-
-              // Bottom glass toast (.toast)
-              if (app.toastMessage != null) _buildToast(context, app),
-            ],
-          ),
+              ),
+            if (!inPip && app.pendingPlayerTitle != null)
+              _PendingOverlay(
+                title: app.pendingPlayerTitle!,
+                media: app.pendingPlayerMedia,
+                onCancel: app.cancelPendingPlay,
+              ),
+            if (app.searchOpen &&
+                app.activeTheatre == null &&
+                app.activePlayer == null)
+              BackdropGroup(child: const Stack(children: [SearchOverlay()])),
+            if (app.shortcutsOpen &&
+                app.activeTheatre == null &&
+                app.activePlayer == null)
+              SafeArea(
+                maintainBottomViewPadding: true,
+                child: BackdropGroup(
+                  child: const Stack(children: [ShortcutsModal()]),
+                ),
+              ),
+            if (app.deepLinkUrl != null)
+              SafeArea(
+                maintainBottomViewPadding: true,
+                child: BackdropGroup(
+                  child: Stack(
+                    children: [
+                      DeepLinkInstallModal(
+                        key: ObjectKey(app.deepLinkIdentity),
+                        url: app.deepLinkUrl!,
+                        host: app.deepLinkHost,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            if (!inPip && app.toastMessage != null && !updateVisible)
+              _buildToast(context, app),
+          ],
         ),
       ),
     );
@@ -407,7 +592,12 @@ class _VeyloShell extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 8),
-                VeyloOrb(icon: 'Close', size: 36, glass: false, onTap: app.dismissToast),
+                VeyloOrb(
+                  icon: 'Close',
+                  size: 36,
+                  glass: false,
+                  onTap: app.dismissToast,
+                ),
               ],
             ),
           ),
@@ -418,7 +608,11 @@ class _VeyloShell extends StatelessWidget {
 }
 
 class _PendingOverlay extends StatefulWidget {
-  const _PendingOverlay({required this.title, this.media, required this.onCancel});
+  const _PendingOverlay({
+    required this.title,
+    this.media,
+    required this.onCancel,
+  });
   final String title;
   final MediaItem? media;
   final VoidCallback onCancel;
@@ -427,7 +621,8 @@ class _PendingOverlay extends StatefulWidget {
   State<_PendingOverlay> createState() => _PendingOverlayState();
 }
 
-class _PendingOverlayState extends State<_PendingOverlay> with SingleTickerProviderStateMixin {
+class _PendingOverlayState extends State<_PendingOverlay>
+    with SingleTickerProviderStateMixin {
   late final AnimationController _breathe = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 3200),
@@ -444,60 +639,77 @@ class _PendingOverlayState extends State<_PendingOverlay> with SingleTickerProvi
     final app = AppStateScope.read(context);
     final insets = MediaQuery.viewPaddingOf(context);
     return Positioned.fill(
-      child: ValueListenableBuilder<Color>(
-        valueListenable: app.lampColorNotifier,
-        builder: (_, lamp, _) => ColoredBox(
-          color: const Color(0xFF050506),
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              FadeTransition(
-                opacity: Tween<double>(begin: 0.55, end: 1.0).animate(CurvedAnimation(parent: _breathe, curve: Curves.easeInOut)),
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: RadialGradient(
-                      center: const Alignment(0, -0.1),
-                      radius: 0.75,
-                      colors: [lamp.withValues(alpha: 0.20), const Color(0x00000000)],
+      child: VeyloModalFocus(
+        child: ValueListenableBuilder<Color>(
+          valueListenable: app.lampColorNotifier,
+          builder: (_, lamp, _) => ColoredBox(
+            color: const Color(0xFF050506),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                FadeTransition(
+                  opacity: Tween<double>(begin: 0.55, end: 1.0).animate(
+                    CurvedAnimation(parent: _breathe, curve: Curves.easeInOut),
+                  ),
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: RadialGradient(
+                        center: const Alignment(0, -0.1),
+                        radius: 0.75,
+                        colors: [
+                          lamp.withValues(alpha: 0.20),
+                          const Color(0x00000000),
+                        ],
+                      ),
                     ),
                   ),
                 ),
-              ),
-              Positioned(
-                top: 20 + insets.top,
-                left: 20 + insets.left,
-                right: 20 + insets.right,
-                child: Row(
-                  children: [
-                    VeyloOrb(icon: 'ArrowLeft', glass: false, onTap: widget.onCancel),
-                    const SizedBox(width: 10),
-                    Flexible(
-                      child: Text(
-                        widget.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: VeyloText.display(22, weight: 700),
+                Positioned(
+                  top: 20 + insets.top,
+                  left: 20 + insets.left,
+                  right: 20 + insets.right,
+                  child: Row(
+                    children: [
+                      VeyloOrb(
+                        icon: 'ArrowLeft',
+                        glass: false,
+                        onTap: widget.onCancel,
                       ),
-                    ),
-                  ],
+                      const SizedBox(width: 10),
+                      Flexible(
+                        child: Text(
+                          widget.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: VeyloText.display(22, weight: 700),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-              Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    FindingRunner(
-                      lamp: lamp,
-                      genres: widget.media?.genres ?? const [],
-                      mediaKind: widget.media?.kind ?? 'movie',
-                      title: widget.title,
-                    ),
-                    const SizedBox(height: 20),
-                    VeyloPill(label: 'Cancel', icon: 'Close', small: true, onTap: widget.onCancel),
-                  ],
+                Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      FindingRunner(
+                        lamp: lamp,
+                        genres: widget.media?.genres ?? const [],
+                        mediaKind: widget.media?.kind ?? 'movie',
+                        title: widget.title,
+                      ),
+                      const SizedBox(height: 20),
+                      VeyloPill(
+                        label: 'Cancel',
+                        icon: 'Close',
+                        small: true,
+                        autofocus: true,
+                        onTap: widget.onCancel,
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
