@@ -113,6 +113,12 @@ jobs:
       - name: Run the app (whole app + player matrix)
         run: |
           export VEYLO_DX_DATA="$RUNNER_TEMP/veylo-data" VEYLO_BRIDGE_LIB="$PWD/rust/target/release/${{ matrix.lib }}"
+          # Windows: "Transparency effects" on (the default on desktops; CI's runner has it off), so
+          # DWM composes the runner's alpha and the native video window can show through.
+          if [[ "${{ matrix.target }}" == windows ]]; then
+            reg add 'HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' //v EnableTransparency //t REG_DWORD //d 1 //f || true
+            reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' || true
+          fi
           # CI's Macs have no HDR screen: pretend EDR headroom so HDR clips take the PQ/EDR layer path.
           if [[ "${{ matrix.target }}" == macos ]]; then export VEYLO_EDR=4; fi
           # Linux: keep a core dump of a native crash for the crash-report step (gdb backtrace).

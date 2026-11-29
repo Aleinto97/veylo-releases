@@ -488,8 +488,15 @@ bool VideoWindow::ProbeTransparency() {
     snprintf(sample, sizeof(sample), "%02x%02x%02x ", GetRValue(seen), GetGValue(seen), GetBValue(seen));
     detail += sample;
   }
+  // With Windows' "Transparency effects" off, DWM paints the extended frame solid (white or the
+  // accent colour) instead of composing the window's alpha.
+  DWORD transparency = 0, size = sizeof(transparency);
+  const bool effects = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                                    L"EnableTransparency", RRF_RT_REG_DWORD, nullptr, &transparency, &size) == ERROR_SUCCESS &&
+                       transparency != 0;
   probe_detail_ = "(probe 180018, saw " + detail + "on " + std::to_string(w) + "x" + std::to_string(h) +
-                  (GetForegroundWindow() == runner_ ? ", foreground)" : ", not foreground)");
+                  (GetForegroundWindow() == runner_ ? ", foreground" : ", not foreground") +
+                  (effects ? ", transparency effects on)" : ", transparency effects off)");
   return matches >= 2;
 }
 
