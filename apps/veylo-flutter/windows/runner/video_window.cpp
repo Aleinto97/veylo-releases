@@ -1,5 +1,6 @@
 #include "video_window.h"
 
+#include <d3d11.h>
 #include <dwmapi.h>
 #include <dxgi1_6.h>
 #include <flutter/standard_method_codec.h>
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <variant>
+#include <vector>
 
 namespace {
 
@@ -132,6 +134,72 @@ COLORREF ScreenPixel(int x, int y) {
   DeleteDC(memory);
   ReleaseDC(nullptr, screen);
   return pixel;
+}
+
+// The composed desktop as DWM shows it (DXGI Desktop Duplication: DirectX content included, which
+// a GDI read of the screen misses on some setups, e.g. GPU-less CI machines read it as white).
+// Fills `out` with the colours at `points` (screen coordinates); false if duplication isn't
+// available here.
+bool DuplicatedPixels(HMONITOR monitor, const std::vector<POINT>& points, std::vector<COLORREF>* out) {
+  ComPtr<IDXGIFactory1> factory;
+  if (!monitor || FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
+  ComPtr<IDXGIAdapter1> adapter;
+  for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
+    ComPtr<IDXGIOutput> output;
+    for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o) {
+      DXGI_OUTPUT_DESC desc{};
+      ComPtr<IDXGIOutput1> output1;
+      if (FAILED(output->GetDesc(&desc)) || desc.Monitor != monitor || FAILED(output.As(&output1))) continue;
+      ComPtr<ID3D11Device> device;
+      ComPtr<ID3D11DeviceContext> context;
+      if (FAILED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,
+                                   D3D11_SDK_VERSION, &device, nullptr, &context))) {
+        return false;
+      }
+      ComPtr<IDXGIOutputDuplication> duplication;
+      if (FAILED(output1->DuplicateOutput(device.Get(), &duplication))) return false;
+      // The first frames can carry only a pointer update: wait for one with a desktop image.
+      for (int attempt = 0; attempt < 8; ++attempt) {
+        DXGI_OUTDUPL_FRAME_INFO info{};
+        ComPtr<IDXGIResource> resource;
+        if (FAILED(duplication->AcquireNextFrame(250, &info, &resource))) continue;
+        bool done = false;
+        ComPtr<ID3D11Texture2D> frame;
+        if (info.LastPresentTime.QuadPart != 0 && SUCCEEDED(resource.As(&frame))) {
+          D3D11_TEXTURE2D_DESC td{};
+          frame->GetDesc(&td);
+          td.Usage = D3D11_USAGE_STAGING;
+          td.BindFlags = 0;
+          td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+          td.MiscFlags = 0;
+          ComPtr<ID3D11Texture2D> staging;
+          D3D11_MAPPED_SUBRESOURCE mapped{};
+          if (td.Format == DXGI_FORMAT_B8G8R8A8_UNORM && SUCCEEDED(device->CreateTexture2D(&td, nullptr, &staging))) {
+            context->CopyResource(staging.Get(), frame.Get());
+            if (SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+              out->clear();
+              for (const POINT& pt : points) {
+                const LONG x = pt.x - desc.DesktopCoordinates.left;
+                const LONG y = pt.y - desc.DesktopCoordinates.top;
+                if (x < 0 || y < 0 || x >= static_cast<LONG>(td.Width) || y >= static_cast<LONG>(td.Height)) {
+                  out->push_back(RGB(0, 0, 0));
+                  continue;
+                }
+                const auto* pixel = static_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch + x * 4;
+                out->push_back(RGB(pixel[2], pixel[1], pixel[0]));
+              }
+              context->Unmap(staging.Get(), 0);
+              done = true;
+            }
+          }
+        }
+        duplication->ReleaseFrame();
+        if (done) return true;
+      }
+      return false;
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -400,12 +468,21 @@ bool VideoWindow::ProbeTransparency() {
   if (w < 8 || h < 8) return false;
   // Several points: the player's spinner or controls may cover some of them.
   const double points[][2] = {{0.1, 0.5}, {0.9, 0.5}, {0.5, 0.3}, {0.3, 0.7}, {0.7, 0.3}};
-  int matches = 0;
-  std::string detail;
+  std::vector<POINT> screen_points;
   for (const auto& p : points) {
     POINT pt{client.left + static_cast<LONG>(w * p[0]), client.top + static_cast<LONG>(h * p[1])};
     ClientToScreen(runner_, &pt);
-    const COLORREF seen = ScreenPixel(pt.x, pt.y);
+    screen_points.push_back(pt);
+  }
+  std::vector<COLORREF> colours;
+  const bool duplicated = DuplicatedPixels(MonitorFromWindow(runner_, MONITOR_DEFAULTTONEAREST), screen_points, &colours);
+  if (!duplicated) {
+    colours.clear();
+    for (const POINT& pt : screen_points) colours.push_back(ScreenPixel(pt.x, pt.y));
+  }
+  int matches = 0;
+  std::string detail = duplicated ? "duplication: " : "gdi: ";
+  for (const COLORREF seen : colours) {
     if (Near(seen, kProbeColour)) ++matches;
     char sample[24];
     snprintf(sample, sizeof(sample), "%02x%02x%02x ", GetRValue(seen), GetGValue(seen), GetBValue(seen));
