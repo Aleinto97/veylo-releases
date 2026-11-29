@@ -48,6 +48,16 @@ for lib in "$stage"/*.dylib; do
             esac
         done
     fi
+    # dylibbundler can add the same rpath twice, and dyld refuses to load a library that has one
+    # twice ("duplicate LC_RPATH", CI): keep one of each (as tools/build-macos.sh does).
+    if [ ! -L "$lib" ]; then
+        otool -l "$lib" | awk '/cmd LC_RPATH/{getline; getline; print $2}' | sort | uniq -d |
+        while IFS= read -r dup; do
+            while [ "$(otool -l "$lib" | awk '/cmd LC_RPATH/{getline; getline; print $2}' | grep -c -x -F "$dup")" -gt 1 ]; do
+                install_name_tool -delete_rpath "$dup" "$lib" 2>/dev/null
+            done
+        done
+    fi
     # All non-system load paths must resolve to a dylib in the staged bundle.
     otool -L "$lib" | tail -n +2 | awk '{print $1}' |
     while IFS= read -r dependency; do

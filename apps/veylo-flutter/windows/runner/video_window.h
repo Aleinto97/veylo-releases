@@ -53,6 +53,7 @@ class VideoWindow {
   HWND video_ = nullptr;
   bool frame_extended_ = false;
   std::optional<bool> transparent_;
+  std::string probe_detail_;  // the probe's samples, for the attach error
   std::unique_ptr<Mpv> mpv_;
   std::string peak_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;

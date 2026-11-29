@@ -448,6 +448,12 @@ build_macos() {
     local leak
     leak=$(find "$bundle/Contents" -type f \( -name '*.dylib' -o -perm -u+x \) -exec otool -L {} + 2>/dev/null | grep -E '/(opt/homebrew|usr/local)/' || true)
     [ -z "$leak" ] || { echo "Veylo.app links outside itself:" >&2; echo "$leak" >&2; exit 1; }
+    # dyld refuses a library with the same LC_RPATH twice (dylibbundler's habit): none may have one.
+    local dup lib
+    for lib in "$bundle"/Contents/Frameworks/*.dylib; do
+        dup=$(otool -l "$lib" | awk '/cmd LC_RPATH/{getline; getline; print $2}' | sort | uniq -d)
+        [ -z "$dup" ] || { echo "$(basename "$lib") has a duplicate LC_RPATH ($dup): dyld won't load it" >&2; exit 1; }
+    done
     # The menu bar and Finder say Veylo.
     local plist="$bundle/Contents/Info.plist"
     /usr/libexec/PlistBuddy -c "Set :CFBundleName Veylo" "$plist"

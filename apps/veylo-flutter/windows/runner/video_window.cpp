@@ -6,6 +6,7 @@
 #include <wrl/client.h>
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <variant>
 
@@ -239,7 +240,7 @@ EncodableValue VideoWindow::Attach(const EncodableValue* arguments) {
     return AttachResult(false, "Desktop composition is off.");
   }
   if (transparent_.has_value() && !*transparent_) {
-    return AttachResult(false, "The window isn't transparent on this machine.");
+    return AttachResult(false, ("The window isn't transparent on this machine. " + probe_detail_).c_str());
   }
   auto mpv = Mpv::Load(reinterpret_cast<void*>(handle));
   if (!mpv) return AttachResult(false, "libmpv isn't loaded.");
@@ -251,7 +252,7 @@ EncodableValue VideoWindow::Attach(const EncodableValue* arguments) {
   if (!*transparent_) {
     DestroyVideoWindow();
     ExtendFrame(false);
-    return AttachResult(false, "The window isn't transparent on this machine.");
+    return AttachResult(false, ("The window isn't transparent on this machine. " + probe_detail_).c_str());
   }
   SetWindowLongPtrW(video_, GWLP_USERDATA, static_cast<LONG_PTR>(RGB(0, 0, 0)));
   InvalidateRect(video_, nullptr, TRUE);
@@ -398,11 +399,18 @@ bool VideoWindow::ProbeTransparency() {
   // Several points: the player's spinner or controls may cover some of them.
   const double points[][2] = {{0.1, 0.5}, {0.9, 0.5}, {0.5, 0.3}, {0.3, 0.7}, {0.7, 0.3}};
   int matches = 0;
+  std::string detail;
   for (const auto& p : points) {
     POINT pt{client.left + static_cast<LONG>(w * p[0]), client.top + static_cast<LONG>(h * p[1])};
     ClientToScreen(runner_, &pt);
-    if (Near(ScreenPixel(pt.x, pt.y), kProbeColour)) ++matches;
+    const COLORREF seen = ScreenPixel(pt.x, pt.y);
+    if (Near(seen, kProbeColour)) ++matches;
+    char sample[24];
+    snprintf(sample, sizeof(sample), "%02x%02x%02x ", GetRValue(seen), GetGValue(seen), GetBValue(seen));
+    detail += sample;
   }
+  probe_detail_ = "(probe 280028, saw " + detail + "on " + std::to_string(w) + "x" + std::to_string(h) +
+                  (GetForegroundWindow() == runner_ ? ", foreground)" : ", not foreground)");
   return matches >= 2;
 }
 
