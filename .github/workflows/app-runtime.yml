@@ -118,6 +118,9 @@ jobs:
           if [[ "${{ matrix.target }}" == windows ]]; then
             reg add 'HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' //v EnableTransparency //t REG_DWORD //d 1 //f || true
             reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' || true
+            # The transparency probe saves what it captured (uploaded with the run's artifacts).
+            mkdir -p build/runtime
+            export VEYLO_PROBE_DUMP="$(cygpath -w "$PWD/build/runtime/windows-probe.bmp")"
           fi
           # CI's Macs have no HDR screen: pretend EDR headroom so HDR clips take the PQ/EDR layer path.
           if [[ "${{ matrix.target }}" == macos ]]; then export VEYLO_EDR=4; fi
