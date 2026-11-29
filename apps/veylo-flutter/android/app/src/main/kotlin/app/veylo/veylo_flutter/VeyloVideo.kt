@@ -274,8 +274,8 @@ internal class VeyloVideo(
         if (!surfaceAttached) { reply.success(true); return }
         val player = handle
         onMpv {
-            val ok = nativeSetMode(player, direct, software)
-            if (!ok) nativeSetMode(player, previousDirect, previousSoftware)
+            val ok = nativeSetMode(player, direct, software || EMULATOR)
+            if (!ok) nativeSetMode(player, previousDirect, previousSoftware || EMULATOR)
             mainHandler.post {
                 if (!ok && handle == player) {
                     this.direct = previousDirect
@@ -341,7 +341,7 @@ internal class VeyloVideo(
         val direct = this.direct
         val software = this.software
         onMpv {
-            val ok = nativeAttach(player, surface, width, height, direct, software)
+            val ok = nativeAttach(player, surface, width, height, direct, software || EMULATOR)
             Log.i(TAG, "surface ${width}x$height attached=$ok (direct=$direct software=$software)")
             mainHandler.post {
                 attaching = false
@@ -357,7 +357,7 @@ internal class VeyloVideo(
                 // The mode may have changed while the surface attached.
                 if (ok && (this.direct != direct || this.software != software)) {
                     val (d, s) = this.direct to this.software
-                    onMpv { nativeSetMode(player, d, s) }
+                    onMpv { nativeSetMode(player, d, s || EMULATOR) }
                 }
                 changed()
             }
@@ -452,6 +452,17 @@ internal class VeyloVideo(
         const val WATCHDOG = "VeyloWatchdog"
         const val TAG = "VeyloVideo"
         const val SURFACE_RELEASE_WAIT_MS = 1_500L
+
+        /**
+         * An Android emulator: its virtual MediaCodec decoders (goldfish/ranchu) hang on release and
+         * lack 10-bit, AV1 and MPEG-2, so mpv decodes in software there, as media_kit's own video
+         * output does on emulators. Real devices keep MediaCodec.
+         */
+        val EMULATOR: Boolean by lazy {
+            Build.HARDWARE in setOf("goldfish", "ranchu") || Build.FINGERPRINT.startsWith("generic") ||
+                Build.FINGERPRINT.contains("emulator") || Build.MODEL.contains("Android SDK built for") ||
+                Build.PRODUCT.startsWith("sdk") || Build.PRODUCT.contains("_sdk")
+        }
         const val ATTACH_TIMEOUT_MS = 2_000L
         const val MATCH = FrameLayout.LayoutParams.MATCH_PARENT
 

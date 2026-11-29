@@ -29,6 +29,8 @@ mod youtube;
 
 pub fn is_tv() -> bool { false }
 
+// Android opens links from Kotlin (MainActivity): there the check is all that's left.
+#[cfg_attr(target_os = "android", allow(clippy::needless_return))]
 pub fn open_external(url: &str) {
     if !url.starts_with("https://") { return; }
     #[cfg(target_os = "macos")]

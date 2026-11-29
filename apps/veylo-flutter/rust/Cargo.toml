@@ -31,12 +31,22 @@ regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
 ring = "0.17"
 serde_json = "1"
-sentry = { version = "0.49", default-features = false, features = ["backtrace", "contexts", "panic", "reqwest", "rustls", "logs", "debug-images"] }
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "net", "io-util"] }
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 unicode-normalization = "0.1"
 url = "2"
+
+# Crash and event reports. Android sends them with ureq + rustls and its bundled (webpki) roots:
+# reqwest 0.13's TLS uses rustls-platform-verifier, which on Android needs a JVM context and a
+# Kotlin component set up before the first request, and panicked without them on every report.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+sentry = { version = "0.49", default-features = false, features = ["backtrace", "contexts", "panic", "reqwest", "rustls", "logs", "debug-images"] }
+
+[target.'cfg(target_os = "android")'.dependencies.sentry]
+version = "0.49"
+default-features = false
+features = ["backtrace", "contexts", "panic", "ureq", "rustls", "logs", "debug-images"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The Souvlaki MPRIS backend omits DesktopEntry and fixes navigation capabilities.

@@ -127,6 +127,10 @@ bool isFatalPlayerError(String message) {
     'avhwdevicecontext', 'hwdec', 'hardware decod', 'vaapi', 'vdpau', 'cuda', 'nvdec',
     'd3d11va', 'dxva', 'videotoolbox', 'mediacodec', 'vulkan', 'imgutils',
     'picture size 0x0', 'failed to initialize decoder',
+    // A hardware decoder that can't take this stream (no 10-bit HEVC, AV1 or MPEG-2 in the
+    // device's MediaCodec): mpv logs this, then falls back to software decoding. If software
+    // decoding fails too, the first-frame watchdog fails the source.
+    'could not open codec', 'falling back to software',
     // HLS keepalive / transient transport chatter while playback continues.
     'keepalive', 'packet corrupt', 'pes packet', 'tls packet', 'error reading http response',
     // Subtitles/fonts: the picture is unaffected.

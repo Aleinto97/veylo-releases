@@ -1449,12 +1449,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
     await previous;
     try {
       await _video.close();
-    } catch (_) {
-    } finally {
-      try {
-        await _player.dispose();
-      } catch (_) {}
-    }
+    } catch (_) {}
+    // The next player waits for this one's picture to be released (the returned future), not
+    // for mpv's shutdown: that can take long (a hardware decoder winding down) and needs nothing
+    // from the screen.
+    unawaited(_player.dispose().catchError((_) {}));
   }
 
   @override
