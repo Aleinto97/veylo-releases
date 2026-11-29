@@ -259,18 +259,30 @@ class NativeVideoPlayback {
         _path = attach.path;
         _attachedPath = attach.path;
       } else {
-        attachError = attach.error ?? (attach.path.isEmpty ? 'unavailable' : 'refused');
+        attachError =
+            attach.error ?? (attach.path.isEmpty ? 'unavailable' : 'refused');
       }
     }
     if (_closed) return attach;
 
     _subscriptions.add(
-      player.stream.videoParams.listen((_) => unawaited(refresh())),
+      player.stream.videoParams.listen((_) {
+        _tracks = null;
+        unawaited(refresh());
+      }),
     );
     _subscriptions.add(
-      player.stream.tracks.listen((_) => unawaited(refresh())),
+      player.stream.tracks.listen((_) {
+        _tracks = null;
+        unawaited(refresh());
+      }),
     );
-    _subscriptions.add(player.stream.track.listen((_) => unawaited(refresh())));
+    _subscriptions.add(
+      player.stream.track.listen((_) {
+        _tracks = null;
+        unawaited(refresh());
+      }),
+    );
     if (_path != null) {
       _subscriptions.add(player.stream.position.listen(_trackProgress));
       _subscriptions.add(player.stream.playing.listen(_updatePolling));
@@ -283,7 +295,12 @@ class NativeVideoPlayback {
     return attach;
   }
 
+  /// mpv's track list, read again only when the tracks, the selection or the video change (the
+  /// 2 s refresh doesn't re-parse it).
+  List<Map<String, dynamic>>? _tracks;
+
   void beginSource() {
+    _tracks = null;
     _generation++;
     _directFailed = false;
     _lastPosition = null;
@@ -372,7 +389,7 @@ class NativeVideoPlayback {
     }
     final params = player.state.videoParams;
     final transfer = params.gamma ?? '';
-    final tracks = decodeMpvTracks(await _property('track-list'));
+    final tracks = _tracks ??= decodeMpvTracks(await _property('track-list'));
     if (!current()) return;
     final dvProfile = dolbyVisionProfile(tracks, params.colormatrix);
 
