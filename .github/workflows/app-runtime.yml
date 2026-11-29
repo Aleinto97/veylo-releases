@@ -324,6 +324,11 @@ jobs:
             };
             wait_for_emulator || exit 1;
             if drive; then exit 0; else status=$?; fi;
+            if grep -q "Gradle threw an error while downloading artifacts" "$drive_log"; then
+            echo "Gradle could not reach its repositories (network). Retrying the build once.";
+            sleep 30;
+            if drive; then exit 0; else status=$?; fi;
+            fi;
             if ! grep -Eq "(^|[[:space:]])RUNTIME[[:space:]]+(ok|FAIL)([[:space:]]|$)" "$drive_log" &&
             grep -Eiq "device([[:space:]]+[^[:space:]]+)?[[:space:]]+offline|service has disappeared" "$drive_log"; then
             echo "Emulator connection dropped before the first runtime result. Retrying once.";
