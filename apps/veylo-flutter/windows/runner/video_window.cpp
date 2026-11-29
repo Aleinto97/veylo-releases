@@ -444,39 +444,26 @@ void VideoWindow::DestroyVideoWindow() {
   video_ = nullptr;
 }
 
-// user32's SetWindowCompositionAttribute (exported, not in the SDK headers): with a transparent
-// gradient accent DWM composes the window's client pixels with their alpha, which the frame
-// extension alone doesn't do for Flutter's swapchain (CI's probe saw it opaque). This is what
-// flutter_acrylic's "transparent" effect sets.
-static void SetTransparentAccent(HWND hwnd, bool transparent) {
-  struct AccentPolicy {
-    int state;
-    int flags;
-    DWORD gradient_color;
-    int animation_id;
-  };
-  struct CompositionData {
-    int attribute;
-    void* data;
-    SIZE_T size;
-  };
-  using SetWindowCompositionAttribute = BOOL(WINAPI*)(HWND, CompositionData*);
-  static const auto set_attribute = reinterpret_cast<SetWindowCompositionAttribute>(
-      GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute"));
-  if (!set_attribute) return;
-  constexpr int kAccentDisabled = 0;
-  constexpr int kAccentTransparentGradient = 2;
-  constexpr int kAccentPolicyAttribute = 19;  // WCA_ACCENT_POLICY
-  AccentPolicy accent{transparent ? kAccentTransparentGradient : kAccentDisabled, 2, 0, 0};
-  CompositionData data{kAccentPolicyAttribute, &accent, sizeof(accent)};
-  set_attribute(hwnd, &data);
-}
-
+// Per-pixel alpha for the runner's client area. Extending the frame into it (with or without an
+// accent policy) made DWM paint the frame colour behind transparent pixels (white on CI's
+// Windows; the probe's capture showed the player's scrims over white). Blur-behind with an empty
+// region instead has DWM compose the window's alpha with no blur and no frame colour: GLFW's way
+// to transparent framebuffers rendered through a bitblt swapchain, as Flutter's ANGLE one is.
 void VideoWindow::ExtendFrame(bool extend) {
   if (frame_extended_ == extend) return;
-  MARGINS margins = extend ? MARGINS{-1, -1, -1, -1} : MARGINS{0, 0, 0, 0};
-  if (SUCCEEDED(DwmExtendFrameIntoClientArea(runner_, &margins))) frame_extended_ = extend;
-  SetTransparentAccent(runner_, extend);
+  DWM_BLURBEHIND blur{};
+  HRGN region = nullptr;
+  if (extend) {
+    region = CreateRectRgn(0, 0, -1, -1);
+    blur.dwFlags = DWM_BB_ENABLE | DWM_BB_BLURREGION;
+    blur.hRgnBlur = region;
+    blur.fEnable = TRUE;
+  } else {
+    blur.dwFlags = DWM_BB_ENABLE;
+    blur.fEnable = FALSE;
+  }
+  if (SUCCEEDED(DwmEnableBlurBehindWindow(runner_, &blur))) frame_extended_ = extend;
+  if (region) DeleteObject(region);
 }
 
 void VideoWindow::PositionWindow() {

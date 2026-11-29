@@ -15,8 +15,8 @@
 //
 // Flutter draws through ANGLE into a bitblt swapchain on its child window and clears to
 // transparent, so a sibling child window can't show through it. What can: the runner's
-// top-level window with its frame extended into the client area (DwmExtendFrameIntoClientArea
-// with -1 margins) composes its client pixels with their alpha, so a separate top-level window
+// top-level window with DWM blur-behind on an empty region composes its client pixels with their
+// alpha (no blur, no frame colour), so a separate top-level window
 // kept directly behind it shows wherever the player paints alpha 0. mpv renders into that
 // window with vo=gpu-next on Direct3D 11 and asks Windows for an HDR10 swapchain when the video
 // and the screen are HDR (target-colorspace-hint); otherwise it tone-maps to SDR.
