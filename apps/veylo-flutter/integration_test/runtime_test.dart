@@ -1097,20 +1097,33 @@ void main() {
     if (_clipBase.isNotEmpty && !_onlyScreens) {
       Map<String, dynamic>? manifest;
       await _step('player.manifest', (tx) async {
-        manifest = await t.runAsync(() async {
-          final client = HttpClient();
-          try {
-            final req = await client.getUrl(
-              Uri.parse('$_clipBase/manifest.json'),
-            );
-            final resp = await req.close();
-            return jsonDecode(await resp.transform(utf8.decoder).join())
-                as Map<String, dynamic>;
-          } finally {
-            client.close();
-          }
-        });
-        if (manifest == null) throw StateError('clip manifest unavailable');
+        // The clip server is reached through adb reverse on emulators: retry a passing hiccup,
+        // and name the error (runAsync swallows it).
+        Object? lastError;
+        for (var attempt = 0; attempt < 3 && manifest == null; attempt++) {
+          if (attempt > 0) await _settle(t, const Duration(seconds: 2));
+          manifest = await t.runAsync<Map<String, dynamic>?>(() async {
+            final client = HttpClient();
+            try {
+              final req = await client.getUrl(
+                Uri.parse('$_clipBase/manifest.json'),
+              );
+              final resp = await req.close();
+              return jsonDecode(await resp.transform(utf8.decoder).join())
+                  as Map<String, dynamic>;
+            } catch (e) {
+              lastError = e;
+              return null;
+            } finally {
+              client.close();
+            }
+          });
+        }
+        if (manifest == null) {
+          throw StateError(
+            'clip manifest unavailable: ${_redact('$lastError')}',
+          );
+        }
         return {
           'clips': (manifest!['clips'] as List).length,
           'skipped': manifest!['skipped'],

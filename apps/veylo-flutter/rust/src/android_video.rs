@@ -116,10 +116,12 @@ impl Mpv {
     }
 
     fn clear_surface(&self, handle: i64) {
-        // Setting vo on the mpv core thread runs UPDATE_VO and joins the old VO thread.
+        // Setting vo on the mpv core thread runs UPDATE_VO and joins the old VO thread: after it
+        // mpv holds no reference to the Surface. Nothing more is set here: on the emulator's
+        // MediaCodec a following force-window/wid change never returned (CI), and neither is
+        // needed: `wid` is only read when a video output starts, and every path that starts one
+        // (nativeAttach, media_kit's texture controller) sets it first.
         self.set(handle, c"vo", c"null");
-        self.set(handle, c"force-window", c"no");
-        self.set_wid(handle, 0);
     }
 }
 
@@ -180,16 +182,16 @@ struct AttachedSurface {
 
 impl AttachedSurface {
     fn release(self, env: *mut Env, mpv: &Mpv) {
+        // The texture path can take over the same player. Restore options it doesn't set, while
+        // the output still runs (mpv's last call here is vo=null).
+        if let Some(value) = &self.keepaspect {
+            mpv.set(self.handle, c"keepaspect", value);
+        }
+        if let Some(value) = &self.colorspace_hint {
+            mpv.set(self.handle, c"target-colorspace-hint", value);
+        }
         mpv.clear_surface(self.handle);
         unsafe { ((**env).delete_global_ref)(env, self.surface as Object) };
-
-        // The texture path can take over the same player. Restore options it doesn't set.
-        if let Some(value) = self.keepaspect {
-            mpv.set(self.handle, c"keepaspect", &value);
-        }
-        if let Some(value) = self.colorspace_hint {
-            mpv.set(self.handle, c"target-colorspace-hint", &value);
-        }
     }
 }
 
