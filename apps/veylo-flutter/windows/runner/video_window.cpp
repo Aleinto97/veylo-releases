@@ -6,6 +6,7 @@
 #include <flutter/standard_method_codec.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -140,7 +141,42 @@ COLORREF ScreenPixel(int x, int y) {
 // a GDI read of the screen misses on some setups, e.g. GPU-less CI machines read it as white).
 // Fills `out` with the colours at `points` (screen coordinates); false if duplication isn't
 // available here.
-bool DuplicatedPixels(HMONITOR monitor, const std::vector<POINT>& points, std::vector<COLORREF>* out) {
+// Developer aid: VEYLO_PROBE_DUMP=<file.bmp> saves the duplicated desktop around the window
+// (rect in desktop coordinates), so a failed probe on a machine can be looked at.
+void DumpRegion(const uint8_t* data, UINT pitch, UINT width, UINT height, RECT rect) {
+  wchar_t path[MAX_PATH];
+  if (!GetEnvironmentVariableW(L"VEYLO_PROBE_DUMP", path, MAX_PATH)) return;
+  rect.left = std::max<LONG>(rect.left, 0);
+  rect.top = std::max<LONG>(rect.top, 0);
+  rect.right = std::min<LONG>(rect.right, static_cast<LONG>(width));
+  rect.bottom = std::min<LONG>(rect.bottom, static_cast<LONG>(height));
+  const LONG w = rect.right - rect.left, h = rect.bottom - rect.top;
+  if (w <= 0 || h <= 0) return;
+  BITMAPFILEHEADER file{};
+  BITMAPINFOHEADER info{};
+  info.biSize = sizeof(info);
+  info.biWidth = w;
+  info.biHeight = -h;  // top-down
+  info.biPlanes = 1;
+  info.biBitCount = 32;
+  info.biCompression = BI_RGB;
+  const DWORD bytes = static_cast<DWORD>(w * h * 4);
+  file.bfType = 0x4D42;
+  file.bfOffBits = sizeof(file) + sizeof(info);
+  file.bfSize = file.bfOffBits + bytes;
+  HANDLE out = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (out == INVALID_HANDLE_VALUE) return;
+  DWORD written = 0;
+  WriteFile(out, &file, sizeof(file), &written, nullptr);
+  WriteFile(out, &info, sizeof(info), &written, nullptr);
+  for (LONG y = rect.top; y < rect.bottom; ++y) {
+    WriteFile(out, data + y * pitch + rect.left * 4, static_cast<DWORD>(w * 4), &written, nullptr);
+  }
+  CloseHandle(out);
+}
+
+bool DuplicatedPixels(HMONITOR monitor, const std::vector<POINT>& points, std::vector<COLORREF>* out,
+                      RECT dump_rect) {
   ComPtr<IDXGIFactory1> factory;
   if (!monitor || FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
   ComPtr<IDXGIAdapter1> adapter;
@@ -188,6 +224,9 @@ bool DuplicatedPixels(HMONITOR monitor, const std::vector<POINT>& points, std::v
                 const auto* pixel = static_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch + x * 4;
                 out->push_back(RGB(pixel[2], pixel[1], pixel[0]));
               }
+              RECT local = dump_rect;
+              OffsetRect(&local, -desc.DesktopCoordinates.left, -desc.DesktopCoordinates.top);
+              DumpRegion(static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch, td.Width, td.Height, local);
               context->Unmap(staging.Get(), 0);
               done = true;
             }
@@ -475,7 +514,11 @@ bool VideoWindow::ProbeTransparency() {
     screen_points.push_back(pt);
   }
   std::vector<COLORREF> colours;
-  const bool duplicated = DuplicatedPixels(MonitorFromWindow(runner_, MONITOR_DEFAULTTONEAREST), screen_points, &colours);
+  RECT around;
+  GetWindowRect(runner_, &around);
+  InflateRect(&around, 40, 40);
+  const bool duplicated =
+      DuplicatedPixels(MonitorFromWindow(runner_, MONITOR_DEFAULTTONEAREST), screen_points, &colours, around);
   if (!duplicated) {
     colours.clear();
     for (const POINT& pt : screen_points) colours.push_back(ScreenPixel(pt.x, pt.y));
