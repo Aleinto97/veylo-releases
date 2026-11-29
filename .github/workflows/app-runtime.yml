@@ -311,12 +311,16 @@ jobs:
             fi;
             done;
             };
+            keep_reverse() {
+            while sleep 10; do timeout 5 adb -s "$serial" reverse tcp:8765 tcp:8765 >/dev/null 2>&1 || true; done;
+            };
             drive() {
             stall_dump & local watcher=$!;
+            keep_reverse & local keeper=$!;
             timeout 1800 flutter drive --profile --no-enable-impeller --driver=test_driver/integration_test.dart
             --target=integration_test/runtime_test.dart -d "$serial" "${runtime_defines[@]}"
             --dart-define=VEYLO_TARGET=${{ matrix.target }} 2>&1 | tee "$drive_log";
-            local rc=$?; kill "$watcher" 2>/dev/null; return $rc;
+            local rc=$?; kill "$watcher" "$keeper" 2>/dev/null; return $rc;
             };
             wait_for_emulator || exit 1;
             if drive; then exit 0; else status=$?; fi;
