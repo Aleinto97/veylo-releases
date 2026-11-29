@@ -1000,23 +1000,22 @@ class _PosterCardState extends State<PosterCard> {
               fit: StackFit.expand,
               clipBehavior: Clip.none,
               children: [
-                // Static shadow layer animated via cheap opacity (avoids re-rasterizing blurRadius 44 every frame).
+                // The shadow's strength is in its colour: an Opacity over a blurred shadow is what
+                // Impeller can't distribute (it drew the shadow at full strength and logged a
+                // validation error per card per frame). Its blur is analytic, so animating is cheap.
                 IgnorePointer(
-                  child: AnimatedOpacity(
-                    opacity: raised ? 1.0 : 0.42,
+                  child: AnimatedContainer(
                     duration: const Duration(milliseconds: 220),
                     curve: VeyloCurves.out,
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(12),
-                        boxShadow: const [
-                          BoxShadow(
-                            color: Color.fromRGBO(0, 0, 0, 0.72),
-                            blurRadius: 24,
-                            offset: Offset(0, 12),
-                          ),
-                        ],
-                      ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(12),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Color.fromRGBO(0, 0, 0, raised ? 0.72 : 0.72 * 0.42),
+                          blurRadius: 24,
+                          offset: const Offset(0, 12),
+                        ),
+                      ],
                     ),
                   ),
                 ),
