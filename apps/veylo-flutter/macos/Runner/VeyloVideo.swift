@@ -62,6 +62,7 @@ private final class MPV {
   typealias GetProperty = @convention(c) (OpaquePointer, UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
   typealias SetProperty = @convention(c) (OpaquePointer, UnsafePointer<CChar>, UnsafePointer<CChar>) -> CInt
   typealias Free = @convention(c) (UnsafeMutableRawPointer) -> Void
+  typealias CommandString = @convention(c) (OpaquePointer, UnsafePointer<CChar>) -> CInt
 
   private let library: UnsafeMutableRawPointer
   let create: Create
@@ -73,6 +74,7 @@ private final class MPV {
   private let getProperty: GetProperty
   private let setProperty: SetProperty
   private let free: Free
+  private let commandString: CommandString?
 
   init() throws {
     let url = Bundle.main.bundleURL.appendingPathComponent("Contents/Frameworks/libmpv.2.dylib")
@@ -97,6 +99,7 @@ private final class MPV {
       getProperty = try symbol("mpv_get_property_string", as: GetProperty.self)
       setProperty = try symbol("mpv_set_property_string", as: SetProperty.self)
       free = try symbol("mpv_free", as: Free.self)
+      commandString = dlsym(library, "mpv_command_string").map { unsafeBitCast($0, to: CommandString.self) }
     } catch {
       dlclose(library)
       throw error
@@ -110,6 +113,12 @@ private final class MPV {
     guard let value = getProperty(handle, name) else { return nil }
     defer { free(UnsafeMutableRawPointer(value)) }
     return String(cString: value)
+  }
+
+  @discardableResult
+  func command(_ handle: OpaquePointer, _ command: String) -> Bool {
+    guard let commandString else { return false }
+    return commandString(handle, command) >= 0
   }
 
   @discardableResult
@@ -249,6 +258,14 @@ private final class VideoRenderState: @unchecked Sendable {
   }
 
   func markDirty() { OSAtomicOr32OrigBarrier(Self.dirty, flags) }
+
+  /// The OpenGL renderer's name (e.g. "Apple Software Renderer", "Apple Paravirtual device").
+  var rendererName: String {
+    (try? gl.withCurrent { () -> String in
+      guard let name = glGetString(GLenum(GL_RENDERER)) else { return "" }
+      return String(cString: UnsafeRawPointer(name).assumingMemoryBound(to: CChar.self))
+    }) ?? ""
+  }
 
   func canDraw(in context: CGLContextObj) -> Bool {
     guard context == gl.context else { return false }
@@ -475,6 +492,12 @@ final class VeyloVideo: NSObject {
         throw error
       }
       resetSDR(api, handle)
+      // A software or virtual-machine OpenGL can't keep up with the player's scalers and passes
+      // (CI's Macs dropped 70-250 frames in 5 s): mpv's lightweight built-in profile there.
+      if let renderer = state?.rendererName, renderer.contains("Software") || renderer.contains("Paravirtual") {
+        api.command(handle, "apply-profile fast")
+        NSLog("veylo: OpenGL renderer %@: mpv's fast profile", renderer)
+      }
       player = AttachedPlayer(api: api, handle: handle)
       self.hdrOutput = hdrOutput
       updateScale()

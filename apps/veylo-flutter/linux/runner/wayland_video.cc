@@ -1015,6 +1015,19 @@ gboolean veylo_wayland_video_attach(VeyloWaylandVideo* self,
     // mpv paces frames itself; never block on compositor swap interval.
     eglSwapInterval(egl_dpy, 0);
 
+    // A software OpenGL (llvmpipe/softpipe: VMs, machines without GPU drivers, CI) can't keep up
+    // with the player's scalers and passes: use mpv's lightweight built-in profile there.
+    using GetString = const unsigned char* (*)(unsigned int);
+    constexpr unsigned int kGlRenderer = 0x1F01;  // GL_RENDERER
+    if (auto get_string = reinterpret_cast<GetString>(eglGetProcAddress("glGetString"))) {
+      const char* renderer = reinterpret_cast<const char*>(get_string(kGlRenderer));
+      if (renderer && (std::strstr(renderer, "llvmpipe") || std::strstr(renderer, "softpipe") ||
+                       std::strstr(renderer, "Software"))) {
+        mpv_command_string(mpv, "apply-profile fast");
+        g_print("veylo: software OpenGL (%s): mpv's fast profile\n", renderer);
+      }
+    }
+
     mpv_opengl_init_params gl_init = {mpv_egl_get_proc_address, nullptr};
     // No MPV_RENDER_PARAM_WL_DISPLAY: with it libva-wayland initialises VA-API on GTK's
     // display from this thread, racing GDK's event dispatch, and crashes in vaInitialize on
