@@ -893,6 +893,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       final res = await VeyloBridge.instance.settingsGet();
       final st = (res['settings'] as Map<String, dynamic>?) ?? {};
       _hwdecMode = st['hwdec_mode']?.toString() ?? 'auto';
+      _video.hwdecMode = _hwdecMode;
       hdrOutput = st['hdr_output'] as bool? ?? true;
       passthrough = st['audio_passthrough'] as bool? ?? false;
       nightMode = st['audio_night_mode'] as bool? ?? false;

@@ -209,6 +209,9 @@ class NativeVideoPlayback {
     return platform is NativePlayer ? platform : null;
   }
 
+  /// The user's hardware decoding setting: 'auto', 'copy' (mpv always draws) or 'no' (software).
+  String hwdecMode = 'auto';
+
   Future<NativeAttach> start({required bool hdrOutput, required BoxFit fit}) =>
       _attaching = _attach(hdrOutput, fit);
 
@@ -491,7 +494,8 @@ class NativeVideoPlayback {
       hdrOutput: _hdrOutput,
       imageSubtitle: imageSubtitle,
       pictureAdjusted: pictureAdjusted(),
-      directAllowed: !_directFailed,
+      directAllowed: !_directFailed && hwdecMode == 'auto',
+      softwareDecoding: hwdecMode == 'no',
       styledSubtitle: styledSubtitle,
     );
     if (_mode != wanted) {

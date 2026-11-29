@@ -52,8 +52,9 @@ AndroidModeDecision androidMode({
   bool pictureAdjusted = false,
   bool directAllowed = true,
   bool styledSubtitle = false,
+  bool softwareDecoding = false,
 }) {
-  final software = dvProfile == 5 && !screen.dolbyVision;
+  final software = softwareDecoding || (dvProfile == 5 && !screen.dolbyVision);
   if (software) return (direct: false, software: true);
   // Only mpv can draw image subtitles and brightness/contrast/... adjustments.
   if (!directAllowed || imageSubtitle || pictureAdjusted) {

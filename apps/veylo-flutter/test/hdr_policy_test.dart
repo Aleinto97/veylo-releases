@@ -78,6 +78,7 @@ void main() {
       bool adjusted = false,
       bool allowed = true,
       bool styled = false,
+      bool noHardware = false,
     }) => androidMode(
       transfer: transfer,
       dvProfile: profile,
@@ -87,6 +88,7 @@ void main() {
       pictureAdjusted: adjusted,
       directAllowed: allowed,
       styledSubtitle: styled,
+      softwareDecoding: noHardware,
     );
 
     const direct = (direct: true, software: false);
@@ -106,6 +108,9 @@ void main() {
     expect(mode('bt.1886', hdr, allowed: false), rendered);
     expect(mode('bt.1886', hdr, styled: true), rendered);
     expect(mode('pq', hdr, styled: true), direct);
+    // The user's "no hardware decoding" setting decodes on the CPU, mpv drawing.
+    expect(mode('bt.1886', hdr, noHardware: true), software);
+    expect(mode('pq', hdr, noHardware: true), software);
     expect(mode('pq', hdr, adjusted: true), rendered);
     // HDR on a panel that can't show it: mpv tone-maps.
     expect(mode('pq', const NativeScreen()), rendered);

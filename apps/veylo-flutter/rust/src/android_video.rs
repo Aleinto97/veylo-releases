@@ -106,7 +106,9 @@ impl Mpv {
         } else if software {
             (c"gpu-next", c"no")
         } else {
-            (c"gpu-next", c"mediacodec-copy")
+            // mpv's renderer takes MediaCodec frames zero-copy through AImageReader where the
+            // device can (mpv-android's default), else copies them back.
+            (c"gpu-next", c"mediacodec,mediacodec-copy")
         };
         // Direct output fills the Surface, which VeyloVideo.kt sizes to the picture; mpv's
         // renderer gets the window-sized Surface and letterboxes the picture itself.
