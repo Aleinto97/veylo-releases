@@ -9,7 +9,8 @@
 //     --dart-define=CLIP_BASE=http://127.0.0.1:8765
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show HttpClient, Platform;
+import 'dart:ffi' show DynamicLibrary;
+import 'dart:io' show File, HttpClient, Platform;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -549,6 +550,17 @@ void main() {
       );
     };
 
+    if (Platform.isMacOS) {
+      // Say why libmpv doesn't load, which media_kit's own error doesn't.
+      final contents = File(Platform.resolvedExecutable).parent.parent;
+      final path = '${contents.path}/Frameworks/libmpv.2.dylib';
+      try {
+        DynamicLibrary.open(path);
+        debugPrint('libmpv: $path loads');
+      } catch (e) {
+        debugPrint('libmpv: $path (exists: ${File(path).existsSync()}) does not load: $e');
+      }
+    }
     MediaKit.ensureInitialized(libmpv: bundledLibmpv());
     Future<void> watchHome(
       String pass,

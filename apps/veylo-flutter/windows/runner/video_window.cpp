@@ -334,10 +334,39 @@ void VideoWindow::DestroyVideoWindow() {
   video_ = nullptr;
 }
 
+// user32's SetWindowCompositionAttribute (exported, not in the SDK headers): with a transparent
+// gradient accent DWM composes the window's client pixels with their alpha, which the frame
+// extension alone doesn't do for Flutter's swapchain (CI's probe saw it opaque). This is what
+// flutter_acrylic's "transparent" effect sets.
+static void SetTransparentAccent(HWND hwnd, bool transparent) {
+  struct AccentPolicy {
+    int state;
+    int flags;
+    DWORD gradient_color;
+    int animation_id;
+  };
+  struct CompositionData {
+    int attribute;
+    void* data;
+    SIZE_T size;
+  };
+  using SetWindowCompositionAttribute = BOOL(WINAPI*)(HWND, CompositionData*);
+  static const auto set_attribute = reinterpret_cast<SetWindowCompositionAttribute>(
+      GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute"));
+  if (!set_attribute) return;
+  constexpr int kAccentDisabled = 0;
+  constexpr int kAccentTransparentGradient = 2;
+  constexpr int kAccentPolicyAttribute = 19;  // WCA_ACCENT_POLICY
+  AccentPolicy accent{transparent ? kAccentTransparentGradient : kAccentDisabled, 2, 0, 0};
+  CompositionData data{kAccentPolicyAttribute, &accent, sizeof(accent)};
+  set_attribute(hwnd, &data);
+}
+
 void VideoWindow::ExtendFrame(bool extend) {
   if (frame_extended_ == extend) return;
   MARGINS margins = extend ? MARGINS{-1, -1, -1, -1} : MARGINS{0, 0, 0, 0};
   if (SUCCEEDED(DwmExtendFrameIntoClientArea(runner_, &margins))) frame_extended_ = extend;
+  SetTransparentAccent(runner_, extend);
 }
 
 void VideoWindow::PositionWindow() {

@@ -142,6 +142,8 @@ jobs:
         if: failure()
         run: |
           if [[ "${{ matrix.target }}" == macos ]]; then
+            echo "=== bundled libraries"; ls -la build/macos/Build/Products/Profile/veylo_flutter.app/Contents/Frameworks | head -40
+            otool -L build/macos/Build/Products/Profile/veylo_flutter.app/Contents/Frameworks/libmpv.2.dylib 2>&1 | head -60
             # ReportCrash writes the .ips a few seconds after the process dies.
             for i in $(seq 1 12); do ls ~/Library/Logs/DiagnosticReports/*.ips >/dev/null 2>&1 && break; sleep 5; done
             ls -la ~/Library/Logs/DiagnosticReports/ /Library/Logs/DiagnosticReports/ 2>/dev/null | tail -20
