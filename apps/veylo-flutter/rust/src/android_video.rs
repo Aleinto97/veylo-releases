@@ -27,6 +27,7 @@ type SetProperty = unsafe extern "C" fn(Object, *const c_char, c_int, *mut c_voi
 type SetString = unsafe extern "C" fn(Object, *const c_char, *const c_char) -> c_int;
 type GetString = unsafe extern "C" fn(Object, *const c_char) -> *mut c_char;
 type Free = unsafe extern "C" fn(*mut c_void);
+type CommandString = unsafe extern "C" fn(Object, *const c_char) -> c_int;
 type SetJavaVm = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
 
 struct Mpv {
@@ -34,6 +35,7 @@ struct Mpv {
     set_property_string: SetString,
     get_property_string: GetString,
     free: Free,
+    command_string: CommandString,
 }
 
 fn open_library(name: &CStr) -> Option<NonNull<c_void>> {
@@ -62,6 +64,7 @@ impl Mpv {
                 set_property_string: resolve!(c"mpv_set_property_string", SetString),
                 get_property_string: resolve!(c"mpv_get_property_string", GetString),
                 free: resolve!(c"mpv_free", Free),
+                command_string: resolve!(c"mpv_command_string", CommandString),
             })
         }
     }
@@ -198,6 +201,17 @@ impl AttachedSurface {
 }
 
 static SURFACE: Mutex<Option<AttachedSurface>> = Mutex::new(None);
+
+/// mpv's lightweight built-in profile, for a software-rendered device (the Android emulator,
+/// whose GL is SwiftShader): the player's scalers and passes drop frames there.
+#[no_mangle]
+extern "system" fn Java_app_veylo_veylo_1flutter_VeyloVideo_nativeLightweight(_env: *mut Env, _this: Object, handle: i64) {
+    if let Some(mpv) = MPV.as_ref() {
+        if handle != 0 {
+            unsafe { (mpv.command_string)(handle as Object, c"apply-profile fast".as_ptr()) };
+        }
+    }
+}
 
 #[no_mangle]
 extern "system" fn JNI_OnLoad(vm: *mut c_void, _reserved: *mut c_void) -> c_int {
