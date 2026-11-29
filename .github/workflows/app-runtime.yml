@@ -298,7 +298,7 @@ jobs:
             if (( idle >= 240 )); then
             echo "=== No runtime progress for 4 minutes";
             echo "=== In-app watchdog (main thread stalls, Java stacks)";
-            adb -s "$serial" logcat -d -s VeyloWatchdog:E 2>&1 | tail -400;
+            adb -s "$serial" logcat -d -s VeyloWatchdog:E VeyloVideo:I veylo:I 2>&1 | tail -400;
             pid=$(adb -s "$serial" shell pidof app.veylo.veylo_flutter | tr -d "\r");
             if [[ $(adb -s "$serial" shell getprop ro.debuggable | tr -d "\r") == 1 ]]; then
             adb -s "$serial" root >/dev/null 2>&1; sleep 5; adb -s "$serial" wait-for-device;
@@ -327,6 +327,7 @@ jobs:
             fi;
             timeout 10 adb devices;
             timeout 10 adb -s "$serial" logcat -d -b crash | tail -150;
+            echo "=== Video surface log"; timeout 10 adb -s "$serial" logcat -d -s VeyloVideo:I VeyloWatchdog:E veylo:I | tail -200;
             timeout 10 adb -s "$serial" logcat -d | grep -E " (DEBUG|libc|AndroidRuntime|lowmemorykiller|ActivityManager)" | grep -iE "veylo|fatal|signal|backtrace|#[0-9]{2} pc|abort|died|kill" | tail -120;
             exit "$status";
             '

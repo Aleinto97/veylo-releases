@@ -41,7 +41,10 @@ internal class VeyloVideo(
     @Volatile private var watching = false
     @Volatile private var watchdogGeneration = 0
     private val attachReplies = mutableListOf<MethodChannel.Result>()
-    private val attachTimeout = Runnable { detach() }
+    private val attachTimeout = Runnable {
+        Log.w(TAG, "surface not ready in time: texture fallback")
+        detach()
+    }
     private var frame: FrameLayout? = null
     private var view: SurfaceView? = null
     private var handle = 0L
@@ -112,24 +115,38 @@ internal class VeyloVideo(
             while (watching && generation == watchdogGeneration) {
                 mainHandler.post { mainBeat = SystemClock.uptimeMillis() }
                 runCatching { Thread.sleep(2_000) }
-                val stalled = SystemClock.uptimeMillis() - mainBeat
-                if (stalled > 8_000 && !reported) {
+                val now = SystemClock.uptimeMillis()
+                val stalled = now - mainBeat
+                val busy = mpvBusySince.let { if (it == 0L) 0L else now - it }
+                if ((stalled > 8_000 || busy > 8_000) && !reported) {
                     reported = true
-                    Log.e(WATCHDOG, "main thread stalled for ${stalled} ms")
+                    Log.e(WATCHDOG, "main thread stalled for $stalled ms, mpv call running for $busy ms")
                     for ((thread, stack) in Thread.getAllStackTraces()) {
                         if (stack.isEmpty()) continue
                         Log.e(WATCHDOG, "\"${thread.name}\" ${thread.state}\n" + stack.joinToString("\n") { "    at $it" })
                     }
-                } else if (stalled < 4_000) {
+                } else if (stalled < 4_000 && busy < 4_000) {
                     reported = false
                 }
             }
         }, "veylo-watchdog").apply { isDaemon = true }.start()
     }
 
+    @Volatile private var mpvBusySince = 0L
+
+    private fun onMpvBusy(work: () -> Unit) {
+        mpvBusySince = SystemClock.uptimeMillis()
+        try { work() } finally { mpvBusySince = 0L }
+    }
+
+    /** Runs [work] on the mpv thread (in order, never on the main thread). */
+    private fun onMpv(work: () -> Unit) {
+        runCatching { mpvThread.execute { onMpvBusy(work) } }
+    }
+
     /** Runs [work] on the mpv thread and waits for it (and everything queued before it). */
     private fun onMpvThreadAndWait(work: () -> Unit) {
-        runCatching { mpvThread.submit(work).get() }
+        runCatching { mpvThread.submit { onMpvBusy(work) }.get() }
     }
 
     private fun attach(player: Long, hdr: Boolean, reply: MethodChannel.Result) {
@@ -148,7 +165,9 @@ internal class VeyloVideo(
             return
         }
         val content = activity.findViewById<FrameLayout>(android.R.id.content)
+        Log.i(TAG, "attach (hdrOutput=$hdr)")
         if (content == null || player == 0L || !prepare(player)) {
+            Log.w(TAG, "attach refused: content=${content != null} prepared=false")
             reply.success(attachResult(false))
             return
         }
@@ -206,7 +225,8 @@ internal class VeyloVideo(
         if (detaching) return
         detaching = true
         val player = handle
-        mpvThread.execute {
+        Log.i(TAG, "detach")
+        onMpv {
             nativeDetach(player)
             mainHandler.post { finishDetach(player) }
         }
@@ -249,7 +269,7 @@ internal class VeyloVideo(
         relayout()
         if (!surfaceAttached) { reply.success(true); return }
         val player = handle
-        mpvThread.execute {
+        onMpv {
             val ok = nativeSetMode(player, direct, software)
             if (!ok) nativeSetMode(player, previousDirect, previousSoftware)
             mainHandler.post {
@@ -299,7 +319,7 @@ internal class VeyloVideo(
         if (holder !== view?.holder) return
         if (surfaceAttached) {
             val player = handle
-            mpvThread.execute { nativeResize(player, width, height) }
+            onMpv { nativeResize(player, width, height) }
         } else {
             attachSurface(holder, width, height)
         }
@@ -316,8 +336,9 @@ internal class VeyloVideo(
         val surface = holder.surface
         val direct = this.direct
         val software = this.software
-        mpvThread.execute {
+        onMpv {
             val ok = nativeAttach(player, surface, width, height, direct, software)
+            Log.i(TAG, "surface ${width}x$height attached=$ok (direct=$direct software=$software)")
             mainHandler.post {
                 attaching = false
                 // Detached or replaced meanwhile: detach() already released mpv's hold on it.
@@ -332,7 +353,7 @@ internal class VeyloVideo(
                 // The mode may have changed while the surface attached.
                 if (ok && (this.direct != direct || this.software != software)) {
                     val (d, s) = this.direct to this.software
-                    mpvThread.execute { nativeSetMode(player, d, s) }
+                    onMpv { nativeSetMode(player, d, s) }
                 }
                 changed()
             }
@@ -341,6 +362,7 @@ internal class VeyloVideo(
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         if (holder !== view?.holder) return
+        Log.i(TAG, "surface destroyed")
         // Android can release the Surface as soon as this callback returns: wait until mpv (and
         // any attach still queued for this Surface) has let go of it.
         val player = handle
@@ -383,7 +405,7 @@ internal class VeyloVideo(
             reply.success(mapOf("hdr" to hdr, "transfer" to transfer, "peakNits" to screen.peakNits, "framesPresented" to -1))
         }
         if (!direct || !attached) { answer("bt.1886"); return }
-        mpvThread.execute {
+        onMpv {
             val transfer = nativeTransfer(player).orEmpty()
             mainHandler.post { answer(transfer) }
         }
@@ -423,6 +445,7 @@ internal class VeyloVideo(
     private companion object {
         const val PATH = "android-surface"
         const val WATCHDOG = "VeyloWatchdog"
+        const val TAG = "VeyloVideo"
         const val ATTACH_TIMEOUT_MS = 2_000L
         const val MATCH = FrameLayout.LayoutParams.MATCH_PARENT
 

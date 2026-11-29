@@ -67,7 +67,10 @@ impl Mpv {
     }
 
     fn set(&self, handle: i64, name: &CStr, value: &CStr) -> bool {
-        unsafe { (self.set_property_string)(handle as Object, name.as_ptr(), value.as_ptr()) >= 0 }
+        let started = std::time::Instant::now();
+        let ok = unsafe { (self.set_property_string)(handle as Object, name.as_ptr(), value.as_ptr()) >= 0 };
+        slow_call(started, name, value);
+        ok
     }
 
     fn read_string<T>(&self, handle: i64, name: &CStr, read: impl FnOnce(&CStr) -> T) -> Option<T> {
@@ -79,14 +82,17 @@ impl Mpv {
     }
 
     fn set_wid(&self, handle: i64, mut wid: i64) -> bool {
-        unsafe {
+        let started = std::time::Instant::now();
+        let ok = unsafe {
             (self.set_property)(
                 handle as Object,
                 c"wid".as_ptr(),
                 MPV_FORMAT_INT64,
                 (&raw mut wid).cast(),
             ) >= 0
-        }
+        };
+        slow_call(started, c"wid", if wid == 0 { c"0" } else { c"surface" });
+        ok
     }
 
     fn resize(&self, handle: i64, width: c_int, height: c_int) -> bool {
@@ -114,6 +120,20 @@ impl Mpv {
         self.set(handle, c"vo", c"null");
         self.set(handle, c"force-window", c"no");
         self.set_wid(handle, 0);
+    }
+}
+
+/// An mpv option that took long to apply (it waits for mpv's core and video output threads):
+/// logged with its name and value (never a URL: only surface options are set here).
+fn slow_call(started: std::time::Instant, name: &CStr, value: &CStr) {
+    let took = started.elapsed();
+    if took >= std::time::Duration::from_millis(500) {
+        crate::android::log(&format!(
+            "video surface: mpv {}={} took {} ms",
+            name.to_string_lossy(),
+            value.to_string_lossy(),
+            took.as_millis()
+        ));
     }
 }
 

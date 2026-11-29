@@ -265,12 +265,20 @@ Future<Map<String, Object?>> _play(
         notices.add(_redact(e));
       }
     });
-    await _until(
-      t,
-      () => playerError != null || (p.state.width ?? 0) > 0,
-      openTimeout,
-      'first video frame',
-    );
+    try {
+      await _until(
+        t,
+        () => playerError != null || (p.state.width ?? 0) > 0,
+        openTimeout,
+        'first video frame',
+      );
+    } on Object catch (e) {
+      final video = PlayerScreen.debugVideo;
+      throw StateError(
+        '$e (native ${video?.attachedPath}/${video?.path}, '
+        'player open: ${PlayerScreen.debugActivePlayer.value != null})',
+      );
+    }
     if (playerError != null) throw StateError('player error: $playerError');
     final ttff = sw.elapsedMilliseconds;
     final startPos = p.state.position;
