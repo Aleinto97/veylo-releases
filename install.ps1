@@ -35,7 +35,12 @@ if ($env:VEYLO_ZIP) {
 } else {
     $sumsAsset = $release.assets | Where-Object { $_.name -eq 'SHA256SUMS.txt' } | Select-Object -First 1
     if (-not $sumsAsset) { throw "Refusing to install: SHA256SUMS.txt is missing from the release." }
-    $sumsText = (Invoke-WebRequest -UseBasicParsing -Uri $sumsAsset.browser_download_url).Content
+    # Saved and read back as text: PowerShell hands a download served as application/octet-stream
+    # (GitHub's release assets) back as bytes, where no line would ever match.
+    $sumsFile = Join-Path ([IO.Path]::GetTempPath()) 'veylo-SHA256SUMS.txt'
+    Invoke-WebRequest -UseBasicParsing -Uri $sumsAsset.browser_download_url -OutFile $sumsFile
+    $sumsText = [IO.File]::ReadAllText($sumsFile)
+    Remove-Item -Force $sumsFile -ErrorAction SilentlyContinue
     $expected = $null
     foreach ($line in ($sumsText -split "`r?`n")) {
         $parts = $line.Trim() -split '\s+'
