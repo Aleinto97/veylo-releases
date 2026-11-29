@@ -346,7 +346,6 @@ internal class VeyloVideo(
         val software = this.software
         onMpv {
             val ok = nativeAttach(player, surface, width, height, direct, software || EMULATOR)
-            if (ok && EMULATOR) nativeLightweight(player)
             Log.i(TAG, "surface ${width}x$height attached=$ok (direct=$direct software=$software)")
             mainHandler.post {
                 attaching = false
@@ -448,7 +447,6 @@ internal class VeyloVideo(
         software: Boolean,
     ): Boolean
     private external fun nativeResize(handle: Long, width: Int, height: Int)
-    private external fun nativeLightweight(handle: Long)
     private external fun nativeDetach(handle: Long)
     private external fun nativeSetMode(handle: Long, direct: Boolean, software: Boolean): Boolean
     private external fun nativeTransfer(handle: Long): String?
