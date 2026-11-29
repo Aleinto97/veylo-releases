@@ -146,6 +146,7 @@ fn is_allowed_release_url(url: &str) -> bool {
 /// `std::process::exit`: that runs C++ static destructors and atexit hooks while the UI engine's
 /// threads are still alive (a crash on the way out, which a crash reporter would then send).
 /// Everything worth keeping was flushed before the helper started.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn quit_for_update() -> ! {
     use std::io::Write;
     let _ = std::io::stdout().flush();

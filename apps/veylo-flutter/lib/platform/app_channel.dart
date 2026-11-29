@@ -33,10 +33,15 @@ class AppChannel {
   static Future<void> openExternal(String url) =>
       _channel.invokeMethod<void>('openExternal', url);
 
+  /// Whether this is a TV, once known (main() asks before the first frame, so layout that
+  /// depends on it, like TV overscan, never moves after Home appears).
+  static bool? knownTv;
+
   static Future<bool> isTv() async {
     if (!Platform.isAndroid) return false;
+    if (knownTv case final tv?) return tv;
     try {
-      return await _channel.invokeMethod<bool>('isTv') ?? false;
+      return knownTv = await _channel.invokeMethod<bool>('isTv') ?? false;
     } on MissingPluginException {
       return false;
     } on PlatformException {

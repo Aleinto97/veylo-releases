@@ -27,7 +27,7 @@ extension VeyloTabExt on VeyloTab {
 class AppState extends ChangeNotifier {
   final VeyloBridge bridge = VeyloBridge.instance;
 
-  bool isTv = false;
+  bool isTv = AppChannel.knownTv ?? false;
   bool initialized = false;
   String? initError;
   String version = '';
@@ -174,8 +174,13 @@ class AppState extends ChangeNotifier {
 
   Future<void> bootstrap() async {
     try {
-      isTv = await AppChannel.isTv();
+      final tv = await AppChannel.isTv();
       if (_disposed) return;
+      if (tv != isTv) {
+        // Apply TV layout (overscan) now, not when the backend has finished starting.
+        isTv = tv;
+        notifyListeners();
+      }
       final info = await bridge.init();
       if (_disposed) return;
       version = info['version'] as String? ?? '';

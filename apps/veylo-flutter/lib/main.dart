@@ -27,8 +27,10 @@ import 'widgets/update_notice.dart';
 import 'widgets/veylo_icons.dart';
 import 'widgets/veylo_focus.dart';
 
-void main(List<String> args) {
+Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Known before the first frame: TV overscan must not shift Home once it is on screen.
+  await AppChannel.isTv();
   if (Platform.isAndroid) {
     unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
     SystemChrome.setSystemUIOverlayStyle(

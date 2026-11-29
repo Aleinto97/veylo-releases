@@ -22,6 +22,7 @@ import 'package:media_kit/media_kit.dart';
 import 'package:sentry/sentry.dart';
 import 'package:veylo_flutter/bridge/veylo_bridge.dart';
 import 'package:veylo_flutter/main.dart';
+import 'package:veylo_flutter/platform/app_channel.dart';
 import 'package:veylo_flutter/player/mpv_profile.dart';
 import 'package:veylo_flutter/screens/home_screen.dart';
 import 'package:veylo_flutter/screens/player_screen.dart';
@@ -574,6 +575,8 @@ void main() {
       addTearDown(t.view.resetPhysicalSize);
       addTearDown(t.view.resetDevicePixelRatio);
     }
+    // As main() does: know whether this is a TV before the first frame.
+    await AppChannel.isTv();
     await watchHome('cold', const Duration(seconds: 8), () async {
       await t.pumpWidget(
         RepaintBoundary(key: _shotKey, child: const VeyloApp()),
@@ -712,7 +715,10 @@ void main() {
       }
 
       for (var step = 0; step < 8 && !onHomeContent(); step++) {
-        await t.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        // Give the physical key too: the simulator can't map it on every host platform.
+        await simulateKeyDownEvent(LogicalKeyboardKey.arrowDown, physicalKey: PhysicalKeyboardKey.arrowDown);
+        await simulateKeyUpEvent(LogicalKeyboardKey.arrowDown, physicalKey: PhysicalKeyboardKey.arrowDown);
+        await t.pump();
         await _settle(t, const Duration(milliseconds: 220));
       }
       expect(onHomeContent(), isTrue);

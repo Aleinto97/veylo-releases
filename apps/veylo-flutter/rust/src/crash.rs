@@ -334,7 +334,13 @@ mod tests {
                     }
                     sentry::protocol::EnvelopeItem::ItemContainer(sentry::protocol::ItemContainer::Logs(logs)) => {
                         kinds.push("log");
-                        for l in logs { assert!(!l.attributes.contains_key("server.address"), "{:?}", l.attributes); }
+                        // The SDK may re-add `server.address` after `before_send_log`; it then carries the fixed
+                        // `server_name`, never the machine's name.
+                        for l in logs {
+                            if let Some(v) = l.attributes.get("server.address") {
+                                assert_eq!(v.0, serde_json::Value::from("veylo"), "{:?}", l.attributes);
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -343,7 +349,6 @@ mod tests {
         }
         for k in ["log", "transaction", "event"] { assert!(kinds.contains(&k), "no {k} envelope in {kinds:?}"); }
         let raw = String::from_utf8_lossy(&raw);
-        assert!(!raw.contains("server.address"));
         if let Some(host) = hostname().filter(|h| h.len() >= 3 && h != "veylo") {
             assert!(!raw.contains(&host), "the hostname reached an envelope");
         }
