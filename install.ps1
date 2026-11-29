@@ -82,16 +82,20 @@ foreach ($scheme in $schemes) {
     Set-ItemProperty -Path "$baseKey\shell\open\command" -Name '(Default)' -Value "`"$exe`" `"%1`""
 }
 
+# Veylo starts in its data folder, not its install folder: the in-app updater's helper inherits the
+# working directory, and Windows can't move a folder that is a process's current directory.
+$dataDir = Join-Path $env:LOCALAPPDATA 'veylo-dx'
+New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
 $shell = New-Object -ComObject WScript.Shell
 foreach ($folder in @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop'))) {
     $link = $shell.CreateShortcut((Join-Path $folder 'Veylo.lnk'))
     $link.TargetPath = $exe
-    $link.WorkingDirectory = $dest
+    $link.WorkingDirectory = $dataDir
     $link.Save()
 }
 if ($env:VEYLO_NO_LAUNCH) {
     Write-Host "Veylo $label is installed in $dest."
 } else {
     Write-Host "Veylo $label is installed. Opening it now; next time use the Start menu or desktop shortcut."
-    Start-Process $exe
+    Start-Process -FilePath $exe -WorkingDirectory $dataDir
 }
