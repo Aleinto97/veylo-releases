@@ -135,6 +135,7 @@ sync_licenses() {
         echo "note: cargo-about not installed; THIRD_PARTY_RUST.html kept as committed (tools/licenses/rust-notices.sh)" >&2
     fi
     while IFS= read -r f; do
+        f=${f%$'\r'}
         [ -z "$f" ] || [ -s "$licenses_src/$f" ] || { echo "Licence file $f (assets/licenses/INDEX.txt) is missing" >&2; exit 1; }
     done < "$licenses_src/INDEX.txt"
 }
@@ -144,7 +145,7 @@ licenses_into() {
     local dest="$1" f
     shift
     mkdir -p "$dest"
-    while IFS= read -r f; do [ -z "$f" ] || cp "$licenses_src/$f" "$dest/"; done < "$licenses_src/INDEX.txt"
+    while IFS= read -r f; do f=${f%$'\r'}; [ -z "$f" ] || cp "$licenses_src/$f" "$dest/"; done < "$licenses_src/INDEX.txt"
     for f in "$@"; do cp "$f" "$dest/"; done
 }
 
@@ -497,7 +498,9 @@ if home:
 print(f"Privacy check: {len(needles)} exact needles ({', '.join(sorted({w for _, w in needles})) or 'none'}), 4 patterns")
 if not needles and os.environ.get("VEYLO_PRIVACY_REQUIRE_NEEDLES") == "1":
     sys.exit("Refusing to publish: the privacy check has no secret to look for (pass GH_TOKEN and the others to this step)")
-private_key = re.compile(rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+# A real key, not the bare marker TLS libraries (mbedTLS in libmpv) carry to parse PEM files:
+# the header must be followed by base64 key material.
+private_key = re.compile(rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----\r?\n(?:[A-Za-z0-9+/=]{40,}\r?\n){2}")
 # Home folder paths with the user's name, in UTF-8 and UTF-16 (Windows strings).
 homes = [(b"/home/", b"/", {"runner"}), (b"/Users/", b"/", {"runner", "Shared"}),
          (b"C:\\Users\\", b"\\", {"runneradmin", "runner", "Public", "Default"})]
