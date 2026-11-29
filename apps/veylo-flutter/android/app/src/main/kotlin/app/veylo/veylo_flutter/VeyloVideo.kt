@@ -145,8 +145,10 @@ internal class VeyloVideo(
     }
 
     /** Runs [work] on the mpv thread and waits for it (and everything queued before it). */
-    private fun onMpvThreadAndWait(work: () -> Unit) {
-        runCatching { mpvThread.submit { onMpvBusy(work) }.get() }
+    private fun onMpvThreadAndWait(timeoutMs: Long, work: () -> Unit) {
+        runCatching {
+            mpvThread.submit { onMpvBusy(work) }.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }.onFailure { Log.w(TAG, "mpv still holds the surface after $timeoutMs ms") }
     }
 
     private fun attach(player: Long, hdr: Boolean, reply: MethodChannel.Result) {
@@ -214,10 +216,10 @@ internal class VeyloVideo(
     private val detachWaiters = mutableListOf<() -> Unit>()
 
     /**
-     * Releases the video without blocking the main thread: mpv lets go of the Surface on the mpv
-     * thread (vo=null waits for mpv's render thread, which may need the main thread while the
-     * Surface is alive), then the views go and [done] runs. The SurfaceHolder callback stays until
-     * then, so a Surface destroyed meanwhile is still released in [surfaceDestroyed].
+     * Releases the video. mpv's vo=null never finishes while its Surface is alive (mpv's render
+     * thread waits on that Surface), so, as mpv-android does, the Surface goes first: removing the
+     * SurfaceView destroys it, [surfaceDestroyed] releases mpv, and once mpv has let go (on the
+     * mpv thread, never blocking the main thread for long) the state resets and [done] runs.
      */
     private fun detach(done: (() -> Unit)? = null) {
         if (handle == 0L) { done?.invoke(); return }
@@ -226,8 +228,10 @@ internal class VeyloVideo(
         detaching = true
         val player = handle
         Log.i(TAG, "detach")
+        // surfaceDestroyed runs inside removeView (the holder callback is still registered).
+        frame?.let { (it.parent as? FrameLayout)?.removeView(it) }
         onMpv {
-            nativeDetach(player)
+            nativeDetach(player) // a no-op when surfaceDestroyed already released it
             mainHandler.post { finishDetach(player) }
         }
     }
@@ -364,9 +368,10 @@ internal class VeyloVideo(
         if (holder !== view?.holder) return
         Log.i(TAG, "surface destroyed")
         // Android can release the Surface as soon as this callback returns: wait until mpv (and
-        // any attach still queued for this Surface) has let go of it.
+        // any attach still queued for this Surface) has let go of it, but not forever: if mpv's
+        // render thread is still blocked on the Surface, it returns once Android abandons it.
         val player = handle
-        onMpvThreadAndWait { nativeDetach(player) }
+        onMpvThreadAndWait(SURFACE_RELEASE_WAIT_MS) { nativeDetach(player) }
         surfaceAttached = false
         attachFailed = false
     }
@@ -446,6 +451,7 @@ internal class VeyloVideo(
         const val PATH = "android-surface"
         const val WATCHDOG = "VeyloWatchdog"
         const val TAG = "VeyloVideo"
+        const val SURFACE_RELEASE_WAIT_MS = 1_500L
         const val ATTACH_TIMEOUT_MS = 2_000L
         const val MATCH = FrameLayout.LayoutParams.MATCH_PARENT
 
