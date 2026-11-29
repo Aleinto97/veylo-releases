@@ -83,6 +83,26 @@ Output ReadOutput(HMONITOR monitor) {
   return out;
 }
 
+// Whether the monitor's DXGI adapter renders in software (WARP / Microsoft Basic Render Driver:
+// VMs, remote sessions, GPU-less machines such as CI's).
+bool SoftwareAdapter(HMONITOR monitor) {
+  ComPtr<IDXGIFactory1> factory;
+  if (!monitor || FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
+  ComPtr<IDXGIAdapter1> adapter;
+  for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
+    ComPtr<IDXGIOutput> output;
+    for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o) {
+      DXGI_OUTPUT_DESC desc{};
+      if (FAILED(output->GetDesc(&desc)) || desc.Monitor != monitor) continue;
+      DXGI_ADAPTER_DESC1 adapter_desc{};
+      if (FAILED(adapter->GetDesc1(&adapter_desc))) return false;
+      return (adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 ||
+             (adapter_desc.VendorId == 0x1414 && adapter_desc.DeviceId == 0x8c);
+    }
+  }
+  return false;
+}
+
 LRESULT CALLBACK VideoWindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
   switch (message) {
     case WM_ERASEBKGND: {
@@ -251,6 +271,7 @@ class VideoWindow::Mpv {
   using SetProperty = int (*)(void*, const char*, int, void*);
   using GetString = char* (*)(void*, const char*);
   using Free = void (*)(void*);
+  using CommandString = int (*)(void*, const char*);
 
   static std::unique_ptr<Mpv> Load(void* handle) {
     HMODULE module = GetModuleHandleW(L"libmpv-2.dll");
@@ -261,6 +282,7 @@ class VideoWindow::Mpv {
     mpv->set_property_ = reinterpret_cast<SetProperty>(GetProcAddress(module, "mpv_set_property"));
     mpv->get_string_ = reinterpret_cast<GetString>(GetProcAddress(module, "mpv_get_property_string"));
     mpv->free_ = reinterpret_cast<Free>(GetProcAddress(module, "mpv_free"));
+    mpv->command_ = reinterpret_cast<CommandString>(GetProcAddress(module, "mpv_command_string"));
     if (!mpv->set_string_ || !mpv->set_property_ || !mpv->get_string_ || !mpv->free_) return nullptr;
     return mpv;
   }
@@ -270,6 +292,8 @@ class VideoWindow::Mpv {
   bool SetInt(const char* name, int64_t value) const {
     return set_property_(handle_, name, kMpvFormatInt64, &value) >= 0;
   }
+
+  bool Command(const char* command) const { return command_ && command_(handle_, command) >= 0; }
 
   std::string Get(const char* name) const {
     char* value = get_string_(handle_, name);
@@ -286,6 +310,7 @@ class VideoWindow::Mpv {
   SetProperty set_property_ = nullptr;
   GetString get_string_ = nullptr;
   Free free_ = nullptr;
+  CommandString command_ = nullptr;
 };
 
 VideoWindow::VideoWindow(HWND runner, flutter::BinaryMessenger* messenger) : runner_(runner) {
@@ -390,6 +415,9 @@ EncodableValue VideoWindow::Attach(const EncodableValue* arguments) {
   mpv->Set("target-colorspace-hint", hdr_output ? "yes" : "no");
   mpv->Set("target-peak", "auto");
   peak_ = "auto";
+  // Without a GPU, Direct3D 11 renders on the CPU (WARP): the player's scalers and passes can't
+  // keep up with 4K there, so use mpv's own lightweight profile (no such screen shows HDR).
+  if (SoftwareAdapter(MonitorFromWindow(runner_, MONITOR_DEFAULTTONEAREST))) mpv->Command("apply-profile fast");
   mpv_ = std::move(mpv);
   monitor_ = MonitorFromWindow(runner_, MONITOR_DEFAULTTONEAREST);
   return AttachResult(true);
