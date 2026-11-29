@@ -14,6 +14,7 @@ import '../platform/app_channel.dart';
 import '../platform/media_session.dart';
 import '../player/mpv_profile.dart';
 import '../player/native_video.dart';
+import '../player/partial_file.dart';
 import '../state/app_state.dart';
 import '../theme/veylo_theme.dart';
 import '../widgets/finding_runner.dart';
@@ -129,6 +130,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   final List<int> _decodeFailures = [];
   final Set<String> _failedSources = {};
   int _automaticSwitches = 0;
+  bool _lengthChecked = false;
   AudioTrack? _carriedAudio;
   SubtitleTrack? _carriedSubtitle;
   bool _restoredSubtitle = false;
@@ -308,6 +310,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
         _durN.value = d;
         _updateMediaSession();
         if (d <= Duration.zero) return;
+        if (_checkFilmLength(d)) return;
         unawaited(_readFrameRate());
         _attachExternalAudio();
         if (!_chaptersRequested) {
@@ -1011,6 +1014,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       if (Platform.isAndroid) _mediaSession.setFrameRate(_mediaToken, 0);
     }
     _checkingFrameRate = false;
+    _lengthChecked = false;
     _reportedFrameRate = false;
     _firstFrame = false;
     _firstFrameTimer?.cancel();
@@ -1182,42 +1186,75 @@ class _PlayerScreenState extends State<PlayerScreen> {
     ].any(lower.contains);
   }
 
-  void _rememberSourceChoices() {
+  void _rememberSourceChoices({bool keepPosition = true}) {
     if (!_firstFrame) return;
-    _resumePosition = _sourcePosition;
+    if (keepPosition) _resumePosition = _sourcePosition;
     if (_isMediaTrack(_activeAudio.id)) _carriedAudio ??= _activeAudio;
     if (_manualTrackSelected || _isMediaTrack(_activeSub.id)) {
       _carriedSubtitle ??= _activeSub;
     }
   }
 
-  void _failSource(String reason) {
+  /// A film file far shorter than the film (a second disc, a sample, the wrong file of a pack)
+  /// gives way to the next source, keeping the original resume point. With nothing else to try
+  /// it plays, with a notice. Checked once per source; true when it failed over.
+  bool _checkFilmLength(Duration duration) {
+    if (_lengthChecked) return false;
+    _lengthChecked = true;
+    final media = widget.session.media;
+    if (media == null) return false;
+    final expected =
+        widget.session.expectedSeconds ?? parseRuntimeSeconds(media.runtime);
+    if (!isPartialFilm(
+      duration: duration,
+      expectedSeconds: expected,
+      kind: media.kind,
+    )) {
+      return false;
+    }
+    if (_nextSourceIndex() >= 0) {
+      _failSource('partial file', keepPosition: false);
+      return true;
+    }
+    _say('This file seems to hold only part of the film');
+    return false;
+  }
+
+  int _nextSourceIndex() {
+    if (_automaticSwitches >= 3) return -1;
+    final candidates = widget.session.sources;
+    final current = candidates.indexWhere((source) => source.url == _sourceUrl);
+    return candidates.indexWhere(
+      (source) => source.verified && !_failedSources.contains(source.url),
+      current + 1,
+    );
+  }
+
+  void _failSource(String reason, {bool keepPosition = true}) {
     if (!mounted || _error != null || _finalProgress != null) return;
     _monitorSource = false;
     _firstFrameTimer?.cancel();
     _stallTimer?.cancel();
     _stallTimer = null;
-    _rememberSourceChoices();
+    _rememberSourceChoices(keepPosition: keepPosition);
     _failedSources.add(_sourceUrl);
 
     final candidates = widget.session.sources;
-    final current = candidates.indexWhere((source) => source.url == _sourceUrl);
-    if (_automaticSwitches < 3) {
-      final next = candidates.indexWhere(
-        (source) => source.verified && !_failedSources.contains(source.url),
-        current + 1,
+    final next = _nextSourceIndex();
+    if (next >= 0) {
+      _automaticSwitches++;
+      _reportFailover(reason);
+      final verified = candidates.where((source) => source.verified).toList();
+      final replacement = candidates[next];
+      final position =
+          '${verified.indexOf(replacement) + 1}/${verified.length}';
+      _say(
+        reason == 'partial file'
+            ? 'That file held only part of the film — trying the next one ($position)'
+            : 'Source failed — trying the next one ($position)',
       );
-      if (next >= 0) {
-        _automaticSwitches++;
-        _reportFailover(reason);
-        final verified = candidates.where((source) => source.verified).toList();
-        final replacement = candidates[next];
-        _say(
-          'Source failed — trying the next one (${verified.indexOf(replacement) + 1}/${verified.length})',
-        );
-        unawaited(_openStream(source: replacement));
-        return;
-      }
+      unawaited(_openStream(source: replacement));
+      return;
     }
 
     setState(() {

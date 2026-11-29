@@ -1016,6 +1016,8 @@ async fn handle_request(req: Value) -> Result<Value> {
                     .collect::<Vec<_>>(),
                 "debrid": pick.debrid,
                 "original_language": original_language,
+                // The film's listed runtime: the player spots files holding only part of it.
+                "expected_seconds": expected_seconds,
                 "message": if pick.best.is_none() { Some(backend::no_source_message(pick.debrid.as_deref())) } else { None },
             }))
         }

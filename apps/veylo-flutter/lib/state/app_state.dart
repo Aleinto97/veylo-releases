@@ -833,6 +833,7 @@ class AppState extends ChangeNotifier {
             episodes: resolvedEpisodes,
             nextEpisode: resolvedNext,
             originalLanguage: res['original_language'] as String?,
+            expectedSeconds: (res['expected_seconds'] as num?)?.toDouble(),
           ),
         );
       } else {

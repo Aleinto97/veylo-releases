@@ -1057,6 +1057,7 @@ class PlaySession {
     this.clipIndex = 0,
     this.clipContextTitle,
     this.originalLanguage,
+    this.expectedSeconds,
   });
 
   final String title;
@@ -1080,4 +1081,7 @@ class PlaySession {
   final int clipIndex;
   final String? clipContextTitle;
   final String? originalLanguage;
+
+  /// The film's listed runtime, from the backend's metadata (null when unknown).
+  final double? expectedSeconds;
 }
