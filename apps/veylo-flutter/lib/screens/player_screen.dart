@@ -76,6 +76,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   // Frame drops while the picture plays: a device that can't decode this file in time.
   final _decodeHealth = DecodeHealth();
   bool _checkingDecode = false;
+  int _openedAt = 0;
   bool _decodeVerdict = false;
   int _decodeCheckedAt = 0;
   double? _decodeFps;
@@ -1027,6 +1028,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _checkingDecode = false;
     _decodeVerdict = false;
     _decodeFps = null;
+    _openedAt = _sourceClock.elapsedMilliseconds;
     _reportedFrameRate = false;
     _firstFrame = false;
     _firstFrameTimer?.cancel();
@@ -1139,6 +1141,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _firstFrame = true;
       _firstFrameTimer?.cancel();
       setState(() => _loaded = true);
+      _reportPlaybackStart();
       unawaited(_readFrameRate());
       unawaited(_syncPip());
     }
@@ -1338,22 +1341,42 @@ class _PlayerScreenState extends State<PlayerScreen> {
     unawaited(_player.stop().catchError((_) {}));
   }
 
+  /// The playing source's codec and resolution in a fixed vocabulary (nothing from its name).
+  String get _codecTag => switch (_source?.videoCodec) {
+    'av1' => 'av1',
+    'hevc' => 'hevc',
+    'avc' => 'avc',
+    'vp9' => 'vp9',
+    _ => 'unknown',
+  };
+
+  String get _resolutionTag => switch (_sourceQuality) {
+    '4K' || '2160p' => '4K',
+    '1440p' => '1440p',
+    '1080p' => '1080p',
+    '720p' => '720p',
+    '480p' || 'SD' => 'SD',
+    _ => 'unknown',
+  };
+
+  /// How long this source took from opening to its first picture, for the opt-in diagnostics.
+  void _reportPlaybackStart() {
+    final ms = _sourceClock.elapsedMilliseconds - _openedAt;
+    if (ms <= 0) return;
+    unawaited(
+      VeyloBridge.instance.reportPlayback(
+        firstFrameMs: ms,
+        codec: _codecTag,
+        resolution: _resolutionTag,
+        switches: _automaticSwitches,
+        resumed: _resumePosition > Duration.zero,
+      ),
+    );
+  }
+
   void _reportFailover(String reason) {
-    final codec = switch (_source?.videoCodec) {
-      'av1' => 'av1',
-      'hevc' => 'hevc',
-      'avc' => 'avc',
-      'vp9' => 'vp9',
-      _ => 'unknown',
-    };
-    final resolution = switch (_sourceQuality) {
-      '4K' || '2160p' => '4K',
-      '1440p' => '1440p',
-      '1080p' => '1080p',
-      '720p' => '720p',
-      '480p' || 'SD' => 'SD',
-      _ => 'unknown',
-    };
+    final codec = _codecTag;
+    final resolution = _resolutionTag;
     final bytes = _sourceBytes;
     final size = switch (bytes) {
       null => 'unknown',

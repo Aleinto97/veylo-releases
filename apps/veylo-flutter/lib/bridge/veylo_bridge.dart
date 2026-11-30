@@ -489,6 +489,26 @@ class VeyloBridge {
     } catch (_) {}
   }
 
+  /// One source's start (time to its first picture, codec, resolution): sent only with
+  /// Settings → Opt-in diagnostics on, and never the title, file or address.
+  Future<void> reportPlayback({
+    required int firstFrameMs,
+    required String codec,
+    required String resolution,
+    required int switches,
+    required bool resumed,
+  }) async {
+    try {
+      await call('report_playback', {
+        'first_frame_ms': firstFrameMs,
+        'codec': codec,
+        'resolution': resolution,
+        'switches': switches,
+        'resumed': resumed,
+      });
+    } catch (_) {}
+  }
+
   /// {available: built with a Sentry DSN, enabled: available and opted in}.
   Future<Map<String, dynamic>> crashReporting() => call('crash_reporting');
   Future<void> flushReports() => call('flush_reports');

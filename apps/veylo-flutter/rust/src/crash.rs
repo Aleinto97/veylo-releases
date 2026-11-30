@@ -222,6 +222,24 @@ pub fn op_slow(op: &str, elapsed: Duration) {
     }
 }
 
+/// One source started playing (`report_playback` op): time to its first picture, as a log line
+/// Sentry can chart per platform. Codec and resolution come from a fixed vocabulary; anything
+/// else is dropped, so no title, file name or address can ride along.
+pub fn playback_started(first_frame_ms: u64, codec: &str, resolution: &str, switches: u64, resumed: bool) {
+    if !sending() || first_frame_ms == 0 { return; }
+    let codec = match codec { "av1" | "hevc" | "avc" | "vp9" => codec, _ => "unknown" };
+    let resolution = match resolution { "4K" | "1440p" | "1080p" | "720p" | "SD" => resolution, _ => "unknown" };
+    sentry::logger_info!(
+        first_frame_ms = first_frame_ms.min(600_000),
+        codec = codec,
+        resolution = resolution,
+        switches = switches.min(10),
+        resumed = resumed,
+        platform = std::env::consts::OS,
+        "playback started"
+    );
+}
+
 /// A Dart/Flutter error forwarded by the UI (`report_error` op).
 pub fn dart_error(source: &str, error: &str, stack: &str, fatal: bool) {
     let clean = redact(error);

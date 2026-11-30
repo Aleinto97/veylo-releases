@@ -1290,6 +1290,16 @@ async fn handle_request(req: Value) -> Result<Value> {
             );
             Ok(json!({}))
         }
+        "report_playback" => {
+            crash::playback_started(
+                req["first_frame_ms"].as_u64().unwrap_or(0),
+                req["codec"].as_str().unwrap_or(""),
+                req["resolution"].as_str().unwrap_or(""),
+                req["switches"].as_u64().unwrap_or(0),
+                req["resumed"].as_bool().unwrap_or(false),
+            );
+            Ok(json!({}))
+        }
         "crash_reporting" => Ok(json!({
             "available": crash::active(),
             "enabled": crash::active() && backend::telemetry_enabled(),
