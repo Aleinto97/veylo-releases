@@ -31,7 +31,11 @@ fn dsn() -> Option<String> {
 fn client_options() -> sentry::ClientOptions {
     let mut options = sentry::ClientOptions::default();
     options.release = Some(concat!("veylo-flutter@", env!("CARGO_PKG_VERSION")).into());
-    options.environment = Some(if cfg!(debug_assertions) { "debug" } else { "release" }.into());
+    // CI's runtime and backend tests build the bridge with `ci-reports` (never a shipped build):
+    // their reports, traces and logs must not count as real installs' "release" data.
+    options.environment = Some(
+        if cfg!(feature = "ci-reports") { "ci-runtime" } else if cfg!(debug_assertions) { "debug" } else { "release" }.into(),
+    );
     options.send_default_pii = false;
     // A fixed name: left empty, the contexts integration fills in the machine's hostname, which
     // then rides on every transaction (`server_name`) and log (`server.address`).
