@@ -15,6 +15,7 @@ import '../platform/media_session.dart';
 import '../player/mpv_profile.dart';
 import '../player/native_video.dart';
 import '../player/partial_file.dart';
+import '../player/decode_health.dart';
 import '../player/subtitle_languages.dart';
 import '../state/app_state.dart';
 import '../theme/veylo_theme.dart';
@@ -72,6 +73,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
   bool _playOnOpen = true;
   int _mediaUpdatedAt = 0;
   bool _checkingFrameRate = false;
+  // Frame drops while the picture plays: a device that can't decode this file in time.
+  final _decodeHealth = DecodeHealth();
+  bool _checkingDecode = false;
+  bool _decodeVerdict = false;
+  int _decodeCheckedAt = 0;
+  double? _decodeFps;
   bool _reportedFrameRate = false;
   int _audioDeviceGraceUntil = 0;
   Set<String>? _audioDevices;
@@ -1016,6 +1023,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
     _checkingFrameRate = false;
     _lengthChecked = false;
+    _decodeHealth.reset();
+    _checkingDecode = false;
+    _decodeVerdict = false;
+    _decodeFps = null;
     _reportedFrameRate = false;
     _firstFrame = false;
     _firstFrameTimer?.cancel();
@@ -1153,6 +1164,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _stallTimer = null;
     }
     _updateStallWatchdog();
+    _checkDecodeSoon(position);
 
     if (_scrubValue != null) return;
     if (_firstFrame) _posN.value = position;
@@ -1175,6 +1187,64 @@ class _PlayerScreenState extends State<PlayerScreen> {
         _failSource('buffering stalled');
       }
     });
+  }
+
+  /// Every 4 s of playback, read mpv's dropped frames. Only while Veylo is in front at normal
+  /// speed: a hidden or unfocused window can drop frames for reasons that are not the decoder's.
+  void _checkDecodeSoon(Duration position) {
+    if (!_firstFrame || _checkingDecode || _decodeVerdict) return;
+    final now = _sourceClock.elapsedMilliseconds;
+    if (now - _decodeCheckedAt < 4000) return;
+    _decodeCheckedAt = now;
+    final platform = _player.platform;
+    if (platform is! NativePlayer ||
+        !_player.state.playing ||
+        _player.state.buffering ||
+        _inPip ||
+        _speed != 1.0 ||
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      _decodeHealth.reset();
+      return;
+    }
+    unawaited(_checkDecode(platform, position));
+  }
+
+  Future<void> _checkDecode(NativePlayer platform, Duration position) async {
+    final generation = _sourceGeneration;
+    _checkingDecode = true;
+    bool current() =>
+        mounted && _monitorSource && generation == _sourceGeneration;
+    try {
+      Future<int> count(String property) async =>
+          int.tryParse(await platform.getProperty(property)) ?? 0;
+      final dropped =
+          await count('frame-drop-count') +
+          await count('decoder-frame-drop-count');
+      if (_decodeFps == null) {
+        var fps = double.tryParse(await platform.getProperty('container-fps'));
+        if (fps == null || !fps.isFinite || fps <= 0) {
+          fps = double.tryParse(await platform.getProperty('estimated-vf-fps'));
+        }
+        if (fps != null && fps.isFinite && fps > 0) _decodeFps = fps;
+      }
+      if (!current()) return;
+      final struggling = _decodeHealth.sample(
+        dropped: dropped,
+        positionSeconds: position.inMilliseconds / 1000,
+        fps: _decodeFps ?? 0,
+      );
+      if (!struggling) return;
+      _decodeVerdict = true;
+      if (_nextSourceIndex() >= 0) {
+        _failSource('too slow to decode');
+      } else {
+        _say('This device is dropping frames on this file');
+      }
+    } catch (_) {
+      // Not every output reports frame drops.
+    } finally {
+      if (generation == _sourceGeneration) _checkingDecode = false;
+    }
   }
 
   static bool _isDecodeFailure(String message) {
@@ -1249,11 +1319,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
       final replacement = candidates[next];
       final position =
           '${verified.indexOf(replacement) + 1}/${verified.length}';
-      _say(
-        reason == 'partial file'
-            ? 'That file held only part of the film — trying the next one ($position)'
-            : 'Source failed — trying the next one ($position)',
-      );
+      _say(switch (reason) {
+        'partial file' =>
+          'That file held only part of the film — trying the next one ($position)',
+        'too slow to decode' =>
+          'This device can’t keep up with that file — trying the next one ($position)',
+        _ => 'Source failed — trying the next one ($position)',
+      });
       unawaited(_openStream(source: replacement));
       return;
     }
