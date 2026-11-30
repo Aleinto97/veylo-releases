@@ -122,11 +122,13 @@ class _HomeScreenState extends State<HomeScreen> {
                         .where((m) => !_initialDislikes!.contains(m.id))
                         .take(4)
                         .toList();
-                    // Picks that stayed empty after a full refresh: shrink the hero to
-                    // just clear the floating top bar so the shelves start right below.
+                    // Picks that stayed empty after the first full refresh: shrink the hero
+                    // to just clear the floating top bar so the shelves start right below.
+                    // Later refreshes (sync, settings) don't grow it back while they load:
+                    // that pushed every shelf down and back up, the page moving by itself.
                     final bare =
                         app.homeHasAddons == false ||
-                        (picks.isEmpty && !app.homeLoading && app.homeSettled);
+                        (picks.isEmpty && app.homeSettled);
                     return SizedBox(
                       key: const ValueKey('shift.home.hero'),
                       height: bare ? insets.top + _barClearance : height,
