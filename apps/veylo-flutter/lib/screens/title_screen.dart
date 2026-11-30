@@ -339,7 +339,7 @@ class _TitleScreenState extends State<TitleScreen> {
       if (!_studiosKnown || _identsPending) {
         setState(() {
           _studiosKnown = true;
-          _identsPending = false;
+          _identsPending = _idents.isEmpty && !_extrasDone;
           _maybeBodyReady();
         });
       }
@@ -349,7 +349,9 @@ class _TitleScreenState extends State<TitleScreen> {
       // An empty answer is final only for "Wikidata lists none"; extras may still add some.
       if (idents.isNotEmpty || !_identsFinal) _idents = idents;
       _identsFinal = idents.isNotEmpty;
-      _identsPending = false;
+      // No logos here yet, but the slower extras may still bring some: keep the row's space
+      // reserved until they answer, or the row opens after the reveal and moves the page.
+      _identsPending = _idents.isEmpty && !_extrasDone;
       _studiosKnown = true;
       _maybeBodyReady();
     });
