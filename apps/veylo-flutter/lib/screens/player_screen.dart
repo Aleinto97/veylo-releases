@@ -1205,8 +1205,17 @@ class _PlayerScreenState extends State<PlayerScreen> {
     });
   }
 
-  /// Every 4 s of playback, read mpv's dropped frames. Only while Veylo is in front at normal
-  /// speed: a hidden or unfocused window can drop frames for reasons that are not the decoder's.
+  /// Whether the picture is on screen. "Inactive" counts: Android reports it during playback
+  /// whenever a system overlay or immersive mode holds focus, and a desktop window stays visible
+  /// unfocused. Only a hidden or paused app can drop frames for reasons that aren't the decoder's.
+  static bool get _pictureVisible =>
+      switch (WidgetsBinding.instance.lifecycleState) {
+        AppLifecycleState.resumed || AppLifecycleState.inactive || null => true,
+        _ => false,
+      };
+
+  /// Every 4 s of playback, read mpv's dropped frames. Only at normal speed with the picture on
+  /// screen (see [_pictureVisible]).
   void _checkDecodeSoon(Duration position) {
     if (!_firstFrame || _checkingDecode || _decodeVerdict) return;
     final now = _sourceClock.elapsedMilliseconds;
@@ -1218,7 +1227,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
         _player.state.buffering ||
         _inPip ||
         _speed != 1.0 ||
-        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+        !_pictureVisible) {
       PlayerScreen._decodeNote(
         'skip native=${platform is NativePlayer} playing=${_player.state.playing} '
         'buffering=${_player.state.buffering} pip=$_inPip speed=$_speed '
