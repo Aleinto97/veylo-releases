@@ -63,9 +63,29 @@ clip av1-10bit-1080p mkv  "$av1" "$av1args -pix_fmt yuv420p10le" libopus "-b:a 1
 # Legacy broadcast/DVD.
 clip mpeg2-576i ts mpeg2video "-b:v 6M -flags +ilme+ildct -field_order tt" ac3 "-b:a 192k -ac 2" 720 576 25 '"interlaced":true'
 
+# The slow-decode switch (decode health): a 4K VP9 file too heavy for CI's emulators and a light
+# one to fall back to, both long enough for two 8 s check windows. Not part of the matrix.
+failover=''
+if has libvpx-vp9 && has libx264 && has libopus && has aac; then
+  long=40
+  if [[ ! -s "$out/vp9-2160p-long.webm" ]]; then
+    echo "make vp9-2160p-long"
+    ffmpeg -hide_banner -loglevel error -y \
+      -f lavfi -i "testsrc2=size=3840x2160:rate=30:duration=$long" -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=$long" \
+      -c:v libvpx-vp9 -deadline realtime -cpu-used 8 -row-mt 1 -b:v 12M -c:a libopus -b:a 128k -shortest "$out/vp9-2160p-long.webm"
+  fi
+  if [[ ! -s "$out/h264-720p-long.mp4" ]]; then
+    echo "make h264-720p-long"
+    ffmpeg -hide_banner -loglevel error -y \
+      -f lavfi -i "testsrc2=size=1280x720:rate=30:duration=$long" -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=$long" \
+      -c:v libx264 $x264 -c:a aac $stereo_aac -shortest "$out/h264-720p-long.mp4"
+  fi
+  failover=",\"failover\":{\"heavy\":\"vp9-2160p-long.webm\",\"light\":\"h264-720p-long.mp4\",\"light_width\":1280,\"seconds\":$long}"
+fi
+
 {
   printf '{"seconds":%s,"clips":[\n' "$secs"
   ( IFS=,; printf '%s' "${entries[*]}" ) | sed 's/},{/},\n{/g'
-  printf '\n],"skipped":[%s]}\n' "$( IFS=,; printf '%s' "${skipped[*]:-}" )"
+  printf '\n],"skipped":[%s]%s}\n' "$( IFS=,; printf '%s' "${skipped[*]:-}" )" "$failover"
 } > "$out/manifest.json"
 echo "wrote ${#entries[@]} clips to $out (${#skipped[@]} skipped)"

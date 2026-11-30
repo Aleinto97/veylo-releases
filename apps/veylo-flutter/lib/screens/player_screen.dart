@@ -59,6 +59,10 @@ class PlayerScreen extends StatefulWidget {
   @visibleForTesting
   static NativeVideoPlayback? debugVideo;
 
+  /// The reasons of automatic source switches, oldest first, for runtime tests.
+  @visibleForTesting
+  static final List<String> debugFailovers = <String>[];
+
   @override
   State<PlayerScreen> createState() => _PlayerScreenState();
 }
@@ -1318,6 +1322,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final next = _nextSourceIndex();
     if (next >= 0) {
       _automaticSwitches++;
+      PlayerScreen.debugFailovers.add(reason);
       _reportFailover(reason);
       final verified = candidates.where((source) => source.verified).toList();
       final replacement = candidates[next];

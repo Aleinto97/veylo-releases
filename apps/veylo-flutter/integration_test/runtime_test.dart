@@ -395,6 +395,120 @@ Future<Map<String, Object?>> _play(
   }
 }
 
+/// Plays a 4K VP9 file with a light 720p one behind it. Where the device can't decode the heavy
+/// one in time (CI's emulators), decode health must switch to the light one and play it; where it
+/// can, the heavy one must play on without a switch. Either way, a struggling file left playing
+/// fails the step.
+Future<Map<String, Object?>> _slowDecodeSwitch(
+  WidgetTester t,
+  AppState app,
+  Map<String, dynamic> f,
+) async {
+  SourceItem source(String file, String quality, String codec) => SourceItem(
+    addon: 'Runtime test',
+    name: file,
+    description: '',
+    url: '$_clipBase/$file',
+    filename: file,
+    quality: quality,
+    kind: 'direct',
+    headers: const {},
+    offTitle: false,
+    verified: true,
+    videoCodec: codec,
+  );
+  final heavy = source(f['heavy'] as String, '2160p', 'vp9');
+  final light = source(f['light'] as String, '720p', 'avc');
+  final lightWidth = (f['light_width'] as num).toInt();
+  final seconds = (f['seconds'] as num).toInt();
+  PlayerScreen.debugFailovers.clear();
+  app.startPlaySession(
+    PlaySession(
+      title: 'Slow decode',
+      subtitle: 'Runtime test',
+      url: heavy.url,
+      sources: [heavy, light],
+    ),
+  );
+  final m = <String, Object?>{
+    'lifecycle': '${WidgetsBinding.instance.lifecycleState}',
+  };
+  try {
+    await _until(
+      t,
+      () => PlayerScreen.debugActivePlayer.value != null,
+      const Duration(seconds: 10),
+      'player screen',
+    );
+    final p = PlayerScreen.debugActivePlayer.value!;
+    await _until(
+      t,
+      () => (p.state.width ?? 0) > 0,
+      const Duration(seconds: 45),
+      'first video frame',
+    );
+    final clock = Stopwatch()..start();
+    final start = p.state.position;
+    var drops = 0;
+    var advanced = Duration.zero;
+    bool switched() =>
+        PlayerScreen.debugFailovers.contains('too slow to decode');
+    // Two 8 s windows with readings every 4 s rule within ~20 s; leave room on slow emulators,
+    // but stop before the heavy file ends.
+    final watch = Duration(seconds: (seconds * 0.75).round());
+    while (clock.elapsed < watch && !switched()) {
+      await _settle(t, const Duration(seconds: 1));
+      if (switched()) break;
+      advanced = p.state.position - start;
+      drops =
+          (int.tryParse(await _prop(p, 'frame-drop-count')) ?? 0) +
+          (int.tryParse(await _prop(p, 'decoder-frame-drop-count')) ?? 0);
+    }
+    m['watched_ms'] = clock.elapsedMilliseconds;
+    m['heavy_advanced_ms'] = advanced.inMilliseconds;
+    m['heavy_dropped'] = drops;
+    m['switched'] = switched();
+    m['failovers'] = List<String>.of(PlayerScreen.debugFailovers);
+    if (switched()) {
+      await _until(
+        t,
+        () => p.state.width == lightWidth,
+        const Duration(seconds: 30),
+        'the light source after the switch',
+      );
+      final at = p.state.position;
+      await _settle(t, const Duration(seconds: 3));
+      m['light_advanced_ms'] = (p.state.position - at).inMilliseconds;
+      if ((m['light_advanced_ms'] as int) < 1000) {
+        throw StateError('switched, but the light source did not play: $m');
+      }
+      return m;
+    }
+    // No switch: the heavy file must really have kept up.
+    final wall = clock.elapsedMilliseconds / 1000;
+    final film = advanced.inMilliseconds / 1000;
+    final dropRatio = film > 0 ? drops / (film * 30) : 0.0;
+    if (wall > 20 && (film < wall * 0.5 || dropRatio > 0.35)) {
+      throw StateError(
+        'the heavy file struggled (${film.toStringAsFixed(1)} s of film in '
+        '${wall.toStringAsFixed(1)} s, ${(dropRatio * 100).round()}% dropped) '
+        'and no switch happened: $m',
+      );
+    }
+    m['switch_needed'] = false;
+    return m;
+  } finally {
+    await app.closePlayer();
+    await _until(
+      t,
+      () => PlayerScreen.debugActivePlayer.value == null,
+      const Duration(seconds: 10),
+      'player close',
+    );
+    await _settle(t, const Duration(milliseconds: 600));
+  }
+}
+
 /// Layout-shift detector (like the web's CLS): samples every `shift.*`-keyed widget of [root]
 /// every 100 ms and reports any that moves or resizes by more than 2 px after it first appeared
 /// — data or images landing late and pushing the page around.
@@ -558,7 +672,9 @@ void main() {
         DynamicLibrary.open(path);
         debugPrint('libmpv: $path loads');
       } catch (e) {
-        debugPrint('libmpv: $path (exists: ${File(path).existsSync()}) does not load: $e');
+        debugPrint(
+          'libmpv: $path (exists: ${File(path).existsSync()}) does not load: $e',
+        );
       }
     }
     MediaKit.ensureInitialized(libmpv: bundledLibmpv());
@@ -1107,8 +1223,8 @@ void main() {
     }
 
     // Codec × size matrix over HTTP from the runner (like a real stream).
+    Map<String, dynamic>? manifest;
     if (_clipBase.isNotEmpty && !_onlyScreens) {
-      Map<String, dynamic>? manifest;
       await _step('player.manifest', (tx) async {
         // The clip server is reached through adb reverse on emulators: retry a passing hiccup,
         // and name the error (runAsync swallows it).
@@ -1172,6 +1288,15 @@ void main() {
           },
         );
       }
+    }
+
+    // Decode health: a file this device can't decode in time gives way to the next source.
+    final failover = manifest?['failover'] as Map<String, dynamic>?;
+    if (_clipBase.isNotEmpty && !_onlyScreens && failover != null) {
+      await _step(
+        'player.slow-decode-switch',
+        (tx) => _slowDecodeSwitch(t, app, failover),
+      );
     }
 
     FlutterError.onError = previousOnError;
