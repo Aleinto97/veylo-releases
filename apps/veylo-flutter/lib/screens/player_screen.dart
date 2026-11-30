@@ -1234,6 +1234,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       final struggling = _decodeHealth.sample(
         dropped: dropped,
         positionSeconds: position.inMilliseconds / 1000,
+        wallSeconds: _sourceClock.elapsedMilliseconds / 1000,
         fps: _decodeFps ?? 0,
       );
       if (!struggling) return;

@@ -1,62 +1,82 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:veylo_flutter/player/decode_health.dart';
 
+/// Readings every 4 s of wall time; [speed] film seconds per wall second, [dropsPer4s] each.
+List<bool> run(
+  DecodeHealth h, {
+  required int readings,
+  double speed = 1,
+  int Function(int i)? dropsPer4s,
+  double fps = 24,
+}) {
+  var drops = 0;
+  final out = <bool>[];
+  for (var i = 0; i < readings; i++) {
+    final wall = i * 4.0;
+    out.add(
+      h.sample(
+        dropped: drops,
+        positionSeconds: wall * speed,
+        wallSeconds: wall,
+        fps: fps,
+      ),
+    );
+    drops += dropsPer4s?.call(i) ?? 1;
+  }
+  return out;
+}
+
 void main() {
   test('smooth playback never struggles', () {
-    final h = DecodeHealth();
-    for (var t = 0; t <= 120; t += 4) {
-      expect(
-        h.sample(dropped: t ~/ 4, positionSeconds: t.toDouble(), fps: 24),
-        isFalse,
-      );
-    }
+    expect(run(DecodeHealth(), readings: 40), everyElement(isFalse));
   });
 
   test('two heavy windows in a row struggle', () {
-    final h = DecodeHealth();
-    var drops = 0;
-    final results = <bool>[];
-    for (var t = 0; t <= 24; t += 4) {
-      results.add(
-        h.sample(dropped: drops, positionSeconds: t.toDouble(), fps: 24),
-      );
-      drops += 50; // 50 of 96 frames every 4 s
-    }
-    expect(results.last, isTrue);
-    expect(results.take(3), everyElement(isFalse));
+    final r = run(DecodeHealth(), readings: 7, dropsPer4s: (_) => 50);
+    expect(r.take(4), everyElement(isFalse));
+    expect(r.last, isTrue);
   });
 
   test('one heavy window alone does not', () {
-    final h = DecodeHealth();
-    var drops = 0;
-    for (var t = 0; t <= 48; t += 4) {
-      final heavy = t >= 8 && t < 16;
-      expect(
-        h.sample(dropped: drops, positionSeconds: t.toDouble(), fps: 24),
-        isFalse,
-      );
-      drops += heavy ? 80 : 1;
-    }
+    final r = run(
+      DecodeHealth(),
+      readings: 14,
+      dropsPer4s: (i) => i >= 2 && i < 4 ? 80 : 1,
+    );
+    expect(r, everyElement(isFalse));
+  });
+
+  test('a film crawling at a fifth of real time struggles', () {
+    final r = run(DecodeHealth(), readings: 7, speed: 0.2);
+    expect(r.last, isTrue);
+  });
+
+  test('a film at 80% speed (a brief hiccup) does not', () {
+    expect(
+      run(DecodeHealth(), readings: 20, speed: 0.8),
+      everyElement(isFalse),
+    );
   });
 
   test('a seek or a counter reset starts over', () {
     final h = DecodeHealth();
-    expect(h.sample(dropped: 0, positionSeconds: 0, fps: 24), isFalse);
-    expect(h.sample(dropped: 400, positionSeconds: 8, fps: 24), isFalse);
+    double t = 0;
+    bool s(int d, double p) =>
+        h.sample(dropped: d, positionSeconds: p, wallSeconds: t += 4, fps: 24);
+    expect(s(0, 0), isFalse);
+    expect(s(400, 4), isFalse);
     // Seek far ahead: no verdict from the jump.
-    expect(h.sample(dropped: 800, positionSeconds: 600, fps: 24), isFalse);
+    expect(s(800, 600), isFalse);
     // New source: counters back at zero.
-    expect(h.sample(dropped: 0, positionSeconds: 604, fps: 24), isFalse);
-    expect(h.sample(dropped: 2, positionSeconds: 612, fps: 24), isFalse);
+    expect(s(0, 604), isFalse);
+    expect(s(2, 608), isFalse);
+    expect(s(3, 612), isFalse);
   });
 
   test('an unknown frame rate gives no verdict', () {
-    final h = DecodeHealth();
-    expect(h.sample(dropped: 0, positionSeconds: 0, fps: 0), isFalse);
-    expect(h.sample(dropped: 1000, positionSeconds: 10, fps: 0), isFalse);
     expect(
-      h.sample(dropped: 5000, positionSeconds: 20, fps: double.nan),
-      isFalse,
+      run(DecodeHealth(), readings: 10, fps: 0, dropsPer4s: (_) => 500),
+      everyElement(isFalse),
     );
   });
 }
