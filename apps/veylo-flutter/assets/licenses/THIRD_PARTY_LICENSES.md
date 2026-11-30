@@ -6,38 +6,37 @@ Every release file carries the full licence texts in a `licenses/` folder (on An
 `assets/licenses/` inside the APK); they are also shown in the app's licence page. The source is
 `apps/veylo-flutter/assets/licenses/` (its `INDEX.txt` lists the files).
 
-## Video playback: libmpv and FFmpeg (LGPL)
+## Video playback: libmpv and FFmpeg
 
-Veylo plays video through [media_kit](https://github.com/media-kit/media-kit) and the prebuilt
-libmpv/FFmpeg libraries of its `media_kit_libs_*_video` packages (versions pinned by
-`apps/veylo-flutter/pubspec.lock`). We checked the exact archives the build downloads (their
-embedded build configuration): **all of them are built without GPL parts**, mpv with
-`-Dgpl=false` (LGPL-2.1-or-later) and FFmpeg 6.0 with `--disable-gpl --disable-nonfree
---enable-version3` (LGPL-3.0-or-later). No GPL code is shipped, so Veylo's releases stay under
-Veylo's MIT licence with these LGPL libraries beside it.
+Veylo plays video through [media_kit](https://github.com/media-kit/media-kit) with libmpv and
+FFmpeg. Each platform ships the newest upstream build, as separate shared libraries:
 
-| Platform | Component | Version / tag | Pinned by | Licence | Source |
-|---|---|---|---|---|---|
-| Android (arm64, armv7) | libmpv + FFmpeg (`libmpv.so`), media_kit `libmediakitandroidhelper.so` | libmpv-android-video-build **v1.1.7**, flavour `default` (`default-<abi>.jar`, MD5 `83df25b6…` arm64 / `22e21526…` armv7); mpv `78d43740f5` (v0.36.0+549), FFmpeg n6.0 | media_kit_libs_android_video 1.3.8 | LGPL-3.0-or-later (FFmpeg), LGPL-2.1-or-later (mpv); helper MIT | https://github.com/media-kit/libmpv-android-video-build/tree/v1.1.7 |
-| Windows x64 | libmpv + FFmpeg (`libmpv-2.dll`) | libmpv-win32-video-build **2023-09-24** (`mpv-dev-x86_64-20230924-git-652a1dd.7z`, MD5 `a832ef24b3a6ff97cd2560b5b9d04cd8`); mpv `652a1dd907`, FFmpeg n6.0 | media_kit_libs_windows_video 1.0.11 | LGPL-3.0-or-later / LGPL-2.1-or-later | https://github.com/media-kit/libmpv-win32-video-build/releases/tag/2023-09-24 |
-| Windows x64 | ANGLE (`libEGL.dll`, `libGLESv2.dll`), SwiftShader (`vk_swiftshader.dll`), Vulkan loader (`vulkan-1.dll`), zlib (`zlib.dll`), `d3dcompiler_47.dll` | flutter-windows-ANGLE-OpenGL-ES **v1.0.1** (`ANGLE.7z`, MD5 `e866f13e8d552348058afaafe869b1ed`) | media_kit_libs_windows_video 1.0.11 | BSD-3-Clause (ANGLE), Apache-2.0 (SwiftShader, Vulkan loader), zlib, Microsoft redistributable (d3dcompiler) | https://github.com/alexmercerind/flutter-windows-ANGLE-OpenGL-ES/releases/tag/v1.0.1 |
-| macOS arm64 | libmpv + FFmpeg + libass, FreeType, FriBidi, HarfBuzz, dav1d, Mbed TLS, libpng, uchardet, libxml2 (frameworks) | libmpv-darwin-build **v0.6.0** (`libmpv-xcframeworks_v0.6.0_macos-universal-video-default.tar.gz`, SHA-256 `84d2ad98e046e82c6dc34d8547d76c2afeaee89c0f53032773be8985c95536d6`); mpv 0.36.0, FFmpeg 6.0 | media_kit_libs_macos_video 1.1.4 | LGPL-3.0-or-later / LGPL-2.1-or-later; others permissive | https://github.com/media-kit/libmpv-darwin-build/releases/tag/v0.6.0 |
-| Linux | none: the system's libmpv (`libmpv2` / `mpv-libs`) | your distribution's | — | — | — |
+| Platform | Component | Version | Licence | Source |
+|---|---|---|---|---|
+| Android (arm64, armv7) | libmpv, FFmpeg (`libav*.so`, `libsw*.so`) and the libraries built into them (`lib/<abi>/` in the APK) | mpv-android release **2026-09-17**: mpv `0b7ed670f7`, FFmpeg `094a2f8a2a`, libplacebo `3330a515d6` | **GPL**: mpv GPL-2.0-or-later, FFmpeg `--enable-gpl --enable-version3` (GPL-3.0-or-later) | https://github.com/mpv-android/mpv-android |
+| Android | media_kit `libmediakitandroidhelper.so` | libmpv-android-video-build v1.1.7 | MIT | https://github.com/media-kit/libmpv-android-video-build/tree/v1.1.7 |
+| Windows x64 | libmpv + FFmpeg (`libmpv-2.dll`) | mpv **v0.42.0** official release (`libmpv-v0.42.0-x86_64-w64-mingw32-lgpl.zip`): FFmpeg `baa68e68b3`, libplacebo v7.387.0, built in BtbN/FFmpeg-Builds' win64-lgpl image | LGPL: mpv `-Dgpl=false` (LGPL-2.1-or-later), FFmpeg LGPL-3.0-or-later | https://github.com/mpv-player/mpv/releases/tag/v0.42.0 |
+| Windows x64 | ANGLE (`libEGL.dll`, `libGLESv2.dll`), SwiftShader (`vk_swiftshader.dll`), Vulkan loader (`vulkan-1.dll`), zlib (`zlib.dll`), `d3dcompiler_47.dll` | flutter-windows-ANGLE-OpenGL-ES **v1.0.1** (media_kit_libs_windows_video 1.0.11) | BSD-3-Clause (ANGLE), Apache-2.0 (SwiftShader, Vulkan loader), zlib, Microsoft redistributable (d3dcompiler) | https://github.com/alexmercerind/flutter-windows-ANGLE-OpenGL-ES/releases/tag/v1.0.1 |
+| macOS arm64 | libmpv, FFmpeg and every library they load (`Veylo.app/Contents/Frameworks`) | Homebrew's `mpv` bottle, as current on the build machine | **GPL** builds, as each formula states; each formula's licence files and recipe (`.rb`, with its source URL and SHA-256) are in `Veylo.app/Contents/Resources/licenses/homebrew` | https://formulae.brew.sh/formula/mpv |
+| Linux | none: the system's libmpv (`libmpv2` / `mpv-libs`) | your distribution's | — | — |
 
-`licenses/NATIVE-LIBRARIES.txt` lists every library built into each of these, with its licence
-text, and the LGPL texts are in `COPYING.LGPLv3` (with `COPYING.GPLv3`, which it extends) and
-`COPYING.LGPLv2.1`.
+Veylo's own code is MIT. Combined with the GPL builds, the Android and macOS releases are
+distributed under the GPL version 3, whose terms Veylo's MIT licence permits; the Windows release
+stays MIT with LGPL libraries beside it. `licenses/NATIVE-LIBRARIES.txt` lists every library built
+into each of these, with its licence text; the full texts are `COPYING.GPLv3`, `COPYING.LGPLv3`
+(which builds on `COPYING.GPLv3`) and `COPYING.LGPLv2.1`.
 
-**Replacing the libraries (LGPL).** You may replace libmpv/FFmpeg with your own build of the same
-or modified source and Veylo will use it: they are separate shared libraries
-(`lib/<abi>/libmpv.so` in the APK, which you then re-sign; `libmpv-2.dll` next to
-`veylo-dx.exe`; the frameworks in `Veylo.app/Contents/Frameworks`). Veylo places no technical or
-licence restriction on doing so.
+**Replacing the libraries.** You may replace libmpv/FFmpeg with your own build of the same or
+modified source and Veylo will use it: they are separate shared libraries (`lib/<abi>/libmpv.so`
+and the FFmpeg libraries in the APK, which you then re-sign; `libmpv-2.dll` next to
+`veylo-dx.exe`; `libmpv.2.dylib` and its libraries in `Veylo.app/Contents/Frameworks`). Veylo
+places no technical or licence restriction on doing so.
 
 **Corresponding source.** Every release has a `veylo-<version>-third-party-sources.tar.gz` asset
-with the exact upstream source of mpv, FFmpeg and the LGPL libraries built into them (FriBidi,
-uchardet), plus media_kit's build scripts that produced the prebuilt libraries, each checked
-against the SHA-256 in `tools/licenses/third-party-sources.txt`. We will also provide the same
+with the exact source of mpv, FFmpeg, libplacebo and the libraries built into them, plus the build
+scripts that produced them (mpv-android's, BtbN/FFmpeg-Builds'), each checked against the SHA-256
+in `tools/licenses/third-party-sources.txt` (see `tools/licenses/SOURCES.md`); for macOS, the
+Homebrew recipes name each source and its SHA-256. We will also provide the same
 source on request, for at least three years after the release that shipped it: open an issue at
 https://github.com/Aleinto97/veylo-releases/issues.
 
@@ -46,7 +45,7 @@ https://github.com/Aleinto97/veylo-releases/issues.
 | Component | Version | Licence | Where | Source |
 |---|---|---|---|---|
 | Flutter engine and framework, every Dart package | Flutter 3.50.1; packages in `pubspec.lock` | BSD-3-Clause and others | the app | Flutter writes all their notices to `flutter_assets/NOTICES.Z`, shown in the in-app licence page |
-| media_kit, media_kit_video (vendored with Veylo's changes, `apps/veylo-flutter/third_party/media_kit_video/VEYLO-CHANGES.md`) | 1.2.6 / 1.3.1 | MIT | the app | https://github.com/media-kit/media-kit |
+| media_kit, media_kit_video (vendored with Veylo's changes, `apps/veylo-flutter/third_party/media_kit_video/VEYLO-CHANGES.md`) | 1.2.6 / 2.0.1 | MIT | the app | https://github.com/media-kit/media-kit |
 | Veylo's Rust backend dependencies (`libveylo_bridge`) | `apps/veylo-flutter/rust/Cargo.lock` | MIT, Apache-2.0, ISC, BSD-3-Clause, Unicode-3.0, CDLA-Permissive-2.0 | the app | `licenses/THIRD_PARTY_RUST.html` (generated by `tools/licenses/rust-notices.sh` with cargo-about) |
 | ONNX Runtime | 1.22.0 | MIT (its `ThirdPartyNotices.txt` travels beside it) | `picks-ai/runtime/` | https://github.com/microsoft/onnxruntime |
 | bge-small-en-v1.5 (INT8 ONNX export) | revision `ea104dacec62c0de699686887e3f920caeb4f3e3` | MIT (BAAI) | `picks-ai/` | https://huggingface.co/Xenova/bge-small-en-v1.5 |
