@@ -422,6 +422,7 @@ Future<Map<String, Object?>> _slowDecodeSwitch(
   final lightWidth = (f['light_width'] as num).toInt();
   final seconds = (f['seconds'] as num).toInt();
   PlayerScreen.debugFailovers.clear();
+  PlayerScreen.debugDecodeLog.clear();
   app.startPlaySession(
     PlaySession(
       title: 'Slow decode',
@@ -469,6 +470,7 @@ Future<Map<String, Object?>> _slowDecodeSwitch(
     m['heavy_dropped'] = drops;
     m['switched'] = switched();
     m['failovers'] = List<String>.of(PlayerScreen.debugFailovers);
+    m['decode_log'] = List<String>.of(PlayerScreen.debugDecodeLog);
     if (switched()) {
       await _until(
         t,

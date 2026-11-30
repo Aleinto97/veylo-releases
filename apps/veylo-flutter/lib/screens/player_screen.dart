@@ -63,6 +63,15 @@ class PlayerScreen extends StatefulWidget {
   @visibleForTesting
   static final List<String> debugFailovers = <String>[];
 
+  /// The last decode-health readings (inputs and skips), for runtime tests.
+  @visibleForTesting
+  static final List<String> debugDecodeLog = <String>[];
+
+  static void _decodeNote(String line) {
+    debugDecodeLog.add(line);
+    if (debugDecodeLog.length > 24) debugDecodeLog.removeAt(0);
+  }
+
   @override
   State<PlayerScreen> createState() => _PlayerScreenState();
 }
@@ -1210,6 +1219,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
         _inPip ||
         _speed != 1.0 ||
         WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      PlayerScreen._decodeNote(
+        'skip native=${platform is NativePlayer} playing=${_player.state.playing} '
+        'buffering=${_player.state.buffering} pip=$_inPip speed=$_speed '
+        'life=${WidgetsBinding.instance.lifecycleState?.name}',
+      );
       _decodeHealth.reset();
       return;
     }
@@ -1235,6 +1249,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
         if (fps != null && fps.isFinite && fps > 0) _decodeFps = fps;
       }
       if (!current()) return;
+      PlayerScreen._decodeNote(
+        'read dropped=$dropped pos=${(position.inMilliseconds / 1000).toStringAsFixed(1)} '
+        'wall=${(_sourceClock.elapsedMilliseconds / 1000).toStringAsFixed(1)} fps=$_decodeFps',
+      );
       final struggling = _decodeHealth.sample(
         dropped: dropped,
         positionSeconds: position.inMilliseconds / 1000,
@@ -1248,8 +1266,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
       } else {
         _say('This device is dropping frames on this file');
       }
-    } catch (_) {
+    } catch (e) {
       // Not every output reports frame drops.
+      PlayerScreen._decodeNote('error $e');
     } finally {
       if (generation == _sourceGeneration) _checkingDecode = false;
     }
