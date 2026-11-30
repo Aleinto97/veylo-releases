@@ -145,23 +145,29 @@ pub async fn online_subtitles(kind: &str, video_id: &str, filename: Option<&str>
     } else {
         json!({"op":"subtitles","type":kind,"id":video_id,"extra":extra})
     };
-    let v = exec(req).await?;
-    let raw_list = v["subtitles"].as_array().cloned().unwrap_or_default();
-    let preferred = preferred_subtitle_language(kind, video_id);
-    let mut parsed = rank_subtitles_for(raw_list.iter().filter_map(subtitle_of).collect(), preferred.as_deref(), filename);
-    let want_lang = preferred.as_deref().unwrap_or("English");
-    let usable_in_lang = parsed.iter().filter(|s| same_language(&s.language, want_lang)).count();
-    if usable_in_lang < 3 && valid_imdb(video_id.split(':').next().unwrap_or("")) {
-        if let Ok(os_list) = opensubtitles(kind, video_id).await {
-            parsed.extend(os_list.iter().filter_map(subtitle_of));
-            parsed = rank_subtitles_for(parsed, preferred.as_deref(), filename);
-        } else if parsed.is_empty() {
-            anyhow::bail!("Subtitle providers could not be reached");
+    // OpenSubtitles is always asked too, alongside the add-ons: they usually carry only a few
+    // languages, and a viewer searching the list for another one must be able to find it.
+    let imdb = valid_imdb(video_id.split(':').next().unwrap_or(""));
+    let (v, os_list) = tokio::join!(exec(req), async {
+        if imdb { opensubtitles(kind, video_id).await.ok() } else { None }
+    });
+    let addons = v.ok();
+    let mut list: Vec<OnlineSubtitle> = addons.as_ref()
+        .and_then(|v| v["subtitles"].as_array())
+        .map(|raw| raw.iter().filter_map(subtitle_of).collect())
+        .unwrap_or_default();
+    // The same file can come from both (an installed OpenSubtitles add-on): keep it once.
+    for sub in os_list.iter().flatten().filter_map(subtitle_of) {
+        if !list.iter().any(|s| s.url == sub.url || (s.id == sub.id && s.code == sub.code)) {
+            list.push(sub);
         }
     }
-    if parsed.is_empty() && v["errors"].as_array().is_some_and(|e| !e.is_empty()) {
+    let reached = addons.as_ref().is_some_and(|v| v["errors"].as_array().is_none_or(|e| e.is_empty())) || os_list.is_some();
+    if list.is_empty() && !reached {
         anyhow::bail!("Subtitle providers could not be reached");
     }
+    let preferred = preferred_subtitle_language(kind, video_id);
+    let parsed = rank_subtitles_for(list, preferred.as_deref(), filename);
     Ok(parsed)
 }
 

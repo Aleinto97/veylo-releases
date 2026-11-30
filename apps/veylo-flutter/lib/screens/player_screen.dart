@@ -15,6 +15,7 @@ import '../platform/media_session.dart';
 import '../player/mpv_profile.dart';
 import '../player/native_video.dart';
 import '../player/partial_file.dart';
+import '../player/subtitle_languages.dart';
 import '../state/app_state.dart';
 import '../theme/veylo_theme.dart';
 import '../widgets/finding_runner.dart';
@@ -3913,13 +3914,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
     };
   }
 
-  static bool _subtitleMatches(Map<String, dynamic> sub, String query) {
-    if (query.isEmpty) return true;
-    final language = sub['language']?.toString().toLowerCase() ?? '';
-    return sub['code']?.toString().toLowerCase() == query ||
-        language.startsWith(query) ||
-        language.split(RegExp(r'[ (),]')).any((word) => word.startsWith(query));
-  }
+  static bool _subtitleMatches(Map<String, dynamic> sub, String query) =>
+      subtitleLanguageMatches(
+        language: sub['language']?.toString() ?? '',
+        code: sub['code']?.toString() ?? '',
+        query: query,
+      );
 
   Widget _buildOnlineSubtitles() {
     return Column(
@@ -3966,12 +3966,58 @@ class _PlayerScreenState extends State<PlayerScreen> {
             child: Text('Searching online subtitles…', style: VeyloText.credit),
           )
         else ...[
+          // Every language the providers returned, most subtitles first: one tap filters to it
+          // (the list below shows the first 60, which the preferred language usually fills).
+          ValueListenableBuilder<TextEditingValue>(
+            valueListenable: _subSearch,
+            builder: (_, value, _) {
+              final counts = <String, int>{};
+              for (final sub in _onlineSubs) {
+                final language = sub['language']?.toString().trim() ?? '';
+                if (language.isNotEmpty) {
+                  counts[language] = (counts[language] ?? 0) + 1;
+                }
+              }
+              if (counts.length < 2) return const SizedBox.shrink();
+              final languages = counts.keys.toList()
+                ..sort((a, b) {
+                  final byCount = counts[b]!.compareTo(counts[a]!);
+                  return byCount != 0 ? byCount : a.compareTo(b);
+                });
+              final query = value.text.trim().toLowerCase();
+              return Padding(
+                padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final language in languages)
+                      VeyloPill(
+                        label: '$language · ${counts[language]}',
+                        small: true,
+                        active: query == language.toLowerCase(),
+                        onTap: () {
+                          final selected = query == language.toLowerCase();
+                          _subSearch.text = selected ? '' : language;
+                        },
+                      ),
+                  ],
+                ),
+              );
+            },
+          ),
           ValueListenableBuilder<TextEditingValue>(
             valueListenable: _subSearch,
             builder: (_, value, _) {
               final query = value.text.trim().toLowerCase();
+              // A chip names a language exactly: "Portuguese" then leaves out "Portuguese (Brazil)".
+              bool named(Map<String, dynamic> sub) =>
+                  sub['language']?.toString().trim().toLowerCase() == query;
+              final exact = query.isNotEmpty && _onlineSubs.any(named);
               final matches = _onlineSubs
-                  .where((sub) => _subtitleMatches(sub, query))
+                  .where(
+                    (sub) => exact ? named(sub) : _subtitleMatches(sub, query),
+                  )
                   .take(60)
                   .toList();
               if (matches.isEmpty) {
@@ -3980,7 +4026,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   child: Text(
                     query.isEmpty
                         ? 'No online subtitles available'
-                        : 'No matching subtitles',
+                        : 'No subtitles in that language for this video',
                     style: VeyloText.credit,
                   ),
                 );
