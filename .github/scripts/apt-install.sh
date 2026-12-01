@@ -9,6 +9,9 @@ for attempt in 1 2 3; do
   mirror=${mirrors[$((attempt - 1))]}
   if [[ -n $mirror ]]; then
     echo "::warning::apt attempt $((attempt - 1)) stalled or failed; retrying from $mirror"
+    # GitHub's images point apt at a mirror list (mirror+file:/etc/apt/apt-mirrors.txt); other
+    # images name the mirror in the sources themselves.
+    if [[ -f /etc/apt/apt-mirrors.txt ]]; then echo "$mirror/" | sudo tee /etc/apt/apt-mirrors.txt >/dev/null; fi
     sudo sed -i -E "s#https?://[A-Za-z0-9.-]*ubuntu\.com/ubuntu/?#$mirror/#g; s#https?://mirrors\.edge\.kernel\.org/ubuntu/?#$mirror/#g" \
       /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list 2>/dev/null || true
     sudo dpkg --configure -a || true
