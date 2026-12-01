@@ -137,6 +137,17 @@ class _PicksScreenState extends State<PicksScreen> {
     }
   }
 
+  /// A Picks action that failed: the backend drops its session after an internal error, so
+  /// start a fresh one; anything else is said once instead of the tap silently doing nothing.
+  void _actionFailed(Object error) {
+    if (error.toString().contains('no picks session')) {
+      unawaited(_load());
+      return;
+    }
+    AppStateScope.read(context)
+        .showToast("Picks couldn't update. Try again.", isError: true);
+  }
+
   Future<void> _choose(bool left) async {
     if (_busy || _data == null) return;
     setState(() {
@@ -150,12 +161,13 @@ class _PicksScreenState extends State<PicksScreen> {
     try {
       final res = await bridge.picksChoose(left: left);
       if (mounted) _applyData(res);
-    } catch (_) {
+    } catch (e) {
       if (mounted) {
         setState(() {
           _busy = false;
           _keepingSide = null;
         });
+        _actionFailed(e);
       }
     }
   }
@@ -170,8 +182,11 @@ class _PicksScreenState extends State<PicksScreen> {
       final res = await AppStateScope.read(context).bridge
           .picksSkip(neither: neither);
       if (mounted) _applyData(res);
-    } catch (_) {
-      if (mounted) setState(() => _busy = false);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _busy = false);
+        _actionFailed(e);
+      }
     }
   }
 
@@ -186,8 +201,11 @@ class _PicksScreenState extends State<PicksScreen> {
       final res = await AppStateScope.read(context).bridge
           .picksMood(label: label, phrase: phrase, clear: clear);
       if (mounted) _applyData(res);
-    } catch (_) {
-      if (mounted) setState(() => _busy = false);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _busy = false);
+        _actionFailed(e);
+      }
     }
   }
 
@@ -248,8 +266,11 @@ class _PicksScreenState extends State<PicksScreen> {
         savedOnly: nextSaved,
       );
       if (mounted) _applyData(res);
-    } catch (_) {
-      if (mounted) setState(() => _busy = false);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _busy = false);
+        _actionFailed(e);
+      }
     }
   }
 
@@ -296,8 +317,11 @@ class _PicksScreenState extends State<PicksScreen> {
     try {
       final res = await AppStateScope.read(context).bridge.picksNewNight();
       if (mounted) _applyData(res);
-    } catch (_) {
-      if (mounted) setState(() => _busy = false);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _busy = false);
+        _actionFailed(e);
+      }
     }
   }
 

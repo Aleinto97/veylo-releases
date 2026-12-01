@@ -24,10 +24,29 @@ function(fetch_and_extract url sha256 archive destination)
     endif()
   endif()
   if(NOT EXISTS "${archive}")
-    file(DOWNLOAD "${url}" "${archive}.part"
-      EXPECTED_HASH "SHA256=${sha256}" TLS_VERIFY ON
-      TIMEOUT 300 INACTIVITY_TIMEOUT 60 SHOW_PROGRESS)
-    file(RENAME "${archive}.part" "${archive}")
+    set(delay 2)
+    foreach(attempt RANGE 1 5)
+      # EXPECTED_HASH makes transfer failures fatal even with STATUS.
+      file(DOWNLOAD "${url}" "${archive}.part"
+        STATUS status TLS_VERIFY ON TIMEOUT 300 INACTIVITY_TIMEOUT 60 SHOW_PROGRESS)
+      list(GET status 0 status_code)
+      if(status_code EQUAL 0)
+        file(SHA256 "${archive}.part" downloaded_hash)
+        if(downloaded_hash STREQUAL sha256)
+          file(RENAME "${archive}.part" "${archive}")
+          break()
+        endif()
+        set(status "SHA-256 verification failed")
+      endif()
+
+      file(REMOVE "${archive}.part")
+      message(WARNING "Download attempt ${attempt}/5 failed for ${url}: ${status}")
+      if(attempt EQUAL 5)
+        message(FATAL_ERROR "Download failed for ${url} after ${attempt} attempts")
+      endif()
+      execute_process(COMMAND "${CMAKE_COMMAND}" -E sleep ${delay})
+      math(EXPR delay "${delay} * 2")
+    endforeach()
   endif()
 
   if(NOT EXISTS "${destination}/${sha256}.stamp")

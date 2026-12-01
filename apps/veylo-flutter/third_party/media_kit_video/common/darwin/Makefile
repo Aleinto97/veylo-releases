@@ -12,7 +12,7 @@ TAR_WILDCARDS_FLAG := $(shell ${TAR} --version 2>&1 | grep -q 'GNU' && echo "--w
 .cache/headers/mpv-${MPV_HEADERS_VERSION}.tar.gz:
 	mkdir -p .cache/headers
 	rm -f .cache/headers/*.tmp .cache/headers/*.tar.gz
-	curl -L \
+	curl -L --fail --retry 5 --retry-delay 2 --retry-all-errors --connect-timeout 30 \
 		https://github.com/mpv-player/mpv/archive/refs/tags/${MPV_HEADERS_VERSION}.tar.gz \
 		-o .cache/headers/mpv.tar.gz.tmp
 	shasum -a 256 -c <<< '${MPV_HEADERS_SHA256SUM}  .cache/headers/mpv.tar.gz.tmp'

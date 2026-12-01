@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io' show Platform;
 import 'dart:ui' show PlatformDispatcher;
 
+import 'package:flutter/foundation.dart' show kReleaseMode;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
@@ -70,6 +71,11 @@ void _installErrorReporting() {
     unawaited(bridge.reportError('dart:uncaught', error, stack, fatal: true));
     return true;
   };
+  // A part of a screen that fails to build is already reported above; in release it leaves a
+  // quiet gap instead of Flutter's flat grey slab over the dark UI. Debug keeps the red details.
+  if (kReleaseMode) {
+    ErrorWidget.builder = (_) => const SizedBox.shrink();
+  }
 }
 
 class VeyloApp extends StatefulWidget {
@@ -485,10 +491,17 @@ class _VeyloShell extends StatelessWidget {
                                 right: 0,
                                 child: VeyloTopBar(),
                               ),
-                              if (!inPip &&
-                                  app.toastMessage != null &&
-                                  updateVisible)
-                                _buildToast(context, app),
+                              if (!inPip && updateVisible)
+                                ValueListenableBuilder<ToastState?>(
+                                  valueListenable: app.toastNotifier,
+                                  builder: (context, toast, _) => toast == null
+                                      ? const Positioned(
+                                          left: 0,
+                                          top: 0,
+                                          child: SizedBox.shrink(),
+                                        )
+                                      : _buildToast(context, app, toast),
+                                ),
                             ],
                           ),
                         ),
@@ -556,15 +569,20 @@ class _VeyloShell extends StatelessWidget {
                   ),
                 ),
               ),
-            if (!inPip && app.toastMessage != null && !updateVisible)
-              _buildToast(context, app),
+            if (!inPip && !updateVisible)
+              ValueListenableBuilder<ToastState?>(
+                valueListenable: app.toastNotifier,
+                builder: (context, toast, _) => toast == null
+                    ? const Positioned(left: 0, top: 0, child: SizedBox.shrink())
+                    : _buildToast(context, app, toast),
+              ),
           ],
         ),
       ),
     );
   }
 
-  Widget _buildToast(BuildContext context, AppState app) {
+  Widget _buildToast(BuildContext context, AppState app, ToastState toast) {
     final insets = MediaQuery.viewPaddingOf(context);
     return Positioned(
       left: 16 + insets.left,
@@ -580,15 +598,15 @@ class _VeyloShell extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               children: [
                 VeyloIcon(
-                  app.toastIsError ? 'Alert' : 'Sparkles',
+                  toast.isError ? 'Alert' : 'Sparkles',
                   size: 19,
-                  color: app.toastIsError ? VeyloColors.amber : app.lampColor,
-                  filled: !app.toastIsError,
+                  color: toast.isError ? VeyloColors.amber : app.lampColor,
+                  filled: !toast.isError,
                 ),
                 const SizedBox(width: 12),
                 Flexible(
                   child: Text(
-                    app.toastMessage!,
+                    toast.message,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: VeyloText.ui(15, weight: 600),

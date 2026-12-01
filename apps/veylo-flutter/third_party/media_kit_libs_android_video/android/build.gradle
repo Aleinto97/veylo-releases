@@ -74,24 +74,46 @@ File downloadVerified(String url, File cached, String expected) {
     if (cached.isFile() && sha256(cached) == expected) return cached
 
     cached.parentFile.mkdirs()
-    def temp = File.createTempFile(cached.name, '.part', cached.parentFile)
-    try {
-        logger.lifecycle("Downloading ${url}")
-        def connection = new URL(url).openConnection()
-        connection.connectTimeout = 30000
-        connection.readTimeout = 120000
-        connection.inputStream.withCloseable { input ->
-            temp.withOutputStream { output -> output << input }
+    final int maxAttempts = 5
+    long delayMs = 2000
+    String failure = null
+    for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+        File temp = null
+        HttpURLConnection connection = null
+        try {
+            temp = File.createTempFile(cached.name, '.part', cached.parentFile)
+            logger.lifecycle("Downloading ${url}")
+            connection = (HttpURLConnection) new URL(url).openConnection()
+            connection.connectTimeout = 30000
+            connection.readTimeout = 120000
+            int status = connection.responseCode
+            if (status < 200 || status >= 300) {
+                throw new IOException("HTTP status ${status}")
+            }
+            connection.inputStream.withCloseable { input ->
+                temp.withOutputStream { output -> output << input }
+            }
+            if (sha256(temp) != expected) {
+                throw new IOException('SHA-256 verification failed')
+            }
+            java.nio.file.Files.move(temp.toPath(), cached.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            return cached
+        } catch (IOException e) {
+            // HTTP exceptions can embed a signed redirect URL in their message.
+            failure = (e.message ?: e.class.simpleName).replaceAll(/(?i)https?:\/\/\S+/, '[redacted URL]')
+        } finally {
+            connection?.disconnect()
+            temp?.delete()
         }
-        if (sha256(temp) != expected) {
-            throw new GradleException("SHA-256 verification failed for ${url}")
+
+        if (attempt < maxAttempts) {
+            logger.warn("Download attempt ${attempt}/${maxAttempts} failed for ${url}: ${failure}; retrying in ${delayMs / 1000}s")
+            Thread.sleep(delayMs)
+            delayMs *= 2
         }
-        java.nio.file.Files.move(temp.toPath(), cached.toPath(),
-            java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-        return cached
-    } finally {
-        temp.delete()
     }
+    throw new GradleException("Download failed for ${url} after ${maxAttempts} attempts: ${failure}")
 }
 
 def outputDir = layout.buildDirectory.dir('mpv/jni')

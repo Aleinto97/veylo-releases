@@ -25,8 +25,16 @@ extension VeyloTabExt on VeyloTab {
   };
 }
 
+@immutable
+class ToastState {
+  const ToastState(this.message, {required this.isError});
+
+  final String message;
+  final bool isError;
+}
+
 class AppState extends ChangeNotifier {
-  final VeyloBridge bridge = VeyloBridge.instance;
+  late final VeyloBridge bridge = VeyloBridge.instance;
 
   bool isTv = AppChannel.knownTv ?? false;
   bool initialized = false;
@@ -98,8 +106,11 @@ class AppState extends ChangeNotifier {
   Future<void> Function()? onBeforeClosePlayer;
   VoidCallback? onPlayerBack;
   VoidCallback? onTheatreBack;
-  String? toastMessage;
-  bool toastIsError = false;
+  final ValueNotifier<ToastState?> toastNotifier = ValueNotifier<ToastState?>(
+    null,
+  );
+  String? get toastMessage => toastNotifier.value?.message;
+  bool get toastIsError => toastNotifier.value?.isError ?? false;
   Timer? _toastTimer;
   Timer? _syncPollTimer;
   AppLifecycleListener? _syncLifecycle;
@@ -129,6 +140,7 @@ class AppState extends ChangeNotifier {
     _syncPollTimer?.cancel();
     _syncLifecycle?.dispose();
     _toastTimer?.cancel();
+    toastNotifier.dispose();
     _advancePlayTicket();
     super.dispose();
   }
@@ -552,22 +564,23 @@ class AppState extends ChangeNotifier {
     bool isError = false,
     int durationMs = 5000,
   }) {
+    if (_disposed) return;
     _toastTimer?.cancel();
-    toastMessage = message;
-    toastIsError = isError;
-    notifyListeners();
+    final toast = ToastState(message, isError: isError);
     _toastTimer = Timer(Duration(milliseconds: durationMs), () {
-      if (toastMessage == message) {
-        toastMessage = null;
-        notifyListeners();
+      if (identical(toastNotifier.value, toast)) {
+        _toastTimer = null;
+        toastNotifier.value = null;
       }
     });
+    toastNotifier.value = toast;
   }
 
   void dismissToast() {
+    if (_disposed || toastNotifier.value == null) return;
     _toastTimer?.cancel();
-    toastMessage = null;
-    notifyListeners();
+    _toastTimer = null;
+    toastNotifier.value = null;
   }
 
   int _advancePlayTicket() {
@@ -844,6 +857,8 @@ class AppState extends ChangeNotifier {
         showToast(msg, isError: true, durationMs: 7000);
         if (activePlayer == null && openedTitle?.key != media.key) {
           openTitle(media);
+        } else {
+          notifyListeners();
         }
       }
     } catch (e) {
@@ -852,6 +867,7 @@ class AppState extends ChangeNotifier {
       pendingPlayerTitle = null;
       pendingPlayerMedia = null;
       showToast(e.toString(), isError: true, durationMs: 7000);
+      notifyListeners();
     }
   }
 }

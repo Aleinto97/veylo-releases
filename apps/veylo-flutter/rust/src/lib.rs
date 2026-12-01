@@ -145,7 +145,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 type AsyncCallback = extern "C" fn(u64, *mut c_char);
 
@@ -399,6 +399,28 @@ struct PicksSession {
 static PICKS_SESSION: OnceLock<Mutex<Option<PicksSession>>> = OnceLock::new();
 static LINK_OFFER: OnceLock<Mutex<Option<(u64, backend::LinkOffer)>>> = OnceLock::new();
 static LINK_OFFER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn picks_session() -> MutexGuard<'static, Option<PicksSession>> {
+    let mutex = PICKS_SESSION.get_or_init(|| Mutex::new(None));
+    mutex.lock().unwrap_or_else(|poisoned| {
+        let mut guard = poisoned.into_inner();
+        *guard = None;
+        mutex.clear_poison();
+        backend::record_diag_line("picks session reset after an internal error");
+        guard
+    })
+}
+
+fn link_offer() -> MutexGuard<'static, Option<(u64, backend::LinkOffer)>> {
+    let mutex = LINK_OFFER.get_or_init(|| Mutex::new(None));
+    mutex.lock().unwrap_or_else(|poisoned| {
+        let mut guard = poisoned.into_inner();
+        *guard = None;
+        mutex.clear_poison();
+        backend::record_diag_line("link offer reset after an internal error");
+        guard
+    })
+}
 
 async fn account_state_json() -> Value {
     let acc = backend::account();
@@ -1390,8 +1412,7 @@ async fn handle_request(req: Value) -> Result<Value> {
         }
         "account_offer_link" => {
             let seq = {
-                let mut g = LINK_OFFER.get_or_init(|| Mutex::new(None)).lock()
-                    .map_err(|_| anyhow!("Couldn't create a sign-in code. Try again."))?;
+                let mut g = link_offer();
                 if let Some((_, old)) = g.take() {
                     backend::cancel_link_soon(old);
                 }
@@ -1405,15 +1426,14 @@ async fn handle_request(req: Value) -> Result<Value> {
             }
             let check_code = offer.check_code();
             let svg = backend::qr_svg(&offer.code);
-            let superseded = if let Ok(mut g) = LINK_OFFER.get_or_init(|| Mutex::new(None)).lock() {
+            let superseded = {
+                let mut g = link_offer();
                 if LINK_OFFER_SEQ.load(std::sync::atomic::Ordering::Acquire) != seq {
                     true
                 } else {
                     *g = Some((seq, offer.clone()));
                     false
                 }
-            } else {
-                true
             };
             if superseded {
                 backend::cancel_link_soon(offer);
@@ -1423,16 +1443,15 @@ async fn handle_request(req: Value) -> Result<Value> {
         }
         "account_take_link" => {
             let wanted = req["offer_id"].as_u64();
-            let pair = LINK_OFFER.get_or_init(|| Mutex::new(None)).lock()
-                .ok()
-                .and_then(|g| g.clone())
+            let pair = link_offer().clone()
                 .filter(|(id, _)| wanted.is_none_or(|w| w == *id));
             let Some((id, offer)) = pair else {
                 return Ok(json!({ "signed_in": false, "transient": false, "expired": true }));
             };
             match backend::take_link(&offer).await {
                 Ok(Some(_)) => {
-                    if let Ok(mut g) = LINK_OFFER.get_or_init(|| Mutex::new(None)).lock() {
+                    {
+                        let mut g = link_offer();
                         if g.as_ref().is_some_and(|(cur, _)| *cur == id) {
                             *g = None;
                         }
@@ -1449,7 +1468,8 @@ async fn handle_request(req: Value) -> Result<Value> {
         }
         "account_cancel_link" => {
             let wanted = req["offer_id"].as_u64();
-            if let Ok(mut g) = LINK_OFFER.get_or_init(|| Mutex::new(None)).lock() {
+            {
+                let mut g = link_offer();
                 let matches = wanted.is_none() || g.as_ref().is_some_and(|(id, _)| Some(*id) == wanted);
                 if matches {
                     if wanted.is_none() {
@@ -1468,10 +1488,11 @@ async fn handle_request(req: Value) -> Result<Value> {
         "picks_load" => {
             let saved_only = req["saved_only"].as_bool().unwrap_or(false);
             let force = req["force"].as_bool().unwrap_or(false);
-            let already = PICKS_SESSION.get_or_init(|| Mutex::new(None)).lock().ok().and_then(|mut g| {
+            let already = {
+                let mut g = picks_session();
                 if force { *g = None; }
                 g.as_mut().map(|s| { s.saved_only = saved_only; s.ensure_pair(); s.to_json() })
-            });
+            };
             if let Some(j) = already { return Ok(j); }
             let (picks_res, history_res, lib_res, watched) = tokio::join!(
                 backend::picks(),
@@ -1529,15 +1550,12 @@ async fn handle_request(req: Value) -> Result<Value> {
             };
             sess.ensure_pair();
             let out = sess.to_json();
-            if let Ok(mut g) = PICKS_SESSION.get_or_init(|| Mutex::new(None)).lock() {
-                *g = Some(sess);
-            }
+            *picks_session() = Some(sess);
             Ok(out)
         }
         "picks_choose" => {
             let keep_left = req["left"].as_bool().unwrap_or(true);
-            let out = PICKS_SESSION.get_or_init(|| Mutex::new(None)).lock()
-                .map_err(|_| anyhow!("lock"))?
+            let out = picks_session()
                 .as_mut()
                 .ok_or_else(|| anyhow!("no picks session"))
                 .map(|s| {
@@ -1577,8 +1595,7 @@ async fn handle_request(req: Value) -> Result<Value> {
         }
         "picks_skip" => {
             let neither = req["neither"].as_bool().unwrap_or(false);
-            let out = PICKS_SESSION.get_or_init(|| Mutex::new(None)).lock()
-                .map_err(|_| anyhow!("lock"))?
+            let out = picks_session()
                 .as_mut()
                 .ok_or_else(|| anyhow!("no picks session"))
                 .map(|s| {
@@ -1607,8 +1624,7 @@ async fn handle_request(req: Value) -> Result<Value> {
             let from = req.get("from").and_then(Value::as_str).unwrap_or("").to_owned();
             let to = req.get("to").and_then(Value::as_str).unwrap_or("").to_owned();
             let saved_only = req.get("saved_only").and_then(Value::as_bool).unwrap_or(false);
-            let out = PICKS_SESSION.get_or_init(|| Mutex::new(None)).lock()
-                .map_err(|_| anyhow!("lock"))?
+            let out = picks_session()
                 .as_mut()
                 .ok_or_else(|| anyhow!("no picks session"))
                 .map(|s| {
@@ -1633,14 +1649,14 @@ async fn handle_request(req: Value) -> Result<Value> {
             let label = req["label"].as_str().unwrap_or("").to_owned();
             let phrase = req["phrase"].as_str().map(str::to_owned);
             let clear = req["clear"].as_bool().unwrap_or(false);
-            let already_has = PICKS_SESSION.get_or_init(|| Mutex::new(None)).lock()
-                .ok().and_then(|g| g.as_ref().map(|s| s.brain.moods().iter().any(|m| m == &label))).unwrap_or(false);
+            let already_has = picks_session()
+                .as_ref()
+                .is_some_and(|s| s.brain.moods().iter().any(|m| m == &label));
             let vec = if !clear && !already_has && !label.is_empty() {
                 let text = phrase.unwrap_or_else(|| label.clone());
                 picks_ai::embed_query(&text).await.ok()
             } else { None };
-            let out = PICKS_SESSION.get_or_init(|| Mutex::new(None)).lock()
-                .map_err(|_| anyhow!("lock"))?
+            let out = picks_session()
                 .as_mut()
                 .ok_or_else(|| anyhow!("no picks session"))
                 .map(|s| {
@@ -1658,8 +1674,7 @@ async fn handle_request(req: Value) -> Result<Value> {
             Ok(out)
         }
         "picks_new_night" => {
-            let out = PICKS_SESSION.get_or_init(|| Mutex::new(None)).lock()
-                .map_err(|_| anyhow!("lock"))?
+            let out = picks_session()
                 .as_mut()
                 .ok_or_else(|| anyhow!("no picks session"))
                 .map(|s| {
@@ -1682,15 +1697,12 @@ async fn handle_request(req: Value) -> Result<Value> {
         }
         "picks_reset_taste" => {
             brain::reset();
-            if let Ok(mut g) = PICKS_SESSION.get_or_init(|| Mutex::new(None)).lock() {
-                *g = None;
-            }
+            *picks_session() = None;
             Ok(json!({"ok": true}))
         }
         "picks_unstar" => {
             let key = req["key"].as_str().unwrap_or("").to_owned();
-            let out = PICKS_SESSION.get_or_init(|| Mutex::new(None)).lock()
-                .map_err(|_| anyhow!("lock"))?
+            let out = picks_session()
                 .as_mut()
                 .ok_or_else(|| anyhow!("no picks session"))
                 .map(|s| {
@@ -1722,8 +1734,7 @@ async fn handle_request(req: Value) -> Result<Value> {
         }
         "picks_played" => {
             let m = media_from_arg(&req["media"])?;
-            let out = PICKS_SESSION.get_or_init(|| Mutex::new(None)).lock()
-                .map_err(|_| anyhow!("lock"))?
+            let out = picks_session()
                 .as_mut()
                 .map(|s| {
                     let ev = s.brain.play(&m);
@@ -1738,8 +1749,7 @@ async fn handle_request(req: Value) -> Result<Value> {
             backend::feedback(&m, value).await?;
             let id = brain::id(&m);
             let key = m.key();
-            let out = PICKS_SESSION.get_or_init(|| Mutex::new(None)).lock()
-                .map_err(|_| anyhow!("lock"))?
+            let out = picks_session()
                 .as_mut()
                 .ok_or_else(|| anyhow!("no picks session"))
                 .map(|s| {
@@ -2007,6 +2017,61 @@ pub unsafe extern "C" fn veylo_call_async(req_id: u64, req_json: *const c_char, 
 pub unsafe extern "C" fn veylo_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
         unsafe { drop(CString::from_raw(ptr)); }
+    }
+}
+
+#[cfg(test)]
+mod mutex_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn picks_session_recovers_from_poison() {
+        let session = PicksSession {
+            night: 1,
+            brain: brain::Brain::default(),
+            pool: Vec::new(),
+            pair: (None, None),
+            shown: Vec::new(),
+            kept: Vec::new(),
+            starred: Vec::new(),
+            round: 0,
+            streak: 0,
+            kind: None,
+            style: picks_rules::Style::Both,
+            genres: Vec::new(),
+            from: String::new(),
+            to: String::new(),
+            saved_only: false,
+            watched: HashSet::new(),
+            disliked: HashSet::new(),
+            liked: HashSet::new(),
+            saved: HashSet::new(),
+        };
+        let result = std::thread::spawn(move || {
+            let mut guard = picks_session();
+            *guard = Some(session);
+            panic!("poison picks session");
+        }).join();
+
+        assert!(result.is_err());
+        let mutex = PICKS_SESSION.get().unwrap();
+        assert!(mutex.is_poisoned());
+        assert!(picks_session().is_none());
+        assert!(!mutex.is_poisoned());
+    }
+
+    #[test]
+    fn link_offer_recovers_from_poison() {
+        let result = std::thread::spawn(|| {
+            let _guard = link_offer();
+            panic!("poison link offer");
+        }).join();
+
+        assert!(result.is_err());
+        let mutex = LINK_OFFER.get().unwrap();
+        assert!(mutex.is_poisoned());
+        assert!(link_offer().is_none());
+        assert!(!mutex.is_poisoned());
     }
 }
 

@@ -9,12 +9,15 @@
 //     --dart-define=CLIP_BASE=http://127.0.0.1:8765
 import 'dart:async';
 import 'dart:convert';
+import 'dart:developer' show Timeline;
 import 'dart:ffi' show DynamicLibrary;
 import 'dart:io' show File, HttpClient, Platform;
+import 'dart:math' show min;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -167,6 +170,143 @@ Future<void> _settle(
   final end = DateTime.now().add(d);
   while (DateTime.now().isBefore(end)) {
     await t.pump(const Duration(milliseconds: 100));
+  }
+}
+
+// Nearest rank in a sorted, nonempty sample.
+double _percentile(List<double> sorted, int percentile) =>
+    sorted[(sorted.length * percentile / 100).ceil() - 1];
+
+/// Reports UI frame timings without enforcing a performance threshold.
+Future<Map<String, Object?>> _frames(
+  WidgetTester t,
+  ISentrySpan tx,
+  String label,
+  Future<void> Function() action,
+) async {
+  final refreshRate =
+      t.binding.platformDispatcher.views.firstOrNull?.display.refreshRate ?? 0;
+  final budget = refreshRate.isFinite && refreshRate >= 30
+      ? 1000 / refreshRate
+      : 16.67;
+  final budgetLabel = budget.toStringAsFixed(1);
+  tx.setTag('ui_budget_ms', budgetLabel);
+
+  await _settle(t, const Duration(milliseconds: 500));
+  final timings = <ui.FrameTiming>[];
+  final collector = timings.addAll;
+  final scheduler = SchedulerBinding.instance;
+  scheduler.addTimingsCallback(collector);
+  final start = Timeline.now;
+  final int end;
+  try {
+    await action();
+    end = Timeline.now;
+    // Timings arrive in batches. Give the engine time to report the final frames.
+    await _settle(t, const Duration(seconds: 1));
+  } finally {
+    scheduler.removeTimingsCallback(collector);
+  }
+
+  // The engine's build timestamps share the timeline clock. Count scenario
+  // frames even if they arrive during the drain, and exclude idle frames.
+  final inWindow = timings.where((frame) {
+    final builtAt = frame.timestampInMicroseconds(ui.FramePhase.buildStart);
+    return builtAt >= start && builtAt < end;
+  }).toList();
+  // Should a platform's engine clock not match Dart's timeline clock, keep every frame (the
+  // drain adds a few idle ones) rather than report none, and say so.
+  final clockMatched = inWindow.isNotEmpty || timings.isEmpty;
+  tx.setTag('ui_clock_matched', '$clockMatched');
+  if (clockMatched) {
+    timings
+      ..clear()
+      ..addAll(inWindow);
+  }
+  tx.setMeasurement('ui_frames', timings.length);
+  if (timings.isEmpty) {
+    debugPrint(
+      'RUNTIME FRAMES $label frames=0 janky=0 build p90/p99/worst=n/a ms '
+      'raster p90/p99/worst=n/a ms budget=$budgetLabel ms',
+    );
+    return {'ui_frames': 0};
+  }
+
+  final build = <double>[];
+  final raster = <double>[];
+  var janky = 0;
+  for (final frame in timings) {
+    final buildMs = frame.buildDuration.inMicroseconds / 1000;
+    final rasterMs = frame.rasterDuration.inMicroseconds / 1000;
+    build.add(buildMs);
+    raster.add(rasterMs);
+    if (buildMs > budget || rasterMs > budget) janky++;
+  }
+  build.sort();
+  raster.sort();
+
+  double roundMs(double ms) => (ms * 10).round() / 10;
+  final durations = {
+    'ui_build_p50': roundMs(_percentile(build, 50)),
+    'ui_build_p90': roundMs(_percentile(build, 90)),
+    'ui_build_p99': roundMs(_percentile(build, 99)),
+    'ui_build_worst': roundMs(build.last),
+    'ui_raster_p90': roundMs(_percentile(raster, 90)),
+    'ui_raster_p99': roundMs(_percentile(raster, 99)),
+    'ui_raster_worst': roundMs(raster.last),
+  };
+  tx.setMeasurement('ui_janky_frames', janky);
+  durations.forEach((name, value) {
+    tx.setMeasurement(
+      name,
+      value,
+      unit: DurationSentryMeasurementUnit.milliSecond,
+    );
+  });
+
+  String formatTimings(String phase) => ['p90', 'p99', 'worst']
+      .map((metric) => durations['ui_${phase}_$metric']!.toStringAsFixed(1))
+      .join('/');
+  debugPrint(
+    'RUNTIME FRAMES $label frames=${timings.length} janky=$janky '
+    'build p90/p99/worst=${formatTimings('build')} ms '
+    'raster p90/p99/worst=${formatTimings('raster')} ms budget=$budgetLabel ms',
+  );
+  return {
+    'ui_frames': timings.length,
+    'ui_janky_frames': janky,
+    ...durations,
+    'ui_budget_ms': roundMs(budget),
+  };
+}
+
+ScrollPosition? _scrollPosition(WidgetTester t, Finder screen, Axis axis) {
+  final scrollables = find.descendant(
+    of: screen,
+    matching: find.byType(Scrollable),
+  );
+  for (final state in t.stateList<ScrollableState>(scrollables)) {
+    final position = state.position;
+    if (position.axis == axis &&
+        position.hasContentDimensions &&
+        position.maxScrollExtent > 0) {
+      return position;
+    }
+  }
+  return null;
+}
+
+Future<void> _scrollRoundTrip(
+  WidgetTester t,
+  ScrollPosition position,
+  double distance,
+  Duration duration,
+) async {
+  for (final offset in [min(position.maxScrollExtent, distance), 0.0]) {
+    unawaited(
+      position.animateTo(offset, duration: duration, curve: Curves.easeInOut),
+    );
+    await _settle(t, duration + const Duration(milliseconds: 200));
   }
 }
 
@@ -1028,6 +1168,115 @@ void main() {
         app.setTab(tab);
       }, settle: const Duration(seconds: 4));
     }
+
+    void restoreHome() {
+      if (app.searchOpen) app.closeSearch();
+      if (app.openedTitle != null) app.closeTitle();
+      if (app.tab != VeyloTab.home) app.setTab(VeyloTab.home);
+    }
+
+    Future<void> frameStep(
+      String scenario,
+      Future<String?> Function() action,
+    ) => _step('frames.$scenario', (tx) async {
+      final before = frameworkErrors.length;
+      restoreHome();
+      String? skipped;
+      final Map<String, Object?> metrics;
+      try {
+        metrics = await _frames(t, tx, scenario, () async {
+          skipped = await action();
+        });
+      } finally {
+        restoreHome();
+      }
+      if (frameworkErrors.length > before) {
+        throw StateError(
+          'framework errors: ${frameworkErrors.sublist(before).take(3).join(' | ')}',
+        );
+      }
+      return {...metrics, 'skipped': ?skipped};
+    });
+
+    const transitionSettle = Duration(milliseconds: 900);
+    await frameStep('home-scroll', () async {
+      final home = find.byType(HomeScreen);
+      final skipped = <String>[];
+      final vertical = _scrollPosition(t, home, Axis.vertical);
+      if (vertical == null) {
+        skipped.add('Home has no vertical scroll extent');
+      } else {
+        await _scrollRoundTrip(
+          t,
+          vertical,
+          2400,
+          const Duration(milliseconds: 1400),
+        );
+      }
+      final shelf = _scrollPosition(t, home, Axis.horizontal);
+      if (shelf == null) {
+        skipped.add('Home has no scrollable shelf in the widget tree');
+      } else {
+        await _scrollRoundTrip(t, shelf, 1600, transitionSettle);
+      }
+      return skipped.isEmpty ? null : skipped.join(' | ');
+    });
+
+    await frameStep('tab-switch', () async {
+      for (final tab in [
+        VeyloTab.picks,
+        VeyloTab.library,
+        VeyloTab.settings,
+        VeyloTab.home,
+      ]) {
+        app.setTab(tab);
+        await _settle(t, transitionSettle);
+      }
+      return null;
+    });
+
+    if (movie case final selectedMovie?) {
+      await frameStep('title-open', () async {
+        app.openTitle(selectedMovie);
+        await _settle(t, const Duration(milliseconds: 2500));
+        final title = _scrollPosition(
+          t,
+          find.byType(TitleScreen),
+          Axis.vertical,
+        );
+        if (title != null) {
+          await _scrollRoundTrip(
+            t,
+            title,
+            1800,
+            const Duration(milliseconds: 1200),
+          );
+        }
+        app.closeTitle();
+        await _settle(t, transitionSettle);
+        return title == null ? 'Title has no vertical scroll extent' : null;
+      });
+    }
+
+    await frameStep('search-open', () async {
+      app.openSearch(query: 'The Matrix');
+      await _settle(t, const Duration(milliseconds: 2500));
+      app.closeSearch();
+      await _settle(t, transitionSettle);
+      return null;
+    });
+
+    await frameStep('toast', () async {
+      try {
+        for (var i = 1; i <= 3; i++) {
+          app.showToast('Frame test $i', durationMs: 600);
+          await _settle(t, transitionSettle);
+        }
+      } finally {
+        app.dismissToast();
+      }
+      return null;
+    });
 
     if (!Platform.isAndroid) {
       final original = t.view.physicalSize;
