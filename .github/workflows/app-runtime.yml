@@ -10,7 +10,7 @@ name: app-runtime
 on:
   workflow_dispatch:
   push:
-    paths: ["apps/veylo-flutter/**", "apps/veylo-dx/src/**", "crates/**", "tools/picks-ai/**", ".github/workflows/app-runtime.yml"]
+    paths: ["apps/veylo-flutter/**", "apps/veylo-dx/src/**", "crates/**", "tools/picks-ai/**", ".github/workflows/app-runtime.yml", ".github/scripts/**"]
 permissions:
   contents: read
 concurrency:
