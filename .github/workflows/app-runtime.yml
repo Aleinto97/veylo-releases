@@ -17,8 +17,6 @@ concurrency:
   group: app-runtime-${{ github.ref }}
   cancel-in-progress: true
 env:
-  # A stalled Ubuntu mirror connection fails after 30 s and is retried, instead of hanging the job.
-  APT_OPTS: -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
   FLUTTER_VERSION: 3.50.1
   SENTRY_CLI_VERSION: 0.51.0
   VEYLO_SENTRY_DSN: ${{ secrets.VEYLO_SENTRY_DSN }}
@@ -37,7 +35,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - run: sudo apt-get $APT_OPTS update && sudo apt-get $APT_OPTS install -y --no-install-recommends ffmpeg
+      - run: bash .github/scripts/apt-install.sh --no-install-recommends ffmpeg
       - name: Generate the codec × size matrix (every clip must be produced)
         run: |
           apps/veylo-flutter/tool/make-test-clips.sh clips 5
@@ -84,8 +82,7 @@ jobs:
       - name: Linux build dependencies
         if: startsWith(matrix.target, 'linux')
         run: |
-          sudo apt-get $APT_OPTS update
-          sudo apt-get $APT_OPTS install -y clang cmake ninja-build pkg-config libgtk-3-dev libmpv-dev \
+          bash .github/scripts/apt-install.sh clang cmake ninja-build pkg-config libgtk-3-dev libmpv-dev \
             libwayland-dev libwayland-bin libegl-dev xvfb libgl1-mesa-dri mesa-utils weston gdb
       - name: macOS build dependencies
         if: matrix.target == 'macos'

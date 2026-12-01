@@ -6,8 +6,6 @@ concurrency:
   group: build-and-test-${{ github.ref }}
   cancel-in-progress: true
 env:
-  # A stalled Ubuntu mirror connection fails after 30 s and is retried, instead of hanging the job.
-  APT_OPTS: -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
   NDK_VERSION: 28.2.13676358
 # Every desktop OS runs the same suite on its own machine, and Android cross-checks run in parallel:
 #   1. clippy and the unit tests (cargo test), natively (plus Android arm64 clippy + armv7 check);
@@ -108,7 +106,7 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - run: sudo apt-get $APT_OPTS update && sudo apt-get $APT_OPTS install -y libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev libayatana-appindicator3-dev libmpv-dev xvfb x11-utils imagemagick
+      - run: bash .github/scripts/apt-install.sh libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev libayatana-appindicator3-dev libmpv-dev xvfb x11-utils imagemagick
         working-directory: .
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
