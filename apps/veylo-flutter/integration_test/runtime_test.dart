@@ -1138,6 +1138,70 @@ void main() {
       });
     }
 
+    // Picks holds still while its pair, the cards' extras, artwork and colours land: first
+    // visit (cold), then the next pair after a real vote.
+    String? picksPair() {
+      final keys = find
+          .descendant(
+            of: find.byType(PicksScreen),
+            matching: find.byWidgetPredicate((w) {
+              final k = w.key;
+              return k is ValueKey<String> &&
+                  (k.value.startsWith('left-') || k.value.startsWith('right-'));
+            }),
+          )
+          .evaluate()
+          .map((e) => (e.widget.key! as ValueKey<String>).value)
+          .toList();
+      return keys.isEmpty ? null : (keys..sort()).join('|');
+    }
+
+    Future<void> watchPicks(String pass, Future<String?> Function() enter) =>
+        _step('shift.picks-$pass', (tx) async {
+          final skipped = await enter();
+          if (skipped != null) return {'skipped': skipped};
+          final shifts = await _watchShifts(
+            t,
+            find.byType(PicksScreen),
+            const Duration(seconds: 7),
+          );
+          tx.setMeasurement('layout_shifts', shifts.length);
+          await _shot(t, 'picks-$pass');
+          if (shifts.isNotEmpty) {
+            throw StateError('layout shifts: ${shifts.join(' | ')}');
+          }
+          return {'shifts': 0};
+        });
+
+    await watchPicks('cold', () async {
+      app.closeSearch();
+      app.closeTitle();
+      app.setTab(VeyloTab.picks);
+      // Past the tab's own entrance (fade and 16 px slide) before watching.
+      await _settle(t, const Duration(milliseconds: 400));
+      return null;
+    });
+    await watchPicks('vote', () async {
+      final before = picksPair();
+      final keep = find.descendant(
+        of: find.byType(PicksScreen),
+        matching: find.text('Keep'),
+      );
+      if (before == null || keep.evaluate().isEmpty) return 'no pair on Picks';
+      await t.tap(keep.first);
+      await _until(
+        t,
+        () => (picksPair() ?? before) != before,
+        const Duration(seconds: 20),
+        'the next Picks pair',
+      );
+      // The kept card's spring back from its "kept" scale is intended feedback.
+      await _settle(t, const Duration(milliseconds: 400));
+      return null;
+    });
+    app.setTab(VeyloTab.home);
+    await _settle(t, const Duration(milliseconds: 600));
+
     await _step('screen.picks-390x844-no-overflow', (tx) async {
       final size = t.view.physicalSize;
       final ratio = t.view.devicePixelRatio;

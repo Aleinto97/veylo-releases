@@ -415,7 +415,7 @@ class _PicksScreenState extends State<PicksScreen> {
         label: 'Skip',
         icon: 'Next',
         small: compact,
-        disabled: _loading || _busy,
+        disabled: _loading,
         trailing: keyboardHints && !compact
             ? const Keycap('S', small: true)
             : null,
@@ -425,7 +425,7 @@ class _PicksScreenState extends State<PicksScreen> {
         label: 'Neither',
         icon: 'Close',
         small: compact,
-        disabled: _loading || _busy,
+        disabled: _loading,
         trailing: keyboardHints && !compact
             ? const Keycap('N', small: true)
             : null,
@@ -478,271 +478,300 @@ class _PicksScreenState extends State<PicksScreen> {
             child: Column(
               children: [
                 // duel-bar
-                ValueListenableBuilder<Color>(
-                  valueListenable: app.lampColorNotifier,
-                  builder: (_, lamp, _) {
-                    final heading = Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Wrap(
-                          spacing: 12,
-                          runSpacing: 6,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: [
-                            Text(
-                              'Tonight',
-                              style: VeyloText.display(
-                                34,
-                                weight: 800,
-                                height: 1.02,
-                              ),
-                            ),
-                            if (votes > 0) ...[
+                KeyedSubtree(
+                  key: const ValueKey('shift.picks.bar'),
+                  child: ValueListenableBuilder<Color>(
+                    valueListenable: app.lampColorNotifier,
+                    builder: (_, lamp, _) {
+                      // Fixed-height heading: the vote count, leaning and mood chips change as
+                      // the night goes on, but never the heading's size, so the cards and the
+                      // pills beside it stay put.
+                      final heading = Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            spacing: 12,
+                            children: [
                               Text(
-                                '$votes ${votes == 1 ? 'vote' : 'votes'}',
-                                style: VeyloText.ui(
-                                  14.5,
-                                  weight: 600,
-                                  color: VeyloColors.dust,
-                                  tabular: true,
+                                'Tonight',
+                                style: VeyloText.display(
+                                  34,
+                                  weight: 800,
+                                  height: 1.02,
                                 ),
                               ),
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  for (int i = 0; i < 5; i++) ...[
+                                    if (i > 0) const SizedBox(width: 4),
+                                    AnimatedContainer(
+                                      duration: const Duration(
+                                        milliseconds: 450,
+                                      ),
+                                      curve: VeyloCurves.out,
+                                      width: 18,
+                                      height: 6,
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.circular(3),
+                                        color: i < lamps
+                                            ? lamp
+                                            : const Color.fromRGBO(
+                                                255,
+                                                255,
+                                                255,
+                                                0.14,
+                                              ),
+                                        boxShadow: i < lamps
+                                            ? [
+                                                BoxShadow(
+                                                  color: lamp.withValues(
+                                                    alpha: 0.6,
+                                                  ),
+                                                  blurRadius: 10,
+                                                ),
+                                              ]
+                                            : null,
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                              if (votes > 0)
+                                Flexible(
+                                  child: Text(
+                                    '$votes ${votes == 1 ? 'vote' : 'votes'}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: VeyloText.ui(
+                                      14.5,
+                                      weight: 600,
+                                      color: VeyloColors.dust,
+                                      tabular: true,
+                                    ),
+                                  ),
+                                ),
                             ],
-                            Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                for (int i = 0; i < 5; i++) ...[
-                                  if (i > 0) const SizedBox(width: 4),
-                                  AnimatedContainer(
-                                    duration: const Duration(milliseconds: 450),
-                                    curve: VeyloCurves.out,
-                                    width: 18,
-                                    height: 6,
-                                    decoration: BoxDecoration(
-                                      borderRadius: BorderRadius.circular(3),
-                                      color: i < lamps
-                                          ? lamp
-                                          : const Color.fromRGBO(
+                          ),
+                          const SizedBox(height: 8),
+                          SizedBox(
+                            height: 30,
+                            child: SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: Row(
+                                spacing: 8,
+                                children: [
+                                  if (leaning.isNotEmpty) ...[
+                                    Text(
+                                      'Leaning',
+                                      style: VeyloText.ui(
+                                        14.5,
+                                        weight: 500,
+                                        color: VeyloColors.dust,
+                                      ),
+                                    ),
+                                    for (final l in leaning)
+                                      Container(
+                                        height: 30,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 12,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: VeyloColors.mixLamp(
+                                            lamp,
+                                            const Color.fromRGBO(
+                                              255,
+                                              255,
+                                              255,
+                                              0.08,
+                                            ),
+                                            0.18,
+                                          ),
+                                          borderRadius: BorderRadius.circular(
+                                            15,
+                                          ),
+                                          border: Border.all(
+                                            color: const Color.fromRGBO(
                                               255,
                                               255,
                                               255,
                                               0.14,
                                             ),
-                                      boxShadow: i < lamps
-                                          ? [
-                                              BoxShadow(
-                                                color: lamp.withValues(
-                                                  alpha: 0.6,
-                                                ),
-                                                blurRadius: 10,
-                                              ),
-                                            ]
-                                          : null,
-                                    ),
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 8),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 6,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: [
-                            if (leaning.isNotEmpty) ...[
-                              Text(
-                                'Leaning',
-                                style: VeyloText.ui(
-                                  14.5,
-                                  weight: 500,
-                                  color: VeyloColors.dust,
-                                ),
-                              ),
-                              for (final l in leaning)
-                                Container(
-                                  height: 30,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 12,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: VeyloColors.mixLamp(
-                                      lamp,
-                                      const Color.fromRGBO(255, 255, 255, 0.08),
-                                      0.18,
-                                    ),
-                                    borderRadius: BorderRadius.circular(15),
-                                    border: Border.all(
-                                      color: const Color.fromRGBO(
-                                        255,
-                                        255,
-                                        255,
-                                        0.14,
-                                      ),
-                                    ),
-                                  ),
-                                  child: Text(
-                                    l,
-                                    style: VeyloText.ui(
-                                      13,
-                                      weight: 600,
-                                      color: VeyloColors.bone,
-                                    ),
-                                  ),
-                                ),
-                            ] else
-                              Text(
-                                votes == 0
-                                    ? 'Keep the one you\'d rather watch. Picks learns as you go.'
-                                    : 'Getting to know tonight…',
-                                style: VeyloText.ui(
-                                  14.5,
-                                  weight: 500,
-                                  color: VeyloColors.dust,
-                                ),
-                              ),
-                            for (final mood in moods)
-                              VeyloFocus(
-                                radius: 15,
-                                onActivate: () => _toggleMood(mood),
-                                child: GestureDetector(
-                                  onTap: () => _toggleMood(mood),
-                                  child: MouseRegion(
-                                    cursor: SystemMouseCursors.click,
-                                    child: Container(
-                                      height: 30,
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 12,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: VeyloColors.bone,
-                                        borderRadius: BorderRadius.circular(15),
-                                      ),
-                                      child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          const VeyloIcon(
-                                            'Sparkles',
-                                            size: 14,
-                                            color: Color(0xFF000000),
-                                            filled: true,
                                           ),
-                                          const SizedBox(width: 6),
-                                          Text(
-                                            mood,
-                                            style: VeyloText.ui(
-                                              13,
-                                              weight: 700,
-                                              color: const Color(0xFF000000),
+                                        ),
+                                        child: Text(
+                                          l,
+                                          style: VeyloText.ui(
+                                            13,
+                                            weight: 600,
+                                            color: VeyloColors.bone,
+                                          ),
+                                        ),
+                                      ),
+                                  ] else
+                                    Text(
+                                      votes == 0
+                                          ? 'Keep the one you\'d rather watch. Picks learns as you go.'
+                                          : 'Getting to know tonight…',
+                                      style: VeyloText.ui(
+                                        14.5,
+                                        weight: 500,
+                                        color: VeyloColors.dust,
+                                      ),
+                                    ),
+                                  for (final mood in moods)
+                                    VeyloFocus(
+                                      radius: 15,
+                                      onActivate: () => _toggleMood(mood),
+                                      child: GestureDetector(
+                                        onTap: () => _toggleMood(mood),
+                                        child: MouseRegion(
+                                          cursor: SystemMouseCursors.click,
+                                          child: Container(
+                                            height: 30,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 12,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color: VeyloColors.bone,
+                                              borderRadius:
+                                                  BorderRadius.circular(15),
+                                            ),
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                const VeyloIcon(
+                                                  'Sparkles',
+                                                  size: 14,
+                                                  color: Color(0xFF000000),
+                                                  filled: true,
+                                                ),
+                                                const SizedBox(width: 6),
+                                                Text(
+                                                  mood,
+                                                  style: VeyloText.ui(
+                                                    13,
+                                                    weight: 700,
+                                                    color: const Color(
+                                                      0xFF000000,
+                                                    ),
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 6),
+                                                const VeyloIcon(
+                                                  'Close',
+                                                  size: 14,
+                                                  color: Color(0xFF000000),
+                                                ),
+                                              ],
                                             ),
                                           ),
-                                          const SizedBox(width: 6),
-                                          const VeyloIcon(
-                                            'Close',
-                                            size: 14,
-                                            color: Color(0xFF000000),
-                                          ),
-                                        ],
+                                        ),
                                       ),
                                     ),
-                                  ),
-                                ),
+                                ],
                               ),
-                          ],
-                        ),
-                      ],
-                    );
-                    final pills = Wrap(
-                      spacing: compact ? 6 : 10,
-                      runSpacing: 6,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        if (savedOnly)
-                          VeyloPill(
-                            label: 'Saved only',
-                            small: compact,
-                            icon: 'Bookmark',
-                            active: true,
-                            onTap: () => _updateFilters(savedOnly: false),
-                          ),
-                        VeyloPill(
-                          label: 'Mood',
-                          small: compact,
-                          icon: 'Sparkles',
-                          active: _slot == _PicksSlot.mood || moods.isNotEmpty,
-                          disabled: aiFailed,
-                          onTap: () => setState(
-                            () => _slot = _slot == _PicksSlot.mood
-                                ? null
-                                : _PicksSlot.mood,
-                          ),
-                        ),
-                        if (!savedOnly)
-                          VeyloPill(
-                            label: compact ? 'Filters' : filterLabel,
-                            small: compact,
-                            icon: 'Sliders',
-                            active:
-                                _slot == _PicksSlot.filters ||
-                                filterParts.isNotEmpty,
-                            onTap: () => setState(
-                              () => _slot = _slot == _PicksSlot.filters
-                                  ? null
-                                  : _PicksSlot.filters,
                             ),
                           ),
-                        if (_armNight) ...[
-                          VeyloPill(
-                            label: 'Reset tonight',
-                            small: compact,
-                            icon: 'Moon',
-                            confirmRed: true,
-                            onTap: _newNight,
-                          ),
-                          VeyloOrb(
-                            icon: 'Close',
-                            size: 42,
-                            onTap: () => setState(() => _armNight = false),
-                          ),
-                        ] else
-                          VeyloPill(
-                            label: 'New night',
-                            small: compact,
-                            icon: 'Moon',
-                            onTap: () {
-                              if (!nightHasState) {
-                                unawaited(_newNight());
-                              } else {
-                                setState(() {
-                                  _slot = null;
-                                  _armNight = true;
-                                });
-                              }
-                            },
-                          ),
-                      ],
-                    );
-                    if (size.width < 960) {
-                      return Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [heading, const SizedBox(height: 10), pills],
+                        ],
                       );
-                    }
-                    return Row(
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        Expanded(child: heading),
-                        const SizedBox(width: 16),
-                        pills,
-                      ],
-                    );
-                  },
+                      final pills = Wrap(
+                        spacing: compact ? 6 : 10,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          if (savedOnly)
+                            VeyloPill(
+                              label: 'Saved only',
+                              small: compact,
+                              icon: 'Bookmark',
+                              active: true,
+                              onTap: () => _updateFilters(savedOnly: false),
+                            ),
+                          VeyloPill(
+                            label: 'Mood',
+                            small: compact,
+                            icon: 'Sparkles',
+                            active:
+                                _slot == _PicksSlot.mood || moods.isNotEmpty,
+                            disabled: aiFailed,
+                            onTap: () => setState(
+                              () => _slot = _slot == _PicksSlot.mood
+                                  ? null
+                                  : _PicksSlot.mood,
+                            ),
+                          ),
+                          if (!savedOnly)
+                            VeyloPill(
+                              label: compact ? 'Filters' : filterLabel,
+                              small: compact,
+                              icon: 'Sliders',
+                              active:
+                                  _slot == _PicksSlot.filters ||
+                                  filterParts.isNotEmpty,
+                              onTap: () => setState(
+                                () => _slot = _slot == _PicksSlot.filters
+                                    ? null
+                                    : _PicksSlot.filters,
+                              ),
+                            ),
+                          if (_armNight) ...[
+                            VeyloPill(
+                              label: 'Reset tonight',
+                              small: compact,
+                              icon: 'Moon',
+                              confirmRed: true,
+                              onTap: _newNight,
+                            ),
+                            VeyloOrb(
+                              icon: 'Close',
+                              size: 42,
+                              onTap: () => setState(() => _armNight = false),
+                            ),
+                          ] else
+                            VeyloPill(
+                              label: 'New night',
+                              small: compact,
+                              icon: 'Moon',
+                              onTap: () {
+                                if (!nightHasState) {
+                                  unawaited(_newNight());
+                                } else {
+                                  setState(() {
+                                    _slot = null;
+                                    _armNight = true;
+                                  });
+                                }
+                              },
+                            ),
+                        ],
+                      );
+                      if (size.width < 960) {
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            heading,
+                            const SizedBox(height: 10),
+                            pills,
+                          ],
+                        );
+                      }
+                      return Row(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Expanded(child: heading),
+                          const SizedBox(width: 16),
+                          pills,
+                        ],
+                      );
+                    },
+                  ),
                 ),
 
                 const SizedBox(height: 16),
 
                 Expanded(
+                  key: const ValueKey('shift.picks.cards'),
                   child: _loading
                       ? compact
                             ? const SkeletonBox(borderRadius: 28)
@@ -844,21 +873,34 @@ class _PicksScreenState extends State<PicksScreen> {
                       ],
                     ),
                   ),
-                  if (shortlistItems != null) ...[
-                    const SizedBox(height: 8),
-                    SizedBox(
-                      height: 64,
-                      child: Row(
-                        children: [
-                          shortlistLabel,
-                          const SizedBox(width: 8),
-                          Expanded(child: shortlistItems),
-                        ],
-                      ),
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    key: const ValueKey('shift.picks.shortlist'),
+                    height: 64,
+                    child: Row(
+                      children: [
+                        shortlistLabel,
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child:
+                              shortlistItems ??
+                              Text(
+                                'Titles you keep land here.',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: VeyloText.ui(
+                                  14,
+                                  weight: 500,
+                                  color: VeyloColors.dust,
+                                ),
+                              ),
+                        ),
+                      ],
                     ),
-                  ],
+                  ),
                 ] else
                   SizedBox(
+                    key: const ValueKey('shift.picks.footer'),
                     height: 70,
                     child: Row(
                       children: [
@@ -1404,12 +1446,25 @@ class _DuelCardState extends State<_DuelCard> {
   int? _metascore;
   List<Map<String, dynamic>> _metaTrailers = const [];
 
+  /// The card's copy (title, facts, director, actions) shows once its extras, artwork and
+  /// colour are in, all at once, instead of building up line by line; a slow answer doesn't
+  /// hold it back longer than [_revealAfter].
+  bool _ready = false;
+  Timer? _revealTimer;
+  static const _revealAfter = Duration(milliseconds: 900);
+
   @override
   void initState() {
     super.initState();
     _liked = widget.data['liked'] as bool? ?? false;
     _saved = widget.data['saved'] as bool? ?? false;
+    _revealTimer = Timer(_revealAfter, _reveal);
     WidgetsBinding.instance.addPostFrameCallback((_) => _loadCardExtras());
+  }
+
+  void _reveal() {
+    _revealTimer?.cancel();
+    if (mounted && !_ready) setState(() => _ready = true);
   }
 
   @override
@@ -1423,6 +1478,7 @@ class _DuelCardState extends State<_DuelCard> {
 
   @override
   void dispose() {
+    _revealTimer?.cancel();
     _tilt.dispose();
     _dragX.dispose();
     super.dispose();
@@ -1447,7 +1503,15 @@ class _DuelCardState extends State<_DuelCard> {
     final art = results[0] as ArtworkModel?;
     final ex = (results[1] as Map<String, dynamic>?) ?? const {};
     final scores = (ex['scores'] as Map<String, dynamic>?) ?? const {};
+    final bg = (art?.backdrop?.isNotEmpty == true)
+        ? art!.backdrop!
+        : m.backdrop;
+    final lamp = bg.isEmpty
+        ? null
+        : await app.fetchAccent(bg).catchError((_) => null);
+    if (!mounted) return;
     setState(() {
+      if (lamp != null) _cardLamp = lamp;
       final logo = ex['logo']?.toString() ?? '';
       final rating = ex['rating']?.toString() ?? '';
       final runtime = ex['runtime']?.toString() ?? '';
@@ -1463,13 +1527,7 @@ class _DuelCardState extends State<_DuelCard> {
           .whereType<Map<String, dynamic>>()
           .toList();
     });
-    final bg = (art?.backdrop?.isNotEmpty == true)
-        ? art!.backdrop!
-        : m.backdrop;
-    if (bg.isNotEmpty) {
-      final c = await app.fetchAccent(bg);
-      if (mounted && c != null) setState(() => _cardLamp = c);
-    }
+    _reveal();
   }
 
   /// Official artwork videos & trailers first, then add-on YouTube/direct trailers (matching DX Picks).
@@ -1564,7 +1622,7 @@ class _DuelCardState extends State<_DuelCard> {
     final arrow = widget.isLeft ? '←' : '→';
 
     return LiftIn(
-      offsetY: 10,
+      offsetY: 0,
       duration: const Duration(milliseconds: 280),
       child: RepaintBoundary(
         child: ValueListenableBuilder<Color>(
@@ -1939,311 +1997,381 @@ class _DuelCardState extends State<_DuelCard> {
                                   left: 26,
                                   right: 26,
                                   bottom: 24,
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      if (why != null && why.isNotEmpty) ...[
-                                        Row(
-                                          children: [
-                                            const VeyloIcon(
-                                              'Sparkles',
-                                              size: 16,
-                                              color: VeyloColors.bone,
-                                              filled: true,
-                                            ),
-                                            const SizedBox(width: 7),
-                                            Expanded(
-                                              child: Text(
-                                                why,
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: VeyloText.ui(
-                                                  14.5,
-                                                  weight: 600,
-                                                ),
-                                              ),
-                                            ),
-                                          ],
+                                  child: IgnorePointer(
+                                    ignoring: !_ready,
+                                    child: AnimatedOpacity(
+                                      opacity: _ready ? 1 : 0,
+                                      duration: const Duration(
+                                        milliseconds: 220,
+                                      ),
+                                      curve: VeyloCurves.out,
+                                      child: Column(
+                                        key: ValueKey(
+                                          'shift.picks.copy-${widget.isLeft ? 'left' : 'right'}',
                                         ),
-                                        const SizedBox(height: 10),
-                                      ],
-                                      if (logo != null)
-                                        ConstrainedBox(
-                                          constraints: const BoxConstraints(
-                                            maxHeight: 68,
-                                            maxWidth: 320,
-                                          ),
-                                          child: CachedNetworkImage(
-                                            imageUrl: logo,
-                                            fit: BoxFit.contain,
-                                            alignment: Alignment.bottomLeft,
-                                            memCacheWidth: 640,
-                                            errorWidget: (_, _, _) =>
-                                                _titleText(m.name),
-                                          ),
-                                        )
-                                      else
-                                        _titleText(m.name),
-                                      const SizedBox(height: 12),
-                                      // Single-row facts matching CSS `.facts`
-                                      SingleChildScrollView(
-                                        scrollDirection: Axis.horizontal,
-                                        child: Row(
-                                          children: [
-                                            if (imdb.isNotEmpty ||
-                                                _tomatometer != null ||
-                                                _metascore != null) ...[
-                                              ScoresPill(
-                                                imdb: imdb,
-                                                tomatometer: _tomatometer,
-                                                metascore: _metascore,
-                                              ),
-                                              const SizedBox(width: 8),
-                                            ],
-                                            if (runtime.isNotEmpty) ...[
-                                              FactPill(
-                                                child: Row(
-                                                  mainAxisSize:
-                                                      MainAxisSize.min,
-                                                  children: [
-                                                    const VeyloIcon(
-                                                      'Clock',
-                                                      size: 16,
-                                                      color: VeyloColors.dust,
-                                                    ),
-                                                    const SizedBox(width: 6),
-                                                    Text(runtime),
-                                                  ],
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          if (why != null &&
+                                              why.isNotEmpty) ...[
+                                            Row(
+                                              children: [
+                                                const VeyloIcon(
+                                                  'Sparkles',
+                                                  size: 16,
+                                                  color: VeyloColors.bone,
+                                                  filled: true,
                                                 ),
-                                              ),
-                                              const SizedBox(width: 8),
-                                            ],
-                                            if (m.year.isNotEmpty) ...[
-                                              FactPill(
-                                                child: Row(
-                                                  mainAxisSize:
-                                                      MainAxisSize.min,
-                                                  children: [
-                                                    const VeyloIcon(
-                                                      'Calendar',
-                                                      size: 16,
-                                                      color: VeyloColors.dust,
+                                                const SizedBox(width: 7),
+                                                Expanded(
+                                                  child: Text(
+                                                    why,
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style: VeyloText.ui(
+                                                      14.5,
+                                                      weight: 600,
                                                     ),
-                                                    const SizedBox(width: 6),
-                                                    Text(
-                                                      m.year,
-                                                      style: const TextStyle(
-                                                        fontFeatures:
-                                                            VeyloText.tnum,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                            const SizedBox(height: 10),
+                                          ],
+                                          // Fixed slot (two title lines or the logo):
+                                          // the logo replacing the title never moves
+                                          // the lines above it.
+                                          SizedBox(
+                                            height: 72,
+                                            child: Align(
+                                              alignment: Alignment.bottomLeft,
+                                              child: logo != null
+                                                  ? ConstrainedBox(
+                                                      constraints:
+                                                          const BoxConstraints(
+                                                            maxHeight: 68,
+                                                            maxWidth: 320,
+                                                          ),
+                                                      child: CachedNetworkImage(
+                                                        imageUrl: logo,
+                                                        fit: BoxFit.contain,
+                                                        alignment: Alignment
+                                                            .bottomLeft,
+                                                        memCacheWidth: 640,
+                                                        fadeInDuration:
+                                                            const Duration(
+                                                              milliseconds: 220,
+                                                            ),
+                                                        placeholder: (_, _) =>
+                                                            _titleText(m.name),
+                                                        errorWidget: (
+                                                          _,
+                                                          _,
+                                                          _,
+                                                        ) => _titleText(m.name),
+                                                      ),
+                                                    )
+                                                  : _titleText(m.name),
+                                            ),
+                                          ),
+                                          const SizedBox(height: 12),
+                                          // Single-row facts matching CSS `.facts`; chips
+                                          // past the card edge fade out instead of being cut.
+                                          ShaderMask(
+                                            blendMode: BlendMode.dstIn,
+                                            shaderCallback: (r) =>
+                                                const LinearGradient(
+                                                  colors: [
+                                                    Color(0xFFFFFFFF),
+                                                    Color(0xFFFFFFFF),
+                                                    Color(0x00FFFFFF),
+                                                  ],
+                                                  stops: [0.0, 0.9, 1.0],
+                                                ).createShader(r),
+                                            child: SingleChildScrollView(
+                                              scrollDirection: Axis.horizontal,
+                                              child: Row(
+                                                children: [
+                                                  if (imdb.isNotEmpty ||
+                                                      _tomatometer != null ||
+                                                      _metascore != null) ...[
+                                                    ScoresPill(
+                                                      imdb: imdb,
+                                                      tomatometer: _tomatometer,
+                                                      metascore: _metascore,
+                                                    ),
+                                                    const SizedBox(width: 8),
+                                                  ],
+                                                  if (runtime.isNotEmpty) ...[
+                                                    FactPill(
+                                                      child: Row(
+                                                        mainAxisSize:
+                                                            MainAxisSize.min,
+                                                        children: [
+                                                          const VeyloIcon(
+                                                            'Clock',
+                                                            size: 16,
+                                                            color: VeyloColors
+                                                                .dust,
+                                                          ),
+                                                          const SizedBox(
+                                                            width: 6,
+                                                          ),
+                                                          Text(runtime),
+                                                        ],
                                                       ),
                                                     ),
+                                                    const SizedBox(width: 8),
                                                   ],
-                                                ),
-                                              ),
-                                              const SizedBox(width: 8),
-                                            ],
-                                            if (m.genres.isNotEmpty)
-                                              FactPill(
-                                                child: Row(
-                                                  mainAxisSize:
-                                                      MainAxisSize.min,
-                                                  children: [
-                                                    const VeyloIcon(
-                                                      'Tag',
-                                                      size: 16,
-                                                      color: VeyloColors.dust,
+                                                  if (m.year.isNotEmpty) ...[
+                                                    FactPill(
+                                                      child: Row(
+                                                        mainAxisSize:
+                                                            MainAxisSize.min,
+                                                        children: [
+                                                          const VeyloIcon(
+                                                            'Calendar',
+                                                            size: 16,
+                                                            color: VeyloColors
+                                                                .dust,
+                                                          ),
+                                                          const SizedBox(
+                                                            width: 6,
+                                                          ),
+                                                          Text(
+                                                            m.year,
+                                                            style:
+                                                                const TextStyle(
+                                                                  fontFeatures:
+                                                                      VeyloText
+                                                                          .tnum,
+                                                                ),
+                                                          ),
+                                                        ],
+                                                      ),
                                                     ),
-                                                    const SizedBox(width: 6),
-                                                    Text(
-                                                      m.genres
-                                                          .take(2)
-                                                          .join(', '),
-                                                    ),
+                                                    const SizedBox(width: 8),
                                                   ],
-                                                ),
-                                              ),
-                                          ],
-                                        ),
-                                      ),
-                                      if (!widget.compact &&
-                                          feels.isNotEmpty) ...[
-                                        const SizedBox(height: 10),
-                                        Wrap(
-                                          spacing: 6,
-                                          crossAxisAlignment:
-                                              WrapCrossAlignment.center,
-                                          children: [
-                                            Text(
-                                              'Feels',
-                                              style: VeyloText.ui(
-                                                13,
-                                                weight: 500,
-                                                color: VeyloColors.dust,
+                                                  if (m.genres.isNotEmpty)
+                                                    FactPill(
+                                                      child: Row(
+                                                        mainAxisSize:
+                                                            MainAxisSize.min,
+                                                        children: [
+                                                          const VeyloIcon(
+                                                            'Tag',
+                                                            size: 16,
+                                                            color: VeyloColors
+                                                                .dust,
+                                                          ),
+                                                          const SizedBox(
+                                                            width: 6,
+                                                          ),
+                                                          Text(
+                                                            m.genres
+                                                                .take(2)
+                                                                .join(', '),
+                                                          ),
+                                                        ],
+                                                      ),
+                                                    ),
+                                                ],
                                               ),
                                             ),
-                                            for (final f in feels.take(3))
-                                              Container(
-                                                height: 26,
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                      horizontal: 10,
-                                                    ),
-                                                alignment: Alignment.center,
-                                                decoration: BoxDecoration(
-                                                  color: const Color.fromRGBO(
-                                                    255,
-                                                    255,
-                                                    255,
-                                                    0.12,
-                                                  ),
-                                                  borderRadius:
-                                                      BorderRadius.circular(13),
-                                                ),
-                                                child: Text(
-                                                  f,
+                                          ),
+                                          if (!widget.compact &&
+                                              feels.isNotEmpty) ...[
+                                            const SizedBox(height: 10),
+                                            Wrap(
+                                              spacing: 6,
+                                              crossAxisAlignment:
+                                                  WrapCrossAlignment.center,
+                                              children: [
+                                                Text(
+                                                  'Feels',
                                                   style: VeyloText.ui(
                                                     13,
-                                                    weight: 600,
-                                                    color: VeyloColors.bone,
+                                                    weight: 500,
+                                                    color: VeyloColors.dust,
                                                   ),
                                                 ),
-                                              ),
+                                                for (final f in feels.take(3))
+                                                  Container(
+                                                    height: 26,
+                                                    padding:
+                                                        const EdgeInsets.symmetric(
+                                                          horizontal: 10,
+                                                        ),
+                                                    alignment: Alignment.center,
+                                                    decoration: BoxDecoration(
+                                                      color:
+                                                          const Color.fromRGBO(
+                                                            255,
+                                                            255,
+                                                            255,
+                                                            0.12,
+                                                          ),
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                            13,
+                                                          ),
+                                                    ),
+                                                    child: Text(
+                                                      f,
+                                                      style: VeyloText.ui(
+                                                        13,
+                                                        weight: 600,
+                                                        color: VeyloColors.bone,
+                                                      ),
+                                                    ),
+                                                  ),
+                                              ],
+                                            ),
                                           ],
-                                        ),
-                                      ],
-                                      if (!widget.compact &&
-                                          director != null) ...[
-                                        const SizedBox(height: 8),
-                                        Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            const VeyloIcon(
-                                              'Clapper',
-                                              size: 15,
-                                              color: VeyloColors.dust,
-                                            ),
-                                            const SizedBox(width: 6),
-                                            Flexible(
-                                              child: Text(
-                                                director,
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: VeyloText.ui(
-                                                  13.5,
-                                                  weight: 500,
-                                                  color: const Color.fromRGBO(
-                                                    242,
-                                                    239,
-                                                    234,
-                                                    0.78,
+                                          if (!widget.compact &&
+                                              director != null) ...[
+                                            const SizedBox(height: 8),
+                                            Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                const VeyloIcon(
+                                                  'Clapper',
+                                                  size: 15,
+                                                  color: VeyloColors.dust,
+                                                ),
+                                                const SizedBox(width: 6),
+                                                Flexible(
+                                                  child: Text(
+                                                    director,
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style: VeyloText.ui(
+                                                      13.5,
+                                                      weight: 500,
+                                                      color:
+                                                          const Color.fromRGBO(
+                                                            242,
+                                                            239,
+                                                            234,
+                                                            0.78,
+                                                          ),
+                                                    ),
                                                   ),
                                                 ),
-                                              ),
+                                              ],
                                             ),
                                           ],
-                                        ),
-                                      ],
-                                      const SizedBox(height: 16),
-                                      Wrap(
-                                        spacing: 10,
-                                        runSpacing: 8,
-                                        children: [
-                                          VeyloPill(
-                                            label: 'Keep',
-                                            icon: 'Check',
-                                            accent: true,
-                                            lamp: lamp,
-                                            small: widget.compact,
-                                            trailing:
-                                                showsKeyboardHints(context) &&
-                                                    !widget.compact
-                                                ? Keycap(
-                                                    arrow,
-                                                    dark: true,
-                                                    small: true,
-                                                  )
-                                                : null,
-                                            onTap: widget.onKeep,
-                                          ),
-                                          VeyloPill(
-                                            label: m.inProgress
-                                                ? 'Resume'
-                                                : 'Play',
-                                            small: widget.compact,
-                                            icon: 'Play',
-                                            onTap: () =>
-                                                unawaited(widget.onPlay(m)),
-                                          ),
-                                          if (clips.isNotEmpty)
-                                            VeyloOrb(
-                                              icon: 'Clapper',
-                                              tooltip: 'Trailer',
-                                              onTap: () => app.openTheatre(
-                                                TheatreSession(
-                                                  about: TheatreAbout(
-                                                    title: m.name,
-                                                    backdrop:
-                                                        (art
-                                                                ?.backdrop
-                                                                ?.isNotEmpty ==
-                                                            true)
-                                                        ? art!.backdrop!
-                                                        : m.backdrop,
-                                                    logo: logo,
-                                                    facts: [
-                                                      if (m.year.isNotEmpty)
-                                                        m.year,
-                                                      if (runtime.isNotEmpty)
-                                                        runtime,
-                                                      if (art
-                                                              ?.certificate
-                                                              ?.isNotEmpty ==
-                                                          true)
-                                                        art!.certificate!,
-                                                      if (m.genres.isNotEmpty)
-                                                        m.genres
-                                                            .take(2)
-                                                            .join(', '),
-                                                    ],
-                                                    rating: imdb.isNotEmpty
-                                                        ? imdb
-                                                        : null,
-                                                    tagline: art?.tagline,
-                                                    directorRole:
-                                                        director != null
-                                                        ? 'Directed by'
-                                                        : null,
-                                                    directors: director != null
-                                                        ? [director]
-                                                        : const [],
-                                                    cast: (art?.cast ?? const [])
-                                                        .map(
-                                                          (p) =>
-                                                              p['name']
-                                                                  ?.toString() ??
-                                                              '',
-                                                        )
-                                                        .where(
-                                                          (n) => n.isNotEmpty,
-                                                        )
-                                                        .take(4)
-                                                        .toList(),
-                                                  ),
-                                                  clips: clips,
-                                                  initialIndex: 0,
-                                                ),
+                                          const SizedBox(height: 16),
+                                          Wrap(
+                                            spacing: 10,
+                                            runSpacing: 8,
+                                            children: [
+                                              VeyloPill(
+                                                label: 'Keep',
+                                                icon: 'Check',
+                                                accent: true,
+                                                lamp: lamp,
+                                                small: widget.compact,
+                                                trailing:
+                                                    showsKeyboardHints(
+                                                          context,
+                                                        ) &&
+                                                        !widget.compact
+                                                    ? Keycap(
+                                                        arrow,
+                                                        dark: true,
+                                                        small: true,
+                                                      )
+                                                    : null,
+                                                onTap: widget.onKeep,
                                               ),
-                                            ),
-                                          VeyloOrb(
-                                            icon: 'Info',
-                                            tooltip: 'Details',
-                                            onTap: () => app.openTitle(m),
+                                              VeyloPill(
+                                                label: m.inProgress
+                                                    ? 'Resume'
+                                                    : 'Play',
+                                                small: widget.compact,
+                                                icon: 'Play',
+                                                onTap: () =>
+                                                    unawaited(widget.onPlay(m)),
+                                              ),
+                                              if (clips.isNotEmpty)
+                                                VeyloOrb(
+                                                  icon: 'Clapper',
+                                                  tooltip: 'Trailer',
+                                                  onTap: () => app.openTheatre(
+                                                    TheatreSession(
+                                                      about: TheatreAbout(
+                                                        title: m.name,
+                                                        backdrop:
+                                                            (art
+                                                                    ?.backdrop
+                                                                    ?.isNotEmpty ==
+                                                                true)
+                                                            ? art!.backdrop!
+                                                            : m.backdrop,
+                                                        logo: logo,
+                                                        facts: [
+                                                          if (m.year.isNotEmpty)
+                                                            m.year,
+                                                          if (runtime
+                                                              .isNotEmpty)
+                                                            runtime,
+                                                          if (art
+                                                                  ?.certificate
+                                                                  ?.isNotEmpty ==
+                                                              true)
+                                                            art!.certificate!,
+                                                          if (m
+                                                              .genres
+                                                              .isNotEmpty)
+                                                            m.genres
+                                                                .take(2)
+                                                                .join(', '),
+                                                        ],
+                                                        rating: imdb.isNotEmpty
+                                                            ? imdb
+                                                            : null,
+                                                        tagline: art?.tagline,
+                                                        directorRole:
+                                                            director != null
+                                                            ? 'Directed by'
+                                                            : null,
+                                                        directors:
+                                                            director != null
+                                                            ? [director]
+                                                            : const [],
+                                                        cast: (art?.cast ?? const [])
+                                                            .map(
+                                                              (p) =>
+                                                                  p['name']
+                                                                      ?.toString() ??
+                                                                  '',
+                                                            )
+                                                            .where(
+                                                              (n) =>
+                                                                  n.isNotEmpty,
+                                                            )
+                                                            .take(4)
+                                                            .toList(),
+                                                      ),
+                                                      clips: clips,
+                                                      initialIndex: 0,
+                                                    ),
+                                                  ),
+                                                ),
+                                              VeyloOrb(
+                                                icon: 'Info',
+                                                tooltip: 'Details',
+                                                onTap: () => app.openTitle(m),
+                                              ),
+                                            ],
                                           ),
                                         ],
                                       ),
-                                    ],
+                                    ),
                                   ),
                                 ),
 
