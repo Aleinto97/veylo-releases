@@ -1301,51 +1301,6 @@ void main() {
       }
     }
 
-    // macOS: 8-bit AV1 starts ~4 s slower than 10-bit AV1 (both decoded in software). Play it
-    // again with hardware decoding off: if it then starts fast, the delay is mpv probing
-    // VideoToolbox for AV1 on a Mac without an AV1 decoder (M1/M2).
-    final av1 = (manifest?['clips'] as List<dynamic>? ?? [])
-        .cast<Map<String, dynamic>>()
-        .where((c) => c['name'] == 'av1-1080p')
-        .firstOrNull;
-    if (Platform.isMacOS && av1 != null) {
-      // Same clip, hardware decoding as usual, but not right after 4K VP9: slow again means
-      // the AV1 probe; fast means the previous clip's VideoToolbox teardown held it up.
-      await _step(
-        'clip.av1-1080p-again',
-        (tx) => _play(
-          t,
-          app,
-          tx,
-          PlaySession(
-            title: 'av1-1080p (again)',
-            subtitle: 'Runtime matrix',
-            url: '$_clipBase/${av1['file']}',
-          ),
-          shotName: 'av1-1080p-again',
-        ),
-        tags: const {'vcodec': 'av1', 'hwdec_mode': 'auto'},
-      );
-      await _step('clip.av1-1080p-software', (tx) async {
-        await VeyloBridge.instance.settingsUpdate({'hwdec_mode': 'no'});
-        try {
-          return await _play(
-            t,
-            app,
-            tx,
-            PlaySession(
-              title: 'av1-1080p (software)',
-              subtitle: 'Runtime matrix',
-              url: '$_clipBase/${av1['file']}',
-            ),
-            shotName: 'av1-1080p-software',
-          );
-        } finally {
-          await VeyloBridge.instance.settingsUpdate({'hwdec_mode': 'auto'});
-        }
-      }, tags: const {'vcodec': 'av1', 'hwdec_mode': 'no'});
-    }
-
     // Decode health: a file this device can't decode in time gives way to the next source.
     final failover = manifest?['failover'] as Map<String, dynamic>?;
     if (_clipBase.isNotEmpty && !_onlyScreens && failover != null) {
