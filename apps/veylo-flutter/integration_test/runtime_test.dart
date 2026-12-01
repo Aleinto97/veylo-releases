@@ -1222,18 +1222,14 @@ void main() {
       return skipped.isEmpty ? null : skipped.join(' | ');
     });
 
-    await frameStep('tab-switch', () async {
-      for (final tab in [
-        VeyloTab.picks,
-        VeyloTab.library,
-        VeyloTab.settings,
-        VeyloTab.home,
-      ]) {
+    // One step per tab (each opened from Home), so a slow first build points at its screen.
+    for (final tab in [VeyloTab.picks, VeyloTab.library, VeyloTab.settings]) {
+      await frameStep('tab-${tab.name}', () async {
         app.setTab(tab);
         await _settle(t, transitionSettle);
-      }
-      return null;
-    });
+        return null;
+      });
+    }
 
     if (movie case final selectedMovie?) {
       await frameStep('title-open', () async {

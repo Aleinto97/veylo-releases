@@ -239,1113 +239,360 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final insets = MediaQuery.viewPaddingOf(context);
     bool shows(_SettingsCat c) => _cat == _SettingsCat.all || _cat == c;
 
-    return SingleChildScrollView(
+    // Lazy list: only the sections near the viewport are built and laid out, so opening the
+    // tab doesn't build every section of the page in its first frame. Each entry keeps the
+    // centred 860 px start-aligned lane the page had as one column.
+    return ListView(
       controller: _scroll,
       padding: EdgeInsets.fromLTRB(gutter, 92, gutter, 72) + insets,
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 860),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+      scrollCacheExtent: const ScrollCacheExtent.pixels(600),
+      children: [
+        for (final child in <Widget>[
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            crossAxisAlignment: CrossAxisAlignment.baseline,
+            textBaseline: TextBaseline.alphabetic,
             children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                crossAxisAlignment: CrossAxisAlignment.baseline,
-                textBaseline: TextBaseline.alphabetic,
+              const Text('Settings', style: VeyloText.title),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 11,
+                  vertical: 4,
+                ),
+                decoration: BoxDecoration(
+                  color: const Color.fromRGBO(255, 255, 255, 0.06),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Text(
+                  'v${app.version}',
+                  style: VeyloText.ui(
+                    13,
+                    weight: 600,
+                    color: VeyloColors.dust,
+                    tabular: true,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 18),
+
+          // Category nav pills
+          ValueListenableBuilder<int>(
+            valueListenable: app.addonUpdatesNotifier,
+            builder: (_, updates, _) => ValueListenableBuilder<bool>(
+              valueListenable: app.syncKeyNeededNotifier,
+              builder: (_, keyNeeded, _) {
+                final chips = <Widget>[
+                  for (final (cat, icon, label) in [
+                    (_SettingsCat.all, 'Sliders', 'All'),
+                    (_SettingsCat.account, 'Users', 'Account'),
+                    (_SettingsCat.playback, 'Play', 'Playback'),
+                    (_SettingsCat.addons, 'Stack', 'Add-ons'),
+                    (_SettingsCat.display, 'Tv', 'Display'),
+                    (_SettingsCat.privacy, 'Lock', 'Privacy & About'),
+                  ])
+                    _NavPill(
+                      icon: icon,
+                      label: label,
+                      active: _cat == cat,
+                      hasDot:
+                          (cat == _SettingsCat.addons && updates > 0) ||
+                          (cat == _SettingsCat.account && keyNeeded),
+                      dotColor: cat == _SettingsCat.account && keyNeeded
+                          ? VeyloColors.amber
+                          : null,
+                      onTap: () => setState(() => _cat = cat),
+                    ),
+                ];
+                if (MediaQuery.sizeOf(context).width < 700) {
+                  return SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    child: Row(spacing: 8, children: chips),
+                  );
+                }
+                return Wrap(spacing: 8, runSpacing: 8, children: chips);
+              },
+            ),
+          ),
+
+          if (_loading) ...[
+            const SizedBox(height: 28),
+            const SkeletonBox(height: 180, borderRadius: 22),
+          ] else ...[
+            // Account & Sync
+            if (shows(_SettingsCat.account)) ...[
+              const SizedBox(height: 26),
+              _AccountBlock(
+                initialState: _accountState,
+                onStateChanged: (nextState, {bool reloadData = false}) {
+                  if (!mounted) return;
+                  app.syncKeyNeededNotifier.value =
+                      nextState['sync_key_needed'] as bool? ?? false;
+                  setState(() => _accountState = nextState);
+                  if (reloadData) {
+                    unawaited(_load());
+                    app.bumpPicksDirty();
+                    unawaited(app.loadHome(force: true));
+                  }
+                },
+              ),
+            ],
+
+            // Playback
+            if (shows(_SettingsCat.playback)) ...[
+              const SizedBox(height: 26),
+              const GroupHead(icon: 'Play', title: 'Playback'),
+              const SizedBox(height: 10),
+              _SettingsGroup(
                 children: [
-                  const Text('Settings', style: VeyloText.title),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 11,
-                      vertical: 4,
-                    ),
-                    decoration: BoxDecoration(
-                      color: const Color.fromRGBO(255, 255, 255, 0.06),
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Text(
-                      'v${app.version}',
-                      style: VeyloText.ui(
-                        13,
-                        weight: 600,
-                        color: VeyloColors.dust,
-                        tabular: true,
-                      ),
+                  _SettingRow(
+                    name: 'Audio language',
+                    about: 'Smart Play prefers streams and embedded audio tracks in this language.',
+                    control: _GlassDropdown(
+                      value:
+                          _settings['stream_language']?.toString() ?? 'english',
+                      options: [
+                        for (final l in _languages)
+                          (l['key'].toString(), l['label'].toString()),
+                      ],
+                      onChanged: (v) => _patch({'stream_language': v}),
                     ),
                   ),
+                  _SettingRow(
+                    name: 'Max streaming bitrate',
+                    about: _bitrateDesc(),
+                    control: _GlassDropdown(
+                      value: _settings['max_bitrate_mbps'] == null
+                          ? 'auto'
+                          : _settings['max_bitrate_mbps'].toString(),
+                      options: const [
+                        ('auto', 'Auto (match speed)'),
+                        ('0', 'Unlimited'),
+                        ('60', '60 Mbps (4K high)'),
+                        ('30', '30 Mbps (4K)'),
+                        ('15', '15 Mbps (1080p high)'),
+                        ('8', '8 Mbps (data saver)'),
+                      ],
+                      onChanged: (v) => _patch({
+                        'max_bitrate_mbps': v == 'auto'
+                            ? null
+                            : int.tryParse(v),
+                      }),
+                    ),
+                  ),
+                  _SettingRow(
+                    name: 'Up Next countdown',
+                    about: 'Show a short countdown to the next episode at credits or episode end.',
+                    control: VeyloSegmented<bool>(
+                      compact: true,
+                      value: _settings['auto_next'] as bool? ?? true,
+                      options: const [(true, 'On', null), (false, 'Off', null)],
+                      onChanged: (v) => _patch({'auto_next': v}),
+                    ),
+                  ),
+                  _SettingRow(
+                    name: 'Skip intros automatically',
+                    about: 'Skips intros and recaps the first time they play; a button lets you undo.',
+                    control: VeyloSegmented<bool>(
+                      compact: true,
+                      value: _settings['auto_skip_intro'] as bool? ?? true,
+                      options: const [(true, 'On', null), (false, 'Off', null)],
+                      onChanged: (v) => _patch({'auto_skip_intro': v}),
+                    ),
+                  ),
+                  _SettingRow(
+                    name: 'HDMI audio passthrough',
+                    about: 'Send Dolby Digital, DTS, and TrueHD bitstreams directly to an AVR or soundbar.',
+                    control: VeyloSegmented<bool>(
+                      compact: true,
+                      value: _settings['audio_passthrough'] as bool? ?? false,
+                      options: const [(true, 'On', null), (false, 'Off', null)],
+                      onChanged: (v) => _patch({'audio_passthrough': v}),
+                    ),
+                  ),
+                  _SettingRow(
+                    name: 'Night mode (volume leveling)',
+                    about: 'Soften loud explosions and boost quiet dialogue using dynamic range normalization.',
+                    control: VeyloSegmented<bool>(
+                      compact: true,
+                      value: _settings['audio_night_mode'] as bool? ?? false,
+                      options: const [(true, 'On', null), (false, 'Off', null)],
+                      onChanged: (v) => _patch({'audio_night_mode': v}),
+                    ),
+                  ),
+                  _SettingRow(
+                    name: 'Prefetch sources while browsing',
+                    about: 'When off, stream add-ons are only queried after you press Play.',
+                    badge: (_settings['prefetch_sources'] as bool? ?? false)
+                        ? null
+                        : 'Private default',
+                    control: VeyloSegmented<bool>(
+                      compact: true,
+                      value: _settings['prefetch_sources'] as bool? ?? false,
+                      options: const [(true, 'On', null), (false, 'Off', null)],
+                      onChanged: (v) => _patch({'prefetch_sources': v}),
+                    ),
+                  ),
+                  if (app.demoStream.isNotEmpty)
+                    _SettingRow(
+                      name: 'Test player',
+                      about: 'Open the native libmpv player right away with a sample stream to test controls, audio, and subtitles.',
+                      control: VeyloPill(
+                        label: 'Open player',
+                        icon: 'Play',
+                        accent: true,
+                        small: true,
+                        onTap: () => unawaited(app.playDemo()),
+                      ),
+                    ),
                 ],
               ),
-              const SizedBox(height: 18),
+            ],
 
-              // Category nav pills
-              ValueListenableBuilder<int>(
-                valueListenable: app.addonUpdatesNotifier,
-                builder: (_, updates, _) => ValueListenableBuilder<bool>(
-                  valueListenable: app.syncKeyNeededNotifier,
-                  builder: (_, keyNeeded, _) {
-                    final chips = <Widget>[
-                      for (final (cat, icon, label) in [
-                        (_SettingsCat.all, 'Sliders', 'All'),
-                        (_SettingsCat.account, 'Users', 'Account'),
-                        (_SettingsCat.playback, 'Play', 'Playback'),
-                        (_SettingsCat.addons, 'Stack', 'Add-ons'),
-                        (_SettingsCat.display, 'Tv', 'Display'),
-                        (_SettingsCat.privacy, 'Lock', 'Privacy & About'),
-                      ])
-                        _NavPill(
-                          icon: icon,
-                          label: label,
-                          active: _cat == cat,
-                          hasDot:
-                              (cat == _SettingsCat.addons && updates > 0) ||
-                              (cat == _SettingsCat.account && keyNeeded),
-                          dotColor: cat == _SettingsCat.account && keyNeeded
-                              ? VeyloColors.amber
-                              : null,
-                          onTap: () => setState(() => _cat = cat),
-                        ),
-                    ];
-                    if (MediaQuery.sizeOf(context).width < 700) {
-                      return SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        padding: const EdgeInsets.symmetric(vertical: 2),
-                        child: Row(spacing: 8, children: chips),
-                      );
+            // Add-ons
+            if (shows(_SettingsCat.addons)) ...[
+              const SizedBox(height: 26),
+              GroupHead(
+                icon: 'Stack',
+                title: 'Add-ons',
+                trailing: VeyloPill(
+                  label: _busy ? 'Checking…' : 'Check updates',
+                  icon: 'Refresh',
+                  small: true,
+                  disabled: _busy,
+                  onTap: () async {
+                    setState(() {
+                      _busy = true;
+                      _problem = null;
+                      _note = null;
+                    });
+                    try {
+                      final res = await app.bridge.addonsCheck();
+                      if (mounted) {
+                        setState(() => _note = res['note']?.toString());
+                      }
+                      await _load();
+                    } catch (e) {
+                      if (mounted) setState(() => _problem = e.toString());
+                    } finally {
+                      if (mounted) setState(() => _busy = false);
                     }
-                    return Wrap(spacing: 8, runSpacing: 8, children: chips);
                   },
                 ),
               ),
-
-              if (_loading) ...[
-                const SizedBox(height: 28),
-                const SkeletonBox(height: 180, borderRadius: 22),
-              ] else ...[
-                // Account & Sync
-                if (shows(_SettingsCat.account)) ...[
-                  const SizedBox(height: 26),
-                  _AccountBlock(
-                    initialState: _accountState,
-                    onStateChanged: (nextState, {bool reloadData = false}) {
-                      if (!mounted) return;
-                      app.syncKeyNeededNotifier.value =
-                          nextState['sync_key_needed'] as bool? ?? false;
-                      setState(() => _accountState = nextState);
-                      if (reloadData) {
-                        unawaited(_load());
-                        app.bumpPicksDirty();
-                        unawaited(app.loadHome(force: true));
-                      }
-                    },
-                  ),
-                ],
-
-                // Playback
-                if (shows(_SettingsCat.playback)) ...[
-                  const SizedBox(height: 26),
-                  const GroupHead(icon: 'Play', title: 'Playback'),
-                  const SizedBox(height: 10),
-                  _SettingsGroup(
-                    children: [
-                      _SettingRow(
-                        name: 'Audio language',
-                        about: 'Smart Play prefers streams and embedded audio tracks in this language.',
-                        control: _GlassDropdown(
-                          value:
-                              _settings['stream_language']?.toString() ??
-                              'english',
-                          options: [
-                            for (final l in _languages)
-                              (l['key'].toString(), l['label'].toString()),
-                          ],
-                          onChanged: (v) => _patch({'stream_language': v}),
-                        ),
-                      ),
-                      _SettingRow(
-                        name: 'Max streaming bitrate',
-                        about: _bitrateDesc(),
-                        control: _GlassDropdown(
-                          value: _settings['max_bitrate_mbps'] == null
-                              ? 'auto'
-                              : _settings['max_bitrate_mbps'].toString(),
-                          options: const [
-                            ('auto', 'Auto (match speed)'),
-                            ('0', 'Unlimited'),
-                            ('60', '60 Mbps (4K high)'),
-                            ('30', '30 Mbps (4K)'),
-                            ('15', '15 Mbps (1080p high)'),
-                            ('8', '8 Mbps (data saver)'),
-                          ],
-                          onChanged: (v) => _patch({
-                            'max_bitrate_mbps': v == 'auto'
-                                ? null
-                                : int.tryParse(v),
-                          }),
-                        ),
-                      ),
-                      _SettingRow(
-                        name: 'Up Next countdown',
-                        about: 'Show a short countdown to the next episode at credits or episode end.',
-                        control: VeyloSegmented<bool>(
-                          compact: true,
-                          value: _settings['auto_next'] as bool? ?? true,
-                          options: const [
-                            (true, 'On', null),
-                            (false, 'Off', null),
-                          ],
-                          onChanged: (v) => _patch({'auto_next': v}),
-                        ),
-                      ),
-                      _SettingRow(
-                        name: 'Skip intros automatically',
-                        about: 'Skips intros and recaps the first time they play; a button lets you undo.',
-                        control: VeyloSegmented<bool>(
-                          compact: true,
-                          value: _settings['auto_skip_intro'] as bool? ?? true,
-                          options: const [
-                            (true, 'On', null),
-                            (false, 'Off', null),
-                          ],
-                          onChanged: (v) => _patch({'auto_skip_intro': v}),
-                        ),
-                      ),
-                      _SettingRow(
-                        name: 'HDMI audio passthrough',
-                        about: 'Send Dolby Digital, DTS, and TrueHD bitstreams directly to an AVR or soundbar.',
-                        control: VeyloSegmented<bool>(
-                          compact: true,
-                          value:
-                              _settings['audio_passthrough'] as bool? ?? false,
-                          options: const [
-                            (true, 'On', null),
-                            (false, 'Off', null),
-                          ],
-                          onChanged: (v) => _patch({'audio_passthrough': v}),
-                        ),
-                      ),
-                      _SettingRow(
-                        name: 'Night mode (volume leveling)',
-                        about: 'Soften loud explosions and boost quiet dialogue using dynamic range normalization.',
-                        control: VeyloSegmented<bool>(
-                          compact: true,
-                          value:
-                              _settings['audio_night_mode'] as bool? ?? false,
-                          options: const [
-                            (true, 'On', null),
-                            (false, 'Off', null),
-                          ],
-                          onChanged: (v) => _patch({'audio_night_mode': v}),
-                        ),
-                      ),
-                      _SettingRow(
-                        name: 'Prefetch sources while browsing',
-                        about: 'When off, stream add-ons are only queried after you press Play.',
-                        badge: (_settings['prefetch_sources'] as bool? ?? false)
-                            ? null
-                            : 'Private default',
-                        control: VeyloSegmented<bool>(
-                          compact: true,
-                          value:
-                              _settings['prefetch_sources'] as bool? ?? false,
-                          options: const [
-                            (true, 'On', null),
-                            (false, 'Off', null),
-                          ],
-                          onChanged: (v) => _patch({'prefetch_sources': v}),
-                        ),
-                      ),
-                      if (app.demoStream.isNotEmpty)
-                        _SettingRow(
-                          name: 'Test player',
-                          about: 'Open the native libmpv player right away with a sample stream to test controls, audio, and subtitles.',
-                          control: VeyloPill(
-                            label: 'Open player',
-                            icon: 'Play',
-                            accent: true,
-                            small: true,
-                            onTap: () => unawaited(app.playDemo()),
-                          ),
-                        ),
-                    ],
-                  ),
-                ],
-
-                // Add-ons
-                if (shows(_SettingsCat.addons)) ...[
-                  const SizedBox(height: 26),
-                  GroupHead(
-                    icon: 'Stack',
-                    title: 'Add-ons',
-                    trailing: VeyloPill(
-                      label: _busy ? 'Checking…' : 'Check updates',
-                      icon: 'Refresh',
-                      small: true,
-                      disabled: _busy,
-                      onTap: () async {
+              const SizedBox(height: 10),
+              _SettingsGroup(
+                children: [
+                  for (final a in _addons)
+                    _AddonRow(
+                      addon: a,
+                      busy: _busy,
+                      armed: _armRemoveAddon == a['idx'],
+                      onArm: () =>
+                          setState(() => _armRemoveAddon = a['idx'] as int?),
+                      onCancelArm: () => setState(() => _armRemoveAddon = null),
+                      onConfigure: () =>
+                          app.bridge.addonConfigure(a['idx'] as int),
+                      onUpdate: () async {
                         setState(() {
                           _busy = true;
                           _problem = null;
-                          _note = null;
                         });
                         try {
-                          final res = await app.bridge.addonsCheck();
-                          if (mounted) {
-                            setState(() => _note = res['note']?.toString());
-                          }
+                          await app.bridge.addonUpdate(a['idx'] as int);
                           await _load();
                         } catch (e) {
-                          if (mounted) setState(() => _problem = e.toString());
+                          if (mounted) {
+                            setState(() => _problem = e.toString());
+                          }
+                        } finally {
+                          if (mounted) setState(() => _busy = false);
+                        }
+                      },
+                      onRemove: () async {
+                        setState(() {
+                          _armRemoveAddon = null;
+                          _busy = true;
+                          _problem = null;
+                        });
+                        try {
+                          await app.bridge.addonRemove(a['idx'] as int);
+                          await _load();
+                          unawaited(app.loadHome(force: true));
+                        } catch (e) {
+                          if (mounted) {
+                            setState(() => _problem = e.toString());
+                          }
                         } finally {
                           if (mounted) setState(() => _busy = false);
                         }
                       },
                     ),
-                  ),
-                  const SizedBox(height: 10),
-                  _SettingsGroup(
-                    children: [
-                      for (final a in _addons)
-                        _AddonRow(
-                          addon: a,
-                          busy: _busy,
-                          armed: _armRemoveAddon == a['idx'],
-                          onArm: () => setState(
-                            () => _armRemoveAddon = a['idx'] as int?,
-                          ),
-                          onCancelArm: () =>
-                              setState(() => _armRemoveAddon = null),
-                          onConfigure: () =>
-                              app.bridge.addonConfigure(a['idx'] as int),
-                          onUpdate: () async {
-                            setState(() {
-                              _busy = true;
-                              _problem = null;
-                            });
-                            try {
-                              await app.bridge.addonUpdate(a['idx'] as int);
-                              await _load();
-                            } catch (e) {
-                              if (mounted) {
-                                setState(() => _problem = e.toString());
-                              }
-                            } finally {
-                              if (mounted) setState(() => _busy = false);
-                            }
-                          },
-                          onRemove: () async {
-                            setState(() {
-                              _armRemoveAddon = null;
-                              _busy = true;
-                              _problem = null;
-                            });
-                            try {
-                              await app.bridge.addonRemove(a['idx'] as int);
-                              await _load();
-                              unawaited(app.loadHome(force: true));
-                            } catch (e) {
-                              if (mounted) {
-                                setState(() => _problem = e.toString());
-                              }
-                            } finally {
-                              if (mounted) setState(() => _busy = false);
-                            }
-                          },
-                        ),
-                      // Install / import add-on drawer
-                      Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.all(20),
-                        color: const Color.fromRGBO(0, 0, 0, 0.22),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                  // Install / import add-on drawer
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(20),
+                    color: const Color.fromRGBO(0, 0, 0, 0.22),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Wrap(
+                          spacing: 12,
+                          runSpacing: 10,
+                          alignment: WrapAlignment.spaceBetween,
+                          crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
-                            Wrap(
-                              spacing: 12,
-                              runSpacing: 10,
-                              alignment: WrapAlignment.spaceBetween,
-                              crossAxisAlignment: WrapCrossAlignment.center,
+                            Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(switch (_addonTab) {
-                                      _AddonSetupTab.link =>
-                                        'Add an add-on link',
-                                      _AddonSetupTab.bundle =>
-                                        'Share or import a bundle',
-                                      _AddonSetupTab.stremio =>
-                                        'Import from Stremio',
-                                      _AddonSetupTab.directory =>
-                                        'Browse a community directory',
-                                    }, style: VeyloText.ui(15, weight: 600)),
-                                    const SizedBox(height: 3),
-                                    Text(
-                                      switch (_addonTab) {
-                                        _AddonSetupTab.link => 'Links stay masked and are never logged.',
-                                        _AddonSetupTab.bundle => 'Copy your add-on list as a portable bundle, or paste one from another device.',
-                                        _AddonSetupTab.stremio => 'One-time sign-in to copy your Stremio add-ons. Credentials are never saved.',
-                                        _AddonSetupTab.directory => 'Load any user-supplied https:// Stremio directory JSON URL to browse and install.',
-                                      },
-                                      style: VeyloText.ui(
-                                        13.5,
-                                        weight: 500,
-                                        color: VeyloColors.dust,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                VeyloSegmented<_AddonSetupTab>(
-                                  compact: true,
-                                  value: _addonTab,
-                                  options: const [
-                                    (_AddonSetupTab.link, 'Link', null),
-                                    (_AddonSetupTab.bundle, 'Bundle', null),
-                                    (_AddonSetupTab.stremio, 'Stremio', null),
-                                    (
-                                      _AddonSetupTab.directory,
-                                      'Directory',
-                                      null,
-                                    ),
-                                  ],
-                                  onChanged: (v) => setState(() {
-                                    _addonTab = v;
-                                    _problem = null;
-                                    _note = null;
-                                  }),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 12),
-                            if (_addonTab == _AddonSetupTab.link)
-                              Wrap(
-                                spacing: 8,
-                                runSpacing: 8,
-                                crossAxisAlignment: WrapCrossAlignment.center,
-                                children: [
-                                  ValueListenableBuilder<Color>(
-                                    valueListenable: app.lampColorNotifier,
-                                    builder: (_, lamp, _) => _SettingsField(
-                                      controller: _addonUrlCtrl,
-                                      focusNode: _addonUrlFocus,
-                                      lamp: lamp,
-                                      width: 340,
-                                      obscureText: !_showUrl,
-                                      hintText: 'stremio://… or https://…/manifest.json',
-                                      onChanged: (_) => setState(() {}),
-                                    ),
-                                  ),
-                                  VeyloPill(
-                                    label: _showUrl ? 'Hide' : 'Show',
-                                    small: true,
-                                    onTap: () =>
-                                        setState(() => _showUrl = !_showUrl),
-                                  ),
-                                  VeyloPill(
-                                    label: 'Install',
-                                    icon: 'Plus',
-                                    accent: true,
-                                    small: true,
-                                    disabled:
-                                        _busy ||
-                                        _addonUrlCtrl.text.trim().isEmpty,
-                                    onTap: () async {
-                                      final u = _addonUrlCtrl.text.trim();
-                                      setState(() {
-                                        _busy = true;
-                                        _problem = null;
-                                        _note = null;
-                                      });
-                                      try {
-                                        final res = await app.bridge
-                                            .addonInstall(u);
-                                        unawaited(app.loadHome(force: true));
-                                        if (!mounted) return;
-                                        _addonUrlCtrl.clear();
-                                        setState(
-                                          () => _note =
-                                              'Installed ${res['name']}.',
-                                        );
-                                        await _load();
-                                      } catch (e) {
-                                        if (mounted) {
-                                          setState(
-                                            () => _problem = e.toString(),
-                                          );
-                                        }
-                                      } finally {
-                                        if (mounted) {
-                                          setState(() => _busy = false);
-                                        }
-                                      }
-                                    },
-                                  ),
-                                ],
-                              )
-                            else if (_addonTab == _AddonSetupTab.bundle)
-                              Wrap(
-                                spacing: 8,
-                                runSpacing: 8,
-                                crossAxisAlignment: WrapCrossAlignment.center,
-                                children: [
-                                  ValueListenableBuilder<Color>(
-                                    valueListenable: app.lampColorNotifier,
-                                    builder: (_, lamp, _) => _SettingsField(
-                                      controller: _bundleCtrl,
-                                      focusNode: _bundleFocus,
-                                      lamp: lamp,
-                                      width: 340,
-                                      obscureText: true,
-                                      hintText: 'Paste bundle JSON or manifest links…',
-                                      onChanged: (_) => setState(() {}),
-                                    ),
-                                  ),
-                                  VeyloPill(
-                                    label: 'Import bundle',
-                                    icon: 'Download',
-                                    accent: true,
-                                    small: true,
-                                    disabled:
-                                        _busy ||
-                                        _bundleCtrl.text.trim().isEmpty,
-                                    onTap: () async {
-                                      final raw = _bundleCtrl.text.trim();
-                                      setState(() {
-                                        _busy = true;
-                                        _problem = null;
-                                        _note = null;
-                                      });
-                                      try {
-                                        final res = await app.bridge
-                                            .addonImportBundle(raw);
-                                        unawaited(app.loadHome(force: true));
-                                        if (!mounted) return;
-                                        _bundleCtrl.clear();
-                                        final ok =
-                                            (res['ok'] as num?)?.toInt() ?? 0;
-                                        final failed =
-                                            (res['failed'] as num?)?.toInt() ??
-                                            0;
-                                        setState(
-                                          () => _note = failed > 0
-                                              ? 'Imported $ok add-on(s); $failed failed.'
-                                              : 'Imported $ok add-on(s).',
-                                        );
-                                        await _load();
-                                      } catch (e) {
-                                        if (mounted) {
-                                          setState(
-                                            () => _problem = e.toString(),
-                                          );
-                                        }
-                                      } finally {
-                                        if (mounted) {
-                                          setState(() => _busy = false);
-                                        }
-                                      }
-                                    },
-                                  ),
-                                  VeyloPill(
-                                    label: 'Copy my bundle',
-                                    icon: 'Copy',
-                                    small: true,
-                                    disabled: _busy,
-                                    onTap: () async {
-                                      setState(() {
-                                        _busy = true;
-                                        _problem = null;
-                                        _note = null;
-                                      });
-                                      try {
-                                        final res = await app.bridge
-                                            .addonExportBundle();
-                                        final count =
-                                            (res['count'] as num?)?.toInt() ??
-                                            0;
-                                        final bundle =
-                                            res['bundle']?.toString() ?? '';
-                                        await Clipboard.setData(
-                                          ClipboardData(text: bundle),
-                                        );
-                                        if (mounted) {
-                                          setState(
-                                            () => _note =
-                                                'Copied $count add-on(s) to clipboard.',
-                                          );
-                                        }
-                                      } catch (e) {
-                                        if (mounted) {
-                                          setState(
-                                            () => _problem = e.toString(),
-                                          );
-                                        }
-                                      } finally {
-                                        if (mounted) {
-                                          setState(() => _busy = false);
-                                        }
-                                      }
-                                    },
-                                  ),
-                                ],
-                              )
-                            else if (_addonTab == _AddonSetupTab.stremio)
-                              Wrap(
-                                spacing: 8,
-                                runSpacing: 8,
-                                crossAxisAlignment: WrapCrossAlignment.center,
-                                children: [
-                                  ValueListenableBuilder<Color>(
-                                    valueListenable: app.lampColorNotifier,
-                                    builder: (_, lamp, _) => _SettingsField(
-                                      controller: _stremioEmailCtrl,
-                                      focusNode: _stremioEmailFocus,
-                                      lamp: lamp,
-                                      width: 240,
-                                      hintText: 'Stremio email',
-                                      onChanged: (_) => setState(() {}),
-                                    ),
-                                  ),
-                                  ValueListenableBuilder<Color>(
-                                    valueListenable: app.lampColorNotifier,
-                                    builder: (_, lamp, _) => _SettingsField(
-                                      controller: _stremioPassCtrl,
-                                      focusNode: _stremioPassFocus,
-                                      lamp: lamp,
-                                      width: 210,
-                                      obscureText: true,
-                                      hintText: 'Stremio password',
-                                      onChanged: (_) => setState(() {}),
-                                    ),
-                                  ),
-                                  VeyloPill(
-                                    label: _busy
-                                        ? 'Importing…'
-                                        : 'Import add-ons',
-                                    icon: 'Download',
-                                    accent: true,
-                                    small: true,
-                                    disabled:
-                                        _busy ||
-                                        _stremioEmailCtrl.text.trim().isEmpty ||
-                                        _stremioPassCtrl.text.isEmpty,
-                                    onTap: () async {
-                                      final email = _stremioEmailCtrl.text
-                                          .trim();
-                                      final pass = _stremioPassCtrl.text;
-                                      setState(() {
-                                        _busy = true;
-                                        _problem = null;
-                                        _note = null;
-                                      });
-                                      try {
-                                        final res = await app.bridge
-                                            .addonImportStremio(email, pass);
-                                        unawaited(app.loadHome(force: true));
-                                        if (!mounted) return;
-                                        _stremioEmailCtrl.clear();
-                                        _stremioPassCtrl.clear();
-                                        final ok =
-                                            (res['ok'] as num?)?.toInt() ?? 0;
-                                        final failed =
-                                            (res['failed'] as num?)?.toInt() ??
-                                            0;
-                                        final msg = failed > 0
-                                            ? 'Imported $ok add-on(s); $failed could not be added.'
-                                            : (ok == 0
-                                                  ? 'All your Stremio add-ons are already installed.'
-                                                  : 'Imported $ok add-on(s).');
-                                        setState(() => _note = msg);
-                                        await _load();
-                                      } catch (e) {
-                                        if (mounted) {
-                                          setState(
-                                            () => _problem = e.toString(),
-                                          );
-                                        }
-                                      } finally {
-                                        if (mounted) {
-                                          setState(() => _busy = false);
-                                        }
-                                      }
-                                    },
-                                  ),
-                                ],
-                              )
-                            else
-                              Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Wrap(
-                                    spacing: 8,
-                                    runSpacing: 8,
-                                    crossAxisAlignment:
-                                        WrapCrossAlignment.center,
-                                    children: [
-                                      ValueListenableBuilder<Color>(
-                                        valueListenable: app.lampColorNotifier,
-                                        builder: (_, lamp, _) => _SettingsField(
-                                          controller: _dirUrlCtrl,
-                                          focusNode: _dirUrlFocus,
-                                          lamp: lamp,
-                                          width: 360,
-                                          hintText: 'https://…/addons.json',
-                                          onChanged: (_) => setState(() {}),
-                                        ),
-                                      ),
-                                      VeyloPill(
-                                        label: _busy
-                                            ? 'Loading…'
-                                            : 'Load directory',
-                                        icon: 'Globe',
-                                        accent: true,
-                                        small: true,
-                                        disabled:
-                                            _busy ||
-                                            _dirUrlCtrl.text.trim().isEmpty,
-                                        onTap: () async {
-                                          final url = _dirUrlCtrl.text.trim();
-                                          setState(() {
-                                            _busy = true;
-                                            _problem = null;
-                                            _note = null;
-                                          });
-                                          try {
-                                            final res = await app.bridge
-                                                .addonFetchDirectory(url);
-                                            if (!mounted) return;
-                                            setState(() {
-                                              _dirEntries =
-                                                  (res['entries']
-                                                              as List<
-                                                                dynamic
-                                                              >? ??
-                                                          [])
-                                                      .cast<
-                                                        Map<String, dynamic>
-                                                      >();
-                                              _dirLoaded = true;
-                                            });
-                                          } catch (e) {
-                                            if (mounted) {
-                                              setState(
-                                                () => _problem = e.toString(),
-                                              );
-                                            }
-                                          } finally {
-                                            if (mounted) {
-                                              setState(() => _busy = false);
-                                            }
-                                          }
-                                        },
-                                      ),
-                                    ],
-                                  ),
-                                  if (_dirLoaded) ...[
-                                    const SizedBox(height: 12),
-                                    if (_dirEntries.isEmpty)
-                                      Text(
-                                        'No add-ons found in that directory.',
-                                        style: VeyloText.ui(
-                                          13.5,
-                                          weight: 500,
-                                          color: VeyloColors.dust,
-                                        ),
-                                      )
-                                    else
-                                      ConstrainedBox(
-                                        constraints: const BoxConstraints(
-                                          maxHeight: 260,
-                                        ),
-                                        child: ListView.separated(
-                                          shrinkWrap: true,
-                                          itemCount: _dirEntries.length,
-                                          separatorBuilder: (_, _) => Container(
-                                            height: 1,
-                                            color: VeyloColors.divider,
-                                          ),
-                                          itemBuilder: (_, idx) {
-                                            final entry = _dirEntries[idx];
-                                            final installed =
-                                                entry['installed'] as bool? ??
-                                                false;
-                                            final url =
-                                                entry['manifest_url']
-                                                    ?.toString() ??
-                                                '';
-                                            return Padding(
-                                              padding:
-                                                  const EdgeInsets.symmetric(
-                                                    vertical: 8,
-                                                  ),
-                                              child: Row(
-                                                children: [
-                                                  Expanded(
-                                                    child: Column(
-                                                      crossAxisAlignment:
-                                                          CrossAxisAlignment
-                                                              .start,
-                                                      children: [
-                                                        Text(
-                                                          entry['name']
-                                                                  ?.toString() ??
-                                                              '',
-                                                          style: VeyloText.ui(
-                                                            14,
-                                                            weight: 600,
-                                                          ),
-                                                        ),
-                                                        if ((entry['offers']
-                                                                    ?.toString() ??
-                                                                '')
-                                                            .isNotEmpty)
-                                                          Text(
-                                                            entry['offers']
-                                                                .toString(),
-                                                            style: VeyloText.ui(
-                                                              12.5,
-                                                              weight: 400,
-                                                              color: VeyloColors
-                                                                  .dust,
-                                                            ),
-                                                          ),
-                                                      ],
-                                                    ),
-                                                  ),
-                                                  const SizedBox(width: 10),
-                                                  if (installed)
-                                                    const _StatusPill(
-                                                      label: 'Installed',
-                                                      icon: 'Check',
-                                                      tone: 'ok',
-                                                    )
-                                                  else
-                                                    VeyloPill(
-                                                      label: 'Install',
-                                                      icon: 'Plus',
-                                                      small: true,
-                                                      disabled: _busy,
-                                                      onTap: () async {
-                                                        setState(() {
-                                                          _busy = true;
-                                                          _problem = null;
-                                                        });
-                                                        try {
-                                                          final res = await app
-                                                              .bridge
-                                                              .addonInstall(
-                                                                url,
-                                                              );
-                                                          unawaited(
-                                                            app.loadHome(
-                                                              force: true,
-                                                            ),
-                                                          );
-                                                          if (!mounted) return;
-                                                          setState(() {
-                                                            _dirEntries[idx] = {
-                                                              ...entry,
-                                                              'installed': true,
-                                                            };
-                                                            _note =
-                                                                'Installed ${res['name']}.';
-                                                          });
-                                                          await _load();
-                                                        } catch (e) {
-                                                          if (mounted) {
-                                                            setState(
-                                                              () => _problem = e
-                                                                  .toString(),
-                                                            );
-                                                          }
-                                                        } finally {
-                                                          if (mounted) {
-                                                            setState(
-                                                              () =>
-                                                                  _busy = false,
-                                                            );
-                                                          }
-                                                        }
-                                                      },
-                                                    ),
-                                                ],
-                                              ),
-                                            );
-                                          },
-                                        ),
-                                      ),
-                                  ],
-                                ],
-                              ),
-                          ],
-                        ),
-                      ),
-                      if (_note != null)
-                        Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 20,
-                            vertical: 12,
-                          ),
-                          color: const Color.fromRGBO(255, 255, 255, 0.05),
-                          child: Text(
-                            _note!,
-                            style: VeyloText.ui(13.5, weight: 500),
-                          ),
-                        ),
-                      if (_problem != null)
-                        Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 20,
-                            vertical: 12,
-                          ),
-                          color: const Color.fromRGBO(255, 110, 95, 0.14),
-                          child: Row(
-                            children: [
-                              const VeyloIcon(
-                                'Alert',
-                                size: 17,
-                                color: Color(0xFFFFD2C8),
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Text(
-                                  _problem!,
+                                Text(switch (_addonTab) {
+                                  _AddonSetupTab.link => 'Add an add-on link',
+                                  _AddonSetupTab.bundle =>
+                                    'Share or import a bundle',
+                                  _AddonSetupTab.stremio =>
+                                    'Import from Stremio',
+                                  _AddonSetupTab.directory =>
+                                    'Browse a community directory',
+                                }, style: VeyloText.ui(15, weight: 600)),
+                                const SizedBox(height: 3),
+                                Text(
+                                  switch (_addonTab) {
+                                    _AddonSetupTab.link =>
+                                      'Links stay masked and are never logged.',
+                                    _AddonSetupTab.bundle => 'Copy your add-on list as a portable bundle, or paste one from another device.',
+                                    _AddonSetupTab.stremio => 'One-time sign-in to copy your Stremio add-ons. Credentials are never saved.',
+                                    _AddonSetupTab.directory => 'Load any user-supplied https:// Stremio directory JSON URL to browse and install.',
+                                  },
                                   style: VeyloText.ui(
                                     13.5,
                                     weight: 500,
-                                    color: const Color(0xFFFFD2C8),
+                                    color: VeyloColors.dust,
                                   ),
                                 ),
-                              ),
-                            ],
-                          ),
-                        ),
-                    ],
-                  ),
-                ],
-
-                // Display & Discovery
-                if (shows(_SettingsCat.display)) ...[
-                  const SizedBox(height: 26),
-                  const GroupHead(icon: 'Tv', title: 'Display & Discovery'),
-                  const SizedBox(height: 10),
-                  _SettingsGroup(
-                    children: [
-                      if (_screen['title'] case final String title)
-                        _SettingRow(
-                          name: title,
-                          about: _screen['about'] as String? ?? '',
-                        ),
-                      _SettingRow(
-                        name: 'HDR output',
-                        about: 'Use HDR on compatible displays.',
-                        control: VeyloSegmented<bool>(
-                          compact: true,
-                          value: _settings['hdr_output'] as bool? ?? true,
-                          options: const [
-                            (true, 'On', null),
-                            (false, 'Always SDR', null),
-                          ],
-                          onChanged: (v) => _patch({'hdr_output': v}),
-                        ),
-                      ),
-                      _SettingRow(
-                        name: 'BetterPosters & charts',
-                        about: 'Use BetterPosters (btttr.cc) for tagged posters and Trakt/TMDB trending charts.',
-                        control: VeyloSegmented<bool>(
-                          compact: true,
-                          value: _settings['better_posters'] as bool? ?? true,
-                          options: const [
-                            (true, 'On', null),
-                            (false, 'Off', null),
-                          ],
-                          onChanged: (v) => _patch({'better_posters': v}),
-                        ),
-                      ),
-                      _SettingRow(
-                        name: 'Hardware video decoding',
-                        about: 'Let libmpv use GPU hardware decoding (VA-API / Vulkan / NVDEC) on Linux.',
-                        control: VeyloSegmented<String>(
-                          compact: true,
-                          value: _settings['hwdec_mode']?.toString() ?? 'auto',
-                          options: const [
-                            ('auto', 'Auto', null),
-                            ('copy', 'Copy', null),
-                            ('no', 'Off', null),
-                          ],
-                          onChanged: (v) => _patch({'hwdec_mode': v}),
-                        ),
-                      ),
-                      _SettingRow(
-                        name: 'Hide watched in Picks',
-                        about: 'Keep finished films and series out of Tonight\'s Picks duel.',
-                        control: VeyloSegmented<bool>(
-                          compact: true,
-                          value:
-                              _settings['picks_hide_watched'] as bool? ?? true,
-                          options: const [
-                            (true, 'On', null),
-                            (false, 'Off', null),
-                          ],
-                          onChanged: (v) => _patch({'picks_hide_watched': v}),
-                        ),
-                      ),
-                      _SettingRow(
-                        name: 'Learned taste',
-                        about: 'Reset everything Picks has learned from your votes and moods.',
-                        control: _armResetTaste
-                            ? Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  VeyloPill(
-                                    label: 'Forget taste',
-                                    icon: 'Trash',
-                                    confirmRed: true,
-                                    small: true,
-                                    onTap: () async {
-                                      setState(() => _armResetTaste = false);
-                                      await app.bridge.picksResetTaste();
-                                      app.showToast('Picks taste reset.');
-                                    },
-                                  ),
-                                  const SizedBox(width: 6),
-                                  VeyloOrb(
-                                    icon: 'Close',
-                                    size: 36,
-                                    onTap: () =>
-                                        setState(() => _armResetTaste = false),
-                                  ),
-                                ],
-                              )
-                            : VeyloPill(
-                                label: 'Start over',
-                                icon: 'Undo',
-                                small: true,
-                                onTap: () =>
-                                    setState(() => _armResetTaste = true),
-                              ),
-                      ),
-                    ],
-                  ),
-                ],
-
-                // Privacy & About
-                if (shows(_SettingsCat.privacy)) ...[
-                  const SizedBox(height: 26),
-                  const GroupHead(icon: 'Lock', title: 'Privacy & About'),
-                  const SizedBox(height: 10),
-                  _SettingsGroup(
-                    children: [
-                      _SettingRow(
-                        name: 'Veylo ${app.version}',
-                        about: 'Veylo is independent and not affiliated with or endorsed by Stremio.',
-                      ),
-                      _SettingRow(
-                        name: 'Open-source licences',
-                        about: 'Licence notices for software and assets distributed with Veylo.',
-                        control: VeyloPill(
-                          label: 'View licences',
-                          icon: 'List',
-                          small: true,
-                          onTap: () {
-                            _registerBundledLicences();
-                            showLicensePage(
-                              context: context,
-                              applicationName: 'Veylo',
-                              applicationVersion: app.version,
-                            );
-                          },
-                        ),
-                      ),
-                      _SettingRow(
-                        name: 'Privacy policy',
-                        about: 'How Veylo handles your data.',
-                        control: VeyloPill(
-                          label: 'Open policy',
-                          icon: 'Link',
-                          small: true,
-                          onTap: () => _openLink(
-                            app,
-                            'https://github.com/Aleinto97/veylo-releases/blob/main/PRIVACY.md',
-                          ),
-                        ),
-                      ),
-                      _SettingRow(
-                        name: 'Metadata and ratings',
-                        about:
-                            'This product uses the TMDB API but is not endorsed or certified by TMDB.\n\n'
-                            'Ratings: IMDb, Rotten Tomatoes, Metacritic and their logos are trademarks of their owners, who do not endorse Veylo.\n\n'
-                            'TV data from TVmaze.com (CC BY-SA 4.0)',
-                        control: VeyloPill(
-                          label: 'TVmaze.com',
-                          icon: 'Link',
-                          small: true,
-                          onTap: () =>
-                              _openLink(app, 'https://www.tvmaze.com/'),
-                        ),
-                      ),
-                      _SettingRow(
-                        name: 'Opt-in diagnostics',
-                        about: _crashReportsAvailable
-                            ? 'Off by default. Sends redacted crash and error reports, logs, and performance traces to Sentry. Add-on URLs, API keys, and tokens are never logged or sent.'
-                            : 'Off by default. Diagnostics can send redacted crash and error reports, logs, and performance traces. This build has no diagnostics service configured.',
-                        control: VeyloSegmented<bool>(
-                          compact: true,
-                          value:
-                              _settings['telemetry_enabled'] as bool? ?? false,
-                          options: const [
-                            (true, 'On', null),
-                            (false, 'Off', null),
-                          ],
-                          onChanged: (v) => _patch({'telemetry_enabled': v}),
-                        ),
-                      ),
-                      _SettingRow(
-                        name: 'Watch history backup',
-                        about: 'Export your library & history to JSON, or import from a Veylo / Trakt / Letterboxd export.',
-                        control: Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: [
-                            VeyloPill(
-                              label: 'Export JSON',
-                              icon: 'Download',
-                              small: true,
-                              disabled: _busy,
-                              onTap: () async {
-                                setState(() => _busy = true);
-                                try {
-                                  final res = await app.bridge.historyExport();
-                                  app.showToast(
-                                    'Saved history export to ${res['path']}',
-                                  );
-                                } catch (e) {
-                                  app.showToast(
-                                    'Export failed: $e',
-                                    isError: true,
-                                  );
-                                } finally {
-                                  if (mounted) setState(() => _busy = false);
-                                }
-                              },
+                              ],
                             ),
-                            VeyloPill(
-                              label: _histImportOpen ? 'Close' : 'Import',
-                              icon: 'Upload',
-                              small: true,
-                              onTap: () => setState(
-                                () => _histImportOpen = !_histImportOpen,
-                              ),
+                            VeyloSegmented<_AddonSetupTab>(
+                              compact: true,
+                              value: _addonTab,
+                              options: const [
+                                (_AddonSetupTab.link, 'Link', null),
+                                (_AddonSetupTab.bundle, 'Bundle', null),
+                                (_AddonSetupTab.stremio, 'Stremio', null),
+                                (_AddonSetupTab.directory, 'Directory', null),
+                              ],
+                              onChanged: (v) => setState(() {
+                                _addonTab = v;
+                                _problem = null;
+                                _note = null;
+                              }),
                             ),
                           ],
                         ),
-                      ),
-                      if (_histImportOpen)
-                        Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.all(20),
-                          color: const Color.fromRGBO(0, 0, 0, 0.22),
-                          child: Wrap(
+                        const SizedBox(height: 12),
+                        if (_addonTab == _AddonSetupTab.link)
+                          Wrap(
                             spacing: 8,
                             runSpacing: 8,
                             crossAxisAlignment: WrapCrossAlignment.center,
@@ -1353,135 +600,823 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               ValueListenableBuilder<Color>(
                                 valueListenable: app.lampColorNotifier,
                                 builder: (_, lamp, _) => _SettingsField(
-                                  controller: _histImportCtrl,
-                                  focusNode: _histImportFocus,
+                                  controller: _addonUrlCtrl,
+                                  focusNode: _addonUrlFocus,
                                   lamp: lamp,
-                                  width: 380,
-                                  hintText: 'Paste Veylo JSON, Trakt JSON, or Letterboxd CSV…',
+                                  width: 340,
+                                  obscureText: !_showUrl,
+                                  hintText:
+                                      'stremio://… or https://…/manifest.json',
                                   onChanged: (_) => setState(() {}),
                                 ),
                               ),
                               VeyloPill(
-                                label: 'Import history',
-                                icon: 'Check',
+                                label: _showUrl ? 'Hide' : 'Show',
+                                small: true,
+                                onTap: () =>
+                                    setState(() => _showUrl = !_showUrl),
+                              ),
+                              VeyloPill(
+                                label: 'Install',
+                                icon: 'Plus',
                                 accent: true,
                                 small: true,
                                 disabled:
-                                    _busy ||
-                                    _histImportCtrl.text.trim().isEmpty,
+                                    _busy || _addonUrlCtrl.text.trim().isEmpty,
                                 onTap: () async {
-                                  final raw = _histImportCtrl.text;
-                                  setState(() => _busy = true);
+                                  final u = _addonUrlCtrl.text.trim();
+                                  setState(() {
+                                    _busy = true;
+                                    _problem = null;
+                                    _note = null;
+                                  });
                                   try {
-                                    final res = await app.bridge.historyImport(
-                                      raw,
+                                    final res = await app.bridge.addonInstall(
+                                      u,
                                     );
-                                    app.bumpPicksDirty();
-                                    final n =
-                                        (res['imported'] as num?)?.toInt() ?? 0;
-                                    app.showToast(
-                                      'Imported $n title(s) into Library.',
+                                    unawaited(app.loadHome(force: true));
+                                    if (!mounted) return;
+                                    _addonUrlCtrl.clear();
+                                    setState(
+                                      () => _note = 'Installed ${res['name']}.',
                                     );
-                                    if (mounted) {
-                                      _histImportCtrl.clear();
-                                      setState(() => _histImportOpen = false);
-                                    }
+                                    await _load();
                                   } catch (e) {
-                                    app.showToast(
-                                      'Import failed: $e',
-                                      isError: true,
-                                    );
+                                    if (mounted) {
+                                      setState(() => _problem = e.toString());
+                                    }
                                   } finally {
-                                    if (mounted) setState(() => _busy = false);
+                                    if (mounted) {
+                                      setState(() => _busy = false);
+                                    }
                                   }
                                 },
                               ),
                             ],
-                          ),
-                        ),
-                      _SettingRow(
-                        name: 'Diagnostics report',
-                        about: 'View or copy a redacted diagnostic snapshot (secrets, add-on URLs, and tokens stripped).',
-                        control: Wrap(
-                          spacing: 8,
-                          children: [
-                            VeyloPill(
-                              label: _diagReport != null
-                                  ? 'Hide'
-                                  : 'View report',
-                              icon: 'Info',
-                              small: true,
-                              onTap: () async {
-                                if (_diagReport != null) {
-                                  setState(() => _diagReport = null);
-                                  return;
-                                }
-                                try {
-                                  final res = await app.bridge
-                                      .diagnosticReport();
-                                  if (mounted) {
-                                    setState(
-                                      () => _diagReport =
-                                          res['report']?.toString() ?? '',
-                                    );
-                                  }
-                                } catch (e) {
-                                  app.showToast(
-                                    'Could not read diagnostics: $e',
-                                    isError: true,
-                                  );
-                                }
-                              },
-                            ),
-                            if (_diagReport != null)
-                              VeyloPill(
-                                label: 'Copy',
-                                icon: 'Copy',
-                                small: true,
-                                onTap: () async {
-                                  await Clipboard.setData(
-                                    ClipboardData(text: _diagReport!),
-                                  );
-                                  app.showToast(
-                                    'Copied redacted diagnostic report.',
-                                  );
-                                },
-                              ),
-                          ],
-                        ),
-                      ),
-                      if (_diagReport != null)
-                        Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.all(20),
-                          color: const Color.fromRGBO(0, 0, 0, 0.28),
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxHeight: 220),
-                            child: SingleChildScrollView(
-                              child: Text(
-                                _diagReport!,
-                                style: TextStyle(
-                                  fontFamily: _monoFont,
-                                  fontFamilyFallback: const [
-                                    'monospace',
-                                    'Liberation Mono',
-                                  ],
-                                  fontSize: 12,
-                                  color: VeyloColors.dust,
-                                  height: 1.4,
+                          )
+                        else if (_addonTab == _AddonSetupTab.bundle)
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              ValueListenableBuilder<Color>(
+                                valueListenable: app.lampColorNotifier,
+                                builder: (_, lamp, _) => _SettingsField(
+                                  controller: _bundleCtrl,
+                                  focusNode: _bundleFocus,
+                                  lamp: lamp,
+                                  width: 340,
+                                  obscureText: true,
+                                  hintText:
+                                      'Paste bundle JSON or manifest links…',
+                                  onChanged: (_) => setState(() {}),
                                 ),
                               ),
+                              VeyloPill(
+                                label: 'Import bundle',
+                                icon: 'Download',
+                                accent: true,
+                                small: true,
+                                disabled:
+                                    _busy || _bundleCtrl.text.trim().isEmpty,
+                                onTap: () async {
+                                  final raw = _bundleCtrl.text.trim();
+                                  setState(() {
+                                    _busy = true;
+                                    _problem = null;
+                                    _note = null;
+                                  });
+                                  try {
+                                    final res = await app.bridge
+                                        .addonImportBundle(raw);
+                                    unawaited(app.loadHome(force: true));
+                                    if (!mounted) return;
+                                    _bundleCtrl.clear();
+                                    final ok =
+                                        (res['ok'] as num?)?.toInt() ?? 0;
+                                    final failed =
+                                        (res['failed'] as num?)?.toInt() ?? 0;
+                                    setState(
+                                      () => _note = failed > 0
+                                          ? 'Imported $ok add-on(s); $failed failed.'
+                                          : 'Imported $ok add-on(s).',
+                                    );
+                                    await _load();
+                                  } catch (e) {
+                                    if (mounted) {
+                                      setState(() => _problem = e.toString());
+                                    }
+                                  } finally {
+                                    if (mounted) {
+                                      setState(() => _busy = false);
+                                    }
+                                  }
+                                },
+                              ),
+                              VeyloPill(
+                                label: 'Copy my bundle',
+                                icon: 'Copy',
+                                small: true,
+                                disabled: _busy,
+                                onTap: () async {
+                                  setState(() {
+                                    _busy = true;
+                                    _problem = null;
+                                    _note = null;
+                                  });
+                                  try {
+                                    final res = await app.bridge
+                                        .addonExportBundle();
+                                    final count =
+                                        (res['count'] as num?)?.toInt() ?? 0;
+                                    final bundle =
+                                        res['bundle']?.toString() ?? '';
+                                    await Clipboard.setData(
+                                      ClipboardData(text: bundle),
+                                    );
+                                    if (mounted) {
+                                      setState(
+                                        () => _note =
+                                            'Copied $count add-on(s) to clipboard.',
+                                      );
+                                    }
+                                  } catch (e) {
+                                    if (mounted) {
+                                      setState(() => _problem = e.toString());
+                                    }
+                                  } finally {
+                                    if (mounted) {
+                                      setState(() => _busy = false);
+                                    }
+                                  }
+                                },
+                              ),
+                            ],
+                          )
+                        else if (_addonTab == _AddonSetupTab.stremio)
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              ValueListenableBuilder<Color>(
+                                valueListenable: app.lampColorNotifier,
+                                builder: (_, lamp, _) => _SettingsField(
+                                  controller: _stremioEmailCtrl,
+                                  focusNode: _stremioEmailFocus,
+                                  lamp: lamp,
+                                  width: 240,
+                                  hintText: 'Stremio email',
+                                  onChanged: (_) => setState(() {}),
+                                ),
+                              ),
+                              ValueListenableBuilder<Color>(
+                                valueListenable: app.lampColorNotifier,
+                                builder: (_, lamp, _) => _SettingsField(
+                                  controller: _stremioPassCtrl,
+                                  focusNode: _stremioPassFocus,
+                                  lamp: lamp,
+                                  width: 210,
+                                  obscureText: true,
+                                  hintText: 'Stremio password',
+                                  onChanged: (_) => setState(() {}),
+                                ),
+                              ),
+                              VeyloPill(
+                                label: _busy ? 'Importing…' : 'Import add-ons',
+                                icon: 'Download',
+                                accent: true,
+                                small: true,
+                                disabled:
+                                    _busy ||
+                                    _stremioEmailCtrl.text.trim().isEmpty ||
+                                    _stremioPassCtrl.text.isEmpty,
+                                onTap: () async {
+                                  final email = _stremioEmailCtrl.text.trim();
+                                  final pass = _stremioPassCtrl.text;
+                                  setState(() {
+                                    _busy = true;
+                                    _problem = null;
+                                    _note = null;
+                                  });
+                                  try {
+                                    final res = await app.bridge
+                                        .addonImportStremio(email, pass);
+                                    unawaited(app.loadHome(force: true));
+                                    if (!mounted) return;
+                                    _stremioEmailCtrl.clear();
+                                    _stremioPassCtrl.clear();
+                                    final ok =
+                                        (res['ok'] as num?)?.toInt() ?? 0;
+                                    final failed =
+                                        (res['failed'] as num?)?.toInt() ?? 0;
+                                    final msg = failed > 0
+                                        ? 'Imported $ok add-on(s); $failed could not be added.'
+                                        : (ok == 0
+                                              ? 'All your Stremio add-ons are already installed.'
+                                              : 'Imported $ok add-on(s).');
+                                    setState(() => _note = msg);
+                                    await _load();
+                                  } catch (e) {
+                                    if (mounted) {
+                                      setState(() => _problem = e.toString());
+                                    }
+                                  } finally {
+                                    if (mounted) {
+                                      setState(() => _busy = false);
+                                    }
+                                  }
+                                },
+                              ),
+                            ],
+                          )
+                        else
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  ValueListenableBuilder<Color>(
+                                    valueListenable: app.lampColorNotifier,
+                                    builder: (_, lamp, _) => _SettingsField(
+                                      controller: _dirUrlCtrl,
+                                      focusNode: _dirUrlFocus,
+                                      lamp: lamp,
+                                      width: 360,
+                                      hintText: 'https://…/addons.json',
+                                      onChanged: (_) => setState(() {}),
+                                    ),
+                                  ),
+                                  VeyloPill(
+                                    label: _busy
+                                        ? 'Loading…'
+                                        : 'Load directory',
+                                    icon: 'Globe',
+                                    accent: true,
+                                    small: true,
+                                    disabled:
+                                        _busy ||
+                                        _dirUrlCtrl.text.trim().isEmpty,
+                                    onTap: () async {
+                                      final url = _dirUrlCtrl.text.trim();
+                                      setState(() {
+                                        _busy = true;
+                                        _problem = null;
+                                        _note = null;
+                                      });
+                                      try {
+                                        final res = await app.bridge
+                                            .addonFetchDirectory(url);
+                                        if (!mounted) return;
+                                        setState(() {
+                                          _dirEntries =
+                                              (res['entries']
+                                                          as List<dynamic>? ??
+                                                      [])
+                                                  .cast<Map<String, dynamic>>();
+                                          _dirLoaded = true;
+                                        });
+                                      } catch (e) {
+                                        if (mounted) {
+                                          setState(
+                                            () => _problem = e.toString(),
+                                          );
+                                        }
+                                      } finally {
+                                        if (mounted) {
+                                          setState(() => _busy = false);
+                                        }
+                                      }
+                                    },
+                                  ),
+                                ],
+                              ),
+                              if (_dirLoaded) ...[
+                                const SizedBox(height: 12),
+                                if (_dirEntries.isEmpty)
+                                  Text(
+                                    'No add-ons found in that directory.',
+                                    style: VeyloText.ui(
+                                      13.5,
+                                      weight: 500,
+                                      color: VeyloColors.dust,
+                                    ),
+                                  )
+                                else
+                                  ConstrainedBox(
+                                    constraints: const BoxConstraints(
+                                      maxHeight: 260,
+                                    ),
+                                    child: ListView.separated(
+                                      shrinkWrap: true,
+                                      itemCount: _dirEntries.length,
+                                      separatorBuilder: (_, _) => Container(
+                                        height: 1,
+                                        color: VeyloColors.divider,
+                                      ),
+                                      itemBuilder: (_, idx) {
+                                        final entry = _dirEntries[idx];
+                                        final installed =
+                                            entry['installed'] as bool? ??
+                                            false;
+                                        final url =
+                                            entry['manifest_url']?.toString() ??
+                                            '';
+                                        return Padding(
+                                          padding: const EdgeInsets.symmetric(
+                                            vertical: 8,
+                                          ),
+                                          child: Row(
+                                            children: [
+                                              Expanded(
+                                                child: Column(
+                                                  crossAxisAlignment:
+                                                      CrossAxisAlignment.start,
+                                                  children: [
+                                                    Text(
+                                                      entry['name']
+                                                              ?.toString() ??
+                                                          '',
+                                                      style: VeyloText.ui(
+                                                        14,
+                                                        weight: 600,
+                                                      ),
+                                                    ),
+                                                    if ((entry['offers']
+                                                                ?.toString() ??
+                                                            '')
+                                                        .isNotEmpty)
+                                                      Text(
+                                                        entry['offers']
+                                                            .toString(),
+                                                        style: VeyloText.ui(
+                                                          12.5,
+                                                          weight: 400,
+                                                          color:
+                                                              VeyloColors.dust,
+                                                        ),
+                                                      ),
+                                                  ],
+                                                ),
+                                              ),
+                                              const SizedBox(width: 10),
+                                              if (installed)
+                                                const _StatusPill(
+                                                  label: 'Installed',
+                                                  icon: 'Check',
+                                                  tone: 'ok',
+                                                )
+                                              else
+                                                VeyloPill(
+                                                  label: 'Install',
+                                                  icon: 'Plus',
+                                                  small: true,
+                                                  disabled: _busy,
+                                                  onTap: () async {
+                                                    setState(() {
+                                                      _busy = true;
+                                                      _problem = null;
+                                                    });
+                                                    try {
+                                                      final res = await app
+                                                          .bridge
+                                                          .addonInstall(url);
+                                                      unawaited(
+                                                        app.loadHome(
+                                                          force: true,
+                                                        ),
+                                                      );
+                                                      if (!mounted) return;
+                                                      setState(() {
+                                                        _dirEntries[idx] = {
+                                                          ...entry,
+                                                          'installed': true,
+                                                        };
+                                                        _note =
+                                                            'Installed ${res['name']}.';
+                                                      });
+                                                      await _load();
+                                                    } catch (e) {
+                                                      if (mounted) {
+                                                        setState(
+                                                          () => _problem = e
+                                                              .toString(),
+                                                        );
+                                                      }
+                                                    } finally {
+                                                      if (mounted) {
+                                                        setState(
+                                                          () => _busy = false,
+                                                        );
+                                                      }
+                                                    }
+                                                  },
+                                                ),
+                                            ],
+                                          ),
+                                        );
+                                      },
+                                    ),
+                                  ),
+                              ],
+                            ],
+                          ),
+                      ],
+                    ),
+                  ),
+                  if (_note != null)
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 20,
+                        vertical: 12,
+                      ),
+                      color: const Color.fromRGBO(255, 255, 255, 0.05),
+                      child: Text(
+                        _note!,
+                        style: VeyloText.ui(13.5, weight: 500),
+                      ),
+                    ),
+                  if (_problem != null)
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 20,
+                        vertical: 12,
+                      ),
+                      color: const Color.fromRGBO(255, 110, 95, 0.14),
+                      child: Row(
+                        children: [
+                          const VeyloIcon(
+                            'Alert',
+                            size: 17,
+                            color: Color(0xFFFFD2C8),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              _problem!,
+                              style: VeyloText.ui(
+                                13.5,
+                                weight: 500,
+                                color: const Color(0xFFFFD2C8),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ],
+
+            // Display & Discovery
+            if (shows(_SettingsCat.display)) ...[
+              const SizedBox(height: 26),
+              const GroupHead(icon: 'Tv', title: 'Display & Discovery'),
+              const SizedBox(height: 10),
+              _SettingsGroup(
+                children: [
+                  if (_screen['title'] case final String title)
+                    _SettingRow(
+                      name: title,
+                      about: _screen['about'] as String? ?? '',
+                    ),
+                  _SettingRow(
+                    name: 'HDR output',
+                    about: 'Use HDR on compatible displays.',
+                    control: VeyloSegmented<bool>(
+                      compact: true,
+                      value: _settings['hdr_output'] as bool? ?? true,
+                      options: const [
+                        (true, 'On', null),
+                        (false, 'Always SDR', null),
+                      ],
+                      onChanged: (v) => _patch({'hdr_output': v}),
+                    ),
+                  ),
+                  _SettingRow(
+                    name: 'BetterPosters & charts',
+                    about: 'Use BetterPosters (btttr.cc) for tagged posters and Trakt/TMDB trending charts.',
+                    control: VeyloSegmented<bool>(
+                      compact: true,
+                      value: _settings['better_posters'] as bool? ?? true,
+                      options: const [(true, 'On', null), (false, 'Off', null)],
+                      onChanged: (v) => _patch({'better_posters': v}),
+                    ),
+                  ),
+                  _SettingRow(
+                    name: 'Hardware video decoding',
+                    about: 'Let libmpv use GPU hardware decoding (VA-API / Vulkan / NVDEC) on Linux.',
+                    control: VeyloSegmented<String>(
+                      compact: true,
+                      value: _settings['hwdec_mode']?.toString() ?? 'auto',
+                      options: const [
+                        ('auto', 'Auto', null),
+                        ('copy', 'Copy', null),
+                        ('no', 'Off', null),
+                      ],
+                      onChanged: (v) => _patch({'hwdec_mode': v}),
+                    ),
+                  ),
+                  _SettingRow(
+                    name: 'Hide watched in Picks',
+                    about: 'Keep finished films and series out of Tonight\'s Picks duel.',
+                    control: VeyloSegmented<bool>(
+                      compact: true,
+                      value: _settings['picks_hide_watched'] as bool? ?? true,
+                      options: const [(true, 'On', null), (false, 'Off', null)],
+                      onChanged: (v) => _patch({'picks_hide_watched': v}),
+                    ),
+                  ),
+                  _SettingRow(
+                    name: 'Learned taste',
+                    about: 'Reset everything Picks has learned from your votes and moods.',
+                    control: _armResetTaste
+                        ? Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              VeyloPill(
+                                label: 'Forget taste',
+                                icon: 'Trash',
+                                confirmRed: true,
+                                small: true,
+                                onTap: () async {
+                                  setState(() => _armResetTaste = false);
+                                  await app.bridge.picksResetTaste();
+                                  app.showToast('Picks taste reset.');
+                                },
+                              ),
+                              const SizedBox(width: 6),
+                              VeyloOrb(
+                                icon: 'Close',
+                                size: 36,
+                                onTap: () =>
+                                    setState(() => _armResetTaste = false),
+                              ),
+                            ],
+                          )
+                        : VeyloPill(
+                            label: 'Start over',
+                            icon: 'Undo',
+                            small: true,
+                            onTap: () => setState(() => _armResetTaste = true),
+                          ),
+                  ),
+                ],
+              ),
+            ],
+
+            // Privacy & About
+            if (shows(_SettingsCat.privacy)) ...[
+              const SizedBox(height: 26),
+              const GroupHead(icon: 'Lock', title: 'Privacy & About'),
+              const SizedBox(height: 10),
+              _SettingsGroup(
+                children: [
+                  _SettingRow(
+                    name: 'Veylo ${app.version}',
+                    about: 'Veylo is independent and not affiliated with or endorsed by Stremio.',
+                  ),
+                  _SettingRow(
+                    name: 'Open-source licences',
+                    about: 'Licence notices for software and assets distributed with Veylo.',
+                    control: VeyloPill(
+                      label: 'View licences',
+                      icon: 'List',
+                      small: true,
+                      onTap: () {
+                        _registerBundledLicences();
+                        showLicensePage(
+                          context: context,
+                          applicationName: 'Veylo',
+                          applicationVersion: app.version,
+                        );
+                      },
+                    ),
+                  ),
+                  _SettingRow(
+                    name: 'Privacy policy',
+                    about: 'How Veylo handles your data.',
+                    control: VeyloPill(
+                      label: 'Open policy',
+                      icon: 'Link',
+                      small: true,
+                      onTap: () => _openLink(
+                        app,
+                        'https://github.com/Aleinto97/veylo-releases/blob/main/PRIVACY.md',
+                      ),
+                    ),
+                  ),
+                  _SettingRow(
+                    name: 'Metadata and ratings',
+                    about:
+                        'This product uses the TMDB API but is not endorsed or certified by TMDB.\n\n'
+                        'Ratings: IMDb, Rotten Tomatoes, Metacritic and their logos are trademarks of their owners, who do not endorse Veylo.\n\n'
+                        'TV data from TVmaze.com (CC BY-SA 4.0)',
+                    control: VeyloPill(
+                      label: 'TVmaze.com',
+                      icon: 'Link',
+                      small: true,
+                      onTap: () => _openLink(app, 'https://www.tvmaze.com/'),
+                    ),
+                  ),
+                  _SettingRow(
+                    name: 'Opt-in diagnostics',
+                    about: _crashReportsAvailable
+                        ? 'Off by default. Sends redacted crash and error reports, logs, and performance traces to Sentry. Add-on URLs, API keys, and tokens are never logged or sent.'
+                        : 'Off by default. Diagnostics can send redacted crash and error reports, logs, and performance traces. This build has no diagnostics service configured.',
+                    control: VeyloSegmented<bool>(
+                      compact: true,
+                      value: _settings['telemetry_enabled'] as bool? ?? false,
+                      options: const [(true, 'On', null), (false, 'Off', null)],
+                      onChanged: (v) => _patch({'telemetry_enabled': v}),
+                    ),
+                  ),
+                  _SettingRow(
+                    name: 'Watch history backup',
+                    about: 'Export your library & history to JSON, or import from a Veylo / Trakt / Letterboxd export.',
+                    control: Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        VeyloPill(
+                          label: 'Export JSON',
+                          icon: 'Download',
+                          small: true,
+                          disabled: _busy,
+                          onTap: () async {
+                            setState(() => _busy = true);
+                            try {
+                              final res = await app.bridge.historyExport();
+                              app.showToast(
+                                'Saved history export to ${res['path']}',
+                              );
+                            } catch (e) {
+                              app.showToast('Export failed: $e', isError: true);
+                            } finally {
+                              if (mounted) setState(() => _busy = false);
+                            }
+                          },
+                        ),
+                        VeyloPill(
+                          label: _histImportOpen ? 'Close' : 'Import',
+                          icon: 'Upload',
+                          small: true,
+                          onTap: () => setState(
+                            () => _histImportOpen = !_histImportOpen,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (_histImportOpen)
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(20),
+                      color: const Color.fromRGBO(0, 0, 0, 0.22),
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          ValueListenableBuilder<Color>(
+                            valueListenable: app.lampColorNotifier,
+                            builder: (_, lamp, _) => _SettingsField(
+                              controller: _histImportCtrl,
+                              focusNode: _histImportFocus,
+                              lamp: lamp,
+                              width: 380,
+                              hintText: 'Paste Veylo JSON, Trakt JSON, or Letterboxd CSV…',
+                              onChanged: (_) => setState(() {}),
+                            ),
+                          ),
+                          VeyloPill(
+                            label: 'Import history',
+                            icon: 'Check',
+                            accent: true,
+                            small: true,
+                            disabled:
+                                _busy || _histImportCtrl.text.trim().isEmpty,
+                            onTap: () async {
+                              final raw = _histImportCtrl.text;
+                              setState(() => _busy = true);
+                              try {
+                                final res = await app.bridge.historyImport(raw);
+                                app.bumpPicksDirty();
+                                final n =
+                                    (res['imported'] as num?)?.toInt() ?? 0;
+                                app.showToast(
+                                  'Imported $n title(s) into Library.',
+                                );
+                                if (mounted) {
+                                  _histImportCtrl.clear();
+                                  setState(() => _histImportOpen = false);
+                                }
+                              } catch (e) {
+                                app.showToast(
+                                  'Import failed: $e',
+                                  isError: true,
+                                );
+                              } finally {
+                                if (mounted) setState(() => _busy = false);
+                              }
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                  _SettingRow(
+                    name: 'Diagnostics report',
+                    about: 'View or copy a redacted diagnostic snapshot (secrets, add-on URLs, and tokens stripped).',
+                    control: Wrap(
+                      spacing: 8,
+                      children: [
+                        VeyloPill(
+                          label: _diagReport != null ? 'Hide' : 'View report',
+                          icon: 'Info',
+                          small: true,
+                          onTap: () async {
+                            if (_diagReport != null) {
+                              setState(() => _diagReport = null);
+                              return;
+                            }
+                            try {
+                              final res = await app.bridge.diagnosticReport();
+                              if (mounted) {
+                                setState(
+                                  () => _diagReport =
+                                      res['report']?.toString() ?? '',
+                                );
+                              }
+                            } catch (e) {
+                              app.showToast(
+                                'Could not read diagnostics: $e',
+                                isError: true,
+                              );
+                            }
+                          },
+                        ),
+                        if (_diagReport != null)
+                          VeyloPill(
+                            label: 'Copy',
+                            icon: 'Copy',
+                            small: true,
+                            onTap: () async {
+                              await Clipboard.setData(
+                                ClipboardData(text: _diagReport!),
+                              );
+                              app.showToast(
+                                'Copied redacted diagnostic report.',
+                              );
+                            },
+                          ),
+                      ],
+                    ),
+                  ),
+                  if (_diagReport != null)
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(20),
+                      color: const Color.fromRGBO(0, 0, 0, 0.28),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 220),
+                        child: SingleChildScrollView(
+                          child: Text(
+                            _diagReport!,
+                            style: TextStyle(
+                              fontFamily: _monoFont,
+                              fontFamilyFallback: const [
+                                'monospace',
+                                'Liberation Mono',
+                              ],
+                              fontSize: 12,
+                              color: VeyloColors.dust,
+                              height: 1.4,
                             ),
                           ),
                         ),
-                    ],
-                  ),
+                      ),
+                    ),
                 ],
-              ],
+              ),
             ],
+          ],
+        ])
+          Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 860),
+              child: Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: child,
+              ),
+            ),
           ),
-        ),
-      ),
+      ],
     );
   }
 
