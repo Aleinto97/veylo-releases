@@ -1,6 +1,8 @@
 import 'dart:ffi' show IntPtr, sizeOf;
 import 'dart:io';
+import 'dart:typed_data' show Uint8List;
 
+import 'package:flutter/foundation.dart' show listEquals, visibleForTesting;
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter/widgets.dart' show BoxFit;
 import 'package:media_kit/media_kit.dart';
@@ -27,16 +29,32 @@ Future<String?> caBundlePath() async {
   if (_caPath != null) return _caPath;
   try {
     final dir = await getApplicationSupportDirectory();
-    final file = File('${dir.path}${Platform.pathSeparator}cacert.pem');
     final data = await rootBundle.load('assets/tls/cacert.pem');
-    if (!file.existsSync() || file.lengthSync() != data.lengthInBytes) {
-      await file.parent.create(recursive: true);
-      await file.writeAsBytes(data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes), flush: true);
-    }
-    return _caPath = file.path;
+    return _caPath = await writeCaBundle(
+      dir,
+      data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+    );
   } catch (_) {
+    // No CA file: mpv keeps tls-verify=yes, so HTTPS streams fail closed rather than unchecked.
     return null;
   }
+}
+
+/// Puts the bundled CA list in [dir] unless an identical copy is already there, and returns its
+/// path. mpv trusts every root in that file, so the whole file is compared, not its size: an
+/// update's new list of the same length, or a copy altered on disk, is always replaced (written
+/// beside it and renamed over it, so mpv never reads half a file).
+@visibleForTesting
+Future<String> writeCaBundle(Directory dir, Uint8List bundled) async {
+  final file = File('${dir.path}${Platform.pathSeparator}cacert.pem');
+  if (file.existsSync() && listEquals(await file.readAsBytes(), bundled)) {
+    return file.path;
+  }
+  await dir.create(recursive: true);
+  final temp = File('${file.path}.new');
+  await temp.writeAsBytes(bundled, flush: true);
+  await temp.rename(file.path);
+  return file.path;
 }
 
 /// The mpv properties every Veylo playback uses (buffering, HTTP resilience, scaling, HDR
@@ -61,6 +79,7 @@ Future<void> applyMpvProfile(
       await platform.setProperty(k, v);
     } catch (_) {}
   }
+
   // Enable video decoding when using native Wayland subsurface (no VideoController).
   // Android/iOS: media_kit's video controller owns vo/wid/hwdec (vo=gpu on the Android surface);
   // forcing vo=libmpv there left every video black (found by the runtime CI on the emulators).
@@ -85,8 +104,14 @@ Future<void> applyMpvProfile(
   // writable cache dir, so every playback logged "Failed to create file cache".
   await setProp('cache-on-disk', 'no');
   // Phones/TVs (as little as 1.8 GB RAM) get DX's Android budget instead of the desktop's.
-  await setProp('demuxer-max-bytes', lowEnd ? '48MiB' : (mobile ? '96MiB' : '256MiB'));
-  await setProp('demuxer-max-back-bytes', lowEnd ? '16MiB' : (mobile ? '32MiB' : '64MiB'));
+  await setProp(
+    'demuxer-max-bytes',
+    lowEnd ? '48MiB' : (mobile ? '96MiB' : '256MiB'),
+  );
+  await setProp(
+    'demuxer-max-back-bytes',
+    lowEnd ? '16MiB' : (mobile ? '32MiB' : '64MiB'),
+  );
   await setProp('demuxer-readahead-secs', '60');
   await setProp('network-timeout', '20');
   await setProp(
@@ -120,7 +145,6 @@ Future<void> applyMpvProfile(
   await setProp('sub-scale', subScale.toStringAsFixed(2));
   await setProp('sub-pos', '$subPos');
   await setProp('sub-back-color', subBg ? '#A8000000' : '#00000000');
-
 }
 
 /// mpv reports some problems on its error stream that don't stop playback: no audio device
@@ -134,7 +158,13 @@ bool isFatalPlayerError(String message) {
     // Not seekable: playback from the start still works.
     'cannot seek', 'seek',
     // Hardware decoding unavailable: mpv falls back to software decoding.
-    'avhwdevicecontext', 'hwdec', 'hardware decod', 'vaapi', 'vdpau', 'cuda', 'nvdec',
+    'avhwdevicecontext',
+    'hwdec',
+    'hardware decod',
+    'vaapi',
+    'vdpau',
+    'cuda',
+    'nvdec',
     'd3d11va', 'dxva', 'videotoolbox', 'mediacodec', 'vulkan', 'imgutils',
     'picture size 0x0', 'failed to initialize decoder',
     // A hardware decoder that can't take this stream (no 10-bit HEVC, AV1 or MPEG-2 in the
@@ -142,7 +172,11 @@ bool isFatalPlayerError(String message) {
     // decoding fails too, the first-frame watchdog fails the source.
     'could not open codec', 'falling back to software',
     // HLS keepalive / transient transport chatter while playback continues.
-    'keepalive', 'packet corrupt', 'pes packet', 'tls packet', 'error reading http response',
+    'keepalive',
+    'packet corrupt',
+    'pes packet',
+    'tls packet',
+    'error reading http response',
     // Subtitles/fonts: the picture is unaffected.
     'subtitle', 'libass', 'font',
   ];
