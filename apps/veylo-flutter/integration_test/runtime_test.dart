@@ -384,6 +384,9 @@ Future<Map<String, Object?>> _play(
   } finally {
     await logSub?.cancel();
     await errSub?.cancel();
+    // How long the player takes to let go (native decoder and picture teardown): a slow close
+    // shows up as the next clip's slow first frame.
+    final closing = Stopwatch()..start();
     await app.closePlayer();
     await _until(
       t,
@@ -391,6 +394,12 @@ Future<Map<String, Object?>> _play(
       const Duration(seconds: 10),
       'player close',
     );
+    tx.setMeasurement(
+      'close',
+      closing.elapsedMilliseconds,
+      unit: DurationSentryMeasurementUnit.milliSecond,
+    );
+    tx.setTag('close_ms', '${closing.elapsedMilliseconds}');
     await _settle(t, const Duration(milliseconds: 600));
   }
 }
