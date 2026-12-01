@@ -983,6 +983,123 @@ class _PosterCardState extends State<PosterCard> {
     final raised = _hovered || widget.lifted;
     final showGlare = _hovered && widget.rimColor == null;
 
+    final Widget cardContent = Stack(
+      fit: StackFit.expand,
+      children: [
+        // Poster tap surface (sibling of overlayBuilder so overlay buttons never press/open the card!)
+        GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTapDown: (_) => setState(() => _pressed = true),
+          onTapUp: (_) => setState(() => _pressed = false),
+          onTapCancel: () => setState(() => _pressed = false),
+          onTap: widget.onTap ?? () => app.openTitle(m),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              FallbackImage(
+                sources: m.posters,
+                alignment: Alignment.topCenter,
+                cacheWidth: 320,
+                fallback: Container(
+                  padding: const EdgeInsets.all(12),
+                  alignment: Alignment.center,
+                  child: Text(
+                    m.name,
+                    textAlign: TextAlign.center,
+                    style: VeyloText.display(
+                      18,
+                      weight: 700,
+                      height: 1.15,
+                      color: const Color.fromRGBO(255, 255, 255, 0.6),
+                    ),
+                  ),
+                ),
+              ),
+              IgnorePointer(
+                child: AnimatedOpacity(
+                  opacity: showGlare ? 1.0 : 0.0,
+                  duration: const Duration(milliseconds: 220),
+                  curve: VeyloCurves.out,
+                  child: ListenableBuilder(
+                    listenable: Listenable.merge([
+                      _glare,
+                      app.lampColorNotifier,
+                    ]),
+                    builder: (_, _) => DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: RadialGradient(
+                          center: _glare.value,
+                          radius: 0.75,
+                          colors: [
+                            VeyloColors.mixLamp(
+                              app.lampColorNotifier.value,
+                              const Color(0xFFFFFFFF),
+                              0.25,
+                            ).withValues(alpha: 0.24),
+                            const Color.fromRGBO(255, 255, 255, 0.05),
+                            const Color.fromRGBO(255, 255, 255, 0.0),
+                          ],
+                          stops: const [0.0, 0.32, 0.62],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              if (done)
+                Positioned(
+                  top: 6,
+                  right: 6,
+                  child: Container(
+                    width: 24,
+                    height: 24,
+                    decoration: BoxDecoration(
+                      color: const Color.fromRGBO(0, 0, 0, 0.72),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: const Color.fromRGBO(255, 255, 255, 0.16),
+                      ),
+                    ),
+                    alignment: Alignment.center,
+                    child: const VeyloIcon(
+                      'Check',
+                      size: 14,
+                      color: VeyloColors.bone,
+                    ),
+                  ),
+                ),
+              if (frac > 0 && !done)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  child: Container(
+                    height: 3,
+                    color: const Color.fromRGBO(0, 0, 0, 0.55),
+                    alignment: Alignment.centerLeft,
+                    child: TweenAnimationBuilder<double>(
+                      tween: Tween(
+                        begin: widget.animateMotion ? 0 : frac.clamp(0.0, 1.0),
+                        end: frac.clamp(0.0, 1.0),
+                      ),
+                      duration: const Duration(milliseconds: 450),
+                      curve: VeyloCurves.out,
+                      builder: (_, v, _) => FractionallySizedBox(
+                        widthFactor: v,
+                        child: const ColoredBox(color: VeyloColors.bone),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        // Optional overlay mounted inside the transform & MouseRegion (e.g. Library discard control)
+        if (widget.overlayBuilder != null)
+          widget.overlayBuilder!(context, _hovered),
+      ],
+    );
+
     Widget cardArt = RepaintBoundary(
       child: AspectRatio(
         aspectRatio: 2 / 3,
@@ -1011,7 +1128,12 @@ class _PosterCardState extends State<PosterCard> {
                       borderRadius: BorderRadius.circular(12),
                       boxShadow: [
                         BoxShadow(
-                          color: Color.fromRGBO(0, 0, 0, raised ? 0.72 : 0.72 * 0.42),
+                          color: Color.fromRGBO(
+                            0,
+                            0,
+                            0,
+                            raised ? 0.72 : 0.72 * 0.42,
+                          ),
                           blurRadius: 24,
                           offset: const Offset(0, 12),
                         ),
@@ -1028,7 +1150,10 @@ class _PosterCardState extends State<PosterCard> {
                     borderRadius: BorderRadius.circular(12),
                     child: ValueListenableBuilder<Color>(
                       valueListenable: app.lampColorNotifier,
-                      builder: (_, lamp, _) {
+                      // Built once per card build: a lamp change (Home's hero, a title or
+                      // Picks opening) recolours the rim, not every card's whole content.
+                      child: cardContent,
+                      builder: (_, lamp, content) {
                         final targetEdge =
                             widget.rimColor ??
                             (raised
@@ -1059,173 +1184,7 @@ class _PosterCardState extends State<PosterCard> {
                             ),
                             child: child,
                           ),
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              // Poster tap surface (sibling of overlayBuilder so overlay buttons never press/open the card!)
-                              GestureDetector(
-                                behavior: HitTestBehavior.opaque,
-                                onTapDown: (_) =>
-                                    setState(() => _pressed = true),
-                                onTapUp: (_) =>
-                                    setState(() => _pressed = false),
-                                onTapCancel: () =>
-                                    setState(() => _pressed = false),
-                                onTap: widget.onTap ?? () => app.openTitle(m),
-                                child: Stack(
-                                  fit: StackFit.expand,
-                                  children: [
-                                    FallbackImage(
-                                      sources: m.posters,
-                                      alignment: Alignment.topCenter,
-                                      cacheWidth: 320,
-                                      fallback: Container(
-                                        padding: const EdgeInsets.all(12),
-                                        alignment: Alignment.center,
-                                        child: Text(
-                                          m.name,
-                                          textAlign: TextAlign.center,
-                                          style: VeyloText.display(
-                                            18,
-                                            weight: 700,
-                                            height: 1.15,
-                                            color: const Color.fromRGBO(
-                                              255,
-                                              255,
-                                              255,
-                                              0.6,
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                    IgnorePointer(
-                                      child: AnimatedOpacity(
-                                        opacity: showGlare ? 1.0 : 0.0,
-                                        duration: const Duration(
-                                          milliseconds: 220,
-                                        ),
-                                        curve: VeyloCurves.out,
-                                        child:
-                                            ValueListenableBuilder<Alignment>(
-                                              valueListenable: _glare,
-                                              builder: (_, align, _) =>
-                                                  DecoratedBox(
-                                                    decoration: BoxDecoration(
-                                                      gradient: RadialGradient(
-                                                        center: align,
-                                                        radius: 0.75,
-                                                        colors: [
-                                                          VeyloColors.mixLamp(
-                                                            lamp,
-                                                            const Color(
-                                                              0xFFFFFFFF,
-                                                            ),
-                                                            0.25,
-                                                          ).withValues(
-                                                            alpha: 0.24,
-                                                          ),
-                                                          const Color.fromRGBO(
-                                                            255,
-                                                            255,
-                                                            255,
-                                                            0.05,
-                                                          ),
-                                                          const Color.fromRGBO(
-                                                            255,
-                                                            255,
-                                                            255,
-                                                            0.0,
-                                                          ),
-                                                        ],
-                                                        stops: const [
-                                                          0.0,
-                                                          0.32,
-                                                          0.62,
-                                                        ],
-                                                      ),
-                                                    ),
-                                                  ),
-                                            ),
-                                      ),
-                                    ),
-                                    if (done)
-                                      Positioned(
-                                        top: 6,
-                                        right: 6,
-                                        child: Container(
-                                          width: 24,
-                                          height: 24,
-                                          decoration: BoxDecoration(
-                                            color: const Color.fromRGBO(
-                                              0,
-                                              0,
-                                              0,
-                                              0.72,
-                                            ),
-                                            borderRadius: BorderRadius.circular(
-                                              12,
-                                            ),
-                                            border: Border.all(
-                                              color: const Color.fromRGBO(
-                                                255,
-                                                255,
-                                                255,
-                                                0.16,
-                                              ),
-                                            ),
-                                          ),
-                                          alignment: Alignment.center,
-                                          child: const VeyloIcon(
-                                            'Check',
-                                            size: 14,
-                                            color: VeyloColors.bone,
-                                          ),
-                                        ),
-                                      ),
-                                    if (frac > 0 && !done)
-                                      Positioned(
-                                        left: 0,
-                                        right: 0,
-                                        bottom: 0,
-                                        child: Container(
-                                          height: 3,
-                                          color: const Color.fromRGBO(
-                                            0,
-                                            0,
-                                            0,
-                                            0.55,
-                                          ),
-                                          alignment: Alignment.centerLeft,
-                                          child: TweenAnimationBuilder<double>(
-                                            tween: Tween(
-                                              begin: widget.animateMotion
-                                                  ? 0
-                                                  : frac.clamp(0.0, 1.0),
-                                              end: frac.clamp(0.0, 1.0),
-                                            ),
-                                            duration: const Duration(
-                                              milliseconds: 450,
-                                            ),
-                                            curve: VeyloCurves.out,
-                                            builder: (_, v, _) =>
-                                                FractionallySizedBox(
-                                                  widthFactor: v,
-                                                  child: const ColoredBox(
-                                                    color: VeyloColors.bone,
-                                                  ),
-                                                ),
-                                          ),
-                                        ),
-                                      ),
-                                  ],
-                                ),
-                              ),
-                              // Optional overlay mounted inside the transform & MouseRegion (e.g. Library discard control)
-                              if (widget.overlayBuilder != null)
-                                widget.overlayBuilder!(context, _hovered),
-                            ],
-                          ),
+                          child: content,
                         );
                       },
                     ),
