@@ -1181,19 +1181,35 @@ void main() {
       await _settle(t, const Duration(milliseconds: 400));
       return null;
     });
+    // The heading's vote count: it changes once the vote has brought the next pair (on a
+    // phone only the visible card of the pair is built, so the cards can't tell).
+    String? picksVotes() {
+      final count = find.descendant(
+        of: find.byType(PicksScreen),
+        matching: find.byWidgetPredicate(
+          (w) => w is Text && RegExp(r'^\d+ votes?$').hasMatch(w.data ?? ''),
+        ),
+      );
+      return count.evaluate().isEmpty
+          ? null
+          : (count.evaluate().first.widget as Text).data;
+    }
+
     await watchPicks('vote', () async {
-      final before = picksPair();
+      final before = picksVotes();
       final keep = find.descendant(
         of: find.byType(PicksScreen),
         matching: find.text('Keep'),
       );
-      if (before == null || keep.evaluate().isEmpty) return 'no pair on Picks';
+      if (picksPair() == null || keep.evaluate().isEmpty) {
+        return 'no pair on Picks';
+      }
       await t.tap(keep.first);
       await _until(
         t,
-        () => (picksPair() ?? before) != before,
+        () => picksVotes() != null && picksVotes() != before,
         const Duration(seconds: 20),
-        'the next Picks pair',
+        'the vote to land',
       );
       // The kept card's spring back from its "kept" scale is intended feedback.
       await _settle(t, const Duration(milliseconds: 400));

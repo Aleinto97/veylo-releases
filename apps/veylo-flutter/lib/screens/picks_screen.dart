@@ -1451,6 +1451,11 @@ class _DuelCardState extends State<_DuelCard> {
   /// hold it back longer than [_revealAfter].
   bool _ready = false;
   Timer? _revealTimer;
+
+  /// Whether the copy has a director line, settled when it is revealed: Tonight's picks arrive
+  /// with Home's lighter artwork (no crew), and a director landing seconds later must not
+  /// grow the card under the user's eyes. A line already shown may still update its name.
+  bool? _directorLine;
   static const _revealAfter = Duration(milliseconds: 900);
 
   @override
@@ -1643,7 +1648,9 @@ class _DuelCardState extends State<_DuelCard> {
                     : (_metaLogo ?? (m.logo.isNotEmpty ? m.logo : null));
                 final imdb = _metaRating ?? m.rating;
                 final runtime = _metaRuntime ?? m.runtime;
-                final director = _directorName(art);
+                final named = _directorName(art);
+                if (_ready) _directorLine ??= named != null;
+                final director = (_directorLine ?? true) ? named : null;
                 final clips = _cardClips(art);
 
                 final loseDx = widget.isLeft ? -36.0 : 36.0;
