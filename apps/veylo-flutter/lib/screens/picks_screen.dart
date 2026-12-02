@@ -2277,6 +2277,11 @@ class _DuelCardState extends State<_DuelCard> {
                                             runSpacing: 8,
                                             children: [
                                               VeyloPill(
+                                                focusNode: widget.isLeft
+                                                    ? app.pageEntryNode(
+                                                        VeyloTab.picks,
+                                                      )
+                                                    : null,
                                                 label: 'Keep',
                                                 icon: 'Check',
                                                 accent: true,

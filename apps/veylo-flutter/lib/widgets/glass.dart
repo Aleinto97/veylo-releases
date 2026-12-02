@@ -473,10 +473,12 @@ class VeyloPill extends StatefulWidget {
     this.lamp,
     this.tooltip,
     this.autofocus = false,
+    this.focusNode,
   });
 
   final String label;
   final VoidCallback? onTap;
+  final FocusNode? focusNode;
   final String? icon;
   final Widget? trailing;
   final bool accent;
@@ -665,6 +667,7 @@ class _VeyloPillState extends State<VeyloPill> {
     final focusable = VeyloFocus(
       onActivate: widget.disabled ? null : widget.onTap,
       autofocus: widget.autofocus,
+      focusNode: widget.focusNode,
       radius: radius,
       child: result,
     );
@@ -1259,6 +1262,7 @@ class _PosterCardState extends State<PosterCard> {
       child: VeyloFocus(
         autofocus: widget.autofocus,
         onActivate: widget.onTap ?? () => app.openTitle(m),
+        onPlay: () => app.autoplayMedia(m),
         radius: 12,
         child: content,
       ),

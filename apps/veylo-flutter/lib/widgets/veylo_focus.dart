@@ -16,9 +16,13 @@ class VeyloFocus extends StatefulWidget {
     this.radius = 18,
     this.focusNode,
     this.onHighlight,
+    this.onPlay,
   });
 
   final VoidCallback? onActivate;
+
+  /// What the remote's Play (or Play/Pause) key does here: a poster plays its title directly.
+  final VoidCallback? onPlay;
   final Widget child;
   final bool autofocus;
   final double radius;
@@ -38,16 +42,28 @@ class _VeyloFocusState extends State<VeyloFocus> {
       enabled: widget.onActivate != null,
       autofocus: widget.autofocus,
       focusNode: widget.focusNode,
-      shortcuts: const {
-        SingleActivator(LogicalKeyboardKey.select): ActivateIntent(),
-        SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
-        SingleActivator(LogicalKeyboardKey.numpadEnter): ActivateIntent(),
-        SingleActivator(LogicalKeyboardKey.gameButtonA): ActivateIntent(),
-        SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
+      shortcuts: {
+        const SingleActivator(LogicalKeyboardKey.select):
+            const ActivateIntent(),
+        const SingleActivator(LogicalKeyboardKey.enter): const ActivateIntent(),
+        const SingleActivator(LogicalKeyboardKey.numpadEnter):
+            const ActivateIntent(),
+        const SingleActivator(LogicalKeyboardKey.gameButtonA):
+            const ActivateIntent(),
+        const SingleActivator(LogicalKeyboardKey.space): const ActivateIntent(),
+        if (widget.onPlay != null) ...{
+          const SingleActivator(LogicalKeyboardKey.mediaPlay):
+              const _PlayIntent(),
+          const SingleActivator(LogicalKeyboardKey.mediaPlayPause):
+              const _PlayIntent(),
+        },
       },
       actions: {
         ActivateIntent: CallbackAction<ActivateIntent>(
           onInvoke: (_) => widget.onActivate?.call(),
+        ),
+        _PlayIntent: CallbackAction<_PlayIntent>(
+          onInvoke: (_) => widget.onPlay?.call(),
         ),
       },
       onShowFocusHighlight: (show) {
@@ -71,6 +87,10 @@ class _VeyloFocusState extends State<VeyloFocus> {
       ),
     );
   }
+}
+
+class _PlayIntent extends Intent {
+  const _PlayIntent();
 }
 
 /// Spatial navigation, with visibility in both the page and any nested shelf.

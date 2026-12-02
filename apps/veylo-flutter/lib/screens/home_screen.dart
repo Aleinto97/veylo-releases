@@ -876,6 +876,7 @@ class _HomeHeroState extends State<_HomeHero> {
             children: [
               VeyloPill(
                 key: const ValueKey('home-hero-play'),
+                focusNode: app.pageEntryNode(VeyloTab.home),
                 label: 'Play',
                 icon: 'Play',
                 accent: true,

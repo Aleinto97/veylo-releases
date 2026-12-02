@@ -210,6 +210,39 @@ class _VeyloShell extends StatelessWidget {
       !app.searchOpen &&
       !updateVisible;
 
+  /// TV remote on the tab pages: Up never dead-ends (with nothing above, it reaches the tabs) and
+  /// Down from the tabs lands on the page's entry control (Home's Play, Picks' Keep) instead of
+  /// whatever happens to sit nearest. Title pages, overlays, dialogs and playback keep their own
+  /// keys.
+  KeyEventResult? _tvRemote(AppState app, LogicalKeyboardKey key) {
+    if (app.activePlayer != null ||
+        app.activeTheatre != null ||
+        app.openedTitle != null ||
+        app.searchOpen ||
+        app.shortcutsOpen ||
+        app.deepLinkUrl != null ||
+        app.pendingPlayerTitle != null) {
+      return null;
+    }
+    final focus = FocusManager.instance.primaryFocus;
+    if (focus == null ||
+        focus.context?.findAncestorWidgetOfExactType<VeyloModalFocus>() !=
+            null) {
+      return null;
+    }
+    if (key == LogicalKeyboardKey.arrowUp && !app.dockFocused) {
+      if (!focus.focusInDirection(TraversalDirection.up)) app.focusDock();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowDown && app.dockFocused) {
+      if (!app.focusPageEntry()) {
+        focus.focusInDirection(TraversalDirection.down);
+      }
+      return KeyEventResult.handled;
+    }
+    return null;
+  }
+
   bool _back(AppState app, {required bool updateVisible}) {
     if (app.deepLinkUrl != null) {
       app.closeDeepLink();
@@ -234,9 +267,15 @@ class _VeyloShell extends StatelessWidget {
       AppUpdater.instance.later();
     } else if (app.openedTitle != null) {
       app.closeTitle();
+    } else if (app.isTv && !app.dockFocused && app.focusDock()) {
+      // TV remote: the first Back goes up to the tabs, wherever the page was.
     } else if (app.tab != VeyloTab.home) {
       app.setTab(VeyloTab.home);
+      if (app.isTv) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => app.focusDock());
+      }
     } else {
+      if (app.isTv) unawaited(SystemNavigator.pop());
       return app.isTv;
     }
     return true;
@@ -267,7 +306,8 @@ class _VeyloShell extends StatelessWidget {
         final insets =
             media.viewPadding + EdgeInsets.symmetric(vertical: overscan);
         return PopScope(
-          canPop: _canLeaveHome(app, updateVisible: updateVisible),
+          // TV: Back walks tabs -> Home -> leave in _back, so the route never pops by itself.
+          canPop: !app.isTv && _canLeaveHome(app, updateVisible: updateVisible),
           onPopInvokedWithResult: (didPop, _) {
             if (!didPop) _back(app, updateVisible: updateVisible);
           },
@@ -367,6 +407,10 @@ class _VeyloShell extends StatelessWidget {
       skipTraversal: true,
       autofocus: true,
       onKeyEvent: (node, event) {
+        if (app.isTv && (event is KeyDownEvent || event is KeyRepeatEvent)) {
+          final handled = _tvRemote(app, event.logicalKey);
+          if (handled != null) return handled;
+        }
         if (event is! KeyDownEvent) return KeyEventResult.ignored;
         final ctrl =
             HardwareKeyboard.instance.isControlPressed ||
@@ -489,7 +533,7 @@ class _VeyloShell extends StatelessWidget {
                                 top: 0,
                                 left: 0,
                                 right: 0,
-                                child: VeyloTopBar(),
+                                child: VeyloTopBarHost(),
                               ),
                               if (!inPip && updateVisible)
                                 ValueListenableBuilder<ToastState?>(
@@ -573,7 +617,11 @@ class _VeyloShell extends StatelessWidget {
               ValueListenableBuilder<ToastState?>(
                 valueListenable: app.toastNotifier,
                 builder: (context, toast, _) => toast == null
-                    ? const Positioned(left: 0, top: 0, child: SizedBox.shrink())
+                    ? const Positioned(
+                        left: 0,
+                        top: 0,
+                        child: SizedBox.shrink(),
+                      )
                     : _buildToast(context, app, toast),
               ),
           ],

@@ -71,6 +71,49 @@ class AppState extends ChangeNotifier {
   final ValueNotifier<int> pipDismissedNotifier = ValueNotifier<int>(0);
   bool picksSavedOnly = false;
 
+  // TV remote: the dock's tab buttons and each page's entry control, so Up, Down and Back can
+  // move focus to a predictable place instead of the geometrically nearest one.
+  final Map<VeyloTab, FocusNode> _dockFocus = {};
+  final Map<VeyloTab, FocusNode> _pageEntry = {};
+
+  /// True while a dock tab has focus (the TV top bar stays visible then).
+  final ValueNotifier<bool> dockFocusNotifier = ValueNotifier<bool>(false);
+
+  FocusNode dockFocusNode(VeyloTab tab) => _dockFocus.putIfAbsent(
+    tab,
+    () => FocusNode(debugLabel: 'dock-${tab.name}')
+      ..addListener(() {
+        dockFocusNotifier.value = _dockFocus.values.any((n) => n.hasFocus);
+      }),
+  );
+
+  bool get dockFocused => _dockFocus.values.any((n) => n.hasFocus);
+
+  /// Puts focus on the active tab in the dock; false when the dock isn't on screen.
+  bool focusDock() {
+    final node = _dockFocus[tab];
+    if (node == null || node.context == null || !node.canRequestFocus) {
+      return false;
+    }
+    node.requestFocus();
+    return true;
+  }
+
+  /// The control a page wants focused when the remote comes down from the dock.
+  FocusNode pageEntryNode(VeyloTab tab) => _pageEntry.putIfAbsent(
+    tab,
+    () => FocusNode(debugLabel: 'entry-${tab.name}'),
+  );
+
+  bool focusPageEntry() {
+    final node = _pageEntry[tab];
+    if (node == null || node.context == null || !node.canRequestFocus) {
+      return false;
+    }
+    node.requestFocus();
+    return true;
+  }
+
   // Fine-grained notifiers: keep hot-path updates isolated to tiny subtrees!
   final ValueNotifier<bool> pageScrolledNotifier = ValueNotifier<bool>(false);
   final ValueNotifier<Color> lampColorNotifier = ValueNotifier<Color>(
@@ -141,6 +184,10 @@ class AppState extends ChangeNotifier {
     _syncLifecycle?.dispose();
     _toastTimer?.cancel();
     toastNotifier.dispose();
+    for (final node in [..._dockFocus.values, ..._pageEntry.values]) {
+      node.dispose();
+    }
+    dockFocusNotifier.dispose();
     _advancePlayTicket();
     super.dispose();
   }

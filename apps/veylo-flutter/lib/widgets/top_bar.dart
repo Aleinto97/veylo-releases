@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui';
 
@@ -479,6 +480,7 @@ class _SlidingDockState extends State<_SlidingDock>
 
   @override
   void dispose() {
+    _openOnFocus?.cancel();
     _layout.dispose();
     super.dispose();
   }
@@ -504,7 +506,19 @@ class _SlidingDockState extends State<_SlidingDock>
     });
   }
 
+  Timer? _openOnFocus;
+
   void _focus(VeyloTab tab, bool focused) {
+    // TV remote: landing on a tab opens it after a short pause, so Up then Right, Right reaches
+    // Library without an OK press; passing over a tab quickly opens nothing.
+    _openOnFocus?.cancel();
+    if (focused &&
+        tab != widget.activeTab &&
+        AppStateScope.read(context).isTv) {
+      _openOnFocus = Timer(const Duration(milliseconds: 380), () {
+        if (mounted && _focused == tab) widget.onSelect(tab);
+      });
+    }
     setState(() {
       if (focused) {
         _hovered = null;
@@ -720,6 +734,7 @@ class _DockTabState extends State<_DockTab> {
         selected: widget.active,
         child: VeyloFocus(
           radius: 24,
+          focusNode: app.dockFocusNode(widget.tab),
           onHighlight: widget.onFocus,
           onActivate: widget.onTap,
           child: MouseRegion(
@@ -955,4 +970,40 @@ class _RingPainter extends CustomPainter {
   @override
   bool shouldRepaint(_RingPainter oldDelegate) =>
       oldDelegate.progress != progress;
+}
+
+/// The top bar as placed over a page. On TV it steps aside once the page is scrolled, so it never
+/// covers the control the remote is on, and returns as soon as a dock tab has focus (Up at the
+/// top, or Back); hidden, its tabs stay focusable. Elsewhere it is the plain top bar.
+class VeyloTopBarHost extends StatelessWidget {
+  const VeyloTopBarHost({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final app = AppStateScope.of(context);
+    if (!app.isTv) return const VeyloTopBar();
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        app.pageScrolledNotifier,
+        app.dockFocusNotifier,
+      ]),
+      builder: (_, child) {
+        final hidden = app.pageScrolled && !app.dockFocused;
+        return IgnorePointer(
+          ignoring: hidden,
+          child: AnimatedSlide(
+            offset: hidden ? const Offset(0, -0.6) : Offset.zero,
+            duration: const Duration(milliseconds: 220),
+            curve: VeyloCurves.out,
+            child: AnimatedOpacity(
+              opacity: hidden ? 0 : 1,
+              duration: const Duration(milliseconds: 180),
+              child: child,
+            ),
+          ),
+        );
+      },
+      child: const VeyloTopBar(),
+    );
+  }
 }
