@@ -89,13 +89,34 @@ class AppState extends ChangeNotifier {
 
   bool get dockFocused => _dockFocus.values.any((n) => n.hasFocus);
 
-  /// Puts focus on the active tab in the dock; false when the dock isn't on screen.
+  /// The tab pages' scroll positions, so going up to the tabs also brings the page to its top.
+  final Map<VeyloTab, ScrollController> _pageScroll = {};
+
+  void attachPageScroll(VeyloTab page, ScrollController controller) =>
+      _pageScroll[page] = controller;
+
+  void detachPageScroll(VeyloTab page, ScrollController controller) {
+    if (_pageScroll[page] == controller) _pageScroll.remove(page);
+  }
+
+  /// Puts focus on the active tab in the dock (and the page back at its top); false when the
+  /// dock isn't on screen.
   bool focusDock() {
     final node = _dockFocus[tab];
     if (node == null || node.context == null || !node.canRequestFocus) {
       return false;
     }
     node.requestFocus();
+    final scroll = _pageScroll[tab];
+    if (scroll != null && scroll.hasClients && scroll.offset > 0) {
+      unawaited(
+        scroll.animateTo(
+          0,
+          duration: const Duration(milliseconds: 260),
+          curve: Curves.easeOutCubic,
+        ),
+      );
+    }
     return true;
   }
 

@@ -195,3 +195,74 @@ bool showsKeyboardHints(BuildContext context) {
       defaultTargetPlatform != TargetPlatform.android &&
       defaultTargetPlatform != TargetPlatform.iOS;
 }
+
+/// On TV a text field starts typing (and raises the on-screen keyboard) only after OK, so moving
+/// through a page with the remote never pops the keyboard up on the way past. Elsewhere, and once
+/// OK was pressed until focus leaves, [builder] gets `readOnly: false`.
+class TvTextGate extends StatefulWidget {
+  const TvTextGate({super.key, required this.focusNode, required this.builder});
+
+  final FocusNode focusNode;
+  final Widget Function(BuildContext context, bool readOnly) builder;
+
+  @override
+  State<TvTextGate> createState() => _TvTextGateState();
+}
+
+class _TvTextGateState extends State<TvTextGate> {
+  bool _typing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.focusNode.addListener(_onFocus);
+  }
+
+  @override
+  void didUpdateWidget(covariant TvTextGate oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.focusNode != widget.focusNode) {
+      oldWidget.focusNode.removeListener(_onFocus);
+      widget.focusNode.addListener(_onFocus);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.focusNode.removeListener(_onFocus);
+    super.dispose();
+  }
+
+  void _onFocus() {
+    if (!widget.focusNode.hasFocus && _typing && mounted) {
+      setState(() => _typing = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!AppStateScope.of(context).isTv) return widget.builder(context, false);
+    return Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      onKeyEvent: (node, event) {
+        final key = event.logicalKey;
+        if (_typing ||
+            event is! KeyDownEvent ||
+            (key != LogicalKeyboardKey.select &&
+                key != LogicalKeyboardKey.enter &&
+                key != LogicalKeyboardKey.numpadEnter)) {
+          return KeyEventResult.ignored;
+        }
+        setState(() => _typing = true);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && widget.focusNode.hasFocus) {
+            SystemChannels.textInput.invokeMethod<void>('TextInput.show');
+          }
+        });
+        return KeyEventResult.handled;
+      },
+      child: widget.builder(context, !_typing),
+    );
+  }
+}

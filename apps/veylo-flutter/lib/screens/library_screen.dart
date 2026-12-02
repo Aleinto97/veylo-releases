@@ -9,6 +9,7 @@ import '../theme/veylo_theme.dart';
 import '../widgets/finding_runner.dart';
 import '../widgets/glass.dart';
 import '../widgets/veylo_icons.dart';
+import '../widgets/veylo_focus.dart';
 
 enum _LibFilter { all, movies, series, inProgress, watched, saved, downloads }
 
@@ -43,6 +44,7 @@ class LibraryScreen extends StatefulWidget {
 
 class _LibraryScreenState extends State<LibraryScreen> {
   final ScrollController _scroll = ScrollController();
+  AppState? _app;
   final TextEditingController _queryCtrl = TextEditingController();
   final ValueNotifier<String?> _armedKey = ValueNotifier<String?>(null);
   _LibFilter _filter = _LibFilter.all;
@@ -63,6 +65,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
   void initState() {
     super.initState();
     _scroll.addListener(_onScroll);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _app = AppStateScope.read(context)..attachPageScroll(VeyloTab.library, _scroll);
+    });
     _dlTimer = Timer.periodic(const Duration(seconds: 2), (_) => _refreshDownloads());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -94,6 +100,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     _appRef?.picksDirtyNotifier.removeListener(_onPicksDirty);
     _dlTimer?.cancel();
     _scroll.removeListener(_onScroll);
+    _app?.detachPageScroll(VeyloTab.library, _scroll);
     _scroll.dispose();
     _queryCtrl.dispose();
     _armedKey.dispose();
@@ -783,16 +790,21 @@ class _LibrarySearchFieldState extends State<_LibrarySearchField> {
           ),
           Padding(
             padding: const EdgeInsets.only(left: 40, right: 36),
-            child: TextField(
-              controller: widget.controller,
+            child: TvTextGate(
               focusNode: _focus,
-              style: VeyloText.ui(14, weight: 500, height: 1.0),
-              cursorColor: VeyloColors.bone,
-              decoration: InputDecoration.collapsed(
-                hintText: 'Filter library…',
-                hintStyle: VeyloText.ui(14, weight: 500, color: VeyloColors.dust, height: 1.0),
+              builder: (_, readOnly) => TextField(
+                controller: widget.controller,
+                focusNode: _focus,
+                readOnly: readOnly,
+                showCursor: !readOnly,
+                style: VeyloText.ui(14, weight: 500, height: 1.0),
+                cursorColor: VeyloColors.bone,
+                decoration: InputDecoration.collapsed(
+                  hintText: 'Filter library…',
+                  hintStyle: VeyloText.ui(14, weight: 500, color: VeyloColors.dust, height: 1.0),
+                ),
+                onChanged: widget.onChanged,
               ),
-              onChanged: widget.onChanged,
             ),
           ),
           if (hasQuery)

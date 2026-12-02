@@ -65,6 +65,7 @@ class SettingsScreen extends StatefulWidget {
 
 class _SettingsScreenState extends State<SettingsScreen> {
   final ScrollController _scroll = ScrollController();
+  AppState? _app;
   final TextEditingController _addonUrlCtrl = TextEditingController();
   final FocusNode _addonUrlFocus = FocusNode();
   final TextEditingController _stremioEmailCtrl = TextEditingController();
@@ -110,6 +111,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _scroll.addListener(_onScroll);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      _app = AppStateScope.read(context)..attachPageScroll(VeyloTab.settings, _scroll);
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       _addonsWatch = AppStateScope.read(context).addonsRevision
         ..addListener(_onAddonsChanged);
       unawaited(_load());
@@ -140,6 +145,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _dirUrlFocus.removeListener(_onFocus);
     _histImportFocus.removeListener(_onFocus);
     _scroll.removeListener(_onScroll);
+    _app?.detachPageScroll(VeyloTab.settings, _scroll);
     _scroll.dispose();
     _addonUrlCtrl.dispose();
     _addonUrlFocus.dispose();
@@ -1891,9 +1897,13 @@ class _SettingsField extends StatelessWidget {
             width: focusNode.hasFocus ? 1.5 : 1,
           ),
         ),
-        child: TextField(
+        child: TvTextGate(
+          focusNode: focusNode,
+          builder: (_, readOnly) => TextField(
           controller: controller,
           focusNode: focusNode,
+          readOnly: readOnly,
+          showCursor: !readOnly,
           obscureText: obscureText,
           style: VeyloText.ui(14, weight: 500),
           cursorColor: lamp,
@@ -1903,6 +1913,7 @@ class _SettingsField extends StatelessWidget {
           ),
           onChanged: onChanged,
           onSubmitted: onSubmitted,
+        ),
         ),
       ),
     );

@@ -29,6 +29,8 @@ double _shelfHeight(double posterWidth) => posterWidth * 1.5 + 32;
 
 bool _canAutofocusHome(AppState app) =>
     app.isTv &&
+    // Back from another tab leaves the remote on the tabs, not on Home's Play.
+    !app.dockFocused &&
     app.tab == VeyloTab.home &&
     app.openedTitle == null &&
     app.activePlayer == null &&
@@ -47,6 +49,7 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   final ScrollController _scroll = ScrollController();
+  AppState? _app;
   List<MediaItem>? _initialContinue;
   bool? _showContinue;
   int? _demoAfter;
@@ -56,10 +59,15 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     _scroll.addListener(_onScroll);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _app = AppStateScope.read(context)..attachPageScroll(VeyloTab.home, _scroll);
+    });
   }
 
   @override
   void dispose() {
+    _app?.detachPageScroll(VeyloTab.home, _scroll);
     _scroll.dispose();
     super.dispose();
   }
