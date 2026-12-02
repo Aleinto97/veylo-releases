@@ -84,7 +84,11 @@ androidComponents {
         // Debug and profile builds (debug-signed, `flutter run` / CI's emulator tests) keep the
         // development id: on a device with the released Veylo they would otherwise clash with its
         // signature, and `flutter run` answers that by uninstalling it, library and all.
-        if (variant.buildType != "release") variant.applicationId.set("app.veylo.veylo_flutter")
+        // android-diag.yml's VEYLO_DIAG_RELEASE_ID keeps the released id for a release-signed
+        // diagnosis build that installs over Veylo and runs on its real data.
+        if (variant.buildType != "release" && System.getenv("VEYLO_DIAG_RELEASE_ID") != "1") {
+            variant.applicationId.set("app.veylo.veylo_flutter")
+        }
     }
 }
 

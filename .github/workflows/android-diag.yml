@@ -14,6 +14,14 @@ on:
         type: choice
         options: [armeabi-v7a, arm64-v8a]
         default: armeabi-v7a
+      release_id:
+        description: "Keep the released id (dev.veylo.dx) and sign with the release key: installs over Veylo, keeps its data"
+        type: boolean
+        default: false
+      malloc_debug:
+        description: "Android malloc debug (guard bytes + allocation backtraces) through wrap.sh"
+        type: boolean
+        default: false
 permissions:
   contents: read
 env:
@@ -70,15 +78,44 @@ jobs:
           cp "apps/veylo-flutter/rust/target/$target/release/libveylo_bridge.so" "diag/libveylo_bridge-$ABI.unstripped.so"
           "$bin/llvm-strip" --strip-debug -o "apps/veylo-flutter/android/app/src/main/jniLibs/$ABI/libveylo_bridge.so" \
             "apps/veylo-flutter/rust/target/$target/release/libveylo_bridge.so"
+      - name: Malloc debug (wrap.sh, debuggable apps only)
+        if: inputs.malloc_debug
+        env:
+          ABI: ${{ inputs.abi }}
+        run: |
+          # Guard bytes around every allocation, checked when it is freed; the report names where the
+          # overrun block was allocated (logcat tag malloc_debug).
+          printf '#!/system/bin/sh\nLIBC_DEBUG_MALLOC_OPTIONS="guard=32 backtrace=16 abort_on_error verbose" exec "$@"\n' \
+            > "apps/veylo-flutter/android/app/src/main/jniLibs/$ABI/wrap.sh"
+          chmod +x "apps/veylo-flutter/android/app/src/main/jniLibs/$ABI/wrap.sh"
       - name: Profile APK
         env:
           ABI: ${{ inputs.abi }}
+          VEYLO_DIAG_RELEASE_ID: ${{ inputs.release_id && '1' || '0' }}
         working-directory: apps/veylo-flutter
         run: |
           set -euo pipefail
           platform=$([ "$ABI" = armeabi-v7a ] && echo android-arm || echo android-arm64)
           flutter build apk --profile --split-per-abi --target-platform "$platform"
           cp "build/app/outputs/flutter-apk/app-$ABI-profile.apk" "$GITHUB_WORKSPACE/diag/veylo-diag-$ABI-profile.apk"
+      - name: Sign with the release key
+        if: inputs.release_id
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ABI: ${{ inputs.abi }}
+        run: |
+          set -euo pipefail
+          [ -n "$KEYSTORE" ] || { echo "::error::The ANDROID_KEYSTORE_B64 secret is missing."; exit 1; }
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0" >/dev/null
+          trap 'rm -f "$RUNNER_TEMP/release.jks" "$RUNNER_TEMP/keystore.pass"' EXIT
+          ( umask 077
+            printf '%s' "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/release.jks"
+            printf '%s' "$KEYSTORE_PASS" > "$RUNNER_TEMP/keystore.pass" )
+          apk="diag/veylo-diag-$ABI-profile.apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign --ks "$RUNNER_TEMP/release.jks" --ks-key-alias veylo \
+            --ks-pass "file:$RUNNER_TEMP/keystore.pass" --v4-signing-enabled false --out "diag/veylo-diag-$ABI-release-id.apk" "$apk"
+          rm "$apk"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: android-diag-${{ inputs.abi }}
