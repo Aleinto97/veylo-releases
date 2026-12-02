@@ -1904,6 +1904,8 @@ class _SettingsField extends StatelessWidget {
           focusNode: focusNode,
           readOnly: readOnly,
           showCursor: !readOnly,
+          // Touch selection handles mean nothing with a remote.
+          enableInteractiveSelection: !AppStateScope.of(context).isTv,
           obscureText: obscureText,
           style: VeyloText.ui(14, weight: 500),
           cursorColor: lamp,

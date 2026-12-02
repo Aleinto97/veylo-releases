@@ -797,6 +797,8 @@ class _LibrarySearchFieldState extends State<_LibrarySearchField> {
                 focusNode: _focus,
                 readOnly: readOnly,
                 showCursor: !readOnly,
+                // Touch selection handles mean nothing with a remote.
+                enableInteractiveSelection: !AppStateScope.of(context).isTv,
                 style: VeyloText.ui(14, weight: 500, height: 1.0),
                 cursorColor: VeyloColors.bone,
                 decoration: InputDecoration.collapsed(
