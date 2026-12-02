@@ -947,6 +947,8 @@ class PosterCard extends StatefulWidget {
     this.overlayBuilder,
     this.onHoverChanged,
     this.autofocus = false,
+    this.focusNode,
+    this.onFocusChanged,
   });
 
   final MediaItem media;
@@ -958,6 +960,10 @@ class PosterCard extends StatefulWidget {
   final Color? rimColor;
   final Widget Function(BuildContext context, bool hovered)? overlayBuilder;
   final ValueChanged<bool>? onHoverChanged;
+  final FocusNode? focusNode;
+
+  /// The remote's focus arriving at or leaving this card (TV Home's spotlight follows it).
+  final ValueChanged<bool>? onFocusChanged;
   final bool autofocus;
 
   @override
@@ -1261,6 +1267,8 @@ class _PosterCardState extends State<PosterCard> {
       },
       child: VeyloFocus(
         autofocus: widget.autofocus,
+        focusNode: widget.focusNode,
+        onHighlight: widget.onFocusChanged,
         onActivate: widget.onTap ?? () => app.openTitle(m),
         onPlay: () => app.autoplayMedia(m),
         radius: 12,

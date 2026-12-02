@@ -10,6 +10,7 @@ import '../widgets/glass.dart';
 import '../widgets/title_prefetch.dart';
 import '../widgets/veylo_icons.dart';
 import '../widgets/veylo_focus.dart';
+import 'tv_home.dart';
 
 double _heroHeight(double width, double height) => (height * 0.64).clamp(
   width < 400
@@ -61,7 +62,8 @@ class _HomeScreenState extends State<HomeScreen> {
     _scroll.addListener(_onScroll);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      _app = AppStateScope.read(context)..attachPageScroll(VeyloTab.home, _scroll);
+      _app = AppStateScope.read(context)
+        ..attachPageScroll(VeyloTab.home, _scroll);
     });
   }
 
@@ -78,6 +80,8 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   Widget build(BuildContext context) {
     final app = AppStateScope.of(context);
+    // TV: a remote-first Home (tv_home.dart); everything else keeps this layout.
+    if (app.isTv) return const TvHome();
     final size = MediaQuery.sizeOf(context);
     final gutter = VeyloLayout.gutter(size.width);
     final posterW = VeyloLayout.posterWidth(size.width);

@@ -1059,6 +1059,47 @@ void main() {
       return null;
     });
 
+    // The remote's Play key on a poster plays that title (Veylo starts finding a source).
+    await _step('navigation.play-key-on-poster', (tx) async {
+      final poster = find.descendant(
+        of: find.byType(HomeScreen),
+        matching: find.byType(PosterCard),
+      );
+      if (poster.evaluate().isEmpty) return {'skipped': 'no poster on Home'};
+      final card = t.widget<PosterCard>(poster.first);
+      // The poster's image sits inside its focus wrapper.
+      Focus.of(
+        t.element(
+          find
+              .descendant(
+                of: poster.first,
+                matching: find.byType(FallbackImage),
+              )
+              .first,
+        ),
+      ).requestFocus();
+      await t.pump();
+      await simulateKeyDownEvent(
+        LogicalKeyboardKey.mediaPlayPause,
+        physicalKey: PhysicalKeyboardKey.mediaPlayPause,
+      );
+      await simulateKeyUpEvent(
+        LogicalKeyboardKey.mediaPlayPause,
+        physicalKey: PhysicalKeyboardKey.mediaPlayPause,
+      );
+      await t.pump();
+      final started =
+          app.pendingPlayerTitle != null || app.activePlayer != null;
+      final title = app.pendingPlayerTitle ?? '';
+      app.cancelPendingPlay();
+      if (app.activePlayer != null) await app.closePlayer();
+      await _settle(t, const Duration(milliseconds: 600));
+      if (!started) {
+        throw StateError('Play key on "${card.media.name}" started nothing');
+      }
+      return {'started': title.isNotEmpty};
+    });
+
     // Picks AI on this platform: a vibe (plot) search only works with the on-device model loaded.
     await _step('ai.vibe-search', (tx) async {
       final res = await t.runAsync(
