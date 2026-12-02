@@ -29,10 +29,26 @@ mod youtube;
 
 pub fn is_tv() -> bool { false }
 
+/// A link the system may open: a well-formed https URL with a host and no user name or password
+/// (`https://trusted.example@evil.example` reads as the first host but goes to the second), in its
+/// re-serialised form, where spaces, quotes and control characters are percent-encoded so no
+/// launcher (Windows' FileProtocolHandler takes the rest of its command line) can read part of it
+/// as a file or another argument. Add-ons supply some of these links.
+fn external_link(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    let host_ok = parsed.host_str().is_some_and(|h| !h.is_empty());
+    if parsed.scheme() != "https" || !host_ok || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let link = parsed.to_string();
+    (!link.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"')).then_some(link)
+}
+
 // Android opens links from Kotlin (MainActivity): there the check is all that's left.
-#[cfg_attr(target_os = "android", allow(clippy::needless_return))]
+#[cfg_attr(target_os = "android", allow(clippy::needless_return, unused_variables))]
 pub fn open_external(url: &str) {
-    if !url.starts_with("https://") { return; }
+    let Some(url) = external_link(url) else { return; };
+    let url = url.as_str();
     #[cfg(target_os = "macos")]
     { let _ = std::process::Command::new("open").arg(url).spawn(); }
     #[cfg(target_os = "windows")]
@@ -2297,5 +2313,37 @@ mod fresh_picks {
             eprintln!("fresh store: {loaded}/{} shelves loaded, {n} tonight picks", rows.len());
             assert!(n > 0, "fresh store produced no tonight picks after {loaded} shelves loaded");
         });
+    }
+}
+
+#[cfg(test)]
+mod external_link_tests {
+    use super::external_link;
+
+    #[test]
+    fn plain_https_links_pass_unchanged() {
+        assert_eq!(external_link("https://www.youtube.com/watch?v=abc").as_deref(), Some("https://www.youtube.com/watch?v=abc"));
+        assert_eq!(external_link(" https://example.org/a b ").as_deref(), Some("https://example.org/a%20b"));
+    }
+
+    #[test]
+    fn other_schemes_and_hostless_links_are_refused() {
+        for bad in ["http://example.org", "file:///C:/Windows/System32/calc.exe", "\\\\server\\share\\x.exe",
+                    "C:\\x.exe", "javascript:alert(1)", "https://", "ms-settings:", ""] {
+            assert_eq!(external_link(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn credentials_in_the_link_are_refused() {
+        assert_eq!(external_link("https://trusted.example@evil.example/"), None);
+        assert_eq!(external_link("https://user:pass@example.org/"), None);
+    }
+
+    #[test]
+    fn quotes_and_spaces_never_reach_the_launcher_raw() {
+        let link = external_link("https://example.org/a\" c:\\x.exe?q=\"x y\"").unwrap();
+        assert!(!link.contains('"') && !link.contains(' '), "{link}");
+        assert!(link.starts_with("https://example.org/"), "{link}");
     }
 }
