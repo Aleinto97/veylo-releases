@@ -255,10 +255,13 @@ class _TvTextGateState extends State<TvTextGate> {
           return KeyEventResult.ignored;
         }
         setState(() => _typing = true);
+        // The field is editable from this frame on: ask it for the keyboard (that opens the text
+        // input connection a read-only field never had; a bare TextInput.show does nothing).
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && widget.focusNode.hasFocus) {
-            SystemChannels.textInput.invokeMethod<void>('TextInput.show');
-          }
+          if (!mounted || !widget.focusNode.hasFocus) return;
+          widget.focusNode.context
+              ?.findAncestorStateOfType<EditableTextState>()
+              ?.requestKeyboard();
         });
         return KeyEventResult.handled;
       },
