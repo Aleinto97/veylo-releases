@@ -23,6 +23,9 @@ class TvHome extends StatefulWidget {
 class _TvHomeState extends State<TvHome> {
   static const _gutter = 48.0;
   static const _posterWidth = 118.0;
+  static const _shelfHeight = _posterWidth * 1.5 + 30;
+  // Title (14 top padding + 26) and the poster row: every shelf is exactly this tall.
+  static const _shelfExtent = 40 + _shelfHeight;
 
   final ScrollController _rows = ScrollController();
   final ValueNotifier<MediaItem?> _focused = ValueNotifier<MediaItem?>(null);
@@ -50,8 +53,26 @@ class _TvHomeState extends State<TvHome> {
 
   /// The spotlight follows focus once it rests for a moment, so holding Right through a shelf
   /// doesn't swap the art on every step.
-  void _onFocus(MediaItem media, bool focused) {
+  void _onFocus(int shelf, MediaItem media, bool focused) {
     if (!focused) return;
+    // The focused shelf sits at the top of the shelf area (shelves share one height), so the
+    // one above never peeks out under the synopsis. After the traversal's own centring.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_rows.hasClients) return;
+      final target = (shelf * _shelfExtent).clamp(
+        0.0,
+        _rows.position.maxScrollExtent,
+      );
+      if ((_rows.offset - target).abs() > 1) {
+        unawaited(
+          _rows.animateTo(
+            target,
+            duration: const Duration(milliseconds: 200),
+            curve: Curves.easeOutCubic,
+          ),
+        );
+      }
+    });
     _settle?.cancel();
     _settle = Timer(const Duration(milliseconds: 220), () {
       if (!mounted) return;
@@ -65,7 +86,6 @@ class _TvHomeState extends State<TvHome> {
     final app = AppStateScope.of(context);
     final size = MediaQuery.sizeOf(context);
     final insets = MediaQuery.viewPaddingOf(context);
-    final shelfHeight = _posterWidth * 1.5 + 30;
 
     return ListenableBuilder(
       listenable: Listenable.merge([
@@ -102,7 +122,9 @@ class _TvHomeState extends State<TvHome> {
           empty: empty,
           gutter: _gutter,
           posterWidth: _posterWidth,
-          height: shelfHeight,
+          height: _shelfHeight,
+          index: index,
+          autofocus: index == entryShelf && !app.dockFocused,
           entry: index == entryShelf ? app.pageEntryNode(VeyloTab.home) : null,
           contentKey: index == entryShelf
               ? const ValueKey('home.content')
@@ -123,7 +145,7 @@ class _TvHomeState extends State<TvHome> {
               left: 0,
               right: 0,
               bottom: 0,
-              height: size.height * 0.5,
+              height: size.height * 0.48,
               child: ListView(
                 controller: _rows,
                 padding: EdgeInsets.only(bottom: 40 + insets.bottom),
@@ -242,15 +264,15 @@ class _Spotlight extends StatelessWidget {
             ),
             Positioned(
               key: const ValueKey('shift.home.hero-content'),
-              top: insets.top + 86,
+              top: insets.top + 76,
               left: 48,
               width: 520,
-              height: 190,
+              height: 176,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   SizedBox(
-                    height: 78,
+                    height: 70,
                     width: 360,
                     child: Align(
                       alignment: Alignment.bottomLeft,
@@ -268,7 +290,7 @@ class _Spotlight extends StatelessWidget {
                           : _title(m.name),
                     ),
                   ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 10),
                   SizedBox(
                     height: 22,
                     child: Text(
@@ -282,7 +304,7 @@ class _Spotlight extends StatelessWidget {
                       ),
                     ),
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 6),
                   SizedBox(
                     height: 44,
                     child: Text(
@@ -297,7 +319,7 @@ class _Spotlight extends StatelessWidget {
                       ),
                     ),
                   ),
-                  const SizedBox(height: 6),
+                  const SizedBox(height: 4),
                   SizedBox(
                     height: 20,
                     child: m.inProgress && m.resumeContext.isNotEmpty
@@ -342,9 +364,16 @@ class _TvShelf extends StatelessWidget {
     required this.posterWidth,
     required this.height,
     required this.onFocus,
+    required this.index,
+    this.autofocus = false,
     this.entry,
     this.contentKey,
   });
+
+  final int index;
+
+  /// The first poster takes focus when Home opens (nothing else has it yet).
+  final bool autofocus;
 
   final String title;
   final List<MediaItem>? items;
@@ -354,7 +383,7 @@ class _TvShelf extends StatelessWidget {
   final double height;
   final FocusNode? entry;
   final Key? contentKey;
-  final void Function(MediaItem media, bool focused) onFocus;
+  final void Function(int shelf, MediaItem media, bool focused) onFocus;
 
   @override
   Widget build(BuildContext context) {
@@ -396,7 +425,8 @@ class _TvShelf extends StatelessWidget {
             width: posterWidth,
             animateMotion: false,
             focusNode: i == 0 ? entry : null,
-            onFocusChanged: (focused) => onFocus(list[i], focused),
+            autofocus: i == 0 && autofocus,
+            onFocusChanged: (focused) => onFocus(index, list[i], focused),
           ),
         ),
       );
