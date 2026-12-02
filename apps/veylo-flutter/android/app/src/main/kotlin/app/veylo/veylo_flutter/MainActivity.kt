@@ -41,6 +41,20 @@ class MainActivity : FlutterActivity() {
     private var pipPlaying = false
     private var pipAspect = 16.0 / 9.0
 
+    /**
+     * 32-bit devices draw with Skia. On the TCL Android TV (armeabi-v7a, PowerVR, Vulkan 1.1 that
+     * Impeller still declines) Impeller's OpenGL ES backend corrupted the app's memory within
+     * seconds of drawing: Scudo "corrupted chunk header" aborts on whichever thread touched it
+     * next. Skia drew the same app, on the same data, for minutes. 32-bit processes only run on
+     * the armeabi-v7a APK's low-end TVs and old phones; every 64-bit device keeps Impeller. An
+     * explicit `enable-impeller` launch extra (testing) still wins.
+     */
+    override fun getFlutterEngineFlags(): List<String> {
+        val flags = super.getFlutterEngineFlags()
+        if (android.os.Process.is64Bit() || flags.any { it.startsWith("--enable-impeller") }) return flags
+        return flags + "--enable-impeller=false"
+    }
+
     override fun getRenderMode() = RenderMode.surface
 
     override fun getTransparencyMode() = TransparencyMode.transparent
