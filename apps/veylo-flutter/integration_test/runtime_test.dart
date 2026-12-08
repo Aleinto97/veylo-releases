@@ -509,20 +509,33 @@ Future<Map<String, Object?>> _play(
           if (expectH != null && s.height != expectH) {
             throw StateError('rust decoded height ${s.height} != $expectH');
           }
+          String diagSummary() =>
+              'pos=${s.position.inMilliseconds}ms '
+              'dur=${s.duration.inMilliseconds}ms '
+              'ended=${s.ended} buf=${s.buffering} '
+              'dec=${s.decodedFrames}(+$decodedDelta) '
+              'hw=${s.hwdec} audErr=${s.audioError} '
+              'pres=${diag?.present.presented ?? -1} '
+              'sup=${diag?.present.superseded ?? -1} '
+              'rErr=${diag?.render.errors ?? -1} '
+              'late=${diag?.drops.lateSync ?? -1} '
+              'rebuf=${diag?.rebuffer.count ?? -1}(${diag?.rebuffer.lastCause ?? ""})';
           if (advanced.inMilliseconds < 500) {
             throw StateError(
-              'rust playback stalled (advanced ${advanced.inMilliseconds} ms in 3 s)',
+              'rust playback stalled (advanced ${advanced.inMilliseconds} ms in 3 s; ${diagSummary()})',
             );
           }
           if (decodedDelta <= 0) {
-            throw StateError('rust decoded no new frames in 3 s');
+            throw StateError(
+              'rust decoded no new frames in 3 s (${diagSummary()})',
+            );
           }
           if (reportPicture &&
               diag != null &&
               diag.present.path != 'none' &&
               diag.present.presented == 0) {
             throw StateError(
-              'rust native presenter (${diag.present.path}) presented 0 frames',
+              'rust native presenter (${diag.present.path}) presented 0 frames (${diagSummary()})',
             );
           }
           return m;
@@ -965,20 +978,25 @@ Future<Map<String, Object?>> _rustRapidSwitch(
     PlaySession(title: 'Switch A', subtitle: 'Runtime test', url: '$_clipBase/$fileA'),
   );
   await _settle(t, const Duration(milliseconds: 250));
+  final firstRust = PlayerScreen.debugRust.value;
+  final firstMpv = PlayerScreen.debugActivePlayer.value;
   app.startPlaySession(
     PlaySession(title: 'Switch B', subtitle: 'Runtime test', url: '$_clipBase/$fileB'),
   );
   try {
     await _until(
       t,
-      () =>
-          PlayerScreen.debugRust.value != null ||
-          PlayerScreen.debugActivePlayer.value != null,
+      () {
+        final r = PlayerScreen.debugRust.value;
+        final m = PlayerScreen.debugActivePlayer.value;
+        return (r != null && !identical(r, firstRust)) ||
+            (m != null && !identical(m, firstMpv));
+      },
       const Duration(seconds: 20),
       'second player screen',
     );
     final rust = PlayerScreen.debugRust.value;
-    if (rust != null) {
+    if (rust != null && !identical(rust, firstRust)) {
       await _until(
         t,
         () => rust.state.value.width > 0 && rust.state.value.decodedFrames > 0,
@@ -1435,7 +1453,7 @@ void main() {
       if (poster.evaluate().isEmpty) return {'skipped': 'no poster on Home'};
       final card = t.widget<PosterCard>(poster.first);
       // The poster's image sits inside its focus wrapper.
-      Focus.of(
+      final focusNode = Focus.maybeOf(
         t.element(
           find
               .descendant(
@@ -1444,27 +1462,59 @@ void main() {
               )
               .first,
         ),
-      ).requestFocus();
-      await t.pump();
-      await simulateKeyDownEvent(
-        LogicalKeyboardKey.mediaPlayPause,
-        physicalKey: PhysicalKeyboardKey.mediaPlayPause,
       );
-      await simulateKeyUpEvent(
-        LogicalKeyboardKey.mediaPlayPause,
-        physicalKey: PhysicalKeyboardKey.mediaPlayPause,
-      );
+      if (focusNode == null) {
+        throw StateError('PosterCard for "${card.media.name}" has no Focus ancestor');
+      }
+      focusNode.requestFocus();
       await t.pump();
+      // Latch synchronously: with zero configured add-ons on CI, autoplay can finish and clear
+      // pendingPlayerTitle in ~3 ms (faster than the next frame pump) and fall back to opening
+      // the title page.
+      var sawPending = false;
+      var pendingTitle = '';
+      void onAppChanged() {
+        if (app.pendingPlayerTitle != null || app.activePlayer != null) {
+          sawPending = true;
+          pendingTitle = app.pendingPlayerTitle ?? pendingTitle;
+        }
+      }
+      app.addListener(onAppChanged);
+      try {
+        // Use platform: 'android' for media keys because flutter_test's Linux/macOS key maps lack
+        // mediaPlayPause and throw a null check in profile mode; HardwareKeyboard dispatch itself
+        // is platform-independent.
+        await simulateKeyDownEvent(
+          LogicalKeyboardKey.mediaPlayPause,
+          physicalKey: PhysicalKeyboardKey.mediaPlayPause,
+          platform: 'android',
+        );
+        await simulateKeyUpEvent(
+          LogicalKeyboardKey.mediaPlayPause,
+          physicalKey: PhysicalKeyboardKey.mediaPlayPause,
+          platform: 'android',
+        );
+        await t.pump();
+      } finally {
+        app.removeListener(onAppChanged);
+      }
       final started =
-          app.pendingPlayerTitle != null || app.activePlayer != null;
-      final title = app.pendingPlayerTitle ?? '';
+          sawPending ||
+          app.pendingPlayerTitle != null ||
+          app.activePlayer != null ||
+          app.openedTitle?.key == card.media.key;
+      final title = pendingTitle.isNotEmpty
+          ? pendingTitle
+          : (app.pendingPlayerTitle ?? '');
       app.cancelPendingPlay();
       if (app.activePlayer != null) await app.closePlayer();
+      if (app.openedTitle != null) app.closeTitle();
+      app.dismissToast();
       await _settle(t, const Duration(milliseconds: 600));
       if (!started) {
         throw StateError('Play key on "${card.media.name}" started nothing');
       }
-      return {'started': title.isNotEmpty};
+      return {'started': title.isNotEmpty || started};
     });
 
     // Picks AI on this platform: a vibe (plot) search only works with the on-device model loaded.

@@ -1115,6 +1115,28 @@ class _TheatreScreenState extends State<TheatreScreen> {
       _pokeChrome();
       return KeyEventResult.handled;
     }
+    if (k == LogicalKeyboardKey.mediaPlay) {
+      if (!_playing) _togglePlay();
+      _pokeChrome();
+      return KeyEventResult.handled;
+    }
+    if (k == LogicalKeyboardKey.mediaPause) {
+      if (_playing) _togglePlay();
+      _pokeChrome();
+      return KeyEventResult.handled;
+    }
+    if (k == LogicalKeyboardKey.mediaStop) {
+      _back();
+      return KeyEventResult.handled;
+    }
+    if (k == LogicalKeyboardKey.mediaRewind) {
+      _seekBy(-10);
+      return KeyEventResult.handled;
+    }
+    if (k == LogicalKeyboardKey.mediaFastForward) {
+      _seekBy(10);
+      return KeyEventResult.handled;
+    }
     if (k == LogicalKeyboardKey.keyJ) {
       _seekBy(-10);
       return KeyEventResult.handled;

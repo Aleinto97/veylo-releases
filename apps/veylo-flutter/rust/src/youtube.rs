@@ -11,7 +11,7 @@
 use anyhow::{anyhow, ensure, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -23,6 +23,54 @@ const VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleW
 const VISIONOS_VER: &str = "1.02";
 const ANDROID_UA: &str = "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip";
 const ANDROID_VER: &str = "21.26.364";
+
+/// Loopback playlist requests: the whole header block must arrive within this, in this many bytes.
+const HLS_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const HLS_REQUEST_LIMIT: usize = 8 * 1024;
+
+/// One pooled client for every trailer lookup, so repeated trailers reuse warm TLS connections.
+static CLIENT: LazyLock<reqwest::Result<reqwest::Client>> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(12))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .build()
+});
+
+fn client() -> Result<&'static reqwest::Client> {
+    CLIENT
+        .as_ref()
+        .map_err(|e| anyhow!("YouTube client unavailable: {}", crate::backend::redact_diagnostic(&e.to_string())))
+}
+
+/// A reqwest error without its URL: YouTube stream URLs carry signed, per-session parameters.
+fn net(e: reqwest::Error) -> anyhow::Error {
+    anyhow::Error::new(e.without_url())
+}
+
+/// Read one HTTP request head (through the blank line), bounded in time and size.
+async fn read_request_head(sock: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+    let mut head = Vec::with_capacity(1024);
+    tokio::time::timeout(HLS_REQUEST_TIMEOUT, async {
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = sock.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            head.extend_from_slice(&chunk[..n]);
+            if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Some(());
+            }
+            if head.len() >= HLS_REQUEST_LIMIT {
+                return None;
+            }
+        }
+    })
+    .await
+    .ok()??;
+    Some(head)
+}
 
 static VISITOR_CACHE: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
 static HLS_STORE: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
@@ -48,9 +96,8 @@ async fn ensure_hls_server() -> Result<u16> {
                 continue;
             };
             tokio::spawn(async move {
-                let mut buf = [0u8; 2048];
-                let Ok(n) = sock.read(&mut buf).await else { return };
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let Some(head) = read_request_head(&mut sock).await else { return };
+                let req = String::from_utf8_lossy(&head);
                 let mut first = req.lines().next().unwrap_or("").split_whitespace();
                 let method = first.next().unwrap_or("GET");
                 let path = first.next().unwrap_or("");
@@ -74,7 +121,7 @@ async fn ensure_hls_server() -> Result<u16> {
                     ),
                     None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
                 };
-                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = tokio::time::timeout(HLS_REQUEST_TIMEOUT, sock.write_all(resp.as_bytes())).await;
             });
         }
     });
@@ -384,7 +431,7 @@ fn build_muxed_sources(body: &Value, author: &str, ua: &str) -> Vec<Value> {
 }
 
 async fn json_body(resp: reqwest::Response) -> Result<Value> {
-    let bytes = resp.bytes().await?;
+    let bytes = resp.bytes().await.map_err(net)?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -455,7 +502,8 @@ async fn fetch_visionos(client: &reqwest::Client, id: &str, vd: &str) -> Result<
         .header("Origin", "https://www.youtube.com")
         .body(payload.to_string())
         .send()
-        .await?;
+        .await
+        .map_err(net)?;
     ensure!(resp.status().is_success(), "YouTube HTTP {}", resp.status());
     json_body(resp).await
 }
@@ -486,25 +534,24 @@ async fn fetch_android(client: &reqwest::Client, id: &str) -> Result<Value> {
         .header("X-YouTube-Client-Version", ANDROID_VER)
         .body(payload.to_string())
         .send()
-        .await?;
+        .await
+        .map_err(net)?;
     ensure!(resp.status().is_success(), "YouTube HTTP {}", resp.status());
     json_body(resp).await
 }
 
 pub async fn resolve(id_or_url: &str) -> Result<Value> {
     let id = extract_id(id_or_url).ok_or_else(|| anyhow!("Invalid YouTube video id"))?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()?;
+    let client = client()?;
 
     let (vision_res, android_res) = tokio::join!(
         async {
-            match visitor_data(&client).await.as_deref() {
-                Some(v) => fetch_visionos(&client, &id, v).await,
+            match visitor_data(client).await.as_deref() {
+                Some(v) => fetch_visionos(client, &id, v).await,
                 None => Err(anyhow!("No YouTube visitorData")),
             }
         },
-        fetch_android(&client, &id),
+        fetch_android(client, &id),
     );
 
     let mut sources: Vec<Value> = Vec::new();

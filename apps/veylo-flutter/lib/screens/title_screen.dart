@@ -40,8 +40,14 @@ class _TitleScreenState extends State<TitleScreen> {
   // values frozen for this visit (fresher data shows next visit via the disk cache).
   bool _revealed = false;
   bool _revealing = false;
+  bool _bodyRevealed = false;
+  bool _bodyHardTimeout = false;
   Map<String, Object?> _frozen = const {};
+  String? _frozenSynopsis;
+  List<Map<String, dynamic>>? _videosShown;
+  List<Map<String, dynamic>>? _castShown;
   Timer? _bodyTimer;
+  Timer? _bodyHardTimer;
   Map<String, dynamic> _meta = {};
   List<EpisodeItem> _episodes = [];
   List<Map<String, dynamic>> _idents = [];
@@ -78,12 +84,23 @@ class _TitleScreenState extends State<TitleScreen> {
     _watched = _media.watched;
     _liked = _media.liked;
     _scroll.addListener(_onScroll);
-    // Fallback: a slow/failed details fetch never keeps the body hidden longer than this.
+    // Fallback: a slow/failed details fetch never keeps the hero hidden longer than this.
     _bodyTimer = Timer(const Duration(milliseconds: 900), () {
       if (mounted && !_bodyReady) setState(() => _bodyReady = true);
     });
+    // Hard cap for the body reveal if details stall or time out completely.
+    _bodyHardTimer = Timer(const Duration(seconds: 4), () {
+      if (mounted && !_bodyRevealed) {
+        setState(() {
+          _bodyHardTimeout = true;
+          _tryRevealBody();
+        });
+      }
+    });
     _frameTimer = Timer.periodic(const Duration(seconds: 9), (_) {
-      if (mounted) _frameIndexN.value++;
+      if (mounted && TickerMode.valuesOf(context).enabled) {
+        _frameIndexN.value++;
+      }
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -95,6 +112,7 @@ class _TitleScreenState extends State<TitleScreen> {
   void dispose() {
     _frameTimer?.cancel();
     _bodyTimer?.cancel();
+    _bodyHardTimer?.cancel();
     _frameIndexN.dispose();
     _scroll.removeListener(_onScroll);
     _scroll.dispose();
@@ -175,6 +193,25 @@ class _TitleScreenState extends State<TitleScreen> {
     // Details only: scores fill in at the end of the facts row and studio logos in their
     // reserved row, so neither has to hold the page back.
     if (!_bodyReady && _detailsKnown) _bodyReady = true;
+    _tryRevealBody();
+  }
+
+  /// Reveals the body once hero reveal has completed AND details are known (or errored / timed
+  /// out), freezing synopsis, trailers, and cast for this visit so late responses cannot shift
+  /// sections below them (`shift.title.idents`, `shift.title.similar`).
+  void _tryRevealBody() {
+    if (_bodyRevealed || !_revealed) return;
+    if (!_detailsKnown && _metaError == null && !_bodyHardTimeout) return;
+    _bodyRevealed = true;
+    _identsHold = _identsPending || _idents.isNotEmpty;
+    final metaSynopsis = _meta['description'] as String? ?? '';
+    _frozenSynopsis = metaSynopsis.isNotEmpty
+        ? metaSynopsis
+        : _media.description;
+    _videosShown = _art != null
+        ? List<Map<String, dynamic>>.of(_art!.videos)
+        : const [];
+    _castShown = _castFor();
   }
 
   bool _detailsKnown = false;
@@ -498,6 +535,7 @@ class _TitleScreenState extends State<TitleScreen> {
       _frozen = snap;
       _revealed = true;
       _identsHold = _identsPending || _idents.isNotEmpty;
+      _tryRevealBody();
     });
     if (frames.isNotEmpty) unawaited(app.setLampSource(frames.first));
   }
@@ -776,9 +814,13 @@ class _TitleScreenState extends State<TitleScreen> {
     // card/library entry's description can differ in length and re-wrap the text (a layout shift
     // the runtime CI caught on a phone-width screen).
     final metaSynopsis = _meta['description'] as String? ?? '';
-    final synopsis = metaSynopsis.isNotEmpty
-        ? metaSynopsis
-        : _media.description;
+    final synopsis = _bodyRevealed
+        ? (_frozenSynopsis ?? '')
+        : (metaSynopsis.isNotEmpty ? metaSynopsis : _media.description);
+    final shownVideos = _bodyRevealed
+        ? (_videosShown ?? const <Map<String, dynamic>>[])
+        : (_art?.videos ?? const <Map<String, dynamic>>[]);
+    final shownCast = _bodyRevealed ? (_castShown ?? const <Map<String, dynamic>>[]) : _castFor();
     if (_bodyReady && !_revealed && !_revealing) {
       _revealing = true;
       final snap = <String, Object?>{
@@ -1440,7 +1482,7 @@ class _TitleScreenState extends State<TitleScreen> {
                     horizontalInsets,
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 1180),
-                  child: !_revealed
+                  child: !_bodyRevealed
                       ? const SizedBox(height: 320, width: double.infinity)
                       : TweenAnimationBuilder<double>(
                           tween: Tween(begin: 0, end: 1),
@@ -1701,24 +1743,24 @@ class _TitleScreenState extends State<TitleScreen> {
                               ],
 
                               // Videos & Trailers strip (.videos-block)
-                              if (_art != null && _art!.videos.isNotEmpty) ...[
+                              if (shownVideos.isNotEmpty) ...[
                                 const SizedBox(height: 32),
                                 GroupHead(
                                   key: const ValueKey('shift.title.trailers'),
                                   icon: 'Film',
                                   title: 'Trailers & Clips',
-                                  count: _art!.videos.length,
+                                  count: shownVideos.length,
                                 ),
                                 const SizedBox(height: 12),
                                 SizedBox(
                                   height: 196,
                                   child: ListView.separated(
                                     scrollDirection: Axis.horizontal,
-                                    itemCount: _art!.videos.take(12).length,
+                                    itemCount: shownVideos.take(12).length,
                                     separatorBuilder: (_, _) =>
                                         const SizedBox(width: 16),
                                     itemBuilder: (_, i) {
-                                      final v = _art!.videos[i];
+                                      final v = shownVideos[i];
                                       final ytKey =
                                           v['youtube']?.toString() ??
                                           v['key']?.toString() ??
@@ -1772,7 +1814,7 @@ class _TitleScreenState extends State<TitleScreen> {
                               ],
 
                               // Cast (.people-block)
-                              if (_castFor().isNotEmpty) ...[
+                              if (shownCast.isNotEmpty) ...[
                                 const SizedBox(height: 32),
                                 const GroupHead(
                                   key: ValueKey('shift.title.cast'),
@@ -1784,11 +1826,11 @@ class _TitleScreenState extends State<TitleScreen> {
                                   height: 242,
                                   child: ListView.separated(
                                     scrollDirection: Axis.horizontal,
-                                    itemCount: _castFor().take(18).length,
+                                    itemCount: shownCast.take(18).length,
                                     separatorBuilder: (_, _) =>
                                         const SizedBox(width: 16),
                                     itemBuilder: (_, i) {
-                                      final p = _castFor()[i];
+                                      final p = shownCast[i];
                                       final name = p['name']?.toString() ?? '';
                                       final role = p['role']?.toString() ?? '';
                                       final photo =

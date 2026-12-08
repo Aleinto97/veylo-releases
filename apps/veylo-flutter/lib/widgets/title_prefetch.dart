@@ -6,8 +6,9 @@ import 'package:flutter/widgets.dart';
 import '../bridge/veylo_bridge.dart';
 
 /// The width the title page decodes its hero backdrop at: the physical width it covers,
-/// bounded (sharp on large screens, no huge decodes).
-int heroDecodeWidth(double logicalWidth, double dpr) => (logicalWidth * dpr).clamp(960, 2880).round();
+/// bounded (sharp on large screens, avoids evicting poster thumbnails from Flutter's ImageCache).
+int heroDecodeWidth(double logicalWidth, double dpr) =>
+    (logicalWidth * dpr).clamp(960, 1920).round();
 
 /// The exact image providers the title page paints first (same URL + decode size = same
 /// ImageCache entry), shared by the page's reveal and the card-hover prefetch.
@@ -23,15 +24,19 @@ Future<bool> precacheArtwork(ImageProvider provider, BuildContext context) async
 }
 
 final Set<String> _artWarmed = <String>{};
+int _activeArtWarms = 0;
+const int _maxConcurrentArtWarms = 2;
 
 /// Card hover/focus: warm the title page's data (Rust caches) and download + decode its hero
 /// backdrop and logo, so opening it paints from memory.
 void prefetchTitle(BuildContext context, MediaItem media) {
   final bridge = VeyloBridge.instance;
   bridge.titlePrefetch(media);
+  if (_activeArtWarms >= _maxConcurrentArtWarms) return;
   if (!_artWarmed.add(media.key)) return;
   if (_artWarmed.length > 200) _artWarmed.remove(_artWarmed.first);
   final width = heroDecodeWidth(MediaQuery.sizeOf(context).width, MediaQuery.devicePixelRatioOf(context));
+  _activeArtWarms++;
   unawaited(() async {
     try {
       final art = await bridge.call('title_prefetch_art', {'media': media.toArg()});
@@ -41,6 +46,8 @@ void prefetchTitle(BuildContext context, MediaItem media) {
       if (logo != null && logo.isNotEmpty) _warm(logoProvider(logo));
     } catch (_) {
       _artWarmed.remove(media.key);
+    } finally {
+      _activeArtWarms = (_activeArtWarms - 1).clamp(0, _maxConcurrentArtWarms);
     }
   }());
 }

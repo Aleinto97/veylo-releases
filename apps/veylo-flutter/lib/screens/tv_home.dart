@@ -146,33 +146,39 @@ class _TvHomeState extends State<TvHome> {
               right: 0,
               bottom: 0,
               height: size.height * 0.48,
-              child: ListView(
+              child: ListView.builder(
                 controller: _rows,
                 padding: EdgeInsets.only(bottom: 40 + insets.bottom),
                 scrollCacheExtent: const ScrollCacheExtent.pixels(400),
-                children: [
-                  shelf(
-                    0,
-                    'Continue watching',
-                    app.homeLibraryReady ? continuing : null,
-                    empty: 'Nothing to continue',
-                  ),
-                  shelf(
-                    1,
-                    'Tonight',
-                    tonight.isNotEmpty || app.homeSettled ? tonight : null,
-                    empty: 'Picks for tonight show up here',
-                  ),
-                  for (final (i, row) in rows.indexed)
-                    ValueListenableBuilder<List<MediaItem>?>(
-                      valueListenable: app.shelfNotifier(row.key),
-                      builder: (_, items, _) => shelf(
-                        2 + i,
-                        row.title,
-                        items == null ? null : keep(items),
-                      ),
+                itemExtent: _shelfExtent,
+                itemCount: 2 + rows.length,
+                itemBuilder: (_, idx) {
+                  if (idx == 0) {
+                    return shelf(
+                      0,
+                      'Continue watching',
+                      app.homeLibraryReady ? continuing : null,
+                      empty: 'Nothing to continue',
+                    );
+                  }
+                  if (idx == 1) {
+                    return shelf(
+                      1,
+                      'Tonight',
+                      tonight.isNotEmpty || app.homeSettled ? tonight : null,
+                      empty: 'Picks for tonight show up here',
+                    );
+                  }
+                  final row = rows[idx - 2];
+                  return ValueListenableBuilder<List<MediaItem>?>(
+                    valueListenable: app.shelfNotifier(row.key),
+                    builder: (_, items, _) => shelf(
+                      idx,
+                      row.title,
+                      items == null ? null : keep(items),
                     ),
-                ],
+                  );
+                },
               ),
             ),
           ],
@@ -431,23 +437,25 @@ class _TvShelf extends StatelessWidget {
         ),
       );
     }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: EdgeInsets.fromLTRB(gutter, 14, gutter, 0),
-          child: SizedBox(
-            height: 26,
-            child: Text(
-              title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: VeyloText.display(20, weight: 700),
+    return RepaintBoundary(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: EdgeInsets.fromLTRB(gutter, 14, gutter, 0),
+            child: SizedBox(
+              height: 26,
+              child: Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: VeyloText.display(20, weight: 700),
+              ),
             ),
           ),
-        ),
-        SizedBox(height: height, child: body),
-      ],
+          SizedBox(height: height, child: body),
+        ],
+      ),
     );
   }
 }

@@ -460,6 +460,28 @@ fn classify(s: &PmtStream, bdav: bool) -> Option<EsKind> {
     })
 }
 
+/// A video elementary stream [`classify`] cannot play: MPEG-1/2 video,
+/// MPEG-4 Part 2, VC-1, AVS, JPEG 2000, VVC, AV1 and the like. A program
+/// carrying one is still a video program: it must fail with
+/// [`PlayerError::UnsupportedCodec`] (so the caller can fall back to
+/// another player) rather than quietly play its audio alone.
+fn unsupported_video(s: &PmtStream, bdav: bool) -> bool {
+    if matches!(classify(s, bdav), Some(EsKind::Video(_))) {
+        return false;
+    }
+    let reg = s.registration.as_ref().map(|r| &r[..]);
+    match s.stream_type {
+        // MPEG-1, MPEG-2, MPEG-4 Part 2, H.264 SVC/MVC sub-bitstreams,
+        // JPEG 2000, HEVC temporal/layered sub-bitstreams, VVC, AVS
+        // family, Dirac, VC-1.
+        0x01 | 0x02 | 0x10 | 0x1E | 0x1F | 0x20 | 0x21 | 0x25 | 0x26 | 0x28..=0x2B
+        | 0x32..=0x35 | 0x42 | 0xD1 | 0xD2 | 0xD4 | 0xEA => true,
+        // Private data registered as video (AV1, VC-1, AVS).
+        0x06 => matches!(reg, Some(b"AV01" | b"VC-1" | b"AVSV")),
+        _ => false,
+    }
+}
+
 /// Parsed PES packet header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PesHeader {
@@ -1025,14 +1047,30 @@ impl TsDemuxer {
                 _ => {}
             }
         }
-        if video.is_none() && audio_streams.is_empty() {
-            let types: Vec<String> = streams
+        let types = || {
+            streams
                 .iter()
                 .map(|s| format!("{:#04x}", s.stream_type))
-                .collect();
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if video.is_none() {
+            // Video the player cannot decode must not silently degrade to
+            // an audio-only session: fail so the caller can fall back.
+            if let Some(s) = streams.iter().find(|s| unsupported_video(s, size == 192)) {
+                return Err(PlayerError::UnsupportedCodec(format!(
+                    "MPEG-TS video stream type {:#04x} (PID {:#x}) is not supported \
+                     (stream types: {})",
+                    s.stream_type,
+                    s.pid,
+                    types()
+                )));
+            }
+        }
+        if video.is_none() && audio_streams.is_empty() {
             return Err(PlayerError::UnsupportedCodec(format!(
                 "MPEG-TS has no supported video or audio stream (stream types: {})",
-                types.join(", ")
+                types()
             )));
         }
 
@@ -1605,22 +1643,27 @@ fn estimate_fps(pts: &[u64], clock: &TsClock) -> f64 {
 
 /// How playable a program is: 2 with a supported video stream, 1 with
 /// supported audio only, 0 otherwise.
+/// How playable a program is: 3 with a supported video stream, 2 with only
+/// unsupported video (it is still the video program, and fails clearly
+/// instead of playing as audio-only), 1 audio-only (no video elementary
+/// stream at all), 0 nothing.
 fn program_rank(pmt: &PmtSection, bdav: bool) -> u8 {
     pmt.streams
         .iter()
-        .filter_map(|s| classify(s, bdav))
-        .map(|k| match k {
-            EsKind::Video(_) => 2,
-            EsKind::Audio(_) => 1,
-            EsKind::Subtitle(_) => 0,
+        .map(|s| match classify(s, bdav) {
+            Some(EsKind::Video(_)) => 3,
+            _ if unsupported_video(s, bdav) => 2,
+            Some(EsKind::Audio(_)) => 1,
+            Some(EsKind::Subtitle(_)) | None => 0,
         })
         .max()
         .unwrap_or(0)
 }
 
 /// The program to play among the PMTs found so far (`pmts[i]` belongs to
-/// the PAT's `i`-th program): the first with video, else the first with
-/// audio, else the first found. With `final_pick` unset, `None` while an
+/// the PAT's `i`-th program): the first with supported video, else the
+/// first with any video elementary stream, else the first with audio, else
+/// the first found. With `final_pick` unset, `None` while an
 /// earlier program's PMT might still turn out better.
 fn pick_program(pmts: &[Option<PmtSection>], bdav: bool, final_pick: bool) -> Option<usize> {
     let mut best: Option<(u8, usize)> = None;
@@ -1634,7 +1677,7 @@ fn pick_program(pmts: &[Option<PmtSection>], bdav: bool, final_pick: bool) -> Op
             continue;
         };
         let rank = program_rank(pmt, bdav);
-        if rank == 2 {
+        if rank == 3 {
             return Some(i);
         }
         if best.is_none_or(|(r, _)| rank > r) {
@@ -2561,10 +2604,10 @@ mod tests {
         let d = TsDemuxer::open_reader(Box::new(Cursor::new(s))).unwrap();
         assert_eq!(d.info().video.as_ref().unwrap().track_id, 0x300);
 
-        // Nothing has video: the first program with audio.
+        // No program has a video elementary stream: the first with audio.
         let mut m = Muxer::new();
         m.psi(0, &pat_programs(&[(1, 0x1000), (2, 0x1010), (3, 0x1020)]));
-        m.psi(0x1000, &pmt_program(1, 0x200, &[(0x02, 0x200, vec![])]));
+        m.psi(0x1000, &pmt_program(1, 0x200, &[]));
         m.psi(0x1010, &pmt_program(2, 0x301, &[(0x0F, 0x301, vec![])]));
         m.psi(0x1020, &pmt_program(3, 0x302, &[(0x0F, 0x302, vec![])]));
         m.data(0x301, &pes(0xC0, Some(T0), None, &adts(100), true));
@@ -2572,6 +2615,17 @@ mod tests {
         let d = TsDemuxer::open_reader(Box::new(Cursor::new(m.out))).unwrap();
         assert!(d.info().video.is_none());
         assert_eq!(d.info().audio.as_ref().unwrap().track_id, 0x301);
+
+        // Only unsupported video and audio-only programs: the video program
+        // wins and fails clearly rather than playing a radio program.
+        let mut m = Muxer::new();
+        m.psi(0, &pat_programs(&[(1, 0x1000), (2, 0x1010)]));
+        m.psi(0x1000, &pmt_program(1, 0x200, &[(0x02, 0x200, vec![])]));
+        m.psi(0x1010, &pmt_program(2, 0x301, &[(0x0F, 0x301, vec![])]));
+        m.data(0x301, &pes(0xC0, Some(T0), None, &adts(100), true));
+        let e = TsDemuxer::open_reader(Box::new(Cursor::new(m.out))).unwrap_err();
+        assert!(matches!(e, PlayerError::UnsupportedCodec(_)), "{e}");
+        assert!(e.to_string().contains("0x02"), "{e}");
 
         // No playable program at all: still the clear error.
         let mut m = Muxer::new();
@@ -2699,6 +2753,56 @@ mod tests {
         m.data(0x100, &[0u8; 400]);
         let e = TsDemuxer::open_reader(Box::new(Cursor::new(m.out))).unwrap_err();
         assert!(e.to_string().contains("program association"), "{e}");
+    }
+
+    /// MPEG-2 video with AC-3 audio (a DVD/DVB `576i` clip) must not open
+    /// as an audio-only session: the video codec is unsupported.
+    #[test]
+    fn mpeg2_video_with_ac3_is_unsupported_not_audio_only() {
+        for (video_type, reg) in [
+            (0x02u8, None),
+            (0x01, None),
+            (0x10, None),
+            (0xEA, None),
+            (0x06, Some(*b"AV01")),
+        ] {
+            let mut desc = Vec::new();
+            if let Some(r) = reg {
+                desc.extend_from_slice(&[0x05, 4]);
+                desc.extend_from_slice(&r);
+            }
+            let mut m = Muxer::new();
+            m.psi(0, &pat(0x1000));
+            m.psi(
+                0x1000,
+                &pmt(0x100, &[(video_type, 0x100, desc), (0x81, 0x101, vec![])]),
+            );
+            m.data(0x100, &pes(0xE0, Some(T0), None, &[0u8; 300], false));
+            m.data(0x101, &pes(0xBD, Some(T0), None, &[0u8; 100], true));
+            let e = TsDemuxer::open_reader(Box::new(Cursor::new(m.out))).unwrap_err();
+            assert!(matches!(e, PlayerError::UnsupportedCodec(_)), "{e}");
+            assert!(
+                e.to_string().contains(&format!("{video_type:#04x}")),
+                "{e}"
+            );
+        }
+
+        // Supported video beside an unsupported one still plays.
+        let mut m = Muxer::new();
+        m.psi(0, &pat(0x1000));
+        m.psi(
+            0x1000,
+            &pmt(
+                0x100,
+                &[(0x02, 0x200, vec![]), (0x1B, 0x100, vec![]), (0x81, 0x101, vec![])],
+            ),
+        );
+        m.data(
+            0x100,
+            &pes(0xE0, Some(T0 + 3600), Some(T0), &idr_au(), false),
+        );
+        let d = TsDemuxer::open_reader(Box::new(Cursor::new(m.out))).unwrap();
+        assert_eq!(d.info().video.as_ref().unwrap().track_id, 0x100);
     }
 
     /// `(pts, data)` of video packets.

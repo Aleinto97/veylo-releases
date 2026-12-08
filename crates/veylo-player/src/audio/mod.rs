@@ -1163,7 +1163,10 @@ impl Inner {
     /// the clock. `device_latency` is wall seconds until `out` is audible.
     fn render(&self, out: &mut [f32], device_latency: f64) {
         out.fill(0.0);
-        if self.paused.load(Ordering::Acquire) {
+        // A frozen master clock (pause, re-buffer) counts as paused too: the
+        // host may pause the clock before the output flag catches up, and
+        // audio consumed then would be lost and drift the timeline.
+        if self.paused.load(Ordering::Acquire) || self.clock.is_paused() {
             // A pause is no callback gap: restart the interval timing.
             self.lock().last_callback = None;
             return;
@@ -1260,8 +1263,11 @@ impl Inner {
         // Resync on a fresh timeline, a delay change, or if someone moved the
         // clock's audio position (e.g. `MasterClock::set_time` without a
         // `clear`).
-        if sh.needs_sync || (self.clock.audio_position() - anchor).abs() > RESYNC_TOLERANCE_SECS {
-            self.clock.sync_to_audio_pts(anchor);
+        if (sh.needs_sync
+            || (self.clock.audio_position() - anchor).abs() > RESYNC_TOLERANCE_SECS)
+            && self.clock.sync_to_audio_pts(anchor)
+        {
+            // A clock paused mid-callback refuses the anchor: keep asking.
             sh.needs_sync = false;
         }
         // Smart Night Mode on what is about to be heard, before volume and
@@ -1668,6 +1674,19 @@ fn build_for_format(
 }
 
 impl AudioOutput {
+    /// An output with no device behind it: nothing ever renders, so it
+    /// never moves `clock` (engine tests of an audio device that stalls).
+    #[cfg(all(test, not(target_os = "android")))]
+    pub(crate) fn without_device(sample_rate: u32, channels: u16, clock: Arc<MasterClock>) -> Self {
+        Self {
+            inner: Arc::new(Inner::new(sample_rate, sample_rate, usize::from(channels.max(1)), clock)),
+            backend: OutputBackend::Cpal {
+                stop: None,
+                thread: None,
+            },
+        }
+    }
+
     /// Open the default output device for a stream of `sample_rate` Hz and
     /// `channels` channels, driving `clock` from what is actually played.
     pub fn new(sample_rate: u32, channels: u16, clock: Arc<MasterClock>) -> Result<Self> {
@@ -2503,6 +2522,19 @@ mod tests {
         inner.render(&mut out, 0.0);
         assert!(out.iter().all(|s| *s == 0.0));
         assert!((inner.buffered_secs() - 1_000.0 / 48_000.0).abs() < 1e-9);
+
+        // The output flag still says "playing" but the master clock was
+        // frozen first (a pause sent from the host thread): no audio is
+        // consumed and the frozen clock stays where it is.
+        inner.paused.store(false, Ordering::Release);
+        clock.set_paused(true);
+        clock.set_time(3.0);
+        let mut out = vec![1.0f32; 512];
+        inner.render(&mut out, 0.0);
+        assert!(out.iter().all(|s| *s == 0.0));
+        assert!((inner.buffered_secs() - 1_000.0 / 48_000.0).abs() < 1e-9);
+        assert_eq!(clock.current_time(), 3.0);
+        assert_eq!(clock.audio_position(), 3.0);
     }
 
     #[test]

@@ -260,14 +260,27 @@ pub(crate) fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::i
     }
     #[cfg(windows)]
     {
+        use std::io::Write;
         use std::os::windows::process::CommandExt;
-        std::fs::write(&tmp, bytes)?;
-        if let Ok(user) = std::env::var("USERNAME") {
-            if !user.is_empty() {
+        // Restrict the parent directory once with an inheritable user-only ACL so every file
+        // created inside it is private without spawning `icacls` on every write.
+        if let Some(dir) = path.parent() {
+            static SECURED_DIRS: std::sync::LazyLock<
+                std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+            > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+            let should_acl = SECURED_DIRS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(dir.to_path_buf());
+            if let Some(user) = should_acl
+                .then(|| std::env::var("USERNAME").ok())
+                .flatten()
+                .filter(|u| !u.is_empty())
+            {
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                let grant = format!("{user}:(R,W)");
+                let grant = format!("{user}:(OI)(CI)(F)");
                 let _ = std::process::Command::new("icacls")
-                    .arg(&tmp)
+                    .arg(dir)
                     .args(["/inheritance:r", "/grant:r", &grant])
                     .creation_flags(CREATE_NO_WINDOW)
                     .stdout(std::process::Stdio::null())
@@ -275,11 +288,30 @@ pub(crate) fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::i
                     .status();
             }
         }
-        if std::fs::rename(&tmp, path).is_err() {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            drop(f);
             let _ = std::fs::remove_file(&tmp);
-            std::fs::write(path, bytes)?;
+            return Err(e);
         }
-        Ok(())
+        drop(f);
+        // Retry atomic replace briefly on Windows (antivirus/indexer sharing violations).
+        let mut last_err = None;
+        for delay_ms in [0u64, 15, 40, 100] {
+            if delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("failed to replace file")))
     }
     #[cfg(all(not(unix), not(windows)))]
     {

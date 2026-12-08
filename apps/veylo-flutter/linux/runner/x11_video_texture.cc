@@ -44,13 +44,21 @@ struct Grave {
   gint64 since = 0;
 };
 
+struct PendingShutdown {
+  uint64_t serial = 0;
+  void (*fn)(void) = nullptr;
+};
+
 // Shared by every texture; touched under g_grave_mutex.
 std::mutex g_grave_mutex;
 std::vector<Grave> g_graves;
-// A renderer that was never shut down: shut it down on the raster thread unless
-// a newer texture's init_gl replaced it already.
-uint64_t g_pending_shutdown_serial = 0;
-void (*g_pending_shutdown_fn)(void) = nullptr;
+// Renderers that were never shut down (their texture was finalized off the
+// raster thread): each is shut down by a later populate unless a newer
+// texture's init_gl replaced it already. A queue, so two textures finalized
+// before the next populate both get theirs.
+std::vector<PendingShutdown> g_pending_shutdowns;
+// Render errors are logged for the first few and then every this many.
+constexpr int64_t kRenderErrorLogEvery = 300;
 
 // Raster thread only: the texture whose init_gl made the Rust renderer current.
 std::atomic<uint64_t> g_gl_owner{0};
@@ -78,6 +86,8 @@ struct State {
   bool init_tried = false;
   bool init_ok = false;
   bool gl_released = false;
+  int64_t render_errors = 0;  // render_gl calls that failed (rc < 0 other than -2).
+  bool populate_failed_logged = false;
   uint64_t commit_seq = 0;  // Pictures and clears copied out (diagnostics).
   std::string error;
 };
@@ -91,8 +101,7 @@ void bury(std::vector<GLuint> fbos, std::vector<GLuint> textures) {
 // Raster thread, Flutter's context current.
 void drain_graves() {
   std::vector<Grave> ready;
-  uint64_t shutdown_serial = 0;
-  void (*shutdown_fn)(void) = nullptr;
+  std::vector<PendingShutdown> shutdowns;
   {
     std::lock_guard<std::mutex> lock(g_grave_mutex);
     const gint64 now = g_get_monotonic_time();
@@ -101,14 +110,15 @@ void drain_graves() {
     });
     ready.assign(std::make_move_iterator(keep), std::make_move_iterator(g_graves.end()));
     g_graves.erase(keep, g_graves.end());
-    shutdown_serial = g_pending_shutdown_serial;
-    shutdown_fn = g_pending_shutdown_fn;
-    g_pending_shutdown_serial = 0;
-    g_pending_shutdown_fn = nullptr;
+    shutdowns.swap(g_pending_shutdowns);
   }
-  if (shutdown_fn && shutdown_serial != 0 && g_gl_owner.load() == shutdown_serial) {
-    shutdown_fn();
-    g_gl_owner.store(0);
+  for (const PendingShutdown& pending : shutdowns) {
+    // Only the renderer still current for that texture: a newer init_gl already replaced
+    // (and so dropped) any other.
+    if (pending.fn && pending.serial != 0 && g_gl_owner.load() == pending.serial) {
+      pending.fn();
+      g_gl_owner.store(0);
+    }
   }
   for (const Grave& grave : ready) {
     if (!grave.fbos.empty()) {
@@ -239,20 +249,34 @@ bool alloc_target(GlTarget* target, int w, int h, std::string* error) {
   return true;
 }
 
+// Hands a target Flutter may still sample (the texture it composited last) to the
+// graves, for a later populate to delete once no frame can use it.
+void bury_target(GlTarget* target) {
+  std::vector<GLuint> fbos, textures;
+  if (target->fbo) fbos.push_back(target->fbo);
+  if (target->tex) textures.push_back(target->tex);
+  *target = GlTarget{};
+  bury(std::move(fbos), std::move(textures));
+}
+
+void set_error(State* s, std::string error);
+
 // Inside a SavedGl capture. Both targets at w x h, cleared black when (re)made.
 bool ensure_targets(State* s, int w, int h) {
   if (s->tex_w == w && s->tex_h == h && s->output.tex) return true;
   if (s->tex_w != w || s->tex_h != h) {
+    // Only this populate draws into the private render target: it can go now. The output
+    // texture is what Flutter composited last, possibly still in a frame in flight: bury it.
     delete_target(&s->render);
-    delete_target(&s->output);
+    bury_target(&s->output);
   }
   std::string error;
   const bool flip = gl3();
   if (!alloc_target(&s->output, w, h, &error) ||
       (flip && !alloc_target(&s->render, w, h, &error))) {
-    s->error = error;
+    set_error(s, error + " (" + std::to_string(w) + "x" + std::to_string(h) + ")");
     delete_target(&s->render);
-    delete_target(&s->output);
+    bury_target(&s->output);
     s->tex_w = s->tex_h = 0;
     return false;
   }
@@ -271,16 +295,24 @@ void release_gl(State* s) {
   }
   delete_target(&s->render);
   // Flutter draws the returned texture this frame: delete it later.
-  std::vector<GLuint> fbos, textures;
-  if (s->output.fbo) fbos.push_back(s->output.fbo);
-  if (s->output.tex) textures.push_back(s->output.tex);
-  s->output = GlTarget{};
-  bury(std::move(fbos), std::move(textures));
+  bury_target(&s->output);
 }
 
 void set_error(State* s, std::string error) {
-  g_printerr("veylo: Rust GL texture: %s\n", error.c_str());
+  // A failure that repeats every populate (an incomplete framebuffer) is printed once.
+  if (error != s->error) g_printerr("veylo: Rust GL texture: %s\n", error.c_str());
   s->error = std::move(error);
+}
+
+// A failed render_gl (the Rust side logs its own error text, see rust_player.rs): counted,
+// and logged for the first one and then every kRenderErrorLogEvery, so a texture that never
+// presents says so on stderr instead of staying silently black.
+void note_render_failure(State* s, int32_t rc) {
+  const int64_t n = ++s->render_errors;
+  if (n == 1 || n % kRenderErrorLogEvery == 0) {
+    set_error(s, "render_gl failed (rc " + std::to_string(rc) + ", " + std::to_string(n) +
+                     " so far)");
+  }
 }
 
 }  // namespace
@@ -318,14 +350,21 @@ static gboolean veylo_rust_gl_texture_populate(FlTextureGL* texture,
     if (!s->init_tried) {
       s->init_tried = true;
       EGLDisplay display = eglGetCurrentDisplay();
-      // No EGL display (a GLX context): the renderer reports the error itself.
+      const bool egl = display != EGL_NO_DISPLAY && eglGetCurrentContext() != EGL_NO_CONTEXT;
+      // No EGL context (Flutter on GLX): the renderer reports the error itself, and the
+      // message below says which kind of context populate ran with.
       const int32_t rc = s->hooks.init_gl(display == EGL_NO_DISPLAY ? nullptr : display);
       s->init_ok = rc == 0;
       if (s->init_ok) {
         g_gl_owner.store(s->serial);
         report_surface(s);
+        g_printerr("veylo: Rust GL texture: renderer up (%s %s, %s)\n",
+                   gl_es() ? "GLES" : "GL", gl3() ? ">= 3.0" : "< 3.0",
+                   egl ? "EGL context" : "no EGL context current");
       } else {
-        set_error(s, "Rust init_gl failed: " + std::to_string(rc));
+        set_error(s, "Rust init_gl failed: " + std::to_string(rc) +
+                         (egl ? "" : " (no EGL context current: Flutter is not rendering with "
+                                     "EGL here)"));
       }
       // init_gl may leave its own bindings behind.
       glDisable(GL_SCISSOR_TEST);
@@ -339,6 +378,7 @@ static gboolean veylo_rust_gl_texture_populate(FlTextureGL* texture,
       const int64_t render_end = monotonic_ns();
       report_present(s, rc, render_start, render_end);
       if (rc == 1) s->frames_presented.fetch_add(1);
+      if (rc < 0 && rc != -2) note_render_failure(s, rc);
       // 1 drew a picture, 0 cleared to black: copy it out. -2 kept the frame, < 0 failed.
       if ((rc == 1 || rc == 0) && flip) {
         glDisable(GL_SCISSOR_TEST);
@@ -363,8 +403,13 @@ static gboolean veylo_rust_gl_texture_populate(FlTextureGL* texture,
   saved.restore();
 
   if (out_tex == 0) {
-    g_set_error(error, g_quark_from_static_string("veylo-rust-gl-texture"), 1, "%s",
-                s->error.empty() ? "video texture released" : s->error.c_str());
+    const char* why = s->error.empty() ? "video texture released" : s->error.c_str();
+    if (!closing && !s->gl_released && !s->populate_failed_logged) {
+      // Flutter shows nothing for this texture until a populate succeeds.
+      s->populate_failed_logged = true;
+      g_printerr("veylo: Rust GL texture: populate failed: %s\n", why);
+    }
+    g_set_error(error, g_quark_from_static_string("veylo-rust-gl-texture"), 1, "%s", why);
     return FALSE;
   }
   *target = GL_TEXTURE_2D;
@@ -390,8 +435,7 @@ static void veylo_rust_gl_texture_finalize(GObject* object) {
         bury(std::move(fbos), std::move(textures));
         if (s->init_ok) {
           std::lock_guard<std::mutex> grave_lock(g_grave_mutex);
-          g_pending_shutdown_serial = s->serial;
-          g_pending_shutdown_fn = s->hooks.shutdown_gl;
+          g_pending_shutdowns.push_back({s->serial, s->hooks.shutdown_gl});
         }
       }
     }
@@ -535,8 +579,9 @@ void veylo_rust_gl_texture_detach(VeyloRustGlTexture* self) {
     g_object_unref(self);
     return;
   }
-  // No wakeup reaches self once this returns.
-  s->hooks.set_wakeup(nullptr, nullptr);
+  // No wakeup reaches self once this returns. Naming self removes only our own wakeup: if a
+  // newer presenter registered since, it keeps its wakeups (and so its pictures).
+  s->hooks.set_wakeup(nullptr, self);
   // One more populate (if the Texture widget is still shown) releases the renderer
   // and the GL objects on the raster thread; finalize covers the rest.
   if (s->registered.load()) {

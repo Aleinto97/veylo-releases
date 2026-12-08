@@ -17,49 +17,108 @@ $exe = Join-Path $dest 'veylo-dx.exe'
 
 if ($env:VEYLO_ZIP) {
     $label = 'from ' + (Split-Path -Leaf $env:VEYLO_ZIP)
+    $baseUrl = $null
 } else {
-    $release = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers @{ 'User-Agent' = 'veylo-installer' }
-    $asset = $release.assets | Where-Object { $_.name -eq $assetName } | Select-Object -First 1
-    if (-not $asset) { throw "The latest Veylo release has no Windows download yet." }
-    $label = $release.tag_name
+    # Resolve the latest release tag via redirect (avoids GitHub's 60 req/hr unauthenticated API cap
+    # and ensures both the archive and SHA256SUMS.txt come from the exact same tag).
+    $latestUrl = "https://github.com/$repo/releases/latest"
+    $req = [Net.HttpWebRequest]::Create($latestUrl)
+    $req.UserAgent = 'veylo-installer'
+    $req.AllowAutoRedirect = $true
+    $resp = $req.GetResponse()
+    try {
+        $finalUri = $resp.ResponseUri.AbsoluteUri
+    } finally {
+        $resp.Close()
+    }
+    if ($finalUri -match '/releases/tag/([^/?#]+)') {
+        $label = $Matches[1]
+        $baseUrl = "https://github.com/$repo/releases/download/$label"
+    } else {
+        $label = 'latest'
+        $baseUrl = "https://github.com/$repo/releases/latest/download"
+    }
 }
 Write-Host "Installing Veylo $label..."
 
-# A running Veylo from this folder holds its files: close it first.
-Get-Process veylo-dx -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | Stop-Process -Force
-Start-Sleep -Milliseconds 500
-
-$zip = Join-Path ([IO.Path]::GetTempPath()) $assetName
-if ($env:VEYLO_ZIP) {
-    Copy-Item -Force $env:VEYLO_ZIP $zip
-} else {
-    $sumsAsset = $release.assets | Where-Object { $_.name -eq 'SHA256SUMS.txt' } | Select-Object -First 1
-    if (-not $sumsAsset) { throw "Refusing to install: SHA256SUMS.txt is missing from the release." }
-    # Saved and read back as text: PowerShell hands a download served as application/octet-stream
-    # (GitHub's release assets) back as bytes, where no line would ever match.
-    $sumsFile = Join-Path ([IO.Path]::GetTempPath()) 'veylo-SHA256SUMS.txt'
-    Invoke-WebRequest -UseBasicParsing -Uri $sumsAsset.browser_download_url -OutFile $sumsFile
-    $sumsText = [IO.File]::ReadAllText($sumsFile)
-    Remove-Item -Force $sumsFile -ErrorAction SilentlyContinue
-    $expected = $null
-    foreach ($line in ($sumsText -split "`r?`n")) {
-        $parts = $line.Trim() -split '\s+'
-        if ($parts.Length -ge 2 -and $parts[1].TrimStart('*') -eq $assetName) {
-            $expected = $parts[0].ToLowerInvariant()
-            break
+$work = Join-Path ([IO.Path]::GetTempPath()) ("veylo-install-" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force -Path $work | Out-Null
+try {
+    $zip = Join-Path $work $assetName
+    if ($env:VEYLO_ZIP) {
+        Copy-Item -Force $env:VEYLO_ZIP $zip
+    } else {
+        # Saved and read back as text: PowerShell hands a download served as application/octet-stream
+        # (GitHub's release assets) back as bytes, where no line would ever match.
+        $sumsFile = Join-Path $work 'SHA256SUMS.txt'
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumsFile
+        } catch {
+            throw "Refusing to install: couldn't download SHA256SUMS.txt to verify the release."
+        }
+        $sumsText = [IO.File]::ReadAllText($sumsFile)
+        $expected = $null
+        foreach ($line in ($sumsText -split "`r?`n")) {
+            $parts = $line.Trim() -split '\s+'
+            if ($parts.Length -ge 2 -and $parts[1].TrimStart('*') -eq $assetName) {
+                $expected = $parts[0].ToLowerInvariant()
+                break
+            }
+        }
+        if (-not $expected) { throw "Refusing to install: $assetName checksum not found in SHA256SUMS.txt." }
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/$assetName" -OutFile $zip
+        } catch {
+            throw "The latest Veylo release has no Windows download yet."
+        }
+        $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+        if ($actual -ne $expected) {
+            throw "Refusing to install: SHA-256 verification failed for $assetName."
         }
     }
-    if (-not $expected) { throw "Refusing to install: $assetName checksum not found in SHA256SUMS.txt." }
-    Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $zip
-    $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
-    if ($actual -ne $expected) {
-        Remove-Item -Force $zip -ErrorAction SilentlyContinue
-        throw "Refusing to install: SHA-256 verification failed for $assetName."
+
+    # Unpack into a sibling staging folder first, then swap atomically with rollback so a locked
+    # file or interrupted extract never leaves a half-mixed install or stale DLLs.
+    $parent = Split-Path -Parent $dest
+    New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    $staging = "$dest.new.$PID"
+    $backup = "$dest.old.$PID"
+    if (Test-Path $staging) { Remove-Item -Recurse -Force $staging }
+    Expand-Archive -Force -Path $zip -DestinationPath $staging
+    if (-not (Test-Path (Join-Path $staging 'veylo-dx.exe'))) {
+        Remove-Item -Recurse -Force $staging -ErrorAction SilentlyContinue
+        throw "The download isn't a valid Veylo Windows bundle."
     }
+
+    # A running Veylo from this folder holds its files: close it and wait up to 15 s for exit.
+    $running = @(Get-Process veylo-dx -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })
+    if ($running.Count -gt 0) {
+        $running | Stop-Process -Force -ErrorAction SilentlyContinue
+        $running | Wait-Process -Timeout 15 -ErrorAction SilentlyContinue
+    }
+
+    $movedOld = $false
+    try {
+        if (Test-Path $dest) {
+            Move-Item -Path $dest -Destination $backup -Force
+            $movedOld = $true
+        }
+        Move-Item -Path $staging -Destination $dest -Force
+    } catch {
+        if ($movedOld -and -not (Test-Path $dest) -and (Test-Path $backup)) {
+            Move-Item -Path $backup -Destination $dest -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path $staging) {
+            Remove-Item -Recurse -Force $staging -ErrorAction SilentlyContinue
+        }
+        throw "Failed to install Veylo into ${dest}: $($_.Exception.Message)"
+    }
+    if (Test-Path $backup) {
+        Remove-Item -Recurse -Force $backup -ErrorAction SilentlyContinue
+    }
+} finally {
+    Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 }
-New-Item -ItemType Directory -Force -Path $dest | Out-Null
-Expand-Archive -Force -Path $zip -DestinationPath $dest
-Remove-Item -Force $zip
 
 # Register per-user deep-link protocol handlers (no admin rights needed): veylo:// always;
 # stremio:// only when no other app (Stremio itself) handles it, or with $env:VEYLO_STREMIO_HANDLER = 1.

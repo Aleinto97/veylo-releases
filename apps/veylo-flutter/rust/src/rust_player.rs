@@ -276,6 +276,14 @@ mod imp {
     static LIFECYCLE: Mutex<()> = Mutex::new(());
     /// The newest picture from the engine, not drawn yet, and when the pump stored it.
     static PENDING: Mutex<Option<(EngineFrame, Instant)>> = Mutex::new(None);
+    /// Bumped by every [`clear_frames`] (and renderer shutdown): a picture render_gl took out of
+    /// [`LATEST_FRAME`] to draw goes back only if no clear happened meanwhile.
+    static FRAME_GEN: AtomicU64 = AtomicU64::new(0);
+    /// The renderer's last error this session (redacted), for the state JSON and the logs.
+    static RENDER_ERROR: Mutex<Option<String>> = Mutex::new(None);
+    /// Renderer errors this session; the log gets the first, any new message, and every
+    /// [`RENDER_ERROR_LOG_EVERY`]th repeat.
+    static RENDER_ERRORS: AtomicU64 = AtomicU64::new(0);
     /// The picture drawn last, kept to redraw (resize while paused). A zero-copy picture is
     /// only kept while paused or ended: during playback it is dropped once drawn.
     static LATEST_FRAME: Mutex<Option<EngineFrame>> = Mutex::new(None);
@@ -337,6 +345,40 @@ mod imp {
     /// Forgets every picture, as the end of a session does.
     #[cfg(test)]
     pub(super) fn clear_frames_for_test() { clear_frames(); }
+
+    /// Hands render_gl's frame bookkeeping a tiny picture: stored by the pump, taken to draw,
+    /// optionally cleared (a close) mid-draw, then put back. Whether it is kept for redraws.
+    #[cfg(all(test, not(windows)))]
+    pub(super) fn frame_kept_after_draw_for_test(clear_mid_draw: bool) -> bool {
+        let frame = veylo_player::VideoFrame {
+            width: 2,
+            height: 2,
+            pts_secs: 0.0,
+            format: veylo_player::PixelFormat::Rgba8,
+            color_space: ColorSpace::Bt709,
+            transfer: TransferFunction::Sdr,
+            color_range: veylo_player::ColorRange::Full,
+            hdr_metadata: veylo_player::HdrMetadata::default(),
+            sar: (1, 1),
+            rotation_deg: 0,
+            y_plane: vec![0; 16],
+            y_stride: 8,
+            uv_plane: Vec::new(),
+            uv_stride: 0,
+        };
+        clear_frames();
+        *lock(&PENDING) = Some((EngineFrame::Cpu(frame), Instant::now()));
+        let (taken, handoff, generation) = take_frame_to_draw();
+        let taken = taken.expect("the pump's picture");
+        assert!(handoff.is_some());
+        // No frame lock is held while the picture is drawn.
+        assert!(LATEST_FRAME.try_lock().is_ok() && PENDING.try_lock().is_ok());
+        if clear_mid_draw { clear_frames(); }
+        put_back_frame(taken, generation);
+        let kept = lock(&LATEST_FRAME).is_some();
+        clear_frames();
+        kept
+    }
 
     /// The last measured HDR peak, if any.
     fn detected_peak_nits() -> Option<f32> {
@@ -805,8 +847,45 @@ mod imp {
         }));
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
+    const RENDER_ERROR_LOG_EVERY: u64 = 300;
+
+    #[cfg_attr(windows, allow(dead_code))]
+    /// Writes a presenter message where the platform shows it (logcat on Android, stderr
+    /// elsewhere: the runners and CI capture it).
+    fn presenter_log(message: &str) {
+        #[cfg(target_os = "android")]
+        crate::android::log(&format!("rust video: {message}"));
+        #[cfg(not(target_os = "android"))]
+        eprintln!("veylo: rust video: {message}");
+    }
+
+    #[cfg_attr(windows, allow(dead_code))]
+    /// Records a renderer failure (`what`: the step that failed): kept for the state JSON and
+    /// logged rate-limited, so a presenter that never draws says why instead of a silent `-1`.
+    fn note_render_error(what: &str, error: &dyn std::fmt::Display) {
+        let message = redact(&format!("{what}: {error}"));
+        let n = RENDER_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
+        let changed = {
+            let mut last = lock(&RENDER_ERROR);
+            let changed = last.as_deref() != Some(message.as_str());
+            if changed { *last = Some(message.clone()); }
+            changed
+        };
+        if n == 1 || changed || n.is_multiple_of(RENDER_ERROR_LOG_EVERY) {
+            presenter_log(&format!("{message} (render error {n} this session)"));
+        }
+    }
+
+    /// The renderer's last error this session, if any (redacted).
+    fn last_render_error() -> Option<String> {
+        lock(&RENDER_ERROR).clone()
+    }
+
     /// Forgets the presentation figures of the session that ended (or is about to start).
     fn reset_present_diagnostics() {
+        RENDER_ERRORS.store(0, Ordering::Relaxed);
+        *lock(&RENDER_ERROR) = None;
         SUPERSEDED.store(0, Ordering::Relaxed);
         CONTENT_FRAME_MS_BITS.store(0, Ordering::Relaxed);
         PRESENT_GEN.fetch_add(1, Ordering::AcqRel);
@@ -825,9 +904,16 @@ mod imp {
 
     // ------------------------------------------------------------------ render hooks
 
+    /// Installs the presenter's wakeup (`None` removes it). A removal that names its user data
+    /// only removes that presenter's own wakeup: a presenter detached after a newer one attached
+    /// (the X11 texture passes itself) must not leave the newer one without wakeups, which would
+    /// freeze its picture on the first frame. A removal with null user data always clears.
     extern "C" fn set_wakeup(cb: Option<WakeupFn>, user_data: *mut c_void) {
         let _ = catch_unwind(|| {
             let mut wakeup = lock(&WAKEUP);
+            if cb.is_none() && !user_data.is_null() && wakeup.1 != user_data as usize {
+                return;
+            }
             *wakeup = (cb, user_data as usize);
             if lock(&PENDING).is_some() {
                 if let Some(cb) = cb { cb(user_data); }
@@ -850,7 +936,10 @@ mod imp {
                 slot.take();
                 match unsafe { new_renderer(egl_display) } {
                     Ok(renderer) => { *slot = Some(renderer); 0 }
-                    Err(_) => -1,
+                    Err(e) => {
+                        note_render_error("init_gl", &e);
+                        -1
+                    }
                 }
             })
         })).unwrap_or(-1)
@@ -898,23 +987,52 @@ mod imp {
         if let Ok(mut slot) = DRAW_INFO.try_lock() { *slot = Some(info); }
     }
 
+    /// render_gl's picture: the newest one the pump stored (and how long it waited), else the
+    /// one drawn last. Taken out of [`LATEST_FRAME`], so no lock is held across the GL work;
+    /// [`put_back_frame`] returns it. Also the [`FRAME_GEN`] seen.
+    #[cfg(not(windows))]
+    fn take_frame_to_draw() -> (Option<EngineFrame>, Option<Duration>, u64) {
+        let mut latest = lock(&LATEST_FRAME);
+        let generation = FRAME_GEN.load(Ordering::Acquire);
+        match lock(&PENDING).take() {
+            Some((frame, at)) => {
+                // The newer picture replaces the one kept for redraws.
+                latest.take();
+                (Some(frame), Some(at.elapsed()), generation)
+            }
+            None => (latest.take(), None, generation),
+        }
+    }
+
+    /// Keeps `frame` for redraws, unless the session's pictures were cleared while it was drawn
+    /// (a close or a new open), or another picture took its place.
+    #[cfg(not(windows))]
+    fn put_back_frame(frame: EngineFrame, generation: u64) {
+        let mut latest = lock(&LATEST_FRAME);
+        if FRAME_GEN.load(Ordering::Acquire) == generation && latest.is_none() {
+            *latest = Some(frame);
+        }
+    }
+
     #[cfg(not(windows))]
     extern "C" fn render_gl(width: i32, height: i32, fit: i32) -> i32 {
         catch_unwind(AssertUnwindSafe(|| {
             with_renderer(|slot| {
-                let Some(renderer) = slot.as_mut() else { return -1 };
+                let Some(renderer) = slot.as_mut() else {
+                    // Once per session: the presenter calls without a renderer (init failed, or
+                    // render_gl runs on another thread than init_gl did).
+                    if RENDER_ERRORS.load(Ordering::Relaxed) == 0 {
+                        note_render_error("render_gl", &"no renderer on this thread (init_gl failed or ran elsewhere)");
+                    }
+                    return -1;
+                };
                 if width <= 0 || height <= 0 { return 0; }
                 let settings = *lock(&VIDEO_SETTINGS);
                 renderer.set_settings(settings);
                 let (w, h) = (width as u32, height as u32);
                 let still = picture_still();
-                let mut latest = lock(&LATEST_FRAME);
-                let mut handoff = None;
-                if let Some((frame, at)) = lock(&PENDING).take() {
-                    handoff = Some(at.elapsed());
-                    *latest = Some(frame);
-                }
-                let Some(frame) = latest.as_ref() else {
+                let (frame, handoff, generation) = take_frame_to_draw();
+                let Some(frame) = frame else {
                     // macOS never keeps what is on screen: Core Animation hands every draw a
                     // fresh buffer, so "nothing new" would show black.
                     if cfg!(not(target_os = "macos"))
@@ -931,9 +1049,13 @@ mod imp {
                     set_last_surface_size((w, h));
                     return 0;
                 };
-                let rc = match renderer.render_engine_frame_to_current_fb(frame, w, h, fit_mode(fit)) {
+                // Drawn with no frame lock held: the pump and a close never wait on the GPU.
+                let rc = match renderer.render_engine_frame_to_current_fb(&frame, w, h, fit_mode(fit)) {
                     Ok(()) => 1,
-                    Err(_) => -1,
+                    Err(e) => {
+                        note_render_error("render_gl", &e);
+                        -1
+                    }
                 };
                 if rc == 1 {
                     set_last_surface_size((w, h));
@@ -942,8 +1064,9 @@ mod imp {
                 // The draw is submitted (the renderer flushes), so the GPU's read fence is on the
                 // DMA-BUF and the decoder waits for it before writing the surface again. macOS
                 // keeps every picture (CPU frames only) so each redraw of the layer has one.
-                if cfg!(not(target_os = "macos")) && !still && matches!(frame, EngineFrame::ZeroCopy(_)) {
-                    latest.take();
+                let release = cfg!(not(target_os = "macos")) && !still && matches!(frame, EngineFrame::ZeroCopy(_));
+                if !release {
+                    put_back_frame(frame, generation);
                 }
                 rc
             })
@@ -956,6 +1079,7 @@ mod imp {
             with_renderer(|slot| drop(slot.take()));
             set_last_surface_size((0, 0));
             with_window_raw(|w| w.reset_baselines());
+            FRAME_GEN.fetch_add(1, Ordering::AcqRel);
             lock(&LATEST_FRAME).take();
             DETECTED_PEAK_NITS.store(0, Ordering::Release);
             // The presenter is gone: the next one describes its own surface.
@@ -1634,6 +1758,8 @@ mod imp {
     }
 
     fn clear_frames() {
+        // First, so a picture render_gl is drawing right now is not put back afterwards.
+        FRAME_GEN.fetch_add(1, Ordering::AcqRel);
         lock(&PENDING).take();
         lock(&LATEST_FRAME).take();
         // The next view draws black until the next session's first picture (with HAS_DRAWN
@@ -1685,19 +1811,39 @@ mod imp {
 
     fn redact(msg: &str) -> String { crate::backend::redact_diagnostic(msg) }
 
+    /// The answer to an open that a newer open or a close superseded.
+    fn superseded_open(temp_files: Vec<PathBuf>) -> Value {
+        for file in temp_files { let _ = std::fs::remove_file(file); }
+        json!({ "opened": false, "fallback": false, "reason": "closed" })
+    }
+
     /// Starts `config` as the active session, closing any previous one first.
+    ///
+    /// `LIFECYCLE` is held only to retire the old session and to install the new one, never
+    /// across [`PlayerEngine::start`] (network open, probing, decoder setup): a Back press or a
+    /// newer open never waits behind a slow source. Every open and unconditional close bumps
+    /// [`OPEN_EPOCH`], so an engine that finishes starting after it was superseded is stopped
+    /// (outside the lock) instead of taking over.
     fn open_session(config: EngineConfig, temp_files: Vec<PathBuf>, epoch: u64) -> Value {
-        let _life = lock(&LIFECYCLE);
-        if OPEN_EPOCH.load(Ordering::Acquire) != epoch {
-            for file in temp_files { let _ = std::fs::remove_file(file); }
-            return json!({ "opened": false, "fallback": false, "reason": "closed" });
+        let is_current = || OPEN_EPOCH.load(Ordering::Acquire) == epoch;
+        {
+            let _life = lock(&LIFECYCLE);
+            if !is_current() {
+                return superseded_open(temp_files);
+            }
+            // Taken first so SESSION is not held while the old engine is joined (render_gl asks it).
+            let old = lock(&SESSION).take();
+            if let Some(old) = old { shut_down(old); }
+            clear_frames();
+            reset_present_diagnostics();
         }
-        // Taken first so SESSION is not held while the old engine is joined (render_gl asks it).
-        let old = lock(&SESSION).take();
-        if let Some(old) = old { shut_down(old); }
-        clear_frames();
-        reset_present_diagnostics();
-        let (handle, frame_rx, _state_rx) = match PlayerEngine::start(config) {
+        let started = PlayerEngine::start(config);
+        if !is_current() {
+            // Superseded while starting: a failure is no reason to fall back any more.
+            if let Ok((handle, _, _)) = started { handle.join(); }
+            return superseded_open(temp_files);
+        }
+        let (handle, frame_rx, _state_rx) = match started {
             Ok(parts) => parts,
             Err(e) => {
                 for file in temp_files { let _ = std::fs::remove_file(file); }
@@ -1711,12 +1857,18 @@ mod imp {
                 });
             }
         };
-        if OPEN_EPOCH.load(Ordering::Acquire) != epoch {
+        let life = lock(&LIFECYCLE);
+        if !is_current() {
+            // A close or a newer open got in between the check above and the lock. The engine is
+            // stopped first (cheap, no wait) and joined once the lock is released.
+            handle.stop();
+            drop(life);
             handle.join();
-            for file in temp_files { let _ = std::fs::remove_file(file); }
-            clear_frames();
-            return json!({ "opened": false, "fallback": false, "reason": "closed" });
+            return superseded_open(temp_files);
         }
+        // Nothing else installs a session for this epoch, but never leak one if it did.
+        let other = lock(&SESSION).take();
+        if let Some(other) = other { shut_down(other); }
         // `_state_rx` is dropped: the engine keeps a drain receiver of its own, and Dart reads
         // `handle.state()` snapshots.
         let pump = std::thread::Builder::new()
@@ -2034,6 +2186,8 @@ mod imp {
         // Added outside `json!`, whose expansion of this object is at the recursion limit.
         let peak = if s.transfer == TransferFunction::Sdr { None } else { detected_peak_nits() };
         state["detected_peak_nits"] = json!(peak);
+        // Why the presenter draws nothing (init or draw failures), redacted; null while fine.
+        state["render_error"] = json!(last_render_error());
         state
     }
 
@@ -3489,6 +3643,13 @@ mod tests {
         let text = out.to_string();
         assert!(!text.contains("TOPSECRET") && !text.contains("HEADERSECRET"), "secret leaked: {text}");
         let _ = std::fs::remove_file(junk);
+    }
+
+    #[test]
+    fn a_frame_drawn_across_a_close_is_not_kept() {
+        let _g = serial();
+        assert!(imp::frame_kept_after_draw_for_test(false), "kept for redraws");
+        assert!(!imp::frame_kept_after_draw_for_test(true), "a close mid-draw wins");
     }
 
     #[test]

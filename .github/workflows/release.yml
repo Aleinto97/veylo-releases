@@ -39,7 +39,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: release
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 env:
   FLUTTER_VERSION: 3.50.1
@@ -63,7 +63,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 20
+          fetch-depth: 50
       - name: Is this version new?
         id: plan
         env:
@@ -78,13 +78,17 @@ jobs:
             exit 1
           fi
           build=true
-          if [ "$PUBLISH" = true ] && gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "::notice::v$version is already released; raise version in apps/veylo-flutter/pubspec.yaml to release."
-            build=false
+          if [ "$PUBLISH" = true ]; then
+            existing_draft=$(gh release view "v$version" --repo "$GITHUB_REPOSITORY" --json isDraft -q .isDraft 2>/dev/null || true)
+            if [ "$existing_draft" = "false" ]; then
+              echo "::notice::v$version is already released; raise version in apps/veylo-flutter/pubspec.yaml to release."
+              build=false
+            fi
           fi
           # Release notes come from the commit that raised the version, even if a follow-up
           # build/CI tweak landed on top before the release succeeded.
-          notes_sha=$(git log -n 1 --format=%H -S "version: $version" -- apps/veylo-flutter/pubspec.yaml || true)
+          ver_re=$(printf '%s' "$version" | sed 's/\./\\./g')
+          notes_sha=$(git log -n 1 --format=%H -G "^version:[[:space:]]*${ver_re}(\\+|$)" -- apps/veylo-flutter/pubspec.yaml || true)
           [ -n "$notes_sha" ] || notes_sha=$(git rev-parse HEAD)
           {
             echo "version=$version"
@@ -94,11 +98,14 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   # 0. The app's self-test: the bridge's unit tests and the backend smoke (real search, title,
-  #    sources and diagnostics ops against a throwaway store) on Linux, macOS and Windows.
+  #    sources and diagnostics ops against a throwaway store) on Linux and Windows; macOS runs the
+  #    same tests inside its own build job below so a release only needs one macOS arm64 runner.
   smoke:
     needs: plan
     if: needs.plan.outputs.build == 'true'
     uses: ./.github/workflows/flutter-backend.yml
+    with:
+      oses: '["ubuntu-24.04","windows-2022"]'
 
   # 1. Android arm64 (phones/tablets) and armv7 (32-bit Android TVs) in one Gradle run, unsigned;
   #    the signing job below signs them.
@@ -126,6 +133,7 @@ jobs:
         with:
           workspaces: apps/veylo-flutter/rust -> target
           shared-key: release-android
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: apps/veylo-dx/picks-ai/downloads
@@ -241,10 +249,17 @@ jobs:
           channel: stable
           cache: true
       # Flutter publishes SDK archives for x64 Linux only; on ARM64 the SDK runs from its git tag.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: matrix.arch == 'arm64'
+        with:
+          path: ${{ runner.temp }}/flutter
+          key: flutter-sdk-linux-arm64-${{ env.FLUTTER_VERSION }}
       - name: Flutter (ARM64 Linux)
         if: matrix.arch == 'arm64'
         run: |
-          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          if [ ! -x "$RUNNER_TEMP/flutter/bin/flutter" ]; then
+            git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          fi
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/flutter/bin/flutter" --version
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
@@ -254,6 +269,7 @@ jobs:
         with:
           workspaces: apps/veylo-flutter/rust -> target
           shared-key: release-linux-${{ matrix.arch }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: apps/veylo-dx/picks-ai/downloads
@@ -267,13 +283,6 @@ jobs:
           VEYLO_GOOGLE_WEB_CLIENT: ${{ secrets.VEYLO_GOOGLE_WEB_CLIENT }}
           VEYLO_SENTRY_DSN: ${{ secrets.VEYLO_SENTRY_DSN }}
         run: tools/release.sh
-      - name: Upload debug symbols to Sentry
-        if: env.HAS_SENTRY_TOKEN == 'true'
-        env:
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-        run: |
-          npm install -g "sentry@$SENTRY_CLI_VERSION" >/dev/null
-          sentry debug-files upload "$RUNNER_TEMP/symbols" || echo "::warning::debug symbol upload failed"
       - name: Install with install.sh and launch the installed copy
         run: |
           VEYLO_TARBALL="dist/${{ matrix.asset }}" VEYLO_NO_LAUNCH=1 sh install.sh
@@ -289,6 +298,13 @@ jobs:
           if grep -Eq "Could not load|Failed to start Veylo backend|panicked" "$log"; then
             echo "::error::Veylo started with errors"; exit 1
           fi
+      - name: Upload debug symbols to Sentry
+        if: env.HAS_SENTRY_TOKEN == 'true'
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        run: |
+          npm install -g "sentry@$SENTRY_CLI_VERSION" >/dev/null
+          sentry debug-files upload "$RUNNER_TEMP/symbols" || echo "::warning::debug symbol upload failed"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-linux-${{ matrix.arch }}
@@ -317,6 +333,7 @@ jobs:
         with:
           workspaces: apps/veylo-flutter/rust -> target
           shared-key: release-windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: apps/veylo-dx/picks-ai/downloads
@@ -330,13 +347,6 @@ jobs:
           VEYLO_GOOGLE_WEB_CLIENT: ${{ secrets.VEYLO_GOOGLE_WEB_CLIENT }}
           VEYLO_SENTRY_DSN: ${{ secrets.VEYLO_SENTRY_DSN }}
         run: tools/release.sh
-      - name: Upload debug symbols to Sentry
-        if: env.HAS_SENTRY_TOKEN == 'true'
-        env:
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-        run: |
-          npm install -g "sentry@$SENTRY_CLI_VERSION" >/dev/null
-          sentry debug-files upload "$RUNNER_TEMP/symbols" || echo "::warning::debug symbol upload failed"
       - name: Install with install.ps1 and launch the installed copy
         shell: pwsh
         run: |
@@ -357,6 +367,13 @@ jobs:
           Start-Sleep -Seconds 30
           if ($p.HasExited) { throw "Veylo exited ($($p.ExitCode)) before 30 s" }
           Stop-Process -Id $p.Id -Force
+      - name: Upload debug symbols to Sentry
+        if: env.HAS_SENTRY_TOKEN == 'true'
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        run: |
+          npm install -g "sentry@$SENTRY_CLI_VERSION" >/dev/null
+          sentry debug-files upload "$RUNNER_TEMP/symbols" || echo "::warning::debug symbol upload failed"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-windows
@@ -382,6 +399,7 @@ jobs:
         with:
           workspaces: apps/veylo-flutter/rust -> target
           shared-key: release-macos
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: apps/veylo-dx/picks-ai/downloads
@@ -389,6 +407,11 @@ jobs:
       - name: macOS build dependencies
         # The newest mpv (libplacebo, Dolby Vision reshaping): no stale bottle from the runner image.
         run: brew update && brew install mpv dylibbundler && brew upgrade mpv
+      - name: Bridge unit tests & backend smoke (macOS)
+        working-directory: apps/veylo-flutter/rust
+        run: |
+          cargo test --release --locked --features ci-reports -- --skip picks_ai::tests::bundled_model --skip picks_ai::tests::long_synopses
+          cargo test --release --locked --features ci-reports -- --ignored smoke --nocapture
       - name: Build Veylo.app
         env:
           VEYLO_TARGET: macos
@@ -398,13 +421,6 @@ jobs:
           VEYLO_GOOGLE_WEB_CLIENT: ${{ secrets.VEYLO_GOOGLE_WEB_CLIENT }}
           VEYLO_SENTRY_DSN: ${{ secrets.VEYLO_SENTRY_DSN }}
         run: tools/release.sh
-      - name: Upload debug symbols to Sentry
-        if: env.HAS_SENTRY_TOKEN == 'true'
-        env:
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-        run: |
-          npm install -g "sentry@$SENTRY_CLI_VERSION" >/dev/null
-          sentry debug-files upload "$RUNNER_TEMP/symbols" || echo "::warning::debug symbol upload failed"
       - name: Install with install.sh and launch the installed copy
         run: |
           VEYLO_ZIP=dist/veylo-macos-arm64.zip VEYLO_NO_LAUNCH=1 sh install.sh
@@ -420,6 +436,13 @@ jobs:
           if grep -Eq "Could not load|Failed to start Veylo backend|panicked" "$log"; then
             echo "::error::Veylo started with errors"; exit 1
           fi
+      - name: Upload debug symbols to Sentry
+        if: env.HAS_SENTRY_TOKEN == 'true'
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        run: |
+          npm install -g "sentry@$SENTRY_CLI_VERSION" >/dev/null
+          sentry debug-files upload "$RUNNER_TEMP/symbols" || echo "::warning::debug symbol upload failed"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-macos

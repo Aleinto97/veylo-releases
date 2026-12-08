@@ -542,6 +542,20 @@ void main() {
         isFalse,
       );
     });
+
+    test('audio start/output errors do not fatally abort before first frame', () {
+      const s = RustPlayerState(
+        loaded: true,
+        decodedFrames: 0,
+        error:
+            'no audio output: audio error: querying default output config: '
+            'The requested device is no longer available.',
+      );
+      expect(
+        rustErrorNeedsFallback(s, RustPlayerState.empty, firstFrame: false),
+        isFalse,
+      );
+    });
   });
 
   group('buffering and audio state', () {

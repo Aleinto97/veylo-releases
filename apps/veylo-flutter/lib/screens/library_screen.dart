@@ -58,6 +58,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   final Set<String> _gone = {};
   final Set<String> _unsaved = {};
   int _lastDirty = -1;
+  int _loadGen = 0;
   Timer? _dlTimer;
   AppState? _appRef;
 
@@ -108,6 +109,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   }
 
   Future<void> _load() async {
+    final gen = ++_loadGen;
     final app = AppStateScope.read(context);
     final bridge = app.bridge;
     try {
@@ -116,7 +118,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
         bridge.library(),
         bridge.downloadsList(),
       ]);
-      if (!mounted) return;
+      if (!mounted || gen != _loadGen) return;
       final hist = results[0] as List<SeenItem>;
       final lib = results[1] as List<MediaItem>;
       final dl = results[2] as Map<String, dynamic>;
@@ -130,7 +132,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
         _error = null;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || gen != _loadGen) return;
       if (_history == null) {
         setState(() => _error = e.toString());
       } else {

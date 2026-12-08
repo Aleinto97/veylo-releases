@@ -769,10 +769,18 @@ async fn handle_request(req: Value) -> Result<Value> {
                 &backend::cached_title_stills(&m).unwrap_or_default(),
             );
             let art = merge_title_art(hero, backend::cached_series_free(&m), backend::cached_wikidata(&m));
+            // The disk copy keeps add-on URLs sealed; the installed add-ons (and this title's own)
+            // are the origins it may name. Bounded, so a busy store never holds back frame 0.
+            let addons = tokio::time::timeout(
+                std::time::Duration::from_millis(400),
+                backend::exec(json!({ "op": "addons" })),
+            ).await.ok().and_then(Result::ok).unwrap_or_default();
+            let origins: Vec<&str> = addons["addons"].as_array().into_iter().flatten()
+                .filter_map(|a| a["manifest_url"].as_str()).collect();
             Ok(json!({
                 "meta": backend::cached_title_meta(&m).as_ref().map(title_meta_json),
                 "artwork": art.as_ref().map(artwork_to_json),
-                "stored": title_store::read(&m.key()),
+                "stored": title_store::read(&m.key(), &origins),
             }))
         }
         "title_details" => {
@@ -793,7 +801,7 @@ async fn handle_request(req: Value) -> Result<Value> {
             let full_art = merge_title_art(hero_merged, backend::cached_series_free(&m), None);
             let meta_json = match meta_res {
                 Ok(tm) => title_meta_json(&tm),
-                Err(e) => json!({ "error": format!("{e:#}") }),
+                Err(e) => json!({ "error": error_text(&e) }),
             };
             let ep_prog_map: serde_json::Map<String, Value> = ep_prog.into_iter()
                 .map(|(k, (pos, dur, w))| (k, json!({"position_ms": pos, "duration_ms": dur, "watched": w}))).collect();
@@ -1181,7 +1189,7 @@ async fn handle_request(req: Value) -> Result<Value> {
                     "downloaded_label": backend::file_size_label(a.downloaded),
                     "total_label": a.total.map(backend::file_size_label),
                     "state": match &a.state { backend::DownloadState::Running => "running", backend::DownloadState::Failed(_) => "failed" },
-                    "error": match &a.state { backend::DownloadState::Failed(e) => Some(e.clone()), _ => None },
+                    "error": match &a.state { backend::DownloadState::Failed(e) => Some(backend::redact_diagnostic(e)), _ => None },
                 })).collect::<Vec<_>>(),
             }))
         }
@@ -1532,7 +1540,7 @@ async fn handle_request(req: Value) -> Result<Value> {
                 Err(e) => Ok(json!({
                     "signed_in": false,
                     "transient": backend::is_transient(&e),
-                    "error": format!("{e:#}"),
+                    "error": error_text(&e),
                 })),
             }
         }
@@ -1879,8 +1887,13 @@ async fn handle_request(req: Value) -> Result<Value> {
     }
 }
 
-fn rt() -> &'static tokio::runtime::Runtime {
-    backend::runtime().expect("bridge runtime")
+fn rt() -> Result<&'static tokio::runtime::Runtime> {
+    backend::runtime()
+}
+
+/// An error as Dart may show it: never a raw URL, token or home path.
+fn error_text(e: &anyhow::Error) -> String {
+    backend::redact_diagnostic(&format!("{e:#}"))
 }
 
 #[cfg(not(target_pointer_width = "32"))]
@@ -1981,12 +1994,13 @@ fn prepare_autoplay(req: &Value) -> Option<tokio::task::JoinHandle<Result<Value>
         }
         return None;
     }
+    let rt = rt().ok()?;
     if tasks.contains_key(&ticket) {
-        return Some(rt().spawn(async { Err(anyhow!("Play ticket is already active")) }));
+        return Some(rt.spawn(async { Err(anyhow!("Play ticket is already active")) }));
     }
     let req = req.clone();
     let registration = AutoplayTicket(ticket);
-    let work = rt().spawn(async move {
+    let work = rt.spawn(async move {
         let _registration = registration;
         handle_request(req).await
     });
@@ -2045,7 +2059,7 @@ async fn run_prepared_op(v: Value, autoplay: Option<tokio::task::JoinHandle<Resu
         Ok(Err(e)) => {
             crash::finish_transaction(tx, SpanStatus::InternalError);
             crash::op_failed(&op, elapsed, &e);
-            json!({ "ok": false, "error": format!("{e:#}") })
+            json!({ "ok": false, "error": error_text(&e) })
         }
         Err(join) if op == "autoplay" && join.is_cancelled() => {
             crash::finish_transaction(tx, SpanStatus::Cancelled);
@@ -2067,22 +2081,59 @@ async fn run_prepared_op(v: Value, autoplay: Option<tokio::task::JoinHandle<Resu
 /// this call. `cb` must be a valid function pointer safe to invoke from a Tokio worker thread.
 #[no_mangle]
 pub unsafe extern "C" fn veylo_call_async(req_id: u64, req_json: *const c_char, cb: AsyncCallback) {
-    let req_str = if req_json.is_null() {
-        "{}".to_owned()
-    } else {
-        unsafe { CStr::from_ptr(req_json) }.to_string_lossy().into_owned()
-    };
-    let request = serde_json::from_str::<Value>(&req_str);
-    let autoplay = request.as_ref().ok().and_then(prepare_autoplay);
-    rt().spawn(async move {
-        #[cfg(not(target_pointer_width = "32"))]
-        let _home_request = request.as_ref().ok().and_then(|v| home_warmup::track(v["op"].as_str()?));
-        let resp = match request {
-            Ok(v) => run_prepared_op(v, autoplay).await,
-            Err(e) => json!({ "ok": false, "error": format!("{e:#}") }),
+    // The guard answers Dart if anything below panics before the reply is handed over (here on
+    // the Dart thread, or later in the task), so no Future waits forever; catch_unwind keeps a
+    // panic from unwinding across the FFI boundary, which would abort the process.
+    let reply = Reply { req_id, cb, sent: false };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let req_str = if req_json.is_null() {
+            "{}".to_owned()
+        } else {
+            unsafe { CStr::from_ptr(req_json) }.to_string_lossy().into_owned()
         };
-        cb(req_id, to_cstring_ptr(resp));
-    });
+        let request = serde_json::from_str::<Value>(&req_str);
+        let rt = match rt() {
+            Ok(rt) => rt,
+            Err(e) => return reply.send(json!({ "ok": false, "error": error_text(&e) })),
+        };
+        let autoplay = request.as_ref().ok().and_then(prepare_autoplay);
+        rt.spawn(async move {
+            #[cfg(not(target_pointer_width = "32"))]
+            let _home_request = request.as_ref().ok().and_then(|v| home_warmup::track(v["op"].as_str()?));
+            let resp = match request {
+                Ok(v) => run_prepared_op(v, autoplay).await,
+                Err(e) => json!({ "ok": false, "error": backend::redact_diagnostic(&format!("{e:#}")) }),
+            };
+            reply.send(resp);
+        });
+    }));
+}
+
+const INTERNAL_ERROR_REPLY: &std::ffi::CStr = c"{\"ok\":false,\"error\":\"Internal backend error\"}";
+
+/// The one answer a `veylo_call_async` request gets. Dropped unsent (a panic anywhere between the
+/// call and the reply, or a task torn down with the runtime), it answers with a generic error.
+struct Reply {
+    req_id: u64,
+    cb: AsyncCallback,
+    sent: bool,
+}
+
+impl Reply {
+    fn send(mut self, resp: Value) {
+        let ptr = to_cstring_ptr(resp);
+        self.sent = true;
+        (self.cb)(self.req_id, ptr);
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        if !self.sent {
+            self.sent = true;
+            (self.cb)(self.req_id, INTERNAL_ERROR_REPLY.to_owned().into_raw());
+        }
+    }
 }
 
 /// Free a C string previously returned by `veylo_call_async`.
@@ -2093,7 +2144,60 @@ pub unsafe extern "C" fn veylo_call_async(req_id: u64, req_json: *const c_char, 
 #[no_mangle]
 pub unsafe extern "C" fn veylo_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
-        unsafe { drop(CString::from_raw(ptr)); }
+        let _ = std::panic::catch_unwind(|| unsafe { drop(CString::from_raw(ptr)) });
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    static REPLIES: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+
+    extern "C" fn record(req_id: u64, ptr: *mut c_char) {
+        let text = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+        unsafe { veylo_free_string(ptr) };
+        REPLIES.lock().unwrap().push((req_id, text));
+    }
+
+    fn replies(req_id: u64) -> Vec<String> {
+        REPLIES.lock().unwrap().iter().filter(|(id, _)| *id == req_id).map(|(_, t)| t.clone()).collect()
+    }
+
+    #[test]
+    fn a_panic_before_the_reply_still_answers_dart_once() {
+        let unwound = std::panic::catch_unwind(|| {
+            let _reply = Reply { req_id: 9_001, cb: record, sent: false };
+            panic!("step after the op failed");
+        });
+        assert!(unwound.is_err());
+        assert_eq!(replies(9_001), [r#"{"ok":false,"error":"Internal backend error"}"#]);
+    }
+
+    #[test]
+    fn a_sent_reply_answers_exactly_once() {
+        Reply { req_id: 9_002, cb: record, sent: false }.send(json!({ "ok": true, "data": {} }));
+        assert_eq!(replies(9_002), [r#"{"data":{},"ok":true}"#]);
+    }
+
+    #[test]
+    fn bridge_errors_never_carry_urls_or_tokens() {
+        let e = anyhow!("GET https://debrid.example/dl/SECRET123/film.mkv failed: token=abcdef");
+        let text = error_text(&e);
+        assert!(!text.contains("debrid.example") && !text.contains("SECRET123") && !text.contains("abcdef"), "{text}");
+    }
+
+    #[test]
+    fn malformed_request_json_is_answered() {
+        let bad = c"{not json";
+        unsafe { veylo_call_async(9_003, bad.as_ptr(), record) };
+        let start = std::time::Instant::now();
+        while replies(9_003).is_empty() && start.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let got = replies(9_003);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].contains(r#""ok":false"#), "{}", got[0]);
     }
 }
 
@@ -2161,7 +2265,7 @@ mod smoke {
 
     fn call(op: &str, mut args: Value) -> Value {
         args["op"] = json!(op);
-        let resp = rt().block_on(run_op(args));
+        let resp = rt().unwrap().block_on(run_op(args));
         let ok = resp["ok"].as_bool().unwrap_or(false);
         let err = resp["error"].as_str().unwrap_or("");
         assert!(!err.contains("internal error"), "{op} panicked: {err}");
@@ -2224,7 +2328,7 @@ mod timings {
         let dir = std::env::temp_dir().join(format!("veylo-timings-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::env::set_var("VEYLO_DX_DATA", &dir);
-        rt().block_on(async {
+        rt().unwrap().block_on(async {
             handle_request(json!({"op": "init"})).await.unwrap();
             for q in ["Dune Part Two", "Oppenheimer", "Severance"] {
                 let found = handle_request(json!({"op": "search", "query": q})).await.unwrap();
@@ -2340,9 +2444,9 @@ mod deep_link_tests {
 
     #[test]
     fn op_returns_host_only_for_valid_links() {
-        let ok = rt().block_on(run_op(json!({"op": "deep_link_parse", "raw": "stremio://addons.example/a/manifest.json"})));
+        let ok = rt().unwrap().block_on(run_op(json!({"op": "deep_link_parse", "raw": "stremio://addons.example/a/manifest.json"})));
         assert_eq!(ok["data"]["host"], "addons.example");
-        let none = rt().block_on(run_op(json!({"op": "deep_link_parse", "raw": "junk"})));
+        let none = rt().unwrap().block_on(run_op(json!({"op": "deep_link_parse", "raw": "junk"})));
         assert!(none["data"]["url"].is_null());
     }
 }
@@ -2358,7 +2462,7 @@ mod fresh_picks {
         let dir = std::env::temp_dir().join(format!("veylo-fresh-picks-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::env::set_var("VEYLO_DX_DATA", &dir);
-        rt().block_on(async {
+        rt().unwrap().block_on(async {
             handle_request(json!({"op": "init"})).await.unwrap();
             let rows = handle_request(json!({"op": "home_rows"})).await.unwrap();
             let rows = rows["rows"].as_array().cloned().unwrap_or_default();

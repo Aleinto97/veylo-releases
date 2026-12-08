@@ -194,9 +194,14 @@ impl MasterClock {
     /// Media seconds between the audio write position and the sample being
     /// heard right now. [`MasterClock::advance_audio`] anchors the clock this
     /// far behind the write position. Negative/non-finite values become 0.
+    /// Ignored while paused: a device callback racing a pause must not move
+    /// the frozen timeline.
     pub fn set_output_latency(&self, secs: f64) {
         let secs = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
-        self.lock().output_latency = secs;
+        let mut st = self.lock();
+        if !st.paused {
+            st.output_latency = secs;
+        }
     }
 
     pub fn output_latency(&self) -> f64 {
@@ -240,15 +245,23 @@ impl MasterClock {
 
     /// Anchor the audio position (and the clock, minus the output latency) to
     /// a presentation timestamp, e.g. the first sample after a seek.
-    pub fn sync_to_audio_pts(&self, pts_secs: f64) {
+    ///
+    /// Ignored while paused (like [`MasterClock::advance_audio`]): a device
+    /// callback that raced a pause must not drift the frozen clock. Returns
+    /// whether the clock was re-anchored, so the caller can retry later.
+    pub fn sync_to_audio_pts(&self, pts_secs: f64) -> bool {
         let pts = sanitize(pts_secs);
         let now = Instant::now();
         let mut st = self.lock();
+        if st.paused {
+            return false;
+        }
         st.audio_pos = pts;
         let media = (pts - st.output_latency).max(0.0);
         st.snap(media, now);
         st.fresh = true;
         st.snaps = st.snaps.wrapping_add(1);
+        true
     }
 }
 
@@ -466,6 +479,35 @@ mod tests {
         c.set_time(1.0);
         c.advance_audio(48_000, 48_000);
         assert_eq!(c.current_time(), 1.0);
+    }
+
+    #[test]
+    fn audio_sync_and_latency_cannot_drift_a_paused_clock() {
+        let c = MasterClock::new();
+        c.set_time(4.0);
+        c.set_output_latency(0.05);
+        c.set_paused(true);
+        let frozen = c.current_time();
+        let audio_pos = c.audio_position();
+        let snaps = c.snap_count();
+
+        // A device callback racing the pause: re-anchor, new latency, advance.
+        assert!(!c.sync_to_audio_pts(9.0));
+        c.set_output_latency(0.5);
+        c.advance_audio(48_000, 48_000);
+        sleep(Duration::from_millis(20));
+        assert_eq!(c.current_time(), frozen);
+        assert_eq!(c.audio_position(), audio_pos);
+        assert_eq!(c.output_latency(), 0.05);
+        assert_eq!(c.snap_count(), snaps);
+
+        // Resumed: the same calls apply again, from the frozen time.
+        c.set_paused(false);
+        assert!(c.current_time() >= frozen && c.current_time() < frozen + 0.01);
+        assert!(c.sync_to_audio_pts(9.0));
+        c.set_output_latency(0.5);
+        assert_eq!(c.output_latency(), 0.5);
+        assert!(approx(c.audio_position(), 9.0, EPS));
     }
 
     #[test]

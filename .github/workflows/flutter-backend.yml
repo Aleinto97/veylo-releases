@@ -11,6 +11,12 @@ on:
   workflow_dispatch:
   # release.yml runs it as the app's self-test: nothing publishes unless it passes.
   workflow_call:
+    inputs:
+      oses:
+        description: "JSON array of runner OS labels to test"
+        type: string
+        required: false
+        default: '["ubuntu-24.04","macos-15","windows-2022"]'
 permissions:
   contents: read
 concurrency:
@@ -23,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2022]
+        os: ${{ fromJson(inputs.oses || '["ubuntu-24.04","macos-15","windows-2022"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:
@@ -34,9 +40,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
           toolchain: stable
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: apps/veylo-flutter/rust -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # crates/veylo-player is part of the bridge on every OS. Linux: cpal -> alsa-sys links ALSA
       # (VA-API is opened at run time). macOS: Xcode's SDK has Core Audio, VideoToolbox, Core
       # Video and IOSurface, and its libclang serves coreaudio-sys' bindgen. Windows: the
@@ -52,6 +60,9 @@ jobs:
           ls "$(xcode-select -p)"/Toolchains/XcodeDefault.xctoolchain/usr/lib/libclang.dylib \
             || ls "$(xcode-select -p)"/usr/lib/libclang.dylib
       # Picks AI needs the bundled ONNX Runtime, which the bridge tests don't ship: skip those two.
+      - name: Clippy (Linux)
+        if: runner.os == 'Linux'
+        run: cargo clippy --all-targets --locked -- -D warnings
       - name: Unit tests
         # ci-reports: the Sentry envelope test needs forced reports (never in a shipped build).
         run: cargo test --release --locked --features ci-reports -- --skip picks_ai::tests::bundled_model --skip picks_ai::tests::long_synopses

@@ -36,6 +36,12 @@ const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(30);
 /// 10s was too short for 4K remuxes and killed live playback mid-stream.
 const STREAM_TIMEOUT: Duration = Duration::from_secs(60);
 const SLOTS: usize = 8;
+/// How long a connection may wait for a free slot before it is answered 503.
+const SLOT_WAIT: Duration = Duration::from_secs(2);
+/// A probe's `bytes=0-0` answer is read to its end (up to this much, this quickly) so its
+/// keep-alive connection goes back to the pool and playback skips a fresh TCP+TLS handshake.
+const PROBE_DRAIN_LIMIT: usize = 64 * 1024;
+const PROBE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Smallest size a probed source may have to count as playable media. Debrid status clips and
 /// error videos are well under 2 MiB; the old 50 MiB floor also rejected short legitimate files.
 const PROBE_MIN_BYTES: u64 = 2 * 1024 * 1024;
@@ -157,7 +163,7 @@ impl MediaProxy {
             .no_deflate()
             .no_zstd()
             .http1_only()
-            .pool_max_idle_per_host(4)
+            .pool_max_idle_per_host(8)
             .pool_idle_timeout(Duration::from_secs(30))
             .connect_timeout(IO_TIMEOUT)
             .build()
@@ -253,8 +259,10 @@ impl MediaProxy {
         range.insert("range", HeaderValue::from_static("bytes=0-0"));
         let (response, final_url) = probe.fetch(original, Method::GET, &range).await?;
         if let Some(status) = debrid_status_clip(&final_url) {
+            let code = response.status().as_u16();
+            drain(response).await;
             return Ok(
-                json!({"ok": false, "status": response.status().as_u16(), "bytes": null, "debrid_status": status}),
+                json!({"ok": false, "status": code, "bytes": null, "debrid_status": status}),
             );
         }
         let headers = response.headers();
@@ -297,6 +305,7 @@ impl MediaProxy {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(|secs| secs.min(30).saturating_mul(1000));
         let resolved_url = (ok && final_url.scheme() == "https").then(|| final_url.as_str());
+        drain(response).await;
         Ok(
             json!({"ok": ok, "status": status, "bytes": bytes, "debrid_status": null, "playlist": playlist, "resolved_url": resolved_url, "retry_after_ms": retry_after_ms}),
         )
@@ -560,7 +569,8 @@ impl Lease {
                 .headers(headers);
             let response = timeout(FIRST_BYTE_TIMEOUT, req.send())
                 .await
-                .context("upstream response timeout")??;
+                .context("upstream response timeout")?
+                .map_err(upstream_error)?;
             ensure!(
                 safe_response_headers(response.headers()),
                 "unsafe/oversized upstream headers"
@@ -581,6 +591,31 @@ impl Lease {
         unreachable!()
     }
 }
+/// A reqwest error without its URL: debrid and add-on stream URLs carry account tokens, and
+/// errors reach logs and the UI.
+fn upstream_error(e: reqwest::Error) -> anyhow::Error {
+    anyhow::Error::new(e.without_url())
+}
+/// Read a small response to its end so its connection is reused; a large or slow body is
+/// dropped instead (closing that connection).
+async fn drain(mut response: Response) {
+    if response
+        .content_length()
+        .is_some_and(|n| n > PROBE_DRAIN_LIMIT as u64)
+    {
+        return;
+    }
+    let _ = timeout(PROBE_DRAIN_TIMEOUT, async {
+        let mut read = 0usize;
+        while let Ok(Some(bytes)) = response.chunk().await {
+            read += bytes.len();
+            if read > PROBE_DRAIN_LIMIT {
+                break;
+            }
+        }
+    })
+    .await;
+}
 async fn serve(listener: TcpListener, lease: Arc<Lease>) {
     let slots = Arc::new(Semaphore::new(SLOTS));
     loop {
@@ -595,15 +630,32 @@ async fn serve(listener: TcpListener, lease: Arc<Lease>) {
                     }
                 };
                 if !peer.ip().is_loopback() { continue; }
-                let Ok(permit) = slots.clone().try_acquire_owned() else { drop(stream); continue };
                 let lease = lease.clone();
+                let slots = slots.clone();
                 tokio::spawn(async move {
-                    let _permit = permit;
+                    let mut stream = stream;
+                    // All slots busy: wait briefly, then answer 503 rather than drop the socket.
+                    let permit = tokio::select! {
+                        biased;
+                        _ = lease.cancel.cancelled() => return,
+                        permit = timeout(SLOT_WAIT, slots.acquire_owned()) => permit,
+                    };
+                    let Ok(Ok(_permit)) = permit else {
+                        busy(&mut stream).await;
+                        return;
+                    };
                     tokio::select! { biased; _ = lease.cancel.cancelled() => {}, _ = handle(stream,&lease) => {} }
                 });
             }
         }
     }
+}
+/// Answer 503 to a connection no slot could take. Its request is read first (briefly), so
+/// closing does not reset the connection before the client sees the answer.
+async fn busy(stream: &mut TcpStream) {
+    let mut sink = [0; HEADER_LIMIT];
+    let _ = timeout(Duration::from_millis(250), stream.read(&mut sink)).await;
+    let _ = send_error(stream, 503).await;
 }
 struct Request {
     method: Method,
@@ -715,6 +767,7 @@ async fn send_error<W: AsyncWriteExt + Unpin>(writer: &mut W, status: u16) -> Re
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        503 => "Service Unavailable",
         _ => "Bad Gateway",
     };
     let message =
@@ -728,9 +781,10 @@ async fn chunk(
     response: &mut Response,
     stream_timeout: Duration,
 ) -> Result<Option<impl std::ops::Deref<Target = [u8]>>> {
-    Ok(timeout(stream_timeout, response.chunk())
+    timeout(stream_timeout, response.chunk())
         .await
-        .context("upstream body idle timeout")??)
+        .context("upstream body idle timeout")?
+        .map_err(upstream_error)
 }
 /// Buffer only formats that require complete validation before exposing bytes.
 /// Progressive binary media never enters this path.

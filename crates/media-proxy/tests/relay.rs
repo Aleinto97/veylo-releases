@@ -559,14 +559,17 @@ async fn occupied_header_slots_expire_and_are_bounded() {
     for _ in 0..16 {
         tokio::task::yield_now().await;
     }
+    // The ninth waits briefly for a slot, then is told the proxy is busy instead of being dropped.
     let mut ninth = TcpStream::connect(&addr).await.unwrap();
-    let mut b = [0; 1];
-    assert_eq!(
-        timeout(Duration::from_secs(2), ninth.read(&mut b))
-            .await
-            .unwrap()
-            .unwrap(),
-        0
+    let mut busy = Vec::new();
+    timeout(Duration::from_secs(6), ninth.read_to_end(&mut busy))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        busy.starts_with(b"HTTP/1.1 503"),
+        "{:?}",
+        String::from_utf8_lossy(&busy)
     );
     let mut first = streams.remove(0);
     let mut out = Vec::new();
@@ -2408,4 +2411,66 @@ async fn subtitle_cue_accepts_many_literal_less_than_signs_quickly() {
         subtitle_result("/fast.vtt", "text/vtt", repeated_lt.as_bytes().to_vec()).await;
     assert_eq!(status, 200);
     assert_eq!(body, repeated_lt.as_bytes());
+}
+
+#[tokio::test]
+async fn probe_drains_its_answer_so_the_connection_is_reused() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/film.mkv", listener.local_addr().unwrap());
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = accepted.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            count.fetch_add(1, SeqCst);
+            tokio::spawn(async move {
+                let mut data = Vec::new();
+                let mut buf = [0; 1024];
+                loop {
+                    let n = match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    data.extend_from_slice(&buf[..n]);
+                    while let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        data.drain(..end + 4);
+                        let head =
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\n\
+                            Content-Range: bytes 0-0/104857600\r\nContent-Length: 1\r\n\r\n";
+                        // The byte follows the head separately, as from a CDN: an unread body
+                        // would close the connection instead of returning it to the pool.
+                        if stream.write_all(head.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        if stream.write_all(b"\0").await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let p = MediaProxy::new();
+    for _ in 0..3 {
+        let v = p.probe(&url, &json!({}), false).await.unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+    }
+    server.abort();
+    assert_eq!(accepted.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn upstream_errors_never_carry_the_source_url() {
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let url = format!("http://127.0.0.1:{port}/debrid-secret-token-1234/film.mkv");
+    let e = MediaProxy::new()
+        .probe(&url, &json!({}), false)
+        .await
+        .unwrap_err();
+    let text = format!("{e:#} {e:?}");
+    assert!(!text.contains("debrid-secret-token-1234"), "{text}");
 }

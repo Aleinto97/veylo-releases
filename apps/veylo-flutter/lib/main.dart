@@ -495,7 +495,13 @@ class _VeyloShell extends StatelessWidget {
                           child: Stack(
                             fit: StackFit.expand,
                             children: [
-                              const AmbientBackground(),
+                              Offstage(
+                                offstage:
+                                    app.isTv &&
+                                    app.tab == VeyloTab.home &&
+                                    app.openedTitle == null,
+                                child: const AmbientBackground(),
+                              ),
                               Offstage(
                                 offstage: app.openedTitle != null,
                                 child: TickerMode(

@@ -405,6 +405,12 @@ impl GlOutput {
         !self.surface.is_null() && unsafe { (self.egl.swap_buffers)(self.display, self.surface) } != 0
     }
 
+    /// The thread's last EGL error (after a failed swap).
+    fn egl_error(&self) -> i32 {
+        // SAFETY: eglGetError only reads this thread's EGL state.
+        unsafe { (self.egl.get_error)() }
+    }
+
     /// Releases the surface and the context (the renderer must be gone already).
     fn destroy(&mut self) {
         let egl = self.egl;
@@ -549,8 +555,12 @@ fn gl_thread(window: NativeWindow, hdr_output: bool, ready: SyncSender<bool>) {
     drop(window);
 }
 
+/// Failed swaps are logged for the first one and then every this many.
+const SWAP_ERROR_LOG_EVERY: u64 = 300;
+
 fn render_loop(gl: &mut GlOutput) {
     let mut commit_seq = 0u64;
+    let mut swap_errors = 0u64;
     loop {
         let mut c = lock(&CTL);
         while !c.stop && !c.dirty && c.color_seq == c.color_done {
@@ -578,6 +588,11 @@ fn render_loop(gl: &mut GlOutput) {
         let mut rc = android_render_gl(width, height, fit);
         let end = veylo_player::time::host_clock_ns();
         if rc >= 0 && !gl.swap() {
+            // The picture never reaches the screen: say why rather than count it silently.
+            swap_errors += 1;
+            if swap_errors == 1 || swap_errors.is_multiple_of(SWAP_ERROR_LOG_EVERY) {
+                log(&format!("eglSwapBuffers failed (0x{:x}; {swap_errors} so far)", gl.egl_error()));
+            }
             rc = -1;
         }
         let swap_end = veylo_player::time::host_clock_ns();

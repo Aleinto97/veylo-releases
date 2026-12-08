@@ -10,6 +10,7 @@ name: app-runtime
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     paths: ["apps/veylo-flutter/**", "apps/veylo-dx/src/**", "crates/**", "tools/picks-ai/**", ".github/workflows/app-runtime.yml", ".github/scripts/**"]
 permissions:
   contents: read
@@ -18,25 +19,36 @@ concurrency:
   cancel-in-progress: true
 env:
   FLUTTER_VERSION: 3.50.1
+  NDK_VERSION: 28.2.13676358
   SENTRY_CLI_VERSION: 0.51.0
   VEYLO_SENTRY_DSN: ${{ secrets.VEYLO_SENTRY_DSN }}
   # Whether the token exists; the token itself reaches only the upload steps.
   HAS_SENTRY_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN != '' }}
   SENTRY_ORG: veylo-sza
   SENTRY_PROJECT: veylo-flutter
-  RUNTIME_DEFINES: >-
-    --dart-define=SENTRY_DSN=${{ secrets.VEYLO_SENTRY_DSN }}
-    --dart-define=VEYLO_RELEASE=veylo-flutter@0.14.9
-    --dart-define=RUN_ID=${{ github.run_id }}
-    --dart-define=CLIP_BASE=http://127.0.0.1:8765
 jobs:
   clips:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      release: ${{ steps.meta.outputs.release }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" --no-install-recommends ffmpeg
+      - name: Read app release version
+        id: meta
+        run: |
+          ver=$(sed -n 's/^version:[[:space:]]*\([0-9][^+[:space:]]*\).*/\1/p' apps/veylo-flutter/pubspec.yaml | head -1)
+          [ -n "$ver" ] || { echo "::error::Could not read version from pubspec.yaml"; exit 1; }
+          echo "release=veylo-flutter@$ver" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: clips-cache
+        with:
+          path: clips
+          key: test-clips-v1-${{ hashFiles('apps/veylo-flutter/tool/make-test-clips.sh') }}
+      - if: steps.clips-cache.outputs.cache-hit != 'true'
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" --no-install-recommends ffmpeg
       - name: Generate the codec × size matrix (every clip must be produced)
+        if: steps.clips-cache.outputs.cache-hit != 'true'
         run: |
           apps/veylo-flutter/tool/make-test-clips.sh clips 5
           python3 -c "import json,sys; m=json.load(open('clips/manifest.json')); print(len(m['clips']),'clips'); sys.exit(1 if m['skipped'] else 0)"
@@ -65,6 +77,11 @@ jobs:
         working-directory: apps/veylo-flutter
     env:
       VEYLO_TEST_TARGET: ${{ matrix.target }}
+      RUNTIME_DEFINES: >-
+        --dart-define=SENTRY_DSN=${{ secrets.VEYLO_SENTRY_DSN }}
+        --dart-define=VEYLO_RELEASE=${{ needs.clips.outputs.release }}
+        --dart-define=RUN_ID=${{ github.run_id }}
+        --dart-define=CLIP_BASE=http://127.0.0.1:8765
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
@@ -78,12 +95,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "apps/veylo-flutter/rust -> target"
-          key: runtime-${{ matrix.target }}
+          shared-key: runtime-${{ matrix.device }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Linux build dependencies
         if: startsWith(matrix.target, 'linux')
         run: |
           bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" clang cmake ninja-build pkg-config libgtk-3-dev libmpv-dev libasound2-dev \
-            libavcodec60 libdav1d7 libvpx9 libde265-0 pulseaudio pulseaudio-utils \
+            libasound2-plugins libavcodec60 libdav1d7 libvpx9 libde265-0 pulseaudio pulseaudio-utils \
             libwayland-dev libwayland-bin libegl-dev xvfb libgl1-mesa-dri mesa-utils weston gdb
       - name: macOS build dependencies
         if: matrix.target == 'macos'
@@ -125,14 +143,16 @@ jobs:
           # CI's Macs have no HDR screen: pretend EDR headroom so HDR clips take the PQ/EDR layer path.
           if [[ "${{ matrix.target }}" == macos ]]; then export VEYLO_EDR=4; fi
           # Linux: keep a core dump of a native crash for the crash-report step (gdb backtrace),
-          # and provide a headless PulseAudio null sink so the Rust player's audio clock runs too.
+          # and provide a headless PulseAudio null sink inside a consistent XDG_RUNTIME_DIR so both
+          # X11 and Wayland (Weston) find the PulseAudio socket and run the audio clock reliably.
           if [[ "${{ matrix.target }}" == linux* ]]; then
             ulimit -c unlimited
             sudo sysctl -w kernel.core_pattern="$RUNNER_TEMP/core.%e.%p" >/dev/null
-            if command -v pulseaudio >/dev/null 2>&1; then
-              pulseaudio --start --exit-idle-time=-1 2>/dev/null || true
-              pactl load-module module-null-sink sink_name=veylo_null >/dev/null 2>&1 || true
-            fi
+            export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg"
+            mkdir -p -m 0700 "$XDG_RUNTIME_DIR"
+            pulseaudio -D --exit-idle-time=-1 --disallow-exit --load="module-null-sink sink_name=veylo_null"
+            pactl set-default-sink veylo_null
+            pactl info
           fi
           PY=$(command -v python3 || command -v python)
           "$PY" tool/serve-clips.py build/test-clips 8765 &
@@ -143,8 +163,7 @@ jobs:
           if [[ "${{ matrix.target }}" == linux ]]; then
             xvfb-run -a -s "-screen 0 1920x1080x24" "${drive[@]}"
           elif [[ "${{ matrix.target }}" == linux-wayland ]]; then
-            export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg" WAYLAND_DISPLAY=wayland-veylo GDK_BACKEND=wayland
-            mkdir -p -m 0700 "$XDG_RUNTIME_DIR"
+            export WAYLAND_DISPLAY=wayland-veylo GDK_BACKEND=wayland
             weston --backend=headless --renderer=gl --width=1920 --height=1080 --socket="$WAYLAND_DISPLAY" \
               --idle-time=0 > "$RUNNER_TEMP/weston.log" 2>&1 &
             for i in $(seq 1 50); do [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ] && break; sleep 0.2; done
@@ -220,6 +239,12 @@ jobs:
           - { target: android-tv, api: 36, image: android-tv, profile: tv_1080p }
     runs-on: ubuntu-24.04
     timeout-minutes: 75
+    env:
+      RUNTIME_DEFINES: >-
+        --dart-define=SENTRY_DSN=${{ secrets.VEYLO_SENTRY_DSN }}
+        --dart-define=VEYLO_RELEASE=${{ needs.clips.outputs.release }}
+        --dart-define=RUN_ID=${{ github.run_id }}
+        --dart-define=CLIP_BASE=http://127.0.0.1:8765
     defaults:
       run:
         working-directory: apps/veylo-flutter
@@ -245,7 +270,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "apps/veylo-flutter/rust -> target"
-          key: runtime-android
+          shared-key: runtime-android
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: apps/veylo-dx/picks-ai/downloads

@@ -1,0 +1,38 @@
+name: release-retry
+# Automatically re-runs a release workflow (up to 2 retries) ONLY when every non-passing job was
+# cancelled before acquiring a runner (e.g. GitHub macOS arm64 capacity exhaustion) and zero jobs
+# failed with actual build/test errors. Re-running failed jobs reuses the already-built artifacts.
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+permissions:
+  actions: write
+  contents: read
+jobs:
+  retry-on-runner-starvation:
+    if: >-
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check whether failure was runner acquisition cancellation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          REPO: ${{ github.repository }}
+        run: |
+          jobs=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100")
+          failures=$(echo "$jobs" | jq '[.jobs[] | select(.conclusion == "failure")] | length')
+          unacquired=$(echo "$jobs" | jq '[.jobs[] | select(.conclusion == "cancelled" and ((.steps // []) | length) == 0)] | length')
+          other_cancelled=$(echo "$jobs" | jq '[.jobs[] | select(.conclusion == "cancelled" and ((.steps // []) | length) > 0)] | length')
+          echo "Release run $RUN_ID attempt $ATTEMPT: failures=$failures unacquired_cancelled=$unacquired other_cancelled=$other_cancelled" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$failures" -eq 0 ] && [ "$other_cancelled" -eq 0 ] && [ "$unacquired" -gt 0 ]; then
+            echo "Retrying failed/cancelled jobs for run $RUN_ID..." | tee -a "$GITHUB_STEP_SUMMARY"
+            gh run rerun "$RUN_ID" --repo "$REPO" --failed
+          else
+            echo "Not retrying: non-starvation failure or cancellation detected." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi

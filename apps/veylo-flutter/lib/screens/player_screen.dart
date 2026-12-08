@@ -62,6 +62,9 @@ bool rustErrorNeedsFallback(
 }) {
   final error = s.error;
   if (error == null) return false;
+  // Audio output or codec limits are handled by rustAudioNeedsFallback; the engine continues
+  // video-only instead of aborting playback fatally before frame 1.
+  if (rustAudioStartError(error)) return false;
   final fatal = !s.loaded || (!firstFrame && s.decodedFrames == 0);
   if (!fatal) return false;
   return previous.error != error || previous.loaded != s.loaded;
@@ -2917,8 +2920,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _durN.dispose();
     _bufN.dispose();
     _closing = true;
-    _rustPlayer?.state.removeListener(_onRustState);
-    _rustPlayer?.wantDiagnostics = false;
+    final rust = _rustPlayer;
+    if (rust != null) {
+      rust.state.removeListener(_onRustState);
+      rust.wantDiagnostics = false;
+      if (identical(PlayerScreen.debugRust.value, rust)) {
+        PlayerScreen.debugRust.value = null;
+      }
+    }
     _statsHudFocus.dispose();
     _videoTeardown = _shutdownPlayer(_videoTeardown);
     if (_appRef?.onPlayerBack == _back) _appRef?.onPlayerBack = null;
@@ -3675,21 +3684,45 @@ class _PlayerScreenState extends State<PlayerScreen> {
         if (ctrl || alt) return KeyEventResult.ignored;
 
         final k = event.logicalKey;
-        if (app.isTv) {
-          if (k == LogicalKeyboardKey.mediaPlayPause ||
-              ((_sheet == null && _focus.hasPrimaryFocus) &&
-                  (k == LogicalKeyboardKey.select ||
-                      k == LogicalKeyboardKey.gameButtonA ||
-                      k == LogicalKeyboardKey.enter))) {
-            if (isDown) unawaited(_playOrPause());
-            return KeyEventResult.handled;
+        if (k == LogicalKeyboardKey.mediaPlay) {
+          if (isDown) {
+            unawaited(_play());
+            if (!app.isTv) _pokeChrome();
           }
-          if (k == LogicalKeyboardKey.mediaRewind ||
-              k == LogicalKeyboardKey.mediaFastForward) {
-            _seekBy(
-              k == LogicalKeyboardKey.mediaRewind ? -10 : 10,
-              showChrome: false,
-            );
+          return KeyEventResult.handled;
+        }
+        if (k == LogicalKeyboardKey.mediaPause) {
+          if (isDown) {
+            unawaited(_pause());
+            if (!app.isTv) _pokeChrome();
+          }
+          return KeyEventResult.handled;
+        }
+        if (k == LogicalKeyboardKey.mediaStop) {
+          if (isDown) _back();
+          return KeyEventResult.handled;
+        }
+        if (k == LogicalKeyboardKey.mediaPlayPause) {
+          if (isDown) {
+            unawaited(_playOrPause());
+            if (!app.isTv) _pokeChrome();
+          }
+          return KeyEventResult.handled;
+        }
+        if (k == LogicalKeyboardKey.mediaRewind ||
+            k == LogicalKeyboardKey.mediaFastForward) {
+          _seekBy(
+            k == LogicalKeyboardKey.mediaRewind ? -10 : 10,
+            showChrome: !app.isTv,
+          );
+          return KeyEventResult.handled;
+        }
+        if (app.isTv) {
+          if ((_sheet == null && _focus.hasPrimaryFocus) &&
+              (k == LogicalKeyboardKey.select ||
+                  k == LogicalKeyboardKey.gameButtonA ||
+                  k == LogicalKeyboardKey.enter)) {
+            if (isDown) unawaited(_playOrPause());
             return KeyEventResult.handled;
           }
           if (k == LogicalKeyboardKey.arrowLeft ||

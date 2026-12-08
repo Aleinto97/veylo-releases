@@ -103,6 +103,13 @@ const SEEK_FLOOR_TOLERANCE_SECS: f64 = 0.001;
 /// video at 24 fps, 1.2 s at 60 fps; tens of MiB of ordinary memory for a
 /// 4K remux and no surface/CMA memory).
 const MAX_PENDING_VIDEO_PACKETS: usize = 72;
+/// Wall time the master clock must run (unfrozen, with an audio output
+/// driving it) before it is checked for an audio stall.
+const AUDIO_CLOCK_STALL_WINDOW: Duration = Duration::from_millis(1500);
+/// Below this share of the wall time elapsed (at the playback speed) the
+/// audio-driven clock counts as stalled: the device takes no audio, or
+/// keeps reporting a latency that pins the clock (headless VMs, emulators).
+const AUDIO_CLOCK_STALL_RATIO: f64 = 0.1;
 /// Window over which [`EngineState::fps`] is measured.
 const FPS_WINDOW: Duration = Duration::from_secs(1);
 /// Mid-stream: the picture queue ran dry and the clock is this far past the
@@ -609,6 +616,9 @@ fn stopped_error() -> PlayerError {
 /// Controls a running engine. Dropping it stops and joins the worker.
 pub struct PlayerHandle {
     cmd_tx: Sender<EngineCommand>,
+    /// The worker's master clock, frozen right away on a pause so it does
+    /// not run on behind a decode iteration that is still busy.
+    clock: Arc<MasterClock>,
     state: Arc<Mutex<EngineState>>,
     diagnostics: Arc<Mutex<PlaybackDiagnostics>>,
     subtitle_bitmap: SharedBitmap,
@@ -634,7 +644,31 @@ impl PlayerHandle {
             self.stop();
             return Ok(());
         }
+        let pausing = match cmd {
+            EngineCommand::Pause | EngineCommand::StepFrame => true,
+            EngineCommand::TogglePause => !lock_state(&self.state).paused,
+            _ => false,
+        };
+        if pausing {
+            // Freeze the clock (and with it the audio device callback) on
+            // this thread: the worker may sit in a slow decode or network
+            // read before it gets to the command. Every command the worker
+            // handles re-applies its own clock state, so an early freeze
+            // is never stuck (a stale `TogglePause` that resumes just
+            // unfreezes it again).
+            self.clock.set_paused(true);
+        }
         self.cmd_tx.send(cmd).map_err(|_| stopped_error())
+    }
+
+    /// Pause or resume. A pause freezes the clock at once on the calling
+    /// thread; resuming goes through the worker (it may still be buffering).
+    pub fn set_paused(&self, paused: bool) -> Result<()> {
+        self.send(if paused {
+            EngineCommand::Pause
+        } else {
+            EngineCommand::Play
+        })
     }
 
     /// The latest published state.
@@ -925,6 +959,7 @@ fn launch_with(
 
     let handle = PlayerHandle {
         cmd_tx: built.cmd_tx,
+        clock: built.clock,
         state: shared,
         diagnostics: built.diagnostics,
         subtitle_bitmap: built.bitmap,
@@ -938,6 +973,7 @@ fn launch_with(
 struct BuiltWorker {
     worker: Worker,
     cmd_tx: Sender<EngineCommand>,
+    clock: Arc<MasterClock>,
     shared: Arc<Mutex<EngineState>>,
     diagnostics: Arc<Mutex<PlaybackDiagnostics>>,
     bitmap: SharedBitmap,
@@ -1084,6 +1120,7 @@ fn build_worker_with(
         reopen,
         reconnect: None,
         audio_decode_errors: 0,
+        clock_watch: None,
         step_pending: false,
         stepped: false,
         last_cpu_frame: None,
@@ -1095,13 +1132,17 @@ fn build_worker_with(
         trace,
     };
     if let Some(error) = opened.error {
-        worker.state.audio_error = Some(error.clone());
-        worker.state.error = Some(error);
+        // Audio-only trouble: playback goes on video-only, so it must not
+        // read as a fatal `error` (hosts fall back to another player on it).
+        log::warn!("{error}");
+        worker.state.audio_error = Some(error);
     }
     worker.prepare(&info, &config);
+    let clock = Arc::clone(&worker.clock);
     Ok(BuiltWorker {
         worker,
         cmd_tx,
+        clock,
         shared,
         diagnostics,
         bitmap,
@@ -1404,6 +1445,9 @@ struct ReadInputs {
     pending: usize,
     /// Less audio buffered than the high-water mark (or no audio output).
     audio_low: bool,
+    /// Buffering (start, seek or re-buffer) is waiting for pictures: the
+    /// queue is below what ends it.
+    waiting_for_video: bool,
 }
 
 /// Whether to read another packet from the demuxer (before end of stream).
@@ -1429,6 +1473,13 @@ fn read_decision(i: &ReadInputs) -> bool {
     }
     if i.queued == 0 && i.pending == 0 {
         // The picture needs data.
+        return true;
+    }
+    if i.waiting_for_video && i.pending < MAX_PENDING_VIDEO_PACKETS {
+        // Buffering for pictures: read on past a full audio buffer (an
+        // interleaved stream may carry seconds of audio before the next
+        // video packet, and a decoder with a deep output delay needs many
+        // packets before its first picture), up to the packet cap.
         return true;
     }
     if i.audio_low && i.pending < MAX_PENDING_VIDEO_PACKETS {
@@ -1543,6 +1594,8 @@ struct Worker {
     reconnect: Option<Reconnect>,
     /// Audio decode errors in a row.
     audio_decode_errors: u32,
+    /// Start of the current audio-clock stall check: when, and the clock.
+    clock_watch: Option<(Instant, f64)>,
     /// `StepFrame`: the next picture shown moves the clock to its time.
     step_pending: bool,
     /// Copy of the newest CPU picture handed to the host (`None` once a
@@ -1748,6 +1801,7 @@ impl Worker {
                 break;
             }
             self.update_buffering();
+            self.check_audio_clock_stall();
             let wait = self.present_due();
             self.check_ended();
             self.maybe_publish();
@@ -1874,6 +1928,11 @@ impl Worker {
             self.seek_to(target);
             self.dirty = true;
         }
+        // [`PlayerHandle::send`] may have frozen the clock ahead of a pause-like command that
+        // turned out a no-op (a `StepFrame` without video or after the end, a stale
+        // `TogglePause`): the worker's own state decides. The audio device already matches it
+        // (only `apply_clock` moves it), so only the clock is re-asserted.
+        self.clock.set_paused(self.clock_frozen());
         Flow::Continue
     }
 
@@ -1989,11 +2048,22 @@ impl Worker {
     }
 
     /// Freeze or run the clock and the audio device to match the state.
+    ///
+    /// Freezing stops the device first, so no callback consumes audio
+    /// against a frozen clock; running starts the clock first, so the
+    /// device's first callback lands on a running timeline.
     fn apply_clock(&self) {
         let frozen = self.clock_frozen();
-        self.clock.set_paused(frozen);
-        if let Some(out) = &self.audio_out {
-            out.set_paused(frozen);
+        if frozen {
+            if let Some(out) = &self.audio_out {
+                out.set_paused(true);
+            }
+            self.clock.set_paused(true);
+        } else {
+            self.clock.set_paused(false);
+            if let Some(out) = &self.audio_out {
+                out.set_paused(false);
+            }
         }
     }
 
@@ -2229,6 +2299,55 @@ impl Worker {
             self.apply_clock();
             self.dirty = true;
         }
+    }
+
+    /// Wall-clock fallback for an audio output that stopped moving the clock.
+    ///
+    /// The audio device drives the master clock. A device that takes no
+    /// audio (or keeps reporting a latency that grows with what was
+    /// written, as some headless VMs and emulators do) pins the clock, and
+    /// playback sits on its first picture with the position stuck. When
+    /// the clock runs unfrozen for [`AUDIO_CLOCK_STALL_WINDOW`] and moves
+    /// less than [`AUDIO_CLOCK_STALL_RATIO`] of the wall time, the output
+    /// is dropped: playback goes on video-only on the wall clock and
+    /// `audio_error` says why (never the fatal `error`).
+    fn check_audio_clock_stall(&mut self) {
+        let driving = self.audio_out.is_some()
+            && !self.clock_frozen()
+            && !self.clock.is_paused()
+            && self.reconnect.is_none();
+        if !driving {
+            self.clock_watch = None;
+            return;
+        }
+        let now = Instant::now();
+        let time = self.clock.current_time();
+        let Some((since, start)) = self.clock_watch else {
+            self.clock_watch = Some((now, time));
+            return;
+        };
+        let wall = now.saturating_duration_since(since);
+        if wall < AUDIO_CLOCK_STALL_WINDOW {
+            return;
+        }
+        self.clock_watch = Some((now, time));
+        let expected = wall.as_secs_f64() * self.clock.speed();
+        if time - start >= expected * AUDIO_CLOCK_STALL_RATIO {
+            return;
+        }
+        let buffered = self.audio_out.as_ref().map_or(0.0, AudioOutput::buffered_secs);
+        // Re-anchor on the wall clock where the picture is, then let the
+        // output go (dropping it joins its device thread).
+        self.audio_out = None;
+        self.clock.set_time(time);
+        self.clock_watch = None;
+        self.record_audio_error(format!(
+            "audio output stalled (clock moved {:.0} ms in {:.0} ms with {:.0} ms of audio \
+             queued); playing without sound",
+            (time - start) * 1000.0,
+            wall.as_secs_f64() * 1000.0,
+            buffered * 1000.0
+        ));
     }
 
     /// Runs a due reconnect attempt. Returns whether it did any work.
@@ -2538,14 +2657,17 @@ impl Worker {
             (Some(out), Some(_)) => out.buffered_secs() < AUDIO_HIGH_WATER_SECS,
             _ => true,
         };
+        let max_queued = self.max_video_queue();
         read_decision(&ReadInputs {
             has_video: self.video_dec.is_some(),
             paused: self.paused,
             preview_pending: self.preview_pending,
             queued: self.queue.len(),
-            max_queued: self.max_video_queue(),
+            max_queued,
             pending: self.pending_video.len(),
             audio_low,
+            waiting_for_video: self.buffering
+                && self.queue.len() < REBUFFER_VIDEO_WATERMARK_FRAMES.min(max_queued),
         })
     }
 
@@ -3082,6 +3204,18 @@ impl Worker {
                         self.deliver(frame);
                     }
                 }
+                SyncAction::Drop if self.last_delivered_pts.is_none() => {
+                    // Nothing shown since the start or seek yet: a decoder
+                    // with a deep output delay (MediaCodec `output.delay`)
+                    // or a slow first decode hands its first pictures over
+                    // late, and dropping them all would leave the screen
+                    // black while the clock runs on. Show this one.
+                    self.diag.deliver_late_ms = late_ms;
+                    if let Some(frame) = self.queue.pop_front() {
+                        self.preview_pending = false;
+                        self.deliver(frame);
+                    }
+                }
                 SyncAction::Drop => {
                     if let Some(frame) = self.queue.pop_front() {
                         log::trace!("dropped late frame at {:.3} s", frame.pts_secs());
@@ -3211,10 +3345,13 @@ impl Worker {
         self.dirty = true;
     }
 
-    /// Audio will not be heard: tell the host in `audio_error` (and `error`).
+    /// Audio will not be heard: tell the host in `audio_error` only.
+    /// Playback carries on video-only, so this is never the fatal `error`
+    /// (hosts treat an `error` before the first frame as "fall back").
     fn record_audio_error(&mut self, message: String) {
-        self.state.audio_error = Some(message.clone());
-        self.record_error(message);
+        log::warn!("{message}");
+        self.state.audio_error = Some(message);
+        self.dirty = true;
     }
 
     fn refresh_state(&mut self) {
@@ -4101,6 +4238,92 @@ mod tests {
     }
 
     #[test]
+    fn an_eager_pause_never_outlives_a_command_the_worker_ignores() {
+        let (mut b, _, _, _) = manual_worker(10.0);
+        let w = &mut b.worker;
+        while w.buffering {
+            pump(w);
+        }
+        assert!(!w.clock.is_paused());
+        // What `PlayerHandle::send` does for a `StepFrame` before the worker sees it ...
+        w.clock.set_paused(true);
+        // ... which the worker then ignores (no video to step through).
+        w.video_dec = None;
+        b.cmd_tx.send(EngineCommand::StepFrame).unwrap();
+        let w = &mut b.worker;
+        assert!(matches!(w.poll_commands(), Flow::Continue));
+        assert!(!w.paused);
+        assert!(!w.clock.is_paused(), "the worker's state wins");
+    }
+
+    #[test]
+    fn first_picture_after_a_start_or_seek_is_never_dropped_late() {
+        let (mut b, _, _, _) = manual_worker(10.0);
+        let w = &mut b.worker;
+        while w.buffering {
+            pump(w);
+        }
+        // A deep-output-delay decoder: its first pictures arrive well
+        // behind the running clock.
+        w.queue.clear();
+        w.pending_video.clear();
+        w.last_delivered_pts = None;
+        w.clock.set_time(5.0);
+        for pts in [1.0, 1.04, 1.08] {
+            w.queue.push_back(EngineFrame::Cpu(cpu_frame(pts)));
+        }
+        let dropped = w.state.dropped_frames;
+        w.present_due();
+        assert_eq!(w.last_delivered_pts, Some(1.0), "the first one is shown");
+        assert!(w.queue.is_empty());
+        assert_eq!(w.state.dropped_frames, dropped + 2, "later late ones drop");
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn a_stalled_audio_device_falls_back_to_the_wall_clock() {
+        let (mut b, _, _, _) = manual_worker(10.0);
+        let w = &mut b.worker;
+        while w.buffering {
+            pump(w);
+        }
+        // An output whose device never takes audio, pinning the clock the
+        // way a growing latency report does.
+        w.audio_out = Some(AudioOutput::without_device(48_000, 2, Arc::clone(&w.clock)));
+        w.clock.set_paused(true);
+        w.clock.set_time(2.0);
+        w.check_audio_clock_stall();
+        assert!(w.clock_watch.is_none(), "a frozen clock is not watched");
+        w.clock.set_paused(false);
+        w.check_audio_clock_stall();
+        let (since, at) = w.clock_watch.expect("watching");
+        // Pretend the window passed with the clock pinned.
+        w.clock_watch = Some((since - AUDIO_CLOCK_STALL_WINDOW, at + 0.01));
+        w.clock.set_paused(true);
+        w.clock.set_time(at + 0.02);
+        w.clock.set_paused(false);
+        w.check_audio_clock_stall();
+        assert!(w.audio_out.is_none(), "the stalled output is dropped");
+        let why = w.state.audio_error.clone().expect("audio error");
+        assert!(why.contains("stalled"), "{why}");
+        assert_eq!(w.state.error, None, "not fatal");
+        // The wall clock runs on.
+        let t = w.clock.current_time();
+        thread::sleep(Duration::from_millis(30));
+        assert!(w.clock.current_time() > t + 0.02);
+
+        // A clock that keeps pace is left alone.
+        w.audio_out = Some(AudioOutput::without_device(48_000, 2, Arc::clone(&w.clock)));
+        w.state.audio_error = None;
+        w.check_audio_clock_stall();
+        let (since, at) = w.clock_watch.expect("watching");
+        w.clock_watch = Some((since - AUDIO_CLOCK_STALL_WINDOW, at - 1.5));
+        w.check_audio_clock_stall();
+        assert!(w.audio_out.is_some());
+        assert_eq!(w.state.audio_error, None);
+    }
+
+    #[test]
     fn running_dry_mid_stream_rebuffers_with_the_clock_stopped() {
         let (mut b, _, _, _) = manual_worker(10.0);
         let w = &mut b.worker;
@@ -4289,7 +4512,7 @@ mod tests {
         w.select_audio_index(1);
         let audio_error = w.state.audio_error.clone().expect("audio error");
         assert!(audio_error.contains("cannot be decoded"), "{audio_error}");
-        assert_eq!(w.state.error.as_deref(), Some(audio_error.as_str()));
+        assert_eq!(w.state.error, None, "audio trouble is not fatal");
         assert!(w.audio_dec.is_none());
         w.refresh_state();
         assert!(
@@ -5236,6 +5459,7 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
             max_queued,
             pending,
             audio_low,
+            waiting_for_video: false,
         }
     }
 
@@ -5290,6 +5514,22 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         assert!(!read_decision(&paused(true, 0, 1)));
         assert!(!read_decision(&paused(true, 1, 0)));
         assert!(!read_decision(&paused(false, 0, 0)));
+
+        // Buffering for pictures: a full audio buffer does not stop the
+        // reads (interleaving, deep decoder output delay), up to the cap.
+        let waiting = |queued, pending| ReadInputs {
+            waiting_for_video: true,
+            ..inputs(queued, 4, pending, false)
+        };
+        assert!(read_decision(&waiting(1, 0)));
+        assert!(read_decision(&waiting(0, 3)));
+        assert!(read_decision(&waiting(1, MAX_PENDING_VIDEO_PACKETS - 1)));
+        assert!(!read_decision(&waiting(1, MAX_PENDING_VIDEO_PACKETS)));
+        // ... but never while paused (no preview), nor without video.
+        assert!(!read_decision(&ReadInputs {
+            paused: true,
+            ..waiting(0, 0)
+        }));
     }
 
     #[test]

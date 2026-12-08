@@ -972,9 +972,19 @@ class PosterCard extends StatefulWidget {
 
 class _PosterCardState extends State<PosterCard> {
   bool _hovered = false;
+  bool _focused = false;
   bool _pressed = false;
   Timer? _prefetchTimer;
   final ValueNotifier<Alignment> _glare = ValueNotifier(const Alignment(0, -1));
+
+  void _schedulePrefetch() {
+    _prefetchTimer?.cancel();
+    _prefetchTimer = Timer(const Duration(milliseconds: 150), () {
+      if (mounted && (_hovered || _focused)) {
+        prefetchTitle(context, widget.media);
+      }
+    });
+  }
 
   @override
   void dispose() {
@@ -1239,10 +1249,7 @@ class _PosterCardState extends State<PosterCard> {
         widget.onHoverChanged?.call(true);
         // A short dwell (not every card the pointer crosses), then warm the title page: data in
         // Rust's caches, hero backdrop + logo downloaded and decoded at the page's exact size.
-        _prefetchTimer?.cancel();
-        _prefetchTimer = Timer(const Duration(milliseconds: 150), () {
-          if (mounted && _hovered) prefetchTitle(context, widget.media);
-        });
+        _schedulePrefetch();
       },
       onExit: (_) {
         setState(() {
@@ -1268,7 +1275,11 @@ class _PosterCardState extends State<PosterCard> {
       child: VeyloFocus(
         autofocus: widget.autofocus,
         focusNode: widget.focusNode,
-        onHighlight: widget.onFocusChanged,
+        onHighlight: (focused) {
+          _focused = focused;
+          if (focused) _schedulePrefetch();
+          widget.onFocusChanged?.call(focused);
+        },
         onActivate: widget.onTap ?? () => app.openTitle(m),
         onPlay: () => app.autoplayMedia(m),
         radius: 12,
@@ -1362,27 +1373,32 @@ class _ShelfStripState extends State<ShelfStrip> {
       itemBuilder: (_, i) => widget.children[i],
     );
 
-    if (_canLeft || _canRight) {
-      list = ShaderMask(
-        shaderCallback: (bounds) {
-          final w = bounds.width > 0 ? bounds.width : 1.0;
-          final f = (widget.gutter / w).clamp(0.02, 0.14);
-          return LinearGradient(
-            begin: Alignment.centerLeft,
-            end: Alignment.centerRight,
-            stops: [0.0, _canLeft ? f : 0.0, _canRight ? (1.0 - f) : 1.0, 1.0],
-            colors: [
-              _canLeft ? const Color(0x00FFFFFF) : const Color(0xFFFFFFFF),
-              const Color(0xFFFFFFFF),
-              const Color(0xFFFFFFFF),
-              _canRight ? const Color(0x00FFFFFF) : const Color(0xFFFFFFFF),
-            ],
+    // Always keep the ShaderMask in the widget tree so toggling edge fades on the first post-frame
+    // _sync() never changes the element tree shape and remounts every PosterCard on the shelf.
+    list = ShaderMask(
+      shaderCallback: (bounds) {
+        if (!_canLeft && !_canRight) {
+          return const LinearGradient(
+            colors: [Color(0xFFFFFFFF), Color(0xFFFFFFFF)],
           ).createShader(bounds);
-        },
-        blendMode: BlendMode.dstIn,
-        child: list,
-      );
-    }
+        }
+        final w = bounds.width > 0 ? bounds.width : 1.0;
+        final f = (widget.gutter / w).clamp(0.02, 0.14);
+        return LinearGradient(
+          begin: Alignment.centerLeft,
+          end: Alignment.centerRight,
+          stops: [0.0, _canLeft ? f : 0.0, _canRight ? (1.0 - f) : 1.0, 1.0],
+          colors: [
+            _canLeft ? const Color(0x00FFFFFF) : const Color(0xFFFFFFFF),
+            const Color(0xFFFFFFFF),
+            const Color(0xFFFFFFFF),
+            _canRight ? const Color(0x00FFFFFF) : const Color(0xFFFFFFFF),
+          ],
+        ).createShader(bounds);
+      },
+      blendMode: BlendMode.dstIn,
+      child: list,
+    );
 
     return RepaintBoundary(
       child: MouseRegion(

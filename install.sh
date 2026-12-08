@@ -26,6 +26,10 @@ arch=$(uname -m)
 case "$os" in
     Darwin)
         [ "$arch" = arm64 ] || fail "Veylo for macOS needs a Mac with Apple silicon (M1 or later)."
+        mac_major=$(sw_vers -productVersion 2>/dev/null | cut -d. -f1 || echo 0)
+        if [ -n "$mac_major" ] && [ "$mac_major" -gt 0 ] 2>/dev/null && [ "$mac_major" -lt 15 ] 2>/dev/null; then
+            fail "Veylo for macOS requires macOS 15 (Sequoia) or later (found macOS $(sw_vers -productVersion))."
+        fi
         asset=veylo-macos-arm64.zip
         os_label=macOS
         ;;
@@ -50,7 +54,18 @@ if [ -n "$local_archive" ]; then
     cp "$local_archive" "$work/$asset"
 else
     echo "Downloading Veylo..."
-    base="https://github.com/$repo/releases/latest/download"
+    # Resolve the latest release tag once so both the archive and SHA256SUMS.txt come from the
+    # exact same release even if a new version publishes mid-download.
+    latest_url=$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest" 2>/dev/null || true)
+    case "$latest_url" in
+        */releases/tag/*)
+            tag=${latest_url##*/releases/tag/}
+            base="https://github.com/$repo/releases/download/$tag"
+            ;;
+        *)
+            base="https://github.com/$repo/releases/latest/download"
+            ;;
+    esac
     curl -fL --progress-bar -o "$work/$asset" "$base/$asset" \
         || fail "The latest Veylo release has no $os_label download yet."
     curl -fsSL -o "$work/SHA256SUMS.txt" "$base/SHA256SUMS.txt" \
@@ -87,6 +102,23 @@ else
     [ -x "$work/unpacked/veylo/veylo" ] && [ -f "$work/unpacked/veylo/.veylo-bundle" ] \
         || fail "The download isn't a Veylo Linux bundle."
 
+    if command -v ldd >/dev/null 2>&1; then
+        # Verify system shared libraries BEFORE touching an existing installation so a missing
+        # dependency never leaves the user without their working copy.
+        staged="$work/unpacked/veylo"
+        missing=$(for f in "$staged/veylo" "$staged"/lib/*.so*; do [ -f "$f" ] && ldd "$f" 2>/dev/null; done \
+            | awk '/=> not found/{print $1}' | sort -u | while read -r lib; do [ -e "$staged/lib/$lib" ] || echo "$lib"; done)
+        if [ -n "$missing" ]; then
+            echo "Missing runtime system libraries for Veylo:" >&2
+            printf '  %s\n' "$missing" >&2
+            echo "Install the required system libraries first:" >&2
+            echo "  Arch / Omarchy: sudo pacman -S mpv gtk3 alsa-lib" >&2
+            echo "  Debian / Ubuntu: sudo apt install libmpv2 libgtk-3-0 libasound2t64" >&2
+            echo "  Fedora:          sudo dnf install mpv-libs gtk3 alsa-lib" >&2
+            exit 1
+        fi
+    fi
+
     dest=${VEYLO_INSTALL_DIR:-$HOME/.local/lib/veylo}
     bin_dir=${VEYLO_BIN_DIR:-$HOME/.local/bin}
     data_home=${XDG_DATA_HOME:-$HOME/.local/share}
@@ -111,22 +143,6 @@ else
         fail "Failed to install Veylo into $dest."
     fi
     rm -rf "$backup"
-
-    if command -v ldd >/dev/null 2>&1; then
-        # The app and the libraries it ships (the player's needs the system's libmpv); a library the
-        # bundle itself carries in lib/ isn't missing even when ldd can't see it from another one.
-        missing=$(for f in "$dest/veylo" "$dest"/lib/*.so*; do [ -f "$f" ] && ldd "$f" 2>/dev/null; done \
-            | awk '/=> not found/{print $1}' | sort -u | while read -r lib; do [ -e "$dest/lib/$lib" ] || echo "$lib"; done)
-        if [ -n "$missing" ]; then
-            echo "Missing runtime system libraries for Veylo:" >&2
-            printf '  %s\n' "$missing" >&2
-            echo "Install the required system libraries first:" >&2
-            echo "  Arch / Omarchy: sudo pacman -S mpv gtk3 alsa-lib" >&2
-            echo "  Debian / Ubuntu: sudo apt install libmpv2 libgtk-3-0 libasound2t64" >&2
-            echo "  Fedora:          sudo dnf install mpv-libs gtk3 alsa-lib" >&2
-            exit 1
-        fi
-    fi
 
     ln -sfn "$dest/veylo" "$bin_dir/veylo"
     [ -f "$dest/icons/veylo.png" ] && cp "$dest/icons/veylo.png" "$data_home/icons/hicolor/512x512/apps/veylo.png"
