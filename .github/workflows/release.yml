@@ -145,6 +145,22 @@ jobs:
             ~/.gradle/wrapper
           key: gradle-flutter-${{ env.FLUTTER_VERSION }}-${{ hashFiles('apps/veylo-flutter/android/**/*.kts', 'apps/veylo-flutter/pubspec.lock') }}
           restore-keys: gradle-flutter-${{ env.FLUTTER_VERSION }}-
+      - name: Prefer Google Maven Central mirror in Gradle
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/maven-mirror.gradle" <<'EOF'
+          def gcsMirror = URI.create("https://maven-central.storage-download.googleapis.com/maven2/")
+          gradle.beforeSettings { settings ->
+              settings.pluginManagement.repositories {
+                  maven { url = gcsMirror }
+                  google()
+                  gradlePluginPortal()
+              }
+              settings.dependencyResolutionManagement.repositories {
+                  maven { url = gcsMirror }
+              }
+          }
+          EOF
       - name: Tools
         run: |
           bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" libarchive-tools

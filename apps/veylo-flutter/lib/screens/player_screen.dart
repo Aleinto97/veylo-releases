@@ -1984,6 +1984,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _decodeHealth.reset();
     _checkingDecode = false;
     _decodeVerdict = false;
+    _decodeCheckedAt = 0;
     _decodeFps = null;
     _openedAt = _sourceClock.elapsedMilliseconds;
     _reportedFrameRate = false;

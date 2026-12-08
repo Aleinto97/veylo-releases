@@ -810,10 +810,13 @@ Future<Map<String, Object?>> _slowDecodeSwitch(
     var advanced = Duration.zero;
     bool switched() =>
         PlayerScreen.debugFailovers.contains('too slow to decode');
-    // Two 8 s windows with readings every 4 s rule within ~20 s; leave room on slow emulators,
-    // but stop before the heavy file ends.
-    final watch = Duration(seconds: (seconds * 0.75).round());
-    while (clock.elapsed < watch && !switched()) {
+    // Two 8 s windows with readings every 4 s rule within ~20 s once frames
+    // flow; on a software-decoded VM the heavy clip's startup or engine
+    // handover can eat 15+ s before DecodeHealth starts its first window, so
+    // keep watching until either the film nears its end or a wall cap hits.
+    final maxFilm = Duration(seconds: (seconds * 0.85).round());
+    final maxWall = Duration(seconds: seconds + 20);
+    while (clock.elapsed < maxWall && advanced < maxFilm && !switched()) {
       await _settle(t, const Duration(seconds: 1));
       if (switched()) break;
       advanced = currentPos() - start;
@@ -920,12 +923,22 @@ Future<Map<String, Object?>> _rustSeekAndPause(
       );
     }
     await rust.play();
-    await _settle(t, const Duration(milliseconds: 1500));
-    await rust.refresh();
-    final resumedDelta = rust.state.value.position - pausedAt;
+    // Wait up to 4 s for position to advance at least 500 ms past pausedAt.
+    // On a loaded CI VM the audio reopen + first post-resume poll can consume
+    // most of a fixed 1.5 s window (we saw 484 ms on Linux Xvfb).
+    final resumeDeadline = DateTime.now().add(const Duration(seconds: 4));
+    var resumedDelta = Duration.zero;
+    while (DateTime.now().isBefore(resumeDeadline)) {
+      await _settle(t, const Duration(milliseconds: 300));
+      await rust.refresh();
+      resumedDelta = rust.state.value.position - pausedAt;
+      if (resumedDelta >= const Duration(milliseconds: 500)) break;
+    }
     if (resumedDelta < const Duration(milliseconds: 500)) {
+      final s = rust.state.value;
       throw StateError(
-        'rust did not resume (advanced ${resumedDelta.inMilliseconds} ms)',
+        'rust did not resume (advanced ${resumedDelta.inMilliseconds} ms; '
+        'pos=${s.position.inMilliseconds}ms paused=${s.paused} ended=${s.ended} dec=${s.decodedFrames})',
       );
     }
     await rust.seekTo(const Duration(seconds: 15));
