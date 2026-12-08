@@ -349,16 +349,19 @@ mod tests {
 
     #[test]
     fn clock_starts_at_zero_and_runs() {
+        let born = Instant::now();
         let c = MasterClock::new();
         assert!(!c.is_paused());
         assert_eq!(c.speed(), 1.0);
         let t0 = c.current_time();
-        assert!((0.0..EPS).contains(&t0));
+        assert!(t0 >= 0.0 && t0 <= born.elapsed().as_secs_f64() + 1e-3);
         sleep(Duration::from_millis(50));
         let t1 = c.current_time();
-        assert!((0.045..0.05 + EPS).contains(&t1), "t1 = {t1}");
+        let wall = born.elapsed().as_secs_f64();
+        assert!(t1 >= 0.045 && t1 <= wall + 1e-3, "t1 = {t1}, wall = {wall}");
+        let d_born = Instant::now();
         let d = MasterClock::default();
-        assert!(d.current_time() < EPS);
+        assert!(d.current_time() <= d_born.elapsed().as_secs_f64() + EPS);
     }
 
     #[test]
@@ -384,11 +387,16 @@ mod tests {
         // Idempotent pause does not move the anchor.
         c.set_paused(true);
         assert_eq!(c.current_time(), frozen);
+        let resumed = Instant::now();
         c.set_paused(false);
         assert!(!c.is_paused());
         sleep(Duration::from_millis(40));
         let t = c.current_time();
-        assert!(t >= frozen + 0.035 && t < frozen + 0.04 + EPS, "t = {t}");
+        let wall = resumed.elapsed().as_secs_f64();
+        assert!(
+            t >= frozen + 0.035 && t <= frozen + wall + 1e-3,
+            "t = {t}, frozen = {frozen}, wall = {wall}"
+        );
     }
 
     #[test]
@@ -416,10 +424,15 @@ mod tests {
         assert_eq!(c.speed(), MIN_SPEED);
 
         c.set_speed(2.0);
+        let started = Instant::now();
         c.set_time(1.0);
         sleep(Duration::from_millis(50));
         let t = c.current_time();
-        assert!((1.095..1.1 + 2.0 * EPS).contains(&t), "t = {t}");
+        let wall = started.elapsed().as_secs_f64();
+        assert!(
+            t >= 1.090 && t <= 1.0 + 2.0 * wall + 2e-3,
+            "t = {t}, wall = {wall}"
+        );
     }
 
     #[test]

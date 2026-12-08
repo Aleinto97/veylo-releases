@@ -1423,8 +1423,17 @@ class RustPlayerController {
   bool _polling = false;
   bool _active = false;
   bool _attached = false;
+  bool _opening = false;
   bool _disposed = false;
   int _generation = 0;
+
+  /// Monotonic owner token across all bridge-backed controllers so a stale open from a
+  /// previous screen never closes or detaches a newer screen's session/surface.
+  static int _globalOwnerSeq = 0;
+  int _ownerToken = 0;
+
+  bool get _isBridge => _backend is _BridgeBackend;
+  bool _ownsGlobal(int token) => !_isBridge || _globalOwnerSeq == token;
 
   /// A source is playing through the native engine.
   bool get active => _active;
@@ -1461,68 +1470,79 @@ class RustPlayerController {
     int diskCacheBytes = 0,
     int parallelConnections = 1,
   }) async {
-    if (_active || _attached) await close();
+    if (_active || _attached || _opening) await close();
     final generation = ++_generation;
-    bool stale() => _disposed || generation != _generation;
+    final owner = _isBridge ? ++_globalOwnerSeq : 0;
+    _ownerToken = owner;
+    _opening = true;
+    bool stale() => _disposed || generation != _generation || !_ownsGlobal(owner);
 
-    // The runner's presenter: an address on Linux, macOS and Windows, `0` on Android (its
-    // runner reaches the engine over JNI). Only null means there is none.
-    final hooks = _backend.renderHooksPtr();
-    if (hooks == null) {
-      return (active: false, fallbackReason: 'render hooks unavailable');
-    }
-    final NativeAttach attach;
     try {
-      attach = await _backend.attach(hooks, hdrOutput: hdrOutput);
-    } catch (_) {
-      return (active: false, fallbackReason: 'attach failed');
-    }
-    if (!attach.ok) {
-      return (
-        active: false,
-        fallbackReason: redactReason(attach.error ?? 'no Wayland subsurface'),
-      );
-    }
-    _attached = true;
-    if (stale()) {
-      await _detach();
-      return (active: false, fallbackReason: 'closed');
-    }
+      // The runner's presenter: an address on Linux, macOS and Windows, `0` on Android (its
+      // runner reaches the engine over JNI). Only null means there is none.
+      final hooks = _backend.renderHooksPtr();
+      if (hooks == null) {
+        return (active: false, fallbackReason: 'render hooks unavailable');
+      }
+      final NativeAttach attach;
+      try {
+        attach = await _backend.attach(hooks, hdrOutput: hdrOutput);
+      } catch (_) {
+        return (active: false, fallbackReason: 'attach failed');
+      }
+      if (!attach.ok) {
+        return (
+          active: false,
+          fallbackReason: redactReason(attach.error ?? 'no Wayland subsurface'),
+        );
+      }
+      _attached = true;
+      if (stale()) {
+        if (_ownsGlobal(owner)) await _detach();
+        _attached = false;
+        return (active: false, fallbackReason: 'closed');
+      }
 
-    Map<String, dynamic> resp;
-    try {
-      resp = await _backend.open(
-        url: url,
-        headers: headers,
-        startSecs: startSecs.isFinite && startSecs > 0 ? startSecs : 0,
-        externalSub: externalSub,
-        audioUrl: audioUrl == null || audioUrl.isEmpty ? null : audioUrl,
-        preferHwdec: preferHwdec,
-        preferDmaBuf: preferDmaBuf,
-        diskCacheBytes: diskCacheBytes < 0 ? 0 : diskCacheBytes,
-        parallelConnections: parallelConnections < 1 ? 1 : parallelConnections,
-      );
-    } catch (e) {
-      resp = {'opened': false, 'reason': 'open failed: $e'};
-    }
-    if (resp['opened'] != true || stale()) {
-      if (resp['opened'] == true) await _closeEngine();
-      await _detach();
-      return (
-        active: false,
-        fallbackReason: stale()
-            ? 'closed'
-            : redactReason(resp['reason'] ?? 'not opened'),
-      );
-    }
+      Map<String, dynamic> resp;
+      try {
+        resp = await _backend.open(
+          url: url,
+          headers: headers,
+          startSecs: startSecs.isFinite && startSecs > 0 ? startSecs : 0,
+          externalSub: externalSub,
+          audioUrl: audioUrl == null || audioUrl.isEmpty ? null : audioUrl,
+          preferHwdec: preferHwdec,
+          preferDmaBuf: preferDmaBuf,
+          diskCacheBytes: diskCacheBytes < 0 ? 0 : diskCacheBytes,
+          parallelConnections: parallelConnections < 1 ? 1 : parallelConnections,
+        );
+      } catch (e) {
+        resp = {'opened': false, 'reason': 'open failed: $e'};
+      }
+      if (resp['opened'] != true || stale()) {
+        if (_ownsGlobal(owner)) {
+          if (resp['opened'] == true) await _closeEngine();
+          await _detach();
+        }
+        _attached = false;
+        return (
+          active: false,
+          fallbackReason: stale()
+              ? 'closed'
+              : redactReason(resp['reason'] ?? 'not opened'),
+        );
+      }
 
-    _active = true;
-    _resetDiagnostics();
-    _setState(RustPlayerState.fromResponse(resp) ?? RustPlayerState.empty);
-    _syncBitmap(state.value.subtitleBitmapId);
-    _poll = Timer.periodic(pollInterval, (_) => unawaited(refresh()));
-    unawaited(refresh());
-    return (active: true, fallbackReason: null);
+      _active = true;
+      _resetDiagnostics();
+      _setState(RustPlayerState.fromResponse(resp) ?? RustPlayerState.empty);
+      _syncBitmap(state.value.subtitleBitmapId);
+      _poll = Timer.periodic(pollInterval, (_) => unawaited(refresh()));
+      unawaited(refresh());
+      return (active: true, fallbackReason: null);
+    } finally {
+      if (generation == _generation) _opening = false;
+    }
   }
 
   /// Reads the engine's state now (the timer does this every [pollInterval]).
@@ -1743,16 +1763,23 @@ class RustPlayerController {
     } catch (_) {}
   }
 
-  /// Stops polling, closes the engine and releases the Wayland video.
+  /// Stops polling, closes the engine and releases the native video surface.
   Future<void> close() async {
     _generation++;
     _poll?.cancel();
     _poll = null;
     final wasActive = _active;
     final wasAttached = _attached;
+    final wasOpening = _opening;
+    final owns = _ownsGlobal(_ownerToken);
     _active = false;
-    if (wasActive) await _closeEngine();
-    if (wasAttached) await _detach();
+    _opening = false;
+    if (owns) {
+      if (wasActive || (wasOpening && _isBridge)) await _closeEngine();
+      if (wasAttached) await _detach();
+    } else {
+      _attached = false;
+    }
     _fetchedBitmapId = 0;
     if (!_disposed) {
       _setState(RustPlayerState.empty);

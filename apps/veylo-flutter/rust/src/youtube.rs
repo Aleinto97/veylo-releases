@@ -11,10 +11,7 @@
 use anyhow::{anyhow, ensure, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Mutex, OnceLock,
-};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -30,7 +27,6 @@ const ANDROID_VER: &str = "21.26.364";
 static VISITOR_CACHE: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
 static HLS_STORE: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
 static HLS_PORT: OnceLock<u16> = OnceLock::new();
-static HLS_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn hls_store() -> &'static Mutex<HashMap<String, (String, Instant)>> {
     HLS_STORE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -47,7 +43,10 @@ async fn ensure_hls_server() -> Result<u16> {
     }
     tokio::spawn(async move {
         loop {
-            let Ok((mut sock, _)) = listener.accept().await else { continue };
+            let Ok((mut sock, _)) = listener.accept().await else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            };
             tokio::spawn(async move {
                 let mut buf = [0u8; 2048];
                 let Ok(n) = sock.read(&mut buf).await else { return };
@@ -84,7 +83,9 @@ async fn ensure_hls_server() -> Result<u16> {
 
 async fn register_trimmed_hls(m3u8: String) -> Result<String> {
     let port = ensure_hls_server().await?;
-    let token = format!("t{}", HLS_SEQ.fetch_add(1, Ordering::Relaxed));
+    let mut raw = [0u8; 16];
+    getrandom::fill(&mut raw).map_err(|e| anyhow!("random token failed: {e}"))?;
+    let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
     if let Ok(mut map) = hls_store().lock() {
         map.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(3600));
         map.insert(token.clone(), (m3u8, Instant::now()));
@@ -186,7 +187,7 @@ struct TrimmedHls {
 fn trim_hls_master(m3u8: &str) -> Option<TrimmedHls> {
     let lines: Vec<&str> = m3u8.lines().collect();
     let mut audio_lines: Vec<&str> = Vec::new();
-    type HlsCandidate<'a> = ((u64, u8, u64), &'a str, &'a str, u64, Option<&'static str>);
+    type HlsCandidate<'a> = ((bool, u64, u8, u64), &'a str, &'a str, u64, Option<&'static str>);
     let mut best: Option<HlsCandidate<'_>> = None;
 
     for (i, &line) in lines.iter().enumerate() {
@@ -228,7 +229,7 @@ fn trim_hls_master(m3u8: &str) -> Option<TrimmedHls> {
             } else {
                 None
             };
-            let score = (h, codec_rank, bw);
+            let score = (codec_rank >= 3, h, codec_rank, bw);
             if best.is_none_or(|b| score > b.0) {
                 best = Some((score, line, uri, h, hdr));
             }
@@ -262,6 +263,26 @@ fn trim_hls_master(m3u8: &str) -> Option<TrimmedHls> {
     })
 }
 
+fn replace_query_param(raw: &str, key: &str, value: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(raw) else {
+        return format!("{raw}&{key}={value}");
+    };
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| k != key)
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    {
+        let mut q = parsed.query_pairs_mut();
+        q.clear();
+        for (k, v) in pairs {
+            q.append_pair(&k, &v);
+        }
+        q.append_pair(key, value);
+    }
+    parsed.into()
+}
+
 fn extract_captions(body: &Value) -> Vec<Value> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -283,15 +304,13 @@ fn extract_captions(body: &Value) -> Vec<Value> {
         if label.is_empty() || !seen.insert(format!("{lang_code}:{label}")) {
             continue;
         }
-        let vtt_url = if base.contains("fmt=") {
-            base.to_owned()
-        } else {
-            format!("{base}&fmt=vtt")
-        };
+        let vtt_url = replace_query_param(base, "fmt", "vtt");
         let is_asr = t["kind"].as_str() == Some("asr");
         out.push(json!({
             "language": label,
+            "lang_code": lang_code,
             "release": if is_asr { "YouTube (auto)" } else { "YouTube" },
+            "auto": is_asr,
             "url": vtt_url,
         }));
     }
@@ -478,10 +497,9 @@ pub async fn resolve(id_or_url: &str) -> Result<Value> {
         .timeout(Duration::from_secs(12))
         .build()?;
 
-    let vd = visitor_data(&client).await;
     let (vision_res, android_res) = tokio::join!(
         async {
-            match vd.as_deref() {
+            match visitor_data(&client).await.as_deref() {
                 Some(v) => fetch_visionos(&client, &id, v).await,
                 None => Err(anyhow!("No YouTube visitorData")),
             }

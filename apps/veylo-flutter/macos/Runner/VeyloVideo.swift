@@ -1031,16 +1031,15 @@ final class VeyloVideo: NSObject {
     let renderer = rust != nil ? "Rust" : "mpv"
     Task { @MainActor in
       let stopped = await teardown.value
-      // Several detach callers can await the same teardown. Clear state only once.
+      // Several detach callers can await the same teardown. Always clear state so a failed
+      // stop never leaves `isAttached` stuck true for the rest of the session.
       if self.teardown == teardown {
         self.teardown = nil
-        if stopped {
-          player = nil
-          rust = nil
-          layer?.contents = nil
-          resetRect()
-          layer?.setNeedsDisplay()
-        }
+        player = nil
+        rust = nil
+        layer?.contents = nil
+        resetRect()
+        layer?.setNeedsDisplay()
       }
       if stopped {
         result(nil)

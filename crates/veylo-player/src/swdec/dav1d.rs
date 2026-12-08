@@ -442,6 +442,9 @@ mod layout_tests {
         assert_eq!(offset_of!(Dav1dSequenceHeaderPrefix, mtrx), 24);
         assert_eq!(offset_of!(Dav1dSequenceHeaderPrefix, hbd), 32);
         assert_eq!(offset_of!(Dav1dSequenceHeaderPrefix, color_range), 33);
+        #[cfg(any(target_os = "linux", target_os = "android", windows))]
         assert_eq!(DAV1D_EAGAIN, -11);
+        #[cfg(target_vendor = "apple")]
+        assert_eq!(DAV1D_EAGAIN, -35);
     }
 }

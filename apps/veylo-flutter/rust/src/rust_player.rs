@@ -255,12 +255,19 @@ mod imp {
 
     /// The playing engine and what belongs to it.
     struct ActiveSession {
+        id: u64,
         handle: PlayerHandle,
         /// Moves frames from the engine into [`PENDING`]; ends once the engine is gone.
         pump: Option<JoinHandle<()>>,
         /// Subtitles fetched over HTTP into temporary files, removed on close.
         temp_files: Vec<PathBuf>,
     }
+
+    /// Monotonic session id assigned on every successful open.
+    static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+    /// Bumped without taking `LIFECYCLE` on every open/unconditional close so a slow `open_session`
+    /// that finishes after a newer open or Back press shuts itself down instead of taking over.
+    static OPEN_EPOCH: AtomicU64 = AtomicU64::new(0);
 
     /// The open session (one at a time).
     static SESSION: Mutex<Option<ActiveSession>> = Mutex::new(None);
@@ -1619,7 +1626,7 @@ mod imp {
     /// Ends `session`: stops and joins the engine, then the frame pump (which ends with the
     /// engine's frame channel), and forgets every picture so nothing stale is drawn.
     fn shut_down(session: ActiveSession) {
-        let ActiveSession { handle, pump, temp_files } = session;
+        let ActiveSession { handle, pump, temp_files, .. } = session;
         handle.join();
         if let Some(pump) = pump { let _ = pump.join(); }
         clear_frames();
@@ -1637,9 +1644,20 @@ mod imp {
         PICTURE_STILL.store(true, Ordering::Release);
     }
 
-    fn close_active() -> bool {
+    fn close_active(expected_session: Option<u64>) -> bool {
+        if expected_session.is_none() {
+            OPEN_EPOCH.fetch_add(1, Ordering::AcqRel);
+        }
         let _life = lock(&LIFECYCLE);
-        let old = lock(&SESSION).take();
+        let old = {
+            let mut guard = lock(&SESSION);
+            if let Some(want) = expected_session {
+                if guard.as_ref().is_none_or(|s| s.id != want) {
+                    return false;
+                }
+            }
+            guard.take()
+        };
         let had = old.is_some();
         if let Some(old) = old { shut_down(old); }
         clear_frames();
@@ -1668,8 +1686,12 @@ mod imp {
     fn redact(msg: &str) -> String { crate::backend::redact_diagnostic(msg) }
 
     /// Starts `config` as the active session, closing any previous one first.
-    fn open_session(config: EngineConfig, temp_files: Vec<PathBuf>) -> Value {
+    fn open_session(config: EngineConfig, temp_files: Vec<PathBuf>, epoch: u64) -> Value {
         let _life = lock(&LIFECYCLE);
+        if OPEN_EPOCH.load(Ordering::Acquire) != epoch {
+            for file in temp_files { let _ = std::fs::remove_file(file); }
+            return json!({ "opened": false, "fallback": false, "reason": "closed" });
+        }
         // Taken first so SESSION is not held while the old engine is joined (render_gl asks it).
         let old = lock(&SESSION).take();
         if let Some(old) = old { shut_down(old); }
@@ -1689,6 +1711,12 @@ mod imp {
                 });
             }
         };
+        if OPEN_EPOCH.load(Ordering::Acquire) != epoch {
+            handle.join();
+            for file in temp_files { let _ = std::fs::remove_file(file); }
+            clear_frames();
+            return json!({ "opened": false, "fallback": false, "reason": "closed" });
+        }
         // `_state_rx` is dropped: the engine keeps a drain receiver of its own, and Dart reads
         // `handle.state()` snapshots.
         let pump = std::thread::Builder::new()
@@ -1715,11 +1743,12 @@ mod imp {
                 return json!({ "opened": false, "fallback": true, "kind": "io", "reason": redact(&e.to_string()) });
             }
         };
+        let id = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
         let st = handle.state();
         note_state(&st, None);
         let state = state_to_json(&st);
-        *lock(&SESSION) = Some(ActiveSession { handle, pump: Some(pump), temp_files });
-        json!({ "opened": true, "fallback": false, "state": state })
+        *lock(&SESSION) = Some(ActiveSession { id, handle, pump: Some(pump), temp_files });
+        json!({ "opened": true, "fallback": false, "session": id, "state": state })
     }
 
     // ------------------------------------------------------------------ JSON
@@ -2042,8 +2071,7 @@ mod imp {
         }
     }
 
-    /// The name of a `VeyloSurfaceInfo::path` code (an unknown code counts as Wayland, as
-    /// before the other paths existed).
+    /// The name of a `VeyloSurfaceInfo::path` code.
     fn surface_path_name(path: u8) -> &'static str {
         match path {
             super::SURFACE_PATH_X11_TEXTURE => "x11_texture",
@@ -2052,7 +2080,7 @@ mod imp {
             super::SURFACE_PATH_ANDROID_SURFACE => "android_surface",
             super::SURFACE_PATH_WINDOWS_TEXTURE => "windows_texture",
             super::SURFACE_PATH_WAYLAND => "wayland",
-            _ => "wayland",
+            _ => "unknown",
         }
     }
 
@@ -2533,6 +2561,7 @@ mod imp {
                 // The app's own cache home for the stream's disk cache (`<root>/veylo/stream-cache`);
                 // None: the platform default.
                 config.cache_dir = veylo_player::io::cache_root();
+                let epoch = OPEN_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
                 let mut temp_files = Vec::new();
                 let mut subtitle_error = None;
                 if let Some(sub) = req["external_sub"].as_str().filter(|s| !s.trim().is_empty()) {
@@ -2545,20 +2574,24 @@ mod imp {
                         Err(e) => subtitle_error = Some(redact(&format!("{e:#}"))),
                     }
                 }
-                let mut out = blocking(move || open_session(config, temp_files)).await?;
+                let mut out = blocking(move || open_session(config, temp_files, epoch)).await?;
                 if let Some(e) = subtitle_error { out["subtitle_error"] = e.into(); }
                 Ok(out)
             }
             "rust_player_state" => {
                 let want_diag = req.get("diag").and_then(Value::as_bool).unwrap_or(false);
-                let snapshot = lock(&SESSION).as_ref().map(|s| (s.handle.state(), s.handle.diagnostics()));
+                let want_session = req.get("session").and_then(Value::as_u64);
+                let snapshot = lock(&SESSION).as_ref().and_then(|s| {
+                    if want_session.is_some_and(|w| w != s.id) { return None; }
+                    Some((s.id, s.handle.state(), s.handle.diagnostics()))
+                });
                 Ok(match snapshot {
-                    Some((st, engine)) => {
+                    Some((id, st, engine)) => {
                         note_state(&st, Some(&engine));
                         let mut state = state_to_json(&st);
                         // Only when asked: ordinary polls stay small.
                         if want_diag { state["diag"] = diag_json(&DiagInputs::current(engine, &st)); }
-                        json!({ "active": true, "state": state })
+                        json!({ "active": true, "session": id, "state": state })
                     }
                     None => json!({ "active": false, "state": Value::Null }),
                 })
@@ -2609,7 +2642,8 @@ mod imp {
                 Ok(json!({ "ok": true, "state": state_to_json(&st) }))
             }
             "rust_player_close" => {
-                let had = blocking(close_active).await?;
+                let want_session = req.get("session").and_then(Value::as_u64);
+                let had = blocking(move || close_active(want_session)).await?;
                 Ok(json!({ "closed": true, "was_active": had }))
             }
             "rust_player_subtitle_bitmap" => {

@@ -83,6 +83,7 @@ jobs:
         if: startsWith(matrix.target, 'linux')
         run: |
           bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" clang cmake ninja-build pkg-config libgtk-3-dev libmpv-dev libasound2-dev \
+            libavcodec60 libdav1d7 libvpx9 libde265-0 pulseaudio pulseaudio-utils \
             libwayland-dev libwayland-bin libegl-dev xvfb libgl1-mesa-dri mesa-utils weston gdb
       - name: macOS build dependencies
         if: matrix.target == 'macos'
@@ -123,10 +124,15 @@ jobs:
           fi
           # CI's Macs have no HDR screen: pretend EDR headroom so HDR clips take the PQ/EDR layer path.
           if [[ "${{ matrix.target }}" == macos ]]; then export VEYLO_EDR=4; fi
-          # Linux: keep a core dump of a native crash for the crash-report step (gdb backtrace).
+          # Linux: keep a core dump of a native crash for the crash-report step (gdb backtrace),
+          # and provide a headless PulseAudio null sink so the Rust player's audio clock runs too.
           if [[ "${{ matrix.target }}" == linux* ]]; then
             ulimit -c unlimited
             sudo sysctl -w kernel.core_pattern="$RUNNER_TEMP/core.%e.%p" >/dev/null
+            if command -v pulseaudio >/dev/null 2>&1; then
+              pulseaudio --start --exit-idle-time=-1 2>/dev/null || true
+              pactl load-module module-null-sink sink_name=veylo_null >/dev/null 2>&1 || true
+            fi
           fi
           PY=$(command -v python3 || command -v python)
           "$PY" tool/serve-clips.py build/test-clips 8765 &
@@ -384,12 +390,12 @@ jobs:
               r = json.load(open(f)); rows = r["results"]
               bad = [x for x in rows if not x.get("ok")]
               print(f"### {r['target']}: {len(rows)-len(bad)}/{len(rows)} passed\n")
-              print("| step | ok | ms | codec | size | hwdec | ttff | dropped | picture | error |\n|---|---|---|---|---|---|---|---|---|---|")
+              print("| step | ok | engine | ms | codec | size | hwdec | ttff | dropped | presented | picture | error |\n|---|---|---|---|---|---|---|---|---|---|---|---|")
               for x in rows:
                   drops = max(x.get("dropped_vo", 0) or 0, 0) + max(x.get("dropped_dec", 0) or 0, 0)
-                  print(f"| {x['step']} | {'✅' if x.get('ok') else '❌'} | {x.get('ms','')} | {x.get('video_codec','')} | "
+                  print(f"| {x['step']} | {'✅' if x.get('ok') else '❌'} | {x.get('engine','')} | {x.get('ms','')} | {x.get('video_codec','')} | "
                         f"{x.get('resolution','')} | {x.get('hwdec','')} | {x.get('ttff_ms','')} | {drops if 'ttff_ms' in x else ''} | "
-                        f"{x.get('active_path','')} {x.get('picture_label','')} | {(x.get('error') or '')[:120]} |")
+                        f"{x.get('frames_presented','')} | {x.get('active_path','')} {x.get('picture_label','')} | {(x.get('error') or '')[:120]} |")
               print()
           PY
       - name: Upload screenshots to Sentry Snapshots (visual diff per OS)

@@ -28,6 +28,7 @@ import 'package:veylo_flutter/bridge/veylo_bridge.dart';
 import 'package:veylo_flutter/main.dart';
 import 'package:veylo_flutter/platform/app_channel.dart';
 import 'package:veylo_flutter/player/mpv_profile.dart';
+import 'package:veylo_flutter/player/native_video.dart';
 import 'package:veylo_flutter/screens/home_screen.dart';
 import 'package:veylo_flutter/screens/player_screen.dart';
 import 'package:veylo_flutter/screens/picks_screen.dart';
@@ -368,7 +369,8 @@ Future<String> _prop(Player p, String name) async {
   }
 }
 
-/// Plays one session through the real PlayerScreen and measures it.
+/// Plays one session through the real PlayerScreen (native Rust player or libmpv fallback)
+/// and measures it.
 Future<Map<String, Object?>> _play(
   WidgetTester t,
   AppState app,
@@ -378,6 +380,7 @@ Future<Map<String, Object?>> _play(
   int? expectW,
   int? expectH,
   bool reportPicture = false,
+  bool expectUnsupported = false,
   Duration openTimeout = const Duration(seconds: 30),
 }) async {
   final sw = Stopwatch()..start();
@@ -386,14 +389,166 @@ Future<Map<String, Object?>> _play(
   final mpvLog = <String>[];
   StreamSubscription<String>? errSub;
   StreamSubscription<PlayerLog>? logSub;
+  PlayerScreen.debugEngineLog.clear();
+  PlayerScreen.debugFatalError.value = null;
   app.startPlaySession(session);
   try {
     await _until(
       t,
-      () => PlayerScreen.debugActivePlayer.value != null,
-      const Duration(seconds: 10),
+      () =>
+          PlayerScreen.debugRust.value != null ||
+          PlayerScreen.debugActivePlayer.value != null ||
+          PlayerScreen.debugFatalError.value != null,
+      openTimeout,
       'player screen',
     );
+    if (expectUnsupported) {
+      await _until(
+        t,
+        () =>
+            PlayerScreen.debugFatalError.value != null ||
+            PlayerScreen.debugActivePlayer.value != null,
+        const Duration(seconds: 15),
+        'unsupported error',
+      );
+      if (PlayerScreen.debugFatalError.value != null) {
+        return {
+          'engine': 'rust',
+          'expected_unsupported': true,
+          'error_shown': _redact(PlayerScreen.debugFatalError.value!),
+          'fallback_reason': PlayerScreen.debugEngineLog.join('; '),
+        };
+      }
+    }
+
+    // Native Rust player path (may hand over to libmpv before its first picture on Windows/macOS/Android).
+    if (PlayerScreen.debugRust.value != null) {
+      final rust = PlayerScreen.debugRust.value!;
+      rust.wantDiagnostics = true;
+      await _until(
+        t,
+        () =>
+            PlayerScreen.debugRust.value == null ||
+            PlayerScreen.debugFatalError.value != null ||
+            (rust.state.value.width > 0 && rust.state.value.decodedFrames > 0),
+        openTimeout,
+        'rust first video frame',
+      );
+      if (PlayerScreen.debugRust.value != null &&
+          PlayerScreen.debugFatalError.value == null) {
+        final ttff = sw.elapsedMilliseconds;
+        final startPos = rust.state.value.position;
+        final startDecoded = rust.state.value.decodedFrames;
+        await _settle(t, const Duration(seconds: 3));
+        // Still on Rust (didn't hand over to mpv during the 3 s watch).
+        if (PlayerScreen.debugRust.value != null &&
+            PlayerScreen.debugFatalError.value == null) {
+          await rust.refresh();
+          var s = rust.state.value;
+          var diag = rust.diagnostics.value;
+          if (reportPicture &&
+              diag != null &&
+              diag.present.path != 'none' &&
+              diag.present.presented == 0) {
+            await _settle(t, const Duration(seconds: 2));
+            await rust.refresh();
+            s = rust.state.value;
+            diag = rust.diagnostics.value;
+          }
+          final advanced = s.position - startPos;
+          final decodedDelta = s.decodedFrames - startDecoded;
+          final selAudio = s.selectedAudio;
+          final presentPath =
+              diag != null && diag.present.path != 'none'
+                  ? diag.present.path
+                  : (NativeVideo.textureId != null ? 'texture' : 'rust');
+          final m = <String, Object?>{
+            'engine': 'rust',
+            'ttff_ms': ttff,
+            'advanced_ms': advanced.inMilliseconds,
+            'width': s.width,
+            'height': s.height,
+            'video_codec': s.codec,
+            'pixfmt': s.pixelFormat,
+            'hwdec': s.hwdec,
+            'audio_codec': selAudio?.codec ?? '',
+            'channels': selAudio?.channels ?? 0,
+            'audio_error': s.audioError,
+            'fps_out': s.fps.toStringAsFixed(1),
+            'decoded_frames': decodedDelta,
+            'dropped_vo': 0,
+            'dropped_dec': s.droppedFrames,
+            'active_path': presentPath,
+            'render_path': diag?.render.path ?? 'none',
+            'frames_presented': diag?.present.presented ?? 0,
+            'hdr_active': diag?.surface.hdrActive ?? false,
+            'tone_map': diag?.render.toneMap ?? 'none',
+            'picture_label': diag == null
+                ? s.hwdec
+                : '${diag.render.path} ${diag.surface.hdrActive ? diag.surface.transfer : diag.render.toneMap}',
+            if (PlayerScreen.debugEngineLog.isNotEmpty)
+              'fallback_reason': PlayerScreen.debugEngineLog.join('; '),
+          };
+          await _shot(t, 'player/$shotName');
+          tx.setMeasurement(
+            'ttff',
+            ttff,
+            unit: DurationSentryMeasurementUnit.milliSecond,
+          );
+          tx.setMeasurement(
+            'advanced',
+            advanced.inMilliseconds,
+            unit: DurationSentryMeasurementUnit.milliSecond,
+          );
+          tx.setMeasurement('frames_dropped', s.droppedFrames);
+          tx.setTag('engine', 'rust');
+          tx.setTag('hwdec', s.hwdec.isEmpty ? 'none' : s.hwdec);
+          if (expectW != null && s.width != expectW) {
+            throw StateError('rust decoded width ${s.width} != $expectW');
+          }
+          if (expectH != null && s.height != expectH) {
+            throw StateError('rust decoded height ${s.height} != $expectH');
+          }
+          if (advanced.inMilliseconds < 500) {
+            throw StateError(
+              'rust playback stalled (advanced ${advanced.inMilliseconds} ms in 3 s)',
+            );
+          }
+          if (decodedDelta <= 0) {
+            throw StateError('rust decoded no new frames in 3 s');
+          }
+          if (reportPicture &&
+              diag != null &&
+              diag.present.path != 'none' &&
+              diag.present.presented == 0) {
+            throw StateError(
+              'rust native presenter (${diag.present.path}) presented 0 frames',
+            );
+          }
+          return m;
+        }
+      }
+      // Rust handed over to libmpv or failed fatally: wait briefly for libmpv if handing over.
+      if (PlayerScreen.debugActivePlayer.value == null &&
+          PlayerScreen.debugFatalError.value == null) {
+        await _until(
+          t,
+          () =>
+              PlayerScreen.debugActivePlayer.value != null ||
+              PlayerScreen.debugFatalError.value != null,
+          const Duration(seconds: 15),
+          'fallback player screen',
+        );
+      }
+    }
+
+    if (PlayerScreen.debugFatalError.value != null) {
+      throw StateError(
+        'player fatal error: ${PlayerScreen.debugFatalError.value} '
+        '(log: ${PlayerScreen.debugEngineLog.join('; ')})',
+      );
+    }
+
     final p = PlayerScreen.debugActivePlayer.value!;
     logSub = p.stream.log.listen((l) {
       mpvLog.add(_redact('[${l.level}] ${l.prefix}: ${l.text.trim()}'));
@@ -428,6 +583,9 @@ Future<Map<String, Object?>> _play(
     final advanced = p.state.position - startPos;
     if (playerError != null) throw StateError('player error: $playerError');
     final m = <String, Object?>{
+      'engine': 'mpv',
+      if (PlayerScreen.debugEngineLog.isNotEmpty)
+        'fallback_reason': PlayerScreen.debugEngineLog.join('; '),
       'ttff_ms': ttff,
       'advanced_ms': advanced.inMilliseconds,
       'width': p.state.width,
@@ -456,6 +614,7 @@ Future<Map<String, Object?>> _play(
         'native_error': video.attachError,
         'active_path': video.path ?? 'texture',
         'native_picture': video.picture?.toJson(),
+        'frames_presented': video.picture?.framesPresented ?? 0,
         'picture_label': video.label,
       };
       m.addAll(hdr);
@@ -489,6 +648,7 @@ Future<Map<String, Object?>> _play(
       ((m['dropped_vo'] as int).clamp(0, 1 << 30)) +
           ((m['dropped_dec'] as int).clamp(0, 1 << 30)),
     );
+    tx.setTag('engine', 'mpv');
     tx.setTag('hwdec', '${m['hwdec']}'.isEmpty ? 'none' : '${m['hwdec']}');
     if (expectW != null && m['width'] != expectW) {
       throw StateError('decoded width ${m['width']} != $expectW');
@@ -530,10 +690,20 @@ Future<Map<String, Object?>> _play(
     await app.closePlayer();
     await _until(
       t,
-      () => PlayerScreen.debugActivePlayer.value == null,
+      () =>
+          PlayerScreen.debugActivePlayer.value == null &&
+          PlayerScreen.debugRust.value == null,
       const Duration(seconds: 10),
       'player close',
     );
+    final st = await t.runAsync(
+      () => VeyloBridge.instance.rustPlayerState().catchError(
+        (_) => <String, dynamic>{'active': false},
+      ),
+    );
+    if (st?['active'] == true) {
+      throw StateError('rust_player_state still active after closePlayer()');
+    }
     tx.setMeasurement(
       'close',
       closing.elapsedMilliseconds,
@@ -584,21 +754,40 @@ Future<Map<String, Object?>> _slowDecodeSwitch(
     'lifecycle': '${WidgetsBinding.instance.lifecycleState}',
   };
   try {
+    int currentWidth() =>
+        PlayerScreen.debugRust.value?.state.value.width ??
+        PlayerScreen.debugActivePlayer.value?.state.width ??
+        0;
+    Duration currentPos() =>
+        PlayerScreen.debugRust.value?.state.value.position ??
+        PlayerScreen.debugActivePlayer.value?.state.position ??
+        Duration.zero;
+    Future<int> currentDrops() async {
+      final r = PlayerScreen.debugRust.value;
+      if (r != null) return r.state.value.droppedFrames;
+      final p = PlayerScreen.debugActivePlayer.value;
+      if (p == null) return 0;
+      return (int.tryParse(await _prop(p, 'frame-drop-count')) ?? 0) +
+          (int.tryParse(await _prop(p, 'decoder-frame-drop-count')) ?? 0);
+    }
+
     await _until(
       t,
-      () => PlayerScreen.debugActivePlayer.value != null,
-      const Duration(seconds: 10),
+      () =>
+          PlayerScreen.debugRust.value != null ||
+          PlayerScreen.debugActivePlayer.value != null,
+      const Duration(seconds: 20),
       'player screen',
     );
-    final p = PlayerScreen.debugActivePlayer.value!;
     await _until(
       t,
-      () => (p.state.width ?? 0) > 0,
+      () => currentWidth() > 0,
       const Duration(seconds: 45),
       'first video frame',
     );
+    m['engine'] = PlayerScreen.debugEngine;
     final clock = Stopwatch()..start();
-    final start = p.state.position;
+    final start = currentPos();
     var drops = 0;
     var advanced = Duration.zero;
     bool switched() =>
@@ -609,10 +798,8 @@ Future<Map<String, Object?>> _slowDecodeSwitch(
     while (clock.elapsed < watch && !switched()) {
       await _settle(t, const Duration(seconds: 1));
       if (switched()) break;
-      advanced = p.state.position - start;
-      drops =
-          (int.tryParse(await _prop(p, 'frame-drop-count')) ?? 0) +
-          (int.tryParse(await _prop(p, 'decoder-frame-drop-count')) ?? 0);
+      advanced = currentPos() - start;
+      drops = await currentDrops();
     }
     m['watched_ms'] = clock.elapsedMilliseconds;
     m['heavy_advanced_ms'] = advanced.inMilliseconds;
@@ -623,13 +810,13 @@ Future<Map<String, Object?>> _slowDecodeSwitch(
     if (switched()) {
       await _until(
         t,
-        () => p.state.width == lightWidth,
+        () => currentWidth() == lightWidth,
         const Duration(seconds: 30),
         'the light source after the switch',
       );
-      final at = p.state.position;
+      final at = currentPos();
       await _settle(t, const Duration(seconds: 3));
-      m['light_advanced_ms'] = (p.state.position - at).inMilliseconds;
+      m['light_advanced_ms'] = (currentPos() - at).inMilliseconds;
       if ((m['light_advanced_ms'] as int) < 1000) {
         throw StateError('switched, but the light source did not play: $m');
       }
@@ -652,10 +839,187 @@ Future<Map<String, Object?>> _slowDecodeSwitch(
     await app.closePlayer();
     await _until(
       t,
-      () => PlayerScreen.debugActivePlayer.value == null,
+      () =>
+          PlayerScreen.debugActivePlayer.value == null &&
+          PlayerScreen.debugRust.value == null,
       const Duration(seconds: 10),
       'player close',
     );
+    await _settle(t, const Duration(milliseconds: 600));
+  }
+}
+
+/// Verifies pause, resume and seek on the active Rust player (or records mpv fallback).
+Future<Map<String, Object?>> _rustSeekAndPause(
+  WidgetTester t,
+  AppState app,
+  String file,
+) async {
+  PlayerScreen.debugEngineLog.clear();
+  PlayerScreen.debugFatalError.value = null;
+  app.startPlaySession(
+    PlaySession(
+      title: 'Seek & Pause',
+      subtitle: 'Runtime test',
+      url: '$_clipBase/$file',
+    ),
+  );
+  try {
+    await _until(
+      t,
+      () =>
+          PlayerScreen.debugRust.value != null ||
+          PlayerScreen.debugActivePlayer.value != null,
+      const Duration(seconds: 20),
+      'player screen',
+    );
+    final rust = PlayerScreen.debugRust.value;
+    if (rust == null) {
+      return {
+        'engine': 'mpv',
+        'skipped': 'fell back to libmpv',
+        'fallback_reason': PlayerScreen.debugEngineLog.join('; '),
+      };
+    }
+    rust.wantDiagnostics = true;
+    await _until(
+      t,
+      () => rust.state.value.width > 0 && rust.state.value.decodedFrames > 0,
+      const Duration(seconds: 30),
+      'rust first frame',
+    );
+    await _settle(t, const Duration(seconds: 1));
+    await rust.pause();
+    await _settle(t, const Duration(milliseconds: 300));
+    await rust.refresh();
+    final pausedAt = rust.state.value.position;
+    await _settle(t, const Duration(milliseconds: 1200));
+    await rust.refresh();
+    final pausedDrift = (rust.state.value.position - pausedAt).abs();
+    if (pausedDrift > const Duration(milliseconds: 350)) {
+      throw StateError(
+        'rust position drifted ${pausedDrift.inMilliseconds} ms while paused',
+      );
+    }
+    await rust.play();
+    await _settle(t, const Duration(milliseconds: 1500));
+    await rust.refresh();
+    final resumedDelta = rust.state.value.position - pausedAt;
+    if (resumedDelta < const Duration(milliseconds: 500)) {
+      throw StateError(
+        'rust did not resume (advanced ${resumedDelta.inMilliseconds} ms)',
+      );
+    }
+    await rust.seekTo(const Duration(seconds: 15));
+    await _until(
+      t,
+      () => rust.state.value.position >= const Duration(seconds: 13),
+      const Duration(seconds: 8),
+      'rust seek to 15 s',
+    );
+    final afterSeekDecoded = rust.state.value.decodedFrames;
+    await _settle(t, const Duration(seconds: 2));
+    await rust.refresh();
+    final postSeekPos = rust.state.value.position;
+    final postSeekDecoded = rust.state.value.decodedFrames - afterSeekDecoded;
+    if (postSeekPos < const Duration(seconds: 13) ||
+        postSeekPos > const Duration(seconds: 24)) {
+      throw StateError(
+        'rust seek landed out of range (${postSeekPos.inMilliseconds} ms)',
+      );
+    }
+    if (postSeekDecoded <= 0) {
+      throw StateError('rust stopped decoding after seek');
+    }
+    return {
+      'engine': 'rust',
+      'paused_drift_ms': pausedDrift.inMilliseconds,
+      'resumed_ms': resumedDelta.inMilliseconds,
+      'post_seek_ms': postSeekPos.inMilliseconds,
+      'post_seek_decoded': postSeekDecoded,
+    };
+  } finally {
+    await app.closePlayer();
+    await _until(
+      t,
+      () =>
+          PlayerScreen.debugActivePlayer.value == null &&
+          PlayerScreen.debugRust.value == null,
+      const Duration(seconds: 10),
+      'player close',
+    );
+    await _settle(t, const Duration(milliseconds: 600));
+  }
+}
+
+/// Opens clip A then quickly replaces it with clip B: verifies no stale close/detach kills B.
+Future<Map<String, Object?>> _rustRapidSwitch(
+  WidgetTester t,
+  AppState app,
+  String fileA,
+  String fileB,
+) async {
+  PlayerScreen.debugEngineLog.clear();
+  PlayerScreen.debugFatalError.value = null;
+  app.startPlaySession(
+    PlaySession(title: 'Switch A', subtitle: 'Runtime test', url: '$_clipBase/$fileA'),
+  );
+  await _settle(t, const Duration(milliseconds: 250));
+  app.startPlaySession(
+    PlaySession(title: 'Switch B', subtitle: 'Runtime test', url: '$_clipBase/$fileB'),
+  );
+  try {
+    await _until(
+      t,
+      () =>
+          PlayerScreen.debugRust.value != null ||
+          PlayerScreen.debugActivePlayer.value != null,
+      const Duration(seconds: 20),
+      'second player screen',
+    );
+    final rust = PlayerScreen.debugRust.value;
+    if (rust != null) {
+      await _until(
+        t,
+        () => rust.state.value.width > 0 && rust.state.value.decodedFrames > 0,
+        const Duration(seconds: 30),
+        'second clip first frame',
+      );
+      final before = rust.state.value.decodedFrames;
+      await _settle(t, const Duration(seconds: 2));
+      await rust.refresh();
+      final delta = rust.state.value.decodedFrames - before;
+      if (delta <= 0) {
+        throw StateError('second clip decoded 0 frames after rapid switch');
+      }
+      return {'engine': 'rust', 'decoded_frames': delta};
+    }
+    final p = PlayerScreen.debugActivePlayer.value!;
+    await _until(
+      t,
+      () => (p.state.width ?? 0) > 0,
+      const Duration(seconds: 30),
+      'second clip first frame (mpv)',
+    );
+    return {'engine': 'mpv', 'width': p.state.width};
+  } finally {
+    await app.closePlayer();
+    await _until(
+      t,
+      () =>
+          PlayerScreen.debugActivePlayer.value == null &&
+          PlayerScreen.debugRust.value == null,
+      const Duration(seconds: 10),
+      'player close',
+    );
+    final st = await t.runAsync(
+      () => VeyloBridge.instance.rustPlayerState().catchError(
+        (_) => <String, dynamic>{'active': false},
+      ),
+    );
+    if (st?['active'] == true) {
+      throw StateError('rust engine left active after rapid-switch close');
+    }
     await _settle(t, const Duration(milliseconds: 600));
   }
 }
@@ -828,7 +1192,10 @@ void main() {
         );
       }
     }
-    MediaKit.ensureInitialized(libmpv: bundledLibmpv());
+    // Linux plays strictly through Veylo's own Rust engine and never loads libmpv.
+    if (!Platform.isLinux) {
+      MediaKit.ensureInitialized(libmpv: bundledLibmpv());
+    }
     Future<void> watchHome(
       String pass,
       Duration window,
@@ -1639,6 +2006,8 @@ void main() {
           in (manifest?['clips'] as List<dynamic>? ?? [])
               .cast<Map<String, dynamic>>()) {
         final name = c['name'] as String;
+        final isMpeg2OnLinux =
+            Platform.isLinux && c['vcodec']?.toString() == 'mpeg2video';
         await _step(
           'clip.$name',
           (tx) => _play(
@@ -1656,6 +2025,7 @@ void main() {
             expectH: (c['height'] as num).toInt(),
             // Every clip: the native picture path (HDR or SDR) must show frames, never black.
             reportPicture: true,
+            expectUnsupported: isMpeg2OnLinux,
           ),
           tags: {
             'vcodec': '${c['vcodec']}',
@@ -1667,9 +2037,60 @@ void main() {
       }
     }
 
+    // Native Rust player probe + behavioral checks (seek, pause/resume, rapid switch, HLS).
+    if (!_onlyScreens) {
+      await _step('rust.probe', (tx) async {
+        final p = await t.runAsync(() => VeyloBridge.instance.rustPlayerProbe());
+        if (p == null) throw StateError('rust_player_probe returned null');
+        if (p['supported'] != true) {
+          throw StateError('rust_player_probe unsupported: $p');
+        }
+        return {
+          'engine': 'rust',
+          'supported': p['supported'],
+          'hw_codecs': p['hw_codecs'] ?? p['profiles'],
+          'sw_codecs': p['sw_codecs'],
+          'zero_copy_ready': p['zero_copy_ready'],
+        };
+      });
+    }
+    final hls = manifest?['hls'] as Map<String, dynamic>?;
+    if (_clipBase.isNotEmpty && !_onlyScreens && hls != null) {
+      await _step(
+        'rust.hls-separate-audio',
+        (tx) => _play(
+          t,
+          app,
+          tx,
+          PlaySession(
+            title: 'HLS trailer path',
+            subtitle: 'Separate fMP4 audio rendition',
+            url: '$_clipBase/${hls['file']}',
+          ),
+          shotName: 'hls-yt',
+          expectW: (hls['width'] as num).toInt(),
+          expectH: (hls['height'] as num).toInt(),
+          reportPicture: true,
+        ),
+      );
+    }
+
     // Decode health: a file this device can't decode in time gives way to the next source.
     final failover = manifest?['failover'] as Map<String, dynamic>?;
     if (_clipBase.isNotEmpty && !_onlyScreens && failover != null) {
+      await _step(
+        'rust.seek-and-pause',
+        (tx) => _rustSeekAndPause(t, app, failover['light'] as String),
+      );
+      await _step(
+        'rust.rapid-switch',
+        (tx) => _rustRapidSwitch(
+          t,
+          app,
+          'h264-720p.mp4',
+          failover['light'] as String,
+        ),
+      );
       await _step(
         'player.slow-decode-switch',
         (tx) => _slowDecodeSwitch(t, app, failover),

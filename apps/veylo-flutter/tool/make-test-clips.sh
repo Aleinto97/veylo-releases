@@ -83,9 +83,32 @@ if has libvpx-vp9 && has libx264 && has libopus && has aac; then
   failover=",\"failover\":{\"heavy\":\"vp9-2160p-long.webm\",\"light\":\"h264-720p-long.mp4\",\"light_width\":1280,\"seconds\":$long}"
 fi
 
+# YouTube-shaped HLS fMP4 VOD with a separate EXT-X-MEDIA audio rendition (tests the in-app
+# trailer HLS demuxer path offline without hitting YouTube).
+hls=''
+if has libx264 && has aac; then
+  mkdir -p "$out/hls-yt"
+  if [[ ! -s "$out/hls-yt/master.m3u8" ]]; then
+    echo "make hls-yt"
+    ffmpeg -hide_banner -loglevel error -y \
+      -f lavfi -i "testsrc2=size=1280x720:rate=30:duration=10" \
+      -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=10" \
+      -map 0:v:0 -map 1:a:0 \
+      -c:v libx264 $x264 -g 60 -keyint_min 60 -sc_threshold 0 \
+      -c:a aac $stereo_aac \
+      -f hls -hls_time 2 -hls_playlist_type vod -hls_segment_type fmp4 \
+      -hls_fmp4_init_filename "init_%v.mp4" \
+      -master_pl_name "master.m3u8" \
+      -var_stream_map "v:0,agroup:aud a:0,agroup:aud" \
+      -hls_segment_filename "$out/hls-yt/seg_%v_%03d.m4s" \
+      "$out/hls-yt/stream_%v.m3u8"
+  fi
+  hls=",\"hls\":{\"file\":\"hls-yt/master.m3u8\",\"width\":1280,\"height\":720}"
+fi
+
 {
   printf '{"seconds":%s,"clips":[\n' "$secs"
   ( IFS=,; printf '%s' "${entries[*]}" ) | sed 's/},{/},\n{/g'
-  printf '\n],"skipped":[%s]%s}\n' "$( IFS=,; printf '%s' "${skipped[*]:-}" )" "$failover"
+  printf '\n],"skipped":[%s]%s%s}\n' "$( IFS=,; printf '%s' "${skipped[*]:-}" )" "$failover" "$hls"
 } > "$out/manifest.json"
 echo "wrote ${#entries[@]} clips to $out (${#skipped[@]} skipped)"

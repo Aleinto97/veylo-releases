@@ -218,12 +218,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
+  int _patchSeq = 0;
+
   Future<void> _patch(Map<String, dynamic> patch) async {
     final app = AppStateScope.read(context);
+    final seq = ++_patchSeq;
+    final previous = Map<String, dynamic>.from(_settings);
     setState(() => _settings = {..._settings, ...patch});
     try {
       final res = await app.bridge.settingsUpdate(patch);
-      if (mounted) {
+      if (mounted && seq == _patchSeq) {
         setState(
           () => _settings =
               (res['settings'] as Map<String, dynamic>?) ?? _settings,
@@ -236,7 +240,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (patch.containsKey('better_posters')) {
         unawaited(app.loadHome(force: true));
       }
-    } catch (_) {}
+    } catch (_) {
+      if (mounted && seq == _patchSeq) {
+        setState(() => _settings = previous);
+        app.showToast('Could not save setting.', isError: true);
+      }
+    }
   }
 
   Future<void> _openLink(AppState app, String url) async {
@@ -1914,11 +1923,26 @@ class _GlassDropdownState extends State<_GlassDropdown> {
   final OverlayPortalController _portal = OverlayPortalController();
   final LayerLink _link = LayerLink();
   bool _hovered = false;
+  bool _openUpward = false;
+  double _menuMaxHeight = 320;
 
   void _toggle() {
     if (_portal.isShowing) {
       _portal.hide();
     } else {
+      final box = context.findRenderObject() as RenderBox?;
+      if (box != null && box.hasSize) {
+        final top = box.localToGlobal(Offset.zero).dy;
+        final screenH = MediaQuery.sizeOf(context).height;
+        final below = screenH - (top + box.size.height) - 16;
+        final above = top - 16;
+        _openUpward = below < 240 && above > below;
+        final avail = _openUpward ? above : below;
+        _menuMaxHeight = avail.clamp(140.0, 320.0);
+      } else {
+        _openUpward = false;
+        _menuMaxHeight = 320;
+      }
       _portal.show();
     }
     setState(() {});
@@ -1947,20 +1971,24 @@ class _GlassDropdownState extends State<_GlassDropdown> {
             ),
             CompositedTransformFollower(
               link: _link,
-              targetAnchor: Alignment.bottomRight,
-              followerAnchor: Alignment.topRight,
-              offset: const Offset(0, 6),
+              targetAnchor: _openUpward
+                  ? Alignment.topRight
+                  : Alignment.bottomRight,
+              followerAnchor: _openUpward
+                  ? Alignment.bottomRight
+                  : Alignment.topRight,
+              offset: Offset(0, _openUpward ? -6 : 6),
               showWhenUnlinked: false,
               child: VeyloModalFocus(
                 onBack: _toggle,
                 child: LiftIn(
-                  offsetY: -4,
+                  offsetY: _openUpward ? 4 : -4,
                   duration: const Duration(milliseconds: 140),
                   child: ConstrainedBox(
-                    constraints: const BoxConstraints(
+                    constraints: BoxConstraints(
                       minWidth: 210,
                       maxWidth: 260,
-                      maxHeight: 320,
+                      maxHeight: _menuMaxHeight,
                     ),
                     child: GlassBox(
                       borderRadius: 18,

@@ -139,6 +139,27 @@ class PlayerScreen extends StatefulWidget {
   static final ValueNotifier<Player?> debugActivePlayer =
       ValueNotifier<Player?>(null);
 
+  /// The native Rust player of the screen currently open, for runtime tests.
+  @visibleForTesting
+  static final ValueNotifier<RustPlayerController?> debugRust =
+      ValueNotifier<RustPlayerController?>(null);
+
+  /// Engine events (open failures, libmpv fallbacks), oldest first, for runtime tests.
+  @visibleForTesting
+  static final List<String> debugEngineLog = <String>[];
+
+  /// Fatal playback error shown on screen when no source could play, for runtime tests.
+  @visibleForTesting
+  static final ValueNotifier<String?> debugFatalError = ValueNotifier<String?>(
+    null,
+  );
+
+  /// Active playback engine name ('rust', 'mpv', or 'none'), for runtime tests.
+  @visibleForTesting
+  static String get debugEngine => debugRust.value != null
+      ? 'rust'
+      : (debugActivePlayer.value != null ? 'mpv' : 'none');
+
   @visibleForTesting
   static NativeVideoPlayback? debugVideo;
 
@@ -855,6 +876,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       }
       if (!result.active) {
         _rustErrorReason = result.fallbackReason ?? 'unavailable';
+        PlayerScreen.debugEngineLog.add('open-fail: $_rustErrorReason');
         debugPrint('veylo: native player could not open ($_rustErrorReason)');
         return false;
       }
@@ -862,6 +884,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _rustState = RustPlayerState.empty;
       _monitorSource = true;
       _audioDeviceGraceUntil = _sourceClock.elapsedMilliseconds + 2000;
+      PlayerScreen.debugFatalError.value = null;
+      PlayerScreen.debugRust.value = rust;
       setState(() {
         _useRustPlayer = true;
         _playing = _playOnOpen;
@@ -927,10 +951,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// MediaCodec) and the video surface are free before libmpv opens anything.
   Future<void> _handOverToMpv() async {
     _mpvTookOver = true;
-    debugPrint(
-      'veylo: libmpv plays this source '
-      '(native player: ${_rustErrorReason ?? 'unavailable'})',
-    );
+    final why = _rustErrorReason ?? 'unavailable';
+    PlayerScreen.debugEngineLog.add('fallback-mpv: $why');
+    debugPrint('veylo: libmpv plays this source (native player: $why)');
     final tried = _rustPlayer != null;
     await _closeRust();
     // Also after a half-finished attach (Android keeps its SurfaceView until detached).
@@ -940,6 +963,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Future<void> _closeRust() async {
     final rust = _rustPlayer;
     if (rust == null) return;
+    if (identical(PlayerScreen.debugRust.value, rust)) {
+      PlayerScreen.debugRust.value = null;
+    }
     if (_useRustPlayer && mounted && !_closing) {
       setState(() => _useRustPlayer = false);
     } else {
@@ -2380,10 +2406,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
       return;
     }
 
+    final fatal = detail == null || detail.isEmpty
+        ? 'This source could not be played.'
+        : 'This source could not be played ($detail).';
+    PlayerScreen.debugFatalError.value = fatal;
     setState(() {
-      _error = detail == null || detail.isEmpty
-          ? 'This source could not be played.'
-          : 'This source could not be played ($detail).';
+      _error = fatal;
       _playing = false;
     });
     _updateMediaSession();
@@ -2828,8 +2856,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
       try {
         await rust.close();
       } catch (_) {}
+      if (identical(PlayerScreen.debugRust.value, rust)) {
+        PlayerScreen.debugRust.value = null;
+      }
       rust.dispose();
     }
+    PlayerScreen.debugFatalError.value = null;
     try {
       await video?.close();
     } catch (_) {}

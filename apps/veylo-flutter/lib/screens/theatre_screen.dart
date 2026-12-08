@@ -65,6 +65,7 @@ class _TheatreScreenState extends State<TheatreScreen> {
   Future<void> _openChain = Future<void>.value();
 
   // Player settings (read once in _initPlayer).
+  String _streamLanguage = 'english';
   String _hwdecMode = 'auto';
   bool _audioPassthrough = false;
   bool _hdrOutput = true;
@@ -245,6 +246,8 @@ class _TheatreScreenState extends State<TheatreScreen> {
         return d.isFinite ? d.clamp(lo, hi) : fallback;
       }
 
+      _streamLanguage =
+          (st['stream_language']?.toString() ?? 'english').toLowerCase();
       _hwdecMode = st['hwdec_mode']?.toString() ?? 'auto';
       _audioPassthrough = st['audio_passthrough'] as bool? ?? false;
       _hdrOutput = st['hdr_output'] as bool? ?? true;
@@ -512,6 +515,7 @@ class _TheatreScreenState extends State<TheatreScreen> {
       _hdr = _srcHdr = src.hdr;
       _buffering = true;
       _error = null;
+      _captionsOn = false;
     });
     if (_rustWanted && !_mpvTookOver) {
       if (_rust == null) return;
@@ -946,6 +950,48 @@ class _TheatreScreenState extends State<TheatreScreen> {
     _pokeChrome();
   }
 
+  /// Best caption track for the user's preferred language, preferring human captions over auto.
+  Map<String, dynamic>? _preferredCaption() {
+    if (_captions.isEmpty) return null;
+    const aliases = <String, List<String>>{
+      'english': ['en', 'english'],
+      'italian': ['it', 'italiano', 'italian'],
+      'spanish': ['es', 'español', 'spanish'],
+      'french': ['fr', 'français', 'french'],
+      'german': ['de', 'deutsch', 'german'],
+      'portuguese': ['pt', 'português', 'portuguese'],
+      'japanese': ['ja', 'jp', '日本語', 'japanese'],
+      'korean': ['ko', '한국어', 'korean'],
+    };
+    final want = aliases[_streamLanguage] ?? [_streamLanguage];
+    int score(Map<String, dynamic> c) {
+      final lang = (c['language']?.toString() ?? '').toLowerCase();
+      final code = (c['lang_code']?.toString() ?? '').toLowerCase();
+      final isAuto =
+          c['auto'] == true ||
+          (c['release']?.toString() ?? '').toLowerCase().contains('auto');
+      final matchesUser = want.any(
+        (w) =>
+            w.isNotEmpty &&
+            (code == w || code.startsWith('$w-') || lang.contains(w)),
+      );
+      final matchesEn =
+          code == 'en' || code.startsWith('en-') || lang.contains('english');
+      return (matchesUser ? 4 : (matchesEn ? 2 : 0)) + (isAuto ? 0 : 1);
+    }
+
+    var best = _captions.first;
+    var bestScore = score(best);
+    for (final c in _captions.skip(1)) {
+      final s = score(c);
+      if (s > bestScore) {
+        best = c;
+        bestScore = s;
+      }
+    }
+    return best;
+  }
+
   void _toggleCaptions() {
     if (_captions.isEmpty) return;
     if (_useRust) {
@@ -959,12 +1005,12 @@ class _TheatreScreenState extends State<TheatreScreen> {
       unawaited(player.setSubtitleTrack(SubtitleTrack.no()));
       setState(() => _captionsOn = false);
     } else {
-      final first = _captions.first;
-      final url = first['url']?.toString() ?? '';
+      final pick = _preferredCaption();
+      final url = pick?['url']?.toString() ?? '';
       if (url.isNotEmpty) {
         unawaited(
           player.setSubtitleTrack(
-            SubtitleTrack.uri(url, title: first['language']?.toString()),
+            SubtitleTrack.uri(url, title: pick?['language']?.toString()),
           ),
         );
         setState(() => _captionsOn = true);
@@ -973,7 +1019,7 @@ class _TheatreScreenState extends State<TheatreScreen> {
     _pokeChrome();
   }
 
-  /// Captions on the native player: the first caption file is loaded once, then toggled.
+  /// Captions on the native player: the preferred caption file is loaded once, then toggled.
   Future<void> _toggleRustCaptions() async {
     final rust = _rust;
     if (rust == null) return;
@@ -982,7 +1028,7 @@ class _TheatreScreenState extends State<TheatreScreen> {
       await rust.setSubtitleEnabled(false);
       return;
     }
-    final url = _captions.first['url']?.toString() ?? '';
+    final url = _preferredCaption()?['url']?.toString() ?? '';
     if (url.isEmpty) return;
     final seq = _loadSeq;
     final failed = _rustState.hasExternalSubtitle
