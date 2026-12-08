@@ -623,35 +623,48 @@ pub(crate) mod tests {
 
     #[test]
     fn default_dirs_prefer_the_xdg_cache_over_tmp() {
-        let tmp = PathBuf::from("/tmp/veylo-cache");
-        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        let root = if cfg!(windows) { r"C:\" } else { "/" };
+        let xdg_dir = PathBuf::from(root).join("x").join("cache");
+        let home_dir = PathBuf::from(root).join("home").join("u");
+        let tmp = PathBuf::from(root).join("tmp").join("veylo-cache");
+        let os = |p: &Path| Some(p.as_os_str().to_os_string());
         assert_eq!(
-            dirs_from(os("/x/cache"), os("/home/u"), tmp.clone()),
+            dirs_from(os(&xdg_dir), os(&home_dir), tmp.clone()),
             vec![
-                PathBuf::from("/x/cache/veylo/stream-cache"),
-                PathBuf::from("/home/u/.cache/veylo/stream-cache"),
+                xdg_dir.join("veylo").join("stream-cache"),
+                home_dir.join(".cache").join("veylo").join("stream-cache"),
                 tmp.clone(),
             ]
         );
         // Unset, empty or relative XDG_CACHE_HOME: ~/.cache.
-        for xdg in [None, os(""), os("relative/cache")] {
+        for xdg in [
+            None,
+            Some(std::ffi::OsString::from("")),
+            Some(std::ffi::OsString::from("relative/cache")),
+        ] {
             assert_eq!(
-                dirs_from(xdg, os("/home/u"), tmp.clone()),
+                dirs_from(xdg, os(&home_dir), tmp.clone()),
                 vec![
-                    PathBuf::from("/home/u/.cache/veylo/stream-cache"),
+                    home_dir.join(".cache").join("veylo").join("stream-cache"),
                     tmp.clone()
                 ]
             );
         }
         // XDG_CACHE_HOME = ~/.cache: listed once.
         assert_eq!(
-            dirs_from(os("/home/u/.cache"), os("/home/u"), tmp.clone()).len(),
+            dirs_from(os(&home_dir.join(".cache")), os(&home_dir), tmp.clone()).len(),
             2
         );
         // Neither known: the temp dir only.
-        assert_eq!(dirs_from(None, os(""), tmp.clone()), vec![tmp.clone()]);
-        // The real default is never under the temp dir while HOME is known.
-        if std::env::var_os("HOME").is_some_and(|h| !h.is_empty()) {
+        assert_eq!(
+            dirs_from(None, Some(std::ffi::OsString::from("")), tmp.clone()),
+            vec![tmp.clone()]
+        );
+        // The real default is never under the temp dir while HOME/LOCALAPPDATA is known.
+        let has_home = std::env::var_os("HOME").is_some_and(|h| Path::new(&h).is_absolute())
+            || (cfg!(windows)
+                && std::env::var_os("LOCALAPPDATA").is_some_and(|h| Path::new(&h).is_absolute()));
+        if has_home {
             assert!(DiskCache::default_dir().ends_with("veylo/stream-cache"));
         }
     }

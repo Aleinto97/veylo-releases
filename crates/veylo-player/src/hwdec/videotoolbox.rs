@@ -195,13 +195,6 @@ impl NalCodec {
         }
     }
 
-    pub fn is_parameter_set(self, t: u8) -> bool {
-        match self {
-            NalCodec::H264 => matches!(t, 7 | 8),
-            NalCodec::Hevc => matches!(t, hevc::NAL_VPS | hevc::NAL_SPS | hevc::NAL_PPS),
-        }
-    }
-
     /// Units that stay out of samples: parameter sets (they live in the
     /// format description), access unit delimiters, filler data, and the
     /// Dolby Vision RPU (62) / enhancement layer (63) units.
@@ -853,10 +846,12 @@ impl<T> ReorderQueue<T> {
         self.heap.push(Reverse(Entry { pts_us, seq, item }));
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.heap.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.heap.is_empty()
     }

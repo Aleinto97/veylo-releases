@@ -385,7 +385,7 @@ impl GlOutput {
             size: std::mem::size_of::<VeyloSurfaceInfo>() as u32,
             depth: if self.ten_bit { 10 } else { 8 },
             transfer: self.colorspace.code(),
-            peak_nits: PEAK_NITS.load(Ordering::Acquire),
+            peak_nits: 0, // VeyloVideo.kt reports the display's own peak.
             path: SURFACE_PATH_ANDROID_SURFACE,
             color_management: u8::from(self.can_pq || self.can_hlg),
             presentation_feedback: 0,

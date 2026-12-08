@@ -237,6 +237,7 @@ pub fn open_source(source: &str, headers: &[(String, String)]) -> Result<Box<dyn
     if has_scheme(source, "file://") {
         let path: PathBuf = url::Url::parse(source)
             .ok()
+            .filter(|u| u.host_str().is_none_or(|h| h.eq_ignore_ascii_case("localhost")))
             .and_then(|u| u.to_file_path().ok())
             .ok_or_else(|| PlayerError::Demux("invalid file:// URL".into()))?;
         return open_file(&path);
