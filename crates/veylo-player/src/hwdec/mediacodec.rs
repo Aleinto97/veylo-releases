@@ -1,0 +1,2499 @@
+//! MediaCodec hardware decoding on Android.
+//!
+//! The NDK `AMediaCodec` API (`libmediandk.so`) is opened at run time with
+//! `libloading`, so the library is not in the binary's `NEEDED` list and
+//! the crate links against API 24 stubs; only symbols from API 21–26 are
+//! required (`AMediaFormat_getRect`, API 28, is optional). Format keys are
+//! plain string literals rather than the exported `AMEDIAFORMAT_KEY_*`
+//! data symbols, many of which only exist from API 28.
+//!
+//! Decoding is synchronous and CPU-side: compressed access units go in as
+//! Annex B (H.264 / HEVC) or raw (VP9 / AV1) input buffers, decoded
+//! pictures come back in `ByteBuffer` output buffers described by the
+//! output format (`color-format`, `stride`, `slice-height`, the crop
+//! rectangle and, where the codec reports one, the `image-data`
+//! `MediaImage2` plane layout), and are packed into NV12 or P010
+//! [`VideoFrame`]s. Vendor tiled / compressed layouts are refused with
+//! [`PlayerError::HwDec`] so the engine falls back to software decoding.
+//!
+//! Which codec opens is deterministic: the app registers the device's
+//! decoder catalog once ([`register_device_codecs`], from Kotlin's
+//! `MediaCodecList`); hardware decoders come first on real devices (10-bit
+//! capable ones for 10-bit / HDR / Dolby Vision Profile 5 streams, never
+//! `.secure` or emulator `goldfish` ones), then Android's software
+//! decoders (`c2.android.*`, then `OMX.google.*`). Without a catalog
+//! (standalone tools, tests) the platform picks through
+//! `AMediaCodec_createDecoderByType`.
+
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+use super::HwProbe;
+use crate::bitstream::av1::Av1Config;
+use crate::bitstream::hevc::HvccConfig;
+use crate::bitstream::{self, AvccConfig, ColorSignal};
+use crate::{
+    ColorRange, ColorSpace, HdrMetadata, Packet, PixelFormat, PlayerError, Result,
+    TransferFunction, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo,
+};
+
+// ---------------------------------------------------------------------------
+// Device codec catalog
+// ---------------------------------------------------------------------------
+
+/// One video decoder from the device's `MediaCodecList`, as the app
+/// registers it ([`register_device_codecs`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AndroidCodecDescriptor {
+    /// Codec name for `AMediaCodec_createCodecByName` (`c2.qti.hevc.decoder`).
+    pub name: String,
+    /// MIME type it decodes (`video/hevc`).
+    pub mime: String,
+    /// Hardware accelerated (vendor) rather than a software codec.
+    pub hardware: bool,
+    /// Advertises a 10-bit profile for this MIME type (HEVC Main10,
+    /// VP9 profile 2, AV1 Main 10).
+    pub supports_10bit: bool,
+    /// Largest picture it decodes (0: unknown).
+    pub max_width: u32,
+    pub max_height: u32,
+}
+
+struct Catalog {
+    codecs: Vec<AndroidCodecDescriptor>,
+    emulator: bool,
+}
+
+static CATALOG: RwLock<Option<Catalog>> = RwLock::new(None);
+
+/// Registers the device's video decoders (once per process is enough;
+/// a later call replaces the list). `is_emulator`: an Android emulator,
+/// whose virtual hardware decoders are skipped for the software ones.
+pub fn register_device_codecs(codecs: Vec<AndroidCodecDescriptor>, is_emulator: bool) {
+    let hardware = codecs.iter().filter(|c| c.hardware).count();
+    log::info!(
+        "mediacodec: {} video decoders registered ({hardware} hardware){}",
+        codecs.len(),
+        if is_emulator { ", emulator" } else { "" }
+    );
+    let mut catalog = CATALOG.write().unwrap_or_else(|e| e.into_inner());
+    *catalog = Some(Catalog {
+        codecs,
+        emulator: is_emulator,
+    });
+}
+
+/// Whether this is an Android emulator: as registered with
+/// [`register_device_codecs`], else from the `ro.kernel.qemu` /
+/// `ro.hardware` system properties.
+pub fn is_emulator() -> bool {
+    if let Some(c) = CATALOG.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return c.emulator;
+    }
+    system_property("ro.kernel.qemu").as_deref() == Some("1")
+        || system_property("ro.boot.qemu").as_deref() == Some("1")
+        || matches!(
+            system_property("ro.hardware").as_deref(),
+            Some("goldfish" | "ranchu")
+        )
+}
+
+#[cfg(target_os = "android")]
+fn system_property(name: &str) -> Option<String> {
+    let name = CString::new(name).ok()?;
+    let mut value = [0 as c_char; libc::PROP_VALUE_MAX as usize];
+    // SAFETY: `value` holds PROP_VALUE_MAX bytes, the most the call writes
+    // (including the NUL).
+    let len = unsafe { libc::__system_property_get(name.as_ptr(), value.as_mut_ptr()) };
+    if len <= 0 {
+        return None;
+    }
+    // SAFETY: the call NUL-terminated the value inside `value`.
+    let s = unsafe { CStr::from_ptr(value.as_ptr()) };
+    Some(s.to_string_lossy().into_owned())
+}
+
+#[cfg(not(target_os = "android"))]
+fn system_property(_name: &str) -> Option<String> {
+    None
+}
+
+/// The codecs this backend handles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    H264,
+    Hevc,
+    Vp9,
+    Av1,
+}
+
+impl Kind {
+    const ALL: [Kind; 4] = [Kind::H264, Kind::Hevc, Kind::Vp9, Kind::Av1];
+
+    fn from_codec(codec: &VideoCodec) -> Option<Self> {
+        match codec {
+            VideoCodec::H264 => Some(Self::H264),
+            VideoCodec::Hevc => Some(Self::Hevc),
+            VideoCodec::Vp9 => Some(Self::Vp9),
+            VideoCodec::Av1 => Some(Self::Av1),
+            VideoCodec::Unknown(_) => None,
+        }
+    }
+
+    fn mime(self) -> &'static str {
+        match self {
+            Self::H264 => "video/avc",
+            Self::Hevc => "video/hevc",
+            Self::Vp9 => "video/x-vnd.on2.vp9",
+            Self::Av1 => "video/av01",
+        }
+    }
+
+    fn mime_c(self) -> &'static CStr {
+        match self {
+            Self::H264 => c"video/avc",
+            Self::Hevc => c"video/hevc",
+            Self::Vp9 => c"video/x-vnd.on2.vp9",
+            Self::Av1 => c"video/av01",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::Hevc => "hevc",
+            Self::Vp9 => "vp9",
+            Self::Av1 => "av1",
+        }
+    }
+
+    /// Android's own software decoders, best first.
+    fn software_names(self) -> &'static [&'static str] {
+        match self {
+            Self::H264 => &["c2.android.avc.decoder", "OMX.google.h264.decoder"],
+            Self::Hevc => &["c2.android.hevc.decoder", "OMX.google.hevc.decoder"],
+            Self::Vp9 => &["c2.android.vp9.decoder", "OMX.google.vp9.decoder"],
+            Self::Av1 => &["c2.android.av1.decoder", "c2.android.av1-dav1d.decoder"],
+        }
+    }
+
+    /// Annex B NAL framing (H.264 / HEVC) rather than raw packets.
+    fn uses_nals(self) -> bool {
+        matches!(self, Self::H264 | Self::Hevc)
+    }
+}
+
+fn is_secure(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".secure")
+}
+
+fn is_goldfish(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("goldfish")
+}
+
+fn is_android_software(name: &str) -> bool {
+    name.starts_with("c2.android.") || name.starts_with("OMX.google.")
+}
+
+/// Whether a `max_w` x `max_h` decoder takes a `w` x `h` picture (either
+/// orientation; 0 is unknown and fits).
+fn fits(c: &AndroidCodecDescriptor, w: u32, h: u32) -> bool {
+    if c.max_width == 0 || c.max_height == 0 || w == 0 || h == 0 {
+        return true;
+    }
+    (w <= c.max_width && h <= c.max_height) || (w <= c.max_height && h <= c.max_width)
+}
+
+/// Codec names to try, in order, for one stream: matching hardware
+/// decoders (10-bit capable when `ten_bit`; none on an emulator), then
+/// software ones (`c2.android.*` before `OMX.google.*` before others),
+/// then Android's standard software names, then (10-bit only) hardware
+/// decoders that do not advertise 10-bit. Never `.secure` or `goldfish`.
+fn candidate_names(
+    codecs: &[AndroidCodecDescriptor],
+    emulator: bool,
+    kind: Kind,
+    ten_bit: bool,
+    width: u32,
+    height: u32,
+) -> Vec<String> {
+    let usable = |c: &&AndroidCodecDescriptor| {
+        c.mime.eq_ignore_ascii_case(kind.mime())
+            && !is_secure(&c.name)
+            && !is_goldfish(&c.name)
+            && fits(c, width, height)
+    };
+    fn push(names: &mut Vec<String>, name: &str) {
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_owned());
+        }
+    }
+    let mut names: Vec<String> = Vec::new();
+    if !emulator {
+        for c in codecs
+            .iter()
+            .filter(usable)
+            .filter(|c| c.hardware && (!ten_bit || c.supports_10bit))
+        {
+            push(&mut names, &c.name);
+        }
+    }
+    let mut software: Vec<&AndroidCodecDescriptor> = codecs
+        .iter()
+        .filter(usable)
+        .filter(|c| !c.hardware)
+        .collect();
+    // Stable: catalog order inside each group.
+    software.sort_by_key(|c| {
+        if c.name.starts_with("c2.android.") {
+            0
+        } else if c.name.starts_with("OMX.google.") {
+            1
+        } else {
+            2
+        }
+    });
+    for c in software {
+        push(&mut names, &c.name);
+    }
+    for name in kind.software_names() {
+        push(&mut names, name);
+    }
+    if !emulator && ten_bit {
+        for c in codecs
+            .iter()
+            .filter(usable)
+            .filter(|c| c.hardware && !c.supports_10bit)
+        {
+            push(&mut names, &c.name);
+        }
+    }
+    names
+}
+
+// ---------------------------------------------------------------------------
+// libmediandk.so
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct AMediaCodec {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct AMediaFormat {
+    _private: [u8; 0],
+}
+
+/// `AMediaCodecBufferInfo` from `<media/NdkMediaCodec.h>`: the same 24
+/// bytes on 32- and 64-bit ABIs (the `int64_t` is 8-aligned on both).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AMediaCodecBufferInfo {
+    offset: i32,
+    size: i32,
+    presentation_time_us: i64,
+    flags: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<AMediaCodecBufferInfo>() == 24);
+
+/// `media_status_t` `AMEDIA_OK`.
+const AMEDIA_OK: i32 = 0;
+const BUFFER_FLAG_CODEC_CONFIG: u32 = 2;
+const BUFFER_FLAG_END_OF_STREAM: u32 = 4;
+const INFO_TRY_AGAIN_LATER: isize = -1;
+const INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
+const INFO_OUTPUT_BUFFERS_CHANGED: isize = -3;
+
+// `MediaCodecInfo.CodecCapabilities` colour formats.
+const COLOR_FORMAT_YUV420_PLANAR: i32 = 19;
+const COLOR_FORMAT_YUV420_PACKED_PLANAR: i32 = 20;
+const COLOR_FORMAT_YUV420_SEMIPLANAR: i32 = 21;
+const COLOR_FORMAT_YUV420_PACKED_SEMIPLANAR: i32 = 39;
+const COLOR_FORMAT_YUVP010: i32 = 54;
+const COLOR_FORMAT_TI_YUV420_PACKED_SEMIPLANAR: i32 = 0x7F00_0100;
+const COLOR_FORMAT_YUV420_FLEXIBLE: i32 = 0x7F42_0888;
+/// `QOMX_COLOR_FormatYVU420SemiPlanar` (NV21).
+const COLOR_FORMAT_QCOM_YVU420_SEMIPLANAR: i32 = 0x7FA3_0C00;
+/// `QOMX_COLOR_FORMATYUV420PackedSemiPlanar32m`: linear NV12 with a
+/// 128-byte aligned stride and 32-line aligned planes (Venus).
+const COLOR_FORMAT_QCOM_NV12_32M: i32 = 0x7FA3_0C04;
+
+// `MediaFormat` colour keys.
+const COLOR_STANDARD_BT709: i32 = 1;
+const COLOR_STANDARD_BT601_PAL: i32 = 2;
+const COLOR_STANDARD_BT601_NTSC: i32 = 4;
+const COLOR_STANDARD_BT2020: i32 = 6;
+const COLOR_STANDARD_BT2020_CONSTANT: i32 = 7;
+const COLOR_TRANSFER_SDR_VIDEO: i32 = 3;
+const COLOR_TRANSFER_ST2084: i32 = 6;
+const COLOR_TRANSFER_HLG: i32 = 7;
+const COLOR_RANGE_FULL: i32 = 1;
+const COLOR_RANGE_LIMITED: i32 = 2;
+
+type CreateFn = unsafe extern "C" fn(*const c_char) -> *mut AMediaCodec;
+type CodecStatusFn = unsafe extern "C" fn(*mut AMediaCodec) -> i32;
+type ConfigureFn = unsafe extern "C" fn(
+    *mut AMediaCodec,
+    *const AMediaFormat,
+    *mut c_void,
+    *mut c_void,
+    u32,
+) -> i32;
+type GetBufferFn = unsafe extern "C" fn(*mut AMediaCodec, usize, *mut usize) -> *mut u8;
+type DequeueInputFn = unsafe extern "C" fn(*mut AMediaCodec, i64) -> isize;
+/// `offset` is `off_t`: 32-bit on armeabi-v7a.
+type QueueInputFn =
+    unsafe extern "C" fn(*mut AMediaCodec, usize, libc::off_t, usize, u64, u32) -> i32;
+type DequeueOutputFn =
+    unsafe extern "C" fn(*mut AMediaCodec, *mut AMediaCodecBufferInfo, i64) -> isize;
+type GetOutputFormatFn = unsafe extern "C" fn(*mut AMediaCodec) -> *mut AMediaFormat;
+type ReleaseOutputFn = unsafe extern "C" fn(*mut AMediaCodec, usize, bool) -> i32;
+type FormatNewFn = unsafe extern "C" fn() -> *mut AMediaFormat;
+type FormatDeleteFn = unsafe extern "C" fn(*mut AMediaFormat) -> i32;
+type FormatGetInt32Fn = unsafe extern "C" fn(*mut AMediaFormat, *const c_char, *mut i32) -> bool;
+type FormatGetBufferFn =
+    unsafe extern "C" fn(*mut AMediaFormat, *const c_char, *mut *mut c_void, *mut usize) -> bool;
+type FormatGetRectFn = unsafe extern "C" fn(
+    *mut AMediaFormat,
+    *const c_char,
+    *mut i32,
+    *mut i32,
+    *mut i32,
+    *mut i32,
+) -> bool;
+type FormatSetInt32Fn = unsafe extern "C" fn(*mut AMediaFormat, *const c_char, i32);
+type FormatSetStringFn = unsafe extern "C" fn(*mut AMediaFormat, *const c_char, *const c_char);
+type FormatSetBufferFn =
+    unsafe extern "C" fn(*mut AMediaFormat, *const c_char, *const c_void, usize);
+
+/// The resolved entry points; the library stays loaded for the process.
+struct Api {
+    create_by_name: CreateFn,
+    create_by_type: CreateFn,
+    delete: CodecStatusFn,
+    configure: ConfigureFn,
+    start: CodecStatusFn,
+    stop: CodecStatusFn,
+    flush: CodecStatusFn,
+    get_input_buffer: GetBufferFn,
+    get_output_buffer: GetBufferFn,
+    dequeue_input: DequeueInputFn,
+    queue_input: QueueInputFn,
+    dequeue_output: DequeueOutputFn,
+    get_output_format: GetOutputFormatFn,
+    release_output: ReleaseOutputFn,
+    format_new: FormatNewFn,
+    format_delete: FormatDeleteFn,
+    format_get_int32: FormatGetInt32Fn,
+    format_get_buffer: FormatGetBufferFn,
+    /// API 28+.
+    format_get_rect: Option<FormatGetRectFn>,
+    format_set_int32: FormatSetInt32Fn,
+    format_set_string: FormatSetStringFn,
+    format_set_buffer: FormatSetBufferFn,
+    _lib: libloading::Library,
+}
+
+impl Api {
+    fn load() -> std::result::Result<Self, String> {
+        let err = |e: libloading::Error| format!("libmediandk.so: {e}");
+        // SAFETY: loading a system library whose initialisers are benign;
+        // every symbol is cast to its exact `<media/NdkMedia*.h>` signature.
+        unsafe {
+            let lib = libloading::Library::new("libmediandk.so").map_err(err)?;
+            macro_rules! sym {
+                ($name:literal) => {
+                    *lib.get(concat!($name, "\0").as_bytes()).map_err(err)?
+                };
+            }
+            let format_get_rect = lib
+                .get::<FormatGetRectFn>(b"AMediaFormat_getRect\0")
+                .ok()
+                .map(|s| *s);
+            Ok(Self {
+                create_by_name: sym!("AMediaCodec_createCodecByName"),
+                create_by_type: sym!("AMediaCodec_createDecoderByType"),
+                delete: sym!("AMediaCodec_delete"),
+                configure: sym!("AMediaCodec_configure"),
+                start: sym!("AMediaCodec_start"),
+                stop: sym!("AMediaCodec_stop"),
+                flush: sym!("AMediaCodec_flush"),
+                get_input_buffer: sym!("AMediaCodec_getInputBuffer"),
+                get_output_buffer: sym!("AMediaCodec_getOutputBuffer"),
+                dequeue_input: sym!("AMediaCodec_dequeueInputBuffer"),
+                queue_input: sym!("AMediaCodec_queueInputBuffer"),
+                dequeue_output: sym!("AMediaCodec_dequeueOutputBuffer"),
+                get_output_format: sym!("AMediaCodec_getOutputFormat"),
+                release_output: sym!("AMediaCodec_releaseOutputBuffer"),
+                format_new: sym!("AMediaFormat_new"),
+                format_delete: sym!("AMediaFormat_delete"),
+                format_get_int32: sym!("AMediaFormat_getInt32"),
+                format_get_buffer: sym!("AMediaFormat_getBuffer"),
+                format_get_rect,
+                format_set_int32: sym!("AMediaFormat_setInt32"),
+                format_set_string: sym!("AMediaFormat_setString"),
+                format_set_buffer: sym!("AMediaFormat_setBuffer"),
+                _lib: lib,
+            })
+        }
+    }
+}
+
+fn api() -> Result<&'static Api> {
+    static API: OnceLock<std::result::Result<Api, String>> = OnceLock::new();
+    API.get_or_init(Api::load)
+        .as_ref()
+        .map_err(|e| PlayerError::HwDec(e.clone()))
+}
+
+fn hwdec(msg: impl Into<String>) -> PlayerError {
+    PlayerError::HwDec(msg.into())
+}
+
+/// An owned `AMediaFormat`, deleted on drop.
+struct Format {
+    api: &'static Api,
+    ptr: *mut AMediaFormat,
+}
+
+impl Format {
+    fn new(api: &'static Api) -> Result<Self> {
+        // SAFETY: plain constructor.
+        let ptr = unsafe { (api.format_new)() };
+        if ptr.is_null() {
+            return Err(hwdec("AMediaFormat_new failed"));
+        }
+        Ok(Self { api, ptr })
+    }
+
+    fn set_i32(&self, key: &CStr, value: i32) {
+        // SAFETY: live format, NUL-terminated key.
+        unsafe { (self.api.format_set_int32)(self.ptr, key.as_ptr(), value) }
+    }
+
+    fn set_str(&self, key: &CStr, value: &CStr) {
+        // SAFETY: live format; the format copies the string.
+        unsafe { (self.api.format_set_string)(self.ptr, key.as_ptr(), value.as_ptr()) }
+    }
+
+    fn set_buffer(&self, key: &CStr, data: &[u8]) {
+        // SAFETY: live format; the format copies `data`.
+        unsafe {
+            (self.api.format_set_buffer)(self.ptr, key.as_ptr(), data.as_ptr().cast(), data.len())
+        }
+    }
+
+    fn i32(&self, key: &CStr) -> Option<i32> {
+        let mut v = 0i32;
+        // SAFETY: live format, valid out pointer.
+        unsafe { (self.api.format_get_int32)(self.ptr, key.as_ptr(), &mut v) }.then_some(v)
+    }
+
+    fn buffer(&self, key: &CStr) -> Option<Vec<u8>> {
+        let mut data: *mut c_void = std::ptr::null_mut();
+        let mut size = 0usize;
+        // SAFETY: live format, valid out pointers; the data is owned by the
+        // format and copied before it can go away.
+        unsafe {
+            if !(self.api.format_get_buffer)(self.ptr, key.as_ptr(), &mut data, &mut size)
+                || data.is_null()
+            {
+                return None;
+            }
+            Some(std::slice::from_raw_parts(data.cast::<u8>(), size).to_vec())
+        }
+    }
+
+    fn rect(&self, key: &CStr) -> Option<(i32, i32, i32, i32)> {
+        let get = self.api.format_get_rect?;
+        let (mut l, mut t, mut r, mut b) = (0, 0, 0, 0);
+        // SAFETY: live format, valid out pointers.
+        unsafe { get(self.ptr, key.as_ptr(), &mut l, &mut t, &mut r, &mut b) }
+            .then_some((l, t, r, b))
+    }
+}
+
+impl Drop for Format {
+    fn drop(&mut self) {
+        // SAFETY: created by AMediaFormat_new / getOutputFormat, freed once.
+        unsafe { (self.api.format_delete)(self.ptr) };
+    }
+}
+
+/// A started `AMediaCodec`, stopped and deleted on drop (TVs often have a
+/// single hardware decoder instance: it must never leak).
+struct Codec {
+    api: &'static Api,
+    ptr: *mut AMediaCodec,
+    name: String,
+}
+
+// SAFETY: an AMediaCodec may be used from any thread, one call at a time;
+// the decoder only touches it through `&mut self`.
+unsafe impl Send for Codec {}
+
+impl Drop for Codec {
+    fn drop(&mut self) {
+        // SAFETY: the codec is live and deleted exactly once; stop on a
+        // codec that is not running just returns an error.
+        unsafe {
+            (self.api.stop)(self.ptr);
+            (self.api.delete)(self.ptr);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Codec-specific data
+// ---------------------------------------------------------------------------
+
+/// What the configuration record gives the codec.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Csd {
+    /// `csd-0`: Annex B SPS (H.264) or VPS+SPS+PPS (HEVC); `av1C` (AV1).
+    csd0: Option<Vec<u8>>,
+    /// `csd-1`: Annex B PPS (H.264).
+    csd1: Option<Vec<u8>>,
+    /// Annex B parameter sets re-sent ahead of the first keyframe after a
+    /// flush (H.264 / HEVC).
+    prefix: Vec<u8>,
+    /// HDR static metadata from declarative SEI arrays (hvcC).
+    hdr: HdrMetadata,
+    /// Bit depth above 8 announced by the record.
+    ten_bit: bool,
+}
+
+const H264_NAL_IDR: u8 = 5;
+const H264_NAL_SPS: u8 = 7;
+const H264_NAL_PPS: u8 = 8;
+const HEVC_NAL_VPS: u8 = 32;
+const HEVC_NAL_SPS: u8 = 33;
+const HEVC_NAL_PPS: u8 = 34;
+const HEVC_NAL_PREFIX_SEI: u8 = 39;
+
+fn h264_type(nal: &[u8]) -> u8 {
+    nal.first().map_or(0, |b| b & 0x1f)
+}
+
+fn hevc_type(nal: &[u8]) -> u8 {
+    nal.first().map_or(0, |b| (b >> 1) & 0x3f)
+}
+
+/// Annex B CSD from parameter-set NAL units (with headers), in the order
+/// codecs expect: H.264 SPS in `csd-0`, PPS in `csd-1`; HEVC VPS, SPS and
+/// PPS together in `csd-0`. `None` when the units lack an SPS (or PPS).
+fn csd_from_nals(kind: Kind, nals: &[&[u8]]) -> Option<Csd> {
+    match kind {
+        Kind::H264 => {
+            let sps: Vec<&[u8]> = nals
+                .iter()
+                .copied()
+                .filter(|n| h264_type(n) == H264_NAL_SPS)
+                .collect();
+            let pps: Vec<&[u8]> = nals
+                .iter()
+                .copied()
+                .filter(|n| h264_type(n) == H264_NAL_PPS)
+                .collect();
+            if sps.is_empty() || pps.is_empty() {
+                return None;
+            }
+            let csd0 = bitstream::avcc_to_annexb_from(&sps);
+            let csd1 = bitstream::avcc_to_annexb_from(&pps);
+            let mut prefix = csd0.clone();
+            prefix.extend_from_slice(&csd1);
+            // High 10 / High 4:2:2 / High 4:4:4 Predictive.
+            let ten_bit = sps
+                .first()
+                .and_then(|s| s.get(1))
+                .is_some_and(|&p| matches!(p, 110 | 122 | 244));
+            Some(Csd {
+                csd0: Some(csd0),
+                csd1: Some(csd1),
+                prefix,
+                hdr: HdrMetadata::default(),
+                ten_bit,
+            })
+        }
+        Kind::Hevc => {
+            let mut sets: Vec<&[u8]> = Vec::new();
+            for ty in [HEVC_NAL_VPS, HEVC_NAL_SPS, HEVC_NAL_PPS] {
+                sets.extend(nals.iter().copied().filter(|n| hevc_type(n) == ty));
+            }
+            if !sets.iter().any(|n| hevc_type(n) == HEVC_NAL_SPS)
+                || !sets.iter().any(|n| hevc_type(n) == HEVC_NAL_PPS)
+            {
+                return None;
+            }
+            let cfg = HvccConfig::from_parameter_sets(4, &sets);
+            let csd0 = bitstream::avcc_to_annexb_from(&sets);
+            let hdr = nals
+                .iter()
+                .filter_map(|n| bitstream::hevc::sei_hdr_metadata(n))
+                .fold(HdrMetadata::default(), |acc, h| h.merge_fallback(&acc));
+            Some(Csd {
+                prefix: csd0.clone(),
+                csd0: Some(csd0),
+                csd1: None,
+                hdr,
+                ten_bit: cfg.bit_depth_luma_minus8 > 0 || cfg.general_profile_idc == 2,
+            })
+        }
+        Kind::Vp9 | Kind::Av1 => None,
+    }
+}
+
+/// CSD and NAL length size from the track's configuration record; `None`
+/// CSD for H.264 / HEVC tracks without one (MPEG-TS / HLS), whose
+/// parameter sets arrive in band.
+fn csd_from_track(kind: Kind, track: &VideoTrackInfo) -> Result<(Option<Csd>, u8)> {
+    let extra = &track.extra_data;
+    let track_nls = match track.nal_length_size {
+        n @ (1 | 2 | 4) => n,
+        _ => 0,
+    };
+    match kind {
+        Kind::H264 | Kind::Hevc if extra.is_empty() => Ok((None, track_nls)),
+        Kind::H264 | Kind::Hevc if bitstream::looks_like_annexb(extra) => {
+            // Some Matroska muxers store Annex B parameter sets.
+            let nals = bitstream::split_annexb_nals(extra);
+            Ok((csd_from_nals(kind, &nals), track_nls))
+        }
+        Kind::H264 => {
+            let cfg = AvccConfig::parse(extra)?;
+            let nals: Vec<&[u8]> = cfg
+                .sps
+                .iter()
+                .chain(cfg.pps.iter())
+                .map(Vec::as_slice)
+                .collect();
+            let mut csd = csd_from_nals(kind, &nals);
+            if let Some(csd) = csd.as_mut() {
+                csd.ten_bit |= matches!(cfg.profile_indication, 110 | 122 | 244);
+            }
+            Ok((csd, cfg.nal_length_size))
+        }
+        Kind::Hevc => {
+            let cfg = HvccConfig::parse(extra)?;
+            let mut nals: Vec<Vec<u8>> = cfg.parameter_sets();
+            for array in &cfg.arrays {
+                if array.nal_unit_type == HEVC_NAL_PREFIX_SEI {
+                    nals.extend(array.nalus.iter().cloned());
+                }
+            }
+            let refs: Vec<&[u8]> = nals.iter().map(Vec::as_slice).collect();
+            let mut csd = csd_from_nals(kind, &refs);
+            if let Some(csd) = csd.as_mut() {
+                csd.ten_bit |= cfg.bit_depth_luma_minus8 > 0 || cfg.general_profile_idc == 2;
+            }
+            Ok((csd, cfg.nal_length_size))
+        }
+        Kind::Av1 => {
+            let csd = match Av1Config::parse(extra) {
+                Ok(cfg) => Csd {
+                    csd0: Some(extra.clone()),
+                    ten_bit: cfg.bit_depth() > 8,
+                    ..Default::default()
+                },
+                Err(_) => Csd::default(),
+            };
+            Ok((Some(csd), 0))
+        }
+        Kind::Vp9 => Ok((Some(Csd::default()), 0)),
+    }
+}
+
+/// Whether the stream wants a 10-bit capable decoder (and P010 output).
+fn wants_ten_bit(track: &VideoTrackInfo, csd: Option<&Csd>) -> bool {
+    track.dolby_vision_profile == Some(5)
+        || matches!(
+            track.transfer,
+            Some(TransferFunction::Pq | TransferFunction::Hlg)
+        )
+        || csd.is_some_and(|c| c.ten_bit)
+}
+
+/// NAL units of one packet: length-prefixed when the stream has a NAL
+/// length size, Annex B otherwise or when the length walk fails on data
+/// that starts with a start code.
+fn packet_nals(data: &[u8], nal_length_size: u8) -> Result<Vec<&[u8]>> {
+    if nal_length_size == 0 {
+        return Ok(bitstream::split_annexb_nals(data));
+    }
+    match bitstream::split_avcc_nals(data, nal_length_size) {
+        Ok(nals) => Ok(nals),
+        Err(_) if bitstream::looks_like_annexb(data) => Ok(bitstream::split_annexb_nals(data)),
+        Err(e) => Err(e),
+    }
+}
+
+/// The access unit holds a random access point (IDR / IRAP picture).
+fn has_random_access(kind: Kind, nals: &[&[u8]]) -> bool {
+    match kind {
+        Kind::H264 => nals.iter().any(|n| h264_type(n) == H264_NAL_IDR),
+        Kind::Hevc => nals.iter().any(|n| bitstream::hevc::is_irap(hevc_type(n))),
+        Kind::Vp9 | Kind::Av1 => false,
+    }
+}
+
+fn has_parameter_sets(kind: Kind, nals: &[&[u8]]) -> bool {
+    match kind {
+        Kind::H264 => nals.iter().any(|n| h264_type(n) == H264_NAL_SPS),
+        Kind::Hevc => nals.iter().any(|n| hevc_type(n) == HEVC_NAL_SPS),
+        Kind::Vp9 | Kind::Av1 => true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Output layout
+// ---------------------------------------------------------------------------
+
+/// One plane of `MediaImage2` (`<media/hardware/VideoAPI.h>`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PlaneInfo {
+    offset: u32,
+    col_inc: i32,
+    row_inc: i32,
+    horiz_subsampling: u32,
+    vert_subsampling: u32,
+}
+
+/// `MediaImage2`, the `image-data` buffer of a flexible-format output
+/// format. All fields are 32-bit, so the layout is the same on 32- and
+/// 64-bit ABIs: 104 bytes (100 for the older `MediaImage`, which lacks
+/// `mBitDepthAllocated`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct MediaImage2 {
+    kind: u32,
+    num_planes: u32,
+    width: u32,
+    height: u32,
+    bit_depth: u32,
+    bit_depth_allocated: u32,
+    planes: [PlaneInfo; 4],
+}
+
+const MEDIA_IMAGE_TYPE_YUV: u32 = 1;
+const MEDIA_IMAGE2_SIZE: usize = 104;
+const MEDIA_IMAGE_V1_SIZE: usize = 100;
+
+impl MediaImage2 {
+    fn parse(data: &[u8]) -> Option<Self> {
+        let v2 = match data.len() {
+            n if n >= MEDIA_IMAGE2_SIZE => true,
+            n if n >= MEDIA_IMAGE_V1_SIZE => false,
+            _ => return None,
+        };
+        let word = |i: usize| -> u32 {
+            let b = &data[i * 4..i * 4 + 4];
+            u32::from_ne_bytes([b[0], b[1], b[2], b[3]])
+        };
+        let header = if v2 { 6 } else { 5 };
+        let bit_depth = word(4);
+        let mut image = Self {
+            kind: word(0),
+            num_planes: word(1),
+            width: word(2),
+            height: word(3),
+            bit_depth,
+            bit_depth_allocated: if v2 {
+                word(5)
+            } else if bit_depth > 8 {
+                16
+            } else {
+                8
+            },
+            planes: [PlaneInfo::default(); 4],
+        };
+        for (p, plane) in image.planes.iter_mut().enumerate() {
+            let base = header + p * 5;
+            *plane = PlaneInfo {
+                offset: word(base),
+                col_inc: word(base + 1) as i32,
+                row_inc: word(base + 2) as i32,
+                horiz_subsampling: word(base + 3),
+                vert_subsampling: word(base + 4),
+            };
+        }
+        Some(image)
+    }
+}
+
+/// Inclusive crop rectangle (`left, top, right, bottom`).
+type Crop = (i32, i32, i32, i32);
+
+/// The output format's picture description.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OutLayout {
+    color_format: i32,
+    width: u32,
+    height: u32,
+    /// Row stride as reported (0: not reported).
+    stride: u32,
+    /// Rows in the luma plane's allocation (0: not reported).
+    slice_height: u32,
+    crop: Option<Crop>,
+    image: Option<MediaImage2>,
+}
+
+/// One plane in a decoded buffer: byte offset of the top-left sample and
+/// byte increments between columns and rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Plane {
+    offset: usize,
+    col_inc: usize,
+    row_inc: usize,
+}
+
+/// Visible picture rectangle in luma samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Visible {
+    left: usize,
+    top: usize,
+    width: usize,
+    height: usize,
+}
+
+/// Where Y, U and V live in a decoded buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Planes {
+    y: Plane,
+    u: Plane,
+    v: Plane,
+    /// 16-bit samples (P010 output) rather than 8-bit (NV12).
+    high: bool,
+    /// Left shift that puts a 16-bit sample's value in the upper bits
+    /// (0 for MSB-aligned P010).
+    shift: u32,
+    visible: Visible,
+}
+
+fn align(v: u32, a: u32) -> u32 {
+    v.div_ceil(a) * a
+}
+
+/// The visible rectangle: the crop when it is sane, else the buffer size
+/// trimmed to the track's size when the difference is alignment padding.
+fn visible_rect(layout: &OutLayout, track_w: u32, track_h: u32) -> Result<Visible> {
+    let (w, h) = (layout.width, layout.height);
+    if w == 0 || h == 0 {
+        return Err(hwdec("MediaCodec output format has no picture size"));
+    }
+    if let Some((l, t, r, b)) = layout.crop {
+        if l >= 0 && t >= 0 && r >= l && b >= t && (r as u32) < w && (b as u32) < h {
+            return Ok(Visible {
+                left: l as usize,
+                top: t as usize,
+                width: (r - l + 1) as usize,
+                height: (b - t + 1) as usize,
+            });
+        }
+    }
+    let trim = |full: u32, track: u32| {
+        if track > 0 && track <= full && full - track < 16 {
+            track
+        } else {
+            full
+        }
+    };
+    Ok(Visible {
+        left: 0,
+        top: 0,
+        width: trim(w, track_w) as usize,
+        height: trim(h, track_h) as usize,
+    })
+}
+
+/// Plane geometry of a decoded buffer from the output format. `software`:
+/// the codec is one of Android's software decoders (planar I420 when a
+/// flexible format comes without `image-data`).
+fn planes_for(layout: &OutLayout, track_w: u32, track_h: u32, software: bool) -> Result<Planes> {
+    let visible = visible_rect(layout, track_w, track_h)?;
+    if let Some(image) = layout
+        .image
+        .filter(|i| i.kind == MEDIA_IMAGE_TYPE_YUV && i.num_planes >= 3)
+    {
+        return planes_from_image(&image, visible);
+    }
+    let w = layout.width;
+    let h = layout.height;
+    let stride = |min: u32| {
+        if layout.stride >= min {
+            layout.stride
+        } else {
+            min
+        }
+    };
+    let slice = |min: u32| {
+        if layout.slice_height >= min {
+            layout.slice_height
+        } else {
+            min
+        }
+    };
+    let mut format = layout.color_format;
+    if format == COLOR_FORMAT_YUV420_FLEXIBLE {
+        // Without image-data the layout is the codec's choice: Android's
+        // software decoders write I420, vendor ones NV12.
+        format = if software {
+            COLOR_FORMAT_YUV420_PLANAR
+        } else {
+            COLOR_FORMAT_YUV420_SEMIPLANAR
+        };
+    }
+    let semi = |stride: usize, slice: usize, swap: bool, bps: usize| {
+        let uv = stride * slice;
+        let (u, v) = if swap { (uv + bps, uv) } else { (uv, uv + bps) };
+        Planes {
+            y: Plane {
+                offset: 0,
+                col_inc: bps,
+                row_inc: stride,
+            },
+            u: Plane {
+                offset: u,
+                col_inc: 2 * bps,
+                row_inc: stride,
+            },
+            v: Plane {
+                offset: v,
+                col_inc: 2 * bps,
+                row_inc: stride,
+            },
+            high: bps == 2,
+            shift: 0,
+            visible,
+        }
+    };
+    match format {
+        COLOR_FORMAT_YUV420_SEMIPLANAR
+        | COLOR_FORMAT_YUV420_PACKED_SEMIPLANAR
+        | COLOR_FORMAT_TI_YUV420_PACKED_SEMIPLANAR => {
+            Ok(semi(stride(w) as usize, slice(h) as usize, false, 1))
+        }
+        COLOR_FORMAT_QCOM_YVU420_SEMIPLANAR => {
+            Ok(semi(stride(w) as usize, slice(h) as usize, true, 1))
+        }
+        COLOR_FORMAT_QCOM_NV12_32M => {
+            let stride = if layout.stride >= w {
+                layout.stride
+            } else {
+                align(w, 128)
+            };
+            let slice = if layout.slice_height >= h {
+                layout.slice_height
+            } else {
+                align(h, 32)
+            };
+            Ok(semi(stride as usize, slice as usize, false, 1))
+        }
+        COLOR_FORMAT_YUVP010 => {
+            // `stride` is in bytes; some codecs report it in samples.
+            let mut stride = layout.stride;
+            if stride < 2 * w {
+                stride = if stride >= w { stride * 2 } else { 2 * w };
+            }
+            Ok(semi(stride as usize, slice(h) as usize, false, 2))
+        }
+        COLOR_FORMAT_YUV420_PLANAR | COLOR_FORMAT_YUV420_PACKED_PLANAR => {
+            let stride = stride(w) as usize;
+            let slice = slice(h) as usize;
+            let c_stride = stride.div_ceil(2);
+            let u = stride * slice;
+            let v = u + c_stride * slice.div_ceil(2);
+            Ok(Planes {
+                y: Plane {
+                    offset: 0,
+                    col_inc: 1,
+                    row_inc: stride,
+                },
+                u: Plane {
+                    offset: u,
+                    col_inc: 1,
+                    row_inc: c_stride,
+                },
+                v: Plane {
+                    offset: v,
+                    col_inc: 1,
+                    row_inc: c_stride,
+                },
+                high: false,
+                shift: 0,
+                visible,
+            })
+        }
+        other => Err(hwdec(format!(
+            "MediaCodec output colour format {other:#x} is not supported \
+             (vendor tiled or compressed layout)"
+        ))),
+    }
+}
+
+fn planes_from_image(image: &MediaImage2, visible: Visible) -> Result<Planes> {
+    let high = image.bit_depth_allocated > 8;
+    let bps = if high { 2 } else { 1 };
+    let plane = |p: &PlaneInfo, subsampled: bool| -> Result<Plane> {
+        if p.col_inc <= 0 || p.row_inc <= 0 {
+            return Err(hwdec(format!(
+                "MediaCodec image-data plane increments {}/{} are not supported",
+                p.col_inc, p.row_inc
+            )));
+        }
+        let sub = (p.horiz_subsampling, p.vert_subsampling);
+        if subsampled && sub != (2, 2) || !subsampled && sub != (1, 1) {
+            return Err(hwdec(format!(
+                "MediaCodec image-data subsampling {}x{} is not 4:2:0",
+                sub.0, sub.1
+            )));
+        }
+        Ok(Plane {
+            offset: p.offset as usize,
+            col_inc: p.col_inc as usize,
+            row_inc: p.row_inc as usize,
+        })
+    };
+    let y = plane(&image.planes[0], false)?;
+    let u = plane(&image.planes[1], true)?;
+    let v = plane(&image.planes[2], true)?;
+    if y.col_inc < bps || u.col_inc < bps || v.col_inc < bps {
+        return Err(hwdec(
+            "MediaCodec image-data column increment below sample size",
+        ));
+    }
+    // 16-bit semi-planar is P010 (value in the upper bits); 16-bit planar
+    // layouts keep the value in the lower bits.
+    let semi_planar = u.col_inc == 2 * bps;
+    let shift = if high && !semi_planar {
+        16 - image.bit_depth.clamp(8, 16)
+    } else {
+        0
+    };
+    Ok(Planes {
+        y,
+        u,
+        v,
+        high,
+        shift,
+        visible,
+    })
+}
+
+/// `len` bytes at `start`, or an error when the buffer is too short.
+fn span(buf: &[u8], start: usize, len: usize) -> Result<&[u8]> {
+    start
+        .checked_add(len)
+        .and_then(|end| buf.get(start..end))
+        .ok_or_else(|| hwdec("MediaCodec output buffer is smaller than its layout"))
+}
+
+/// Bytes a row of `n` samples spans in a plane with `col_inc`.
+fn row_span(n: usize, col_inc: usize, bps: usize) -> usize {
+    if n == 0 {
+        0
+    } else {
+        (n - 1) * col_inc + bps
+    }
+}
+
+/// A packed picture: format, Y plane and stride, UV plane and stride.
+type Packed = (PixelFormat, Vec<u8>, u32, Vec<u8>, u32);
+
+/// Pack the visible part of a decoded buffer into NV12 (8-bit) or P010
+/// (16-bit) with tight strides.
+fn pack_frame(buf: &[u8], p: &Planes) -> Result<Packed> {
+    let Visible {
+        left,
+        top,
+        width: vw,
+        height: vh,
+    } = p.visible;
+    if vw == 0 || vh == 0 {
+        return Err(hwdec("MediaCodec picture is empty"));
+    }
+    let bps = if p.high { 2 } else { 1 };
+    let cw = vw.div_ceil(2);
+    let ch = vh.div_ceil(2);
+    let (cl, ct) = (left / 2, top / 2);
+    let y_origin = p.y.offset + top * p.y.row_inc + left * p.y.col_inc;
+    let u_origin = p.u.offset + ct * p.u.row_inc + cl * p.u.col_inc;
+    let v_origin = p.v.offset + ct * p.v.row_inc + cl * p.v.col_inc;
+
+    // Planar 8-bit: the software decoders' shared I420 packer.
+    if !p.high && p.y.col_inc == 1 && p.u.col_inc == 1 && p.v.col_inc == 1 {
+        let need = |origin: usize, rows: usize, row_inc: usize, cols: usize| {
+            span(buf, origin, (rows - 1) * row_inc + cols).map(|_| ())
+        };
+        need(y_origin, vh, p.y.row_inc, vw)?;
+        need(u_origin, ch, p.u.row_inc, cw)?;
+        need(v_origin, ch, p.v.row_inc, cw)?;
+        let (y, uv) = crate::swdec::i420_to_nv12(
+            vw,
+            vh,
+            (&buf[y_origin..], p.y.row_inc),
+            (&buf[u_origin..], p.u.row_inc),
+            (&buf[v_origin..], p.v.row_inc),
+        );
+        return Ok((PixelFormat::Nv12, y, vw as u32, uv, (cw * 2) as u32));
+    }
+
+    let shift = p.shift;
+    let put = |out: &mut [u8], src: &[u8]| {
+        if bps == 2 && shift > 0 {
+            let s = u16::from_le_bytes([src[0], src[1]]) << shift;
+            out.copy_from_slice(&s.to_le_bytes());
+        } else {
+            out.copy_from_slice(&src[..bps]);
+        }
+    };
+
+    let y_stride = vw * bps;
+    let mut y_plane = vec![0u8; y_stride * vh];
+    for (r, out) in y_plane.chunks_exact_mut(y_stride).enumerate() {
+        let start = y_origin + r * p.y.row_inc;
+        let row = span(buf, start, row_span(vw, p.y.col_inc, bps))?;
+        if p.y.col_inc == bps && shift == 0 {
+            out.copy_from_slice(&row[..y_stride]);
+        } else {
+            for (c, o) in out.chunks_exact_mut(bps).enumerate() {
+                put(o, &row[c * p.y.col_inc..]);
+            }
+        }
+    }
+
+    let uv_stride = cw * 2 * bps;
+    let mut uv_plane = vec![0u8; uv_stride * ch];
+    let interleaved = p.u.col_inc == 2 * bps
+        && p.v.col_inc == p.u.col_inc
+        && p.v.row_inc == p.u.row_inc
+        && p.v.offset == p.u.offset + bps;
+    for (r, out) in uv_plane.chunks_exact_mut(uv_stride).enumerate() {
+        if interleaved && shift == 0 {
+            let row = span(buf, u_origin + r * p.u.row_inc, uv_stride)?;
+            out.copy_from_slice(row);
+            continue;
+        }
+        let u_row = span(
+            buf,
+            u_origin + r * p.u.row_inc,
+            row_span(cw, p.u.col_inc, bps),
+        )?;
+        let v_row = span(
+            buf,
+            v_origin + r * p.v.row_inc,
+            row_span(cw, p.v.col_inc, bps),
+        )?;
+        for (c, o) in out.chunks_exact_mut(2 * bps).enumerate() {
+            let (ou, ov) = o.split_at_mut(bps);
+            put(ou, &u_row[c * p.u.col_inc..]);
+            put(ov, &v_row[c * p.v.col_inc..]);
+        }
+    }
+    Ok((
+        if p.high {
+            PixelFormat::P010
+        } else {
+            PixelFormat::Nv12
+        },
+        y_plane,
+        y_stride as u32,
+        uv_plane,
+        uv_stride as u32,
+    ))
+}
+
+/// Colour the output format reports (the codec's reading of the VUI).
+fn signal_from_format(
+    standard: Option<i32>,
+    transfer: Option<i32>,
+    range: Option<i32>,
+) -> ColorSignal {
+    ColorSignal {
+        color_space: match standard {
+            Some(COLOR_STANDARD_BT709) => Some(ColorSpace::Bt709),
+            Some(COLOR_STANDARD_BT601_PAL | COLOR_STANDARD_BT601_NTSC) => Some(ColorSpace::Bt601),
+            Some(COLOR_STANDARD_BT2020 | COLOR_STANDARD_BT2020_CONSTANT) => {
+                Some(ColorSpace::Bt2020)
+            }
+            _ => None,
+        },
+        transfer: match transfer {
+            Some(COLOR_TRANSFER_SDR_VIDEO) => Some(TransferFunction::Sdr),
+            Some(COLOR_TRANSFER_ST2084) => Some(TransferFunction::Pq),
+            Some(COLOR_TRANSFER_HLG) => Some(TransferFunction::Hlg),
+            _ => None,
+        },
+        color_range: match range {
+            Some(COLOR_RANGE_FULL) => Some(ColorRange::Full),
+            Some(COLOR_RANGE_LIMITED) => Some(ColorRange::Limited),
+            _ => None,
+        },
+        ..Default::default()
+    }
+}
+
+/// `MediaFormat` colour keys for what the container signals.
+fn format_color_keys(track: &VideoTrackInfo) -> (Option<i32>, Option<i32>, Option<i32>) {
+    let standard = track.color_space.and_then(|c| match c {
+        ColorSpace::Bt709 => Some(COLOR_STANDARD_BT709),
+        ColorSpace::Bt601 => Some(COLOR_STANDARD_BT601_NTSC),
+        ColorSpace::Bt2020 => Some(COLOR_STANDARD_BT2020),
+        ColorSpace::DolbyVisionIpt => None,
+    });
+    let transfer = track.transfer.map(|t| match t {
+        TransferFunction::Sdr => COLOR_TRANSFER_SDR_VIDEO,
+        TransferFunction::Pq => COLOR_TRANSFER_ST2084,
+        TransferFunction::Hlg => COLOR_TRANSFER_HLG,
+    });
+    let range = track.color_range.map(|r| match r {
+        ColorRange::Full => COLOR_RANGE_FULL,
+        ColorRange::Limited => COLOR_RANGE_LIMITED,
+    });
+    (standard, transfer, range)
+}
+
+fn guess_color_space(height: u32) -> ColorSpace {
+    if height <= 576 {
+        ColorSpace::Bt601
+    } else {
+        ColorSpace::Bt709
+    }
+}
+
+/// `max-input-size` for a `w` x `h` stream: a whole 4:2:0 picture, at
+/// least 256 KiB, so large IDR frames always fit.
+fn max_input_size(w: u32, h: u32) -> i32 {
+    let w = if w == 0 { 1920 } else { w } as u64;
+    let h = if h == 0 { 1080 } else { h } as u64;
+    (w * h * 3 / 2).clamp(256 * 1024, i32::MAX as u64) as i32
+}
+
+fn pts_to_us(pts_secs: f64) -> i64 {
+    if pts_secs.is_finite() {
+        (pts_secs * 1_000_000.0).round() as i64
+    } else {
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Probe
+// ---------------------------------------------------------------------------
+
+/// What MediaCodec on this machine offers: codecs with a usable decoder,
+/// from the registered catalog (hardware ones; software ones on an
+/// emulator), else by creating a decoder per MIME type.
+pub fn probe() -> Result<HwProbe> {
+    let api = api()?;
+    let catalog = CATALOG.read().unwrap_or_else(|e| e.into_inner());
+    let mut codecs = Vec::new();
+    let mut profiles = Vec::new();
+    let vendor = match catalog.as_ref() {
+        Some(cat) => {
+            for kind in Kind::ALL {
+                let usable: Vec<&AndroidCodecDescriptor> = cat
+                    .codecs
+                    .iter()
+                    .filter(|c| {
+                        c.mime.eq_ignore_ascii_case(kind.mime())
+                            && !is_secure(&c.name)
+                            && !is_goldfish(&c.name)
+                            && (c.hardware != cat.emulator)
+                    })
+                    .collect();
+                if !usable.is_empty() {
+                    codecs.push(kind.label());
+                }
+                for c in usable {
+                    profiles.push(format!(
+                        "{}: {}{}{}",
+                        kind.label(),
+                        c.name,
+                        if c.supports_10bit { " (10-bit)" } else { "" },
+                        if c.max_width > 0 {
+                            format!(" up to {}x{}", c.max_width, c.max_height)
+                        } else {
+                            String::new()
+                        }
+                    ));
+                }
+            }
+            if cat.emulator {
+                "MediaCodec (emulator: Android software decoders)".to_owned()
+            } else {
+                format!(
+                    "MediaCodec ({} hardware video decoders)",
+                    cat.codecs.iter().filter(|c| c.hardware).count()
+                )
+            }
+        }
+        None => {
+            for kind in Kind::ALL {
+                // SAFETY: valid MIME string; a created codec is deleted at once.
+                let codec = unsafe { (api.create_by_type)(kind.mime_c().as_ptr()) };
+                if !codec.is_null() {
+                    // SAFETY: created above, deleted once.
+                    unsafe { (api.delete)(codec) };
+                    codecs.push(kind.label());
+                    profiles.push(format!("{}: {}", kind.label(), kind.mime()));
+                }
+            }
+            "MediaCodec (platform default decoders)".to_owned()
+        }
+    };
+    Ok(HwProbe {
+        backend: "mediacodec",
+        device: "libmediandk.so".to_owned(),
+        vendor,
+        profiles,
+        codecs,
+        zero_copy: false,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Decoder
+// ---------------------------------------------------------------------------
+
+/// Longest wait for a free input buffer while output keeps not draining.
+const INPUT_STALL: Duration = Duration::from_secs(2);
+/// Longest wait for the end-of-stream buffer when draining.
+const EOS_DRAIN: Duration = Duration::from_secs(2);
+/// Output wait per poll while blocked on input or draining (µs).
+const POLL_US: i64 = 10_000;
+/// Keyframes without parameter sets after which an H.264 / HEVC stream
+/// without a configuration record is opened anyway (in-band only).
+const KEYFRAMES_WITHOUT_PS: u32 = 3;
+/// Packets dropped while waiting for a keyframe after which the decoder
+/// stops waiting (a demuxer that never flags keyframes).
+const MAX_KEYFRAME_WAIT: u32 = 600;
+
+/// A MediaCodec decoder for `track`.
+pub fn create_video_decoder(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
+    Ok(Box::new(MediaCodecDecoder::new(track)?))
+}
+
+struct MediaCodecDecoder {
+    api: &'static Api,
+    kind: Kind,
+    track: VideoTrackInfo,
+    codec: Option<Codec>,
+    name: String,
+    /// `None` until the parameter sets are known (in-band streams).
+    csd: Option<Csd>,
+    nal_length_size: u8,
+    ten_bit: bool,
+    need_keyframe: bool,
+    keyframe_wait: u32,
+    keyframes_without_ps: u32,
+    resend_csd: bool,
+    eos_sent: bool,
+    layout: Option<OutLayout>,
+    planes: Option<Planes>,
+    /// Colour from the output format.
+    signal: ColorSignal,
+    track_signal: ColorSignal,
+    sei_hdr: HdrMetadata,
+    seek_floor: Option<f64>,
+}
+
+impl MediaCodecDecoder {
+    fn new(track: &VideoTrackInfo) -> Result<Self> {
+        let kind = Kind::from_codec(&track.codec).ok_or_else(|| {
+            PlayerError::UnsupportedCodec(format!("no MediaCodec decoder for {:?}", track.codec))
+        })?;
+        let api = api()?;
+        let (csd, nal_length_size) = match csd_from_track(kind, track) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("mediacodec: configuration record ignored ({e}); waiting for in-band parameter sets");
+                let nls = match track.nal_length_size {
+                    n @ (1 | 2 | 4) => n,
+                    _ => 0,
+                };
+                (None, nls)
+            }
+        };
+        let mut dec = Self {
+            api,
+            kind,
+            ten_bit: wants_ten_bit(track, csd.as_ref()),
+            sei_hdr: csd.as_ref().map(|c| c.hdr).unwrap_or_default(),
+            track: track.clone(),
+            codec: None,
+            name: "mediacodec".to_owned(),
+            csd,
+            nal_length_size,
+            need_keyframe: true,
+            keyframe_wait: 0,
+            keyframes_without_ps: 0,
+            resend_csd: false,
+            eos_sent: false,
+            layout: None,
+            planes: None,
+            signal: ColorSignal::default(),
+            track_signal: ColorSignal::from_track(track),
+            seek_floor: None,
+        };
+        if dec.csd.is_some() {
+            // Open now so a refusal falls back to software before playback.
+            dec.open_codec()?;
+        }
+        Ok(dec)
+    }
+
+    /// Input format for one attempt with `color_format`.
+    fn input_format(&self, color_format: i32) -> Result<Format> {
+        let f = Format::new(self.api)?;
+        let (w, h) = match (self.track.width, self.track.height) {
+            (0, _) | (_, 0) => (1920, 1080),
+            (w, h) => (w, h),
+        };
+        f.set_str(c"mime", self.kind.mime_c());
+        f.set_i32(c"width", w as i32);
+        f.set_i32(c"height", h as i32);
+        f.set_i32(c"max-input-size", max_input_size(w, h));
+        f.set_i32(c"color-format", color_format);
+        // Realtime.
+        f.set_i32(c"priority", 0);
+        let (standard, transfer, range) = format_color_keys(&self.track);
+        if let Some(v) = standard {
+            f.set_i32(c"color-standard", v);
+        }
+        if let Some(v) = transfer {
+            f.set_i32(c"color-transfer", v);
+        }
+        if let Some(v) = range {
+            f.set_i32(c"color-range", v);
+        }
+        if let Some(csd) = &self.csd {
+            if let Some(c) = &csd.csd0 {
+                f.set_buffer(c"csd-0", c);
+            }
+            if let Some(c) = &csd.csd1 {
+                f.set_buffer(c"csd-1", c);
+            }
+        }
+        Ok(f)
+    }
+
+    /// Create, configure and start one codec (`name`, or the platform's
+    /// choice for the MIME type).
+    fn try_open(&self, name: Option<&str>, color_format: i32) -> Result<Codec> {
+        let api = self.api;
+        let ptr = match name {
+            Some(n) => {
+                let cname = CString::new(n).map_err(|_| hwdec("codec name contains NUL"))?;
+                // SAFETY: valid NUL-terminated name.
+                unsafe { (api.create_by_name)(cname.as_ptr()) }
+            }
+            // SAFETY: valid NUL-terminated MIME type.
+            None => unsafe { (api.create_by_type)(self.kind.mime_c().as_ptr()) },
+        };
+        if ptr.is_null() {
+            return Err(hwdec(format!(
+                "cannot create {}",
+                name.unwrap_or(self.kind.mime())
+            )));
+        }
+        // From here the codec is stopped and deleted on every error path.
+        let codec = Codec {
+            api,
+            ptr,
+            name: name.unwrap_or(self.kind.mime()).to_owned(),
+        };
+        let format = self.input_format(color_format)?;
+        // SAFETY: live codec and format; no surface (ByteBuffer output), no
+        // crypto, decoder flags.
+        let status = unsafe {
+            (api.configure)(
+                codec.ptr,
+                format.ptr,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        drop(format);
+        if status != AMEDIA_OK {
+            return Err(hwdec(format!(
+                "{} refused the configuration (colour format {color_format:#x}): status {status}",
+                codec.name
+            )));
+        }
+        // SAFETY: configured codec.
+        let status = unsafe { (api.start)(codec.ptr) };
+        if status != AMEDIA_OK {
+            return Err(hwdec(format!(
+                "{} did not start: status {status}",
+                codec.name
+            )));
+        }
+        Ok(codec)
+    }
+
+    fn open_codec(&mut self) -> Result<()> {
+        let names = {
+            let catalog = CATALOG.read().unwrap_or_else(|e| e.into_inner());
+            catalog.as_ref().map(|c| {
+                candidate_names(
+                    &c.codecs,
+                    c.emulator,
+                    self.kind,
+                    self.ten_bit,
+                    self.track.width,
+                    self.track.height,
+                )
+            })
+        };
+        let color_formats: &[i32] = if self.ten_bit {
+            &[COLOR_FORMAT_YUVP010, COLOR_FORMAT_YUV420_FLEXIBLE]
+        } else {
+            &[COLOR_FORMAT_YUV420_FLEXIBLE]
+        };
+        let attempts: Vec<Option<String>> = match names {
+            Some(names) => names.into_iter().map(Some).collect(),
+            None => vec![None],
+        };
+        let mut last = hwdec(format!("no MediaCodec decoder for {}", self.kind.mime()));
+        for name in &attempts {
+            for &cf in color_formats {
+                match self.try_open(name.as_deref(), cf) {
+                    Ok(codec) => {
+                        log::info!(
+                            "mediacodec: {} decoding {} {}x{}{}",
+                            codec.name,
+                            self.kind.label(),
+                            self.track.width,
+                            self.track.height,
+                            if self.ten_bit { " (10-bit)" } else { "" }
+                        );
+                        self.name = format!("mediacodec ({})", codec.name);
+                        self.codec = Some(codec);
+                        self.layout = None;
+                        self.planes = None;
+                        self.eos_sent = false;
+                        self.need_keyframe = true;
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        log::debug!("mediacodec: {e}");
+                        last = e;
+                    }
+                }
+            }
+        }
+        Err(last)
+    }
+
+    /// Input bytes for one packet (Annex B for H.264 / HEVC, parameter
+    /// sets re-sent ahead of the first keyframe after a flush), or `None`
+    /// to skip it while waiting for a keyframe / parameter sets.
+    fn prepare(&mut self, packet: &Packet) -> Result<Option<Vec<u8>>> {
+        if !self.kind.uses_nals() {
+            if self.need_keyframe && !packet.is_keyframe {
+                self.keyframe_wait += 1;
+                if self.keyframe_wait < MAX_KEYFRAME_WAIT {
+                    return Ok(None);
+                }
+            }
+            if self.codec.is_none() {
+                self.open_codec()?;
+            }
+            self.need_keyframe = false;
+            self.keyframe_wait = 0;
+            return Ok(Some(packet.data.clone()));
+        }
+        let nals = packet_nals(&packet.data, self.nal_length_size)?;
+        let keyframe = packet.is_keyframe || has_random_access(self.kind, &nals);
+        if self.need_keyframe && !keyframe {
+            self.keyframe_wait += 1;
+            if self.keyframe_wait < MAX_KEYFRAME_WAIT || self.codec.is_none() {
+                return Ok(None);
+            }
+        }
+        if self.kind == Kind::Hevc && keyframe {
+            for nal in &nals {
+                if let Some(h) = bitstream::hevc::sei_hdr_metadata(nal) {
+                    self.sei_hdr = h.merge_fallback(&self.sei_hdr);
+                }
+            }
+        }
+        if self.codec.is_none() {
+            if self.csd.is_none() {
+                match csd_from_nals(self.kind, &nals) {
+                    Some(csd) => {
+                        self.ten_bit |= csd.ten_bit;
+                        self.sei_hdr = csd.hdr.merge_fallback(&self.sei_hdr);
+                        self.csd = Some(csd);
+                    }
+                    None => {
+                        self.keyframes_without_ps += 1;
+                        if self.keyframes_without_ps < KEYFRAMES_WITHOUT_PS {
+                            return Ok(None);
+                        }
+                        log::info!(
+                            "mediacodec: no parameter sets on keyframes; configuring without CSD"
+                        );
+                        self.csd = Some(Csd::default());
+                    }
+                }
+            }
+            self.open_codec()?;
+        }
+        let in_band = has_parameter_sets(self.kind, &nals);
+        let mut out = Vec::with_capacity(packet.data.len() + nals.len() * 4 + 256);
+        if keyframe && self.resend_csd && !in_band {
+            if let Some(csd) = &self.csd {
+                out.extend_from_slice(&csd.prefix);
+            }
+        }
+        if keyframe {
+            self.resend_csd = false;
+        }
+        for nal in &nals {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(nal);
+        }
+        self.need_keyframe = false;
+        self.keyframe_wait = 0;
+        Ok(Some(out))
+    }
+
+    fn codec_ptr(&self) -> Result<*mut AMediaCodec> {
+        self.codec
+            .as_ref()
+            .map(|c| c.ptr)
+            .ok_or_else(|| hwdec("MediaCodec is not open"))
+    }
+
+    /// Queue one input buffer, draining output while the codec has no
+    /// free input buffer.
+    fn queue(
+        &mut self,
+        data: &[u8],
+        pts_us: i64,
+        flags: u32,
+        frames: &mut Vec<VideoFrame>,
+    ) -> Result<()> {
+        let api = self.api;
+        let start = Instant::now();
+        let mut timeout = 0i64;
+        loop {
+            let codec = self.codec_ptr()?;
+            // SAFETY: live codec.
+            let idx = unsafe { (api.dequeue_input)(codec, timeout) };
+            if idx >= 0 {
+                let idx = idx as usize;
+                let mut cap = 0usize;
+                // SAFETY: `idx` was just dequeued; the buffer is valid for
+                // `cap` bytes until queued.
+                let ptr = unsafe { (api.get_input_buffer)(codec, idx, &mut cap) };
+                let (len, flags) = if ptr.is_null() || data.len() > cap {
+                    log::warn!(
+                        "mediacodec: {}-byte access unit does not fit the {cap}-byte input buffer; skipped",
+                        data.len()
+                    );
+                    self.need_keyframe = true;
+                    (0, flags)
+                } else {
+                    // SAFETY: `ptr` is valid for `cap >= data.len()` bytes.
+                    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
+                    (data.len(), flags)
+                };
+                // SAFETY: returns the dequeued buffer with `len` valid bytes.
+                let status = unsafe {
+                    (api.queue_input)(codec, idx, 0 as libc::off_t, len, pts_us as u64, flags)
+                };
+                if status != AMEDIA_OK {
+                    return Err(hwdec(format!(
+                        "AMediaCodec_queueInputBuffer: status {status}"
+                    )));
+                }
+                return Ok(());
+            }
+            if idx != INFO_TRY_AGAIN_LATER {
+                return Err(hwdec(format!("AMediaCodec_dequeueInputBuffer: {idx}")));
+            }
+            // No free input: take pictures out so the codec can move on.
+            let before = frames.len();
+            self.drain(frames, POLL_US)?;
+            timeout = if frames.len() > before { 0 } else { POLL_US };
+            if start.elapsed() > INPUT_STALL {
+                return Err(hwdec("MediaCodec stopped accepting input"));
+            }
+        }
+    }
+
+    /// Take every ready output buffer (waiting up to `timeout_us` for the
+    /// first). `true` once the end-of-stream buffer came out.
+    fn drain(&mut self, frames: &mut Vec<VideoFrame>, timeout_us: i64) -> Result<bool> {
+        let api = self.api;
+        let mut timeout = timeout_us;
+        loop {
+            let codec = self.codec_ptr()?;
+            let mut info = AMediaCodecBufferInfo::default();
+            // SAFETY: live codec, valid info pointer.
+            let idx = unsafe { (api.dequeue_output)(codec, &mut info, timeout) };
+            timeout = 0;
+            match idx {
+                i if i >= 0 => {
+                    let idx = i as usize;
+                    let res = self.take_output(codec, idx, &info, frames);
+                    // SAFETY: `idx` was dequeued above and is released once.
+                    unsafe { (api.release_output)(codec, idx, false) };
+                    res?;
+                    if info.flags & BUFFER_FLAG_END_OF_STREAM != 0 {
+                        return Ok(true);
+                    }
+                }
+                INFO_TRY_AGAIN_LATER => return Ok(false),
+                INFO_OUTPUT_FORMAT_CHANGED => self.read_output_format()?,
+                INFO_OUTPUT_BUFFERS_CHANGED => {}
+                other => return Err(hwdec(format!("AMediaCodec_dequeueOutputBuffer: {other}"))),
+            }
+        }
+    }
+
+    fn read_output_format(&mut self) -> Result<()> {
+        let codec = self.codec_ptr()?;
+        // SAFETY: live codec; the returned format is owned and deleted.
+        let ptr = unsafe { (self.api.get_output_format)(codec) };
+        if ptr.is_null() {
+            return Err(hwdec("AMediaCodec_getOutputFormat failed"));
+        }
+        let f = Format { api: self.api, ptr };
+        let get = |k: &CStr| f.i32(k);
+        let crop = f.rect(c"crop").or_else(|| {
+            Some((
+                get(c"crop-left")?,
+                get(c"crop-top")?,
+                get(c"crop-right")?,
+                get(c"crop-bottom")?,
+            ))
+        });
+        let layout = OutLayout {
+            color_format: get(c"color-format").unwrap_or(COLOR_FORMAT_YUV420_FLEXIBLE),
+            width: get(c"width").unwrap_or(0).max(0) as u32,
+            height: get(c"height").unwrap_or(0).max(0) as u32,
+            stride: get(c"stride").unwrap_or(0).max(0) as u32,
+            slice_height: get(c"slice-height").unwrap_or(0).max(0) as u32,
+            crop,
+            image: f.buffer(c"image-data").and_then(|b| MediaImage2::parse(&b)),
+        };
+        self.signal = signal_from_format(
+            get(c"color-standard"),
+            get(c"color-transfer"),
+            get(c"color-range"),
+        );
+        drop(f);
+        let software = self
+            .codec
+            .as_ref()
+            .is_some_and(|c| is_android_software(&c.name));
+        let planes = planes_for(&layout, self.track.width, self.track.height, software);
+        log::info!(
+            "mediacodec: output {}x{} colour format {:#x} stride {} slice {} crop {:?}{} ({})",
+            layout.width,
+            layout.height,
+            layout.color_format,
+            layout.stride,
+            layout.slice_height,
+            layout.crop,
+            if layout.image.is_some() {
+                " image-data"
+            } else {
+                ""
+            },
+            match &planes {
+                Ok(p) if p.high => "P010",
+                Ok(_) => "NV12",
+                Err(_) => "unsupported",
+            }
+        );
+        self.layout = Some(layout);
+        self.planes = Some(planes?);
+        Ok(())
+    }
+
+    fn take_output(
+        &mut self,
+        codec: *mut AMediaCodec,
+        idx: usize,
+        info: &AMediaCodecBufferInfo,
+        frames: &mut Vec<VideoFrame>,
+    ) -> Result<()> {
+        if info.size <= 0 || info.flags & BUFFER_FLAG_CODEC_CONFIG != 0 {
+            return Ok(());
+        }
+        let pts = info.presentation_time_us as f64 / 1_000_000.0;
+        if self.seek_floor.is_some_and(|f| pts < f - 0.001) {
+            return Ok(());
+        }
+        if self.planes.is_none() {
+            self.read_output_format()?;
+        }
+        let planes = self
+            .planes
+            .ok_or_else(|| hwdec("MediaCodec output layout unknown"))?;
+        let mut cap = 0usize;
+        // SAFETY: `idx` is a dequeued output buffer, valid for `cap` bytes
+        // until released (after this returns).
+        let ptr = unsafe { (self.api.get_output_buffer)(codec, idx, &mut cap) };
+        if ptr.is_null() {
+            return Err(hwdec("AMediaCodec_getOutputBuffer returned no buffer"));
+        }
+        let offset = info.offset.max(0) as usize;
+        if offset >= cap {
+            return Err(hwdec("MediaCodec output offset beyond its buffer"));
+        }
+        // SAFETY: `ptr` is valid for `cap` bytes while the buffer is held.
+        let buf = unsafe { std::slice::from_raw_parts(ptr.cast_const(), cap) };
+        let (format, y_plane, y_stride, uv_plane, uv_stride) = pack_frame(&buf[offset..], &planes)?;
+        let height = planes.visible.height as u32;
+        let mut color = self
+            .signal
+            .or(&self.track_signal)
+            .resolve(guess_color_space(height));
+        color.hdr_metadata = self.sei_hdr.merge_fallback(&self.track.hdr_metadata);
+        if self.track.dolby_vision_profile == Some(5) {
+            color.color_space = ColorSpace::DolbyVisionIpt;
+            color.transfer = TransferFunction::Pq;
+            color.color_range = ColorRange::Full;
+        }
+        frames.push(VideoFrame {
+            width: planes.visible.width as u32,
+            height,
+            pts_secs: pts,
+            format,
+            color_space: color.color_space,
+            transfer: color.transfer,
+            color_range: color.color_range,
+            hdr_metadata: color.hdr_metadata,
+            sar: color.sar,
+            rotation_deg: color.rotation_deg,
+            y_plane,
+            y_stride,
+            uv_plane,
+            uv_stride,
+        });
+        Ok(())
+    }
+
+    /// `AMediaCodec_flush`; on failure the codec is dropped and reopened
+    /// at the next keyframe.
+    fn flush_codec(&mut self) {
+        if let Some(codec) = &self.codec {
+            // SAFETY: live codec.
+            let status = unsafe { (self.api.flush)(codec.ptr) };
+            if status != AMEDIA_OK {
+                log::warn!("mediacodec: flush failed (status {status}); reopening");
+                self.codec = None;
+            }
+        }
+        self.eos_sent = false;
+        self.need_keyframe = true;
+        self.keyframe_wait = 0;
+        self.resend_csd = true;
+    }
+}
+
+impl VideoDecoder for MediaCodecDecoder {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>> {
+        if self.eos_sent {
+            self.flush_codec();
+        }
+        let Some(data) = self.prepare(packet)? else {
+            return Ok(Vec::new());
+        };
+        let mut frames = Vec::new();
+        self.queue(&data, pts_to_us(packet.pts_secs), 0, &mut frames)?;
+        self.drain(&mut frames, 0)?;
+        Ok(frames)
+    }
+
+    fn flush(&mut self) -> Result<Vec<VideoFrame>> {
+        let mut frames = Vec::new();
+        if self.codec.is_none() || self.eos_sent {
+            return Ok(frames);
+        }
+        self.queue(&[], 0, BUFFER_FLAG_END_OF_STREAM, &mut frames)?;
+        self.eos_sent = true;
+        let start = Instant::now();
+        while start.elapsed() < EOS_DRAIN {
+            if self.drain(&mut frames, POLL_US)? {
+                return Ok(frames);
+            }
+        }
+        log::warn!("mediacodec: no end-of-stream buffer after {EOS_DRAIN:?}");
+        Ok(frames)
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        self.flush_codec();
+        self.seek_floor = None;
+        Ok(())
+    }
+
+    fn set_seek_floor(&mut self, floor_secs: Option<f64>) {
+        self.seek_floor = floor_secs.filter(|f| f.is_finite());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{align_of, offset_of, size_of};
+
+    fn desc(name: &str, mime: &str, hardware: bool, ten: bool) -> AndroidCodecDescriptor {
+        AndroidCodecDescriptor {
+            name: name.into(),
+            mime: mime.into(),
+            hardware,
+            supports_10bit: ten,
+            max_width: 4096,
+            max_height: 2304,
+        }
+    }
+
+    fn track(codec: VideoCodec) -> VideoTrackInfo {
+        VideoTrackInfo {
+            track_id: 1,
+            codec,
+            width: 1920,
+            height: 1080,
+            fps: 24.0,
+            timescale: 1000,
+            duration_secs: 1.0,
+            extra_data: Vec::new(),
+            nal_length_size: 4,
+            color_space: None,
+            color_range: None,
+            transfer: None,
+            hdr_metadata: Default::default(),
+            sar: (1, 1),
+            rotation_deg: 0,
+            dolby_vision_profile: None,
+        }
+    }
+
+    #[test]
+    fn buffer_info_matches_ndk_layout() {
+        assert_eq!(size_of::<AMediaCodecBufferInfo>(), 24);
+        assert_eq!(align_of::<AMediaCodecBufferInfo>(), 8);
+        assert_eq!(offset_of!(AMediaCodecBufferInfo, offset), 0);
+        assert_eq!(offset_of!(AMediaCodecBufferInfo, size), 4);
+        assert_eq!(offset_of!(AMediaCodecBufferInfo, presentation_time_us), 8);
+        assert_eq!(offset_of!(AMediaCodecBufferInfo, flags), 16);
+    }
+
+    fn image_bytes(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_ne_bytes()).collect()
+    }
+
+    /// MediaImage2 words for a `w` x `h` buffer with `stride`/`slice`.
+    fn nv12_image(w: u32, h: u32, stride: u32, slice: u32, depth: u32) -> Vec<u32> {
+        let bps = if depth > 8 { 2 } else { 1 };
+        let uv = stride * slice;
+        vec![
+            MEDIA_IMAGE_TYPE_YUV,
+            3,
+            w,
+            h,
+            depth,
+            if depth > 8 { 16 } else { 8 },
+            0,
+            bps,
+            stride,
+            1,
+            1,
+            uv,
+            2 * bps,
+            stride,
+            2,
+            2,
+            uv + bps,
+            2 * bps,
+            stride,
+            2,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+    }
+
+    #[test]
+    fn media_image2_parses_v2_and_v1() {
+        let words = nv12_image(1920, 1080, 2048, 1088, 8);
+        assert_eq!(words.len() * 4, MEDIA_IMAGE2_SIZE);
+        let img = MediaImage2::parse(&image_bytes(&words)).unwrap();
+        assert_eq!(
+            (img.kind, img.num_planes, img.width, img.height),
+            (1, 3, 1920, 1080)
+        );
+        assert_eq!((img.bit_depth, img.bit_depth_allocated), (8, 8));
+        assert_eq!(
+            img.planes[1],
+            PlaneInfo {
+                offset: 2048 * 1088,
+                col_inc: 2,
+                row_inc: 2048,
+                horiz_subsampling: 2,
+                vert_subsampling: 2
+            }
+        );
+        assert_eq!(img.planes[2].offset, 2048 * 1088 + 1);
+
+        // MediaImage (v1): no mBitDepthAllocated.
+        let mut v1 = words.clone();
+        v1.remove(5);
+        v1[4] = 10;
+        let img = MediaImage2::parse(&image_bytes(&v1)).unwrap();
+        assert_eq!((img.bit_depth, img.bit_depth_allocated), (10, 16));
+        assert_eq!(img.planes[0].row_inc, 2048);
+        assert!(MediaImage2::parse(&[0u8; 64]).is_none());
+    }
+
+    fn layout(
+        format: i32,
+        w: u32,
+        h: u32,
+        stride: u32,
+        slice: u32,
+        crop: Option<Crop>,
+    ) -> OutLayout {
+        OutLayout {
+            color_format: format,
+            width: w,
+            height: h,
+            stride,
+            slice_height: slice,
+            crop,
+            image: None,
+        }
+    }
+
+    #[test]
+    fn crop_and_padding_set_the_visible_rect() {
+        let l = layout(
+            COLOR_FORMAT_YUV420_SEMIPLANAR,
+            1920,
+            1088,
+            1920,
+            1088,
+            Some((0, 0, 1919, 1079)),
+        );
+        let v = visible_rect(&l, 0, 0).unwrap();
+        assert_eq!((v.left, v.top, v.width, v.height), (0, 0, 1920, 1080));
+        // No crop: alignment padding trimmed to the track size.
+        let l = layout(COLOR_FORMAT_YUV420_SEMIPLANAR, 1920, 1088, 0, 0, None);
+        let v = visible_rect(&l, 1920, 1080).unwrap();
+        assert_eq!((v.width, v.height), (1920, 1080));
+        // A track width far from the buffer's (anamorphic tkhd) is ignored;
+        // the height still loses its padding.
+        let v = visible_rect(&l, 1440, 1080).unwrap();
+        assert_eq!((v.width, v.height), (1920, 1080));
+        // A crop outside the buffer is ignored.
+        let l = layout(
+            COLOR_FORMAT_YUV420_SEMIPLANAR,
+            64,
+            64,
+            0,
+            0,
+            Some((0, 0, 99, 99)),
+        );
+        assert_eq!(visible_rect(&l, 0, 0).unwrap().width, 64);
+    }
+
+    #[test]
+    fn direct_formats_map_to_planes() {
+        let l = layout(COLOR_FORMAT_YUV420_SEMIPLANAR, 1920, 1080, 2048, 1088, None);
+        let p = planes_for(&l, 1920, 1080, false).unwrap();
+        assert!(!p.high);
+        assert_eq!(
+            p.y,
+            Plane {
+                offset: 0,
+                col_inc: 1,
+                row_inc: 2048
+            }
+        );
+        assert_eq!(
+            p.u,
+            Plane {
+                offset: 2048 * 1088,
+                col_inc: 2,
+                row_inc: 2048
+            }
+        );
+        assert_eq!(p.v.offset, 2048 * 1088 + 1);
+
+        // Unreported stride / slice height default to the picture size.
+        let l = layout(COLOR_FORMAT_YUV420_PLANAR, 320, 240, 0, 0, None);
+        let p = planes_for(&l, 320, 240, true).unwrap();
+        assert_eq!(
+            p.u,
+            Plane {
+                offset: 320 * 240,
+                col_inc: 1,
+                row_inc: 160
+            }
+        );
+        assert_eq!(p.v.offset, 320 * 240 + 160 * 120);
+
+        // P010 stride reported in samples is converted to bytes.
+        let l = layout(COLOR_FORMAT_YUVP010, 3840, 2160, 3840, 2160, None);
+        let p = planes_for(&l, 3840, 2160, false).unwrap();
+        assert!(p.high);
+        assert_eq!(p.y.row_inc, 7680);
+        assert_eq!(
+            p.u,
+            Plane {
+                offset: 7680 * 2160,
+                col_inc: 4,
+                row_inc: 7680
+            }
+        );
+        assert_eq!(p.v.offset, 7680 * 2160 + 2);
+
+        // Qualcomm Venus NV12: 128-aligned stride, 32-aligned planes.
+        let l = layout(COLOR_FORMAT_QCOM_NV12_32M, 1920, 1080, 0, 0, None);
+        let p = planes_for(&l, 1920, 1080, false).unwrap();
+        assert_eq!(p.y.row_inc, 1920);
+        assert_eq!(p.u.offset, 1920 * 1088);
+
+        // Flexible without image-data: I420 for Android's software codecs.
+        let l = layout(COLOR_FORMAT_YUV420_FLEXIBLE, 64, 64, 64, 64, None);
+        assert_eq!(planes_for(&l, 64, 64, true).unwrap().u.col_inc, 1);
+        assert_eq!(planes_for(&l, 64, 64, false).unwrap().u.col_inc, 2);
+
+        // Tiled vendor layouts are refused.
+        let l = layout(0x7FA3_0C03, 1920, 1080, 0, 0, None);
+        match planes_for(&l, 1920, 1080, false) {
+            Err(PlayerError::HwDec(msg)) => assert!(msg.contains("0x7fa30c03"), "{msg}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn image_data_overrides_colour_format() {
+        let mut l = layout(
+            COLOR_FORMAT_YUV420_FLEXIBLE,
+            1920,
+            1088,
+            0,
+            0,
+            Some((0, 0, 1919, 1079)),
+        );
+        l.image = MediaImage2::parse(&image_bytes(&nv12_image(1920, 1088, 1920, 1088, 10)));
+        let p = planes_for(&l, 1920, 1080, false).unwrap();
+        assert!(p.high);
+        assert_eq!(p.shift, 0);
+        assert_eq!(p.y.col_inc, 2);
+        assert_eq!(p.u.col_inc, 4);
+        assert_eq!(p.visible.height, 1080);
+    }
+
+    /// A `w` x `h` NV12 buffer with `stride` / `slice` padding, Y = row*16+col,
+    /// U = 100 + row, V = 200 + col.
+    fn nv12_buffer(w: usize, h: usize, stride: usize, slice: usize) -> Vec<u8> {
+        let mut buf = vec![0xEEu8; stride * slice + stride * slice.div_ceil(2)];
+        for r in 0..h {
+            for c in 0..w {
+                buf[r * stride + c] = (r * 16 + c) as u8;
+            }
+        }
+        for r in 0..h / 2 {
+            for c in 0..w / 2 {
+                buf[stride * slice + r * stride + 2 * c] = (100 + r) as u8;
+                buf[stride * slice + r * stride + 2 * c + 1] = (200 + c) as u8;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn nv12_packs_with_stride_and_crop() {
+        let buf = nv12_buffer(8, 8, 16, 10);
+        let l = layout(
+            COLOR_FORMAT_YUV420_SEMIPLANAR,
+            8,
+            8,
+            16,
+            10,
+            Some((2, 2, 5, 5)),
+        );
+        let p = planes_for(&l, 8, 8, false).unwrap();
+        let (fmt, y, ys, uv, uvs) = pack_frame(&buf, &p).unwrap();
+        assert_eq!(fmt, PixelFormat::Nv12);
+        assert_eq!((ys, uvs), (4, 4));
+        assert_eq!(&y[..4], &[34, 35, 36, 37]);
+        assert_eq!(&y[12..], &[82, 83, 84, 85]);
+        assert_eq!(uv, vec![101, 201, 101, 202, 102, 201, 102, 202]);
+    }
+
+    #[test]
+    fn i420_and_nv21_pack_to_nv12() {
+        // I420 4x4, stride 6, slice 4.
+        let (w, h, stride, slice) = (4usize, 4usize, 6usize, 4usize);
+        let cs = stride / 2;
+        let mut buf = vec![0u8; stride * slice + 2 * cs * slice / 2];
+        for r in 0..h {
+            for c in 0..w {
+                buf[r * stride + c] = (r * 4 + c) as u8;
+            }
+        }
+        let u0 = stride * slice;
+        let v0 = u0 + cs * slice / 2;
+        for r in 0..2 {
+            for c in 0..2 {
+                buf[u0 + r * cs + c] = (50 + r * 2 + c) as u8;
+                buf[v0 + r * cs + c] = (90 + r * 2 + c) as u8;
+            }
+        }
+        let l = layout(COLOR_FORMAT_YUV420_PLANAR, 4, 4, 6, 4, None);
+        let (fmt, y, ys, uv, uvs) = pack_frame(&buf, &planes_for(&l, 4, 4, true).unwrap()).unwrap();
+        assert_eq!((fmt, ys, uvs), (PixelFormat::Nv12, 4, 4));
+        assert_eq!(y, (0..16).collect::<Vec<u8>>());
+        assert_eq!(uv, vec![50, 90, 51, 91, 52, 92, 53, 93]);
+
+        // NV21 (Qualcomm YVU) swaps the chroma order.
+        let buf = nv12_buffer(4, 4, 4, 4);
+        let l = layout(COLOR_FORMAT_QCOM_YVU420_SEMIPLANAR, 4, 4, 4, 4, None);
+        let (_, _, _, uv, _) = pack_frame(&buf, &planes_for(&l, 4, 4, false).unwrap()).unwrap();
+        assert_eq!(uv, vec![200, 100, 201, 100, 200, 101, 201, 101]);
+    }
+
+    #[test]
+    fn p010_and_lsb_aligned_16_bit() {
+        // P010 2x2: Y 0x0040.., UV pair.
+        let mut buf = Vec::new();
+        for v in [0x0040u16, 0x0080, 0x00C0, 0x0100, 0x1000, 0x2000] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        let l = layout(COLOR_FORMAT_YUVP010, 2, 2, 4, 2, None);
+        let p = planes_for(&l, 2, 2, false).unwrap();
+        let (fmt, y, ys, uv, uvs) = pack_frame(&buf, &p).unwrap();
+        assert_eq!((fmt, ys, uvs), (PixelFormat::P010, 4, 4));
+        assert_eq!(y, buf[..8].to_vec());
+        assert_eq!(uv, buf[8..].to_vec());
+
+        // 16-bit planar (I010, value in the low 10 bits): shifted up.
+        let words = vec![
+            MEDIA_IMAGE_TYPE_YUV,
+            3,
+            2,
+            2,
+            10,
+            16,
+            0,
+            2,
+            4,
+            1,
+            1,
+            8,
+            2,
+            2,
+            2,
+            2,
+            10,
+            2,
+            2,
+            2,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let mut l = layout(COLOR_FORMAT_YUV420_FLEXIBLE, 2, 2, 0, 0, None);
+        l.image = MediaImage2::parse(&image_bytes(&words));
+        let p = planes_for(&l, 2, 2, false).unwrap();
+        assert_eq!(p.shift, 6);
+        let mut buf = Vec::new();
+        for v in [1u16, 2, 3, 4, 512, 1023] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        let (fmt, y, _, uv, _) = pack_frame(&buf, &p).unwrap();
+        assert_eq!(fmt, PixelFormat::P010);
+        assert_eq!(u16::from_le_bytes([y[0], y[1]]), 1 << 6);
+        assert_eq!(u16::from_le_bytes([uv[0], uv[1]]), 512 << 6);
+        assert_eq!(u16::from_le_bytes([uv[2], uv[3]]), 1023 << 6);
+    }
+
+    #[test]
+    fn short_buffers_are_errors_not_panics() {
+        let l = layout(COLOR_FORMAT_YUV420_SEMIPLANAR, 64, 64, 64, 64, None);
+        let p = planes_for(&l, 64, 64, false).unwrap();
+        assert!(matches!(
+            pack_frame(&[0u8; 100], &p),
+            Err(PlayerError::HwDec(_))
+        ));
+        let l = layout(COLOR_FORMAT_YUV420_PLANAR, 64, 64, 64, 64, None);
+        let p = planes_for(&l, 64, 64, true).unwrap();
+        assert!(matches!(
+            pack_frame(&[0u8; 100], &p),
+            Err(PlayerError::HwDec(_))
+        ));
+    }
+
+    #[test]
+    fn candidates_prefer_hardware_then_android_software() {
+        let codecs = vec![
+            desc("OMX.google.hevc.decoder", "video/hevc", false, false),
+            desc("c2.qti.hevc.decoder", "video/hevc", true, true),
+            desc("c2.qti.hevc.decoder.secure", "video/hevc", true, true),
+            desc("c2.android.hevc.decoder", "video/hevc", false, true),
+            desc("c2.mtk.hevc.decoder.8bit", "video/hevc", true, false),
+            desc("c2.qti.avc.decoder", "video/avc", true, false),
+        ];
+        let names = candidate_names(&codecs, false, Kind::Hevc, false, 1920, 1080);
+        assert_eq!(
+            names,
+            [
+                "c2.qti.hevc.decoder",
+                "c2.mtk.hevc.decoder.8bit",
+                "c2.android.hevc.decoder",
+                "OMX.google.hevc.decoder"
+            ]
+        );
+        let names = candidate_names(&codecs, false, Kind::Hevc, true, 3840, 2160);
+        assert_eq!(
+            names,
+            [
+                "c2.qti.hevc.decoder",
+                "c2.android.hevc.decoder",
+                "OMX.google.hevc.decoder",
+                "c2.mtk.hevc.decoder.8bit"
+            ]
+        );
+        // Emulator: software only, never goldfish.
+        let mut emu = codecs.clone();
+        emu.push(desc("c2.goldfish.hevc.decoder", "video/hevc", true, false));
+        let names = candidate_names(&emu, true, Kind::Hevc, false, 1920, 1080);
+        assert_eq!(
+            names,
+            ["c2.android.hevc.decoder", "OMX.google.hevc.decoder"]
+        );
+        // Too large for the hardware decoder: software.
+        let names = candidate_names(&codecs, false, Kind::Hevc, false, 7680, 4320);
+        assert_eq!(
+            names,
+            ["c2.android.hevc.decoder", "OMX.google.hevc.decoder"]
+        );
+        // Nothing registered for AV1: Android's software names.
+        let names = candidate_names(&codecs, false, Kind::Av1, false, 1920, 1080);
+        assert_eq!(
+            names,
+            ["c2.android.av1.decoder", "c2.android.av1-dav1d.decoder"]
+        );
+    }
+
+    #[test]
+    fn avcc_becomes_annexb_csd() {
+        let sps = [0x67u8, 0x64, 0x00, 0x28, 0xAC];
+        let pps = [0x68u8, 0xEE, 0x3C, 0x80];
+        let mut avcc = vec![1, 0x64, 0x00, 0x28, 0xFF, 0xE1];
+        avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+        avcc.extend_from_slice(&sps);
+        avcc.push(1);
+        avcc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+        avcc.extend_from_slice(&pps);
+        let mut t = track(VideoCodec::H264);
+        t.extra_data = avcc;
+        let (csd, nls) = csd_from_track(Kind::H264, &t).unwrap();
+        let csd = csd.unwrap();
+        assert_eq!(nls, 4);
+        assert_eq!(
+            csd.csd0.as_deref(),
+            Some(&[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xAC][..])
+        );
+        assert_eq!(
+            csd.csd1.as_deref(),
+            Some(&[0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80][..])
+        );
+        assert_eq!(csd.prefix.len(), 17);
+        assert!(!csd.ten_bit);
+
+        // No record (MPEG-TS): deferred until the parameter sets arrive.
+        let mut t = track(VideoCodec::H264);
+        t.nal_length_size = 0;
+        assert_eq!(csd_from_track(Kind::H264, &t).unwrap(), (None, 0));
+        let au: Vec<&[u8]> = vec![&sps, &pps, &[0x65u8, 0x88]];
+        assert!(has_random_access(Kind::H264, &au));
+        assert!(csd_from_nals(Kind::H264, &au).is_some());
+        assert!(csd_from_nals(Kind::H264, &[&[0x65u8, 0x88][..]]).is_none());
+        // VP9 needs no CSD.
+        assert_eq!(
+            csd_from_track(Kind::Vp9, &track(VideoCodec::Vp9)).unwrap(),
+            (Some(Csd::default()), 0)
+        );
+    }
+
+    #[test]
+    fn hevc_parameter_sets_go_in_csd0_in_order() {
+        let vps = [0x40u8, 0x01, 0x0C];
+        let sps = [0x42u8, 0x01, 0x01];
+        let pps = [0x44u8, 0x01, 0xC1];
+        let au: [&[u8]; 4] = [&pps, &sps, &vps, &[0x26, 0x01, 0xAF]];
+        let csd = csd_from_nals(Kind::Hevc, &au).unwrap();
+        let expect: Vec<u8> = [&vps[..], &sps, &pps]
+            .iter()
+            .flat_map(|n| [&[0u8, 0, 0, 1][..], n].concat())
+            .collect();
+        assert_eq!(csd.csd0.as_deref(), Some(&expect[..]));
+        assert!(csd.csd1.is_none());
+        assert!(has_random_access(Kind::Hevc, &[&[0x26u8, 0x01, 0xAF][..]]));
+        assert!(!has_random_access(Kind::Hevc, &[&[0x02u8, 0x01, 0xAF][..]]));
+    }
+
+    #[test]
+    fn ten_bit_and_colour_keys() {
+        let mut t = track(VideoCodec::Hevc);
+        assert!(!wants_ten_bit(&t, None));
+        t.dolby_vision_profile = Some(5);
+        assert!(wants_ten_bit(&t, None));
+        t.dolby_vision_profile = None;
+        t.transfer = Some(TransferFunction::Pq);
+        t.color_space = Some(ColorSpace::Bt2020);
+        t.color_range = Some(ColorRange::Limited);
+        assert!(wants_ten_bit(&t, None));
+        assert_eq!(
+            format_color_keys(&t),
+            (
+                Some(COLOR_STANDARD_BT2020),
+                Some(COLOR_TRANSFER_ST2084),
+                Some(COLOR_RANGE_LIMITED)
+            )
+        );
+        let s = signal_from_format(Some(6), Some(7), Some(1));
+        assert_eq!(s.color_space, Some(ColorSpace::Bt2020));
+        assert_eq!(s.transfer, Some(TransferFunction::Hlg));
+        assert_eq!(s.color_range, Some(ColorRange::Full));
+        assert_eq!(
+            signal_from_format(Some(0), None, Some(9)),
+            ColorSignal::default()
+        );
+    }
+
+    #[test]
+    fn input_size_and_timestamps() {
+        assert_eq!(max_input_size(3840, 2160), 3840 * 2160 * 3 / 2);
+        assert_eq!(max_input_size(320, 240), 256 * 1024);
+        assert_eq!(max_input_size(0, 0), 1920 * 1080 * 3 / 2);
+        assert_eq!(pts_to_us(1.5), 1_500_000);
+        assert_eq!(pts_to_us(f64::NAN), 0);
+        // Negative timestamps survive the u64 round trip through the codec.
+        assert_eq!(pts_to_us(-0.042) as u64 as i64, -42_000);
+    }
+}

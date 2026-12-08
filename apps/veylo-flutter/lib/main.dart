@@ -46,7 +46,8 @@ Future<void> main(List<String> args) async {
     );
   }
   _installErrorReporting();
-  MediaKit.ensureInitialized(libmpv: bundledLibmpv());
+  // Linux plays everything through the native Rust engine: libmpv is never loaded there.
+  if (!Platform.isLinux) MediaKit.ensureInitialized(libmpv: bundledLibmpv());
   runApp(VeyloApp(args: args));
 }
 

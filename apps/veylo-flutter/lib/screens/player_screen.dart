@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show Platform;
 
+import 'package:flutter/foundation.dart' show listEquals, visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:material_ui/material_ui.dart'
@@ -15,12 +16,14 @@ import '../platform/media_session.dart';
 import '../player/mpv_profile.dart';
 import '../player/native_video.dart';
 import '../player/partial_file.dart';
+import '../player/rust_player.dart';
 import '../player/decode_health.dart';
 import '../player/subtitle_languages.dart';
 import '../state/app_state.dart';
 import '../theme/veylo_theme.dart';
 import '../widgets/finding_runner.dart';
 import '../widgets/glass.dart';
+import '../widgets/rust_stats_hud.dart';
 import '../widgets/veylo_focus.dart';
 import '../widgets/veylo_icons.dart';
 
@@ -46,6 +49,86 @@ int _chapterIndexAt(List<_Chapter> chapters, double seconds) {
   }
   return -1;
 }
+
+/// Whether a native-player state should give up on the source right away: the engine
+/// stopped on an error, or it reported one before decoding any picture (a hardware decoder that
+/// died on frame 0 never shows one, so waiting for "no picture in time" only wastes seconds).
+/// Errors during working playback are left alone, and an error already acted on is not repeated.
+@visibleForTesting
+bool rustErrorNeedsFallback(
+  RustPlayerState s,
+  RustPlayerState previous, {
+  required bool firstFrame,
+}) {
+  final error = s.error;
+  if (error == null) return false;
+  final fatal = !s.loaded || (!firstFrame && s.decodedFrames == 0);
+  if (!fatal) return false;
+  return previous.error != error || previous.loaded != s.loaded;
+}
+
+/// Whether a native-player error during playback is the stream itself failing (connection,
+/// HTTP or demux), which another source can fix, rather than a decoder problem.
+@visibleForTesting
+bool rustStreamDropped(RustPlayerState s) {
+  final error = s.error;
+  if (error == null) return false;
+  // Audio that could not start is the engine's limit, not the stream's: it is handled by
+  // rustAudioNeedsFallback rather than counted as the stream dropping.
+  if (rustAudioStartError(error)) return false;
+  if (!s.loaded) return true;
+  final lower = error.toLowerCase();
+  return const [
+    'network',
+    'demux',
+    'http',
+    'timed out',
+    'connection',
+  ].any(lower.contains);
+}
+
+/// Whether an engine message says audio could not start: a codec the engine can't decode, or
+/// no output to play it on.
+@visibleForTesting
+bool rustAudioStartError(String message) {
+  final lower = message.toLowerCase();
+  if (!lower.contains('audio')) return false;
+  return const [
+    'codec',
+    'unsupported',
+    'not supported',
+    'decoder',
+    'output',
+    'device',
+  ].any(lower.contains);
+}
+
+/// Whether the native player's audio error should move on to another source: a codec the engine
+/// can't decode (TrueHD, DTS-HD, ...), at start or after a track switch. A missing output device
+/// is not (no source fixes that): the screen only says so. Once per error.
+@visibleForTesting
+bool rustAudioNeedsFallback(RustPlayerState s, RustPlayerState previous) {
+  final error = s.audioError;
+  if (error == null || error == previous.audioError) return false;
+  final lower = error.toLowerCase();
+  final output =
+      lower.contains('output') ||
+      lower.contains('device') ||
+      lower.contains('no audio sink');
+  if (output) return false;
+  return const [
+    'codec',
+    'unsupported',
+    'not supported',
+    'decoder',
+  ].any(lower.contains);
+}
+
+/// The release the diagnostics report names (`veylo-flutter@0.14.8` → `0.14.8`).
+final String _appVersion = const String.fromEnvironment(
+  'VEYLO_RELEASE',
+  defaultValue: 'dev',
+).split('@').last;
 
 class PlayerScreen extends StatefulWidget {
   const PlayerScreen({super.key, required this.session});
@@ -80,7 +163,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
   static const MethodChannel _windowChannel = MethodChannel('veylo/window');
   static Future<void> _videoTeardown = Future.value();
 
-  late final Player _player;
+  // libmpv, created only off Linux when a source plays on it. Linux plays every source through
+  // the native Rust player and never creates (or loads) libmpv.
+  Player? _player;
+  Future<Player?>? _playerReady;
   final _mediaSession = MediaSession.instance;
   late final int _mediaToken;
   bool _playOnOpen = true;
@@ -97,8 +183,43 @@ class _PlayerScreenState extends State<PlayerScreen> {
   int _audioDeviceGraceUntil = 0;
   Set<String>? _audioDevices;
   VideoController? _controller;
-  late final NativeVideoPlayback _video;
+  NativeVideoPlayback? _video;
   String _hwdecMode = 'auto';
+  bool _hdrOutput = true;
+  // libmpv's picture output has started (it then owns the native picture for this screen).
+  bool _mpvVideoStarted = false;
+  // Audio choices applied to libmpv when it is created.
+  bool _audioPassthrough = false;
+  String _streamLang = 'english';
+  // Subtitle style changes are saved once the steppers settle, not on every press.
+  final Map<String, dynamic> _pendingSubPrefs = {};
+  Timer? _subPrefsSave;
+
+  // Veylo's native Rust player. Linux: the only player (libmpv never loads). Windows, macOS,
+  // Android (and Android TV): tried first on every source, and libmpv plays the same source
+  // when it can't attach, can't open it, or fails during playback.
+  static final RustEnginePolicy _enginePolicy = RustEnginePolicy.current;
+  static bool get _rustWanted => _enginePolicy.triesRust;
+  static bool get _rustOnly => _enginePolicy == RustEnginePolicy.rustOnly;
+  // libmpv took over on this screen (Windows, macOS, Android): later sources play there too,
+  // so the native picture never has to be taken back from libmpv's.
+  bool _mpvTookOver = false;
+  RustPlayerController? _rustPlayer;
+  bool _useRustPlayer = false;
+  bool _rustAttaching = false;
+  RustPlayerState _rustState = RustPlayerState.empty;
+  // Why the native player last could not play a source (shown in the telemetry HUD).
+  String? _rustErrorReason;
+  // The native player's picture went to the compositor as HDR (its own tone mapping is off).
+  bool _rustNativeHdrActive = false;
+  // The compositor takes a Display P3 picture (Wayland colour management).
+  bool _rustP3Active = false;
+  // The transfer last told to the Wayland video (null until the first picture of a source).
+  RustTransfer? _rustColorTransfer;
+  // The audio problem already shown for this source.
+  String? _rustAudioErrorShown;
+  // The next item's stream was already warmed for this screen.
+  bool _prewarmedNext = false;
   bool _closing = false;
   final FocusNode _focus = FocusNode(debugLabel: 'Player');
   final FocusNode _tvPlayFocus = FocusNode(debugLabel: 'Player play/pause');
@@ -119,6 +240,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _durN,
     _bufN,
   ]);
+  static final Listenable _timelineIdle = Listenable.merge(const []);
   Duration get _position => _posN.value;
   Duration get _duration => _durN.value;
   Duration get _buffered => _bufN.value;
@@ -187,6 +309,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   bool _chromeVisible = true;
   bool _showStatsHud = false;
+
+  /// The native player's stats HUD shows its tabs (Shift+I), not just the compact bar.
+  bool _statsHudExpanded = false;
+  final FocusNode _statsHudFocus = FocusNode(debugLabel: 'Stats HUD');
   Timer? _hideTimer;
   _PlayerSheet? _sheet;
   double? _scrubValue;
@@ -199,6 +325,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Duration _recordPosition = Duration.zero;
   Duration _recordDuration = Duration.zero;
   bool _seekPending = false;
+  // The native player's last seek target and when it was sent: until a reported position lands
+  // near it, older polled positions do not pull the scrub bar back.
+  Duration? _rustSeekTarget;
+  int _rustSeekAt = 0;
   Future<void>? _progressWrite;
   Future<void>? _finalProgress;
   AppState? _appRef;
@@ -220,6 +350,25 @@ class _PlayerScreenState extends State<PlayerScreen> {
   int _contrast = 0;
   int _saturation = 0;
   int _gamma = 0;
+  // Native-player-only audio and picture processing.
+  double _dialogueBoostDb = 0.0;
+  bool _spatialAudio = false;
+  double _sharpness = 0.0;
+  double _deband = 0.0;
+  RustHdrToneMapMode _hdrToneMap = RustHdrToneMapMode.spline;
+  double _hdrTargetNits = 203.0;
+  bool _dynamicPeak = true;
+  double _contrastRecovery = 0.3;
+  bool _perceptualGamut = true;
+  // `auto` (Display P3 only where the compositor confirms it), `p3` or `bt709`.
+  String _outputGamutPref = 'auto';
+  // Streaming for the native player, applied when a source opens.
+  bool _ssdCacheEnabled = true;
+  // Off by default: a helper connection competes with the persistent stream on high-bitrate
+  // sources and stutters; the SSD cache's look-ahead covers a single connection.
+  bool _parallelHttp = false;
+  // A mid-playback stream drop already moved on from this source.
+  String? _droppedSource;
   bool _autoNext = true;
   bool _upNextDismissed = false;
 
@@ -253,35 +402,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _onlineSubs = List<Map<String, dynamic>>.from(
       widget.session.initialSubtitles,
     );
-    _player = Player(
-      configuration: const PlayerConfiguration(
-        title: 'Veylo',
-        vo: 'libmpv',
-        osc: false,
-        bufferSize: 256 << 20,
-        libass: true,
-        logLevel: MPVLogLevel.warn,
-      ),
-    );
-    _video = NativeVideoPlayback(
-      player: _player,
-      onUpdate: () {
-        if (mounted && !_closing) setState(() {});
-      },
-      onFallback: () {
-        if (mounted && !_closing) setState(_useTexture);
-      },
-      onScreen: (screen) async {
-        try {
-          await VeyloBridge.instance.setScreen(screen);
-        } catch (_) {}
-      },
-      sourceLabel: () => _sourceHdr,
-      pictureAdjusted: () =>
-          _brightness != 0 || _contrast != 0 || _saturation != 0 || _gamma != 0,
-    );
-    PlayerScreen.debugVideo = _video;
-    PlayerScreen.debugActivePlayer.value = _player;
 
     final session = widget.session;
     final episodeIndex = _episodeIndex;
@@ -303,150 +423,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
       hasPrev: _hasPreviousEpisode,
     );
     _subs.add(_mediaSession.commands.listen(_onMediaCommand));
-    if (Platform.isLinux || Platform.isWindows || Platform.isMacOS) {
-      // media_kit already observes mpv's audio-device-list and emits typed devices.
-      _subs.add(_player.stream.audioDevices.listen(_onAudioDevices));
-    }
-
-    _subs.add(
-      _player.stream.playing.listen((p) {
-        if (!mounted || !_monitorSource) return;
-        if (p) {
-          _attachExternalAudio();
-          _watchFirstFrame(_sourceGeneration);
-        } else {
-          _firstFrameTimer?.cancel();
-          _firstFrameTimer = null;
-        }
-        if (_playing != p) setState(() => _playing = p);
-        _updateMediaSession();
-        unawaited(_syncPip());
-        _updateStallWatchdog();
-      }),
-    );
-    _subs.add(_player.stream.position.listen(_onPosition));
-    _subs.add(_player.stream.buffering.listen((_) => _updateStallWatchdog()));
-    _subs.add(
-      _player.stream.duration.listen((d) {
-        if (!mounted || !_monitorSource) return;
-        _durN.value = d;
-        _updateMediaSession();
-        if (d <= Duration.zero) return;
-        if (_checkFilmLength(d)) return;
-        unawaited(_readFrameRate());
-        _attachExternalAudio();
-        if (!_chaptersRequested) {
-          _chaptersRequested = true;
-          unawaited(_readChapters(_sourceGeneration));
-        } else if (_chaptersReady) {
-          _mergeSegments();
-        }
-        final videoId = widget.session.videoId ?? widget.session.media?.id;
-        if (!_segmentsRequested && videoId != null) {
-          _segmentsRequested = true;
-          unawaited(
-            _fetchSegments(videoId, d.inMilliseconds / 1000, _sourceGeneration),
-          );
-        }
-      }),
-    );
-    _subs.add(
-      _player.stream.completed.listen((done) {
-        if (!done || !mounted || !_monitorSource || !_firstFrame) return;
-        _updateMediaSession(playing: false);
-        if (_sleepEndOfItem) {
-          unawaited(_player.pause());
-          _say('Sleep timer finished');
-          setState(() => _sleepEndOfItem = false);
-          return;
-        }
-        if (_autoNext) _playNextMedia(automatic: true);
-      }),
-    );
-    _subs.add(
-      _player.stream.buffer.listen((b) {
-        if (mounted && _monitorSource) _bufN.value = b;
-      }),
-    );
-    _subs.add(
-      _player.stream.volume.listen((v) {
-        if (mounted) {
-          setState(() {
-            _volume = v;
-            if (v > 0) {
-              _lastNonZeroVolume = v;
-              _muted = false;
-            }
-          });
-        }
-      }),
-    );
-    _subs.add(
-      _player.stream.rate.listen((r) {
-        if (!mounted) return;
-        setState(() => _speed = r);
-        if (_monitorSource) _updateMediaSession();
-      }),
-    );
-    _subs.add(
-      _player.stream.tracks.listen((t) {
-        if (mounted && _monitorSource) {
-          setState(() {
-            _audioTracks = t.audio;
-            _subTracks = t.subtitle;
-          });
-          _ensurePreferredAudioTrack(t.audio);
-          _restoreSubtitle(t.subtitle);
-          // media_kit includes the synthetic Auto and Off tracks in every update.
-          if (_subtitleFallbackTimer == null &&
-              !_manualTrackSelected &&
-              _carriedSubtitle == null &&
-              t.audio.any((track) => _isMediaTrack(track.id))) {
-            final generation = _sourceGeneration;
-            _subtitleFallbackTimer = Timer(
-              const Duration(milliseconds: 800),
-              () {
-                unawaited(_applySubtitleFallback(generation));
-              },
-            );
-          }
-        }
-      }),
-    );
-    _subs.add(
-      _player.stream.track.listen((t) {
-        if (mounted && _monitorSource) {
-          setState(() {
-            _activeAudio = t.audio;
-            _activeSub = t.subtitle;
-          });
-          if (!_preferredAudioApplied && _audioTracks.isNotEmpty) {
-            _ensurePreferredAudioTrack(_audioTracks);
-          }
-        }
-      }),
-    );
-    _subs.add(
-      _player.stream.error.listen((error) {
-        if (!mounted ||
-            !_monitorSource ||
-            error.isEmpty ||
-            _isDecodeFailure(error)) {
-          return;
-        }
-        if (isFatalPlayerError(error)) _failSource('fatal playback error');
-      }),
-    );
-    _subs.add(
-      _player.stream.log.listen((log) {
-        if (!mounted || !_monitorSource || !_isDecodeFailure(log.text)) return;
-        final now = _sourceClock.elapsedMilliseconds;
-        _decodeFailures.removeWhere((at) => now - at > 10000);
-        _decodeFailures.add(now);
-        if (_decodeFailures.length >= 10) _failSource('repeated decode errors');
-      }),
-    );
-
     _pokeChrome();
     unawaited(_configureAndOpen());
     _progressTimer = Timer.periodic(
@@ -462,6 +438,713 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _focus.requestFocus();
       if (Platform.isAndroid) _initPip(_appRef!);
     });
+  }
+
+  /// libmpv for this screen, created on first use (never on Linux, where the native Rust player
+  /// plays every source; elsewhere only once libmpv plays a source). Null once the screen is
+  /// closing.
+  Future<Player?> _ensureMpvPlayer() {
+    if (_rustOnly) return Future.value();
+    if (_player == null && (_closing || !mounted)) return Future.value();
+    return _playerReady ??= _createMpvPlayer();
+  }
+
+  Future<Player?> _createMpvPlayer() async {
+    // The screen's current choices, from before libmpv's own initial values arrive.
+    final volume = _muted ? 0.0 : _volume;
+    final speed = _speed;
+    final player = _player = Player(
+      configuration: const PlayerConfiguration(
+        title: 'Veylo',
+        vo: 'libmpv',
+        osc: false,
+        bufferSize: 256 << 20,
+        libass: true,
+        logLevel: MPVLogLevel.warn,
+      ),
+    );
+    final video = _video = NativeVideoPlayback(
+      player: player,
+      onUpdate: () {
+        if (mounted && !_closing) setState(() {});
+      },
+      onFallback: () {
+        if (mounted && !_closing) setState(_useTexture);
+      },
+      onScreen: (screen) async {
+        try {
+          await VeyloBridge.instance.setScreen(screen);
+        } catch (_) {}
+      },
+      sourceLabel: () => _sourceHdr,
+      pictureAdjusted: () =>
+          _brightness != 0 || _contrast != 0 || _saturation != 0 || _gamma != 0,
+    )..hwdecMode = _hwdecMode;
+    PlayerScreen.debugVideo = video;
+    PlayerScreen.debugActivePlayer.value = player;
+
+    if (Platform.isLinux || Platform.isWindows || Platform.isMacOS) {
+      // media_kit already observes mpv's audio-device-list and emits typed devices.
+      _subs.add(player.stream.audioDevices.listen(_onAudioDevices));
+    }
+
+    _subs.add(
+      player.stream.playing.listen((p) {
+        if (!mounted || !_monitorSource) return;
+        if (p) {
+          _attachExternalAudio();
+          _watchFirstFrame(_sourceGeneration);
+        } else {
+          _firstFrameTimer?.cancel();
+          _firstFrameTimer = null;
+        }
+        if (_playing != p) setState(() => _playing = p);
+        _updateMediaSession();
+        unawaited(_syncPip());
+        _updateStallWatchdog();
+      }),
+    );
+    _subs.add(player.stream.position.listen(_onPosition));
+    _subs.add(player.stream.buffering.listen((_) => _updateStallWatchdog()));
+    _subs.add(
+      player.stream.duration.listen((d) {
+        if (!mounted || !_monitorSource) return;
+        _onDuration(d);
+      }),
+    );
+    _subs.add(
+      player.stream.completed.listen((done) {
+        if (done) _onCompleted();
+      }),
+    );
+    _subs.add(
+      player.stream.buffer.listen((b) {
+        if (mounted && _monitorSource) _bufN.value = b;
+      }),
+    );
+    _subs.add(
+      player.stream.volume.listen((v) {
+        if (mounted) {
+          setState(() {
+            _volume = v;
+            if (v > 0) {
+              _lastNonZeroVolume = v;
+              _muted = false;
+            }
+          });
+        }
+      }),
+    );
+    _subs.add(
+      player.stream.rate.listen((r) {
+        if (!mounted) return;
+        setState(() => _speed = r);
+        if (_monitorSource) _updateMediaSession();
+      }),
+    );
+    _subs.add(
+      player.stream.tracks.listen((t) {
+        if (mounted && _monitorSource) _onTracks(t.audio, t.subtitle);
+      }),
+    );
+    _subs.add(
+      player.stream.track.listen((t) {
+        if (mounted && _monitorSource) {
+          setState(() {
+            _activeAudio = t.audio;
+            _activeSub = t.subtitle;
+          });
+          if (!_preferredAudioApplied && _audioTracks.isNotEmpty) {
+            _ensurePreferredAudioTrack(_audioTracks);
+          }
+        }
+      }),
+    );
+    _subs.add(
+      player.stream.error.listen((error) {
+        if (!mounted ||
+            !_monitorSource ||
+            error.isEmpty ||
+            _isDecodeFailure(error)) {
+          return;
+        }
+        if (isFatalPlayerError(error)) _failSource('fatal playback error');
+      }),
+    );
+    _subs.add(
+      player.stream.log.listen((log) {
+        if (!mounted || !_monitorSource || !_isDecodeFailure(log.text)) return;
+        final now = _sourceClock.elapsedMilliseconds;
+        _decodeFailures.removeWhere((at) => now - at > 10000);
+        _decodeFailures.add(now);
+        if (_decodeFailures.length >= 10) _failSource('repeated decode errors');
+      }),
+    );
+
+    final platform = player.platform;
+    if (platform is NativePlayer) {
+      await applyMpvProfile(
+        platform,
+        hwdecMode: _hwdecMode,
+        fit: _fit,
+        subColor: _subColor,
+        subScale: _subScale,
+        subPos: _subPos,
+        subBg: _subBg,
+      );
+      Future<void> setProp(String k, String v) async {
+        try {
+          await platform.setProperty(k, v);
+        } catch (_) {}
+      }
+
+      // Audio policy: prefer configured language, then fall back to the film's original language
+      // (so a Korean film with French+Korean tracks plays Korean rather than a French default dub).
+      await setProp(
+        'audio-spdif',
+        _audioPassthrough ? 'ac3,eac3,dts,dts-hd,truehd' : '',
+      );
+      if (_nightMode) {
+        await setProp('af', 'lavfi=[dynaudnorm=f=150:g=15:p=0.9]');
+      }
+      final alangParts = <String>[
+        ..._langCodeList(_streamLang).where((c) => c.length <= 6),
+        ..._langCodeList(widget.session.originalLanguage)
+            .where((c) => c.length <= 6),
+      ];
+      final uniqueAlang = <String>{...alangParts}.toList();
+      if (uniqueAlang.isNotEmpty) {
+        await setProp('alang', uniqueAlang.join(','));
+      }
+      // Choices made on the screen before libmpv existed (e.g. while the native player played).
+      if (_audioDelay != 0) {
+        await setProp('audio-delay', _audioDelay.toStringAsFixed(2));
+      }
+      if (_subDelay != 0) {
+        await setProp('sub-delay', _subDelay.toStringAsFixed(1));
+      }
+      if (_brightness != 0) await setProp('brightness', '$_brightness');
+      if (_contrast != 0) await setProp('contrast', '$_contrast');
+      if (_saturation != 0) await setProp('saturation', '$_saturation');
+      if (_gamma != 0) await setProp('gamma', '$_gamma');
+      try {
+        _defaultUserAgent = await platform.getProperty('user-agent');
+        _reconnectOptions = await platform.getProperty('stream-lavf-o');
+      } catch (_) {}
+    }
+    if (volume != 100) await player.setVolume(volume).catchError((_) {});
+    if (speed != 1.0) await player.setRate(speed).catchError((_) {});
+    return player;
+  }
+
+  void _onDuration(Duration d) {
+    _durN.value = d;
+    _updateMediaSession();
+    if (d <= Duration.zero) return;
+    if (_checkFilmLength(d)) return;
+    unawaited(_readFrameRate());
+    _attachExternalAudio();
+    if (!_chaptersRequested) {
+      _chaptersRequested = true;
+      unawaited(_readChapters(_sourceGeneration));
+    } else if (_chaptersReady) {
+      _mergeSegments();
+    }
+    final videoId = widget.session.videoId ?? widget.session.media?.id;
+    if (!_segmentsRequested && videoId != null) {
+      _segmentsRequested = true;
+      unawaited(
+        _fetchSegments(videoId, d.inMilliseconds / 1000, _sourceGeneration),
+      );
+    }
+  }
+
+  void _onCompleted() {
+    if (!mounted || !_monitorSource || !_firstFrame) return;
+    _updateMediaSession(playing: false);
+    if (_sleepEndOfItem) {
+      unawaited(_pause());
+      _say('Sleep timer finished');
+      setState(() => _sleepEndOfItem = false);
+      return;
+    }
+    if (_autoNext) _playNextMedia(automatic: true);
+  }
+
+  void _onTracks(List<AudioTrack> audio, List<SubtitleTrack> subtitle) {
+    setState(() {
+      _audioTracks = audio;
+      _subTracks = subtitle;
+    });
+    _ensurePreferredAudioTrack(audio);
+    _restoreSubtitle(subtitle);
+    // media_kit includes the synthetic Auto and Off tracks in every update.
+    if (_subtitleFallbackTimer == null &&
+        !_manualTrackSelected &&
+        _carriedSubtitle == null &&
+        audio.any((track) => _isMediaTrack(track.id))) {
+      final generation = _sourceGeneration;
+      _subtitleFallbackTimer = Timer(const Duration(milliseconds: 800), () {
+        unawaited(_applySubtitleFallback(generation));
+      });
+    }
+  }
+
+  // Engine routing: the native Rust player when it plays this source, libmpv otherwise.
+
+  bool get _enginePlaying => _useRustPlayer ? _rustState.playing : _mpvPlaying;
+
+  bool get _engineBuffering =>
+      _useRustPlayer ? _rustState.buffering : _mpvBuffering;
+
+  int get _engineWidth =>
+      _useRustPlayer ? _rustState.width : (_player?.state.width ?? 0);
+
+  bool get _mpvPlaying => _player?.state.playing ?? false;
+
+  bool get _mpvBuffering => _player?.state.buffering ?? false;
+
+  /// A native picture is (or is about to be) below the Flutter surface.
+  bool get _pictureBelow =>
+      (_video?.transparent ?? false) || _useRustPlayer || _rustAttaching;
+
+  Future<void> _play() async {
+    if (_useRustPlayer) return _rustPlayer!.play();
+    await _player?.play().catchError((_) {});
+  }
+
+  Future<void> _pause() async {
+    if (_useRustPlayer) return _rustPlayer!.pause();
+    await _player?.pause().catchError((_) {});
+  }
+
+  Future<void> _playOrPause() async {
+    if (_useRustPlayer) return _rustPlayer!.togglePause();
+    await _player?.playOrPause().catchError((_) {});
+  }
+
+  void _setVolume(double percent) {
+    if (_useRustPlayer) {
+      final rust = _rustPlayer!;
+      unawaited(rust.setVolume(percent));
+      if (percent > 0 && _rustState.muted) unawaited(rust.setMuted(false));
+    } else if (_player case final mpv?) {
+      unawaited(mpv.setVolume(percent));
+    }
+  }
+
+  void _setSpeed(double rate) {
+    if (_useRustPlayer) {
+      unawaited(_rustPlayer!.setSpeed(rate));
+    } else if (_player case final mpv?) {
+      unawaited(mpv.setRate(rate));
+    }
+  }
+
+  Future<void> _setAudioTrack(AudioTrack track) async {
+    if (!_useRustPlayer) return _player?.setAudioTrack(track);
+    final id = int.tryParse(track.id);
+    if (id != null) await _rustPlayer!.selectAudio(id);
+  }
+
+  Future<void> _setSubtitleTrack(SubtitleTrack track) async {
+    if (!_useRustPlayer) return _player?.setSubtitleTrack(track);
+    final rust = _rustPlayer!;
+    if (track.id == 'no') {
+      await rust.selectSubtitle(null);
+    } else if (track.uri) {
+      final error = await rust.loadSubtitle(
+        track.id,
+        headers: _subtitleHeaders(track.id),
+      );
+      if (error != null) throw StateError(error);
+    } else if (int.tryParse(track.id) case final id?) {
+      await rust.selectSubtitle(id);
+    }
+  }
+
+  /// The stream's request headers for a subtitle served from the stream's own origin (they may
+  /// carry credentials, so no other host gets them).
+  Map<String, String>? _subtitleHeaders(String path) {
+    final sub = Uri.tryParse(path);
+    final src = Uri.tryParse(_sourceUrl);
+    bool web(Uri? u) =>
+        u != null &&
+        (u.scheme == 'http' || u.scheme == 'https') &&
+        u.host != '';
+    if (!web(sub) || !web(src)) return null;
+    if (sub!.scheme != src!.scheme ||
+        sub.host != src.host ||
+        sub.port != src.port) {
+      return null;
+    }
+    final headers = _source?.headers ?? widget.session.headers;
+    return headers.isEmpty ? null : headers;
+  }
+
+  /// The player settings' routing for the native player (hwdec_mode, audio passthrough).
+  RustRouting get _rustRouting => rustCanPlayWithSettings(
+    hwdecMode: _hwdecMode,
+    audioPassthrough: _audioPassthrough,
+    policy: _enginePolicy,
+  );
+
+  /// Opens the source in the native Rust player; false (with [_rustErrorReason] set) means it
+  /// could not, and the caller moves on to the next source.
+  Future<bool> _openRust(
+    int generation,
+    String url,
+    Map<String, String> headers,
+  ) async {
+    bool current() =>
+        mounted &&
+        !_closing &&
+        _finalProgress == null &&
+        generation == _sourceGeneration;
+    // Settings that only libmpv serves (audio passthrough where libmpv is the fallback).
+    final skip = _rustRouting.skipReason;
+    if (skip != null) {
+      _rustErrorReason = skip;
+      return false;
+    }
+    final rust = _rustPlayer ??= RustPlayerController()
+      ..state.addListener(_onRustState)
+      ..wantDiagnostics = _showStatsHud;
+    // A machine with no usable decoder at all (asked once per run).
+    final probe = await rust.probeOnce();
+    if (!current()) return false;
+    if (!probe.supported) {
+      _rustErrorReason = probe.reason ?? 'unsupported';
+      debugPrint('veylo: native player unavailable ($_rustErrorReason)');
+      return false;
+    }
+    _rustNativeHdrActive = false;
+    _rustP3Active = false;
+    _rustColorTransfer = null;
+    _rustAudioErrorShown = null;
+    setState(() => _rustAttaching = true);
+    try {
+      // Let the transparent player reach the screen before the subsurface goes below it.
+      // Bounded: under a test binding frames only run while the test pumps.
+      for (var i = 0; i < 2; i++) {
+        await Future.any([
+          WidgetsBinding.instance.endOfFrame,
+          Future<void>.delayed(const Duration(milliseconds: 250)),
+        ]);
+      }
+      if (!current()) return false;
+      final routing = _rustRouting;
+      final audioUrl = _source == null
+          ? widget.session.audioUrl
+          : _source!.audioUrl;
+      final result = await rust.open(
+        url: url,
+        headers: headers,
+        // A separate audio stream plays alongside the picture in the engine.
+        audioUrl: audioUrl,
+        startSecs: _resumePosition.inMilliseconds / 1000,
+        hdrOutput: _hdrOutput,
+        preferHwdec: routing.preferHwdec,
+        preferDmaBuf: routing.preferDmaBuf,
+        diskCacheBytes: _ssdCacheEnabled ? 256 * 1024 * 1024 : 0,
+        parallelConnections: _parallelHttp ? 2 : 1,
+      );
+      if (!current()) {
+        if (result.active) await rust.close();
+        return false;
+      }
+      if (!result.active) {
+        _rustErrorReason = result.fallbackReason ?? 'unavailable';
+        debugPrint('veylo: native player could not open ($_rustErrorReason)');
+        return false;
+      }
+      _rustErrorReason = null;
+      _rustState = RustPlayerState.empty;
+      _monitorSource = true;
+      _audioDeviceGraceUntil = _sourceClock.elapsedMilliseconds + 2000;
+      setState(() {
+        _useRustPlayer = true;
+        _playing = _playOnOpen;
+      });
+      if (_playOnOpen) {
+        _watchFirstFrame(generation);
+      } else {
+        unawaited(rust.pause());
+      }
+      // Carry the screen's choices over (they persist across sources with libmpv too).
+      if (_fit != BoxFit.contain) unawaited(rust.setFit(_fit));
+      if (_speed != 1.0) unawaited(rust.setSpeed(_speed));
+      if (_volume != 100) unawaited(rust.setVolume(_volume));
+      if (_muted) unawaited(rust.setMuted(true));
+      if (_subDelay != 0) unawaited(rust.setSubtitleDelay(_subDelay));
+      if (_audioDelay != 0) unawaited(rust.setAudioDelay(_audioDelay));
+      _pushRustAudioDsp();
+      _pushRustVideoSettings();
+      return true;
+    } finally {
+      if (mounted && _rustAttaching) setState(() => _rustAttaching = false);
+    }
+  }
+
+  /// The native player can't play this source after all. On Linux the next source takes over,
+  /// or the screen says why nothing plays; elsewhere libmpv plays the same source.
+  void _rustGiveUp(String reason) {
+    if (!mounted || !_useRustPlayer || _finalProgress != null) return;
+    _rustErrorReason = redactReason(reason);
+    debugPrint('veylo: native player failed ($_rustErrorReason)');
+    if (rustShouldFallBackToMpv(
+      policy: _enginePolicy,
+      alreadyOnMpv: _mpvTookOver,
+    )) {
+      unawaited(_rustFallBackToMpv());
+      return;
+    }
+    _failSource('native player failed', detail: _rustErrorReason);
+  }
+
+  /// Hands the playing source over to libmpv (Windows, macOS, Android): from where it was if
+  /// its picture had started, with the same audio and subtitle choices.
+  Future<void> _rustFallBackToMpv() async {
+    final generation = _sourceGeneration;
+    _monitorSource = false;
+    _firstFrameTimer?.cancel();
+    _firstFrameTimer = null;
+    _stallTimer?.cancel();
+    _stallTimer = null;
+    _rememberSourceChoices();
+    await _handOverToMpv();
+    if (!mounted ||
+        _closing ||
+        _finalProgress != null ||
+        generation != _sourceGeneration) {
+      return;
+    }
+    await _openStream();
+  }
+
+  /// From now on libmpv plays this screen's sources. The native session closes and the
+  /// runner's video detaches first, so a single-instance hardware decoder (Android TV's
+  /// MediaCodec) and the video surface are free before libmpv opens anything.
+  Future<void> _handOverToMpv() async {
+    _mpvTookOver = true;
+    debugPrint(
+      'veylo: libmpv plays this source '
+      '(native player: ${_rustErrorReason ?? 'unavailable'})',
+    );
+    final tried = _rustPlayer != null;
+    await _closeRust();
+    // Also after a half-finished attach (Android keeps its SurfaceView until detached).
+    if (tried) await NativeVideo.detach();
+  }
+
+  Future<void> _closeRust() async {
+    final rust = _rustPlayer;
+    if (rust == null) return;
+    if (_useRustPlayer && mounted && !_closing) {
+      setState(() => _useRustPlayer = false);
+    } else {
+      _useRustPlayer = false;
+    }
+    _rustState = RustPlayerState.empty;
+    await rust.close();
+  }
+
+  static AudioTrack _audioTrackOf(RustAudioTrack t) => AudioTrack(
+    '${t.id}',
+    t.title.isEmpty ? null : t.title,
+    t.language.isEmpty ? null : t.language,
+    codec: t.codec.isEmpty ? null : t.codec,
+    channelscount: t.channels > 0 ? t.channels : null,
+    samplerate: t.sampleRate > 0 ? t.sampleRate : null,
+  );
+
+  static SubtitleTrack _subtitleTrackOf(RustSubtitleTrack t) => SubtitleTrack(
+    '${t.id}',
+    t.title.isEmpty ? null : t.title,
+    t.language.isEmpty ? null : t.language,
+    codec: t.codec.isEmpty ? null : t.codec,
+  );
+
+  /// Mirrors one polled engine state into the screen, like media_kit's streams do for libmpv.
+  void _onRustState() {
+    final rust = _rustPlayer;
+    if (!mounted || _closing || rust == null || !_useRustPlayer) return;
+    final s = rust.state.value;
+    final previous = _rustState;
+    _rustState = s;
+    if (!_monitorSource) return;
+
+    // The stream died mid-playback (network or demux): a backup source takes over from the
+    // same position instead of the picture freezing. Once per source; _failSource caps the
+    // number of automatic switches.
+    if (_firstFrame &&
+        s.error != null &&
+        s.error != previous.error &&
+        rustStreamDropped(s) &&
+        _droppedSource != _sourceUrl &&
+        _nextSourceIndex() >= 0) {
+      _droppedSource = _sourceUrl;
+      _failSource('stream dropped');
+      return;
+    }
+
+    // The engine stopped on an error, or failed before its first picture (it already retried
+    // in software when the hardware decoder crashed): the next source takes over.
+    if (s.error != null &&
+        (!s.loaded || (!_firstFrame && s.decodedFrames == 0))) {
+      if (rustErrorNeedsFallback(s, previous, firstFrame: _firstFrame)) {
+        _rustGiveUp(s.error!);
+      }
+      return;
+    }
+    // Audio in a codec the engine lacks: another source may carry one it plays. Anything else
+    // (no output device, or no other source) is said once while the picture goes on.
+    if (rustAudioNeedsFallback(s, previous) &&
+        (_nextSourceIndex() >= 0 ||
+            rustShouldFallBackToMpv(
+              policy: _enginePolicy,
+              alreadyOnMpv: _mpvTookOver,
+            ))) {
+      _rustGiveUp('audio: ${s.audioError}');
+      return;
+    }
+    if (s.audioError case final audio? when audio != _rustAudioErrorShown) {
+      _rustAudioErrorShown = audio;
+      _say('Audio problem: ${redactReason(audio)}');
+    }
+
+    if (!s.loaded) {
+      if (s.ended && !previous.ended) _onCompleted();
+      return;
+    }
+
+    if (s.duration != _durN.value) _onDuration(s.duration);
+    final buffered = s.bufferedUntil;
+    if (buffered != _bufN.value) _bufN.value = buffered;
+    // The picture's colour, once decoded: native HDR on the compositor, or tone mapping.
+    if (s.width > 0 && s.transfer != _rustColorTransfer) {
+      unawaited(_syncRustColor(s.transfer));
+    }
+
+    // Chapters come with the container: markers, the Chapters sheet and chapter-based
+    // intro/credits skips follow at once instead of waiting for the retry.
+    if (s.chapters.isNotEmpty && !listEquals(previous.chapters, s.chapters)) {
+      _chapterRetry?.cancel();
+      _chapters = _chaptersOfRust(s.chapters);
+      _chaptersReady = true;
+      _mergeSegments();
+    }
+
+    final playing = s.playing;
+    if (playing != _playing ||
+        s.speed != _speed ||
+        s.volumePercent != _volume ||
+        s.muted != _muted) {
+      setState(() {
+        _playing = playing;
+        _speed = s.speed;
+        _volume = s.volumePercent;
+        _muted = s.muted;
+        if (s.volumePercent > 0) _lastNonZeroVolume = s.volumePercent;
+      });
+      if (playing != previous.playing) {
+        if (playing) {
+          _watchFirstFrame(_sourceGeneration);
+        } else {
+          _firstFrameTimer?.cancel();
+          _firstFrameTimer = null;
+        }
+      }
+      _updateMediaSession();
+    }
+
+    final tracksChanged =
+        !listEquals(previous.audioTracks, s.audioTracks) ||
+        !listEquals(previous.subtitleTracks, s.subtitleTracks);
+    if (tracksChanged ||
+        previous.selectedAudioId != s.selectedAudioId ||
+        previous.selectedSubtitleId != s.selectedSubtitleId ||
+        previous.subtitleEnabled != s.subtitleEnabled ||
+        previous.usingExternalSubtitle != s.usingExternalSubtitle) {
+      final audio = [for (final t in s.audioTracks) _audioTrackOf(t)];
+      final subtitles = [for (final t in s.subtitleTracks) _subtitleTrackOf(t)];
+      final carried = _carriedSubtitle;
+      setState(() {
+        _activeAudio = audio.firstWhere(
+          (t) => t.id == '${s.selectedAudioId}',
+          orElse: AudioTrack.auto,
+        );
+        _activeSub = !s.subtitleEnabled
+            ? SubtitleTrack.no()
+            : s.usingExternalSubtitle
+            ? (carried != null && carried.uri
+                  ? carried
+                  : SubtitleTrack('external', 'External', null, uri: true))
+            : subtitles.firstWhere(
+                (t) => t.id == '${s.selectedSubtitleId}',
+                orElse: SubtitleTrack.no,
+              );
+      });
+      if (tracksChanged) {
+        _onTracks(audio, subtitles);
+      } else if (!_preferredAudioApplied && _audioTracks.isNotEmpty) {
+        _ensurePreferredAudioTrack(_audioTracks);
+      }
+    }
+
+    _onPosition(s.position);
+    if (s.ended && !previous.ended) _onCompleted();
+    if (s.duration > Duration.zero &&
+        s.duration - s.position <= const Duration(minutes: 2)) {
+      _prewarmNext();
+    }
+  }
+
+  /// Tells the Wayland video the native player's transfer. With HDR output on and an HDR
+  /// picture the compositor gets it natively when it can (the engine then passes HDR through);
+  /// otherwise the picture is SDR and the viewer's tone mapping applies.
+  Future<void> _syncRustColor(RustTransfer transfer) async {
+    _rustColorTransfer = transfer;
+    final generation = _sourceGeneration;
+    final hdr = _hdrOutput && transfer.hdr;
+    final gamut = _outputGamutPref;
+    final res = await NativeVideo.setRustColor(
+      hdr: hdr,
+      transfer: hdr ? transfer.name : 'sdr',
+      gamut: gamut,
+    );
+    if (!mounted ||
+        _closing ||
+        !_useRustPlayer ||
+        generation != _sourceGeneration ||
+        _rustColorTransfer != transfer ||
+        _outputGamutPref != gamut) {
+      return;
+    }
+    if (res.hdrActive == _rustNativeHdrActive &&
+        res.p3Active == _rustP3Active) {
+      return;
+    }
+    setState(() {
+      _rustNativeHdrActive = res.hdrActive;
+      _rustP3Active = res.p3Active;
+    });
+    _pushRustVideoSettings();
+  }
+
+  /// Warms the cache with the start of the next item's stream, when its URL is known (the next
+  /// clip; a next episode's stream is chosen only when it starts). Once per screen; never
+  /// blocks or disturbs playback.
+  void _prewarmNext() {
+    if (_prewarmedNext || !_useRustPlayer) return;
+    final rust = _rustPlayer;
+    if (rust == null) return;
+    _prewarmedNext = true;
+    if (!_hasNextClip || _sleepEndOfItem) return;
+    final session = widget.session;
+    final url = session.clips[session.clipIndex + 1].url ?? '';
+    if (url.isEmpty) return;
+    unawaited(rust.prewarmNext(url));
   }
 
   int get _episodeIndex {
@@ -528,13 +1211,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
         final playing = switch (command.kind) {
           MediaCommandKind.play => true,
           MediaCommandKind.pause => false,
-          _ => !(_monitorSource ? _player.state.playing : _playOnOpen),
+          _ => !(_monitorSource ? _enginePlaying : _playOnOpen),
         };
         _playOnOpen = playing;
         if (_monitorSource) {
-          unawaited(
-            (playing ? _player.play() : _player.pause()).catchError((_) {}),
-          );
+          unawaited(playing ? _play() : _pause());
         }
       case MediaCommandKind.seekFwd:
         _seekBy(10);
@@ -570,8 +1251,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   Future<void> _readFrameRate() async {
-    final platform = _player.platform;
-    if (!Platform.isAndroid ||
+    final platform = _player?.platform;
+    if (_useRustPlayer ||
+        !Platform.isAndroid ||
         platform is! NativePlayer ||
         _checkingFrameRate ||
         _reportedFrameRate) {
@@ -608,12 +1290,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _audioDevices = names;
     if (previous == null ||
         !_monitorSource ||
-        !_player.state.playing ||
+        _useRustPlayer ||
+        !_mpvPlaying ||
         _sourceClock.elapsedMilliseconds < _audioDeviceGraceUntil ||
         names.containsAll(previous)) {
       return;
     }
-    unawaited(_player.pause().catchError((_) {}));
+    unawaited(_player?.pause().catchError((_) {}));
     _say('Paused: audio output disconnected');
   }
 
@@ -645,22 +1328,27 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// The user closed the picture-in-picture window: stop the video cleanly.
   void _onPipDismissed() {
     if (!mounted) return;
-    unawaited(_player.pause());
+    unawaited(_pause());
     _inPip = false;
     unawaited(_syncPip());
   }
 
   /// The display aspect ratio of the picture (anamorphic and overridden pictures included).
   Future<double> _pipAspectRatio() async {
-    final p = _player.platform;
+    if (_useRustPlayer) {
+      final w = _rustState.width;
+      final h = _rustState.height;
+      return w > 0 && h > 0 ? w / h : 0;
+    }
+    final p = _player?.platform;
     if (p is NativePlayer) {
       try {
         final a = double.tryParse(await p.getProperty('video-params/aspect'));
         if (a != null && a > 0) return a;
       } catch (_) {}
     }
-    final w = _player.state.width ?? 0;
-    final h = _player.state.height ?? 0;
+    final w = _player?.state.width ?? 0;
+    final h = _player?.state.height ?? 0;
     return w > 0 && h > 0 ? w / h : 0;
   }
 
@@ -668,7 +1356,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Future<void> _syncPip() async {
     if (!Platform.isAndroid || !_pipSupported) return;
     final playing =
-        _playing && _loaded && _error == null && !_player.state.completed;
+        _playing &&
+        _loaded &&
+        _error == null &&
+        !(_useRustPlayer
+            ? _rustState.ended
+            : _player?.state.completed ?? false);
     await AppChannel.setPlayback(
       playing: playing,
       aspect: playing ? await _pipAspectRatio() : 0,
@@ -901,12 +1594,231 @@ class _PlayerScreenState extends State<PlayerScreen> {
         pickFor(_preferredAudioLang) ??
         pickFor(widget.session.originalLanguage);
     if (want != null && want.id != _activeAudio.id) {
-      unawaited(_player.setAudioTrack(want));
-    } else if (_isExtraAudioTrack(_activeAudio) &&
-        main.isNotEmpty &&
-        main.first.id != _activeAudio.id) {
-      unawaited(_player.setAudioTrack(main.first));
+      unawaited(_setAudioTrack(want));
+    } else if (_isExtraAudioTrack(_activeAudio) && main.isNotEmpty) {
+      final fallback = main.firstWhere(
+        (t) => _rustAudioOf(t.id)?.isDefault ?? false,
+        orElse: () => main.first,
+      );
+      if (fallback.id != _activeAudio.id) {
+        unawaited(_setAudioTrack(fallback));
+      }
     }
+  }
+
+  /// The native engine's track behind a screen track id (null on libmpv).
+  RustAudioTrack? _rustAudioOf(String id) {
+    if (!_useRustPlayer) return null;
+    for (final t in _rustState.audioTracks) {
+      if ('${t.id}' == id) return t;
+    }
+    return null;
+  }
+
+  RustSubtitleTrack? _rustSubtitleOf(String id) {
+    if (!_useRustPlayer) return null;
+    for (final t in _rustState.subtitleTracks) {
+      if ('${t.id}' == id) return t;
+    }
+    return null;
+  }
+
+  static const _languageNames = {
+    'en': 'English',
+    'eng': 'English',
+    'it': 'Italian',
+    'ita': 'Italian',
+    'es': 'Spanish',
+    'spa': 'Spanish',
+    'es-419': 'Spanish (Latin America)',
+    'fr': 'French',
+    'fre': 'French',
+    'fra': 'French',
+    'de': 'German',
+    'ger': 'German',
+    'deu': 'German',
+    'pt': 'Portuguese',
+    'por': 'Portuguese',
+    'pt-br': 'Portuguese (Brazil)',
+    'ja': 'Japanese',
+    'jpn': 'Japanese',
+    'ko': 'Korean',
+    'kor': 'Korean',
+    'zh': 'Chinese',
+    'chi': 'Chinese',
+    'zho': 'Chinese',
+    'ru': 'Russian',
+    'rus': 'Russian',
+    'nl': 'Dutch',
+    'dut': 'Dutch',
+    'nld': 'Dutch',
+    'pl': 'Polish',
+    'pol': 'Polish',
+    'sv': 'Swedish',
+    'swe': 'Swedish',
+    'da': 'Danish',
+    'dan': 'Danish',
+    'no': 'Norwegian',
+    'nor': 'Norwegian',
+    'nb': 'Norwegian',
+    'nob': 'Norwegian',
+    'fi': 'Finnish',
+    'fin': 'Finnish',
+    'tr': 'Turkish',
+    'tur': 'Turkish',
+    'ar': 'Arabic',
+    'ara': 'Arabic',
+    'hi': 'Hindi',
+    'hin': 'Hindi',
+    'el': 'Greek',
+    'gre': 'Greek',
+    'ell': 'Greek',
+    'he': 'Hebrew',
+    'heb': 'Hebrew',
+    'cs': 'Czech',
+    'cze': 'Czech',
+    'ces': 'Czech',
+    'hu': 'Hungarian',
+    'hun': 'Hungarian',
+    'ro': 'Romanian',
+    'rum': 'Romanian',
+    'ron': 'Romanian',
+    'uk': 'Ukrainian',
+    'ukr': 'Ukrainian',
+    'th': 'Thai',
+    'tha': 'Thai',
+    'vi': 'Vietnamese',
+    'vie': 'Vietnamese',
+    'id': 'Indonesian',
+    'ind': 'Indonesian',
+  };
+
+  /// `English` for `eng`, the code itself in capitals when unknown, null when empty.
+  static String? _languageName(String? code) {
+    final key = (code ?? '').trim().toLowerCase().replaceAll('_', '-');
+    if (key.isEmpty) return null;
+    return _languageNames[key] ??
+        _languageNames[key.split('-').first] ??
+        key.toUpperCase();
+  }
+
+  static String? _audioCodecLabel(String? codec) {
+    final c = (codec ?? '').toLowerCase().replaceAll(RegExp('[^a-z0-9]'), '');
+    if (c.isEmpty) return null;
+    if (c.contains('truehd') || c == 'mlp') return 'TrueHD';
+    if (c.startsWith('eac3') || c == 'ec3') return 'E-AC-3';
+    if (c.startsWith('ac3')) return 'AC-3';
+    if (c.startsWith('dts')) {
+      return c.contains('hd') || c.contains('ma') ? 'DTS-HD' : 'DTS';
+    }
+    if (c.startsWith('aac')) return 'AAC';
+    if (c == 'flac') return 'FLAC';
+    if (c == 'opus') return 'Opus';
+    if (c == 'vorbis') return 'Vorbis';
+    if (c.startsWith('mp3') || c == 'mp2') return c.toUpperCase();
+    if (c.startsWith('pcm')) return 'PCM';
+    return c.toUpperCase();
+  }
+
+  static String? _channelLabel(int? channels) => switch (channels) {
+    null || <= 0 => null,
+    1 => 'Mono',
+    2 => 'Stereo',
+    6 => '5.1',
+    8 => '7.1',
+    final n => '$n ch',
+  };
+
+  /// What an audio track is called in the sheet: its title, else its language, never blank.
+  static String _audioTrackLabel(AudioTrack t) {
+    final title = (t.title ?? '').trim();
+    if (title.isNotEmpty) return title;
+    return _languageName(t.language) ?? 'Track ${t.id}';
+  }
+
+  /// `ENG · E-AC-3 · 5.1` under an audio track's label.
+  String _audioTrackAbout(AudioTrack t) {
+    final rust = _rustAudioOf(t.id);
+    final lang = (t.language ?? '').trim();
+    return [
+      if (lang.isNotEmpty) lang.toUpperCase(),
+      ?_audioCodecLabel(t.codec),
+      ?_channelLabel(t.channelscount),
+      if (rust?.isDefault ?? false) 'Default',
+    ].join(' · ');
+  }
+
+  static String? _subtitleCodecLabel(SubtitleTrack t) {
+    final c = (t.codec ?? '').toLowerCase().replaceAll(RegExp('[^a-z0-9]'), '');
+    if (c.isEmpty) return t.image == true ? 'Image' : null;
+    if (c.contains('pgs')) return 'PGS';
+    if (c.contains('dvb')) return 'DVB';
+    if (c.contains('dvd') || c.contains('vobsub')) return 'VobSub';
+    if (c == 'ass' || c == 'ssa') return 'ASS';
+    if (c == 'subrip' || c == 'srt') return 'SRT';
+    if (c.contains('webvtt') || c == 'vtt') return 'WebVTT';
+    if (c == 'movtext' || c == 'text' || c == 'tx3g') return 'Text';
+    return c.toUpperCase();
+  }
+
+  /// What an embedded subtitle track is called in the sheet, never blank.
+  static String _subtitleTrackLabel(SubtitleTrack t) {
+    final title = (t.title ?? '').trim();
+    if (title.isNotEmpty) return title;
+    return _languageName(t.language) ?? 'Subtitle ${t.id}';
+  }
+
+  /// `ENG · PGS · Forced` under a subtitle track's label.
+  String _subtitleTrackAbout(SubtitleTrack t) {
+    final rust = _rustSubtitleOf(t.id);
+    final lang = (t.language ?? '').trim();
+    final parts = [
+      if (lang.isNotEmpty) lang.toUpperCase(),
+      ?_subtitleCodecLabel(t),
+      if (rust?.forced ?? false) 'Forced',
+      if (rust?.isDefault ?? false) 'Default',
+    ];
+    return parts.isEmpty ? 'Embedded' : parts.join(' · ');
+  }
+
+  /// A / S: the next audio or subtitle track, so the keyboard reaches them without the sheet.
+  void _cycleAudioTrack() {
+    final tracks = _audioTracks.where((t) => _isMediaTrack(t.id)).toList();
+    if (tracks.length < 2) {
+      _say(tracks.isEmpty ? 'No audio tracks' : 'Only one audio track');
+      return;
+    }
+    final index = tracks.indexWhere((t) => t.id == _activeAudio.id);
+    _selectAudioTrack(tracks[(index + 1) % tracks.length]);
+  }
+
+  void _cycleSubtitleTrack() {
+    final tracks = [
+      SubtitleTrack.no(),
+      ..._subTracks.where((t) => _isMediaTrack(t.id)),
+    ];
+    if (tracks.length < 2) {
+      _say('No subtitle tracks');
+      return;
+    }
+    final index = tracks.indexWhere((t) => t.id == _activeSub.id);
+    final next = tracks[(index + 1) % tracks.length];
+    setState(() => _activeSub = next);
+    _chooseSubtitle(next);
+    _say(
+      next.id == 'no'
+          ? 'Subtitles off'
+          : 'Subtitles: ${_subtitleTrackLabel(next)}',
+    );
+  }
+
+  void _selectAudioTrack(AudioTrack t) {
+    _manualTrackSelected = true;
+    _preferredAudioApplied = true;
+    _carriedAudio = t;
+    setState(() => _activeAudio = t);
+    unawaited(_setAudioTrack(t));
+    _say('Audio: ${_audioTrackLabel(t)}');
   }
 
   Future<void> _configureAndOpen() async {
@@ -918,7 +1830,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
       final res = await VeyloBridge.instance.settingsGet();
       final st = (res['settings'] as Map<String, dynamic>?) ?? {};
       _hwdecMode = st['hwdec_mode']?.toString() ?? 'auto';
-      _video.hwdecMode = _hwdecMode;
       hdrOutput = st['hdr_output'] as bool? ?? true;
       passthrough = st['audio_passthrough'] as bool? ?? false;
       nightMode = st['audio_night_mode'] as bool? ?? false;
@@ -938,65 +1849,67 @@ class _PlayerScreenState extends State<PlayerScreen> {
           _nightMode = nightMode;
           _autoNext = st['auto_next'] as bool? ?? true;
           _autoSkipIntro = st['auto_skip_intro'] as bool? ?? true;
+          double clampedNum(String key, double fallback, double lo, double hi) {
+            final v = st[key];
+            final d = v is num ? v.toDouble() : fallback;
+            return d.isFinite ? d.clamp(lo, hi) : fallback;
+          }
+
+          _dialogueBoostDb = clampedNum('rust_dialogue_boost_db', 0, 0, 12);
+          _spatialAudio = st['rust_spatial_audio'] == true;
+          _sharpness = clampedNum('rust_sharpness', 0, 0, 1);
+          _deband = clampedNum('rust_deband', 0, 0, 1);
+          _hdrTargetNits = clampedNum('rust_hdr_target_nits', 203, 100, 1000);
+          final toneMap = st['rust_hdr_tone_map']?.toString();
+          _hdrToneMap = RustHdrToneMapMode.values.firstWhere(
+            (m) => m.name == toneMap,
+            orElse: () => RustHdrToneMapMode.spline,
+          );
+          _dynamicPeak = st['rust_dynamic_peak'] as bool? ?? true;
+          _contrastRecovery = clampedNum('rust_contrast_recovery', 0.3, 0, 1);
+          _perceptualGamut = st['rust_perceptual_gamut'] as bool? ?? true;
+          final gamut = st['rust_output_gamut']?.toString();
+          _outputGamutPref = const ['auto', 'bt709', 'p3'].contains(gamut)
+              ? gamut!
+              : 'auto';
+          _ssdCacheEnabled = st['rust_ssd_cache'] as bool? ?? true;
+          _parallelHttp = st['rust_parallel_http'] as bool? ?? false;
         });
       }
     } catch (_) {}
 
     if (!mounted) return;
-    final platform = _player.platform;
-    if (platform is NativePlayer) {
-      await applyMpvProfile(
-        platform,
-        hwdecMode: _hwdecMode,
-        fit: _fit,
-        subColor: _subColor,
-        subScale: _subScale,
-        subPos: _subPos,
-        subBg: _subBg,
-      );
-      Future<void> setProp(String k, String v) async {
-        try {
-          await platform.setProperty(k, v);
-        } catch (_) {}
-      }
-
-      // Audio policy: prefer configured language, then fall back to the film's original language
-      // (so a Korean film with French+Korean tracks plays Korean rather than a French default dub).
-      await setProp(
-        'audio-spdif',
-        passthrough ? 'ac3,eac3,dts,dts-hd,truehd' : '',
-      );
-      if (nightMode) {
-        await setProp('af', 'lavfi=[dynaudnorm=f=150:g=15:p=0.9]');
-      }
-      final alangParts = <String>[
-        ..._langCodeList(streamLang).where((c) => c.length <= 6),
-        ..._langCodeList(widget.session.originalLanguage)
-            .where((c) => c.length <= 6),
-      ];
-      final uniqueAlang = <String>{...alangParts}.toList();
-      if (uniqueAlang.isNotEmpty) {
-        await setProp('alang', uniqueAlang.join(','));
-      }
-      try {
-        _defaultUserAgent = await platform.getProperty('user-agent');
-        _reconnectOptions = await platform.getProperty('stream-lavf-o');
-      } catch (_) {}
-    }
-
+    _audioPassthrough = passthrough;
+    _streamLang = streamLang;
+    _hdrOutput = hdrOutput;
     await _videoTeardown;
     if (!mounted || _closing) return;
-    final attach = await _video.start(hdrOutput: hdrOutput, fit: _fit);
-    if (!mounted || _closing) return;
-    if (!attach.ok && !Platform.isMacOS) await _video.restoreTextureOptions();
-    if (!mounted || _closing) return;
-    setState(() {
-      if (!attach.ok) _useTexture();
-    });
+    // The native Rust player attaches its own picture per source (Linux, Windows, macOS,
+    // Android); libmpv's starts with the first source it plays (never on Linux).
+    if (!_rustWanted && !await _startMpvVideo()) return;
     if (_error == null) await _openStream();
   }
 
+  /// Starts libmpv's picture output (native, or the texture fallback); false once closed.
+  Future<bool> _startMpvVideo() async {
+    if (_rustOnly) return false;
+    _mpvVideoStarted = true;
+    await _ensureMpvPlayer();
+    final video = _video;
+    if (!mounted || _closing || video == null) return false;
+    final attach = await video.start(hdrOutput: _hdrOutput, fit: _fit);
+    if (!mounted || _closing) return false;
+    if (!attach.ok && !Platform.isMacOS) await video.restoreTextureOptions();
+    if (!mounted || _closing) return false;
+    setState(() {
+      if (!attach.ok) _useTexture();
+    });
+    return true;
+  }
+
   void _useTexture() {
+    final player = _player;
+    if (player == null) return;
     if (Platform.isMacOS) {
       _error = 'Native video output is unavailable.';
       return;
@@ -1008,7 +1921,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _ => 'auto-safe',
     };
     _controller = VideoController(
-      _player,
+      player,
       configuration: VideoControllerConfiguration(hwdec: hwdec),
     );
   }
@@ -1018,9 +1931,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
         ? widget.session.audioUrl
         : _source!.audioUrl;
     if (_externalAudioAttached || audioUrl == null || audioUrl.isEmpty) return;
+    final player = _player;
+    if (_useRustPlayer || player == null) return;
     _externalAudioAttached = true;
     unawaited(
-      _player
+      player
           .setAudioTrack(AudioTrack.uri(audioUrl, title: 'Original'))
           .catchError((_) {}),
     );
@@ -1051,6 +1966,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _decodeFailures.clear();
     _sourcePosition = _resumePosition;
     _seekPending = false;
+    _rustSeekTarget = null;
     _externalAudioAttached = false;
     _preferredAudioApplied = false;
     _restoredSubtitle = false;
@@ -1082,15 +1998,57 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _updateMediaSession(playing: false);
     try {
       // Stop the old file before changing file-specific HTTP options or accepting its events.
-      if (replacing) await _player.stop();
+      if (replacing) {
+        await _closeRust();
+        await _player?.stop();
+      }
       if (!mounted ||
           _finalProgress != null ||
           generation != _sourceGeneration) {
         return;
       }
-      final platform = _player.platform;
       final url = _sourceUrl;
       final headers = _source?.headers ?? widget.session.headers;
+      if (_rustWanted && !_mpvTookOver) {
+        if (Platform.isAndroid && !replacing) {
+          await _mediaSession.waitForStart();
+        }
+        if (!mounted ||
+            _finalProgress != null ||
+            generation != _sourceGeneration) {
+          return;
+        }
+        final opened = await _openRust(generation, url, headers);
+        if (opened ||
+            !mounted ||
+            _finalProgress != null ||
+            generation != _sourceGeneration) {
+          return;
+        }
+        if (!rustShouldFallBackToMpv(policy: _enginePolicy)) {
+          _failSource('native player failed', detail: _rustErrorReason);
+          return;
+        }
+        // Windows, macOS, Android: libmpv plays this same source.
+        await _handOverToMpv();
+        if (!mounted ||
+            _finalProgress != null ||
+            generation != _sourceGeneration) {
+          return;
+        }
+      }
+      if (!_mpvVideoStarted) {
+        if (!await _startMpvVideo()) return;
+        if (_error != null || generation != _sourceGeneration) return;
+      }
+      final player = await _ensureMpvPlayer();
+      if (player == null ||
+          !mounted ||
+          _finalProgress != null ||
+          generation != _sourceGeneration) {
+        return;
+      }
+      final platform = player.platform;
       if (platform is NativePlayer) {
         final ua =
             headers['User-Agent'] ?? headers['user-agent'] ?? _defaultUserAgent;
@@ -1110,12 +2068,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
           generation != _sourceGeneration) {
         return;
       }
-      _video.beginSource();
+      _video?.beginSource();
       _monitorSource = true;
       _audioDeviceGraceUntil = _sourceClock.elapsedMilliseconds + 2000;
       if (_playing != _playOnOpen) setState(() => _playing = _playOnOpen);
       if (_playOnOpen) _watchFirstFrame(generation);
-      await _player.open(
+      await player.open(
         Media(
           url,
           httpHeaders: headers,
@@ -1136,7 +2094,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
         (_sourceBytes ?? 0) > 40000000000 || (_source?.bitrateMbps ?? 0) > 60;
     _firstFrameTimer = Timer(Duration(seconds: slowStart ? 20 : 12), () {
       if (generation == _sourceGeneration && !_firstFrame) {
-        _failSource('first frame timed out');
+        if (_useRustPlayer) {
+          _rustGiveUp('first frame timed out');
+        } else {
+          _failSource('first frame timed out');
+        }
       }
     });
   }
@@ -1150,7 +2112,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (!_firstFrame &&
         step > Duration.zero &&
         position > _resumePosition &&
-        (_player.state.width ?? 0) > 0) {
+        _engineWidth > 0) {
       _firstFrame = true;
       _firstFrameTimer?.cancel();
       setState(() => _loaded = true);
@@ -1159,8 +2121,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
       unawaited(_syncPip());
     }
     if (_firstFrame && _duration > Duration.zero) {
-      if (_player.state.playing &&
-          !_player.state.buffering &&
+      if (_enginePlaying &&
+          !_engineBuffering &&
           !_seekPending &&
           step > Duration.zero &&
           step.inMilliseconds <= 2000 * _speed.clamp(1.0, 3.0)) {
@@ -1183,6 +2145,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _checkDecodeSoon(position);
 
     if (_scrubValue != null) return;
+    if (_rustSeekTarget case final target?) {
+      final landed = (position - target).abs() <= const Duration(seconds: 2);
+      if (!landed && _sourceClock.elapsedMilliseconds - _rustSeekAt < 3000) {
+        return;
+      }
+      _rustSeekTarget = null;
+    }
     if (_firstFrame) _posN.value = position;
     if (_firstFrame && _playing && moved) _maybeAutoSkip();
   }
@@ -1191,15 +2160,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (!mounted ||
         !_monitorSource ||
         !_firstFrame ||
-        !_player.state.playing ||
-        !_player.state.buffering) {
+        !_enginePlaying ||
+        !_engineBuffering) {
       _stallTimer?.cancel();
       _stallTimer = null;
       return;
     }
     _stallTimer ??= Timer(const Duration(seconds: 15), () {
       _stallTimer = null;
-      if (_monitorSource && _player.state.playing && _player.state.buffering) {
+      if (mounted && _monitorSource && _enginePlaying && _engineBuffering) {
         _failSource('buffering stalled');
       }
     });
@@ -1221,22 +2190,64 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final now = _sourceClock.elapsedMilliseconds;
     if (now - _decodeCheckedAt < 4000) return;
     _decodeCheckedAt = now;
-    final platform = _player.platform;
+    if (_useRustPlayer) {
+      _checkRustDecode(position);
+      return;
+    }
+    final platform = _player?.platform;
     if (platform is! NativePlayer ||
-        !_player.state.playing ||
-        _player.state.buffering ||
+        !_mpvPlaying ||
+        _mpvBuffering ||
         _inPip ||
         _speed != 1.0 ||
         !_pictureVisible) {
       PlayerScreen._decodeNote(
-        'skip native=${platform is NativePlayer} playing=${_player.state.playing} '
-        'buffering=${_player.state.buffering} pip=$_inPip speed=$_speed '
+        'skip native=${platform is NativePlayer} playing=$_mpvPlaying '
+        'buffering=$_mpvBuffering pip=$_inPip speed=$_speed '
         'life=${WidgetsBinding.instance.lifecycleState?.name}',
       );
       _decodeHealth.reset();
       return;
     }
     unawaited(_checkDecode(platform, position));
+  }
+
+  /// The native player's own frame counters, through the same health check as libmpv's.
+  void _checkRustDecode(Duration position) {
+    final s = _rustState;
+    if (!s.playing ||
+        s.buffering ||
+        _inPip ||
+        _speed != 1.0 ||
+        !_pictureVisible) {
+      PlayerScreen._decodeNote(
+        'skip rust playing=${s.playing} buffering=${s.buffering} pip=$_inPip '
+        'speed=$_speed life=${WidgetsBinding.instance.lifecycleState?.name}',
+      );
+      _decodeHealth.reset();
+      return;
+    }
+    if (s.fps > 0 && (_decodeFps == null || s.fps > _decodeFps!)) {
+      // The measured rate; its highest reading is the nearest to the file's own.
+      _decodeFps = s.fps;
+    }
+    PlayerScreen._decodeNote(
+      'read rust dropped=${s.droppedFrames} decoded=${s.decodedFrames} '
+      'pos=${(position.inMilliseconds / 1000).toStringAsFixed(1)} fps=$_decodeFps',
+    );
+    final struggling = _decodeHealth.sample(
+      dropped: s.droppedFrames,
+      positionSeconds: position.inMilliseconds / 1000,
+      wallSeconds: _sourceClock.elapsedMilliseconds / 1000,
+      fps: _decodeFps ?? 0,
+    );
+    if (!struggling) return;
+    _decodeVerdict = true;
+    if (_nextSourceIndex() >= 0) {
+      _failSource('too slow to decode');
+    } else {
+      _say('This device is dropping frames on this file');
+    }
   }
 
   Future<void> _checkDecode(NativePlayer platform, Duration position) async {
@@ -1337,7 +2348,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
   }
 
-  void _failSource(String reason, {bool keepPosition = true}) {
+  /// [detail] is the engine's own (redacted) reason, shown when no other source is left.
+  void _failSource(String reason, {bool keepPosition = true, String? detail}) {
     if (!mounted || _error != null || _finalProgress != null) return;
     _monitorSource = false;
     _firstFrameTimer?.cancel();
@@ -1357,6 +2369,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       final position =
           '${verified.indexOf(replacement) + 1}/${verified.length}';
       _say(switch (reason) {
+        'stream dropped' => 'Stream dropped — switching to backup source…',
         'partial file' =>
           'That file held only part of the film — trying the next one ($position)',
         'too slow to decode' =>
@@ -1368,11 +2381,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
 
     setState(() {
-      _error = 'This source could not be played.';
+      _error = detail == null || detail.isEmpty
+          ? 'This source could not be played.'
+          : 'This source could not be played ($detail).';
       _playing = false;
     });
     _updateMediaSession();
-    unawaited(_player.stop().catchError((_) {}));
+    unawaited(_closeRust());
+    unawaited(_player?.stop().catchError((_) {}));
   }
 
   /// The playing source's codec and resolution in a fixed vocabulary (nothing from its name).
@@ -1441,14 +2457,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (previous == null ||
         _restoredSubtitle ||
         !tracks.any((track) => _isMediaTrack(track.id)) &&
-            !_player.state.tracks.audio.any(
-              (track) => _isMediaTrack(track.id),
-            )) {
+            !_audioTracks.any((track) => _isMediaTrack(track.id))) {
       return;
     }
     if (previous.uri || previous.data || !_isMediaTrack(previous.id)) {
       _restoredSubtitle = true;
-      unawaited(_player.setSubtitleTrack(previous).catchError((_) {}));
+      unawaited(_setSubtitleTrack(previous).catchError((_) {}));
       return;
     }
     SubtitleTrack? match;
@@ -1465,15 +2479,17 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
     if (match != null) {
       _restoredSubtitle = true;
-      unawaited(_player.setSubtitleTrack(match).catchError((_) {}));
+      unawaited(_setSubtitleTrack(match).catchError((_) {}));
     }
   }
 
   void _setAudioDelay(double next) {
     final clamped = (next.clamp(-5.0, 5.0) * 100).round() / 100.0;
     setState(() => _audioDelay = clamped);
-    final p = _player.platform;
-    if (p is NativePlayer) {
+    final p = _useRustPlayer ? null : _player?.platform;
+    if (_useRustPlayer && _rustPlayer != null) {
+      unawaited(_rustPlayer!.setAudioDelay(clamped));
+    } else if (p is NativePlayer) {
       unawaited(
         p
             .setProperty('audio-delay', clamped.toStringAsFixed(2))
@@ -1486,8 +2502,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
   void _setSubDelay(double next) {
     final clamped = (next.clamp(-10.0, 10.0) * 10).round() / 10.0;
     setState(() => _subDelay = clamped);
-    final p = _player.platform;
-    if (p is NativePlayer) {
+    final p = _useRustPlayer ? null : _player?.platform;
+    if (_useRustPlayer) {
+      unawaited(_rustPlayer!.setSubtitleDelay(clamped));
+    } else if (p is NativePlayer) {
       unawaited(
         p
             .setProperty('sub-delay', clamped.toStringAsFixed(1))
@@ -1500,7 +2518,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   void _toggleNightMode() {
     final next = !_nightMode;
     setState(() => _nightMode = next);
-    final p = _player.platform;
+    final p = _useRustPlayer ? null : _player?.platform;
     if (p is NativePlayer) {
       unawaited(
         p
@@ -1511,6 +2529,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
             .catchError((_) {}),
       );
     }
+    _pushRustAudioDsp();
     unawaited(VeyloBridge.instance.settingsUpdate({'audio_night_mode': next}));
     _say(next ? 'Night mode on' : 'Night mode off');
   }
@@ -1521,7 +2540,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
     int? saturation,
     int? gamma,
   }) {
-    final p = _player.platform;
+    // libmpv picks the values up when it is created (see _createMpvPlayer).
+    final p = _useRustPlayer ? null : _player?.platform;
     setState(() {
       if (brightness != null) {
         _brightness = brightness.clamp(-50, 50);
@@ -1552,8 +2572,184 @@ class _PlayerScreenState extends State<PlayerScreen> {
         }
       }
     });
+    _pushRustVideoSettings();
     // Android: adjustments need mpv's renderer (direct output can't apply them), and back.
-    unawaited(_video.refresh());
+    if (!_useRustPlayer) unawaited(_video?.refresh() ?? Future.value());
+  }
+
+  /// The native player's audio processing, from the screen's choices.
+  void _pushRustAudioDsp() {
+    if (!_useRustPlayer || _rustPlayer == null) return;
+    unawaited(
+      _rustPlayer!.setAudioDsp(
+        RustAudioDsp(
+          dialogueBoostDb: _dialogueBoostDb,
+          nightMode: _nightMode,
+          spatialAudio: _spatialAudio,
+        ),
+      ),
+    );
+  }
+
+  /// The native player's picture settings: the shared -50..50 adjustments mapped onto the
+  /// engine's scales, plus the controls only the native player has.
+  void _pushRustVideoSettings() {
+    if (!_useRustPlayer || _rustPlayer == null) return;
+    unawaited(
+      _rustPlayer!.setVideoSettings(
+        RustVideoSettings(
+          brightness: _brightness / 100.0,
+          contrast: (1.0 + _contrast / 50.0).clamp(0.2, 2.0),
+          saturation: (1.0 + _saturation / 50.0).clamp(0.0, 2.0),
+          gamma: (1.0 + _gamma / 50.0).clamp(0.5, 2.0),
+          sharpness: _sharpness,
+          deband: _deband,
+          hdrTargetNits: _hdrTargetNits,
+          // The compositor shows HDR natively: tone mapping here would flatten it.
+          hdrToneMap: _rustNativeHdrActive
+              ? RustHdrToneMapMode.passthrough
+              : _hdrToneMap,
+          outputGamut: _rustOutputGamut,
+          dynamicPeak: _dynamicPeak,
+          contrastRecovery: _contrastRecovery,
+          perceptualGamut: _perceptualGamut,
+        ),
+      ),
+    );
+  }
+
+  /// Display P3 when the user picks it, or (on `auto`) when the compositor confirms it takes
+  /// P3, so an sRGB monitor never gets an oversaturated picture. Never with native HDR, where
+  /// the compositor gets the stream's own BT.2020 colours.
+  RustOutputGamut get _rustOutputGamut =>
+      _outputGamutPref != 'bt709' &&
+          (_rustP3Active || _outputGamutPref == 'p3') &&
+          !_rustNativeHdrActive
+      ? RustOutputGamut.p3
+      : RustOutputGamut.bt709;
+
+  /// Saves the native player's own choices (debounced with the subtitle style).
+  void _queueRustPrefs() {
+    _pendingSubPrefs.addAll({
+      'rust_dialogue_boost_db': _dialogueBoostDb,
+      'rust_spatial_audio': _spatialAudio,
+      'rust_sharpness': _sharpness,
+      'rust_deband': _deband,
+      'rust_hdr_tone_map': _hdrToneMap.name,
+      'rust_hdr_target_nits': _hdrTargetNits,
+      'rust_dynamic_peak': _dynamicPeak,
+      'rust_contrast_recovery': _contrastRecovery,
+      'rust_perceptual_gamut': _perceptualGamut,
+      'rust_output_gamut': _outputGamutPref,
+      'rust_ssd_cache': _ssdCacheEnabled,
+      'rust_parallel_http': _parallelHttp,
+    });
+    _subPrefsSave?.cancel();
+    _subPrefsSave = Timer(const Duration(milliseconds: 250), _saveSubPrefs);
+  }
+
+  void _setDialogueBoost(double db) {
+    setState(() => _dialogueBoostDb = db.clamp(0.0, 12.0));
+    _pushRustAudioDsp();
+    _queueRustPrefs();
+    _say(
+      _dialogueBoostDb == 0
+          ? 'Dialogue boost off'
+          : 'Dialogue boost +${_dialogueBoostDb.round()} dB',
+    );
+  }
+
+  void _toggleSpatialAudio() {
+    setState(() => _spatialAudio = !_spatialAudio);
+    _pushRustAudioDsp();
+    _queueRustPrefs();
+    _say(_spatialAudio ? 'Spatial audio on' : 'Spatial audio off');
+  }
+
+  static String _percentLabel(double v) =>
+      v <= 0 ? 'Off' : '${(v * 100).round()}%';
+
+  static String _toneMapLabel(RustHdrToneMapMode mode) => switch (mode) {
+    RustHdrToneMapMode.spline => 'Spline',
+    RustHdrToneMapMode.bt2390 => 'BT.2390',
+    RustHdrToneMapMode.hable => 'Hable',
+    RustHdrToneMapMode.reinhard => 'Reinhard',
+    RustHdrToneMapMode.passthrough => 'Passthrough',
+  };
+
+  void _setRustPicture({
+    double? sharpness,
+    double? deband,
+    RustHdrToneMapMode? toneMap,
+    double? targetNits,
+    bool? dynamicPeak,
+    double? contrastRecovery,
+    bool? perceptualGamut,
+  }) {
+    setState(() {
+      if (sharpness != null) {
+        _sharpness = (sharpness.clamp(0.0, 1.0) * 10).round() / 10.0;
+      }
+      if (deband != null) {
+        _deband = (deband.clamp(0.0, 1.0) * 10).round() / 10.0;
+      }
+      if (toneMap != null) _hdrToneMap = toneMap;
+      if (targetNits != null) _hdrTargetNits = targetNits.clamp(100.0, 1000.0);
+      if (dynamicPeak != null) _dynamicPeak = dynamicPeak;
+      if (contrastRecovery != null) {
+        _contrastRecovery =
+            (contrastRecovery.clamp(0.0, 1.0) * 10).round() / 10.0;
+      }
+      if (perceptualGamut != null) _perceptualGamut = perceptualGamut;
+    });
+    _pushRustVideoSettings();
+    _queueRustPrefs();
+  }
+
+  /// The tone maps the user picks from (passthrough is chosen for them with native HDR).
+  static const _toneMapChoices = [
+    RustHdrToneMapMode.spline,
+    RustHdrToneMapMode.bt2390,
+    RustHdrToneMapMode.hable,
+    RustHdrToneMapMode.reinhard,
+  ];
+
+  void _cycleToneMap(int step) {
+    const modes = _toneMapChoices;
+    final at = modes.indexOf(_hdrToneMap);
+    final next = modes[((at < 0 ? 0 : at) + step) % modes.length];
+    _setRustPicture(toneMap: next);
+    _say('HDR tone map ${_toneMapLabel(next)}');
+  }
+
+  static const _outputGamutChoices = ['auto', 'p3', 'bt709'];
+
+  static String _outputGamutLabel(String pref) => switch (pref) {
+    'p3' => 'Display P3',
+    'bt709' => 'BT.709',
+    _ => 'Auto',
+  };
+
+  void _cycleOutputGamut(int step) {
+    const choices = _outputGamutChoices;
+    final at = choices.indexOf(_outputGamutPref);
+    final next = choices[((at < 0 ? 0 : at) + step) % choices.length];
+    setState(() => _outputGamutPref = next);
+    _pushRustVideoSettings();
+    _queueRustPrefs();
+    // Ask the compositor again: `auto` and `p3` want its Display P3 surface, `bt709` doesn't.
+    final transfer = _rustColorTransfer;
+    if (transfer != null) unawaited(_syncRustColor(transfer));
+    _say('Output gamut ${_outputGamutLabel(next)}');
+  }
+
+  void _stepTargetNits(bool up) {
+    const steps = [100.0, 150.0, 203.0, 300.0, 400.0, 600.0, 1000.0];
+    final next = up
+        ? steps.firstWhere((n) => n > _hdrTargetNits, orElse: () => steps.last)
+        : steps.lastWhere((n) => n < _hdrTargetNits, orElse: () => steps.first);
+    _setRustPicture(targetNits: next);
+    _say('HDR target ${next.round()} nits');
   }
 
   Future<void> _setFullscreen(bool enable) async {
@@ -1570,62 +2766,77 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   void _updateSubPrefs({double? scale, int? pos, bool? bg, String? color}) {
     final patch = <String, dynamic>{};
-    final platform = _player.platform;
+    // The native Rust player draws subtitles in Flutter (SubtitleTextView, rebuilt by setState);
+    // an idle libmpv is left alone and picks the style up if it is created later.
+    final platform = _useRustPlayer ? null : _player?.platform;
+    final mpv = platform is NativePlayer ? platform : null;
+    void setProp(String k, String v) {
+      if (mpv != null) unawaited(mpv.setProperty(k, v).catchError((_) {}));
+    }
+
     setState(() {
       if (scale != null) {
         _subScale = scale.clamp(0.6, 2.0);
         patch['sub_scale'] = double.parse(_subScale.toStringAsFixed(2));
-        if (platform is NativePlayer) {
-          unawaited(
-            platform.setProperty('sub-scale', _subScale.toStringAsFixed(2)),
-          );
-        }
+        setProp('sub-scale', _subScale.toStringAsFixed(2));
       }
       if (pos != null) {
         _subPos = pos.clamp(70, 100);
         patch['sub_pos'] = _subPos;
-        if (platform is NativePlayer) {
-          unawaited(platform.setProperty('sub-pos', '$_subPos'));
-        }
+        setProp('sub-pos', '$_subPos');
       }
       if (bg != null) {
         _subBg = bg;
         patch['sub_bg'] = _subBg;
-        if (platform is NativePlayer) {
-          unawaited(
-            platform.setProperty(
-              'sub-back-color',
-              _subBg ? '#A8000000' : '#00000000',
-            ),
-          );
-        }
+        setProp('sub-back-color', _subBg ? '#A8000000' : '#00000000');
       }
       if (color != null) {
         _subColor = color;
         patch['sub_color'] = _subColor;
-        if (platform is NativePlayer) {
-          unawaited(platform.setProperty('sub-color', _subColor));
-        }
+        setProp('sub-color', _subColor);
       }
     });
-    if (patch.isNotEmpty) {
-      unawaited(VeyloBridge.instance.settingsUpdate(patch));
-    }
+    if (patch.isEmpty) return;
+    _pendingSubPrefs.addAll(patch);
+    _subPrefsSave?.cancel();
+    _subPrefsSave = Timer(const Duration(milliseconds: 250), _saveSubPrefs);
+  }
+
+  /// Writes the settled subtitle style to the settings once (rapid stepper presses coalesce).
+  void _saveSubPrefs() {
+    _subPrefsSave?.cancel();
+    _subPrefsSave = null;
+    if (_pendingSubPrefs.isEmpty) return;
+    final patch = Map<String, dynamic>.of(_pendingSubPrefs);
+    _pendingSubPrefs.clear();
+    unawaited(
+      VeyloBridge.instance.settingsUpdate(patch).then((_) {}, onError: (_) {}),
+    );
   }
 
   Future<void> _shutdownPlayer(Future<void> previous) async {
-    if (identical(PlayerScreen.debugActivePlayer.value, _player)) {
+    final player = _player;
+    final video = _video;
+    if (player != null &&
+        identical(PlayerScreen.debugActivePlayer.value, player)) {
       PlayerScreen.debugVideo = null;
       PlayerScreen.debugActivePlayer.value = null;
     }
     await previous;
+    final rust = _rustPlayer;
+    if (rust != null) {
+      try {
+        await rust.close();
+      } catch (_) {}
+      rust.dispose();
+    }
     try {
-      await _video.close();
+      await video?.close();
     } catch (_) {}
     // The next player waits for this one's picture to be released (the returned future), not
     // for mpv's shutdown: that can take long (a hardware decoder winding down) and needs nothing
     // from the screen.
-    unawaited(_player.dispose().catchError((_) {}));
+    unawaited(player?.dispose().catchError((_) {}) ?? Future.value());
   }
 
   @override
@@ -1664,6 +2875,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _sleepTick?.cancel();
     _chapterRetry?.cancel();
     _subtitleFallbackTimer?.cancel();
+    _saveSubPrefs();
     _subSearch.dispose();
     _subSearchFocus.dispose();
     for (final s in _subs) {
@@ -1673,12 +2885,35 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _durN.dispose();
     _bufN.dispose();
     _closing = true;
+    _rustPlayer?.state.removeListener(_onRustState);
+    _rustPlayer?.wantDiagnostics = false;
+    _statsHudFocus.dispose();
     _videoTeardown = _shutdownPlayer(_videoTeardown);
     if (_appRef?.onPlayerBack == _back) _appRef?.onPlayerBack = null;
     _focus.dispose();
     _tvPlayFocus.dispose();
     _tvBackFocus.dispose();
     super.dispose();
+  }
+
+  /// Shows, hides, expands or compacts the stats HUD. The native player is asked for its
+  /// diagnostics only while the HUD shows; an expanded HUD takes the focus so Left/Right switch
+  /// its tabs, and the player gets it back when the HUD compacts or closes.
+  void _setStatsHud({bool? show, bool? expanded}) {
+    setState(() {
+      _showStatsHud = show ?? _showStatsHud;
+      _statsHudExpanded = _showStatsHud && (expanded ?? _statsHudExpanded);
+    });
+    _rustPlayer?.wantDiagnostics = _showStatsHud;
+    final focusHud = _showStatsHud && _statsHudExpanded;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _closing) return;
+      if (focusHud) {
+        if (_sheet == null && _useRustPlayer) _statsHudFocus.requestFocus();
+      } else if (_statsHudFocus.hasFocus || !_focus.hasFocus) {
+        _focus.requestFocus();
+      }
+    });
   }
 
   void _setSleepMinutes(int? minutes, {bool endOfItem = false}) {
@@ -1697,7 +2932,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
         if (DateTime.now().isAfter(_sleepUntil!)) {
           _sleepTick?.cancel();
           setState(() => _sleepUntil = null);
-          unawaited(_player.pause());
+          unawaited(_pause());
           _say('Sleep timer paused playback');
         } else {
           setState(() {});
@@ -1800,8 +3035,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   Future<List<Map<String, dynamic>>> _readMpvList(String property) async {
-    final platform = _player.platform;
-    if (platform is! NativePlayer) return const [];
+    final platform = _player?.platform;
+    if (_useRustPlayer || platform is! NativePlayer) return const [];
     try {
       final raw = await platform.getProperty(property);
       final decoded = jsonDecode(raw);
@@ -1812,20 +3047,72 @@ class _PlayerScreenState extends State<PlayerScreen> {
     return const [];
   }
 
-  Future<void> _readChapters(int generation, {bool retry = true}) async {
-    final entries = await _readMpvList('chapter-list');
-    if (!mounted || generation != _sourceGeneration || !_monitorSource) return;
-    final chapters = <_Chapter>[];
-    for (final (index, entry) in entries.indexed) {
-      final time = entry['time'];
-      if (time is! num || !time.isFinite) continue;
-      final rawTitle = entry['title'];
-      final title = rawTitle is String ? rawTitle.trim() : '';
-      chapters.add((
-        start: time < 0 ? 0.0 : time.toDouble(),
+  /// The native engine's chapters in the screen's form, in order; untitled ones are numbered.
+  static List<_Chapter> _chaptersOfRust(List<RustChapter> chapters) {
+    final result = <_Chapter>[];
+    for (final (index, chapter) in chapters.indexed) {
+      if (!chapter.startSecs.isFinite) continue;
+      final title = chapter.title.trim();
+      result.add((
+        start: chapter.startSecs < 0 ? 0.0 : chapter.startSecs,
         title: title.isEmpty ? 'Chapter ${index + 1}' : title,
       ));
     }
+    return result..sort((a, b) => a.start.compareTo(b.start));
+  }
+
+  /// Track flags in libmpv's `track-list` shape; the native engine reports them in its state.
+  Future<List<Map<String, dynamic>>> _readTrackMetadata() async {
+    if (!_useRustPlayer) return _readMpvList('track-list');
+    final s = _rustState;
+    return [
+      for (final t in s.audioTracks)
+        {
+          'type': 'audio',
+          'id': t.id,
+          'lang': t.language,
+          'title': t.title,
+          'default': t.isDefault,
+          'forced': t.forced,
+          'selected': t.id == s.selectedAudioId,
+        },
+      for (final t in s.subtitleTracks)
+        {
+          'type': 'sub',
+          'id': t.id,
+          'lang': t.language,
+          'title': t.title,
+          'codec': t.codec,
+          'default': t.isDefault,
+          'forced': t.forced,
+          'external': false,
+          'selected':
+              s.subtitleEnabled &&
+              !s.usingExternalSubtitle &&
+              t.id == s.selectedSubtitleId,
+        },
+    ];
+  }
+
+  Future<void> _readChapters(int generation, {bool retry = true}) async {
+    final List<_Chapter> chapters;
+    if (_useRustPlayer) {
+      chapters = _chaptersOfRust(_rustState.chapters);
+    } else {
+      final entries = await _readMpvList('chapter-list');
+      chapters = <_Chapter>[];
+      for (final (index, entry) in entries.indexed) {
+        final time = entry['time'];
+        if (time is! num || !time.isFinite) continue;
+        final rawTitle = entry['title'];
+        final title = rawTitle is String ? rawTitle.trim() : '';
+        chapters.add((
+          start: time < 0 ? 0.0 : time.toDouble(),
+          title: title.isEmpty ? 'Chapter ${index + 1}' : title,
+        ));
+      }
+    }
+    if (!mounted || generation != _sourceGeneration || !_monitorSource) return;
     if (chapters.isEmpty && retry) {
       _chapterRetry = Timer(const Duration(seconds: 2), () {
         unawaited(_readChapters(generation, retry: false));
@@ -1950,7 +3237,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _backwardSeekTargets.add(target.inMilliseconds / 1000);
     }
     _seekPending = true;
-    unawaited(_player.seek(target).catchError((_) {}));
+    if (_useRustPlayer) {
+      // Shown at once, so the bar follows the remote or keys and repeated steps add up.
+      _rustSeekTarget = target;
+      _rustSeekAt = _sourceClock.elapsedMilliseconds;
+      _posN.value = target;
+      unawaited(_rustPlayer!.seekTo(target));
+    } else if (_player case final mpv?) {
+      unawaited(mpv.seek(target).catchError((_) {}));
+    }
   }
 
   static String _baseLanguage(String? language) =>
@@ -1968,7 +3263,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (!stillCurrent() || key == null || codes.isEmpty) return;
 
     // media_kit provides the tracks but omits mpv's disposition and selection flags.
-    final metadata = await _readMpvList('track-list');
+    final metadata = await _readTrackMetadata();
     if (!stillCurrent()) return;
     final audioFlags = {
       for (final track in metadata)
@@ -1979,8 +3274,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
         if (track['type'] == 'sub') track['id'].toString(): track,
     };
 
-    final tracks = _player.state.tracks;
-    final mainAudio = tracks.audio.where((track) {
+    final mainAudio = _audioTracks.where((track) {
       final flags = audioFlags[track.id];
       return _isMediaTrack(track.id) &&
           !_isExtraAudioForSubtitles(track) &&
@@ -1999,7 +3293,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
     SubtitleTrack? textTrack;
     SubtitleTrack? imageTrack;
-    for (final track in tracks.subtitle) {
+    for (final track in _subTracks) {
       if (!_isMediaTrack(track.id) ||
           !codes.contains(_baseLanguage(track.language))) {
         continue;
@@ -2026,7 +3320,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final embedded = textTrack ?? imageTrack;
     if (embedded != null) {
       try {
-        await _player.setSubtitleTrack(embedded);
+        await _setSubtitleTrack(embedded);
         if (stillCurrent()) {
           _say("Subtitles: $label (audio isn't in $label)");
         }
@@ -2099,11 +3393,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
         title: language,
         language: sub['code']?.toString(),
       );
-      await _player.setSubtitleTrack(track);
+      await _setSubtitleTrack(track);
       if (!stillWanted()) return;
 
       // media_kit can report a rejected sub-add command through its log alone.
-      final platform = _player.platform;
+      final platform = _useRustPlayer ? null : _player?.platform;
       if (platform is NativePlayer) {
         final activePath = await platform.getProperty(
           'current-tracks/sub/external-filename',
@@ -2132,7 +3426,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _manualTrackSelected = true;
     _carriedSubtitle = track;
     _restoredSubtitle = true;
-    unawaited(_player.setSubtitleTrack(track));
+    unawaited(
+      _setSubtitleTrack(track).catchError((_) {
+        if (mounted) _say('Could not load subtitle');
+      }),
+    );
     setState(() {
       _subtitleDownload = null;
       _sheet = null;
@@ -2179,12 +3477,26 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (showChrome) _pokeChrome();
   }
 
+  /// One frame forward while paused.
+  void _stepFrame() {
+    if (_useRustPlayer) {
+      unawaited(_rustPlayer!.stepFrame());
+    } else if (_player?.platform case final NativePlayer mpv) {
+      unawaited(mpv.command(['frame-step']).catchError((_) {}));
+    }
+  }
+
   void _toggleFit() {
     final next = _fit == BoxFit.contain ? BoxFit.cover : BoxFit.contain;
     setState(() => _fit = next);
-    _video.setFit(next);
-    final platform = _player.platform;
-    if (platform is NativePlayer) {
+    final platform = _player?.platform;
+    if (_useRustPlayer) {
+      unawaited(_rustPlayer!.setFit(next));
+    } else {
+      _video?.setFit(next);
+    }
+    // A libmpv created later (a fallback) starts with this fit (see _createMpvPlayer).
+    if (!_useRustPlayer && platform is NativePlayer) {
       unawaited(
         platform
             .setProperty('panscan', next == BoxFit.cover ? '1.0' : '0.0')
@@ -2204,11 +3516,18 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   void _toggleMute() {
+    if (_useRustPlayer) {
+      final next = !_muted;
+      setState(() => _muted = next);
+      unawaited(_rustPlayer!.setMuted(next));
+      _say(next ? 'Muted' : 'Volume ${_volume.round()}%');
+      return;
+    }
     setState(() => _muted = !_muted);
     final next = _muted
         ? 0.0
         : (_lastNonZeroVolume > 0 ? _lastNonZeroVolume : 100.0);
-    unawaited(_player.setVolume(next));
+    if (_player case final mpv?) unawaited(mpv.setVolume(next));
     _say(_muted ? 'Muted' : 'Volume ${next.round()}%');
   }
 
@@ -2330,7 +3649,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   (k == LogicalKeyboardKey.select ||
                       k == LogicalKeyboardKey.gameButtonA ||
                       k == LogicalKeyboardKey.enter))) {
-            if (isDown) unawaited(_player.playOrPause());
+            if (isDown) unawaited(_playOrPause());
             return KeyEventResult.handled;
           }
           if (k == LogicalKeyboardKey.mediaRewind ||
@@ -2381,13 +3700,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
         }
         if (k == LogicalKeyboardKey.arrowUp) {
           final next = (_volume + 5).clamp(0.0, 130.0);
-          unawaited(_player.setVolume(next));
+          _setVolume(next);
           _say('Volume ${next.round()}%');
           return KeyEventResult.handled;
         }
         if (k == LogicalKeyboardKey.arrowDown) {
           final next = (_volume - 5).clamp(0.0, 130.0);
-          unawaited(_player.setVolume(next));
+          _setVolume(next);
           _say('Volume ${next.round()}%');
           return KeyEventResult.handled;
         }
@@ -2404,13 +3723,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
         }
         if (k == LogicalKeyboardKey.bracketLeft) {
           final next = (_speed - 0.25).clamp(0.25, 3.0);
-          unawaited(_player.setRate(next));
+          _setSpeed(next);
           _say('Speed $next×');
           return KeyEventResult.handled;
         }
         if (k == LogicalKeyboardKey.bracketRight) {
           final next = (_speed + 0.25).clamp(0.25, 3.0);
-          unawaited(_player.setRate(next));
+          _setSpeed(next);
           _say('Speed $next×');
           return KeyEventResult.handled;
         }
@@ -2430,8 +3749,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
           }
         }
         if (k == LogicalKeyboardKey.space || k == LogicalKeyboardKey.keyK) {
-          unawaited(_player.playOrPause());
+          unawaited(_playOrPause());
           _pokeChrome();
+          return KeyEventResult.handled;
+        }
+        if (k == LogicalKeyboardKey.period && !_playing) {
+          _stepFrame();
           return KeyEventResult.handled;
         }
         if (k == LogicalKeyboardKey.keyF) {
@@ -2447,7 +3770,25 @@ class _PlayerScreenState extends State<PlayerScreen> {
           return KeyEventResult.handled;
         }
         if (k == LogicalKeyboardKey.keyI) {
-          setState(() => _showStatsHud = !_showStatsHud);
+          if (HardwareKeyboard.instance.isShiftPressed) {
+            // Shift+I: compact ⇄ expanded (showing the HUD expanded if it was hidden).
+            _setStatsHud(
+              show: true,
+              expanded: !_showStatsHud || !_statsHudExpanded,
+            );
+          } else {
+            _setStatsHud(show: !_showStatsHud);
+          }
+          return KeyEventResult.handled;
+        }
+        if (k == LogicalKeyboardKey.keyA) {
+          _cycleAudioTrack();
+          _pokeChrome();
+          return KeyEventResult.handled;
+        }
+        if (k == LogicalKeyboardKey.keyS) {
+          _cycleSubtitleTrack();
+          _pokeChrome();
           return KeyEventResult.handled;
         }
         if (k == LogicalKeyboardKey.keyC && _chapters.length >= 2) {
@@ -2480,25 +3821,32 @@ class _PlayerScreenState extends State<PlayerScreen> {
           cursor: visible ? SystemMouseCursors.basic : SystemMouseCursors.none,
           onHover: (_) => _pokeChrome(),
           child: ColoredBox(
-            color: _video.transparent
+            color: _pictureBelow
                 ? const Color(0x00000000)
                 : const Color(0xFF000000),
             child: Stack(
               fit: StackFit.expand,
               children: [
-                if (_video.path != null)
+                if (_video?.path != null || _useRustPlayer || _rustAttaching)
                   GestureDetector(
                     behavior: HitTestBehavior.translucent,
                     onTap: () {
                       if (_sheet != null) {
                         setState(() => _sheet = null);
                       } else {
-                        unawaited(_player.playOrPause());
+                        unawaited(_playOrPause());
                         _pokeChrome();
                       }
                     },
                     onDoubleTap: () => unawaited(_setFullscreen(!_fullscreen)),
-                    child: const SizedBox.expand(),
+                    // On X11 / XWayland the native Rust player hands Flutter a GL
+                    // texture; otherwise its Wayland subsurface shows through.
+                    child: _useRustPlayer && NativeVideo.textureId != null
+                        ? RustTextureView(textureId: NativeVideo.textureId!)
+                        : const ColoredBox(
+                            color: Color(0x00000000),
+                            child: SizedBox.expand(),
+                          ),
                   )
                 else if (_controller != null)
                   RepaintBoundary(
@@ -2508,7 +3856,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         if (_sheet != null) {
                           setState(() => _sheet = null);
                         } else {
-                          unawaited(_player.playOrPause());
+                          unawaited(_playOrPause());
                           _pokeChrome();
                         }
                       },
@@ -2525,9 +3873,37 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     ),
                   ),
 
-                if (_video.direct)
+                if (_useRustPlayer && _rustPlayer != null)
+                  IgnorePointer(
+                    // The cue notifier, not the whole state: the state changes on every
+                    // 120 ms poll and would repaint the full-screen overlay each time.
+                    child: ValueListenableBuilder<RustSubtitleCue>(
+                      valueListenable: _rustPlayer!.subtitleCue,
+                      builder: (_, cue, _) => SubtitleTextView(
+                        text: cue.text,
+                        color: _subColor,
+                        scale: _subScale,
+                        position: _subPos,
+                        background: _subBg,
+                        styled: cue.styled,
+                        regions: cue.regions,
+                      ),
+                    ),
+                  ),
+                if (_useRustPlayer && _rustPlayer != null)
+                  IgnorePointer(
+                    child: ValueListenableBuilder<RustSubtitleBitmap?>(
+                      valueListenable: _rustPlayer!.subtitleBitmap,
+                      builder: (_, bitmap, _) =>
+                          PgsSubtitleOverlay(bitmap: bitmap, fit: _fit),
+                    ),
+                  ),
+
+                if (!_useRustPlayer &&
+                    _player != null &&
+                    (_video?.direct ?? false))
                   NativeTextSubtitles(
-                    player: _player,
+                    player: _player!,
                     color: _subColor,
                     scale: _subScale,
                     position: _subPos,
@@ -2581,7 +3957,28 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         ),
 
                         // Stats-for-Nerds HUD (toggle with I)
-                        if (_showStatsHud)
+                        if (_showStatsHud &&
+                            _useRustPlayer &&
+                            _rustPlayer != null)
+                          Positioned(
+                            top: 86 + insets.top,
+                            left: 24 + insets.left,
+                            child: ValueListenableBuilder<RustPlayerState>(
+                              valueListenable: _rustPlayer!.state,
+                              builder: (_, state, _) => RustStatsHud(
+                                state: state,
+                                diagnosticsListenable: _rustPlayer!.diagnostics,
+                                historyListenable: _rustPlayer!.diagHistory,
+                                expanded: _statsHudExpanded,
+                                onToggleExpanded: () =>
+                                    _setStatsHud(expanded: !_statsHudExpanded),
+                                focusNode: _statsHudFocus,
+                                appVersion: _appVersion,
+                                onClose: () => _setStatsHud(show: false),
+                              ),
+                            ),
+                          ),
+                        if (_showStatsHud && !_useRustPlayer)
                           Positioned(
                             top: 86 + insets.top,
                             left: 24 + insets.left,
@@ -2611,10 +4008,17 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                       const SizedBox(height: 6),
                                       _hudLine(
                                         'Engine',
-                                        'libmpv (${_video.path ?? (_controller != null ? 'GPU / media_kit' : 'unavailable')})',
+                                        _rustWanted
+                                            ? 'Veylo native player (idle)'
+                                            : 'libmpv (${_video?.path ?? (_controller != null ? 'GPU / media_kit' : 'unavailable')})',
                                       ),
-                                      if (_video.label.isNotEmpty)
-                                        _hudLine('Picture', _video.label),
+                                      if (_rustErrorReason != null)
+                                        _hudLine(
+                                          'Native player',
+                                          'Failed: $_rustErrorReason',
+                                        ),
+                                      if (_video?.label.isNotEmpty ?? false)
+                                        _hudLine('Picture', _video!.label),
                                       _hudLine(
                                         'Position',
                                         '${_clock(_position)} / ${_clock(_duration)}',
@@ -2636,9 +4040,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                         _hudLine('Size', _sourceSize!),
                                       _hudLine(
                                         'Audio',
-                                        _activeAudio.title ??
-                                            _activeAudio.language ??
-                                            _activeAudio.id,
+                                        _audioTrackLabel(_activeAudio),
                                       ),
                                       _hudLine(
                                         'Subtitles',
@@ -3165,7 +4567,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                               _brightness != 0 ||
                                               _contrast != 0 ||
                                               _saturation != 0 ||
-                                              _gamma != 0,
+                                              _gamma != 0 ||
+                                              (_useRustPlayer &&
+                                                  (_sharpness != 0 ||
+                                                      _deband != 0)),
                                           tooltip: 'Picture',
                                           onTap: () => setState(
                                             () => _sheet =
@@ -3244,7 +4649,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                           focusNode: _tvPlayFocus,
                                           playing: _playing,
                                           onTap: () {
-                                            unawaited(_player.playOrPause());
+                                            unawaited(_playOrPause());
                                             _pokeChrome();
                                           },
                                         ),
@@ -3289,7 +4694,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                   duration: const Duration(milliseconds: 240),
                                   child: bottomControls(
                                     ListenableBuilder(
-                                      listenable: _timelineListenable,
+                                      // Hidden chrome stops following the clock: a faded-out
+                                      // seek bar would still repaint on every poll. Showing the
+                                      // chrome rebuilds this with the current position.
+                                      listenable: visible
+                                          ? _timelineListenable
+                                          : _timelineIdle,
                                       builder: (_, _) {
                                         final durSec =
                                             _duration.inMilliseconds / 1000.0;
@@ -3448,7 +4858,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                         lamp: lamp,
                                         onChanged: (v) {
                                           _muted = v <= 0;
-                                          unawaited(_player.setVolume(v));
+                                          _setVolume(v);
                                           _pokeChrome();
                                         },
                                       ),
@@ -3650,6 +5060,18 @@ class _PlayerScreenState extends State<PlayerScreen> {
     ),
   );
 
+  /// `HEVC · 3840×2160 · HDR10 · 23.976 fps` for the Details sheet.
+  static String _rustVideoInfo(RustPlayerState s) => [
+    if (s.codec.isNotEmpty) s.codec.toUpperCase(),
+    '${s.width}×${s.height}',
+    switch (s.transfer) {
+      RustTransfer.pq => 'HDR10 (PQ)',
+      RustTransfer.hlg => 'HLG',
+      RustTransfer.sdr => 'SDR',
+    },
+    if (s.fps > 0) '${s.fps.toStringAsFixed(s.fps % 1 == 0 ? 0 : 3)} fps',
+  ].join(' · ');
+
   String _sheetTitle(_PlayerSheet s) => switch (s) {
     _PlayerSheet.audio => 'Audio',
     _PlayerSheet.subtitles => 'Subtitles',
@@ -3674,16 +5096,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
             (x) => x.id != 'auto' && x.id != 'no',
           ))
             _PlayerOptionRow(
-              label: t.title?.isNotEmpty == true
-                  ? t.title!
-                  : (t.language?.toUpperCase() ?? 'Track ${t.id}'),
-              about: t.language ?? '',
+              label: _audioTrackLabel(t),
+              about: _audioTrackAbout(t),
               selected: _activeAudio.id == t.id,
               onTap: () {
-                _manualTrackSelected = true;
-                _preferredAudioApplied = true;
-                _carriedAudio = t;
-                unawaited(_player.setAudioTrack(t));
+                _selectAudioTrack(t);
                 setState(() => _sheet = null);
               },
             ),
@@ -3702,6 +5119,21 @@ class _PlayerScreenState extends State<PlayerScreen> {
             onMinus: () => _setAudioDelay(_audioDelay - 0.05),
             onPlus: () => _setAudioDelay(_audioDelay + 0.05),
           ),
+          if (_useRustPlayer) ...[
+            _PlayerStepperRow(
+              label: 'Dialogue boost',
+              valueLabel: _dialogueBoostDb == 0
+                  ? 'Off'
+                  : '+${_dialogueBoostDb.round()} dB',
+              onMinus: () => _setDialogueBoost(_dialogueBoostDb - 3),
+              onPlus: () => _setDialogueBoost(_dialogueBoostDb + 3),
+            ),
+            _PlayerToggleRow(
+              label: 'Spatial audio (headphones)',
+              enabled: _spatialAudio,
+              onToggle: _toggleSpatialAudio,
+            ),
+          ],
         ],
       ),
       _PlayerSheet.subtitles => Column(
@@ -3716,10 +5148,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
             (x) => x.id != 'auto' && x.id != 'no',
           ))
             _PlayerOptionRow(
-              label: t.title?.isNotEmpty == true
-                  ? t.title!
-                  : (t.language?.toUpperCase() ?? 'Subtitle ${t.id}'),
-              about: t.language ?? 'Embedded',
+              label: _subtitleTrackLabel(t),
+              about: _subtitleTrackAbout(t),
               selected: _activeSub.id == t.id,
               onTap: () => _chooseSubtitle(t),
             ),
@@ -3830,6 +5260,66 @@ class _PlayerScreenState extends State<PlayerScreen> {
             onMinus: () => _setPicture(gamma: _gamma - 5),
             onPlus: () => _setPicture(gamma: _gamma + 5),
           ),
+          if (_useRustPlayer) ...[
+            _PlayerStepperRow(
+              label: 'Sharpness (CAS)',
+              valueLabel: _percentLabel(_sharpness),
+              onMinus: () => _setRustPicture(sharpness: _sharpness - 0.1),
+              onPlus: () => _setRustPicture(sharpness: _sharpness + 0.1),
+            ),
+            _PlayerStepperRow(
+              label: 'Deband',
+              valueLabel: _percentLabel(_deband),
+              onMinus: () => _setRustPicture(deband: _deband - 0.1),
+              onPlus: () => _setRustPicture(deband: _deband + 0.1),
+            ),
+            _PlayerStepperRow(
+              label: 'HDR tone map',
+              valueLabel: _toneMapLabel(_hdrToneMap),
+              onMinus: () => _cycleToneMap(-1),
+              onPlus: () => _cycleToneMap(1),
+            ),
+            _PlayerStepperRow(
+              label: 'HDR target',
+              valueLabel: '${_hdrTargetNits.round()} nits',
+              onMinus: () => _stepTargetNits(false),
+              onPlus: () => _stepTargetNits(true),
+            ),
+            _PlayerToggleRow(
+              label: 'Dynamic peak',
+              enabled: _dynamicPeak,
+              onToggle: () {
+                _setRustPicture(dynamicPeak: !_dynamicPeak);
+                _say(_dynamicPeak ? 'Dynamic peak on' : 'Dynamic peak off');
+              },
+            ),
+            _PlayerStepperRow(
+              label: 'Contrast recovery',
+              valueLabel: _percentLabel(_contrastRecovery),
+              onMinus: () =>
+                  _setRustPicture(contrastRecovery: _contrastRecovery - 0.1),
+              onPlus: () =>
+                  _setRustPicture(contrastRecovery: _contrastRecovery + 0.1),
+            ),
+            _PlayerToggleRow(
+              label: 'Perceptual gamut (Oklab)',
+              enabled: _perceptualGamut,
+              onToggle: () {
+                _setRustPicture(perceptualGamut: !_perceptualGamut);
+                _say(
+                  _perceptualGamut
+                      ? 'Perceptual gamut on'
+                      : 'Perceptual gamut off',
+                );
+              },
+            ),
+            _PlayerStepperRow(
+              label: 'Output gamut',
+              valueLabel: _outputGamutLabel(_outputGamutPref),
+              onMinus: () => _cycleOutputGamut(-1),
+              onPlus: () => _cycleOutputGamut(1),
+            ),
+          ],
           const SizedBox(height: 8),
           Align(
             alignment: Alignment.centerRight,
@@ -3841,18 +5331,64 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   _brightness == 0 &&
                   _contrast == 0 &&
                   _saturation == 0 &&
-                  _gamma == 0,
+                  _gamma == 0 &&
+                  _sharpness == 0 &&
+                  _deband == 0 &&
+                  _hdrToneMap == RustHdrToneMapMode.spline &&
+                  _hdrTargetNits == 203 &&
+                  _dynamicPeak &&
+                  _contrastRecovery == 0.3 &&
+                  _perceptualGamut &&
+                  _outputGamutPref == 'auto',
               onTap: () {
+                final gamutChanged = _outputGamutPref != 'auto';
+                _sharpness = 0;
+                _deband = 0;
+                _hdrToneMap = RustHdrToneMapMode.spline;
+                _hdrTargetNits = 203;
+                _dynamicPeak = true;
+                _contrastRecovery = 0.3;
+                _perceptualGamut = true;
+                _outputGamutPref = 'auto';
+                final transfer = _rustColorTransfer;
+                if (gamutChanged && transfer != null) {
+                  unawaited(_syncRustColor(transfer));
+                }
                 _setPicture(
                   brightness: 0,
                   contrast: 0,
                   saturation: 0,
                   gamma: 0,
                 );
+                _queueRustPrefs();
                 _say('Picture reset');
               },
             ),
           ),
+          if (_useRustPlayer) ...[
+            const Padding(
+              padding: EdgeInsets.fromLTRB(12, 12, 12, 4),
+              child: Text('Streaming', style: VeyloText.micro),
+            ),
+            _PlayerToggleRow(
+              label: 'SSD ring cache (256 MiB)',
+              enabled: _ssdCacheEnabled,
+              onToggle: () {
+                setState(() => _ssdCacheEnabled = !_ssdCacheEnabled);
+                _queueRustPrefs();
+                _say('Applies from the next source');
+              },
+            ),
+            _PlayerToggleRow(
+              label: 'Parallel HTTP boost (2x)',
+              enabled: _parallelHttp,
+              onToggle: () {
+                setState(() => _parallelHttp = !_parallelHttp);
+                _queueRustPrefs();
+                _say('Applies from the next source');
+              },
+            ),
+          ],
         ],
       ),
       _PlayerSheet.speed => Column(
@@ -3862,7 +5398,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
               label: r == 1.0 ? 'Normal (1×)' : '$r×',
               selected: (_speed - r).abs() < 0.02,
               onTap: () {
-                unawaited(_player.setRate(r));
+                _setSpeed(r);
                 setState(() => _sheet = null);
               },
             ),
@@ -3992,16 +5528,59 @@ class _PlayerScreenState extends State<PlayerScreen> {
             if (_sourceQuality != null) _infoLine('Quality', _sourceQuality!),
             if (_sourceHdr != null) _infoLine('Picture', _sourceHdr!),
             if (_sourceSize != null) _infoLine('Size', _sourceSize!),
-            _infoLine('Backend', 'libmpv (media_kit)'),
+            if (_useRustPlayer && _rustState.width > 0)
+              _infoLine('Video', _rustVideoInfo(_rustState)),
+            if (_isMediaTrack(_activeAudio.id))
+              _infoLine(
+                'Audio',
+                [
+                  _audioTrackLabel(_activeAudio),
+                  _audioTrackAbout(_activeAudio),
+                ].where((part) => part.isNotEmpty).join(' · '),
+              ),
+            if (_isMediaTrack(_activeSub.id))
+              _infoLine(
+                'Subtitles',
+                _activeSub.uri
+                    ? (_activeSub.title ?? 'External')
+                    : _subtitleTrackLabel(_activeSub),
+              ),
+            if (_chapters.isNotEmpty)
+              _infoLine('Chapters', '${_chapters.length}'),
+            _infoLine(
+              'Backend',
+              _useRustPlayer
+                  ? 'Veylo Rust player (${_rustState.engineLabel})'
+                  : _rustWanted
+                  ? 'Veylo Rust player'
+                  : 'libmpv (media_kit)',
+            ),
             const SizedBox(height: 12),
-            VeyloPill(
-              label: _showStatsHud
-                  ? 'Hide live stats HUD'
-                  : 'Show live stats HUD',
-              icon: 'Gauge',
-              active: _showStatsHud,
-              small: true,
-              onTap: () => setState(() => _showStatsHud = !_showStatsHud),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                VeyloPill(
+                  label: _showStatsHud
+                      ? 'Hide live stats HUD'
+                      : 'Show live stats HUD',
+                  icon: 'Gauge',
+                  active: _showStatsHud,
+                  small: true,
+                  onTap: () => _setStatsHud(show: !_showStatsHud),
+                ),
+                if (_useRustPlayer)
+                  VeyloPill(
+                    label: 'Playback diagnostics',
+                    icon: 'Expand',
+                    small: true,
+                    onTap: () {
+                      // Straight to the expanded HUD with the focus on it (few remote presses).
+                      setState(() => _sheet = null);
+                      _setStatsHud(show: true, expanded: true);
+                    },
+                  ),
+              ],
             ),
           ],
         ),
@@ -4017,11 +5596,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
               ('M', 'Mute / unmute'),
               ('F / Double-click', 'Toggle fullscreen'),
               ('[ / ]', 'Decrease / increase speed'),
+              ('.', 'Next frame (while paused)'),
               ('3 / 4', 'Picture brightness down / up'),
               ('Z', 'Toggle fit / fill crop'),
+              ('A', 'Next audio track'),
+              ('S', 'Next subtitle track (or off)'),
               ('C', 'Toggle chapters sheet'),
               ('T', 'Sleep timer'),
               ('I', 'Toggle live stats HUD'),
+              ('Shift+I', 'Expand or compact the stats HUD'),
               ('H / ?', 'Toggle shortcuts sheet'),
               ('Esc', 'Close sheet, leave fullscreen, or exit'),
             ])
@@ -4931,4 +6514,65 @@ class _ScrubberTrackPainter extends CustomPainter {
       old.durationSec != durationSec ||
       old.segments != segments ||
       old.chapters != chapters;
+}
+
+/// The native Rust player's picture as a Flutter GL texture (X11 / XWayland), drawn at the
+/// physical size it is shown: the engine is told each new size once.
+class RustTextureView extends StatefulWidget {
+  const RustTextureView({
+    super.key,
+    required this.textureId,
+    this.onResize = NativeVideo.setTextureSize,
+  });
+
+  final int textureId;
+
+  /// Sends the physical pixel size to the engine (overridable for tests).
+  final Future<bool> Function(int width, int height) onResize;
+
+  @override
+  State<RustTextureView> createState() => _RustTextureViewState();
+}
+
+class _RustTextureViewState extends State<RustTextureView> {
+  int? _sentTexture;
+  int _sentWidth = 0;
+  int _sentHeight = 0;
+
+  void _report(int width, int height) {
+    if (width <= 0 || height <= 0) return;
+    if (_sentTexture == widget.textureId &&
+        width == _sentWidth &&
+        height == _sentHeight) {
+      return;
+    }
+    _sentTexture = widget.textureId;
+    _sentWidth = width;
+    _sentHeight = height;
+    unawaited(widget.onResize(width, height));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth.isFinite && constraints.maxHeight.isFinite) {
+          _report(
+            (constraints.maxWidth * dpr).round(),
+            (constraints.maxHeight * dpr).round(),
+          );
+        }
+        return ColoredBox(
+          color: const Color(0xFF000000),
+          child: SizedBox.expand(
+            child: Texture(
+              textureId: widget.textureId,
+              filterQuality: FilterQuality.low,
+            ),
+          ),
+        );
+      },
+    );
+  }
 }

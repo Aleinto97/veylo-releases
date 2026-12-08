@@ -3,6 +3,8 @@ package app.veylo.veylo_flutter
 import android.app.Activity
 import android.graphics.Color
 import android.hardware.display.DisplayManager
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -17,6 +19,8 @@ import android.view.View
 import android.widget.FrameLayout
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
@@ -28,6 +32,10 @@ import kotlin.math.roundToInt
  * thread, which can itself wait for the main thread while a SurfaceView resizes (its buffers sync
  * with the window's frame). Only [surfaceDestroyed] waits for that thread, because mpv must let
  * go of the Surface before the callback returns.
+ *
+ * The native Rust player ([rustMode], `attachRust`) uses the same SurfaceView and thread: its
+ * `nativeRust*` calls attach, resize and release the Surface, and [surfaceDestroyed] waits for
+ * `nativeRustDetach` the same way. mpv stays the default path and the fallback.
  */
 internal class VeyloVideo(
     private val activity: Activity,
@@ -55,10 +63,24 @@ internal class VeyloVideo(
     private var software = false
     private var aspect = 0.0
     private var fit = "contain"
+    /** The native Rust player, not mpv, draws into the Surface. */
+    private var rustMode = false
+    /** The attach reply's path: [PATH] (mpv) or [RUST_PATH]. */
+    private var path = PATH
+    /** The Rust player holds the Surface (only touched on [mpvThread]). */
+    @Volatile private var rustNative = false
+    /** The Rust picture's fit (0 contain, 1 cover, 2 fill), applied after every attach. */
+    @Volatile private var rustFit = 0
+    /** The last `setRustColor` (hdr, transfer, gamut), reapplied after every attach. */
+    @Volatile private var rustColor: Triple<Boolean, String, String>? = null
+    /** Theatre mode's video rectangle (x, y, w, h in logical pixels), or null for the whole window. */
+    private var rect: DoubleArray? = null
 
     init {
         current = java.lang.ref.WeakReference(this)
         displays.registerDisplayListener(this, mainHandler)
+        // Warm the decoder catalog off the main thread so the first Rust attach doesn't pay for it.
+        if (bridgeLoaded) onMpv { registerCodecsOnce() }
         // A channel without a task queue dispatches on Android's main thread, like SurfaceHolder.
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
@@ -83,11 +105,29 @@ internal class VeyloVideo(
                 "refresh" -> {
                     if (attachFailed) {
                         result.error("surface_unavailable", "Couldn't attach the Android video surface.", null)
+                    } else if (rustMode) {
+                        result.success(rustRefresh())
                     } else {
                         refresh(result)
                     }
                 }
                 "screen" -> result.success(screen().toMap())
+                "attachRust" -> attachRust(call.argument<Boolean>("hdrOutput") == true, result)
+                "setFit" -> {
+                    rustFit = ((call.arguments as? Number)?.toInt() ?: 0).coerceIn(0, 2)
+                    if (rustMode) onMpv { if (rustNative) rustCall(Unit) { nativeRustSetFit(rustFit) } }
+                    result.success(true)
+                }
+                "setRustColor" -> setRustColor(
+                    call.argument<Boolean>("hdr") == true,
+                    call.argument<String>("transfer") ?: "sdr",
+                    call.argument<String>("gamut") ?: "auto",
+                    result,
+                )
+                "setRect" -> {
+                    setRect(call.arguments)
+                    result.success(true)
+                }
                 else -> result.notImplemented()
             }
         }
@@ -140,17 +180,15 @@ internal class VeyloVideo(
         try { work() } finally { mpvBusySince = 0L }
     }
 
-    /** Runs [work] on the mpv thread (in order, never on the main thread). */
-    private fun onMpv(work: () -> Unit) {
-        runCatching { mpvThread.execute { onMpvBusy(work) } }
-    }
+    /** Runs [work] on the mpv thread (in order, never on the main thread); false once it is shut down. */
+    private fun onMpv(work: () -> Unit): Boolean =
+        runCatching { mpvThread.execute { onMpvBusy(work) } }.isSuccess
 
-    /** Runs [work] on the mpv thread and waits for it (and everything queued before it). */
-    private fun onMpvThreadAndWait(timeoutMs: Long, work: () -> Unit) {
+    /** Runs [work] on the mpv thread and waits for it (and everything queued before it); false on timeout. */
+    private fun onMpvThreadAndWait(timeoutMs: Long, work: () -> Unit): Boolean =
         runCatching {
             mpvThread.submit { onMpvBusy(work) }.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
-        }.onFailure { Log.w(TAG, "mpv still holds the surface after $timeoutMs ms") }
-    }
+        }.onFailure { Log.w(TAG, "the video still holds the surface after $timeoutMs ms") }.isSuccess
 
     private fun attach(player: Long, hdr: Boolean, reply: MethodChannel.Result) {
         if (handle == player && player != 0L && hdrOutput == hdr && !attachFailed) {
@@ -162,7 +200,7 @@ internal class VeyloVideo(
             }
             return
         }
-        if (handle != 0L) {
+        if (handle != 0L || rustMode) {
             // A previous video is still attached: release it first, then attach this one.
             detach { attach(player, hdr, reply) }
             return
@@ -178,7 +216,13 @@ internal class VeyloVideo(
         attachReplies.add(reply)
         handle = player
         hdrOutput = hdr
+        path = PATH
         startWatchdog()
+        addSurface(content)
+    }
+
+    /** The black box and its SurfaceView, behind Flutter's view in [content]. */
+    private fun addSurface(content: FrameLayout) {
         val box = FrameLayout(activity).apply { setBackgroundColor(Color.BLACK) }
         val surface = SurfaceView(activity)
         frame = box
@@ -191,11 +235,49 @@ internal class VeyloVideo(
         // Dart waits for this reply before opening the file. If Android can't create the
         // surface (for example, when the activity leaves the foreground), allow texture fallback.
         scheduleAttachTimeout()
-        content.addView(box, 0, FrameLayout.LayoutParams(MATCH, MATCH))
+        content.addView(box, 0, rectParams())
+    }
+
+    /**
+     * Attaches the native Rust player (`attachRust`): the same SurfaceView below Flutter, handed to
+     * Rust once it exists. Answers `{"ok", "path": "android-surface-rust"}` when Rust has it, or
+     * `ok: false` (Dart falls back) if it can't attach in time.
+     */
+    private fun attachRust(hdr: Boolean, reply: MethodChannel.Result) {
+        if (rustMode && hdrOutput == hdr && !attachFailed && !detaching) {
+            if (surfaceAttached) {
+                reply.success(attachResult(true))
+            } else {
+                attachReplies.add(reply)
+                scheduleAttachTimeout()
+            }
+            return
+        }
+        if (handle != 0L || rustMode) {
+            // A previous video (mpv or Rust) is still attached: release it first.
+            detach { attachRust(hdr, reply) }
+            return
+        }
+        val content = activity.findViewById<FrameLayout>(android.R.id.content)
+        Log.i(TAG, "attach rust (hdrOutput=$hdr)")
+        if (content == null || !bridgeLoaded) {
+            Log.w(TAG, "rust attach refused: content=${content != null} bridge=$bridgeLoaded")
+            reply.success(mapOf("ok" to false, "path" to RUST_PATH, "error" to "Android video output is unavailable."))
+            return
+        }
+        // Off the main thread (MediaCodecList can take a while), and before the attach queued later.
+        onMpv { registerCodecsOnce() }
+        attachReplies.add(reply)
+        rustMode = true
+        hdrOutput = hdr
+        path = RUST_PATH
+        startWatchdog()
+        addSurface(content)
     }
 
     private fun scheduleAttachTimeout() {
-        if (attachReplies.size == 1) mainHandler.postDelayed(attachTimeout, ATTACH_TIMEOUT_MS)
+        val timeoutMs = if (rustMode) RUST_ATTACH_TIMEOUT_MS else ATTACH_TIMEOUT_MS
+        if (attachReplies.size == 1) mainHandler.postDelayed(attachTimeout, timeoutMs)
     }
 
     private fun completeAttach(ok: Boolean) {
@@ -205,8 +287,8 @@ internal class VeyloVideo(
     }
 
     private fun attachResult(ok: Boolean): Map<String, Any> =
-        if (ok) mapOf("ok" to true, "path" to PATH)
-        else mapOf("ok" to false, "path" to PATH, "error" to "Android video output is unavailable.")
+        if (ok) mapOf("ok" to true, "path" to path)
+        else mapOf("ok" to false, "path" to path, "error" to "Android video output is unavailable.")
 
     private fun prepare(player: Long): Boolean = try {
         bridgeLoaded && nativePrepare(player)
@@ -223,25 +305,27 @@ internal class VeyloVideo(
      * mpv thread, never blocking the main thread for long) the state resets and [done] runs.
      */
     private fun detach(done: (() -> Unit)? = null) {
-        if (handle == 0L) { done?.invoke(); return }
+        if (handle == 0L && !rustMode) { done?.invoke(); return }
         if (done != null) detachWaiters.add(done)
         if (detaching) return
         detaching = true
         val player = handle
-        Log.i(TAG, "detach")
+        val rust = rustMode
+        Log.i(TAG, if (rust) "detach rust" else "detach")
         // surfaceDestroyed runs inside removeView (the holder callback is still registered).
         frame?.let { (it.parent as? FrameLayout)?.removeView(it) }
         onMpv {
-            nativeDetach(player) // a no-op when surfaceDestroyed already released it
-            mainHandler.post { finishDetach(player) }
+            // Both are no-ops when surfaceDestroyed already released the Surface.
+            if (rust) rustDetachNative() else nativeDetach(player)
+            mainHandler.post { finishDetach(player, rust) }
         }
     }
 
     private var detaching = false
 
-    private fun finishDetach(player: Long) {
+    private fun finishDetach(player: Long, rust: Boolean) {
         detaching = false
-        if (handle == player) removeViews()
+        if (handle == player && rustMode == rust) removeViews()
         val waiters = detachWaiters.toList()
         detachWaiters.clear()
         waiters.forEach { it() }
@@ -261,6 +345,10 @@ internal class VeyloVideo(
         software = false
         aspect = 0.0
         fit = "contain"
+        rustMode = false
+        // The fit is the viewer's choice and carries over; the colour belongs to the last video.
+        rustColor = null
+        rect = null
         completeAttach(false)
     }
 
@@ -325,7 +413,9 @@ internal class VeyloVideo(
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         if (holder !== view?.holder) return
-        if (surfaceAttached) {
+        if (surfaceAttached && rustMode) {
+            onMpv { if (rustNative) rustCall(Unit) { nativeRustResize(width, height) } }
+        } else if (surfaceAttached) {
             val player = handle
             onMpv { nativeResize(player, width, height) }
         } else {
@@ -339,6 +429,10 @@ internal class VeyloVideo(
         if (holder !== view?.holder || surfaceAttached || attaching || attachFailed || detaching ||
             width <= 0 || height <= 0 || !holder.surface.isValid
         ) return
+        if (rustMode) {
+            attachRustSurface(holder, width, height)
+            return
+        }
         attaching = true
         val player = handle
         val surface = holder.surface
@@ -368,8 +462,61 @@ internal class VeyloVideo(
         }
     }
 
+    /** Hands the Surface to the Rust player on [mpvThread]; answers the pending attach replies. */
+    private fun attachRustSurface(holder: SurfaceHolder, width: Int, height: Int) {
+        attaching = true
+        val surface = holder.surface
+        val hdr = hdrOutput
+        onMpv {
+            val ok = rustCall(false) { nativeRustAttach(surface, width, height, hdr) }
+            rustNative = ok
+            if (ok) {
+                // A new Surface (after PiP or the background) gets the current fit and colour.
+                rustCall(Unit) { nativeRustSetFit(rustFit) }
+                rustColor?.let { (h, t, g) -> rustCall(null) { nativeRustSetColor(h, t, g) } }
+            }
+            Log.i(TAG, "rust surface ${width}x$height attached=$ok (hdrOutput=$hdr)")
+            mainHandler.post {
+                attaching = false
+                // Detached or replaced meanwhile: detach() already released the Surface.
+                if (!rustMode || holder !== view?.holder) return@post
+                surfaceAttached = ok
+                attachFailed = !ok
+                if (attachFailed && attachReplies.isNotEmpty()) {
+                    detach()
+                    return@post
+                }
+                completeAttach(ok)
+                changed()
+            }
+        }
+    }
+
+    /** Releases the Surface from the Rust player (bounded on the Rust side); safe to repeat. */
+    private fun rustDetachNative() {
+        rustCall(Unit) { nativeRustDetach() }
+        rustNative = false
+    }
+
+    /** Runs a `nativeRust*` call, or answers [fallback] if the bridge lacks it or it throws. */
+    private inline fun <T> rustCall(fallback: T, call: () -> T): T = try {
+        call()
+    } catch (e: Throwable) {
+        Log.w(TAG, "rust video call failed: ${e.javaClass.simpleName}")
+        fallback
+    }
+
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         if (holder !== view?.holder) return
+        if (rustMode) {
+            Log.i(TAG, "rust surface destroyed")
+            // Android may abandon the Surface once this returns: Rust lets go of it first (after
+            // any attach still queued for it). If the thread is stuck, release it from here.
+            if (!onMpvThreadAndWait(SURFACE_RELEASE_WAIT_MS) { rustDetachNative() }) rustDetachNative()
+            surfaceAttached = false
+            attachFailed = false
+            return
+        }
         Log.i(TAG, "surface destroyed")
         // Android can release the Surface as soon as this callback returns: wait until mpv (and
         // any attach still queued for this Surface) has let go of it, but not forever: if mpv's
@@ -420,6 +567,133 @@ internal class VeyloVideo(
         }
     }
 
+    /** The Rust player's picture state: an atomic read on the Rust side, so no thread hop. */
+    private fun rustRefresh(): Map<String, Any> {
+        val status = rustCall<LongArray?>(null) { nativeRustStatus() }
+        val hdr = (status?.getOrNull(0) ?: 0L) != 0L
+        val transfer = when (status?.getOrNull(1)) {
+            1L -> "pq"
+            2L -> "hlg"
+            else -> "bt.1886"
+        }
+        val peak = status?.getOrNull(2)?.takeIf { it > 0 }?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt()
+            ?: screen().peakNits
+        val frames = status?.getOrNull(3) ?: -1L
+        return mapOf("hdr" to hdr, "transfer" to transfer, "peakNits" to peak, "framesPresented" to frames)
+    }
+
+    /** Tells the Rust player what the picture is; answers what the display now shows. */
+    private fun setRustColor(hdr: Boolean, transfer: String, gamut: String, reply: MethodChannel.Result) {
+        rustColor = Triple(hdr, transfer, gamut)
+        if (!rustMode) { reply.success(SDR_COLOR); return }
+        val queued = onMpv {
+            val json = rustCall<String?>(null) { nativeRustSetColor(hdr, transfer, gamut) }
+            val result = parseColor(json)
+            mainHandler.post { reply.success(result) }
+        }
+        if (!queued) reply.success(SDR_COLOR)
+    }
+
+    private fun parseColor(json: String?): Map<String, Any> {
+        if (json.isNullOrBlank()) return SDR_COLOR
+        return try {
+            val o = JSONObject(json)
+            mapOf(
+                "hdrActive" to o.optBoolean("hdrActive", false),
+                "p3Active" to o.optBoolean("p3Active", false),
+                "wideGamut" to o.optBoolean("wideGamut", false),
+                "transfer" to o.optString("transfer", "bt.1886").ifEmpty { "bt.1886" },
+            )
+        } catch (_: Exception) {
+            SDR_COLOR
+        }
+    }
+
+    /** `setRect`: null for the whole window, else `{x, y, w, h}` in logical pixels (theatre mode). */
+    private fun setRect(arguments: Any?) {
+        val map = arguments as? Map<*, *>
+        rect = map?.let {
+            val values = listOf("x", "y", "w", "h").map { key -> (it[key] as? Number)?.toDouble() }
+            val (x, y, w, h) = values
+            if (x == null || y == null || w == null || h == null || values.any { v -> !v!!.isFinite() } ||
+                w <= 0 || h <= 0
+            ) null else doubleArrayOf(x, y, w, h)
+        }
+        val box = frame ?: return
+        val params = rectParams()
+        val old = box.layoutParams as? FrameLayout.LayoutParams
+        if (old == null || old.width != params.width || old.height != params.height ||
+            old.leftMargin != params.leftMargin || old.topMargin != params.topMargin
+        ) {
+            box.layoutParams = params
+        }
+    }
+
+    /** The box's layout: the whole window, or [rect] scaled to physical pixels. */
+    private fun rectParams(): FrameLayout.LayoutParams {
+        val r = rect ?: return FrameLayout.LayoutParams(MATCH, MATCH)
+        val density = activity.resources.displayMetrics.density.toDouble()
+        return FrameLayout.LayoutParams(dimension(r[2] * density), dimension(r[3] * density)).apply {
+            gravity = Gravity.TOP or Gravity.START
+            leftMargin = (r[0] * density).roundToInt()
+            topMargin = (r[1] * density).roundToInt()
+        }
+    }
+
+    /**
+     * Gives the Rust player the device's video decoders once per process (MediaCodecList, no
+     * secure ones), so it picks a codec by name deterministically. Never throws.
+     */
+    private fun registerCodecsOnce() {
+        if (codecsRegistered) return
+        codecsRegistered = true
+        try {
+            val codecs = JSONArray()
+            for (info in MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos) {
+                if (info.isEncoder || info.name.endsWith(".secure", ignoreCase = true)) continue
+                val hardware = isHardware(info)
+                for (type in info.supportedTypes) {
+                    if (!type.startsWith("video/", ignoreCase = true)) continue
+                    val caps = try { info.getCapabilitiesForType(type) } catch (_: Exception) { continue }
+                    val video = caps.videoCapabilities
+                    codecs.put(
+                        JSONObject()
+                            .put("name", info.name)
+                            .put("mime", type.lowercase())
+                            .put("hardware", hardware)
+                            .put("supports10bit", supports10Bit(type, caps))
+                            .put("maxWidth", video?.supportedWidths?.upper ?: 0)
+                            .put("maxHeight", video?.supportedHeights?.upper ?: 0),
+                    )
+                }
+            }
+            nativeRustRegisterCodecs(codecs.toString(), EMULATOR)
+            Log.i(TAG, "registered ${codecs.length()} video decoders (emulator=$EMULATOR)")
+        } catch (e: Throwable) {
+            Log.w(TAG, "video decoder list unavailable: ${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun isHardware(info: MediaCodecInfo): Boolean {
+        if (Build.VERSION.SDK_INT >= 29) return info.isHardwareAccelerated && !info.isSoftwareOnly
+        val name = info.name.lowercase()
+        return !(name.startsWith("omx.google.") || name.startsWith("c2.android.") ||
+            name.startsWith("omx.ffmpeg.") || name.contains(".sw.") || name.endsWith(".sw") ||
+            name.contains("ffmpeg") || name.contains("avcodec"))
+    }
+
+    /** A 10-bit profile for [mime] (numeric CodecProfileLevel values, valid on every API level). */
+    private fun supports10Bit(mime: String, caps: MediaCodecInfo.CodecCapabilities): Boolean {
+        val tenBit = when (mime.lowercase()) {
+            "video/hevc" -> intArrayOf(0x2, 0x1000, 0x2000) // Main10, Main10HDR10, Main10HDR10Plus
+            "video/x-vnd.on2.vp9" -> intArrayOf(0x4, 0x8, 0x1000, 0x2000, 0x4000, 0x8000) // Profile 2/3 (HDR)
+            "video/av01" -> intArrayOf(0x2, 0x1000, 0x2000) // Main10, Main10HDR10, Main10HDR10Plus
+            "video/avc" -> intArrayOf(0x10) // High10
+            else -> return false
+        }
+        return caps.profileLevels.orEmpty().any { it.profile in tenBit }
+    }
+
     private class Screen(types: IntArray, val peakNits: Int) {
         val hdr10 = Display.HdrCapabilities.HDR_TYPE_HDR10 in types
         val hlg = Display.HdrCapabilities.HDR_TYPE_HLG in types
@@ -451,6 +725,17 @@ internal class VeyloVideo(
     private external fun nativeSetMode(handle: Long, direct: Boolean, software: Boolean): Boolean
     private external fun nativeTransfer(handle: Long): String?
 
+    // The native Rust player (apps/veylo-flutter/rust/src/android_rust_video.rs).
+    private external fun nativeRustRegisterCodecs(json: String, emulator: Boolean)
+    private external fun nativeRustAttach(surface: Surface, width: Int, height: Int, hdrOutput: Boolean): Boolean
+    private external fun nativeRustResize(width: Int, height: Int)
+    private external fun nativeRustSetFit(fit: Int)
+    /** JSON `{"hdrActive","p3Active","wideGamut","transfer"}`, or null. */
+    private external fun nativeRustSetColor(hdr: Boolean, transfer: String, gamut: String): String?
+    /** `[hdr (0/1), transfer (0 sdr, 1 pq, 2 hlg), peakNits, framesPresented]`: an atomic read. */
+    private external fun nativeRustStatus(): LongArray?
+    private external fun nativeRustDetach()
+
     /** The video's frame rate for the display (Android 11+), so 24p content can get a 24 Hz mode. */
     private fun applyFrameRate() {
         val surface = view?.holder?.surface ?: return
@@ -477,6 +762,11 @@ internal class VeyloVideo(
         }
 
         const val PATH = "android-surface"
+        const val RUST_PATH = "android-surface-rust"
+        private val SDR_COLOR: Map<String, Any> =
+            mapOf("hdrActive" to false, "p3Active" to false, "wideGamut" to false, "transfer" to "bt.1886")
+        /** The decoder list went to Rust (once per process; only touched on the video thread). */
+        @Volatile private var codecsRegistered = false
         const val WATCHDOG = "VeyloWatchdog"
         const val TAG = "VeyloVideo"
         const val SURFACE_RELEASE_WAIT_MS = 1_500L
@@ -492,6 +782,8 @@ internal class VeyloVideo(
                 Build.PRODUCT.startsWith("sdk") || Build.PRODUCT.contains("_sdk")
         }
         const val ATTACH_TIMEOUT_MS = 2_000L
+        /** Longer than Rust's 2 s EGL startup budget so slow devices don't time out mid-attach. */
+        const val RUST_ATTACH_TIMEOUT_MS = 4_000L
         const val MATCH = FrameLayout.LayoutParams.MATCH_PARENT
 
         val bridgeLoaded = try {

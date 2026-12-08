@@ -19,6 +19,10 @@ env:
 #      OS really composes, not just "the window drew something"; crates/picture-check). Required
 #      on Windows and macOS; on Linux it only reports (software GL leaves the GL area black there).
 # `--workspace` also covers the app's own crates: crates/video-surface and crates/picture-check.
+# veylo-player (standalone crate, the Flutter bridge's player on every OS) runs in its own jobs:
+# Linux (both feature sets), Windows and macOS (library + unit tests, as the bridge builds it)
+# and Android arm64 / Android TV armv7 (clippy). The Flutter app's Dart unit tests run in their
+# own Linux job.
 jobs:
   core:
     runs-on: ubuntu-24.04
@@ -47,6 +51,123 @@ jobs:
           while IFS= read -r f; do
             [ -z "$f" ] || [ -s "apps/veylo-flutter/assets/licenses/$f" ] || { echo "::error::assets/licenses/INDEX.txt names a missing $f"; exit 1; }
           done < apps/veylo-flutter/assets/licenses/INDEX.txt
+
+  # crates/veylo-player is its own workspace (not in `core` above). Both feature sets: the default
+  # wgpu/winit window + veylo-play binary, and --no-default-features as the Flutter bridge builds it.
+  # winit/wgpu dlopen X11/Wayland/Vulkan at runtime, so only ALSA (cpal -> alsa-sys) is needed.
+  veylo-player:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      MANIFEST: crates/veylo-player/Cargo.toml
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          components: clippy
+      - run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config libasound2-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: crates/veylo-player -> target
+      - name: Clippy (default features, all targets)
+        run: cargo clippy --manifest-path "$MANIFEST" --locked --all-targets -- -D warnings
+      - name: Clippy (no default features, as the Flutter bridge builds it)
+        run: cargo clippy --manifest-path "$MANIFEST" --locked --no-default-features --lib -- -D warnings
+      - name: Unit tests (default features)
+        run: cargo test --manifest-path "$MANIFEST" --locked --lib
+      - name: Unit tests (no default features)
+        run: cargo test --manifest-path "$MANIFEST" --locked --no-default-features --lib
+
+  # The same crate as the Flutter bridge builds it on Windows (Media Foundation + Direct3D 11,
+  # WASAPI through cpal) and macOS (VideoToolbox + Core Animation, Core Audio through cpal).
+  # Library only: the veylo-play binary and the wgpu window are Linux-only, so no --all-targets.
+  # MSVC's Windows SDK and Xcode's macOS SDK (with libclang for coreaudio-sys) are on the runners.
+  veylo-player-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      MANIFEST: crates/veylo-player/Cargo.toml
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: crates/veylo-player -> target
+      - name: Clippy (library, no default features)
+        shell: bash
+        run: cargo clippy --manifest-path "$MANIFEST" --locked --no-default-features --lib -- -D warnings
+      - name: Clippy (library unit tests, no default features)
+        shell: bash
+        run: cargo clippy --manifest-path "$MANIFEST" --locked --no-default-features --lib --tests -- -D warnings
+      - name: Unit tests (no default features)
+        shell: bash
+        run: cargo test --manifest-path "$MANIFEST" --locked --no-default-features --lib
+
+  # Android phones (arm64) and Android TV (armv7, e.g. the TCL TV): MediaCodec + AAudio /
+  # OpenSL ES, all loaded at run time. Check-only, but ring (rustls) compiles C for the target,
+  # so the NDK's clang is the C compiler.
+  veylo-player-android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      MANIFEST: crates/veylo-player/Cargo.toml
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          components: clippy
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: crates/veylo-player -> target
+          shared-key: veylo-player-android
+      - name: Android NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" >/dev/null
+          bin="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          {
+            echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION"
+            echo "CC_aarch64_linux_android=$bin/aarch64-linux-android24-clang"
+            echo "AR_aarch64_linux_android=$bin/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android24-clang"
+            echo "CC_armv7_linux_androideabi=$bin/armv7a-linux-androideabi24-clang"
+            echo "AR_armv7_linux_androideabi=$bin/llvm-ar"
+            echo "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=$bin/armv7a-linux-androideabi24-clang"
+          } >> "$GITHUB_ENV"
+      - name: Clippy (Android arm64)
+        run: cargo clippy --manifest-path "$MANIFEST" --locked --no-default-features --lib --target aarch64-linux-android -- -D warnings
+      - name: Clippy (Android TV armv7)
+        run: cargo clippy --manifest-path "$MANIFEST" --locked --no-default-features --lib --target armv7-linux-androideabi -- -D warnings
+
+  # The Flutter app's Dart unit and widget tests (apps/veylo-flutter/test): no bridge library,
+  # no device. app-runtime.yml runs the whole app; this is the quick check on every push.
+  flutter-unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      FLUTTER_VERSION: 3.50.1
+    defaults:
+      run:
+        working-directory: apps/veylo-flutter
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: "${{ env.FLUTTER_VERSION }}"
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter test
 
   android:
     runs-on: ubuntu-24.04

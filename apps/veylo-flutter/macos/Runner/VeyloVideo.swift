@@ -191,17 +191,253 @@ private final class VideoGL: @unchecked Sendable {
   }
 }
 
-// The callback may run while libmpv holds its own locks. It only raises the pending bit.
-// Use Darwin atomics because the Runner's macOS 12 target predates Synchronization.Atomic.
-private final class VideoRenderState: @unchecked Sendable {
-  private static let pending: UInt32 = 1
-  private static let dirty: UInt32 = 2
+// Bits of VideoRenderState's flags word. The update / wakeup callbacks run on the
+// player's threads (possibly while it holds its own locks) and only raise `videoPending`.
+// Darwin atomics because the Runner's macOS 12 target predates Synchronization.Atomic.
+private let videoPending: UInt32 = 1
+private let videoDirty: UInt32 = 2
+
+private func monotonicNanos() -> Int64 {
+  Int64(bitPattern: clock_gettime_nsec_np(CLOCK_MONOTONIC))
+}
+
+// What the layer draws: libmpv's render context or Veylo's own (Rust) renderer.
+// VideoRenderState calls start, stop, hasNewFrame, draw and didPresent with the shared
+// GL context current and its lock held; draw and didPresent on Core Animation's thread.
+private protocol VideoSource: AnyObject {
+  /// Attach to the current GL context and start raising the pending bit for new pictures.
+  func start() throws
+  /// Stop the wakeups, then release the GL resources.
+  func stop()
+  /// After a wakeup: whether there is a new picture to draw.
+  func hasNewFrame() -> Bool
+  /// Draw into the bound framebuffer: 1 a new picture, 0 cleared or the same picture,
+  /// -1 an error, -2 nothing new to draw.
+  func draw(width: Int32, height: Int32) -> Int32
+  /// The frame Core Animation presented after `draw` returned `rc`.
+  func didPresent(_ rc: Int32)
+  /// 0 contain, 1 cover (crop), 2 fill (stretch).
+  func setFit(_ fit: Int32)
+}
+
+// libmpv's OpenGL render context (mpv scales and fits the picture itself).
+private final class MPVSource: VideoSource {
   private static let updateFrame: UInt64 = 1 << 0 // MPV_RENDER_UPDATE_FRAME
 
+  let api: MPV
+  private let handle: OpaquePointer
+  private let flags: UnsafeMutablePointer<UInt32>
+  private let depth: CInt
+  private var context: OpaquePointer?
+
+  init(api: MPV, handle: OpaquePointer, flags: UnsafeMutablePointer<UInt32>, float: Bool) {
+    self.api = api
+    self.handle = handle
+    self.flags = flags
+    depth = float ? 16 : 8
+  }
+
+  func start() throws {
+    var initParams = MPVOpenGLInitParams(getProcAddress: { _, name in
+      dlsym(UnsafeMutableRawPointer(bitPattern: -2), name) // Darwin RTLD_DEFAULT
+    })
+    var context: OpaquePointer?
+    let status = "opengl".withCString { name in
+      withUnsafeMutablePointer(to: &initParams) { initParams in
+        var params = [
+          MPVRenderParam(.apiType, UnsafeMutableRawPointer(mutating: name)),
+          MPVRenderParam(.openGLInitParams, UnsafeMutableRawPointer(initParams)),
+          MPVRenderParam(.invalid),
+        ]
+        return params.withUnsafeMutableBufferPointer {
+          api.create(&context, handle, UnsafeMutableRawPointer($0.baseAddress!))
+        }
+      }
+    }
+    guard status >= 0, let context else {
+      throw MPVError("Could not create the mpv OpenGL renderer (\(status))")
+    }
+    self.context = context
+    api.setUpdateCallback(context, { data in
+      if let data {
+        OSAtomicOr32OrigBarrier(videoPending, data.assumingMemoryBound(to: UInt32.self))
+      }
+    }, UnsafeMutableRawPointer(flags))
+  }
+
+  func stop() {
+    guard let context else { return }
+    api.setUpdateCallback(context, nil, nil)
+    api.freeRender(context)
+    self.context = nil
+  }
+
+  func hasNewFrame() -> Bool {
+    guard let context else { return false }
+    return api.update(context) & Self.updateFrame != 0
+  }
+
+  func draw(width: Int32, height: Int32) -> Int32 {
+    guard let renderer = context else { return -1 }
+    // The initial dirty draw can succeed before mpv has produced a frame.
+    let newFrame = api.update(renderer) & Self.updateFrame != 0
+    var fbo: GLint = 0
+    glGetIntegerv(GLenum(GL_DRAW_FRAMEBUFFER_BINDING), &fbo)
+    var target = MPVOpenGLFBO(fbo: fbo, width: width, height: height)
+    var flip: CInt = 1
+    var depth = self.depth
+    let status = withUnsafeMutablePointer(to: &target) { target in
+      withUnsafeMutablePointer(to: &flip) { flip in
+        withUnsafeMutablePointer(to: &depth) { depth in
+          var params = [
+            MPVRenderParam(.openGLFBO, UnsafeMutableRawPointer(target)),
+            MPVRenderParam(.flipY, UnsafeMutableRawPointer(flip)),
+            MPVRenderParam(.depth, UnsafeMutableRawPointer(depth)),
+            MPVRenderParam(.invalid),
+          ]
+          return params.withUnsafeMutableBufferPointer {
+            api.render(renderer, UnsafeMutableRawPointer($0.baseAddress!))
+          }
+        }
+      }
+    }
+    if status < 0 { return -1 }
+    return newFrame ? 1 : 0
+  }
+
+  func didPresent(_ rc: Int32) {
+    if rc >= 0, let context { api.reportSwap(context) }
+  }
+
+  func setFit(_ fit: Int32) {}
+}
+
+// The C vtable `veylo_rust_player_render_hooks()` returns (VeyloRustRenderHooks in
+// rust_player.rs): `version` at 0, then one function pointer every 8 bytes. Version 2
+// appends the report_* telemetry hooks.
+private struct RustHooks: @unchecked Sendable {
+  typealias Wakeup = @convention(c) (UnsafeMutableRawPointer?) -> Void
+  typealias SetWakeup = @convention(c) (Wakeup?, UnsafeMutableRawPointer?) -> Void
+  typealias InitGL = @convention(c) (UnsafeMutableRawPointer?) -> Int32
+  typealias RenderGL = @convention(c) (Int32, Int32, Int32) -> Int32
+  typealias ShutdownGL = @convention(c) () -> Void
+  typealias Report = @convention(c) (UnsafeRawPointer?) -> Void
+
+  let version: UInt32
+  let setWakeup: SetWakeup
+  let initGL: InitGL
+  let renderGL: RenderGL
+  let shutdownGL: ShutdownGL
+  let reportPresent: Report?
+  let reportFeedback: Report?
+  let reportSurface: Report?
+
+  init(address: Int64) throws {
+    guard address != 0, address % 8 == 0,
+          let base = UnsafeRawPointer(bitPattern: Int(truncatingIfNeeded: address)) else {
+      throw MPVError("Invalid Rust render hooks")
+    }
+    let version = base.load(fromByteOffset: 0, as: UInt32.self)
+    guard version >= 1 else { throw MPVError("Unsupported Rust render hooks version \(version)") }
+    func function<T>(_ offset: Int, _ type: T.Type) -> T? {
+      base.load(fromByteOffset: offset, as: UnsafeRawPointer?.self).map { unsafeBitCast($0, to: type) }
+    }
+    guard let setWakeup = function(8, SetWakeup.self),
+          let initGL = function(16, InitGL.self),
+          let renderGL = function(24, RenderGL.self),
+          let shutdownGL = function(32, ShutdownGL.self) else {
+      throw MPVError("Incomplete Rust render hooks")
+    }
+    self.version = version
+    self.setWakeup = setWakeup
+    self.initGL = initGL
+    self.renderGL = renderGL
+    self.shutdownGL = shutdownGL
+    reportPresent = version >= 2 ? function(40, Report.self) : nil
+    reportFeedback = version >= 2 ? function(48, Report.self) : nil
+    reportSurface = version >= 2 ? function(56, Report.self) : nil
+  }
+}
+
+// Veylo's own player: the Rust renderer draws into Core Animation's framebuffer.
+private final class RustSource: VideoSource {
+  let hooks: RustHooks
+  private let flags: UnsafeMutablePointer<UInt32>
+  private var fit: Int32 = 0
+  private var started = false
+  private var renderStart: Int64 = 0
+  private var renderEnd: Int64 = 0
+  private var commitSeq: UInt64 = 0
+
+  init(hooks: RustHooks, flags: UnsafeMutablePointer<UInt32>, fit: Int32) {
+    self.hooks = hooks
+    self.flags = flags
+    self.fit = fit
+  }
+
+  func start() throws {
+    guard hooks.initGL(nil) == 0 else {
+      throw MPVError("The Rust renderer could not start on this OpenGL context")
+    }
+    started = true
+    hooks.setWakeup({ data in
+      if let data {
+        OSAtomicOr32OrigBarrier(videoPending, data.assumingMemoryBound(to: UInt32.self))
+      }
+    }, UnsafeMutableRawPointer(flags))
+  }
+
+  func stop() {
+    hooks.setWakeup(nil, nil)
+    if started {
+      hooks.shutdownGL()
+      started = false
+    }
+    commitSeq = 0
+  }
+
+  // The Rust player wakes the layer only when a new picture is due.
+  func hasNewFrame() -> Bool { started }
+
+  func draw(width: Int32, height: Int32) -> Int32 {
+    guard started else { return -1 }
+    renderStart = monotonicNanos()
+    let rc = hooks.renderGL(width, height, fit)
+    renderEnd = monotonicNanos()
+    return rc
+  }
+
+  func didPresent(_ rc: Int32) {
+    // -2 drew nothing (Core Animation still presented the cleared buffer).
+    guard rc != -2, hooks.version >= 2, let report = hooks.reportPresent else { return }
+    let swapEnd = monotonicNanos()
+    var seq: UInt64 = 0
+    if rc >= 0 {
+      commitSeq &+= 1
+      seq = commitSeq
+    }
+    // VeyloPresentSample: size, rc, commit_seq, render_start_ns, render_end_ns, swap_end_ns.
+    withUnsafeTemporaryAllocation(byteCount: 40, alignment: 8) { sample in
+      sample.storeBytes(of: UInt32(40), toByteOffset: 0, as: UInt32.self)
+      sample.storeBytes(of: rc, toByteOffset: 4, as: Int32.self)
+      sample.storeBytes(of: seq, toByteOffset: 8, as: UInt64.self)
+      sample.storeBytes(of: renderStart, toByteOffset: 16, as: Int64.self)
+      sample.storeBytes(of: renderEnd, toByteOffset: 24, as: Int64.self)
+      sample.storeBytes(of: swapEnd, toByteOffset: 32, as: Int64.self)
+      report(UnsafeRawPointer(sample.baseAddress!))
+    }
+  }
+
+  func setFit(_ fit: Int32) { self.fit = fit }
+}
+
+// Owns the GL context, the flags word the player's callbacks raise, and the active
+// source. Core Animation's draw callbacks and the main thread meet under `lock`.
+private final class VideoRenderState: @unchecked Sendable {
   let gl: VideoGL
-  private let flags = UnsafeMutablePointer<UInt32>.allocate(capacity: 1)
+  let flags = UnsafeMutablePointer<UInt32>.allocate(capacity: 1)
   private let lock = NSLock()
-  private var renderer: (api: MPV, context: OpaquePointer)?
+  private var source: VideoSource?
   private var frames: Int64 = 0
 
   init(gl: VideoGL) {
@@ -211,36 +447,13 @@ private final class VideoRenderState: @unchecked Sendable {
 
   deinit { flags.deallocate() }
 
-  func start(api: MPV, handle: OpaquePointer) throws {
+  func start(_ source: VideoSource) throws {
     try gl.withCurrent {
       lock.lock()
       defer { lock.unlock() }
-      var initParams = MPVOpenGLInitParams(getProcAddress: { _, name in
-        dlsym(UnsafeMutableRawPointer(bitPattern: -2), name) // Darwin RTLD_DEFAULT
-      })
-      var context: OpaquePointer?
-      let status = "opengl".withCString { name in
-        withUnsafeMutablePointer(to: &initParams) { initParams in
-          var params = [
-            MPVRenderParam(.apiType, UnsafeMutableRawPointer(mutating: name)),
-            MPVRenderParam(.openGLInitParams, UnsafeMutableRawPointer(initParams)),
-            MPVRenderParam(.invalid),
-          ]
-          return params.withUnsafeMutableBufferPointer {
-            api.create(&context, handle, UnsafeMutableRawPointer($0.baseAddress!))
-          }
-        }
-      }
-      guard status >= 0, let context else {
-        throw MPVError("Could not create the mpv OpenGL renderer (\(status))")
-      }
-      renderer = (api, context)
+      try source.start()
+      self.source = source
       frames = 0
-      api.setUpdateCallback(context, { data in
-        if let data {
-          OSAtomicOr32OrigBarrier(VideoRenderState.pending, data.assumingMemoryBound(to: UInt32.self))
-        }
-      }, UnsafeMutableRawPointer(flags))
     }
   }
 
@@ -248,16 +461,22 @@ private final class VideoRenderState: @unchecked Sendable {
     try gl.withCurrent {
       lock.lock()
       defer { lock.unlock() }
-      guard let (api, context) = renderer else { return }
-      api.setUpdateCallback(context, nil, nil)
-      api.freeRender(context)
-      renderer = nil
+      guard let source else { return }
+      source.stop()
+      self.source = nil
       frames = 0
       OSAtomicAnd32OrigBarrier(0, flags)
     }
   }
 
-  func markDirty() { OSAtomicOr32OrigBarrier(Self.dirty, flags) }
+  func setFit(_ fit: Int32) {
+    lock.lock()
+    source?.setFit(fit)
+    lock.unlock()
+    markDirty()
+  }
+
+  func markDirty() { OSAtomicOr32OrigBarrier(videoDirty, flags) }
 
   /// The OpenGL renderer's name (e.g. "Apple Software Renderer", "Apple Paravirtual device").
   var rendererName: String {
@@ -270,16 +489,15 @@ private final class VideoRenderState: @unchecked Sendable {
   func canDraw(in context: CGLContextObj) -> Bool {
     guard context == gl.context else { return false }
     let requested = UInt32(bitPattern: OSAtomicOr32OrigBarrier(0, flags))
-    if requested & Self.dirty != 0 { return true }
-    guard requested & Self.pending != 0 else { return false }
+    if requested & videoDirty != 0 { return true }
+    guard requested & videoPending != 0 else { return false }
 
     func checkForFrame() -> Bool {
       lock.lock()
       defer { lock.unlock() }
-      let requested = UInt32(bitPattern: OSAtomicAnd32OrigBarrier(~Self.pending, flags))
-      if requested & Self.dirty != 0 { return true }
-      guard requested & Self.pending != 0, let (api, context) = renderer,
-            api.update(context) & Self.updateFrame != 0 else { return false }
+      let requested = UInt32(bitPattern: OSAtomicAnd32OrigBarrier(~videoPending, flags))
+      if requested & videoDirty != 0 { return true }
+      guard requested & videoPending != 0, let source, source.hasNewFrame() else { return false }
       // Keep the draw request if Core Animation defers drawing this frame.
       markDirty()
       return true
@@ -296,7 +514,7 @@ private final class VideoRenderState: @unchecked Sendable {
   }
 
   // Core Animation supplies the current GL context and its destination FBO.
-  // Keep the same renderer locked through super.draw and report_swap.
+  // Keep the same source locked through super.draw and didPresent.
   func draw(in context: CGLContextObj, present: () -> Void) {
     guard context == gl.context else { return }
     lock.lock()
@@ -305,9 +523,7 @@ private final class VideoRenderState: @unchecked Sendable {
     let previous = CGLGetCurrentContext()
     guard previous == context || CGLSetCurrentContext(context) == kCGLNoError else { return }
     defer { if previous != context { CGLSetCurrentContext(previous) } }
-    var fbo: GLint = 0
     var viewport: [GLint] = [0, 0, 0, 0]
-    glGetIntegerv(GLenum(GL_DRAW_FRAMEBUFFER_BINDING), &fbo)
     glGetIntegerv(GLenum(GL_VIEWPORT), &viewport)
     guard viewport[2] > 0, viewport[3] > 0 else {
       present()
@@ -315,38 +531,18 @@ private final class VideoRenderState: @unchecked Sendable {
     }
 
     OSAtomicAnd32OrigBarrier(0, flags)
-    guard let (api, renderer) = renderer else {
+    guard let source else {
       clear()
       present()
       return
     }
 
-    let newFrame = api.update(renderer) & Self.updateFrame != 0
-    var target = MPVOpenGLFBO(fbo: fbo, width: viewport[2], height: viewport[3])
-    var flip: CInt = 1
-    var depth: CInt = gl.float ? 16 : 8
-    let status = withUnsafeMutablePointer(to: &target) { target in
-      withUnsafeMutablePointer(to: &flip) { flip in
-        withUnsafeMutablePointer(to: &depth) { depth in
-          var params = [
-            MPVRenderParam(.openGLFBO, UnsafeMutableRawPointer(target)),
-            MPVRenderParam(.flipY, UnsafeMutableRawPointer(flip)),
-            MPVRenderParam(.depth, UnsafeMutableRawPointer(depth)),
-            MPVRenderParam(.invalid),
-          ]
-          return params.withUnsafeMutableBufferPointer {
-            api.render(renderer, UnsafeMutableRawPointer($0.baseAddress!))
-          }
-        }
-      }
-    }
-    if status < 0 { clear() }
+    let rc = source.draw(width: viewport[2], height: viewport[3])
+    // Core Animation always presents this buffer: never leave it undefined.
+    if rc < 0 { clear() }
     present()
-    if status >= 0 {
-      api.reportSwap(renderer)
-      // The initial dirty draw can succeed before mpv has produced a frame.
-      if newFrame { frames += 1 }
-    }
+    source.didPresent(rc)
+    if rc == 1 { frames += 1 }
   }
 
   private func clear() {
@@ -420,10 +616,18 @@ final class VeyloVideo: NSObject {
   private var layer: VeyloVideoLayer?
   private var state: VideoRenderState?
   private var player: AttachedPlayer?
+  private var rust: RustHooks?
   private var teardown: Task<Bool, Never>?
   private var hdrOutput = false
   private var primaries: String?
   private var peak = 0
+  private var fit: Int32 = 0
+  // The Rust player's output, as setRustColor last described it.
+  private var rustHdrActive = false
+  private var rustTransfer = "sdr"
+  private var rustPeakNits = 0
+  private var rustP3Active = false
+  private var rustWideGamut = false
 
   init(window: NSWindow, controller: FlutterViewController) {
     self.window = window
@@ -459,6 +663,17 @@ final class VeyloVideo: NSObject {
       ] as [String: Any])
     case "attach":
       result(attach(call.arguments))
+    case "attachRust":
+      result(attachRust(call.arguments))
+    case "setFit":
+      result(setFit(call.arguments))
+    case "setRustColor":
+      result(setRustColor(call.arguments))
+    case "setRect":
+      result(setRect(call.arguments))
+    case "setSize":
+      // The picture is a layer behind Flutter, not a Flutter texture.
+      result(false)
     case "refresh":
       result(refresh())
     case "detach":
@@ -467,6 +682,8 @@ final class VeyloVideo: NSObject {
       result(FlutterMethodNotImplemented)
     }
   }
+
+  private var isAttached: Bool { player != nil || rust != nil }
 
   private func attach(_ arguments: Any?) -> [String: Any] {
     let path = "macos-layer"
@@ -477,7 +694,7 @@ final class VeyloVideo: NSObject {
             let hdrOutput = args["hdrOutput"] as? Bool else {
         throw MPVError("Invalid video attach arguments")
       }
-      guard teardown == nil, player == nil else {
+      guard teardown == nil, !isAttached else {
         throw MPVError("Another video is attached or detaching")
       }
       let api = try MPV()
@@ -486,7 +703,7 @@ final class VeyloVideo: NSObject {
         throw MPVError("Could not set the mpv video output")
       }
       do {
-        try startRenderer(api: api, handle: handle)
+        try startSource { MPVSource(api: api, handle: handle, flags: $0.flags, float: $0.gl.float) }
       } catch {
         if let previousVO { api.set(handle, "vo", previousVO) }
         throw error
@@ -510,16 +727,50 @@ final class VeyloVideo: NSObject {
     }
   }
 
-  private func startRenderer(api: MPV, handle: OpaquePointer) throws {
-    // Reuse the working layer and context between sessions. If the renderer
-    // fails to initialize on it, try the complete set of pixel formats again.
-    if let state, (try? state.start(api: api, handle: handle)) != nil { return }
+  /// Veylo's own player: `hooks` is the address of its render hooks vtable.
+  private func attachRust(_ arguments: Any?) -> [String: Any] {
+    let path = "macos-layer-rust"
+    do {
+      guard let args = arguments as? [String: Any],
+            let address = args["hooks"] as? Int64,
+            let hdrOutput = args["hdrOutput"] as? Bool else {
+        throw MPVError("Invalid video attach arguments")
+      }
+      guard teardown == nil, !isAttached else {
+        throw MPVError("Another video is attached or detaching")
+      }
+      let hooks = try RustHooks(address: address)
+      let fit = self.fit
+      try startSource { RustSource(hooks: hooks, flags: $0.flags, fit: fit) }
+      rust = hooks
+      self.hdrOutput = hdrOutput
+      setLayerColor(nil, edr: false)
+      rustHdrActive = false
+      rustTransfer = "sdr"
+      rustPeakNits = 0
+      rustP3Active = false
+      rustWideGamut = false
+      updateScale()
+      layer?.isAsynchronous = true
+      view.isHidden = false
+      layer?.setNeedsDisplay()
+      reportRustSurface()
+      return ["ok": true, "path": path]
+    } catch {
+      return ["ok": false, "path": path, "error": (error as? MPVError)?.message ?? "Video attach failed"]
+    }
+  }
+
+  private func startSource(_ makeSource: (VideoRenderState) -> VideoSource) throws {
+    // Reuse the working layer and context between sessions. If the source fails to
+    // initialize on it, try the complete set of pixel formats again.
+    if let state, (try? state.start(makeSource(state))) != nil { return }
     var error = MPVError("No OpenGL context is available")
     for (attributes, float) in VideoGL.candidates() {
       guard let gl = VideoGL(attributes: attributes, float: float) else { continue }
       let candidate = VideoRenderState(gl: gl)
       do {
-        try candidate.start(api: api, handle: handle)
+        try candidate.start(makeSource(candidate))
       } catch let failure as MPVError {
         error = failure
         continue
@@ -534,6 +785,92 @@ final class VeyloVideo: NSObject {
     throw error
   }
 
+  private func setFit(_ arguments: Any?) -> Bool {
+    let value = (arguments as? Int) ?? ((arguments as? [String: Any])?["fit"] as? Int)
+    guard let value, (0...2).contains(value) else { return false }
+    fit = Int32(value)
+    state?.setFit(fit)
+    layer?.setNeedsDisplay()
+    return true
+  }
+
+  /// How the Rust player's picture is described to Core Animation: native HDR (PQ / HLG in
+  /// an extended-range float layer), Display P3, or sRGB.
+  private func setRustColor(_ arguments: Any?) -> [String: Any] {
+    let args = arguments as? [String: Any] ?? [:]
+    let hdr = args["hdr"] as? Bool ?? false
+    let transfer = (args["transfer"] as? String)?.lowercased() ?? "sdr"
+    let gamut = (args["gamut"] as? String)?.lowercased() ?? "auto"
+    guard rust != nil, teardown == nil, let state else {
+      return ["hdrActive": false, "transfer": "sdr", "p3Active": false, "wideGamut": false]
+    }
+    let (current, potential) = headroom()
+    let hlg = transfer == "hlg"
+    if hdr, hdrOutput, potential > 1, state.gl.float,
+       let space = CGColorSpace(name: hlg ? CGColorSpace.itur_2100_HLG : CGColorSpace.itur_2100_PQ) {
+      setLayerColor(space, edr: true)
+      rustHdrActive = true
+      rustTransfer = hlg ? "hlg" : "pq"
+      rustPeakNits = peakNits(current: current, potential: potential)
+      rustP3Active = false
+      rustWideGamut = true
+    } else if gamut == "p3" || gamut == "auto", window?.screen?.canRepresent(.p3) == true,
+              let space = CGColorSpace(name: CGColorSpace.displayP3) {
+      setLayerColor(space, edr: false)
+      rustHdrActive = false
+      rustTransfer = "sdr"
+      rustPeakNits = 0
+      rustP3Active = true
+      rustWideGamut = true
+    } else {
+      setLayerColor(CGColorSpace(name: CGColorSpace.sRGB), edr: false)
+      rustHdrActive = false
+      rustTransfer = "sdr"
+      rustPeakNits = 0
+      rustP3Active = false
+      rustWideGamut = false
+    }
+    reportRustSurface()
+    return [
+      "hdrActive": rustHdrActive, "transfer": rustTransfer,
+      "p3Active": rustP3Active, "wideGamut": rustWideGamut,
+    ]
+  }
+
+  /// Places the video view: `nil` fills the window, otherwise a rect in Flutter's logical
+  /// pixels (AppKit points) from the window's top-left corner.
+  private func setRect(_ arguments: Any?) -> Bool {
+    guard let container = view.superview else { return false }
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    defer { CATransaction.commit() }
+    guard let args = arguments as? [String: Any] else {
+      guard arguments == nil || arguments is NSNull else { return false }
+      resetRect()
+      return true
+    }
+    func number(_ key: String) -> CGFloat? {
+      guard let value = (args[key] as? NSNumber)?.doubleValue, value.isFinite else { return nil }
+      return CGFloat(value)
+    }
+    guard let x = number("x"), let y = number("y"), let w = number("w"), let h = number("h"),
+          w >= 0, h >= 0 else { return false }
+    let bounds = container.bounds
+    // The container is not flipped: AppKit's origin is its bottom-left corner. Keep the
+    // distance to the top fixed when the window resizes (Flutter lays out from the top).
+    view.autoresizingMask = container.isFlipped ? [.maxYMargin] : [.minYMargin]
+    view.frame = NSRect(x: x, y: container.isFlipped ? y : bounds.height - y - h, width: w, height: h)
+    layer?.setNeedsDisplay()
+    return true
+  }
+
+  private func resetRect() {
+    guard let container = view.superview else { return }
+    view.autoresizingMask = [.width, .height]
+    view.frame = container.bounds
+    layer?.setNeedsDisplay()
+  }
+
   private func headroom() -> (current: Double, potential: Double) {
     if let value = ProcessInfo.processInfo.environment["VEYLO_EDR"].flatMap(Double.init),
        value.isFinite, value >= 1 {
@@ -546,7 +883,28 @@ final class VeyloVideo: NSObject {
     )
   }
 
+  private func peakNits(current: Double, potential: Double) -> Int {
+    let target = current > 1 ? current : potential
+    return Int(min(10000, max(203, (target * 203).rounded())))
+  }
+
   private func refresh() -> [String: Any] {
+    if rust != nil {
+      if teardown == nil, rustHdrActive {
+        let (current, potential) = headroom()
+        let nits = peakNits(current: current, potential: potential)
+        if nits != rustPeakNits {
+          rustPeakNits = nits
+          reportRustSurface()
+        }
+      }
+      return [
+        "hdr": rustHdrActive,
+        "transfer": rustTransfer,
+        "peakNits": rustPeakNits,
+        "framesPresented": teardown == nil ? state?.framesPresented ?? 0 : 0,
+      ]
+    }
     if teardown == nil, let player {
       let (api, handle) = (player.api, player.handle)
       let (current, potential) = headroom()
@@ -562,8 +920,7 @@ final class VeyloVideo: NSObject {
         }
         if space != nil { output = source }
       }
-      let target = current > 1 ? current : potential
-      let nits = output == nil ? 0 : Int(min(10000, max(203, (target * 203).rounded())))
+      let nits = output == nil ? 0 : peakNits(current: current, potential: potential)
       if let output, let space {
         let sameMode = primaries == output
         if !sameMode || peak != nits {
@@ -600,24 +957,65 @@ final class VeyloVideo: NSObject {
   }
 
   private func setEDR(_ space: CGColorSpace?) {
+    setLayerColor(space, edr: space != nil)
+  }
+
+  private func setLayerColor(_ space: CGColorSpace?, edr: Bool) {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     layer?.colorspace = space
-    layer?.wantsExtendedDynamicRangeContent = space != nil
+    layer?.wantsExtendedDynamicRangeContent = edr
     CATransaction.commit()
   }
 
+  /// Describes the layer to the Rust player's diagnostics (a 32-byte VeyloSurfaceInfo).
+  private func reportRustSurface() {
+    guard let rust, rust.version >= 2, let report = rust.reportSurface, let state else { return }
+    let canHDR = headroom().potential > 1 && state.gl.float
+    let canP3 = window?.screen?.canRepresent(.p3) == true
+    let transfer: Int32 = rustHdrActive ? (rustTransfer == "hlg" ? 2 : 1) : 0
+    func flag(_ value: Bool) -> UInt8 { value ? 1 : 0 }
+    withUnsafeTemporaryAllocation(byteCount: 32, alignment: 8) { info in
+      info.initializeMemory(as: UInt8.self, repeating: 0)
+      info.storeBytes(of: UInt32(32), toByteOffset: 0, as: UInt32.self) // size
+      info.storeBytes(of: Int32(state.gl.float ? 16 : 8), toByteOffset: 4, as: Int32.self) // depth
+      info.storeBytes(of: transfer, toByteOffset: 8, as: Int32.self)
+      info.storeBytes(of: UInt32(clamping: rustPeakNits), toByteOffset: 12, as: UInt32.self)
+      info.storeBytes(of: UInt8(2), toByteOffset: 16, as: UInt8.self) // path: macOS layer
+      info.storeBytes(of: UInt8(1), toByteOffset: 17, as: UInt8.self) // color_management
+      info.storeBytes(of: UInt8(0), toByteOffset: 18, as: UInt8.self) // presentation_feedback
+      info.storeBytes(of: flag(rustHdrActive), toByteOffset: 19, as: UInt8.self)
+      info.storeBytes(of: flag(rustP3Active), toByteOffset: 20, as: UInt8.self)
+      info.storeBytes(of: flag(rustWideGamut), toByteOffset: 21, as: UInt8.self)
+      info.storeBytes(of: flag(canHDR), toByteOffset: 22, as: UInt8.self) // can_pq
+      info.storeBytes(of: flag(canHDR), toByteOffset: 23, as: UInt8.self) // can_hlg
+      info.storeBytes(of: flag(canP3), toByteOffset: 24, as: UInt8.self)
+      info.storeBytes(of: UInt32(0), toByteOffset: 28, as: UInt32.self) // rejected_descriptions
+      report(UnsafeRawPointer(info.baseAddress!))
+    }
+  }
+
+  private func resetRustColor() {
+    rustHdrActive = false
+    rustTransfer = "sdr"
+    rustPeakNits = 0
+    rustP3Active = false
+    rustWideGamut = false
+  }
+
   private func detach(result: @escaping FlutterResult) {
-    if teardown == nil, let state, let player {
+    if teardown == nil, let state, isAttached {
+      let player = self.player
       view.isHidden = true
       layer?.isAsynchronous = false
       setEDR(nil)
       primaries = nil
       peak = 0
-      // Closing the VO can wait on mpv threads. Acknowledge detach only after
-      // the update callback and renderer are gone, so Dart can dispose the core.
+      resetRustColor()
+      // Closing mpv's VO can wait on its threads. Acknowledge detach only after the
+      // wakeup callback and the renderer are gone, so Dart can dispose the player.
       teardown = Task.detached {
-        player.api.set(player.handle, "vo", "null")
+        if let player { player.api.set(player.handle, "vo", "null") }
         do {
           try state.stop()
           return true
@@ -630,6 +1028,7 @@ final class VeyloVideo: NSObject {
       result(nil)
       return
     }
+    let renderer = rust != nil ? "Rust" : "mpv"
     Task { @MainActor in
       let stopped = await teardown.value
       // Several detach callers can await the same teardown. Clear state only once.
@@ -637,14 +1036,16 @@ final class VeyloVideo: NSObject {
         self.teardown = nil
         if stopped {
           player = nil
+          rust = nil
           layer?.contents = nil
+          resetRect()
           layer?.setNeedsDisplay()
         }
       }
       if stopped {
         result(nil)
       } else {
-        result(FlutterError(code: "video-detach", message: "Could not release the mpv renderer", details: nil))
+        result(FlutterError(code: "video-detach", message: "Could not release the \(renderer) renderer", details: nil))
       }
     }
   }
@@ -661,6 +1062,7 @@ final class VeyloVideo: NSObject {
 
   @objc private func displayChanged(_ notification: Notification) {
     updateScale()
+    if rust != nil, teardown == nil { reportRustSurface() }
     channel.invokeMethod("changed", arguments: nil)
   }
 

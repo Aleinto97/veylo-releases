@@ -1,0 +1,1863 @@
+//! Runtime-loaded software video decoders: the fallback when VA-API is
+//! absent, does not support a codec / profile (AV1 on older GPUs, H.264
+//! High 10, ...) or fails mid-stream.
+//!
+//! Every backend is a system C library opened with `libloading` at run
+//! time, so the build needs no C headers and the binary does not link
+//! them. FFmpeg's libavcodec comes first for HEVC and H.264 (fastest, and
+//! the only one with 10-bit H.264), with libde265 and OpenH264 behind it;
+//! VP9 goes through libvpx and AV1 through dav1d, each with libavcodec as
+//! the fallback. A library that is not installed only disables its
+//! backend ([`probe_software`] lists the codecs left usable).
+//!
+//! Decoded planar YUV is packed into the same system-memory layouts the
+//! VA-API path produces: 8-bit 4:2:0 as [`PixelFormat::Nv12`] and deeper
+//! pictures as [`PixelFormat::P010`] (value in the upper bits). Colour
+//! signalling comes from the bitstream where the library exposes it, with
+//! the container's track description as the fallback.
+
+mod dav1d;
+mod de265;
+mod libavcodec;
+mod openh264;
+mod vpx;
+
+use libloading::Library;
+
+use crate::bitstream::{self, ColorSignal, PictureColor};
+use crate::{
+    ColorRange, ColorSpace, PixelFormat, PlayerError, Result, TransferFunction, VideoCodec,
+    VideoDecoder, VideoFrame, VideoTrackInfo,
+};
+
+pub use dav1d::Dav1dDecoder;
+pub use de265::De265Decoder;
+pub use libavcodec::LibavcodecDecoder;
+pub use openh264::OpenH264Decoder;
+pub use vpx::VpxDecoder;
+
+/// Create a software decoder for `track`.
+///
+/// Dolby Vision Profile 5 is only accepted on HEVC, where its base layer
+/// is decoded and tagged [`ColorSpace::DolbyVisionIpt`] / PQ / full range
+/// like the VA-API path does.
+pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
+    if track.dolby_vision_profile == Some(5) && track.codec != VideoCodec::Hevc {
+        return Err(PlayerError::UnsupportedCodec(format!(
+            "Dolby Vision Profile 5 on {:?} is not supported",
+            track.codec
+        )));
+    }
+    let backends: &[Opener] = match track.codec {
+        VideoCodec::H264 => &[open_libavcodec, open_openh264],
+        VideoCodec::Hevc => &[open_libavcodec, open_de265],
+        VideoCodec::Vp9 => &[open_vpx, open_libavcodec],
+        VideoCodec::Av1 => &[open_dav1d, open_libavcodec],
+        ref other => {
+            return Err(PlayerError::UnsupportedCodec(format!(
+                "no software decoder for {other:?}"
+            )))
+        }
+    };
+    open_first(track, backends)
+}
+
+/// Codecs whose software library loads on this machine, out of `"h264"`,
+/// `"hevc"`, `"vp9"` and `"av1"`.
+pub fn probe_software() -> Vec<&'static str> {
+    let mut codecs = Vec::new();
+    if libavcodec::supports(&VideoCodec::H264) || openh264::available() {
+        codecs.push("h264");
+    }
+    if libavcodec::supports(&VideoCodec::Hevc) || de265::available() {
+        codecs.push("hevc");
+    }
+    if vpx::available() || libavcodec::supports(&VideoCodec::Vp9) {
+        codecs.push("vp9");
+    }
+    if dav1d::available() || libavcodec::supports(&VideoCodec::Av1) {
+        codecs.push("av1");
+    }
+    codecs
+}
+
+type Opener = fn(&VideoTrackInfo) -> Result<Box<dyn VideoDecoder>>;
+
+fn open_libavcodec(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
+    Ok(Box::new(LibavcodecDecoder::new(track)?))
+}
+
+fn open_openh264(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
+    Ok(Box::new(OpenH264Decoder::new(track)?))
+}
+
+fn open_de265(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
+    Ok(Box::new(De265Decoder::new(track)?))
+}
+
+fn open_vpx(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
+    Ok(Box::new(VpxDecoder::new(track)?))
+}
+
+fn open_dav1d(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
+    Ok(Box::new(Dav1dDecoder::new(track)?))
+}
+
+/// The first backend that opens. When none does, the first real failure
+/// (a bad configuration record, a library that would not start) wins
+/// over "not installed"; with only missing libraries, every reason is
+/// listed.
+fn open_first(track: &VideoTrackInfo, backends: &[Opener]) -> Result<Box<dyn VideoDecoder>> {
+    let mut missing = Vec::new();
+    let mut failed: Option<PlayerError> = None;
+    for open in backends {
+        match open(track) {
+            Ok(dec) => {
+                if !missing.is_empty() || failed.is_some() {
+                    log::info!(
+                        "software {:?}: using {} ({})",
+                        track.codec,
+                        dec.name(),
+                        failed
+                            .as_ref()
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| missing.join("; "))
+                    );
+                }
+                return Ok(dec);
+            }
+            Err(PlayerError::UnsupportedCodec(msg)) => missing.push(msg),
+            Err(e) => {
+                log::debug!("software {:?} backend failed: {e}", track.codec);
+                failed.get_or_insert(e);
+            }
+        }
+    }
+    Err(failed.unwrap_or_else(|| PlayerError::UnsupportedCodec(missing.join("; "))))
+}
+
+// ---------------------------------------------------------------------------
+// Library loading
+// ---------------------------------------------------------------------------
+
+/// Directory searched first for codec libraries, set with
+/// [`set_library_dir`].
+static LIBRARY_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// Directory the application ships its codec libraries in (an app bundle's
+/// `Frameworks`, a Windows install dir, Android's `nativeLibraryDir`). It
+/// is searched before the platform's own locations. Call it before the
+/// first decoder or [`probe_software`]: each library is opened once and
+/// remembered.
+pub fn set_library_dir(dir: std::path::PathBuf) {
+    *LIBRARY_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
+}
+
+/// The directory given to [`set_library_dir`], if any.
+pub fn library_dir() -> Option<std::path::PathBuf> {
+    LIBRARY_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Open the first library of `names` that loads.
+fn load_library(names: &[&str]) -> std::result::Result<Library, String> {
+    load_shared_library(names)
+}
+
+/// Every path to try for one library `name`, best first: the
+/// [`set_library_dir`] directory, then the OS's own places (see
+/// [`load_shared_library`]).
+fn library_candidates(name: &str) -> Vec<std::ffi::OsString> {
+    let mut out: Vec<std::ffi::OsString> = Vec::new();
+    if let Some(dir) = library_dir() {
+        out.push(dir.join(name).into_os_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for prefix in [
+            "@loader_path/",
+            "@executable_path/../Frameworks/",
+            "/opt/homebrew/lib/",
+            "/usr/local/lib/",
+        ] {
+            out.push(format!("{prefix}{name}").into());
+        }
+        out.push(name.into());
+    }
+    #[cfg(windows)]
+    {
+        for dir in [windows_paths::module_dir(), windows_paths::exe_dir()]
+            .into_iter()
+            .flatten()
+        {
+            let path = dir.join(name).into_os_string();
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+        // A bare name: System32 only (see `open_one`).
+        out.push(name.into());
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    out.push(name.into());
+    out
+}
+
+/// Open one candidate path.
+fn open_one(path: &std::ffi::OsStr) -> std::result::Result<Library, libloading::Error> {
+    #[cfg(windows)]
+    {
+        use libloading::os::windows::Library as WinLibrary;
+        /// The DLL's own directory for its dependencies, then System32;
+        /// never the current directory or `PATH` (DLL planting).
+        const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+        let absolute = std::path::Path::new(path).is_absolute();
+        let flags = if absolute {
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+        } else {
+            LOAD_LIBRARY_SEARCH_SYSTEM32
+        };
+        // SAFETY: well-known codec libraries whose initialisers have no
+        // preconditions.
+        unsafe { WinLibrary::load_with_flags(path, flags) }.map(Library::from)
+    }
+    #[cfg(not(windows))]
+    {
+        // SAFETY: well-known codec libraries whose initialisers have no
+        // preconditions.
+        unsafe { Library::new(path) }
+    }
+}
+
+/// Open the first of `names` (file names, no directories) that loads,
+/// trying for each: the [`set_library_dir`] directory; on macOS
+/// `@loader_path`, the app bundle's `Frameworks`, Homebrew
+/// (`/opt/homebrew/lib`, `/usr/local/lib`) and the dyld default; on
+/// Windows this module's and the executable's directories (with
+/// `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`, never
+/// the current directory), then System32; on Linux and Android the bare
+/// name (the dynamic linker's search path). Shared with the audio codecs.
+pub(crate) fn load_shared_library(names: &[&str]) -> std::result::Result<Library, String> {
+    let mut errors = Vec::with_capacity(names.len());
+    for name in names {
+        for candidate in library_candidates(name) {
+            match open_one(&candidate) {
+                Ok(lib) => return Ok(lib),
+                Err(e) => errors.push(format!("{}: {e}", candidate.to_string_lossy())),
+            }
+        }
+    }
+    Err(errors.join("; "))
+}
+
+#[cfg(windows)]
+mod windows_paths {
+    use std::path::PathBuf;
+
+    /// Directory of the executable.
+    pub(super) fn exe_dir() -> Option<PathBuf> {
+        std::env::current_exe().ok()?.parent().map(PathBuf::from)
+    }
+
+    /// Directory of the module (EXE or DLL) this code is linked into.
+    pub(super) fn module_dir() -> Option<PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::HMODULE;
+        use windows::Win32::System::LibraryLoader::{
+            GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        };
+        let mut module = HMODULE::default();
+        let anchor = module_dir as *const () as *const u16;
+        // SAFETY: `anchor` is an address inside this module; the flags
+        // make it a lookup by address without touching the refcount.
+        unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                PCWSTR(anchor),
+                &mut module,
+            )
+        }
+        .ok()?;
+        let mut buf = vec![0u16; 32 * 1024];
+        // SAFETY: `buf` is a valid, writable UTF-16 buffer.
+        let len = unsafe { GetModuleFileNameW(Some(module), &mut buf) } as usize;
+        if len == 0 || len >= buf.len() {
+            return None;
+        }
+        let path = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
+        path.parent().map(PathBuf::from)
+    }
+}
+
+/// Copy a symbol out of `lib`. The caller keeps `lib` alive as long as
+/// the pointer is used (every backend stores both in one `static`).
+///
+/// # Safety
+/// `T` must be the symbol's real type.
+unsafe fn symbol<T: Copy>(lib: &Library, name: &str) -> std::result::Result<T, String> {
+    // SAFETY: forwarded to the caller.
+    unsafe { lib.get::<T>(name.as_bytes()) }
+        .map(|s| *s)
+        .map_err(|e| format!("missing symbol {name}: {e}"))
+}
+
+/// The reason a backend library could not be used, as a decoder error.
+fn library_error(what: &str, err: &str) -> PlayerError {
+    PlayerError::UnsupportedCodec(format!("{what} is not available: {err}"))
+}
+
+fn decode_error(msg: impl Into<String>) -> PlayerError {
+    PlayerError::Bitstream(msg.into())
+}
+
+/// Worker threads for one decoder: every core, but at least 2 and at most 8.
+fn decoder_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .clamp(2, 8)
+}
+
+// ---------------------------------------------------------------------------
+// Timestamps and the seek floor
+// ---------------------------------------------------------------------------
+
+/// Seconds to the integer microseconds the C libraries carry per packet.
+fn pts_to_us(pts_secs: f64) -> i64 {
+    if pts_secs.is_finite() {
+        (pts_secs * 1_000_000.0).round() as i64
+    } else {
+        0
+    }
+}
+
+fn us_to_pts(us: i64) -> f64 {
+    us as f64 / 1_000_000.0
+}
+
+/// Pictures this far before the seek floor only rebuild references and
+/// are dropped without being packed.
+fn below_seek_floor(floor: Option<f64>, pts_secs: f64) -> bool {
+    floor.is_some_and(|f| pts_secs < f - 0.001)
+}
+
+// ---------------------------------------------------------------------------
+// Colour
+// ---------------------------------------------------------------------------
+
+/// SD/HD matrix convention for streams that do not state one.
+fn guess_color_space(height: u32) -> ColorSpace {
+    if height <= 576 {
+        ColorSpace::Bt601
+    } else {
+        ColorSpace::Bt709
+    }
+}
+
+/// Colour description from ITU-T H.273 codes (2 = unspecified). The range
+/// counts as signalled when the flag is set or a colour description is
+/// present (both live in the same VUI / colour config block).
+fn signal_from_h273(matrix: u8, transfer: u8, full_range: bool) -> ColorSignal {
+    let described = matrix != 2 || transfer != 2;
+    ColorSignal {
+        color_space: bitstream::color_space_from_matrix(matrix),
+        transfer: bitstream::transfer_from_characteristics(transfer),
+        color_range: (full_range || described)
+            .then(|| bitstream::color_range_from_flag(full_range)),
+        ..Default::default()
+    }
+}
+
+/// Final picture description: bitstream values over the container's, then
+/// defaults; Dolby Vision Profile 5 is always full-range IPT-PQ-c2.
+fn resolve_color(bitstream: &ColorSignal, track: &VideoTrackInfo, height: u32) -> PictureColor {
+    let mut color = bitstream
+        .or(&ColorSignal::from_track(track))
+        .resolve(guess_color_space(height));
+    if track.dolby_vision_profile == Some(5) {
+        color.color_space = ColorSpace::DolbyVisionIpt;
+        color.transfer = TransferFunction::Pq;
+        color.color_range = ColorRange::Full;
+    }
+    color
+}
+
+// ---------------------------------------------------------------------------
+// Planar YUV -> NV12 / P010 packing
+// ---------------------------------------------------------------------------
+
+/// Chroma layout of a planar picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Chroma {
+    /// Luma only; chroma is filled with mid-grey.
+    Mono,
+    I420,
+    I422,
+    I444,
+}
+
+impl Chroma {
+    /// (horizontal, vertical) subsampling shifts of the source chroma planes.
+    fn shifts(self) -> (u32, u32) {
+        match self {
+            Chroma::Mono | Chroma::I420 => (1, 1),
+            Chroma::I422 => (1, 0),
+            Chroma::I444 => (0, 0),
+        }
+    }
+}
+
+/// A decoded planar picture borrowed from a C library. Samples deeper
+/// than 8 bits are 16-bit little-endian with the value in the low bits.
+/// Strides are in bytes.
+pub(crate) struct Planar<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub bit_depth: u32,
+    pub chroma: Chroma,
+    pub planes: [&'a [u8]; 3],
+    pub strides: [usize; 3],
+}
+
+impl Planar<'_> {
+    /// Rows and visible bytes per row of plane `i`.
+    fn plane_extent(
+        width: usize,
+        height: usize,
+        bit_depth: u32,
+        chroma: Chroma,
+        i: usize,
+    ) -> (usize, usize) {
+        let bps = if bit_depth > 8 { 2 } else { 1 };
+        if i == 0 {
+            return (height, width * bps);
+        }
+        let (sx, sy) = chroma.shifts();
+        let w = (width + (1 << sx) - 1) >> sx;
+        let h = (height + (1 << sy) - 1) >> sy;
+        (h, w * bps)
+    }
+}
+
+/// Borrow plane `i` of a picture from raw C pointers.
+///
+/// # Safety
+/// `ptr` must point at `rows` rows of `stride` bytes (the last one at
+/// least `row_bytes` long), valid for the returned lifetime.
+unsafe fn plane_slice<'a>(
+    ptr: *const u8,
+    stride: isize,
+    rows: usize,
+    row_bytes: usize,
+) -> Option<&'a [u8]> {
+    if ptr.is_null() || stride <= 0 || rows == 0 || (stride as usize) < row_bytes {
+        return None;
+    }
+    let len = stride as usize * (rows - 1) + row_bytes;
+    // SAFETY: guaranteed by the caller.
+    Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+/// Build a [`Planar`] view of a picture from its plane pointers.
+///
+/// # Safety
+/// The pointers and strides must describe a live picture of this size,
+/// depth and chroma layout (chroma pointers are ignored for `Mono`).
+unsafe fn planar_from_raw<'a>(
+    width: usize,
+    height: usize,
+    bit_depth: u32,
+    chroma: Chroma,
+    ptrs: [*const u8; 3],
+    strides: [isize; 3],
+) -> Result<Planar<'a>> {
+    let mut planes: [&[u8]; 3] = [&[]; 3];
+    let mut out_strides = [0usize; 3];
+    let count = if chroma == Chroma::Mono { 1 } else { 3 };
+    for i in 0..count {
+        let (rows, row_bytes) = Planar::plane_extent(width, height, bit_depth, chroma, i);
+        // SAFETY: forwarded to the caller.
+        planes[i] = unsafe { plane_slice(ptrs[i], strides[i], rows, row_bytes) }
+            .ok_or_else(|| decode_error(format!("decoder returned an unusable plane {i}")))?;
+        out_strides[i] = strides[i] as usize;
+    }
+    Ok(Planar {
+        width,
+        height,
+        bit_depth,
+        chroma,
+        planes,
+        strides: out_strides,
+    })
+}
+
+/// A picture packed into one of [`VideoFrame`]'s layouts.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Packed {
+    pub format: PixelFormat,
+    pub y_plane: Vec<u8>,
+    pub y_stride: u32,
+    pub uv_plane: Vec<u8>,
+    pub uv_stride: u32,
+}
+
+/// Interleave one row of 8-bit U and V into NV12 `UVUV...`. Zipped
+/// chunk iterators compile to NEON `st2` / SSE unpack loops.
+#[inline]
+fn interleave_row_8(out: &mut [u8], u: &[u8], v: &[u8]) {
+    for ((o, &u), &v) in out.chunks_exact_mut(2).zip(u).zip(v) {
+        o[0] = u;
+        o[1] = v;
+    }
+}
+
+/// Shift one row of 16-bit LE samples into the upper bits.
+#[inline]
+fn shift_row_16(out: &mut [u8], src: &[u8], shift: u32) {
+    for (o, s) in out.chunks_exact_mut(2).zip(src.chunks_exact(2)) {
+        let v = u16::from_le_bytes([s[0], s[1]]) << shift;
+        o.copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+/// Interleave one row of 16-bit LE U and V into P010 pairs, shifted up.
+#[inline]
+fn interleave_row_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) {
+    for ((o, u), v) in out
+        .chunks_exact_mut(4)
+        .zip(u.chunks_exact(2))
+        .zip(v.chunks_exact(2))
+    {
+        let u = u16::from_le_bytes([u[0], u[1]]) << shift;
+        let v = u16::from_le_bytes([v[0], v[1]]) << shift;
+        o[..2].copy_from_slice(&u.to_le_bytes());
+        o[2..].copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+/// Planar 8-bit I420 to NV12 with tight strides (`width` and
+/// `2 * ceil(width / 2)`).
+pub fn i420_to_nv12(
+    width: usize,
+    height: usize,
+    y: (&[u8], usize),
+    u: (&[u8], usize),
+    v: (&[u8], usize),
+) -> (Vec<u8>, Vec<u8>) {
+    let p = Planar {
+        width,
+        height,
+        bit_depth: 8,
+        chroma: Chroma::I420,
+        planes: [y.0, u.0, v.0],
+        strides: [y.1, u.1, v.1],
+    };
+    let packed = pack(&p);
+    (packed.y_plane, packed.uv_plane)
+}
+
+/// Planar I420 with `bit_depth`-bit samples in 16-bit LE words to P010
+/// with tight strides (`2 * width` and `4 * ceil(width / 2)` bytes).
+pub fn i420_hbd_to_p010(
+    width: usize,
+    height: usize,
+    bit_depth: u32,
+    y: (&[u8], usize),
+    u: (&[u8], usize),
+    v: (&[u8], usize),
+) -> (Vec<u8>, Vec<u8>) {
+    let p = Planar {
+        width,
+        height,
+        bit_depth: bit_depth.clamp(9, 16),
+        chroma: Chroma::I420,
+        planes: [y.0, u.0, v.0],
+        strides: [y.1, u.1, v.1],
+    };
+    let packed = pack(&p);
+    (packed.y_plane, packed.uv_plane)
+}
+
+/// Pack a planar picture: 8-bit to NV12, deeper to P010. 4:2:2 and 4:4:4
+/// chroma is point-subsampled to 4:2:0; monochrome gets neutral chroma.
+pub(crate) fn pack(p: &Planar<'_>) -> Packed {
+    let (w, h) = (p.width, p.height);
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+    let (sx, sy) = p.chroma.shifts();
+    let high = p.bit_depth > 8;
+    let bps = if high { 2 } else { 1 };
+    let shift = if high { 16 - p.bit_depth.min(16) } else { 0 };
+    let y_stride = w * bps;
+    let uv_stride = cw * 2 * bps;
+
+    // 8-bit luma rows are plain copies appended to the output, so the
+    // plane is never zero-filled first (one memcpy when the source has no
+    // stride padding). Deep samples are shifted straight into a zeroed
+    // buffer: measured faster than staging rows (calloc'd pages cost
+    // nothing until written).
+    let y_plane = if high {
+        let mut y_plane = vec![0u8; y_stride * h];
+        for (r, out) in y_plane.chunks_exact_mut(y_stride).enumerate() {
+            shift_row_16(out, &p.planes[0][r * p.strides[0]..][..y_stride], shift);
+        }
+        y_plane
+    } else if p.strides[0] == y_stride {
+        p.planes[0][..y_stride * h].to_vec()
+    } else {
+        let mut y_plane = Vec::with_capacity(y_stride * h);
+        for r in 0..h {
+            y_plane.extend_from_slice(&p.planes[0][r * p.strides[0]..][..y_stride]);
+        }
+        y_plane
+    };
+
+    let mut uv_plane = vec![0u8; uv_stride * ch];
+    if p.chroma == Chroma::Mono {
+        if high {
+            let mid = (1u16 << (p.bit_depth.min(16) - 1)) << shift;
+            for o in uv_plane.chunks_exact_mut(2) {
+                o.copy_from_slice(&mid.to_le_bytes());
+            }
+        } else {
+            uv_plane.fill(128);
+        }
+    } else {
+        // Source chroma row for output row r: r for 4:2:0, 2r otherwise.
+        let row_step = 1usize << (1 - sy);
+        let src_cw = (w + (1 << sx) - 1) >> sx;
+        let mut u_tmp = Vec::new();
+        let mut v_tmp = Vec::new();
+        for (r, out) in uv_plane.chunks_exact_mut(uv_stride).enumerate() {
+            let sr = r * row_step;
+            let u_row = &p.planes[1][sr * p.strides[1]..][..src_cw * bps];
+            let v_row = &p.planes[2][sr * p.strides[2]..][..src_cw * bps];
+            let (u_row, v_row) = if sx == 1 {
+                (u_row, v_row)
+            } else {
+                // 4:4:4: keep every other sample.
+                u_tmp.clear();
+                v_tmp.clear();
+                for k in 0..cw {
+                    u_tmp.extend_from_slice(&u_row[2 * k * bps..][..bps]);
+                    v_tmp.extend_from_slice(&v_row[2 * k * bps..][..bps]);
+                }
+                (&u_tmp[..], &v_tmp[..])
+            };
+            if high {
+                interleave_row_16(out, u_row, v_row, shift);
+            } else {
+                interleave_row_8(out, u_row, v_row);
+            }
+        }
+    }
+
+    Packed {
+        format: if high {
+            PixelFormat::P010
+        } else {
+            PixelFormat::Nv12
+        },
+        y_plane,
+        y_stride: y_stride as u32,
+        uv_plane,
+        uv_stride: uv_stride as u32,
+    }
+}
+
+/// Copy `rows` rows of `row_bytes` out of a strided plane, without
+/// zero-filling the output first.
+fn copy_rows(src: &[u8], stride: usize, rows: usize, row_bytes: usize) -> Vec<u8> {
+    if stride == row_bytes {
+        return src[..rows * row_bytes].to_vec();
+    }
+    let mut out = Vec::with_capacity(rows * row_bytes);
+    for r in 0..rows {
+        out.extend_from_slice(&src[r * stride..][..row_bytes]);
+    }
+    out
+}
+
+/// Pack a semi-planar picture (NV12, or P010-style 16-bit words with the
+/// value already in the high bits): a straight copy of both planes with
+/// tight strides.
+///
+/// # Safety
+/// The pointers and strides must describe a live two-plane picture of
+/// this size: `height` luma rows of `width` samples, then `ceil(height /
+/// 2)` rows of `ceil(width / 2)` interleaved chroma pairs, 16-bit samples
+/// when `high`.
+unsafe fn pack_semi_planar_raw(
+    width: usize,
+    height: usize,
+    high: bool,
+    ptrs: [*const u8; 2],
+    strides: [isize; 2],
+) -> Result<Packed> {
+    let bps = if high { 2 } else { 1 };
+    let y_row = width * bps;
+    let uv_row = width.div_ceil(2) * 2 * bps;
+    let ch = height.div_ceil(2);
+    // SAFETY: forwarded to the caller.
+    let y = unsafe { plane_slice(ptrs[0], strides[0], height, y_row) }
+        .ok_or_else(|| decode_error("decoder returned an unusable luma plane"))?;
+    // SAFETY: forwarded to the caller.
+    let uv = unsafe { plane_slice(ptrs[1], strides[1], ch, uv_row) }
+        .ok_or_else(|| decode_error("decoder returned an unusable chroma plane"))?;
+    Ok(Packed {
+        format: if high {
+            PixelFormat::P010
+        } else {
+            PixelFormat::Nv12
+        },
+        y_plane: copy_rows(y, strides[0] as usize, height, y_row),
+        y_stride: y_row as u32,
+        uv_plane: copy_rows(uv, strides[1] as usize, ch, uv_row),
+        uv_stride: uv_row as u32,
+    })
+}
+
+/// Assemble a [`VideoFrame`] from a packed picture.
+fn make_frame(
+    packed: Packed,
+    width: u32,
+    height: u32,
+    pts_secs: f64,
+    color: PictureColor,
+) -> VideoFrame {
+    VideoFrame {
+        width,
+        height,
+        pts_secs,
+        format: packed.format,
+        color_space: color.color_space,
+        transfer: color.transfer,
+        color_range: color.color_range,
+        hdr_metadata: color.hdr_metadata,
+        sar: color.sar,
+        rotation_deg: color.rotation_deg,
+        y_plane: packed.y_plane,
+        y_stride: packed.y_stride,
+        uv_plane: packed.uv_plane,
+        uv_stride: packed.uv_stride,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NAL unit framing shared by the H.264 and HEVC backends
+// ---------------------------------------------------------------------------
+
+/// NAL units of one packet: length-prefixed when the track has a
+/// configuration record (or a NAL length size), Annex B otherwise or when
+/// the length walk fails on data that starts with a start code.
+fn packet_nals(data: &[u8], nal_length_size: u8) -> Result<Vec<&[u8]>> {
+    if nal_length_size == 0 {
+        return Ok(bitstream::split_annexb_nals(data));
+    }
+    match bitstream::split_avcc_nals(data, nal_length_size) {
+        Ok(nals) => Ok(nals),
+        Err(_) if bitstream::looks_like_annexb(data) => Ok(bitstream::split_annexb_nals(data)),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Unit tests for the packers, plus live tests that encode short clips
+    //! with `ffmpeg`, demux them with the crate's own demuxers, decode them
+    //! with each library and compare every frame with FFmpeg's decode.
+    //! Live tests skip (with a message) when ffmpeg, an encoder or a
+    //! library is missing, unless `VEYLO_REQUIRE_SWDEC=1` is set.
+
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::*;
+    use crate::{Packet, TrackKind};
+
+    // ---- packing -------------------------------------------------------
+
+    #[test]
+    fn i420_to_nv12_interleaves_and_drops_stride_padding() {
+        // 5x3 picture, strides padded to 8 (luma) and 4 (chroma).
+        let (w, h) = (5usize, 3usize);
+        let y: Vec<u8> = (0..8 * h as u8).collect();
+        let u: Vec<u8> = (100..108).collect();
+        let v: Vec<u8> = (200..208).collect();
+        let (yp, uv) = i420_to_nv12(w, h, (&y, 8), (&u, 4), (&v, 4));
+        assert_eq!(
+            yp,
+            vec![0, 1, 2, 3, 4, 8, 9, 10, 11, 12, 16, 17, 18, 19, 20]
+        );
+        // ceil(5/2) = 3 chroma columns, ceil(3/2) = 2 rows.
+        assert_eq!(
+            uv,
+            vec![100, 200, 101, 201, 102, 202, 104, 204, 105, 205, 106, 206]
+        );
+    }
+
+    #[test]
+    fn hbd_to_p010_shifts_into_the_upper_bits() {
+        let le = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let y = le(&[0, 1, 512, 1023]);
+        let u = le(&[64, 0]);
+        let v = le(&[960, 0]);
+        let (yp, uv) = i420_hbd_to_p010(2, 2, 10, (&y, 4), (&u, 2), (&v, 2));
+        assert_eq!(yp, le(&[0, 64, 512 << 6, 1023 << 6]));
+        assert_eq!(uv, le(&[64 << 6, 960 << 6]));
+        // 12-bit shifts by 4.
+        let (yp, _) = i420_hbd_to_p010(2, 2, 12, (&le(&[4095, 1, 2, 3]), 4), (&u, 2), (&v, 2));
+        assert_eq!(&yp[..2], &(4095u16 << 4).to_le_bytes());
+    }
+
+    #[test]
+    fn pack_subsamples_422_444_and_fills_mono() {
+        let y = [10u8; 16];
+        // 4:4:4, 4x4: chroma sample value = 10*row + col.
+        let c: Vec<u8> = (0..4)
+            .flat_map(|r| (0..4).map(move |c| 10 * r + c))
+            .collect();
+        let p = Planar {
+            width: 4,
+            height: 4,
+            bit_depth: 8,
+            chroma: Chroma::I444,
+            planes: [&y, &c, &c],
+            strides: [4, 4, 4],
+        };
+        let out = pack(&p);
+        assert_eq!(out.uv_plane, vec![0, 0, 2, 2, 20, 20, 22, 22]);
+        // 4:2:2, 4x4: chroma 2 wide, 4 tall; rows 0 and 2 are kept.
+        let c: Vec<u8> = (0..4)
+            .flat_map(|r| (0..2).map(move |c| 10 * r + c))
+            .collect();
+        let p = Planar {
+            width: 4,
+            height: 4,
+            bit_depth: 8,
+            chroma: Chroma::I422,
+            planes: [&y, &c, &c],
+            strides: [4, 2, 2],
+        };
+        assert_eq!(pack(&p).uv_plane, vec![0, 0, 1, 1, 20, 20, 21, 21]);
+        let p = Planar {
+            width: 4,
+            height: 4,
+            bit_depth: 8,
+            chroma: Chroma::Mono,
+            planes: [&y, &[], &[]],
+            strides: [4, 0, 0],
+        };
+        let out = pack(&p);
+        assert_eq!(out.format, PixelFormat::Nv12);
+        assert!(out.uv_plane.iter().all(|&b| b == 128));
+        let y16 = [0u8; 32];
+        let p = Planar {
+            width: 4,
+            height: 4,
+            bit_depth: 10,
+            chroma: Chroma::Mono,
+            planes: [&y16, &[], &[]],
+            strides: [8, 0, 0],
+        };
+        let out = pack(&p);
+        assert_eq!(out.format, PixelFormat::P010);
+        assert_eq!((out.y_stride, out.uv_stride), (8, 8));
+        assert_eq!(&out.uv_plane[..2], &0x8000u16.to_le_bytes());
+    }
+
+    /// Packing throughput at 4K (`cargo test --release -- --ignored
+    /// pack_4k --nocapture`).
+    #[test]
+    #[ignore]
+    fn pack_4k_throughput() {
+        let (w, h) = (3840usize, 2160usize);
+        let y: Vec<u8> = (0..w * h * 2)
+            .map(|i| (i % 251) as u8 & 0x03 | (i as u8))
+            .collect();
+        let c: Vec<u8> = (0..w * h / 2).map(|i| (i % 241) as u8).collect();
+        for (depth, label) in [(10u32, "10-bit -> P010"), (8, "8-bit -> NV12")] {
+            let bps = if depth > 8 { 2 } else { 1 };
+            let p = Planar {
+                width: w,
+                height: h,
+                bit_depth: depth,
+                chroma: Chroma::I420,
+                planes: [
+                    &y[..w * h * bps],
+                    &c[..w * h / 4 * bps],
+                    &c[..w * h / 4 * bps],
+                ],
+                strides: [w * bps, w / 2 * bps, w / 2 * bps],
+            };
+            let n = 60;
+            let t = std::time::Instant::now();
+            let mut sum = 0usize;
+            for _ in 0..n {
+                let out = pack(&p);
+                sum += out.y_plane[w] as usize + out.uv_plane.len();
+            }
+            let per = t.elapsed().as_secs_f64() / n as f64;
+            eprintln!("pack 4K {label}: {:.2} ms/frame ({sum})", per * 1e3);
+        }
+    }
+
+    #[test]
+    fn planar_from_raw_rejects_bad_planes() {
+        let buf = [0u8; 64];
+        let ok = unsafe { planar_from_raw(4, 4, 8, Chroma::I420, [buf.as_ptr(); 3], [4, 2, 2]) };
+        assert!(ok.is_ok());
+        let null = unsafe {
+            planar_from_raw(
+                4,
+                4,
+                8,
+                Chroma::I420,
+                [buf.as_ptr(), std::ptr::null(), buf.as_ptr()],
+                [4, 2, 2],
+            )
+        };
+        assert!(null.is_err());
+        let narrow =
+            unsafe { planar_from_raw(4, 4, 8, Chroma::I420, [buf.as_ptr(); 3], [3, 2, 2]) };
+        assert!(narrow.is_err());
+    }
+
+    #[test]
+    fn seek_floor_and_timestamps() {
+        assert!(!below_seek_floor(None, 0.0));
+        assert!(below_seek_floor(Some(10.0), 9.99));
+        assert!(!below_seek_floor(Some(10.0), 9.9995));
+        assert!(!below_seek_floor(Some(10.0), 12.0));
+        assert_eq!(pts_to_us(1.234_567_4), 1_234_567);
+        assert_eq!(pts_to_us(f64::NAN), 0);
+        assert!((us_to_pts(pts_to_us(-0.5)) + 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn colour_resolution_prefers_bitstream_and_handles_dolby_vision_5() {
+        let mut track = test_track(VideoCodec::Hevc);
+        track.color_space = Some(ColorSpace::Bt2020);
+        track.transfer = Some(TransferFunction::Hlg);
+        let s = signal_from_h273(1, 16, false);
+        let c = resolve_color(&s, &track, 1080);
+        assert_eq!(
+            (c.color_space, c.transfer, c.color_range),
+            (ColorSpace::Bt709, TransferFunction::Pq, ColorRange::Limited)
+        );
+        // Unspecified codes fall back to the container, then the SD guess.
+        let c = resolve_color(&signal_from_h273(2, 2, false), &track, 480);
+        assert_eq!(
+            (c.color_space, c.transfer),
+            (ColorSpace::Bt2020, TransferFunction::Hlg)
+        );
+        track.color_space = None;
+        assert_eq!(
+            resolve_color(&ColorSignal::default(), &track, 480).color_space,
+            ColorSpace::Bt601
+        );
+        track.dolby_vision_profile = Some(5);
+        let c = resolve_color(&s, &track, 1080);
+        assert_eq!(
+            (c.color_space, c.transfer, c.color_range),
+            (
+                ColorSpace::DolbyVisionIpt,
+                TransferFunction::Pq,
+                ColorRange::Full
+            )
+        );
+    }
+
+    #[test]
+    fn open_software_refuses_unknown_codecs_and_dv5_outside_hevc() {
+        assert!(matches!(
+            open_software(&test_track(VideoCodec::Unknown("vp8".into()))),
+            Err(PlayerError::UnsupportedCodec(_))
+        ));
+        let mut t = test_track(VideoCodec::Av1);
+        t.dolby_vision_profile = Some(5);
+        assert!(matches!(
+            open_software(&t),
+            Err(PlayerError::UnsupportedCodec(_))
+        ));
+    }
+
+    #[test]
+    fn probe_lists_only_openable_codecs() {
+        let codecs = probe_software();
+        eprintln!("software decoders: {codecs:?}");
+        for (name, codec) in [
+            ("h264", VideoCodec::H264),
+            ("hevc", VideoCodec::Hevc),
+            ("vp9", VideoCodec::Vp9),
+            ("av1", VideoCodec::Av1),
+        ] {
+            let opened = open_software(&test_track(codec));
+            assert_eq!(
+                codecs.contains(&name),
+                opened.is_ok(),
+                "{name}: {:?}",
+                opened.err()
+            );
+        }
+    }
+
+    fn test_track(codec: VideoCodec) -> VideoTrackInfo {
+        VideoTrackInfo {
+            track_id: 1,
+            codec,
+            width: 320,
+            height: 180,
+            fps: 30.0,
+            timescale: 1000,
+            duration_secs: 1.0,
+            extra_data: Vec::new(),
+            nal_length_size: 0,
+            color_space: None,
+            color_range: None,
+            transfer: None,
+            hdr_metadata: Default::default(),
+            sar: (1, 1),
+            rotation_deg: 0,
+            dolby_vision_profile: None,
+        }
+    }
+
+    // ---- live decoding -------------------------------------------------
+
+    fn require() -> bool {
+        std::env::var("VEYLO_REQUIRE_SWDEC").is_ok_and(|v| v == "1")
+    }
+
+    fn skip(why: &str) {
+        assert!(
+            !require(),
+            "software decode test required but unavailable: {why}"
+        );
+        eprintln!("skipping software decode test: {why}");
+    }
+
+    fn have_encoder(name: &str) -> bool {
+        Command::new("ffmpeg")
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .is_ok_and(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout)
+                        .split_whitespace()
+                        .any(|w| w == name)
+            })
+    }
+
+    struct TempFiles(Vec<PathBuf>);
+
+    impl Drop for TempFiles {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_path(files: &mut TempFiles, ext: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("veylo-swdec-{}-{n}.{ext}", std::process::id()));
+        files.0.push(p.clone());
+        p
+    }
+
+    fn run(cmd: &mut Command) -> bool {
+        let out = cmd.output().expect("run ffmpeg");
+        if !out.status.success() {
+            eprintln!("ffmpeg failed: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        out.status.success()
+    }
+
+    struct Clip {
+        packets: Vec<Packet>,
+        track: VideoTrackInfo,
+        /// FFmpeg's decode: (Y, UV) per frame in display order.
+        reference: Vec<(Vec<u8>, Vec<u8>)>,
+    }
+
+    /// Encode `secs` of testsrc2 at 320x180 into Matroska with `codec`
+    /// and `pix_fmt`, demux it with the crate's demuxer and decode it with
+    /// FFmpeg to NV12 / P010 for reference.
+    fn make_clip(
+        codec_args: &[&str],
+        pix_fmt: &str,
+        secs: f32,
+        files: &mut TempFiles,
+    ) -> Option<Clip> {
+        let (w, h) = (320usize, 180usize);
+        let mkv = temp_path(files, "mkv");
+        let raw = temp_path(files, "yuv");
+        let ok = run(Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+            ])
+            .arg(format!("testsrc2=size={w}x{h}:rate=30"))
+            .args(["-t", &secs.to_string(), "-pix_fmt", pix_fmt])
+            .args(codec_args)
+            .arg(&mkv));
+        // FFmpeg silently falls back to a pixel format the encoder supports
+        // (e.g. an 8-bit-only libx265), so check what was really written.
+        if !ok || encoded_pix_fmt(&mkv).as_deref() != Some(pix_fmt) {
+            return None;
+        }
+        let high = pix_fmt.contains("10");
+        assert!(run(Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&mkv)
+            .args([
+                "-fps_mode",
+                "passthrough",
+                "-pix_fmt",
+                if high { "p010le" } else { "nv12" },
+                "-f",
+                "rawvideo"
+            ])
+            .arg(&raw)));
+        let bps = if high { 2 } else { 1 };
+        let y_size = w * h * bps;
+        let uv_size = w.div_ceil(2) * 2 * h.div_ceil(2) * bps;
+        let reference = std::fs::read(&raw)
+            .unwrap()
+            .chunks_exact(y_size + uv_size)
+            .map(|c| (c[..y_size].to_vec(), c[y_size..].to_vec()))
+            .collect();
+        let (packets, track) = demux_video(&mkv);
+        Some(Clip {
+            packets,
+            track,
+            reference,
+        })
+    }
+
+    fn encoded_pix_fmt(path: &Path) -> Option<String> {
+        let out = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=pix_fmt",
+                "-of",
+                "default=nw=1:nk=1",
+            ])
+            .arg(path)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    fn demux_video(path: &Path) -> (Vec<Packet>, VideoTrackInfo) {
+        let mut demuxer = crate::demux::open_file(path).expect("demux clip");
+        let track = demuxer.info().video.clone().expect("video track");
+        let mut packets = Vec::new();
+        while let Some(p) = demuxer.next_packet().expect("read packet") {
+            if p.kind == TrackKind::Video && p.track_id == track.track_id {
+                packets.push(p);
+            }
+        }
+        (packets, track)
+    }
+
+    fn decode_all(dec: &mut dyn VideoDecoder, packets: &[Packet]) -> Vec<VideoFrame> {
+        let mut frames = Vec::new();
+        for p in packets {
+            frames.extend(dec.decode(p).expect("decode packet"));
+        }
+        frames.extend(dec.flush().expect("flush"));
+        frames
+    }
+
+    fn mean_abs_diff(a: &[u8], b: &[u8], high: bool) -> f64 {
+        assert_eq!(a.len(), b.len());
+        if a.is_empty() {
+            return 0.0;
+        }
+        if high {
+            let s: u64 = a
+                .chunks_exact(2)
+                .zip(b.chunks_exact(2))
+                .map(|(x, y)| {
+                    (u16::from_le_bytes([x[0], x[1]]) >> 6)
+                        .abs_diff(u16::from_le_bytes([y[0], y[1]]) >> 6) as u64
+                })
+                .sum();
+            s as f64 / (a.len() / 2) as f64
+        } else {
+            let s: u64 = a.iter().zip(b).map(|(x, y)| x.abs_diff(*y) as u64).sum();
+            s as f64 / a.len() as f64
+        }
+    }
+
+    /// Decode the clip and check it against FFmpeg: frame count, size,
+    /// format, increasing PTS, pixel match, non-black content; then reset
+    /// and decode again (same output), and decode with a seek floor.
+    fn check_clip(clip: &Clip, open: Opener, expect_name: &str, expect_format: PixelFormat) {
+        let mut dec = open(&clip.track).expect("open software decoder");
+        assert_eq!(dec.name(), expect_name);
+        let frames = decode_all(dec.as_mut(), &clip.packets);
+        assert_eq!(
+            frames.len(),
+            clip.reference.len(),
+            "{expect_name}: frame count vs FFmpeg"
+        );
+        assert!(frames.len() >= 10, "{expect_name}: too few frames");
+        let high = expect_format == PixelFormat::P010;
+        for (i, (f, (ry, ruv))) in frames.iter().zip(&clip.reference).enumerate() {
+            assert_eq!(
+                (f.width, f.height),
+                (320, 180),
+                "{expect_name} frame {i} size"
+            );
+            assert_eq!(f.format, expect_format, "{expect_name} frame {i} format");
+            assert_eq!(f.y_stride as usize, 320 * if high { 2 } else { 1 });
+            let dy = mean_abs_diff(&f.y_plane, ry, high);
+            let duv = mean_abs_diff(&f.uv_plane, ruv, high);
+            assert!(
+                dy < 0.5 && duv < 0.5,
+                "{expect_name} frame {i} differs from FFmpeg: Y {dy:.3} UV {duv:.3}"
+            );
+            let luma_mean = if high {
+                f.y_plane
+                    .chunks_exact(2)
+                    .map(|c| (u16::from_le_bytes([c[0], c[1]]) >> 8) as u64)
+                    .sum::<u64>()
+                    / (320 * 180)
+            } else {
+                f.y_plane.iter().map(|&v| v as u64).sum::<u64>() / (320 * 180)
+            };
+            assert!(
+                luma_mean > 30,
+                "{expect_name} frame {i} is (nearly) black: mean {luma_mean}"
+            );
+        }
+        for pair in frames.windows(2) {
+            assert!(
+                pair[1].pts_secs > pair[0].pts_secs,
+                "{expect_name}: PTS not increasing: {} then {}",
+                pair[0].pts_secs,
+                pair[1].pts_secs
+            );
+        }
+        let mut packet_pts: Vec<f64> = clip.packets.iter().map(|p| p.pts_secs).collect();
+        packet_pts.sort_by(f64::total_cmp);
+        for (f, p) in frames.iter().zip(&packet_pts) {
+            assert!(
+                (f.pts_secs - p).abs() < 1e-5,
+                "{expect_name}: frame PTS {} vs packet PTS {p}",
+                f.pts_secs
+            );
+        }
+
+        // Reset mid-stream, then decode from the start again.
+        let half = clip.packets.len() / 2;
+        for p in &clip.packets[..half] {
+            dec.decode(p).expect("decode before reset");
+        }
+        dec.reset().expect("reset");
+        let again = decode_all(dec.as_mut(), &clip.packets);
+        assert_eq!(
+            again.len(),
+            frames.len(),
+            "{expect_name}: frame count after reset"
+        );
+        assert!(
+            again.iter().zip(&frames).all(|(a, b)| a == b),
+            "{expect_name}: output after reset differs"
+        );
+
+        // Seek floor: pictures before it are dropped, the rest kept.
+        dec.reset().expect("reset");
+        let floor = packet_pts[packet_pts.len() / 2];
+        dec.set_seek_floor(Some(floor));
+        let after = decode_all(dec.as_mut(), &clip.packets);
+        assert!(!after.is_empty());
+        assert!(
+            after.iter().all(|f| f.pts_secs >= floor - 0.001),
+            "{expect_name}: frame before the seek floor"
+        );
+        assert_eq!(
+            after.len(),
+            packet_pts.iter().filter(|&&p| p >= floor - 0.001).count()
+        );
+    }
+
+    fn live(codec: &str, available: bool, encoder: &str) -> bool {
+        if !available {
+            skip(&format!("{codec} library not installed"));
+            return false;
+        }
+        if !have_encoder(encoder) {
+            skip(&format!("ffmpeg (or its {encoder} encoder) not found"));
+            return false;
+        }
+        true
+    }
+
+    #[test]
+    fn live_h264_openh264() {
+        if !live("OpenH264", openh264::available(), "libx264") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        // High profile with B-frames exercises reordering and the flush.
+        let clip = make_clip(
+            &[
+                "-c:v",
+                "libx264",
+                "-profile:v",
+                "high",
+                "-bf",
+                "2",
+                "-g",
+                "15",
+            ],
+            "yuv420p",
+            1.0,
+            &mut files,
+        )
+        .expect("encode H.264");
+        assert!(
+            !clip.track.extra_data.is_empty(),
+            "MKV H.264 should carry avcC"
+        );
+        check_clip(
+            &clip,
+            open_openh264,
+            "sw-h264 (openh264)",
+            PixelFormat::Nv12,
+        );
+    }
+
+    #[test]
+    fn live_hevc_de265_8bit() {
+        if !live("libde265", de265::available(), "libx265") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        let clip = make_clip(
+            &[
+                "-c:v",
+                "libx265",
+                "-x265-params",
+                "log-level=error:bframes=3:keyint=15",
+            ],
+            "yuv420p",
+            1.0,
+            &mut files,
+        )
+        .expect("encode HEVC");
+        assert!(
+            !clip.track.extra_data.is_empty(),
+            "MKV HEVC should carry hvcC"
+        );
+        check_clip(&clip, open_de265, "sw-hevc (libde265)", PixelFormat::Nv12);
+    }
+
+    #[test]
+    fn live_hevc_de265_10bit() {
+        if !live("libde265", de265::available(), "libx265") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        let Some(clip) = make_clip(
+            &[
+                "-c:v",
+                "libx265",
+                "-x265-params",
+                "log-level=error:bframes=3:keyint=15",
+            ],
+            "yuv420p10le",
+            1.0,
+            &mut files,
+        ) else {
+            skip("this ffmpeg's libx265 cannot encode 10-bit");
+            return;
+        };
+        check_clip(&clip, open_de265, "sw-hevc (libde265)", PixelFormat::P010);
+    }
+
+    #[test]
+    fn live_hevc_dolby_vision_5_is_tagged_ipt() {
+        if !live("libde265", de265::available(), "libx265") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        let mut clip = make_clip(
+            &["-c:v", "libx265", "-x265-params", "log-level=error"],
+            "yuv420p",
+            0.4,
+            &mut files,
+        )
+        .expect("encode HEVC");
+        clip.track.dolby_vision_profile = Some(5);
+        let mut dec = open_de265(&clip.track).expect("open");
+        let frames = decode_all(dec.as_mut(), &clip.packets);
+        assert!(!frames.is_empty());
+        assert!(frames
+            .iter()
+            .all(|f| f.color_space == ColorSpace::DolbyVisionIpt
+                && f.transfer == TransferFunction::Pq
+                && f.color_range == ColorRange::Full));
+    }
+
+    #[test]
+    fn live_vp9_libvpx_8bit() {
+        if !live("libvpx", vpx::available(), "libvpx-vp9") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        let clip = make_clip(
+            &[
+                "-c:v",
+                "libvpx-vp9",
+                "-deadline",
+                "realtime",
+                "-cpu-used",
+                "8",
+                "-g",
+                "15",
+            ],
+            "yuv420p",
+            1.0,
+            &mut files,
+        )
+        .expect("encode VP9");
+        check_clip(&clip, open_vpx, "sw-vp9 (libvpx)", PixelFormat::Nv12);
+    }
+
+    #[test]
+    fn live_vp9_libvpx_10bit() {
+        if !live("libvpx", vpx::available(), "libvpx-vp9") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        let Some(clip) = make_clip(
+            &[
+                "-c:v",
+                "libvpx-vp9",
+                "-profile:v",
+                "2",
+                "-deadline",
+                "realtime",
+                "-cpu-used",
+                "8",
+                "-g",
+                "15",
+            ],
+            "yuv420p10le",
+            1.0,
+            &mut files,
+        ) else {
+            skip("this ffmpeg's libvpx cannot encode 10-bit VP9");
+            return;
+        };
+        check_clip(&clip, open_vpx, "sw-vp9 (libvpx)", PixelFormat::P010);
+    }
+
+    #[test]
+    fn live_av1_dav1d_8bit() {
+        if !live("dav1d", dav1d::available(), "libaom-av1") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        let clip = make_clip(
+            &[
+                "-c:v",
+                "libaom-av1",
+                "-cpu-used",
+                "8",
+                "-usage",
+                "realtime",
+                "-g",
+                "15",
+            ],
+            "yuv420p",
+            1.0,
+            &mut files,
+        )
+        .expect("encode AV1");
+        check_clip(&clip, open_dav1d, "sw-av1 (dav1d)", PixelFormat::Nv12);
+    }
+
+    #[test]
+    fn live_av1_dav1d_10bit() {
+        if !live("dav1d", dav1d::available(), "libaom-av1") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        let Some(clip) = make_clip(
+            &[
+                "-c:v",
+                "libaom-av1",
+                "-cpu-used",
+                "8",
+                "-usage",
+                "realtime",
+                "-g",
+                "15",
+            ],
+            "yuv420p10le",
+            1.0,
+            &mut files,
+        ) else {
+            skip("this ffmpeg's libaom cannot encode 10-bit AV1");
+            return;
+        };
+        check_clip(&clip, open_dav1d, "sw-av1 (dav1d)", PixelFormat::P010);
+    }
+
+    // ---- libavcodec ----------------------------------------------------
+
+    fn lavc(codec: VideoCodec, encoder: &str) -> bool {
+        live("libavcodec", libavcodec::supports(&codec), encoder)
+    }
+
+    fn x264_args() -> Vec<&'static str> {
+        vec!["-c:v", "libx264", "-bf", "2", "-g", "15"]
+    }
+
+    fn x265_args() -> Vec<&'static str> {
+        vec![
+            "-c:v",
+            "libx265",
+            "-x265-params",
+            "log-level=error:bframes=3:keyint=15",
+        ]
+    }
+
+    #[test]
+    fn live_h264_libavcodec_8bit() {
+        if !lavc(VideoCodec::H264, "libx264") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        let mut args = x264_args();
+        args.extend(["-profile:v", "high"]);
+        let clip = make_clip(&args, "yuv420p", 1.0, &mut files).expect("encode H.264");
+        check_clip(
+            &clip,
+            open_libavcodec,
+            "sw-h264 (libavcodec)",
+            PixelFormat::Nv12,
+        );
+        // open_software prefers libavcodec for H.264.
+        assert_eq!(
+            open_software(&clip.track).unwrap().name(),
+            "sw-h264 (libavcodec)"
+        );
+    }
+
+    #[test]
+    fn live_h264_libavcodec_10bit() {
+        if !lavc(VideoCodec::H264, "libx264") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        let mut args = x264_args();
+        args.extend(["-profile:v", "high10"]);
+        let Some(clip) = make_clip(&args, "yuv420p10le", 1.0, &mut files) else {
+            skip("this ffmpeg's libx264 cannot encode 10-bit");
+            return;
+        };
+        check_clip(
+            &clip,
+            open_libavcodec,
+            "sw-h264 (libavcodec)",
+            PixelFormat::P010,
+        );
+    }
+
+    #[test]
+    fn live_hevc_libavcodec_8bit() {
+        if !lavc(VideoCodec::Hevc, "libx265") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        let clip = make_clip(&x265_args(), "yuv420p", 1.0, &mut files).expect("encode HEVC");
+        assert!(
+            !clip.track.extra_data.is_empty(),
+            "MKV HEVC should carry hvcC"
+        );
+        check_clip(
+            &clip,
+            open_libavcodec,
+            "sw-hevc (libavcodec)",
+            PixelFormat::Nv12,
+        );
+        assert_eq!(
+            open_software(&clip.track).unwrap().name(),
+            "sw-hevc (libavcodec)"
+        );
+    }
+
+    #[test]
+    fn live_hevc_libavcodec_10bit() {
+        if !lavc(VideoCodec::Hevc, "libx265") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        let Some(clip) = make_clip(&x265_args(), "yuv420p10le", 1.0, &mut files) else {
+            skip("this ffmpeg's libx265 cannot encode 10-bit");
+            return;
+        };
+        check_clip(
+            &clip,
+            open_libavcodec,
+            "sw-hevc (libavcodec)",
+            PixelFormat::P010,
+        );
+    }
+
+    /// Raw Annex B packets with no configuration record (an MPEG-TS style
+    /// track): parameter sets arrive in-band.
+    #[test]
+    fn live_hevc_libavcodec_annexb_without_hvcc() {
+        if !lavc(VideoCodec::Hevc, "libx265") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        let mut clip = make_clip(&x265_args(), "yuv420p", 1.0, &mut files).expect("encode HEVC");
+        let cfg = bitstream::hevc::HvccConfig::parse(&clip.track.extra_data).unwrap();
+        let mut ps = Vec::new();
+        for nal in cfg.parameter_sets() {
+            ps.extend_from_slice(&[0, 0, 0, 1]);
+            ps.extend_from_slice(&nal);
+        }
+        for p in &mut clip.packets {
+            let nals = bitstream::split_avcc_nals(&p.data, cfg.nal_length_size).unwrap();
+            let mut annexb = if p.is_keyframe {
+                ps.clone()
+            } else {
+                Vec::new()
+            };
+            for nal in nals {
+                annexb.extend_from_slice(&[0, 0, 0, 1]);
+                annexb.extend_from_slice(nal);
+            }
+            p.data = annexb;
+        }
+        clip.track.extra_data.clear();
+        clip.track.nal_length_size = 0;
+        check_clip(
+            &clip,
+            open_libavcodec,
+            "sw-hevc (libavcodec)",
+            PixelFormat::Nv12,
+        );
+    }
+
+    #[test]
+    fn live_hevc_libavcodec_dolby_vision_5_is_tagged_ipt() {
+        if !lavc(VideoCodec::Hevc, "libx265") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        let mut clip = make_clip(&x265_args(), "yuv420p", 0.4, &mut files).expect("encode HEVC");
+        clip.track.dolby_vision_profile = Some(5);
+        let mut dec = open_libavcodec(&clip.track).expect("open");
+        let frames = decode_all(dec.as_mut(), &clip.packets);
+        assert!(!frames.is_empty());
+        assert!(frames
+            .iter()
+            .all(|f| f.color_space == ColorSpace::DolbyVisionIpt
+                && f.transfer == TransferFunction::Pq
+                && f.color_range == ColorRange::Full));
+    }
+
+    /// A seek: reset mid-stream, then decode from a later keyframe on.
+    #[test]
+    fn live_libavcodec_reset_and_resume_at_a_keyframe() {
+        if !lavc(VideoCodec::H264, "libx264") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        let clip = make_clip(&x264_args(), "yuv420p", 2.0, &mut files).expect("encode H.264");
+        let mut dec = open_libavcodec(&clip.track).unwrap();
+        let full = decode_all(dec.as_mut(), &clip.packets);
+        let key = clip
+            .packets
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, p)| p.is_keyframe)
+            .map(|(i, _)| i)
+            .expect("a second keyframe");
+        for p in &clip.packets[..key + 3] {
+            dec.decode(p).unwrap();
+        }
+        dec.reset().unwrap();
+        let resumed = decode_all(dec.as_mut(), &clip.packets[key..]);
+        let key_pts = clip.packets[key].pts_secs;
+        let expected: Vec<&VideoFrame> = full
+            .iter()
+            .filter(|f| f.pts_secs >= key_pts - 1e-6)
+            .collect();
+        assert_eq!(resumed.len(), expected.len(), "frames after the keyframe");
+        assert!(resumed.iter().zip(&expected).all(|(a, b)| a == *b));
+        assert!(resumed.windows(2).all(|w| w[1].pts_secs > w[0].pts_secs));
+    }
+
+    #[test]
+    fn live_vp9_libavcodec_10bit() {
+        if !lavc(VideoCodec::Vp9, "libvpx-vp9") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        let Some(clip) = make_clip(
+            &[
+                "-c:v",
+                "libvpx-vp9",
+                "-profile:v",
+                "2",
+                "-deadline",
+                "realtime",
+                "-cpu-used",
+                "8",
+                "-g",
+                "15",
+            ],
+            "yuv420p10le",
+            1.0,
+            &mut files,
+        ) else {
+            skip("this ffmpeg's libvpx cannot encode 10-bit VP9");
+            return;
+        };
+        check_clip(
+            &clip,
+            open_libavcodec,
+            "sw-vp9 (libavcodec)",
+            PixelFormat::P010,
+        );
+    }
+
+    #[test]
+    fn live_av1_libavcodec_8bit() {
+        if !lavc(VideoCodec::Av1, "libaom-av1") {
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        let clip = make_clip(
+            &[
+                "-c:v",
+                "libaom-av1",
+                "-cpu-used",
+                "8",
+                "-usage",
+                "realtime",
+                "-g",
+                "15",
+            ],
+            "yuv420p",
+            1.0,
+            &mut files,
+        )
+        .expect("encode AV1");
+        check_clip(
+            &clip,
+            open_libavcodec,
+            "sw-av1 (libavcodec)",
+            PixelFormat::Nv12,
+        );
+    }
+
+    /// Decode speed of a synthetic 4K HEVC clip through `open_software`
+    /// (`cargo test --release -- --ignored hevc_4k --nocapture`).
+    /// `VEYLO_BENCH_BITS=10` encodes 10-bit; `VEYLO_BENCH_SECS` the length.
+    #[test]
+    #[ignore]
+    fn live_hevc_4k_decode_fps() {
+        if !have_encoder("libx265") {
+            skip("no libx265");
+            return;
+        }
+        let ten = std::env::var("VEYLO_BENCH_BITS").as_deref() == Ok("10");
+        let secs: f32 = std::env::var("VEYLO_BENCH_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4.0);
+        let mut files = TempFiles(Vec::new());
+        let mkv = temp_path(&mut files, "mkv");
+        assert!(run(Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i"
+            ])
+            // Film-like grain keeps the bitrate realistic (testsrc2 alone
+            // is nearly free to decode).
+            .arg("testsrc2=size=3840x2160:rate=24,noise=alls=8:allf=t")
+            .args(["-t", &secs.to_string()])
+            .args(["-pix_fmt", if ten { "yuv420p10le" } else { "yuv420p" }])
+            .args([
+                "-c:v",
+                "libx265",
+                "-preset",
+                "ultrafast",
+                "-b:v",
+                "25M",
+                // No WPP: only frame threading can spread the work.
+                "-x265-params",
+                "log-level=error:keyint=48:bframes=3:wpp=0",
+            ])
+            .arg(&mkv)));
+        let want = if ten { "yuv420p10le" } else { "yuv420p" };
+        if encoded_pix_fmt(&mkv).as_deref() != Some(want) {
+            skip("this ffmpeg's libx265 cannot encode the requested depth");
+            return;
+        }
+        let (packets, track) = demux_video(&mkv);
+        let bytes: usize = packets.iter().map(|p| p.data.len()).sum();
+        eprintln!(
+            "clip: {} frames, {:.1} Mbit/s",
+            packets.len(),
+            bytes as f64 * 8.0 / secs as f64 / 1e6
+        );
+        let mut backends: Vec<(&str, Opener)> = vec![("open_software", open_software)];
+        if de265::available() {
+            backends.push(("libde265", open_de265));
+        }
+        for (label, open) in backends {
+            let mut dec = open(&track).expect("open");
+            let t = std::time::Instant::now();
+            let frames = decode_all(dec.as_mut(), &packets);
+            let dt = t.elapsed().as_secs_f64();
+            assert_eq!(frames.len(), packets.len());
+            assert_eq!((frames[0].width, frames[0].height), (3840, 2160));
+            eprintln!(
+                "4K HEVC {}-bit via {label} [{}]: {} frames in {dt:.2}s = {:.1} fps",
+                if ten { 10 } else { 8 },
+                dec.name(),
+                frames.len(),
+                frames.len() as f64 / dt
+            );
+        }
+    }
+}

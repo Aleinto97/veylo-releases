@@ -14,13 +14,20 @@
 #include "color-management-v1-client.h"
 #include <unistd.h>
 #endif
+#ifdef HAVE_WP_PRESENTATION
+#include "presentation-time-client-protocol.h"
+#endif
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstring>
+#include <ctime>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -29,10 +36,66 @@
 #include <thread>
 #include <vector>
 
+// The v2 telemetry structs are part of the ABI with libveylo_bridge.so.
+static_assert(sizeof(VeyloPresentSample) == 40, "VeyloPresentSample layout");
+static_assert(sizeof(VeyloPresentFeedback) == 40, "VeyloPresentFeedback layout");
+static_assert(sizeof(VeyloSurfaceInfo) == 32, "VeyloSurfaceInfo layout");
+static_assert(offsetof(VeyloRustRenderHooks, report_present) ==
+                  offsetof(VeyloRustRenderHooks, shutdown_gl) + sizeof(void*),
+              "v2 hooks follow the v1 table");
+
+gboolean veylo_rust_render_hooks_copy(int64_t hooks_ptr,
+                                      VeyloRustRenderHooks* out,
+                                      char** error_out) {
+  *out = VeyloRustRenderHooks{};
+  if (hooks_ptr == 0) {
+    if (error_out) *error_out = g_strdup("Invalid Rust render hooks");
+    return FALSE;
+  }
+  const auto* src = reinterpret_cast<const VeyloRustRenderHooks*>(hooks_ptr);
+  const uint32_t version = src->version;
+  if (version != 1 && version != 2) {
+    if (error_out) {
+      *error_out = g_strdup_printf("Unsupported Rust render hooks version %u", version);
+    }
+    return FALSE;
+  }
+  // A version 1 table ends at shutdown_gl: never read past it.
+  std::memcpy(out, src,
+              version >= 2 ? sizeof(VeyloRustRenderHooks)
+                           : offsetof(VeyloRustRenderHooks, report_present));
+  if (!out->set_wakeup || !out->init_gl || !out->render_gl || !out->shutdown_gl) {
+    *out = VeyloRustRenderHooks{};
+    if (error_out) *error_out = g_strdup("Incomplete Rust render hooks");
+    return FALSE;
+  }
+  return TRUE;
+}
+
 namespace {
+
+#ifdef HAVE_WP_PRESENTATION
+using PresentationHandle = wp_presentation*;
+#else
+using PresentationHandle = void*;  // Never set: no presentation feedback.
+#endif
+
+int64_t monotonic_ns() {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
+
+// What the video subsurface is described as to the compositor.
+enum PictureTransfer : int { kTransferSdr = 0, kTransferPq = 1, kTransferHlg = 2 };
+// SDR output gamut asked of the Rust player's subsurface.
+enum OutputGamut : int { kGamutBt709 = 0, kGamutAuto = 1, kGamutP3 = 2 };
 
 #ifdef VEYLO_WAYLAND_COLOR_MANAGEMENT
 constexpr uint32_t kReferenceWhite = 203;
+// The Rust player's HDR passthrough carries no mastering peak to the runner:
+// describe it with the common HDR10 grade unless the screen is brighter.
+constexpr uint32_t kRustHdrPeak = 1000;
 constexpr uint32_t kMaxPqNits = 10000;
 constexpr uint32_t kPqMin = 50;  // 0.005 nits in Wayland's units.
 
@@ -40,19 +103,55 @@ struct ScreenColor {
   bool known = false;
   bool hdr = false;
   uint32_t peak = 0;
+  // The screen's gamut (its target primaries when the compositor reports
+  // them, else the preferred description's) is clearly wider than BT.709.
+  bool wide_gamut = false;
 };
+
+// Area of the xy chromaticity triangle, coordinates * 1M as Wayland sends them.
+static double GamutArea(const std::array<int32_t, 6>& xy) {
+  const double rx = xy[0] / 1e6, ry = xy[1] / 1e6, gx = xy[2] / 1e6, gy = xy[3] / 1e6,
+               bx = xy[4] / 1e6, by = xy[5] / 1e6;
+  return std::fabs((gx - rx) * (by - ry) - (bx - rx) * (gy - ry)) / 2.0;
+}
+
+// BT.709 / sRGB primaries; a gamut counts as wide past 110% of this area.
+static bool IsWideGamut(const std::array<int32_t, 6>& xy) {
+  static const double kBt709Area =
+      GamutArea({640000, 330000, 300000, 600000, 150000, 60000});
+  return GamutArea(xy) > kBt709Area * 1.10;
+}
+
+static bool IsWideNamedPrimaries(uint32_t primaries) {
+  switch (primaries) {
+    case WP_COLOR_MANAGER_V1_PRIMARIES_GENERIC_FILM:
+    case WP_COLOR_MANAGER_V1_PRIMARIES_BT2020:
+    case WP_COLOR_MANAGER_V1_PRIMARIES_CIE1931_XYZ:
+    case WP_COLOR_MANAGER_V1_PRIMARIES_DCI_P3:
+    case WP_COLOR_MANAGER_V1_PRIMARIES_DISPLAY_P3:
+    case WP_COLOR_MANAGER_V1_PRIMARIES_ADOBE_RGB:
+      return true;
+    default:
+      return false;
+  }
+}
 
 using ImageDescription = std::shared_ptr<wp_image_description_v1>;
 
 struct PqDescription {
+  int transfer = kTransferPq;  // kTransferPq or kTransferHlg; peak 0 = no description.
   uint32_t peak = 0;
+  // SDR in Display P3 (sRGB/gamma 2.2 transfer) instead of HDR; peak stays 0.
+  bool p3 = false;
   uint32_t min = kPqMin;
   uint32_t cll = 0;
   uint32_t fall = 0;
   std::array<int32_t, 8> mastering_primaries{};
 
   bool operator==(const PqDescription& other) const {
-    return peak == other.peak && min == other.min && cll == other.cll &&
+    return transfer == other.transfer && peak == other.peak && p3 == other.p3 &&
+           min == other.min &&
+           cll == other.cll &&
            fall == other.fall && mastering_primaries == other.mastering_primaries;
   }
 };
@@ -118,6 +217,7 @@ class ColorManagement {
   wp_color_management_surface_v1* surface() const { return surface_; }
 
   uint64_t description_generation() const { return description_generation_; }
+  uint32_t rejected_descriptions() const { return rejected_descriptions_; }
   bool PqPending() const { return description_ && !description_ready_; }
   void DisablePq() { pq_disabled_ = true; }
 
@@ -132,15 +232,54 @@ class ColorManagement {
            perceptual_;
   }
 
+  bool CanDescribeHlg() const {
+    return !pq_disabled_ && HasFeature(WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC) &&
+           transfers_.count(WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG) &&
+           primaries_.count(WP_COLOR_MANAGER_V1_PRIMARIES_BT2020) &&
+           perceptual_;
+  }
+
+  // SDR in Display P3: a parametric description with P3 primaries and an
+  // sRGB-like transfer the compositor names.
+  bool CanDescribeDisplayP3() const {
+    return HasFeature(WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC) &&
+           primaries_.count(WP_COLOR_MANAGER_V1_PRIMARIES_DISPLAY_P3) &&
+           (transfers_.count(WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB) ||
+            transfers_.count(WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22)) &&
+           perceptual_;
+  }
+
+  // Called on the platform thread whenever NotifyChanged tells Dart.
+  void SetOnChanged(std::function<void()> on_changed) { on_changed_ = std::move(on_changed); }
+
   ImageDescription RequestPq(const PqDescription& params) {
     if (params == params_) return description_ready_ ? description_ : nullptr;
     params_ = params;
     ++description_generation_;
     description_.reset();
     description_ready_ = false;
+    if (params.p3) {
+      auto* creator = wp_color_manager_v1_create_parametric_creator(manager_);
+      wp_image_description_creator_params_v1_set_tf_named(
+          creator, transfers_.count(WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB)
+                       ? WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB
+                       : WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22);
+      wp_image_description_creator_params_v1_set_primaries_named(
+          creator, WP_COLOR_MANAGER_V1_PRIMARIES_DISPLAY_P3);
+      return Create(creator);
+    }
     if (!params.peak) return nullptr;
 
     auto* creator = wp_color_manager_v1_create_parametric_creator(manager_);
+    if (params.transfer == kTransferHlg) {
+      // HLG is scene-referred: the compositor's defaults fit it, and PQ's
+      // luminance and mastering metadata do not apply.
+      wp_image_description_creator_params_v1_set_tf_named(
+          creator, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG);
+      wp_image_description_creator_params_v1_set_primaries_named(
+          creator, WP_COLOR_MANAGER_V1_PRIMARIES_BT2020);
+      return Create(creator);
+    }
     wp_image_description_creator_params_v1_set_tf_named(
         creator, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ);
     wp_image_description_creator_params_v1_set_primaries_named(
@@ -166,14 +305,19 @@ class ColorManagement {
     const uint32_t fall = std::min(params.fall, cll ? cll : target_max);
     if (cll) wp_image_description_creator_params_v1_set_max_cll(creator, cll);
     if (fall) wp_image_description_creator_params_v1_set_max_fall(creator, fall);
+    return Create(creator);
+  }
 
+  // Sends the parametric description; it is usable once the compositor says ready.
+  ImageDescription Create(wp_image_description_creator_params_v1* creator) {
     description_ = ImageDescription(
         wp_image_description_creator_params_v1_create(creator), wp_image_description_v1_destroy);
     static const wp_image_description_v1_listener listener = {
         [](void* data, wp_image_description_v1*, uint32_t, const char*) {
           auto& self = *static_cast<ColorManagement*>(data);
           self.description_.reset();
-          g_message("veylo: compositor rejected the Wayland HDR image description");
+          ++self.rejected_descriptions_;
+          g_message("veylo: compositor rejected the Wayland image description");
           self.NotifyChanged();
         },
         [](void* data, wp_image_description_v1*, uint32_t) {
@@ -268,6 +412,9 @@ class ColorManagement {
     preferred_max_ = 0;
     preferred_target_max_ = 0;
     preferred_parametric_ = false;
+    preferred_primaries_named_ = 0;
+    preferred_primaries_ = {};
+    preferred_target_primaries_ = {};
     if (use_output) {
       preference_ = wp_color_management_output_v1_get_image_description(output_);
     } else if (HasFeature(WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC)) {
@@ -299,9 +446,14 @@ class ColorManagement {
           self.FinishPreference();
         },
         [](void*, wp_image_description_info_v1*, int32_t fd, uint32_t) { close(fd); },
-        [](void*, wp_image_description_info_v1*, int32_t, int32_t, int32_t, int32_t,
-           int32_t, int32_t, int32_t, int32_t) {},
-        [](void*, wp_image_description_info_v1*, uint32_t) {},
+        [](void* data, wp_image_description_info_v1*, int32_t r_x, int32_t r_y, int32_t g_x,
+           int32_t g_y, int32_t b_x, int32_t b_y, int32_t, int32_t) {
+          static_cast<ColorManagement*>(data)->preferred_primaries_ = {r_x, r_y, g_x,
+                                                                       g_y, b_x, b_y};
+        },
+        [](void* data, wp_image_description_info_v1*, uint32_t primaries) {
+          static_cast<ColorManagement*>(data)->preferred_primaries_named_ = primaries;
+        },
         [](void*, wp_image_description_info_v1*, uint32_t) {},
         [](void* data, wp_image_description_info_v1*, uint32_t tf) {
           static_cast<ColorManagement*>(data)->preferred_tf_ = tf;
@@ -313,8 +465,11 @@ class ColorManagement {
           self.preferred_reference_ = reference;
           self.preferred_parametric_ = true;
         },
-        [](void*, wp_image_description_info_v1*, int32_t, int32_t, int32_t, int32_t,
-           int32_t, int32_t, int32_t, int32_t) {},
+        [](void* data, wp_image_description_info_v1*, int32_t r_x, int32_t r_y, int32_t g_x,
+           int32_t g_y, int32_t b_x, int32_t b_y, int32_t, int32_t) {
+          static_cast<ColorManagement*>(data)->preferred_target_primaries_ = {
+              r_x, r_y, g_x, g_y, b_x, b_y};
+        },
         [](void* data, wp_image_description_info_v1*, uint32_t, uint32_t max) {
           static_cast<ColorManagement*>(data)->preferred_target_max_ = max;
         },
@@ -337,7 +492,17 @@ class ColorManagement {
     const bool bright_preference = !querying_output_ && preferred_target_max_ >= 400;
     const bool capable_output = querying_output_ && CanDescribePq() &&
                                 peak > std::max(kReferenceWhite, preferred_reference_);
-    screen_ = {preferred_parametric_, pq || bright_preference || capable_output, peak};
+    // The target primaries are the screen's own gamut; without them the
+    // preferred description's primaries (named, else as coordinates) stand in.
+    bool wide = false;
+    if (preferred_target_primaries_[0] || preferred_target_primaries_[2]) {
+      wide = IsWideGamut(preferred_target_primaries_);
+    } else if (preferred_primaries_named_) {
+      wide = IsWideNamedPrimaries(preferred_primaries_named_);
+    } else if (preferred_primaries_[0] || preferred_primaries_[2]) {
+      wide = IsWideGamut(preferred_primaries_);
+    }
+    screen_ = {preferred_parametric_, pq || bright_preference || capable_output, peak, wide};
     NotifyChanged();
   }
 
@@ -349,6 +514,7 @@ class ColorManagement {
   void NotifyChanged() const {
     fl_method_channel_invoke_method(channel_, "changed", nullptr, nullptr, nullptr,
                                     nullptr);
+    if (on_changed_) on_changed_();
   }
 
   wl_display* display_;
@@ -373,6 +539,7 @@ class ColorManagement {
   bool description_ready_ = false;
   bool pq_disabled_ = false;
   uint64_t description_generation_ = 0;
+  uint32_t rejected_descriptions_ = 0;
   PqDescription params_;
   ScreenColor screen_;
   uint32_t preferred_tf_ = 0;
@@ -381,6 +548,10 @@ class ColorManagement {
   uint32_t preferred_max_ = 0;
   uint32_t preferred_target_max_ = 0;
   bool preferred_parametric_ = false;
+  uint32_t preferred_primaries_named_ = 0;
+  std::array<int32_t, 6> preferred_primaries_{};
+  std::array<int32_t, 6> preferred_target_primaries_{};
+  std::function<void()> on_changed_;
 };
 #endif
 
@@ -390,7 +561,29 @@ struct WaylandGlobals {
 #ifdef VEYLO_WAYLAND_COLOR_MANAGEMENT
   bool color_manager = false;
 #endif
+#ifdef HAVE_WP_PRESENTATION
+  // Rust mode binds wp_presentation for presentation feedback.
+  bool want_presentation = false;
+  wp_presentation* presentation = nullptr;
+  bool clock_known = false;
+  uint32_t clock_id = 0;
+#endif
 };
+
+#ifdef HAVE_WP_PRESENTATION
+// Sent once, right after the bind; the user data is cleared after the
+// round trip that delivers it (it points at a WaylandGlobals on the stack).
+void presentation_clock_id_cb(void* data, wp_presentation*, uint32_t clock_id) {
+  auto* g = static_cast<WaylandGlobals*>(data);
+  if (!g) return;
+  g->clock_known = true;
+  g->clock_id = clock_id;
+}
+
+const wp_presentation_listener kPresentationListener = {
+    presentation_clock_id_cb,
+};
+#endif
 
 void registry_global_cb(void* data,
                         wl_registry* registry,
@@ -408,6 +601,15 @@ void registry_global_cb(void* data,
 #ifdef VEYLO_WAYLAND_COLOR_MANAGEMENT
   } else if (std::strcmp(interface, wp_color_manager_v1_interface.name) == 0) {
     g->color_manager = true;
+#endif
+#ifdef HAVE_WP_PRESENTATION
+  } else if (g->want_presentation && !g->presentation &&
+             std::strcmp(interface, wp_presentation_interface.name) == 0) {
+    g->presentation = static_cast<wp_presentation*>(
+        wl_registry_bind(registry, name, &wp_presentation_interface, 1));
+    if (g->presentation) {
+      wp_presentation_add_listener(g->presentation, &kPresentationListener, g);
+    }
 #endif
   }
 }
@@ -436,6 +638,7 @@ struct RenderShared {
   // options, then hands the matching description to the render thread.
   bool changing_color = false;
   uint32_t target_peak = 0;
+  int target_transfer = kTransferSdr;  // Rust mode: what next_description describes.
 #ifdef VEYLO_WAYLAND_COLOR_MANAGEMENT
   wp_color_management_surface_v1* color_surface = nullptr;
   ImageDescription next_description;
@@ -443,6 +646,8 @@ struct RenderShared {
   int depth = 8;            // Set before attach returns.
   std::atomic<int64_t> frames_presented{0};
   std::atomic<uint32_t> presented_peak{0};
+  std::atomic<int> presented_transfer{kTransferSdr};
+  std::atomic<int> fit_mode{0};  // Rust renderer: 0 = Fit, 1 = Fill, 2 = Stretch.
 };
 
 void mpv_update_cb(void* ctx) {
@@ -552,6 +757,294 @@ EglWindow create_egl_window(EGLDisplay display, wl_egl_window* window,
   return {};
 }
 
+// The Rust renderer imports dma-bufs and samples 16-bit planes, so it wants
+// OpenGL ES 3 (EGL_EXT_image_dma_buf_import, GL_EXT_texture_norm16 on Mesa).
+// Desktop OpenGL is the fallback. The surface is opaque RGB: 10-bit
+// (RGB10 or RGB10_A2) first when native HDR output may be used, so PQ/HLG
+// passthrough does not band, and 8-bit otherwise or when no 10-bit config works.
+EglWindow create_rust_egl_window(EGLDisplay display, wl_egl_window* window,
+                                 bool prefer_ten_bit) {
+  const EGLint gles_attrs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+  const EGLint gl_attrs[] = {
+      EGL_CONTEXT_MAJOR_VERSION, 3,
+      EGL_CONTEXT_MINOR_VERSION, 2,
+      EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
+      EGL_NONE,
+  };
+
+  for (int depth : {10, 8}) {
+    if (depth == 10 && !prefer_ten_bit) continue;
+    for (EGLenum api : {EGL_OPENGL_ES_API, EGL_OPENGL_API}) {
+      if (!eglBindAPI(api)) continue;
+      const bool desktop = api == EGL_OPENGL_API;
+      const EGLint attrs[] = {
+          EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+          EGL_RENDERABLE_TYPE, desktop ? EGL_OPENGL_BIT : EGL_OPENGL_ES3_BIT,
+          EGL_RED_SIZE, depth,
+          EGL_GREEN_SIZE, depth,
+          EGL_BLUE_SIZE, depth,
+          EGL_ALPHA_SIZE, 0,
+          EGL_NONE,
+      };
+      EGLint count = 0;
+      if (!eglChooseConfig(display, attrs, nullptr, 0, &count) || count < 1) continue;
+      std::vector<EGLConfig> configs(count);
+      if (!eglChooseConfig(display, attrs, configs.data(), count, &count)) continue;
+      configs.resize(count);
+
+      // Channel sizes are minima: prefer exact RGB at this depth, then (8-bit
+      // only) take any match. A 10-bit surface must be exactly RGB10(_A2).
+      for (bool exact : {true, false}) {
+        if (depth == 10 && !exact) continue;
+        for (EGLConfig config : configs) {
+          EGLint red = 0, green = 0, blue = 0, alpha = 0;
+          eglGetConfigAttrib(display, config, EGL_RED_SIZE, &red);
+          eglGetConfigAttrib(display, config, EGL_GREEN_SIZE, &green);
+          eglGetConfigAttrib(display, config, EGL_BLUE_SIZE, &blue);
+          eglGetConfigAttrib(display, config, EGL_ALPHA_SIZE, &alpha);
+          const bool matches = red == depth && green == depth && blue == depth &&
+                               (depth != 10 || alpha == 0 || alpha == 2);
+          if (matches != exact) continue;
+
+          EGLContext context = eglCreateContext(
+              display, config, EGL_NO_CONTEXT, desktop ? gl_attrs : gles_attrs);
+          if (context == EGL_NO_CONTEXT) continue;
+          EGLSurface surface = eglCreateWindowSurface(
+              display, config, reinterpret_cast<EGLNativeWindowType>(window), nullptr);
+          if (surface != EGL_NO_SURFACE && eglMakeCurrent(display, surface, surface, context)) {
+            return {context, surface, red};
+          }
+          if (surface != EGL_NO_SURFACE) eglDestroySurface(display, surface);
+          eglDestroyContext(display, context);
+        }
+      }
+    }
+  }
+  return {};
+}
+
+bool has_egl_extension(const char* extensions, const char* name) {
+  if (!extensions) return false;
+  const size_t len = std::strlen(name);
+  for (const char* p = extensions; (p = std::strstr(p, name)) != nullptr; p += len) {
+    const bool starts = p == extensions || p[-1] == ' ';
+    if (starts && (p[len] == ' ' || p[len] == '\0')) return true;
+  }
+  return false;
+}
+
+// The EGL display of the Rust video thread. eglGetDisplay(wl_display) hands
+// back the very EGLDisplay GDK and Flutter draw with, and EGL 1.4 displays are
+// not reference-counted: terminating it would pull it out from under them. So
+// with EGL_KHR_display_reference the thread opens its own reference-tracked
+// display (a separate EGLDisplay, as the attribute list differs) and
+// terminates it on shutdown; without that extension it shares the display and
+// leaves it initialised, releasing only this thread's EGL state.
+struct VideoEglDisplay {
+  EGLDisplay display = EGL_NO_DISPLAY;
+  bool owned = false;  // eglTerminate on close.
+};
+
+VideoEglDisplay open_video_egl_display(wl_display* wl_dpy) {
+#ifndef EGL_TRACK_REFERENCES_KHR
+#define EGL_TRACK_REFERENCES_KHR 0x3352
+#endif
+#ifndef EGL_PLATFORM_WAYLAND_KHR
+#define EGL_PLATFORM_WAYLAND_KHR 0x31D8
+#endif
+  const char* client = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+  if (has_egl_extension(client, "EGL_KHR_display_reference") &&
+      (has_egl_extension(client, "EGL_KHR_platform_wayland") ||
+       has_egl_extension(client, "EGL_EXT_platform_wayland"))) {
+    using GetPlatformDisplay = EGLDisplay (*)(EGLenum, void*, const EGLint*);
+    if (auto get = reinterpret_cast<GetPlatformDisplay>(
+            eglGetProcAddress("eglGetPlatformDisplayEXT"))) {
+      const EGLint attrs[] = {EGL_TRACK_REFERENCES_KHR, EGL_TRUE, EGL_NONE};
+      EGLDisplay display = get(EGL_PLATFORM_WAYLAND_KHR, wl_dpy, attrs);
+      if (display != EGL_NO_DISPLAY && eglInitialize(display, nullptr, nullptr)) {
+        return {display, true};
+      }
+    }
+  }
+  EGLDisplay display = eglGetDisplay(reinterpret_cast<EGLNativeDisplayType>(wl_dpy));
+  if (display == EGL_NO_DISPLAY || !eglInitialize(display, nullptr, nullptr)) return {};
+  return {display, false};
+}
+
+// Pairs open_video_egl_display, after this thread's surface and context are gone.
+void close_video_egl_display(const VideoEglDisplay& egl) {
+  if (egl.display == EGL_NO_DISPLAY) return;
+  eglMakeCurrent(egl.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+  if (egl.owned) eglTerminate(egl.display);
+  eglReleaseThread();
+}
+
+// Called by the Rust player from any thread when a new frame is ready.
+void rust_wakeup_cb(void* user_data) {
+  auto* shared = static_cast<RenderShared*>(user_data);
+  if (!shared) return;
+  {
+    std::lock_guard<std::mutex> lock(shared->mutex);
+    shared->frame = true;
+  }
+  shared->cv.notify_all();
+}
+
+// Sends a VeyloPresentSample for one render_gl call (v2 hooks only).
+void report_present(const VeyloRustRenderHooks& hooks,
+                    int32_t rc,
+                    uint64_t commit_seq,
+                    int64_t render_start_ns,
+                    int64_t render_end_ns,
+                    int64_t swap_end_ns) {
+  if (hooks.version < 2 || !hooks.report_present) return;
+  VeyloPresentSample sample{};
+  sample.size = sizeof(sample);
+  sample.rc = rc;
+  sample.commit_seq = commit_seq;
+  sample.render_start_ns = render_start_ns;
+  sample.render_end_ns = render_end_ns;
+  sample.swap_end_ns = swap_end_ns;
+  hooks.report_present(&sample);
+}
+
+#ifdef HAVE_WP_PRESENTATION
+// wp_presentation feedback for the Rust render thread, which owns it
+// entirely: requests go out through a wrapper on a private event queue, and
+// the events are dispatched (never blocking) on that thread, which hands them
+// to report_feedback. GDK's main loop reads the socket, so the events are
+// already queued when Dispatch runs. A fixed pool of slots holds the
+// feedback objects in flight; every one is destroyed by its presented or
+// discarded event, by recycling the oldest slot, or in the destructor.
+class PresentationFeedback {
+ public:
+  PresentationFeedback(wl_display* display,
+                       wp_presentation* presentation,
+                       const VeyloRustRenderHooks& hooks)
+      : display_(display), hooks_(hooks) {
+    if (!display || !presentation || hooks.version < 2 || !hooks.report_feedback) return;
+    queue_ = wl_display_create_queue(display);
+    if (!queue_) return;
+    wrapped_ = static_cast<wp_presentation*>(wl_proxy_create_wrapper(presentation));
+    if (!wrapped_) {
+      wl_event_queue_destroy(queue_);
+      queue_ = nullptr;
+      return;
+    }
+    wl_proxy_set_queue(reinterpret_cast<wl_proxy*>(wrapped_), queue_);
+  }
+
+  ~PresentationFeedback() {
+    for (Slot& slot : slots_) {
+      if (slot.feedback) wp_presentation_feedback_destroy(slot.feedback);
+      slot = Slot{};
+    }
+    if (wrapped_) wl_proxy_wrapper_destroy(wrapped_);
+    if (queue_) wl_event_queue_destroy(queue_);
+  }
+
+  PresentationFeedback(const PresentationFeedback&) = delete;
+  PresentationFeedback& operator=(const PresentationFeedback&) = delete;
+
+  bool enabled() const { return wrapped_ != nullptr; }
+  bool pending() const { return in_flight_ > 0; }
+
+  // Asks for feedback on the next commit of surface (call before the swap).
+  void Request(wl_surface* surface, uint64_t commit_seq) {
+    if (!enabled() || !surface) return;
+    Slot* slot = nullptr;
+    for (Slot& candidate : slots_) {
+      if (!candidate.feedback) {
+        slot = &candidate;
+        break;
+      }
+      if (!slot || candidate.commit_seq < slot->commit_seq) slot = &candidate;
+    }
+    if (slot->feedback) {
+      // Every slot waits on the compositor (a hidden window may never be
+      // presented): drop the oldest without a report.
+      wp_presentation_feedback_destroy(slot->feedback);
+      *slot = Slot{};
+      --in_flight_;
+    }
+    struct wp_presentation_feedback* feedback = wp_presentation_feedback(wrapped_, surface);
+    if (!feedback) return;
+    slot->owner = this;
+    slot->feedback = feedback;
+    slot->commit_seq = commit_seq;
+    ++in_flight_;
+    wp_presentation_feedback_add_listener(feedback, &kListener, slot);
+  }
+
+  // Runs the listeners of the events already queued; never blocks.
+  void Dispatch() {
+    if (queue_) wl_display_dispatch_queue_pending(display_, queue_);
+  }
+
+ private:
+  struct Slot {
+    PresentationFeedback* owner = nullptr;
+    struct wp_presentation_feedback* feedback = nullptr;
+    uint64_t commit_seq = 0;
+  };
+
+  void Finish(Slot* slot, int64_t presented_ns, uint32_t refresh_ns, uint32_t flags,
+              bool discarded) {
+    VeyloPresentFeedback report{};
+    report.size = sizeof(report);
+    report.commit_seq = slot->commit_seq;
+    report.presented_ns = presented_ns;
+    report.refresh_ns = refresh_ns;
+    report.flags = flags;
+    report.discarded = discarded ? 1 : 0;
+    wp_presentation_feedback_destroy(slot->feedback);
+    *slot = Slot{};
+    --in_flight_;
+    hooks_.report_feedback(&report);
+  }
+
+  static void OnSyncOutput(void*, struct wp_presentation_feedback*, wl_output*) {}
+
+  static void OnPresented(void* data,
+                          struct wp_presentation_feedback*,
+                          uint32_t tv_sec_hi,
+                          uint32_t tv_sec_lo,
+                          uint32_t tv_nsec,
+                          uint32_t refresh,
+                          uint32_t,
+                          uint32_t,
+                          uint32_t flags) {
+    auto* slot = static_cast<Slot*>(data);
+    if (!slot || !slot->owner) return;
+    const uint64_t secs = (static_cast<uint64_t>(tv_sec_hi) << 32) | tv_sec_lo;
+    const int64_t ns = static_cast<int64_t>(secs) * 1000000000LL + tv_nsec;
+    slot->owner->Finish(slot, ns, refresh, flags, false);
+  }
+
+  static void OnDiscarded(void* data, struct wp_presentation_feedback*) {
+    auto* slot = static_cast<Slot*>(data);
+    if (!slot || !slot->owner) return;
+    slot->owner->Finish(slot, 0, 0, 0, true);
+  }
+
+  static const wp_presentation_feedback_listener kListener;
+  static constexpr size_t kSlots = 32;
+
+  wl_display* display_ = nullptr;
+  VeyloRustRenderHooks hooks_{};
+  wl_event_queue* queue_ = nullptr;
+  wp_presentation* wrapped_ = nullptr;
+  std::array<Slot, kSlots> slots_{};
+  int in_flight_ = 0;
+};
+
+const wp_presentation_feedback_listener PresentationFeedback::kListener = {
+    PresentationFeedback::OnSyncOutput,
+    PresentationFeedback::OnPresented,
+    PresentationFeedback::OnDiscarded,
+};
+#endif
+
 }  // namespace
 
 struct _VeyloWaylandVideo {
@@ -578,6 +1071,29 @@ struct _VeyloWaylandVideo {
   gulong size_alloc_handler = 0;
   gulong scale_notify_handler = 0;
   bool attached = false;
+  // The Rust player renders through VeyloRustRenderHooks; mpv stays nullptr.
+  bool rust_mode = false;
+  // Rust mode: the picture's transfer as Dart last set it (setRustColor).
+  int rust_transfer = kTransferSdr;
+  // Rust mode: the SDR output gamut Dart asked for (setRustColor "gamut").
+  int rust_gamut = kGamutBt709;
+  // Rust mode: what the last refresh described (or has on its way).
+  bool rust_p3_active = false;
+  bool rust_wide_gamut = false;
+  bool rust_can_describe_p3 = false;
+  // Rust mode: the peak in nits the last refresh described (0 for SDR).
+  uint32_t rust_peak = 0;
+  // Rust mode: the hooks table (copied), for report_surface on this thread.
+  VeyloRustRenderHooks rust_hooks{};
+  // Rust mode: presentation feedback is requested for each commit.
+  bool presentation_feedback = false;
+  // Rust mode: the last VeyloSurfaceInfo sent, so unchanged ones are not resent.
+  bool surface_reported = false;
+  VeyloSurfaceInfo last_surface{};
+#ifdef HAVE_WP_PRESENTATION
+  wp_presentation* presentation = nullptr;  // Rust mode, CLOCK_MONOTONIC only.
+#endif
+  int fit_mode = 0;  // 0 = Fit, 1 = Fill, 2 = Stretch; kept across sessions.
   bool has_rect = false;
   int rect_x = 0;
   int rect_y = 0;
@@ -585,7 +1101,49 @@ struct _VeyloWaylandVideo {
   int rect_h = 1;
 };
 
+static bool same_surface_info(const VeyloSurfaceInfo& a, const VeyloSurfaceInfo& b) {
+  return a.depth == b.depth && a.transfer == b.transfer && a.peak_nits == b.peak_nits &&
+         a.path == b.path && a.color_management == b.color_management &&
+         a.presentation_feedback == b.presentation_feedback &&
+         a.hdr_active == b.hdr_active && a.p3_active == b.p3_active &&
+         a.wide_gamut == b.wide_gamut && a.can_pq == b.can_pq && a.can_hlg == b.can_hlg &&
+         a.can_p3 == b.can_p3 && a.rejected_descriptions == b.rejected_descriptions;
+}
+
+// Rust mode: tells the player how the subsurface is described now (transfer
+// as refresh_rust_color returned it), only when something changed.
+static void report_rust_surface(VeyloWaylandVideo* self, int transfer) {
+  if (!self || !self->rust_mode || !self->shared) return;
+  const VeyloRustRenderHooks& hooks = self->rust_hooks;
+  if (hooks.version < 2 || !hooks.report_surface) return;
+  VeyloSurfaceInfo info{};
+  info.size = sizeof(info);
+  info.depth = self->shared->depth;
+  info.transfer = transfer;
+  info.peak_nits = transfer != kTransferSdr ? self->rust_peak : 0;
+  info.path = 0;
+  info.presentation_feedback = self->presentation_feedback ? 1 : 0;
+  info.hdr_active = transfer != kTransferSdr ? 1 : 0;
+  info.p3_active = self->rust_p3_active ? 1 : 0;
+  info.wide_gamut = self->rust_wide_gamut ? 1 : 0;
+  info.can_p3 = self->rust_can_describe_p3 ? 1 : 0;
 #ifdef VEYLO_WAYLAND_COLOR_MANAGEMENT
+  if (const auto* color = self->color.get()) {
+    info.color_management = color->surface() ? 1 : 0;
+    info.can_pq = color->CanDescribePq() ? 1 : 0;
+    info.can_hlg = color->CanDescribeHlg() ? 1 : 0;
+    info.rejected_descriptions = color->rejected_descriptions();
+  }
+#endif
+  if (self->surface_reported && same_surface_info(info, self->last_surface)) return;
+  self->surface_reported = true;
+  self->last_surface = info;
+  hooks.report_surface(&info);
+}
+
+#ifdef VEYLO_WAYLAND_COLOR_MANAGEMENT
+static int refresh_rust_color(VeyloWaylandVideo* self);
+
 static void configure_color(VeyloWaylandVideo* self) {
   if (!self->window) return;
   GdkWindow* window = gtk_widget_get_window(GTK_WIDGET(self->window));
@@ -596,6 +1154,12 @@ static void configure_color(VeyloWaylandVideo* self) {
   if (!self->color) {
     auto* wl_display = gdk_wayland_display_get_wl_display(display);
     self->color = std::make_unique<ColorManagement>(wl_display, self->channel);
+    // The Rust player has no mpv property watch to wake Dart into a refresh:
+    // apply a description as soon as the compositor answers (ready, rejected,
+    // or a new screen preference).
+    self->color->SetOnChanged([self] {
+      if (self->attached && self->rust_mode && self->shared) refresh_rust_color(self);
+    });
   }
   GdkMonitor* monitor = gdk_display_get_monitor_at_window(display, window);
   wl_output* output = monitor ? gdk_wayland_monitor_get_wl_output(monitor) : nullptr;
@@ -768,22 +1332,153 @@ static void refresh_color(VeyloWaylandVideo* self) {
 }
 #endif
 
+#ifdef VEYLO_WAYLAND_COLOR_MANAGEMENT
+// Rust mode: describes the subsurface as the picture Dart reported (PQ or HLG
+// passthrough in BT.2020) when HDR output is on, the surface is 10-bit and the
+// compositor can show it; SDR otherwise. The description reaches the screen
+// with the next presented frame. Returns the transfer now in effect or on its
+// way (a description still waiting for the compositor counts: it is applied
+// from the ColorManagement change callback once ready).
+static int refresh_rust_color_impl(VeyloWaylandVideo* self) {
+  self->rust_p3_active = false;
+  self->rust_peak = 0;
+  auto* color = self->color.get();
+  if (!color || !color->surface() || !self->shared) {
+    self->rust_wide_gamut = false;
+    self->rust_can_describe_p3 = false;
+    return kTransferSdr;
+  }
+  auto& shared = *self->shared;
+  PqDescription desired;  // peak 0: no description, plain SDR.
+  const ScreenColor screen = color->screen();
+  self->rust_wide_gamut = screen.wide_gamut;
+  self->rust_can_describe_p3 = color->CanDescribeDisplayP3();
+  if (self->hdr_output && shared.depth == 10 && screen.hdr) {
+    const uint32_t peak = std::max(kReferenceWhite,
+                                   std::min(kMaxPqNits, std::max(screen.peak, kRustHdrPeak)));
+    if (self->rust_transfer == kTransferPq && color->CanDescribePq()) {
+      desired.transfer = kTransferPq;
+      desired.peak = peak;
+    } else if (self->rust_transfer == kTransferHlg && color->CanDescribeHlg()) {
+      desired.transfer = kTransferHlg;
+      desired.peak = peak;
+    }
+  }
+  // SDR output: Display P3 when asked for, or on "auto" for a wide-gamut
+  // screen, and the compositor can describe it; BT.709 (no description)
+  // otherwise.
+  if (!desired.peak && self->rust_can_describe_p3 &&
+      (self->rust_gamut == kGamutP3 ||
+       (self->rust_gamut == kGamutAuto && screen.wide_gamut))) {
+    desired.transfer = kTransferSdr;
+    desired.p3 = true;
+  }
+
+  auto description = color->RequestPq(desired);
+  if (!description && color->PqPending()) {
+    self->rust_p3_active = desired.p3;
+    self->rust_peak = desired.peak;
+    return desired.transfer;
+  }
+  self->rust_p3_active = description && desired.p3;
+  const uint32_t peak = description ? desired.peak : 0;
+  self->rust_peak = peak;
+  const int transfer = description ? desired.transfer : kTransferSdr;
+  const uint64_t generation = description ? color->description_generation() : 0;
+  if (generation == self->applied_description && peak == shared.target_peak &&
+      transfer == shared.target_transfer) {
+    return transfer;
+  }
+  {
+    std::lock_guard<std::mutex> lock(shared.presentation_mutex);
+    self->applied_description = description ? generation : 0;
+    shared.color_surface = color->surface();
+    shared.next_description = std::move(description);
+    shared.target_peak = peak;
+    shared.target_transfer = transfer;
+  }
+  {
+    std::lock_guard<std::mutex> lock(shared.mutex);
+    shared.redraw = true;
+    shared.frame = true;
+  }
+  shared.cv.notify_all();
+  return transfer;
+}
+
+// refresh_rust_color_impl, then the surface report for the player's diagnostics.
+static int refresh_rust_color(VeyloWaylandVideo* self) {
+  const int transfer = refresh_rust_color_impl(self);
+  report_rust_surface(self, transfer);
+  return transfer;
+}
+#endif
+
+static const char* transfer_name(int transfer) {
+  return transfer == kTransferHlg ? "hlg" : transfer == kTransferPq ? "pq" : "sdr";
+}
+
+FlValue* veylo_wayland_video_set_rust_color(VeyloWaylandVideo* self,
+                                            gboolean hdr,
+                                            const char* transfer,
+                                            const char* gamut) {
+  int active = kTransferSdr;
+  bool p3_active = false;
+  bool wide_gamut = false;
+  bool can_describe_p3 = false;
+  if (self) {
+    int wanted = kTransferSdr;
+    if (hdr && transfer && std::strcmp(transfer, "hlg") == 0) wanted = kTransferHlg;
+    else if (hdr && transfer && std::strcmp(transfer, "pq") == 0) wanted = kTransferPq;
+    self->rust_transfer = wanted;
+    // No gamut (older callers): BT.709, as before P3 output existed.
+    int wanted_gamut = kGamutBt709;
+    if (gamut && std::strcmp(gamut, "auto") == 0) wanted_gamut = kGamutAuto;
+    else if (gamut && std::strcmp(gamut, "p3") == 0) wanted_gamut = kGamutP3;
+    self->rust_gamut = wanted_gamut;
+#ifdef VEYLO_WAYLAND_COLOR_MANAGEMENT
+    if (self->attached && self->rust_mode && self->shared) {
+      configure_color(self);
+      active = refresh_rust_color(self);
+      p3_active = self->rust_p3_active;
+      wide_gamut = self->rust_wide_gamut;
+      can_describe_p3 = self->rust_can_describe_p3;
+    }
+#endif
+  }
+  FlValue* result = fl_value_new_map();
+  fl_value_set_string_take(result, "hdrActive", fl_value_new_bool(active != kTransferSdr));
+  fl_value_set_string_take(result, "transfer", fl_value_new_string(transfer_name(active)));
+  fl_value_set_string_take(result, "p3Active", fl_value_new_bool(p3_active));
+  fl_value_set_string_take(result, "wideGamut", fl_value_new_bool(wide_gamut));
+  fl_value_set_string_take(result, "canDescribeP3", fl_value_new_bool(can_describe_p3));
+  return result;
+}
+
 FlValue* veylo_wayland_video_refresh(VeyloWaylandVideo* self) {
   uint32_t peak = 0;
+  int transfer = kTransferSdr;
   int64_t frames = -1;
   const bool attached = self && self->attached;
   if (attached) {
 #ifdef VEYLO_WAYLAND_COLOR_MANAGEMENT
     configure_color(self);
-    refresh_color(self);
+    if (self->rust_mode) refresh_rust_color(self);
+    else refresh_color(self);
 #endif
     frames = self->shared->frames_presented.load();
     peak = self->shared->presented_peak.load();
+    // The mpv path only ever describes PQ.
+    transfer = peak ? (self->rust_mode ? self->shared->presented_transfer.load() : kTransferPq)
+                    : kTransferSdr;
   }
   FlValue* result = fl_value_new_map();
   fl_value_set_string_take(result, "hdr", fl_value_new_bool(peak != 0));
-  fl_value_set_string_take(result, "transfer",
-                           fl_value_new_string(peak ? "pq" : attached ? "bt.1886" : ""));
+  fl_value_set_string_take(
+      result, "transfer",
+      fl_value_new_string(transfer != kTransferSdr ? transfer_name(transfer)
+                          : attached               ? "bt.1886"
+                                                   : ""));
   fl_value_set_string_take(result, "peakNits", fl_value_new_int(peak));
   fl_value_set_string_take(result, "framesPresented", fl_value_new_int(frames));
   return result;
@@ -1150,11 +1845,345 @@ gboolean veylo_wayland_video_attach(VeyloWaylandVideo* self,
   return TRUE;
 }
 
+void veylo_wayland_video_set_fit(VeyloWaylandVideo* self, int fit_mode) {
+  if (!self) return;
+  self->fit_mode = std::max(0, std::min(2, fit_mode));
+  if (!self->shared) return;
+  {
+    std::lock_guard<std::mutex> lock(self->shared->mutex);
+    self->shared->fit_mode.store(self->fit_mode);
+    self->shared->frame = true;  // Redraw the current frame with the new fit.
+  }
+  self->shared->cv.notify_all();
+}
+
+gboolean veylo_wayland_video_attach_rust(VeyloWaylandVideo* self,
+                                         int64_t hooks_ptr,
+                                         gboolean hdr_output,
+                                         char** error_out) {
+  if (!self) {
+    if (error_out) *error_out = g_strdup("Invalid Rust render hooks");
+    return FALSE;
+  }
+  // Copy the table: the render thread must not depend on the caller's memory.
+  VeyloRustRenderHooks hooks{};
+  if (!veylo_rust_render_hooks_copy(hooks_ptr, &hooks, error_out)) return FALSE;
+  if (self->attached || self->shared) veylo_wayland_video_detach(self);
+
+  GdkDisplay* gdk_dpy = gtk_widget_get_display(GTK_WIDGET(self->window));
+  if (!gdk_dpy || !GDK_IS_WAYLAND_DISPLAY(gdk_dpy)) {
+    if (error_out) *error_out = g_strdup("Not a Wayland display");
+    return FALSE;
+  }
+  GdkWindow* gdk_win = gtk_widget_get_window(GTK_WIDGET(self->window));
+  if (!gdk_win || !GDK_IS_WAYLAND_WINDOW(gdk_win)) {
+    if (error_out) *error_out = g_strdup("Window has no Wayland surface");
+    return FALSE;
+  }
+
+  wl_display* wl_dpy = gdk_wayland_display_get_wl_display(gdk_dpy);
+  wl_surface* parent = gdk_wayland_window_get_wl_surface(gdk_win);
+  if (!wl_dpy || !parent) {
+    if (error_out) *error_out = g_strdup("Missing Wayland display or surface");
+    return FALSE;
+  }
+
+  wl_event_queue* queue = wl_display_create_queue(wl_dpy);
+  if (!queue) {
+    if (error_out) *error_out = g_strdup("Failed to create Wayland event queue");
+    return FALSE;
+  }
+
+  auto* dpy_wrapper =
+      static_cast<wl_display*>(wl_proxy_create_wrapper(wl_dpy));
+  wl_proxy_set_queue(reinterpret_cast<wl_proxy*>(dpy_wrapper), queue);
+
+  WaylandGlobals globals;
+#ifdef HAVE_WP_PRESENTATION
+  globals.want_presentation = hooks.version >= 2 && hooks.report_feedback != nullptr;
+#endif
+  wl_registry* registry = wl_display_get_registry(dpy_wrapper);
+  wl_registry_add_listener(registry, &kRegistryListener, &globals);
+  wl_display_roundtrip_queue(wl_dpy, queue);
+#ifdef HAVE_WP_PRESENTATION
+  if (globals.presentation) {
+    // The bind went out during the first round trip; this one brings clock_id.
+    wl_display_roundtrip_queue(wl_dpy, queue);
+    wl_proxy_set_user_data(reinterpret_cast<wl_proxy*>(globals.presentation), nullptr);
+    // Feedback timestamps are compared with CLOCK_MONOTONIC render times.
+    if (!globals.clock_known || globals.clock_id != CLOCK_MONOTONIC) {
+      wp_presentation_destroy(globals.presentation);
+      globals.presentation = nullptr;
+    }
+  }
+#endif
+  wl_registry_destroy(registry);
+  wl_proxy_wrapper_destroy(dpy_wrapper);
+
+  if (!globals.compositor || !globals.subcompositor) {
+#ifdef HAVE_WP_PRESENTATION
+    if (globals.presentation) wp_presentation_destroy(globals.presentation);
+#endif
+    if (globals.compositor) wl_compositor_destroy(globals.compositor);
+    if (globals.subcompositor) wl_subcompositor_destroy(globals.subcompositor);
+    wl_event_queue_destroy(queue);
+    if (error_out) *error_out = g_strdup("Missing wl_compositor/subcompositor");
+    return FALSE;
+  }
+
+  wl_surface* surface = wl_compositor_create_surface(globals.compositor);
+  wl_region* empty_input = wl_compositor_create_region(globals.compositor);
+  wl_surface_set_input_region(surface, empty_input);
+  wl_region_destroy(empty_input);
+
+  wl_subsurface* sub = wl_subcompositor_get_subsurface(
+      globals.subcompositor, surface, parent);
+  // Same stacking as the mpv path: directly above the GTK toplevel (which
+  // paints the FlView background), strictly below Flutter's transparent
+  // FlViewRendererSubsurface.
+  wl_subsurface_place_above(sub, parent);
+  wl_subsurface_set_desync(sub);
+
+  int x = 0, y = 0, w = 1, h = 1, scale = 1;
+  compute_target_geometry(self, &x, &y, &w, &h, &scale);
+  wl_surface_set_buffer_scale(surface, scale);
+  wl_subsurface_set_position(sub, x, y);
+  set_opaque_region(globals.compositor, surface, w, h);
+
+  int phys_w = w * scale;
+  int phys_h = h * scale;
+  wl_egl_window* egl_win = wl_egl_window_create(surface, phys_w, phys_h);
+  if (!egl_win) {
+#ifdef HAVE_WP_PRESENTATION
+    if (globals.presentation) wp_presentation_destroy(globals.presentation);
+#endif
+    wl_subsurface_destroy(sub);
+    wl_surface_destroy(surface);
+    wl_subcompositor_destroy(globals.subcompositor);
+    wl_compositor_destroy(globals.compositor);
+    wl_event_queue_destroy(queue);
+    if (error_out) *error_out = g_strdup("wl_egl_window_create failed");
+    return FALSE;
+  }
+
+  bool prefer_ten_bit = false;
+#ifdef VEYLO_WAYLAND_COLOR_MANAGEMENT
+  // As in the mpv path: 10-bit only when HDR output is on and the compositor
+  // may describe HDR (discovery can still be pending; setRustColor waits for
+  // its answer before describing anything).
+  configure_color(self);
+  prefer_ten_bit = hdr_output && globals.color_manager && self->color &&
+                   self->color->MayDescribePq();
+#endif
+
+  auto shared = std::make_shared<RenderShared>();
+  shared->width = phys_w;
+  shared->height = phys_h;
+  shared->frame = true;
+  shared->quit = false;
+  shared->fit_mode.store(self->fit_mode);
+
+  std::promise<std::string> init_promise;
+  auto init_future = init_promise.get_future();
+
+  self->wl_dpy = wl_dpy;
+  self->queue = queue;
+  self->compositor = globals.compositor;
+  self->subcompositor = globals.subcompositor;
+  self->surface = surface;
+  self->subsurface = sub;
+  self->egl_window = egl_win;
+  self->shared = shared;
+  self->rust_mode = true;
+  self->rust_transfer = kTransferSdr;  // Dart describes each session's picture.
+  self->rust_hooks = hooks;
+  self->rust_p3_active = false;
+  self->rust_peak = 0;
+  self->surface_reported = false;
+  PresentationHandle presentation = nullptr;
+#ifdef HAVE_WP_PRESENTATION
+  presentation = globals.presentation;
+  self->presentation = presentation;
+#endif
+  self->presentation_feedback = presentation != nullptr;
+
+  self->render_thread = std::thread([wl_dpy, egl_win, surface, presentation, hooks, shared,
+                                     prefer_ten_bit,
+                                     init_promise = std::move(init_promise)]() mutable {
+    pthread_setname_np(pthread_self(), "veylo-rust-vid");
+
+    const VideoEglDisplay video_egl = open_video_egl_display(wl_dpy);
+    const EGLDisplay egl_dpy = video_egl.display;
+    if (egl_dpy == EGL_NO_DISPLAY) {
+      init_promise.set_value("eglInitialize failed");
+      return;
+    }
+
+    const EglWindow egl = create_rust_egl_window(egl_dpy, egl_win, prefer_ten_bit);
+    const EGLContext ctx = egl.context;
+    const EGLSurface egl_surf = egl.surface;
+    if (ctx == EGL_NO_CONTEXT) {
+      close_video_egl_display(video_egl);
+      init_promise.set_value("Could not create an EGL video surface");
+      return;
+    }
+    shared->depth = egl.depth;
+
+    // The Rust player paces frames itself; never block on the swap interval.
+    eglSwapInterval(egl_dpy, 0);
+
+    const int32_t init_rc = hooks.init_gl(static_cast<void*>(egl_dpy));
+    if (init_rc < 0) {
+      eglMakeCurrent(egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+      eglDestroySurface(egl_dpy, egl_surf);
+      eglDestroyContext(egl_dpy, ctx);
+      close_video_egl_display(video_egl);
+      init_promise.set_value("Rust init_gl failed: " + std::to_string(init_rc));
+      return;
+    }
+
+    hooks.set_wakeup(rust_wakeup_cb, shared.get());
+    g_print("veylo: Wayland subsurface Rust video active (%dx%d, %d-bit)\n",
+            shared->width, shared->height, shared->depth);
+    init_promise.set_value("");
+
+#ifdef HAVE_WP_PRESENTATION
+    PresentationFeedback feedback(wl_dpy, presentation, hooks);
+    // Feedback still owed by the compositor is collected this often while no
+    // new picture wakes the thread (paused, or the last frames of a session).
+    constexpr auto kFeedbackPoll = std::chrono::milliseconds(50);
+#else
+    (void)surface;
+    (void)presentation;
+#endif
+    uint64_t commit_seq = 1;
+    int cur_w = 0;
+    int cur_h = 0;
+    while (true) {
+      int w = 1, h = 1;
+      bool quit = false;
+      bool woken = false;
+      {
+        std::unique_lock<std::mutex> lock(shared->mutex);
+        const auto ready = [&] { return shared->frame || shared->quit; };
+#ifdef HAVE_WP_PRESENTATION
+        if (feedback.pending()) shared->cv.wait_for(lock, kFeedbackPoll, ready);
+        else shared->cv.wait(lock, ready);
+#else
+        shared->cv.wait(lock, ready);
+#endif
+        woken = shared->frame;
+        shared->frame = false;
+        w = shared->width;
+        h = shared->height;
+        quit = shared->quit;
+        if (woken) shared->redraw = false;
+      }
+      if (quit) break;
+#ifdef HAVE_WP_PRESENTATION
+      feedback.Dispatch();
+#endif
+      if (!woken) continue;
+
+      if (w != cur_w || h != cur_h) {
+        cur_w = w;
+        cur_h = h;
+        wl_egl_window_resize(egl_win, w, h, 0, 0);
+      }
+
+      // 1: a new picture, 0: cleared (black), -2: nothing new, keep what is
+      // on screen (no swap), -1: error (no swap).
+      const int64_t render_start = monotonic_ns();
+      const int32_t rc = hooks.render_gl(w, h, shared->fit_mode.load());
+      const int64_t render_end = monotonic_ns();
+      if (rc < 0) {
+        if (rc != -2) report_present(hooks, rc, 0, render_start, render_end, render_end);
+        continue;
+      }
+      bool swapped = false;
+      {
+        std::lock_guard<std::mutex> lock(shared->presentation_mutex);
+#ifdef VEYLO_WAYLAND_COLOR_MANAGEMENT
+        if (shared->color_surface) {
+          // Committed by eglSwapBuffers with this picture, the first one drawn
+          // after the description changed.
+          if (shared->next_description) {
+            wp_color_management_surface_v1_set_image_description(
+                shared->color_surface, shared->next_description.get(),
+                WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
+          } else {
+            wp_color_management_surface_v1_unset_image_description(shared->color_surface);
+          }
+        }
+#endif
+#ifdef HAVE_WP_PRESENTATION
+        // Goes out with the commit eglSwapBuffers makes.
+        feedback.Request(surface, commit_seq);
+#endif
+        swapped = eglSwapBuffers(egl_dpy, egl_surf);
+        if (swapped) {
+#ifdef VEYLO_WAYLAND_COLOR_MANAGEMENT
+          shared->color_surface = nullptr;
+          shared->next_description.reset();
+#endif
+          if (rc > 0) ++shared->frames_presented;
+          shared->presented_peak.store(shared->target_peak);
+          shared->presented_transfer.store(shared->target_transfer);
+        }
+      }
+      const int64_t swap_end = monotonic_ns();
+      if (swapped) {
+        report_present(hooks, rc, commit_seq, render_start, render_end, swap_end);
+        ++commit_seq;
+      } else {
+        report_present(hooks, -1, 0, render_start, render_end, swap_end);
+      }
+#ifdef HAVE_WP_PRESENTATION
+      feedback.Dispatch();
+#endif
+    }
+
+    // Stop wakeups before the GL side goes; shut it down while the context
+    // is still current.
+    hooks.set_wakeup(nullptr, nullptr);
+    hooks.shutdown_gl();
+    eglMakeCurrent(egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    eglDestroySurface(egl_dpy, egl_surf);
+    eglDestroyContext(egl_dpy, ctx);
+    close_video_egl_display(video_egl);
+  });
+
+  std::string err = init_future.get();
+  if (!err.empty()) {
+    veylo_wayland_video_detach(self);
+    if (error_out) *error_out = g_strdup(err.c_str());
+    return FALSE;
+  }
+
+  self->attached = true;
+  // Native HDR follows setRustColor (PQ/HLG passthrough) when this is on.
+  self->hdr_output = hdr_output;
+#ifdef VEYLO_WAYLAND_COLOR_MANAGEMENT
+  configure_color(self);
+#endif
+  // SDR until Dart describes the session's picture (setRustColor).
+  report_rust_surface(self, kTransferSdr);
+  self->size_alloc_handler = g_signal_connect(
+      self->view, "size-allocate", G_CALLBACK(on_size_allocate), self);
+  self->scale_notify_handler = g_signal_connect(
+      self->view, "notify::scale-factor", G_CALLBACK(on_scale_notify), self);
+  wl_display_flush(wl_dpy);
+  gtk_widget_queue_draw(GTK_WIDGET(self->window));
+  return TRUE;
+}
+
 void veylo_wayland_video_detach(VeyloWaylandVideo* self) {
   if (!self) return;
   self->has_rect = false;
   const bool was_attached = self->attached;
   self->attached = false;
+  // In Rust mode mpv is nullptr; the render thread shuts the Rust GL side down.
+  self->rust_mode = false;
   if (self->mpv) {
     mpv_set_property_string(self->mpv, "vo", "null");
     set_mpv_target(self->mpv, 0);
@@ -1180,6 +2209,15 @@ void veylo_wayland_video_detach(VeyloWaylandVideo* self) {
     self->render_thread.join();
   }
   self->shared.reset();
+  self->rust_hooks = VeyloRustRenderHooks{};
+  self->presentation_feedback = false;
+  self->surface_reported = false;
+#ifdef HAVE_WP_PRESENTATION
+  if (self->presentation) {
+    wp_presentation_destroy(self->presentation);
+    self->presentation = nullptr;
+  }
+#endif
 
 #ifdef VEYLO_WAYLAND_COLOR_MANAGEMENT
   self->color.reset();

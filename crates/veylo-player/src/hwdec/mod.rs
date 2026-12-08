@@ -1,0 +1,305 @@
+//! Hardware video decoding, one backend per OS behind [`create_video_decoder`]
+//! and [`probe`]:
+//!
+//! * Linux: VA-API through a DRM render node, with libva loaded at run time
+//!   (no build-time C dependency). H.264, HEVC (Main / Main10), VP9
+//!   (profiles 0 / 2) and AV1 (Main, 8 / 10-bit) decode to NV12 / P010,
+//!   either copied to system memory or exported as zero-copy DMA-BUFs
+//!   ([`crate::VideoDecoder::decode_dmabuf`]).
+//! * macOS: VideoToolbox ([`videotoolbox`]).
+//! * Windows: Media Foundation / D3D11 ([`mf`]).
+//! * Android: MediaCodec ([`mediacodec`]).
+
+#[cfg(target_os = "linux")]
+mod dmabuf;
+#[cfg(target_os = "linux")]
+mod ffi;
+#[cfg(target_os = "linux")]
+mod vaapi;
+#[cfg(target_os = "linux")]
+mod vaapi_av1;
+#[cfg(target_os = "linux")]
+mod vaapi_hevc;
+#[cfg(target_os = "linux")]
+mod vaapi_vp9;
+#[cfg(target_os = "linux")]
+mod zerocopy;
+
+#[cfg(target_os = "android")]
+pub mod mediacodec;
+#[cfg(windows)]
+pub mod mf;
+#[cfg(target_os = "macos")]
+pub mod videotoolbox;
+
+#[cfg(target_os = "linux")]
+pub use vaapi::VaapiH264Decoder;
+#[cfg(target_os = "linux")]
+pub use vaapi_av1::VaapiAv1Decoder;
+#[cfg(target_os = "linux")]
+pub use vaapi_hevc::VaapiHevcDecoder;
+#[cfg(target_os = "linux")]
+pub use vaapi_vp9::VaapiVp9Decoder;
+
+#[cfg(target_os = "linux")]
+use crate::{DmaBufExport, PixelFormat};
+use crate::{PlayerError, Result, VideoCodec, VideoDecoder, VideoTrackInfo};
+
+const fn drm_fourcc(c: &[u8; 4]) -> u32 {
+    (c[0] as u32) | (c[1] as u32) << 8 | (c[2] as u32) << 16 | (c[3] as u32) << 24
+}
+
+// DRM fourccs (drm_fourcc.h). Plain numbers, defined on every OS so the
+// renderer and diagnostics need no per-OS branches.
+pub const DRM_FORMAT_NV12: u32 = drm_fourcc(b"NV12");
+pub const DRM_FORMAT_P010: u32 = drm_fourcc(b"P010");
+pub const DRM_FORMAT_R8: u32 = drm_fourcc(b"R8  ");
+pub const DRM_FORMAT_GR88: u32 = drm_fourcc(b"GR88");
+pub const DRM_FORMAT_R16: u32 = drm_fourcc(b"R16 ");
+pub const DRM_FORMAT_GR1616: u32 = drm_fourcc(b"GR32");
+
+/// What the hardware decoder on this machine offers, whatever the backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HwProbe {
+    /// `"vaapi"`, `"videotoolbox"`, `"mediafoundation"` or `"mediacodec"`.
+    pub backend: &'static str,
+    /// Device the backend decodes on (render node, adapter, codec name).
+    pub device: String,
+    /// Driver / vendor description.
+    pub vendor: String,
+    /// Backend-specific profile names (e.g. `VAProfileHEVCMain10`).
+    pub profiles: Vec<String>,
+    /// Codecs with a hardware decoder: a subset of `"h264"`, `"hevc"`,
+    /// `"vp9"`, `"av1"`.
+    pub codecs: Vec<&'static str>,
+    /// Decoded pictures can reach the renderer without a CPU copy.
+    pub zero_copy: bool,
+}
+
+/// Probe this OS's hardware decoder (VA-API, VideoToolbox, Media
+/// Foundation or MediaCodec).
+pub fn probe() -> Result<HwProbe> {
+    #[cfg(target_os = "linux")]
+    {
+        let info = probe_vaapi()?;
+        Ok(HwProbe {
+            backend: "vaapi",
+            codecs: vaapi_codecs(&info.profiles),
+            device: info.device_path,
+            vendor: format!(
+                "{} (VA-API {}.{})",
+                info.vendor, info.major_version, info.minor_version
+            ),
+            profiles: info.profiles,
+            zero_copy: dmabuf::probe(PixelFormat::Nv12, 64, 64).is_ok(),
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        videotoolbox::probe()
+    }
+    #[cfg(windows)]
+    {
+        mf::probe()
+    }
+    #[cfg(target_os = "android")]
+    {
+        mediacodec::probe()
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        windows,
+        target_os = "android"
+    )))]
+    {
+        Err(PlayerError::HwDec(
+            "no hardware decoder backend on this OS".into(),
+        ))
+    }
+}
+
+/// Codecs a VA-API profile list can decode.
+#[cfg(target_os = "linux")]
+fn vaapi_codecs(profiles: &[String]) -> Vec<&'static str> {
+    [
+        ("h264", "VAProfileH264"),
+        ("hevc", "VAProfileHEVC"),
+        ("vp9", "VAProfileVP9"),
+        ("av1", "VAProfileAV1"),
+    ]
+    .into_iter()
+    .filter(|(_, prefix)| profiles.iter().any(|p| p.starts_with(prefix)))
+    .map(|(codec, _)| codec)
+    .collect()
+}
+
+/// Reject Dolby Vision Profile 5 on anything but HEVC. Profile 5 is an
+/// HEVC-only profile whose base layer codes IPT-PQ-c2 (no backward-
+/// compatible layer); the HEVC decoders decode it and tag the frames
+/// [`crate::ColorSpace::DolbyVisionIpt`] so the renderer reshapes IPT-PQ-c2
+/// to BT.2020. Profiles 7 and 8 carry an HDR10 / SDR / HLG compatible base
+/// layer and decode normally with every codec.
+pub fn check_dolby_vision(track: &VideoTrackInfo) -> Result<()> {
+    if track.dolby_vision_profile == Some(5) && track.codec != VideoCodec::Hevc {
+        return Err(PlayerError::UnsupportedCodec(format!(
+            "Dolby Vision Profile 5 on {:?} is not supported",
+            track.codec
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+/// What the VA-API driver on this machine offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaapiProbeInfo {
+    pub device_path: String,
+    pub vendor: String,
+    pub major_version: i32,
+    pub minor_version: i32,
+    /// Supported `VAProfile` names, e.g. `VAProfileH264High`.
+    pub profiles: Vec<String>,
+}
+
+#[cfg(target_os = "linux")]
+/// Open the first usable render node and report the driver's capabilities.
+pub fn probe_vaapi() -> Result<VaapiProbeInfo> {
+    vaapi::probe()
+}
+
+#[cfg(target_os = "linux")]
+/// Check zero-copy support: create a bare 1280x720 NV12 surface on the
+/// render node and export it with `vaExportSurfaceHandle` (DRM PRIME 2,
+/// read-only, separate layers, falling back to composed layers). The
+/// returned [`DmaBufExport`] owns the exported dma-buf fd.
+pub fn probe_vaapi_dmabuf() -> Result<DmaBufExport> {
+    probe_vaapi_dmabuf_with(PixelFormat::Nv12, 1280, 720)
+}
+
+#[cfg(target_os = "linux")]
+/// Like [`probe_vaapi_dmabuf`] for an NV12 or P010 surface of the given size.
+pub fn probe_vaapi_dmabuf_with(
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+) -> Result<DmaBufExport> {
+    dmabuf::probe(format, width, height)
+}
+
+/// Create a hardware decoder for `track` on this OS's backend.
+///
+/// Dolby Vision Profile 5 (HEVC, no backward-compatible base layer)
+/// decodes its 10-bit base layer and tags every picture
+/// [`crate::ColorSpace::DolbyVisionIpt`] / PQ / full range, for the
+/// renderer's IPT-PQ-c2 → BT.2020 path; profiles 7 and 8 decode their
+/// HDR10 / SDR / HLG base layer normally. Profile 5 on any other codec is
+/// refused with [`PlayerError::UnsupportedCodec`] before any backend work.
+pub fn create_video_decoder(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
+    check_dolby_vision(track)?;
+    #[cfg(target_os = "linux")]
+    {
+        match track.codec {
+            VideoCodec::H264 => Ok(Box::new(VaapiH264Decoder::new(track)?)),
+            VideoCodec::Hevc => Ok(Box::new(VaapiHevcDecoder::new(track)?)),
+            VideoCodec::Vp9 => Ok(Box::new(VaapiVp9Decoder::new(track)?)),
+            VideoCodec::Av1 => Ok(Box::new(VaapiAv1Decoder::new(track)?)),
+            ref other => Err(PlayerError::UnsupportedCodec(format!(
+                "no hardware decoder for {other:?}"
+            ))),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        videotoolbox::create_video_decoder(track)
+    }
+    #[cfg(windows)]
+    {
+        mf::create_video_decoder(track)
+    }
+    #[cfg(target_os = "android")]
+    {
+        mediacodec::create_video_decoder(track)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        windows,
+        target_os = "android"
+    )))]
+    {
+        Err(PlayerError::UnsupportedCodec(format!(
+            "no hardware decoder for {:?} on this OS",
+            track.codec
+        )))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+
+    fn track(codec: VideoCodec, dv: Option<u8>) -> VideoTrackInfo {
+        VideoTrackInfo {
+            track_id: 1,
+            codec,
+            width: 1920,
+            height: 1080,
+            fps: 24.0,
+            timescale: 1000,
+            duration_secs: 1.0,
+            extra_data: Vec::new(),
+            nal_length_size: 4,
+            color_space: None,
+            color_range: None,
+            transfer: None,
+            hdr_metadata: Default::default(),
+            sar: (1, 1),
+            rotation_deg: 0,
+            dolby_vision_profile: dv,
+        }
+    }
+
+    #[test]
+    fn dolby_vision_profile_5_is_hevc_only() {
+        assert!(check_dolby_vision(&track(VideoCodec::Hevc, Some(5))).is_ok());
+        for codec in [VideoCodec::H264, VideoCodec::Av1, VideoCodec::Vp9] {
+            match check_dolby_vision(&track(codec.clone(), Some(5))) {
+                Err(PlayerError::UnsupportedCodec(msg)) => {
+                    assert!(msg.contains("Dolby Vision Profile 5"), "{msg}")
+                }
+                other => panic!("{codec:?}: {other:?}"),
+            }
+            assert!(check_dolby_vision(&track(codec.clone(), Some(8))).is_ok());
+            assert!(check_dolby_vision(&track(codec, None)).is_ok());
+        }
+    }
+
+    #[test]
+    fn drm_fourccs_match_drm_fourcc_h() {
+        assert_eq!(DRM_FORMAT_NV12, 0x3231_564e);
+        assert_eq!(DRM_FORMAT_P010, 0x3031_3050);
+        assert_eq!(DRM_FORMAT_R8, 0x2020_3852);
+        assert_eq!(DRM_FORMAT_GR88, 0x3838_5247);
+        assert_eq!(DRM_FORMAT_R16, 0x2036_3152);
+        assert_eq!(DRM_FORMAT_GR1616, 0x3233_5247);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vaapi_profiles_map_to_codecs() {
+        let profiles: Vec<String> = [
+            "VAProfileH264High",
+            "VAProfileHEVCMain10",
+            "VAProfileVP9Profile0",
+            "VAProfileJPEGBaseline",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(vaapi_codecs(&profiles), vec!["h264", "hevc", "vp9"]);
+        assert!(vaapi_codecs(&[]).is_empty());
+    }
+}

@@ -1,0 +1,591 @@
+//! Veylo player: a cross-platform media player (Linux, Windows, macOS,
+//! Android) built from pure-Rust components plus OS hardware APIs, without
+//! libmpv. Video decodes on VA-API (Linux), VideoToolbox (macOS), Media
+//! Foundation (Windows) or MediaCodec (Android), falling back to software
+//! decoders loaded at run time (`swdec`); audio plays through cpal
+//! (PipeWire/Pulse/ALSA, CoreAudio, WASAPI) or AAudio / OpenSL ES on
+//! Android; pictures present through wgpu, EGL/GL (`render::dmabuf_egl`,
+//! also CGL on macOS) or D3D11 on Windows.
+//!
+//! Pipeline: [`Demuxer`] -> [`Packet`] -> (`bitstream` AVCC->Annex B) ->
+//! [`VideoDecoder`] -> [`VideoFrame`] -> `render`; audio packets -> `audio`
+//! -> [`AudioFrame`] -> audio output, with `sync` keeping video on the audio
+//! clock.
+
+pub mod audio;
+pub mod bitstream;
+pub mod demux;
+pub mod diag;
+pub mod engine;
+pub mod hwdec;
+pub mod io;
+pub mod render;
+pub mod subs;
+pub mod swdec;
+pub mod sync;
+pub mod time;
+
+/// Errors shared by every pipeline stage.
+#[derive(Debug, thiserror::Error)]
+pub enum PlayerError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("demux error: {0}")]
+    Demux(String),
+    #[error("unsupported codec: {0}")]
+    UnsupportedCodec(String),
+    #[error("bitstream error: {0}")]
+    Bitstream(String),
+    #[error("hardware decode error: {0}")]
+    HwDec(String),
+    #[error("audio error: {0}")]
+    Audio(String),
+    #[error("render error: {0}")]
+    Render(String),
+    #[error("network error: {0}")]
+    Network(String),
+    #[error("subtitle error: {0}")]
+    Subtitle(String),
+    #[error("end of stream")]
+    EndOfStream,
+}
+
+pub type Result<T> = std::result::Result<T, PlayerError>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VideoCodec {
+    H264,
+    Hevc,
+    Av1,
+    Vp9,
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioCodec {
+    Aac,
+    Mp3,
+    Flac,
+    Opus,
+    Vorbis,
+    Ac3,
+    Eac3,
+    Pcm,
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorSpace {
+    #[default]
+    Bt709,
+    Bt601,
+    Bt2020,
+    /// Dolby Vision Profile 5 proprietary IPT-PQ-c2 full-range color space.
+    DolbyVisionIpt,
+}
+
+/// Electro-optical transfer function of the decoded picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransferFunction {
+    /// BT.709 / BT.1886 gamma (standard dynamic range).
+    #[default]
+    Sdr,
+    /// SMPTE ST 2084 perceptual quantizer (HDR10).
+    Pq,
+    /// ARIB STD-B67 hybrid log-gamma.
+    Hlg,
+}
+
+/// Quantization range of the decoded luma/chroma samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorRange {
+    /// Limited ("TV", "MPEG") range: 16..=235 luma at 8 bits.
+    #[default]
+    Limited,
+    /// Full ("PC", "JPEG") range: 0..=255 at 8 bits.
+    Full,
+}
+
+/// Static HDR metadata (CTA-861.3 content light level and SMPTE ST 2086
+/// mastering display luminance). Every field is optional: containers and
+/// bitstreams often carry only part of it.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct HdrMetadata {
+    /// Maximum content light level, cd/m².
+    pub max_cll: Option<u32>,
+    /// Maximum frame-average light level, cd/m².
+    pub max_fall: Option<u32>,
+    /// Mastering display maximum luminance, cd/m².
+    pub mastering_max_luminance: Option<f32>,
+    /// Mastering display minimum luminance, cd/m².
+    pub mastering_min_luminance: Option<f32>,
+}
+
+impl HdrMetadata {
+    /// Brightest level the content is expected to reach, in nits: MaxCLL
+    /// when present and non-zero, otherwise the mastering display peak.
+    pub fn peak_nits(&self) -> Option<f32> {
+        if let Some(cll) = self.max_cll.filter(|&v| v > 0) {
+            return Some(cll as f32);
+        }
+        self.mastering_max_luminance
+            .filter(|v| v.is_finite() && *v > 0.0)
+    }
+
+    /// Fields of `self`, with each missing one taken from `fallback` (for
+    /// example per-frame bitstream SEI over container-level metadata).
+    pub fn merge_fallback(&self, fallback: &HdrMetadata) -> HdrMetadata {
+        HdrMetadata {
+            max_cll: self.max_cll.or(fallback.max_cll),
+            max_fall: self.max_fall.or(fallback.max_fall),
+            mastering_max_luminance: self
+                .mastering_max_luminance
+                .or(fallback.mastering_max_luminance),
+            mastering_min_luminance: self
+                .mastering_min_luminance
+                .or(fallback.mastering_min_luminance),
+        }
+    }
+}
+
+/// Sample layout of raw PCM audio as stored in the container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PcmFormat {
+    U8,
+    S8,
+    #[default]
+    S16Le,
+    S16Be,
+    S24Le,
+    S24Be,
+    S32Le,
+    S32Be,
+    F32Le,
+    F32Be,
+    F64Le,
+    F64Be,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubtitleCodec {
+    /// SubRip text (`S_TEXT/UTF8`, `.srt`).
+    Srt,
+    /// WebVTT (`S_TEXT/WEBVTT`, `wvtt`, `.vtt`).
+    WebVtt,
+    /// SSA/ASS (`S_TEXT/ASS`, `S_TEXT/SSA`); the header lives in `extra_data`.
+    Ass,
+    /// MP4 timed text (`tx3g`).
+    Tx3g,
+    /// Blu-ray HDMV Presentation Graphics bitmaps (`S_HDMV/PGS`, M2TS stream
+    /// type `0x90`, `.sup`), decoded by [`subs::pgs::PgsDecoder`].
+    Pgs,
+    /// DVD VobSub bitmaps (`S_VOBSUB`, `.idx`/`.sub`).
+    VobSub,
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoTrackInfo {
+    pub track_id: u32,
+    pub codec: VideoCodec,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub timescale: u32,
+    pub duration_secs: f64,
+    /// Raw codec configuration record (avcC / hvcC), without the box header.
+    pub extra_data: Vec<u8>,
+    /// Length prefix size of each NAL unit in packets (typically 4 for MP4/MKV).
+    pub nal_length_size: u8,
+    /// Matrix coefficients signalled by the container, if any.
+    pub color_space: Option<ColorSpace>,
+    /// Sample range signalled by the container, if any.
+    pub color_range: Option<ColorRange>,
+    /// Transfer characteristics signalled by the container, if any.
+    pub transfer: Option<TransferFunction>,
+    /// Container-level static HDR metadata (empty when absent).
+    pub hdr_metadata: HdrMetadata,
+    /// Sample aspect ratio as `(num, den)`; `(1, 1)` for square pixels.
+    pub sar: (u32, u32),
+    /// Clockwise display rotation in degrees (0, 90, 180 or 270).
+    pub rotation_deg: u16,
+    /// Dolby Vision profile from the container's configuration record.
+    pub dolby_vision_profile: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioTrackInfo {
+    pub track_id: u32,
+    pub codec: AudioCodec,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub extra_data: Vec<u8>,
+    pub duration_secs: f64,
+    /// Language tag as stored in the container (e.g. "ita", "en-US"); may be empty.
+    pub lang: String,
+    /// Track name/title (e.g. "Italian E-AC-3 5.1"); may be empty.
+    pub title: String,
+    /// The container marks this track as the default choice.
+    pub default: bool,
+    /// The container marks this track as forced.
+    pub forced: bool,
+    /// Sample layout when `codec` is [`AudioCodec::Pcm`].
+    pub pcm_format: Option<PcmFormat>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubtitleTrackInfo {
+    pub track_id: u32,
+    pub codec: SubtitleCodec,
+    /// Language tag as stored in the container (e.g. "eng", "en"); may be empty.
+    pub lang: String,
+    /// Track name/title; may be empty.
+    pub title: String,
+    /// The container marks this track as the default choice.
+    pub default: bool,
+    /// Forced subtitles (foreign-language dialogue only).
+    pub forced: bool,
+    /// Codec private data (e.g. the ASS `[Script Info]`/`[V4+ Styles]` header).
+    pub extra_data: Vec<u8>,
+}
+
+/// One container chapter (Matroska Chapters, MP4 Nero `chpl`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChapterInfo {
+    pub start_secs: f64,
+    /// End time when the container stores one.
+    pub end_secs: Option<f64>,
+    /// Display title; may be empty.
+    pub title: String,
+}
+
+/// One timed subtitle event, text already decoded to UTF-8.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubtitleCue {
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub text: String,
+}
+
+/// Vertical placement of a text subtitle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubtitleAlign {
+    Top,
+    Middle,
+    #[default]
+    Bottom,
+}
+
+/// A run of subtitle text sharing one style. `\n` inside `text` is a line
+/// break.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SubtitleSpan {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    /// `0xRRGGBBAA` (straight alpha) when the subtitle sets a colour.
+    pub color_rgba: Option<u32>,
+}
+
+/// The styled text on screen at one moment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StyledSubtitle {
+    /// Plain text, identical to [`subs::SubtitleEngine::active_text_at`].
+    pub text: String,
+    /// Styled runs; their texts concatenated equal `text`.
+    pub spans: Vec<SubtitleSpan>,
+    pub align: SubtitleAlign,
+}
+
+/// A decoded bitmap subtitle (Blu-ray PGS) placed on the video frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubtitleBitmap {
+    /// Changes whenever the picture changes, so callers can cache uploads.
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    /// Top-left corner in video coordinates.
+    pub x: u32,
+    pub y: u32,
+    /// The video size the position refers to.
+    pub video_width: u32,
+    pub video_height: u32,
+    /// Straight (non-premultiplied) RGBA8, `width * height * 4` bytes.
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MediaInfo {
+    pub duration_secs: f64,
+    /// The selected (initially the default/first) video track.
+    pub video: Option<VideoTrackInfo>,
+    /// The selected (initially the default/first) audio track.
+    pub audio: Option<AudioTrackInfo>,
+    /// Every audio track in the container, in container order.
+    pub audio_tracks: Vec<AudioTrackInfo>,
+    /// Every subtitle track in the container, in container order.
+    pub subtitle_tracks: Vec<SubtitleTrackInfo>,
+    /// Container chapters, sorted by start time.
+    pub chapters: Vec<ChapterInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackKind {
+    Video,
+    Audio,
+    Subtitle,
+}
+
+/// One compressed access unit as stored in the container.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Packet {
+    pub track_id: u32,
+    pub kind: TrackKind,
+    pub pts_secs: f64,
+    pub dts_secs: f64,
+    pub duration_secs: f64,
+    pub is_keyframe: bool,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    /// Y plane followed by an interleaved half-resolution UV plane.
+    Nv12,
+    /// Tightly packed RGBA, stored in `y_plane`.
+    Rgba8,
+    /// 10-bit 4:2:0 semi-planar: Y plane of 16-bit little-endian samples with
+    /// the value in the upper 10 bits, followed by an interleaved
+    /// half-resolution plane of 16-bit LE U/V pairs (also upper 10 bits).
+    /// Strides are in bytes.
+    P010,
+}
+
+/// A decoded picture in system memory.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pts_secs: f64,
+    pub format: PixelFormat,
+    pub color_space: ColorSpace,
+    pub transfer: TransferFunction,
+    pub color_range: ColorRange,
+    pub hdr_metadata: HdrMetadata,
+    /// Sample aspect ratio as `(num, den)`; `(1, 1)` for square pixels.
+    pub sar: (u32, u32),
+    /// Clockwise display rotation in degrees.
+    pub rotation_deg: u16,
+    /// NV12/P010: luma plane. Rgba8: the whole tightly-packed RGBA image.
+    pub y_plane: Vec<u8>,
+    pub y_stride: u32,
+    /// NV12/P010: interleaved chroma plane. Rgba8: empty.
+    pub uv_plane: Vec<u8>,
+    pub uv_stride: u32,
+}
+
+/// Decoded PCM audio.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioFrame {
+    pub pts_secs: f64,
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// Interleaved f32 samples in -1.0..=1.0.
+    pub samples: Vec<f32>,
+}
+
+/// How the picture is scaled into the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FitMode {
+    /// Letterbox: keep aspect ratio, whole picture visible.
+    #[default]
+    Fit,
+    /// Keep aspect ratio, fill the window and crop overflow.
+    Fill,
+    /// Ignore aspect ratio and fill the window.
+    Stretch,
+}
+
+/// Byte source a demuxer can read from: a local file or a network stream.
+pub trait ReadSeek: std::io::Read + std::io::Seek + Send {}
+impl<T: std::io::Read + std::io::Seek + Send> ReadSeek for T {}
+
+/// Container reader producing packets for the selected video/audio tracks.
+pub trait Demuxer: Send {
+    fn info(&self) -> &MediaInfo;
+    /// Next packet in decode order; `Ok(None)` at end of stream.
+    fn next_packet(&mut self) -> Result<Option<Packet>>;
+    /// Seek to the keyframe at or before `time_secs`.
+    fn seek(&mut self, time_secs: f64) -> Result<()>;
+    /// Switch audio output to the track with this id (from
+    /// [`MediaInfo::audio_tracks`]). Default: no-op for single-track demuxers.
+    fn select_audio_track(&mut self, _track_id: u32) -> Result<()> {
+        Ok(())
+    }
+    /// Emit [`TrackKind::Subtitle`] packets for this track, or none for `None`.
+    /// Default: no-op.
+    fn select_subtitle_track(&mut self, _track_id: Option<u32>) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// One plane of an exported DMA-BUF surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DmaBufPlane {
+    /// Byte offset of the plane within the buffer.
+    pub offset: u32,
+    /// Row pitch in bytes.
+    pub pitch: u32,
+}
+
+/// A decoded surface exported as a DMA-BUF (e.g. via
+/// `vaExportSurfaceHandle` with `VA_EXPORT_SURFACE_COMPOSED_LAYERS`).
+///
+/// DMA-BUFs exist on Linux only: elsewhere the type keeps its geometry
+/// fields but has no `fd`, and no decoder produces one, so
+/// [`ZeroCopyFrame`] and the zero-copy decoder hooks compile everywhere
+/// without per-OS branches in their users.
+#[derive(Debug)]
+pub struct DmaBufExport {
+    pub width: u32,
+    pub height: u32,
+    /// DRM fourcc of the composed layer (e.g. `NV12`, `P010`).
+    pub fourcc: u32,
+    /// DRM format modifier.
+    pub modifier: u64,
+    #[cfg(target_os = "linux")]
+    pub fd: std::os::fd::OwnedFd,
+    pub planes: Vec<DmaBufPlane>,
+}
+
+/// A decoded hardware picture exported as a Linux DMA-BUF without copying
+/// pixels to CPU memory (Linux only in practice; see [`DmaBufExport`]).
+#[derive(Debug)]
+pub struct ZeroCopyFrame {
+    pub dmabuf: DmaBufExport,
+    /// Visible (cropped) picture width in pixels.
+    pub display_width: u32,
+    /// Visible (cropped) picture height in pixels.
+    pub display_height: u32,
+    pub pts_secs: f64,
+    pub format: PixelFormat,
+    pub color_space: ColorSpace,
+    pub transfer: TransferFunction,
+    pub color_range: ColorRange,
+    pub hdr_metadata: HdrMetadata,
+    /// Sample aspect ratio as `(num, den)`; `(1, 1)` for square pixels.
+    pub sar: (u32, u32),
+    /// Clockwise display rotation in degrees.
+    pub rotation_deg: u16,
+    /// Keeps the decoder from reusing the VA surface behind `dmabuf` while
+    /// this frame is alive: the decoder holds the matching `Weak` and skips
+    /// the surface until every clone of this lease is dropped. `None` for
+    /// frames that do not come from a surface pool.
+    pub surface_lease: Option<SurfaceLease>,
+}
+
+impl ZeroCopyFrame {
+    /// Mark this frame as handed to the display side (frame channel,
+    /// pending, on screen). The decoder may then briefly wait for its
+    /// surface to come back instead of growing its pool (see
+    /// [`SurfaceLease::mark_delivered`]).
+    pub fn mark_delivered(&self) {
+        if let Some(lease) = &self.surface_lease {
+            lease.mark_delivered();
+        }
+    }
+}
+
+/// A live claim on the decoder surface behind a [`ZeroCopyFrame`]. The
+/// surface is not decoded into again until every clone is dropped; the
+/// last drop wakes a decoder waiting for it.
+#[derive(Debug, Clone)]
+pub struct SurfaceLease(std::sync::Arc<SurfaceLeaseInner>);
+
+/// Signals lease drops to the decoder: a drop counter under a mutex plus
+/// a condvar, shared by every lease of one decoder.
+pub(crate) type LeaseNotify = std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>;
+
+/// Shared state of one [`SurfaceLease`] and its clones.
+#[derive(Debug)]
+pub(crate) struct SurfaceLeaseInner {
+    /// Set once the frame left the decode thread for the display side.
+    /// Its own `Arc` so the decoder can read it without upgrading the
+    /// lease's `Weak` (an upgrade whose temporary turned out to be the
+    /// last reference would run [`Drop`] and lock `notify` re-entrantly).
+    delivered: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    notify: LeaseNotify,
+}
+
+impl SurfaceLease {
+    /// A new, undelivered lease that signals `notify` when dropped.
+    // Only VA-API surface pools hand out leases so far.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn new(notify: LeaseNotify) -> Self {
+        Self(std::sync::Arc::new(SurfaceLeaseInner {
+            delivered: Default::default(),
+            notify,
+        }))
+    }
+
+    /// The decoder's handle: whether the lease is alive, and whether it
+    /// was delivered.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn watch(
+        &self,
+    ) -> (
+        std::sync::Weak<SurfaceLeaseInner>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        (
+            std::sync::Arc::downgrade(&self.0),
+            std::sync::Arc::clone(&self.0.delivered),
+        )
+    }
+
+    /// The frame was handed to the display side, which drops it within a
+    /// frame or two of drawing it.
+    pub fn mark_delivered(&self) {
+        self.0
+            .delivered
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Drop for SurfaceLeaseInner {
+    fn drop(&mut self) {
+        // The `Arc`'s strong count is already 0 here, and a decoder checks
+        // it holding this same mutex, so the wakeup cannot be lost.
+        let mut drops = self.notify.0.lock().unwrap_or_else(|e| e.into_inner());
+        *drops = drops.wrapping_add(1);
+        self.notify.1.notify_all();
+    }
+}
+
+/// Video decoder (hardware or software). Frames are returned in
+/// presentation order as they become available.
+pub trait VideoDecoder: Send {
+    fn name(&self) -> &str;
+    fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>>;
+    /// Drain frames held back for reordering at end of stream.
+    fn flush(&mut self) -> Result<Vec<VideoFrame>>;
+    /// Drop all decoder state (e.g. after a seek).
+    fn reset(&mut self) -> Result<()>;
+    /// Decode a packet and export zero-copy DMA-BUF frames if supported by
+    /// the backend. Returns `Ok(None)` when zero-copy export is unavailable
+    /// (callers should fall back to [`VideoDecoder::decode`]).
+    fn decode_dmabuf(&mut self, _packet: &Packet) -> Result<Option<Vec<ZeroCopyFrame>>> {
+        Ok(None)
+    }
+    /// Drain remaining frames as zero-copy DMA-BUF exports at end of stream.
+    /// Returns `Ok(None)` when zero-copy export is unavailable (callers should
+    /// fall back to [`VideoDecoder::flush`]).
+    fn flush_dmabuf(&mut self) -> Result<Option<Vec<ZeroCopyFrame>>> {
+        Ok(None)
+    }
+    /// Hint that frames well before `floor_secs` only rebuild references
+    /// for a seek and will not be displayed. Backends may skip non-reference
+    /// pictures and skip syncing/exporting pre-floor surfaces.
+    fn set_seek_floor(&mut self, _floor_secs: Option<f64>) {}
+}

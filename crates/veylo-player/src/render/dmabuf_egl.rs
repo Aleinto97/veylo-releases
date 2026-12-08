@@ -1,0 +1,7846 @@
+//! Zero-copy presentation of [`ZeroCopyFrame`]s through EGL and OpenGL ES 3.
+//!
+//! A VA-API surface exported as a DMA-BUF is imported with
+//! `EGL_EXT_image_dma_buf_import` (`eglCreateImageKHR`) and attached to GL
+//! textures with `glEGLImageTargetTexture2DOES`: no pixel ever travels
+//! through the CPU. Two import paths exist, chosen per format at run time:
+//!
+//! * [`DmaBufImportPath::TwoPlaneTexture2D`]: luma and chroma become separate
+//!   `GL_TEXTURE_2D` images (`R8` + `GR88` for NV12, `R16` + `GR1616` for
+//!   P010 when `GL_EXT_texture_norm16` is present) and the shader does the
+//!   exact Y'CbCr -> R'G'B' conversion, matching `shader.wgsl`.
+//! * [`DmaBufImportPath::ExternalOes`]: one `NV12` / `P010` image sampled
+//!   through `samplerExternalOES`; the driver converts with the colour-space
+//!   and narrow-range hints, the shader keeps the HDR tone mapping.
+//!
+//! Both paths crop VA-API's padded surfaces (e.g. 1920x1088 holding a
+//! 1920x1080 picture) to the display size and clamp sampling to the last
+//! visible texel centre, so padding rows never bleed into the picture, then
+//! letterbox per [`FitMode`]. PQ and HLG pictures are tone-mapped to SDR
+//! BT.709 with the BT.2390 EETF, exactly like the wgpu presenter.
+//!
+//! Frames decoded to system memory ([`VideoFrame`]: NV12, P010, RGBA8) take
+//! the same shader through plain texture uploads
+//! ([`EglDmaBufRenderer::render_cpu_to_current_fb`]), so one renderer can
+//! present whatever the engine hands over
+//! ([`EglDmaBufRenderer::render_engine_frame_to_current_fb`]), e.g. inside a
+//! Wayland EGL subsurface when VA-API is missing or falls back to software.
+//!
+//! [`EglDmaBufRenderer::new_headless`] owns a surfaceless EGL display and a
+//! GLES 3 context (tests, benchmarks, screenshots);
+//! [`EglDmaBufRenderer::new_in_current_gl_context`] attaches to a context
+//! somebody else made current, such as a GTK `GLArea`.
+//!
+//! `libEGL.so.1` (and `libGLESv2.so.2` as a fallback symbol source) are
+//! opened at run time, so nothing links against GL at build time.
+//!
+//! DMA-BUF import is optional: on drivers without
+//! `EGL_EXT_image_dma_buf_import` (and on Android, where no decoder
+//! exports DMA-BUFs) the renderer still draws CPU frames. On macOS,
+//! [`EglDmaBufRenderer::new_in_current_cgl_context`] attaches to the
+//! current CGL (desktop OpenGL) context instead of an EGL one.
+
+use std::borrow::Cow;
+#[cfg(target_os = "linux")]
+use std::ffi::c_int;
+use std::ffi::{c_char, c_void, CStr};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+use std::cell::Cell;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+use libloading::Library;
+
+use super::{
+    color_range_mode, color_space_mode, dynamic_source_peak, effective_transfer, rotation_mode,
+    source_peak_nits, transfer_mode, uv_transform_view, FrameLuminance, PeakTracker, LUMA_GRID,
+};
+pub use super::{DmaBufImportPath, DrawInfo, DrawPath};
+pub use super::{HdrToneMapMode, OutputGamut, VideoRenderSettings};
+use crate::engine::EngineFrame;
+use crate::hwdec::{
+    DRM_FORMAT_GR1616, DRM_FORMAT_GR88, DRM_FORMAT_NV12, DRM_FORMAT_P010, DRM_FORMAT_R16,
+    DRM_FORMAT_R8,
+};
+use crate::{
+    ColorRange, ColorSpace, DmaBufPlane, FitMode, HdrMetadata, PixelFormat, PlayerError, Result,
+    TransferFunction, VideoFrame, ZeroCopyFrame,
+};
+
+// ---------------------------------------------------------------------------
+// EGL / GLES types and constants (from EGL/egl.h, EGL/eglext.h,
+// GLES2/gl2.h, GLES2/gl2ext.h, GLES3/gl3.h)
+// ---------------------------------------------------------------------------
+
+type EglDisplay = *mut c_void;
+type EglContext = *mut c_void;
+type EglConfig = *mut c_void;
+type EglSurface = *mut c_void;
+type EglImage = *mut c_void;
+type EglDevice = *mut c_void;
+type EglClientBuffer = *mut c_void;
+type EglInt = i32;
+type EglEnum = u32;
+type EglBoolean = u32;
+type EglAttrib = isize;
+
+type GLenum = u32;
+type GLuint = u32;
+type GLint = i32;
+type GLsizei = i32;
+type GLfloat = f32;
+type GLboolean = u8;
+type GLbitfield = u32;
+type GLchar = c_char;
+type GLubyte = u8;
+type GLsizeiptr = isize;
+type GLintptr = isize;
+type GLuint64 = u64;
+/// Opaque `GLsync` fence handle.
+type GLsync = *mut c_void;
+
+const EGL_FALSE: EglBoolean = 0;
+const EGL_SUCCESS: EglInt = 0x3000;
+const EGL_NONE: EglInt = 0x3038;
+const EGL_VENDOR: EglInt = 0x3053;
+const EGL_VERSION: EglInt = 0x3054;
+const EGL_EXTENSIONS: EglInt = 0x3055;
+const EGL_DRAW: EglInt = 0x3059;
+const EGL_READ: EglInt = 0x305A;
+const EGL_RENDERABLE_TYPE: EglInt = 0x3040;
+const EGL_SURFACE_TYPE: EglInt = 0x3033;
+const EGL_OPENGL_ES3_BIT: EglInt = 0x0040;
+const EGL_OPENGL_ES_API: EglEnum = 0x30A0;
+const EGL_CONTEXT_CLIENT_VERSION: EglInt = 0x3098;
+const EGL_CONTEXT_MAJOR_VERSION: EglInt = 0x3098;
+const EGL_CONTEXT_MINOR_VERSION: EglInt = 0x30FB;
+const EGL_WIDTH: EglInt = 0x3057;
+const EGL_HEIGHT: EglInt = 0x3056;
+const EGL_LINUX_DMA_BUF_EXT: EglEnum = 0x3270;
+const EGL_LINUX_DRM_FOURCC_EXT: EglInt = 0x3271;
+const EGL_DMA_BUF_PLANE0_FD_EXT: EglInt = 0x3272;
+const EGL_DMA_BUF_PLANE0_OFFSET_EXT: EglInt = 0x3273;
+const EGL_DMA_BUF_PLANE0_PITCH_EXT: EglInt = 0x3274;
+const EGL_DMA_BUF_PLANE1_FD_EXT: EglInt = 0x3275;
+const EGL_DMA_BUF_PLANE1_OFFSET_EXT: EglInt = 0x3276;
+const EGL_DMA_BUF_PLANE1_PITCH_EXT: EglInt = 0x3277;
+const EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT: EglInt = 0x3443;
+const EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT: EglInt = 0x3444;
+const EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT: EglInt = 0x3445;
+const EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT: EglInt = 0x3446;
+const EGL_YUV_COLOR_SPACE_HINT_EXT: EglInt = 0x327B;
+const EGL_SAMPLE_RANGE_HINT_EXT: EglInt = 0x327C;
+const EGL_ITU_REC601_EXT: EglInt = 0x327F;
+const EGL_ITU_REC709_EXT: EglInt = 0x3280;
+const EGL_ITU_REC2020_EXT: EglInt = 0x3281;
+const EGL_YUV_FULL_RANGE_EXT: EglInt = 0x3282;
+const EGL_YUV_NARROW_RANGE_EXT: EglInt = 0x3283;
+const EGL_PLATFORM_SURFACELESS_MESA: EglEnum = 0x31DD;
+#[cfg(target_os = "linux")]
+const EGL_PLATFORM_GBM_KHR: EglEnum = 0x31D7;
+const EGL_DEVICE_EXT: EglInt = 0x322C;
+const EGL_DRM_RENDER_NODE_FILE_EXT: EglInt = 0x3377;
+const EGL_NO_CONTEXT: EglContext = std::ptr::null_mut();
+const EGL_NO_DISPLAY: EglDisplay = std::ptr::null_mut();
+const EGL_NO_SURFACE: EglSurface = std::ptr::null_mut();
+const EGL_NO_CONFIG_KHR: EglConfig = std::ptr::null_mut();
+
+/// `DRM_FORMAT_MOD_INVALID` (drm_fourcc.h): "no explicit modifier".
+const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+/// `DRM_FORMAT_MOD_LINEAR`.
+const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+
+const GL_NO_ERROR: GLenum = 0;
+const GL_FALSE: GLint = 0;
+const GL_TRIANGLES: GLenum = 0x0004;
+const GL_COLOR_BUFFER_BIT: GLbitfield = 0x0000_4000;
+const GL_CULL_FACE: GLenum = 0x0B44;
+const GL_DEPTH_TEST: GLenum = 0x0B71;
+const GL_STENCIL_TEST: GLenum = 0x0B90;
+const GL_BLEND: GLenum = 0x0BE2;
+const GL_SCISSOR_TEST: GLenum = 0x0C11;
+const GL_VIEWPORT: GLenum = 0x0BA2;
+const GL_PACK_ALIGNMENT: GLenum = 0x0D05;
+const GL_TEXTURE_2D: GLenum = 0x0DE1;
+const GL_TEXTURE_BINDING_2D: GLenum = 0x8069;
+const GL_TEXTURE_EXTERNAL_OES: GLenum = 0x8D65;
+const GL_TEXTURE_BINDING_EXTERNAL_OES: GLenum = 0x8D67;
+const GL_UNSIGNED_BYTE: GLenum = 0x1401;
+const GL_RGBA: GLenum = 0x1908;
+const GL_RGBA8: GLint = 0x8058;
+const GL_VENDOR: GLenum = 0x1F00;
+const GL_RENDERER: GLenum = 0x1F01;
+const GL_VERSION: GLenum = 0x1F02;
+const GL_EXTENSIONS: GLenum = 0x1F03;
+const GL_NUM_EXTENSIONS: GLenum = 0x821D;
+const GL_MAJOR_VERSION: GLenum = 0x821B;
+const GL_MINOR_VERSION: GLenum = 0x821C;
+const GL_LINEAR: GLint = 0x2601;
+const GL_TEXTURE_MAG_FILTER: GLenum = 0x2800;
+const GL_TEXTURE_MIN_FILTER: GLenum = 0x2801;
+const GL_TEXTURE_WRAP_S: GLenum = 0x2802;
+const GL_TEXTURE_WRAP_T: GLenum = 0x2803;
+const GL_CLAMP_TO_EDGE: GLint = 0x812F;
+const GL_ACTIVE_TEXTURE: GLenum = 0x84E0;
+const GL_TEXTURE0: GLenum = 0x84C0;
+const GL_TEXTURE1: GLenum = 0x84C1;
+const GL_TEXTURE2: GLenum = 0x84C2;
+const GL_PIXEL_PACK_BUFFER: GLenum = 0x88EB;
+const GL_PIXEL_PACK_BUFFER_BINDING: GLenum = 0x88ED;
+const GL_FRAGMENT_SHADER: GLenum = 0x8B30;
+const GL_VERTEX_SHADER: GLenum = 0x8B31;
+const GL_COMPILE_STATUS: GLenum = 0x8B81;
+const GL_LINK_STATUS: GLenum = 0x8B82;
+const GL_INFO_LOG_LENGTH: GLenum = 0x8B84;
+const GL_CURRENT_PROGRAM: GLenum = 0x8B8D;
+const GL_VERTEX_ARRAY_BINDING: GLenum = 0x85B5;
+const GL_FRAMEBUFFER: GLenum = 0x8D40;
+const GL_READ_FRAMEBUFFER: GLenum = 0x8CA8;
+const GL_DRAW_FRAMEBUFFER: GLenum = 0x8CA9;
+const GL_DRAW_FRAMEBUFFER_BINDING: GLenum = 0x8CA6;
+const GL_READ_FRAMEBUFFER_BINDING: GLenum = 0x8CAA;
+const GL_COLOR_ATTACHMENT0: GLenum = 0x8CE0;
+const GL_FRAMEBUFFER_COMPLETE: GLenum = 0x8CD5;
+const GL_UNSIGNED_SHORT: GLenum = 0x1403;
+const GL_RED: GLenum = 0x1903;
+const GL_RG: GLenum = 0x8227;
+const GL_R8: GLint = 0x8229;
+const GL_RG8: GLint = 0x822B;
+/// `GL_R16_EXT` (GL_EXT_texture_norm16) / desktop `GL_R16`.
+const GL_R16: GLint = 0x822A;
+/// `GL_RG16_EXT` (GL_EXT_texture_norm16) / desktop `GL_RG16`.
+const GL_RG16: GLint = 0x822C;
+const GL_UNPACK_ROW_LENGTH: GLenum = 0x0CF2;
+const GL_UNPACK_SKIP_ROWS: GLenum = 0x0CF3;
+const GL_UNPACK_SKIP_PIXELS: GLenum = 0x0CF4;
+const GL_UNPACK_ALIGNMENT: GLenum = 0x0CF5;
+const GL_PIXEL_UNPACK_BUFFER: GLenum = 0x88EC;
+const GL_PIXEL_UNPACK_BUFFER_BINDING: GLenum = 0x88EF;
+const GL_SCISSOR_BOX: GLenum = 0x0C10;
+const GL_COLOR_CLEAR_VALUE: GLenum = 0x0C22;
+const GL_COLOR_WRITEMASK: GLenum = 0x0C23;
+const GL_TRUE: GLboolean = 1;
+const GL_STREAM_READ: GLenum = 0x88E1;
+const GL_MAP_READ_BIT: GLbitfield = 0x0001;
+const GL_SYNC_GPU_COMMANDS_COMPLETE: GLenum = 0x9117;
+const GL_ALREADY_SIGNALED: GLenum = 0x911A;
+const GL_CONDITION_SATISFIED: GLenum = 0x911C;
+// GL_EXT_disjoint_timer_query / GL_ARB_timer_query.
+const GL_TIME_ELAPSED_EXT: GLenum = 0x88BF;
+const GL_QUERY_RESULT_EXT: GLenum = 0x8866;
+const GL_QUERY_RESULT_AVAILABLE_EXT: GLenum = 0x8867;
+const GL_GPU_DISJOINT_EXT: GLenum = 0x8FBB;
+
+/// Capabilities that would change how the fullscreen triangle lands; they
+/// are switched off for the draw and restored afterwards.
+const DRAW_CAPS: [GLenum; 5] = [
+    GL_BLEND,
+    GL_DEPTH_TEST,
+    GL_SCISSOR_TEST,
+    GL_STENCIL_TEST,
+    GL_CULL_FACE,
+];
+
+fn render_err(msg: impl Into<String>) -> PlayerError {
+    PlayerError::Render(msg.into())
+}
+
+fn egl_error_name(code: EglInt) -> &'static str {
+    match code {
+        0x3000 => "EGL_SUCCESS",
+        0x3001 => "EGL_NOT_INITIALIZED",
+        0x3002 => "EGL_BAD_ACCESS",
+        0x3003 => "EGL_BAD_ALLOC",
+        0x3004 => "EGL_BAD_ATTRIBUTE",
+        0x3005 => "EGL_BAD_CONFIG",
+        0x3006 => "EGL_BAD_CONTEXT",
+        0x3007 => "EGL_BAD_CURRENT_SURFACE",
+        0x3008 => "EGL_BAD_DISPLAY",
+        0x3009 => "EGL_BAD_MATCH",
+        0x300A => "EGL_BAD_NATIVE_PIXMAP",
+        0x300B => "EGL_BAD_NATIVE_WINDOW",
+        0x300C => "EGL_BAD_PARAMETER",
+        0x300D => "EGL_BAD_SURFACE",
+        0x300E => "EGL_CONTEXT_LOST",
+        _ => "unknown EGL error",
+    }
+}
+
+fn gl_error_name(code: GLenum) -> &'static str {
+    match code {
+        0x0500 => "GL_INVALID_ENUM",
+        0x0501 => "GL_INVALID_VALUE",
+        0x0502 => "GL_INVALID_OPERATION",
+        0x0505 => "GL_OUT_OF_MEMORY",
+        0x0506 => "GL_INVALID_FRAMEBUFFER_OPERATION",
+        _ => "unknown GL error",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Run-time loading
+// ---------------------------------------------------------------------------
+
+type FnPtr = *mut c_void;
+
+/// Reinterprets a non-null symbol address as the function pointer type `F`.
+///
+/// # Safety
+/// `F` must be an `extern "C"` function pointer whose signature matches the
+/// symbol.
+unsafe fn fn_from_ptr<F: Copy>(p: FnPtr) -> Option<F> {
+    assert_eq!(std::mem::size_of::<F>(), std::mem::size_of::<FnPtr>());
+    if p.is_null() {
+        None
+    } else {
+        Some(std::mem::transmute_copy::<FnPtr, F>(&p))
+    }
+}
+
+/// `dlsym` of `name` in `lib`, as `F`.
+unsafe fn lib_fn<F: Copy>(lib: &Library, name: &str) -> Option<F> {
+    let symbol = lib.get::<FnPtr>(name.as_bytes()).ok()?;
+    fn_from_ptr(*symbol)
+}
+
+type PfnGetProcAddress = unsafe extern "C" fn(*const c_char) -> FnPtr;
+type PfnGetPlatformDisplay =
+    unsafe extern "C" fn(EglEnum, *mut c_void, *const EglAttrib) -> EglDisplay;
+type PfnGetPlatformDisplayExt =
+    unsafe extern "C" fn(EglEnum, *mut c_void, *const EglInt) -> EglDisplay;
+type PfnQueryDevicesExt = unsafe extern "C" fn(EglInt, *mut EglDevice, *mut EglInt) -> EglBoolean;
+type PfnQueryDeviceStringExt = unsafe extern "C" fn(EglDevice, EglInt) -> *const c_char;
+type PfnChooseConfig = unsafe extern "C" fn(
+    EglDisplay,
+    *const EglInt,
+    *mut EglConfig,
+    EglInt,
+    *mut EglInt,
+) -> EglBoolean;
+type PfnCreateContext =
+    unsafe extern "C" fn(EglDisplay, EglConfig, EglContext, *const EglInt) -> EglContext;
+type PfnMakeCurrent =
+    unsafe extern "C" fn(EglDisplay, EglSurface, EglSurface, EglContext) -> EglBoolean;
+type PfnCreateImageKhr = unsafe extern "C" fn(
+    EglDisplay,
+    EglContext,
+    EglEnum,
+    EglClientBuffer,
+    *const EglInt,
+) -> EglImage;
+type PfnDestroyImageKhr = unsafe extern "C" fn(EglDisplay, EglImage) -> EglBoolean;
+type PfnImageTargetTexture2dOes = unsafe extern "C" fn(GLenum, *mut c_void);
+type PfnGetStringi = unsafe extern "C" fn(GLenum, GLuint) -> *const GLubyte;
+
+/// The EGL entry points this module uses.
+struct EglApi {
+    _lib: Library,
+    get_proc_address: PfnGetProcAddress,
+    get_error: unsafe extern "C" fn() -> EglInt,
+    query_string: unsafe extern "C" fn(EglDisplay, EglInt) -> *const c_char,
+    get_display: unsafe extern "C" fn(*mut c_void) -> EglDisplay,
+    get_platform_display: Option<PfnGetPlatformDisplay>,
+    get_platform_display_ext: Option<PfnGetPlatformDisplayExt>,
+    query_devices_ext: Option<PfnQueryDevicesExt>,
+    query_device_string_ext: Option<PfnQueryDeviceStringExt>,
+    initialize: unsafe extern "C" fn(EglDisplay, *mut EglInt, *mut EglInt) -> EglBoolean,
+    terminate: unsafe extern "C" fn(EglDisplay) -> EglBoolean,
+    bind_api: unsafe extern "C" fn(EglEnum) -> EglBoolean,
+    query_api: unsafe extern "C" fn() -> EglEnum,
+    choose_config: PfnChooseConfig,
+    create_context: PfnCreateContext,
+    destroy_context: unsafe extern "C" fn(EglDisplay, EglContext) -> EglBoolean,
+    make_current: PfnMakeCurrent,
+    get_current_context: unsafe extern "C" fn() -> EglContext,
+    get_current_display: unsafe extern "C" fn() -> EglDisplay,
+    get_current_surface: unsafe extern "C" fn(EglInt) -> EglSurface,
+    create_image_khr: Option<PfnCreateImageKhr>,
+    destroy_image_khr: Option<PfnDestroyImageKhr>,
+}
+
+impl EglApi {
+    fn load() -> std::result::Result<Self, String> {
+        // SAFETY: libEGL is a plain C library with no unsound initialisers.
+        let lib = unsafe { Library::new("libEGL.so.1").or_else(|_| Library::new("libEGL.so")) }
+            .map_err(|e| format!("cannot load libEGL.so.1: {e}"))?;
+        unsafe {
+            let get_proc_address: PfnGetProcAddress = lib_fn(&lib, "eglGetProcAddress")
+                .ok_or_else(|| "libEGL has no eglGetProcAddress".to_string())?;
+            // Extension entry points: eglGetProcAddress only.
+            let ext = |name: &str| -> FnPtr {
+                let cname = format!("{name}\0");
+                get_proc_address(cname.as_ptr().cast())
+            };
+            macro_rules! core {
+                ($name:literal) => {
+                    lib_fn(&lib, $name)
+                        .or_else(|| fn_from_ptr(ext($name)))
+                        .ok_or_else(|| format!("libEGL has no {}", $name))?
+                };
+            }
+            Ok(Self {
+                get_error: core!("eglGetError"),
+                query_string: core!("eglQueryString"),
+                get_display: core!("eglGetDisplay"),
+                get_platform_display: lib_fn(&lib, "eglGetPlatformDisplay")
+                    .or_else(|| fn_from_ptr(ext("eglGetPlatformDisplay"))),
+                get_platform_display_ext: fn_from_ptr(ext("eglGetPlatformDisplayEXT")),
+                query_devices_ext: fn_from_ptr(ext("eglQueryDevicesEXT")),
+                query_device_string_ext: fn_from_ptr(ext("eglQueryDeviceStringEXT")),
+                initialize: core!("eglInitialize"),
+                terminate: core!("eglTerminate"),
+                bind_api: core!("eglBindAPI"),
+                query_api: core!("eglQueryAPI"),
+                choose_config: core!("eglChooseConfig"),
+                create_context: core!("eglCreateContext"),
+                destroy_context: core!("eglDestroyContext"),
+                make_current: core!("eglMakeCurrent"),
+                get_current_context: core!("eglGetCurrentContext"),
+                get_current_display: core!("eglGetCurrentDisplay"),
+                get_current_surface: core!("eglGetCurrentSurface"),
+                create_image_khr: fn_from_ptr(ext("eglCreateImageKHR")),
+                destroy_image_khr: fn_from_ptr(ext("eglDestroyImageKHR")),
+                get_proc_address,
+                _lib: lib,
+            })
+        }
+    }
+
+    fn error(&self, what: &str) -> PlayerError {
+        let code = unsafe { (self.get_error)() };
+        render_err(format!(
+            "{what} failed: {} ({code:#x})",
+            egl_error_name(code)
+        ))
+    }
+
+    /// `eglQueryString`, empty when unavailable.
+    fn string(&self, display: EglDisplay, name: EglInt) -> String {
+        let s = unsafe { cstr_lossy((self.query_string)(display, name)) };
+        if s.is_empty() {
+            // Querying client extensions without support raises an error.
+            unsafe { (self.get_error)() };
+        }
+        s
+    }
+}
+
+fn egl_api() -> Result<&'static EglApi> {
+    static EGL: OnceLock<std::result::Result<EglApi, String>> = OnceLock::new();
+    EGL.get_or_init(EglApi::load)
+        .as_ref()
+        .map_err(|e| render_err(e.clone()))
+}
+
+/// Resolves a GL entry point by name: `eglGetProcAddress` with EGL,
+/// `dlsym` in `OpenGL.framework` with CGL. Null when unknown.
+type ProcLookup = Box<dyn Fn(&CStr) -> *const c_void + Send + Sync>;
+
+/// GLES libraries that back up `eglGetProcAddress`, best first.
+#[cfg(target_os = "android")]
+const GLES_LIBRARIES: &[&str] = &["libGLESv3.so", "libGLESv2.so", "libGLESv2.so.2"];
+#[cfg(not(target_os = "android"))]
+const GLES_LIBRARIES: &[&str] = &["libGLESv2.so.2", "libGLESv2.so", "libGLESv3.so"];
+
+macro_rules! gl_api {
+    ($( $field:ident = $name:literal : fn($($arg:ty),*) $(-> $ret:ty)?; )*) => {
+        /// The OpenGL ES 3 (or desktop GL 3.3) entry points this module uses.
+        struct GlApi {
+            _lib: Option<Library>,
+            lookup: ProcLookup,
+            get_stringi: Option<PfnGetStringi>,
+            egl_image_target_texture_2d_oes: Option<PfnImageTargetTexture2dOes>,
+            $( $field: unsafe extern "C" fn($($arg),*) $(-> $ret)?, )*
+        }
+
+        impl GlApi {
+            /// Every entry point through `lookup`, else `dlsym` in the
+            /// first of `fallback_libs` that loads.
+            fn load(
+                lookup: ProcLookup,
+                fallback_libs: &[&str],
+            ) -> std::result::Result<Self, String> {
+                // SAFETY: libGLESv2 / libGLESv3 are plain C libraries.
+                let lib = fallback_libs
+                    .iter()
+                    .find_map(|name| unsafe { Library::new(name) }.ok());
+                Ok(Self {
+                    get_stringi: unsafe { gl_fn(&lookup, lib.as_ref(), "glGetStringi") },
+                    egl_image_target_texture_2d_oes: unsafe {
+                        gl_fn(&lookup, lib.as_ref(), "glEGLImageTargetTexture2DOES")
+                    },
+                    $( $field: unsafe { gl_fn(&lookup, lib.as_ref(), $name) }
+                        .ok_or_else(|| format!("no GL entry point {}", $name))?, )*
+                    _lib: lib,
+                    lookup,
+                })
+            }
+        }
+    };
+}
+
+/// A GL entry point: `lookup` (`eglGetProcAddress`, where libglvnd
+/// dispatches it to the current context's vendor), else `dlsym` in `lib`.
+unsafe fn gl_fn<F: Copy>(lookup: &ProcLookup, lib: Option<&Library>, name: &str) -> Option<F> {
+    let cname = format!("{name}\0");
+    let cname = CStr::from_bytes_with_nul(cname.as_bytes()).ok()?;
+    fn_from_ptr(lookup(cname) as FnPtr).or_else(|| lib.and_then(|lib| lib_fn(lib, name)))
+}
+
+gl_api! {
+    get_string = "glGetString": fn(GLenum) -> *const GLubyte;
+    get_integerv = "glGetIntegerv": fn(GLenum, *mut GLint);
+    get_error = "glGetError": fn() -> GLenum;
+    is_enabled = "glIsEnabled": fn(GLenum) -> GLboolean;
+    enable = "glEnable": fn(GLenum);
+    disable = "glDisable": fn(GLenum);
+    create_shader = "glCreateShader": fn(GLenum) -> GLuint;
+    shader_source = "glShaderSource": fn(GLuint, GLsizei, *const *const GLchar, *const GLint);
+    compile_shader = "glCompileShader": fn(GLuint);
+    get_shaderiv = "glGetShaderiv": fn(GLuint, GLenum, *mut GLint);
+    get_shader_info_log = "glGetShaderInfoLog": fn(GLuint, GLsizei, *mut GLsizei, *mut GLchar);
+    delete_shader = "glDeleteShader": fn(GLuint);
+    create_program = "glCreateProgram": fn() -> GLuint;
+    attach_shader = "glAttachShader": fn(GLuint, GLuint);
+    link_program = "glLinkProgram": fn(GLuint);
+    get_programiv = "glGetProgramiv": fn(GLuint, GLenum, *mut GLint);
+    get_program_info_log = "glGetProgramInfoLog": fn(GLuint, GLsizei, *mut GLsizei, *mut GLchar);
+    delete_program = "glDeleteProgram": fn(GLuint);
+    use_program = "glUseProgram": fn(GLuint);
+    get_uniform_location = "glGetUniformLocation": fn(GLuint, *const GLchar) -> GLint;
+    uniform1i = "glUniform1i": fn(GLint, GLint);
+    uniform1f = "glUniform1f": fn(GLint, GLfloat);
+    uniform2f = "glUniform2f": fn(GLint, GLfloat, GLfloat);
+    uniform4f = "glUniform4f": fn(GLint, GLfloat, GLfloat, GLfloat, GLfloat);
+    gen_vertex_arrays = "glGenVertexArrays": fn(GLsizei, *mut GLuint);
+    bind_vertex_array = "glBindVertexArray": fn(GLuint);
+    delete_vertex_arrays = "glDeleteVertexArrays": fn(GLsizei, *const GLuint);
+    gen_textures = "glGenTextures": fn(GLsizei, *mut GLuint);
+    bind_texture = "glBindTexture": fn(GLenum, GLuint);
+    delete_textures = "glDeleteTextures": fn(GLsizei, *const GLuint);
+    tex_parameteri = "glTexParameteri": fn(GLenum, GLenum, GLint);
+    tex_image_2d = "glTexImage2D": fn(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, *const c_void);
+    tex_sub_image_2d = "glTexSubImage2D": fn(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, *const c_void);
+    get_floatv = "glGetFloatv": fn(GLenum, *mut GLfloat);
+    get_booleanv = "glGetBooleanv": fn(GLenum, *mut GLboolean);
+    color_mask = "glColorMask": fn(GLboolean, GLboolean, GLboolean, GLboolean);
+    scissor = "glScissor": fn(GLint, GLint, GLsizei, GLsizei);
+    bind_buffer = "glBindBuffer": fn(GLenum, GLuint);
+    active_texture = "glActiveTexture": fn(GLenum);
+    gen_framebuffers = "glGenFramebuffers": fn(GLsizei, *mut GLuint);
+    bind_framebuffer = "glBindFramebuffer": fn(GLenum, GLuint);
+    framebuffer_texture_2d = "glFramebufferTexture2D": fn(GLenum, GLenum, GLenum, GLuint, GLint);
+    check_framebuffer_status = "glCheckFramebufferStatus": fn(GLenum) -> GLenum;
+    delete_framebuffers = "glDeleteFramebuffers": fn(GLsizei, *const GLuint);
+    viewport = "glViewport": fn(GLint, GLint, GLsizei, GLsizei);
+    clear_color = "glClearColor": fn(GLfloat, GLfloat, GLfloat, GLfloat);
+    clear = "glClear": fn(GLbitfield);
+    draw_arrays = "glDrawArrays": fn(GLenum, GLint, GLsizei);
+    flush = "glFlush": fn();
+    read_pixels = "glReadPixels": fn(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, *mut c_void);
+    pixel_storei = "glPixelStorei": fn(GLenum, GLint);
+    gen_buffers = "glGenBuffers": fn(GLsizei, *mut GLuint);
+    delete_buffers = "glDeleteBuffers": fn(GLsizei, *const GLuint);
+    buffer_data = "glBufferData": fn(GLenum, GLsizeiptr, *const c_void, GLenum);
+    map_buffer_range = "glMapBufferRange": fn(GLenum, GLintptr, GLsizeiptr, GLbitfield) -> *mut c_void;
+    unmap_buffer = "glUnmapBuffer": fn(GLenum) -> GLboolean;
+    fence_sync = "glFenceSync": fn(GLenum, GLbitfield) -> GLsync;
+    client_wait_sync = "glClientWaitSync": fn(GLsync, GLbitfield, GLuint64) -> GLenum;
+    delete_sync = "glDeleteSync": fn(GLsync);
+}
+
+fn gl_api() -> Result<&'static GlApi> {
+    static GL: OnceLock<std::result::Result<GlApi, String>> = OnceLock::new();
+    let egl = egl_api()?;
+    GL.get_or_init(|| {
+        let lookup: ProcLookup = Box::new(move |name: &CStr| {
+            // SAFETY: a NUL-terminated name; eglGetProcAddress has no
+            // other preconditions.
+            unsafe { (egl.get_proc_address)(name.as_ptr()) as *const c_void }
+        });
+        GlApi::load(lookup, GLES_LIBRARIES)
+    })
+    .as_ref()
+    .map_err(|e| render_err(e.clone()))
+}
+
+impl GlApi {
+    /// An entry point through the context's own lookup only
+    /// (`eglGetProcAddress` / CGL `dlsym`), as `F`.
+    ///
+    /// # Safety
+    /// `F` must be the `extern "C"` type of the named entry point.
+    unsafe fn lookup_fn<F: Copy>(&self, name: &str) -> Option<F> {
+        let cname = format!("{name}\0");
+        let cname = CStr::from_bytes_with_nul(cname.as_bytes()).ok()?;
+        fn_from_ptr((self.lookup)(cname) as FnPtr)
+    }
+
+    fn integer(&self, pname: GLenum) -> GLint {
+        let mut v = 0;
+        unsafe { (self.get_integerv)(pname, &mut v) };
+        v
+    }
+
+    fn string(&self, name: GLenum) -> String {
+        unsafe { cstr_lossy((self.get_string)(name).cast()) }
+    }
+
+    /// Clears the error flags left behind by earlier GL calls.
+    fn drain_errors(&self) {
+        for _ in 0..32 {
+            let e = unsafe { (self.get_error)() };
+            if e == GL_NO_ERROR {
+                break;
+            }
+            log::debug!("dmabuf_egl: cleared stale {} ({e:#x})", gl_error_name(e));
+        }
+    }
+
+    fn check(&self, what: &str) -> Result<()> {
+        let mut errors = Vec::new();
+        for _ in 0..32 {
+            let e = unsafe { (self.get_error)() };
+            if e == GL_NO_ERROR {
+                break;
+            }
+            errors.push(format!("{} ({e:#x})", gl_error_name(e)));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(render_err(format!("{what}: {}", errors.join(", "))))
+        }
+    }
+}
+
+unsafe fn cstr_lossy(p: *const c_char) -> String {
+    if p.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(p).to_string_lossy().into_owned()
+    }
+}
+
+fn has_word(list: &str, name: &str) -> bool {
+    list.split_ascii_whitespace().any(|w| w == name)
+}
+
+/// The CGL entry points this module uses (macOS `OpenGL.framework`).
+#[cfg(target_os = "macos")]
+struct CglApi {
+    lib: Library,
+    get_current_context: unsafe extern "C" fn() -> *mut c_void,
+}
+
+#[cfg(target_os = "macos")]
+impl CglApi {
+    fn load() -> std::result::Result<Self, String> {
+        const OPENGL: &str = "/System/Library/Frameworks/OpenGL.framework/OpenGL";
+        // SAFETY: the system OpenGL framework has no unsound initialisers.
+        let lib =
+            unsafe { Library::new(OPENGL) }.map_err(|e| format!("cannot load {OPENGL}: {e}"))?;
+        // SAFETY: `CGLContextObj CGLGetCurrentContext(void)`.
+        let get_current_context = unsafe { lib_fn(&lib, "CGLGetCurrentContext") }
+            .ok_or_else(|| "OpenGL.framework has no CGLGetCurrentContext".to_string())?;
+        Ok(Self {
+            lib,
+            get_current_context,
+        })
+    }
+
+    /// Whether a CGL context is current on this thread.
+    fn has_current_context(&self) -> bool {
+        // SAFETY: no preconditions.
+        !unsafe { (self.get_current_context)() }.is_null()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cgl_api() -> Result<&'static CglApi> {
+    static CGL: OnceLock<std::result::Result<CglApi, String>> = OnceLock::new();
+    CGL.get_or_init(CglApi::load)
+        .as_ref()
+        .map_err(|e| render_err(e.clone()))
+}
+
+/// GL entry points of CGL contexts: `dlsym` in `OpenGL.framework`, which
+/// exports every core function of the desktop profiles.
+#[cfg(target_os = "macos")]
+fn cgl_gl_api() -> Result<&'static GlApi> {
+    static GL: OnceLock<std::result::Result<GlApi, String>> = OnceLock::new();
+    let cgl = cgl_api()?;
+    GL.get_or_init(|| {
+        let lookup: ProcLookup = Box::new(move |name: &CStr| {
+            // SAFETY: looking a symbol up does not call it.
+            unsafe { cgl.lib.get::<FnPtr>(name.to_bytes_with_nul()) }
+                .map_or(std::ptr::null(), |sym| *sym as *const c_void)
+        });
+        GlApi::load(lookup, &[])
+    })
+    .as_ref()
+    .map_err(|e| render_err(e.clone()))
+}
+
+// ---------------------------------------------------------------------------
+// Displays and contexts
+// ---------------------------------------------------------------------------
+
+/// Process-wide `eglInitialize` reference counts per display, so one owner
+/// dropping never terminates a display another owner still uses.
+static DISPLAY_REFS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+fn display_ref(egl: &EglApi, display: EglDisplay) -> Result<(EglInt, EglInt)> {
+    let mut refs = DISPLAY_REFS.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut major, mut minor) = (0, 0);
+    if unsafe { (egl.initialize)(display, &mut major, &mut minor) } == EGL_FALSE {
+        return Err(egl.error("eglInitialize"));
+    }
+    let key = display as usize;
+    match refs.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, count)) => *count += 1,
+        None => refs.push((key, 1)),
+    }
+    Ok((major, minor))
+}
+
+fn display_unref(egl: &EglApi, display: EglDisplay) {
+    let mut refs = DISPLAY_REFS.lock().unwrap_or_else(|e| e.into_inner());
+    let key = display as usize;
+    if let Some(i) = refs.iter().position(|(k, _)| *k == key) {
+        refs[i].1 -= 1;
+        if refs[i].1 == 0 {
+            refs.swap_remove(i);
+            unsafe { (egl.terminate)(display) };
+        }
+    }
+}
+
+/// A GBM device on a DRM render node, the native display of
+/// `EGL_PLATFORM_GBM_KHR`.
+#[cfg(target_os = "linux")]
+struct GbmDevice {
+    device: *mut c_void,
+    destroy: unsafe extern "C" fn(*mut c_void),
+    _lib: Library,
+    _node: std::fs::File,
+}
+
+#[cfg(target_os = "linux")]
+impl GbmDevice {
+    fn open() -> Option<Self> {
+        // SAFETY: libgbm is a plain C library.
+        let lib = unsafe { Library::new("libgbm.so.1") }.ok()?;
+        let create: unsafe extern "C" fn(c_int) -> *mut c_void =
+            unsafe { lib_fn(&lib, "gbm_create_device")? };
+        let destroy = unsafe { lib_fn(&lib, "gbm_device_destroy")? };
+        for minor in 128..192 {
+            let path = format!("/dev/dri/renderD{minor}");
+            let Ok(node) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+            else {
+                continue;
+            };
+            let device = unsafe { create(node.as_raw_fd()) };
+            if !device.is_null() {
+                return Some(Self {
+                    device,
+                    destroy,
+                    _lib: lib,
+                    _node: node,
+                });
+            }
+        }
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for GbmDevice {
+    fn drop(&mut self) {
+        unsafe { (self.destroy)(self.device) };
+    }
+}
+
+/// An initialised EGL display this module owns a reference to.
+struct OwnedDisplay {
+    egl: &'static EglApi,
+    raw: EglDisplay,
+    platform: &'static str,
+    // Dropped after the display is terminated (fields drop after `drop`).
+    #[cfg(target_os = "linux")]
+    _gbm: Option<GbmDevice>,
+}
+
+impl Drop for OwnedDisplay {
+    fn drop(&mut self) {
+        display_unref(self.egl, self.raw);
+    }
+}
+
+/// The first DRM device with a render node (the GPU rather than a software
+/// rasteriser), when the EGL device extensions are present.
+fn hardware_device(egl: &EglApi) -> Option<EglDevice> {
+    let query_devices = egl.query_devices_ext?;
+    let query_string = egl.query_device_string_ext?;
+    let mut count = 0;
+    unsafe {
+        if query_devices(0, std::ptr::null_mut(), &mut count) == EGL_FALSE || count <= 0 {
+            return None;
+        }
+        let mut devices = vec![std::ptr::null_mut(); count as usize];
+        if query_devices(count, devices.as_mut_ptr(), &mut count) == EGL_FALSE {
+            return None;
+        }
+        devices.truncate(count.max(0) as usize);
+        let found = devices
+            .into_iter()
+            .find(|&d| !query_string(d, EGL_DRM_RENDER_NODE_FILE_EXT).is_null());
+        // Devices without a render node leave EGL_BAD_PARAMETER behind.
+        (egl.get_error)();
+        found
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum HeadlessPlatform {
+    /// Surfaceless on an explicit hardware device. The attribute list also
+    /// makes it a display of its own, isolated from other surfaceless users
+    /// in the process (e.g. wgpu's GL backend) that may terminate theirs.
+    SurfacelessDevice,
+    Surfaceless,
+    Gbm,
+    Default,
+}
+
+impl HeadlessPlatform {
+    fn name(self) -> &'static str {
+        match self {
+            Self::SurfacelessDevice => "surfaceless (hardware device)",
+            Self::Surfaceless => "surfaceless",
+            Self::Gbm => "gbm",
+            Self::Default => "default",
+        }
+    }
+
+    fn open(self, egl: &'static EglApi, client_exts: &str) -> Result<OwnedDisplay> {
+        let none_attrib = [EGL_NONE as EglAttrib];
+        let none_int = [EGL_NONE];
+        #[cfg(target_os = "linux")]
+        let mut gbm = None;
+        let raw = unsafe {
+            match self {
+                Self::SurfacelessDevice => {
+                    let get = egl
+                        .get_platform_display
+                        .ok_or_else(|| render_err("no eglGetPlatformDisplay"))?;
+                    if !has_word(client_exts, "EGL_MESA_platform_surfaceless")
+                        || !has_word(client_exts, "EGL_EXT_explicit_device")
+                    {
+                        return Err(render_err("no EGL_EXT_explicit_device"));
+                    }
+                    let device = hardware_device(egl)
+                        .ok_or_else(|| render_err("no EGL device with a render node"))?;
+                    let attribs = [
+                        EGL_DEVICE_EXT as EglAttrib,
+                        device as EglAttrib,
+                        EGL_NONE as EglAttrib,
+                    ];
+                    get(
+                        EGL_PLATFORM_SURFACELESS_MESA,
+                        std::ptr::null_mut(),
+                        attribs.as_ptr(),
+                    )
+                }
+                Self::Surfaceless => {
+                    if !has_word(client_exts, "EGL_MESA_platform_surfaceless") {
+                        return Err(render_err("no EGL_MESA_platform_surfaceless"));
+                    }
+                    if let Some(get) = egl.get_platform_display {
+                        get(
+                            EGL_PLATFORM_SURFACELESS_MESA,
+                            std::ptr::null_mut(),
+                            none_attrib.as_ptr(),
+                        )
+                    } else if let Some(get) = egl.get_platform_display_ext {
+                        get(
+                            EGL_PLATFORM_SURFACELESS_MESA,
+                            std::ptr::null_mut(),
+                            none_int.as_ptr(),
+                        )
+                    } else {
+                        return Err(render_err("no eglGetPlatformDisplay"));
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                Self::Gbm => return Err(render_err("GBM is Linux-only")),
+                #[cfg(target_os = "linux")]
+                Self::Gbm => {
+                    if !has_word(client_exts, "EGL_KHR_platform_gbm")
+                        && !has_word(client_exts, "EGL_MESA_platform_gbm")
+                    {
+                        return Err(render_err("no EGL_KHR_platform_gbm"));
+                    }
+                    let device =
+                        GbmDevice::open().ok_or_else(|| render_err("no GBM render node"))?;
+                    let native = device.device;
+                    gbm = Some(device);
+                    if let Some(get) = egl.get_platform_display {
+                        get(EGL_PLATFORM_GBM_KHR, native, none_attrib.as_ptr())
+                    } else if let Some(get) = egl.get_platform_display_ext {
+                        get(EGL_PLATFORM_GBM_KHR, native, none_int.as_ptr())
+                    } else {
+                        return Err(render_err("no eglGetPlatformDisplay"));
+                    }
+                }
+                Self::Default => (egl.get_display)(std::ptr::null_mut()),
+            }
+        };
+        if raw.is_null() {
+            return Err(egl.error("eglGetPlatformDisplay"));
+        }
+        display_ref(egl, raw)?;
+        Ok(OwnedDisplay {
+            egl,
+            raw,
+            platform: self.name(),
+            #[cfg(target_os = "linux")]
+            _gbm: gbm,
+        })
+    }
+}
+
+/// A GLES 3 context on a display this module owns.
+struct OwnedContext {
+    context: EglContext,
+    // Dropped (terminated) after the context is destroyed.
+    display: OwnedDisplay,
+}
+
+impl OwnedContext {
+    /// Surfaceless (hardware device first), then GBM, then the default
+    /// display; the first that yields a GLES 3 context wins.
+    fn new_headless(egl: &'static EglApi) -> Result<Self> {
+        let client_exts = egl.string(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+        let mut errors = Vec::new();
+        for platform in [
+            HeadlessPlatform::SurfacelessDevice,
+            HeadlessPlatform::Surfaceless,
+            HeadlessPlatform::Gbm,
+            HeadlessPlatform::Default,
+        ] {
+            match platform
+                .open(egl, &client_exts)
+                .and_then(|display| Self::create(egl, display))
+            {
+                Ok(ctx) => return Ok(ctx),
+                Err(e) => errors.push(format!("{}: {e}", platform.name())),
+            }
+        }
+        Err(render_err(format!(
+            "no headless EGL display with a GLES 3 context ({})",
+            errors.join("; ")
+        )))
+    }
+
+    fn create(egl: &'static EglApi, display: OwnedDisplay) -> Result<Self> {
+        let exts = egl.string(display.raw, EGL_EXTENSIONS);
+        if !has_word(&exts, "EGL_KHR_surfaceless_context") {
+            return Err(render_err("display lacks EGL_KHR_surfaceless_context"));
+        }
+        let config = if has_word(&exts, "EGL_KHR_no_config_context")
+            || has_word(&exts, "EGL_MESA_configless_context")
+        {
+            EGL_NO_CONFIG_KHR
+        } else {
+            let attribs = [
+                EGL_RENDERABLE_TYPE,
+                EGL_OPENGL_ES3_BIT,
+                EGL_SURFACE_TYPE,
+                0,
+                EGL_NONE,
+            ];
+            let mut config = std::ptr::null_mut();
+            let mut count = 0;
+            let ok = unsafe {
+                (egl.choose_config)(display.raw, attribs.as_ptr(), &mut config, 1, &mut count)
+            };
+            if ok == EGL_FALSE || count < 1 {
+                return Err(egl.error("eglChooseConfig (GLES 3)"));
+            }
+            config
+        };
+        // eglBindAPI is per-thread state: put the caller's choice back.
+        let previous_api = unsafe { (egl.query_api)() };
+        if unsafe { (egl.bind_api)(EGL_OPENGL_ES_API) } == EGL_FALSE {
+            return Err(egl.error("eglBindAPI(EGL_OPENGL_ES_API)"));
+        }
+        let mut context = EGL_NO_CONTEXT;
+        for minor in [2, 1, 0] {
+            let attribs = [
+                EGL_CONTEXT_MAJOR_VERSION,
+                3,
+                EGL_CONTEXT_MINOR_VERSION,
+                minor,
+                EGL_NONE,
+            ];
+            context = unsafe {
+                (egl.create_context)(display.raw, config, EGL_NO_CONTEXT, attribs.as_ptr())
+            };
+            if !context.is_null() {
+                break;
+            }
+        }
+        if context.is_null() {
+            let attribs = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
+            context = unsafe {
+                (egl.create_context)(display.raw, config, EGL_NO_CONTEXT, attribs.as_ptr())
+            };
+        }
+        let error = context
+            .is_null()
+            .then(|| egl.error("eglCreateContext (GLES 3)"));
+        if previous_api != 0 && previous_api != EGL_OPENGL_ES_API {
+            unsafe { (egl.bind_api)(previous_api) };
+        }
+        match error {
+            Some(e) => Err(e),
+            None => Ok(Self { context, display }),
+        }
+    }
+}
+
+impl Drop for OwnedContext {
+    fn drop(&mut self) {
+        let egl = self.display.egl;
+        unsafe {
+            if (egl.get_current_context)() == self.context {
+                (egl.make_current)(
+                    self.display.raw,
+                    EGL_NO_SURFACE,
+                    EGL_NO_SURFACE,
+                    EGL_NO_CONTEXT,
+                );
+            }
+            (egl.destroy_context)(self.display.raw, self.context);
+        }
+    }
+}
+
+/// Makes an owned context current and restores whatever was current before
+/// (another context stays untouched; with nothing before, ours stays bound).
+struct CurrentGuard {
+    egl: &'static EglApi,
+    previous: Option<(EglDisplay, EglSurface, EglSurface, EglContext)>,
+}
+
+impl CurrentGuard {
+    fn bind(egl: &'static EglApi, display: EglDisplay, context: EglContext) -> Result<Self> {
+        unsafe {
+            let current = (egl.get_current_context)();
+            if current == context {
+                return Ok(Self {
+                    egl,
+                    previous: None,
+                });
+            }
+            let previous = (!current.is_null()).then(|| {
+                (
+                    (egl.get_current_display)(),
+                    (egl.get_current_surface)(EGL_DRAW),
+                    (egl.get_current_surface)(EGL_READ),
+                    current,
+                )
+            });
+            if (egl.make_current)(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context) == EGL_FALSE {
+                return Err(egl.error("eglMakeCurrent"));
+            }
+            Ok(Self { egl, previous })
+        }
+    }
+}
+
+impl Drop for CurrentGuard {
+    fn drop(&mut self) {
+        if let Some((display, draw, read, context)) = self.previous {
+            unsafe { (self.egl.make_current)(display, draw, read, context) };
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Probe
+// ---------------------------------------------------------------------------
+
+/// What EGL and GL on this machine offer for DMA-BUF import.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EglDmaBufProbe {
+    /// Which EGL platform the display came from (e.g. `surfaceless`), or
+    /// `current` for a context somebody else created.
+    pub egl_platform: String,
+    pub egl_vendor: String,
+    pub egl_version: String,
+    pub gl_renderer: String,
+    pub gl_version: String,
+    /// `EGL_EXT_image_dma_buf_import`.
+    pub has_dmabuf_import: bool,
+    /// `EGL_EXT_image_dma_buf_import_modifiers`.
+    pub has_dmabuf_modifiers: bool,
+    /// `GL_OES_EGL_image_external` or `GL_OES_EGL_image_external_essl3`.
+    pub has_external_oes: bool,
+    /// `GL_EXT_texture_norm16` (or a desktop GL context, where `R16` is core).
+    pub has_r16_norm: bool,
+}
+
+/// GL facts the renderer needs beyond the public probe.
+#[derive(Debug, Clone, Copy)]
+struct GlFlavor {
+    gles: bool,
+    /// `samplerExternalOES` usable from `#version 300 es` shaders.
+    external_essl3: bool,
+    /// GPU timer queries: `GL_EXT_disjoint_timer_query` (GLES), or
+    /// `GL_ARB_timer_query` / core GL 3.3 (desktop GL).
+    timer_query: bool,
+}
+
+/// Queries the display and the current GL context.
+/// `egl` is `None` for a CGL context (no EGL strings or extensions).
+fn collect_probe(
+    egl: Option<&EglApi>,
+    gl: &GlApi,
+    display: EglDisplay,
+    platform: &str,
+) -> (EglDmaBufProbe, GlFlavor) {
+    gl.drain_errors();
+    let egl_string = |name| egl.map(|egl| egl.string(display, name)).unwrap_or_default();
+    let egl_exts = egl_string(EGL_EXTENSIONS);
+    let gl_version = gl.string(GL_VERSION);
+    let gles = gl_version.starts_with("OpenGL ES");
+    let major = gl.integer(GL_MAJOR_VERSION);
+    let minor = gl.integer(GL_MINOR_VERSION);
+    let mut gl_exts = Vec::new();
+    match gl.get_stringi {
+        Some(get_stringi) if major >= 3 => {
+            let count = gl.integer(GL_NUM_EXTENSIONS).max(0) as GLuint;
+            for i in 0..count {
+                let ext = unsafe { cstr_lossy(get_stringi(GL_EXTENSIONS, i).cast()) };
+                if !ext.is_empty() {
+                    gl_exts.push(ext);
+                }
+            }
+        }
+        _ => gl_exts.extend(
+            gl.string(GL_EXTENSIONS)
+                .split_ascii_whitespace()
+                .map(str::to_string),
+        ),
+    }
+    gl.drain_errors();
+    let has_gl = |name: &str| gl_exts.iter().any(|e| e == name);
+    let external_essl3 = gles && has_gl("GL_OES_EGL_image_external_essl3");
+    let renderer = gl.string(GL_RENDERER);
+    let vendor = gl.string(GL_VENDOR);
+    let probe = EglDmaBufProbe {
+        egl_platform: platform.to_string(),
+        egl_vendor: egl_string(EGL_VENDOR),
+        egl_version: egl_string(EGL_VERSION),
+        gl_renderer: if vendor.is_empty() || renderer.contains(&vendor) {
+            renderer
+        } else {
+            format!("{renderer} ({vendor})")
+        },
+        gl_version,
+        has_dmabuf_import: has_word(&egl_exts, "EGL_EXT_image_dma_buf_import"),
+        has_dmabuf_modifiers: has_word(&egl_exts, "EGL_EXT_image_dma_buf_import_modifiers"),
+        has_external_oes: has_gl("GL_OES_EGL_image_external") || external_essl3,
+        has_r16_norm: has_gl("GL_EXT_texture_norm16") || !gles,
+    };
+    (
+        probe,
+        GlFlavor {
+            gles,
+            external_essl3,
+            timer_query: if gles {
+                has_gl("GL_EXT_disjoint_timer_query")
+            } else {
+                // GL_TIME_ELAPSED queries are core since GL 3.3.
+                has_gl("GL_ARB_timer_query") || major > 3 || (major == 3 && minor >= 3)
+            },
+        },
+    )
+}
+
+/// Opens a headless (surfaceless, else GBM, else default) EGL display with a
+/// GLES 3 context, reports its DMA-BUF import capabilities and tears it all
+/// down again.
+pub fn probe_egl_dmabuf() -> Result<EglDmaBufProbe> {
+    let egl = egl_api()?;
+    let gl = gl_api()?;
+    let owned = OwnedContext::new_headless(egl)?;
+    let _current = CurrentGuard::bind(egl, owned.display.raw, owned.context)?;
+    Ok(collect_probe(Some(egl), gl, owned.display.raw, owned.display.platform).0)
+}
+
+// ---------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------
+
+/// Sampling geometry of one DMA-BUF picture in a target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DmaBufGeometry {
+    /// `[scale_x, scale_y, offset_x, offset_y]` mapping target UVs to
+    /// visible-picture UVs (see [`super::uv_transform`]); outside `[0, 1]` is
+    /// letterbox.
+    pub transform: [f32; 4],
+    /// Visible share of the coded surface, `display / coded` per axis:
+    /// `texture_uv = picture_uv * crop`.
+    pub crop: [f32; 2],
+    /// Luma texture-coordinate clamp `[min_u, min_v, max_u, max_v]`: the
+    /// first and last visible texel centres.
+    pub luma_bounds: [f32; 4],
+    /// Chroma (half-resolution) texture-coordinate clamp, as `luma_bounds`.
+    pub chroma_bounds: [f32; 4],
+    /// Clockwise display rotation in quarter turns (0..=3): display UVs
+    /// (after `transform`) become picture UVs through
+    /// [`super::rotate_display_uv`].
+    pub rotation: u32,
+}
+
+/// Geometry for a `coded` (width, height) surface whose top-left `display`
+/// (width, height) is the picture, drawn into a `target` (width, height).
+/// A zero display size means the whole surface is visible.
+pub fn dmabuf_geometry(
+    coded: (u32, u32),
+    display: (u32, u32),
+    target: (u32, u32),
+    fit: FitMode,
+) -> DmaBufGeometry {
+    dmabuf_geometry_oriented(coded, display, (1, 1), 0, target, fit)
+}
+
+/// [`dmabuf_geometry`] for a picture with sample aspect ratio `sar`
+/// (`(num, den)`), shown rotated clockwise by `rotation_deg`: the display
+/// aspect is `display_w * sar.0 / (display_h * sar.1)`, with width and
+/// height swapped for 90 and 270 degrees.
+pub fn dmabuf_geometry_oriented(
+    coded: (u32, u32),
+    display: (u32, u32),
+    sar: (u32, u32),
+    rotation_deg: u16,
+    target: (u32, u32),
+    fit: FitMode,
+) -> DmaBufGeometry {
+    dmabuf_geometry_view(
+        coded,
+        display,
+        sar,
+        rotation_deg,
+        target,
+        fit,
+        &VideoRenderSettings::default(),
+    )
+}
+
+/// [`dmabuf_geometry_oriented`] with the zoom, pan and aspect override of
+/// `settings` applied to the transform (see [`super::uv_transform_view`]).
+/// The crop and texel clamps are those of the visible picture whatever the
+/// view, so a zoomed or panned picture never shows coded padding.
+pub fn dmabuf_geometry_view(
+    coded: (u32, u32),
+    display: (u32, u32),
+    sar: (u32, u32),
+    rotation_deg: u16,
+    target: (u32, u32),
+    fit: FitMode,
+    settings: &VideoRenderSettings,
+) -> DmaBufGeometry {
+    let coded_w = coded.0.max(1);
+    let coded_h = coded.1.max(1);
+    let visible = |d: u32, c: u32| if d == 0 { c } else { d.min(c) };
+    let display_w = visible(display.0, coded_w);
+    let display_h = visible(display.1, coded_h);
+    let (chroma_w, chroma_h) = (coded_w.div_ceil(2), coded_h.div_ceil(2));
+    let (vis_chroma_w, vis_chroma_h) = (display_w.div_ceil(2), display_h.div_ceil(2));
+    let bounds = |vis_w: u32, vis_h: u32, w: u32, h: u32| {
+        let (w, h) = (w as f32, h as f32);
+        [
+            0.5 / w,
+            0.5 / h,
+            (vis_w as f32 - 0.5) / w,
+            (vis_h as f32 - 0.5) / h,
+        ]
+    };
+    DmaBufGeometry {
+        transform: uv_transform_view(
+            display_w,
+            display_h,
+            sar,
+            rotation_deg,
+            target.0,
+            target.1,
+            fit,
+            settings,
+        ),
+        crop: [
+            display_w as f32 / coded_w as f32,
+            display_h as f32 / coded_h as f32,
+        ],
+        luma_bounds: bounds(display_w, display_h, coded_w, coded_h),
+        chroma_bounds: bounds(vis_chroma_w, vis_chroma_h, chroma_w, chroma_h),
+        rotation: rotation_mode(rotation_deg),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shaders
+// ---------------------------------------------------------------------------
+
+const VERTEX_BODY: &str = r#"
+uniform vec4 u_transform;
+uniform float u_flip_y;
+out vec2 v_uv;
+
+void main() {
+    // (-1,-1), (3,-1), (-1,3): one triangle that covers the whole clip space.
+    float x = float((gl_VertexID << 1) & 2) * 2.0 - 1.0;
+    float y = float(gl_VertexID & 2) * 2.0 - 1.0;
+    // Surface UV with the origin at the picture's top-left corner.
+    vec2 surface_uv = vec2(x * 0.5 + 0.5, 0.5 - y * 0.5);
+    // u_flip_y = -1 puts the picture's top row at framebuffer row 0, the
+    // first row glReadPixels returns.
+    gl_Position = vec4(x, y * u_flip_y, 0.0, 1.0);
+    v_uv = surface_uv * u_transform.xy + u_transform.zw;
+}
+"#;
+
+/// GLSL port of `shader.wgsl`'s colour pipeline. `VEYLO_EXTERNAL` selects
+/// one driver-converted `samplerExternalOES` image instead of two planes.
+pub(super) const FRAGMENT_BODY: &str = r#"
+in vec2 v_uv;
+out vec4 frag_color;
+
+uniform int u_format;        // 0 = NV12 (8-bit), 1 = RGBA8, 2 = P010 (16-bit unorm)
+uniform int u_color_space;   // 0 = BT.709, 1 = BT.601, 2 = BT.2020, 3 = DV IPT-PQ-c2
+uniform int u_transfer;      // 0 = SDR, 1 = PQ, 2 = HLG
+uniform float u_ref_white;   // HDR target: nits shown as output white (1.0)
+uniform float u_peak;        // brightest source nits
+// PQ signals of max(u_peak, white) and of the white (max(u_ref_white, 1)),
+// computed once on the CPU instead of in every fragment.
+uniform vec2 u_tone_pq;
+uniform vec2 u_crop;         // visible share of the coded surface
+uniform vec4 u_luma_bounds;  // min.xy, max.xy texel centres
+uniform vec4 u_chroma_bounds;
+uniform int u_hdr_mode;      // 0 = BT.2390, 1 = Hable, 2 = Reinhard, 3 = passthrough, 4 = spline
+uniform int u_output_gamut;  // 0 = BT.709, 1 = Display P3
+uniform int u_perceptual_gamut; // 1 = Oklab soft gamut mapping, 0 = desaturating clip
+uniform float u_contrast_recovery; // 0 = off; needs this frame's u_luma_low
+uniform vec2 u_analysis_size;  // luminance grid (VEYLO_ANALYSIS)
+// Luminance grid of this frame, filtered bilinearly: R + B / 255 = mean
+// PQ luminance of a tile (a cheap low-pass of the picture), G = maximum.
+uniform highp sampler2D u_luma_low;
+uniform vec4 u_bcsg;         // brightness, contrast, saturation, gamma
+uniform float u_sharpness;   // CAS strength, 0 = off
+uniform float u_deband;      // debanding strength, 0 = off
+uniform int u_range;         // 0 = limited ("TV"), 1 = full ("PC") range
+uniform int u_rotation;      // clockwise display rotation, quarter turns
+uniform int u_hq;            // 1 = Catmull-Rom bicubic luma / RGBA
+#ifdef VEYLO_EXTERNAL
+uniform highp samplerExternalOES ext_tex;
+#else
+uniform highp sampler2D y_tex;
+uniform highp sampler2D uv_tex;
+#endif
+
+const int FORMAT_RGBA = 1;
+const int FORMAT_P010 = 2;
+const int CS_BT601 = 1;
+const int CS_BT2020 = 2;
+// Dolby Vision Profile 5 IPT-PQ-c2 (full range, PQ; never ExternalOes).
+const int CS_DV_IPT = 3;
+const int TRANSFER_PQ = 1;
+const int TRANSFER_HLG = 2;
+const int HDR_HABLE = 1;
+const int HDR_REINHARD = 2;
+const int HDR_PASSTHROUGH = 3;
+const int HDR_SPLINE = 4;
+const int GAMUT_P3 = 1;
+const int RANGE_FULL = 1;
+
+const vec3 LUMA_709 = vec3(0.2126, 0.7152, 0.0722);
+const vec3 LUMA_601 = vec3(0.299, 0.587, 0.114);
+const vec3 LUMA_2020 = vec3(0.2627, 0.6780, 0.0593);
+const vec3 LUMA_P3 = vec3(0.2289746, 0.6917385, 0.0792869);
+
+// Spline tone curve: the knee sits where the Hermite roll-off's start
+// slope (1) is SPLINE_KNEE_ALPHA times its secant; the slope at the peak is
+// SPLINE_END_BETA times the secant (inside the Fritsch-Carlson region, so
+// the curve is strictly monotonic).
+const float SPLINE_KNEE_ALPHA = 3.6;
+const float SPLINE_END_BETA = 1.2;
+// Share of the in-gamut chroma left untouched by the soft gamut knee.
+const float GAMUT_KNEE = 0.82;
+// Half-width (PQ) of the finite difference that measures the tone curve's
+// local slope for contrast recovery.
+const float SLOPE_STEP = 0.01;
+
+// SMPTE ST 2084.
+const float PQ_M1 = 0.1593017578125;
+const float PQ_M2 = 78.84375;
+const float PQ_C1 = 0.8359375;
+const float PQ_C2 = 18.8515625;
+const float PQ_C3 = 18.6875;
+const float PQ_MAX_NITS = 10000.0;
+
+// ARIB STD-B67 / BT.2100 HLG.
+const float HLG_A = 0.17883277;
+const float HLG_B = 0.28466892;
+const float HLG_C = 0.55991073;
+const float HLG_GAMMA = 1.2;
+const float HLG_NOMINAL_PEAK_NITS = 1000.0;
+
+const float HIGHLIGHT_DESAT = 0.4;
+const float TINY = 1e-20;
+
+// Largest neighbour difference (unorm luma) still treated as banding.
+const float DEBAND_THRESHOLD = 0.035;
+// Hable filmic curve exposure bias.
+const float HABLE_EXPOSURE = 2.0;
+
+// Dolby Vision IPT-PQ-c2 -> PQ-coded L'M'S' (libplacebo pl_ipt_ipt2lms,
+// the inverse of the Ebner & Fairchild LMS -> IPT matrix: the first column
+// is 1, so I with P = T = 0 is a neutral L' = M' = S' = I).
+vec3 dv_ipt_to_lms_pq(float i, float p, float t) {
+    vec3 c = vec3(i, p, t);
+    return vec3(
+        dot(vec3(1.0, 0.0975689305, 0.2052264332), c),
+        dot(vec3(1.0, -0.1138764855, 0.1332171584), c),
+        dot(vec3(1.0, 0.0326151099, -0.6768871831), c));
+}
+
+// Linear Dolby IPT LMS -> linear BT.2020: the inverse of BT.2020 -> HPE
+// LMS with 4% crosstalk (libplacebo pl_ipt_lms2rgb), normalised so D65
+// white is LMS (1, 1, 1): every row sums to 1, so greys stay grey.
+vec3 dv_lms_to_bt2020(vec3 c) {
+    return vec3(
+        dot(vec3(3.4368261031, -2.5067776995, 0.0699515963), c),
+        dot(vec3(-0.7910608328, 1.9836047542, -0.1925439214), c),
+        dot(vec3(-0.0257268905, -0.0991419206, 1.1248688111), c));
+}
+
+// Y' in [0, 1], Cb/Cr in [-0.5, 0.5]; returns non-linear RGB in [0, 1]
+// (for CS_DV_IPT: I, P, T in -> PQ-coded L'M'S' out).
+vec3 ycbcr_norm_to_rgb(float y, float cb, float cr, int cs) {
+    vec3 rgb;
+    if (cs == CS_DV_IPT) {
+        rgb = dv_ipt_to_lms_pq(y, cb, cr);
+    } else if (cs == CS_BT601) {
+        rgb = vec3(y + 1.402 * cr, y - 0.344136 * cb - 0.714136 * cr, y + 1.772 * cb);
+    } else if (cs == CS_BT2020) {
+        rgb = vec3(y + 1.4746 * cr, y - 0.164553 * cb - 0.571353 * cr, y + 1.8814 * cb);
+    } else {
+        rgb = vec3(y + 1.5748 * cr, y - 0.187324 * cb - 0.468124 * cr, y + 1.8556 * cb);
+    }
+    return clamp(rgb, 0.0, 1.0);
+}
+
+// Limited (16..235 / 16..240) or full (0..255) range 8-bit, given as unorm
+// samples.
+vec3 ycbcr8_to_rgb(vec3 s, int cs) {
+    if (u_range == RANGE_FULL) {
+        return ycbcr_norm_to_rgb(s.x, s.y - 128.0 / 255.0, s.z - 128.0 / 255.0, cs);
+    }
+    return ycbcr_norm_to_rgb(
+        (s.x * 255.0 - 16.0) / 219.0,
+        (s.y * 255.0 - 128.0) / 224.0,
+        (s.z * 255.0 - 128.0) / 224.0,
+        cs);
+}
+
+// Limited (64..940 / 64..960) or full (0..1023) range 10-bit, given as
+// code values.
+vec3 p010_to_rgb(vec3 codes, int cs) {
+    if (u_range == RANGE_FULL) {
+        return ycbcr_norm_to_rgb(
+            codes.x / 1023.0,
+            (codes.y - 512.0) / 1023.0,
+            (codes.z - 512.0) / 1023.0,
+            cs);
+    }
+    return ycbcr_norm_to_rgb(
+        (codes.x - 64.0) / 876.0,
+        (codes.y - 512.0) / 896.0,
+        (codes.z - 512.0) / 896.0,
+        cs);
+}
+
+vec3 luma_weights(int cs) {
+    // Dolby Vision IPT is linear BT.2020 once decoded (signal_to_nits).
+    if (cs == CS_BT2020 || cs == CS_DV_IPT) {
+        return LUMA_2020;
+    }
+    if (cs == CS_BT601) {
+        return LUMA_601;
+    }
+    return LUMA_709;
+}
+
+float pq_eotf(float e) {
+    float p = pow(max(clamp(e, 0.0, 1.0), TINY), 1.0 / PQ_M2);
+    float num = max(p - PQ_C1, 0.0);
+    float den = PQ_C2 - PQ_C3 * p;
+    return pow(max(num / den, TINY), 1.0 / PQ_M1);
+}
+
+float pq_inverse_eotf(float l) {
+    float p = pow(max(clamp(l, 0.0, 1.0), TINY), PQ_M1);
+    return pow((PQ_C1 + PQ_C2 * p) / (1.0 + PQ_C3 * p), PQ_M2);
+}
+
+vec3 pq_to_nits(vec3 rgb) {
+    return vec3(pq_eotf(rgb.r), pq_eotf(rgb.g), pq_eotf(rgb.b)) * PQ_MAX_NITS;
+}
+
+float hlg_inverse_oetf(float e) {
+    float x = clamp(e, 0.0, 1.0);
+    if (x <= 0.5) {
+        return x * x / 3.0;
+    }
+    return (exp((x - HLG_C) / HLG_A) + HLG_B) / 12.0;
+}
+
+vec3 hlg_to_nits(vec3 rgb, int cs) {
+    vec3 scene = vec3(hlg_inverse_oetf(rgb.r), hlg_inverse_oetf(rgb.g), hlg_inverse_oetf(rgb.b));
+    float ys = max(dot(luma_weights(cs), scene), TINY);
+    return HLG_NOMINAL_PEAK_NITS * pow(ys, HLG_GAMMA - 1.0) * scene;
+}
+
+// HDR signal (PQ / HLG R'G'B', or Dolby Vision PQ L'M'S') -> linear
+// display light in nits, in the source primaries (BT.2020 for CS_DV_IPT).
+vec3 signal_to_nits(vec3 rgb, int cs) {
+    if (cs == CS_DV_IPT) {
+        return dv_lms_to_bt2020(pq_to_nits(rgb));
+    }
+    return u_transfer == TRANSFER_HLG ? hlg_to_nits(rgb, cs) : pq_to_nits(rgb);
+}
+
+vec3 bt2020_to_bt709(vec3 c) {
+    return vec3(
+        dot(vec3(1.6604910, -0.5876411, -0.0728499), c),
+        dot(vec3(-0.1245505, 1.1328999, -0.0083494), c),
+        dot(vec3(-0.0181508, -0.1005789, 1.1187297), c));
+}
+
+// Exact CIE 1931 D65 linear BT.2020 -> linear Display P3 (rows sum to 1).
+vec3 bt2020_to_display_p3(vec3 c) {
+    return vec3(
+        dot(vec3(1.3435782526, -0.2821796705, -0.0613985821), c),
+        dot(vec3(-0.0652974528, 1.0757879158, -0.0104904631), c),
+        dot(vec3(0.0028217873, -0.0195984945, 1.0167767073), c));
+}
+
+// Linear BT.709 -> linear Display P3 (BT.709 lies inside P3).
+vec3 bt709_to_display_p3(vec3 c) {
+    return vec3(
+        dot(vec3(0.8224619687, 0.1775380313, 0.0), c),
+        dot(vec3(0.0331941989, 0.9668058011, 0.0), c),
+        dot(vec3(0.0170826307, 0.0723974407, 0.9105199286), c));
+}
+
+vec3 target_luma() {
+    return u_output_gamut == GAMUT_P3 ? LUMA_P3 : LUMA_709;
+}
+
+// Linear light in the source primaries -> the output primaries; BT.601 /
+// BT.709 sources are taken as BT.709 primaries.
+vec3 to_target_primaries(vec3 c, int cs) {
+    if (cs == CS_BT2020 || cs == CS_DV_IPT) {
+        return u_output_gamut == GAMUT_P3 ? bt2020_to_display_p3(c) : bt2020_to_bt709(c);
+    }
+    return u_output_gamut == GAMUT_P3 ? bt709_to_display_p3(c) : c;
+}
+
+// Linear output-gamut RGB -> Oklab LMS, and back.
+vec3 target_to_lms(vec3 c) {
+    if (u_output_gamut == GAMUT_P3) {
+        return vec3(
+            dot(vec3(0.4813798544, 0.4621183697, 0.0565017758), c),
+            dot(vec3(0.2288319449, 0.6532168128, 0.1179512422), c),
+            dot(vec3(0.0839457557, 0.2241652689, 0.6918889754), c));
+    }
+    return vec3(
+        dot(vec3(0.4122214708, 0.5363325363, 0.0514459929), c),
+        dot(vec3(0.2119034982, 0.6806995451, 0.1073969566), c),
+        dot(vec3(0.0883024619, 0.2817188376, 0.6299787005), c));
+}
+
+vec3 lms_to_target(vec3 c) {
+    if (u_output_gamut == GAMUT_P3) {
+        return vec3(
+            dot(vec3(3.1277689867, -2.2571357955, 0.1293668086), c),
+            dot(vec3(-1.0910090474, 2.4133317583, -0.3223227107), c),
+            dot(vec3(-0.0260108132, -0.5080413257, 1.5340521389), c));
+    }
+    return vec3(
+        dot(vec3(4.0767416613, -3.3077115904, 0.2309699287), c),
+        dot(vec3(-1.2684380041, 2.6097574007, -0.3413193963), c),
+        dot(vec3(-0.0041960865, -0.7034186145, 1.7076147009), c));
+}
+
+// Sign-keeping cube root (out-of-gamut colour has negative LMS).
+vec3 cbrt3(vec3 v) {
+    return sign(v) * pow(max(abs(v), vec3(TINY)), vec3(1.0 / 3.0));
+}
+
+// Oklab of the cube-root LMS `q`: L, a, b. The inverse matrix's first
+// column is all ones, so the colour of the same L and hue at s times the
+// chroma has cube-root LMS L + s * (q - L): chroma search works on q alone.
+const vec3 OKLAB_L = vec3(0.2104542553, 0.7936177850, -0.0040720468);
+const vec3 OKLAB_A = vec3(1.9779984951, -2.4285922050, 0.4505937099);
+const vec3 OKLAB_B = vec3(0.0259040371, 0.7827717662, -0.8086757660);
+
+// How far linear RGB is outside the [0, 1] cube (<= 0 inside).
+float gamut_excess(vec3 c) {
+    return max(max(c.r, max(c.g, c.b)) - 1.0, -min(c.r, min(c.g, c.b)));
+}
+
+// Tolerance of the gamut tests.
+const float GAMUT_EPS = 1e-4;
+
+// Linear target RGB of lightness `l` (cube root LMS `l`) and chroma
+// `s` times that of `dq` = q - l.
+vec3 chroma_scaled(float l, vec3 dq, float s) {
+    vec3 q = vec3(l) + s * dq;
+    return lms_to_target(q * q * q);
+}
+
+// Fast path of gamut_map_oklab, no cube roots: RGB whose largest channel
+// is at most GAMUT_FAST_RATIO times its smallest and with
+// max + GAMUT_FAST_SPREAD * (max - min) <= GAMUT_FAST_MAX stays inside the
+// cube with chroma / GAMUT_KNEE, so the mapping leaves it untouched. The
+// knee point's largest channel is at most max * (1 + 0.2895 * (1 - min /
+// max)) and its smallest at least 0.039 * max over the whole ratio range,
+// for BT.709 and P3 targets (hdr_math_tests checks it). Covers nearly all
+// natural colour, neutral highlights up to 0.98 included.
+const float GAMUT_FAST_RATIO = 6.0;
+const float GAMUT_FAST_SPREAD = 0.3;
+const float GAMUT_FAST_MAX = 0.98;
+
+// Perceptual gamut mapping of linear output-gamut RGB: keeps Oklab
+// lightness and hue angle, finds the chroma limit C_max(L, h) of the
+// [0, 1] cube and compresses chroma with a soft knee: untouched below
+// GAMUT_KNEE * C_max, then a tanh roll-off (C1 at the knee) that approaches
+// C_max, so saturated reds, neon and blues keep their hue and smooth
+// gradients instead of clipping. C_max: 6 bisection steps on the chroma
+// scale, then one regula falsi step on the gamut excess (more accurate
+// than 9 plain steps; the bracket ends' excess is known up front).
+vec3 gamut_map_oklab(vec3 rgb) {
+    float hi_c = max(rgb.r, max(rgb.g, rgb.b));
+    float lo_c = min(rgb.r, min(rgb.g, rgb.b));
+    if (hi_c + GAMUT_FAST_SPREAD * (hi_c - lo_c) <= GAMUT_FAST_MAX
+            && hi_c <= GAMUT_FAST_RATIO * lo_c) {
+        return rgb;
+    }
+    vec3 q = cbrt3(target_to_lms(rgb));
+    float l = dot(OKLAB_L, q);
+    if (l <= 0.0) {
+        return vec3(0.0);
+    }
+    float c = length(vec2(dot(OKLAB_A, q), dot(OKLAB_B, q)));
+    if (c < 1e-6) {
+        return clamp(rgb, 0.0, 1.0);
+    }
+    vec3 dq = q - vec3(l);
+    // Still inside with chroma / knee: C <= knee * C_max, nothing to do.
+    float e_knee = gamut_excess(chroma_scaled(l, dq, 1.0 / GAMUT_KNEE));
+    if (e_knee <= GAMUT_EPS) {
+        return clamp(rgb, 0.0, 1.0);
+    }
+    // Bracket of C_max / C: [1, 1 / knee] when the colour is inside,
+    // else [0, 1] (scale 0 is the grey of lightness l).
+    float e_rgb = gamut_excess(rgb);
+    float lo = 0.0;
+    float hi = 1.0;
+    float g = l * l * l;
+    float e_lo = max(g - 1.0, -g);
+    float e_hi = e_rgb;
+    if (e_rgb <= GAMUT_EPS) {
+        lo = 1.0;
+        hi = 1.0 / GAMUT_KNEE;
+        e_lo = e_rgb;
+        e_hi = e_knee;
+    }
+    for (int i = 0; i < 6; i++) {
+        float mid = 0.5 * (lo + hi);
+        float e = gamut_excess(chroma_scaled(l, dq, mid));
+        if (e <= GAMUT_EPS) {
+            lo = mid;
+            e_lo = e;
+        } else {
+            hi = mid;
+            e_hi = e;
+        }
+    }
+    float t = clamp((GAMUT_EPS - e_lo) / max(e_hi - e_lo, 1e-9), 0.0, 1.0);
+    float s_max = max(lo + (hi - lo) * t, 1e-6 / c);
+    float d = 1.0 / s_max;
+    if (d > GAMUT_KNEE) {
+        d = GAMUT_KNEE + (1.0 - GAMUT_KNEE) * tanh((d - GAMUT_KNEE) / (1.0 - GAMUT_KNEE));
+    }
+    return clamp(chroma_scaled(l, dq, d * s_max), 0.0, 1.0);
+}
+
+vec3 gamut_clip(vec3 rgb, float y_in);
+
+// Brings linear output-gamut RGB into [0, 1]: the Oklab soft mapping or
+// the desaturating clip, per u_perceptual_gamut.
+vec3 map_gamut(vec3 rgb) {
+    if (u_perceptual_gamut == 1) {
+        return gamut_map_oklab(rgb);
+    }
+    return gamut_clip(rgb, dot(target_luma(), rgb));
+}
+
+vec3 gamut_clip(vec3 rgb, float y_in) {
+    float y = clamp(y_in, 0.0, 1.0);
+    float hi = max(rgb.r, max(rgb.g, rgb.b));
+    float lo = min(rgb.r, min(rgb.g, rgb.b));
+    float s = 1.0;
+    if (hi > 1.0) {
+        s = min(s, (1.0 - y) / max(hi - y, 1e-6));
+    }
+    if (lo < 0.0) {
+        s = min(s, y / max(y - lo, 1e-6));
+    }
+    vec3 mapped = vec3(y) + (rgb - vec3(y)) * clamp(s, 0.0, 1.0);
+    return clamp(mapped, 0.0, 1.0);
+}
+
+float bt2390_eetf(float e1, float max_lum) {
+    float ks = max(1.5 * max_lum - 0.5, 0.0);
+    if (e1 <= ks || ks >= 1.0) {
+        return e1;
+    }
+    float t = (e1 - ks) / (1.0 - ks);
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return (2.0 * t3 - 3.0 * t2 + 1.0) * ks
+        + (t3 - 2.0 * t2 + t) * (1.0 - ks)
+        + (-2.0 * t3 + 3.0 * t2) * max_lum;
+}
+
+// Monotonic Hermite spline in absolute PQ: 1:1 below the knee, then a
+// cubic from (knee, knee) with slope 1 to (src, dst) with slope
+// SPLINE_END_BETA * secant (mirrors shader.wgsl).
+float spline_pq(float x, float src, float dst) {
+    if (src <= dst) {
+        return x;
+    }
+    float k = max((SPLINE_KNEE_ALPHA * dst - src) / (SPLINE_KNEE_ALPHA - 1.0), 0.0);
+    if (x <= k) {
+        return x;
+    }
+    float w = src - k;
+    float t = clamp((x - k) / w, 0.0, 1.0);
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return (2.0 * t3 - 3.0 * t2 + 1.0) * k
+        + (t3 - 2.0 * t2 + t) * w
+        + (-2.0 * t3 + 3.0 * t2) * dst
+        + (t3 - t2) * SPLINE_END_BETA * (dst - k);
+}
+
+// Hable / Uncharted 2 filmic curve.
+float hable(float x) {
+    const float A = 0.15;
+    const float B = 0.50;
+    const float C = 0.10;
+    const float D = 0.20;
+    const float E = 0.02;
+    const float F = 0.30;
+    return (x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F) - E / F;
+}
+
+// The PQ-domain tone curves (spline, BT.2390 EETF per u_hdr_mode) from PQ
+// signal to PQ signal, for the source peak and white in u_tone_pq: at most
+// the white's PQ, the cap tone_curve applies in linear light.
+float tone_pq(float x) {
+    float src_pq = u_tone_pq.x;
+    float dst_pq = u_tone_pq.y;
+    if (u_hdr_mode == HDR_SPLINE) {
+        return min(spline_pq(min(x, src_pq), src_pq, dst_pq), dst_pq);
+    }
+    float e1 = min(x / src_pq, 1.0);
+    return min(bt2390_eetf(e1, dst_pq / src_pq) * src_pq, dst_pq);
+}
+
+// The tone curve (BT.2390 EETF, spline, Hable or extended Reinhard per
+// u_hdr_mode): luminance in nits -> linear output relative to the target
+// white, in [0, 1].
+float tone_curve(float y_in, float ref_white, float peak) {
+    if (u_hdr_mode == HDR_HABLE) {
+        float white = hable(peak / ref_white * HABLE_EXPOSURE);
+        return min(hable(y_in / ref_white * HABLE_EXPOSURE) / max(white, 1e-6), 1.0);
+    }
+    if (u_hdr_mode == HDR_REINHARD) {
+        float l = y_in / ref_white;
+        float lw = peak / ref_white;
+        return min(l * (1.0 + l / (lw * lw)) / (1.0 + l), 1.0);
+    }
+    float x = pq_inverse_eotf(y_in / PQ_MAX_NITS);
+    return min(pq_eotf(tone_pq(x)) * PQ_MAX_NITS / ref_white, 1.0);
+}
+
+// The tone curve from PQ signal to PQ signal (output in absolute nits).
+float tone_curve_pq(float x, float ref_white, float peak) {
+    float y = tone_curve(pq_eotf(x) * PQ_MAX_NITS, ref_white, peak);
+    return pq_inverse_eotf(y * ref_white / PQ_MAX_NITS);
+}
+
+// Picture UV of the fragment being shaded, for the luminance grid.
+vec2 g_pic_uv = vec2(0.5);
+
+// Tone curve on luminance, in the source primaries (`weights` are their
+// luma coefficients), so saturated BT.2020 colours never feed negative
+// BT.709 components into the luminance. With u_contrast_recovery, the
+// local detail of the PQ luminance against the frame's low-pass grid is
+// added back in proportion to how much the curve compressed it there
+// (1 - local slope): highlight texture (clouds, speculars) comes back,
+// flat areas and the uncompressed range are untouched. Returns linear
+// light relative to the target white (u_ref_white nits), still in the
+// source primaries and not yet gamut-mapped.
+vec3 tone_map(vec3 nits, vec3 weights) {
+    float ref_white = max(u_ref_white, 1.0);
+    float peak = max(u_peak, ref_white);
+    float y_in = dot(weights, nits);
+    if (y_in <= 1e-6) {
+        return vec3(0.0);
+    }
+    float y_out;
+    if (u_hdr_mode != HDR_HABLE && u_hdr_mode != HDR_REINHARD) {
+        // PQ-domain curve: two pow pairs in all, the slope for contrast
+        // recovery straight from the curve (no PQ round trips).
+        float x = pq_inverse_eotf(y_in / PQ_MAX_NITS);
+        float out_pq = tone_pq(x);
+        if (u_contrast_recovery > 0.0) {
+            vec4 grid = textureLod(u_luma_low, g_pic_uv, 0.0);
+            float low_pq = grid.r + grid.b / 255.0;
+            float xa = max(x - SLOPE_STEP, 0.0);
+            float xb = min(x + SLOPE_STEP, 1.0);
+            float slope = (tone_pq(xb) - tone_pq(xa)) / max(xb - xa, 1e-4);
+            out_pq = clamp(
+                out_pq + u_contrast_recovery * clamp(1.0 - slope, 0.0, 1.0) * (x - low_pq),
+                0.0,
+                1.0);
+        }
+        y_out = clamp(pq_eotf(out_pq) * PQ_MAX_NITS / ref_white, 0.0, 1.0);
+    } else {
+        // Hable / Reinhard work in linear light.
+        y_out = tone_curve(y_in, ref_white, peak);
+        if (u_contrast_recovery > 0.0) {
+            vec4 grid = textureLod(u_luma_low, g_pic_uv, 0.0);
+            float low_pq = grid.r + grid.b / 255.0;
+            float x = pq_inverse_eotf(y_in / PQ_MAX_NITS);
+            float xa = max(x - SLOPE_STEP, 0.0);
+            float xb = min(x + SLOPE_STEP, 1.0);
+            float slope = (tone_curve_pq(xb, ref_white, peak) - tone_curve_pq(xa, ref_white, peak))
+                / max(xb - xa, 1e-4);
+            float out_pq = pq_inverse_eotf(y_out * ref_white / PQ_MAX_NITS)
+                + u_contrast_recovery * clamp(1.0 - slope, 0.0, 1.0) * (x - low_pq);
+            y_out = clamp(pq_eotf(clamp(out_pq, 0.0, 1.0)) * PQ_MAX_NITS / ref_white, 0.0, 1.0);
+        }
+    }
+    vec3 rgb = nits * (y_out / y_in);
+    float desat = HIGHLIGHT_DESAT * clamp(1.0 - ref_white / y_in, 0.0, 1.0);
+    return mix(rgb, vec3(y_out), desat);
+}
+
+vec3 srgb_oetf(vec3 c) {
+    vec3 lo = c * 12.92;
+    vec3 hi = 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;
+    return mix(hi, lo, vec3(lessThanEqual(c, vec3(0.0031308))));
+}
+
+vec3 srgb_eotf(vec3 c) {
+    vec3 lo = c / 12.92;
+    vec3 hi = pow((max(c, vec3(0.04045)) + 0.055) / 1.055, vec3(2.4));
+    return mix(hi, lo, vec3(lessThanEqual(c, vec3(0.04045))));
+}
+
+vec3 to_display(vec3 rgb) {
+    // Dolby Vision IPT-PQ-c2 is always PQ.
+    if (u_transfer == TRANSFER_PQ || u_transfer == TRANSFER_HLG || u_color_space == CS_DV_IPT) {
+        if (u_hdr_mode == HDR_PASSTHROUGH) {
+            if (u_color_space == CS_DV_IPT) {
+                // Native HDR output wants BT.2020 PQ, not L'M'S'.
+                vec3 l = clamp(signal_to_nits(rgb, CS_DV_IPT) / PQ_MAX_NITS, 0.0, 1.0);
+                return vec3(pq_inverse_eotf(l.r), pq_inverse_eotf(l.g), pq_inverse_eotf(l.b));
+            }
+            // Native HDR output: the PQ / HLG signal goes out as is.
+            return rgb;
+        }
+        vec3 nits = signal_to_nits(rgb, u_color_space);
+        vec3 lin = tone_map(nits, luma_weights(u_color_space));
+        return srgb_oetf(map_gamut(to_target_primaries(lin, u_color_space)));
+    }
+    if (u_color_space == CS_BT2020) {
+        vec3 lin = to_target_primaries(pow(max(rgb, vec3(TINY)), vec3(2.4)), CS_BT2020);
+        return pow(max(map_gamut(lin), vec3(TINY)), vec3(1.0 / 2.4));
+    }
+    if (u_output_gamut == GAMUT_P3) {
+        // SDR BT.709 / BT.601 on a P3 surface: re-express in P3 so it is
+        // not stretched to the wider primaries (BT.709 fits inside P3).
+        vec3 lin = bt709_to_display_p3(pow(max(rgb, vec3(TINY)), vec3(2.4)));
+        return pow(clamp(lin, TINY, 1.0), vec3(1.0 / 2.4));
+    }
+    return rgb;
+}
+
+// Interleaved gradient noise (Jimenez 2014): cheap, well spread, no texture.
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+// Triangular-PDF dither of +-1 LSB at 8 bits, so 10-bit and tone-mapped
+// gradients do not band. Exact 0 and 1 (black, letterbox, clipped white)
+// are left alone, so solid fields stay exact.
+vec3 dither8(vec3 c) {
+    vec2 p = gl_FragCoord.xy;
+    float d = (ign(p) - ign(p + vec2(17.0, 31.0))) / 255.0;
+    vec3 inside = vec3(greaterThan(c, vec3(0.0))) * vec3(lessThan(c, vec3(1.0)));
+    return clamp(c + d * inside, 0.0, 1.0);
+}
+
+// Brightness, contrast (around mid-grey), Rec.709 saturation and gamma on
+// display-referred RGB; exactly the input when all four are neutral.
+vec3 picture_adjust(vec3 rgb) {
+    if (u_bcsg == vec4(0.0, 1.0, 1.0, 1.0)) {
+        return rgb;
+    }
+    vec3 c = (rgb - 0.5) * u_bcsg.y + 0.5 + u_bcsg.x;
+    c = mix(vec3(dot(c, LUMA_709)), c, u_bcsg.z);
+    c = pow(max(c, vec3(0.0)), vec3(1.0 / max(u_bcsg.w, 1e-3)));
+    return clamp(c, 0.0, 1.0);
+}
+
+// Luma (or RGBA / driver-converted RGB brought to Rec.709 luma) at texture
+// coordinate `p`, clamped to the visible picture.
+float luma_at(vec2 p) {
+#ifdef VEYLO_EXTERNAL
+    return dot(texture(ext_tex, clamp(p, u_chroma_bounds.xy, u_chroma_bounds.zw)).rgb, LUMA_709);
+#else
+    vec4 t = textureLod(y_tex, clamp(p, u_luma_bounds.xy, u_luma_bounds.zw), 0.0);
+    return u_format == FORMAT_RGBA ? dot(t.rgb, LUMA_709) : t.r;
+#endif
+}
+
+// Change to the luma `y` sampled at `p` from debanding, then Contrast
+// Adaptive Sharpening. Both read the source picture's luma, so they cost a
+// few taps and run before Y'CbCr -> R'G'B' and tone mapping.
+float luma_delta(float y, vec2 p) {
+    // luma_bounds.xy is half a luma texel.
+    vec2 texel = 2.0 * u_luma_bounds.xy;
+    float delta = 0.0;
+    if (u_deband > 0.001) {
+        // Four taps on a cross rotated per pixel by interleaved gradient
+        // noise, so the averaging pattern never shows as a structure.
+        float angle = ign(gl_FragCoord.xy) * 6.2831853;
+        vec2 dir = vec2(cos(angle), sin(angle)) * mix(2.0, 14.0, u_deband);
+        vec2 perp = vec2(-dir.y, dir.x);
+        vec4 n = vec4(
+            luma_at(p + dir * texel),
+            luma_at(p - dir * texel),
+            luma_at(p + perp * texel),
+            luma_at(p - perp * texel));
+        vec4 diff = abs(n - vec4(y));
+        float m = max(max(diff.x, diff.y), max(diff.z, diff.w));
+        // Only nearly flat areas: real edges and texture are left alone.
+        float w = u_deband * (1.0 - smoothstep(0.5 * DEBAND_THRESHOLD, DEBAND_THRESHOLD, m));
+        delta += (dot(n, vec4(0.25)) - y) * w;
+    }
+    if (u_sharpness > 0.001) {
+        float n = luma_at(p - vec2(0.0, texel.y));
+        float s = luma_at(p + vec2(0.0, texel.y));
+        float e = luma_at(p + vec2(texel.x, 0.0));
+        float w = luma_at(p - vec2(texel.x, 0.0));
+        float mn = min(y, min(min(n, s), min(e, w)));
+        float mx = max(y, max(max(n, s), max(e, w)));
+        // AMD FidelityFX CAS: the amount follows the headroom left before
+        // black / white relative to the local maximum, so hard edges and
+        // near-clipped areas get little sharpening (no halos).
+        float amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 1e-4), 0.0, 1.0));
+        float weight = -amp / mix(8.0, 5.0, u_sharpness);
+        float sharp = (y + weight * (n + s + e + w)) / (1.0 + 4.0 * weight);
+        delta += sharp - y;
+    }
+    return delta;
+}
+
+#ifndef VEYLO_EXTERNAL
+// Catmull-Rom bicubic of y_tex (luma, or the RGBA picture) from 9 bilinear
+// taps: on each axis the two middle taps of the 4-tap kernel share one
+// bilinear fetch placed at w2 / (w1 + w2), so the 16-texel footprint costs
+// 9 fetches with exactly the 16-tap result. Every tap is clamped to the
+// visible texel centres (u_luma_bounds), so coded padding rows (1920x1088)
+// and the texture edge never ring or bleed into the picture: a clamped
+// bilinear tap reads the edge texel, as a clamp-to-edge 16-tap filter would.
+vec4 catmull_rom9(vec2 uv, vec2 size) {
+    vec2 sample_pos = uv * size;
+    vec2 tex_pos1 = floor(sample_pos - 0.5) + 0.5;
+    vec2 f = sample_pos - tex_pos1;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    // w0 and w3 are never positive on [0, 1], so w12 >= 1.
+    vec2 w12 = w1 + w2;
+    vec2 inv = 1.0 / size;
+    vec2 lo = u_luma_bounds.xy;
+    vec2 hi = u_luma_bounds.zw;
+    vec2 t0 = clamp((tex_pos1 - 1.0) * inv, lo, hi);
+    vec2 t3 = clamp((tex_pos1 + 2.0) * inv, lo, hi);
+    vec2 t12 = clamp((tex_pos1 + w2 / w12) * inv, lo, hi);
+    vec4 sum =
+        (textureLod(y_tex, vec2(t0.x, t0.y), 0.0) * w0.x
+            + textureLod(y_tex, vec2(t12.x, t0.y), 0.0) * w12.x
+            + textureLod(y_tex, vec2(t3.x, t0.y), 0.0) * w3.x) * w0.y
+        + (textureLod(y_tex, vec2(t0.x, t12.y), 0.0) * w0.x
+            + textureLod(y_tex, vec2(t12.x, t12.y), 0.0) * w12.x
+            + textureLod(y_tex, vec2(t3.x, t12.y), 0.0) * w3.x) * w12.y
+        + (textureLod(y_tex, vec2(t0.x, t3.y), 0.0) * w0.x
+            + textureLod(y_tex, vec2(t12.x, t3.y), 0.0) * w12.x
+            + textureLod(y_tex, vec2(t3.x, t3.y), 0.0) * w3.x) * w3.y;
+    // The kernel overshoots at hard edges: keep it in range.
+    return clamp(sum, 0.0, 1.0);
+}
+#endif
+
+// Display UV -> coded picture UV for a clockwise rotation of `rot` quarter
+// turns (mirrors `render::rotate_display_uv`).
+vec2 rotate_uv(vec2 uv, int rot) {
+    if (rot == 1) {
+        return vec2(uv.y, 1.0 - uv.x);
+    }
+    if (rot == 2) {
+        return vec2(1.0 - uv.x, 1.0 - uv.y);
+    }
+    if (rot == 3) {
+        return vec2(1.0 - uv.y, uv.x);
+    }
+    return uv;
+}
+
+#ifdef VEYLO_ANALYSIS
+// Plain bilinear R'G'B' of the picture at texture coordinate `tex_uv`.
+vec3 analysis_rgb(vec2 tex_uv) {
+#ifdef VEYLO_EXTERNAL
+    return texture(ext_tex, clamp(tex_uv, u_chroma_bounds.xy, u_chroma_bounds.zw)).rgb;
+#else
+    float y = textureLod(y_tex, clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw), 0.0).r;
+    vec2 c = textureLod(uv_tex, clamp(tex_uv, u_chroma_bounds.xy, u_chroma_bounds.zw), 0.0).rg;
+    if (u_format == FORMAT_P010) {
+        return p010_to_rgb(vec3(y, c) * (65535.0 / 64.0), u_color_space);
+    }
+    return ycbcr8_to_rgb(vec3(y, c), u_color_space);
+#endif
+}
+
+// Luminance analysis: one texel per tile of the coded picture (row 0 =
+// top), 4x4 samples each. Writes the tile's mean PQ luminance split over
+// R (high byte) and B (low byte) and its maximum, rounded up, in G.
+void main() {
+    vec2 cell = 1.0 / u_analysis_size;
+    vec3 weights = luma_weights(u_color_space);
+    float sum = 0.0;
+    float mx = 0.0;
+    for (int j = 0; j < 4; j++) {
+        for (int i = 0; i < 4; i++) {
+            vec2 p = v_uv + (vec2(float(i), float(j)) - 1.5) * 0.25 * cell;
+            vec3 rgb = analysis_rgb(p * u_crop);
+            vec3 nits = signal_to_nits(rgb, u_color_space);
+            float pq = pq_inverse_eotf(max(dot(weights, nits), 0.0) / PQ_MAX_NITS);
+            sum += pq;
+            mx = max(mx, pq);
+        }
+    }
+    float avg = sum / 16.0;
+    float hi = floor(avg * 255.0) / 255.0;
+    frag_color = vec4(hi, ceil(mx * 255.0 - 0.01) / 255.0, (avg - hi) * 255.0, 1.0);
+}
+#else
+void main() {
+    // Rotation keeps the unit square, so the letterbox test below holds
+    // on the rotated UV.
+    vec2 uv = rotate_uv(v_uv, u_rotation);
+    g_pic_uv = uv;
+    // Crop the coded surface to the visible picture; clamping to the last
+    // visible texel centres keeps padding rows out of the bilinear filter.
+    vec2 tex_uv = uv * u_crop;
+#ifndef VEYLO_EXTERNAL
+    // Source texels per output pixel, taken before any branch so the
+    // derivatives are well defined. Bicubic only when high-quality scaling
+    // is on, the picture is enlarged on at least one axis and the texture
+    // is big enough for a 4x4 footprint. 1:1 stays bilinear (exact at
+    // texel centres), and so does downscaling: Catmull-Rom is an
+    // interpolator, sharper than bilinear only between source texels, and
+    // its 9 fetches over a 4K surface cost bandwidth for no gain there.
+    vec2 luma_size = vec2(textureSize(y_tex, 0));
+    vec2 footprint = fwidth(tex_uv) * luma_size;
+    bool upscaling = any(lessThan(footprint, vec2(0.99)));
+    bool bicubic = u_hq == 1 && upscaling && all(greaterThanEqual(luma_size, vec2(4.0)));
+#endif
+    bool enhance = u_sharpness > 0.001 || u_deband > 0.001;
+#ifdef VEYLO_EXTERNAL
+    vec3 rgb = texture(ext_tex, clamp(tex_uv, u_chroma_bounds.xy, u_chroma_bounds.zw)).rgb;
+    if (enhance) {
+        rgb = clamp(rgb + luma_delta(dot(rgb, LUMA_709), tex_uv), 0.0, 1.0);
+    }
+#else
+    vec3 rgb;
+    if (u_format == FORMAT_RGBA) {
+        // CPU RGBA8 pictures (one plane in y_tex) are shown as is.
+        rgb = bicubic
+            ? catmull_rom9(tex_uv, luma_size).rgb
+            : textureLod(y_tex, clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw), 0.0).rgb;
+        if (enhance) {
+            rgb = clamp(rgb + luma_delta(dot(rgb, LUMA_709), tex_uv), 0.0, 1.0);
+        }
+    } else {
+        float y = bicubic
+            ? catmull_rom9(tex_uv, luma_size).r
+            : textureLod(y_tex, clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw), 0.0).r;
+        if (enhance) {
+            y = clamp(y + luma_delta(y, tex_uv), 0.0, 1.0);
+        }
+        // 4:2:0 chroma is co-sited with the left luma column (MPEG-2,
+        // H.264, HEVC default) and centred vertically: a quarter chroma
+        // texel to the right of the centred position.
+        float chroma_w = float(textureSize(uv_tex, 0).x);
+        vec2 chroma_uv = tex_uv + vec2(0.25 / chroma_w, 0.0);
+        vec2 c = textureLod(uv_tex, clamp(chroma_uv, u_chroma_bounds.xy, u_chroma_bounds.zw), 0.0).rg;
+        if (u_format == FORMAT_P010) {
+            // R16 unorm returns v / 65535; P010 keeps the 10-bit code in bits 6..15.
+            rgb = p010_to_rgb(vec3(y, c) * (65535.0 / 64.0), u_color_space);
+        } else {
+            rgb = ycbcr8_to_rgb(vec3(y, c), u_color_space);
+        }
+    }
+#endif
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
+        frag_color = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+#ifndef VEYLO_EXTERNAL
+    if (u_format == FORMAT_RGBA) {
+        if (u_output_gamut == GAMUT_P3) {
+            // sRGB pictures on a P3 surface.
+            rgb = srgb_oetf(clamp(bt709_to_display_p3(srgb_eotf(rgb)), 0.0, 1.0));
+        }
+        if (u_bcsg != vec4(0.0, 1.0, 1.0, 1.0)) {
+            rgb = dither8(picture_adjust(rgb));
+        }
+        frag_color = vec4(rgb, 1.0);
+        return;
+    }
+#endif
+    frag_color = vec4(dither8(picture_adjust(to_display(rgb))), 1.0);
+}
+#endif
+"#;
+
+/// GLSL preamble for the context flavour (GLES 3.00 or desktop 3.30 core).
+fn shader_header(gles: bool, external: bool) -> String {
+    let mut header = String::new();
+    if gles {
+        header.push_str("#version 300 es\n");
+        if external {
+            header.push_str("#extension GL_OES_EGL_image_external_essl3 : require\n");
+        }
+        header.push_str("precision highp float;\nprecision highp int;\n");
+    } else {
+        header.push_str("#version 330 core\n");
+    }
+    if external {
+        header.push_str("#define VEYLO_EXTERNAL 1\n");
+    }
+    header
+}
+
+/// A linked program and its uniform locations.
+#[derive(Debug, Default, Clone, Copy)]
+struct Program {
+    id: GLuint,
+    transform: GLint,
+    flip_y: GLint,
+    format: GLint,
+    color_space: GLint,
+    transfer: GLint,
+    ref_white: GLint,
+    peak: GLint,
+    tone_pq: GLint,
+    crop: GLint,
+    luma_bounds: GLint,
+    chroma_bounds: GLint,
+    hdr_mode: GLint,
+    bcsg: GLint,
+    sharpness: GLint,
+    deband: GLint,
+    range: GLint,
+    rotation: GLint,
+    hq: GLint,
+    output_gamut: GLint,
+    perceptual_gamut: GLint,
+    contrast_recovery: GLint,
+    analysis_size: GLint,
+}
+
+/// Texture unit of the luminance grid (`u_luma_low`).
+const LUMA_UNIT: GLint = 2;
+
+fn compile_shader(gl: &GlApi, kind: GLenum, source: &str) -> Result<GLuint> {
+    unsafe {
+        let shader = (gl.create_shader)(kind);
+        if shader == 0 {
+            return Err(render_err("glCreateShader failed"));
+        }
+        let ptr = source.as_ptr().cast::<GLchar>();
+        let len = source.len() as GLint;
+        (gl.shader_source)(shader, 1, &ptr, &len);
+        (gl.compile_shader)(shader);
+        let mut ok = GL_FALSE;
+        (gl.get_shaderiv)(shader, GL_COMPILE_STATUS, &mut ok);
+        if ok == GL_FALSE {
+            let log = info_log(shader, gl.get_shaderiv, gl.get_shader_info_log);
+            (gl.delete_shader)(shader);
+            let stage = if kind == GL_VERTEX_SHADER {
+                "vertex"
+            } else {
+                "fragment"
+            };
+            return Err(render_err(format!("{stage} shader: {log}")));
+        }
+        Ok(shader)
+    }
+}
+
+type PfnGetiv = unsafe extern "C" fn(GLuint, GLenum, *mut GLint);
+type PfnInfoLog = unsafe extern "C" fn(GLuint, GLsizei, *mut GLsizei, *mut GLchar);
+
+unsafe fn info_log(object: GLuint, getiv: PfnGetiv, get_log: PfnInfoLog) -> String {
+    let mut len = 0;
+    getiv(object, GL_INFO_LOG_LENGTH, &mut len);
+    let mut buf = vec![0u8; len.max(1) as usize];
+    let mut written = 0;
+    get_log(
+        object,
+        buf.len() as GLsizei,
+        &mut written,
+        buf.as_mut_ptr().cast(),
+    );
+    buf.truncate(written.max(0) as usize);
+    String::from_utf8_lossy(&buf).trim().to_string()
+}
+
+/// Links the display program, or with `analysis` the luminance-analysis
+/// variant of the same source (`VEYLO_ANALYSIS`).
+fn build_program(gl: &GlApi, gles: bool, external: bool, analysis: bool) -> Result<Program> {
+    let mut header = shader_header(gles, external);
+    if analysis {
+        header.push_str("#define VEYLO_ANALYSIS 1\n");
+    }
+    let vs = compile_shader(gl, GL_VERTEX_SHADER, &format!("{header}{VERTEX_BODY}"))?;
+    let fs = match compile_shader(gl, GL_FRAGMENT_SHADER, &format!("{header}{FRAGMENT_BODY}")) {
+        Ok(fs) => fs,
+        Err(e) => {
+            unsafe { (gl.delete_shader)(vs) };
+            return Err(e);
+        }
+    };
+    unsafe {
+        let id = (gl.create_program)();
+        (gl.attach_shader)(id, vs);
+        (gl.attach_shader)(id, fs);
+        (gl.link_program)(id);
+        // The program keeps the compiled code; the shader objects can go.
+        (gl.delete_shader)(vs);
+        (gl.delete_shader)(fs);
+        let mut ok = GL_FALSE;
+        (gl.get_programiv)(id, GL_LINK_STATUS, &mut ok);
+        if ok == GL_FALSE {
+            let log = info_log(id, gl.get_programiv, gl.get_program_info_log);
+            (gl.delete_program)(id);
+            return Err(render_err(format!("shader link: {log}")));
+        }
+        let loc = |name: &str| {
+            let cname = format!("{name}\0");
+            (gl.get_uniform_location)(id, cname.as_ptr().cast())
+        };
+        let program = Program {
+            id,
+            transform: loc("u_transform"),
+            flip_y: loc("u_flip_y"),
+            format: loc("u_format"),
+            color_space: loc("u_color_space"),
+            transfer: loc("u_transfer"),
+            ref_white: loc("u_ref_white"),
+            peak: loc("u_peak"),
+            tone_pq: loc("u_tone_pq"),
+            crop: loc("u_crop"),
+            luma_bounds: loc("u_luma_bounds"),
+            chroma_bounds: loc("u_chroma_bounds"),
+            hdr_mode: loc("u_hdr_mode"),
+            bcsg: loc("u_bcsg"),
+            sharpness: loc("u_sharpness"),
+            deband: loc("u_deband"),
+            range: loc("u_range"),
+            rotation: loc("u_rotation"),
+            hq: loc("u_hq"),
+            output_gamut: loc("u_output_gamut"),
+            perceptual_gamut: loc("u_perceptual_gamut"),
+            contrast_recovery: loc("u_contrast_recovery"),
+            analysis_size: loc("u_analysis_size"),
+        };
+        (gl.use_program)(id);
+        if external {
+            (gl.uniform1i)(loc("ext_tex"), 0);
+        } else {
+            (gl.uniform1i)(loc("y_tex"), 0);
+            (gl.uniform1i)(loc("uv_tex"), 1);
+        }
+        (gl.uniform1i)(loc("u_luma_low"), LUMA_UNIT);
+        gl.check("shader program setup").inspect_err(|_| {
+            (gl.delete_program)(id);
+        })?;
+        Ok(program)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Renderer
+// ---------------------------------------------------------------------------
+
+type PfnGenQueries = unsafe extern "C" fn(GLsizei, *mut GLuint);
+type PfnDeleteQueries = unsafe extern "C" fn(GLsizei, *const GLuint);
+type PfnBeginQuery = unsafe extern "C" fn(GLenum, GLuint);
+type PfnEndQuery = unsafe extern "C" fn(GLenum);
+type PfnGetQueryObjectuiv = unsafe extern "C" fn(GLuint, GLenum, *mut GLuint);
+type PfnGetQueryObjectui64v = unsafe extern "C" fn(GLuint, GLenum, *mut GLuint64);
+
+/// Timer queries in flight: a result is read two draws later, and only
+/// once `GL_QUERY_RESULT_AVAILABLE` says so, so timing never stalls.
+const GPU_TIMER_SLOTS: usize = 3;
+
+/// A ring of `GL_TIME_ELAPSED` queries around each draw.
+struct GpuTimer {
+    delete: PfnDeleteQueries,
+    begin: PfnBeginQuery,
+    end: PfnEndQuery,
+    get_uiv: PfnGetQueryObjectuiv,
+    get_ui64v: PfnGetQueryObjectui64v,
+    queries: [GLuint; GPU_TIMER_SLOTS],
+    /// The slot's query was issued and its result not read yet.
+    pending: [bool; GPU_TIMER_SLOTS],
+    next: usize,
+    /// Slot of the query open between `begin` and `end`.
+    open: Option<usize>,
+    /// GLES: results are discarded when `GL_GPU_DISJOINT_EXT` is set.
+    check_disjoint: bool,
+    last_ms: Option<f32>,
+}
+
+impl GpuTimer {
+    /// The timer when the context supports it (checked once at init).
+    fn load(gl: &GlApi, flavor: GlFlavor) -> Option<Self> {
+        if !flavor.timer_query {
+            return None;
+        }
+        // SAFETY: entry points of a context that advertises the extension;
+        // the EXT names first (GLES), then the core ones (desktop GL).
+        unsafe fn pick<F: Copy>(gl: &GlApi, names: [&str; 2]) -> Option<F> {
+            names.iter().find_map(|n| unsafe { gl.lookup_fn(n) })
+        }
+        let gen: PfnGenQueries = unsafe { pick(gl, ["glGenQueriesEXT", "glGenQueries"]) }?;
+        let mut timer = unsafe {
+            Self {
+                delete: pick(gl, ["glDeleteQueriesEXT", "glDeleteQueries"])?,
+                begin: pick(gl, ["glBeginQueryEXT", "glBeginQuery"])?,
+                end: pick(gl, ["glEndQueryEXT", "glEndQuery"])?,
+                get_uiv: pick(gl, ["glGetQueryObjectuivEXT", "glGetQueryObjectuiv"])?,
+                get_ui64v: pick(gl, ["glGetQueryObjectui64vEXT", "glGetQueryObjectui64v"])?,
+                queries: [0; GPU_TIMER_SLOTS],
+                pending: [false; GPU_TIMER_SLOTS],
+                next: 0,
+                open: None,
+                check_disjoint: flavor.gles,
+                last_ms: None,
+            }
+        };
+        gl.drain_errors();
+        unsafe { gen(GPU_TIMER_SLOTS as GLsizei, timer.queries.as_mut_ptr()) };
+        let ok = unsafe { (gl.get_error)() } == GL_NO_ERROR && timer.queries.iter().all(|&q| q != 0);
+        if !ok {
+            timer.delete_queries();
+            gl.drain_errors();
+            return None;
+        }
+        Some(timer)
+    }
+
+    /// Reads `slot`'s result if the GPU has it (never waits).
+    fn poll(&mut self, gl: &GlApi, slot: usize) {
+        if !self.pending[slot] {
+            return;
+        }
+        let q = self.queries[slot];
+        let mut available: GLuint = 0;
+        unsafe { (self.get_uiv)(q, GL_QUERY_RESULT_AVAILABLE_EXT, &mut available) };
+        if available == 0 {
+            return;
+        }
+        let mut ns: GLuint64 = 0;
+        unsafe { (self.get_ui64v)(q, GL_QUERY_RESULT_EXT, &mut ns) };
+        self.pending[slot] = false;
+        // Reading the flag also clears it.
+        let disjoint = self.check_disjoint && gl.integer(GL_GPU_DISJOINT_EXT) != 0;
+        if !disjoint {
+            self.last_ms = Some((ns as f64 / 1e6) as f32);
+        }
+    }
+
+    /// Opens a query for the coming draw. `false` (draw untimed) while the
+    /// slot's previous query is still in flight or the driver refused.
+    fn begin(&mut self, gl: &GlApi) -> bool {
+        let slot = self.next;
+        self.poll(gl, slot);
+        if self.pending[slot] || self.open.is_some() {
+            return false;
+        }
+        unsafe { (self.begin)(GL_TIME_ELAPSED_EXT, self.queries[slot]) };
+        // Callers reach here with no GL error pending (uploads and imports
+        // check theirs), so an error now is the query's own.
+        if unsafe { (gl.get_error)() } != GL_NO_ERROR {
+            return false;
+        }
+        self.open = Some(slot);
+        true
+    }
+
+    /// Closes the open query and collects the older ones that finished.
+    fn end(&mut self, gl: &GlApi) {
+        let Some(slot) = self.open.take() else {
+            return;
+        };
+        unsafe { (self.end)(GL_TIME_ELAPSED_EXT) };
+        self.pending[slot] = true;
+        self.next = (slot + 1) % GPU_TIMER_SLOTS;
+        // Oldest first: N-2, then N-1.
+        for i in 1..GPU_TIMER_SLOTS {
+            self.poll(gl, (slot + i) % GPU_TIMER_SLOTS);
+        }
+    }
+
+    fn delete_queries(&mut self) {
+        let live: Vec<GLuint> = self.queries.iter().copied().filter(|&q| q != 0).collect();
+        if !live.is_empty() {
+            unsafe { (self.delete)(live.len() as GLsizei, live.as_ptr()) };
+        }
+        self.queries = [0; GPU_TIMER_SLOTS];
+        self.pending = [false; GPU_TIMER_SLOTS];
+    }
+}
+
+/// Import paths to try for a frame, in order: the cached one first, then
+/// two-plane, then `ExternalOes`. Dolby Vision IPT-PQ-c2 only ever takes
+/// [`DmaBufImportPath::TwoPlaneTexture2D`]: the driver's `ExternalOes`
+/// Y'CbCr -> R'G'B' conversion does not know its matrix (purple / green).
+fn import_order(
+    cached: Option<DmaBufImportPath>,
+    two_plane_ok: bool,
+    has_external: bool,
+    color_space: ColorSpace,
+) -> Vec<DmaBufImportPath> {
+    let mut order = Vec::with_capacity(3);
+    if color_space == ColorSpace::DolbyVisionIpt {
+        if two_plane_ok {
+            order.push(DmaBufImportPath::TwoPlaneTexture2D);
+        }
+        return order;
+    }
+    order.extend(cached);
+    if two_plane_ok {
+        order.push(DmaBufImportPath::TwoPlaneTexture2D);
+    }
+    if has_external {
+        order.push(DmaBufImportPath::ExternalOes);
+    }
+    order
+}
+
+/// The DMA-BUF layout facts the import needs.
+#[derive(Debug, Clone, Copy)]
+struct FrameLayout {
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+    planes: [DmaBufPlane; 2],
+}
+
+impl FrameLayout {
+    fn of(frame: &ZeroCopyFrame) -> Result<Self> {
+        let buf = &frame.dmabuf;
+        let format = match buf.fourcc {
+            DRM_FORMAT_NV12 => PixelFormat::Nv12,
+            DRM_FORMAT_P010 => PixelFormat::P010,
+            other => {
+                return Err(render_err(format!(
+                    "DMA-BUF format {:?} is not NV12 or P010",
+                    String::from_utf8_lossy(&other.to_le_bytes())
+                )))
+            }
+        };
+        if buf.width == 0 || buf.height == 0 {
+            return Err(render_err("empty DMA-BUF"));
+        }
+        let [y, uv] = match buf.planes.as_slice() {
+            [y, uv, ..] => [*y, *uv],
+            planes => {
+                return Err(render_err(format!(
+                    "DMA-BUF has {} planes, NV12/P010 need 2",
+                    planes.len()
+                )))
+            }
+        };
+        Ok(Self {
+            format,
+            width: buf.width,
+            height: buf.height,
+            planes: [y, uv],
+        })
+    }
+}
+
+/// The offscreen RGBA8 colour target of [`EglDmaBufRenderer::render_dmabuf_to_fbo`].
+#[derive(Debug, Default)]
+struct Target {
+    fbo: GLuint,
+    texture: GLuint,
+    width: u32,
+    height: u32,
+}
+
+/// GL state the draw touches, put back afterwards so the renderer can share
+/// a context with a toolkit (GTK `GLArea`).
+struct SavedState {
+    program: GLint,
+    vao: GLint,
+    active_texture: GLint,
+    tex_2d: [GLint; 3],
+    tex_external: Option<GLint>,
+    viewport: [GLint; 4],
+    caps: [bool; DRAW_CAPS.len()],
+    clear_color: [GLfloat; 4],
+    color_mask: [GLboolean; 4],
+}
+
+impl SavedState {
+    fn capture(gl: &GlApi, with_external: bool) -> Self {
+        unsafe {
+            let active_texture = gl.integer(GL_ACTIVE_TEXTURE);
+            let mut tex_2d = [0; 3];
+            let mut tex_external = None;
+            for (i, unit) in [GL_TEXTURE0, GL_TEXTURE1, GL_TEXTURE2]
+                .into_iter()
+                .enumerate()
+            {
+                (gl.active_texture)(unit);
+                tex_2d[i] = gl.integer(GL_TEXTURE_BINDING_2D);
+                if i == 0 && with_external {
+                    tex_external = Some(gl.integer(GL_TEXTURE_BINDING_EXTERNAL_OES));
+                }
+            }
+            (gl.active_texture)(active_texture as GLenum);
+            let mut viewport = [0; 4];
+            (gl.get_integerv)(GL_VIEWPORT, viewport.as_mut_ptr());
+            let mut clear_color = [0.0; 4];
+            (gl.get_floatv)(GL_COLOR_CLEAR_VALUE, clear_color.as_mut_ptr());
+            let mut color_mask = [GL_TRUE; 4];
+            (gl.get_booleanv)(GL_COLOR_WRITEMASK, color_mask.as_mut_ptr());
+            Self {
+                program: gl.integer(GL_CURRENT_PROGRAM),
+                vao: gl.integer(GL_VERTEX_ARRAY_BINDING),
+                active_texture,
+                tex_2d,
+                tex_external,
+                viewport,
+                caps: DRAW_CAPS.map(|cap| (gl.is_enabled)(cap) != 0),
+                clear_color,
+                color_mask,
+            }
+        }
+    }
+
+    fn restore(&self, gl: &GlApi) {
+        unsafe {
+            for (i, unit) in [GL_TEXTURE0, GL_TEXTURE1, GL_TEXTURE2]
+                .into_iter()
+                .enumerate()
+            {
+                (gl.active_texture)(unit);
+                (gl.bind_texture)(GL_TEXTURE_2D, self.tex_2d[i] as GLuint);
+                if let (0, Some(ext)) = (i, self.tex_external) {
+                    (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, ext as GLuint);
+                }
+            }
+            (gl.active_texture)(self.active_texture as GLenum);
+            (gl.use_program)(self.program as GLuint);
+            (gl.bind_vertex_array)(self.vao as GLuint);
+            let [x, y, w, h] = self.viewport;
+            (gl.viewport)(x, y, w, h);
+            for (cap, on) in DRAW_CAPS.into_iter().zip(self.caps) {
+                if on {
+                    (gl.enable)(cap);
+                }
+            }
+            let [r, g, b, a] = self.clear_color;
+            (gl.clear_color)(r, g, b, a);
+            let [r, g, b, a] = self.color_mask;
+            (gl.color_mask)(r, g, b, a);
+        }
+    }
+}
+
+/// Pixel-unpack state a CPU upload changes, put back afterwards.
+struct UnpackState {
+    alignment: GLint,
+    row_length: GLint,
+    skip_rows: GLint,
+    skip_pixels: GLint,
+    buffer: GLint,
+}
+
+impl UnpackState {
+    /// Saves the caller's unpack state and sets the one uploads assume:
+    /// client memory (no pixel-unpack buffer), byte-aligned rows, no skips.
+    fn capture_and_reset(gl: &GlApi) -> Self {
+        let saved = Self {
+            alignment: gl.integer(GL_UNPACK_ALIGNMENT),
+            row_length: gl.integer(GL_UNPACK_ROW_LENGTH),
+            skip_rows: gl.integer(GL_UNPACK_SKIP_ROWS),
+            skip_pixels: gl.integer(GL_UNPACK_SKIP_PIXELS),
+            buffer: gl.integer(GL_PIXEL_UNPACK_BUFFER_BINDING),
+        };
+        unsafe {
+            (gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, 0);
+            (gl.pixel_storei)(GL_UNPACK_ALIGNMENT, 1);
+            (gl.pixel_storei)(GL_UNPACK_ROW_LENGTH, 0);
+            (gl.pixel_storei)(GL_UNPACK_SKIP_ROWS, 0);
+            (gl.pixel_storei)(GL_UNPACK_SKIP_PIXELS, 0);
+        }
+        saved
+    }
+
+    fn restore(&self, gl: &GlApi) {
+        unsafe {
+            (gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, self.buffer as GLuint);
+            (gl.pixel_storei)(GL_UNPACK_ALIGNMENT, self.alignment);
+            (gl.pixel_storei)(GL_UNPACK_ROW_LENGTH, self.row_length);
+            (gl.pixel_storei)(GL_UNPACK_SKIP_ROWS, self.skip_rows);
+            (gl.pixel_storei)(GL_UNPACK_SKIP_PIXELS, self.skip_pixels);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CPU frame uploads
+// ---------------------------------------------------------------------------
+
+/// A texture that holds one plane of a CPU frame; storage is reallocated
+/// only when the plane's size or format changes.
+#[derive(Debug, Default)]
+struct CpuTexture {
+    id: GLuint,
+    internal: GLint,
+    width: u32,
+    height: u32,
+}
+
+/// One plane ready for `glTexImage2D`.
+#[derive(Debug)]
+struct PlaneUpload<'a> {
+    data: Cow<'a, [u8]>,
+    /// `GL_UNPACK_ROW_LENGTH` in texels (0: rows are tightly packed).
+    row_length: GLint,
+    width: u32,
+    height: u32,
+    internal: GLint,
+    format: GLenum,
+    ty: GLenum,
+}
+
+/// GL texture formats of one plane: (internal, format, type, bytes/texel).
+type PlaneFormat = (GLint, GLenum, GLenum, u32);
+
+const NV12_LUMA: PlaneFormat = (GL_R8, GL_RED, GL_UNSIGNED_BYTE, 1);
+const NV12_CHROMA: PlaneFormat = (GL_RG8, GL_RG, GL_UNSIGNED_BYTE, 2);
+const P010_LUMA: PlaneFormat = (GL_R16, GL_RED, GL_UNSIGNED_SHORT, 2);
+const P010_CHROMA: PlaneFormat = (GL_RG16, GL_RG, GL_UNSIGNED_SHORT, 4);
+const RGBA_PLANE: PlaneFormat = (GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4);
+
+/// Bytes `rows` rows of `row_bytes` visible bytes, `stride` apart, span in
+/// a plane (the last row needs no padding), after checking `data` holds
+/// them.
+fn plane_span(data: &[u8], stride: u32, row_bytes: u32, rows: u32, what: &str) -> Result<usize> {
+    if row_bytes == 0 || rows == 0 {
+        return Err(render_err(format!("{what}: empty plane")));
+    }
+    if stride < row_bytes {
+        return Err(render_err(format!(
+            "{what}: stride {stride} is smaller than its row size {row_bytes}"
+        )));
+    }
+    let needed = stride as usize * (rows as usize - 1) + row_bytes as usize;
+    if data.len() < needed {
+        return Err(render_err(format!(
+            "{what}: plane holds {} bytes, {rows} rows of stride {stride} need {needed}",
+            data.len()
+        )));
+    }
+    Ok(needed)
+}
+
+/// A `width` x `height` plane of `format` texels, rows `stride` bytes apart.
+/// Strides that are whole texels upload in place through
+/// `GL_UNPACK_ROW_LENGTH`; any other stride is repacked tightly.
+fn plane_upload<'a>(
+    data: &'a [u8],
+    stride: u32,
+    (width, height): (u32, u32),
+    (internal, format, ty, bpp): PlaneFormat,
+    what: &str,
+) -> Result<PlaneUpload<'a>> {
+    let row_bytes = width * bpp;
+    let needed = plane_span(data, stride, row_bytes, height, what)?;
+    let (data, row_length) = if stride % bpp == 0 {
+        let row_length = if stride == row_bytes {
+            0
+        } else {
+            (stride / bpp) as GLint
+        };
+        (Cow::Borrowed(&data[..needed]), row_length)
+    } else {
+        let mut packed = Vec::with_capacity(row_bytes as usize * height as usize);
+        for row in data.chunks(stride as usize).take(height as usize) {
+            packed.extend_from_slice(&row[..row_bytes as usize]);
+        }
+        (Cow::Owned(packed), 0)
+    };
+    Ok(PlaneUpload {
+        data,
+        row_length,
+        width,
+        height,
+        internal,
+        format,
+        ty,
+    })
+}
+
+/// A P010 plane (`width` x `height` texels of `comps` 16-bit little-endian
+/// samples) reduced to 8 bits per sample, tightly packed: the high byte of
+/// each sample is the 10-bit code shifted down by two, i.e. the same
+/// limited-range level on the 8-bit scale (64..940 -> 16..235).
+fn p010_downshift(
+    data: &[u8],
+    stride: u32,
+    (width, height): (u32, u32),
+    comps: u32,
+    what: &str,
+) -> Result<PlaneUpload<'static>> {
+    let row_bytes = width * comps * 2;
+    plane_span(data, stride, row_bytes, height, what)?;
+    let mut packed = Vec::with_capacity((width * comps) as usize * height as usize);
+    for row in data.chunks(stride as usize).take(height as usize) {
+        packed.extend(row[..row_bytes as usize].chunks_exact(2).map(|s| s[1]));
+    }
+    let (internal, format, ty, _) = if comps == 1 { NV12_LUMA } else { NV12_CHROMA };
+    Ok(PlaneUpload {
+        data: Cow::Owned(packed),
+        row_length: 0,
+        width,
+        height,
+        internal,
+        format,
+        ty,
+    })
+}
+
+/// Uploads `plane` into `tex` on texture `unit` (creating the texture on
+/// first use). Expects [`UnpackState::capture_and_reset`] state.
+fn upload_plane(gl: &GlApi, tex: &mut CpuTexture, unit: GLenum, plane: &PlaneUpload) -> Result<()> {
+    unsafe {
+        (gl.active_texture)(unit);
+        if tex.id == 0 {
+            (gl.gen_textures)(1, &mut tex.id);
+            (gl.bind_texture)(GL_TEXTURE_2D, tex.id);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        } else {
+            (gl.bind_texture)(GL_TEXTURE_2D, tex.id);
+        }
+        (gl.pixel_storei)(GL_UNPACK_ROW_LENGTH, plane.row_length);
+        let (w, h) = (plane.width as GLsizei, plane.height as GLsizei);
+        let pixels = plane.data.as_ptr().cast::<c_void>();
+        if tex.internal == plane.internal && tex.width == plane.width && tex.height == plane.height
+        {
+            (gl.tex_sub_image_2d)(GL_TEXTURE_2D, 0, 0, 0, w, h, plane.format, plane.ty, pixels);
+        } else {
+            (gl.tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                plane.internal,
+                w,
+                h,
+                0,
+                plane.format,
+                plane.ty,
+                pixels,
+            );
+        }
+    }
+    let result = gl.check("CPU plane upload");
+    *tex = match result {
+        Ok(()) => CpuTexture {
+            id: tex.id,
+            internal: plane.internal,
+            width: plane.width,
+            height: plane.height,
+        },
+        // Unknown storage after a failed upload: reallocate next time.
+        Err(_) => CpuTexture {
+            id: tex.id,
+            ..CpuTexture::default()
+        },
+    };
+    result
+}
+
+/// Uniform values of one draw besides the program.
+struct DrawSpec {
+    geo: DmaBufGeometry,
+    /// Shader `u_format`: 0 = 8-bit Y'CbCr, 1 = RGBA8, 2 = P010.
+    format: GLint,
+    color_space: ColorSpace,
+    transfer: TransferFunction,
+    color_range: ColorRange,
+    hdr_metadata: HdrMetadata,
+    /// This frame's luminance analysis, when it ran.
+    analysis: Option<HdrAnalysis>,
+}
+
+/// What the luminance analysis of an HDR frame hands to the draw.
+#[derive(Debug, Clone, Copy)]
+struct HdrAnalysis {
+    /// Source peak for the tone curve, when dynamic peak detection is on.
+    peak_nits: Option<f32>,
+    /// `u_contrast_recovery` (the grid on [`LUMA_UNIT`] holds this frame).
+    contrast_recovery: f32,
+}
+
+/// The persistent luminance grid: an RGBA8 texture of [`LUMA_GRID`]
+/// texels (plain GLES 3.0 colour-renderable format, no extension needed)
+/// and its framebuffer.
+#[derive(Debug, Default)]
+struct LumaGrid {
+    fbo: GLuint,
+    texture: GLuint,
+}
+
+/// Slots in the asynchronous luminance readback ring: a slot is read back
+/// (mapped) at the earliest two frames after it was written, when its
+/// fence has signalled, so live playback never waits on the GPU.
+const READBACK_SLOTS: usize = 3;
+
+/// One pixel-pack buffer of the readback ring and the fence that says the
+/// GPU has written it.
+#[derive(Debug)]
+struct ReadbackSlot {
+    pbo: GLuint,
+    fence: GLsync,
+    /// [`LumaReadback::epoch`] the grid in `pbo` belongs to.
+    epoch: u64,
+}
+
+/// Asynchronous readback of the [`LUMA_GRID`] through pixel-pack buffers:
+/// `glReadPixels` into a buffer returns at once, and the grid is mapped a
+/// frame or two later, once its fence has signalled, so the CPU never
+/// waits for the decoder fence or the GPU (a full pipeline drain on tile
+/// renderers). Without buffers (zero ids) every readback is synchronous.
+#[derive(Debug, Default)]
+struct LumaReadback {
+    slots: Vec<ReadbackSlot>,
+    /// Next slot to write.
+    next: usize,
+    /// Bumped by every reset: grids of older epochs are dropped unread.
+    epoch: u64,
+    /// The current epoch already had a synchronous (exact) readback; until
+    /// then the first HDR frame of a stream is read back synchronously, so
+    /// it is tone-mapped to its own peak.
+    primed: bool,
+}
+
+/// How [`EglDmaBufRenderer::run_analysis`] reads the luminance grid back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Readback {
+    /// GPU only (contrast recovery samples the grid texture).
+    None,
+    /// `glReadPixels` into memory now: exact, but waits for the GPU.
+    Sync,
+    /// Into the [`LumaReadback`] ring; earlier frames' grids come back.
+    Async,
+}
+
+impl LumaReadback {
+    /// Forgets queued grids (they are dropped, fences and all, on the next
+    /// readback, when a context is current) and asks for a synchronous
+    /// first readback.
+    fn reset(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.primed = false;
+    }
+
+    /// Slot indices from the oldest write to the newest.
+    fn age_order(&self) -> impl Iterator<Item = usize> + '_ {
+        let n = self.slots.len();
+        (0..n).map(move |i| (self.next + i) % n)
+    }
+}
+
+/// Zero-copy NV12 / P010 DMA-BUF presenter on EGL + OpenGL ES 3.
+///
+/// Not `Send`: GL contexts belong to one thread.
+pub struct EglDmaBufRenderer {
+    /// `None` on a CGL context (macOS).
+    egl: Option<&'static EglApi>,
+    gl: &'static GlApi,
+    display: EglDisplay,
+    info: EglDmaBufProbe,
+    flavor: GlFlavor,
+    program: Program,
+    external_program: Option<Program>,
+    vao: GLuint,
+    y_tex: GLuint,
+    uv_tex: GLuint,
+    ext_tex: GLuint,
+    target: Target,
+    nv12_path: Option<DmaBufImportPath>,
+    p010_path: Option<DmaBufImportPath>,
+    /// CPU frames: luma (or RGBA) and chroma textures.
+    cpu_y: CpuTexture,
+    cpu_uv: CpuTexture,
+    /// CPU P010 uploads as `R16`/`RG16`; false without
+    /// `GL_EXT_texture_norm16` or after the driver refused them, and then
+    /// P010 is shifted down to 8 bits on the CPU.
+    cpu_p010_norm16: bool,
+    peak_nits: Option<f32>,
+    /// Picture controls, sharpening, debanding and HDR mapping (clamped).
+    settings: VideoRenderSettings,
+    /// Luminance-analysis programs (two-plane / CPU and external OES).
+    analysis_program: Option<Program>,
+    analysis_external: Option<Program>,
+    /// Luminance grid; zero ids when the driver refused it.
+    luma: LumaGrid,
+    /// Asynchronous readback ring of the luminance grid.
+    readback: LumaReadback,
+    /// Read the luminance grid back synchronously (offscreen captures,
+    /// where the result must not depend on earlier frames' timing).
+    sync_analysis: bool,
+    /// Temporal state of dynamic peak detection.
+    peak_tracker: PeakTracker,
+    /// Smoothed scene peak of the last HDR frame (dynamic peak on).
+    dynamic_peak: Option<f32>,
+    /// Size and transfer of the last analysed stream: a change resets the
+    /// tracker.
+    analysis_stream: Option<(u32, u32, TransferFunction)>,
+    live_images: usize,
+    /// Diagnostics of the last draw (set from `&self` in `draw_with`).
+    draw_info: Cell<DrawInfo>,
+    /// GPU timing of draws; `None` without timer queries.
+    gpu_timer: Option<GpuTimer>,
+    /// DMA-BUFs can be imported (`EGL_EXT_image_dma_buf_import`,
+    /// `eglCreateImageKHR`, `glEGLImageTargetTexture2DOES`, Linux). CPU
+    /// frames draw either way.
+    dmabuf_import: bool,
+    /// A software / paravirtual GL (Apple Software Renderer, Apple
+    /// Paravirtual device): the heavy passes stay off
+    /// ([`reduced_settings`]).
+    reduced_quality: bool,
+    /// Dropped last: GL objects are deleted in `Drop::drop` first.
+    owned: Option<OwnedContext>,
+}
+
+impl std::fmt::Debug for EglDmaBufRenderer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EglDmaBufRenderer")
+            .field("info", &self.info)
+            .field("owns_context", &self.owned.is_some())
+            .field("nv12_path", &self.nv12_path)
+            .field("p010_path", &self.p010_path)
+            .field("cpu_p010_norm16", &self.cpu_p010_norm16)
+            .field("dmabuf_import", &self.dmabuf_import)
+            .field("reduced_quality", &self.reduced_quality)
+            .finish_non_exhaustive()
+    }
+}
+
+impl EglDmaBufRenderer {
+    /// Creates a renderer with its own surfaceless EGL display and GLES 3
+    /// context, for offscreen rendering ([`render_dmabuf_to_fbo`]), tests
+    /// and benchmarks. The context is made current around each call and the
+    /// caller's previous binding restored.
+    ///
+    /// [`render_dmabuf_to_fbo`]: Self::render_dmabuf_to_fbo
+    pub fn new_headless() -> Result<Self> {
+        let egl = egl_api()?;
+        let gl = gl_api()?;
+        let owned = OwnedContext::new_headless(egl)?;
+        let display = owned.display.raw;
+        let platform = owned.display.platform;
+        let _current = CurrentGuard::bind(egl, display, owned.context)?;
+        let (info, flavor) = collect_probe(Some(egl), gl, display, platform);
+        Self::build(Some(egl), gl, display, info, flavor, Some(owned))
+    }
+
+    /// Attaches to the GL / GLES context current on this thread (a GTK
+    /// `GLArea`, a winit + EGL window, ...). `egl_display` is that context's
+    /// `EGLDisplay`; null means `eglGetCurrentDisplay()`.
+    ///
+    /// # Safety
+    /// An EGL context on `egl_display` must be current on this thread, now
+    /// and for every later call on the renderer including its drop, and
+    /// `egl_display` must stay initialised for the renderer's lifetime.
+    pub unsafe fn new_in_current_gl_context(egl_display: *mut libc::c_void) -> Result<Self> {
+        let egl = egl_api()?;
+        let gl = gl_api()?;
+        if (egl.get_current_context)().is_null() {
+            return Err(render_err("no EGL context is current on this thread"));
+        }
+        let display = if egl_display.is_null() {
+            (egl.get_current_display)()
+        } else {
+            egl_display
+        };
+        if display.is_null() {
+            return Err(render_err("no EGL display"));
+        }
+        let (info, flavor) = collect_probe(Some(egl), gl, display, "current");
+        Self::build(Some(egl), gl, display, info, flavor, None)
+    }
+
+    /// Attaches to the desktop OpenGL context current on this thread
+    /// through CGL (an `NSOpenGLContext`, a `CAOpenGLLayer`, ...). Only CPU
+    /// frames draw (macOS has no DMA-BUFs); GL entry points come from
+    /// `OpenGL.framework`.
+    ///
+    /// # Safety
+    /// A CGL context (3.2 core profile or later) must be current on this
+    /// thread, now and for every later call on the renderer including its
+    /// drop.
+    #[cfg(target_os = "macos")]
+    pub unsafe fn new_in_current_cgl_context() -> Result<Self> {
+        let cgl = cgl_api()?;
+        if !cgl.has_current_context() {
+            return Err(render_err("no CGL context is current on this thread"));
+        }
+        let gl = cgl_gl_api()?;
+        let (info, flavor) = collect_probe(None, gl, std::ptr::null_mut(), "cgl");
+        Self::build(None, gl, std::ptr::null_mut(), info, flavor, None)
+    }
+
+    fn build(
+        egl: Option<&'static EglApi>,
+        gl: &'static GlApi,
+        display: EglDisplay,
+        info: EglDmaBufProbe,
+        flavor: GlFlavor,
+        owned: Option<OwnedContext>,
+    ) -> Result<Self> {
+        // GL reads 16-bit texels in host order; P010 is little-endian.
+        let cpu_p010_norm16 = info.has_r16_norm && cfg!(target_endian = "little");
+        let reduced_quality = is_software_gl(&info.gl_renderer);
+        if reduced_quality {
+            log::info!(
+                "dmabuf_egl: software / paravirtual GL ({}): heavy passes off",
+                info.gl_renderer
+            );
+        }
+        let settings = if reduced_quality {
+            reduced_settings(VideoRenderSettings::default())
+        } else {
+            VideoRenderSettings::default()
+        };
+        let mut renderer = Self {
+            egl,
+            gl,
+            display,
+            info,
+            flavor,
+            program: Program::default(),
+            external_program: None,
+            vao: 0,
+            y_tex: 0,
+            uv_tex: 0,
+            ext_tex: 0,
+            target: Target::default(),
+            nv12_path: None,
+            p010_path: None,
+            cpu_y: CpuTexture::default(),
+            cpu_uv: CpuTexture::default(),
+            cpu_p010_norm16,
+            peak_nits: None,
+            settings,
+            analysis_program: None,
+            analysis_external: None,
+            luma: LumaGrid::default(),
+            readback: LumaReadback::default(),
+            sync_analysis: false,
+            peak_tracker: PeakTracker::default(),
+            dynamic_peak: None,
+            analysis_stream: None,
+            live_images: 0,
+            draw_info: Cell::new(DrawInfo::default()),
+            gpu_timer: None,
+            dmabuf_import: false,
+            reduced_quality,
+            owned,
+        };
+        // On error `renderer` drops and deletes what was created so far.
+        renderer.init_gl()?;
+        Ok(renderer)
+    }
+
+    /// Why DMA-BUFs cannot be imported here, if they cannot.
+    fn dmabuf_import_gap(&self) -> Option<&'static str> {
+        if !cfg!(target_os = "linux") {
+            return Some("DMA-BUF import is Linux-only");
+        }
+        if !self.info.has_dmabuf_import {
+            return Some("EGL lacks EGL_EXT_image_dma_buf_import");
+        }
+        if self
+            .egl
+            .is_none_or(|egl| egl.create_image_khr.is_none() || egl.destroy_image_khr.is_none())
+        {
+            return Some("EGL lacks eglCreateImageKHR / eglDestroyImageKHR");
+        }
+        if self.gl.egl_image_target_texture_2d_oes.is_none() {
+            return Some("GL lacks glEGLImageTargetTexture2DOES");
+        }
+        None
+    }
+
+    fn init_gl(&mut self) -> Result<()> {
+        match self.dmabuf_import_gap() {
+            None => self.dmabuf_import = true,
+            Some(why) => log::info!("dmabuf_egl: {why}; drawing CPU frames only"),
+        }
+        let gl = self.gl;
+        gl.drain_errors();
+        let saved = SavedState::capture(gl, false);
+        let result = (|| {
+            self.program = build_program(gl, self.flavor.gles, false, false)?;
+            if self.flavor.external_essl3 {
+                match build_program(gl, true, true, false) {
+                    Ok(p) => self.external_program = Some(p),
+                    Err(e) => log::debug!("dmabuf_egl: external OES program unavailable: {e}"),
+                }
+            }
+            // Dynamic peak and contrast recovery are optional: without them
+            // HDR is tone-mapped to the static peak.
+            match build_program(gl, self.flavor.gles, false, true) {
+                Ok(p) => self.analysis_program = Some(p),
+                Err(e) => log::debug!("dmabuf_egl: luminance analysis unavailable: {e}"),
+            }
+            if self.external_program.is_some() {
+                match build_program(gl, true, true, true) {
+                    Ok(p) => self.analysis_external = Some(p),
+                    Err(e) => {
+                        log::debug!("dmabuf_egl: external luminance analysis unavailable: {e}")
+                    }
+                }
+            }
+            if self.analysis_program.is_some() || self.analysis_external.is_some() {
+                match self.create_luma_grid() {
+                    Ok(()) => self.create_readback_ring(),
+                    Err(e) => log::debug!("dmabuf_egl: luminance grid unavailable: {e}"),
+                }
+            }
+            self.gpu_timer = GpuTimer::load(gl, self.flavor);
+            unsafe {
+                (gl.gen_vertex_arrays)(1, &mut self.vao);
+                let mut textures = [0; 3];
+                (gl.gen_textures)(3, textures.as_mut_ptr());
+                [self.y_tex, self.uv_tex, self.ext_tex] = textures;
+                for (tex, target) in [
+                    (self.y_tex, GL_TEXTURE_2D),
+                    (self.uv_tex, GL_TEXTURE_2D),
+                    (self.ext_tex, GL_TEXTURE_EXTERNAL_OES),
+                ] {
+                    if target == GL_TEXTURE_EXTERNAL_OES && self.external_program.is_none() {
+                        continue;
+                    }
+                    (gl.active_texture)(GL_TEXTURE0);
+                    (gl.bind_texture)(target, tex);
+                    (gl.tex_parameteri)(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                    (gl.tex_parameteri)(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                    (gl.tex_parameteri)(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                    (gl.tex_parameteri)(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                }
+            }
+            gl.check("texture setup")
+        })();
+        saved.restore(gl);
+        if result.is_ok() {
+            log::debug!(
+                "dmabuf_egl: {} on {} ({}), external OES program: {}",
+                self.info.gl_version,
+                self.info.gl_renderer,
+                self.info.egl_platform,
+                self.external_program.is_some()
+            );
+        }
+        result
+    }
+
+    /// What EGL and GL offer in this renderer's context.
+    pub fn info(&self) -> &EglDmaBufProbe {
+        &self.info
+    }
+
+    /// Whether the renderer created (and will destroy) its own context.
+    pub fn owns_context(&self) -> bool {
+        self.owned.is_some()
+    }
+
+    /// Whether DMA-BUF frames ([`ZeroCopyFrame`]) can be drawn here; CPU
+    /// frames always can.
+    pub fn supports_dmabuf_import(&self) -> bool {
+        self.dmabuf_import
+    }
+
+    /// Whether this is a software / paravirtual GL on which the heavy
+    /// passes (high-quality scaling, debanding, sharpening, dynamic peak,
+    /// contrast recovery) stay off.
+    pub fn reduced_quality(&self) -> bool {
+        self.reduced_quality
+    }
+
+    /// The import path that worked for `format`, once a frame was drawn.
+    pub fn import_path(&self, format: PixelFormat) -> Option<DmaBufImportPath> {
+        match format {
+            PixelFormat::Nv12 => self.nv12_path,
+            PixelFormat::P010 => self.p010_path,
+            PixelFormat::Rgba8 => None,
+        }
+    }
+
+    /// EGL images currently alive (0 between calls: each frame's images are
+    /// destroyed right after its draw).
+    pub fn live_egl_images(&self) -> usize {
+        self.live_images
+    }
+
+    /// Forces the HDR source peak; `None` restores the automatic choice
+    /// (HDR10 MaxCLL / mastering peak for PQ, else the per-transfer
+    /// default; see [`super::source_peak_nits`]).
+    pub fn set_hdr_peak_nits(&mut self, nits: Option<f32>) {
+        self.peak_nits = nits;
+    }
+
+    /// Sets the picture controls, CAS sharpening, debanding and HDR
+    /// tone-mapping used from the next draw on. Out-of-range or NaN values
+    /// are clamped ([`VideoRenderSettings::clamped`]); the default renders
+    /// exactly as without settings.
+    pub fn set_settings(&mut self, settings: VideoRenderSettings) {
+        self.settings = settings.clamped();
+        if self.reduced_quality {
+            self.settings = reduced_settings(self.settings);
+        }
+        if !self.settings.dynamic_peak {
+            self.reset_dynamic_peak();
+        }
+    }
+
+    /// The smoothed scene peak, in nits, that dynamic peak detection
+    /// measured on the last HDR frame (at most the metadata / forced /
+    /// per-transfer peak). `None` for SDR, passthrough, with
+    /// [`VideoRenderSettings::dynamic_peak`] off, or before an HDR frame.
+    pub fn dynamic_peak_nits(&self) -> Option<f32> {
+        self.dynamic_peak
+    }
+
+    /// Forgets the dynamic peak history, so the next HDR frame snaps to its
+    /// own peak (after a seek or a stream switch). Stops and SDR frames do
+    /// this already.
+    pub fn reset_dynamic_peak(&mut self) {
+        self.peak_tracker.reset();
+        self.readback.reset();
+        self.dynamic_peak = None;
+        self.analysis_stream = None;
+    }
+
+    /// The settings in use (already clamped).
+    pub fn settings(&self) -> VideoRenderSettings {
+        self.settings
+    }
+
+    /// How the last picture was drawn: upload or import path and their
+    /// CPU cost, the GPU time of a recent draw (when timer queries work)
+    /// and the HDR mapping that was active.
+    pub fn draw_info(&self) -> DrawInfo {
+        let mut info = self.draw_info.get();
+        info.gpu_ms = self.gpu_timer.as_ref().and_then(|t| t.last_ms);
+        info
+    }
+
+    /// Opens a GPU timer query around the coming draw, if timing works.
+    fn gpu_begin(&mut self) -> bool {
+        let gl = self.gl;
+        self.gpu_timer.as_mut().is_some_and(|t| t.begin(gl))
+    }
+
+    fn gpu_end(&mut self, began: bool) {
+        if began {
+            let gl = self.gl;
+            if let Some(t) = self.gpu_timer.as_mut() {
+                t.end(gl);
+            }
+        }
+    }
+
+    /// Records the path and CPU costs of the draw being made.
+    fn note_draw_path(&self, path: DrawPath, upload_ms: f32, import_ms: f32) {
+        let mut info = self.draw_info.get();
+        info.path = path;
+        info.upload_ms = upload_ms;
+        info.import_ms = import_ms;
+        self.draw_info.set(info);
+    }
+
+    /// Imports `frame` zero-copy, draws it into an offscreen RGBA8
+    /// framebuffer of `out_width` x `out_height` and returns the pixels as
+    /// tightly packed top-to-bottom RGBA8 rows, gamma-encoded like a window
+    /// shows them. The frame's EGL images are destroyed before returning.
+    pub fn render_dmabuf_to_fbo(
+        &mut self,
+        frame: &ZeroCopyFrame,
+        out_width: u32,
+        out_height: u32,
+        fit: FitMode,
+    ) -> Result<Vec<u8>> {
+        if out_width == 0 || out_height == 0 {
+            return Err(render_err("empty render target"));
+        }
+        let _current = self.bind_owned()?;
+        let gl = self.gl;
+        gl.drain_errors();
+        let saved = SavedState::capture(gl, self.external_program.is_some());
+        let draw_fb = gl.integer(GL_DRAW_FRAMEBUFFER_BINDING);
+        let read_fb = gl.integer(GL_READ_FRAMEBUFFER_BINDING);
+        let pack_alignment = gl.integer(GL_PACK_ALIGNMENT);
+        let result = self
+            .ensure_target(out_width, out_height)
+            .and_then(|()| {
+                unsafe { (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.target.fbo) };
+                self.sync_analysis = true;
+                let drawn = self.draw_frame(frame, out_width, out_height, fit, -1.0);
+                self.sync_analysis = false;
+                drawn
+            })
+            .and_then(|()| self.read_target(out_width, out_height));
+        unsafe {
+            (gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, draw_fb as GLuint);
+            (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, read_fb as GLuint);
+            (gl.pixel_storei)(GL_PACK_ALIGNMENT, pack_alignment);
+        }
+        saved.restore(gl);
+        result
+    }
+
+    /// Imports `frame` zero-copy and draws it into the framebuffer bound
+    /// now (a GTK `GLArea`'s, a window's back buffer) over a viewport of
+    /// `vp_width` x `vp_height` at the origin, with the usual GL orientation
+    /// (picture top at the top of the window). No readback; letterbox bars
+    /// are painted black. GL state the draw touches is restored.
+    pub fn render_dmabuf_to_current_fb(
+        &mut self,
+        frame: &ZeroCopyFrame,
+        vp_width: u32,
+        vp_height: u32,
+        fit: FitMode,
+    ) -> Result<()> {
+        if vp_width == 0 || vp_height == 0 {
+            return Err(render_err("empty viewport"));
+        }
+        let _current = self.bind_owned()?;
+        let gl = self.gl;
+        gl.drain_errors();
+        let saved = SavedState::capture(gl, self.external_program.is_some());
+        let result = self.draw_frame(frame, vp_width, vp_height, fit, 1.0);
+        saved.restore(gl);
+        result
+    }
+
+    /// Uploads a CPU `frame` (NV12, P010 or RGBA8, any row stride) and draws
+    /// it into the framebuffer bound now, exactly like
+    /// [`render_dmabuf_to_current_fb`](Self::render_dmabuf_to_current_fb):
+    /// same viewport, orientation, letterboxing, Y'CbCr conversion and
+    /// PQ / HLG tone mapping. NV12 uploads as `R8` + `RG8`, P010 as `R16` +
+    /// `RG16` when `GL_EXT_texture_norm16` (or desktop GL) allows it and
+    /// otherwise shifted down to 8 bits, RGBA8 as `RGBA8`. Textures are
+    /// reused while the frame size stays the same. GL state the upload and
+    /// draw touch (bindings, unpack state, viewport, caps, clear colour) is
+    /// restored.
+    pub fn render_cpu_to_current_fb(
+        &mut self,
+        frame: &VideoFrame,
+        vp_width: u32,
+        vp_height: u32,
+        fit: FitMode,
+    ) -> Result<()> {
+        if vp_width == 0 || vp_height == 0 {
+            return Err(render_err("empty viewport"));
+        }
+        let _current = self.bind_owned()?;
+        let gl = self.gl;
+        gl.drain_errors();
+        let saved = SavedState::capture(gl, false);
+        let result = self.draw_cpu_frame(frame, vp_width, vp_height, fit, 1.0);
+        saved.restore(gl);
+        result
+    }
+
+    /// Draws a CPU `frame` into an offscreen RGBA8 framebuffer and returns
+    /// the pixels like [`render_dmabuf_to_fbo`](Self::render_dmabuf_to_fbo):
+    /// tightly packed top-to-bottom rows (tests, screenshots).
+    pub fn render_cpu_to_fbo(
+        &mut self,
+        frame: &VideoFrame,
+        out_width: u32,
+        out_height: u32,
+        fit: FitMode,
+    ) -> Result<Vec<u8>> {
+        if out_width == 0 || out_height == 0 {
+            return Err(render_err("empty render target"));
+        }
+        let _current = self.bind_owned()?;
+        let gl = self.gl;
+        gl.drain_errors();
+        let saved = SavedState::capture(gl, false);
+        let draw_fb = gl.integer(GL_DRAW_FRAMEBUFFER_BINDING);
+        let read_fb = gl.integer(GL_READ_FRAMEBUFFER_BINDING);
+        let pack_alignment = gl.integer(GL_PACK_ALIGNMENT);
+        let result = self
+            .ensure_target(out_width, out_height)
+            .and_then(|()| {
+                unsafe { (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.target.fbo) };
+                self.sync_analysis = true;
+                let drawn = self.draw_cpu_frame(frame, out_width, out_height, fit, -1.0);
+                self.sync_analysis = false;
+                drawn
+            })
+            .and_then(|()| self.read_target(out_width, out_height));
+        unsafe {
+            (gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, draw_fb as GLuint);
+            (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, read_fb as GLuint);
+            (gl.pixel_storei)(GL_PACK_ALIGNMENT, pack_alignment);
+        }
+        saved.restore(gl);
+        result
+    }
+
+    /// Draws an engine frame, zero-copy or CPU, into the framebuffer bound
+    /// now; see [`render_dmabuf_to_current_fb`](Self::render_dmabuf_to_current_fb)
+    /// and [`render_cpu_to_current_fb`](Self::render_cpu_to_current_fb).
+    pub fn render_engine_frame_to_current_fb(
+        &mut self,
+        frame: &EngineFrame,
+        vp_width: u32,
+        vp_height: u32,
+        fit: FitMode,
+    ) -> Result<()> {
+        match frame {
+            EngineFrame::ZeroCopy(f) => {
+                self.render_dmabuf_to_current_fb(f, vp_width, vp_height, fit)
+            }
+            EngineFrame::Cpu(f) => self.render_cpu_to_current_fb(f, vp_width, vp_height, fit),
+        }
+    }
+
+    /// Screenshot of an engine frame, zero-copy DMA-BUF or CPU: draws it
+    /// offscreen exactly as a window shows it (Y'CbCr conversion, HDR tone
+    /// mapping, SAR, rotation and the current [`VideoRenderSettings`],
+    /// letterboxed with [`FitMode::Fit`]) and reads the result back as
+    /// tightly packed top-to-bottom RGBA8 rows (`width * 4` bytes each).
+    /// A zero `width` or `height` means the frame's display size (SAR and
+    /// rotation applied; see [`super::display_size`]), so the default
+    /// screenshot is the picture at its natural size with no bars.
+    pub fn render_engine_frame_to_rgba(
+        &mut self,
+        frame: &EngineFrame,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>> {
+        let (width, height) = if width == 0 || height == 0 {
+            let (sar, rotation) = match frame {
+                EngineFrame::Cpu(f) => (f.sar, f.rotation_deg),
+                EngineFrame::ZeroCopy(f) => (f.sar, f.rotation_deg),
+            };
+            super::display_size(frame.width(), frame.height(), sar, rotation)
+        } else {
+            (width, height)
+        };
+        if width == 0 || height == 0 {
+            return Err(render_err("empty frame"));
+        }
+        match frame {
+            EngineFrame::ZeroCopy(f) => self.render_dmabuf_to_fbo(f, width, height, FitMode::Fit),
+            EngineFrame::Cpu(f) => self.render_cpu_to_fbo(f, width, height, FitMode::Fit),
+        }
+    }
+
+    /// Paints the `vp_width` x `vp_height` area at the origin of the
+    /// framebuffer bound now opaque black (before the first frame, after a
+    /// stop). Scissor, clear colour and colour mask are restored; a zero
+    /// size, or no current context, does nothing.
+    pub fn clear_current_fb(&mut self, vp_width: u32, vp_height: u32) {
+        // Nothing playing: the next stream starts its peak history afresh.
+        self.reset_dynamic_peak();
+        if vp_width == 0 || vp_height == 0 {
+            return;
+        }
+        let _current = match self.bind_owned() {
+            Ok(current) => current,
+            Err(e) => {
+                log::debug!("dmabuf_egl: clear skipped: {e}");
+                return;
+            }
+        };
+        let gl = self.gl;
+        gl.drain_errors();
+        unsafe {
+            let scissor_on = (gl.is_enabled)(GL_SCISSOR_TEST) != 0;
+            let mut scissor_box = [0; 4];
+            (gl.get_integerv)(GL_SCISSOR_BOX, scissor_box.as_mut_ptr());
+            let mut clear_color = [0.0; 4];
+            (gl.get_floatv)(GL_COLOR_CLEAR_VALUE, clear_color.as_mut_ptr());
+            let mut mask = [GL_TRUE; 4];
+            (gl.get_booleanv)(GL_COLOR_WRITEMASK, mask.as_mut_ptr());
+
+            (gl.enable)(GL_SCISSOR_TEST);
+            (gl.scissor)(0, 0, vp_width as GLsizei, vp_height as GLsizei);
+            (gl.color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+            (gl.clear)(GL_COLOR_BUFFER_BIT);
+
+            let [r, g, b, a] = mask;
+            (gl.color_mask)(r, g, b, a);
+            let [r, g, b, a] = clear_color;
+            (gl.clear_color)(r, g, b, a);
+            let [x, y, w, h] = scissor_box;
+            (gl.scissor)(x, y, w, h);
+            if !scissor_on {
+                (gl.disable)(GL_SCISSOR_TEST);
+            }
+        }
+        if let Err(e) = gl.check("clear") {
+            log::debug!("dmabuf_egl: {e}");
+        }
+    }
+
+    /// Whether CPU P010 frames upload as 16-bit textures (`false`: shifted
+    /// down to 8 bits per sample).
+    pub fn cpu_p010_is_16bit(&self) -> bool {
+        self.cpu_p010_norm16
+    }
+
+    /// Upload and draw: the shared body of the CPU render calls.
+    fn draw_cpu_frame(
+        &mut self,
+        frame: &VideoFrame,
+        width: u32,
+        height: u32,
+        fit: FitMode,
+        flip_y: f32,
+    ) -> Result<()> {
+        if frame.width == 0 || frame.height == 0 {
+            return Err(render_err("empty CPU frame"));
+        }
+        let gl = self.gl;
+        let unpack = UnpackState::capture_and_reset(gl);
+        let upload_started = Instant::now();
+        let format = self.upload_cpu_frame(frame);
+        let upload_ms = upload_started.elapsed().as_secs_f32() * 1000.0;
+        unpack.restore(gl);
+        self.note_draw_path(DrawPath::CpuUpload, upload_ms, 0.0);
+        let mut spec = DrawSpec {
+            geo: dmabuf_geometry_view(
+                (frame.width, frame.height),
+                (frame.width, frame.height),
+                frame.sar,
+                frame.rotation_deg,
+                (width, height),
+                fit,
+                &self.settings,
+            ),
+            format: format?,
+            color_space: frame.color_space,
+            transfer: effective_transfer(frame.color_space, frame.transfer),
+            color_range: frame.color_range,
+            hdr_metadata: frame.hdr_metadata,
+            analysis: None,
+        };
+        unsafe {
+            (gl.active_texture)(GL_TEXTURE0);
+            (gl.bind_texture)(GL_TEXTURE_2D, self.cpu_y.id);
+            (gl.active_texture)(GL_TEXTURE1);
+            (gl.bind_texture)(GL_TEXTURE_2D, self.cpu_uv.id);
+        }
+        let timed = self.gpu_begin();
+        spec.analysis = self.analyze(false, &spec, (frame.width, frame.height));
+        let result = self.draw_with(
+            &self.program,
+            &spec,
+            width,
+            height,
+            flip_y,
+            "CPU frame draw",
+        );
+        self.gpu_end(timed);
+        result
+    }
+
+    /// Uploads `frame`'s planes; returns the shader `u_format` to draw with.
+    fn upload_cpu_frame(&mut self, frame: &VideoFrame) -> Result<GLint> {
+        let gl = self.gl;
+        let size = (frame.width, frame.height);
+        let chroma = (frame.width.div_ceil(2), frame.height.div_ceil(2));
+        let planes = match frame.format {
+            PixelFormat::Rgba8 => {
+                let rgba = plane_upload(&frame.y_plane, frame.y_stride, size, RGBA_PLANE, "RGBA")?;
+                upload_plane(gl, &mut self.cpu_y, GL_TEXTURE0, &rgba)?;
+                return Ok(1);
+            }
+            PixelFormat::Nv12 => (
+                plane_upload(&frame.y_plane, frame.y_stride, size, NV12_LUMA, "NV12 luma")?,
+                plane_upload(
+                    &frame.uv_plane,
+                    frame.uv_stride,
+                    chroma,
+                    NV12_CHROMA,
+                    "NV12 chroma",
+                )?,
+                0,
+            ),
+            PixelFormat::P010 => {
+                if self.cpu_p010_norm16 {
+                    let y =
+                        plane_upload(&frame.y_plane, frame.y_stride, size, P010_LUMA, "P010 luma")?;
+                    let uv = plane_upload(
+                        &frame.uv_plane,
+                        frame.uv_stride,
+                        chroma,
+                        P010_CHROMA,
+                        "P010 chroma",
+                    )?;
+                    let uploaded = upload_plane(gl, &mut self.cpu_y, GL_TEXTURE0, &y)
+                        .and_then(|()| upload_plane(gl, &mut self.cpu_uv, GL_TEXTURE1, &uv));
+                    match uploaded {
+                        Ok(()) => return Ok(2),
+                        Err(e) => {
+                            log::warn!("dmabuf_egl: 16-bit P010 upload failed ({e}); using 8 bits");
+                            self.cpu_p010_norm16 = false;
+                        }
+                    }
+                }
+                (
+                    p010_downshift(&frame.y_plane, frame.y_stride, size, 1, "P010 luma")?,
+                    p010_downshift(&frame.uv_plane, frame.uv_stride, chroma, 2, "P010 chroma")?,
+                    0,
+                )
+            }
+        };
+        let (y, uv, format) = planes;
+        upload_plane(gl, &mut self.cpu_y, GL_TEXTURE0, &y)?;
+        upload_plane(gl, &mut self.cpu_uv, GL_TEXTURE1, &uv)?;
+        Ok(format)
+    }
+
+    /// Makes the owned context current (no-op when attached to a caller's).
+    fn bind_owned(&self) -> Result<Option<CurrentGuard>> {
+        match &self.owned {
+            Some(owned) => {
+                CurrentGuard::bind(owned.display.egl, owned.display.raw, owned.context).map(Some)
+            }
+            None => match self.egl {
+                Some(egl) => {
+                    if unsafe { (egl.get_current_context)() }.is_null() {
+                        Err(render_err("no EGL context is current on this thread"))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                None => self.check_current_cgl().map(|()| None),
+            },
+        }
+    }
+
+    /// A renderer without EGL runs on the current CGL context.
+    fn check_current_cgl(&self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if cgl_api()?.has_current_context() {
+            return Ok(());
+        }
+        Err(render_err("no CGL context is current on this thread"))
+    }
+
+    /// (Re)creates the RGBA8 colour target at `width` x `height`.
+    fn ensure_target(&mut self, width: u32, height: u32) -> Result<()> {
+        if self.target.fbo != 0 && self.target.width == width && self.target.height == height {
+            return Ok(());
+        }
+        let gl = self.gl;
+        unsafe {
+            if self.target.texture == 0 {
+                (gl.gen_textures)(1, &mut self.target.texture);
+            }
+            if self.target.fbo == 0 {
+                (gl.gen_framebuffers)(1, &mut self.target.fbo);
+            }
+            (gl.active_texture)(GL_TEXTURE0);
+            (gl.bind_texture)(GL_TEXTURE_2D, self.target.texture);
+            (gl.tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA8,
+                width as GLsizei,
+                height as GLsizei,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                std::ptr::null(),
+            );
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.target.fbo);
+            (gl.framebuffer_texture_2d)(
+                GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D,
+                self.target.texture,
+                0,
+            );
+            let status = (gl.check_framebuffer_status)(GL_FRAMEBUFFER);
+            gl.check("offscreen target")?;
+            if status != GL_FRAMEBUFFER_COMPLETE {
+                return Err(render_err(format!(
+                    "offscreen framebuffer incomplete ({status:#x})"
+                )));
+            }
+        }
+        self.target.width = width;
+        self.target.height = height;
+        Ok(())
+    }
+
+    /// Reads the bound framebuffer's `width` x `height` RGBA8 pixels.
+    fn read_target(&self, width: u32, height: u32) -> Result<Vec<u8>> {
+        let gl = self.gl;
+        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        unsafe {
+            (gl.pixel_storei)(GL_PACK_ALIGNMENT, 4);
+            (gl.read_pixels)(
+                0,
+                0,
+                width as GLsizei,
+                height as GLsizei,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                pixels.as_mut_ptr().cast(),
+            );
+        }
+        gl.check("glReadPixels")?;
+        Ok(pixels)
+    }
+
+    /// Import, draw, release: the shared body of both render calls.
+    fn draw_frame(
+        &mut self,
+        frame: &ZeroCopyFrame,
+        width: u32,
+        height: u32,
+        fit: FitMode,
+        flip_y: f32,
+    ) -> Result<()> {
+        let layout = FrameLayout::of(frame)?;
+        let import_started = Instant::now();
+        let (images, path) = self.import(frame, &layout)?;
+        let import_ms = import_started.elapsed().as_secs_f32() * 1000.0;
+        self.note_draw_path(DrawPath::DmaBuf(path), 0.0, import_ms);
+        let timed = self.gpu_begin();
+        let result = self.draw_imported(frame, &layout, path, width, height, fit, flip_y);
+        self.gpu_end(timed);
+        // Submit the draw now: the kernel attaches its read fence to the
+        // DMA-BUF at submission, so the caller may drop the frame (and the
+        // decoder reuse its surface) as soon as this returns; the decoder
+        // waits on that fence before writing the surface again.
+        unsafe { (self.gl.flush)() };
+        for image in images {
+            self.destroy_image(image);
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_imported(
+        &mut self,
+        frame: &ZeroCopyFrame,
+        layout: &FrameLayout,
+        path: DmaBufImportPath,
+        width: u32,
+        height: u32,
+        fit: FitMode,
+        flip_y: f32,
+    ) -> Result<()> {
+        let program = match path {
+            DmaBufImportPath::TwoPlaneTexture2D => self.program,
+            DmaBufImportPath::ExternalOes => self
+                .external_program
+                .ok_or_else(|| render_err("no external OES program"))?,
+        };
+        let geo = dmabuf_geometry_view(
+            (layout.width, layout.height),
+            (frame.display_width, frame.display_height),
+            frame.sar,
+            frame.rotation_deg,
+            (width, height),
+            fit,
+            &self.settings,
+        );
+        let mut spec = DrawSpec {
+            geo,
+            format: if layout.format == PixelFormat::P010 {
+                2
+            } else {
+                0
+            },
+            color_space: frame.color_space,
+            transfer: effective_transfer(frame.color_space, frame.transfer),
+            // The external-OES path converts with the range hint itself and
+            // hands RGB to the shader, which never reads u_range there.
+            color_range: frame.color_range,
+            hdr_metadata: frame.hdr_metadata,
+            analysis: None,
+        };
+        spec.analysis = self.analyze(
+            path == DmaBufImportPath::ExternalOes,
+            &spec,
+            (frame.display_width, frame.display_height),
+        );
+        self.draw_with(&program, &spec, width, height, flip_y, "DMA-BUF draw")
+    }
+
+    /// Luminance analysis of an HDR frame whose planes are bound: draws the
+    /// [`LUMA_GRID`] (left on [`LUMA_UNIT`]'s texture for contrast
+    /// recovery) and, with dynamic peak on, reads it back (2304 bytes) and
+    /// updates the dynamic peak. Live playback reads back asynchronously
+    /// (see [`LumaReadback`]): the peak follows the grids of earlier frames
+    /// a frame or two late, while the first HDR frame of a stream and
+    /// offscreen captures ([`Self::sync_analysis`]) read their own grid
+    /// synchronously.
+    /// `None` (static peak, no contrast recovery) for SDR, RGBA,
+    /// passthrough, both features off, or when the driver cannot run it.
+    fn analyze(
+        &mut self,
+        external: bool,
+        spec: &DrawSpec,
+        stream_size: (u32, u32),
+    ) -> Option<HdrAnalysis> {
+        let settings = self.settings;
+        let hdr = matches!(spec.transfer, TransferFunction::Pq | TransferFunction::Hlg);
+        if !hdr {
+            self.reset_dynamic_peak();
+            return None;
+        }
+        let program = if external {
+            self.analysis_external
+        } else {
+            self.analysis_program
+        };
+        let wanted = settings.hdr_tone_map != HdrToneMapMode::Passthrough
+            && spec.format != 1
+            && (settings.dynamic_peak || settings.contrast_recovery > 0.0);
+        let (Some(program), true, true) = (program, wanted, self.luma.fbo != 0) else {
+            self.dynamic_peak = None;
+            return None;
+        };
+        let stream = (stream_size.0, stream_size.1, spec.transfer);
+        if self.analysis_stream != Some(stream) {
+            self.peak_tracker.reset();
+            self.readback.reset();
+            self.analysis_stream = Some(stream);
+        }
+        let mode = if !settings.dynamic_peak {
+            // Contrast recovery alone reads the grid on the GPU only.
+            Readback::None
+        } else if self.sync_analysis
+            || !self.readback.primed
+            || self.dynamic_peak.is_none()
+            || self.readback.slots.is_empty()
+        {
+            Readback::Sync
+        } else {
+            Readback::Async
+        };
+        let grids = match self.run_analysis(&program, spec, mode) {
+            Ok(grids) => grids,
+            Err(e) => {
+                log::debug!("dmabuf_egl: luminance analysis skipped: {e}");
+                self.dynamic_peak = None;
+                return None;
+            }
+        };
+        let peak_nits = if settings.dynamic_peak {
+            if mode == Readback::Sync {
+                // This frame's own grid; queued older grids are dropped.
+                self.readback.epoch = self.readback.epoch.wrapping_add(1);
+                self.readback.primed = true;
+                // A missing or ragged grid means no analysis for this frame.
+                FrameLuminance::from_rgba8(grids.first()?)?;
+            }
+            let target = settings.hdr_target_nits;
+            let max_peak =
+                source_peak_nits(spec.transfer, &spec.hdr_metadata, self.peak_nits).max(target);
+            // In order, oldest first: each analysed frame updates the
+            // tracker once. No grid ready yet keeps the last peak.
+            let mut scene = self.dynamic_peak;
+            for stats in grids.iter().filter_map(|t| FrameLuminance::from_rgba8(t)) {
+                scene = Some(self.peak_tracker.update(stats).min(max_peak));
+            }
+            let scene = scene?;
+            self.dynamic_peak = Some(scene);
+            Some(dynamic_source_peak(scene, target, max_peak))
+        } else {
+            self.peak_tracker.reset();
+            self.dynamic_peak = None;
+            None
+        };
+        Some(HdrAnalysis {
+            peak_nits,
+            contrast_recovery: settings.contrast_recovery,
+        })
+    }
+
+    /// Draws the luminance grid with the analysis `program` and reads it
+    /// back per `mode`: the grids returned (RGBA8 texels, oldest first) are
+    /// this frame's for [`Readback::Sync`], none for [`Readback::None`],
+    /// and for [`Readback::Async`] those of earlier frames whose readback
+    /// has completed (often one, none while the GPU is still busy with
+    /// them). The caller's framebuffer bindings and pack state are
+    /// restored.
+    fn run_analysis(
+        &mut self,
+        program: &Program,
+        spec: &DrawSpec,
+        mode: Readback,
+    ) -> Result<Vec<Vec<u8>>> {
+        let gl = self.gl;
+        let (gw, gh) = LUMA_GRID;
+        let geo = &spec.geo;
+        let draw_fb = gl.integer(GL_DRAW_FRAMEBUFFER_BINDING);
+        let read_fb = gl.integer(GL_READ_FRAMEBUFFER_BINDING);
+        let pack_alignment = gl.integer(GL_PACK_ALIGNMENT);
+        let pack_buffer = gl.integer(GL_PIXEL_PACK_BUFFER_BINDING);
+        let mut grids = Vec::new();
+        unsafe {
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.luma.fbo);
+            (gl.use_program)(program.id);
+            // Grid texel (i, j) covers picture UV ((i, j) + 0.5) / size,
+            // row 0 at the top: the display shader samples it at its
+            // (unrotated) picture UV.
+            (gl.uniform4f)(program.transform, 1.0, 1.0, 0.0, 0.0);
+            (gl.uniform1f)(program.flip_y, -1.0);
+            (gl.uniform1i)(program.format, spec.format);
+            (gl.uniform1i)(
+                program.color_space,
+                color_space_mode(spec.color_space) as GLint,
+            );
+            (gl.uniform1i)(program.transfer, transfer_mode(spec.transfer) as GLint);
+            (gl.uniform1i)(program.range, color_range_mode(spec.color_range) as GLint);
+            (gl.uniform2f)(program.crop, geo.crop[0], geo.crop[1]);
+            let [a, b, c, d] = geo.luma_bounds;
+            (gl.uniform4f)(program.luma_bounds, a, b, c, d);
+            let [a, b, c, d] = geo.chroma_bounds;
+            (gl.uniform4f)(program.chroma_bounds, a, b, c, d);
+            (gl.uniform2f)(program.analysis_size, gw as GLfloat, gh as GLfloat);
+            (gl.bind_vertex_array)(self.vao);
+            for cap in DRAW_CAPS {
+                (gl.disable)(cap);
+            }
+            (gl.viewport)(0, 0, gw as GLsizei, gh as GLsizei);
+            (gl.color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            (gl.draw_arrays)(GL_TRIANGLES, 0, 3);
+            (gl.pixel_storei)(GL_PACK_ALIGNMENT, 4);
+            match mode {
+                Readback::None => {}
+                Readback::Sync => {
+                    let mut texels = vec![0u8; (gw * gh * 4) as usize];
+                    (gl.bind_buffer)(GL_PIXEL_PACK_BUFFER, 0);
+                    (gl.read_pixels)(
+                        0,
+                        0,
+                        gw as GLsizei,
+                        gh as GLsizei,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        texels.as_mut_ptr().cast(),
+                    );
+                    grids.push(texels);
+                }
+                Readback::Async => {
+                    self.collect_readbacks(&mut grids);
+                    self.queue_readback();
+                }
+            }
+            (gl.bind_buffer)(GL_PIXEL_PACK_BUFFER, pack_buffer as GLuint);
+            (gl.pixel_storei)(GL_PACK_ALIGNMENT, pack_alignment);
+            (gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, draw_fb as GLuint);
+            (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, read_fb as GLuint);
+        }
+        gl.check("luminance analysis")?;
+        Ok(grids)
+    }
+
+    /// Maps, copies and frees every queued grid of the current epoch whose
+    /// fence has signalled, oldest first; stops at the first one still in
+    /// flight (the GPU finishes them in order). Never waits: the fence is
+    /// polled with a zero timeout. Grids of older epochs are dropped.
+    ///
+    /// # Safety
+    /// The renderer's context is current.
+    unsafe fn collect_readbacks(&mut self, grids: &mut Vec<Vec<u8>>) {
+        let gl = self.gl;
+        let (gw, gh) = LUMA_GRID;
+        let size = (gw * gh * 4) as usize;
+        let order: Vec<usize> = self.readback.age_order().collect();
+        let epoch = self.readback.epoch;
+        for i in order {
+            let slot = &mut self.readback.slots[i];
+            if slot.fence.is_null() {
+                continue;
+            }
+            if slot.epoch != epoch {
+                (gl.delete_sync)(slot.fence);
+                slot.fence = std::ptr::null_mut();
+                continue;
+            }
+            let status = (gl.client_wait_sync)(slot.fence, 0, 0);
+            if status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED {
+                break;
+            }
+            (gl.delete_sync)(slot.fence);
+            slot.fence = std::ptr::null_mut();
+            (gl.bind_buffer)(GL_PIXEL_PACK_BUFFER, slot.pbo);
+            let ptr =
+                (gl.map_buffer_range)(GL_PIXEL_PACK_BUFFER, 0, size as GLsizeiptr, GL_MAP_READ_BIT);
+            if !ptr.is_null() {
+                grids.push(std::slice::from_raw_parts(ptr.cast::<u8>(), size).to_vec());
+                (gl.unmap_buffer)(GL_PIXEL_PACK_BUFFER);
+            }
+        }
+    }
+
+    /// Starts this frame's grid readback into the next ring slot (returns
+    /// at once; the GPU copies it after the grid draw) and fences it. A
+    /// slot still in flight, the GPU being a whole ring behind, loses its
+    /// grid.
+    ///
+    /// # Safety
+    /// The renderer's context is current, the grid framebuffer bound.
+    unsafe fn queue_readback(&mut self) {
+        let gl = self.gl;
+        let (gw, gh) = LUMA_GRID;
+        let epoch = self.readback.epoch;
+        let n = self.readback.slots.len();
+        let slot = &mut self.readback.slots[self.readback.next];
+        if !slot.fence.is_null() {
+            (gl.delete_sync)(slot.fence);
+            slot.fence = std::ptr::null_mut();
+        }
+        (gl.bind_buffer)(GL_PIXEL_PACK_BUFFER, slot.pbo);
+        (gl.read_pixels)(
+            0,
+            0,
+            gw as GLsizei,
+            gh as GLsizei,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            std::ptr::null_mut(),
+        );
+        slot.fence = (gl.fence_sync)(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        slot.epoch = epoch;
+        self.readback.next = (self.readback.next + 1) % n;
+    }
+
+    /// Creates the pixel-pack buffers of the asynchronous readback ring;
+    /// without them (driver refused) readback stays synchronous.
+    fn create_readback_ring(&mut self) {
+        let gl = self.gl;
+        let (gw, gh) = LUMA_GRID;
+        let pack_buffer = gl.integer(GL_PIXEL_PACK_BUFFER_BINDING);
+        let mut ids = [0 as GLuint; READBACK_SLOTS];
+        unsafe {
+            (gl.gen_buffers)(READBACK_SLOTS as GLsizei, ids.as_mut_ptr());
+            for &id in &ids {
+                (gl.bind_buffer)(GL_PIXEL_PACK_BUFFER, id);
+                (gl.buffer_data)(
+                    GL_PIXEL_PACK_BUFFER,
+                    (gw * gh * 4) as GLsizeiptr,
+                    std::ptr::null(),
+                    GL_STREAM_READ,
+                );
+            }
+            (gl.bind_buffer)(GL_PIXEL_PACK_BUFFER, pack_buffer as GLuint);
+        }
+        match gl.check("luminance readback buffers") {
+            Ok(()) if ids.iter().all(|&id| id != 0) => {
+                self.readback.slots = ids
+                    .iter()
+                    .map(|&pbo| ReadbackSlot {
+                        pbo,
+                        fence: std::ptr::null_mut(),
+                        epoch: 0,
+                    })
+                    .collect();
+            }
+            result => {
+                if let Err(e) = result {
+                    log::debug!("dmabuf_egl: synchronous luminance readback: {e}");
+                }
+                unsafe { (gl.delete_buffers)(READBACK_SLOTS as GLsizei, ids.as_ptr()) };
+                gl.drain_errors();
+            }
+        }
+    }
+
+    /// Creates the [`LUMA_GRID`] texture (bilinear, clamped) and its
+    /// framebuffer; on failure nothing is left behind and the GL error
+    /// flags are clear.
+    fn create_luma_grid(&mut self) -> Result<()> {
+        let gl = self.gl;
+        let (gw, gh) = LUMA_GRID;
+        let draw_fb = gl.integer(GL_DRAW_FRAMEBUFFER_BINDING);
+        let read_fb = gl.integer(GL_READ_FRAMEBUFFER_BINDING);
+        let status = unsafe {
+            (gl.gen_textures)(1, &mut self.luma.texture);
+            (gl.gen_framebuffers)(1, &mut self.luma.fbo);
+            (gl.active_texture)(GL_TEXTURE0);
+            (gl.bind_texture)(GL_TEXTURE_2D, self.luma.texture);
+            (gl.tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA8,
+                gw as GLsizei,
+                gh as GLsizei,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                std::ptr::null(),
+            );
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.luma.fbo);
+            (gl.framebuffer_texture_2d)(
+                GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D,
+                self.luma.texture,
+                0,
+            );
+            let status = (gl.check_framebuffer_status)(GL_FRAMEBUFFER);
+            (gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, draw_fb as GLuint);
+            (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, read_fb as GLuint);
+            status
+        };
+        let result = gl.check("luminance grid").and_then(|()| {
+            if status == GL_FRAMEBUFFER_COMPLETE {
+                Ok(())
+            } else {
+                Err(render_err(format!(
+                    "luminance grid framebuffer incomplete ({status:#x})"
+                )))
+            }
+        });
+        if result.is_err() {
+            unsafe {
+                (gl.delete_framebuffers)(1, &self.luma.fbo);
+                (gl.delete_textures)(1, &self.luma.texture);
+            }
+            self.luma = LumaGrid::default();
+            gl.drain_errors();
+        }
+        result
+    }
+
+    /// Sets the uniforms of `spec` and draws the fullscreen triangle with
+    /// `program` over a `width` x `height` viewport; the planes must be
+    /// bound already.
+    fn draw_with(
+        &self,
+        program: &Program,
+        spec: &DrawSpec,
+        width: u32,
+        height: u32,
+        flip_y: f32,
+        what: &str,
+    ) -> Result<()> {
+        let gl = self.gl;
+        let geo = &spec.geo;
+        let settings = &self.settings;
+        let target = settings.hdr_target_nits;
+        // PQ takes its peak from the HDR10 metadata unless the host forced
+        // one, or from the scene when dynamic peak detection measured it.
+        let static_peak =
+            source_peak_nits(spec.transfer, &spec.hdr_metadata, self.peak_nits).max(target);
+        let peak = spec
+            .analysis
+            .and_then(|a| a.peak_nits)
+            .unwrap_or(static_peak);
+        let contrast_recovery = spec.analysis.map_or(0.0, |a| a.contrast_recovery);
+        let mut info = self.draw_info.get();
+        info.tone_map = settings.hdr_tone_map;
+        info.passthrough = settings.hdr_tone_map == HdrToneMapMode::Passthrough
+            && spec.transfer != TransferFunction::Sdr;
+        info.target_nits = target;
+        info.source_peak_nits = peak;
+        info.output_gamut = settings.output_gamut;
+        info.perceptual_gamut = settings.perceptual_gamut;
+        info.ten_bit_upload = spec.format == 2;
+        self.draw_info.set(info);
+        unsafe {
+            (gl.use_program)(program.id);
+            let [sx, sy, ox, oy] = geo.transform;
+            (gl.uniform4f)(program.transform, sx, sy, ox, oy);
+            (gl.uniform1f)(program.flip_y, flip_y);
+            (gl.uniform1i)(program.format, spec.format);
+            (gl.uniform1i)(
+                program.color_space,
+                color_space_mode(spec.color_space) as GLint,
+            );
+            (gl.uniform1i)(program.transfer, transfer_mode(spec.transfer) as GLint);
+            (gl.uniform1f)(program.ref_white, target);
+            (gl.uniform1f)(program.peak, peak);
+            let white = target.max(1.0);
+            (gl.uniform2f)(
+                program.tone_pq,
+                super::nits_to_pq_signal(f64::from(peak.max(white))) as GLfloat,
+                super::nits_to_pq_signal(f64::from(white)) as GLfloat,
+            );
+            (gl.uniform1i)(program.hdr_mode, settings.hdr_tone_map.shader_mode());
+            (gl.uniform4f)(
+                program.bcsg,
+                settings.brightness,
+                settings.contrast,
+                settings.saturation,
+                settings.gamma,
+            );
+            (gl.uniform1f)(program.sharpness, settings.sharpness);
+            (gl.uniform1f)(program.deband, settings.deband);
+            (gl.uniform1i)(program.range, color_range_mode(spec.color_range) as GLint);
+            (gl.uniform1i)(program.rotation, geo.rotation as GLint);
+            (gl.uniform1i)(program.hq, GLint::from(settings.high_quality_scaling));
+            (gl.uniform1i)(program.output_gamut, settings.output_gamut.shader_mode());
+            (gl.uniform1i)(
+                program.perceptual_gamut,
+                GLint::from(settings.perceptual_gamut),
+            );
+            (gl.uniform1f)(program.contrast_recovery, contrast_recovery);
+            if self.luma.texture != 0 {
+                (gl.active_texture)(GL_TEXTURE2);
+                (gl.bind_texture)(GL_TEXTURE_2D, self.luma.texture);
+                (gl.active_texture)(GL_TEXTURE0);
+            }
+            (gl.uniform2f)(program.crop, geo.crop[0], geo.crop[1]);
+            let [a, b, c, d] = geo.luma_bounds;
+            (gl.uniform4f)(program.luma_bounds, a, b, c, d);
+            let [a, b, c, d] = geo.chroma_bounds;
+            (gl.uniform4f)(program.chroma_bounds, a, b, c, d);
+            (gl.bind_vertex_array)(self.vao);
+            for cap in DRAW_CAPS {
+                (gl.disable)(cap);
+            }
+            (gl.viewport)(0, 0, width as GLsizei, height as GLsizei);
+            (gl.color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+            (gl.clear)(GL_COLOR_BUFFER_BIT);
+            (gl.draw_arrays)(GL_TRIANGLES, 0, 3);
+        }
+        gl.check(what)
+    }
+
+    /// Imports the frame through the cached path, falling back to the other.
+    fn import(
+        &mut self,
+        frame: &ZeroCopyFrame,
+        layout: &FrameLayout,
+    ) -> Result<(Vec<EglImage>, DmaBufImportPath)> {
+        if let Some(why) = self.dmabuf_import_gap() {
+            return Err(render_err(why));
+        }
+        let cached = self.import_path(layout.format);
+        let two_plane_ok = layout.format == PixelFormat::Nv12 || self.info.has_r16_norm;
+        let order = import_order(
+            cached,
+            two_plane_ok,
+            self.external_program.is_some(),
+            frame.color_space,
+        );
+        let mut errors = Vec::new();
+        let mut tried = Vec::new();
+        for path in order {
+            if tried.contains(&path) {
+                continue;
+            }
+            tried.push(path);
+            let attempt = match path {
+                DmaBufImportPath::TwoPlaneTexture2D => self.import_two_plane(frame, layout),
+                DmaBufImportPath::ExternalOes => self.import_external(frame, layout),
+            };
+            match attempt {
+                Ok(images) => {
+                    if cached != Some(path) {
+                        log::debug!("dmabuf_egl: {:?} imports via {path:?}", layout.format);
+                    }
+                    match layout.format {
+                        PixelFormat::P010 => self.p010_path = Some(path),
+                        _ => self.nv12_path = Some(path),
+                    }
+                    return Ok((images, path));
+                }
+                Err(e) => errors.push(format!("{path:?}: {e}")),
+            }
+        }
+        if errors.is_empty() {
+            errors.push("no usable import path (need GL_EXT_texture_norm16 or GL_OES_EGL_image_external_essl3)".into());
+        }
+        Err(render_err(format!(
+            "DMA-BUF {:?} {}x{} import failed: {}",
+            layout.format,
+            layout.width,
+            layout.height,
+            errors.join("; ")
+        )))
+    }
+
+    fn import_two_plane(
+        &mut self,
+        frame: &ZeroCopyFrame,
+        layout: &FrameLayout,
+    ) -> Result<Vec<EglImage>> {
+        let (luma, chroma) = match layout.format {
+            PixelFormat::P010 => (DRM_FORMAT_R16, DRM_FORMAT_GR1616),
+            _ => (DRM_FORMAT_R8, DRM_FORMAT_GR88),
+        };
+        let (w, h) = (layout.width, layout.height);
+        let y_image = self.create_image(frame, luma, (w, h), &layout.planes[..1], None)?;
+        let uv_image = match self.create_image(
+            frame,
+            chroma,
+            (w.div_ceil(2), h.div_ceil(2)),
+            &layout.planes[1..],
+            None,
+        ) {
+            Ok(image) => image,
+            Err(e) => {
+                self.destroy_image(y_image);
+                return Err(e);
+            }
+        };
+        let bound = self
+            .attach_image(GL_TEXTURE0, GL_TEXTURE_2D, self.y_tex, y_image)
+            .and_then(|()| self.attach_image(GL_TEXTURE1, GL_TEXTURE_2D, self.uv_tex, uv_image));
+        if let Err(e) = bound {
+            self.destroy_image(y_image);
+            self.destroy_image(uv_image);
+            return Err(e);
+        }
+        Ok(vec![y_image, uv_image])
+    }
+
+    fn import_external(
+        &mut self,
+        frame: &ZeroCopyFrame,
+        layout: &FrameLayout,
+    ) -> Result<Vec<EglImage>> {
+        if self.external_program.is_none() {
+            return Err(render_err("no GL_OES_EGL_image_external_essl3"));
+        }
+        let fourcc = match layout.format {
+            PixelFormat::P010 => DRM_FORMAT_P010,
+            _ => DRM_FORMAT_NV12,
+        };
+        let color_space = match frame.color_space {
+            ColorSpace::Bt601 => EGL_ITU_REC601_EXT,
+            ColorSpace::Bt709 => EGL_ITU_REC709_EXT,
+            ColorSpace::Bt2020 => EGL_ITU_REC2020_EXT,
+            // The driver's Y'CbCr -> R'G'B' knows no IPT-PQ-c2 matrix and
+            // would paint the picture purple and green.
+            ColorSpace::DolbyVisionIpt => {
+                return Err(render_err(
+                    "Dolby Vision IPT-PQ-c2 needs the two-plane import",
+                ))
+            }
+        };
+        let image = self.create_image(
+            frame,
+            fourcc,
+            (layout.width, layout.height),
+            &layout.planes,
+            Some((
+                color_space,
+                match frame.color_range {
+                    ColorRange::Full => EGL_YUV_FULL_RANGE_EXT,
+                    ColorRange::Limited => EGL_YUV_NARROW_RANGE_EXT,
+                },
+            )),
+        )?;
+        if let Err(e) = self.attach_image(GL_TEXTURE0, GL_TEXTURE_EXTERNAL_OES, self.ext_tex, image)
+        {
+            self.destroy_image(image);
+            return Err(e);
+        }
+        Ok(vec![image])
+    }
+
+    /// `eglCreateImageKHR(EGL_LINUX_DMA_BUF_EXT)` over `planes` of the
+    /// frame's buffer. EGL takes its own reference to the dma-buf.
+    fn create_image(
+        &mut self,
+        frame: &ZeroCopyFrame,
+        fourcc: u32,
+        (width, height): (u32, u32),
+        planes: &[DmaBufPlane],
+        yuv_hints: Option<(EglInt, EglInt)>,
+    ) -> Result<EglImage> {
+        const PLANE_ATTRS: [[EglInt; 5]; 2] = [
+            [
+                EGL_DMA_BUF_PLANE0_FD_EXT,
+                EGL_DMA_BUF_PLANE0_OFFSET_EXT,
+                EGL_DMA_BUF_PLANE0_PITCH_EXT,
+                EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
+                EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
+            ],
+            [
+                EGL_DMA_BUF_PLANE1_FD_EXT,
+                EGL_DMA_BUF_PLANE1_OFFSET_EXT,
+                EGL_DMA_BUF_PLANE1_PITCH_EXT,
+                EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT,
+                EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT,
+            ],
+        ];
+        let egl = self.egl.ok_or_else(|| render_err("no EGL"))?;
+        let create = egl
+            .create_image_khr
+            .ok_or_else(|| render_err("no eglCreateImageKHR"))?;
+        let modifier = frame.dmabuf.modifier;
+        let explicit_modifier = modifier != DRM_FORMAT_MOD_INVALID;
+        if explicit_modifier && modifier != DRM_FORMAT_MOD_LINEAR && !self.info.has_dmabuf_modifiers
+        {
+            return Err(render_err(format!(
+                "modifier {modifier:#x} needs EGL_EXT_image_dma_buf_import_modifiers"
+            )));
+        }
+        #[cfg(target_os = "linux")]
+        let fd = frame.dmabuf.fd.as_raw_fd();
+        // Unreachable off Linux: `import` stops at `dmabuf_import_gap`.
+        #[cfg(not(target_os = "linux"))]
+        let fd: EglInt = -1;
+        let mut attribs = vec![
+            EGL_WIDTH,
+            width as EglInt,
+            EGL_HEIGHT,
+            height as EglInt,
+            EGL_LINUX_DRM_FOURCC_EXT,
+            fourcc as EglInt,
+        ];
+        for (plane, names) in planes.iter().zip(PLANE_ATTRS) {
+            attribs.extend([
+                names[0],
+                fd,
+                names[1],
+                plane.offset as EglInt,
+                names[2],
+                plane.pitch as EglInt,
+            ]);
+            if explicit_modifier && self.info.has_dmabuf_modifiers {
+                attribs.extend([
+                    names[3],
+                    (modifier & 0xffff_ffff) as u32 as EglInt,
+                    names[4],
+                    (modifier >> 32) as u32 as EglInt,
+                ]);
+            }
+        }
+        if let Some((color_space, range)) = yuv_hints {
+            attribs.extend([
+                EGL_YUV_COLOR_SPACE_HINT_EXT,
+                color_space,
+                EGL_SAMPLE_RANGE_HINT_EXT,
+                range,
+            ]);
+        }
+        attribs.push(EGL_NONE);
+        let image = unsafe {
+            create(
+                self.display,
+                EGL_NO_CONTEXT,
+                EGL_LINUX_DMA_BUF_EXT,
+                std::ptr::null_mut(),
+                attribs.as_ptr(),
+            )
+        };
+        if image.is_null() {
+            let what = format!(
+                "eglCreateImageKHR({}, {width}x{height})",
+                String::from_utf8_lossy(&fourcc.to_le_bytes()).trim_end()
+            );
+            return Err(egl.error(&what));
+        }
+        let code = unsafe { (egl.get_error)() };
+        if code != EGL_SUCCESS {
+            log::debug!("dmabuf_egl: stale EGL error {}", egl_error_name(code));
+        }
+        self.live_images += 1;
+        Ok(image)
+    }
+
+    fn destroy_image(&mut self, image: EglImage) {
+        if let Some(destroy) = self.egl.and_then(|egl| egl.destroy_image_khr) {
+            unsafe { destroy(self.display, image) };
+            self.live_images = self.live_images.saturating_sub(1);
+        }
+    }
+
+    /// Binds `image` as the storage of `texture` on `unit`.
+    fn attach_image(
+        &self,
+        unit: GLenum,
+        target: GLenum,
+        texture: GLuint,
+        image: EglImage,
+    ) -> Result<()> {
+        let gl = self.gl;
+        let target_image = gl
+            .egl_image_target_texture_2d_oes
+            .ok_or_else(|| render_err("no glEGLImageTargetTexture2DOES"))?;
+        unsafe {
+            (gl.active_texture)(unit);
+            (gl.bind_texture)(target, texture);
+            target_image(target, image);
+        }
+        gl.check("glEGLImageTargetTexture2DOES")
+    }
+}
+
+impl Drop for EglDmaBufRenderer {
+    fn drop(&mut self) {
+        // Owned: make our context current. Attached: the caller's context
+        // must be current (see `new_in_current_gl_context`); without any
+        // current context the objects are left to the context's teardown.
+        let Ok(_current) = self.bind_owned() else {
+            return;
+        };
+        let gl = self.gl;
+        unsafe {
+            for program in [
+                Some(&self.program),
+                self.external_program.as_ref(),
+                self.analysis_program.as_ref(),
+                self.analysis_external.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if program.id != 0 {
+                    (gl.delete_program)(program.id);
+                }
+            }
+            if self.vao != 0 {
+                (gl.delete_vertex_arrays)(1, &self.vao);
+            }
+            let textures: Vec<GLuint> = [
+                self.y_tex,
+                self.uv_tex,
+                self.ext_tex,
+                self.target.texture,
+                self.cpu_y.id,
+                self.cpu_uv.id,
+                self.luma.texture,
+            ]
+            .into_iter()
+            .filter(|&t| t != 0)
+            .collect();
+            if !textures.is_empty() {
+                (gl.delete_textures)(textures.len() as GLsizei, textures.as_ptr());
+            }
+            for fbo in [self.target.fbo, self.luma.fbo] {
+                if fbo != 0 {
+                    (gl.delete_framebuffers)(1, &fbo);
+                }
+            }
+            for slot in self.readback.slots.drain(..) {
+                if !slot.fence.is_null() {
+                    (gl.delete_sync)(slot.fence);
+                }
+                (gl.delete_buffers)(1, &slot.pbo);
+            }
+        }
+        if let Some(timer) = self.gpu_timer.as_mut() {
+            timer.delete_queries();
+        }
+        gl.drain_errors();
+        // `_current` restores the previous binding, then `owned` (if any)
+        // destroys the context and releases the display.
+    }
+}
+
+/// True for software / paravirtualised GL implementations too slow for the
+/// heavy passes (macOS CI runs on these).
+fn is_software_gl(gl_renderer: &str) -> bool {
+    ["Apple Software Renderer", "Apple Paravirtual"]
+        .iter()
+        .any(|name| gl_renderer.contains(name))
+}
+
+/// `settings` without the heavy shader passes: bilinear scaling, no
+/// debanding or sharpening, no dynamic peak analysis or contrast recovery.
+fn reduced_settings(settings: VideoRenderSettings) -> VideoRenderSettings {
+    VideoRenderSettings {
+        high_quality_scaling: false,
+        deband: 0.0,
+        sharpness: 0.0,
+        dynamic_peak: false,
+        contrast_recovery: 0.0,
+        ..settings
+    }
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+
+    #[test]
+    fn software_gl_turns_heavy_passes_off() {
+        assert!(is_software_gl("Apple Software Renderer"));
+        assert!(is_software_gl("Apple Paravirtual device"));
+        assert!(!is_software_gl("AMD Radeon Graphics (radeonsi, gfx1103)"));
+        assert!(!is_software_gl("llvmpipe (LLVM 19.1.7, 256 bits)"));
+        let heavy = VideoRenderSettings {
+            high_quality_scaling: true,
+            deband: 0.5,
+            sharpness: 0.5,
+            dynamic_peak: true,
+            contrast_recovery: 0.3,
+            brightness: 0.1,
+            ..VideoRenderSettings::default()
+        };
+        let light = reduced_settings(heavy);
+        assert!(!light.high_quality_scaling && !light.dynamic_peak);
+        assert_eq!(
+            (light.deband, light.sharpness, light.contrast_recovery),
+            (0.0, 0.0, 0.0)
+        );
+        assert_eq!(light.brightness, 0.1, "picture controls stay");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::hwdec::{probe_vaapi_dmabuf_with, DRM_FORMAT_NV12, DRM_FORMAT_P010};
+    use crate::render::uv_transform;
+    use crate::{DmaBufExport, TransferFunction};
+    use std::os::fd::RawFd;
+
+    fn skip(why: &str) {
+        eprintln!("skipping: {why}");
+    }
+
+    // -- pure geometry ------------------------------------------------------
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    #[test]
+    fn sar_and_rotation_shape_the_geometry() {
+        // 720x576 anamorphic 16:9 (SAR 64:45) fills a 16:9 target.
+        let g = dmabuf_geometry_oriented(
+            (720, 576),
+            (720, 576),
+            (64, 45),
+            0,
+            (1920, 1080),
+            FitMode::Fit,
+        );
+        assert!(
+            g.transform
+                .iter()
+                .zip([1.0, 1.0, 0.0, 0.0])
+                .all(|(a, b)| close(*a, b)),
+            "{g:?}"
+        );
+        assert_eq!(g.rotation, 0);
+        // A 1920x1088 surface holding 1920x1080, rotated 90: portrait target
+        // is filled, crop and texel bounds still describe the coded surface.
+        for (deg, quarter) in [(90u16, 1u32), (270, 3)] {
+            let g = dmabuf_geometry_oriented(
+                (1920, 1088),
+                (1920, 1080),
+                (1, 1),
+                deg,
+                (1080, 1920),
+                FitMode::Fit,
+            );
+            assert!(
+                g.transform
+                    .iter()
+                    .zip([1.0, 1.0, 0.0, 0.0])
+                    .all(|(a, b)| close(*a, b)),
+                "{deg}: {g:?}"
+            );
+            assert_eq!(g.rotation, quarter);
+            assert!(close(g.crop[1], 1080.0 / 1088.0));
+            // In a landscape target the rotated picture is pillarboxed.
+            let g = dmabuf_geometry_oriented(
+                (1920, 1088),
+                (1920, 1080),
+                (1, 1),
+                deg,
+                (1920, 1080),
+                FitMode::Fit,
+            );
+            assert!(g.transform[0] > 1.0 && close(g.transform[1], 1.0), "{g:?}");
+        }
+        let g = dmabuf_geometry_oriented(
+            (1920, 1080),
+            (1920, 1080),
+            (1, 1),
+            180,
+            (1920, 1080),
+            FitMode::Fit,
+        );
+        assert_eq!(g.rotation, 2);
+        // The plain call is the unrotated, square-pixel case.
+        assert_eq!(
+            dmabuf_geometry((1920, 1088), (1920, 1080), (1000, 1000), FitMode::Fit),
+            dmabuf_geometry_oriented(
+                (1920, 1088),
+                (1920, 1080),
+                (1, 1),
+                0,
+                (1000, 1000),
+                FitMode::Fit
+            )
+        );
+    }
+
+    #[test]
+    fn crop_hides_vaapi_padding_rows() {
+        // VA-API pads 1080 to 1088: only the top 1080 rows are picture.
+        let g = dmabuf_geometry((1920, 1088), (1920, 1080), (1920, 1080), FitMode::Fit);
+        assert_eq!(g.transform, [1.0, 1.0, 0.0, 0.0], "1080p into 1080p is 1:1");
+        assert!(close(g.crop[0], 1.0));
+        assert!(close(g.crop[1], 1080.0 / 1088.0));
+        // Sampling stops at the centre of the last visible row / column...
+        assert!(close(g.luma_bounds[3], 1079.5 / 1088.0));
+        assert!(close(g.luma_bounds[2], 1919.5 / 1920.0));
+        assert!(close(g.chroma_bounds[3], 539.5 / 544.0));
+        assert!(close(g.chroma_bounds[2], 959.5 / 960.0));
+        // ...which lies inside the visible share of the texture.
+        assert!(g.luma_bounds[3] < g.crop[1]);
+        assert!(g.chroma_bounds[3] < g.crop[1]);
+        // The first texel centres bound the other side.
+        assert!(close(g.luma_bounds[0], 0.5 / 1920.0));
+        assert!(close(g.chroma_bounds[1], 0.5 / 544.0));
+    }
+
+    #[test]
+    fn zero_or_oversized_display_means_whole_surface() {
+        for display in [(0, 0), (4000, 4000)] {
+            let g = dmabuf_geometry((1280, 720), display, (1280, 720), FitMode::Fill);
+            assert_eq!(g.crop, [1.0, 1.0]);
+            assert_eq!(g.transform, [1.0, 1.0, 0.0, 0.0]);
+        }
+    }
+
+    #[test]
+    fn fit_fill_stretch_use_the_display_aspect() {
+        // Aspect comes from the cropped 1920x1080 picture, not the coded 1088.
+        let fit = dmabuf_geometry((1920, 1088), (1920, 1080), (1000, 1000), FitMode::Fit);
+        assert_eq!(
+            fit.transform,
+            uv_transform(1920, 1080, 1000, 1000, FitMode::Fit)
+        );
+        assert!(close(fit.transform[0], 1.0));
+        assert!(close(fit.transform[1], 16.0 / 9.0));
+        let fill = dmabuf_geometry((1920, 1088), (1920, 1080), (1000, 1000), FitMode::Fill);
+        assert!(close(fill.transform[0], 9.0 / 16.0));
+        assert!(close(fill.transform[1], 1.0));
+        let stretch = dmabuf_geometry((1920, 1088), (1920, 1080), (1000, 1000), FitMode::Stretch);
+        assert_eq!(stretch.transform, [1.0, 1.0, 0.0, 0.0]);
+        // The crop is independent of the fit.
+        for g in [fit, fill, stretch] {
+            assert!(close(g.crop[1], 1080.0 / 1088.0));
+        }
+    }
+
+    #[test]
+    fn odd_sizes_round_chroma_up() {
+        let g = dmabuf_geometry((1281, 721), (1279, 719), (640, 360), FitMode::Stretch);
+        // Chroma planes are ceil(w/2) x ceil(h/2): 641 x 361, visible 640 x 360.
+        assert!(close(g.chroma_bounds[2], 639.5 / 641.0));
+        assert!(close(g.chroma_bounds[3], 359.5 / 361.0));
+        assert!(close(g.luma_bounds[2], 1278.5 / 1281.0));
+    }
+
+    #[test]
+    fn shader_headers_match_context_flavour() {
+        assert!(shader_header(true, false).starts_with("#version 300 es\n"));
+        let ext = shader_header(true, true);
+        assert!(ext.contains("GL_OES_EGL_image_external_essl3"));
+        assert!(ext.contains("#define VEYLO_EXTERNAL"));
+        assert!(shader_header(false, false).starts_with("#version 330 core\n"));
+    }
+
+    // -- live EGL / GPU -----------------------------------------------------
+
+    #[test]
+    fn probe_reports_egl_and_gl() {
+        let probe = match probe_egl_dmabuf() {
+            Ok(p) => p,
+            Err(e) => return skip(&format!("no headless EGL: {e}")),
+        };
+        eprintln!("{probe:#?}");
+        assert!(!probe.egl_vendor.is_empty());
+        assert!(probe.egl_version.starts_with('1'), "{}", probe.egl_version);
+        assert!(!probe.gl_renderer.is_empty());
+        assert!(
+            probe.gl_version.starts_with("OpenGL ES 3"),
+            "{}",
+            probe.gl_version
+        );
+        // Probing twice works: the first probe tore everything down cleanly.
+        let again = probe_egl_dmabuf().expect("second probe");
+        assert_eq!(again, probe);
+    }
+
+    /// A CPU mapping of a dma-buf, bracketed by `DMA_BUF_IOCTL_SYNC`.
+    struct Mapping {
+        fd: RawFd,
+        ptr: *mut u8,
+        len: usize,
+    }
+
+    /// `_IOW('b', 0, struct dma_buf_sync)`.
+    const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200;
+    const DMA_BUF_SYNC_WRITE: u64 = 2;
+    const DMA_BUF_SYNC_END: u64 = 4;
+
+    fn dma_buf_sync(fd: RawFd, flags: u64) {
+        let arg = flags;
+        unsafe { libc::ioctl(fd, DMA_BUF_IOCTL_SYNC as _, &arg) };
+    }
+
+    impl Mapping {
+        fn new(export: &DmaBufExport) -> Option<Self> {
+            let fd = export.fd.as_raw_fd();
+            unsafe {
+                let len = libc::lseek(fd, 0, libc::SEEK_END);
+                libc::lseek(fd, 0, libc::SEEK_SET);
+                if len <= 0 {
+                    return None;
+                }
+                let ptr = libc::mmap(
+                    std::ptr::null_mut(),
+                    len as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd,
+                    0,
+                );
+                if ptr == libc::MAP_FAILED {
+                    return None;
+                }
+                dma_buf_sync(fd, DMA_BUF_SYNC_WRITE);
+                Some(Self {
+                    fd,
+                    ptr: ptr.cast(),
+                    len: len as usize,
+                })
+            }
+        }
+
+        fn bytes(&mut self) -> &mut [u8] {
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+        }
+    }
+
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            dma_buf_sync(self.fd, DMA_BUF_SYNC_WRITE | DMA_BUF_SYNC_END);
+            unsafe { libc::munmap(self.ptr.cast(), self.len) };
+        }
+    }
+
+    /// Paints a coded surface through `sample(x, y) -> [Y, Cb, Cr]` codes
+    /// (chroma taken at even x/y), `bytes` per sample, P010 codes shifted
+    /// into the top 10 bits. Returns false if the planes do not fit the map.
+    fn paint(
+        map: &mut Mapping,
+        export: &DmaBufExport,
+        bytes: usize,
+        sample: impl Fn(u32, u32) -> [u16; 3],
+    ) -> bool {
+        let (w, h) = (export.width as usize, export.height as usize);
+        let (y_plane, uv_plane) = (export.planes[0], export.planes[1]);
+        let y_end = y_plane.offset as usize + y_plane.pitch as usize * h;
+        let uv_end = uv_plane.offset as usize + uv_plane.pitch as usize * h.div_ceil(2);
+        if y_end > map.len || uv_end > map.len {
+            return false;
+        }
+        let shift = if bytes == 2 { 6 } else { 0 };
+        let put = |buf: &mut [u8], at: usize, v: u16| {
+            if bytes == 2 {
+                buf[at..at + 2].copy_from_slice(&(v << shift).to_le_bytes());
+            } else {
+                buf[at] = v as u8;
+            }
+        };
+        let buf = map.bytes();
+        for y in 0..h {
+            for x in 0..w {
+                let at = y_plane.offset as usize + y * y_plane.pitch as usize + x * bytes;
+                put(buf, at, sample(x as u32, y as u32)[0]);
+            }
+        }
+        for cy in 0..h.div_ceil(2) {
+            for cx in 0..w.div_ceil(2) {
+                let [_, cb, cr] = sample(cx as u32 * 2, cy as u32 * 2);
+                let at = uv_plane.offset as usize + cy * uv_plane.pitch as usize + cx * 2 * bytes;
+                put(buf, at, cb);
+                put(buf, at + bytes, cr);
+            }
+        }
+        true
+    }
+
+    fn px(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * width + x) * 4) as usize;
+        pixels[i..i + 4].try_into().unwrap()
+    }
+
+    #[track_caller]
+    fn assert_px(pixels: &[u8], width: u32, x: u32, y: u32, want: [u8; 3], tol: u8, what: &str) {
+        let got = px(pixels, width, x, y);
+        assert_eq!(got[3], 255, "{what}: alpha at ({x}, {y})");
+        for c in 0..3 {
+            assert!(
+                got[c].abs_diff(want[c]) <= tol,
+                "{what}: pixel ({x}, {y}) = {got:?}, want {want:?} +- {tol}"
+            );
+        }
+    }
+
+    /// BT.709 limited-range codes of the quadrant test picture: red, blue,
+    /// white, black; rows past the display height are (0, 0, 0), which
+    /// converts to bright green if it ever leaks into the picture.
+    const RED: [u16; 3] = [63, 102, 240];
+    const BLUE: [u16; 3] = [32, 240, 118];
+    const WHITE: [u16; 3] = [235, 128, 128];
+    const BLACK: [u16; 3] = [16, 128, 128];
+    const PADDING: [u16; 3] = [0, 0, 0];
+
+    fn quadrants(display: (u32, u32)) -> impl Fn(u32, u32) -> [u16; 3] {
+        move |x, y| {
+            if y >= display.1 || x >= display.0 {
+                return PADDING;
+            }
+            match (y >= display.1 / 2, x >= display.0 / 2) {
+                (false, false) => RED,
+                (false, true) => BLUE,
+                (true, false) => WHITE,
+                (true, true) => BLACK,
+            }
+        }
+    }
+
+    fn zero_copy_frame(
+        export: DmaBufExport,
+        display: (u32, u32),
+        format: PixelFormat,
+        color_space: ColorSpace,
+        transfer: TransferFunction,
+    ) -> ZeroCopyFrame {
+        ZeroCopyFrame {
+            dmabuf: export,
+            display_width: display.0,
+            display_height: display.1,
+            pts_secs: 0.0,
+            format,
+            color_space,
+            transfer,
+            surface_lease: None,
+            color_range: crate::ColorRange::Limited,
+            hdr_metadata: crate::HdrMetadata::default(),
+            sar: (1, 1),
+            rotation_deg: 0,
+        }
+    }
+
+    fn headless() -> Option<EglDmaBufRenderer> {
+        match EglDmaBufRenderer::new_headless() {
+            // These tests predate CPU-only renderers: they keep skipping
+            // where a renderer used to need DMA-BUF import.
+            Ok(r) if !r.supports_dmabuf_import() => {
+                skip("headless EGL renderer without DMA-BUF import");
+                None
+            }
+            Ok(r) => {
+                eprintln!("renderer: {r:?}");
+                Some(r)
+            }
+            Err(e) => {
+                skip(&format!("no headless EGL renderer: {e}"));
+                None
+            }
+        }
+    }
+
+    /// End-to-end zero copy: a real VA-API NV12 surface, exported as a
+    /// DMA-BUF, imported into EGL and drawn by the GPU.
+    #[test]
+    fn nv12_vaapi_dmabuf_renders_zero_copy() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let display = (1920, 1080);
+        let export = match probe_vaapi_dmabuf_with(PixelFormat::Nv12, display.0, display.1) {
+            Ok(e) => e,
+            Err(e) => return skip(&format!("no VA-API DMA-BUF export: {e}")),
+        };
+        assert_eq!(export.fourcc, DRM_FORMAT_NV12);
+        eprintln!(
+            "NV12 surface {}x{} modifier {:#x} planes {:?}",
+            export.width, export.height, export.modifier, export.planes
+        );
+        let painted = Mapping::new(&export)
+            .map(|mut map| paint(&mut map, &export, 1, quadrants(display)))
+            .unwrap_or(false);
+        if !painted {
+            eprintln!("dma-buf is not CPU-mappable here: checking the draw only");
+        }
+        let frame = zero_copy_frame(
+            export,
+            display,
+            PixelFormat::Nv12,
+            ColorSpace::Bt709,
+            TransferFunction::Sdr,
+        );
+
+        // Native size, Stretch: every quadrant lands where it belongs.
+        let (w, h) = display;
+        let pixels = renderer
+            .render_dmabuf_to_fbo(&frame, w, h, FitMode::Stretch)
+            .expect("NV12 zero-copy render");
+        assert_eq!(pixels.len(), (w * h * 4) as usize);
+        assert_eq!(renderer.live_egl_images(), 0, "EGL images destroyed");
+        let path = renderer.import_path(PixelFormat::Nv12);
+        eprintln!("NV12 import path: {path:?}");
+        assert!(path.is_some());
+        assert!(pixels.chunks_exact(4).all(|p| p[3] == 255));
+        if !painted {
+            return;
+        }
+        assert_px(&pixels, w, w / 4, h / 4, [255, 0, 0], 4, "red (top-left)");
+        assert_px(
+            &pixels,
+            w,
+            w * 3 / 4,
+            h / 4,
+            [0, 0, 255],
+            4,
+            "blue (top-right)",
+        );
+        assert_px(
+            &pixels,
+            w,
+            w / 4,
+            h * 3 / 4,
+            [255, 255, 255],
+            4,
+            "white (bottom-left)",
+        );
+        assert_px(
+            &pixels,
+            w,
+            w * 3 / 4,
+            h * 3 / 4,
+            [0, 0, 0],
+            4,
+            "black (bottom-right)",
+        );
+        // The last picture row is the picture, not the padding.
+        assert_px(&pixels, w, 10, h - 1, [255, 255, 255], 4, "bottom row");
+
+        // Upscaled vertically, the bottom output rows sample past the last
+        // visible texel centre: the clamp keeps the green padding out.
+        let (uw, uh) = (960, 1440);
+        let pixels = renderer
+            .render_dmabuf_to_fbo(&frame, uw, uh, FitMode::Stretch)
+            .expect("upscaled render");
+        for y in [uh - 1, uh - 2] {
+            assert_px(
+                &pixels,
+                uw,
+                10,
+                y,
+                [255, 255, 255],
+                4,
+                "no padding bleed (white)",
+            );
+            assert_px(
+                &pixels,
+                uw,
+                uw - 10,
+                y,
+                [0, 0, 0],
+                4,
+                "no padding bleed (black)",
+            );
+        }
+
+        // Fit into a square: black bars above and below the 16:9 picture.
+        let pixels = renderer
+            .render_dmabuf_to_fbo(&frame, 1000, 1000, FitMode::Fit)
+            .expect("fit render");
+        let bar = (1000.0 - 1000.0 * 9.0 / 16.0) / 2.0;
+        assert_px(&pixels, 1000, 500, 5, [0, 0, 0], 1, "top bar");
+        assert_px(
+            &pixels,
+            1000,
+            250,
+            bar as u32 + 60,
+            [255, 0, 0],
+            4,
+            "fit red",
+        );
+        assert_px(
+            &pixels,
+            1000,
+            250,
+            1000 - bar as u32 - 60,
+            [255, 255, 255],
+            4,
+            "fit white",
+        );
+        assert_px(&pixels, 1000, 500, 995, [0, 0, 0], 1, "bottom bar");
+
+        // Fill into a square: no bars, the sides are cropped.
+        let pixels = renderer
+            .render_dmabuf_to_fbo(&frame, 1000, 1000, FitMode::Fill)
+            .expect("fill render");
+        assert_px(&pixels, 1000, 100, 5, [255, 0, 0], 4, "fill red at the top");
+        assert_px(
+            &pixels,
+            1000,
+            900,
+            5,
+            [0, 0, 255],
+            4,
+            "fill blue at the top",
+        );
+        assert_px(
+            &pixels,
+            1000,
+            100,
+            995,
+            [255, 255, 255],
+            4,
+            "fill white at the bottom",
+        );
+        assert_eq!(renderer.live_egl_images(), 0);
+    }
+
+    /// The window path: draw into whatever framebuffer is bound, GL
+    /// orientation (row 0 of the framebuffer is the bottom of the picture).
+    #[test]
+    fn nv12_renders_into_the_bound_framebuffer() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let display = (1280, 720);
+        let export = match probe_vaapi_dmabuf_with(PixelFormat::Nv12, display.0, display.1) {
+            Ok(e) => e,
+            Err(e) => return skip(&format!("no VA-API DMA-BUF export: {e}")),
+        };
+        let painted = Mapping::new(&export)
+            .map(|mut map| paint(&mut map, &export, 1, quadrants(display)))
+            .unwrap_or(false);
+        let frame = zero_copy_frame(
+            export,
+            display,
+            PixelFormat::Nv12,
+            ColorSpace::Bt709,
+            TransferFunction::Sdr,
+        );
+        let (w, h) = (640, 360);
+        {
+            let _current = renderer.bind_owned().unwrap();
+            renderer.ensure_target(w, h).unwrap();
+            unsafe { (renderer.gl.bind_framebuffer)(GL_FRAMEBUFFER, renderer.target.fbo) };
+        }
+        for _ in 0..8 {
+            renderer
+                .render_dmabuf_to_current_fb(&frame, w, h, FitMode::Fit)
+                .expect("draw into bound framebuffer");
+        }
+        assert_eq!(renderer.live_egl_images(), 0);
+        let pixels = {
+            let _current = renderer.bind_owned().unwrap();
+            renderer.read_target(w, h).unwrap()
+        };
+        if painted {
+            // glReadPixels row 0 = window bottom = picture bottom.
+            assert_px(
+                &pixels,
+                w,
+                w / 4,
+                h / 4,
+                [255, 255, 255],
+                4,
+                "bottom-left white",
+            );
+            assert_px(&pixels, w, w / 4, h * 3 / 4, [255, 0, 0], 4, "top-left red");
+        }
+    }
+
+    #[test]
+    fn p010_vaapi_dmabuf_renders_sdr_and_hdr() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let display = (1920, 1080);
+        let export = match probe_vaapi_dmabuf_with(PixelFormat::P010, display.0, display.1) {
+            Ok(e) => e,
+            Err(e) => return skip(&format!("no VA-API P010 DMA-BUF export: {e}")),
+        };
+        assert_eq!(export.fourcc, DRM_FORMAT_P010);
+        eprintln!(
+            "P010 surface {}x{} modifier {:#x} planes {:?}",
+            export.width, export.height, export.modifier, export.planes
+        );
+        // 10-bit codes: left half bright, right half black, padding zeros.
+        // PQ 1000 nits: Y = 64 + 876 * PQ(0.1) = 723.
+        let left = [723, 512, 512];
+        let right = [64, 512, 512];
+        let painted = Mapping::new(&export)
+            .map(|mut map| {
+                paint(&mut map, &export, 2, |x, y| {
+                    if y >= display.1 {
+                        PADDING
+                    } else if x < display.0 / 2 {
+                        left
+                    } else {
+                        right
+                    }
+                })
+            })
+            .unwrap_or(false);
+        let info = renderer.info().clone();
+        let can_import = info.has_r16_norm || renderer.external_program.is_some();
+        let mut frame = zero_copy_frame(
+            export,
+            display,
+            PixelFormat::P010,
+            ColorSpace::Bt2020,
+            TransferFunction::Pq,
+        );
+        let (w, h) = (960, 540);
+        let pixels = match renderer.render_dmabuf_to_fbo(&frame, w, h, FitMode::Stretch) {
+            Ok(p) => p,
+            Err(e) if !can_import => return skip(&format!("P010 not importable here: {e}")),
+            Err(e) => panic!("P010 zero-copy render: {e}"),
+        };
+        assert_eq!(renderer.live_egl_images(), 0);
+        eprintln!(
+            "P010 import path: {:?}",
+            renderer.import_path(PixelFormat::P010)
+        );
+        if !painted {
+            return;
+        }
+        // HDR10: 1000-nit grey tone-maps to a bright neutral grey; black stays black.
+        let hdr = px(&pixels, w, w / 4, h / 2);
+        eprintln!("PQ 1000-nit grey -> {hdr:?}");
+        assert!(hdr[0] > 200, "bright: {hdr:?}");
+        assert!(
+            hdr[0].abs_diff(hdr[1]) <= 3 && hdr[1].abs_diff(hdr[2]) <= 3,
+            "neutral: {hdr:?}"
+        );
+        assert_px(&pixels, w, w * 3 / 4, h / 2, [0, 0, 0], 2, "PQ black");
+        // Bottom row: cropped, no green padding.
+        let bottom = px(&pixels, w, w / 4, h - 1);
+        assert!(
+            bottom[1].abs_diff(bottom[0]) <= 3,
+            "no green bar: {bottom:?}"
+        );
+
+        // The same codes as SDR BT.2020 stay neutral; SDR grey is darker
+        // than the tone-mapped 1000-nit HDR grey.
+        frame.transfer = TransferFunction::Sdr;
+        let sdr = renderer
+            .render_dmabuf_to_fbo(&frame, w, h, FitMode::Stretch)
+            .expect("P010 SDR render");
+        let grey = px(&sdr, w, w / 4, h / 2);
+        let expect = ((723.0 - 64.0) / 876.0 * 255.0_f64).round() as u8;
+        assert_px(&sdr, w, w / 4, h / 2, [expect; 3], 3, "SDR P010 grey");
+        assert!(grey[0] < hdr[0], "SDR {grey:?} vs HDR {hdr:?}");
+    }
+
+    /// The `samplerExternalOES` fallback (driver-side Y'CbCr conversion)
+    /// draws the same picture as the two-plane path, cropped the same way.
+    #[test]
+    fn external_oes_fallback_matches_two_plane() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        if renderer.external_program.is_none() {
+            return skip("no GL_OES_EGL_image_external_essl3");
+        }
+        for (format, bytes) in [(PixelFormat::Nv12, 1), (PixelFormat::P010, 2)] {
+            let display = (1920, 1080);
+            let export = match probe_vaapi_dmabuf_with(format, display.0, display.1) {
+                Ok(e) => e,
+                Err(e) => return skip(&format!("no VA-API {format:?} export: {e}")),
+            };
+            // 8-bit quadrant codes, scaled to 10 bits for P010.
+            let scale = if bytes == 2 { 4 } else { 1 };
+            let painted = Mapping::new(&export)
+                .map(|mut map| {
+                    let q = quadrants(display);
+                    paint(&mut map, &export, bytes, |x, y| q(x, y).map(|c| c * scale))
+                })
+                .unwrap_or(false);
+            if !painted {
+                return skip("dma-buf is not CPU-mappable");
+            }
+            let frame = zero_copy_frame(
+                export,
+                display,
+                format,
+                ColorSpace::Bt709,
+                TransferFunction::Sdr,
+            );
+            let (w, h) = (960, 1440);
+            let two_plane = renderer
+                .render_dmabuf_to_fbo(&frame, w, h, FitMode::Stretch)
+                .expect("two-plane render");
+            // Force the external path for this format.
+            match format {
+                PixelFormat::P010 => renderer.p010_path = Some(DmaBufImportPath::ExternalOes),
+                _ => renderer.nv12_path = Some(DmaBufImportPath::ExternalOes),
+            }
+            let external = match renderer.render_dmabuf_to_fbo(&frame, w, h, FitMode::Stretch) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("{format:?} external import failed, two-plane only: {e}");
+                    continue;
+                }
+            };
+            assert_eq!(
+                renderer.import_path(format),
+                Some(DmaBufImportPath::ExternalOes)
+            );
+            assert_eq!(renderer.live_egl_images(), 0);
+            let what = format!("{format:?} external");
+            assert_px(&external, w, w / 4, h / 4, [255, 0, 0], 6, &what);
+            assert_px(&external, w, w * 3 / 4, h / 4, [0, 0, 255], 6, &what);
+            assert_px(&external, w, w / 4, h * 3 / 4, [255, 255, 255], 6, &what);
+            assert_px(&external, w, w * 3 / 4, h * 3 / 4, [0, 0, 0], 6, &what);
+            // Cropped: the upscaled bottom row shows no padding.
+            assert_px(&external, w, 10, h - 1, [255, 255, 255], 6, &what);
+            assert_px(&external, w, w - 10, h - 1, [0, 0, 0], 6, &what);
+            let worst = two_plane
+                .iter()
+                .zip(&external)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            eprintln!("{format:?}: two-plane vs external max channel difference {worst}");
+        }
+    }
+
+    #[test]
+    fn renderer_rejects_foreign_formats_and_empty_targets() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let export = match probe_vaapi_dmabuf_with(PixelFormat::Nv12, 64, 64) {
+            Ok(e) => e,
+            Err(e) => return skip(&format!("no VA-API DMA-BUF export: {e}")),
+        };
+        let mut frame = zero_copy_frame(
+            export,
+            (64, 64),
+            PixelFormat::Nv12,
+            ColorSpace::Bt709,
+            TransferFunction::Sdr,
+        );
+        assert!(renderer
+            .render_dmabuf_to_fbo(&frame, 0, 10, FitMode::Fit)
+            .is_err());
+        frame.dmabuf.fourcc = u32::from_le_bytes(*b"YUYV");
+        let err = renderer
+            .render_dmabuf_to_fbo(&frame, 64, 64, FitMode::Fit)
+            .unwrap_err();
+        assert!(err.to_string().contains("not NV12 or P010"), "{err}");
+        assert_eq!(renderer.live_egl_images(), 0);
+        // A failed call leaves the renderer usable.
+        frame.dmabuf.fourcc = DRM_FORMAT_NV12;
+        renderer
+            .render_dmabuf_to_fbo(&frame, 64, 64, FitMode::Fit)
+            .expect("render after a rejected frame");
+    }
+
+    #[test]
+    fn attaches_to_a_context_made_current_elsewhere() {
+        let egl = match egl_api() {
+            Ok(egl) => egl,
+            Err(e) => return skip(&e.to_string()),
+        };
+        let owned = match OwnedContext::new_headless(egl) {
+            Ok(o) => o,
+            Err(e) => return skip(&e.to_string()),
+        };
+        let _current = CurrentGuard::bind(egl, owned.display.raw, owned.context).unwrap();
+        let renderer =
+            unsafe { EglDmaBufRenderer::new_in_current_gl_context(std::ptr::null_mut()) }
+                .expect("attach to current context");
+        assert!(!renderer.owns_context());
+        assert_eq!(renderer.info().egl_platform, "current");
+        assert!(renderer.info().gl_version.starts_with("OpenGL ES"));
+        drop(renderer);
+        // The caller's context is untouched and still current.
+        assert_eq!(unsafe { (egl.get_current_context)() }, owned.context);
+    }
+
+    // -- CPU frames -----------------------------------------------------------
+
+    #[test]
+    fn plane_upload_uses_row_length_or_repacks() {
+        let data: Vec<u8> = (0..64).collect();
+        // Tight rows: no row length, borrowed.
+        let tight = plane_upload(&data, 8, (4, 2), NV12_CHROMA, "tight").unwrap();
+        assert_eq!(tight.row_length, 0);
+        assert!(matches!(tight.data, Cow::Borrowed(_)));
+        assert_eq!(tight.data.len(), 16);
+        // Whole-texel padding: uploaded in place through GL_UNPACK_ROW_LENGTH.
+        let padded = plane_upload(&data, 12, (4, 3), NV12_CHROMA, "padded").unwrap();
+        assert_eq!(padded.row_length, 6, "12-byte stride / 2 bytes per texel");
+        assert!(matches!(padded.data, Cow::Borrowed(_)));
+        assert_eq!(padded.data.len(), 12 * 2 + 8, "last row needs no padding");
+        // A stride that is not a whole number of texels is repacked tightly.
+        let odd = plane_upload(&data, 9, (4, 3), NV12_CHROMA, "odd").unwrap();
+        assert_eq!(odd.row_length, 0);
+        assert!(matches!(odd.data, Cow::Owned(_)));
+        assert_eq!(
+            &odd.data[..],
+            &[
+                0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24,
+                25
+            ]
+        );
+        // Bad input.
+        assert!(plane_upload(&data, 4, (4, 2), NV12_CHROMA, "short stride").is_err());
+        assert!(plane_upload(&data, 32, (4, 3), NV12_CHROMA, "short data").is_err());
+        assert!(plane_upload(&data, 8, (0, 2), NV12_LUMA, "empty").is_err());
+        assert!(plane_upload(&data, 8, (4, 0), NV12_LUMA, "empty").is_err());
+    }
+
+    #[test]
+    fn p010_downshift_keeps_the_limited_range_level() {
+        let codes = [64u16, 512, 940, 1019];
+        let mut row: Vec<u8> = codes.iter().flat_map(|c| (c << 6).to_le_bytes()).collect();
+        row.extend([0xEE; 6]); // stride padding
+        let mut data = row.clone();
+        data.extend(&row);
+        let luma = p010_downshift(&data, row.len() as u32, (4, 2), 1, "luma").unwrap();
+        assert_eq!(luma.internal, GL_R8);
+        assert_eq!(luma.row_length, 0);
+        assert_eq!(&luma.data[..], &[16, 128, 235, 254, 16, 128, 235, 254]);
+        let chroma = p010_downshift(&data, row.len() as u32, (2, 2), 2, "chroma").unwrap();
+        assert_eq!(chroma.internal, GL_RG8);
+        assert_eq!(&chroma.data[..], &[16, 128, 235, 254, 16, 128, 235, 254]);
+        assert!(p010_downshift(&data, 4, (4, 2), 1, "short stride").is_err());
+        assert!(p010_downshift(&data[..20], row.len() as u32, (4, 2), 1, "short").is_err());
+    }
+
+    /// An NV12 CPU frame of `size` with the given (y, uv) byte strides;
+    /// stride padding is zero, which shows bright green if it is sampled.
+    fn cpu_nv12(
+        size: (u32, u32),
+        (y_stride, uv_stride): (u32, u32),
+        pick: impl Fn(u32, u32) -> [u16; 3],
+    ) -> VideoFrame {
+        let (w, h) = size;
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let mut y_plane = vec![0u8; (y_stride * h) as usize];
+        let mut uv_plane = vec![0u8; (uv_stride * ch) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                y_plane[(y * y_stride + x) as usize] = pick(x, y)[0] as u8;
+            }
+        }
+        for cy in 0..ch {
+            for cx in 0..cw {
+                let [_, cb, cr] = pick(cx * 2, cy * 2);
+                let i = (cy * uv_stride + cx * 2) as usize;
+                uv_plane[i] = cb as u8;
+                uv_plane[i + 1] = cr as u8;
+            }
+        }
+        VideoFrame {
+            width: w,
+            height: h,
+            pts_secs: 0.0,
+            format: PixelFormat::Nv12,
+            color_space: ColorSpace::Bt709,
+            transfer: TransferFunction::Sdr,
+            y_plane,
+            y_stride,
+            uv_plane,
+            uv_stride,
+            color_range: crate::ColorRange::Limited,
+            hdr_metadata: crate::HdrMetadata::default(),
+            sar: (1, 1),
+            rotation_deg: 0,
+        }
+    }
+
+    /// A P010 CPU frame (10-bit codes from `pick`), BT.2020 PQ.
+    fn cpu_p010(
+        size: (u32, u32),
+        (y_stride, uv_stride): (u32, u32),
+        pick: impl Fn(u32, u32) -> [u16; 3],
+    ) -> VideoFrame {
+        let (w, h) = size;
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let mut y_plane = vec![0u8; (y_stride * h) as usize];
+        let mut uv_plane = vec![0u8; (uv_stride * ch) as usize];
+        let put = |plane: &mut [u8], at: u32, code: u16| {
+            plane[at as usize..at as usize + 2].copy_from_slice(&(code << 6).to_le_bytes());
+        };
+        for y in 0..h {
+            for x in 0..w {
+                put(&mut y_plane, y * y_stride + x * 2, pick(x, y)[0]);
+            }
+        }
+        for cy in 0..ch {
+            for cx in 0..cw {
+                let [_, cb, cr] = pick(cx * 2, cy * 2);
+                put(&mut uv_plane, cy * uv_stride + cx * 4, cb);
+                put(&mut uv_plane, cy * uv_stride + cx * 4 + 2, cr);
+            }
+        }
+        VideoFrame {
+            width: w,
+            height: h,
+            pts_secs: 0.0,
+            format: PixelFormat::P010,
+            color_space: ColorSpace::Bt2020,
+            transfer: TransferFunction::Pq,
+            y_plane,
+            y_stride,
+            uv_plane,
+            uv_stride,
+            color_range: crate::ColorRange::Limited,
+            hdr_metadata: crate::HdrMetadata::default(),
+            sar: (1, 1),
+            rotation_deg: 0,
+        }
+    }
+
+    #[track_caller]
+    fn assert_quadrants(pixels: &[u8], (w, h): (u32, u32), what: &str) {
+        assert_px(
+            pixels,
+            w,
+            w / 4,
+            h / 4,
+            [255, 0, 0],
+            4,
+            &format!("{what}: red"),
+        );
+        assert_px(
+            pixels,
+            w,
+            w * 3 / 4,
+            h / 4,
+            [0, 0, 255],
+            4,
+            &format!("{what}: blue"),
+        );
+        assert_px(
+            pixels,
+            w,
+            w / 4,
+            h * 3 / 4,
+            [255, 255, 255],
+            4,
+            &format!("{what}: white"),
+        );
+        assert_px(
+            pixels,
+            w,
+            w * 3 / 4,
+            h * 3 / 4,
+            [0, 0, 0],
+            4,
+            &format!("{what}: black"),
+        );
+        // Edges: no stride padding (green) sampled into the picture.
+        for (x, y) in [(w - 1, h / 4), (w - 1, h - 1), (0, h - 1)] {
+            let p = px(pixels, w, x, y);
+            assert!(
+                p[1] <= p[0].max(p[2]).saturating_add(4),
+                "{what}: green at ({x}, {y}): {p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cpu_nv12_renders_any_stride() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let display = (320, 180);
+        let out = (160, 90);
+        // Tight rows, whole-texel padding (row length), odd padding (repack).
+        for strides in [(320, 320), (384, 336), (323, 325)] {
+            let frame = cpu_nv12(display, strides, quadrants(display));
+            let pixels = renderer
+                .render_cpu_to_fbo(&frame, out.0, out.1, FitMode::Stretch)
+                .expect("NV12 CPU render");
+            assert_quadrants(&pixels, out, &format!("strides {strides:?}"));
+        }
+        let texture = renderer.cpu_y.id;
+        assert_ne!(texture, 0);
+
+        // A new size reallocates the same textures; Fit letterboxes 4:3 in 16:9.
+        let small = (64, 48);
+        let frame = cpu_nv12(small, (64, 64), quadrants(small));
+        let pixels = renderer
+            .render_cpu_to_fbo(&frame, out.0, out.1, FitMode::Fit)
+            .expect("smaller NV12 CPU render");
+        assert_eq!(renderer.cpu_y.id, texture, "textures are reused");
+        assert_eq!((renderer.cpu_y.width, renderer.cpu_y.height), small);
+        assert_px(&pixels, out.0, 4, out.1 / 2, [0, 0, 0], 0, "left bar");
+        assert_px(
+            &pixels,
+            out.0,
+            out.0 - 4,
+            out.1 / 2,
+            [0, 0, 0],
+            0,
+            "right bar",
+        );
+        assert_px(
+            &pixels,
+            out.0,
+            out.0 / 2 - 20,
+            out.1 / 4,
+            [255, 0, 0],
+            4,
+            "fit red",
+        );
+        assert_px(
+            &pixels,
+            out.0,
+            out.0 / 2 + 20,
+            out.1 * 3 / 4,
+            [0, 0, 0],
+            4,
+            "fit black",
+        );
+        assert_px(
+            &pixels,
+            out.0,
+            out.0 / 2 - 20,
+            out.1 * 3 / 4,
+            [255, 255, 255],
+            4,
+            "fit white",
+        );
+    }
+
+    #[test]
+    fn cpu_nv12_test_pattern_matches_the_wgpu_bars() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let (w, h) = (320, 180);
+        let frame = super::super::generate_test_nv12_frame(w, h, 0);
+        let pixels = renderer
+            .render_cpu_to_fbo(&frame, w, h, FitMode::Stretch)
+            .expect("test pattern render");
+        let bar_centre = |i: u32| (2 * i + 1) * w / 14;
+        // 75% bars: white, yellow, cyan, green, magenta, red, blue.
+        let bars: [[u8; 3]; 7] = [
+            [191, 191, 191],
+            [191, 191, 0],
+            [0, 191, 191],
+            [0, 191, 0],
+            [191, 0, 191],
+            [191, 0, 0],
+            [0, 0, 191],
+        ];
+        for (i, want) in bars.into_iter().enumerate() {
+            assert_px(
+                &pixels,
+                w,
+                bar_centre(i as u32),
+                h / 4,
+                want,
+                4,
+                &format!("bar {i}"),
+            );
+        }
+    }
+
+    #[test]
+    fn draw_info_reports_the_path_and_hdr_mapping() {
+        assert_eq!(DrawInfo::default().path, DrawPath::None);
+        assert_eq!(DrawInfo::default().gpu_ms, None);
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        assert_eq!(renderer.draw_info().path, DrawPath::None);
+        let sdr = grey((64, 32), 128);
+        let mut gpu_seen = false;
+        for _ in 0..6 {
+            renderer
+                .render_cpu_to_fbo(&sdr, 32, 16, FitMode::Stretch)
+                .expect("NV12 render");
+            gpu_seen |= renderer.draw_info().gpu_ms.is_some();
+        }
+        let info = renderer.draw_info();
+        eprintln!("draw info: {info:?}");
+        assert_eq!(info.path, DrawPath::CpuUpload);
+        assert!(info.upload_ms >= 0.0 && info.upload_ms.is_finite());
+        assert_eq!(info.import_ms, 0.0);
+        assert!(!info.ten_bit_upload);
+        assert!(!info.passthrough);
+        assert_eq!(info.tone_map, renderer.settings().hdr_tone_map);
+        assert_eq!(info.target_nits, renderer.settings().hdr_target_nits);
+        if renderer.gpu_timer.is_none() {
+            assert!(!gpu_seen, "no timer queries, no GPU time");
+        }
+        if let Some(ms) = info.gpu_ms {
+            assert!(ms.is_finite() && ms >= 0.0, "{ms}");
+        }
+
+        let mut hdr = cpu_p010((64, 32), (128, 128), |_, _| [723, 512, 512]);
+        hdr.transfer = TransferFunction::Pq;
+        renderer.set_settings(VideoRenderSettings {
+            hdr_tone_map: HdrToneMapMode::Passthrough,
+            ..VideoRenderSettings::default()
+        });
+        renderer
+            .render_cpu_to_fbo(&hdr, 32, 16, FitMode::Stretch)
+            .expect("P010 render");
+        let info = renderer.draw_info();
+        assert_eq!(info.path, DrawPath::CpuUpload);
+        assert!(info.passthrough);
+        assert_eq!(info.ten_bit_upload, renderer.cpu_p010_is_16bit());
+        assert!(info.source_peak_nits >= info.target_nits, "{info:?}");
+    }
+
+    #[test]
+    fn cpu_p010_renders_sdr_and_hdr_at_16_and_8_bits() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let display = (320, 180);
+        // PQ 1000 nits: Y = 64 + 876 * PQ(0.1) = 723. Odd chroma stride.
+        let left = [723, 512, 512];
+        let right = [64, 512, 512];
+        let mut frame = cpu_p010(display, (704, 650), |x, _| {
+            if x < display.0 / 2 {
+                left
+            } else {
+                right
+            }
+        });
+        let (w, h) = (160, 90);
+        let mut results = Vec::new();
+        let paths = if renderer.cpu_p010_is_16bit() {
+            vec![true, false]
+        } else {
+            vec![false]
+        };
+        for norm16 in paths {
+            renderer.cpu_p010_norm16 = norm16;
+            frame.transfer = TransferFunction::Pq;
+            let hdr = renderer
+                .render_cpu_to_fbo(&frame, w, h, FitMode::Stretch)
+                .expect("P010 CPU HDR render");
+            assert_eq!(renderer.cpu_p010_is_16bit(), norm16, "no fallback needed");
+            let bright = px(&hdr, w, w / 4, h / 2);
+            eprintln!(
+                "CPU P010 ({}-bit) PQ 1000-nit grey -> {bright:?}",
+                if norm16 { 16 } else { 8 }
+            );
+            assert!(bright[0] > 200, "bright: {bright:?}");
+            assert!(
+                bright[0].abs_diff(bright[1]) <= 3 && bright[1].abs_diff(bright[2]) <= 3,
+                "neutral: {bright:?}"
+            );
+            assert_px(&hdr, w, w * 3 / 4, h / 2, [0, 0, 0], 2, "PQ black");
+            assert_px(
+                &hdr,
+                w,
+                w - 1,
+                h - 1,
+                [0, 0, 0],
+                2,
+                "no padding at the edge",
+            );
+
+            frame.transfer = TransferFunction::Sdr;
+            let sdr = renderer
+                .render_cpu_to_fbo(&frame, w, h, FitMode::Stretch)
+                .expect("P010 CPU SDR render");
+            let expect = ((723.0 - 64.0) / 876.0 * 255.0_f64).round() as u8;
+            assert_px(&sdr, w, w / 4, h / 2, [expect; 3], 3, "SDR P010 grey");
+            assert!(px(&sdr, w, w / 4, h / 2)[0] < bright[0]);
+            results.push((bright, px(&sdr, w, w / 4, h / 2)));
+        }
+        if let [(hdr16, sdr16), (hdr8, sdr8)] = results[..] {
+            for c in 0..3 {
+                assert!(hdr16[c].abs_diff(hdr8[c]) <= 3, "{hdr16:?} vs {hdr8:?}");
+                assert!(sdr16[c].abs_diff(sdr8[c]) <= 3, "{sdr16:?} vs {sdr8:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_p010_hdr10_pattern_tone_maps_in_order() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let (w, h) = (360, 200);
+        let frame = super::super::generate_test_p010_hdr10_frame(w, h, 0);
+        let bars = super::super::HDR10_TEST_LUMINANCE_NITS.len() as u32;
+        let norm16 = renderer.cpu_p010_is_16bit();
+        for path in [norm16, false] {
+            renderer.cpu_p010_norm16 = path;
+            let pixels = renderer
+                .render_cpu_to_fbo(&frame, w, h, FitMode::Stretch)
+                .expect("HDR10 pattern render");
+            let levels: Vec<[u8; 4]> = (0..bars)
+                .map(|i| px(&pixels, w, (2 * i + 1) * w / (2 * bars), h * 5 / 8))
+                .collect();
+            eprintln!(
+                "HDR10 neutral bars ({}-bit): {levels:?}",
+                if path { 16 } else { 8 }
+            );
+            assert!(levels[0][0] <= 2, "0 nits is black: {:?}", levels[0]);
+            for pair in levels.windows(2) {
+                assert!(
+                    pair[1][0] >= pair[0][0],
+                    "brighter bars stay brighter: {levels:?}"
+                );
+            }
+            assert!(
+                levels[4][0] > levels[1][0] + 40,
+                "1000 nits >> 100 nits: {levels:?}"
+            );
+            for p in &levels {
+                assert!(
+                    p[0].abs_diff(p[1]) <= 3 && p[1].abs_diff(p[2]) <= 3,
+                    "neutral: {p:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_rgba_is_shown_as_is() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let colours = [
+            [200u8, 30, 60, 255],
+            [10, 220, 90, 255],
+            [40, 50, 240, 255],
+            [128, 128, 128, 255],
+        ];
+        // 2x2 picture, rows padded to 12 bytes (3 texels: row length path).
+        let mut y_plane = vec![0u8; 24];
+        for (i, c) in colours.iter().enumerate() {
+            let at = (i / 2) * 12 + (i % 2) * 4;
+            y_plane[at..at + 4].copy_from_slice(c);
+        }
+        let frame = VideoFrame {
+            width: 2,
+            height: 2,
+            pts_secs: 0.0,
+            format: PixelFormat::Rgba8,
+            // Ignored for RGBA, like the wgpu presenter.
+            color_space: ColorSpace::Bt2020,
+            transfer: TransferFunction::Pq,
+            y_plane,
+            y_stride: 12,
+            uv_plane: Vec::new(),
+            uv_stride: 0,
+            color_range: crate::ColorRange::Full,
+            hdr_metadata: crate::HdrMetadata::default(),
+            sar: (1, 1),
+            rotation_deg: 0,
+        };
+        let (w, h) = (64, 64);
+        let pixels = renderer
+            .render_cpu_to_fbo(&frame, w, h, FitMode::Stretch)
+            .expect("RGBA CPU render");
+        for (i, c) in colours.iter().enumerate() {
+            let (x, y) = ((i as u32 % 2) * 48 + 8, (i as u32 / 2) * 48 + 8);
+            assert_px(
+                &pixels,
+                w,
+                x,
+                y,
+                [c[0], c[1], c[2]],
+                1,
+                &format!("texel {i}"),
+            );
+        }
+    }
+
+    #[test]
+    fn cpu_frames_are_rejected_cleanly() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let display = (64, 36);
+        let good = cpu_nv12(display, (64, 64), quadrants(display));
+        let mut short = good.clone();
+        short.y_plane.truncate(100);
+        let mut narrow = good.clone();
+        narrow.uv_stride = 32;
+        let mut empty = good.clone();
+        empty.width = 0;
+        for (frame, what) in [
+            (&short, "short plane"),
+            (&narrow, "narrow stride"),
+            (&empty, "empty"),
+        ] {
+            assert!(
+                renderer
+                    .render_cpu_to_fbo(frame, 32, 18, FitMode::Fit)
+                    .is_err(),
+                "{what} accepted"
+            );
+        }
+        assert!(renderer
+            .render_cpu_to_fbo(&good, 0, 18, FitMode::Fit)
+            .is_err());
+        assert!(renderer
+            .render_cpu_to_current_fb(&good, 32, 0, FitMode::Fit)
+            .is_err());
+        // Still usable afterwards.
+        let pixels = renderer
+            .render_cpu_to_fbo(&good, 64, 36, FitMode::Stretch)
+            .expect("render after rejects");
+        assert_quadrants(&pixels, (64, 36), "after rejects");
+    }
+
+    /// The subsurface path: an engine CPU frame drawn into whatever
+    /// framebuffer is bound, GL orientation, with the caller's GL state put
+    /// back; then `clear_current_fb` blanks part of it.
+    #[test]
+    fn engine_cpu_frames_draw_into_the_bound_framebuffer() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let display = (320, 180);
+        let frame = EngineFrame::Cpu(cpu_nv12(display, (352, 330), quadrants(display)));
+        let (w, h) = (160, 90);
+        let gl = renderer.gl;
+        {
+            let _current = renderer.bind_owned().unwrap();
+            renderer.ensure_target(w, h).unwrap();
+            unsafe {
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, renderer.target.fbo);
+                (gl.pixel_storei)(GL_UNPACK_ALIGNMENT, 8);
+                (gl.pixel_storei)(GL_UNPACK_ROW_LENGTH, 7);
+                (gl.clear_color)(0.25, 0.5, 0.75, 1.0);
+                (gl.scissor)(1, 2, 3, 4);
+                (gl.disable)(GL_SCISSOR_TEST);
+                (gl.viewport)(5, 6, 7, 8);
+            }
+        }
+        for _ in 0..4 {
+            renderer
+                .render_engine_frame_to_current_fb(&frame, w, h, FitMode::Stretch)
+                .expect("engine CPU frame into bound framebuffer");
+        }
+        let _current = renderer.bind_owned().unwrap();
+        // The caller's state survived the upload and draw.
+        assert_eq!(gl.integer(GL_UNPACK_ALIGNMENT), 8);
+        assert_eq!(gl.integer(GL_UNPACK_ROW_LENGTH), 7);
+        assert_eq!(
+            gl.integer(GL_DRAW_FRAMEBUFFER_BINDING),
+            renderer.target.fbo as GLint
+        );
+        let mut clear = [0.0f32; 4];
+        unsafe { (gl.get_floatv)(GL_COLOR_CLEAR_VALUE, clear.as_mut_ptr()) };
+        assert_eq!(clear, [0.25, 0.5, 0.75, 1.0]);
+        let mut viewport = [0; 4];
+        unsafe { (gl.get_integerv)(GL_VIEWPORT, viewport.as_mut_ptr()) };
+        assert_eq!(viewport, [5, 6, 7, 8]);
+
+        // glReadPixels row 0 = window bottom = picture bottom.
+        let pixels = renderer.read_target(w, h).unwrap();
+        assert_px(
+            &pixels,
+            w,
+            w / 4,
+            h / 4,
+            [255, 255, 255],
+            4,
+            "bottom-left white",
+        );
+        assert_px(&pixels, w, w / 4, h * 3 / 4, [255, 0, 0], 4, "top-left red");
+
+        // Clear the bottom half only: the top keeps the picture.
+        renderer.clear_current_fb(w, h / 2);
+        let _current = renderer.bind_owned().unwrap();
+        let pixels = renderer.read_target(w, h).unwrap();
+        assert_px(&pixels, w, w / 4, h / 4, [0, 0, 0], 0, "cleared");
+        assert_px(
+            &pixels,
+            w,
+            w / 4,
+            h * 3 / 4,
+            [255, 0, 0],
+            4,
+            "kept above the clear",
+        );
+        assert_eq!(unsafe { (gl.is_enabled)(GL_SCISSOR_TEST) }, 0);
+        let mut scissor = [0; 4];
+        unsafe { (gl.get_integerv)(GL_SCISSOR_BOX, scissor.as_mut_ptr()) };
+        assert_eq!(scissor, [1, 2, 3, 4]);
+        unsafe { (gl.get_floatv)(GL_COLOR_CLEAR_VALUE, clear.as_mut_ptr()) };
+        assert_eq!(clear, [0.25, 0.5, 0.75, 1.0]);
+        renderer.clear_current_fb(0, 10); // no-op
+        assert!(renderer
+            .render_engine_frame_to_current_fb(&frame, 0, h, FitMode::Fit)
+            .is_err());
+    }
+
+    /// The driver-converted (`samplerExternalOES`) program runs the
+    /// sharpening, debanding and picture controls too.
+    #[test]
+    fn external_oes_applies_settings() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        if renderer.external_program.is_none() {
+            return skip("no GL_OES_EGL_image_external_essl3");
+        }
+        let display = (640, 360);
+        let export = match probe_vaapi_dmabuf_with(PixelFormat::Nv12, display.0, display.1) {
+            Ok(e) => e,
+            Err(e) => return skip(&format!("no VA-API NV12 export: {e}")),
+        };
+        let painted = Mapping::new(&export)
+            .map(|mut map| paint(&mut map, &export, 1, quadrants(display)))
+            .unwrap_or(false);
+        if !painted {
+            return skip("dma-buf is not CPU-mappable");
+        }
+        let frame = zero_copy_frame(
+            export,
+            display,
+            PixelFormat::Nv12,
+            ColorSpace::Bt709,
+            TransferFunction::Sdr,
+        );
+        renderer.nv12_path = Some(DmaBufImportPath::ExternalOes);
+        renderer.set_settings(VideoRenderSettings {
+            saturation: 0.0,
+            sharpness: 0.8,
+            deband: 0.7,
+            ..VideoRenderSettings::default()
+        });
+        let (w, h) = (320, 180);
+        let pixels = match renderer.render_dmabuf_to_fbo(&frame, w, h, FitMode::Stretch) {
+            Ok(p) => p,
+            Err(e) => return skip(&format!("external import failed: {e}")),
+        };
+        assert_eq!(
+            renderer.import_path(PixelFormat::Nv12),
+            Some(DmaBufImportPath::ExternalOes)
+        );
+        // Red -> its Rec.709 luma (0.2126 * 255 = 54), white and black kept.
+        assert_px(&pixels, w, w / 4, h / 4, [54; 3], 6, "grey red");
+        assert_px(&pixels, w, w / 4, h * 3 / 4, [255; 3], 3, "white");
+        assert_px(&pixels, w, w * 3 / 4, h * 3 / 4, [0; 3], 3, "black");
+    }
+
+    // -- picture settings ---------------------------------------------------
+
+    #[test]
+    fn settings_clamp_out_of_range_and_nan() {
+        let wild = VideoRenderSettings {
+            brightness: 3.0,
+            contrast: f32::NAN,
+            saturation: -1.0,
+            gamma: f32::INFINITY,
+            sharpness: 7.0,
+            deband: -0.5,
+            hdr_target_nits: 5.0,
+            hdr_tone_map: HdrToneMapMode::Hable,
+            output_gamut: OutputGamut::DisplayP3,
+            dynamic_peak: false,
+            contrast_recovery: f32::NAN,
+            perceptual_gamut: false,
+            high_quality_scaling: true,
+            zoom: 9.0,
+            pan_x: f32::NAN,
+            pan_y: -3.0,
+            aspect_override: Some(100.0),
+        }
+        .clamped();
+        assert!(wild.high_quality_scaling);
+        assert_eq!(wild.zoom, 4.0);
+        assert_eq!(wild.pan_x, 0.0, "NaN pan falls back to centred");
+        assert_eq!(wild.pan_y, -1.0);
+        assert_eq!(wild.aspect_override, Some(4.0));
+        assert_eq!(wild.brightness, 0.5);
+        assert_eq!(wild.contrast, 1.0, "NaN falls back to neutral");
+        assert_eq!(wild.saturation, 0.0);
+        assert_eq!(wild.gamma, 1.0, "infinity falls back to neutral");
+        assert_eq!(wild.sharpness, 1.0);
+        assert_eq!(wild.deband, 0.0);
+        assert_eq!(wild.hdr_target_nits, 80.0);
+        assert_eq!(wild.hdr_tone_map, HdrToneMapMode::Hable);
+        assert_eq!(wild.output_gamut, OutputGamut::DisplayP3);
+        assert!(!wild.dynamic_peak && !wild.perceptual_gamut);
+        assert_eq!(wild.contrast_recovery, 0.3, "NaN falls back to the default");
+        let over = VideoRenderSettings {
+            contrast_recovery: 4.0,
+            ..VideoRenderSettings::default()
+        };
+        assert_eq!(over.clamped().contrast_recovery, 1.0);
+        let under = VideoRenderSettings {
+            contrast_recovery: -1.0,
+            ..VideoRenderSettings::default()
+        };
+        assert_eq!(under.clamped().contrast_recovery, 0.0);
+        let d = VideoRenderSettings::default();
+        assert_eq!(d.output_gamut, OutputGamut::Bt709);
+        assert!(d.dynamic_peak && d.perceptual_gamut);
+        assert_eq!(d.contrast_recovery, 0.3);
+        assert_eq!(d.hdr_tone_map, HdrToneMapMode::Bt2390);
+        assert_eq!(d.clamped(), d);
+        assert!(d.picture_controls_neutral());
+        assert_eq!(d.hdr_target_nits, super::super::SDR_REFERENCE_WHITE_NITS);
+    }
+
+    /// Mean of channel 0 over rows `rows` at column `x`.
+    fn column_mean(pixels: &[u8], width: u32, x: u32, rows: std::ops::Range<u32>) -> f64 {
+        let n = rows.len() as f64;
+        rows.map(|y| f64::from(px(pixels, width, x, y)[0]))
+            .sum::<f64>()
+            / n
+    }
+
+    /// A flat NV12 grey with limited-range luma `y`.
+    fn grey(size: (u32, u32), y: u16) -> VideoFrame {
+        cpu_nv12(size, (size.0, size.0), move |_, _| [y, 128, 128])
+    }
+
+    #[test]
+    fn default_settings_render_bit_exactly() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let display = (160, 90);
+        let frame = cpu_nv12(display, (display.0, display.0), quadrants(display));
+        let (w, h) = (240, 136);
+        let before = renderer
+            .render_cpu_to_fbo(&frame, w, h, FitMode::Fit)
+            .expect("render");
+        renderer.set_settings(VideoRenderSettings {
+            brightness: 0.1,
+            sharpness: 0.5,
+            deband: 0.5,
+            hdr_tone_map: HdrToneMapMode::Reinhard,
+            ..VideoRenderSettings::default()
+        });
+        let changed = renderer
+            .render_cpu_to_fbo(&frame, w, h, FitMode::Fit)
+            .expect("render");
+        assert_ne!(before, changed, "settings take effect");
+        renderer.set_settings(VideoRenderSettings::default());
+        let after = renderer
+            .render_cpu_to_fbo(&frame, w, h, FitMode::Fit)
+            .expect("render");
+        assert_eq!(before, after, "default settings are bit-exact");
+    }
+
+    #[test]
+    fn cpu_full_range_decodes_every_code() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let size = (64, 32);
+        let level = |r: &mut EglDmaBufRenderer, y: u16, range: crate::ColorRange| {
+            let mut frame = grey(size, y);
+            frame.color_range = range;
+            let p = r
+                .render_cpu_to_fbo(&frame, size.0, size.1, FitMode::Stretch)
+                .expect("render");
+            px(&p, size.0, 10, 10)[0]
+        };
+        use crate::ColorRange::{Full, Limited};
+        // Limited: 16 is black, 235 white. Full: 16 and 235 are greys.
+        assert!(level(&mut renderer, 16, Limited) <= 1);
+        assert!(level(&mut renderer, 235, Limited) >= 254);
+        let dark = level(&mut renderer, 16, Full);
+        let light = level(&mut renderer, 235, Full);
+        eprintln!("full range: 16 -> {dark}, 235 -> {light}");
+        assert!(dark.abs_diff(16) <= 1, "full 16 -> {dark}");
+        assert!(light.abs_diff(235) <= 1, "full 235 -> {light}");
+        assert!(level(&mut renderer, 0, Full) <= 1);
+        assert!(level(&mut renderer, 255, Full) >= 254);
+    }
+
+    #[test]
+    fn cpu_rotation_turns_the_picture() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        // 64x32: dark left half, bright right half.
+        let mut frame = cpu_nv12((64, 32), (64, 64), |x, _| {
+            [if x < 32 { 16 } else { 235 }, 128, 128]
+        });
+        let (w, h) = (32, 64);
+        for (deg, top, bottom) in [(90u16, 0u8, 255u8), (270, 255, 0)] {
+            frame.rotation_deg = deg;
+            let p = renderer
+                .render_cpu_to_fbo(&frame, w, h, FitMode::Fit)
+                .expect("render");
+            assert_px(&p, w, 16, 8, [top; 3], 2, &format!("{deg}: top"));
+            assert_px(&p, w, 16, 56, [bottom; 3], 2, &format!("{deg}: bottom"));
+        }
+        frame.rotation_deg = 180;
+        let p = renderer
+            .render_cpu_to_fbo(&frame, 64, 32, FitMode::Fit)
+            .expect("render");
+        assert_px(&p, 64, 8, 16, [255; 3], 2, "180: left is the right half");
+        assert_px(&p, 64, 56, 16, [0; 3], 2, "180: right is the left half");
+    }
+
+    #[test]
+    fn brightness_shifts_mid_grey() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let size = (64, 32);
+        // Y' = 126 -> (126 - 16) / 219 = 0.502.
+        let frame = grey(size, 126);
+        let level = |r: &mut EglDmaBufRenderer, brightness: f32| {
+            r.set_settings(VideoRenderSettings {
+                brightness,
+                ..VideoRenderSettings::default()
+            });
+            let p = r
+                .render_cpu_to_fbo(&frame, size.0, size.1, FitMode::Stretch)
+                .expect("render");
+            assert_px(
+                &p,
+                size.0,
+                10,
+                10,
+                [px(&p, size.0, 10, 10)[0]; 3],
+                1,
+                "grey",
+            );
+            px(&p, size.0, 10, 10)[0]
+        };
+        let base = level(&mut renderer, 0.0);
+        let up = level(&mut renderer, 0.2);
+        let down = level(&mut renderer, -0.2);
+        eprintln!("brightness: -0.2 -> {down}, 0 -> {base}, +0.2 -> {up}");
+        assert!(base.abs_diff(128) <= 2, "neutral grey {base}");
+        assert!(up.abs_diff(base + 51) <= 2, "+0.2: {up}");
+        assert!(down.abs_diff(base - 51) <= 2, "-0.2: {down}");
+    }
+
+    #[test]
+    fn contrast_scales_around_mid_grey() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let size = (64, 32);
+        // 0.25 and 0.75 limited-range luma.
+        let frame = cpu_nv12(size, (size.0, size.0), |x, _| {
+            [if x < 32 { 71 } else { 180 }, 128, 128]
+        });
+        let render = |r: &mut EglDmaBufRenderer, contrast: f32| {
+            r.set_settings(VideoRenderSettings {
+                contrast,
+                ..VideoRenderSettings::default()
+            });
+            let p = r
+                .render_cpu_to_fbo(&frame, size.0, size.1, FitMode::Stretch)
+                .expect("render");
+            (px(&p, size.0, 8, 16)[0], px(&p, size.0, 56, 16)[0])
+        };
+        let (dark, light) = render(&mut renderer, 1.0);
+        let expect = |v: u8, c: f64| ((f64::from(v) / 255.0 - 0.5) * c + 0.5) * 255.0;
+        for c in [1.5f32, 0.5] {
+            let (d, l) = render(&mut renderer, c);
+            eprintln!("contrast {c}: ({dark}, {light}) -> ({d}, {l})");
+            assert!(
+                (f64::from(d) - expect(dark, c.into())).abs() <= 2.5,
+                "dark {d}"
+            );
+            assert!(
+                (f64::from(l) - expect(light, c.into())).abs() <= 2.5,
+                "light {l}"
+            );
+        }
+        let (d, l) = render(&mut renderer, 1.5);
+        assert!(l - d > light - dark, "more contrast");
+    }
+
+    #[test]
+    fn zero_saturation_turns_colour_grey() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let size = (64, 64);
+        let frame = cpu_nv12(size, (size.0, size.0), quadrants(size));
+        let colour = renderer
+            .render_cpu_to_fbo(&frame, size.0, size.1, FitMode::Stretch)
+            .expect("render");
+        renderer.set_settings(VideoRenderSettings {
+            saturation: 0.0,
+            ..VideoRenderSettings::default()
+        });
+        let grey = renderer
+            .render_cpu_to_fbo(&frame, size.0, size.1, FitMode::Stretch)
+            .expect("render");
+        for (x, y, what) in [(16, 16, "red"), (48, 16, "blue")] {
+            let c = px(&colour, size.0, x, y);
+            let g = px(&grey, size.0, x, y);
+            eprintln!("{what}: {c:?} -> {g:?}");
+            let luma =
+                0.2126 * f64::from(c[0]) + 0.7152 * f64::from(c[1]) + 0.0722 * f64::from(c[2]);
+            for ch in 0..3 {
+                assert!(
+                    (f64::from(g[ch]) - luma).abs() <= 2.5,
+                    "{what}: {g:?} is the Rec.709 luma {luma}"
+                );
+            }
+            assert!(c[0].abs_diff(c[2]) > 50, "{what} was saturated: {c:?}");
+        }
+    }
+
+    #[test]
+    fn cas_sharpens_a_step_edge() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let size = (64, 32);
+        let frame = cpu_nv12(size, (size.0, size.0), |x, _| {
+            [if x < 32 { 80 } else { 170 }, 128, 128]
+        });
+        let soft = renderer
+            .render_cpu_to_fbo(&frame, size.0, size.1, FitMode::Stretch)
+            .expect("render");
+        renderer.set_settings(VideoRenderSettings {
+            sharpness: 0.8,
+            ..VideoRenderSettings::default()
+        });
+        let sharp = renderer
+            .render_cpu_to_fbo(&frame, size.0, size.1, FitMode::Stretch)
+            .expect("render");
+        let rows = 4..28;
+        let at = |p: &[u8], x| column_mean(p, size.0, x, rows.clone());
+        eprintln!(
+            "edge 31/32: soft {:.1}/{:.1}, sharp {:.1}/{:.1}",
+            at(&soft, 31),
+            at(&soft, 32),
+            at(&sharp, 31),
+            at(&sharp, 32)
+        );
+        assert!(at(&sharp, 31) < at(&soft, 31) - 3.0, "dark side darker");
+        assert!(at(&sharp, 32) > at(&soft, 32) + 3.0, "bright side brighter");
+        assert!(
+            at(&sharp, 31) > 5.0 && at(&sharp, 32) < 250.0,
+            "no clipping"
+        );
+        assert!(
+            (at(&sharp, 8) - at(&soft, 8)).abs() <= 1.0,
+            "flat area untouched"
+        );
+        assert!(
+            (at(&sharp, 56) - at(&soft, 56)).abs() <= 1.0,
+            "flat area untouched"
+        );
+        assert_eq!(px(&sharp, size.0, 31, 16)[3], 255);
+    }
+
+    #[test]
+    fn deband_smooths_steps_but_keeps_edges() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let size = (256, 64);
+        // Top: 2-code luma bands 16 pixels wide. Bottom: a hard edge.
+        let frame = cpu_nv12(size, (size.0, size.0), |x, y| {
+            let luma = if y < 32 {
+                60 + 2 * (x / 16) as u16
+            } else if x < 128 {
+                40
+            } else {
+                200
+            };
+            [luma, 128, 128]
+        });
+        let plain = renderer
+            .render_cpu_to_fbo(&frame, size.0, size.1, FitMode::Stretch)
+            .expect("render");
+        renderer.set_settings(VideoRenderSettings {
+            deband: 0.7,
+            ..VideoRenderSettings::default()
+        });
+        let smooth = renderer
+            .render_cpu_to_fbo(&frame, size.0, size.1, FitMode::Stretch)
+            .expect("render");
+        let band = |p: &[u8], x| column_mean(p, size.0, x, 4..28);
+        let edge = |p: &[u8], x| column_mean(p, size.0, x, 36..60);
+        // Mean step across the band boundaries at x = 16k - 1 | 16k.
+        let step = |p: &[u8]| {
+            (2..14)
+                .map(|k| band(p, 16 * k) - band(p, 16 * k - 1))
+                .sum::<f64>()
+                / 12.0
+        };
+        let (before, after) = (step(&plain), step(&smooth));
+        eprintln!("band step {before:.2} -> {after:.2}");
+        assert!(before > 1.5, "the ramp bands: {before}");
+        assert!(after < before * 0.6, "debanded: {before} -> {after}");
+        for x in [126, 127, 128, 129] {
+            assert!(
+                (edge(&plain, x) - edge(&smooth, x)).abs() <= 1.0,
+                "edge kept at x = {x}"
+            );
+        }
+        assert!(
+            edge(&smooth, 128) - edge(&smooth, 127) > 150.0,
+            "edge stays hard"
+        );
+    }
+
+    #[test]
+    fn hdr_tone_map_modes_differ_and_stay_ordered() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let (w, h) = (360, 200);
+        let frame = super::super::generate_test_p010_hdr10_frame(w, h, 0);
+        let nits = super::super::HDR10_TEST_LUMINANCE_NITS;
+        let bars = nits.len() as u32;
+        let mut by_mode = Vec::new();
+        for (mode, target) in [
+            (HdrToneMapMode::Bt2390, 203.0),
+            (HdrToneMapMode::Bt2390, 600.0),
+            (HdrToneMapMode::Hable, 203.0),
+            (HdrToneMapMode::Reinhard, 203.0),
+            (HdrToneMapMode::Passthrough, 203.0),
+        ] {
+            renderer.set_settings(VideoRenderSettings {
+                hdr_tone_map: mode,
+                hdr_target_nits: target,
+                ..VideoRenderSettings::default()
+            });
+            let pixels = renderer
+                .render_cpu_to_fbo(&frame, w, h, FitMode::Stretch)
+                .expect("HDR render");
+            let levels: Vec<u8> = (0..bars)
+                .map(|i| {
+                    let p = px(&pixels, w, (2 * i + 1) * w / (2 * bars), h * 5 / 8);
+                    assert!(
+                        p[0].abs_diff(p[1]) <= 3 && p[1].abs_diff(p[2]) <= 3,
+                        "{mode:?}: neutral {p:?}"
+                    );
+                    p[0]
+                })
+                .collect();
+            eprintln!("{mode:?} @ {target} nits: {levels:?}");
+            assert!(levels[0] <= 2, "{mode:?}: black stays black");
+            assert!(
+                levels.windows(2).all(|p| p[1] >= p[0]),
+                "{mode:?}: ordered {levels:?}"
+            );
+            assert!(
+                levels[4] > levels[1] + 30,
+                "{mode:?}: highlights {levels:?}"
+            );
+            by_mode.push(levels);
+        }
+        for i in 0..by_mode.len() {
+            for j in i + 1..by_mode.len() {
+                let differ = by_mode[i]
+                    .iter()
+                    .zip(&by_mode[j])
+                    .any(|(a, b)| a.abs_diff(*b) > 4);
+                assert!(differ, "modes {i} and {j} differ: {by_mode:?}");
+            }
+        }
+        // A brighter target keeps more highlight separation but shows
+        // 100-nit content darker (output 1.0 is now 600 nits).
+        assert!(by_mode[1][1] < by_mode[0][1], "{by_mode:?}");
+        assert!(by_mode[1][5] - by_mode[1][4] >= by_mode[0][5] - by_mode[0][4]);
+        // Passthrough: the PQ signal itself (ST 2084 inverse EOTF).
+        let pq = |n: f64| {
+            let (m1, m2, c1, c2, c3) = (0.1593017578125, 78.84375, 0.8359375, 18.8515625, 18.6875);
+            let p = (n / 10000.0).powf(m1);
+            ((c1 + c2 * p) / (1.0 + c3 * p)).powf(m2)
+        };
+        for (i, n) in nits.iter().enumerate().skip(1) {
+            let want = pq(*n) * 255.0;
+            let got = f64::from(by_mode[4][i]);
+            assert!(
+                (got - want).abs() <= 4.0,
+                "passthrough {n} nits: {got} vs {want:.1}"
+            );
+        }
+    }
+
+    // -- high-quality scaling, zoom / pan / aspect, screenshots --------------
+
+    fn hq() -> VideoRenderSettings {
+        VideoRenderSettings {
+            high_quality_scaling: true,
+            ..VideoRenderSettings::default()
+        }
+    }
+
+    #[test]
+    fn view_geometry_moves_the_transform_but_not_the_crop() {
+        let neutral = dmabuf_geometry_view(
+            (1920, 1088),
+            (1920, 1080),
+            (1, 1),
+            0,
+            (1920, 1080),
+            FitMode::Fit,
+            &VideoRenderSettings::default(),
+        );
+        assert_eq!(
+            neutral,
+            dmabuf_geometry_oriented(
+                (1920, 1088),
+                (1920, 1080),
+                (1, 1),
+                0,
+                (1920, 1080),
+                FitMode::Fit
+            )
+        );
+        let zoomed = dmabuf_geometry_view(
+            (1920, 1088),
+            (1920, 1080),
+            (1, 1),
+            0,
+            (1920, 1080),
+            FitMode::Fit,
+            &VideoRenderSettings {
+                zoom: 2.0,
+                pan_x: 1.0,
+                pan_y: -1.0,
+                ..VideoRenderSettings::default()
+            },
+        );
+        let [sx, sy, ox, oy] = zoomed.transform;
+        assert!(close(sx, 0.5) && close(sy, 0.5) && close(ox, 0.5) && close(oy, 0.0));
+        assert_eq!(zoomed.crop, neutral.crop, "crop is the visible picture");
+        assert_eq!(zoomed.luma_bounds, neutral.luma_bounds);
+        assert_eq!(zoomed.chroma_bounds, neutral.chroma_bounds);
+        // A 2.39 override letterboxes a 16:9 picture in a 16:9 target.
+        let scope = dmabuf_geometry_view(
+            (1920, 1088),
+            (1920, 1080),
+            (1, 1),
+            0,
+            (1920, 1080),
+            FitMode::Fit,
+            &VideoRenderSettings {
+                aspect_override: Some(2.39),
+                ..VideoRenderSettings::default()
+            },
+        );
+        let r = 2.39_f32 * 1080.0 / 1920.0;
+        assert!(close(scope.transform[0], 1.0) && (scope.transform[1] - r).abs() < 1e-5);
+    }
+
+    #[test]
+    fn bicubic_keeps_flat_fields_ramps_and_edges() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let (w, h) = (128, 64);
+        let rows = 8..56;
+        let at = |p: &[u8], x| column_mean(p, w, x, rows.clone());
+
+        // Flat field: the same level everywhere (dither aside).
+        renderer.set_settings(hq());
+        let flat = renderer
+            .render_cpu_to_fbo(&grey((32, 16), 126), w, h, FitMode::Stretch)
+            .expect("render");
+        renderer.set_settings(VideoRenderSettings::default());
+        let flat_bl = renderer
+            .render_cpu_to_fbo(&grey((32, 16), 126), w, h, FitMode::Stretch)
+            .expect("render");
+        // Same dither pattern in both: equal luma gives equal pixels.
+        for x in 0..w {
+            let (a, b) = (at(&flat, x), at(&flat_bl, x));
+            assert!((a - b).abs() <= 0.5, "flat at {x}: {a} vs {b}");
+        }
+
+        // Linear ramp: bicubic matches bilinear in the interior, monotonic.
+        let ramp = cpu_nv12((32, 16), (32, 32), |x, _| [16 + x as u16 * 7, 128, 128]);
+        let bl = renderer
+            .render_cpu_to_fbo(&ramp, w, h, FitMode::Stretch)
+            .expect("render");
+        renderer.set_settings(hq());
+        let cubic = renderer
+            .render_cpu_to_fbo(&ramp, w, h, FitMode::Stretch)
+            .expect("render");
+        for x in 8..w - 8 {
+            assert!(
+                at(&cubic, x) >= at(&cubic, x - 1) - 0.6,
+                "ramp monotonic at {x}"
+            );
+            assert!((at(&cubic, x) - at(&bl, x)).abs() <= 1.5, "ramp at {x}");
+        }
+
+        // Hard step: sharper than bilinear; outer columns keep their level.
+        let step = cpu_nv12((16, 16), (16, 16), |x, _| {
+            [if x < 8 { 16 } else { 235 }, 128, 128]
+        });
+        let cubic = renderer
+            .render_cpu_to_fbo(&step, w, h, FitMode::Stretch)
+            .expect("render");
+        renderer.set_settings(VideoRenderSettings::default());
+        let bl = renderer
+            .render_cpu_to_fbo(&step, w, h, FitMode::Stretch)
+            .expect("render");
+        let max_diff = (0..w)
+            .map(|x| (at(&cubic, x) - at(&bl, x)).abs())
+            .fold(0.0, f64::max);
+        assert!(max_diff > 3.0, "bicubic changes the edge: {max_diff}");
+        assert!(at(&cubic, 0) <= 1.0 && at(&cubic, w - 1) >= 254.0);
+
+        // 1:1 stays bit-exact bilinear even with high quality on.
+        renderer.set_settings(VideoRenderSettings::default());
+        let native_bl = renderer
+            .render_cpu_to_fbo(&step, 16, 16, FitMode::Stretch)
+            .expect("render");
+        renderer.set_settings(hq());
+        let native_hq = renderer
+            .render_cpu_to_fbo(&step, 16, 16, FitMode::Stretch)
+            .expect("render");
+        assert_eq!(native_bl, native_hq);
+    }
+
+    #[test]
+    fn bicubic_rgba_keeps_flat_colour_and_stays_inside_the_picture() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        renderer.set_settings(hq());
+        let (fw, fh) = (16, 8);
+        let frame = VideoFrame {
+            width: fw,
+            height: fh,
+            pts_secs: 0.0,
+            format: PixelFormat::Rgba8,
+            color_space: ColorSpace::Bt709,
+            transfer: TransferFunction::Sdr,
+            y_plane: [200u8, 100, 50, 255].repeat((fw * fh) as usize),
+            y_stride: fw * 4,
+            uv_plane: Vec::new(),
+            uv_stride: 0,
+            color_range: crate::ColorRange::Full,
+            hdr_metadata: crate::HdrMetadata::default(),
+            sar: (1, 1),
+            rotation_deg: 0,
+        };
+        // 2:1 picture in a 4:1 target: bars left and right.
+        let (w, h) = (128, 32);
+        let p = renderer
+            .render_cpu_to_fbo(&frame, w, h, FitMode::Fit)
+            .expect("render");
+        for x in [32, 33, 64, 94, 95] {
+            for y in [0, 16, 31] {
+                assert_px(&p, w, x, y, [200, 100, 50], 0, "flat RGBA, edges included");
+            }
+        }
+        assert_px(&p, w, 31, 16, [0, 0, 0], 0, "left bar");
+        assert_px(&p, w, 96, 16, [0, 0, 0], 0, "right bar");
+    }
+
+    /// Zero copy with high quality on: the bicubic footprint near the last
+    /// visible row must not reach the coded padding rows (green if read).
+    #[test]
+    fn bicubic_zero_copy_keeps_vaapi_padding_out() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let display = (1920, 1080);
+        let export = match probe_vaapi_dmabuf_with(PixelFormat::Nv12, display.0, display.1) {
+            Ok(e) => e,
+            Err(e) => return skip(&format!("no VA-API DMA-BUF export: {e}")),
+        };
+        let painted = Mapping::new(&export)
+            .map(|mut map| paint(&mut map, &export, 1, quadrants(display)))
+            .unwrap_or(false);
+        if !painted {
+            return skip("dma-buf is not CPU-mappable");
+        }
+        let frame = zero_copy_frame(
+            export,
+            display,
+            PixelFormat::Nv12,
+            ColorSpace::Bt709,
+            TransferFunction::Sdr,
+        );
+        renderer.set_settings(hq());
+        let (uw, uh) = (960, 1440);
+        let pixels = renderer
+            .render_dmabuf_to_fbo(&frame, uw, uh, FitMode::Stretch)
+            .expect("upscaled render");
+        for y in [uh - 1, uh - 2, uh - 3] {
+            assert_px(&pixels, uw, 10, y, [255, 255, 255], 4, "no padding (white)");
+            assert_px(&pixels, uw, uw - 10, y, [0, 0, 0], 4, "no padding (black)");
+        }
+        assert_px(&pixels, uw, 10, 10, [255, 0, 0], 4, "red");
+        // Zoomed into the bottom-right corner: still black, no padding.
+        renderer.set_settings(VideoRenderSettings {
+            zoom: 4.0,
+            pan_x: 1.0,
+            pan_y: 1.0,
+            ..hq()
+        });
+        let pixels = renderer
+            .render_dmabuf_to_fbo(&frame, 480, 270, FitMode::Fit)
+            .expect("zoomed render");
+        for (x, y) in [(10, 10), (470, 260), (479, 269), (240, 269)] {
+            assert_px(&pixels, 480, x, y, [0, 0, 0], 4, "zoomed corner black");
+        }
+        assert_eq!(renderer.live_egl_images(), 0);
+    }
+
+    #[test]
+    fn zoom_pan_and_aspect_override_on_cpu_frames() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let (w, h) = (64, 32);
+        let halves = cpu_nv12((w, h), (w, w), |x, _| {
+            [if x < w / 2 { 16 } else { 235 }, 128, 128]
+        });
+        for (pan_x, want) in [(1.0, [255, 255, 255]), (-1.0, [0, 0, 0])] {
+            renderer.set_settings(VideoRenderSettings {
+                zoom: 2.0,
+                pan_x,
+                ..VideoRenderSettings::default()
+            });
+            let p = renderer
+                .render_cpu_to_fbo(&halves, w, h, FitMode::Stretch)
+                .expect("render");
+            for x in [1, 32, 62] {
+                assert_px(&p, w, x, 16, want, 1, "panned half");
+            }
+        }
+        // Square aspect forced on the 2:1 picture: pillarbox to 32 px.
+        renderer.set_settings(VideoRenderSettings {
+            aspect_override: Some(1.0),
+            ..VideoRenderSettings::default()
+        });
+        let p = renderer
+            .render_cpu_to_fbo(&grey((w, h), 126), w, h, FitMode::Fit)
+            .expect("render");
+        assert_px(&p, w, 4, 16, [0, 0, 0], 0, "left bar");
+        assert_px(&p, w, 60, 16, [0, 0, 0], 0, "right bar");
+        assert!(px(&p, w, 32, 16)[0] > 100, "picture in the middle");
+    }
+
+    #[test]
+    fn render_engine_frame_to_rgba_captures_cpu_frames() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let display = (160, 90);
+        let mut frame = cpu_nv12(display, (display.0, display.0), quadrants(display));
+        // Zero size: the natural display size, no bars.
+        let shot = renderer
+            .render_engine_frame_to_rgba(&EngineFrame::Cpu(frame.clone()), 0, 0)
+            .expect("screenshot");
+        assert_eq!(shot.len(), (160 * 90 * 4) as usize);
+        assert_quadrants(&shot, display, "native screenshot");
+        // Explicit size: scaled to it.
+        let shot = renderer
+            .render_engine_frame_to_rgba(&EngineFrame::Cpu(frame.clone()), 320, 180)
+            .expect("screenshot");
+        assert_eq!(shot.len(), (320 * 180 * 4) as usize);
+        assert_quadrants(&shot, (320, 180), "scaled screenshot");
+        // Settings apply: brightness lifts the black quadrant.
+        renderer.set_settings(VideoRenderSettings {
+            brightness: 0.2,
+            ..VideoRenderSettings::default()
+        });
+        let shot = renderer
+            .render_engine_frame_to_rgba(&EngineFrame::Cpu(frame.clone()), 0, 0)
+            .expect("screenshot");
+        assert!(px(&shot, 160, 120, 70)[0] > 40, "brightness applied");
+        renderer.set_settings(VideoRenderSettings::default());
+        // SAR and rotation shape the natural size.
+        frame.sar = (2, 1);
+        let shot = renderer
+            .render_engine_frame_to_rgba(&EngineFrame::Cpu(frame.clone()), 0, 0)
+            .expect("anamorphic");
+        assert_eq!(shot.len(), (320 * 90 * 4) as usize);
+        frame.sar = (1, 1);
+        frame.rotation_deg = 90;
+        let shot = renderer
+            .render_engine_frame_to_rgba(&EngineFrame::Cpu(frame), 0, 0)
+            .expect("rotated");
+        assert_eq!(shot.len(), (90 * 160 * 4) as usize);
+        // Clockwise: the picture's bottom-left (white) is now top-left.
+        assert_px(&shot, 90, 20, 30, [255, 255, 255], 4, "rotated white");
+    }
+
+    #[test]
+    fn render_engine_frame_to_rgba_captures_zero_copy_frames() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let display = (1280, 720);
+        let export = match probe_vaapi_dmabuf_with(PixelFormat::Nv12, display.0, display.1) {
+            Ok(e) => e,
+            Err(e) => return skip(&format!("no VA-API DMA-BUF export: {e}")),
+        };
+        let painted = Mapping::new(&export)
+            .map(|mut map| paint(&mut map, &export, 1, quadrants(display)))
+            .unwrap_or(false);
+        let frame = EngineFrame::ZeroCopy(zero_copy_frame(
+            export,
+            display,
+            PixelFormat::Nv12,
+            ColorSpace::Bt709,
+            TransferFunction::Sdr,
+        ));
+        let shot = renderer
+            .render_engine_frame_to_rgba(&frame, 0, 0)
+            .expect("zero-copy screenshot");
+        assert_eq!(shot.len(), (1280 * 720 * 4) as usize);
+        assert_eq!(renderer.live_egl_images(), 0);
+        if painted {
+            assert_quadrants(&shot, display, "zero-copy screenshot");
+            // The padded coded rows never reach the last picture row.
+            assert_px(&shot, 1280, 10, 719, [255, 255, 255], 4, "bottom row");
+        }
+    }
+
+    // -- spline, Display P3, Oklab, dynamic peak, contrast recovery ----------
+
+    /// Limited-range 10-bit BT.2020 PQ codes of linear BT.2020 `nits`.
+    fn pq_codes(nits: [f64; 3]) -> [u16; 3] {
+        super::super::rgb_to_ycbcr_2020_10bit(nits.map(super::super::nits_to_pq_signal))
+            .map(|c| c.round() as u16)
+    }
+
+    /// Code of a neutral PQ grey at `nits`.
+    fn pq_grey(nits: f64) -> [u16; 3] {
+        pq_codes([nits; 3])
+    }
+
+    /// Linear BT.2020 nits the shader decodes from limited-range `codes`.
+    fn decoded_nits(codes: [u16; 3]) -> [f64; 3] {
+        let [y, cb, cr] = codes.map(f64::from);
+        let (y, cb, cr) = (
+            (y - 64.0) / 876.0,
+            (cb - 512.0) / 896.0,
+            (cr - 512.0) / 896.0,
+        );
+        let r = y + 1.4746 * cr;
+        let b = y + 1.8814 * cb;
+        let g = (y - 0.2627 * r - 0.0593 * b) / 0.6780;
+        [r, g, b].map(|c| super::super::hdr_reference::pq_to_nits(c.clamp(0.0, 1.0)))
+    }
+
+    /// Mean RGB of the `size` x `size` block centred on (x, y): the GLES
+    /// output is dithered.
+    fn mean_px(pixels: &[u8], width: u32, (x, y): (u32, u32), size: u32) -> [f64; 3] {
+        let mut sum = [0.0; 3];
+        for dy in 0..size {
+            for dx in 0..size {
+                let p = px(pixels, width, x + dx - size / 2, y + dy - size / 2);
+                for c in 0..3 {
+                    sum[c] += f64::from(p[c]);
+                }
+            }
+        }
+        sum.map(|v| v / f64::from(size * size))
+    }
+
+    /// No dynamic peak, no contrast recovery: the static curve alone.
+    fn static_hdr() -> VideoRenderSettings {
+        VideoRenderSettings {
+            dynamic_peak: false,
+            contrast_recovery: 0.0,
+            ..VideoRenderSettings::default()
+        }
+    }
+
+    #[test]
+    fn spline_brightens_midtones_and_stays_ordered() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let (w, h) = (360, 200);
+        let frame = super::super::generate_test_p010_hdr10_frame(w, h, 0);
+        let bars = super::super::HDR10_TEST_LUMINANCE_NITS.len() as u32;
+        let mut by_mode = Vec::new();
+        for mode in [HdrToneMapMode::Bt2390, HdrToneMapMode::Spline] {
+            renderer.set_settings(VideoRenderSettings {
+                hdr_tone_map: mode,
+                ..static_hdr()
+            });
+            let pixels = renderer
+                .render_cpu_to_fbo(&frame, w, h, FitMode::Stretch)
+                .expect("HDR render");
+            let levels: Vec<f64> = (0..bars)
+                .map(|i| mean_px(&pixels, w, ((2 * i + 1) * w / (2 * bars), h * 5 / 8), 5)[1])
+                .collect();
+            eprintln!("{mode:?}: {levels:?}");
+            by_mode.push(levels);
+        }
+        let (eetf, spline) = (&by_mode[0], &by_mode[1]);
+        assert!(spline[0] <= 2.0);
+        assert!(spline.windows(2).all(|p| p[1] > p[0]), "ordered {spline:?}");
+        assert!(spline[5] < 254.0, "4000 nits rolls off under white");
+        assert!(
+            spline[1] > eetf[1] + 2.0 && spline[2] > eetf[2] + 2.0,
+            "{spline:?} vs {eetf:?}"
+        );
+        // The f64 mirror agrees.
+        use super::super::hdr_reference as hr;
+        for (i, nits) in super::super::HDR10_TEST_LUMINANCE_NITS
+            .iter()
+            .enumerate()
+            .skip(1)
+        {
+            let n = decoded_nits(pq_grey(*nits))[1];
+            let want = hr::srgb_oetf(hr::tone_luma(n, 10000.0, 203.0, true)) * 255.0;
+            assert!(
+                (spline[i] - want).abs() <= 3.0,
+                "{nits} nits: {} vs {want:.1}",
+                spline[i]
+            );
+        }
+    }
+
+    #[test]
+    fn display_p3_keeps_white_and_sdr_colour() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let display = (160, 90);
+        let frame = cpu_nv12(display, (display.0, display.0), quadrants(display));
+        let (w, h) = display;
+        renderer.set_settings(VideoRenderSettings {
+            output_gamut: OutputGamut::DisplayP3,
+            ..VideoRenderSettings::default()
+        });
+        let pixels = renderer
+            .render_cpu_to_fbo(&frame, w, h, FitMode::Stretch)
+            .expect("P3 render");
+        assert_px(
+            &pixels,
+            w,
+            w / 4,
+            h * 3 / 4,
+            [255, 255, 255],
+            1,
+            "D65 white",
+        );
+        assert_px(&pixels, w, w * 3 / 4, h * 3 / 4, [0, 0, 0], 1, "black");
+        // BT.709 red, re-expressed in P3 primaries (not the P3 primary).
+        let want = super::super::gamut::BT709_TO_DISPLAY_P3
+            .map(|row| (row[0].powf(1.0 / 2.4) * 255.0).round() as u8);
+        assert_px(&pixels, w, w / 4, h / 4, want, 4, "red in P3");
+        let grey = grey(display, 126);
+        let p3_grey = renderer
+            .render_cpu_to_fbo(&grey, w, h, FitMode::Stretch)
+            .unwrap();
+        renderer.set_settings(VideoRenderSettings::default());
+        let plain = renderer
+            .render_cpu_to_fbo(&grey, w, h, FitMode::Stretch)
+            .unwrap();
+        let (a, b) = (px(&p3_grey, w, w / 2, h / 2), px(&plain, w, w / 2, h / 2));
+        assert!(
+            a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 1),
+            "grey {a:?} vs {b:?}"
+        );
+
+        // HDR neutral greys stay neutral on P3.
+        let hdr = super::super::generate_test_p010_hdr10_frame(360, 200, 0);
+        renderer.set_settings(VideoRenderSettings {
+            output_gamut: OutputGamut::DisplayP3,
+            ..static_hdr()
+        });
+        let pixels = renderer
+            .render_cpu_to_fbo(&hdr, 360, 200, FitMode::Stretch)
+            .unwrap();
+        for i in 0..6 {
+            let p = mean_px(&pixels, 360, ((2 * i + 1) * 30, 125), 5);
+            assert!(
+                p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]) <= 2.0,
+                "neutral {p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn oklab_gamut_mapping_keeps_hue() {
+        use super::super::gamut;
+        use super::super::hdr_reference as hr;
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let colours = [
+            ("red", [150.0, 0.0, 0.0]),
+            ("green", [0.0, 150.0, 0.0]),
+            ("blue", [0.0, 0.0, 200.0]),
+            ("orange", [150.0, 60.0, 0.0]),
+        ];
+        let codes: Vec<[u16; 3]> = colours.iter().map(|(_, n)| pq_codes(*n)).collect();
+        let size = (160, 40);
+        let frame = cpu_p010(size, (size.0 * 2, size.0 * 2), |x, _| {
+            codes[(x * 4 / size.0) as usize]
+        });
+        for (output_gamut, p3) in [(OutputGamut::Bt709, false), (OutputGamut::DisplayP3, true)] {
+            let to_target = if p3 {
+                gamut::BT2020_TO_DISPLAY_P3
+            } else {
+                gamut::BT2020_TO_BT709
+            };
+            for perceptual in [true, false] {
+                renderer.set_settings(VideoRenderSettings {
+                    output_gamut,
+                    perceptual_gamut: perceptual,
+                    ..static_hdr()
+                });
+                let pixels = renderer
+                    .render_cpu_to_fbo(&frame, size.0, size.1, FitMode::Stretch)
+                    .expect("render");
+                for (i, (name, _)) in colours.iter().enumerate() {
+                    let got = mean_px(&pixels, size.0, (20 + 40 * i as u32, 20), 7);
+                    let lin = gamut::apply(&to_target, decoded_nits(codes[i]));
+                    let want = hr::hue_deg(hr::oklab(lin, p3));
+                    let dh = hr::hue_diff(hr::output_hue(got, p3), want);
+                    eprintln!("GLES {output_gamut:?} perceptual={perceptual} {name}: {got:?}, hue error {dh:.2}");
+                    assert!(got.iter().all(|c| c.is_finite()));
+                    if perceptual {
+                        assert!(dh < 3.0, "{output_gamut:?} {name}: hue moved {dh} deg");
+                    } else if *name == "blue" {
+                        assert!(dh > 6.0, "the legacy clip shifts blue: {dh}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A PQ frame: left half a 100-nit grey, right half a `highlight`-nit grey.
+    fn split_scene(size: (u32, u32), highlight: f64) -> VideoFrame {
+        let (mid, hi) = (pq_grey(100.0), pq_grey(highlight));
+        cpu_p010(size, (size.0 * 2, size.0 * 2), move |x, _| {
+            if x < size.0 / 2 {
+                mid
+            } else {
+                hi
+            }
+        })
+    }
+
+    #[test]
+    fn dynamic_peak_follows_the_scene() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let size = (192, 108);
+        let (w, h) = size;
+        let render = |r: &mut EglDmaBufRenderer, highlight: f64| {
+            let pixels = r
+                .render_cpu_to_fbo(&split_scene(size, highlight), w, h, FitMode::Stretch)
+                .expect("HDR render");
+            (
+                mean_px(&pixels, w, (w / 4, h / 2), 9)[1],
+                r.dynamic_peak_nits(),
+            )
+        };
+        renderer.set_settings(VideoRenderSettings {
+            contrast_recovery: 0.0,
+            ..VideoRenderSettings::default()
+        });
+        assert_eq!(renderer.dynamic_peak_nits(), None, "nothing measured yet");
+        let (mid_dim, peak_dim) = render(&mut renderer, 250.0);
+        let (mid_bright, peak_bright) = render(&mut renderer, 4000.0);
+        let (peak_dim, peak_bright) = (peak_dim.expect("measured"), peak_bright.expect("measured"));
+        eprintln!("250-nit scene: peak {peak_dim}, 100 nits -> {mid_dim}; 4000-nit scene: peak {peak_bright}, 100 nits -> {mid_bright}");
+        assert!((240.0..=275.0).contains(&peak_dim), "dim peak {peak_dim}");
+        assert!(
+            (3700.0..=4300.0).contains(&peak_bright),
+            "a 2x brighter peak snaps: {peak_bright}"
+        );
+        assert!(peak_dim < peak_bright);
+        assert!(
+            mid_dim > mid_bright + 10.0,
+            "the dim scene shows its midtones brighter"
+        );
+        // Against the static 10000-nit curve the dim scene gains a lot.
+        renderer.set_settings(static_hdr());
+        let (mid_static, none) = render(&mut renderer, 250.0);
+        assert_eq!(none, None, "dynamic peak off reports nothing");
+        assert!(
+            mid_dim > mid_static + 10.0,
+            "{mid_dim} vs static {mid_static}"
+        );
+
+        // Similar frames: the peak ramps smoothly (faster up than down).
+        renderer.set_settings(VideoRenderSettings {
+            contrast_recovery: 0.0,
+            ..VideoRenderSettings::default()
+        });
+        renderer.reset_dynamic_peak();
+        let (_, start) = render(&mut renderer, 1000.0);
+        let start = start.unwrap();
+        let mut peaks = vec![start];
+        for _ in 0..40 {
+            peaks.push(render(&mut renderer, 1300.0).1.unwrap());
+        }
+        eprintln!("ramp 1000 -> 1300 nits: {:?}", &peaks[..6]);
+        assert!(
+            peaks[1] > start && peaks[1] < start + 0.5 * (1300.0 - start),
+            "{peaks:?}"
+        );
+        assert!(
+            peaks.windows(2).all(|p| p[1] >= p[0]),
+            "monotonic ramp {peaks:?}"
+        );
+        let settled = *peaks.last().unwrap();
+        assert!(
+            (1250.0..=1400.0).contains(&settled),
+            "settles at the new peak: {settled}"
+        );
+        let (_, down) = render(&mut renderer, 1000.0);
+        let fall = settled - down.unwrap();
+        assert!(
+            fall > 0.0 && fall < peaks[1] - start,
+            "falls slower than it rose: {fall}"
+        );
+
+        // Scene cuts snap: a 2x brighter peak, then a big mean drop.
+        let (_, cut_up) = render(&mut renderer, 4000.0);
+        assert!(cut_up.unwrap() > 3700.0, "{cut_up:?}");
+        let (_, cut_down) = render(&mut renderer, 250.0);
+        assert!(
+            cut_down.unwrap() < 275.0,
+            "a mean-brightness cut snaps down: {cut_down:?}"
+        );
+
+        // SDR frames and stops reset it.
+        let mut sdr = split_scene(size, 250.0);
+        sdr.transfer = TransferFunction::Sdr;
+        renderer
+            .render_cpu_to_fbo(&sdr, w, h, FitMode::Stretch)
+            .unwrap();
+        assert_eq!(renderer.dynamic_peak_nits(), None, "SDR has no scene peak");
+        render(&mut renderer, 1000.0);
+        assert!(renderer.dynamic_peak_nits().is_some());
+        renderer.clear_current_fb(0, 0);
+        assert_eq!(
+            renderer.dynamic_peak_nits(),
+            None,
+            "a stop forgets the scene"
+        );
+        // Passthrough skips the analysis.
+        renderer.set_settings(VideoRenderSettings {
+            hdr_tone_map: HdrToneMapMode::Passthrough,
+            ..VideoRenderSettings::default()
+        });
+        assert_eq!(render(&mut renderer, 1000.0).1, None);
+        // The metadata peak caps it.
+        renderer.set_settings(VideoRenderSettings::default());
+        let mut capped = split_scene(size, 4000.0);
+        capped.hdr_metadata.max_cll = Some(1000);
+        renderer
+            .render_cpu_to_fbo(&capped, w, h, FitMode::Stretch)
+            .unwrap();
+        assert!(renderer.dynamic_peak_nits().unwrap() <= 1000.0);
+    }
+
+    #[test]
+    fn live_frames_read_the_peak_back_without_waiting() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        if renderer.luma.fbo == 0 || renderer.readback.slots.is_empty() {
+            return skip("no luminance grid or readback buffers");
+        }
+        let size = (192, 108);
+        let gl = renderer.gl;
+        let guard = renderer.bind_owned().expect("current");
+        let finish: unsafe extern "C" fn() =
+            unsafe { renderer.gl.lookup_fn("glFinish") }.expect("glFinish");
+        renderer.ensure_target(size.0, size.1).expect("target");
+        unsafe { (gl.bind_framebuffer)(GL_FRAMEBUFFER, renderer.target.fbo) };
+        renderer.set_settings(VideoRenderSettings {
+            contrast_recovery: 0.0,
+            ..VideoRenderSettings::default()
+        });
+        let live = |r: &mut EglDmaBufRenderer, highlight: f64| {
+            r.render_cpu_to_current_fb(
+                &split_scene(size, highlight),
+                size.0,
+                size.1,
+                FitMode::Stretch,
+            )
+            .expect("live HDR frame");
+            r.dynamic_peak_nits().expect("peak")
+        };
+        // The first frame of a stream reads its own grid back.
+        let first = live(&mut renderer, 250.0);
+        assert!((240.0..=275.0).contains(&first), "{first}");
+        // Later frames queue their grid and use those of earlier frames: a
+        // brighter frame shows up one frame late, once the GPU is done.
+        let same = live(&mut renderer, 4000.0);
+        assert!((240.0..=275.0).contains(&same), "not waited for: {same}");
+        unsafe { finish() };
+        let snapped = live(&mut renderer, 4000.0);
+        assert!(snapped > 3700.0, "the 4000-nit frame arrives: {snapped}");
+        // Nothing queued is lost or reread while the GPU keeps up.
+        for _ in 0..10 {
+            unsafe { finish() };
+            let peak = live(&mut renderer, 4000.0);
+            assert!((3700.0..=4300.0).contains(&peak), "{peak}");
+        }
+        // A stop forgets the queue: the next stream starts synchronously.
+        renderer.clear_current_fb(0, 0);
+        let restart = live(&mut renderer, 250.0);
+        assert!((240.0..=275.0).contains(&restart), "{restart}");
+        assert!(gl.check("live readback").is_ok());
+        // Offscreen captures stay synchronous and exact.
+        drop(guard);
+        renderer
+            .render_cpu_to_fbo(&split_scene(size, 4000.0), size.0, size.1, FitMode::Stretch)
+            .expect("capture");
+        let captured = renderer.dynamic_peak_nits().unwrap();
+        assert!(captured > 3700.0, "{captured}");
+    }
+
+    #[test]
+    fn contrast_recovery_restores_highlight_detail() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let size = (192, 108);
+        let (w, h) = size;
+        let (lo, hi, flat) = (pq_grey(1200.0), pq_grey(3000.0), pq_grey(2000.0));
+        let bright_cell = |x: u32, y: u32| (x / 2 + y / 2) % 2 == 0;
+        let textured = cpu_p010(size, (w * 2, w * 2), move |x, y| {
+            if bright_cell(x, y) {
+                hi
+            } else {
+                lo
+            }
+        });
+        let plain = cpu_p010(size, (w * 2, w * 2), move |_, _| flat);
+        // Mean output of the bright cells minus the dark cells, centre area.
+        let amplitude = |pixels: &[u8]| {
+            let (mut b, mut d, mut nb, mut nd) = (0.0, 0.0, 0.0, 0.0);
+            for y in h / 4..h * 3 / 4 {
+                for x in w / 4..w * 3 / 4 {
+                    let v = f64::from(px(pixels, w, x, y)[1]);
+                    if bright_cell(x, y) {
+                        b += v;
+                        nb += 1.0;
+                    } else {
+                        d += v;
+                        nd += 1.0;
+                    }
+                }
+            }
+            b / nb - d / nd
+        };
+        let mut amps = Vec::new();
+        let mut flats = Vec::new();
+        for strength in [0.0, 0.3, 1.0] {
+            renderer.set_settings(VideoRenderSettings {
+                contrast_recovery: strength,
+                dynamic_peak: false,
+                ..VideoRenderSettings::default()
+            });
+            let t = renderer
+                .render_cpu_to_fbo(&textured, w, h, FitMode::Stretch)
+                .unwrap();
+            amps.push(amplitude(&t));
+            flats.push(
+                renderer
+                    .render_cpu_to_fbo(&plain, w, h, FitMode::Stretch)
+                    .unwrap(),
+            );
+        }
+        eprintln!("highlight texture amplitude at recovery 0, 0.3, 1: {amps:?}");
+        assert!(amps[1] > amps[0] + 1.0, "{amps:?}");
+        assert!(amps[2] > amps[1] + 2.0, "{amps:?}");
+        // A flat field has no detail to recover: unchanged.
+        for (i, f) in flats.iter().enumerate().skip(1) {
+            let worst = f
+                .iter()
+                .zip(&flats[0])
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap();
+            assert!(worst <= 1, "flat field changed by {worst} at strength {i}");
+        }
+        // Works with the dynamic peak too (the default).
+        renderer.set_settings(VideoRenderSettings::default());
+        let t = renderer
+            .render_cpu_to_fbo(&textured, w, h, FitMode::Stretch)
+            .unwrap();
+        renderer.set_settings(VideoRenderSettings {
+            contrast_recovery: 0.0,
+            ..VideoRenderSettings::default()
+        });
+        let t0 = renderer
+            .render_cpu_to_fbo(&textured, w, h, FitMode::Stretch)
+            .unwrap();
+        assert!(
+            amplitude(&t) > amplitude(&t0),
+            "{} vs {}",
+            amplitude(&t),
+            amplitude(&t0)
+        );
+    }
+
+    // -- 4K P010 HDR10 benchmark ------------------------------------------------
+
+    /// A 3840x2160 P010 DMA-BUF painted with an HDR10 scene: a real
+    /// VA-API decoder surface when there is one, else a linear GBM buffer
+    /// (one `R16` buffer of 3240 rows: luma, then interleaved chroma at the
+    /// same pitch, the layout a decoder exports).
+    fn p010_4k(stress: bool) -> Option<(ZeroCopyFrame, Option<GbmDevice>, &'static str)> {
+        let (w, h) = (3840u32, 2160u32);
+        let (export, gbm, source) = match probe_vaapi_dmabuf_with(PixelFormat::P010, w, h) {
+            Ok(export) => (export, None, "VA-API surface"),
+            Err(_) => {
+                let (export, gbm) = gbm_p010_export(w, h)?;
+                (export, Some(gbm), "GBM linear buffer")
+            }
+        };
+        // `stress`: a bright graded HDR10 scene, low-saturation colour from
+        // 1 to 600 nits (much of it tone-mapped near white, so out of the
+        // gamut-mapping fast path), a band of saturated BT.2020 colour (out
+        // of BT.709 gamut) and 1000-4000-nit speculars. Otherwise a typical
+        // film frame: the same colour from 1 to 250 nits, mostly dim
+        // (average about 70 nits), with the speculars.
+        let scene = move |x: u32, y: u32| -> [u16; 3] {
+            let (u, v) = (f64::from(x) / f64::from(w), f64::from(y) / f64::from(h));
+            let level = 0.5 + 0.5 * (u * 9.0).sin().abs();
+            let nits = if stress {
+                1.0 + 600.0 * (1.0 - v) * level
+            } else {
+                1.0 + 250.0 * (1.0 - v) * (1.0 - v) * level
+            };
+            let hue = u * std::f64::consts::TAU;
+            let sat = if stress && v > 0.75 { 0.95 } else { 0.25 };
+            let mut rgb = [0.0, 2.0, 4.0].map(|o| {
+                nits * (1.0 + sat * (hue + o * std::f64::consts::FRAC_PI_3).cos()).max(0.0)
+            });
+            if (x / 64 + y / 64) % 23 == 0 {
+                rgb = rgb.map(|c| c * 6.0 + 800.0);
+            }
+            pq_codes(rgb.map(|c| c.min(10000.0)))
+        };
+        let painted = Mapping::new(&export)
+            .map(|mut map| paint(&mut map, &export, 2, scene))
+            .unwrap_or(false);
+        if !painted {
+            return None;
+        }
+        let mut frame = zero_copy_frame(
+            export,
+            (w, h),
+            PixelFormat::P010,
+            ColorSpace::Bt2020,
+            TransferFunction::Pq,
+        );
+        frame.hdr_metadata.max_cll = Some(4000);
+        Some((frame, gbm, source))
+    }
+
+    fn gbm_p010_export(w: u32, h: u32) -> Option<(DmaBufExport, GbmDevice)> {
+        type BoCreate = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32) -> *mut c_void;
+        let gbm = GbmDevice::open()?;
+        let lib = unsafe { Library::new("libgbm.so.1") }.ok()?;
+        let create: BoCreate = unsafe { lib_fn(&lib, "gbm_bo_create")? };
+        let get_fd: unsafe extern "C" fn(*mut c_void) -> c_int =
+            unsafe { lib_fn(&lib, "gbm_bo_get_fd")? };
+        let get_stride: unsafe extern "C" fn(*mut c_void) -> u32 =
+            unsafe { lib_fn(&lib, "gbm_bo_get_stride")? };
+        let destroy: unsafe extern "C" fn(*mut c_void) = unsafe { lib_fn(&lib, "gbm_bo_destroy")? };
+        const R16: u32 = u32::from_le_bytes(*b"R16 ");
+        const USE_RENDERING: u32 = 1 << 2;
+        const USE_LINEAR: u32 = 1 << 4;
+        let bo = unsafe { create(gbm.device, w, h + h / 2, R16, USE_LINEAR | USE_RENDERING) };
+        if bo.is_null() {
+            return None;
+        }
+        let fd = unsafe { get_fd(bo) };
+        let pitch = unsafe { get_stride(bo) };
+        // The DMA-BUF fd keeps the memory alive.
+        unsafe { destroy(bo) };
+        if fd < 0 {
+            return None;
+        }
+        let export = DmaBufExport {
+            width: w,
+            height: h,
+            fourcc: DRM_FORMAT_P010,
+            modifier: 0,
+            fd: unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) },
+            planes: vec![
+                crate::DmaBufPlane { offset: 0, pitch },
+                crate::DmaBufPlane {
+                    offset: pitch * h,
+                    pitch,
+                },
+            ],
+        };
+        Some((export, gbm))
+    }
+
+    /// `cargo test --release --lib render::dmabuf_egl::tests::bench_4k_p010_hdr10 -- --ignored --nocapture`
+    ///
+    /// A 4K P010 HDR10 DMA-BUF drawn into a 2560x1600 framebuffer (a Retina
+    /// window) with the Flutter player's settings, like live playback
+    /// (`render_dmabuf_to_current_fb`), plus ablations.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_4k_p010_hdr10() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let Some((graded, _gbm, source)) = p010_4k(true) else {
+            return skip("no 4K P010 DMA-BUF");
+        };
+        let Some((natural, _gbm2, _)) = p010_4k(false) else {
+            return skip("no 4K P010 DMA-BUF");
+        };
+        eprintln!(
+            "BENCH 4K P010 HDR10 {source} (modifier {:#x}) -> {}x{}",
+            graded.dmabuf.modifier, 2560, 1600
+        );
+        let (vw, vh) = (2560u32, 1600u32);
+        let flutter = VideoRenderSettings {
+            hdr_tone_map: HdrToneMapMode::Spline,
+            high_quality_scaling: true,
+            dynamic_peak: true,
+            contrast_recovery: 0.3,
+            perceptual_gamut: true,
+            output_gamut: OutputGamut::Bt709,
+            ..VideoRenderSettings::default()
+        };
+        let gl = renderer.gl;
+        let guard = renderer.bind_owned().expect("current");
+        let finish: unsafe extern "C" fn() =
+            unsafe { renderer.gl.lookup_fn("glFinish") }.expect("glFinish");
+        renderer.ensure_target(vw, vh).expect("target");
+        unsafe { (gl.bind_framebuffer)(GL_FRAMEBUFFER, renderer.target.fbo) };
+        let iterations: u32 = std::env::var("VEYLO_BENCH_FRAMES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(240);
+        let cases = [
+            ("flutter defaults, bright", flutter, &graded),
+            ("flutter defaults, film", flutter, &natural),
+            (
+                "  film, no perc. gamut",
+                VideoRenderSettings {
+                    perceptual_gamut: false,
+                    ..flutter
+                },
+                &natural,
+            ),
+            (
+                "  no perceptual gamut",
+                VideoRenderSettings {
+                    perceptual_gamut: false,
+                    ..flutter
+                },
+                &graded,
+            ),
+            (
+                "  bilinear (hq off)",
+                VideoRenderSettings {
+                    high_quality_scaling: false,
+                    ..flutter
+                },
+                &graded,
+            ),
+            (
+                "  no analysis",
+                VideoRenderSettings {
+                    dynamic_peak: false,
+                    contrast_recovery: 0.0,
+                    ..flutter
+                },
+                &graded,
+            ),
+            (
+                "  no dynamic peak",
+                VideoRenderSettings {
+                    dynamic_peak: false,
+                    ..flutter
+                },
+                &graded,
+            ),
+        ];
+        for (name, settings, frame) in cases {
+            renderer.set_settings(settings);
+            renderer.reset_dynamic_peak();
+            for _ in 0..20 {
+                renderer
+                    .render_dmabuf_to_current_fb(frame, vw, vh, FitMode::Fit)
+                    .expect("warm-up");
+            }
+            unsafe { finish() };
+            // Pipelined, like a compositor-driven loop: throughput.
+            let mut call = std::time::Duration::ZERO;
+            let start = std::time::Instant::now();
+            for _ in 0..iterations {
+                let t = std::time::Instant::now();
+                renderer
+                    .render_dmabuf_to_current_fb(frame, vw, vh, FitMode::Fit)
+                    .expect("render");
+                call += t.elapsed();
+            }
+            unsafe { finish() };
+            let total = start.elapsed().as_secs_f64() * 1e3 / f64::from(iterations);
+            let call = call.as_secs_f64() * 1e3 / f64::from(iterations);
+            // Serialised: one frame's full latency (call + GPU done).
+            let mut lat = std::time::Duration::ZERO;
+            for _ in 0..iterations / 4 {
+                let t = std::time::Instant::now();
+                renderer
+                    .render_dmabuf_to_current_fb(frame, vw, vh, FitMode::Fit)
+                    .expect("render");
+                unsafe { finish() };
+                lat += t.elapsed();
+            }
+            let lat = lat.as_secs_f64() * 1e3 / f64::from(iterations / 4);
+            // Paced at 60 Hz like vsync-driven playback: how long the
+            // render call blocks the (UI / raster) thread.
+            let period = std::time::Duration::from_micros(16_667);
+            let mut paced = Vec::new();
+            for _ in 0..iterations / 4 {
+                let t = std::time::Instant::now();
+                renderer
+                    .render_dmabuf_to_current_fb(frame, vw, vh, FitMode::Fit)
+                    .expect("render");
+                let spent = t.elapsed();
+                paced.push(spent.as_secs_f64() * 1e3);
+                std::thread::sleep(period.saturating_sub(spent));
+            }
+            paced.sort_by(f64::total_cmp);
+            let blocked = paced[paced.len() / 2];
+            eprintln!(
+                "BENCH {name:<24} {total:7.3} ms/frame ({:6.1} fps)  latency {lat:7.3} ms  call @60Hz {blocked:6.3} ms (burst {call:6.3})  peak {:?}",
+                1e3 / total,
+                renderer.dynamic_peak_nits()
+            );
+        }
+        drop(guard);
+    }
+
+    // -----------------------------------------------------------------------
+    // Dolby Vision Profile 5 (IPT-PQ-c2)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn dolby_vision_ipt_never_takes_external_oes() {
+        use DmaBufImportPath::{ExternalOes, TwoPlaneTexture2D};
+        let dv = ColorSpace::DolbyVisionIpt;
+        // Even with ExternalOes cached (an earlier HDR10 stream) and offered.
+        assert_eq!(
+            import_order(Some(ExternalOes), true, true, dv),
+            vec![TwoPlaneTexture2D]
+        );
+        assert_eq!(import_order(None, true, true, dv), vec![TwoPlaneTexture2D]);
+        // No norm16 textures: no import at all rather than wrong colour.
+        assert!(import_order(Some(ExternalOes), false, true, dv).is_empty());
+        // Other colour spaces keep the cached path first and the fallback.
+        for cs in [ColorSpace::Bt709, ColorSpace::Bt601, ColorSpace::Bt2020] {
+            let order = import_order(Some(ExternalOes), true, true, cs);
+            assert_eq!(order.first(), Some(&ExternalOes), "{cs:?}");
+            assert!(order.contains(&TwoPlaneTexture2D), "{cs:?}");
+            assert_eq!(import_order(None, false, true, cs), vec![ExternalOes]);
+        }
+        assert_eq!(color_space_mode(dv), 3);
+        assert!(FRAGMENT_BODY.contains("const int CS_DV_IPT = 3;"));
+        assert_eq!(
+            effective_transfer(dv, TransferFunction::Sdr),
+            TransferFunction::Pq
+        );
+    }
+
+    /// Full-range P010 Dolby Vision IPT-PQ-c2 picture: `pick` gives the
+    /// normalised (I, P, T) of a pixel, P and T centred on 0.
+    fn dv_ipt_frame(size: (u32, u32), pick: impl Fn(u32, u32) -> [f64; 3]) -> VideoFrame {
+        let mut frame = cpu_p010(size, (size.0 * 2, size.0 * 2), move |x, y| {
+            let [i, p, t] = pick(x, y);
+            let chroma = |v: f64| (512.0 + (v * 1023.0).round()).clamp(0.0, 1023.0) as u16;
+            [(i * 1023.0).round().clamp(0.0, 1023.0) as u16, chroma(p), chroma(t)]
+        });
+        frame.color_space = ColorSpace::DolbyVisionIpt;
+        frame.transfer = TransferFunction::Pq;
+        frame.color_range = crate::ColorRange::Full;
+        frame
+    }
+
+    /// I = 0.1 ..= 0.9 in nine vertical bars, P = T = 0.
+    const DV_GREY_BARS: u32 = 9;
+
+    fn dv_grey_level(bar: u32) -> f64 {
+        f64::from(bar + 1) / 10.0
+    }
+
+    #[test]
+    fn cpu_dolby_vision_ipt_greys_stay_neutral() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        renderer.set_settings(static_hdr());
+        let (w, h) = (360, 40);
+        let bar_w = w / DV_GREY_BARS;
+        let dv = dv_ipt_frame((w, h), |x, _| [dv_grey_level((x / bar_w).min(8)), 0.0, 0.0]);
+        // The HDR10 grey of the same PQ signal carries the same light.
+        let hdr10 = cpu_p010((w, h), (w * 2, w * 2), |x, _| {
+            let i = dv_grey_level((x / bar_w).min(8));
+            [(64.0 + 876.0 * i).round() as u16, 512, 512]
+        });
+        let norm16 = renderer.cpu_p010_is_16bit();
+        for path in [norm16, false] {
+            renderer.cpu_p010_norm16 = path;
+            let got = renderer
+                .render_cpu_to_fbo(&dv, w, h, FitMode::Stretch)
+                .expect("DV render");
+            let reference = renderer
+                .render_cpu_to_fbo(&hdr10, w, h, FitMode::Stretch)
+                .expect("HDR10 render");
+            let mut last = -1.0;
+            for bar in 0..DV_GREY_BARS {
+                let at = (bar * bar_w + bar_w / 2, h / 2);
+                let p = mean_px(&got, w, at, 9);
+                let want = mean_px(&reference, w, at, 9);
+                eprintln!("DV I = {:.1} ({}-bit): {p:?}, HDR10 {want:?}", dv_grey_level(bar), if path { 16 } else { 8 });
+                assert!(
+                    (p[0] - p[1]).abs() <= 1.0 && (p[1] - p[2]).abs() <= 1.0,
+                    "I = {:.1} is tinted: {p:?}",
+                    dv_grey_level(bar)
+                );
+                for c in 0..3 {
+                    assert!((p[c] - want[c]).abs() <= 3.0, "I = {:.1}: {p:?} vs HDR10 {want:?}", dv_grey_level(bar));
+                }
+                assert!(p[1] > last, "brighter I is brighter");
+                last = p[1];
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_dolby_vision_ipt_hues_hold() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        renderer.set_settings(static_hdr());
+        let r = |ipt: [f64; 3]| {
+            let nits = super::super::hdr_reference::dv_ipt_to_bt2020_nits(ipt);
+            let lin = super::super::gamut::apply(&super::super::gamut::BT2020_TO_BT709, nits);
+            let hr = super::super::hdr_reference::hue_deg(super::super::hdr_reference::oklab(
+                lin.map(|v| v / 100.0),
+                false,
+            ));
+            (lin, hr)
+        };
+        // (I, P, T), and the channel that must lead / trail.
+        let patches: [([f64; 3], &str); 4] = [
+            ([0.5, 0.08, 0.0], "+P red"),
+            ([0.5, -0.08, 0.0], "-P green-cyan"),
+            ([0.5, 0.0, 0.08], "+T yellow"),
+            ([0.5, 0.0, -0.08], "-T blue"),
+        ];
+        let (w, h) = (160, 40);
+        let frame = dv_ipt_frame((w, h), |x, _| patches[(x / 40).min(3) as usize].0);
+        let pixels = renderer
+            .render_cpu_to_fbo(&frame, w, h, FitMode::Stretch)
+            .expect("DV render");
+        for (k, (ipt, what)) in patches.iter().enumerate() {
+            let p = mean_px(&pixels, w, (k as u32 * 40 + 20, h / 2), 9);
+            let (lin, want_hue) = r(*ipt);
+            let got_hue = super::super::hdr_reference::output_hue(p, false);
+            eprintln!("DV {what}: {p:?} hue {got_hue:.0} (reference {want_hue:.0}, {lin:?})");
+            let max = |c: [f64; 3]| (0..3).max_by(|&a, &b| c[a].total_cmp(&c[b])).unwrap();
+            let min = |c: [f64; 3]| (0..3).min_by(|&a, &b| c[a].total_cmp(&c[b])).unwrap();
+            match k {
+                0 => assert_eq!(max(p), 0, "{what}: {p:?}"),
+                1 => assert_eq!(min(p), 0, "{what}: {p:?}"),
+                2 => assert_eq!(min(p), 2, "{what}: {p:?}"),
+                _ => assert_eq!(max(p), 2, "{what}: {p:?}"),
+            }
+            assert_eq!((max(p), min(p)), (max(lin), min(lin)), "{what}: {p:?} vs {lin:?}");
+            assert!(
+                super::super::hdr_reference::hue_diff(got_hue, want_hue) < 12.0,
+                "{what}: hue {got_hue} vs {want_hue}"
+            );
+        }
+    }
+
+    #[test]
+    fn dolby_vision_ipt_dynamic_peak_reads_the_scene() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let size = (192, 108);
+        let (w, h) = size;
+        let pq = super::super::hdr_reference::nits_to_pq;
+        let scene = |highlight: f64| {
+            dv_ipt_frame(size, move |x, _| {
+                [if x < w / 2 { pq(100.0) } else { pq(highlight) }, 0.0, 0.0]
+            })
+        };
+        renderer.set_settings(VideoRenderSettings {
+            contrast_recovery: 0.0,
+            ..VideoRenderSettings::default()
+        });
+        for highlight in [250.0, 4000.0] {
+            renderer.reset_dynamic_peak();
+            let dv = renderer
+                .render_cpu_to_fbo(&scene(highlight), w, h, FitMode::Stretch)
+                .expect("DV render");
+            let peak = renderer.dynamic_peak_nits().expect("DV frames are analysed");
+            renderer.reset_dynamic_peak();
+            let hdr10 = renderer
+                .render_cpu_to_fbo(&split_scene(size, highlight), w, h, FitMode::Stretch)
+                .expect("HDR10 render");
+            let hdr10_peak = renderer.dynamic_peak_nits().expect("measured");
+            eprintln!("DV {highlight}-nit scene: peak {peak} (HDR10 {hdr10_peak})");
+            assert!(
+                (peak - hdr10_peak).abs() <= hdr10_peak * 0.03,
+                "DV peak {peak} vs HDR10 {hdr10_peak}"
+            );
+            let (a, b) = (mean_px(&dv, w, (w / 4, h / 2), 9), mean_px(&hdr10, w, (w / 4, h / 2), 9));
+            assert!((a[1] - b[1]).abs() <= 3.0, "100 nits: DV {a:?} vs HDR10 {b:?}");
+        }
+        // Contrast recovery runs on the analysed grid too and keeps greys.
+        renderer.set_settings(VideoRenderSettings::default());
+        let pixels = renderer
+            .render_cpu_to_fbo(&scene(4000.0), w, h, FitMode::Stretch)
+            .expect("DV render with contrast recovery");
+        let p = mean_px(&pixels, w, (w * 3 / 4, h / 2), 9);
+        assert!((p[0] - p[1]).abs() <= 1.0 && (p[1] - p[2]).abs() <= 1.0, "{p:?}");
+    }
+
+    /// Zero-copy Dolby Vision: imported two-plane even when ExternalOes is
+    /// the cached P010 path, and a neutral IPT grey stays neutral.
+    #[test]
+    fn dolby_vision_ipt_dmabuf_bypasses_external_oes() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let display = (640, 360);
+        let export = match probe_vaapi_dmabuf_with(PixelFormat::P010, display.0, display.1) {
+            Ok(e) => e,
+            Err(e) => return skip(&format!("no VA-API P010 DMA-BUF export: {e}")),
+        };
+        let grey = [512, 512, 512];
+        let painted = Mapping::new(&export)
+            .map(|mut map| {
+                paint(&mut map, &export, 2, |_, y| if y >= display.1 { PADDING } else { grey })
+            })
+            .unwrap_or(false);
+        let mut frame = zero_copy_frame(
+            export,
+            display,
+            PixelFormat::P010,
+            ColorSpace::DolbyVisionIpt,
+            TransferFunction::Pq,
+        );
+        frame.color_range = crate::ColorRange::Full;
+        renderer.p010_path = Some(DmaBufImportPath::ExternalOes);
+        let (w, h) = (320, 180);
+        let result = renderer.render_dmabuf_to_fbo(&frame, w, h, FitMode::Stretch);
+        if !renderer.info().has_r16_norm {
+            assert!(result.is_err(), "no two-plane P010: refused, not drawn via OES");
+            return skip("no GL_EXT_texture_norm16");
+        }
+        let pixels = result.expect("DV zero-copy render");
+        assert_eq!(
+            renderer.import_path(PixelFormat::P010),
+            Some(DmaBufImportPath::TwoPlaneTexture2D)
+        );
+        assert_eq!(renderer.live_egl_images(), 0);
+        if painted {
+            let p = mean_px(&pixels, w, (w / 2, h / 2), 9);
+            eprintln!("DV zero-copy I = 0.5 grey: {p:?}");
+            assert!(p[1] > 40.0, "{p:?}");
+            assert!((p[0] - p[1]).abs() <= 1.0 && (p[1] - p[2]).abs() <= 1.0, "{p:?}");
+        }
+    }
+}

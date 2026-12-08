@@ -11,6 +11,8 @@ import 'package:media_kit_video/media_kit_video.dart';
 
 import '../bridge/veylo_bridge.dart';
 import '../player/mpv_profile.dart';
+import '../player/native_video.dart';
+import '../player/rust_player.dart';
 import '../state/app_state.dart';
 import '../theme/veylo_theme.dart';
 import '../widgets/finding_runner.dart';
@@ -18,7 +20,7 @@ import '../widgets/glass.dart';
 import '../widgets/veylo_icons.dart';
 
 /// In-app Theatre modal matching the Dioxus app's TheatreSheet layout & interactions,
-/// powered natively by Veylo's own libmpv player (zero YouTube iframe, zero external browser).
+/// powered natively by Veylo's own Rust player (zero YouTube iframe, zero external browser).
 class TheatreScreen extends StatefulWidget {
   const TheatreScreen({super.key, required this.session});
   final TheatreSession session;
@@ -31,12 +33,50 @@ class _TheatreScreenState extends State<TheatreScreen> {
   static const MethodChannel _windowChannel = MethodChannel('veylo/window');
   static const MethodChannel _videoChannel = MethodChannel('veylo/video');
 
-  late final Player _player;
+  // libmpv, created only off Linux when a clip plays on it. Linux plays every clip through the
+  // native Rust player and never creates (or loads) libmpv; Windows, macOS and Android try the
+  // native player first and create libmpv only when it hands a clip over.
+  Player? _player;
   VideoController? _controller;
   bool _nativeWaylandVideo = false;
+  bool _mpvVideoAttached = false;
   bool _playerReady = false;
+  bool _closing = false;
   final FocusNode _focus = FocusNode();
   AppState? _app;
+
+  // Veylo's native Rust player: the only player on Linux; tried first on Windows, macOS and
+  // Android, where libmpv plays the same clip when it can't.
+  RustPlayerController? _rust;
+  static final RustEnginePolicy _enginePolicy = RustEnginePolicy.current;
+  static bool get _rustWanted => _enginePolicy.triesRust;
+  static bool get _rustOnly => _enginePolicy == RustEnginePolicy.rustOnly;
+  // libmpv took over on this screen: later clips play there too.
+  bool _mpvTookOver = false;
+  bool _useRust = false;
+  bool _rustAttaching = false;
+  bool _rustFirstFrame = false;
+  Timer? _rustFirstFrameTimer;
+  RustPlayerState _rustState = RustPlayerState.empty;
+  RustTransfer? _rustColorTransfer;
+  bool _rustNativeHdr = false;
+
+  // Opens run one at a time, so a clip switch never races the native player's attach/close.
+  Future<void> _openChain = Future<void>.value();
+
+  // Player settings (read once in _initPlayer).
+  String _hwdecMode = 'auto';
+  bool _audioPassthrough = false;
+  bool _hdrOutput = true;
+  bool _nightMode = false;
+  double _dialogueBoostDb = 0;
+  bool _spatialAudio = false;
+  double _sharpness = 0;
+  double _deband = 0;
+  double _hdrTargetNits = 203;
+  RustHdrToneMapMode _hdrToneMap = RustHdrToneMapMode.spline;
+  bool _ssdCache = true;
+  bool _parallelHttp = false;
 
   int _index = 0;
   int _loadSeq = 0;
@@ -53,6 +93,9 @@ class _TheatreScreenState extends State<TheatreScreen> {
   String? _error;
   String? _quality;
   String? _hdr;
+  // The source's own quality/HDR labels; the native player fills in what they leave out.
+  String? _srcQuality;
+  String? _srcHdr;
   List<Map<String, dynamic>> _captions = const [];
   List<SourceItem> _clipSources = const [];
   int _sourceIdx = 0;
@@ -74,51 +117,50 @@ class _TheatreScreenState extends State<TheatreScreen> {
   // Last logical rect pushed to Wayland subsurface (avoid redundant IPC).
   int _sentX = -1, _sentY = -1, _sentW = -1, _sentH = -1;
 
+  /// The stage is a transparent hole over a native Wayland picture (libmpv's or the Rust
+  /// player's subsurface) rather than a Flutter widget.
+  bool get _holePunch =>
+      _nativeWaylandVideo ||
+      _rustAttaching ||
+      (_useRust && NativeVideo.textureId == null);
+
   @override
   void initState() {
     super.initState();
     final n = widget.session.clips.length;
     _index = n > 0 ? widget.session.initialIndex.clamp(0, n - 1) : 0;
 
-    _player = Player(
-      configuration: const PlayerConfiguration(
-        title: 'Veylo',
-        vo: 'libmpv',
-        osc: false,
-        bufferSize: 128 << 20,
-        libass: true,
-        logLevel: MPVLogLevel.warn,
-      ),
-    );
-    if (!Platform.isLinux) {
-      _controller = VideoController(_player);
-    }
+    unawaited(_initPlayer());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _app = AppStateScope.read(context)..onTheatreBack = _back;
+      _focus.requestFocus();
+    });
+  }
 
+  void _listenMpv(Player player) {
     _subs.add(
-      _player.stream.playing.listen((p) {
-        if (!mounted) return;
+      player.stream.playing.listen((p) {
+        if (!mounted || _useRust) return;
         if (_playing != p || (p && !_loaded)) {
           setState(() {
             _playing = p;
             if (p) _loaded = true;
           });
         }
-        if (!p) {
-          _hideTimer?.cancel();
-          if (!_chromeVisible && mounted) setState(() => _chromeVisible = true);
-        } else {
-          _scheduleHide();
+        _chromeForPlaying(p);
+      }),
+    );
+    _subs.add(
+      player.stream.buffering.listen((b) {
+        if (mounted && !_useRust && _buffering != b) {
+          setState(() => _buffering = b);
         }
       }),
     );
     _subs.add(
-      _player.stream.buffering.listen((b) {
-        if (mounted && _buffering != b) setState(() => _buffering = b);
-      }),
-    );
-    _subs.add(
-      _player.stream.position.listen((p) {
-        if (!mounted || _scrubValue != null) return;
+      player.stream.position.listen((p) {
+        if (!mounted || _useRust || _scrubValue != null) return;
         final moved = p > Duration.zero && p != _posN.value;
         _posN.value = p;
         if ((p > Duration.zero && !_loaded) || (moved && _error != null)) {
@@ -130,20 +172,20 @@ class _TheatreScreenState extends State<TheatreScreen> {
       }),
     );
     _subs.add(
-      _player.stream.duration.listen((d) {
-        if (!mounted) return;
+      player.stream.duration.listen((d) {
+        if (!mounted || _useRust) return;
         _durN.value = d;
         if (d > Duration.zero && !_loaded) setState(() => _loaded = true);
       }),
     );
     _subs.add(
-      _player.stream.buffer.listen((b) {
-        if (mounted) _bufN.value = b;
+      player.stream.buffer.listen((b) {
+        if (mounted && !_useRust) _bufN.value = b;
       }),
     );
     _subs.add(
-      _player.stream.volume.listen((v) {
-        if (!mounted) return;
+      player.stream.volume.listen((v) {
+        if (!mounted || _useRust) return;
         setState(() {
           _volume = v;
           if (v > 0) {
@@ -154,12 +196,12 @@ class _TheatreScreenState extends State<TheatreScreen> {
       }),
     );
     _subs.add(
-      _player.stream.error.listen((e) {
-        if (!mounted || e.isEmpty) return;
+      player.stream.error.listen((e) {
+        if (!mounted || _useRust || e.isEmpty) return;
         if (isFatalPlayerError(e) && !_loaded && !_playing) {
           if (_sourceIdx + 1 < _clipSources.length) {
             _sourceIdx++;
-            unawaited(_openSource(_clipSources[_sourceIdx], _loadSeq));
+            _queueOpen(_clipSources[_sourceIdx], _loadSeq);
             return;
           }
           setState(() => _error = e);
@@ -167,71 +209,177 @@ class _TheatreScreenState extends State<TheatreScreen> {
       }),
     );
     _subs.add(
-      _player.stream.completed.listen((done) {
-        if (!done || !mounted) return;
-        final next = _index + 1;
-        if (next < widget.session.clips.length &&
-            (widget.session.clips[next].youtube?.isEmpty ?? true)) {
-          _selectClip(next);
-        } else {
-          setState(() => _chromeVisible = true);
-        }
+      player.stream.completed.listen((done) {
+        if (!done || !mounted || _useRust) return;
+        _onEnded();
       }),
     );
+  }
 
-    unawaited(_initPlayer());
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      _app = AppStateScope.read(context)..onTheatreBack = _back;
-      _focus.requestFocus();
-    });
+  void _chromeForPlaying(bool playing) {
+    if (!playing) {
+      _hideTimer?.cancel();
+      if (!_chromeVisible && mounted) setState(() => _chromeVisible = true);
+    } else {
+      _scheduleHide();
+    }
+  }
+
+  /// The clip finished: the next clip plays, otherwise the controls come back.
+  void _onEnded() {
+    final next = _index + 1;
+    if (next < widget.session.clips.length) {
+      _selectClip(next);
+    } else {
+      setState(() => _chromeVisible = true);
+    }
   }
 
   Future<void> _initPlayer() async {
-    String hwdecMode = 'auto';
     try {
       final res = await VeyloBridge.instance.settingsGet();
       final st = (res['settings'] as Map<String, dynamic>?) ?? {};
-      hwdecMode = st['hwdec_mode']?.toString() ?? 'auto';
-    } catch (_) {}
-
-    if (!mounted) return;
-    final platform = _player.platform;
-    if (platform is NativePlayer) {
-      if (Platform.isLinux) {
-        try {
-          final handle = await platform.handle;
-          if (!mounted) return;
-          final attached =
-              await _videoChannel.invokeMethod<bool>('attach', handle) ?? false;
-          if (!mounted) return;
-          if (attached) {
-            setState(() => _nativeWaylandVideo = true);
-          } else {
-            setState(() => _controller = VideoController(_player));
-          }
-        } catch (_) {
-          if (mounted) setState(() => _controller = VideoController(_player));
-        }
+      double clampedNum(String key, double fallback, double lo, double hi) {
+        final v = st[key];
+        final d = v is num ? v.toDouble() : fallback;
+        return d.isFinite ? d.clamp(lo, hi) : fallback;
       }
-      if (!mounted) return;
-      await applyMpvProfile(
-        platform,
-        hwdecMode: hwdecMode,
-        fit: BoxFit.contain,
-        subColor: '#F2EFEA',
-        subScale: 1.0,
-        subPos: 94,
-        subBg: false,
+
+      _hwdecMode = st['hwdec_mode']?.toString() ?? 'auto';
+      _audioPassthrough = st['audio_passthrough'] as bool? ?? false;
+      _hdrOutput = st['hdr_output'] as bool? ?? true;
+      _nightMode = st['audio_night_mode'] as bool? ?? false;
+      _dialogueBoostDb = clampedNum('rust_dialogue_boost_db', 0, 0, 12);
+      _spatialAudio = st['rust_spatial_audio'] == true;
+      _sharpness = clampedNum('rust_sharpness', 0, 0, 1);
+      _deband = clampedNum('rust_deband', 0, 0, 1);
+      _hdrTargetNits = clampedNum('rust_hdr_target_nits', 203, 100, 1000);
+      final toneMap = st['rust_hdr_tone_map']?.toString();
+      _hdrToneMap = RustHdrToneMapMode.values.firstWhere(
+        (m) => m.name == toneMap,
+        orElse: () => RustHdrToneMapMode.spline,
       );
+      _ssdCache = st['rust_ssd_cache'] as bool? ?? true;
+      _parallelHttp = st['rust_parallel_http'] as bool? ?? false;
+    } catch (_) {}
+    if (!mounted || _closing) return;
+
+    // Settings only libmpv serves (audio passthrough where libmpv is the fallback).
+    final skip = _rustWanted ? _rustRouting.skipReason : null;
+    if (skip != null) {
+      debugPrint('veylo: theatre plays through libmpv ($skip)');
+      _mpvTookOver = true;
     }
-    if (!mounted) return;
+    if (_rustWanted && !_mpvTookOver) {
+      final rust = RustPlayerController()..state.addListener(_onRustState);
+      // A machine with no usable decoder at all (asked once per run).
+      final probe = await rust.probeOnce();
+      if (!mounted || _closing) {
+        rust.dispose();
+        return;
+      }
+      if (!probe.supported && rustShouldFallBackToMpv(policy: _enginePolicy)) {
+        debugPrint(
+          'veylo: theatre native player unavailable, using libmpv '
+          '(${probe.reason ?? 'unsupported'})',
+        );
+        rust.state.removeListener(_onRustState);
+        rust.dispose();
+        _mpvTookOver = true;
+        if (await _ensureMpv() == null) return;
+      } else if (!probe.supported) {
+        final reason = probe.reason ?? 'unsupported';
+        debugPrint('veylo: theatre native player unavailable ($reason)');
+        rust.dispose();
+        setState(() {
+          _resolving = false;
+          _buffering = false;
+          _error = 'Video playback is unavailable ($reason).';
+        });
+        return;
+      } else {
+        _rust = rust;
+      }
+    } else if (await _ensureMpv() == null) {
+      return;
+    }
+    if (!mounted || _closing) return;
     _playerReady = true;
     unawaited(_loadClip(_index));
   }
 
+  RustRouting get _rustRouting => rustCanPlayWithSettings(
+    hwdecMode: _hwdecMode,
+    audioPassthrough: _audioPassthrough,
+    policy: _enginePolicy,
+  );
+
+  /// libmpv with its picture attached, created on first use (never on Linux); null once the
+  /// screen closed.
+  Future<Player?> _ensureMpv() async {
+    if (_rustOnly) return null;
+    var player = _player;
+    if (player == null) {
+      player = _player = Player(
+        configuration: const PlayerConfiguration(
+          title: 'Veylo',
+          vo: 'libmpv',
+          osc: false,
+          bufferSize: 128 << 20,
+          libass: true,
+          logLevel: MPVLogLevel.warn,
+        ),
+      );
+      _listenMpv(player);
+      final platform = player.platform;
+      if (platform is NativePlayer) {
+        await applyMpvProfile(
+          platform,
+          hwdecMode: _hwdecMode,
+          fit: BoxFit.contain,
+          subColor: '#F2EFEA',
+          subScale: 1.0,
+          subPos: 94,
+          subBg: false,
+        );
+      }
+      if (!mounted || _closing) return null;
+    }
+    if (!_mpvVideoAttached) {
+      _mpvVideoAttached = true;
+      final platform = player.platform;
+      if (!Platform.isLinux || platform is! NativePlayer) {
+        final p = player;
+        setState(() => _controller ??= VideoController(p));
+      } else {
+        try {
+          final handle = await platform.handle;
+          if (!mounted || _closing) return null;
+          final attached =
+              await _videoChannel.invokeMethod<bool>('attach', handle) ?? false;
+          if (!mounted || _closing) return null;
+          final p = player;
+          setState(() {
+            _nativeWaylandVideo = attached;
+            if (!attached) _controller ??= VideoController(p);
+          });
+        } catch (_) {
+          if (!mounted || _closing) return null;
+          final p = player;
+          setState(() => _controller ??= VideoController(p));
+        }
+        _resetSentRect();
+      }
+    }
+    return mounted && !_closing ? player : null;
+  }
+
+  void _resetSentRect() {
+    _sentX = _sentY = _sentW = _sentH = -1;
+  }
+
   void _syncWaylandRect(Rect rect) {
-    if (!_nativeWaylandVideo) return;
+    if (!_holePunch) return;
     final x = rect.left.round();
     final y = rect.top.round();
     final w = rect.width.round().clamp(2, 16384);
@@ -253,11 +401,6 @@ class _TheatreScreenState extends State<TheatreScreen> {
     if (n == 0) return;
     final clamped = ((nextIdx % n) + n) % n;
     if (clamped == _index && _error == null) return;
-    if (widget.session.clips[clamped].youtube case final id?
-        when id.isNotEmpty) {
-      unawaited(AppStateScope.read(context).openYouTube(id));
-      return;
-    }
     setState(() {
       _index = clamped;
       _error = null;
@@ -289,24 +432,51 @@ class _TheatreScreenState extends State<TheatreScreen> {
     });
 
     try {
-      final url = clip.url;
-      if (url == null || url.isEmpty) {
-        throw Exception('No video source available');
+      List<SourceItem> sources;
+      List<Map<String, dynamic>> captions = const [];
+
+      if ((clip.youtube == null || clip.youtube!.isEmpty) &&
+          clip.url != null &&
+          clip.url!.isNotEmpty) {
+        sources = [
+          SourceItem(
+            addon: 'Direct',
+            name: clip.label,
+            description: '',
+            url: clip.url!,
+            filename: '',
+            kind: 'direct',
+            headers: const {},
+            offTitle: false,
+          ),
+        ];
+      } else {
+        final ytId = clip.youtube ?? '';
+        if (ytId.isEmpty) throw Exception('No video source available');
+        final res = await VeyloBridge.instance.youtubeStream(ytId);
+        if (!_current(seq)) return;
+        sources = (res['sources'] as List<dynamic>? ?? const [])
+            .whereType<Map<String, dynamic>>()
+            .map(SourceItem.fromJson)
+            .toList();
+        if (sources.isEmpty) {
+          final bestMap = res['best'] as Map<String, dynamic>?;
+          if (bestMap != null) sources = [SourceItem.fromJson(bestMap)];
+        }
+        if (sources.isEmpty) throw Exception('No playable stream found');
+        captions = (res['captions'] as List<dynamic>? ?? const [])
+            .whereType<Map<String, dynamic>>()
+            .toList();
       }
-      final source = SourceItem(
-        addon: 'Direct',
-        name: clip.label,
-        description: '',
-        url: url,
-        filename: '',
-        kind: 'direct',
-        headers: const {},
-        offTitle: false,
-      );
-      _clipSources = [source];
+
+      if (!_current(seq)) return;
+      _clipSources = sources;
       _sourceIdx = 0;
-      setState(() => _resolving = false);
-      await _openSource(source, seq);
+      setState(() {
+        _resolving = false;
+        _captions = captions;
+      });
+      _queueOpen(sources.first, seq);
     } catch (e) {
       if (!mounted || seq != _loadSeq) return;
       setState(() {
@@ -317,9 +487,129 @@ class _TheatreScreenState extends State<TheatreScreen> {
     }
   }
 
-  Future<void> _openSource(SourceItem src, int seq) async {
-    if (!mounted || seq != _loadSeq) return;
-    final platform = _player.platform;
+  /// Runs [step] after every earlier open/close has finished.
+  Future<void> _serial(Future<void> Function() step) {
+    final next = _openChain.then((_) => step()).catchError((Object e) {
+      debugPrint('veylo: theatre open failed (${redactReason(e)})');
+    });
+    _openChain = next;
+    return next;
+  }
+
+  void _queueOpen(SourceItem src, int seq, {Duration start = Duration.zero}) =>
+      unawaited(_serial(() => _openSource(src, seq, start: start)));
+
+  bool _current(int seq) => mounted && !_closing && seq == _loadSeq;
+
+  Future<void> _openSource(
+    SourceItem src,
+    int seq, {
+    Duration start = Duration.zero,
+  }) async {
+    if (!_current(seq)) return;
+    setState(() {
+      _quality = _srcQuality = src.quality;
+      _hdr = _srcHdr = src.hdr;
+      _buffering = true;
+      _error = null;
+    });
+    if (_rustWanted && !_mpvTookOver) {
+      if (_rust == null) return;
+      final failure = await _openRust(src, seq);
+      if (failure == null || !_current(seq)) return;
+      if (!rustShouldFallBackToMpv(policy: _enginePolicy)) {
+        _rustFailed(failure);
+        return;
+      }
+      // Windows, macOS, Android: libmpv plays this same clip.
+      await _handOverToMpv(failure);
+      if (!_current(seq)) return;
+    }
+    await _openMpv(src, seq, start: start);
+  }
+
+  /// From now on libmpv plays this screen's clips. The native session closes and the runner's
+  /// video detaches first, so a single-instance hardware decoder (Android TV's MediaCodec) and
+  /// the video surface are free before libmpv opens anything.
+  Future<void> _handOverToMpv(String reason) async {
+    _mpvTookOver = true;
+    debugPrint(
+      'veylo: theatre clip plays through libmpv '
+      '(native player: ${redactReason(reason)})',
+    );
+    await _closeRust();
+    // Also after a half-finished attach (Android keeps its SurfaceView until detached).
+    await NativeVideo.detach();
+    _resetSentRect();
+  }
+
+  /// Opens the clip in the native Rust player; null when it plays, otherwise why it could not.
+  Future<String?> _openRust(SourceItem src, int seq) async {
+    final rust = _rust!;
+    await _closeRust();
+    if (!_current(seq)) return 'closed';
+    _rustFirstFrame = false;
+    _rustFirstFrameTimer?.cancel();
+    _rustColorTransfer = null;
+    _rustNativeHdr = false;
+    _rustState = RustPlayerState.empty;
+    setState(() => _rustAttaching = true);
+    try {
+      // Let the transparent stage reach the screen before the subsurface goes below it.
+      for (var i = 0; i < 2; i++) {
+        await Future.any([
+          WidgetsBinding.instance.endOfFrame,
+          Future<void>.delayed(const Duration(milliseconds: 250)),
+        ]);
+      }
+      if (!_current(seq)) return 'closed';
+      final routing = _rustRouting;
+      final result = await rust.open(
+        url: src.url,
+        headers: src.headers,
+        audioUrl: src.audioUrl,
+        hdrOutput: _hdrOutput,
+        preferHwdec: routing.preferHwdec,
+        preferDmaBuf: routing.preferDmaBuf,
+        diskCacheBytes: _ssdCache ? 256 * 1024 * 1024 : 0,
+        parallelConnections: _parallelHttp ? 2 : 1,
+      );
+      if (!_current(seq)) {
+        if (result.active) await rust.close();
+        return 'closed';
+      }
+      if (!result.active) return result.fallbackReason ?? 'unavailable';
+      _resetSentRect();
+      setState(() {
+        _useRust = true;
+        _playing = true;
+        _buffering = true;
+      });
+      _watchRustFirstFrame(seq);
+      if (_volume != 100) unawaited(rust.setVolume(_volume));
+      if (_muted) unawaited(rust.setMuted(true));
+      _pushRustAudioDsp();
+      _pushRustVideoSettings();
+      return null;
+    } finally {
+      if (mounted && _rustAttaching) {
+        setState(() => _rustAttaching = false);
+      } else {
+        _rustAttaching = false;
+      }
+    }
+  }
+
+  Future<void> _openMpv(
+    SourceItem src,
+    int seq, {
+    Duration start = Duration.zero,
+  }) async {
+    await _closeRust();
+    if (!_current(seq)) return;
+    final player = await _ensureMpv();
+    if (player == null || !_current(seq)) return;
+    final platform = player.platform;
     if (platform is NativePlayer) {
       final ua = src.headers['User-Agent'] ?? src.headers['user-agent'] ?? '';
       final isHls =
@@ -333,20 +623,263 @@ class _TheatreScreenState extends State<TheatreScreen> {
         );
       } catch (_) {}
     }
-    if (!mounted || seq != _loadSeq) return;
-    setState(() {
-      _quality = src.quality;
-      _hdr = src.hdr;
-      _buffering = true;
-      _error = null;
-    });
+    if (!_current(seq)) return;
     // Pass only non-User-Agent headers to Media so libmpv uses `user-agent` cleanly without duplicate headers.
     final extraHeaders = Map<String, String>.from(src.headers)
       ..removeWhere((k, _) => k.toLowerCase() == 'user-agent');
-    await _player.open(
-      Media(src.url, httpHeaders: extraHeaders.isEmpty ? null : extraHeaders),
+    await player.open(
+      Media(
+        src.url,
+        httpHeaders: extraHeaders.isEmpty ? null : extraHeaders,
+        start: start > Duration.zero ? start : null,
+      ),
       play: true,
     );
+    if (_muted || _volume != 100) {
+      unawaited(player.setVolume(_muted ? 0 : _volume));
+    }
+  }
+
+  /// Closes the native player (and its picture); a no-op when it isn't playing.
+  Future<void> _closeRust() async {
+    _rustFirstFrameTimer?.cancel();
+    _rustFirstFrameTimer = null;
+    final rust = _rust;
+    if (rust == null) return;
+    if (_useRust && mounted) {
+      setState(() => _useRust = false);
+    } else {
+      _useRust = false;
+    }
+    _rustState = RustPlayerState.empty;
+    _rustColorTransfer = null;
+    _rustNativeHdr = false;
+    if (rust.active) await rust.close();
+  }
+
+  void _watchRustFirstFrame(int seq) {
+    _rustFirstFrameTimer?.cancel();
+    _rustFirstFrameTimer = Timer(const Duration(seconds: 15), () {
+      if (_useRust && !_rustFirstFrame && _current(seq)) {
+        _rustGiveUp('first frame timed out');
+      }
+    });
+  }
+
+  /// The native player can't play this clip after all. On Linux the clip's next source takes
+  /// over, or the stage says why nothing plays; elsewhere libmpv plays the same source, from
+  /// where it was.
+  void _rustGiveUp(String reason) {
+    if (!mounted || _closing || !_useRust) return;
+    _rustFirstFrameTimer?.cancel();
+    // Stop reacting to the native player now; the next open (or the error) closes it.
+    setState(() => _useRust = false);
+    if (rustShouldFallBackToMpv(
+          policy: _enginePolicy,
+          alreadyOnMpv: _mpvTookOver,
+        ) &&
+        _sourceIdx < _clipSources.length) {
+      final src = _clipSources[_sourceIdx];
+      final seq = _loadSeq;
+      final start = _rustFirstFrame ? _posN.value : Duration.zero;
+      setState(() {
+        _buffering = true;
+        _loaded = false;
+      });
+      unawaited(
+        _serial(() async {
+          if (!_current(seq)) return;
+          await _handOverToMpv(reason);
+          if (!_current(seq)) return;
+          await _openMpv(src, seq, start: start);
+        }),
+      );
+      return;
+    }
+    _rustFailed(reason);
+  }
+
+  /// A clip source failed in the native player: try the clip's next source, else show the error.
+  void _rustFailed(String reason) {
+    final why = redactReason(reason);
+    debugPrint('veylo: theatre native player failed ($why)');
+    if (_sourceIdx + 1 < _clipSources.length) {
+      _sourceIdx++;
+      setState(() {
+        _buffering = true;
+        _loaded = false;
+      });
+      _queueOpen(_clipSources[_sourceIdx], _loadSeq);
+      return;
+    }
+    unawaited(_serial(_closeRust));
+    setState(() {
+      _buffering = false;
+      _playing = false;
+      _error = 'This clip could not be played ($why).';
+    });
+  }
+
+  void _onRustState() {
+    final rust = _rust;
+    if (!mounted || _closing || rust == null || !_useRust) return;
+    final s = rust.state.value;
+    final previous = _rustState;
+    _rustState = s;
+
+    // The engine stopped on an error, or failed before its first picture (it already retried in
+    // software when the hardware decoder crashed): the next source, or the error.
+    final error = s.error;
+    if (error != null &&
+        (!s.loaded || (!_rustFirstFrame && s.decodedFrames == 0)) &&
+        (error != previous.error || s.loaded != previous.loaded)) {
+      _rustGiveUp(error);
+      return;
+    }
+    // Audio the engine can't decode (not a missing output device): another source of the clip
+    // may carry audio it plays (or libmpv plays this one, off Linux); with neither the picture
+    // goes on.
+    final audio = s.audioError;
+    if (audio != null &&
+        audio != previous.audioError &&
+        (_sourceIdx + 1 < _clipSources.length ||
+            rustShouldFallBackToMpv(
+              policy: _enginePolicy,
+              alreadyOnMpv: _mpvTookOver,
+            ))) {
+      final lower = audio.toLowerCase();
+      final output =
+          lower.contains('output') ||
+          lower.contains('device') ||
+          lower.contains('no audio sink');
+      if (!output &&
+          const [
+            'codec',
+            'unsupported',
+            'not supported',
+            'decoder',
+          ].any(lower.contains)) {
+        _rustGiveUp('audio: $audio');
+        return;
+      }
+    }
+
+    if (!_rustFirstFrame &&
+        s.width > 0 &&
+        (s.decodedFrames > 0 || s.position > Duration.zero)) {
+      _rustFirstFrame = true;
+      _rustFirstFrameTimer?.cancel();
+      _rustFirstFrameTimer = null;
+    }
+
+    if (_scrubValue == null) _posN.value = s.position;
+    _durN.value = s.duration;
+    _bufN.value = s.bufferedUntil;
+
+    final quality =
+        _srcQuality ?? (s.width > 0 ? '${s.width}×${s.height}' : null);
+    final hdr =
+        _srcHdr ??
+        switch (s.transfer) {
+          RustTransfer.pq => 'PQ',
+          RustTransfer.hlg => 'HLG',
+          RustTransfer.sdr => null,
+        };
+    final playing = s.playing;
+    final loaded = _rustFirstFrame;
+    final volume = s.volumePercent.clamp(0.0, 100.0).toDouble();
+    if (playing != _playing ||
+        s.buffering != _buffering ||
+        loaded != _loaded ||
+        s.muted != _muted ||
+        volume != _volume ||
+        quality != _quality ||
+        hdr != _hdr ||
+        (_error != null && loaded)) {
+      final playChanged = playing != _playing;
+      setState(() {
+        _playing = playing;
+        _buffering = s.buffering;
+        _loaded = loaded;
+        _muted = s.muted;
+        _volume = volume;
+        if (volume > 0) _lastNonZeroVolume = volume;
+        _quality = quality;
+        _hdr = hdr;
+        if (loaded) _error = null;
+      });
+      if (playChanged) _chromeForPlaying(playing);
+    }
+
+    if (s.width > 0 && s.transfer != _rustColorTransfer) {
+      unawaited(_syncRustColor(s.transfer));
+    }
+    if (s.ended && !previous.ended) _onEnded();
+  }
+
+  /// Asks the compositor for native HDR when the clip is HDR (so the engine passes it through
+  /// instead of tone mapping it).
+  Future<void> _syncRustColor(RustTransfer transfer) async {
+    _rustColorTransfer = transfer;
+    final seq = _loadSeq;
+    final hdr = _hdrOutput && transfer.hdr;
+    final res = await NativeVideo.setRustColor(
+      hdr: hdr,
+      transfer: hdr ? transfer.name : 'sdr',
+    );
+    if (!_current(seq) || !_useRust || _rustColorTransfer != transfer) return;
+    if (res.hdrActive == _rustNativeHdr) return;
+    _rustNativeHdr = res.hdrActive;
+    _pushRustVideoSettings();
+  }
+
+  void _pushRustAudioDsp() {
+    final rust = _rust;
+    if (!_useRust || rust == null) return;
+    unawaited(
+      rust.setAudioDsp(
+        RustAudioDsp(
+          dialogueBoostDb: _dialogueBoostDb,
+          nightMode: _nightMode,
+          spatialAudio: _spatialAudio,
+        ),
+      ),
+    );
+  }
+
+  void _pushRustVideoSettings() {
+    final rust = _rust;
+    if (!_useRust || rust == null) return;
+    unawaited(
+      rust.setVideoSettings(
+        RustVideoSettings(
+          sharpness: _sharpness,
+          deband: _deband,
+          hdrTargetNits: _hdrTargetNits,
+          // The compositor shows HDR natively: tone mapping here would flatten it.
+          hdrToneMap: _rustNativeHdr
+              ? RustHdrToneMapMode.passthrough
+              : _hdrToneMap,
+        ),
+      ),
+    );
+  }
+
+  void _togglePlay() {
+    if (_useRust) {
+      unawaited(_rust!.togglePause());
+    } else {
+      unawaited(_player?.playOrPause());
+    }
+  }
+
+  void _seekTo(Duration target) {
+    if (_useRust) {
+      _posN.value = target;
+      unawaited(_rust!.seekTo(target));
+    } else {
+      unawaited(_player?.seek(target));
+    }
   }
 
   Future<void> _setFullscreen(bool enable) async {
@@ -379,20 +912,35 @@ class _TheatreScreenState extends State<TheatreScreen> {
       0,
       dur > 0 ? dur : 1 << 30,
     );
-    unawaited(_player.seek(Duration(milliseconds: target)));
+    _seekTo(Duration(milliseconds: target));
     _pokeChrome();
   }
 
   void _toggleMute() {
+    if (_useRust) {
+      final rust = _rust!;
+      final unmute = _muted || _volume <= 0;
+      setState(() => _muted = !unmute);
+      if (unmute && _volume <= 0) {
+        unawaited(
+          rust.setVolume(_lastNonZeroVolume > 0 ? _lastNonZeroVolume : 100),
+        );
+      }
+      unawaited(rust.setMuted(!unmute));
+      _pokeChrome();
+      return;
+    }
+    final player = _player;
+    if (player == null) return;
     if (_muted || _volume <= 0) {
       _muted = false;
       unawaited(
-        _player.setVolume(_lastNonZeroVolume > 0 ? _lastNonZeroVolume : 100),
+        player.setVolume(_lastNonZeroVolume > 0 ? _lastNonZeroVolume : 100),
       );
     } else {
       _lastNonZeroVolume = _volume;
       _muted = true;
-      unawaited(_player.setVolume(0));
+      unawaited(player.setVolume(0));
     }
     setState(() {});
     _pokeChrome();
@@ -400,15 +948,22 @@ class _TheatreScreenState extends State<TheatreScreen> {
 
   void _toggleCaptions() {
     if (_captions.isEmpty) return;
+    if (_useRust) {
+      unawaited(_toggleRustCaptions());
+      _pokeChrome();
+      return;
+    }
+    final player = _player;
+    if (player == null) return;
     if (_captionsOn) {
-      unawaited(_player.setSubtitleTrack(SubtitleTrack.no()));
+      unawaited(player.setSubtitleTrack(SubtitleTrack.no()));
       setState(() => _captionsOn = false);
     } else {
       final first = _captions.first;
       final url = first['url']?.toString() ?? '';
       if (url.isNotEmpty) {
         unawaited(
-          _player.setSubtitleTrack(
+          player.setSubtitleTrack(
             SubtitleTrack.uri(url, title: first['language']?.toString()),
           ),
         );
@@ -418,22 +973,65 @@ class _TheatreScreenState extends State<TheatreScreen> {
     _pokeChrome();
   }
 
+  /// Captions on the native player: the first caption file is loaded once, then toggled.
+  Future<void> _toggleRustCaptions() async {
+    final rust = _rust;
+    if (rust == null) return;
+    if (_captionsOn) {
+      setState(() => _captionsOn = false);
+      await rust.setSubtitleEnabled(false);
+      return;
+    }
+    final url = _captions.first['url']?.toString() ?? '';
+    if (url.isEmpty) return;
+    final seq = _loadSeq;
+    final failed = _rustState.hasExternalSubtitle
+        ? null
+        : await rust.loadSubtitle(url);
+    if (!_current(seq) || !_useRust) return;
+    if (failed != null) {
+      debugPrint('veylo: theatre captions not shown (${redactReason(failed)})');
+      return;
+    }
+    await rust.setSubtitleEnabled(true);
+    if (_current(seq) && _useRust) setState(() => _captionsOn = true);
+  }
+
   Future<void> _shutdownPlayer() async {
-    if (_nativeWaylandVideo || Platform.isLinux) {
+    final rust = _rust;
+    // Closing first makes an open still in flight give up (and detach) on its own.
+    if (rust != null) {
+      try {
+        await rust.close();
+      } catch (_) {}
+    }
+    try {
+      await _openChain.timeout(const Duration(seconds: 5));
+    } catch (_) {}
+    if (rust != null) {
+      try {
+        await rust.close();
+      } catch (_) {}
+      rust.state.removeListener(_onRustState);
+      rust.dispose();
+    }
+    if (_nativeWaylandVideo || Platform.isLinux || rust != null) {
       try {
         await _videoChannel.invokeMethod<void>('detach');
       } catch (_) {}
     }
     try {
-      await _player.dispose();
+      await _player?.dispose();
     } catch (_) {}
   }
 
   @override
   void dispose() {
     if (_app?.onTheatreBack == _back) _app?.onTheatreBack = null;
+    _closing = true;
     _loadSeq++;
     _hideTimer?.cancel();
+    _rustFirstFrameTimer?.cancel();
     if (_fullscreen) {
       unawaited(
         _windowChannel
@@ -467,7 +1065,7 @@ class _TheatreScreenState extends State<TheatreScreen> {
     if (k == LogicalKeyboardKey.space ||
         k == LogicalKeyboardKey.keyK ||
         k == LogicalKeyboardKey.mediaPlayPause) {
-      unawaited(_player.playOrPause());
+      _togglePlay();
       _pokeChrome();
       return KeyEventResult.handled;
     }
@@ -620,7 +1218,7 @@ class _TheatreScreenState extends State<TheatreScreen> {
                 // Background + smoked glass card clipped with an even-odd cutout for stageRect
                 // so the hardware Wayland video subsurface shows through with true 20px rounded corners.
                 final Widget backdropAndCard = ClipPath(
-                  clipper: _nativeWaylandVideo
+                  clipper: _holePunch
                       ? _HoleClipper(stageRect, stageRadius)
                       : null,
                   child: Stack(
@@ -715,10 +1313,15 @@ class _TheatreScreenState extends State<TheatreScreen> {
                           child: Stack(
                             fit: StackFit.expand,
                             children: [
-                              if (!_nativeWaylandVideo)
+                              if (_useRust && NativeVideo.textureId != null)
+                                // X11 / XWayland: the native player draws into a GL texture.
+                                _TheatreRustTexture(
+                                  textureId: NativeVideo.textureId!,
+                                )
+                              else if (!_holePunch)
                                 ColoredBox(
                                   color: const Color(0xFF000000),
-                                  child: _controller != null
+                                  child: _controller != null && !_useRust
                                       ? Video(
                                           controller: _controller!,
                                           fit: BoxFit.contain,
@@ -727,13 +1330,29 @@ class _TheatreScreenState extends State<TheatreScreen> {
                                         )
                                       : const SizedBox.shrink(),
                                 ),
+                              // The native player's captions (libmpv draws its own).
+                              if (_useRust && _captionsOn && _rust != null)
+                                IgnorePointer(
+                                  child:
+                                      ValueListenableBuilder<RustSubtitleCue>(
+                                        valueListenable: _rust!.subtitleCue,
+                                        builder: (_, cue, _) =>
+                                            SubtitleTextView(
+                                              text: cue.text,
+                                              color: '#F2EFEA',
+                                              scale: 1.0,
+                                              position: 94,
+                                              background: false,
+                                              styled: cue.styled,
+                                              regions: cue.regions,
+                                            ),
+                                      ),
+                                ),
                               // Click stage to play/pause; double-click for fullscreen
                               GestureDetector(
                                 behavior: HitTestBehavior.translucent,
                                 onTap: () {
-                                  if (_loaded) {
-                                    unawaited(_player.playOrPause());
-                                  }
+                                  if (_loaded) _togglePlay();
                                   _pokeChrome();
                                 },
                                 onDoubleTap: () =>
@@ -794,13 +1413,32 @@ class _TheatreScreenState extends State<TheatreScreen> {
                                           ),
                                         ),
                                         const SizedBox(height: 14),
-                                        VeyloPill(
-                                          label: 'Retry',
-                                          icon: 'Undo',
-                                          accent: true,
-                                          small: true,
-                                          onTap: () =>
-                                              unawaited(_loadClip(_index)),
+                                        Wrap(
+                                          spacing: 8,
+                                          runSpacing: 8,
+                                          alignment: WrapAlignment.center,
+                                          children: [
+                                            VeyloPill(
+                                              label: 'Retry',
+                                              icon: 'Undo',
+                                              accent: true,
+                                              small: true,
+                                              onTap: () =>
+                                                  unawaited(_loadClip(_index)),
+                                            ),
+                                            if (clip.youtube case final ytId?
+                                                when ytId.isNotEmpty)
+                                              VeyloPill(
+                                                label: 'Open on YouTube',
+                                                icon: 'Link',
+                                                small: true,
+                                                onTap: () => unawaited(
+                                                  AppStateScope.read(
+                                                    context,
+                                                  ).openYouTube(ytId),
+                                                ),
+                                              ),
+                                          ],
                                         ),
                                       ],
                                     ),
@@ -899,12 +1537,10 @@ class _TheatreScreenState extends State<TheatreScreen> {
                                                           () => _scrubValue =
                                                               null,
                                                         );
-                                                        unawaited(
-                                                          _player.seek(
-                                                            Duration(
-                                                              milliseconds:
-                                                                  targetMs,
-                                                            ),
+                                                        _seekTo(
+                                                          Duration(
+                                                            milliseconds:
+                                                                targetMs,
                                                           ),
                                                         );
                                                         _pokeChrome();
@@ -940,9 +1576,7 @@ class _TheatreScreenState extends State<TheatreScreen> {
                                                     ? 'Pause (Space)'
                                                     : 'Play (Space)',
                                                 onTap: () {
-                                                  unawaited(
-                                                    _player.playOrPause(),
-                                                  );
+                                                  _togglePlay();
                                                   _pokeChrome();
                                                 },
                                               ),
@@ -1428,6 +2062,60 @@ class _TheatreScreenState extends State<TheatreScreen> {
       ),
     ],
   );
+}
+
+/// The native Rust player's picture as a Flutter GL texture (X11 / XWayland), drawn at the
+/// physical size it is shown: the engine is told each new size once.
+class _TheatreRustTexture extends StatefulWidget {
+  const _TheatreRustTexture({required this.textureId});
+
+  final int textureId;
+
+  @override
+  State<_TheatreRustTexture> createState() => _TheatreRustTextureState();
+}
+
+class _TheatreRustTextureState extends State<_TheatreRustTexture> {
+  int? _sentTexture;
+  int _sentWidth = 0;
+  int _sentHeight = 0;
+
+  void _report(int width, int height) {
+    if (width <= 0 || height <= 0) return;
+    if (_sentTexture == widget.textureId &&
+        width == _sentWidth &&
+        height == _sentHeight) {
+      return;
+    }
+    _sentTexture = widget.textureId;
+    _sentWidth = width;
+    _sentHeight = height;
+    unawaited(NativeVideo.setTextureSize(width, height));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth.isFinite && constraints.maxHeight.isFinite) {
+          _report(
+            (constraints.maxWidth * dpr).round(),
+            (constraints.maxHeight * dpr).round(),
+          );
+        }
+        return ColoredBox(
+          color: const Color(0xFF000000),
+          child: SizedBox.expand(
+            child: Texture(
+              textureId: widget.textureId,
+              filterQuality: FilterQuality.low,
+            ),
+          ),
+        );
+      },
+    );
+  }
 }
 
 class _HoleClipper extends CustomClipper<Path> {

@@ -1,0 +1,546 @@
+// The Rust player's fallback presenter for X11 / XWayland: a Flutter GL texture.
+//
+// Flutter's Linux embedder renders with EGL on X11 as well as on Wayland (through
+// libepoxy), so populate runs on Flutter's raster thread with an EGL context
+// current and the Rust renderer can attach to it there (init_gl, render_gl and
+// shutdown_gl all run on that thread). The renderer draws in window orientation
+// (picture top at the top of the GL framebuffer) while Flutter samples external
+// textures top row first, so each new picture is drawn into a private FBO and
+// blitted upside down into the texture Flutter shows.
+
+#include "x11_video_texture.h"
+
+#include <epoxy/egl.h>
+#include <epoxy/gl.h>
+
+#include <time.h>
+
+#include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr int kDefaultWidth = 1280;
+constexpr int kDefaultHeight = 720;
+constexpr int kMaxSide = 16384;
+// How long detach waits for a last populate (which releases the GL side on the
+// raster thread) before unregistering the texture.
+constexpr guint kDetachGraceMs = 500;
+// GL names released off the raster thread are deleted by a later populate once
+// they are this old, so a frame Flutter still draws never loses its texture.
+constexpr gint64 kGraveAgeUs = G_USEC_PER_SEC;
+
+struct GlTarget {
+  GLuint fbo = 0;
+  GLuint tex = 0;
+};
+
+struct Grave {
+  std::vector<GLuint> fbos;
+  std::vector<GLuint> textures;
+  gint64 since = 0;
+};
+
+// Shared by every texture; touched under g_grave_mutex.
+std::mutex g_grave_mutex;
+std::vector<Grave> g_graves;
+// A renderer that was never shut down: shut it down on the raster thread unless
+// a newer texture's init_gl replaced it already.
+uint64_t g_pending_shutdown_serial = 0;
+void (*g_pending_shutdown_fn)(void) = nullptr;
+
+// Raster thread only: the texture whose init_gl made the Rust renderer current.
+std::atomic<uint64_t> g_gl_owner{0};
+std::atomic<uint64_t> g_next_serial{1};
+
+struct State {
+  VeyloRustRenderHooks hooks{};
+  uint64_t serial = 0;
+  FlTextureRegistrar* registrar = nullptr;  // Owned reference.
+
+  std::atomic<int> fit{0};
+  std::atomic<int> width{kDefaultWidth};
+  std::atomic<int> height{kDefaultHeight};
+  std::atomic<bool> closing{false};
+  std::atomic<bool> registered{false};
+  std::atomic<bool> wake_pending{false};
+  std::atomic<int64_t> frames_presented{0};
+
+  // Raster-thread GL state; the main thread only reads error and frees leftovers.
+  std::mutex gl_mutex;
+  GlTarget render;  // The Rust renderer draws here (window orientation).
+  GlTarget output;  // Flutter samples this one (top row first).
+  int tex_w = 0;
+  int tex_h = 0;
+  bool init_tried = false;
+  bool init_ok = false;
+  bool gl_released = false;
+  uint64_t commit_seq = 0;  // Pictures and clears copied out (diagnostics).
+  std::string error;
+};
+
+void bury(std::vector<GLuint> fbos, std::vector<GLuint> textures) {
+  if (fbos.empty() && textures.empty()) return;
+  std::lock_guard<std::mutex> lock(g_grave_mutex);
+  g_graves.push_back({std::move(fbos), std::move(textures), g_get_monotonic_time()});
+}
+
+// Raster thread, Flutter's context current.
+void drain_graves() {
+  std::vector<Grave> ready;
+  uint64_t shutdown_serial = 0;
+  void (*shutdown_fn)(void) = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(g_grave_mutex);
+    const gint64 now = g_get_monotonic_time();
+    auto keep = std::stable_partition(g_graves.begin(), g_graves.end(), [&](const Grave& g) {
+      return now - g.since < kGraveAgeUs;
+    });
+    ready.assign(std::make_move_iterator(keep), std::make_move_iterator(g_graves.end()));
+    g_graves.erase(keep, g_graves.end());
+    shutdown_serial = g_pending_shutdown_serial;
+    shutdown_fn = g_pending_shutdown_fn;
+    g_pending_shutdown_serial = 0;
+    g_pending_shutdown_fn = nullptr;
+  }
+  if (shutdown_fn && shutdown_serial != 0 && g_gl_owner.load() == shutdown_serial) {
+    shutdown_fn();
+    g_gl_owner.store(0);
+  }
+  for (const Grave& grave : ready) {
+    if (!grave.fbos.empty()) {
+      glDeleteFramebuffers(static_cast<GLsizei>(grave.fbos.size()), grave.fbos.data());
+    }
+    if (!grave.textures.empty()) {
+      glDeleteTextures(static_cast<GLsizei>(grave.textures.size()), grave.textures.data());
+    }
+  }
+}
+
+int64_t monotonic_ns() {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
+
+// Raster thread: one render_gl call for the player's diagnostics (v2 hooks).
+// There is no swap here (Flutter composites the texture), so the swap ends
+// with the render and nothing reports presentation feedback.
+void report_present(State* s, int32_t rc, int64_t start_ns, int64_t end_ns) {
+  if (s->hooks.version < 2 || !s->hooks.report_present || rc == -2) return;
+  VeyloPresentSample sample{};
+  sample.size = sizeof(sample);
+  sample.rc = rc;
+  sample.commit_seq = rc >= 0 ? ++s->commit_seq : 0;
+  sample.render_start_ns = start_ns;
+  sample.render_end_ns = end_ns;
+  sample.swap_end_ns = end_ns;
+  s->hooks.report_present(&sample);
+}
+
+// The texture path, once its renderer is up: 8-bit RGBA, SDR, no colour
+// management or presentation feedback.
+void report_surface(State* s) {
+  if (s->hooks.version < 2 || !s->hooks.report_surface) return;
+  VeyloSurfaceInfo info{};
+  info.size = sizeof(info);
+  info.depth = 8;
+  info.transfer = 0;
+  info.path = 1;
+  s->hooks.report_surface(&info);
+}
+
+bool gl_es() { return !epoxy_is_desktop_gl(); }
+bool gl3() { return epoxy_gl_version() >= 30; }
+
+// The GL state populate touches, put back exactly as Skia/Impeller left it.
+struct SavedGl {
+  GLint draw_fb = 0;
+  GLint read_fb = 0;
+  GLint viewport[4] = {0, 0, 0, 0};
+  GLint active_texture = GL_TEXTURE0;
+  GLint texture_2d = 0;
+  GLint unpack_buffer = 0;
+  GLboolean scissor = GL_FALSE;
+  GLfloat clear_color[4] = {0, 0, 0, 0};
+  GLboolean color_mask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
+  bool has3 = false;
+
+  void capture() {
+    has3 = gl3();
+    if (has3) {
+      glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fb);
+      glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fb);
+      glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_buffer);
+    } else {
+      glGetIntegerv(GL_FRAMEBUFFER_BINDING, &draw_fb);
+      read_fb = draw_fb;
+    }
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &active_texture);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture_2d);
+    scissor = glIsEnabled(GL_SCISSOR_TEST);
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, clear_color);
+    glGetBooleanv(GL_COLOR_WRITEMASK, color_mask);
+  }
+
+  void restore() const {
+    if (has3) {
+      glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(draw_fb));
+      glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(read_fb));
+      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(unpack_buffer));
+    } else {
+      glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(draw_fb));
+    }
+    glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texture_2d));
+    glActiveTexture(static_cast<GLenum>(active_texture));
+    if (scissor) glEnable(GL_SCISSOR_TEST);
+    else glDisable(GL_SCISSOR_TEST);
+    glClearColor(clear_color[0], clear_color[1], clear_color[2], clear_color[3]);
+    glColorMask(color_mask[0], color_mask[1], color_mask[2], color_mask[3]);
+  }
+};
+
+void delete_target(GlTarget* target) {
+  if (target->fbo) glDeleteFramebuffers(1, &target->fbo);
+  if (target->tex) glDeleteTextures(1, &target->tex);
+  *target = GlTarget{};
+}
+
+// Inside a SavedGl capture: may change the texture, framebuffer and unpack bindings.
+bool alloc_target(GlTarget* target, int w, int h, std::string* error) {
+  if (!target->tex) glGenTextures(1, &target->tex);
+  if (!target->fbo) glGenFramebuffers(1, &target->fbo);
+  glBindTexture(GL_TEXTURE_2D, target->tex);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  // Flutter only accepts GL_RGBA8 textures (unsized GL_RGBA on GLES 2).
+  const GLint internal = (gl_es() && !gl3()) ? GL_RGBA : GL_RGBA8;
+  glTexImage2D(GL_TEXTURE_2D, 0, internal, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+  glBindFramebuffer(GL_FRAMEBUFFER, target->fbo);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target->tex, 0);
+  const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+  if (status != GL_FRAMEBUFFER_COMPLETE) {
+    *error = "Video texture framebuffer incomplete: 0x" + std::to_string(status);
+    return false;
+  }
+  // Black until the first picture (the renderer may keep "the current frame").
+  glViewport(0, 0, w, h);
+  glClearColor(0, 0, 0, 1);
+  glClear(GL_COLOR_BUFFER_BIT);
+  return true;
+}
+
+// Inside a SavedGl capture. Both targets at w x h, cleared black when (re)made.
+bool ensure_targets(State* s, int w, int h) {
+  if (s->tex_w == w && s->tex_h == h && s->output.tex) return true;
+  if (s->tex_w != w || s->tex_h != h) {
+    delete_target(&s->render);
+    delete_target(&s->output);
+  }
+  std::string error;
+  const bool flip = gl3();
+  if (!alloc_target(&s->output, w, h, &error) ||
+      (flip && !alloc_target(&s->render, w, h, &error))) {
+    s->error = error;
+    delete_target(&s->render);
+    delete_target(&s->output);
+    s->tex_w = s->tex_h = 0;
+    return false;
+  }
+  s->tex_w = w;
+  s->tex_h = h;
+  return true;
+}
+
+// Raster thread, Flutter's context current, gl_mutex held.
+void release_gl(State* s) {
+  if (s->gl_released) return;
+  s->gl_released = true;
+  if (s->init_ok && g_gl_owner.load() == s->serial) {
+    s->hooks.shutdown_gl();
+    g_gl_owner.store(0);
+  }
+  delete_target(&s->render);
+  // Flutter draws the returned texture this frame: delete it later.
+  std::vector<GLuint> fbos, textures;
+  if (s->output.fbo) fbos.push_back(s->output.fbo);
+  if (s->output.tex) textures.push_back(s->output.tex);
+  s->output = GlTarget{};
+  bury(std::move(fbos), std::move(textures));
+}
+
+void set_error(State* s, std::string error) {
+  g_printerr("veylo: Rust GL texture: %s\n", error.c_str());
+  s->error = std::move(error);
+}
+
+}  // namespace
+
+struct _VeyloRustGlTexture {
+  FlTextureGL parent_instance;
+  State* state;
+};
+
+G_DEFINE_TYPE(VeyloRustGlTexture, veylo_rust_gl_texture, fl_texture_gl_get_type())
+
+static gboolean veylo_rust_gl_texture_populate(FlTextureGL* texture,
+                                               uint32_t* target,
+                                               uint32_t* name,
+                                               uint32_t* width,
+                                               uint32_t* height,
+                                               GError** error) {
+  State* s = VEYLO_RUST_GL_TEXTURE(texture)->state;
+  std::lock_guard<std::mutex> lock(s->gl_mutex);
+  drain_graves();
+
+  const int w = std::clamp(s->width.load(), 1, kMaxSide);
+  const int h = std::clamp(s->height.load(), 1, kMaxSide);
+  const bool closing = s->closing.load();
+
+  SavedGl saved;
+  saved.capture();
+  glDisable(GL_SCISSOR_TEST);
+  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+  // glTexImage2D(nullptr) must not read from a bound unpack buffer.
+  if (saved.has3) glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+  bool ok = !s->gl_released && ensure_targets(s, w, h);
+
+  if (ok && !closing) {
+    if (!s->init_tried) {
+      s->init_tried = true;
+      EGLDisplay display = eglGetCurrentDisplay();
+      // No EGL display (a GLX context): the renderer reports the error itself.
+      const int32_t rc = s->hooks.init_gl(display == EGL_NO_DISPLAY ? nullptr : display);
+      s->init_ok = rc == 0;
+      if (s->init_ok) {
+        g_gl_owner.store(s->serial);
+        report_surface(s);
+      } else {
+        set_error(s, "Rust init_gl failed: " + std::to_string(rc));
+      }
+      // init_gl may leave its own bindings behind.
+      glDisable(GL_SCISSOR_TEST);
+    }
+    if (s->init_ok) {
+      const bool flip = s->render.fbo != 0;
+      glBindFramebuffer(GL_FRAMEBUFFER, flip ? s->render.fbo : s->output.fbo);
+      glViewport(0, 0, w, h);
+      const int64_t render_start = monotonic_ns();
+      const int32_t rc = s->hooks.render_gl(w, h, s->fit.load());
+      const int64_t render_end = monotonic_ns();
+      report_present(s, rc, render_start, render_end);
+      if (rc == 1) s->frames_presented.fetch_add(1);
+      // 1 drew a picture, 0 cleared to black: copy it out. -2 kept the frame, < 0 failed.
+      if ((rc == 1 || rc == 0) && flip) {
+        glDisable(GL_SCISSOR_TEST);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, s->render.fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s->output.fbo);
+        glBlitFramebuffer(0, 0, w, h, 0, h, w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+      }
+    }
+  }
+
+  const uint32_t out_tex = s->output.tex;
+  if (closing && !s->gl_released) {
+    // The last populate after detach: show black while the texture goes away.
+    if (s->output.fbo) {
+      glBindFramebuffer(GL_FRAMEBUFFER, s->output.fbo);
+      glViewport(0, 0, w, h);
+      glClearColor(0, 0, 0, 1);
+      glClear(GL_COLOR_BUFFER_BIT);
+    }
+    release_gl(s);
+  }
+  saved.restore();
+
+  if (out_tex == 0) {
+    g_set_error(error, g_quark_from_static_string("veylo-rust-gl-texture"), 1, "%s",
+                s->error.empty() ? "video texture released" : s->error.c_str());
+    return FALSE;
+  }
+  *target = GL_TEXTURE_2D;
+  *name = out_tex;
+  *width = static_cast<uint32_t>(w);
+  *height = static_cast<uint32_t>(h);
+  return TRUE;
+}
+
+static void veylo_rust_gl_texture_finalize(GObject* object) {
+  VeyloRustGlTexture* self = VEYLO_RUST_GL_TEXTURE(object);
+  State* s = self->state;
+  if (s) {
+    {
+      // Not on the raster thread: leave the GL side to a later populate.
+      std::lock_guard<std::mutex> lock(s->gl_mutex);
+      if (!s->gl_released) {
+        std::vector<GLuint> fbos, textures;
+        for (GlTarget* t : {&s->render, &s->output}) {
+          if (t->fbo) fbos.push_back(t->fbo);
+          if (t->tex) textures.push_back(t->tex);
+        }
+        bury(std::move(fbos), std::move(textures));
+        if (s->init_ok) {
+          std::lock_guard<std::mutex> grave_lock(g_grave_mutex);
+          g_pending_shutdown_serial = s->serial;
+          g_pending_shutdown_fn = s->hooks.shutdown_gl;
+        }
+      }
+    }
+    g_clear_object(&s->registrar);
+    delete s;
+    self->state = nullptr;
+  }
+  G_OBJECT_CLASS(veylo_rust_gl_texture_parent_class)->finalize(object);
+}
+
+static void veylo_rust_gl_texture_class_init(VeyloRustGlTextureClass* klass) {
+  FL_TEXTURE_GL_CLASS(klass)->populate = veylo_rust_gl_texture_populate;
+  G_OBJECT_CLASS(klass)->finalize = veylo_rust_gl_texture_finalize;
+}
+
+static void veylo_rust_gl_texture_init(VeyloRustGlTexture* self) {
+  self->state = new State();
+}
+
+static gboolean on_wake_idle(gpointer user_data) {
+  VeyloRustGlTexture* self = VEYLO_RUST_GL_TEXTURE(user_data);
+  State* s = self->state;
+  s->wake_pending.store(false);
+  if (!s->closing.load() && s->registered.load()) {
+    fl_texture_registrar_mark_texture_frame_available(s->registrar, FL_TEXTURE(self));
+  }
+  return G_SOURCE_REMOVE;
+}
+
+// Any thread. The Rust side stops calling this before set_wakeup(nullptr) returns,
+// and detach holds a reference until then, so self is alive here.
+static void on_rust_wakeup(void* user_data) {
+  auto* self = static_cast<VeyloRustGlTexture*>(user_data);
+  State* s = self->state;
+  if (s->closing.load() || s->wake_pending.exchange(true)) return;
+  g_idle_add_full(G_PRIORITY_DEFAULT, on_wake_idle, g_object_ref(self), g_object_unref);
+}
+
+VeyloRustGlTexture* veylo_rust_gl_texture_attach(FlView* view,
+                                                 int64_t hooks_ptr,
+                                                 int fit_mode,
+                                                 char** error_out) {
+  if (!view || hooks_ptr == 0) {
+    if (error_out) *error_out = g_strdup("Invalid Rust render hooks");
+    return nullptr;
+  }
+  VeyloRustRenderHooks hooks{};
+  if (!veylo_rust_render_hooks_copy(hooks_ptr, &hooks, error_out)) return nullptr;
+  FlTextureRegistrar* registrar = fl_engine_get_texture_registrar(fl_view_get_engine(view));
+  if (!registrar) {
+    if (error_out) *error_out = g_strdup("No Flutter texture registrar");
+    return nullptr;
+  }
+
+  auto* self = VEYLO_RUST_GL_TEXTURE(g_object_new(veylo_rust_gl_texture_get_type(), nullptr));
+  State* s = self->state;
+  s->hooks = hooks;
+  s->serial = g_next_serial.fetch_add(1);
+  s->registrar = FL_TEXTURE_REGISTRAR(g_object_ref(registrar));
+  s->fit.store(fit_mode);
+
+  // Start at the view's size in physical pixels until Dart says otherwise.
+  GtkWidget* widget = GTK_WIDGET(view);
+  const int scale = std::max(1, gtk_widget_get_scale_factor(widget));
+  const int vw = gtk_widget_get_allocated_width(widget) * scale;
+  const int vh = gtk_widget_get_allocated_height(widget) * scale;
+  if (vw > 1 && vh > 1) {
+    s->width.store(vw);
+    s->height.store(vh);
+  }
+
+  if (!fl_texture_registrar_register_texture(registrar, FL_TEXTURE(self))) {
+    if (error_out) *error_out = g_strdup("Could not register the video texture");
+    g_object_unref(self);
+    return nullptr;
+  }
+  s->registered.store(true);
+  hooks.set_wakeup(on_rust_wakeup, self);
+  // The first populate initialises the renderer.
+  fl_texture_registrar_mark_texture_frame_available(registrar, FL_TEXTURE(self));
+  return self;
+}
+
+int64_t veylo_rust_gl_texture_get_id(VeyloRustGlTexture* self) {
+  return self ? fl_texture_get_id(FL_TEXTURE(self)) : -1;
+}
+
+void veylo_rust_gl_texture_set_fit(VeyloRustGlTexture* self, int fit_mode) {
+  if (!self) return;
+  State* s = self->state;
+  if (s->fit.exchange(fit_mode) != fit_mode && s->registered.load() && !s->closing.load()) {
+    fl_texture_registrar_mark_texture_frame_available(s->registrar, FL_TEXTURE(self));
+  }
+}
+
+void veylo_rust_gl_texture_set_size(VeyloRustGlTexture* self, int width, int height) {
+  if (!self || width <= 0 || height <= 0) return;
+  State* s = self->state;
+  width = std::min(width, kMaxSide);
+  height = std::min(height, kMaxSide);
+  const bool changed = s->width.exchange(width) != width;
+  if ((s->height.exchange(height) != height || changed) && s->registered.load() &&
+      !s->closing.load()) {
+    fl_texture_registrar_mark_texture_frame_available(s->registrar, FL_TEXTURE(self));
+  }
+}
+
+FlValue* veylo_rust_gl_texture_refresh(VeyloRustGlTexture* self) {
+  FlValue* result = fl_value_new_map();
+  fl_value_set_string_take(result, "hdr", fl_value_new_bool(FALSE));
+  fl_value_set_string_take(result, "transfer", fl_value_new_string(self ? "bt.1886" : ""));
+  fl_value_set_string_take(result, "peakNits", fl_value_new_int(0));
+  fl_value_set_string_take(
+      result, "framesPresented",
+      fl_value_new_int(self ? self->state->frames_presented.load() : -1));
+  std::string error;
+  if (self) {
+    std::lock_guard<std::mutex> lock(self->state->gl_mutex);
+    error = self->state->error;
+  }
+  fl_value_set_string_take(result, "error",
+                           error.empty() ? fl_value_new_null()
+                                         : fl_value_new_string(error.c_str()));
+  return result;
+}
+
+static gboolean finish_detach(gpointer user_data) {
+  VeyloRustGlTexture* self = VEYLO_RUST_GL_TEXTURE(user_data);
+  State* s = self->state;
+  if (s->registered.exchange(false)) {
+    fl_texture_registrar_unregister_texture(s->registrar, FL_TEXTURE(self));
+  }
+  g_object_unref(self);
+  return G_SOURCE_REMOVE;
+}
+
+void veylo_rust_gl_texture_detach(VeyloRustGlTexture* self) {
+  if (!self) return;
+  State* s = self->state;
+  if (s->closing.exchange(true)) {
+    g_object_unref(self);
+    return;
+  }
+  // No wakeup reaches self once this returns.
+  s->hooks.set_wakeup(nullptr, nullptr);
+  // One more populate (if the Texture widget is still shown) releases the renderer
+  // and the GL objects on the raster thread; finalize covers the rest.
+  if (s->registered.load()) {
+    fl_texture_registrar_mark_texture_frame_available(s->registrar, FL_TEXTURE(self));
+  }
+  g_timeout_add(kDetachGraceMs, finish_detach, self);
+}

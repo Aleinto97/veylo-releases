@@ -1,0 +1,83 @@
+[package]
+name = "veylo-player"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Cross-platform media player core: pure-Rust demux/audio, OS hardware decode (VA-API, VideoToolbox, Media Foundation, MediaCodec), wgpu, EGL/GL or D3D11 presentation (no libmpv)."
+publish = false
+
+# Standalone: isolated from the root workspace and apps/veylo-dx.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "veylo-play"
+path = "src/bin/veylo-play.rs"
+required-features = ["wgpu-window"]
+
+[features]
+default = ["wgpu-window"]
+# The wgpu / winit window and offscreen presenters (`render::WgpuRenderer`,
+# `render::OffscreenRenderer`, `render::run_window`) and the `veylo-play`
+# binary. Embedders that present through `render::dmabuf_egl` in their own
+# window (GTK, Flutter) build with `default-features = false`. `anyhow` and
+# `env_logger` are only used by the binary, so they come along with it.
+wgpu-window = [
+    "dep:wgpu",
+    "dep:winit",
+    "dep:pollster",
+    "dep:bytemuck",
+    "dep:anyhow",
+    "dep:env_logger",
+]
+
+[dependencies]
+thiserror = "2"
+# zlib inflate (e.g. MKV ContentCompression); default pure-Rust miniz_oxide backend.
+flate2 = "1"
+anyhow = { version = "1", optional = true }
+libc = "0.2"
+# libva.so.2 / libva-drm.so.2 are opened at runtime: no bindgen or C headers.
+libloading = "0.8"
+symphonia = { version = "0.5", features = ["aac", "mp3", "flac", "pcm", "vorbis", "isomp4", "mkv"] }
+# wgpu 24 and winit 0.30 share raw-window-handle 0.6.
+wgpu = { version = "24", optional = true }
+winit = { version = "0.30", optional = true }
+pollster = { version = "0.4", optional = true }
+bytemuck = { version = "1", features = ["derive"], optional = true }
+crossbeam-channel = "0.5"
+log = "0.4"
+# HTTP Range streaming (io::http). rustls keeps the build free of OpenSSL.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+url = "2"
+env_logger = { version = "0.11", optional = true }
+
+# Android plays audio through AAudio / OpenSL ES (`audio::aaudio`,
+# `audio::opensles`), loaded at run time; cpal there would pull in oboe.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+cpal = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Media_MediaFoundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_Performance",
+    "Win32_Security",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# (windows 0.62 always exports `windows::core::implement`; there is no
+# `implement` feature any more.)

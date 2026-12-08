@@ -36,6 +36,11 @@ tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 unicode-normalization = "0.1"
 url = "2"
+# Veylo's own player behind the rust_player_* ops on every OS (VA-API / VideoToolbox / Media
+# Foundation / MediaCodec decode; EGL, CGL or D3D11 presentation); libmpv stays the fallback. No
+# wgpu/winit window: the runners present it (wayland_video.cc, VeyloVideo.swift, video_window.cpp,
+# android_rust_video.rs).
+veylo-player = { path = "../../../crates/veylo-player", default-features = false }
 
 # Crash and event reports. Android sends them with ureq + rustls and its bundled (webpki) roots:
 # reqwest 0.13's TLS uses rustls-platform-verifier, which on Android needs a JVM context and a

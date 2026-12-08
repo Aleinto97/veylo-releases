@@ -2,12 +2,34 @@
 
 #include <optional>
 
+#include <dxgi.h>
 #include <flutter/standard_method_codec.h>
+#include <flutter_windows.h>
 
+#include <cstdint>
 #include <variant>
 
 #include "flutter/generated_plugin_registrant.h"
 #include "video_window.h"
+
+namespace {
+
+// The DXGI adapter Flutter renders on (HighPart << 32 | LowPart; 0 unknown), so the Rust
+// player's shared texture is made on the same GPU.
+uint64_t FlutterAdapterLuid(flutter::FlutterEngine* engine) {
+  IDXGIAdapter* adapter = nullptr;
+  if (!engine || !engine->GetGraphicsAdapter(&adapter) || !adapter) return 0;
+  uint64_t luid = 0;
+  DXGI_ADAPTER_DESC desc{};
+  if (SUCCEEDED(adapter->GetDesc(&desc))) {
+    luid = (static_cast<uint64_t>(static_cast<uint32_t>(desc.AdapterLuid.HighPart)) << 32) |
+           static_cast<uint64_t>(desc.AdapterLuid.LowPart);
+  }
+  adapter->Release();
+  return luid;
+}
+
+}  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -31,8 +53,14 @@ bool FlutterWindow::OnCreate() {
   }
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
+  // The Rust player's texture path registers through the engine's C texture registrar.
+  FlutterDesktopPluginRegistrarRef video_registrar =
+      flutter_controller_->engine()->GetRegistrarForPlugin("VeyloVideoWindow");
   video_window_ = std::make_unique<VideoWindow>(
-      GetHandle(), flutter_controller_->engine()->messenger());
+      GetHandle(), flutter_controller_->engine()->messenger(),
+      video_registrar ? FlutterDesktopRegistrarGetTextureRegistrar(video_registrar)
+                      : nullptr,
+      FlutterAdapterLuid(flutter_controller_->engine()));
   window_channel_ =
       std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
           flutter_controller_->engine()->messenger(), "veylo/window",

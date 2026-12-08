@@ -18,9 +18,12 @@ pub mod picks_rules;
 pub mod tracks;
 #[cfg(target_os = "android")]
 mod android_video;
+#[cfg(target_os = "android")]
+mod android_rust_video;
 mod crash;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod media_controls;
+mod rust_player;
 mod screen;
 mod studios;
 mod home_store;
@@ -386,6 +389,19 @@ fn settings_to_json(s: &backend::Settings) -> Value {
         "max_bitrate_mbps": s.max_bitrate_mbps,
         "telemetry_enabled": s.telemetry_enabled,
         "prefetch_sources": s.prefetch_sources,
+        "native_player": s.native_player,
+        "rust_dialogue_boost_db": s.rust_dialogue_boost_db,
+        "rust_spatial_audio": s.rust_spatial_audio,
+        "rust_sharpness": s.rust_sharpness,
+        "rust_deband": s.rust_deband,
+        "rust_hdr_tone_map": s.rust_hdr_tone_map,
+        "rust_hdr_target_nits": s.rust_hdr_target_nits,
+        "rust_ssd_cache": s.rust_ssd_cache,
+        "rust_parallel_http": s.rust_parallel_http,
+        "rust_dynamic_peak": s.rust_dynamic_peak,
+        "rust_contrast_recovery": s.rust_contrast_recovery,
+        "rust_perceptual_gamut": s.rust_perceptual_gamut,
+        "rust_output_gamut": s.rust_output_gamut,
         "connection_mbps": backend::connection_mbps(),
     })
 }
@@ -585,8 +601,15 @@ async fn handle_request(req: Value) -> Result<Value> {
             Ok(json!({}))
         }
         "set_data_dir" => {
-            #[cfg(target_os = "android")]
-            if let Some(dir) = req["path"].as_str() { let _ = android::DATA_DIR.set(dir.into()); }
+            if let Some(dir) = req["path"].as_str() {
+                // The native player's stream cache and downloaded subtitles live under the app's
+                // own folder (Android's temp dir, /data/local/tmp, is not the app's).
+                if !dir.trim().is_empty() {
+                    veylo_player::io::set_cache_root(std::path::Path::new(dir).join("cache"));
+                }
+                #[cfg(target_os = "android")]
+                { let _ = android::DATA_DIR.set(dir.into()); }
+            }
             Ok(json!({}))
         }
         // In-app updates (DX parity): only a copy installed the way releases install asks GitHub.
@@ -1213,6 +1236,37 @@ async fn handle_request(req: Value) -> Result<Value> {
                 if let Some(v) = patch.get("audio_night_mode").and_then(Value::as_bool) { s.audio_night_mode = v; }
                 if let Some(v) = patch.get("prefetch_sources").and_then(Value::as_bool) { s.prefetch_sources = v; }
                 if let Some(v) = patch.get("telemetry_enabled").and_then(Value::as_bool) { s.telemetry_enabled = v; }
+                if let Some(v) = patch.get("native_player").and_then(Value::as_bool) { s.native_player = v; }
+                if let Some(v) = patch.get("rust_dialogue_boost_db").and_then(Value::as_f64).filter(|n| n.is_finite()) {
+                    s.rust_dialogue_boost_db = (v as f32).clamp(0.0, 12.0);
+                }
+                if let Some(v) = patch.get("rust_spatial_audio").and_then(Value::as_bool) { s.rust_spatial_audio = v; }
+                if let Some(v) = patch.get("rust_sharpness").and_then(Value::as_f64).filter(|n| n.is_finite()) {
+                    s.rust_sharpness = (v as f32).clamp(0.0, 1.0);
+                }
+                if let Some(v) = patch.get("rust_deband").and_then(Value::as_f64).filter(|n| n.is_finite()) {
+                    s.rust_deband = (v as f32).clamp(0.0, 1.0);
+                }
+                if let Some(v) = patch.get("rust_hdr_tone_map").and_then(Value::as_str) {
+                    if backend::is_rust_tone_map(v) {
+                        s.rust_hdr_tone_map = v.to_owned();
+                    }
+                }
+                if let Some(v) = patch.get("rust_hdr_target_nits").and_then(Value::as_f64).filter(|n| n.is_finite()) {
+                    s.rust_hdr_target_nits = (v as f32).clamp(80.0, 10_000.0);
+                }
+                if let Some(v) = patch.get("rust_ssd_cache").and_then(Value::as_bool) { s.rust_ssd_cache = v; }
+                if let Some(v) = patch.get("rust_parallel_http").and_then(Value::as_bool) { s.rust_parallel_http = v; }
+                if let Some(v) = patch.get("rust_dynamic_peak").and_then(Value::as_bool) { s.rust_dynamic_peak = v; }
+                if let Some(v) = patch.get("rust_contrast_recovery").and_then(Value::as_f64).filter(|n| n.is_finite()) {
+                    s.rust_contrast_recovery = (v as f32).clamp(0.0, 1.0);
+                }
+                if let Some(v) = patch.get("rust_perceptual_gamut").and_then(Value::as_bool) { s.rust_perceptual_gamut = v; }
+                if let Some(v) = patch.get("rust_output_gamut").and_then(Value::as_str) {
+                    if backend::is_rust_output_gamut(v) {
+                        s.rust_output_gamut = v.to_owned();
+                    }
+                }
                 if let Some(v) = patch.get("hwdec_mode").and_then(Value::as_str) { s.hwdec_mode = v.to_owned(); }
                 if let Some(v) = patch.get("sub_scale").and_then(Value::as_f64) { s.sub_scale = v.clamp(0.6, 2.0); }
                 if let Some(v) = patch.get("sub_pos").and_then(Value::as_i64) { s.sub_pos = v.clamp(70, 100) as i32; }
@@ -1806,13 +1860,20 @@ async fn handle_request(req: Value) -> Result<Value> {
             if let Some(url) = req["url"].as_str() { open_external(url); }
             Ok(json!({"ok": true}))
         }
-        // Trailers open in YouTube itself: the watch page for the UI to hand to the system (and,
-        // with "open": true, opened right here on desktop; Android opens it from Dart).
+        "youtube_stream" => youtube::resolve(req["id"].as_str().unwrap_or("")).await,
+        // Optional external fallback: turns a video id into its public watch page.
         "youtube_watch_url" => {
             let url = youtube::watch_url(req["id"].as_str().unwrap_or(""))?;
             let opened = req["open"].as_bool() == Some(true) && cfg!(not(target_os = "android"));
             if opened { open_external(&url); }
             Ok(json!({ "url": url, "opened": opened }))
+        }
+        // Veylo's own player (rust_player.rs) on Linux, macOS, Windows and Android; anything it
+        // cannot play answers "use libmpv".
+        "rust_player_probe" | "rust_player_open" | "rust_player_state" | "rust_player_command" | "rust_player_close"
+        | "rust_player_subtitle_bitmap" | "rust_player_prewarm" | "rust_player_audio_devices" => {
+            let op = op.to_owned();
+            rust_player::request(&op, req).await
         }
         _ => Err(anyhow!("unknown op: {op}")),
     }

@@ -1,0 +1,1077 @@
+//! SubStation Alpha / Advanced SubStation Alpha (`.ssa`/`.ass`) parsing.
+//!
+//! Events keep their timing, plain text and inline styling: bold, italic,
+//! underline, primary colour and alpha (from `[V4+ Styles]` and `\b`/`\i`/
+//! `\u`/`\c`/`\1c`/`\alpha`/`\1a`/`\r` overrides) and vertical
+//! alignment (`\an`/`\a`, style `Alignment`, or the height of a `\pos`/
+//! `\move` against `PlayResY`). Animation, fonts and vector drawings
+//! (`{\p1}...{\p0}`) are dropped; drawing coordinates never reach the text.
+
+use std::collections::HashMap;
+
+use super::{
+    normalize_newlines, packet_cue, parse_timestamp, tidy_lines, SpanBuilder, SpanStyle, StyledCue,
+    StyledText,
+};
+use crate::{Result, SubtitleAlign, SubtitleCue};
+
+/// Base look of an ASS style (`[V4+ Styles]` line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AssStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    /// `0xRRGGBBAA`; `None` for the usual opaque white, so players can apply
+    /// their own default text colour.
+    pub color_rgba: Option<u32>,
+    pub align: SubtitleAlign,
+}
+
+impl AssStyle {
+    fn span_style(self) -> SpanStyle {
+        SpanStyle {
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            color_rgba: self.color_rgba,
+        }
+    }
+}
+
+/// The styles of a script, by lower-cased name, and its script resolution.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AssStyles {
+    styles: HashMap<String, AssStyle>,
+    /// `PlayResY` of the `[Script Info]` section (with the renderers'
+    /// defaults when only `PlayResX` or neither is given). `None` without a
+    /// `[Script Info]` section.
+    play_res_y: Option<u32>,
+}
+
+impl AssStyles {
+    /// The named style; unknown names (and `*Default`) fall back to
+    /// `Default`, then to a plain style.
+    pub fn get(&self, name: &str) -> AssStyle {
+        let name = name.trim().trim_start_matches('*').to_ascii_lowercase();
+        self.styles
+            .get(&name)
+            .or_else(|| self.styles.get("default"))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.styles.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.styles.is_empty()
+    }
+
+    /// The script's vertical resolution, which `\pos` coordinates refer to.
+    pub fn play_res_y(&self) -> Option<u32> {
+        self.play_res_y
+    }
+}
+
+/// Parses the `[V4+ Styles]` (ASS) or `[V4 Styles]` (SSA) section of a
+/// script or of a Matroska ASS track's codec private data.
+pub fn parse_ass_styles(input: &str) -> AssStyles {
+    let text = normalize_newlines(input);
+    let mut section_legacy: Option<bool> = None;
+    let mut format: Option<StyleFormat> = None;
+    let mut out = AssStyles::default();
+    let mut in_info = false;
+    let mut saw_info = false;
+    let (mut res_x, mut res_y): (Option<u32>, Option<u32>) = (None, None);
+    for line in text.split('\n') {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_info = line.eq_ignore_ascii_case("[script info]");
+            saw_info |= in_info;
+            section_legacy = if line.eq_ignore_ascii_case("[v4+ styles]") {
+                Some(false)
+            } else if line.eq_ignore_ascii_case("[v4 styles]") {
+                Some(true)
+            } else {
+                None
+            };
+            format = None;
+            continue;
+        }
+        if in_info {
+            let positive = |v: &str| v.trim().parse::<u32>().ok().filter(|&n| n > 0);
+            if let Some(v) = strip_prefix_ci(line, "PlayResY:") {
+                res_y = positive(v);
+            } else if let Some(v) = strip_prefix_ci(line, "PlayResX:") {
+                res_x = positive(v);
+            }
+            continue;
+        }
+        let Some(legacy) = section_legacy else {
+            continue;
+        };
+        if let Some(spec) = strip_prefix_ci(line, "Format:") {
+            format = Some(StyleFormat::from_spec(spec));
+        } else if let Some(body) = strip_prefix_ci(line, "Style:") {
+            let f = format.unwrap_or(if legacy {
+                StyleFormat::SSA_DEFAULT
+            } else {
+                StyleFormat::ASS_DEFAULT
+            });
+            let parts: Vec<&str> = body.split(',').map(str::trim).collect();
+            let Some(name) = f.name.and_then(|i| parts.get(i)) else {
+                continue;
+            };
+            let flag = |i: Option<usize>| {
+                i.and_then(|i| parts.get(i))
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .is_some_and(|v| v != 0)
+            };
+            let color_rgba = f
+                .primary
+                .and_then(|i| parts.get(i))
+                .and_then(|v| parse_ass_color(v))
+                .filter(|&c| c != 0xFFFF_FFFF);
+            let align = f
+                .alignment
+                .and_then(|i| parts.get(i))
+                .and_then(|v| v.parse::<u32>().ok())
+                .and_then(|n| {
+                    if legacy {
+                        legacy_align(n)
+                    } else {
+                        numpad_align(n)
+                    }
+                })
+                .unwrap_or_default();
+            out.styles.insert(
+                name.to_ascii_lowercase(),
+                AssStyle {
+                    bold: flag(f.bold),
+                    italic: flag(f.italic),
+                    underline: flag(f.underline),
+                    color_rgba,
+                    align,
+                },
+            );
+        }
+    }
+    if saw_info {
+        // libass / VSFilter defaults for a missing PlayResY.
+        out.play_res_y = Some(res_y.unwrap_or(match res_x {
+            Some(1280) => 1024,
+            Some(x) => (x * 3 / 4).max(1),
+            None => 288,
+        }));
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StyleFormat {
+    name: Option<usize>,
+    primary: Option<usize>,
+    bold: Option<usize>,
+    italic: Option<usize>,
+    underline: Option<usize>,
+    alignment: Option<usize>,
+}
+
+impl StyleFormat {
+    /// `Name, Fontname, Fontsize, PrimaryColour, SecondaryColour,
+    /// OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ...,
+    /// Alignment (18), ...`
+    const ASS_DEFAULT: Self = Self {
+        name: Some(0),
+        primary: Some(3),
+        bold: Some(7),
+        italic: Some(8),
+        underline: Some(9),
+        alignment: Some(18),
+    };
+    /// `Name, Fontname, Fontsize, PrimaryColour, SecondaryColour,
+    /// TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline,
+    /// Shadow, Alignment (12), ...`
+    const SSA_DEFAULT: Self = Self {
+        name: Some(0),
+        primary: Some(3),
+        bold: Some(7),
+        italic: Some(8),
+        underline: None,
+        alignment: Some(12),
+    };
+
+    fn from_spec(spec: &str) -> Self {
+        let names: Vec<String> = spec
+            .split(',')
+            .map(|f| f.trim().to_ascii_lowercase())
+            .collect();
+        let pos = |name: &str| names.iter().position(|f| f == name);
+        Self {
+            name: pos("name"),
+            primary: pos("primarycolour").or(pos("primarycolor")),
+            bold: pos("bold"),
+            italic: pos("italic"),
+            underline: pos("underline"),
+            alignment: pos("alignment"),
+        }
+    }
+}
+
+/// Parses the `[Events]` section of a whole ASS/SSA script.
+///
+/// `Format:` decides where `Start`, `End` and `Text` are (the ASS default
+/// order is assumed until one is seen); `Text` keeps its commas. `Comment:`
+/// lines, unreadable events and events with no visible text (drawings,
+/// empty signs) are skipped. Cues are returned sorted by start time.
+pub fn parse_ass_file(input: &str) -> Result<Vec<SubtitleCue>> {
+    Ok(parse_ass_file_styled(input)?
+        .into_iter()
+        .map(|c| c.cue)
+        .collect())
+}
+
+/// [`parse_ass_file`] keeping each event's styling (its style from
+/// `[V4+ Styles]` plus inline overrides).
+pub fn parse_ass_file_styled(input: &str) -> Result<Vec<StyledCue>> {
+    let text = normalize_newlines(input);
+    let styles = parse_ass_styles(&text);
+    let mut in_events = false;
+    let mut format = EventFormat::ASS_DEFAULT;
+    let mut cues = Vec::new();
+    for line in text.split('\n') {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_events = line.eq_ignore_ascii_case("[events]");
+            continue;
+        }
+        if !in_events {
+            continue;
+        }
+        if let Some(spec) = strip_prefix_ci(line, "Format:") {
+            format = EventFormat::from_spec(spec).unwrap_or(EventFormat::ASS_DEFAULT);
+        } else if let Some(body) = strip_prefix_ci(line, "Dialogue:") {
+            let Some((start, end, style, raw)) = format.split(body) else {
+                continue;
+            };
+            let text = clean_ass_text(raw);
+            if end > start && !text.is_empty() {
+                let styled = styled_ass_text(raw, &styles, styles.get(style));
+                cues.push(styled.into_cue(start, end, text));
+            }
+        }
+    }
+    // Stable: events with equal start keep script order.
+    cues.sort_by(|a, b| a.cue.start_secs.total_cmp(&b.cue.start_secs));
+    // Identical simultaneous events (layer copies drawing an outline or a
+    // shadow) show once.
+    let mut out: Vec<StyledCue> = Vec::with_capacity(cues.len());
+    for cue in cues {
+        let start = cue.cue.start_secs;
+        let duplicate = out
+            .iter()
+            .rev()
+            .take_while(|c| c.cue.start_secs == start)
+            .any(|c| c.cue == cue.cue && c.align == cue.align);
+        if !duplicate {
+            out.push(cue);
+        }
+    }
+    Ok(out)
+}
+
+/// Turns ASS event text into plain text.
+///
+/// Drops `{...}` override blocks (`{\an8}`, `{\pos(x,y)}`, `{\fad(200,200)}`,
+/// comments), turns `\N` and `\n` into line breaks and `\h` into a
+/// non-breaking space (U+00A0), and drops the vector drawing commands between `{\p1}` (any non-zero
+/// level) and `{\p0}`. Each line is trimmed and empty lines are dropped.
+pub fn clean_ass_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut drawing = false;
+    let mut rest = raw;
+    while let Some(c) = rest.chars().next() {
+        match c {
+            '{' => {
+                if let Some(close) = rest.find('}') {
+                    if let Some(level) = drawing_level(&rest[1..close]) {
+                        drawing = level > 0;
+                    }
+                    rest = &rest[close + 1..];
+                    continue;
+                }
+                // Unclosed brace: plain text.
+                if !drawing {
+                    out.push('{');
+                }
+            }
+            '\\' => match rest[1..].chars().next() {
+                Some('N' | 'n') => {
+                    out.push('\n');
+                    rest = &rest[2..];
+                    continue;
+                }
+                Some('h') => {
+                    if !drawing {
+                        out.push(HARD_SPACE);
+                    }
+                    rest = &rest[2..];
+                    continue;
+                }
+                _ => {
+                    if !drawing {
+                        out.push('\\');
+                    }
+                }
+            },
+            _ => {
+                if !drawing {
+                    out.push(c);
+                }
+            }
+        }
+        rest = &rest[c.len_utf8()..];
+    }
+    tidy_lines(&out)
+}
+
+/// `\h`: a space lines never break at.
+const HARD_SPACE: char = '\u{a0}';
+
+/// Styled runs of ASS event text, starting from `base` (the event's style).
+///
+/// Follows [`clean_ass_text`] for the text and applies `\b`, `\i`, `\u`,
+/// `\c`/`\1c`, `\alpha`/`\1a`, `\r[Style]`, `\an1..9` / `\a` overrides.
+/// Without an alignment tag, a `\pos(x,y)` / `\move(x1,y1,...)` picks the
+/// top, middle or bottom third from `y` against the script's `PlayResY`.
+/// Other tags (`\fad`, `\t(...)`, `\clip`, fonts, borders) are ignored.
+pub fn styled_ass_text(raw: &str, styles: &AssStyles, base: AssStyle) -> StyledText {
+    let mut b = SpanBuilder {
+        style: base.span_style(),
+        ..SpanBuilder::default()
+    };
+    let mut align = base.align;
+    let mut align_set = false;
+    let mut pos_y: Option<f64> = None;
+    let mut drawing = false;
+    let mut rest = raw;
+    while let Some(c) = rest.chars().next() {
+        match c {
+            '{' => {
+                if let Some(close) = rest.find('}') {
+                    let mut ctx = OverrideCtx {
+                        style: &mut b.style,
+                        align: &mut align,
+                        align_set: &mut align_set,
+                        pos_y: &mut pos_y,
+                        drawing: &mut drawing,
+                        styles,
+                        base,
+                    };
+                    apply_overrides(&rest[1..close], &mut ctx);
+                    rest = &rest[close + 1..];
+                    continue;
+                }
+                if !drawing {
+                    b.push('{');
+                }
+            }
+            '\\' => match rest[1..].chars().next() {
+                Some('N' | 'n') => {
+                    b.push('\n');
+                    rest = &rest[2..];
+                    continue;
+                }
+                Some('h') => {
+                    if !drawing {
+                        b.push(HARD_SPACE);
+                    }
+                    rest = &rest[2..];
+                    continue;
+                }
+                _ => {
+                    if !drawing {
+                        b.push('\\');
+                    }
+                }
+            },
+            _ => {
+                if !drawing {
+                    b.push(c);
+                }
+            }
+        }
+        rest = &rest[c.len_utf8()..];
+    }
+    if !align_set {
+        if let (Some(y), Some(res)) = (pos_y, styles.play_res_y()) {
+            align = position_align(y, res);
+        }
+    }
+    StyledText {
+        spans: b.finish(),
+        align,
+    }
+}
+
+/// The screen third holding `y` of a `play_res_y`-high script.
+fn position_align(y: f64, play_res_y: u32) -> SubtitleAlign {
+    let fraction = y / f64::from(play_res_y);
+    if fraction < 1.0 / 3.0 {
+        SubtitleAlign::Top
+    } else if fraction <= 2.0 / 3.0 {
+        SubtitleAlign::Middle
+    } else {
+        SubtitleAlign::Bottom
+    }
+}
+
+struct OverrideCtx<'a> {
+    style: &'a mut SpanStyle,
+    align: &'a mut SubtitleAlign,
+    /// ASS uses the first alignment tag of a line.
+    align_set: &'a mut bool,
+    /// `y` of the first `\pos` / `\move` of the line.
+    pos_y: &'a mut Option<f64>,
+    drawing: &'a mut bool,
+    styles: &'a AssStyles,
+    base: AssStyle,
+}
+
+/// Applies the tags of one `{...}` block. Tags run from `\` to the next `\`
+/// outside parentheses, so `\t(\c&HFF&)` animations are skipped whole.
+fn apply_overrides(block: &str, ctx: &mut OverrideCtx<'_>) {
+    let mut rest = block;
+    while let Some(i) = rest.find('\\') {
+        rest = &rest[i + 1..];
+        let mut depth = 0u32;
+        let mut end = rest.len();
+        for (j, c) in rest.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                '\\' if depth == 0 => {
+                    end = j;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        apply_tag(rest[..end].trim(), ctx);
+        rest = &rest[end..];
+    }
+}
+
+fn apply_tag(tag: &str, ctx: &mut OverrideCtx<'_>) {
+    let digits = |s: &str| -> Option<Option<u32>> {
+        if s.is_empty() {
+            Some(None)
+        } else if s.bytes().all(|b| b.is_ascii_digit()) {
+            s.parse().ok().map(Some)
+        } else {
+            None
+        }
+    };
+    if let Some(args) = tag
+        .strip_prefix("pos(")
+        .or_else(|| tag.strip_prefix("move("))
+    {
+        if ctx.pos_y.is_none() {
+            let y = args
+                .trim_end_matches(')')
+                .split(',')
+                .nth(1)
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|y| y.is_finite());
+            *ctx.pos_y = y;
+        }
+    } else if let Some(value) = tag.strip_prefix("alpha").or_else(|| tag.strip_prefix("1a")) {
+        // `&HAA&`: 00 opaque, FF invisible. Empty: back to the style's.
+        let alpha = if value.trim().is_empty() {
+            ctx.base.color_rgba.map_or(0xFF, |c| c & 0xFF)
+        } else {
+            let Some(aa) = parse_ass_alpha(value) else {
+                return;
+            };
+            255 - aa
+        };
+        let rgb = ctx.style.color_rgba.unwrap_or(0xFFFF_FFFF) & 0xFFFF_FF00;
+        ctx.style.color_rgba = Some(rgb | alpha).filter(|&c| c != 0xFFFF_FFFF);
+    } else if let Some(v) = tag.strip_prefix("an").and_then(digits) {
+        if let Some(a) = v.and_then(numpad_align) {
+            if !*ctx.align_set {
+                *ctx.align = a;
+                *ctx.align_set = true;
+            }
+        }
+    } else if let Some(v) = tag.strip_prefix('a').and_then(digits) {
+        if let Some(a) = v.and_then(legacy_align) {
+            if !*ctx.align_set {
+                *ctx.align = a;
+                *ctx.align_set = true;
+            }
+        }
+    } else if let Some(v) = tag.strip_prefix('b').and_then(digits) {
+        // `\b1`, `\b0`, or a font weight (`\b700`).
+        ctx.style.bold = v.map_or(ctx.base.bold, |w| w == 1 || w >= 600);
+    } else if let Some(v) = tag.strip_prefix('i').and_then(digits) {
+        ctx.style.italic = v.map_or(ctx.base.italic, |n| n != 0);
+    } else if let Some(v) = tag.strip_prefix('u').and_then(digits) {
+        ctx.style.underline = v.map_or(ctx.base.underline, |n| n != 0);
+    } else if let Some(v) = tag.strip_prefix('p').and_then(digits) {
+        *ctx.drawing = v.unwrap_or(0) > 0;
+    } else if let Some(value) = tag.strip_prefix("1c").or_else(|| tag.strip_prefix('c')) {
+        if value.is_empty() {
+            ctx.style.color_rgba = ctx.base.color_rgba;
+        } else if value.starts_with(['&', 'H', 'h']) {
+            if let Some(c) = parse_ass_color(value) {
+                // `\c` sets the colour only; the current alpha stays.
+                let alpha = ctx.style.color_rgba.map_or(0xFF, |c| c & 0xFF);
+                ctx.style.color_rgba = Some((c & 0xFFFF_FF00) | alpha);
+            }
+        }
+    } else if let Some(name) = tag.strip_prefix('r') {
+        let style = if name.trim().is_empty() {
+            ctx.base
+        } else {
+            ctx.styles.get(name)
+        };
+        *ctx.style = style.span_style();
+    }
+}
+
+/// `&HBBGGRR&` or `&HAABBGGRR&` (ASS alpha: `00` opaque) as `0xRRGGBBAA`.
+/// Decimal values (some old SSA scripts) are accepted too.
+pub fn parse_ass_color(value: &str) -> Option<u32> {
+    let v = value.trim().trim_end_matches('&');
+    let v = v.strip_prefix('&').unwrap_or(v);
+    let n = if let Some(hex) = v.strip_prefix(['H', 'h']) {
+        if hex.is_empty() || hex.len() > 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        v.parse::<i64>().ok().map(|n| n as u32)?
+    };
+    let (r, g, b, a) = (n & 0xFF, (n >> 8) & 0xFF, (n >> 16) & 0xFF, n >> 24);
+    Some(r << 24 | g << 16 | b << 8 | (255 - a))
+}
+
+/// An `\alpha` / `\1a` value (`&HAA&`, `&HAA`, `HAA`) as the ASS alpha
+/// byte (`00` opaque).
+fn parse_ass_alpha(value: &str) -> Option<u32> {
+    let v = value.trim().trim_end_matches('&');
+    let v = v.strip_prefix('&').unwrap_or(v);
+    let hex = v.strip_prefix(['H', 'h']).unwrap_or(v);
+    if hex.is_empty() || hex.len() > 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    // Longer values (some tools write `&H000000FF&`): the low byte counts.
+    Some(u32::from_str_radix(hex, 16).ok()? & 0xFF)
+}
+
+/// `\an` / ASS numpad alignment.
+fn numpad_align(n: u32) -> Option<SubtitleAlign> {
+    match n {
+        1..=3 => Some(SubtitleAlign::Bottom),
+        4..=6 => Some(SubtitleAlign::Middle),
+        7..=9 => Some(SubtitleAlign::Top),
+        _ => None,
+    }
+}
+
+/// `\a` / SSA alignment: 1-3 bottom, 5-7 top, 9-11 middle.
+fn legacy_align(n: u32) -> Option<SubtitleAlign> {
+    match n {
+        1..=3 => Some(SubtitleAlign::Bottom),
+        5..=7 => Some(SubtitleAlign::Top),
+        9..=11 => Some(SubtitleAlign::Middle),
+        _ => None,
+    }
+}
+
+/// Decodes a Matroska `S_TEXT/ASS` / `S_TEXT/SSA` block:
+/// `ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`, timed by
+/// the block. A full `Dialogue:` line (written by some muxers) is accepted
+/// too. Returns `None` when the event has no visible text.
+pub fn parse_mkv_ass_packet(data: &[u8], pts_secs: f64, duration_secs: f64) -> Option<SubtitleCue> {
+    parse_mkv_ass_packet_styled(data, pts_secs, duration_secs, None).map(|c| c.cue)
+}
+
+/// [`parse_mkv_ass_packet`] keeping styling; `styles` come from the track's
+/// codec private data.
+pub fn parse_mkv_ass_packet_styled(
+    data: &[u8],
+    pts_secs: f64,
+    duration_secs: f64,
+    styles: Option<&AssStyles>,
+) -> Option<StyledCue> {
+    let line = String::from_utf8_lossy(data);
+    let line = line.trim_start_matches('\u{feff}').trim();
+    let (style, raw) = match strip_prefix_ci(line, "Dialogue:") {
+        Some(body) => {
+            let (_, _, style, raw) = EventFormat::ASS_DEFAULT.split(body)?;
+            (style, raw)
+        }
+        None => {
+            let parts: Vec<&str> = line.splitn(9, ',').collect();
+            (*parts.get(2)?, *parts.get(8)?)
+        }
+    };
+    let cue = packet_cue(pts_secs, duration_secs, clean_ass_text(raw))?;
+    let empty = AssStyles::default();
+    let styles = styles.unwrap_or(&empty);
+    let styled = styled_ass_text(raw, styles, styles.get(style));
+    Some(styled.into_cue(cue.start_secs, cue.end_secs, cue.text))
+}
+
+/// Field positions of `Dialogue:` lines, from the `[Events]` `Format:` line.
+#[derive(Debug, Clone, Copy)]
+struct EventFormat {
+    fields: usize,
+    start: usize,
+    end: usize,
+    style: Option<usize>,
+    text: usize,
+}
+
+impl EventFormat {
+    /// `Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
+    /// (SSA's `Marked` takes the place of `Layer`).
+    const ASS_DEFAULT: Self = Self {
+        fields: 10,
+        start: 1,
+        end: 2,
+        style: Some(3),
+        text: 9,
+    };
+
+    fn from_spec(spec: &str) -> Option<Self> {
+        let names: Vec<String> = spec
+            .split(',')
+            .map(|f| f.trim().to_ascii_lowercase())
+            .collect();
+        let pos = |name: &str| names.iter().position(|f| f == name);
+        Some(Self {
+            fields: names.len(),
+            start: pos("start")?,
+            end: pos("end")?,
+            style: pos("style"),
+            text: pos("text")?,
+        })
+    }
+
+    /// Start, end, style name and raw text of a `Dialogue:` body. `Text` is
+    /// the last field in valid scripts, so it keeps any commas.
+    fn split(self, body: &str) -> Option<(f64, f64, &str, &str)> {
+        let parts: Vec<&str> = body.splitn(self.fields, ',').collect();
+        let start = parse_timestamp(parts.get(self.start)?)?;
+        let end = parse_timestamp(parts.get(self.end)?)?;
+        let style = self.style.and_then(|i| parts.get(i)).copied().unwrap_or("");
+        Some((start, end, style, parts.get(self.text)?))
+    }
+}
+
+/// The last `\p<level>` in an override block, if any (`\pos`/`\pbo` are
+/// other tags).
+fn drawing_level(block: &str) -> Option<u32> {
+    let mut level = None;
+    let mut rest = block;
+    while let Some(i) = rest.find("\\p") {
+        let after = &rest[i + 2..];
+        let digits_end = after
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(after.len());
+        if digits_end > 0 {
+            level = after[..digits_end].parse().ok();
+        }
+        rest = after;
+    }
+    level
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SubtitleSpan;
+
+    fn span(text: &str) -> SubtitleSpan {
+        SubtitleSpan {
+            text: text.into(),
+            ..SubtitleSpan::default()
+        }
+    }
+
+    fn styled(raw: &str) -> StyledText {
+        styled_ass_text(raw, &AssStyles::default(), AssStyle::default())
+    }
+
+    #[test]
+    fn inline_bold_italic_underline_and_colour() {
+        let t = styled("{\\b1}Bold{\\b0} {\\i1}it{\\i0} {\\u1}u{\\u0} {\\c&H0000FF&}red{\\c} {\\1c&HFF0000&}blue");
+        assert_eq!(t.text(), "Bold it u red blue");
+        assert_eq!(
+            t.spans,
+            vec![
+                SubtitleSpan {
+                    bold: true,
+                    ..span("Bold")
+                },
+                span(" "),
+                SubtitleSpan {
+                    italic: true,
+                    ..span("it")
+                },
+                span(" "),
+                SubtitleSpan {
+                    underline: true,
+                    ..span("u")
+                },
+                span(" "),
+                SubtitleSpan {
+                    color_rgba: Some(0xFF00_00FF),
+                    ..span("red")
+                },
+                span(" "),
+                SubtitleSpan {
+                    color_rgba: Some(0x0000_FFFF),
+                    ..span("blue")
+                },
+            ]
+        );
+        assert_eq!(t.align, SubtitleAlign::Bottom);
+    }
+
+    #[test]
+    fn alignment_tags() {
+        assert_eq!(styled("{\\an8}Top").align, SubtitleAlign::Top);
+        assert_eq!(styled("{\\an7}Top").align, SubtitleAlign::Top);
+        assert_eq!(styled("{\\an5}Mid").align, SubtitleAlign::Middle);
+        assert_eq!(styled("{\\an2}Low").align, SubtitleAlign::Bottom);
+        assert_eq!(styled("{\\a6}Legacy top").align, SubtitleAlign::Top);
+        assert_eq!(styled("{\\a10}Legacy mid").align, SubtitleAlign::Middle);
+        // First alignment tag wins.
+        assert_eq!(styled("{\\an8}A{\\an2}B").align, SubtitleAlign::Top);
+    }
+
+    #[test]
+    fn ignores_animation_position_and_drawings() {
+        let t = styled("{\\pos(10,20)\\move(1,2,3,4)\\fad(200,200)\\t(\\c&H0000FF&\\b1)\\blur2\\bord3}Plain\\N{\\p1}m 0 0 l 1 1{\\p0}{\\i1}next");
+        assert_eq!(t.text(), "Plain\nnext");
+        assert_eq!(
+            t.spans,
+            vec![
+                span("Plain\n"),
+                SubtitleSpan {
+                    italic: true,
+                    ..span("next")
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn colour_values() {
+        assert_eq!(parse_ass_color("&H00FFFFFF"), Some(0xFFFF_FFFF));
+        assert_eq!(parse_ass_color("&H80FF8000&"), Some(0x0080_FF7F));
+        assert_eq!(parse_ass_color("&H00FF&"), Some(0xFF00_00FF));
+        assert_eq!(parse_ass_color("255"), Some(0xFF00_00FF));
+        assert_eq!(parse_ass_color("&Hxyz&"), None);
+    }
+
+    #[test]
+    fn styles_section_sets_base_and_reset() {
+        let script = "[V4+ Styles]\n\
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n\
+\n\
+[Events]\n\
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+Dialogue: 0,0:00:01.00,0:00:02.00,Sign,,0,0,0,,Yellow {\\rDefault}plain\n\
+Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Normal\n";
+        let cues = parse_ass_file_styled(script).unwrap();
+        assert_eq!(cues[0].cue.text, "Yellow plain");
+        assert_eq!(cues[0].align, SubtitleAlign::Top);
+        assert_eq!(
+            cues[0].spans,
+            vec![
+                SubtitleSpan {
+                    bold: true,
+                    color_rgba: Some(0xFFFF_00FF),
+                    ..span("Yellow ")
+                },
+                span("plain")
+            ]
+        );
+        // Unstyled event: no spans, bottom.
+        assert!(cues[1].spans.is_empty());
+        assert_eq!(cues[1].align, SubtitleAlign::Bottom);
+
+        let styles = parse_ass_styles(script);
+        assert_eq!(styles.len(), 2);
+        let cue =
+            parse_mkv_ass_packet_styled(b"1,0,Sign,,0,0,0,,{\\i1}Hi", 1.0, 1.0, Some(&styles))
+                .unwrap();
+        assert_eq!(cue.align, SubtitleAlign::Top);
+        assert!(cue.spans[0].bold && cue.spans[0].italic);
+    }
+
+    #[test]
+    fn styled_text_matches_plain_text() {
+        for raw in [
+            "{\\an8\\fad(200,200)}Hello,\\Nworld{\\i1}!{\\i0}",
+            "  {\\b1} lead \\N  \\N trail {\\b0}  ",
+            "{comment}Plain {unclosed",
+            "C:\\path",
+            "a\\hb",
+        ] {
+            assert_eq!(styled(raw).text(), clean_ass_text(raw), "{raw}");
+        }
+    }
+
+    fn script_with(info: &str, events: &[&str]) -> String {
+        let mut s = format!("[Script Info]\n{info}\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
+        for e in events {
+            s.push_str("Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,");
+            s.push_str(e);
+            s.push('\n');
+        }
+        s
+    }
+
+    #[test]
+    fn vector_drawings_never_leak_coordinates() {
+        let raws = [
+            "{\\p1}m 0 0 l 100 100 200 0{\\p0}",
+            "{\\an7\\pos(10,10)\\p1\\bord0}m 0 0 b 10 20 30 40 50 60 l 0 0",
+            "{\\p2}m 0 0 s 100 0 100 100 0 100 c{\\p0}Real text",
+            "Before{\\p4\\c&H0000FF&}m 12 34 l 56 78{\\p0} after",
+            "{\\pos(1,2)\\pbo-50\\p1}n 5 5 l 10 10 p 20 20",
+            "{\\t(0,100,\\fscx120)\\p1}m 1 2 l 3 4{\\p0\\i1}italic",
+        ];
+        let expected = ["", "", "Real text", "Before after", "", "italic"];
+        for (raw, want) in raws.iter().zip(expected) {
+            let plain = clean_ass_text(raw);
+            assert_eq!(plain, want, "{raw}");
+            assert_eq!(styled(raw).text(), want, "{raw}");
+            assert!(
+                !plain.chars().any(|c| c.is_ascii_digit()),
+                "{raw} -> {plain}"
+            );
+        }
+        // Drawing-only events never become cues.
+        let cues = parse_ass_file_styled(&script_with(
+            "PlayResY: 720",
+            &["{\\p1}m 0 0 l 100 100{\\p0}", "{\\p1}m 0 0 l 5 5"],
+        ))
+        .unwrap();
+        assert!(cues.is_empty(), "{cues:?}");
+    }
+
+    #[test]
+    fn pos_picks_vertical_third_from_play_res_y() {
+        let cues = parse_ass_file_styled(&script_with(
+            "PlayResX: 1920\nPlayResY: 1080",
+            &[
+                "{\\pos(960,60)}Top sign",
+                "{\\pos(960,540)}Middle",
+                "{\\pos(960,1040)}Bottom",
+                "{\\an2\\pos(960,60)}Explicit an wins",
+                "{\\pos(960,60)\\an2}Explicit an wins after pos",
+                "{\\move(960,900,960,100,0,500)}Move uses start",
+                "{\\pos( 100 , 200 )}Spaces",
+            ],
+        ))
+        .unwrap();
+        let aligns: Vec<(&str, SubtitleAlign)> = cues
+            .iter()
+            .map(|c| (c.cue.text.as_str(), c.align))
+            .collect();
+        assert_eq!(
+            aligns,
+            [
+                ("Top sign", SubtitleAlign::Top),
+                ("Middle", SubtitleAlign::Middle),
+                ("Bottom", SubtitleAlign::Bottom),
+                ("Explicit an wins", SubtitleAlign::Bottom),
+                ("Explicit an wins after pos", SubtitleAlign::Bottom),
+                ("Move uses start", SubtitleAlign::Bottom),
+                ("Spaces", SubtitleAlign::Top),
+            ]
+        );
+
+        // No PlayResY: the 288-line default; PlayResX alone: 3/4 of it.
+        let cue =
+            &parse_ass_file_styled(&script_with("Title: x", &["{\\pos(192,250)}Low"])).unwrap()[0];
+        assert_eq!(cue.align, SubtitleAlign::Bottom);
+        let cue = &parse_ass_file_styled(&script_with("PlayResX: 640", &["{\\pos(320,100)}Hi"]))
+            .unwrap()[0];
+        assert_eq!(cue.align, SubtitleAlign::Top); // 100 of 480
+        assert_eq!(
+            parse_ass_styles("[Script Info]\nPlayResY: 1080\n").play_res_y(),
+            Some(1080)
+        );
+        assert_eq!(
+            parse_ass_styles("[Script Info]\nPlayResX: 1280\n").play_res_y(),
+            Some(1024)
+        );
+        // Without [Script Info] (bare Matroska header) the position is unknown.
+        assert_eq!(parse_ass_styles("[V4+ Styles]\n").play_res_y(), None);
+        assert_eq!(styled("{\\pos(0,0)}x").align, SubtitleAlign::Bottom);
+
+        // Streamed packets use the header's PlayResY.
+        let header = parse_ass_styles("[Script Info]\nPlayResY: 720\n");
+        let cue = parse_mkv_ass_packet_styled(
+            b"3,0,Default,,0,0,0,,{\\pos(640,40)}Sign",
+            1.0,
+            1.0,
+            Some(&header),
+        )
+        .unwrap();
+        assert_eq!(cue.align, SubtitleAlign::Top);
+    }
+
+    #[test]
+    fn hard_space_breaks_colours_and_alpha() {
+        let t = styled("a\\hb\\Nc\\nd");
+        assert_eq!(t.text(), "a\u{a0}b\nc\nd");
+        assert_eq!(clean_ass_text("a\\hb\\Nc\\nd"), "a\u{a0}b\nc\nd");
+
+        let t = styled("{\\1c&H00FF00&}g{\\c&HFF0000&}b{\\c&H0000FF&\\alpha&H80&}r");
+        assert_eq!(
+            t.spans.iter().map(|s| s.color_rgba).collect::<Vec<_>>(),
+            [Some(0x00FF_00FF), Some(0x0000_FFFF), Some(0xFF00_007F)]
+        );
+        // `\c` keeps an earlier alpha; `\1a` sets it; `\alpha&H00&` on white is plain.
+        let t = styled("{\\alpha&HFF&\\c&H00FFFF&}inv{\\1a&H00&}y{\\c&HFFFFFF&}w");
+        assert_eq!(
+            t.spans.iter().map(|s| s.color_rgba).collect::<Vec<_>>(),
+            [Some(0xFFFF_0000), Some(0xFFFF_00FF), Some(0xFFFF_FFFF)]
+        );
+        let t = styled("{\\alpha&H40&}half{\\alpha&H00&}full");
+        assert_eq!(
+            t.spans.iter().map(|s| s.color_rgba).collect::<Vec<_>>(),
+            [Some(0xFFFF_FFBF), None]
+        );
+        // Fonts, sizes, weights and resets.
+        let t = styled("{\\fnArial\\fs40\\b700}heavy{\\b0\\i1\\u1}iu{\\r}plain{\\b1}{\\fs20}bold");
+        assert_eq!(t.text(), "heavyiuplainbold");
+        assert!(t.spans[0].bold && !t.spans[0].italic);
+        assert!(t.spans[1].italic && t.spans[1].underline && !t.spans[1].bold);
+        assert!(!t.spans[2].bold && !t.spans[2].italic);
+        assert!(t.spans[3].bold);
+    }
+
+    #[test]
+    fn identical_layer_copies_show_once() {
+        let script = "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\bord6\\3c&H000000&}Hello\n\
+Dialogue: 1,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\bord0}Hello\n\
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Other\n\
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hello\n\
+Dialogue: 0,0:00:00.50,0:00:01.50,Default,,0,0,0,,\\N\\N  \\N\n";
+        let cues = parse_ass_file(script).unwrap();
+        let texts: Vec<(&str, f64)> = cues.iter().map(|c| (c.text.as_str(), c.end_secs)).collect();
+        assert_eq!(texts, [("Hello", 3.0), ("Other", 3.0), ("Hello", 2.0)]);
+        assert!(cues
+            .iter()
+            .all(|c| !c.text.starts_with('\n') && !c.text.ends_with('\n')));
+    }
+
+    fn approx(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    const SCRIPT: &str = "\u{feff}[Script Info]\r\n\
+Title: Test\r\n\
+ScriptType: v4.00+\r\n\
+\r\n\
+[V4+ Styles]\r\n\
+Format: Name, Fontname, Fontsize, PrimaryColour\r\n\
+Style: Default,Arial,20,&H00FFFFFF\r\n\
+\r\n\
+[Events]\r\n\
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n\
+Dialogue: 0,0:00:05.00,0:00:07.50,Default,,0,0,0,,Later, with a comma\r\n\
+Comment: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Not shown\r\n\
+Dialogue: 0,0:00:01.00,0:00:03.25,Default,Bob,0,0,0,,{\\an8\\fad(200,200)}Hello,\\Nworld{\\i1}!{\\i0}\r\n\
+Dialogue: 1,0:00:02.00,0:00:04.00,Sign,,0,0,0,,{\\p1}m 0 0 l 100 0 100 100 0 100{\\p0}\r\n\
+Dialogue: 0,bad,0:00:04.00,Default,,0,0,0,,Broken time\r\n\
+Dialogue: 0,1:02:03.04,1:02:04.00,Default,,0,0,0,,Hard\\hspace\r\n";
+
+    #[test]
+    fn parses_full_script() {
+        let cues = parse_ass_file(SCRIPT).unwrap();
+        assert_eq!(cues.len(), 3, "{cues:?}");
+        assert!(approx(cues[0].start_secs, 1.0));
+        assert!(approx(cues[0].end_secs, 3.25));
+        assert_eq!(cues[0].text, "Hello,\nworld!");
+        assert_eq!(cues[1].text, "Later, with a comma");
+        assert!(approx(cues[1].end_secs, 7.5));
+        assert!(approx(cues[2].start_secs, 3723.04));
+        assert_eq!(cues[2].text, "Hard\u{a0}space");
+    }
+
+    #[test]
+    fn honours_custom_format_order() {
+        let script = "[Events]\nFormat: Start, End, Text, Style\nDialogue: 0:00:01.00,0:00:02.00,Hi,Default\n";
+        let cues = parse_ass_file(script).unwrap();
+        assert_eq!(cues[0].text, "Hi");
+        assert!(approx(cues[0].start_secs, 1.0));
+    }
+
+    #[test]
+    fn ignores_dialogue_outside_events() {
+        let script = "[Script Info]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Nope\n";
+        assert!(parse_ass_file(script).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cleans_override_tags_breaks_and_drawings() {
+        assert_eq!(
+            clean_ass_text("{\\pos(320,50)}Top{\\c&H00FF00&} green"),
+            "Top green"
+        );
+        assert_eq!(clean_ass_text("One\\NTwo\\nThree"), "One\nTwo\nThree");
+        assert_eq!(clean_ass_text("a\\hb"), "a\u{a0}b");
+        assert_eq!(clean_ass_text("{\\p1}m 0 0 l 10 10{\\p0}Text"), "Text");
+        assert_eq!(
+            clean_ass_text("{\\an7\\p2\\pos(1,2)}m 0 0 b 1 2 3 4 5 6"),
+            ""
+        );
+        assert_eq!(clean_ass_text("{\\pbo5}Kept{\\pos(1,2)}"), "Kept");
+        assert_eq!(
+            clean_ass_text("{comment}Plain {unclosed"),
+            "Plain {unclosed"
+        );
+        assert_eq!(clean_ass_text("C:\\path"), "C:\\path");
+        assert_eq!(clean_ass_text("  \\N  "), "");
+    }
+
+    #[test]
+    fn parses_mkv_block_payload() {
+        let data = b"12,0,Default,,0,0,0,,{\\an8}Hello, world{\\i1}!\\Nline two";
+        let cue = parse_mkv_ass_packet(data, 10.0, 2.5).unwrap();
+        assert!(approx(cue.start_secs, 10.0));
+        assert!(approx(cue.end_secs, 12.5));
+        assert_eq!(cue.text, "Hello, world!\nline two");
+
+        let dialogue = b"Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Full line";
+        assert_eq!(
+            parse_mkv_ass_packet(dialogue, 3.0, 1.0).unwrap().text,
+            "Full line"
+        );
+
+        assert!(parse_mkv_ass_packet(b"1,0,Sign,,0,0,0,,{\\p1}m 0 0 l 1 1", 0.0, 1.0).is_none());
+        assert!(parse_mkv_ass_packet(b"too,few,fields", 0.0, 1.0).is_none());
+        assert!(parse_mkv_ass_packet(b"", 0.0, 1.0).is_none());
+    }
+}

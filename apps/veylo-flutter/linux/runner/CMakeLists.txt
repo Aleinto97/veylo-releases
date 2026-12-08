@@ -10,6 +10,7 @@ add_executable(${BINARY_NAME}
   "main.cc"
   "my_application.cc"
   "wayland_video.cc"
+  "x11_video_texture.cc"
   "${FLUTTER_MANAGED_DIR}/generated_plugin_registrant.cc"
 )
 
@@ -21,7 +22,7 @@ apply_standard_settings(${BINARY_NAME})
 add_definitions(-DAPPLICATION_ID="${APPLICATION_ID}")
 
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(VEYLO_VIDEO REQUIRED IMPORTED_TARGET wayland-client wayland-egl egl mpv)
+pkg_check_modules(VEYLO_VIDEO REQUIRED IMPORTED_TARGET wayland-client wayland-egl egl epoxy mpv)
 
 find_program(WAYLAND_SCANNER wayland-scanner)
 if(WAYLAND_SCANNER)
@@ -38,11 +39,26 @@ if(WAYLAND_SCANNER)
     DEPENDS "${COLOR_XML}" "${WAYLAND_SCANNER}"
     VERBATIM
   )
-  target_sources(${BINARY_NAME} PRIVATE "${COLOR_HEADER}" "${COLOR_CODE}")
+  # wayland-protocols 1.50 stable/presentation-time, MIT, vendored with its
+  # licence header: when frames reach the screen (playback diagnostics).
+  set(PRESENTATION_XML "${CMAKE_CURRENT_SOURCE_DIR}/protocols/presentation-time.xml")
+  set(PRESENTATION_HEADER "${CMAKE_CURRENT_BINARY_DIR}/presentation-time-client-protocol.h")
+  set(PRESENTATION_CODE "${CMAKE_CURRENT_BINARY_DIR}/presentation-time-client-protocol.c")
+  add_custom_command(
+    OUTPUT "${PRESENTATION_HEADER}" "${PRESENTATION_CODE}"
+    COMMAND "${WAYLAND_SCANNER}" client-header "${PRESENTATION_XML}" "${PRESENTATION_HEADER}"
+    COMMAND "${WAYLAND_SCANNER}" private-code "${PRESENTATION_XML}" "${PRESENTATION_CODE}"
+    DEPENDS "${PRESENTATION_XML}" "${WAYLAND_SCANNER}"
+    VERBATIM
+  )
+  target_sources(${BINARY_NAME} PRIVATE
+    "${COLOR_HEADER}" "${COLOR_CODE}" "${PRESENTATION_HEADER}" "${PRESENTATION_CODE}")
   target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-  target_compile_definitions(${BINARY_NAME} PRIVATE VEYLO_WAYLAND_COLOR_MANAGEMENT)
+  target_compile_definitions(${BINARY_NAME} PRIVATE
+    VEYLO_WAYLAND_COLOR_MANAGEMENT HAVE_WP_PRESENTATION)
 else()
-  message(STATUS "wayland-scanner missing: building Wayland video with SDR output only")
+  message(STATUS "wayland-scanner missing: building Wayland video with SDR output only "
+                 "and without presentation feedback")
 endif()
 
 # Force system libgcc_s before libflutter_linux_gtk.so so _Unwind_RaiseException

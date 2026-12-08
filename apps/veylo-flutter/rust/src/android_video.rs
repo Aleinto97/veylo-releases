@@ -143,6 +143,13 @@ fn slow_call(started: std::time::Instant, name: &CStr, value: &CStr) {
 
 static MPV: LazyLock<Option<Mpv>> = LazyLock::new(Mpv::load);
 static JAVA_VM: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+/// The process's `JavaVM*` from [`JNI_OnLoad`] (null before it ran). The only `JNI_OnLoad` of
+/// this library lives here; other modules (android_rust_video.rs) read the VM through this.
+#[allow(dead_code)]
+pub(crate) fn java_vm() -> *mut c_void {
+    JAVA_VM.load(Ordering::Acquire)
+}
 static FFMPEG_JAVA_VM: OnceLock<()> = OnceLock::new();
 
 fn register_ffmpeg_vm() -> bool {

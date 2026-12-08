@@ -31,6 +31,19 @@ final _monoFont = Platform.isMacOS
     ? 'DejaVu Sans Mono'
     : 'monospace';
 
+/// What the settings say about Veylo's native player on [os] (as `Platform.operatingSystem`
+/// names it); null where it doesn't run.
+@visibleForTesting
+String? nativePlayerAbout(String os) => switch (os) {
+  'linux' => 'Every video plays through Veylo\'s built-in Rust engine: VA-API zero-copy decoding with automatic software decoding (H.264, HEVC, VP9, AV1, Dolby Vision profile 5).',
+  'windows' => 'Direct3D 11 native rendering with Media Foundation hardware decoding and automatic libmpv fallback.',
+  'macos' => 'VideoToolbox hardware decoding with Core Animation EDR rendering and automatic libmpv fallback.',
+  'android' => 'MediaCodec decoding with native OpenGL ES 3 / AAudio playback and automatic libmpv fallback.',
+  _ => null,
+};
+
+final String? _nativePlayerAbout = nativePlayerAbout(Platform.operatingSystem);
+
 bool _licencesRegistered = false;
 
 void _registerBundledLicences() {
@@ -410,7 +423,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                   _SettingRow(
                     name: 'HDMI audio passthrough',
-                    about: 'Send Dolby Digital, DTS, and TrueHD bitstreams directly to an AVR or soundbar.',
+                    about: Platform.isLinux || _nativePlayerAbout == null
+                        ? 'Send Dolby Digital, DTS, and TrueHD bitstreams directly to an AVR or soundbar.'
+                        : 'Send Dolby Digital, DTS, and TrueHD bitstreams directly to an AVR or soundbar. Videos then play through libmpv instead of Veylo\'s native player.',
                     control: VeyloSegmented<bool>(
                       compact: true,
                       value: _settings['audio_passthrough'] as bool? ?? false,
@@ -428,6 +443,64 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       onChanged: (v) => _patch({'audio_night_mode': v}),
                     ),
                   ),
+                  if (_nativePlayerAbout != null) ...[
+                    _SettingRow(
+                      name: 'Dialogue boost',
+                      about: 'Boost the centre dialogue channel so voices stay clear without raising effects.',
+                      control: _GlassDropdown(
+                        value: _dialogueBoostKey(),
+                        options: const [
+                          ('0', 'Off'),
+                          ('3', '+3 dB'),
+                          ('6', '+6 dB'),
+                          ('9', '+9 dB'),
+                          ('12', '+12 dB'),
+                        ],
+                        onChanged: (v) => _patch({
+                          'rust_dialogue_boost_db': double.tryParse(v) ?? 0.0,
+                        }),
+                      ),
+                    ),
+                    _SettingRow(
+                      name: 'Spatial audio (headphones)',
+                      about: 'Downmix surround tracks to stereo with headphone spatial cues.',
+                      control: VeyloSegmented<bool>(
+                        compact: true,
+                        value: _settings['rust_spatial_audio'] as bool? ?? false,
+                        options: const [
+                          (true, 'On', null),
+                          (false, 'Off', null),
+                        ],
+                        onChanged: (v) => _patch({'rust_spatial_audio': v}),
+                      ),
+                    ),
+                    _SettingRow(
+                      name: 'SSD ring cache',
+                      about: 'Keep up to 256 MiB of stream read-ahead on disk for smoother seeking and fewer stalls.',
+                      control: VeyloSegmented<bool>(
+                        compact: true,
+                        value: _settings['rust_ssd_cache'] as bool? ?? true,
+                        options: const [
+                          (true, 'On', null),
+                          (false, 'Off', null),
+                        ],
+                        onChanged: (v) => _patch({'rust_ssd_cache': v}),
+                      ),
+                    ),
+                    _SettingRow(
+                      name: 'Parallel HTTP boost',
+                      about: 'Fetch streams over two parallel HTTP connections on high-latency servers.',
+                      control: VeyloSegmented<bool>(
+                        compact: true,
+                        value: _settings['rust_parallel_http'] as bool? ?? false,
+                        options: const [
+                          (true, 'On', null),
+                          (false, 'Off', null),
+                        ],
+                        onChanged: (v) => _patch({'rust_parallel_http': v}),
+                      ),
+                    ),
+                  ],
                   _SettingRow(
                     name: 'Prefetch sources while browsing',
                     about: 'When off, stream add-ons are only queried after you press Play.',
@@ -444,7 +517,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   if (app.demoStream.isNotEmpty)
                     _SettingRow(
                       name: 'Test player',
-                      about: 'Open the native libmpv player right away with a sample stream to test controls, audio, and subtitles.',
+                      about: 'Open the player right away with a sample stream to test controls, audio, and subtitles.',
                       control: VeyloPill(
                         label: 'Open player',
                         icon: 'Play',
@@ -1117,7 +1190,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                   _SettingRow(
                     name: 'Hardware video decoding',
-                    about: 'Let libmpv use GPU hardware decoding (VA-API / Vulkan / NVDEC) on Linux.',
+                    about: Platform.isLinux
+                        ? 'Auto decodes on the GPU with zero-copy output, Copy decodes on the GPU without zero-copy, Off decodes in software.'
+                        : 'Let the player use GPU hardware decoding when the device supports it.',
                     control: VeyloSegmented<String>(
                       compact: true,
                       value: _settings['hwdec_mode']?.toString() ?? 'auto',
@@ -1129,6 +1204,134 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       onChanged: (v) => _patch({'hwdec_mode': v}),
                     ),
                   ),
+                  if (_nativePlayerAbout case final about?) ...[
+                    _SettingRow(
+                      name: 'Veylo native player',
+                      badge: Platform.isLinux ? 'Active' : 'Default',
+                      about: about,
+                    ),
+                    _SettingRow(
+                      name: 'HDR tone mapping',
+                      about: 'Curve used when tone-mapping HDR video onto an SDR display.',
+                      control: _GlassDropdown(
+                        value:
+                            _settings['rust_hdr_tone_map']?.toString() ??
+                            'spline',
+                        options: const [
+                          ('spline', 'Spline (default)'),
+                          ('bt2390', 'BT.2390'),
+                          ('hable', 'Hable'),
+                          ('reinhard', 'Reinhard'),
+                          ('passthrough', 'Passthrough'),
+                        ],
+                        onChanged: (v) => _patch({'rust_hdr_tone_map': v}),
+                      ),
+                    ),
+                    _SettingRow(
+                      name: 'HDR target peak',
+                      about: 'Reference display brightness in nits that HDR tone mapping targets.',
+                      control: _GlassDropdown(
+                        value: _hdrTargetNitsKey(),
+                        options: const [
+                          ('100', '100 nits'),
+                          ('150', '150 nits'),
+                          ('203', '203 nits (SDR)'),
+                          ('300', '300 nits'),
+                          ('400', '400 nits'),
+                          ('600', '600 nits'),
+                          ('1000', '1000 nits'),
+                        ],
+                        onChanged: (v) => _patch({
+                          'rust_hdr_target_nits': double.tryParse(v) ?? 203.0,
+                        }),
+                      ),
+                    ),
+                    _SettingRow(
+                      name: 'Dynamic peak',
+                      about: 'Follow each scene\'s measured peak brightness instead of static HDR metadata.',
+                      control: VeyloSegmented<bool>(
+                        compact: true,
+                        value: _settings['rust_dynamic_peak'] as bool? ?? true,
+                        options: const [
+                          (true, 'On', null),
+                          (false, 'Off', null),
+                        ],
+                        onChanged: (v) => _patch({'rust_dynamic_peak': v}),
+                      ),
+                    ),
+                    _SettingRow(
+                      name: 'Contrast recovery',
+                      about: 'Restore midtone contrast lost when compressing high-brightness HDR scenes.',
+                      control: _GlassDropdown(
+                        value: _percentStepKey(
+                          _settings['rust_contrast_recovery'],
+                          fallback: 0.3,
+                        ),
+                        options: _percentOptions,
+                        onChanged: (v) => _patch({
+                          'rust_contrast_recovery': double.tryParse(v) ?? 0.3,
+                        }),
+                      ),
+                    ),
+                    _SettingRow(
+                      name: 'Perceptual gamut (Oklab)',
+                      about: 'Map out-of-gamut HDR colours perceptually instead of clipping.',
+                      control: VeyloSegmented<bool>(
+                        compact: true,
+                        value:
+                            _settings['rust_perceptual_gamut'] as bool? ?? true,
+                        options: const [
+                          (true, 'On', null),
+                          (false, 'Off', null),
+                        ],
+                        onChanged: (v) => _patch({'rust_perceptual_gamut': v}),
+                      ),
+                    ),
+                    _SettingRow(
+                      name: 'SDR output gamut',
+                      about: 'Colour gamut used for SDR output; Auto uses Display P3 on wide-gamut screens.',
+                      control: VeyloSegmented<String>(
+                        compact: true,
+                        value:
+                            _settings['rust_output_gamut']?.toString() ??
+                            'auto',
+                        options: const [
+                          ('auto', 'Auto', null),
+                          ('bt709', 'Rec.709', null),
+                          ('p3', 'P3', null),
+                        ],
+                        onChanged: (v) => _patch({'rust_output_gamut': v}),
+                      ),
+                    ),
+                    _SettingRow(
+                      name: 'Sharpness (CAS)',
+                      about: 'Contrast Adaptive Sharpening applied by Veylo\'s native player.',
+                      control: _GlassDropdown(
+                        value: _percentStepKey(
+                          _settings['rust_sharpness'],
+                          fallback: 0.0,
+                        ),
+                        options: _percentOptions,
+                        onChanged: (v) => _patch({
+                          'rust_sharpness': double.tryParse(v) ?? 0.0,
+                        }),
+                      ),
+                    ),
+                    _SettingRow(
+                      name: 'Deband',
+                      about: 'Reduce colour banding in dark scenes and smooth gradients.',
+                      control: _GlassDropdown(
+                        value: _percentStepKey(
+                          _settings['rust_deband'],
+                          fallback: 0.0,
+                        ),
+                        options: _percentOptions,
+                        onChanged: (v) => _patch({
+                          'rust_deband': double.tryParse(v) ?? 0.0,
+                        }),
+                      ),
+                    ),
+                  ],
                   _SettingRow(
                     name: 'Hide watched in Picks',
                     about: 'Keep finished films and series out of Tonight\'s Picks duel.',
@@ -1426,6 +1629,49 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  static const List<(String, String)> _percentOptions = [
+    ('0.0', 'Off'),
+    ('0.1', '10%'),
+    ('0.2', '20%'),
+    ('0.3', '30%'),
+    ('0.4', '40%'),
+    ('0.5', '50%'),
+    ('0.6', '60%'),
+    ('0.7', '70%'),
+    ('0.8', '80%'),
+    ('0.9', '90%'),
+    ('1.0', '100%'),
+  ];
+
+  String _dialogueBoostKey() {
+    final raw =
+        (_settings['rust_dialogue_boost_db'] as num?)?.toDouble() ?? 0.0;
+    final snapped = ((raw / 3.0).round() * 3).clamp(0, 12);
+    return snapped.toString();
+  }
+
+  String _hdrTargetNitsKey() {
+    const steps = [100, 150, 203, 300, 400, 600, 1000];
+    final raw =
+        (_settings['rust_hdr_target_nits'] as num?)?.toDouble() ?? 203.0;
+    var best = steps[2];
+    var bestDist = (raw - best).abs();
+    for (final s in steps) {
+      final d = (raw - s).abs();
+      if (d < bestDist) {
+        best = s;
+        bestDist = d;
+      }
+    }
+    return best.toString();
+  }
+
+  static String _percentStepKey(Object? raw, {required double fallback}) {
+    final v = (raw is num && raw.isFinite) ? raw.toDouble() : fallback;
+    final tenths = (v.clamp(0.0, 1.0) * 10).round();
+    return (tenths / 10.0).toStringAsFixed(1);
+  }
+
   String _bitrateDesc() {
     final cap = (_settings['max_bitrate_mbps'] as num?)?.toInt();
     final mbps = (_settings['connection_mbps'] as num?)?.toDouble();
@@ -1548,6 +1794,7 @@ class _SettingsGroup extends StatelessWidget {
       borderRadius: 22,
       backgroundOverride: const Color.fromRGBO(255, 255, 255, 0.045),
       child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           for (int i = 0; i < children.length; i++) ...[
             if (i > 0)
@@ -1582,6 +1829,7 @@ class _SettingRow extends StatelessWidget {
       children: [
         Wrap(
           spacing: 8,
+          runSpacing: 4,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             Text(name, style: VeyloText.ui(15, weight: 600)),
@@ -1620,7 +1868,9 @@ class _SettingRow extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 15),
       child: LayoutBuilder(
         builder: (context, constraints) {
-          if (action == null) return copy;
+          if (action == null) {
+            return SizedBox(width: double.infinity, child: copy);
+          }
           if (constraints.maxWidth < 520) {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1774,7 +2024,14 @@ class _GlassDropdownState extends State<_GlassDropdown> {
                   mainAxisSize: MainAxisSize.min,
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text(currentLabel, style: VeyloText.ui(14, weight: 600)),
+                    Flexible(
+                      child: Text(
+                        currentLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: VeyloText.ui(14, weight: 600),
+                      ),
+                    ),
                     const SizedBox(width: 10),
                     const VeyloIcon(
                       'Chevron',

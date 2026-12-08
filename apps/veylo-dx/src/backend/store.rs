@@ -40,6 +40,72 @@ pub struct Settings {
     pub telemetry_enabled: bool,
     /// Query installed stream add-ons while browsing a title page (off by default for browsing privacy).
     pub prefetch_sources: bool,
+    /// Linux (Flutter): play through Veylo's own VA-API player instead of libmpv, which still takes
+    /// over for anything the native player cannot open (off by default).
+    pub native_player: bool,
+    /// Rust player: dialogue (centre channel) boost in dB, `0.0..=12.0` (0 = off).
+    pub rust_dialogue_boost_db: f32,
+    /// Rust player: headphone-style spatial downmix of surround tracks to stereo.
+    pub rust_spatial_audio: bool,
+    /// Rust player: Contrast Adaptive Sharpening strength, `0.0..=1.0` (0 = off).
+    pub rust_sharpness: f32,
+    /// Rust player: debanding strength, `0.0..=1.0` (0 = off).
+    pub rust_deband: f32,
+    /// Rust player: HDR tone-mapping curve: "spline" (default), "bt2390", "hable", "reinhard" or
+    /// "passthrough".
+    pub rust_hdr_tone_map: String,
+    /// Rust player: display peak in nits HDR is tone-mapped to, `80.0..=10000.0` (default 203).
+    pub rust_hdr_target_nits: f32,
+    /// Rust player: keep the stream's read-ahead in an on-disk cache (on by default).
+    pub rust_ssd_cache: bool,
+    /// Rust player: fetch the stream over several parallel HTTP ranges (off by default).
+    pub rust_parallel_http: bool,
+    /// Rust player: HDR→SDR follows each scene's measured peak instead of the stream's static
+    /// metadata (on by default).
+    pub rust_dynamic_peak: bool,
+    /// Rust player: HDR→SDR contrast recovery strength, `0.0..=1.0` (default 0.3).
+    pub rust_contrast_recovery: f32,
+    /// Rust player: HDR→SDR maps out-of-gamut colours perceptually instead of clipping (on by default).
+    pub rust_perceptual_gamut: bool,
+    /// Rust player: SDR output gamut: "auto" (default; Display P3 on a wide-gamut screen), "bt709" or "p3".
+    pub rust_output_gamut: String,
+}
+
+/// Rust player HDR tone-mapping curve when none (or an unknown one) is saved.
+pub const DEFAULT_RUST_HDR_TONE_MAP: &str = "spline";
+/// Rust player HDR target peak when none is saved (SDR reference white).
+pub const DEFAULT_RUST_HDR_TARGET_NITS: f32 = 203.0;
+/// Rust player HDR→SDR contrast recovery when none is saved.
+pub const DEFAULT_RUST_CONTRAST_RECOVERY: f32 = 0.3;
+/// Rust player SDR output gamut when none (or an unknown one) is saved.
+pub const DEFAULT_RUST_OUTPUT_GAMUT: &str = "auto";
+
+/// Whether `v` names a Rust player HDR tone-mapping curve.
+pub fn is_rust_tone_map(v: &str) -> bool {
+    matches!(v, "spline" | "bt2390" | "hable" | "reinhard" | "passthrough")
+}
+
+/// Whether `v` names a Rust player SDR output gamut.
+pub fn is_rust_output_gamut(v: &str) -> bool {
+    matches!(v, "auto" | "bt709" | "p3")
+}
+
+fn rust_tone_map(v: Option<&str>) -> String {
+    v.filter(|m| is_rust_tone_map(m)).unwrap_or(DEFAULT_RUST_HDR_TONE_MAP).to_owned()
+}
+
+fn rust_output_gamut(v: Option<&str>) -> String {
+    v.filter(|g| is_rust_output_gamut(g)).unwrap_or(DEFAULT_RUST_OUTPUT_GAMUT).to_owned()
+}
+
+/// A saved number clamped to its range, `default` when missing, not a number or not finite.
+fn finite_f32(v: &Value, default: f32, min: f32, max: f32) -> f32 {
+    v.as_f64().map_or(default, |n| clamp_f32(n as f32, default, min, max))
+}
+
+/// `n` clamped to `min..=max`, `default` when it is NaN or infinite.
+fn clamp_f32(n: f32, default: f32, min: f32, max: f32) -> f32 {
+    if n.is_finite() { n.clamp(min, max) } else { default }
 }
 
 static TELEMETRY_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -93,7 +159,12 @@ impl Default for Settings {
             sub_scale: 1.05, sub_pos: 100, sub_bg: false, sub_color: "#F2EFEA".into(),
             audio_night_mode: false, audio_passthrough: false, hwdec_mode: "auto".into(),
             auto_next: true, auto_skip_intro: true, max_bitrate_mbps: None, telemetry_enabled: false,
-            prefetch_sources: false,
+            prefetch_sources: false, native_player: cfg!(target_os = "linux"),
+            rust_dialogue_boost_db: 0.0, rust_spatial_audio: false, rust_sharpness: 0.0, rust_deband: 0.0,
+            rust_hdr_tone_map: DEFAULT_RUST_HDR_TONE_MAP.into(), rust_hdr_target_nits: DEFAULT_RUST_HDR_TARGET_NITS,
+            rust_ssd_cache: true, rust_parallel_http: false,
+            rust_dynamic_peak: true, rust_contrast_recovery: DEFAULT_RUST_CONTRAST_RECOVERY,
+            rust_perceptual_gamut: true, rust_output_gamut: DEFAULT_RUST_OUTPUT_GAMUT.into(),
         }
     }
 }
@@ -126,6 +197,19 @@ fn parse_settings(v: &Value) -> Settings {
         max_bitrate_mbps: parse_max_bitrate(v),
         telemetry_enabled: v["telemetry_enabled"].as_bool().unwrap_or(false),
         prefetch_sources: v["prefetch_sources"].as_bool().unwrap_or(false),
+        native_player: v["native_player"].as_bool().unwrap_or(cfg!(target_os = "linux")),
+        rust_dialogue_boost_db: finite_f32(&v["rust_dialogue_boost_db"], 0.0, 0.0, 12.0),
+        rust_spatial_audio: v["rust_spatial_audio"].as_bool().unwrap_or(false),
+        rust_sharpness: finite_f32(&v["rust_sharpness"], 0.0, 0.0, 1.0),
+        rust_deband: finite_f32(&v["rust_deband"], 0.0, 0.0, 1.0),
+        rust_hdr_tone_map: rust_tone_map(v["rust_hdr_tone_map"].as_str()),
+        rust_hdr_target_nits: finite_f32(&v["rust_hdr_target_nits"], DEFAULT_RUST_HDR_TARGET_NITS, 80.0, 10000.0),
+        rust_ssd_cache: v["rust_ssd_cache"].as_bool().unwrap_or(true),
+        rust_parallel_http: v["rust_parallel_http"].as_bool().unwrap_or(false),
+        rust_dynamic_peak: v["rust_dynamic_peak"].as_bool().unwrap_or(true),
+        rust_contrast_recovery: finite_f32(&v["rust_contrast_recovery"], DEFAULT_RUST_CONTRAST_RECOVERY, 0.0, 1.0),
+        rust_perceptual_gamut: v["rust_perceptual_gamut"].as_bool().unwrap_or(true),
+        rust_output_gamut: rust_output_gamut(v["rust_output_gamut"].as_str()),
     }
 }
 
@@ -204,10 +288,9 @@ pub(crate) fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::i
     }
 }
 
-/// Write settings.json first; the in-memory cache and live switches change only once the file is
-/// safely on disk (a failed write leaves the running state matching what is saved).
-fn save_settings_unlocked(settings: &Settings) -> std::io::Result<()> {
-    let data = json!({
+/// What settings.json holds, every number already in its range.
+fn settings_json(settings: &Settings) -> Value {
+    json!({
         "better_posters": settings.better_posters,
         "picks_hide_watched": settings.picks_hide_watched,
         "stream_language": settings.stream_language,
@@ -224,7 +307,26 @@ fn save_settings_unlocked(settings: &Settings) -> std::io::Result<()> {
         "max_bitrate_mbps": settings.max_bitrate_mbps,
         "telemetry_enabled": settings.telemetry_enabled,
         "prefetch_sources": settings.prefetch_sources,
-    }).to_string();
+        "native_player": settings.native_player,
+        "rust_dialogue_boost_db": clamp_f32(settings.rust_dialogue_boost_db, 0.0, 0.0, 12.0),
+        "rust_spatial_audio": settings.rust_spatial_audio,
+        "rust_sharpness": clamp_f32(settings.rust_sharpness, 0.0, 0.0, 1.0),
+        "rust_deband": clamp_f32(settings.rust_deband, 0.0, 0.0, 1.0),
+        "rust_hdr_tone_map": rust_tone_map(Some(&settings.rust_hdr_tone_map)),
+        "rust_hdr_target_nits": clamp_f32(settings.rust_hdr_target_nits, DEFAULT_RUST_HDR_TARGET_NITS, 80.0, 10000.0),
+        "rust_ssd_cache": settings.rust_ssd_cache,
+        "rust_parallel_http": settings.rust_parallel_http,
+        "rust_dynamic_peak": settings.rust_dynamic_peak,
+        "rust_contrast_recovery": clamp_f32(settings.rust_contrast_recovery, DEFAULT_RUST_CONTRAST_RECOVERY, 0.0, 1.0),
+        "rust_perceptual_gamut": settings.rust_perceptual_gamut,
+        "rust_output_gamut": rust_output_gamut(Some(&settings.rust_output_gamut)),
+    })
+}
+
+/// Write settings.json first; the in-memory cache and live switches change only once the file is
+/// safely on disk (a failed write leaves the running state matching what is saved).
+fn save_settings_unlocked(settings: &Settings) -> std::io::Result<()> {
+    let data = settings_json(settings).to_string();
     write_private_file(&backend().data_dir.join("settings.json"), data.as_bytes())?;
     let previous = SETTINGS_CACHE.lock().ok().and_then(|mut g| g.replace(settings.clone()));
     BETTER_POSTERS.store(settings.better_posters, std::sync::atomic::Ordering::Relaxed);
@@ -596,6 +698,8 @@ pub fn update_settings(change: impl FnOnce(&mut Settings)) -> Settings {
 }
 
 /// Like `update_settings`, but says whether the file was written (the error carries the settings in force).
+// A settings save is rare and the caller wants the settings back by value on failure too.
+#[allow(clippy::result_large_err)]
 pub fn try_update_settings(change: impl FnOnce(&mut Settings)) -> std::result::Result<Settings, (Settings, std::io::Error)> {
     let _guard = SETTINGS_LOCK.lock();
     let current = if let Ok(g) = SETTINGS_CACHE.lock() {
@@ -869,6 +973,63 @@ mod tests {
         }
         assert!(!Settings::default().telemetry_enabled, "telemetry must be opt-in by default");
         assert!(!Settings::default().prefetch_sources, "browsing prefetch must be opt-in by default");
+        assert_eq!(Settings::default().native_player, cfg!(target_os = "linux"), "Veylo's own player is on by default on Linux only");
+    }
+
+    #[test]
+    fn rust_player_settings_default_and_round_trip() {
+        let d = Settings::default();
+        assert_eq!((d.rust_dialogue_boost_db, d.rust_spatial_audio, d.rust_sharpness, d.rust_deband), (0.0, false, 0.0, 0.0));
+        assert_eq!((d.rust_hdr_tone_map.as_str(), d.rust_hdr_target_nits), ("spline", 203.0));
+        assert!(d.rust_ssd_cache && !d.rust_parallel_http);
+        assert!(d.rust_dynamic_peak && d.rust_perceptual_gamut);
+        assert_eq!((d.rust_contrast_recovery, d.rust_output_gamut.as_str()), (0.3, "auto"));
+        // A settings.json from before these keys existed reads as the defaults.
+        let old = json!({ "better_posters": false, "native_player": true, "hwdec_mode": "copy" });
+        let parsed = parse_settings(&old);
+        assert_eq!(parsed, Settings { better_posters: false, native_player: true, hwdec_mode: "copy".into(), ..Settings::default() });
+        assert!(parsed.rust_dynamic_peak && parsed.rust_perceptual_gamut);
+        assert_eq!((parsed.rust_hdr_tone_map.as_str(), parsed.rust_contrast_recovery, parsed.rust_output_gamut.as_str()), ("spline", 0.3, "auto"));
+        // A file saved with the old default curve keeps it.
+        assert_eq!(parse_settings(&json!({ "rust_hdr_tone_map": "bt2390" })).rust_hdr_tone_map, "bt2390");
+        assert_eq!(parse_settings(&json!({})), d);
+        assert_eq!(parse_settings(&settings_json(&d)), d);
+
+        let custom = Settings {
+            rust_dialogue_boost_db: 6.5, rust_spatial_audio: true, rust_sharpness: 0.3, rust_deband: 0.7,
+            rust_hdr_tone_map: "hable".into(), rust_hdr_target_nits: 400.0, rust_ssd_cache: false, rust_parallel_http: true,
+            rust_dynamic_peak: false, rust_contrast_recovery: 0.75, rust_perceptual_gamut: false, rust_output_gamut: "p3".into(),
+            ..Settings::default()
+        };
+        let text = settings_json(&custom).to_string();
+        assert_eq!(parse_settings(&serde_json::from_str::<Value>(&text).unwrap()), custom);
+        for (curve, gamut) in [("spline", "bt709"), ("reinhard", "auto"), ("passthrough", "p3")] {
+            let s = Settings { rust_hdr_tone_map: curve.into(), rust_output_gamut: gamut.into(), ..Settings::default() };
+            assert_eq!(parse_settings(&settings_json(&s)), s);
+        }
+
+        // Out-of-range, non-finite and unknown values are tamed on load and on save.
+        let wild = parse_settings(&json!({
+            "rust_dialogue_boost_db": 99.0, "rust_sharpness": -1.0, "rust_deband": "x",
+            "rust_hdr_tone_map": "aces", "rust_hdr_target_nits": 1.0, "rust_ssd_cache": "yes",
+            "rust_dynamic_peak": "no", "rust_contrast_recovery": 5.0, "rust_perceptual_gamut": 0,
+            "rust_output_gamut": "rec2020",
+        }));
+        assert_eq!((wild.rust_dialogue_boost_db, wild.rust_sharpness, wild.rust_deband), (12.0, 0.0, 0.0));
+        assert_eq!((wild.rust_hdr_tone_map.as_str(), wild.rust_hdr_target_nits, wild.rust_ssd_cache), ("spline", 80.0, true));
+        assert!(wild.rust_dynamic_peak && wild.rust_perceptual_gamut);
+        assert_eq!((wild.rust_contrast_recovery, wild.rust_output_gamut.as_str()), (1.0, "auto"));
+        assert_eq!(parse_settings(&json!({ "rust_contrast_recovery": -0.5 })).rust_contrast_recovery, 0.0);
+        let nan = Settings {
+            rust_sharpness: f32::NAN, rust_hdr_target_nits: f32::INFINITY, rust_contrast_recovery: f32::NAN,
+            rust_hdr_tone_map: "aces".into(), rust_output_gamut: "rec2020".into(), ..Settings::default()
+        };
+        let saved = settings_json(&nan);
+        assert_eq!((saved["rust_sharpness"].as_f64(), saved["rust_hdr_target_nits"].as_f64()), (Some(0.0), Some(203.0)));
+        assert_eq!(saved["rust_contrast_recovery"].as_f64(), Some(f64::from(0.3f32)));
+        assert_eq!((saved["rust_hdr_tone_map"].as_str(), saved["rust_output_gamut"].as_str()), (Some("spline"), Some("auto")));
+        let over = settings_json(&Settings { rust_contrast_recovery: 3.0, ..Settings::default() });
+        assert_eq!(over["rust_contrast_recovery"].as_f64(), Some(1.0));
     }
 
     #[test]

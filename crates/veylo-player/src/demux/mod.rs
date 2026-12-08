@@ -1,0 +1,818 @@
+//! `demux` stage: pure-Rust container readers producing [`crate::Packet`]s.
+//!
+//! - [`mp4::Mp4Demuxer`]: ISO-BMFF (MP4 / MOV / M4A): progressive `moov` files
+//!   and fragmented MP4 / CMAF (`moof`), including init + media segment pairs.
+//! - [`mkv::MkvDemuxer`]: Matroska / WebM (EBML).
+//! - [`ts::TsDemuxer`]: MPEG-2 Transport Stream (`.ts`, `.m2ts`).
+//! - [`hls::HlsDemuxer`]: HLS playlists (`.m3u8`) of MPEG-TS or fMP4 segments.
+//!
+//! [`open_file`] picks the reader from the file's magic bytes, falling back to
+//! the extension. [`open_url`] does the same over HTTP/HTTPS Range requests
+//! ([`crate::io::HttpRangeReader`]), and [`open_source`] dispatches between
+//! the two. Both readers list every audio and text subtitle track in
+//! [`crate::MediaInfo`] and switch with [`Demuxer::select_audio_track`] /
+//! [`Demuxer::select_subtitle_track`] (subtitles start disabled).
+//!
+//! Codec configuration conventions shared by both readers:
+//! - H.264 / HEVC: `extra_data` is the raw `avcC` / `hvcC` record and packets
+//!   are length-prefixed NAL units (`nal_length_size` bytes per prefix).
+//! - MPEG-TS H.264 / HEVC: `extra_data` is empty, packets are Annex-B
+//!   (`nal_length_size` 0) with in-band parameter sets.
+//! - AV1 / VP9: `extra_data` is the raw `av1C` / `vpcC` record (MP4) or
+//!   `CodecPrivate` (MKV); `nal_length_size` is 0 (not NAL based).
+//! - AAC: `extra_data` is the AudioSpecificConfig.
+//! - FLAC: `extra_data` is the 34-byte STREAMINFO block body.
+//! - Opus: `extra_data` is an `OpusHead` structure (MP4 `dOps` is converted).
+
+pub mod dual;
+pub mod hls;
+pub mod mkv;
+pub mod mp4;
+pub mod ts;
+
+pub use dual::DualSourceDemuxer;
+
+use std::fs::File;
+use std::io::{Read, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use crate::io::{HttpConfig, HttpRangeReader};
+use crate::{ColorSpace, Demuxer, PlayerError, ReadSeek, Result, TransferFunction};
+
+/// Container formats recognised by [`open_file`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerFormat {
+    Mp4,
+    Matroska,
+    /// MPEG-2 Transport Stream (188-byte, or 192-byte BDAV packets).
+    MpegTs,
+    /// HLS playlist (`#EXTM3U`).
+    Hls,
+}
+
+/// Bytes read to recognise a container.
+const HEAD_LEN: usize = 512;
+
+/// Top-level ISO-BMFF box types that may start an MP4/MOV file.
+const MP4_START_BOXES: [&[u8; 4]; 8] = [
+    b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot", b"styp",
+];
+
+const EBML_MAGIC: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
+
+/// Guesses the container from the first bytes of a file.
+pub fn detect_format(head: &[u8]) -> Option<ContainerFormat> {
+    if head.len() >= 4 && head[..4] == EBML_MAGIC {
+        return Some(ContainerFormat::Matroska);
+    }
+    if head.len() >= 8 && MP4_START_BOXES.iter().any(|b| &head[4..8] == *b) {
+        return Some(ContainerFormat::Mp4);
+    }
+    if looks_like_hls(head) {
+        return Some(ContainerFormat::Hls);
+    }
+    if looks_like_ts(head) {
+        return Some(ContainerFormat::MpegTs);
+    }
+    None
+}
+
+/// `#EXTM3U` at the start (after an optional BOM and whitespace).
+pub(crate) fn looks_like_hls(head: &[u8]) -> bool {
+    let h = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    let start = h
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(h.len());
+    h[start..].starts_with(b"#EXTM3U")
+}
+
+/// Sync bytes every 188 bytes (offsets 0, 188, 376), or every 192 bytes
+/// after a 4-byte timecode (BDAV / M2TS).
+fn looks_like_ts(head: &[u8]) -> bool {
+    [(0usize, 188usize), (4, 192)].iter().any(|&(first, size)| {
+        let at: Vec<usize> = (0..3)
+            .map(|k| first + k * size)
+            .take_while(|&i| i < head.len())
+            .collect();
+        at.len() >= 2 && at.iter().all(|&i| head[i] == ts::TS_SYNC_BYTE)
+    })
+}
+
+fn format_from_extension(path: &Path) -> Option<ContainerFormat> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "m4v" | "m4a" | "mov" | "3gp" | "3g2" | "qt" => Some(ContainerFormat::Mp4),
+        "mkv" | "mka" | "webm" | "mk3d" => Some(ContainerFormat::Matroska),
+        "ts" | "m2ts" | "mts" | "m2t" | "tsv" => Some(ContainerFormat::MpegTs),
+        "m3u8" | "m3u" => Some(ContainerFormat::Hls),
+        _ => None,
+    }
+}
+
+/// Reads up to `buf.len()` bytes from the start of `r`.
+fn read_head(r: &mut (impl Read + ?Sized), buf: &mut [u8]) -> Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        let got = r.read(&mut buf[n..])?;
+        if got == 0 {
+            break;
+        }
+        n += got;
+    }
+    Ok(n)
+}
+
+/// Opens `path` with the matching demuxer.
+pub fn open_file(path: &Path) -> Result<Box<dyn Demuxer>> {
+    let mut head = [0u8; HEAD_LEN];
+    let mut file = File::open(path)?;
+    let n = read_head(&mut file, &mut head)?;
+    drop(file);
+    let format = detect_format(&head[..n])
+        .or_else(|| format_from_extension(path))
+        .ok_or_else(|| PlayerError::Demux(format!("unrecognised container: {}", path.display())))?;
+    match format {
+        ContainerFormat::Mp4 => Ok(Box::new(mp4::Mp4Demuxer::open(path)?)),
+        ContainerFormat::Matroska => Ok(Box::new(mkv::MkvDemuxer::open(path)?)),
+        ContainerFormat::MpegTs => Ok(Box::new(ts::TsDemuxer::open(path)?)),
+        ContainerFormat::Hls => Ok(Box::new(hls::HlsDemuxer::open_file(path)?)),
+    }
+}
+
+/// Container of a byte source from its magic bytes (or `hint` when they
+/// are inconclusive); the reader is left at the start.
+fn sniff_format(
+    reader: &mut dyn ReadSeek,
+    hint: Option<ContainerFormat>,
+    label: &str,
+) -> Result<ContainerFormat> {
+    let mut head = [0u8; HEAD_LEN];
+    reader.seek(SeekFrom::Start(0))?;
+    let n = read_head(reader, &mut head)?;
+    reader.seek(SeekFrom::Start(0))?;
+    detect_format(&head[..n])
+        .or(hint)
+        .ok_or_else(|| PlayerError::Demux(format!("unrecognised container from {label}")))
+}
+
+/// Opens a byte source as `format`.
+fn open_format(reader: Box<dyn ReadSeek>, format: ContainerFormat) -> Result<Box<dyn Demuxer>> {
+    match format {
+        ContainerFormat::Mp4 => Ok(Box::new(mp4::Mp4Demuxer::open_reader(reader)?)),
+        ContainerFormat::Matroska => Ok(Box::new(mkv::MkvDemuxer::open_reader(reader)?)),
+        ContainerFormat::MpegTs => Ok(Box::new(ts::TsDemuxer::open_reader(reader)?)),
+        ContainerFormat::Hls => Err(PlayerError::Demux(
+            "HLS playlists must be opened from a URL or file path".into(),
+        )),
+    }
+}
+
+/// Opens a demuxer over any byte source, picking the container from its
+/// magic bytes (or `hint` when they are inconclusive).
+fn open_detected(
+    mut reader: Box<dyn ReadSeek>,
+    hint: Option<ContainerFormat>,
+    label: &str,
+) -> Result<Box<dyn Demuxer>> {
+    let format = sniff_format(&mut *reader, hint, label)?;
+    open_format(reader, format)
+}
+
+/// Opens a demuxer over an arbitrary seekable byte source, detected by magic bytes.
+pub fn open_reader(reader: Box<dyn ReadSeek>) -> Result<Box<dyn Demuxer>> {
+    open_detected(reader, None, "stream")
+}
+
+/// Streams an `http://` / `https://` URL with Range requests, sending
+/// `headers` (e.g. `Authorization`) on every request. The URL and header
+/// values are never logged or included in errors.
+///
+/// HLS playlists (`.m3u8`, or a body starting with `#EXTM3U`) open as
+/// [`hls::HlsDemuxer`]; playlists served without byte-range support are
+/// recognised too.
+pub fn open_url(url: &str, headers: &[(String, String)]) -> Result<Box<dyn Demuxer>> {
+    let hint = url::Url::parse(url)
+        .ok()
+        .and_then(|u| format_from_extension(Path::new(u.path())));
+    if hint == Some(ContainerFormat::Hls) {
+        return Ok(Box::new(hls::HlsDemuxer::open_url(url, headers)?));
+    }
+    let config = HttpConfig {
+        headers: headers.to_vec(),
+        ..HttpConfig::default()
+    };
+    let mut reader = match HttpRangeReader::open(url, config) {
+        Ok(r) => r,
+        Err(e @ PlayerError::Network(_)) => {
+            // Playlists are often generated per request, without byte ranges.
+            return match hls::HlsDemuxer::sniff_url(url, headers) {
+                Some(hls) => Ok(Box::new(hls?)),
+                None => Err(e),
+            };
+        }
+        Err(e) => return Err(e),
+    };
+    let label = reader.label().to_string();
+    let format = sniff_format(&mut reader, hint, &label)?;
+    if format == ContainerFormat::Hls {
+        drop(reader);
+        return Ok(Box::new(hls::HlsDemuxer::open_url(url, headers)?));
+    }
+    open_format(Box::new(reader), format)
+}
+
+fn has_scheme(source: &str, scheme: &str) -> bool {
+    source
+        .get(..scheme.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+}
+
+/// Opens a URL (`http://`, `https://`, `file://`) or a local path.
+/// `headers` only apply to HTTP sources.
+pub fn open_source(source: &str, headers: &[(String, String)]) -> Result<Box<dyn Demuxer>> {
+    if has_scheme(source, "http://") || has_scheme(source, "https://") {
+        return open_url(source, headers);
+    }
+    if has_scheme(source, "file://") {
+        let path: PathBuf = url::Url::parse(source)
+            .ok()
+            .and_then(|u| u.to_file_path().ok())
+            .ok_or_else(|| PlayerError::Demux("invalid file:// URL".into()))?;
+        return open_file(&path);
+    }
+    open_file(Path::new(source))
+}
+
+/// Matrix coefficients code point (H.273) to the colour spaces we render.
+pub(crate) fn h273_matrix(v: u64) -> Option<ColorSpace> {
+    match v {
+        1 => Some(ColorSpace::Bt709),
+        5 | 6 => Some(ColorSpace::Bt601),
+        9 | 10 => Some(ColorSpace::Bt2020),
+        _ => None,
+    }
+}
+
+/// Transfer characteristics code point (H.273) to a transfer function.
+pub(crate) fn h273_transfer(v: u64) -> Option<TransferFunction> {
+    match v {
+        16 => Some(TransferFunction::Pq),
+        18 => Some(TransferFunction::Hlg),
+        1 | 6 | 14 | 15 => Some(TransferFunction::Sdr),
+        _ => None,
+    }
+}
+
+/// Dolby Vision profile from a `dvcC` / `dvvC` / `dvwC` record body
+/// (`dv_version_major`, `dv_version_minor`, then 7 bits of profile).
+pub(crate) fn dovi_profile(record: &[u8]) -> Option<u8> {
+    record.get(2).map(|b| (b >> 1) & 0x7F)
+}
+
+/// Reduced `(num, den)`; `(1, 1)` when either side is zero.
+pub(crate) fn reduce_ratio(num: u64, den: u64) -> (u32, u32) {
+    fn gcd(a: u64, b: u64) -> u64 {
+        if b == 0 {
+            a
+        } else {
+            gcd(b, a % b)
+        }
+    }
+    if num == 0 || den == 0 {
+        return (1, 1);
+    }
+    let g = gcd(num, den);
+    let (mut n, mut d) = (num / g, den / g);
+    while n > u64::from(u32::MAX) || d > u64::from(u32::MAX) {
+        n >>= 1;
+        d >>= 1;
+    }
+    (n.max(1) as u32, d.max(1) as u32)
+}
+
+/// NAL length prefix size from an `avcC` record (defaults to 4).
+pub(crate) fn avcc_nal_length_size(avcc: &[u8]) -> u8 {
+    avcc.get(4).map_or(4, |b| (b & 0x03) + 1)
+}
+
+/// NAL length prefix size from an `hvcC` record (defaults to 4).
+pub(crate) fn hvcc_nal_length_size(hvcc: &[u8]) -> u8 {
+    hvcc.get(21).map_or(4, |b| (b & 0x03) + 1)
+}
+
+/// Parsed FLAC STREAMINFO essentials.
+pub(crate) struct FlacStreamInfo {
+    /// The raw 34-byte block body.
+    pub body: Vec<u8>,
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+/// Finds STREAMINFO in a sequence of FLAC metadata blocks (optionally
+/// preceded by the `fLaC` marker).
+pub(crate) fn flac_streaminfo(mut blocks: &[u8]) -> Option<FlacStreamInfo> {
+    if blocks.starts_with(b"fLaC") {
+        blocks = &blocks[4..];
+    }
+    while blocks.len() >= 4 {
+        let kind = blocks[0] & 0x7F;
+        let last = blocks[0] & 0x80 != 0;
+        let len = u32::from_be_bytes([0, blocks[1], blocks[2], blocks[3]]) as usize;
+        let body = blocks.get(4..4 + len)?;
+        if kind == 0 {
+            if body.len() < 34 {
+                return None;
+            }
+            let sample_rate = (u32::from(body[10]) << 12)
+                | (u32::from(body[11]) << 4)
+                | (u32::from(body[12]) >> 4);
+            let channels = u16::from((body[12] >> 1) & 0x07) + 1;
+            return Some(FlacStreamInfo {
+                body: body[..34].to_vec(),
+                sample_rate,
+                channels,
+            });
+        }
+        if last {
+            break;
+        }
+        blocks = &blocks[4 + len..];
+    }
+    None
+}
+
+/// Sample rate and channel count from an AAC AudioSpecificConfig.
+pub(crate) fn aac_config_rate_channels(asc: &[u8]) -> Option<(u32, u16)> {
+    const RATES: [u32; 13] = [
+        96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
+    ];
+    if asc.len() < 2 {
+        return None;
+    }
+    let bits = u64::from_be_bytes({
+        let mut b = [0u8; 8];
+        let n = asc.len().min(8);
+        b[..n].copy_from_slice(&asc[..n]);
+        b
+    });
+    let mut pos = 0u32;
+    let mut take = |n: u32| {
+        let v = (bits >> (64 - pos - n)) & ((1u64 << n) - 1);
+        pos += n;
+        v as u32
+    };
+    let mut object_type = take(5);
+    if object_type == 31 {
+        object_type = 32 + take(6);
+    }
+    let _ = object_type;
+    let index = take(4);
+    let rate = if index == 15 {
+        take(24)
+    } else {
+        *RATES.get(index as usize)?
+    };
+    let channels = take(4) as u16;
+    Some((rate, channels))
+}
+
+/// Builds an AAC AudioSpecificConfig for containers that only name the profile.
+pub(crate) fn make_aac_config(object_type: u8, sample_rate: u32, channels: u16) -> Vec<u8> {
+    const RATES: [u32; 13] = [
+        96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
+    ];
+    let index = RATES.iter().position(|&r| r == sample_rate).unwrap_or(4) as u16;
+    let v: u16 = (u16::from(object_type & 0x1F) << 11) | (index << 7) | ((channels & 0x0F) << 3);
+    v.to_be_bytes().to_vec()
+}
+
+#[cfg(test)]
+pub(crate) mod test_util {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// Creates `name` (unique per test) in a per-process temp directory with
+    /// ffmpeg, or returns `None` when ffmpeg (or the needed encoder) is
+    /// unavailable.
+    pub fn ffmpeg_sample(name: &str, args: &[&str]) -> Option<PathBuf> {
+        let dir = std::env::temp_dir().join(format!("veylo-demux-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok()?;
+        let out = dir.join(name);
+        let status = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(args)
+            .arg(&out)
+            .status()
+            .ok()?;
+        if !status.success() || !out.exists() {
+            eprintln!("ffmpeg could not produce {name}; skipping");
+            return None;
+        }
+        Some(out)
+    }
+
+    /// Standard 2 s 160x120 25 fps H.264 (GOP 10, B-frames) + 48 kHz AAC input args.
+    pub fn h264_aac_args() -> Vec<&'static str> {
+        vec![
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=25:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=2",
+            "-c:v",
+            "libx264",
+            "-g",
+            "10",
+            "-keyint_min",
+            "10",
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "2",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-shortest",
+        ]
+    }
+
+    pub fn remove(path: &Path) {
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Writes `contents` to `name` in the per-process temp directory.
+    pub fn write_temp(name: &str, contents: &str) -> Option<PathBuf> {
+        let dir = std::env::temp_dir().join(format!("veylo-demux-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok()?;
+        let out = dir.join(name);
+        std::fs::write(&out, contents).ok()?;
+        Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_magic() {
+        assert_eq!(
+            detect_format(&[0, 0, 0, 0x20, b'f', b't', b'y', b'p']),
+            Some(ContainerFormat::Mp4)
+        );
+        assert_eq!(
+            detect_format(&[0x1A, 0x45, 0xDF, 0xA3, 0x01]),
+            Some(ContainerFormat::Matroska)
+        );
+        assert_eq!(detect_format(b"RIFF....WAVE"), None);
+        assert_eq!(
+            format_from_extension(Path::new("a/b.WebM")),
+            Some(ContainerFormat::Matroska)
+        );
+        assert_eq!(
+            format_from_extension(Path::new("x.m4a")),
+            Some(ContainerFormat::Mp4)
+        );
+    }
+
+    #[test]
+    fn detects_ts_and_hls() {
+        let mut ts = vec![0u8; 512];
+        for i in [0, 188, 376] {
+            ts[i] = 0x47;
+        }
+        assert_eq!(detect_format(&ts), Some(ContainerFormat::MpegTs));
+        let mut m2ts = vec![0u8; 512];
+        for i in [4, 196, 388] {
+            m2ts[i] = 0x47;
+        }
+        assert_eq!(detect_format(&m2ts), Some(ContainerFormat::MpegTs));
+        ts[188] = 0;
+        assert_eq!(detect_format(&ts), None);
+        assert_eq!(detect_format(&[0x47]), None);
+        assert_eq!(
+            detect_format(b"#EXTM3U\n#EXT-X-VERSION:3"),
+            Some(ContainerFormat::Hls)
+        );
+        assert_eq!(
+            detect_format(b"\xEF\xBB\xBF\r\n#EXTM3U\n"),
+            Some(ContainerFormat::Hls)
+        );
+        assert_eq!(detect_format(b"#EXTINF"), None);
+        for (name, f) in [
+            ("a.ts", ContainerFormat::MpegTs),
+            ("b.M2TS", ContainerFormat::MpegTs),
+            ("c.mts", ContainerFormat::MpegTs),
+            ("d.m3u8", ContainerFormat::Hls),
+        ] {
+            assert_eq!(format_from_extension(Path::new(name)), Some(f), "{name}");
+        }
+        assert!(open_reader(Box::new(std::io::Cursor::new(b"#EXTM3U\n".to_vec()))).is_err());
+    }
+
+    #[test]
+    fn aac_config_roundtrip() {
+        let asc = make_aac_config(2, 48000, 2);
+        assert_eq!(asc, vec![0x11, 0x90]);
+        assert_eq!(aac_config_rate_channels(&asc), Some((48000, 2)));
+    }
+
+    #[test]
+    fn nal_length_sizes() {
+        assert_eq!(avcc_nal_length_size(&[1, 0x64, 0, 0x1F, 0xFF]), 4);
+        assert_eq!(avcc_nal_length_size(&[1, 0x64, 0, 0x1F, 0xFD]), 2);
+        let mut hvcc = [0u8; 23];
+        hvcc[21] = 0x0F;
+        assert_eq!(hvcc_nal_length_size(&hvcc), 4);
+    }
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::test_util::{ffmpeg_sample, remove, write_temp};
+    use super::*;
+    use crate::io::test_server::{ServerOptions, TestServer};
+    use crate::{AudioCodec, Packet, SubtitleCodec, TrackKind, VideoCodec};
+    use std::sync::atomic::Ordering;
+
+    const SRT: &str = "1\n00:00:00,500 --> 00:00:01,000\nHello\n\n\
+                       2\n00:00:01,200 --> 00:00:01,800\nWorld\n";
+
+    /// 2 s H.264 video, two AAC tracks (stereo "eng", mono "ita") and one
+    /// text subtitle track ("eng", "English") encoded with `sub_codec`.
+    fn multi_track_sample(name: &str, sub_codec: &str) -> Option<PathBuf> {
+        let srt = write_temp(&format!("{name}.srt"), SRT)?;
+        let srt = srt.to_str()?.to_string();
+        let args = [
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=25:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:sample_rate=48000:duration=2",
+            "-i",
+            &srt,
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-map",
+            "3:s",
+            "-c:v",
+            "libx264",
+            "-g",
+            "10",
+            "-keyint_min",
+            "10",
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "2",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ac:a:0",
+            "2",
+            "-ac:a:1",
+            "1",
+            "-c:s",
+            sub_codec,
+            "-metadata:s:a:0",
+            "language=eng",
+            "-metadata:s:a:1",
+            "language=ita",
+            "-metadata:s:s:0",
+            "language=eng",
+            "-metadata:s:s:0",
+            "title=English",
+        ];
+        let out = ffmpeg_sample(name, &args);
+        remove(Path::new(&srt));
+        out
+    }
+
+    fn collect(d: &mut dyn Demuxer) -> Vec<Packet> {
+        let mut out = Vec::new();
+        while let Some(p) = d.next_packet().unwrap() {
+            out.push(p);
+        }
+        out
+    }
+
+    fn subtitle_text(codec: &SubtitleCodec, data: &[u8]) -> String {
+        match codec {
+            SubtitleCodec::Tx3g => {
+                let len = usize::from(u16::from_be_bytes([data[0], data[1]]));
+                String::from_utf8_lossy(&data[2..2 + len]).into_owned()
+            }
+            _ => String::from_utf8_lossy(data).into_owned(),
+        }
+    }
+
+    /// Track discovery, selection and subtitle packets, shared by MP4 and MKV.
+    /// `cue_kept_after_seek`: whether a cue that started before the seek
+    /// point (and is still on screen) is delivered. MP4 sample tables allow
+    /// it; in Matroska the cue lives in an earlier cluster.
+    fn check_multi_track(d: &mut dyn Demuxer, sub_codec: SubtitleCodec, cue_kept_after_seek: bool) {
+        let info = d.info().clone();
+        let v = info.video.as_ref().expect("video");
+        assert_eq!(v.codec, VideoCodec::H264);
+        assert_eq!((v.width, v.height), (160, 120));
+        assert_eq!(info.audio_tracks.len(), 2, "{:?}", info.audio_tracks);
+        let (a0, a1) = (&info.audio_tracks[0], &info.audio_tracks[1]);
+        assert_ne!(a0.track_id, a1.track_id);
+        assert_eq!((a0.codec.clone(), a0.channels), (AudioCodec::Aac, 2));
+        assert_eq!((a1.codec.clone(), a1.channels), (AudioCodec::Aac, 1));
+        assert_eq!(info.audio.as_ref(), Some(a0), "first track active");
+        assert_eq!(info.subtitle_tracks.len(), 1);
+        let s = &info.subtitle_tracks[0];
+        assert_eq!(s.codec, sub_codec);
+        assert_eq!(s.lang, "eng");
+
+        // Subtitles start disabled; only the active audio track is emitted.
+        let all = collect(d);
+        assert!(all.iter().all(|p| p.kind != TrackKind::Subtitle));
+        assert_eq!(
+            all.iter().filter(|p| p.kind == TrackKind::Video).count(),
+            50
+        );
+        let audio: Vec<&Packet> = all.iter().filter(|p| p.kind == TrackKind::Audio).collect();
+        assert!(audio.len() > 80, "audio packets {}", audio.len());
+        assert!(audio.iter().all(|p| p.track_id == a0.track_id));
+
+        // Enable subtitles: cues arrive in time order with their durations.
+        d.select_subtitle_track(Some(s.track_id)).unwrap();
+        d.seek(0.0).unwrap();
+        let all = collect(d);
+        let subs: Vec<&Packet> = all
+            .iter()
+            .filter(|p| p.kind == TrackKind::Subtitle)
+            .collect();
+        assert_eq!(subs.len(), 2, "{subs:?}");
+        let expect = [("Hello", 0.5, 0.5), ("World", 1.2, 0.6)];
+        for (p, (text, start, dur)) in subs.iter().zip(expect) {
+            assert_eq!(p.track_id, s.track_id);
+            assert_eq!(subtitle_text(&sub_codec, &p.data), text);
+            assert!(
+                (p.pts_secs - start).abs() < 0.01,
+                "{text} at {}",
+                p.pts_secs
+            );
+            assert!(
+                (p.duration_secs - dur).abs() < 0.01,
+                "{text} lasts {}",
+                p.duration_secs
+            );
+        }
+        // Each cue sits among video/audio packets of similar time.
+        let hello = all
+            .iter()
+            .position(|p| p.kind == TrackKind::Subtitle)
+            .unwrap();
+        assert!(hello > 0 && all[hello - 1].dts_secs <= 0.5 + 0.05);
+
+        // Switch audio after a seek: only the new track's packets follow.
+        d.seek(1.0).unwrap();
+        d.select_audio_track(a1.track_id).unwrap();
+        assert_eq!(d.info().audio.as_ref(), Some(a1));
+        let rest = collect(d);
+        let first_video = rest.iter().find(|p| p.kind == TrackKind::Video).unwrap();
+        assert!(first_video.is_keyframe && (first_video.pts_secs - 0.8).abs() < 1e-3);
+        let audio: Vec<&Packet> = rest.iter().filter(|p| p.kind == TrackKind::Audio).collect();
+        assert!(audio.len() > 20, "audio after switch {}", audio.len());
+        assert!(audio.iter().all(|p| p.track_id == a1.track_id));
+        assert!(
+            audio[0].pts_secs > 0.7,
+            "audio resumes at {}",
+            audio[0].pts_secs
+        );
+        let expect_cues: &[&str] = if cue_kept_after_seek {
+            &["Hello", "World"]
+        } else {
+            &["World"]
+        };
+        assert_eq!(
+            rest.iter()
+                .filter(|p| p.kind == TrackKind::Subtitle)
+                .map(|p| subtitle_text(&sub_codec, &p.data))
+                .collect::<Vec<_>>(),
+            expect_cues
+        );
+
+        // Unknown ids are rejected; disabling subtitles stops them.
+        assert!(d.select_audio_track(9999).is_err());
+        assert!(d.select_subtitle_track(Some(9999)).is_err());
+        assert_eq!(d.info().audio.as_ref(), Some(a1));
+        d.select_subtitle_track(None).unwrap();
+        d.seek(0.0).unwrap();
+        assert!(collect(d).iter().all(|p| p.kind != TrackKind::Subtitle));
+    }
+
+    fn serve_and_check(name: &str, sub_codec: &str, expect: SubtitleCodec, cue_kept: bool) {
+        let Some(path) = multi_track_sample(name, sub_codec) else {
+            return;
+        };
+        let bytes = std::fs::read(&path).unwrap();
+        let route = format!("/{name}");
+        let opts = ServerOptions {
+            required_header: Some(("x-test-auth".into(), "abc".into())),
+            ..ServerOptions::default()
+        };
+        let server = TestServer::start(vec![(route.as_str(), bytes.clone())], opts);
+        let url = server.url(&format!("{route}?sig=PRIVATE"));
+        let headers = vec![("X-Test-Auth".to_string(), "abc".to_string())];
+
+        let e = open_source(&url, &[]).err().expect("header required");
+        assert!(!e.to_string().contains("PRIVATE"), "{e}");
+
+        let mut http = open_source(&url, &headers).expect("open over http");
+        let mut local = open_source(path.to_str().unwrap(), &[]).expect("open local");
+        assert_eq!(http.info(), local.info());
+        assert_eq!(collect(&mut *http), collect(&mut *local), "same packets");
+        http.seek(0.0).unwrap();
+        check_multi_track(&mut *http, expect.clone(), cue_kept);
+
+        // Small blocks: the probe and playback go through many cached ranges.
+        let cfg = HttpConfig {
+            headers: headers.clone(),
+            block_size: 4096,
+            max_cached_blocks: 32,
+            ..HttpConfig::default()
+        };
+        let gets = server.state.gets.load(Ordering::SeqCst);
+        let reader = HttpRangeReader::open(&url, cfg).unwrap();
+        let blocks = reader.content_length().div_ceil(4096) as usize;
+        let mut small = open_reader(Box::new(reader)).expect("open small-block stream");
+        let open_gets = server.state.gets.load(Ordering::SeqCst) - gets;
+        assert!(open_gets <= 6, "{open_gets} GETs to open {name}");
+        local.seek(0.0).unwrap();
+        assert_eq!(collect(&mut *small), collect(&mut *local));
+        let total = server.state.gets.load(Ordering::SeqCst) - gets;
+        assert!(
+            total < blocks / 2,
+            "{total} GETs for {blocks} blocks: read-ahead and cache"
+        );
+        small.seek(0.0).unwrap();
+        check_multi_track(&mut *small, expect, cue_kept);
+        remove(&path);
+    }
+
+    #[test]
+    fn http_mp4_moov_at_end_multi_track() {
+        let Some(path) = multi_track_sample("probe.mp4", "mov_text") else {
+            return;
+        };
+        // ffmpeg's default layout keeps `moov` after `mdat`.
+        let bytes = std::fs::read(&path).unwrap();
+        let at = |t: &[u8]| bytes.windows(4).position(|w| w == t).unwrap();
+        assert!(at(b"mdat") < at(b"moov"), "moov at end");
+        let d = open_file(&path).unwrap();
+        assert_eq!(d.info().subtitle_tracks[0].title, "English", "udta/name");
+        remove(&path);
+        serve_and_check("video.mp4", "mov_text", SubtitleCodec::Tx3g, true);
+    }
+
+    #[test]
+    fn http_mkv_multi_audio_and_srt() {
+        serve_and_check("video.mkv", "srt", SubtitleCodec::Srt, false);
+        let Some(path) = multi_track_sample("title.mkv", "srt") else {
+            return;
+        };
+        let d = open_file(&path).unwrap();
+        assert_eq!(d.info().subtitle_tracks[0].title, "English");
+        remove(&path);
+    }
+
+    #[test]
+    fn open_source_dispatch() {
+        assert!(has_scheme("HTTPS://x", "https://"));
+        assert!(!has_scheme("http", "http://"));
+        let e = open_source("/definitely/missing/file.mp4", &[])
+            .err()
+            .unwrap();
+        assert!(matches!(e, PlayerError::Io(_)), "{e}");
+        assert!(open_source("file://relative", &[]).is_err());
+        let server = TestServer::start(
+            vec![("/x.txt", b"plain text".to_vec())],
+            ServerOptions::default(),
+        );
+        let e = open_source(&server.url("/x.txt"), &[]).err().unwrap();
+        assert!(e.to_string().contains("unrecognised container"), "{e}");
+    }
+}

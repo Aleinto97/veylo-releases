@@ -4,12 +4,18 @@
 #include <dwmapi.h>
 #include <dxgi1_6.h>
 #include <flutter/standard_method_codec.h>
+#include <flutter_windows.h>
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
+#include <limits>
+#include <mutex>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -21,6 +27,15 @@ using Microsoft::WRL::ComPtr;
 
 constexpr wchar_t kWindowClass[] = L"VeyloVideo";
 constexpr char kPath[] = "windows-window";
+constexpr char kRustWindowPath[] = "windows-window-rust";
+constexpr char kRustTexturePath[] = "windows-gpu-texture-rust";
+// GWLP_USERDATA of the video window while the Rust presenter's swap chain owns its pixels: no
+// GDI erase (a COLORREF never has the top byte set).
+constexpr LONG_PTR kRustOwned = -1;
+// The Rust presenter's detach: short waits, handling messages sent to this thread in between
+// (its swap chain's window belongs to this thread), at most kDetachSteps * kDetachStepMs.
+constexpr uint32_t kDetachStepMs = 50;
+constexpr int kDetachSteps = 40;
 // A colour nothing else in the player paints, read back from the composed screen. Nearly black,
 // so the one-frame probe isn't seen; an opaque window shows black (Flutter clears to 0,0,0,0),
 // which the tolerance still tells apart (HDR desktops scale SDR colours a little).
@@ -47,12 +62,117 @@ bool AsBool(const EncodableValue* value, bool fallback) {
   return fallback;
 }
 
-EncodableValue AttachResult(bool ok, const char* error = nullptr) {
+double AsDouble(const EncodableValue* value) {
+  if (!value) return 0.0;
+  if (auto v = std::get_if<double>(value)) return *v;
+  if (auto v = std::get_if<int32_t>(value)) return static_cast<double>(*v);
+  if (auto v = std::get_if<int64_t>(value)) return static_cast<double>(*v);
+  return 0.0;
+}
+
+std::string AsString(const EncodableValue* value) {
+  if (!value) return {};
+  if (auto v = std::get_if<std::string>(value)) return *v;
+  return {};
+}
+
+int32_t ClampToInt32(int64_t value) {
+  return static_cast<int32_t>(std::clamp<int64_t>(value, 0, std::numeric_limits<int32_t>::max()));
+}
+
+EncodableValue AttachResult(bool ok, const char* error = nullptr, const char* path = kPath) {
   EncodableMap map{{EncodableValue("ok"), EncodableValue(ok)},
-                   {EncodableValue("path"), EncodableValue(kPath)}};
+                   {EncodableValue("path"), EncodableValue(path)}};
   if (error) map[EncodableValue("error")] = EncodableValue(error);
   return EncodableValue(map);
 }
+
+// The Rust presenter's transfer codes as the Dart side names them.
+const char* TransferName(int32_t transfer) {
+  switch (transfer) {
+    case 1:
+      return "pq";
+    case 2:
+      return "hlg";
+    default:
+      return "bt.1886";
+  }
+}
+
+bool ValidPresenter(const VeyloRustWinPresenter* p) {
+  return p && p->version >= 1 && p->attach_window && p->attach_texture && p->set_texture_wakeup &&
+         p->texture_frame && p->set_size && p->set_fit && p->set_color && p->display_changed &&
+         p->refresh && p->detach;
+}
+
+// VEYLO_WIN_FORCE_TEXTURE=1 skips the see-through window (developer aid, and CI's texture test).
+bool ForceTexture() {
+  wchar_t value[8] = {};
+  const DWORD n = GetEnvironmentVariableW(L"VEYLO_WIN_FORCE_TEXTURE", value, 8);
+  return n == 1 && value[0] == L'1';
+}
+
+// Stops the Rust presenter. It may need this thread meanwhile (DXGI sends messages to the swap
+// chain's window, which this thread owns), so sent messages are handled between short waits.
+// Returns true once the presenter has stopped and let go of any window or texture.
+bool DetachPresenter(const VeyloRustWinPresenter* presenter) {
+  for (int step = 0; step < kDetachSteps; ++step) {
+    if (presenter->detach(kDetachStepMs) >= 0) return true;
+    MSG msg;
+    PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+  }
+  return false;
+}
+
+// flutter::TextureRegistrar over the engine's C texture registrar (the wrapper's own
+// implementation isn't part of the runner's include path).
+class EngineTextureRegistrar : public flutter::TextureRegistrar {
+ public:
+  explicit EngineTextureRegistrar(FlutterDesktopTextureRegistrarRef ref) : ref_(ref) {}
+
+  int64_t RegisterTexture(flutter::TextureVariant* texture) override {
+    auto* gpu = std::get_if<flutter::GpuSurfaceTexture>(texture);
+    if (!gpu) return -1;  // only GPU surfaces are registered here
+    FlutterDesktopTextureInfo info = {};
+    info.type = kFlutterDesktopGpuSurfaceTexture;
+    info.gpu_surface_config.struct_size = sizeof(FlutterDesktopGpuSurfaceTextureConfig);
+    info.gpu_surface_config.type = gpu->surface_type();
+    info.gpu_surface_config.user_data = gpu;
+    info.gpu_surface_config.callback = [](size_t width, size_t height,
+                                          void* user_data) -> const FlutterDesktopGpuSurfaceDescriptor* {
+      return static_cast<flutter::GpuSurfaceTexture*>(user_data)->ObtainDescriptor(width, height);
+    };
+    return FlutterDesktopTextureRegistrarRegisterExternalTexture(ref_, &info);
+  }
+
+  bool MarkTextureFrameAvailable(int64_t texture_id) override {
+    return FlutterDesktopTextureRegistrarMarkExternalTextureFrameAvailable(ref_, texture_id);
+  }
+
+  void UnregisterTexture(int64_t texture_id, std::function<void()> callback) override {
+    if (!callback) {
+      FlutterDesktopTextureRegistrarUnregisterExternalTexture(ref_, texture_id, nullptr, nullptr);
+      return;
+    }
+    auto* captured = new std::function<void()>(std::move(callback));
+    FlutterDesktopTextureRegistrarUnregisterExternalTexture(
+        ref_, texture_id,
+        [](void* user_data) {
+          auto* done = static_cast<std::function<void()>*>(user_data);
+          (*done)();
+          delete done;
+        },
+        captured);
+  }
+
+  bool UnregisterTexture(int64_t texture_id) override {
+    UnregisterTexture(texture_id, nullptr);
+    return true;
+  }
+
+ private:
+  FlutterDesktopTextureRegistrarRef ref_;
+};
 
 // What Windows says about the monitor showing the runner: "Use HDR" is on when the output's
 // colour space is PQ/BT.2020; its peak luminance comes with it (apps/veylo-dx/src/display.rs).
@@ -106,9 +226,11 @@ bool SoftwareAdapter(HMONITOR monitor) {
 LRESULT CALLBACK VideoWindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
   switch (message) {
     case WM_ERASEBKGND: {
+      const LONG_PTR data = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+      if (data == kRustOwned) return 1;  // the Rust presenter's swap chain paints
       RECT rect;
       GetClientRect(hwnd, &rect);
-      auto colour = static_cast<COLORREF>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+      auto colour = static_cast<COLORREF>(data);
       HBRUSH brush = CreateSolidBrush(colour);
       FillRect(reinterpret_cast<HDC>(wparam), &rect, brush);
       DeleteObject(brush);
@@ -313,7 +435,56 @@ class VideoWindow::Mpv {
   CommandString command_ = nullptr;
 };
 
-VideoWindow::VideoWindow(HWND runner, flutter::BinaryMessenger* messenger) : runner_(runner) {
+// The Rust presenter's Flutter texture. Shared with the engine: the descriptor callback (raster
+// thread) and the unregistration callback keep it alive until Flutter lets go of the texture.
+struct VideoWindow::RustTexture {
+  std::mutex mutex;
+  // Null once detached: the descriptor callback then has nothing to show.
+  const VeyloRustWinPresenter* presenter = nullptr;
+  flutter::TextureRegistrar* registrar = nullptr;
+  std::atomic<int64_t> id{-1};
+  FlutterDesktopGpuSurfaceDescriptor descriptor = {};
+  bool has_frame = false;
+  std::unique_ptr<flutter::TextureVariant> variant;
+
+  // Raster thread: the presenter's latest shared texture for a width x height texture.
+  const FlutterDesktopGpuSurfaceDescriptor* Obtain(size_t width, size_t height) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!presenter) return nullptr;
+    VeyloWinSharedTex frame = {};
+    frame.size = sizeof(frame);
+    const int32_t rc = presenter->texture_frame(ClampToInt32(static_cast<int64_t>(width)),
+                                                ClampToInt32(static_cast<int64_t>(height)), &frame);
+    if (rc >= 0 && frame.shared_handle && frame.width > 0 && frame.height > 0) {
+      descriptor.struct_size = sizeof(descriptor);
+      descriptor.handle = frame.shared_handle;
+      descriptor.width = static_cast<size_t>(frame.width);
+      descriptor.height = static_cast<size_t>(frame.height);
+      descriptor.visible_width =
+          static_cast<size_t>(frame.visible_w > 0 ? std::min(frame.visible_w, frame.width) : frame.width);
+      descriptor.visible_height =
+          static_cast<size_t>(frame.visible_h > 0 ? std::min(frame.visible_h, frame.height) : frame.height);
+      descriptor.format = kFlutterDesktopPixelFormatBGRA8888;
+      descriptor.release_callback = nullptr;
+      descriptor.release_context = nullptr;
+      has_frame = true;
+    }
+    // Without a new frame Flutter keeps showing the last one.
+    return has_frame ? &descriptor : nullptr;
+  }
+
+  // Any thread: the presenter has a new frame.
+  static void Wake(void* user) {
+    auto* self = static_cast<RustTexture*>(user);
+    const int64_t texture_id = self->id.load();
+    if (texture_id >= 0 && self->registrar) self->registrar->MarkTextureFrameAvailable(texture_id);
+  }
+};
+
+VideoWindow::VideoWindow(HWND runner, flutter::BinaryMessenger* messenger,
+                         FlutterDesktopTextureRegistrarRef textures, uint64_t adapter_luid)
+    : runner_(runner), adapter_luid_(adapter_luid) {
+  if (textures) texture_registrar_ = std::make_unique<EngineTextureRegistrar>(textures);
   channel_ = std::make_unique<flutter::MethodChannel<EncodableValue>>(
       messenger, "veylo/video", &flutter::StandardMethodCodec::GetInstance());
   channel_->SetMethodCallHandler([this](const auto& call, auto result) {
@@ -322,12 +493,39 @@ VideoWindow::VideoWindow(HWND runner, flutter::BinaryMessenger* messenger) : run
       result->Success(Screen());
     } else if (method == "attach") {
       result->Success(Attach(call.arguments()));
+    } else if (method == "attachRust") {
+      result->Success(AttachRust(call.arguments()));
     } else if (method == "refresh") {
-      if (!mpv_) {
+      if (rust_) {
+        result->Success(RefreshRust());
+      } else if (!mpv_) {
         result->Error("not_attached", "The Windows video window isn't attached.");
       } else {
         result->Success(Refresh());
       }
+    } else if (method == "setFit") {
+      fit_ = static_cast<int32_t>(std::clamp<int64_t>(AsInt(call.arguments()), 0, 2));
+      if (rust_) rust_->set_fit(fit_);
+      result->Success(EncodableValue(rust_ != nullptr));
+    } else if (method == "setSize") {
+      bool ok = false;
+      if (const auto* map = call.arguments() ? std::get_if<EncodableMap>(call.arguments()) : nullptr) {
+        const int32_t w = ClampToInt32(AsInt(Find(*map, "width")));
+        const int32_t h = ClampToInt32(AsInt(Find(*map, "height")));
+        if (rust_ && !rust_window_ && w > 0 && h > 0) {
+          rust_->set_size(w, h);
+          ok = true;
+        }
+      }
+      result->Success(EncodableValue(ok));
+    } else if (method == "setRustColor") {
+      if (rust_) {
+        result->Success(SetRustColor(call.arguments()));
+      } else {
+        result->Success(EncodableValue(false));
+      }
+    } else if (method == "setRect") {
+      result->Success(EncodableValue(SetRect(call.arguments())));
     } else if (method == "detach") {
       Detach();
       result->Success();
@@ -441,7 +639,196 @@ EncodableValue VideoWindow::Refresh() {
   });
 }
 
+// The Rust player's presenter: in the see-through window when this machine composes it
+// (HDR10 there when allowed), else in a shared texture Flutter draws.
+EncodableValue VideoWindow::AttachRust(const EncodableValue* arguments) {
+  Detach();
+  int64_t hooks = 0;
+  bool hdr_output = true;
+  if (arguments) {
+    if (auto map = std::get_if<EncodableMap>(arguments)) {
+      hooks = AsInt(Find(*map, "hooks"));
+      hdr_output = AsBool(Find(*map, "hdrOutput"), true);
+    } else {
+      hooks = AsInt(arguments);
+    }
+  }
+  const auto* presenter =
+      reinterpret_cast<const VeyloRustWinPresenter*>(static_cast<uintptr_t>(hooks));
+  if (!ValidPresenter(presenter)) {
+    return AttachResult(false, "The Rust player's Windows presenter is missing.", kRustWindowPath);
+  }
+  std::string window_error;
+  BOOL composition = FALSE;
+  if (ForceTexture()) {
+    window_error = "VEYLO_WIN_FORCE_TEXTURE=1.";
+  } else if (FAILED(DwmIsCompositionEnabled(&composition)) || !composition) {
+    window_error = "Desktop composition is off.";
+  } else if (transparent_.has_value() && !*transparent_) {
+    window_error = "The window isn't transparent on this machine. " + probe_detail_;
+  } else if (!CreateVideoWindow()) {
+    window_error = "Couldn't create the video window.";
+  } else {
+    ExtendFrame(true);
+    PositionWindow();
+    if (!transparent_.has_value()) transparent_ = ProbeTransparency();
+    if (*transparent_) {
+      // Black until the first frame, then the presenter's swap chain owns the window's pixels
+      // (no GDI erase).
+      SetWindowLongPtrW(video_, GWLP_USERDATA, static_cast<LONG_PTR>(RGB(0, 0, 0)));
+      InvalidateRect(video_, nullptr, TRUE);
+      UpdateWindow(video_);
+      SetWindowLongPtrW(video_, GWLP_USERDATA, kRustOwned);
+      rust_window_ = true;
+      PositionWindow();
+      const int32_t rc = presenter->attach_window(video_, adapter_luid_, hdr_output ? 1u : 0u);
+      if (rc >= 0) {
+        rust_ = presenter;
+        rust_->set_fit(fit_);
+        UpdateRustSize();
+        monitor_ = MonitorFromWindow(runner_, MONITOR_DEFAULTTONEAREST);
+        return AttachResult(true, nullptr, kRustWindowPath);
+      }
+      rust_window_ = false;
+      window_error = "The Rust presenter couldn't draw into the window (" + std::to_string(rc) + ").";
+    } else {
+      window_error = "The window isn't transparent on this machine. " + probe_detail_;
+    }
+    DestroyVideoWindow();
+    ExtendFrame(false);
+  }
+  return AttachRustTexture(presenter, window_error);
+}
+
+EncodableValue VideoWindow::AttachRustTexture(const VeyloRustWinPresenter* presenter,
+                                              const std::string& window_error) {
+  auto fail = [&window_error](const std::string& why) {
+    const std::string error = window_error.empty() ? why : why + " Window: " + window_error;
+    return AttachResult(false, error.c_str(), kRustTexturePath);
+  };
+  if (!texture_registrar_) return fail("Flutter's texture registrar isn't available.");
+  const int32_t rc = presenter->attach_texture(adapter_luid_);
+  if (rc < 0) return fail("The Rust presenter couldn't draw into a texture (" + std::to_string(rc) + ").");
+  auto texture = std::make_shared<RustTexture>();
+  texture->presenter = presenter;
+  texture->registrar = texture_registrar_.get();
+  RustTexture* state = texture.get();
+  texture->variant = std::make_unique<flutter::TextureVariant>(flutter::GpuSurfaceTexture(
+      kFlutterDesktopGpuSurfaceTypeDxgiSharedHandle,
+      [state](size_t width, size_t height) { return state->Obtain(width, height); }));
+  const int64_t texture_id = texture_registrar_->RegisterTexture(texture->variant.get());
+  if (texture_id < 0) {
+    {
+      std::lock_guard<std::mutex> lock(texture->mutex);
+      texture->presenter = nullptr;
+    }
+    DetachPresenter(presenter);
+    return fail("Flutter refused the video texture.");
+  }
+  texture->id.store(texture_id);
+  presenter->set_texture_wakeup(&RustTexture::Wake, state);
+  presenter->set_fit(fit_);
+  rust_ = presenter;
+  rust_window_ = false;
+  rust_texture_ = std::move(texture);
+  monitor_ = MonitorFromWindow(runner_, MONITOR_DEFAULTTONEAREST);
+  EncodableMap map{{EncodableValue("ok"), EncodableValue(true)},
+                   {EncodableValue("path"), EncodableValue(kRustTexturePath)},
+                   {EncodableValue("textureId"), EncodableValue(texture_id)}};
+  if (!window_error.empty()) map[EncodableValue("windowError")] = EncodableValue(window_error);
+  return EncodableValue(map);
+}
+
+EncodableValue VideoWindow::RefreshRust() {
+  VeyloWinPicture picture = {};
+  picture.size = sizeof(picture);
+  rust_->refresh(&picture);
+  return EncodableValue(EncodableMap{
+      {EncodableValue("hdr"), EncodableValue(picture.hdr != 0)},
+      {EncodableValue("transfer"), EncodableValue(TransferName(picture.transfer))},
+      {EncodableValue("peakNits"), EncodableValue(picture.peak_nits)},
+      {EncodableValue("framesPresented"), EncodableValue(picture.frames_presented)},
+  });
+}
+
+EncodableValue VideoWindow::SetRustColor(const EncodableValue* arguments) {
+  VeyloWinColorReq request = {};
+  request.size = sizeof(request);
+  if (const auto* map = arguments ? std::get_if<EncodableMap>(arguments) : nullptr) {
+    const std::string transfer = AsString(Find(*map, "transfer"));
+    const std::string gamut = AsString(Find(*map, "gamut"));
+    request.hdr = AsBool(Find(*map, "hdr"), false) ? 1 : 0;
+    request.transfer = transfer == "pq" ? 1 : transfer == "hlg" ? 2 : 0;
+    request.gamut = gamut == "bt709" ? 1 : gamut == "p3" ? 2 : 0;
+  }
+  VeyloWinColorRes response = {};
+  response.size = sizeof(response);
+  rust_->set_color(&request, &response);
+  return EncodableValue(EncodableMap{
+      {EncodableValue("hdrActive"), EncodableValue(response.hdr_active != 0)},
+      {EncodableValue("p3Active"), EncodableValue(response.p3_active != 0)},
+      {EncodableValue("wideGamut"), EncodableValue(response.wide_gamut != 0)},
+      {EncodableValue("transfer"), EncodableValue(TransferName(response.transfer))},
+  });
+}
+
+// The picture's area in logical pixels of the runner's client area (null: all of it). The
+// see-through window follows it; the texture mode's size comes from "setSize".
+bool VideoWindow::SetRect(const EncodableValue* arguments) {
+  rect_.reset();
+  if (const auto* map = arguments ? std::get_if<EncodableMap>(arguments) : nullptr) {
+    const double w = AsDouble(Find(*map, "w"));
+    const double h = AsDouble(Find(*map, "h"));
+    if (w > 0.0 && h > 0.0) rect_ = LogicalRect{AsDouble(Find(*map, "x")), AsDouble(Find(*map, "y")), w, h};
+  }
+  if (!rust_) return false;
+  if (rust_window_) {
+    PositionWindow();
+    UpdateRustSize();
+  }
+  return true;
+}
+
+// The see-through window's size in physical pixels, for the presenter's swap chain.
+void VideoWindow::UpdateRustSize() {
+  if (!rust_ || !rust_window_ || !video_) return;
+  RECT rect;
+  if (!GetClientRect(video_, &rect)) return;
+  const int32_t w = static_cast<int32_t>(rect.right - rect.left);
+  const int32_t h = static_cast<int32_t>(rect.bottom - rect.top);
+  if (w > 0 && h > 0) rust_->set_size(w, h);
+}
+
+bool VideoWindow::DetachRust() {
+  if (!rust_) return true;
+  const VeyloRustWinPresenter* presenter = rust_;
+  const bool had_window = rust_window_;
+  rust_ = nullptr;
+  std::shared_ptr<RustTexture> texture = std::move(rust_texture_);
+  if (texture) {
+    presenter->set_texture_wakeup(nullptr, nullptr);
+    std::lock_guard<std::mutex> lock(texture->mutex);
+    texture->presenter = nullptr;
+  }
+  const bool stopped = DetachPresenter(presenter);
+  if (texture) {
+    const int64_t texture_id = texture->id.exchange(-1);
+    if (texture_id >= 0 && texture_registrar_) {
+      // The texture's state lives until the engine has let go of it.
+      texture_registrar_->UnregisterTexture(texture_id, [texture]() {});
+    }
+  }
+  rust_window_ = false;
+  if (!stopped && had_window && video_) {
+    // Keep the HWND alive while the presenter thread still holds its swap chain; just hide it.
+    ShowWindow(video_, SW_HIDE);
+    return false;
+  }
+  return true;
+}
+
 void VideoWindow::Detach() {
+  const bool can_destroy_window = DetachRust();
   if (mpv_) {
     // mpv lets go of the window (and its swapchain) before the window goes away.
     mpv_->Set("vo", "null");
@@ -449,7 +836,7 @@ void VideoWindow::Detach() {
     mpv_->Set("target-peak", "auto");
     mpv_.reset();
   }
-  DestroyVideoWindow();
+  if (can_destroy_window) DestroyVideoWindow();
   ExtendFrame(false);
 }
 
@@ -502,11 +889,26 @@ void VideoWindow::PositionWindow() {
   }
   RECT client;
   GetClientRect(runner_, &client);
-  POINT origin{client.left, client.top};
+  RECT area = client;
+  if (rust_window_ && rect_) {
+    // The Rust picture's area ("setRect"), logical pixels at the runner's DPI.
+    const double scale = static_cast<double>(FlutterDesktopGetDpiForHWND(runner_)) / 96.0;
+    const LONG left = client.left + static_cast<LONG>(std::lround(rect_->x * scale));
+    const LONG top = client.top + static_cast<LONG>(std::lround(rect_->y * scale));
+    area.left = std::max(left, client.left);
+    area.top = std::max(top, client.top);
+    area.right = std::min(left + static_cast<LONG>(std::lround(rect_->w * scale)), client.right);
+    area.bottom = std::min(top + static_cast<LONG>(std::lround(rect_->h * scale)), client.bottom);
+    if (area.right <= area.left || area.bottom <= area.top) {
+      ShowWindow(video_, SW_HIDE);
+      return;
+    }
+  }
+  POINT origin{area.left, area.top};
   ClientToScreen(runner_, &origin);
-  // Directly below the runner in z-order, over its client area.
-  SetWindowPos(video_, runner_, origin.x, origin.y, client.right - client.left,
-               client.bottom - client.top, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+  // Directly below the runner in z-order, over its client area (or the picture's part of it).
+  SetWindowPos(video_, runner_, origin.x, origin.y, area.right - area.left,
+               area.bottom - area.top, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
 }
 
 bool VideoWindow::ProbeTransparency() {
@@ -561,6 +963,22 @@ bool VideoWindow::ProbeTransparency() {
 void VideoWindow::Changed() { channel_->InvokeMethod("changed", nullptr); }
 
 void VideoWindow::OnWindowMessage(UINT message) {
+  if (rust_ && !rust_window_) {
+    // The texture mode follows the Flutter view; only the display matters here.
+    if (message == WM_DISPLAYCHANGE) {
+      rust_->display_changed();
+      Changed();
+      return;
+    }
+    if (message != WM_MOVE && message != WM_WINDOWPOSCHANGED && message != WM_DPICHANGED) return;
+    HMONITOR monitor = MonitorFromWindow(runner_, MONITOR_DEFAULTTONEAREST);
+    if (monitor != monitor_) {
+      monitor_ = monitor;
+      rust_->display_changed();
+      Changed();
+    }
+    return;
+  }
   if (!video_) return;
   switch (message) {
     case WM_MOVE:
@@ -571,9 +989,14 @@ void VideoWindow::OnWindowMessage(UINT message) {
     case WM_ACTIVATEAPP:
     case WM_SHOWWINDOW:
       PositionWindow();
+      UpdateRustSize();
       break;
     case WM_DISPLAYCHANGE:
       PositionWindow();
+      if (rust_) {
+        UpdateRustSize();
+        rust_->display_changed();
+      }
       Changed();
       return;
     default:
@@ -582,6 +1005,7 @@ void VideoWindow::OnWindowMessage(UINT message) {
   HMONITOR monitor = MonitorFromWindow(runner_, MONITOR_DEFAULTTONEAREST);
   if (monitor != monitor_) {
     monitor_ = monitor;
+    if (rust_) rust_->display_changed();
     Changed();
   }
 }

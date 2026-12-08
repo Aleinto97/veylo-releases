@@ -1,0 +1,2948 @@
+//! Pure-Rust AC-3 (Dolby Digital) and E-AC-3 (Dolby Digital Plus) decoder.
+//!
+//! Implements ATSC A/52:2018 and its Annex E (ETSI TS 102 366): syncframe
+//! scanning, the AC-3 and E-AC-3 bit stream information, exponent and
+//! parametric bit allocation decoding, grouped / symmetric / asymmetric
+//! mantissas with dither, coupling, rematrixing, spectral extension,
+//! the adaptive hybrid transform (VQ and gain-adaptive quantisation),
+//! dynamic range control and the 512 / 2x256 point IMDCT with the
+//! Kaiser-Bessel derived window and per-channel overlap-add.
+//!
+//! Only the first independent substream is decoded. Dependent substreams
+//! (7.1 extensions, Atmos JOC) and additional independent programs are
+//! skipped, so a 5.1 core plus extensions plays as clean 5.1. Enhanced
+//! coupling (very rare in practice) is detected and its frame muted.
+//!
+//! Output is interleaved f32 in the WAV / SMPTE order the
+//! [`crate::audio::mix::Remixer`] assumes for a channel count:
+//! 1 = C; 2 = FL FR; 3 = FL FR FC; 4 = FL FR BL BR; 5 = FL FR FC BL BR;
+//! 6 = FL FR FC LFE BL BR. Layouts that have no exact count-based
+//! equivalent (LFE without a centre, a single surround) are widened to the
+//! nearest layout with silent slots (a mono surround feeds BL and BR at -3 dB).
+
+// Bitstream and DSP loops walk several per-channel / per-bin arrays in
+// lockstep, exactly as the standard's pseudo-code does; indexing reads best.
+#![allow(clippy::needless_range_loop)]
+
+use crate::{AudioFrame, Result};
+
+#[path = "ac3_tables.rs"]
+mod ac3_tables;
+use ac3_tables::*;
+
+const SAMPLE_RATES: [u32; 3] = [48_000, 44_100, 32_000];
+const ACMOD_CHANNELS: [usize; 8] = [2, 1, 2, 3, 3, 4, 4, 5];
+const EAC3_BLOCKS: [usize; 4] = [1, 2, 3, 6];
+
+const SLOW_DECAY: [i32; 4] = [0x0f, 0x11, 0x13, 0x15];
+const FAST_DECAY: [i32; 4] = [0x3f, 0x53, 0x67, 0x7b];
+const SLOW_GAIN: [i32; 4] = [0x540, 0x4d8, 0x478, 0x410];
+const DB_PER_BIT: [i32; 4] = [0x000, 0x700, 0x900, 0xb00];
+const FLOOR: [i32; 8] = [0x2f0, 0x2b0, 0x270, 0x230, 0x1f0, 0x170, 0x0f0, -0x800];
+const FAST_GAIN: [i32; 8] = [0x080, 0x100, 0x180, 0x200, 0x280, 0x300, 0x380, 0x400];
+
+const REMATRIX_BANDS: [usize; 5] = [13, 25, 37, 61, 253];
+/// TS 102 366 Table E2.16.
+const DEFAULT_CPL_BAND_STRUCT: [u8; 18] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1];
+/// TS 102 366 Table E2.15.
+const DEFAULT_SPX_BAND_STRUCT: [u8; 17] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1];
+/// Asymmetric mantissa sizes for bap 6..=15 (A/52 Table 7.18).
+const QUANT_BITS: [u32; 16] = [0, 0, 0, 0, 0, 0, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16];
+
+const CPL: usize = 0;
+/// Coupling pseudo-channel + 5 full-bandwidth channels + LFE.
+const MAX_CH: usize = 7;
+const N_BANDS: usize = 50;
+
+const EXP_REUSE: u8 = 0;
+const EXP_D45: u8 = 3;
+const DBA_REUSE: u8 = 0;
+const DBA_NEW: u8 = 1;
+const DBA_NONE: u8 = 2;
+
+/// Fixed-point mantissa unit: 1.0 == 2^23 (as A/52 integer decoders use).
+const MANT_ONE: f32 = 8_388_608.0;
+/// Overall output gain applied after the IMDCT. Coefficients are in units of
+/// 2^-23 full scale; the half-length IMDCT below has no normalisation, and
+/// A/52's synthesis (`pcm = 2 * (x + delay)` with its -2 * IFFT kernel)
+/// works out to 2 / 2^23 = 1 / 4194304.
+const OUTPUT_GAIN: f32 = 1.0 / 4_194_304.0;
+
+type Res<T> = std::result::Result<T, DecodeError>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecodeError {
+    /// The frame is damaged or violates the syntax.
+    Invalid(&'static str),
+    /// Valid, but uses a tool this decoder does not synthesise.
+    Unsupported(&'static str),
+}
+
+// ---------------------------------------------------------------------------
+// Bit reader
+// ---------------------------------------------------------------------------
+
+struct Bits<'a> {
+    buf: &'a [u8],
+    pos: usize,
+    end: usize,
+    overread: bool,
+}
+
+impl<'a> Bits<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self {
+            buf,
+            pos: 0,
+            end: buf.len() * 8,
+            overread: false,
+        }
+    }
+
+    fn get(&mut self, n: u32) -> u32 {
+        debug_assert!(n <= 32);
+        if n == 0 {
+            return 0;
+        }
+        if self.pos + n as usize > self.end {
+            self.overread = true;
+            self.pos = self.end;
+            return 0;
+        }
+        let byte = self.pos >> 3;
+        let shift = (self.pos & 7) as u32;
+        let w = if byte + 8 <= self.buf.len() {
+            u64::from_be_bytes(self.buf[byte..byte + 8].try_into().unwrap_or([0; 8]))
+        } else {
+            let mut w = 0u64;
+            for i in 0..8 {
+                w = (w << 8) | u64::from(*self.buf.get(byte + i).unwrap_or(&0));
+            }
+            w
+        };
+        self.pos += n as usize;
+        ((w << shift) >> (64 - n)) as u32
+    }
+
+    fn get1(&mut self) -> bool {
+        self.get(1) != 0
+    }
+
+    fn sget(&mut self, n: u32) -> i32 {
+        let v = self.get(n);
+        ((v << (32 - n)) as i32) >> (32 - n)
+    }
+
+    fn skip(&mut self, n: usize) {
+        if self.pos + n > self.end {
+            self.overread = true;
+            self.pos = self.end;
+        } else {
+            self.pos += n;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CRC-16 (x^16 + x^15 + x^2 + 1), as used by crc1 / crc2.
+// ---------------------------------------------------------------------------
+
+fn crc16(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0;
+    for &b in data {
+        crc ^= u16::from(b) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x8005
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+// ---------------------------------------------------------------------------
+// Syncframe header (syncinfo + bsi)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default)]
+struct FrameHeader {
+    eac3: bool,
+    bsid: u8,
+    /// E-AC-3 `strmtyp`: 0 independent, 1 dependent, 2 AC-3 convert.
+    /// Plain AC-3 is reported as 2 (it never carries the converter fields).
+    strmtyp: u8,
+    substreamid: u8,
+    frame_size: usize,
+    /// Rate index into the bit allocation tables (fscod, or fscod2).
+    sr_code: usize,
+    sr_shift: u32,
+    sample_rate: u32,
+    num_blocks: usize,
+    acmod: u8,
+    lfe_on: bool,
+}
+
+/// Peek the frame size and type without parsing the whole bsi.
+fn peek_header(b: &[u8]) -> Option<FrameHeader> {
+    if b.len() < 7 || b[0] != 0x0B || b[1] != 0x77 {
+        return None;
+    }
+    let bsid = b[5] >> 3;
+    let mut h = FrameHeader {
+        bsid,
+        ..Default::default()
+    };
+    if bsid <= 10 {
+        let fscod = (b[4] >> 6) as usize;
+        let frmsizecod = (b[4] & 0x3f) as usize;
+        if fscod == 3 || frmsizecod > 37 {
+            return None;
+        }
+        h.sr_code = fscod;
+        h.sr_shift = u32::from(bsid.max(8) - 8);
+        h.sample_rate = SAMPLE_RATES[fscod] >> h.sr_shift;
+        h.frame_size = FRAME_SIZE_WORDS[frmsizecod][fscod] as usize * 2;
+        h.num_blocks = 6;
+        h.strmtyp = 2;
+        let mut br = Bits::new(&b[6..]);
+        h.acmod = br.get(3) as u8;
+        if h.acmod == 2 {
+            br.skip(2);
+        } else {
+            if h.acmod & 1 != 0 && h.acmod != 1 {
+                br.skip(2);
+            }
+            if h.acmod & 4 != 0 {
+                br.skip(2);
+            }
+        }
+        h.lfe_on = br.get1();
+    } else if bsid <= 16 {
+        h.eac3 = true;
+        h.strmtyp = b[2] >> 6;
+        if h.strmtyp == 3 {
+            return None;
+        }
+        h.substreamid = (b[2] >> 3) & 7;
+        h.frame_size = (((usize::from(b[2] & 7) << 8) | usize::from(b[3])) + 1) * 2;
+        let fscod = (b[4] >> 6) as usize;
+        let x = ((b[4] >> 4) & 3) as usize;
+        if fscod == 3 {
+            if x == 3 {
+                return None;
+            }
+            h.sr_code = x;
+            h.sr_shift = 1;
+            h.sample_rate = SAMPLE_RATES[x] / 2;
+            h.num_blocks = 6;
+        } else {
+            h.sr_code = fscod;
+            h.sample_rate = SAMPLE_RATES[fscod];
+            h.num_blocks = EAC3_BLOCKS[x];
+        }
+        h.acmod = (b[4] >> 1) & 7;
+        h.lfe_on = b[4] & 1 != 0;
+        if h.frame_size < 7 {
+            return None;
+        }
+    } else {
+        return None;
+    }
+    Some(h)
+}
+
+// ---------------------------------------------------------------------------
+// IMDCT (A/52 section 7.9.4) via an N/4-point complex FFT
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Default)]
+struct Cpx {
+    re: f32,
+    im: f32,
+}
+
+struct Imdct {
+    n: usize,
+    tcos: Vec<f32>,
+    tsin: Vec<f32>,
+    rev: Vec<usize>,
+    /// exp(+2*pi*i*k/M) for the M = n/4 point inverse FFT.
+    tw: Vec<Cpx>,
+    z: Vec<Cpx>,
+}
+
+impl Imdct {
+    fn new(n: usize) -> Self {
+        let n4 = n / 4;
+        let bits = n4.trailing_zeros();
+        let mut tcos = Vec::with_capacity(n4);
+        let mut tsin = Vec::with_capacity(n4);
+        for i in 0..n4 {
+            let a = 2.0 * std::f64::consts::PI * (i as f64 + 0.125) / n as f64;
+            tcos.push(-a.cos() as f32);
+            tsin.push(-a.sin() as f32);
+        }
+        let rev = (0..n4)
+            .map(|i: usize| i.reverse_bits() >> (usize::BITS - bits))
+            .collect();
+        let tw = (0..n4 / 2)
+            .map(|k| {
+                let a = 2.0 * std::f64::consts::PI * k as f64 / n4 as f64;
+                Cpx {
+                    re: a.cos() as f32,
+                    im: a.sin() as f32,
+                }
+            })
+            .collect();
+        Self {
+            n,
+            tcos,
+            tsin,
+            rev,
+            tw,
+            z: vec![Cpx::default(); n4],
+        }
+    }
+
+    fn fft(&mut self) {
+        let m = self.z.len();
+        let z = &mut self.z;
+        let mut len = 2;
+        while len <= m {
+            let half = len / 2;
+            let step = m / len;
+            for start in (0..m).step_by(len) {
+                for k in 0..half {
+                    let w = self.tw[k * step];
+                    let a = z[start + k];
+                    let b = z[start + k + half];
+                    let t = Cpx {
+                        re: b.re * w.re - b.im * w.im,
+                        im: b.re * w.im + b.im * w.re,
+                    };
+                    z[start + k] = Cpx {
+                        re: a.re + t.re,
+                        im: a.im + t.im,
+                    };
+                    z[start + k + half] = Cpx {
+                        re: a.re - t.re,
+                        im: a.im - t.im,
+                    };
+                }
+            }
+            len <<= 1;
+        }
+    }
+
+    /// Middle half (n/2 samples) of the n-point IMDCT of `input` (n/2
+    /// coefficients): `out[i] = -sum_k X[k] cos(2pi/n (i + n/4 + 1/2 + n/4)(k + 1/2))`.
+    fn half(&mut self, input: &[f32], out: &mut [f32]) {
+        let n2 = self.n / 2;
+        let n4 = self.n / 4;
+        let n8 = self.n / 8;
+        for k in 0..n4 {
+            let in1 = input[2 * k];
+            let in2 = input[n2 - 1 - 2 * k];
+            let (c, s) = (self.tcos[k], self.tsin[k]);
+            self.z[self.rev[k]] = Cpx {
+                re: in2 * c - in1 * s,
+                im: in2 * s + in1 * c,
+            };
+        }
+        self.fft();
+        for k in 0..n8 {
+            let (i0, i1) = (n8 - k - 1, n8 + k);
+            let a = self.z[i0];
+            let b = self.z[i1];
+            let r0 = a.im * self.tsin[i0] - a.re * self.tcos[i0];
+            let im1 = a.im * self.tcos[i0] + a.re * self.tsin[i0];
+            let r1 = b.im * self.tsin[i1] - b.re * self.tcos[i1];
+            let im0 = b.im * self.tcos[i1] + b.re * self.tsin[i1];
+            self.z[i0] = Cpx { re: r0, im: im0 };
+            self.z[i1] = Cpx { re: r1, im: im1 };
+        }
+        for (i, c) in self.z.iter().enumerate() {
+            out[2 * i] = c.re;
+            out[2 * i + 1] = c.im;
+        }
+    }
+}
+
+/// Rising half (256 taps) of the 512-point KBD window, alpha = 5 (A/52 7.9.4.1).
+fn kbd_window() -> [f32; 256] {
+    const N: usize = 256;
+    let alpha = 5.0 * std::f64::consts::PI / N as f64;
+    let alpha2 = alpha * alpha;
+    let mut cum = [0.0f64; N];
+    let mut sum = 0.0;
+    for (i, c) in cum.iter_mut().enumerate() {
+        let tmp = (i * (N - i)) as f64 * alpha2;
+        let mut bessel = 1.0;
+        for j in (1..=50).rev() {
+            bessel = bessel * tmp / f64::from(j * j) + 1.0;
+        }
+        sum += bessel;
+        *c = sum;
+    }
+    sum += 1.0;
+    let mut w = [0.0f32; N];
+    for i in 0..N {
+        w[i] = (cum[i] / sum).sqrt() as f32;
+    }
+    w
+}
+
+// ---------------------------------------------------------------------------
+// Dequantisation tables (A/52 7.3)
+// ---------------------------------------------------------------------------
+
+struct MantTables {
+    b1: [[i32; 3]; 32],
+    b2: [[i32; 3]; 128],
+    b3: [i32; 8],
+    b4: [[i32; 2]; 128],
+    b5: [i32; 16],
+}
+
+fn sym_dequant(code: i32, levels: i32) -> i32 {
+    ((code - (levels >> 1)) << 24) / levels
+}
+
+impl MantTables {
+    fn new() -> Self {
+        let mut t = Self {
+            b1: [[0; 3]; 32],
+            b2: [[0; 3]; 128],
+            b3: [0; 8],
+            b4: [[0; 2]; 128],
+            b5: [0; 16],
+        };
+        for i in 0..32i32 {
+            t.b1[i as usize] = [
+                sym_dequant(i / 9, 3),
+                sym_dequant((i % 9) / 3, 3),
+                sym_dequant(i % 3, 3),
+            ];
+        }
+        for i in 0..128i32 {
+            t.b2[i as usize] = [
+                sym_dequant(i / 25, 5),
+                sym_dequant((i % 25) / 5, 5),
+                sym_dequant(i % 5, 5),
+            ];
+            t.b4[i as usize] = [sym_dequant(i / 11, 11), sym_dequant(i % 11, 11)];
+        }
+        for i in 0..7 {
+            t.b3[i] = sym_dequant(i as i32, 7);
+        }
+        for i in 0..15 {
+            t.b5[i] = sym_dequant(i as i32, 15);
+        }
+        t
+    }
+}
+
+#[derive(Default)]
+struct MantGroups {
+    b1: usize,
+    b1m: [i32; 2],
+    b2: usize,
+    b2m: [i32; 2],
+    b4: usize,
+    b4m: i32,
+}
+
+// ---------------------------------------------------------------------------
+// Decoder state
+// ---------------------------------------------------------------------------
+
+/// Counts of coding tools seen (test builds only), to prove coverage.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy)]
+struct ToolStats {
+    blocks: usize,
+    coupling: usize,
+    short_blocks: usize,
+    rematrix: usize,
+    spx: usize,
+    aht: usize,
+    dba: usize,
+    dither: usize,
+}
+
+struct Core {
+    #[cfg(test)]
+    stats: ToolStats,
+    // Frame parameters.
+    eac3: bool,
+    strmtyp: u8,
+    num_blocks: usize,
+    acmod: u8,
+    fbw: usize,
+    channels: usize,
+    lfe_ch: usize,
+    sr_code: usize,
+    sr_shift: u32,
+    frame_words: usize,
+
+    // Syntax switches (E-AC-3 audfrm; fixed for AC-3).
+    snr_offset_strategy: u32,
+    block_switch_syntax: bool,
+    dither_flag_syntax: bool,
+    bit_allocation_syntax: bool,
+    fast_gain_syntax: bool,
+    dba_syntax: bool,
+    skip_syntax: bool,
+
+    cpl_strategy_exists: [bool; 6],
+    cpl_in_use: [bool; 6],
+    exp_strategy: [[u8; MAX_CH]; 6],
+    channel_uses_aht: [bool; MAX_CH],
+    spx_atten_code: [i8; MAX_CH],
+    first_cpl_leak: bool,
+    first_cpl_coords: [bool; MAX_CH],
+    first_spx_coords: [bool; MAX_CH],
+
+    block_switch: [bool; MAX_CH],
+    dither_flag: [bool; MAX_CH],
+    dynrng: [f32; 2],
+
+    // Spectral extension.
+    spx_in_use: bool,
+    channel_uses_spx: [bool; MAX_CH],
+    spx_dst_start: usize,
+    spx_src_start: usize,
+    spx_dst_end: usize,
+    num_spx_bands: usize,
+    spx_band_sizes: [usize; 22],
+    spx_band_struct: [u8; 17],
+    spx_noise_blend: [[f32; 22]; MAX_CH],
+    spx_signal_blend: [[f32; 22]; MAX_CH],
+
+    // Coupling.
+    channel_in_cpl: [bool; MAX_CH],
+    phase_flags_in_use: bool,
+    phase_flags: [bool; 22],
+    num_cpl_bands: usize,
+    cpl_band_sizes: [usize; 22],
+    cpl_band_struct: [u8; 18],
+    cpl_coords: [[f32; 22]; MAX_CH],
+
+    // Rematrixing.
+    num_rematrixing_bands: usize,
+    rematrixing_flags: [bool; 4],
+
+    // Exponents and bit allocation.
+    start_freq: [usize; MAX_CH],
+    end_freq: [usize; MAX_CH],
+    num_exp_groups: [usize; MAX_CH],
+    dexps: [[u8; 256]; MAX_CH],
+    sdecay: i32,
+    fdecay: i32,
+    sgain: i32,
+    dbknee: i32,
+    floor: i32,
+    cpl_fleak: i32,
+    cpl_sleak: i32,
+    snr_offset: [i32; MAX_CH],
+    fast_gain: [i32; MAX_CH],
+    dba_mode: [u8; MAX_CH],
+    dba_nsegs: [usize; MAX_CH],
+    dba_offsets: [[u8; 8]; MAX_CH],
+    dba_lengths: [[u8; 8]; MAX_CH],
+    dba_values: [[u8; 8]; MAX_CH],
+    psd: [[i32; 256]; MAX_CH],
+    band_psd: [[i32; N_BANDS]; MAX_CH],
+    mask: [[i32; N_BANDS]; MAX_CH],
+    bap: [[u8; 256]; MAX_CH],
+
+    /// AHT mantissas for all six blocks, decoded in block 0.
+    pre_mantissa: [[[i32; 6]; 256]; MAX_CH],
+    /// Transform coefficients of the current block (scaled floats).
+    coeffs: [[f32; 256]; MAX_CH],
+
+    rng: u32,
+    bin_to_band: [u8; 256],
+    mant: MantTables,
+}
+
+impl Core {
+    fn new() -> Box<Self> {
+        let mut bin_to_band = [0u8; 256];
+        for band in 0..N_BANDS {
+            for b in &mut bin_to_band[BAND_START[band] as usize..BAND_START[band + 1] as usize] {
+                *b = band as u8;
+            }
+        }
+        for b in &mut bin_to_band[253..] {
+            *b = (N_BANDS - 1) as u8;
+        }
+        Box::new(Self {
+            #[cfg(test)]
+            stats: ToolStats::default(),
+            eac3: false,
+            strmtyp: 0,
+            num_blocks: 6,
+            acmod: 2,
+            fbw: 2,
+            channels: 2,
+            lfe_ch: 3,
+            sr_code: 0,
+            sr_shift: 0,
+            frame_words: 0,
+            snr_offset_strategy: 2,
+            block_switch_syntax: true,
+            dither_flag_syntax: true,
+            bit_allocation_syntax: true,
+            fast_gain_syntax: false,
+            dba_syntax: true,
+            skip_syntax: true,
+            cpl_strategy_exists: [false; 6],
+            cpl_in_use: [false; 6],
+            exp_strategy: [[0; MAX_CH]; 6],
+            channel_uses_aht: [false; MAX_CH],
+            spx_atten_code: [-1; MAX_CH],
+            first_cpl_leak: false,
+            first_cpl_coords: [true; MAX_CH],
+            first_spx_coords: [true; MAX_CH],
+            block_switch: [false; MAX_CH],
+            dither_flag: [false; MAX_CH],
+            dynrng: [1.0; 2],
+            spx_in_use: false,
+            channel_uses_spx: [false; MAX_CH],
+            spx_dst_start: 0,
+            spx_src_start: 0,
+            spx_dst_end: 0,
+            num_spx_bands: 0,
+            spx_band_sizes: [0; 22],
+            spx_band_struct: DEFAULT_SPX_BAND_STRUCT,
+            spx_noise_blend: [[0.0; 22]; MAX_CH],
+            spx_signal_blend: [[0.0; 22]; MAX_CH],
+            channel_in_cpl: [false; MAX_CH],
+            phase_flags_in_use: false,
+            phase_flags: [false; 22],
+            num_cpl_bands: 0,
+            cpl_band_sizes: [0; 22],
+            cpl_band_struct: DEFAULT_CPL_BAND_STRUCT,
+            cpl_coords: [[0.0; 22]; MAX_CH],
+            num_rematrixing_bands: 0,
+            rematrixing_flags: [false; 4],
+            start_freq: [0; MAX_CH],
+            end_freq: [0; MAX_CH],
+            num_exp_groups: [0; MAX_CH],
+            dexps: [[0; 256]; MAX_CH],
+            sdecay: SLOW_DECAY[2],
+            fdecay: FAST_DECAY[1],
+            sgain: SLOW_GAIN[1],
+            dbknee: DB_PER_BIT[2],
+            floor: FLOOR[7],
+            cpl_fleak: 0,
+            cpl_sleak: 0,
+            snr_offset: [0; MAX_CH],
+            fast_gain: [0; MAX_CH],
+            dba_mode: [DBA_NONE; MAX_CH],
+            dba_nsegs: [0; MAX_CH],
+            dba_offsets: [[0; 8]; MAX_CH],
+            dba_lengths: [[0; 8]; MAX_CH],
+            dba_values: [[0; 8]; MAX_CH],
+            psd: [[0; 256]; MAX_CH],
+            band_psd: [[0; N_BANDS]; MAX_CH],
+            mask: [[0; N_BANDS]; MAX_CH],
+            bap: [[0; 256]; MAX_CH],
+            pre_mantissa: [[[0; 6]; 256]; MAX_CH],
+            coeffs: [[0.0; 256]; MAX_CH],
+            rng: 0x1234_5678,
+            bin_to_band,
+            mant: MantTables::new(),
+        })
+    }
+
+    fn next_rand(&mut self) -> u32 {
+        // xorshift32
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng = x;
+        x
+    }
+
+    // ---- bsi ----------------------------------------------------------------
+
+    /// Parse syncinfo + bsi (and, for E-AC-3, audfrm) and set up the frame.
+    fn parse_header(&mut self, br: &mut Bits, h: &FrameHeader) -> Res<()> {
+        br.skip(16); // syncword
+        self.eac3 = h.eac3;
+        self.strmtyp = h.strmtyp;
+        self.num_blocks = h.num_blocks;
+        self.acmod = h.acmod;
+        self.sr_code = h.sr_code;
+        self.sr_shift = h.sr_shift;
+        self.frame_words = h.frame_size / 2;
+        let nprog = if h.acmod == 0 { 2 } else { 1 };
+        if !h.eac3 {
+            br.skip(16 + 2 + 6 + 5 + 3); // crc1 fscod frmsizecod bsid bsmod
+            let acmod = br.get(3) as u8;
+            if acmod == 2 {
+                br.skip(2); // dsurmod
+            } else {
+                if acmod & 1 != 0 && acmod != 1 {
+                    br.skip(2); // cmixlev
+                }
+                if acmod & 4 != 0 {
+                    br.skip(2); // surmixlev
+                }
+            }
+            let lfe_on = br.get1();
+            self.set_channels(acmod, lfe_on);
+            for _ in 0..nprog {
+                br.skip(5); // dialnorm
+                if br.get1() {
+                    br.skip(8); // compr
+                }
+                if br.get1() {
+                    br.skip(8); // langcod
+                }
+                if br.get1() {
+                    br.skip(7); // mixlevel + roomtyp
+                }
+            }
+            br.skip(2); // copyrightb, origbs
+            if h.bsid == 6 {
+                if br.get1() {
+                    br.skip(14); // xbsi1
+                }
+                if br.get1() {
+                    br.skip(14); // xbsi2
+                }
+            } else {
+                if br.get1() {
+                    br.skip(14); // timecod1
+                }
+                if br.get1() {
+                    br.skip(14); // timecod2
+                }
+            }
+            if br.get1() {
+                let addbsil = br.get(6) as usize;
+                br.skip((addbsil + 1) * 8);
+            }
+            self.snr_offset_strategy = 2;
+            self.block_switch_syntax = true;
+            self.dither_flag_syntax = true;
+            self.bit_allocation_syntax = true;
+            self.fast_gain_syntax = false;
+            self.first_cpl_leak = false;
+            self.dba_syntax = true;
+            self.skip_syntax = true;
+            self.channel_uses_aht = [false; MAX_CH];
+            return if br.overread {
+                Err(DecodeError::Invalid("truncated bsi"))
+            } else {
+                Ok(())
+            };
+        }
+
+        // E-AC-3 bsi.
+        br.skip(2 + 3 + 11 + 2 + 2); // strmtyp substreamid frmsiz fscod (fscod2|numblkscod)
+        let acmod = br.get(3) as u8;
+        let lfe_on = br.get1();
+        self.set_channels(acmod, lfe_on);
+        br.skip(5); // bsid
+        for _ in 0..nprog {
+            br.skip(5); // dialnorm
+            if br.get1() {
+                br.skip(8); // compr
+            }
+        }
+        if h.strmtyp == 1 && br.get1() {
+            br.skip(16); // chanmap
+        }
+        if br.get1() {
+            // mixmdate
+            if acmod > 2 {
+                br.skip(2); // dmixmod
+                if acmod & 1 != 0 {
+                    br.skip(6); // ltrtcmixlev lorocmixlev
+                }
+                if acmod & 4 != 0 {
+                    br.skip(6); // ltrtsurmixlev lorosurmixlev
+                }
+            }
+            if lfe_on && br.get1() {
+                br.skip(5); // lfemixlevcod
+            }
+            if h.strmtyp == 0 {
+                for _ in 0..nprog {
+                    if br.get1() {
+                        br.skip(6); // pgmscl
+                    }
+                }
+                if br.get1() {
+                    br.skip(6); // extpgmscl
+                }
+                match br.get(2) {
+                    1 => br.skip(5),
+                    2 => br.skip(12),
+                    3 => {
+                        let mixdeflen = br.get(5) as usize;
+                        br.skip((mixdeflen + 2) * 8);
+                    }
+                    _ => {}
+                }
+                if acmod < 2 {
+                    for _ in 0..nprog {
+                        if br.get1() {
+                            br.skip(14); // panmean + paninfo
+                        }
+                    }
+                }
+                if br.get1() {
+                    // frmmixcfginfoe
+                    for _ in 0..h.num_blocks {
+                        if h.num_blocks == 1 || br.get1() {
+                            br.skip(5);
+                        }
+                    }
+                }
+            }
+        }
+        if br.get1() {
+            // infomdate
+            br.skip(3 + 2); // bsmod copyrightb origbs
+            if acmod == 2 {
+                br.skip(4); // dsurmod dheadphonmod
+            }
+            if acmod >= 6 {
+                br.skip(2); // dsurexmod
+            }
+            for _ in 0..nprog {
+                if br.get1() {
+                    br.skip(8); // mixlevel roomtyp adconvtyp
+                }
+            }
+            if h.sr_shift == 0 {
+                br.skip(1); // sourcefscod
+            }
+        }
+        if h.strmtyp == 0 && h.num_blocks != 6 {
+            br.skip(1); // convsync
+        }
+        if h.strmtyp == 2 && (h.num_blocks == 6 || br.get1()) {
+            br.skip(6); // frmsizecod
+        }
+        if br.get1() {
+            let addbsil = br.get(6) as usize;
+            br.skip((addbsil + 1) * 8);
+        }
+        self.parse_audfrm(br)?;
+        if br.overread {
+            return Err(DecodeError::Invalid("truncated bsi"));
+        }
+        Ok(())
+    }
+
+    fn set_channels(&mut self, acmod: u8, lfe_on: bool) {
+        self.acmod = acmod;
+        self.fbw = ACMOD_CHANNELS[acmod as usize];
+        self.channels = self.fbw + usize::from(lfe_on);
+        self.lfe_ch = self.fbw + 1;
+        if lfe_on {
+            let l = self.lfe_ch;
+            self.start_freq[l] = 0;
+            self.end_freq[l] = 7;
+            self.num_exp_groups[l] = 2;
+            self.channel_in_cpl[l] = false;
+            self.block_switch[l] = false;
+            self.dither_flag[l] = false;
+        }
+    }
+
+    /// E-AC-3 audio frame element (TS 102 366 E.1.2.3).
+    fn parse_audfrm(&mut self, br: &mut Bits) -> Res<()> {
+        let nblocks = self.num_blocks;
+        let (ac3_expstr, parse_aht) = if nblocks == 6 {
+            (br.get1(), br.get1())
+        } else {
+            (true, false)
+        };
+        self.snr_offset_strategy = br.get(2);
+        let transient = br.get1();
+        self.block_switch_syntax = br.get1();
+        if !self.block_switch_syntax {
+            self.block_switch = [false; MAX_CH];
+        }
+        self.dither_flag_syntax = br.get1();
+        if !self.dither_flag_syntax {
+            for ch in 1..=self.fbw {
+                self.dither_flag[ch] = true;
+            }
+        }
+        self.dither_flag[CPL] = false;
+        self.dither_flag[self.lfe_ch] = false;
+        self.bit_allocation_syntax = br.get1();
+        if !self.bit_allocation_syntax {
+            self.sdecay = SLOW_DECAY[2] >> self.sr_shift;
+            self.fdecay = FAST_DECAY[1] >> self.sr_shift;
+            self.sgain = SLOW_GAIN[1];
+            self.dbknee = DB_PER_BIT[2];
+            self.floor = FLOOR[7];
+        }
+        self.fast_gain_syntax = br.get1();
+        self.dba_syntax = br.get1();
+        self.skip_syntax = br.get1();
+        let spx_atten = br.get1();
+
+        let mut num_cpl_blocks = 0;
+        if self.acmod > 1 {
+            for blk in 0..nblocks {
+                self.cpl_strategy_exists[blk] = blk == 0 || br.get1();
+                self.cpl_in_use[blk] = if self.cpl_strategy_exists[blk] {
+                    br.get1()
+                } else {
+                    self.cpl_in_use[blk - 1]
+                };
+                num_cpl_blocks += usize::from(self.cpl_in_use[blk]);
+            }
+        } else {
+            self.cpl_in_use = [false; 6];
+            self.cpl_strategy_exists = [false; 6];
+        }
+
+        if ac3_expstr {
+            for blk in 0..nblocks {
+                for ch in usize::from(!self.cpl_in_use[blk])..=self.fbw {
+                    self.exp_strategy[blk][ch] = br.get(2) as u8;
+                }
+            }
+        } else {
+            let first = usize::from(!(self.acmod > 1 && num_cpl_blocks > 0));
+            for ch in first..=self.fbw {
+                let idx = br.get(5) as usize;
+                for blk in 0..6 {
+                    self.exp_strategy[blk][ch] = FRM_EXPSTR[idx][blk];
+                }
+            }
+        }
+        if self.channels > self.fbw {
+            for blk in 0..nblocks {
+                self.exp_strategy[blk][self.lfe_ch] = br.get(1) as u8;
+            }
+        }
+        if self.strmtyp == 0 && (nblocks == 6 || br.get1()) {
+            br.skip(5 * self.fbw); // convexpstr
+        }
+
+        if parse_aht {
+            self.channel_uses_aht[CPL] = false;
+            for ch in usize::from(num_cpl_blocks != 6)..=self.channels {
+                let mut use_aht = true;
+                for blk in 1..6 {
+                    if self.exp_strategy[blk][ch] != EXP_REUSE
+                        || (ch == CPL && self.cpl_strategy_exists[blk])
+                    {
+                        use_aht = false;
+                        break;
+                    }
+                }
+                self.channel_uses_aht[ch] = use_aht && br.get1();
+            }
+        } else {
+            self.channel_uses_aht = [false; MAX_CH];
+        }
+
+        if self.snr_offset_strategy == 0 {
+            let csnr = (br.get(6) as i32 - 15) << 4;
+            let snr = (csnr + br.get(4) as i32) << 2;
+            for ch in 0..=self.channels {
+                self.snr_offset[ch] = snr;
+            }
+        }
+        if transient {
+            for _ in 1..=self.fbw {
+                if br.get1() {
+                    br.skip(10 + 8); // transprocloc transproclen
+                }
+            }
+        }
+        for ch in 1..=self.fbw {
+            self.spx_atten_code[ch] = if spx_atten && br.get1() {
+                br.get(5) as i8
+            } else {
+                -1
+            };
+        }
+        if nblocks > 1 && br.get1() {
+            // blkstrtinfo: (nblks - 1) * (4 + ceil(log2(frame words)))
+            let words = self.frame_words.saturating_sub(2).max(1);
+            let log2 = (usize::BITS - 1 - words.leading_zeros()) as usize;
+            br.skip((nblocks - 1) * (4 + log2));
+        }
+        for ch in 1..=self.fbw {
+            self.first_spx_coords[ch] = true;
+            self.first_cpl_coords[ch] = true;
+        }
+        self.first_cpl_leak = true;
+        Ok(())
+    }
+
+    // ---- band structures, spectral extension, coupling ---------------------
+
+    /// Returns (number of bands, band sizes) after reading or defaulting the
+    /// banding structure for subbands `start..end`.
+    #[allow(clippy::too_many_arguments)]
+    fn band_structure(
+        br: &mut Bits,
+        blk: usize,
+        eac3: bool,
+        start: usize,
+        end: usize,
+        default: &[u8],
+        band_struct: &mut [u8],
+        sizes: &mut [usize; 22],
+    ) -> usize {
+        if blk == 0 {
+            band_struct.copy_from_slice(default);
+        }
+        let n_sub = end - start;
+        if !eac3 || br.get1() {
+            for sb in 1..n_sub {
+                band_struct[start + sb] = br.get(1) as u8;
+            }
+        }
+        let mut n_bands = n_sub;
+        let mut bnd = 0;
+        sizes[0] = 12;
+        for sb in 1..n_sub {
+            if band_struct[start + sb] != 0 {
+                n_bands -= 1;
+                sizes[bnd] += 12;
+            } else {
+                bnd += 1;
+                sizes[bnd] = 12;
+            }
+        }
+        n_bands
+    }
+
+    fn spx_strategy(&mut self, br: &mut Bits, blk: usize) -> Res<()> {
+        if self.acmod == 1 {
+            self.channel_uses_spx[1] = true;
+        } else {
+            for ch in 1..=self.fbw {
+                self.channel_uses_spx[ch] = br.get1();
+            }
+        }
+        let dst_code = br.get(2) as usize;
+        let mut start_sb = br.get(3) as usize + 2;
+        if start_sb > 7 {
+            start_sb += start_sb - 7;
+        }
+        let mut end_sb = br.get(3) as usize + 5;
+        if end_sb > 7 {
+            end_sb += end_sb - 7;
+        }
+        let dst_start = dst_code * 12 + 25;
+        let src_start = start_sb * 12 + 25;
+        let dst_end = end_sb * 12 + 25;
+        if start_sb >= end_sb || dst_start >= src_start {
+            return Err(DecodeError::Invalid("bad spectral extension range"));
+        }
+        self.spx_dst_start = dst_start;
+        self.spx_src_start = src_start;
+        self.spx_dst_end = dst_end;
+        self.num_spx_bands = Self::band_structure(
+            br,
+            blk,
+            self.eac3,
+            start_sb,
+            end_sb,
+            &DEFAULT_SPX_BAND_STRUCT,
+            &mut self.spx_band_struct,
+            &mut self.spx_band_sizes,
+        );
+        Ok(())
+    }
+
+    fn spx_coordinates(&mut self, br: &mut Bits) {
+        for ch in 1..=self.fbw {
+            if !self.channel_uses_spx[ch] {
+                self.first_spx_coords[ch] = true;
+                continue;
+            }
+            if self.first_spx_coords[ch] || br.get1() {
+                self.first_spx_coords[ch] = false;
+                let blend = br.get(5) as f32 / 32.0;
+                let master = br.get(2) * 3;
+                let mut bin = self.spx_src_start;
+                for bnd in 0..self.num_spx_bands {
+                    let size = self.spx_band_sizes[bnd];
+                    let nratio = ((bin + (size >> 1)) as f32 / self.spx_dst_end as f32 - blend)
+                        .clamp(0.0, 1.0);
+                    let nblend = (3.0 * nratio).sqrt();
+                    let sblend = (1.0 - nratio).sqrt();
+                    bin += size;
+                    let e = br.get(4);
+                    let mut m = br.get(2);
+                    if e == 15 {
+                        m <<= 1;
+                    } else {
+                        m += 4;
+                    }
+                    let shift = 25u32.saturating_sub(e + master);
+                    let coord = (m << shift) as f32 / MANT_ONE;
+                    self.spx_noise_blend[ch][bnd] = nblend * coord;
+                    self.spx_signal_blend[ch][bnd] = sblend * coord;
+                }
+            }
+        }
+    }
+
+    fn coupling_strategy(&mut self, br: &mut Bits, blk: usize) -> Res<()> {
+        if !self.eac3 {
+            self.cpl_in_use[blk] = br.get1();
+        }
+        if !self.cpl_in_use[blk] {
+            for ch in 1..=self.fbw {
+                self.channel_in_cpl[ch] = false;
+                self.first_cpl_coords[ch] = true;
+            }
+            self.first_cpl_leak = self.eac3;
+            self.phase_flags_in_use = false;
+            return Ok(());
+        }
+        if self.acmod < 2 {
+            return Err(DecodeError::Invalid(
+                "coupling in a mono or dual-mono stream",
+            ));
+        }
+        if self.eac3 && br.get1() {
+            return Err(DecodeError::Unsupported("enhanced coupling"));
+        }
+        if self.eac3 && self.acmod == 2 {
+            self.channel_in_cpl[1] = true;
+            self.channel_in_cpl[2] = true;
+        } else {
+            for ch in 1..=self.fbw {
+                self.channel_in_cpl[ch] = br.get1();
+            }
+        }
+        if self.acmod == 2 {
+            self.phase_flags_in_use = br.get1();
+        }
+        let start_sb = br.get(4) as usize;
+        let end_sb = if self.spx_in_use {
+            self.spx_src_start.saturating_sub(37) / 12
+        } else {
+            br.get(4) as usize + 3
+        };
+        if start_sb >= end_sb {
+            return Err(DecodeError::Invalid("coupling start >= end"));
+        }
+        self.start_freq[CPL] = start_sb * 12 + 37;
+        self.end_freq[CPL] = end_sb * 12 + 37;
+        self.num_cpl_bands = Self::band_structure(
+            br,
+            blk,
+            self.eac3,
+            start_sb,
+            end_sb,
+            &DEFAULT_CPL_BAND_STRUCT,
+            &mut self.cpl_band_struct,
+            &mut self.cpl_band_sizes,
+        );
+        Ok(())
+    }
+
+    fn coupling_coordinates(&mut self, br: &mut Bits, blk: usize) -> Res<()> {
+        let mut exist = false;
+        for ch in 1..=self.fbw {
+            if !self.channel_in_cpl[ch] {
+                self.first_cpl_coords[ch] = true;
+                continue;
+            }
+            if (self.eac3 && self.first_cpl_coords[ch]) || br.get1() {
+                self.first_cpl_coords[ch] = false;
+                exist = true;
+                let master = 3 * br.get(2);
+                for bnd in 0..self.num_cpl_bands {
+                    let e = br.get(4);
+                    let m = br.get(4) as i32;
+                    let c = if e == 15 { m << 22 } else { (m + 16) << 21 };
+                    let c = c.checked_shr(e + master).unwrap_or(0);
+                    self.cpl_coords[ch][bnd] = c as f32 / MANT_ONE;
+                }
+            } else if blk == 0 {
+                return Err(DecodeError::Invalid(
+                    "coupling coordinates missing in block 0",
+                ));
+            }
+        }
+        if self.acmod == 2 && exist {
+            for bnd in 0..self.num_cpl_bands {
+                self.phase_flags[bnd] = self.phase_flags_in_use && br.get1();
+            }
+        }
+        Ok(())
+    }
+
+    // ---- exponents and bit allocation --------------------------------------
+
+    fn decode_exponents(
+        br: &mut Bits,
+        strategy: u8,
+        ngrps: usize,
+        absexp: u32,
+        dexps: &mut [u8],
+        start: usize,
+    ) -> Res<()> {
+        let group_size = match strategy {
+            1 => 1,
+            2 => 2,
+            _ => 4,
+        };
+        let mut prev = absexp as i32;
+        let mut j = start;
+        for _ in 0..ngrps {
+            let acc = br.get(7) as i32;
+            if acc >= 125 {
+                return Err(DecodeError::Invalid("exponent group out of range"));
+            }
+            for d in [acc / 25, (acc % 25) / 5, acc % 5] {
+                prev += d - 2;
+                if !(0..=24).contains(&prev) {
+                    return Err(DecodeError::Invalid("exponent out of range"));
+                }
+                if j + group_size > dexps.len() {
+                    return Err(DecodeError::Invalid("too many exponents"));
+                }
+                dexps[j..j + group_size].fill(prev as u8);
+                j += group_size;
+            }
+        }
+        Ok(())
+    }
+
+    fn calc_psd(&mut self, ch: usize) {
+        let (start, end) = (self.start_freq[ch], self.end_freq[ch]);
+        if start >= end {
+            return;
+        }
+        for bin in start..end {
+            self.psd[ch][bin] = 3072 - (i32::from(self.dexps[ch][bin]) << 7);
+        }
+        let psd = &self.psd[ch];
+        let mut bin = start;
+        let mut band = self.bin_to_band[start] as usize;
+        loop {
+            let mut v = psd[bin];
+            bin += 1;
+            let band_end = (BAND_START[band + 1] as usize).min(end);
+            while bin < band_end {
+                let p = psd[bin];
+                let max = v.max(p);
+                let adr = (max - ((v + p + 1) >> 1)).clamp(0, 255) as usize;
+                v = max + i32::from(LOG_ADD[adr]);
+                bin += 1;
+            }
+            self.band_psd[ch][band] = v;
+            band += 1;
+            if band >= N_BANDS || end <= BAND_START[band] as usize {
+                break;
+            }
+        }
+    }
+
+    fn calc_mask(&mut self, ch: usize) -> Res<()> {
+        let (start, end) = (self.start_freq[ch], self.end_freq[ch]);
+        if end == 0 || start >= end {
+            return Ok(());
+        }
+        let is_lfe = ch == self.lfe_ch;
+        let fast_gain = self.fast_gain[ch];
+        let bpsd = &self.band_psd[ch];
+        let band_start = self.bin_to_band[start] as usize;
+        let band_end = self.bin_to_band[end - 1] as usize + 1;
+        let mut excite = [0i32; N_BANDS];
+        let (mut fastleak, mut slowleak);
+        let begin;
+
+        fn lowcomp1(a: i32, b0: i32, b1: i32, c: i32) -> i32 {
+            if b0 + 256 == b1 {
+                c
+            } else if b0 > b1 {
+                (a - 64).max(0)
+            } else {
+                a
+            }
+        }
+        fn lowcomp(a: i32, b0: i32, b1: i32, band: usize) -> i32 {
+            if band < 7 {
+                lowcomp1(a, b0, b1, 384)
+            } else if band < 20 {
+                lowcomp1(a, b0, b1, 320)
+            } else {
+                (a - 128).max(0)
+            }
+        }
+
+        if band_start == 0 {
+            let mut lc = lowcomp1(0, bpsd[0], bpsd[1], 384);
+            excite[0] = bpsd[0] - fast_gain - lc;
+            lc = lowcomp1(lc, bpsd[1], bpsd[2], 384);
+            excite[1] = bpsd[1] - fast_gain - lc;
+            let mut b = 7;
+            fastleak = 0;
+            slowleak = 0;
+            for band in 2..7 {
+                if !(is_lfe && band == 6) {
+                    lc = lowcomp1(lc, bpsd[band], bpsd[band + 1], 384);
+                }
+                fastleak = bpsd[band] - fast_gain;
+                slowleak = bpsd[band] - self.sgain;
+                excite[band] = fastleak - lc;
+                if !(is_lfe && band == 6) && bpsd[band] <= bpsd[band + 1] {
+                    b = band + 1;
+                    break;
+                }
+            }
+            for band in b..band_end.min(22) {
+                if !(is_lfe && band == 6) {
+                    lc = lowcomp(lc, bpsd[band], bpsd[band + 1], band);
+                }
+                fastleak = (fastleak - self.fdecay).max(bpsd[band] - fast_gain);
+                slowleak = (slowleak - self.sdecay).max(bpsd[band] - self.sgain);
+                excite[band] = (fastleak - lc).max(slowleak);
+            }
+            begin = 22;
+        } else {
+            begin = band_start;
+            fastleak = (self.cpl_fleak << 8) + 768;
+            slowleak = (self.cpl_sleak << 8) + 768;
+        }
+        for band in begin..band_end {
+            fastleak = (fastleak - self.fdecay).max(bpsd[band] - fast_gain);
+            slowleak = (slowleak - self.sdecay).max(bpsd[band] - self.sgain);
+            excite[band] = fastleak.max(slowleak);
+        }
+        let hth_row = |band: usize| (band >> self.sr_shift).min(N_BANDS - 1);
+        for band in band_start..band_end {
+            let tmp = self.dbknee - bpsd[band];
+            if tmp > 0 {
+                excite[band] += tmp >> 2;
+            }
+            self.mask[ch][band] =
+                i32::from(HEARING_THRESHOLD[hth_row(band)][self.sr_code]).max(excite[band]);
+        }
+        let mode = self.dba_mode[ch];
+        if mode == DBA_REUSE || mode == DBA_NEW {
+            let mut band = band_start;
+            for seg in 0..self.dba_nsegs[ch].min(8) {
+                band += self.dba_offsets[ch][seg] as usize;
+                let len = self.dba_lengths[ch][seg] as usize;
+                if band >= N_BANDS || len > N_BANDS - band {
+                    return Err(DecodeError::Invalid("delta bit allocation out of range"));
+                }
+                let v = i32::from(self.dba_values[ch][seg]);
+                let delta = if v >= 4 { (v - 3) * 128 } else { (v - 4) * 128 };
+                for m in &mut self.mask[ch][band..band + len] {
+                    *m += delta;
+                }
+                band += len;
+            }
+        }
+        Ok(())
+    }
+
+    fn calc_bap(&mut self, ch: usize) {
+        let (start, end) = (self.start_freq[ch], self.end_freq[ch]);
+        let snr = self.snr_offset[ch];
+        if snr == -960 {
+            self.bap[ch] = [0; 256];
+            return;
+        }
+        if start >= end {
+            return;
+        }
+        let tab = if self.channel_uses_aht[ch] {
+            &HEBAP_TAB
+        } else {
+            &BAP_TAB
+        };
+        let floor = self.floor;
+        let mut bin = start;
+        let mut band = self.bin_to_band[start] as usize;
+        loop {
+            let m = ((self.mask[ch][band] - snr - floor).max(0) & 0x1FE0) + floor;
+            band += 1;
+            let band_end = (BAND_START[band] as usize).min(end);
+            while bin < band_end {
+                let addr = ((self.psd[ch][bin] - m) >> 5).clamp(0, 63) as usize;
+                self.bap[ch][bin] = tab[addr];
+                bin += 1;
+            }
+            if end <= band_end || band >= N_BANDS {
+                break;
+            }
+        }
+    }
+
+    // ---- mantissas ---------------------------------------------------------
+
+    fn decode_coeffs_ch(&mut self, br: &mut Bits, ch: usize, g: &mut MantGroups) {
+        let dither = ch == CPL || self.dither_flag[ch];
+        for bin in self.start_freq[ch]..self.end_freq[ch] {
+            let bap = self.bap[ch][bin];
+            let mant: i32 = match bap {
+                0 => {
+                    if dither {
+                        ((((self.next_rand() >> 8) * 181) >> 8) as i32) - 5_931_008
+                    } else {
+                        0
+                    }
+                }
+                1 => {
+                    if g.b1 > 0 {
+                        g.b1 -= 1;
+                        g.b1m[g.b1]
+                    } else {
+                        let t = self.mant.b1[br.get(5) as usize];
+                        g.b1m = [t[2], t[1]];
+                        g.b1 = 2;
+                        t[0]
+                    }
+                }
+                2 => {
+                    if g.b2 > 0 {
+                        g.b2 -= 1;
+                        g.b2m[g.b2]
+                    } else {
+                        let t = self.mant.b2[br.get(7) as usize];
+                        g.b2m = [t[2], t[1]];
+                        g.b2 = 2;
+                        t[0]
+                    }
+                }
+                3 => self.mant.b3[br.get(3) as usize],
+                4 => {
+                    if g.b4 > 0 {
+                        g.b4 = 0;
+                        g.b4m
+                    } else {
+                        let t = self.mant.b4[br.get(7) as usize];
+                        g.b4m = t[1];
+                        g.b4 = 1;
+                        t[0]
+                    }
+                }
+                5 => self.mant.b5[br.get(4) as usize],
+                _ => {
+                    let q = QUANT_BITS[bap.min(15) as usize];
+                    br.sget(q) << (24 - q)
+                }
+            };
+            self.coeffs[ch][bin] = mant as f32 * exp_scale(self.dexps[ch][bin]);
+        }
+    }
+
+    /// AHT mantissas of one channel for all six blocks (TS 102 366 E.3.4).
+    fn decode_aht_ch(&mut self, br: &mut Bits, ch: usize) {
+        let (start, end) = (self.start_freq[ch], self.end_freq[ch]);
+        let gaq_mode = br.get(2);
+        let end_bap = if gaq_mode < 2 { 12 } else { 17 };
+        let mut gaq_gain = [0i32; 256];
+        let mut gs = 0;
+        if gaq_mode == 1 || gaq_mode == 2 {
+            for bin in start..end {
+                let b = self.bap[ch][bin];
+                if b > 7 && b < end_bap {
+                    gaq_gain[gs] = (br.get(1) << (gaq_mode - 1)) as i32;
+                    gs += 1;
+                }
+            }
+        } else if gaq_mode == 3 {
+            let mut gc = 2;
+            for bin in start..end {
+                let b = self.bap[ch][bin];
+                if b > 7 && b < 17 {
+                    if gc == 2 {
+                        let code = (br.get(5) as i32).min(26);
+                        for v in [code / 9, (code % 9) / 3, code % 3] {
+                            if gs < 256 {
+                                gaq_gain[gs] = v;
+                                gs += 1;
+                            }
+                        }
+                        gc = 0;
+                    } else {
+                        gc += 1;
+                    }
+                }
+            }
+        }
+        gs = 0;
+        for bin in start..end {
+            let hebap = self.bap[ch][bin] as usize;
+            let bits = u32::from(BITS_VS_HEBAP[hebap.min(19)]);
+            let mut pm = [0i32; 6];
+            if hebap == 0 {
+                for v in &mut pm {
+                    *v = (self.next_rand() & 0x7F_FFFF) as i32 - 0x40_0000;
+                }
+            } else if hebap < 8 {
+                let idx = br.get(bits) as usize;
+                let row = match hebap {
+                    1 => VQ_HEBAP1.get(idx),
+                    2 => VQ_HEBAP2.get(idx),
+                    3 => VQ_HEBAP3.get(idx),
+                    4 => VQ_HEBAP4.get(idx),
+                    5 => VQ_HEBAP5.get(idx),
+                    6 => VQ_HEBAP6.get(idx),
+                    _ => VQ_HEBAP7.get(idx),
+                };
+                if let Some(row) = row {
+                    for (v, &r) in pm.iter_mut().zip(row) {
+                        *v = i32::from(r) << 8;
+                    }
+                }
+            } else {
+                let log_gain = if gaq_mode != 0 && hebap < end_bap as usize {
+                    let g = gaq_gain.get(gs).copied().unwrap_or(0);
+                    gs += 1;
+                    g
+                } else {
+                    0
+                };
+                let gbits = bits - log_gain as u32;
+                let h = (hebap - 8).min(8);
+                for v in &mut pm {
+                    let mut mant = br.sget(gbits);
+                    if log_gain != 0 && mant == -(1 << (gbits - 1)) {
+                        let mbits = bits - (2 - log_gain as u32);
+                        mant = br.sget(mbits);
+                        mant = ((mant as u32) << (23 - (mbits - 1))) as i32;
+                        let lg = (log_gain - 1) as usize;
+                        let b = if mant >= 0 {
+                            1 << (23 - log_gain)
+                        } else {
+                            GAQ_REMAP_2_4_B[h][lg] << 8
+                        };
+                        mant += ((i64::from(GAQ_REMAP_2_4_A[h][lg]) * i64::from(mant)) >> 15)
+                            as i32
+                            + b;
+                    } else {
+                        mant = mant.wrapping_mul(1 << (24 - bits));
+                        if log_gain == 0 {
+                            mant += ((i64::from(GAQ_REMAP_1[h.min(11)]) * i64::from(mant)) >> 15)
+                                as i32;
+                        }
+                    }
+                    *v = mant;
+                }
+            }
+            idct6(&mut pm);
+            self.pre_mantissa[ch][bin] = pm;
+        }
+    }
+
+    fn decode_coeffs_or_aht(&mut self, br: &mut Bits, blk: usize, ch: usize, g: &mut MantGroups) {
+        if !self.channel_uses_aht[ch] {
+            self.decode_coeffs_ch(br, ch, g);
+            return;
+        }
+        if blk == 0 {
+            self.decode_aht_ch(br, ch);
+        }
+        for bin in self.start_freq[ch]..self.end_freq[ch] {
+            self.coeffs[ch][bin] =
+                self.pre_mantissa[ch][bin][blk] as f32 * exp_scale(self.dexps[ch][bin]);
+        }
+    }
+
+    fn decode_transform_coeffs(&mut self, br: &mut Bits, blk: usize) {
+        let mut g = MantGroups::default();
+        let mut got_cpl = false;
+        for ch in 1..=self.channels {
+            self.decode_coeffs_or_aht(br, blk, ch, &mut g);
+            let end = if self.channel_in_cpl[ch] {
+                if !got_cpl {
+                    self.decode_coeffs_or_aht(br, blk, CPL, &mut g);
+                    self.uncouple();
+                    got_cpl = true;
+                }
+                self.end_freq[CPL]
+            } else {
+                self.end_freq[ch]
+            };
+            self.coeffs[ch][end.min(256)..].fill(0.0);
+        }
+        // Remove dither from coupled channels that do not want it.
+        for ch in 1..=self.fbw {
+            if !self.dither_flag[ch] && self.channel_in_cpl[ch] {
+                for bin in self.start_freq[CPL]..self.end_freq[CPL] {
+                    if self.bap[CPL][bin] == 0 {
+                        self.coeffs[ch][bin] = 0.0;
+                    }
+                }
+            }
+        }
+    }
+
+    fn uncouple(&mut self) {
+        let mut bin = self.start_freq[CPL];
+        for band in 0..self.num_cpl_bands {
+            let band_end = (bin + self.cpl_band_sizes[band]).min(256);
+            for ch in 1..=self.fbw {
+                if !self.channel_in_cpl[ch] {
+                    continue;
+                }
+                let mut c = self.cpl_coords[ch][band];
+                if ch == 2 && self.phase_flags[band] {
+                    c = -c;
+                }
+                for b in bin..band_end {
+                    self.coeffs[ch][b] = self.coeffs[CPL][b] * c;
+                }
+            }
+            bin = band_end;
+        }
+    }
+
+    fn rematrix(&mut self) {
+        let end = self.end_freq[1].min(self.end_freq[2]);
+        for bnd in 0..self.num_rematrixing_bands {
+            if !self.rematrixing_flags[bnd] {
+                continue;
+            }
+            let bnd_end = end.min(REMATRIX_BANDS[bnd + 1]);
+            for i in REMATRIX_BANDS[bnd]..bnd_end {
+                let (a, b) = (self.coeffs[1][i], self.coeffs[2][i]);
+                self.coeffs[1][i] = a + b;
+                self.coeffs[2][i] = a - b;
+            }
+        }
+    }
+
+    fn apply_spectral_extension(&mut self) {
+        let dst_start = self.spx_dst_start;
+        let src_start = self.spx_src_start;
+        let mut wrapflag = [false; 22];
+        wrapflag[0] = true;
+        let mut copy_sizes = [0usize; 32];
+        let mut ncopy = 0;
+        let mut bin = dst_start;
+        for bnd in 0..self.num_spx_bands {
+            let size = self.spx_band_sizes[bnd];
+            if bin + size > src_start {
+                if ncopy < 32 {
+                    copy_sizes[ncopy] = bin - dst_start;
+                    ncopy += 1;
+                }
+                bin = dst_start;
+                wrapflag[bnd] = true;
+            }
+            let mut i = 0;
+            while i < size {
+                if bin == src_start {
+                    if ncopy < 32 {
+                        copy_sizes[ncopy] = bin - dst_start;
+                        ncopy += 1;
+                    }
+                    bin = dst_start;
+                }
+                let copysize = (size - i).min(src_start - bin);
+                bin += copysize;
+                i += copysize;
+            }
+        }
+        if ncopy < 32 {
+            copy_sizes[ncopy] = bin - dst_start;
+            ncopy += 1;
+        }
+
+        for ch in 1..=self.fbw {
+            if !self.channel_uses_spx[ch] {
+                continue;
+            }
+            let mut bin = src_start;
+            for &cs in &copy_sizes[..ncopy] {
+                for i in 0..cs {
+                    if bin + i < 256 {
+                        self.coeffs[ch][bin + i] = self.coeffs[ch][dst_start + i];
+                    }
+                }
+                bin += cs;
+            }
+            let mut rms = [0f32; 22];
+            let mut bin = src_start;
+            for (bnd, r) in rms.iter_mut().enumerate().take(self.num_spx_bands) {
+                let size = self.spx_band_sizes[bnd];
+                let mut acc = 0.0f32;
+                for _ in 0..size {
+                    let c = self.coeffs[ch].get(bin).copied().unwrap_or(0.0);
+                    acc += c * c;
+                    bin += 1;
+                }
+                *r = (acc / size.max(1) as f32).sqrt();
+            }
+            if self.spx_atten_code[ch] >= 0 {
+                let code = self.spx_atten_code[ch] as i32;
+                let atten: [f32; 3] = std::array::from_fn(|b| {
+                    2f32.powf((b as i32 + 1) as f32 * (code + 1) as f32 / -15.0)
+                });
+                let mut bin = src_start - 2;
+                for bnd in 0..self.num_spx_bands {
+                    if wrapflag[bnd] && bin + 5 <= 256 {
+                        let c = &mut self.coeffs[ch][bin..bin + 5];
+                        c[0] *= atten[0];
+                        c[1] *= atten[1];
+                        c[2] *= atten[2];
+                        c[3] *= atten[1];
+                        c[4] *= atten[0];
+                    }
+                    bin += self.spx_band_sizes[bnd];
+                }
+            }
+            let mut bin = src_start;
+            for bnd in 0..self.num_spx_bands {
+                let nscale = self.spx_noise_blend[ch][bnd] * rms[bnd] / 2_147_483_648.0;
+                let sscale = self.spx_signal_blend[ch][bnd];
+                for _ in 0..self.spx_band_sizes[bnd] {
+                    let noise = nscale * self.next_rand() as i32 as f32;
+                    if bin < 256 {
+                        self.coeffs[ch][bin] = self.coeffs[ch][bin] * sscale + noise;
+                    }
+                    bin += 1;
+                }
+            }
+        }
+    }
+
+    // ---- audio block -------------------------------------------------------
+
+    fn decode_block(&mut self, br: &mut Bits, blk: usize) -> Res<()> {
+        let fbw = self.fbw;
+        if self.block_switch_syntax {
+            for ch in 1..=fbw {
+                self.block_switch[ch] = br.get1();
+            }
+        }
+        if self.dither_flag_syntax {
+            for ch in 1..=fbw {
+                self.dither_flag[ch] = br.get1();
+            }
+        }
+        // Dynamic range (dynrng, and dynrng2 for dual mono).
+        for i in (0..=usize::from(self.acmod == 0)).rev() {
+            if br.get1() {
+                self.dynrng[i] = dynrng_gain(br.get(8));
+            } else if blk == 0 {
+                self.dynrng[i] = 1.0;
+            }
+        }
+        // Spectral extension strategy and coordinates.
+        if self.eac3 && (blk == 0 || br.get1()) {
+            self.spx_in_use = br.get1();
+            if self.spx_in_use {
+                self.spx_strategy(br, blk)?;
+            }
+        }
+        if !self.eac3 || !self.spx_in_use {
+            self.spx_in_use = false;
+            for ch in 1..=fbw {
+                self.channel_uses_spx[ch] = false;
+                self.first_spx_coords[ch] = true;
+            }
+        }
+        if self.spx_in_use {
+            self.spx_coordinates(br);
+        }
+        // Coupling.
+        let cpl_strategy = if self.eac3 {
+            self.cpl_strategy_exists[blk]
+        } else {
+            br.get1()
+        };
+        if cpl_strategy {
+            self.coupling_strategy(br, blk)?;
+        } else if !self.eac3 {
+            if blk == 0 {
+                return Err(DecodeError::Invalid("coupling strategy missing in block 0"));
+            }
+            self.cpl_in_use[blk] = self.cpl_in_use[blk - 1];
+        }
+        let cpl = self.cpl_in_use[blk];
+        if cpl {
+            self.coupling_coordinates(br, blk)?;
+        }
+        // Rematrixing.
+        if self.acmod == 2 {
+            if (self.eac3 && blk == 0) || br.get1() {
+                let mut n = 4;
+                if cpl && self.start_freq[CPL] <= 61 {
+                    n -= 1 + usize::from(self.start_freq[CPL] == 37);
+                } else if self.spx_in_use && self.spx_src_start <= 61 {
+                    n -= 1;
+                }
+                self.num_rematrixing_bands = n;
+                for b in 0..n {
+                    self.rematrixing_flags[b] = br.get1();
+                }
+            } else if blk == 0 {
+                self.num_rematrixing_bands = 0;
+            }
+        }
+        // Exponent strategies.
+        let ch0 = usize::from(!cpl);
+        if !self.eac3 {
+            for ch in ch0..=self.channels {
+                self.exp_strategy[blk][ch] = br.get(if ch == self.lfe_ch { 1 } else { 2 }) as u8;
+            }
+        }
+        // Channel bandwidths.
+        for ch in 1..=fbw {
+            self.start_freq[ch] = 0;
+            let s = self.exp_strategy[blk][ch];
+            if s != EXP_REUSE {
+                if self.channel_in_cpl[ch] {
+                    self.end_freq[ch] = self.start_freq[CPL];
+                } else if self.channel_uses_spx[ch] {
+                    self.end_freq[ch] = self.spx_src_start;
+                } else {
+                    let code = br.get(6) as usize;
+                    if code > 60 {
+                        return Err(DecodeError::Invalid("bandwidth code > 60"));
+                    }
+                    self.end_freq[ch] = code * 3 + 73;
+                }
+                let gs = 3usize << (s - 1);
+                self.num_exp_groups[ch] = (self.end_freq[ch] + gs - 4) / gs;
+            }
+        }
+        if cpl {
+            let s = self.exp_strategy[blk][CPL];
+            if s != EXP_REUSE {
+                self.num_exp_groups[CPL] =
+                    (self.end_freq[CPL] - self.start_freq[CPL]) / (3 << (s - 1));
+            }
+        }
+        // Exponents.
+        for ch in ch0..=self.channels {
+            let s = self.exp_strategy[blk][ch];
+            if s == EXP_REUSE {
+                continue;
+            }
+            let s = s.min(EXP_D45);
+            let abs = br.get(4) << u32::from(ch == CPL);
+            let start = if ch == CPL {
+                self.start_freq[CPL]
+            } else {
+                self.dexps[ch][0] = abs as u8;
+                1
+            };
+            Self::decode_exponents(
+                br,
+                s,
+                self.num_exp_groups[ch],
+                abs,
+                &mut self.dexps[ch],
+                start,
+            )?;
+            if ch != CPL && ch != self.lfe_ch {
+                br.skip(2); // gainrng
+            }
+        }
+        // Bit allocation parametric information.
+        if self.bit_allocation_syntax {
+            if br.get1() {
+                self.sdecay = SLOW_DECAY[br.get(2) as usize] >> self.sr_shift;
+                self.fdecay = FAST_DECAY[br.get(2) as usize] >> self.sr_shift;
+                self.sgain = SLOW_GAIN[br.get(2) as usize];
+                self.dbknee = DB_PER_BIT[br.get(2) as usize];
+                self.floor = FLOOR[br.get(3) as usize];
+            } else if blk == 0 {
+                return Err(DecodeError::Invalid(
+                    "bit allocation info missing in block 0",
+                ));
+            }
+        }
+        // SNR offsets (and AC-3 fast gains).
+        if !self.eac3 || blk == 0 {
+            if self.snr_offset_strategy != 0 && br.get1() {
+                let csnr = (br.get(6) as i32 - 15) << 4;
+                let mut snr = 0;
+                for ch in ch0..=self.channels {
+                    if ch == ch0 || self.snr_offset_strategy == 2 {
+                        snr = (csnr + br.get(4) as i32) << 2;
+                    }
+                    self.snr_offset[ch] = snr;
+                    if !self.eac3 {
+                        self.fast_gain[ch] = FAST_GAIN[br.get(3) as usize];
+                    }
+                }
+            } else if !self.eac3 && blk == 0 {
+                return Err(DecodeError::Invalid("SNR offsets missing in block 0"));
+            }
+        }
+        // E-AC-3 fast gains.
+        if self.fast_gain_syntax && br.get1() {
+            for ch in ch0..=self.channels {
+                self.fast_gain[ch] = FAST_GAIN[br.get(3) as usize];
+            }
+        } else if self.eac3 && blk == 0 {
+            for ch in ch0..=self.channels {
+                self.fast_gain[ch] = FAST_GAIN[4];
+            }
+        }
+        // Converter SNR offset.
+        if self.eac3 && self.strmtyp == 0 && br.get1() {
+            br.skip(10);
+        }
+        // Coupling leak.
+        if cpl {
+            if self.first_cpl_leak || br.get1() {
+                self.cpl_fleak = br.get(3) as i32;
+                self.cpl_sleak = br.get(3) as i32;
+            } else if !self.eac3 && blk == 0 {
+                return Err(DecodeError::Invalid("coupling leak missing in block 0"));
+            }
+            self.first_cpl_leak = false;
+        }
+        // Delta bit allocation.
+        if self.dba_syntax && br.get1() {
+            for ch in ch0..=fbw {
+                self.dba_mode[ch] = br.get(2) as u8;
+                if self.dba_mode[ch] == 3 {
+                    return Err(DecodeError::Invalid("reserved delta bit allocation mode"));
+                }
+            }
+            for ch in ch0..=fbw {
+                if self.dba_mode[ch] == DBA_NEW {
+                    self.dba_nsegs[ch] = br.get(3) as usize + 1;
+                    for seg in 0..self.dba_nsegs[ch] {
+                        self.dba_offsets[ch][seg] = br.get(5) as u8;
+                        self.dba_lengths[ch][seg] = br.get(4) as u8;
+                        self.dba_values[ch][seg] = br.get(3) as u8;
+                    }
+                }
+            }
+        } else if blk == 0 {
+            self.dba_mode = [DBA_NONE; MAX_CH];
+        }
+        // Bit allocation (always recomputed: cheap, and equal to reusing it).
+        for ch in ch0..=self.channels {
+            self.calc_psd(ch);
+            self.calc_mask(ch)?;
+            self.calc_bap(ch);
+        }
+        // Skip field.
+        if self.skip_syntax && br.get1() {
+            let skipl = br.get(9) as usize;
+            br.skip(skipl * 8);
+        }
+        if br.overread {
+            return Err(DecodeError::Invalid("truncated audio block"));
+        }
+        self.decode_transform_coeffs(br, blk);
+        if self.acmod == 2 {
+            self.rematrix();
+        }
+        // Dynamic range gain.
+        for ch in 1..=self.channels {
+            let prog = if self.acmod == 0 && ch <= 2 {
+                2 - ch
+            } else {
+                0
+            };
+            let gain = self.dynrng[prog];
+            if gain != 1.0 {
+                for c in &mut self.coeffs[ch] {
+                    *c *= gain;
+                }
+            }
+        }
+        if self.spx_in_use {
+            self.apply_spectral_extension();
+        }
+        if br.overread {
+            return Err(DecodeError::Invalid("truncated mantissas"));
+        }
+        #[cfg(test)]
+        {
+            let st = &mut self.stats;
+            st.blocks += 1;
+            st.coupling += usize::from(cpl);
+            st.short_blocks += usize::from(self.block_switch[1..=fbw].iter().any(|&b| b));
+            st.rematrix += usize::from(
+                self.acmod == 2
+                    && self.rematrixing_flags[..self.num_rematrixing_bands]
+                        .iter()
+                        .any(|&f| f),
+            );
+            st.spx += usize::from(self.spx_in_use);
+            st.aht += usize::from(self.channel_uses_aht.iter().any(|&a| a));
+            st.dba += usize::from(self.dba_mode[..=fbw].iter().any(|&m| m != DBA_NONE));
+            st.dither += usize::from(self.dither_flag[1..=fbw].iter().any(|&d| d));
+        }
+        Ok(())
+    }
+}
+
+/// 2^-exp in the 2^23 fixed-point mantissa unit.
+#[inline]
+fn exp_scale(exp: u8) -> f32 {
+    f32::from_bits((127 - u32::from(exp.min(24))) << 23)
+}
+
+/// dynrng code -> linear gain (A/52 7.7.1.2).
+fn dynrng_gain(code: u32) -> f32 {
+    let x = ((code >> 5) as i32) - (((code >> 7) as i32) << 3);
+    2f32.powi(x - 5) * ((code & 0x1f) | 0x20) as f32
+}
+
+/// 6-point IDCT of the AHT pre-mantissas (24-bit fixed point).
+fn idct6(p: &mut [i32; 6]) {
+    const COEFF_0: i64 = 10_273_905;
+    const COEFF_1: i64 = 11_863_283;
+    const COEFF_2: i64 = 3_070_444;
+    let odd1 = p[1] - p[3] - p[5];
+    let even2 = ((i64::from(p[2]) * COEFF_0) >> 23) as i32;
+    let tmp = ((i64::from(p[4]) * COEFF_1) >> 23) as i32;
+    let odd0 = ((i64::from(p[1] + p[5]) * COEFF_2) >> 23) as i32;
+    let even0 = p[0] + (tmp >> 1);
+    let even1 = p[0] - tmp;
+    let (even0, even2) = (even0 + even2, even0 - even2);
+    let odd2 = odd0 + p[5] - p[3];
+    let odd0 = odd0 + p[1] + p[3];
+    *p = [
+        even0 + odd0,
+        even1 + odd1,
+        even2 + odd2,
+        even2 - odd2,
+        even1 - odd1,
+        even0 - odd0,
+    ];
+}
+
+// ---------------------------------------------------------------------------
+// Output channel mapping
+// ---------------------------------------------------------------------------
+
+/// (output channel count, [(AC-3 channel index 1-based, output slot, gain)]).
+fn output_map(acmod: u8, lfe: bool) -> (usize, Vec<(usize, usize, f32)>) {
+    const K: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    // Slots of the 6-channel layout: FL FR FC LFE BL BR.
+    let (fl, fr, fc, lf, bl, br) = (0, 1, 2, 3, 4, 5);
+    let fbw = ACMOD_CHANNELS[acmod as usize];
+    let lfe_idx = fbw + 1;
+    // AC-3 coded order per acmod -> 6-channel slots.
+    let six: Vec<(usize, usize, f32)> = match acmod {
+        0 => vec![(1, fl, 1.0), (2, fr, 1.0)],
+        1 => vec![(1, fc, 1.0)],
+        2 => vec![(1, fl, 1.0), (2, fr, 1.0)],
+        3 => vec![(1, fl, 1.0), (2, fc, 1.0), (3, fr, 1.0)],
+        4 => vec![(1, fl, 1.0), (2, fr, 1.0), (3, bl, K), (3, br, K)],
+        5 => vec![
+            (1, fl, 1.0),
+            (2, fc, 1.0),
+            (3, fr, 1.0),
+            (4, bl, K),
+            (4, br, K),
+        ],
+        6 => vec![(1, fl, 1.0), (2, fr, 1.0), (3, bl, 1.0), (4, br, 1.0)],
+        _ => vec![
+            (1, fl, 1.0),
+            (2, fc, 1.0),
+            (3, fr, 1.0),
+            (4, bl, 1.0),
+            (5, br, 1.0),
+        ],
+    };
+    if lfe {
+        let mut m = six;
+        m.push((lfe_idx, lf, 1.0));
+        return (6, m);
+    }
+    // Compact to the count-based layouts where they are exact.
+    match acmod {
+        1 => (1, vec![(1, 0, 1.0)]),
+        0 | 2 => (2, six),
+        3 => (3, vec![(1, 0, 1.0), (2, 2, 1.0), (3, 1, 1.0)]),
+        6 => (4, vec![(1, 0, 1.0), (2, 1, 1.0), (3, 2, 1.0), (4, 3, 1.0)]),
+        // 2/1, 3/1 and 3/2: FL FR FC BL BR.
+        _ => (
+            5,
+            six.into_iter()
+                .map(|(s, d, g)| (s, if d >= bl { d - 1 } else { d }, g))
+                .collect(),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public decoder
+// ---------------------------------------------------------------------------
+
+/// AC-3 / E-AC-3 decoder producing interleaved f32 in WAV/SMPTE order.
+pub struct Ac3Decoder {
+    core: Box<Core>,
+    imdct512: Imdct,
+    imdct256: Imdct,
+    window: [f32; 256],
+    /// Overlap-add delay lines, by coded channel (1-based minus one).
+    delay: [[f32; 128]; 6],
+    tmp: [f32; 256],
+    short_in: [f32; 128],
+    warnings: u64,
+    last_layout: Option<(u8, bool, u32)>,
+}
+
+impl Default for Ac3Decoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for Ac3Decoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ac3Decoder")
+            .field("eac3", &self.core.eac3)
+            .field("acmod", &self.core.acmod)
+            .field("channels", &self.core.channels)
+            .field("warnings", &self.warnings)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Ac3Decoder {
+    pub fn new() -> Self {
+        Self {
+            core: Core::new(),
+            imdct512: Imdct::new(512),
+            imdct256: Imdct::new(256),
+            window: kbd_window(),
+            delay: [[0.0; 128]; 6],
+            tmp: [0.0; 256],
+            short_in: [0.0; 128],
+            warnings: 0,
+            last_layout: None,
+        }
+    }
+
+    /// Reset overlap-add, exponent, coupling, AHT and SPX state (on seek).
+    pub fn reset(&mut self) {
+        let rng = self.core.rng;
+        self.core = Core::new();
+        self.core.rng = rng;
+        self.delay = [[0.0; 128]; 6];
+        self.last_layout = None;
+    }
+
+    fn warn(&mut self, msg: &str) {
+        self.warnings += 1;
+        if self.warnings <= 16 || self.warnings % 500 == 0 {
+            log::warn!("ac3: {msg} (warning #{})", self.warnings);
+        }
+    }
+
+    /// Decode one packet holding one or more AC-3 / E-AC-3 syncframes
+    /// (independent and dependent substreams) into interleaved f32 frames.
+    pub fn decode(&mut self, data: &[u8], pts_secs: f64) -> Result<Vec<AudioFrame>> {
+        let mut out = Vec::new();
+        let mut pos = 0;
+        let mut pts = pts_secs;
+        let mut skipped_garbage = false;
+        while pos + 7 <= data.len() {
+            if data[pos] != 0x0B || data[pos + 1] != 0x77 {
+                pos += 1;
+                skipped_garbage = true;
+                continue;
+            }
+            let Some(h) = peek_header(&data[pos..]) else {
+                pos += 1;
+                skipped_garbage = true;
+                continue;
+            };
+            if pos + h.frame_size > data.len() {
+                self.warn("truncated syncframe dropped");
+                break;
+            }
+            let frame = &data[pos..pos + h.frame_size];
+            pos += h.frame_size;
+            if h.eac3 && (h.strmtyp == 1 || h.substreamid != 0) {
+                // Dependent substream (7.1 / Atmos JOC) or another program.
+                continue;
+            }
+            if crc16(&frame[2..]) != 0 {
+                self.warn("syncframe CRC mismatch, frame dropped");
+                continue;
+            }
+            match self.decode_frame(frame, &h) {
+                Ok(f) => {
+                    let n = (f.samples.len() / usize::from(f.channels.max(1))) as f64;
+                    let rate = f64::from(f.sample_rate);
+                    let mut f = f;
+                    f.pts_secs = pts;
+                    pts += n / rate;
+                    out.push(f);
+                }
+                Err(e) => {
+                    // A frame that passed its CRC but cannot be decoded
+                    // (syntax violation or enhanced coupling): keep the
+                    // timeline with silence instead of a gap.
+                    let msg = match e {
+                        DecodeError::Invalid(m) => format!("invalid frame: {m}"),
+                        DecodeError::Unsupported(m) => format!("unsupported tool: {m}"),
+                    };
+                    self.warn(&format!("{msg}; frame muted"));
+                    let (nch, _) = output_map(h.acmod, h.lfe_on);
+                    let n = h.num_blocks * 256;
+                    out.push(AudioFrame {
+                        pts_secs: pts,
+                        sample_rate: h.sample_rate,
+                        channels: nch as u16,
+                        samples: vec![0.0; n * nch],
+                    });
+                    pts += n as f64 / f64::from(h.sample_rate);
+                    self.delay = [[0.0; 128]; 6];
+                }
+            }
+        }
+        if skipped_garbage && out.is_empty() {
+            self.warn("no syncframe in packet");
+        }
+        Ok(out)
+    }
+
+    fn decode_frame(&mut self, frame: &[u8], h: &FrameHeader) -> Res<AudioFrame> {
+        let mut br = Bits::new(frame);
+        self.core.parse_header(&mut br, h)?;
+        debug_assert_eq!(
+            self.core.channels,
+            ACMOD_CHANNELS[h.acmod as usize] + usize::from(h.lfe_on)
+        );
+        let layout = (h.acmod, h.lfe_on, h.sample_rate);
+        if self.last_layout != Some(layout) {
+            if self.last_layout.is_some() {
+                self.delay = [[0.0; 128]; 6];
+            }
+            self.last_layout = Some(layout);
+        }
+        let channels = self.core.channels;
+        let nblocks = h.num_blocks;
+        let n = nblocks * 256;
+        let mut planar = vec![0.0f32; channels * n];
+        for blk in 0..nblocks {
+            self.core.decode_block(&mut br, blk)?;
+            for ch in 1..=channels {
+                let out = &mut planar[(ch - 1) * n + blk * 256..(ch - 1) * n + blk * 256 + 256];
+                self.synthesize(ch, out);
+            }
+        }
+        let (nch, map) = output_map(h.acmod, h.lfe_on);
+        let mut samples = vec![0.0f32; n * nch];
+        for &(src, dst, gain) in &map {
+            if src > channels {
+                continue;
+            }
+            let p = &planar[(src - 1) * n..src * n];
+            for (i, &v) in p.iter().enumerate() {
+                samples[i * nch + dst] += v * gain;
+            }
+        }
+        Ok(AudioFrame {
+            pts_secs: 0.0,
+            sample_rate: h.sample_rate,
+            channels: nch as u16,
+            samples,
+        })
+    }
+
+    /// IMDCT, windowing and overlap-add of one block of channel `ch`.
+    fn synthesize(&mut self, ch: usize, out: &mut [f32]) {
+        let coeffs = self.core.coeffs[ch];
+        let delay = &mut self.delay[ch - 1];
+        if self.core.block_switch[ch] {
+            for i in 0..128 {
+                self.short_in[i] = coeffs[2 * i];
+            }
+            self.imdct256.half(&self.short_in, &mut self.tmp[..128]);
+            window_overlap(out, delay, &self.tmp[..128], &self.window);
+            for i in 0..128 {
+                self.short_in[i] = coeffs[2 * i + 1];
+            }
+            self.imdct256.half(&self.short_in, &mut delay[..]);
+        } else {
+            self.imdct512.half(&coeffs, &mut self.tmp);
+            window_overlap(out, delay, &self.tmp[..128], &self.window);
+            delay.copy_from_slice(&self.tmp[128..]);
+        }
+        for v in out.iter_mut() {
+            *v *= OUTPUT_GAIN;
+        }
+    }
+}
+
+/// TDAC windowed overlap-add of the previous half (`delay`) and the current
+/// half (`cur`), both 128 folded samples, into 256 output samples.
+fn window_overlap(out: &mut [f32], delay: &[f32; 128], cur: &[f32], win: &[f32; 256]) {
+    for a in 0..128 {
+        let s0 = delay[a];
+        let s1 = cur[127 - a];
+        let wi = win[a];
+        let wj = win[255 - a];
+        out[a] = s0 * wj - s1 * wi;
+        out[255 - a] = s0 * wi + s1 * wj;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const FFMPEG: &str = "/usr/bin/ffmpeg";
+
+    fn have_ffmpeg() -> bool {
+        if Path::new(FFMPEG).exists() {
+            true
+        } else {
+            eprintln!("ffmpeg not found at {FFMPEG}; skipping reference comparison");
+            false
+        }
+    }
+
+    /// Isolated scratch directory, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("veylo-ac3-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("scratch dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A music-like channel signal: a tone, a modulated overtone and a
+    /// percussive burst every 0.4 s (sharp onsets exercise block switching).
+    fn voice(f: f64, amp: f64) -> String {
+        format!(
+            "{a1}*sin(2*PI*{f}*t)+{a2}*sin(2*PI*{f2}*t)*(0.6+0.4*sin(2*PI*1.7*t))\
+             +{a3}*exp(-40*mod(t,0.4))*sin(2*PI*{f3}*t)",
+            a1 = 0.45 * amp,
+            a2 = 0.2 * amp,
+            a3 = 0.3 * amp,
+            f2 = f * 2.0 + 7.0,
+            f3 = f * 3.0 + 11.0,
+        )
+    }
+
+    fn encode(
+        dir: &Path,
+        name: &str,
+        codec: &str,
+        rate: u32,
+        layout: &str,
+        exprs: &[String],
+        bitrate: &str,
+    ) -> PathBuf {
+        encode_with(dir, name, codec, rate, layout, exprs, bitrate, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_with(
+        dir: &Path,
+        name: &str,
+        codec: &str,
+        rate: u32,
+        layout: &str,
+        exprs: &[String],
+        bitrate: &str,
+        extra: &[&str],
+    ) -> PathBuf {
+        let out = dir.join(name);
+        let src = format!(
+            "aevalsrc=exprs='{}':s={rate}:c={layout}:d=2.0",
+            exprs.join("|")
+        );
+        let status = Command::new(FFMPEG)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &src,
+            ])
+            .args(["-c:a", codec, "-b:a", bitrate])
+            .args(extra)
+            .args(["-f", codec])
+            .arg(&out)
+            .status()
+            .expect("run ffmpeg encode");
+        assert!(status.success(), "ffmpeg encode failed");
+        out
+    }
+
+    fn reference(path: &Path) -> Vec<f32> {
+        reference_with(path, &[])
+    }
+
+    fn reference_with(path: &Path, decoder_opts: &[&str]) -> Vec<f32> {
+        let out = Command::new(FFMPEG)
+            .args(["-hide_banner", "-loglevel", "error"])
+            .args(decoder_opts)
+            .arg("-i")
+            .arg(path)
+            .args(["-f", "f32le", "-c:a", "pcm_f32le", "-"])
+            .output()
+            .expect("run ffmpeg decode");
+        assert!(out.status.success(), "ffmpeg decode failed");
+        out.stdout
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect()
+    }
+
+    /// Split a raw elementary stream into syncframes.
+    fn syncframes(data: &[u8]) -> Vec<&[u8]> {
+        let mut v = Vec::new();
+        let mut pos = 0;
+        while pos + 7 <= data.len() {
+            let h = peek_header(&data[pos..]).expect("valid syncframe");
+            v.push(&data[pos..pos + h.frame_size]);
+            pos += h.frame_size;
+        }
+        v
+    }
+
+    struct Decoded {
+        rate: u32,
+        channels: usize,
+        samples: Vec<f32>,
+        frames: usize,
+    }
+
+    fn decode_all(dec: &mut Ac3Decoder, data: &[u8], per_packet: usize) -> Decoded {
+        let frames = syncframes(data);
+        let mut d = Decoded {
+            rate: 0,
+            channels: 0,
+            samples: Vec::new(),
+            frames: 0,
+        };
+        let mut expected_pts = 0.0;
+        for chunk in frames.chunks(per_packet) {
+            let packet: Vec<u8> = chunk.concat();
+            let out = dec.decode(&packet, expected_pts).expect("decode ok");
+            for f in out {
+                assert!((f.pts_secs - expected_pts).abs() < 1e-9, "pts continuity");
+                d.rate = f.sample_rate;
+                d.channels = usize::from(f.channels);
+                expected_pts += (f.samples.len() / d.channels) as f64 / f64::from(f.sample_rate);
+                d.samples.extend_from_slice(&f.samples);
+                d.frames += 1;
+            }
+        }
+        d
+    }
+
+    /// Per-channel (Pearson correlation, SNR in dB) of `ours` against `reference`.
+    fn compare(reference: &[f32], ours: &[f32], channels: usize) -> Vec<(f64, f64)> {
+        (0..channels)
+            .map(|c| {
+                let r: Vec<f64> = reference
+                    .iter()
+                    .skip(c)
+                    .step_by(channels)
+                    .map(|&v| f64::from(v))
+                    .collect();
+                let o: Vec<f64> = ours
+                    .iter()
+                    .skip(c)
+                    .step_by(channels)
+                    .map(|&v| f64::from(v))
+                    .collect();
+                let n = r.len() as f64;
+                let (mr, mo) = (r.iter().sum::<f64>() / n, o.iter().sum::<f64>() / n);
+                let (mut sro, mut srr, mut soo, mut sig, mut err) = (0.0, 0.0, 0.0, 0.0, 0.0);
+                for (a, b) in r.iter().zip(&o) {
+                    sro += (a - mr) * (b - mo);
+                    srr += (a - mr) * (a - mr);
+                    soo += (b - mo) * (b - mo);
+                    sig += a * a;
+                    err += (a - b) * (a - b);
+                }
+                let corr = sro / (srr * soo).sqrt().max(1e-30);
+                let snr = 10.0 * (sig / err.max(1e-30)).log10();
+                (corr, snr)
+            })
+            .collect()
+    }
+
+    /// Power of `freq` in channel `c` (Goertzel), normalised by length.
+    fn tone_power(samples: &[f32], channels: usize, c: usize, rate: u32, freq: f64) -> f64 {
+        let w = 2.0 * std::f64::consts::PI * freq / f64::from(rate);
+        let coeff = 2.0 * w.cos();
+        let (mut s1, mut s2) = (0.0f64, 0.0f64);
+        let mut n = 0.0;
+        for &x in samples.iter().skip(c).step_by(channels) {
+            let s0 = f64::from(x) + coeff * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+            n += 1.0;
+        }
+        (s1 * s1 + s2 * s2 - coeff * s1 * s2) / (n * n)
+    }
+
+    fn run_case(
+        name: &str,
+        codec: &str,
+        rate: u32,
+        layout: &str,
+        freqs: &[f64],
+        bitrate: &str,
+        per_packet: usize,
+    ) -> ToolStats {
+        run_case_with(name, codec, rate, layout, freqs, bitrate, per_packet, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_case_with(
+        name: &str,
+        codec: &str,
+        rate: u32,
+        layout: &str,
+        freqs: &[f64],
+        bitrate: &str,
+        per_packet: usize,
+        extra: &[&str],
+    ) -> ToolStats {
+        if !have_ffmpeg() {
+            return ToolStats::default();
+        }
+        let scratch = Scratch::new(name);
+        let exprs: Vec<String> = freqs.iter().map(|&f| voice(f, 1.0)).collect();
+        let path = encode_with(
+            &scratch.0,
+            &format!("{name}.{codec}"),
+            codec,
+            rate,
+            layout,
+            &exprs,
+            bitrate,
+            extra,
+        );
+        let data = std::fs::read(&path).expect("read stream");
+        let reference = reference(&path);
+        let mut dec = Ac3Decoder::new();
+        let started = std::time::Instant::now();
+        let ours = decode_all(&mut dec, &data, per_packet);
+        let elapsed = started.elapsed().as_secs_f64();
+        let stats_tools = dec.core.stats;
+        let audio_secs = ours.samples.len() as f64 / freqs.len() as f64 / f64::from(rate);
+        println!(
+            "{name}: {} syncframes, {:.0}x realtime, tools {stats_tools:?}",
+            ours.frames,
+            audio_secs / elapsed.max(1e-9)
+        );
+        let channels = freqs.len();
+
+        assert_eq!(ours.rate, rate, "{name}: sample rate");
+        assert_eq!(ours.channels, channels, "{name}: channel count");
+        assert_eq!(
+            ours.samples.len(),
+            reference.len(),
+            "{name}: sample count vs ffmpeg"
+        );
+        assert_eq!(
+            ours.frames,
+            syncframes(&data).len(),
+            "{name}: one AudioFrame per syncframe"
+        );
+
+        let stats = compare(&reference, &ours.samples, channels);
+        for (c, (corr, snr)) in stats.iter().enumerate() {
+            println!(
+                "{name}: ch{c} ({:>6.1} Hz) corr={corr:.6} snr={snr:.2} dB",
+                freqs[c]
+            );
+        }
+        for (c, &(corr, snr)) in stats.iter().enumerate() {
+            assert!(corr > 0.99, "{name} ch{c}: correlation {corr}");
+            assert!(snr > 35.0, "{name} ch{c}: SNR {snr} dB");
+        }
+        // Channel mapping: each output slot carries its own fundamental.
+        for (c, &f) in freqs.iter().enumerate() {
+            let own = tone_power(&ours.samples, channels, c, rate, f);
+            for (o, &g) in freqs.iter().enumerate() {
+                if o != c {
+                    let other = tone_power(&ours.samples, channels, c, rate, g);
+                    assert!(
+                        own > other * 100.0,
+                        "{name}: slot {c} has {g} Hz ({other}) vs own {f} Hz ({own})"
+                    );
+                }
+            }
+        }
+        stats_tools
+    }
+
+    /// FL FR FC LFE BL BR fundamentals for the 5.1 cases.
+    const FREQS_51: [f64; 6] = [440.0, 660.0, 880.0, 50.0, 1100.0, 1320.0];
+
+    #[test]
+    fn ac3_stereo_matches_ffmpeg() {
+        let t = run_case(
+            "ac3-20",
+            "ac3",
+            48_000,
+            "stereo",
+            &[440.0, 660.0],
+            "192k",
+            1,
+        );
+        if t.blocks > 0 {
+            assert!(t.rematrix > 0, "rematrixing exercised");
+        }
+    }
+
+    #[test]
+    fn ac3_and_eac3_coupling_match_ffmpeg() {
+        // Coupling from bin 37 (3.5 kHz) with tones well inside the coupled range.
+        let forced = ["-channel_coupling", "1", "-cpl_start_band", "0"];
+        let f51 = [4200.0, 5300.0, 880.0, 50.0, 6400.0, 7500.0];
+        for (name, codec, layout, freqs, rate) in [
+            ("ac3-cpl-20", "ac3", "stereo", &[4200.0, 6000.0][..], "128k"),
+            ("ac3-cpl-51", "ac3", "5.1", &f51[..], "320k"),
+            (
+                "eac3-cpl-20",
+                "eac3",
+                "stereo",
+                &[4200.0, 6000.0][..],
+                "128k",
+            ),
+            ("eac3-cpl-51", "eac3", "5.1", &f51[..], "320k"),
+        ] {
+            let t = run_case_with(name, codec, 48_000, layout, freqs, rate, 2, &forced);
+            if t.blocks > 0 {
+                assert!(t.coupling > 0, "{name}: coupling exercised");
+            }
+        }
+    }
+
+    #[test]
+    fn ac3_51_matches_ffmpeg_and_maps_channels() {
+        run_case("ac3-51", "ac3", 48_000, "5.1", &FREQS_51, "448k", 1);
+    }
+
+    #[test]
+    fn eac3_stereo_matches_ffmpeg() {
+        run_case(
+            "eac3-20",
+            "eac3",
+            48_000,
+            "stereo",
+            &[440.0, 660.0],
+            "128k",
+            1,
+        );
+    }
+
+    #[test]
+    fn eac3_51_matches_ffmpeg_and_maps_channels() {
+        run_case("eac3-51", "eac3", 48_000, "5.1", &FREQS_51, "384k", 1);
+    }
+
+    #[test]
+    fn eac3_44k1_multi_frame_packets_and_reset() {
+        run_case(
+            "eac3-441",
+            "eac3",
+            44_100,
+            "stereo",
+            &[440.0, 660.0],
+            "192k",
+            4,
+        );
+        if !have_ffmpeg() {
+            return;
+        }
+        // reset(): decode part of a stream, seek back to the start, and the
+        // output must again match ffmpeg from the first sample.
+        let scratch = Scratch::new("eac3-reset");
+        let exprs = vec![voice(500.0, 1.0), voice(750.0, 1.0)];
+        let path = encode(
+            &scratch.0,
+            "reset.eac3",
+            "eac3",
+            44_100,
+            "stereo",
+            &exprs,
+            "192k",
+        );
+        let data = std::fs::read(&path).expect("read stream");
+        let reference = reference(&path);
+        let mut dec = Ac3Decoder::new();
+        let frames = syncframes(&data);
+        let half: Vec<u8> = frames[frames.len() / 2..].concat();
+        let junk = dec.decode(&half, 1.0).expect("decode");
+        assert!(!junk.is_empty());
+        dec.reset();
+        let ours = decode_all(&mut dec, &data, 3);
+        assert_eq!(ours.rate, 44_100);
+        assert_eq!(ours.samples.len(), reference.len());
+        for (c, (corr, snr)) in compare(&reference, &ours.samples, 2)
+            .into_iter()
+            .enumerate()
+        {
+            println!("eac3-reset: ch{c} corr={corr:.6} snr={snr:.2} dB");
+            assert!(
+                corr > 0.99 && snr > 35.0,
+                "after reset ch{c}: corr {corr} snr {snr}"
+            );
+        }
+    }
+
+    /// Real Dolby encodes (block switching, spectral extension, dynrng, ...):
+    /// set `VEYLO_AC3_SAMPLES` to a directory of `.ac3` / `.eac3` files, e.g.
+    /// FFmpeg's FATE suite samples, to compare them against ffmpeg.
+    #[test]
+    fn real_dolby_samples_match_ffmpeg() {
+        let Some(dir) = std::env::var_os("VEYLO_AC3_SAMPLES") else {
+            eprintln!("VEYLO_AC3_SAMPLES not set; skipping real-sample comparison");
+            return;
+        };
+        if !have_ffmpeg() {
+            return;
+        }
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .expect("read VEYLO_AC3_SAMPLES")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("ac3" | "eac3")))
+            .collect();
+        entries.sort();
+        for path in entries {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("?")
+                .to_string();
+            let data = std::fs::read(&path).expect("read sample");
+            let reference = reference(&path);
+            let mut dec = Ac3Decoder::new();
+            let mut ours = Vec::new();
+            let mut channels = 0;
+            let mut rate = 0;
+            let mut pos = 0;
+            while pos + 7 <= data.len() {
+                let Some(h) = peek_header(&data[pos..]) else {
+                    break;
+                };
+                let end = (pos + h.frame_size).min(data.len());
+                for f in dec.decode(&data[pos..end], 0.0).expect("decode") {
+                    channels = usize::from(f.channels);
+                    rate = f.sample_rate;
+                    ours.extend_from_slice(&f.samples);
+                }
+                pos = end;
+            }
+            // The same decoder with another noise seed: the floor any
+            // decoder can reach where the stream asks for noise (dither,
+            // AHT zero mantissas, SPX noise blending).
+            let reseeded = reference_with(&path, &["-cons_noisegen", "1"]);
+            let n = ours.len().min(reference.len()).min(reseeded.len());
+            let floor = compare(&reference[..n], &reseeded[..n], channels.max(1));
+            println!(
+                "{name}: {rate} Hz, {channels} ch, ours {} / ffmpeg {} samples, tools {:?}",
+                ours.len(),
+                reference.len(),
+                dec.core.stats
+            );
+            // ffmpeg may emit a different layout for unusual streams; only
+            // compare when the channel counts agree.
+            let stats = compare(&reference[..n], &ours[..n], channels);
+            for (c, (corr, snr)) in stats.iter().enumerate() {
+                println!(
+                    "  ch{c}: corr={corr:.6} snr={snr:.2} dB (ffmpeg vs reseeded ffmpeg: {:.2} dB)",
+                    floor[c].1
+                );
+            }
+            for (c, &(corr, snr)) in stats.iter().enumerate() {
+                let energy: f64 = reference[..n]
+                    .iter()
+                    .skip(c)
+                    .step_by(channels)
+                    .map(|&v| f64::from(v).powi(2))
+                    .sum();
+                if energy < 1e-9 {
+                    let ours_energy: f64 = ours[..n]
+                        .iter()
+                        .skip(c)
+                        .step_by(channels)
+                        .map(|&v| f64::from(v).powi(2))
+                        .sum();
+                    assert!(
+                        ours_energy < 1e-6,
+                        "{name} ch{c}: silent in ffmpeg but not ours"
+                    );
+                    continue;
+                }
+                let (fc, fs) = floor[c];
+                assert!(
+                    corr > 0.99f64.min(fc - 0.01),
+                    "{name} ch{c}: corr {corr} (floor {fc})"
+                );
+                assert!(
+                    snr > 35.0f64.min(fs - 3.0),
+                    "{name} ch{c}: snr {snr} (floor {fs})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dependent_substreams_are_skipped() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let scratch = Scratch::new("eac3-dep");
+        let exprs = vec![voice(440.0, 1.0), voice(660.0, 1.0)];
+        let path = encode(
+            &scratch.0, "dep.eac3", "eac3", 48_000, "stereo", &exprs, "128k",
+        );
+        let data = std::fs::read(&path).expect("read stream");
+        let mut plain = Ac3Decoder::new();
+        let mut with_dep = Ac3Decoder::new();
+        for frame in syncframes(&data) {
+            // Fake dependent substream (strmtyp = 1) and a second program
+            // (substreamid = 1) after every independent frame.
+            let mut dep = frame.to_vec();
+            dep[2] = (dep[2] & 0x3f) | 0x40;
+            let mut prog = frame.to_vec();
+            prog[2] = (prog[2] & 0xc7) | 0x08;
+            let packet = [frame, &dep, &prog].concat();
+            let a = plain.decode(frame, 0.0).expect("decode");
+            let b = with_dep.decode(&packet, 0.0).expect("decode");
+            assert_eq!(a.len(), 1);
+            assert_eq!(a, b, "extra substreams must not change the core output");
+        }
+    }
+
+    #[test]
+    fn corrupt_and_truncated_packets_do_not_panic() {
+        let mut dec = Ac3Decoder::new();
+        assert!(dec.decode(&[], 0.0).expect("ok").is_empty());
+        assert!(dec
+            .decode(&[0x0B, 0x77, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], 0.0)
+            .expect("ok")
+            .is_empty());
+        let mut seed = 0x9e37_79b9u32;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for _ in 0..200 {
+            let len = (rnd() % 4000) as usize;
+            let mut v: Vec<u8> = (0..len).map(|_| rnd() as u8).collect();
+            if len > 8 {
+                v[0] = 0x0B;
+                v[1] = 0x77;
+            }
+            let _ = dec.decode(&v, 0.0).expect("never an error");
+        }
+        if !have_ffmpeg() {
+            return;
+        }
+        let scratch = Scratch::new("corrupt");
+        for codec in ["ac3", "eac3"] {
+            let exprs = vec![voice(440.0, 1.0), voice(660.0, 1.0)];
+            let path = encode(
+                &scratch.0,
+                &format!("c.{codec}"),
+                codec,
+                48_000,
+                "stereo",
+                &exprs,
+                "192k",
+            );
+            let data = std::fs::read(&path).expect("read stream");
+            let frames = syncframes(&data);
+            let mut dec = Ac3Decoder::new();
+            // Truncated frame: dropped, no output.
+            let f = frames[3];
+            assert!(dec.decode(&f[..f.len() / 2], 0.0).expect("ok").is_empty());
+            // Bit flips: CRC rejects them; still never panics or errors.
+            for i in 0..frames.len() {
+                let mut g = frames[i].to_vec();
+                let at = 8 + (rnd() as usize) % (g.len() - 8);
+                g[at] ^= 1 << (rnd() % 8);
+                let _ = dec.decode(&g, 0.0).expect("ok");
+            }
+            // Valid frames still decode afterwards.
+            assert_eq!(dec.decode(frames[5], 0.0).expect("ok").len(), 1);
+        }
+    }
+
+    #[test]
+    fn fast_imdct_matches_definition() {
+        for n in [256usize, 512] {
+            let mut t = Imdct::new(n);
+            let x: Vec<f32> = (0..n / 2)
+                .map(|k| ((k * 7919 % 113) as f32 / 56.0) - 1.0)
+                .collect();
+            let mut fast = vec![0.0f32; n / 2];
+            t.half(&x, &mut fast);
+            for (i, &v) in fast.iter().enumerate() {
+                let m = (n / 4 + i) as f64;
+                let direct: f64 = x
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &xk)| {
+                        f64::from(xk)
+                            * (2.0 * std::f64::consts::PI / n as f64
+                                * (m + 0.5 + n as f64 / 4.0)
+                                * (k as f64 + 0.5))
+                                .cos()
+                    })
+                    .sum();
+                assert!(
+                    (f64::from(v) + direct).abs() < 1e-3,
+                    "n={n} i={i}: {v} vs {}",
+                    -direct
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn output_maps_follow_remixer_layouts() {
+        assert_eq!(output_map(7, true).0, 6);
+        assert_eq!(output_map(7, false).0, 5);
+        assert_eq!(output_map(2, false).0, 2);
+        assert_eq!(output_map(1, false).0, 1);
+        assert_eq!(output_map(6, false).0, 4);
+        assert_eq!(output_map(3, false).0, 3);
+        // 3/2.1: L C R Ls Rs LFE -> FL FR FC LFE BL BR.
+        let (_, m) = output_map(7, true);
+        let slot = |src| m.iter().find(|e| e.0 == src).map(|e| e.1);
+        assert_eq!(
+            [slot(1), slot(2), slot(3), slot(4), slot(5), slot(6)],
+            [Some(0), Some(2), Some(1), Some(4), Some(5), Some(3)]
+        );
+    }
+}

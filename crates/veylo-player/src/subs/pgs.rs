@@ -1,0 +1,1650 @@
+//! Blu-ray HDMV Presentation Graphics (PGS / `.sup`) decoding, in pure Rust.
+//!
+//! A PGS stream is a sequence of segments, `[type: u8][length: u16 BE]
+//! [payload]`, optionally behind a 13-byte `PG` header carrying 90 kHz
+//! timestamps (`.sup` files). Segments group into *display sets*:
+//!
+//! * `0x16` PCS (presentation composition): video size, composition state
+//!   (epoch start / acquisition point / normal), the palette to use and the
+//!   placed objects (with optional cropping). No objects clears the screen.
+//! * `0x17` WDS (window definition).
+//! * `0x14` PDS (palette): `index, Y, Cr, Cb, alpha` entries.
+//! * `0x15` ODS (object): an RLE-compressed 8-bit indexed bitmap, possibly
+//!   split across several segments.
+//! * `0x80` END: the display set is complete and is shown at the PCS time.
+//!
+//! [`PgsDecoder`] keeps the epoch state (palettes and objects), composites
+//! each display set into one straight-alpha RGBA [`SubtitleBitmap`] and
+//! keeps a short timeline of what is on screen when. Matroska tracks that
+//! mkvmerge stored zlib-compressed are inflated transparently. Corrupt input
+//! is skipped; nothing panics and allocations are bounded.
+
+use std::collections::HashMap;
+
+use crate::{Packet, SubtitleBitmap};
+
+pub const SEGMENT_PDS: u8 = 0x14;
+pub const SEGMENT_ODS: u8 = 0x15;
+pub const SEGMENT_PCS: u8 = 0x16;
+pub const SEGMENT_WDS: u8 = 0x17;
+pub const SEGMENT_END: u8 = 0x80;
+
+/// Largest object (and composed bitmap) accepted.
+pub const MAX_OBJECT_WIDTH: u32 = 4096;
+pub const MAX_OBJECT_HEIGHT: u32 = 2160;
+/// How long a display set stays up when no later one ends it.
+pub const FALLBACK_DISPLAY_SECS: f64 = 8.0;
+
+/// Display sets ending this long before the newest one are dropped.
+const KEEP_BEHIND_SECS: f64 = 30.0;
+/// Hard cap on the timeline length.
+const MAX_EVENTS: usize = 128;
+/// PGS allows 64 objects per epoch.
+const MAX_OBJECTS: usize = 64;
+const SAME_PTS_EPSILON: f64 = 1e-3;
+const PTS_HZ: f64 = 90_000.0;
+/// Bound on inflated zlib packets.
+const MAX_INFLATED_BYTES: usize = 32 << 20;
+
+/// PCS `composition_state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompositionState {
+    /// `0x00`: an update within the epoch.
+    Normal,
+    /// `0x40`: a refresh point repeating the epoch state.
+    AcquisitionPoint,
+    /// `0x80`: a new epoch; earlier palettes and objects are discarded.
+    EpochStart,
+}
+
+/// A cropping rectangle in object coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Crop {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// One object placed by a PCS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompositionObject {
+    pub object_id: u16,
+    pub window_id: u8,
+    pub x: u16,
+    pub y: u16,
+    /// Shown even when subtitles are off on players honouring the flag.
+    pub forced: bool,
+    pub crop: Option<Crop>,
+}
+
+/// A parsed Presentation Composition Segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Composition {
+    pub video_width: u16,
+    pub video_height: u16,
+    pub composition_number: u16,
+    pub state: CompositionState,
+    pub palette_update: bool,
+    pub palette_id: u8,
+    pub objects: Vec<CompositionObject>,
+}
+
+/// A window from a Window Definition Segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    pub id: u8,
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// What is on screen from `start_secs` until `end_secs` (`None`: nothing).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PgsEvent {
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub bitmap: Option<SubtitleBitmap>,
+}
+
+/// A decoded object: 8-bit palette indices, row-major.
+#[derive(Debug, Clone)]
+struct Object {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+/// An ODS being assembled from fragments.
+#[derive(Debug, Clone)]
+struct PendingObject {
+    width: u32,
+    height: u32,
+    data: Vec<u8>,
+}
+
+/// Raw `[Y, Cr, Cb, A]` palette entries; undefined entries are transparent.
+type RawPalette = Box<[[u8; 4]; 256]>;
+const TRANSPARENT_ENTRY: [u8; 4] = [16, 128, 128, 0];
+
+/// Stateful PGS display-set decoder with an on-screen timeline.
+#[derive(Debug, Clone, Default)]
+pub struct PgsDecoder {
+    palettes: HashMap<u8, RawPalette>,
+    objects: HashMap<u16, Object>,
+    pending: HashMap<u16, PendingObject>,
+    /// PCS of the display set being read, with its presentation time.
+    composition: Option<(f64, Composition)>,
+    windows: Vec<Window>,
+    events: Vec<PgsEvent>,
+    /// Last bitmap id handed out (never reset, so ids stay unique).
+    last_id: u64,
+}
+
+impl PgsDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feeds one demuxed packet (Matroska block, M2TS PES payload, or a
+    /// chunk of a `.sup` file), timed by its `pts_secs` unless it carries
+    /// `PG` headers.
+    pub fn push_packet(&mut self, packet: &Packet) {
+        self.push_data(&packet.data, packet.pts_secs);
+    }
+
+    /// Feeds raw PGS bytes: bare segments timed by `pts_secs`, `PG`-prefixed
+    /// segments timed by their own header, or a zlib stream of either.
+    pub fn push_data(&mut self, data: &[u8], pts_secs: f64) {
+        if is_zlib(data) {
+            if let Some(inflated) = inflate_zlib(data, MAX_INFLATED_BYTES) {
+                self.push_segments(&inflated, pts_secs);
+            }
+            return;
+        }
+        self.push_segments(data, pts_secs);
+    }
+
+    fn push_segments(&mut self, data: &[u8], pts_secs: f64) {
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let (seg_pts, header) = if data[pos..].starts_with(b"PG") {
+                let Some(pts) = data.get(pos + 2..pos + 6) else {
+                    return;
+                };
+                let pts = u32::from_be_bytes([pts[0], pts[1], pts[2], pts[3]]);
+                (f64::from(pts) / PTS_HZ, pos + 10)
+            } else {
+                (pts_secs, pos)
+            };
+            let Some(head) = data.get(header..header + 3) else {
+                return;
+            };
+            let kind = head[0];
+            let len = usize::from(u16::from_be_bytes([head[1], head[2]]));
+            let body_start = header + 3;
+            let Some(payload) = data.get(body_start..body_start + len) else {
+                return; // truncated segment
+            };
+            self.segment(kind, payload, seg_pts);
+            pos = body_start + len;
+        }
+    }
+
+    fn segment(&mut self, kind: u8, payload: &[u8], pts_secs: f64) {
+        match kind {
+            SEGMENT_PCS => {
+                let Some(comp) = parse_pcs(payload) else {
+                    return;
+                };
+                if comp.state == CompositionState::EpochStart {
+                    self.palettes.clear();
+                    self.objects.clear();
+                    self.pending.clear();
+                    self.windows.clear();
+                }
+                self.composition = Some((pts_secs, comp));
+            }
+            SEGMENT_WDS => {
+                if let Some(windows) = parse_wds(payload) {
+                    self.windows = windows;
+                }
+            }
+            SEGMENT_PDS => self.palette(payload),
+            SEGMENT_ODS => self.object(payload),
+            SEGMENT_END => self.end_display_set(),
+            _ => {}
+        }
+    }
+
+    fn palette(&mut self, payload: &[u8]) {
+        let Some(&id) = payload.first() else {
+            return;
+        };
+        let entries = payload.get(2..).unwrap_or(&[]);
+        let palette = self
+            .palettes
+            .entry(id)
+            .or_insert_with(|| Box::new([TRANSPARENT_ENTRY; 256]));
+        for e in entries.chunks_exact(5) {
+            palette[usize::from(e[0])] = [e[1], e[2], e[3], e[4]];
+        }
+    }
+
+    fn object(&mut self, payload: &[u8]) {
+        if payload.len() < 4 {
+            return;
+        }
+        let id = u16::from_be_bytes([payload[0], payload[1]]);
+        let flags = payload[3];
+        let first = flags & 0x80 != 0;
+        let last = flags & 0x40 != 0;
+        if first {
+            let Some(h) = payload.get(4..11) else {
+                self.pending.remove(&id);
+                return;
+            };
+            let width = u32::from(u16::from_be_bytes([h[3], h[4]]));
+            let height = u32::from(u16::from_be_bytes([h[5], h[6]]));
+            if !valid_size(width, height) {
+                self.pending.remove(&id);
+                return;
+            }
+            let mut data = Vec::new();
+            append_bounded(&mut data, &payload[11..], width, height);
+            self.pending.insert(
+                id,
+                PendingObject {
+                    width,
+                    height,
+                    data,
+                },
+            );
+        } else if let Some(p) = self.pending.get_mut(&id) {
+            append_bounded(&mut p.data, &payload[4..], p.width, p.height);
+        } else {
+            return; // continuation without a start
+        }
+        if last {
+            let Some(p) = self.pending.remove(&id) else {
+                return;
+            };
+            if self.objects.len() >= MAX_OBJECTS && !self.objects.contains_key(&id) {
+                return;
+            }
+            if let Some(pixels) = decode_rle(&p.data, p.width, p.height) {
+                self.objects.insert(
+                    id,
+                    Object {
+                        width: p.width,
+                        height: p.height,
+                        pixels,
+                    },
+                );
+            }
+        }
+    }
+
+    fn end_display_set(&mut self) {
+        let Some((pts, comp)) = self.composition.take() else {
+            return;
+        };
+        if !pts.is_finite() {
+            return;
+        }
+        let bitmap = if comp.objects.is_empty() {
+            None
+        } else {
+            self.compose(&comp)
+        };
+        self.insert_event(pts, bitmap);
+    }
+
+    /// Composites the placed objects into one bitmap covering their
+    /// bounding box. `None` when nothing visible results (missing palette or
+    /// objects, e.g. right after a seek into an epoch).
+    fn compose(&mut self, comp: &Composition) -> Option<SubtitleBitmap> {
+        let palette = self.palettes.get(&comp.palette_id)?;
+        let bt709 = comp.video_height >= 720;
+        let lut: Vec<[u8; 4]> = palette
+            .iter()
+            .map(|&[y, cr, cb, a]| ycbcr_to_rgba(y, cr, cb, a, bt709))
+            .collect();
+        let (vw, vh) = (u32::from(comp.video_width), u32::from(comp.video_height));
+
+        struct Piece<'a> {
+            obj: &'a Object,
+            sx: u32,
+            sy: u32,
+            w: u32,
+            h: u32,
+            dx: u32,
+            dy: u32,
+        }
+        let mut pieces = Vec::new();
+        for co in &comp.objects {
+            let Some(obj) = self.objects.get(&co.object_id) else {
+                continue;
+            };
+            let (sx, sy, mut w, mut h) = match co.crop {
+                Some(c) => {
+                    let sx = u32::from(c.x).min(obj.width);
+                    let sy = u32::from(c.y).min(obj.height);
+                    (
+                        sx,
+                        sy,
+                        u32::from(c.width).min(obj.width - sx),
+                        u32::from(c.height).min(obj.height - sy),
+                    )
+                }
+                None => (0, 0, obj.width, obj.height),
+            };
+            let (dx, dy) = (u32::from(co.x), u32::from(co.y));
+            if vw > 0 && vh > 0 {
+                if dx >= vw || dy >= vh {
+                    continue;
+                }
+                w = w.min(vw - dx);
+                h = h.min(vh - dy);
+            }
+            if w == 0 || h == 0 {
+                continue;
+            }
+            pieces.push(Piece {
+                obj,
+                sx,
+                sy,
+                w,
+                h,
+                dx,
+                dy,
+            });
+        }
+        let x0 = pieces.iter().map(|p| p.dx).min()?;
+        let y0 = pieces.iter().map(|p| p.dy).min()?;
+        let x1 = pieces.iter().map(|p| p.dx + p.w).max()?;
+        let y1 = pieces.iter().map(|p| p.dy + p.h).max()?;
+        let bw = (x1 - x0).min(MAX_OBJECT_WIDTH);
+        let bh = (y1 - y0).min(MAX_OBJECT_HEIGHT);
+        let mut rgba = vec![0u8; bw as usize * bh as usize * 4];
+        let mut visible = false;
+        for p in &pieces {
+            for row in 0..p.h {
+                let ty = p.dy - y0 + row;
+                if ty >= bh {
+                    break;
+                }
+                let src_row = (p.sy + row) as usize * p.obj.width as usize;
+                for col in 0..p.w {
+                    let tx = p.dx - x0 + col;
+                    if tx >= bw {
+                        break;
+                    }
+                    let index = p.obj.pixels[src_row + (p.sx + col) as usize];
+                    let src = lut[usize::from(index)];
+                    if src[3] == 0 {
+                        continue;
+                    }
+                    visible = true;
+                    let at = (ty as usize * bw as usize + tx as usize) * 4;
+                    blend_over(&mut rgba[at..at + 4], src);
+                }
+            }
+        }
+        if !visible {
+            return None;
+        }
+        self.last_id += 1;
+        Some(SubtitleBitmap {
+            id: self.last_id,
+            width: bw,
+            height: bh,
+            x: x0,
+            y: y0,
+            video_width: vw,
+            video_height: vh,
+            rgba,
+        })
+    }
+
+    fn insert_event(&mut self, pts: f64, bitmap: Option<SubtitleBitmap>) {
+        // The same display set read again after a seek: keep the cached id
+        // when the picture is unchanged.
+        if let Some(e) = self
+            .events
+            .iter_mut()
+            .find(|e| (e.start_secs - pts).abs() <= SAME_PTS_EPSILON)
+        {
+            let same = match (&e.bitmap, &bitmap) {
+                (Some(a), Some(b)) => same_picture(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                e.bitmap = bitmap;
+            }
+            return;
+        }
+        let at = self.events.partition_point(|e| e.start_secs <= pts);
+        let next_start = self.events.get(at).map_or(f64::INFINITY, |e| e.start_secs);
+        let end_secs = (pts + FALLBACK_DISPLAY_SECS).min(next_start);
+        if at > 0 {
+            let prev = &mut self.events[at - 1];
+            prev.end_secs = prev.end_secs.min(pts);
+        }
+        self.events.insert(
+            at,
+            PgsEvent {
+                start_secs: pts,
+                end_secs,
+                bitmap,
+            },
+        );
+        self.events.retain(|e| e.end_secs >= pts - KEEP_BEHIND_SECS);
+        if self.events.len() > MAX_EVENTS {
+            let excess = self.events.len() - MAX_EVENTS;
+            self.events.drain(..excess);
+        }
+    }
+
+    /// The bitmap on screen at `time_secs` (stream time, no delay).
+    pub fn active_at(&self, time_secs: f64) -> Option<&SubtitleBitmap> {
+        if !time_secs.is_finite() {
+            return None;
+        }
+        let idx = self.events.partition_point(|e| e.start_secs <= time_secs);
+        let e = self.events.get(idx.checked_sub(1)?)?;
+        if time_secs < e.end_secs {
+            e.bitmap.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// The timeline, sorted by start time.
+    pub fn events(&self) -> &[PgsEvent] {
+        &self.events
+    }
+
+    /// Windows of the current epoch (from the last WDS).
+    pub fn windows(&self) -> &[Window] {
+        &self.windows
+    }
+
+    /// Forgets all decoding state and the timeline (seek / track switch).
+    /// Bitmap ids keep increasing.
+    pub fn reset(&mut self) {
+        let last_id = self.last_id;
+        *self = Self {
+            last_id,
+            ..Self::default()
+        };
+    }
+}
+
+/// Marks bitmap ids handed out by a [`SupTimeline`], so they never equal
+/// ids of a streamed [`PgsDecoder`].
+const SUP_ID_TAG: u64 = 1 << 63;
+/// Display sets one `.sup` file may hold (a feature film has a few
+/// thousand).
+const MAX_SUP_DISPLAY_SETS: usize = 1 << 20;
+/// Decoded `.sup` bitmaps kept around the playback position by
+/// [`SupTimeline::trim_cache`].
+const SUP_CACHE_KEEP: usize = 4;
+
+/// Distinguishes the bitmap ids of different loaded `.sup` files.
+static SUP_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One display set of a `.sup` file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SupDisplaySet {
+    /// Presentation time of its PCS.
+    pub start_secs: f64,
+    /// When the next display set replaces it (or
+    /// [`FALLBACK_DISPLAY_SECS`] later for the last one).
+    pub end_secs: f64,
+    /// Whether the PCS places any object (`false`: it clears the screen).
+    pub has_objects: bool,
+    /// Byte range to replay to decode this set: from the start of its epoch
+    /// (the last epoch start or acquisition point) to the end of its END
+    /// segment.
+    replay_from: usize,
+    replay_to: usize,
+}
+
+/// The bitmap timeline of an external Blu-ray `.sup` file.
+///
+/// Loading only indexes the display sets; each bitmap is decoded when first
+/// looked up (by replaying its epoch through a fresh [`PgsDecoder`]) and
+/// cached, so a whole film never sits decoded in memory at once.
+/// [`SupTimeline::trim_cache`] drops cached bitmaps away from the playback
+/// position.
+#[derive(Debug, Clone)]
+pub struct SupTimeline {
+    data: std::sync::Arc<[u8]>,
+    sets: Vec<SupDisplaySet>,
+    cache: Vec<std::sync::OnceLock<Option<SubtitleBitmap>>>,
+    serial: u64,
+}
+
+impl SupTimeline {
+    /// Indexes a `.sup` file: a sequence of `PG` segments (`"PG"`, 32-bit
+    /// 90 kHz PTS and DTS, segment type, 16-bit length, payload). Corrupt
+    /// data ends the index early. `None` when no display set is found.
+    pub fn parse(data: impl Into<std::sync::Arc<[u8]>>) -> Option<Self> {
+        let data: std::sync::Arc<[u8]> = data.into();
+        let mut sets: Vec<SupDisplaySet> = Vec::new();
+        // PCS of the display set being read: (pts, segment offset, objects?).
+        let mut open: Option<(f64, usize, bool)> = None;
+        let mut epoch_from = 0usize;
+        let mut pos = 0usize;
+        while let Some(header) = data.get(pos..pos + 13) {
+            if &header[..2] != b"PG" {
+                // Resynchronise on the next magic (some rips pad segments).
+                match find_magic(&data[pos + 1..]) {
+                    Some(skip) => {
+                        pos += 1 + skip;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            let pts = f64::from(u32::from_be_bytes([
+                header[2], header[3], header[4], header[5],
+            ])) / PTS_HZ;
+            let kind = header[10];
+            let len = usize::from(u16::from_be_bytes([header[11], header[12]]));
+            let body = pos + 13;
+            let Some(payload) = data.get(body..body + len) else {
+                break; // truncated file
+            };
+            match kind {
+                SEGMENT_PCS => {
+                    if let Some(comp) = parse_pcs(payload) {
+                        if comp.state != CompositionState::Normal {
+                            epoch_from = pos;
+                        }
+                        open = Some((pts, pos, !comp.objects.is_empty()));
+                    }
+                }
+                SEGMENT_END => {
+                    if let Some((start, _, has_objects)) = open.take() {
+                        if sets.len() >= MAX_SUP_DISPLAY_SETS {
+                            break;
+                        }
+                        let set = SupDisplaySet {
+                            start_secs: start,
+                            end_secs: start + FALLBACK_DISPLAY_SECS,
+                            has_objects,
+                            replay_from: epoch_from,
+                            replay_to: body + len,
+                        };
+                        // A set at the same time as the previous replaces it.
+                        match sets.last_mut() {
+                            Some(last) if (last.start_secs - start).abs() <= SAME_PTS_EPSILON => {
+                                *last = set
+                            }
+                            _ => sets.push(set),
+                        }
+                    }
+                }
+                _ => {}
+            }
+            pos = body + len;
+        }
+        if sets.is_empty() {
+            return None;
+        }
+        // Files are written in order; sort anyway (stable) for odd muxers.
+        sets.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+        for i in 0..sets.len() {
+            if let Some(next) = sets.get(i + 1).map(|s| s.start_secs) {
+                let set = &mut sets[i];
+                set.end_secs = set.end_secs.min(next);
+            }
+        }
+        let cache = (0..sets.len())
+            .map(|_| std::sync::OnceLock::new())
+            .collect();
+        Some(Self {
+            data,
+            sets,
+            cache,
+            serial: SUP_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+        })
+    }
+
+    /// The display sets, sorted by start time.
+    pub fn display_sets(&self) -> &[SupDisplaySet] {
+        &self.sets
+    }
+
+    /// Index of the display set on screen at `time_secs`.
+    fn index_at(&self, time_secs: f64) -> Option<usize> {
+        if !time_secs.is_finite() {
+            return None;
+        }
+        let i = self
+            .sets
+            .partition_point(|s| s.start_secs <= time_secs)
+            .checked_sub(1)?;
+        let set = &self.sets[i];
+        (time_secs < set.end_secs && set.has_objects).then_some(i)
+    }
+
+    /// The bitmap on screen at `time_secs` (file time, no delay), decoded on
+    /// first use.
+    pub fn active_at(&self, time_secs: f64) -> Option<&SubtitleBitmap> {
+        let i = self.index_at(time_secs)?;
+        self.cache[i].get_or_init(|| self.decode(i)).as_ref()
+    }
+
+    /// Drops cached bitmaps other than the few around `time_secs`, bounding
+    /// memory during long playback.
+    pub fn trim_cache(&mut self, time_secs: f64) {
+        let centre = if time_secs.is_finite() {
+            self.sets.partition_point(|s| s.start_secs <= time_secs)
+        } else {
+            0
+        };
+        let keep = centre.saturating_sub(SUP_CACHE_KEEP)..centre + SUP_CACHE_KEEP;
+        for (i, slot) in self.cache.iter_mut().enumerate() {
+            if !keep.contains(&i) && slot.get().is_some() {
+                *slot = std::sync::OnceLock::new();
+            }
+        }
+    }
+
+    /// Number of decoded bitmaps currently cached.
+    pub fn cached_count(&self) -> usize {
+        self.cache.iter().filter(|s| s.get().is_some()).count()
+    }
+
+    fn decode(&self, i: usize) -> Option<SubtitleBitmap> {
+        let set = &self.sets[i];
+        let bytes = self.data.get(set.replay_from..set.replay_to)?;
+        let mut decoder = PgsDecoder::new();
+        decoder.push_data(bytes, f64::NAN);
+        let event = decoder
+            .events
+            .iter()
+            .find(|e| (e.start_secs - set.start_secs).abs() <= SAME_PTS_EPSILON)?;
+        let mut bitmap = event.bitmap.clone()?;
+        // Stable per file and display set, distinct from streamed ids.
+        bitmap.id = SUP_ID_TAG | ((self.serial & 0x7FFF_FFFF) << 32) | (i as u64 + 1);
+        Some(bitmap)
+    }
+}
+
+/// Offset of the next `PG` magic in `data`.
+fn find_magic(data: &[u8]) -> Option<usize> {
+    data.windows(2).position(|w| w == b"PG")
+}
+
+/// Whether `data` starts like a `.sup` file (a `PG` segment header with a
+/// known segment type).
+pub fn looks_like_sup(data: &[u8]) -> bool {
+    data.len() >= 13
+        && data.starts_with(b"PG")
+        && matches!(
+            data[10],
+            SEGMENT_PCS | SEGMENT_WDS | SEGMENT_PDS | SEGMENT_ODS | SEGMENT_END
+        )
+}
+
+fn valid_size(width: u32, height: u32) -> bool {
+    (1..=MAX_OBJECT_WIDTH).contains(&width) && (1..=MAX_OBJECT_HEIGHT).contains(&height)
+}
+
+/// Appends RLE bytes, capped at the worst-case encoding size of a
+/// `width x height` object (4 bytes per pixel plus 2 per line end).
+fn append_bounded(data: &mut Vec<u8>, more: &[u8], width: u32, height: u32) {
+    let cap = (width as usize * height as usize * 4) + height as usize * 2 + 16;
+    let room = cap.saturating_sub(data.len());
+    data.extend_from_slice(&more[..more.len().min(room)]);
+}
+
+fn same_picture(a: &SubtitleBitmap, b: &SubtitleBitmap) -> bool {
+    (a.width, a.height, a.x, a.y, a.video_width, a.video_height)
+        == (b.width, b.height, b.x, b.y, b.video_width, b.video_height)
+        && a.rgba == b.rgba
+}
+
+/// Straight-alpha "source over destination".
+fn blend_over(dst: &mut [u8], src: [u8; 4]) {
+    let sa = u32::from(src[3]);
+    let da = u32::from(dst[3]);
+    if sa == 255 || da == 0 {
+        dst.copy_from_slice(&src);
+        return;
+    }
+    // Alphas scaled to 0..=255*255.
+    let out_a = sa * 255 + da * (255 - sa);
+    for i in 0..3 {
+        let c = (u32::from(src[i]) * sa * 255 + u32::from(dst[i]) * da * (255 - sa) + out_a / 2)
+            / out_a;
+        dst[i] = c.min(255) as u8;
+    }
+    dst[3] = ((out_a + 127) / 255).min(255) as u8;
+}
+
+/// Parses a Presentation Composition Segment payload.
+pub fn parse_pcs(p: &[u8]) -> Option<Composition> {
+    let be16 = |i: usize| -> Option<u16> { Some(u16::from_be_bytes([*p.get(i)?, *p.get(i + 1)?])) };
+    let video_width = be16(0)?;
+    let video_height = be16(2)?;
+    let composition_number = be16(5)?;
+    let state = match *p.get(7)? {
+        s if s & 0x80 != 0 => CompositionState::EpochStart,
+        s if s & 0x40 != 0 => CompositionState::AcquisitionPoint,
+        _ => CompositionState::Normal,
+    };
+    let palette_update = *p.get(8)? & 0x80 != 0;
+    let palette_id = *p.get(9)?;
+    let count = *p.get(10)?;
+    let mut objects = Vec::with_capacity(usize::from(count));
+    let mut i = 11;
+    for _ in 0..count {
+        let object_id = be16(i)?;
+        let window_id = *p.get(i + 2)?;
+        let flags = *p.get(i + 3)?;
+        let x = be16(i + 4)?;
+        let y = be16(i + 6)?;
+        i += 8;
+        let crop = if flags & 0x80 != 0 {
+            let c = Crop {
+                x: be16(i)?,
+                y: be16(i + 2)?,
+                width: be16(i + 4)?,
+                height: be16(i + 6)?,
+            };
+            i += 8;
+            Some(c)
+        } else {
+            None
+        };
+        objects.push(CompositionObject {
+            object_id,
+            window_id,
+            x,
+            y,
+            forced: flags & 0x40 != 0,
+            crop,
+        });
+    }
+    Some(Composition {
+        video_width,
+        video_height,
+        composition_number,
+        state,
+        palette_update,
+        palette_id,
+        objects,
+    })
+}
+
+/// Parses a Window Definition Segment payload.
+pub fn parse_wds(p: &[u8]) -> Option<Vec<Window>> {
+    let count = usize::from(*p.first()?);
+    let be16 = |i: usize| -> Option<u16> { Some(u16::from_be_bytes([*p.get(i)?, *p.get(i + 1)?])) };
+    (0..count)
+        .map(|n| {
+            let i = 1 + n * 9;
+            Some(Window {
+                id: *p.get(i)?,
+                x: be16(i + 1)?,
+                y: be16(i + 3)?,
+                width: be16(i + 5)?,
+                height: be16(i + 7)?,
+            })
+        })
+        .collect()
+}
+
+/// Converts a limited-range PGS palette entry to straight RGBA8, with the
+/// BT.709 matrix (HD/UHD video) or BT.601 (SD).
+pub fn ycbcr_to_rgba(y: u8, cr: u8, cb: u8, alpha: u8, bt709: bool) -> [u8; 4] {
+    let y = (f32::from(y) - 16.0) * 1.164_383;
+    let cb = f32::from(cb) - 128.0;
+    let cr = f32::from(cr) - 128.0;
+    let (r, g, b) = if bt709 {
+        (
+            y + 1.792_741 * cr,
+            y - 0.213_249 * cb - 0.532_909 * cr,
+            y + 2.112_402 * cb,
+        )
+    } else {
+        (
+            y + 1.596_027 * cr,
+            y - 0.391_762 * cb - 0.812_968 * cr,
+            y + 2.017_232 * cb,
+        )
+    };
+    let clamp = |v: f32| v.round().clamp(0.0, 255.0) as u8;
+    [clamp(r), clamp(g), clamp(b), alpha]
+}
+
+/// Decodes PGS run-length data into `width * height` palette indices.
+///
+/// Codes: a non-zero byte is one pixel of that colour; `00 00` ends a line;
+/// `00 0L` / `00 4L LL` are runs of colour 0 (6 / 14-bit length);
+/// `00 8L CC` / `00 CL LL CC` are runs of colour `CC`. Runs past the line
+/// end are clipped, data past the last line is ignored, and pixels never
+/// written stay 0. `None` for sizes outside 1..=4096 x 1..=2160.
+pub fn decode_rle(data: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    if !valid_size(width, height) {
+        return None;
+    }
+    let (w, h) = (width as usize, height as usize);
+    let mut out = vec![0u8; w * h];
+    let (mut x, mut y) = (0usize, 0usize);
+    let mut i = 0usize;
+    while i < data.len() && y < h {
+        let b = data[i];
+        i += 1;
+        let (len, color) = if b != 0 {
+            (1, b)
+        } else {
+            let Some(&b2) = data.get(i) else { break };
+            i += 1;
+            if b2 == 0 {
+                x = 0;
+                y += 1;
+                continue;
+            }
+            let mut len = usize::from(b2 & 0x3F);
+            if b2 & 0x40 != 0 {
+                let Some(&lo) = data.get(i) else { break };
+                i += 1;
+                len = (len << 8) | usize::from(lo);
+            }
+            let color = if b2 & 0x80 != 0 {
+                let Some(&c) = data.get(i) else { break };
+                i += 1;
+                c
+            } else {
+                0
+            };
+            (len, color)
+        };
+        let run = len.min(w - x);
+        if run > 0 {
+            let start = y * w + x;
+            out[start..start + run].fill(color);
+            x += run;
+        }
+    }
+    Some(out)
+}
+
+/// A zlib header (`CMF`/`FLG`, deflate, valid check bits). PGS segment
+/// types and `PG` never look like one.
+fn is_zlib(d: &[u8]) -> bool {
+    d.len() >= 2
+        && d[0] & 0x0F == 8
+        && d[0] >> 4 <= 7
+        && (u16::from(d[0]) << 8 | u16::from(d[1])) % 31 == 0
+}
+
+/// Inflates a zlib stream (RFC 1950/1951). `None` on corrupt data, a preset
+/// dictionary, or output beyond `max_out` bytes. The Adler-32 trailer is not
+/// checked.
+pub fn inflate_zlib(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    if !is_zlib(data) || data[1] & 0x20 != 0 {
+        return None;
+    }
+    inflate(&data[2..], max_out)
+}
+
+struct Bits<'a> {
+    data: &'a [u8],
+    pos: usize,
+    buf: u32,
+    count: u32,
+}
+
+impl Bits<'_> {
+    /// `n` (<= 16) bits, LSB first.
+    fn bits(&mut self, n: u32) -> Option<u32> {
+        while self.count < n {
+            let byte = *self.data.get(self.pos)?;
+            self.pos += 1;
+            self.buf |= u32::from(byte) << self.count;
+            self.count += 8;
+        }
+        let v = self.buf & ((1u32 << n) - 1);
+        self.buf >>= n;
+        self.count -= n;
+        Some(v)
+    }
+
+    fn align(&mut self) {
+        self.buf = 0;
+        self.count = 0;
+    }
+}
+
+/// Canonical Huffman decoding table (counts per length, symbols by code).
+struct Huffman {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+impl Huffman {
+    fn new(lengths: &[u8]) -> Option<Self> {
+        let mut counts = [0u16; 16];
+        for &l in lengths {
+            counts[usize::from(l)] += 1;
+        }
+        counts[0] = 0;
+        let mut left: i32 = 1;
+        for &c in &counts[1..] {
+            left = (left << 1) - i32::from(c);
+            if left < 0 {
+                return None; // over-subscribed
+            }
+        }
+        let mut offsets = [0u16; 16];
+        for len in 1..15 {
+            offsets[len + 1] = offsets[len] + counts[len];
+        }
+        let mut symbols = vec![0u16; lengths.len()];
+        for (sym, &l) in lengths.iter().enumerate() {
+            if l != 0 {
+                let o = &mut offsets[usize::from(l)];
+                symbols[usize::from(*o)] = sym as u16;
+                *o += 1;
+            }
+        }
+        Some(Self { counts, symbols })
+    }
+
+    fn decode(&self, bits: &mut Bits<'_>) -> Option<u16> {
+        let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
+        for len in 1..16 {
+            code |= bits.bits(1)? as i32;
+            let count = i32::from(self.counts[len]);
+            if code - count < first {
+                return self.symbols.get((index + code - first) as usize).copied();
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        None
+    }
+}
+
+const LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const LEN_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+const CODE_LENGTH_ORDER: [usize; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+];
+
+/// Raw deflate.
+fn inflate(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    let mut bits = Bits {
+        data,
+        pos: 0,
+        buf: 0,
+        count: 0,
+    };
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let last = bits.bits(1)? == 1;
+        match bits.bits(2)? {
+            0 => {
+                bits.align();
+                let len = bits.bits(16)? as usize;
+                let nlen = bits.bits(16)? as usize;
+                if len != !nlen & 0xFFFF || out.len() + len > max_out {
+                    return None;
+                }
+                let chunk = bits.data.get(bits.pos..bits.pos + len)?;
+                out.extend_from_slice(chunk);
+                bits.pos += len;
+            }
+            1 => {
+                let mut lengths = [0u8; 288 + 30];
+                lengths[..144].fill(8);
+                lengths[144..256].fill(9);
+                lengths[256..280].fill(7);
+                lengths[280..288].fill(8);
+                lengths[288..].fill(5);
+                let lit = Huffman::new(&lengths[..288])?;
+                let dist = Huffman::new(&lengths[288..])?;
+                inflate_block(&mut bits, &mut out, &lit, &dist, max_out)?;
+            }
+            2 => {
+                let nlit = bits.bits(5)? as usize + 257;
+                let ndist = bits.bits(5)? as usize + 1;
+                let ncode = bits.bits(4)? as usize + 4;
+                if nlit > 286 || ndist > 30 {
+                    return None;
+                }
+                let mut cl = [0u8; 19];
+                for &k in &CODE_LENGTH_ORDER[..ncode] {
+                    cl[k] = bits.bits(3)? as u8;
+                }
+                let cl = Huffman::new(&cl)?;
+                let mut lengths = vec![0u8; nlit + ndist];
+                let mut i = 0;
+                while i < lengths.len() {
+                    let sym = cl.decode(&mut bits)?;
+                    let (value, repeat) = match sym {
+                        0..=15 => (sym as u8, 1),
+                        16 => (*lengths.get(i.checked_sub(1)?)?, 3 + bits.bits(2)? as usize),
+                        17 => (0, 3 + bits.bits(3)? as usize),
+                        18 => (0, 11 + bits.bits(7)? as usize),
+                        _ => return None,
+                    };
+                    if i + repeat > lengths.len() {
+                        return None;
+                    }
+                    lengths[i..i + repeat].fill(value);
+                    i += repeat;
+                }
+                if lengths[256] == 0 {
+                    return None; // no end-of-block code
+                }
+                let lit = Huffman::new(&lengths[..nlit])?;
+                let dist = Huffman::new(&lengths[nlit..])?;
+                inflate_block(&mut bits, &mut out, &lit, &dist, max_out)?;
+            }
+            _ => return None,
+        }
+        if last {
+            return Some(out);
+        }
+    }
+}
+
+fn inflate_block(
+    bits: &mut Bits<'_>,
+    out: &mut Vec<u8>,
+    lit: &Huffman,
+    dist: &Huffman,
+    max_out: usize,
+) -> Option<()> {
+    loop {
+        let sym = usize::from(lit.decode(bits)?);
+        match sym {
+            0..=255 => {
+                if out.len() >= max_out {
+                    return None;
+                }
+                out.push(sym as u8);
+            }
+            256 => return Some(()),
+            _ => {
+                let i = sym - 257;
+                let len =
+                    usize::from(*LEN_BASE.get(i)?) + bits.bits(u32::from(LEN_EXTRA[i]))? as usize;
+                let d = usize::from(dist.decode(bits)?);
+                let distance =
+                    usize::from(*DIST_BASE.get(d)?) + bits.bits(u32::from(DIST_EXTRA[d]))? as usize;
+                if distance > out.len() || out.len() + len > max_out {
+                    return None;
+                }
+                let from = out.len() - distance;
+                for k in 0..len {
+                    let byte = out[from + k];
+                    out.push(byte);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::TrackKind;
+
+    fn seg(kind: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![kind];
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// PCS payload; objects are `(object_id, x, y, crop)`.
+    fn pcs(
+        w: u16,
+        h: u16,
+        state: u8,
+        palette_id: u8,
+        objects: &[(u16, u16, u16, Option<[u16; 4]>)],
+    ) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&w.to_be_bytes());
+        p.extend_from_slice(&h.to_be_bytes());
+        p.push(0x10);
+        p.extend_from_slice(&1u16.to_be_bytes());
+        p.push(state);
+        p.push(0);
+        p.push(palette_id);
+        p.push(objects.len() as u8);
+        for &(id, x, y, crop) in objects {
+            p.extend_from_slice(&id.to_be_bytes());
+            p.push(0);
+            p.push(if crop.is_some() { 0x80 } else { 0 });
+            p.extend_from_slice(&x.to_be_bytes());
+            p.extend_from_slice(&y.to_be_bytes());
+            if let Some(c) = crop {
+                for v in c {
+                    p.extend_from_slice(&v.to_be_bytes());
+                }
+            }
+        }
+        p
+    }
+
+    /// PDS payload from `(index, Y, Cr, Cb, A)`.
+    fn pds(id: u8, entries: &[[u8; 5]]) -> Vec<u8> {
+        let mut p = vec![id, 0];
+        for e in entries {
+            p.extend_from_slice(e);
+        }
+        p
+    }
+
+    /// ODS segments for an object, split into `parts` fragments.
+    fn ods(id: u16, w: u16, h: u16, rle: &[u8], parts: usize) -> Vec<Vec<u8>> {
+        let chunk = rle.len().div_ceil(parts).max(1);
+        let pieces: Vec<&[u8]> = if rle.is_empty() {
+            vec![&[][..]]
+        } else {
+            rle.chunks(chunk).collect()
+        };
+        let n = pieces.len();
+        pieces
+            .into_iter()
+            .enumerate()
+            .map(|(i, piece)| {
+                let mut flags = 0u8;
+                if i == 0 {
+                    flags |= 0x80;
+                }
+                if i == n - 1 {
+                    flags |= 0x40;
+                }
+                let mut p = id.to_be_bytes().to_vec();
+                p.push(0);
+                p.push(flags);
+                if i == 0 {
+                    let len = (rle.len() + 4) as u32;
+                    p.extend_from_slice(&len.to_be_bytes()[1..]);
+                    p.extend_from_slice(&w.to_be_bytes());
+                    p.extend_from_slice(&h.to_be_bytes());
+                }
+                p.extend_from_slice(piece);
+                seg(SEGMENT_ODS, &p)
+            })
+            .collect()
+    }
+
+    fn end() -> Vec<u8> {
+        seg(SEGMENT_END, &[])
+    }
+
+    fn packet(pts: f64, data: Vec<u8>) -> Packet {
+        Packet {
+            track_id: 1,
+            kind: TrackKind::Subtitle,
+            pts_secs: pts,
+            dts_secs: pts,
+            duration_secs: 0.0,
+            is_keyframe: true,
+            data,
+        }
+    }
+
+    const WHITE: [u8; 5] = [1, 235, 128, 128, 255];
+    const HALF_RED: [u8; 5] = [2, 63, 240, 102, 128];
+
+    /// A 1080p display set: a 2x2 white object at (100, 900).
+    pub(crate) fn white_display_set() -> Vec<u8> {
+        let mut d = seg(
+            SEGMENT_PCS,
+            &pcs(1920, 1080, 0x80, 0, &[(0, 100, 900, None)]),
+        );
+        d.extend(seg(SEGMENT_WDS, &[1, 0, 0, 100, 3, 132, 0, 2, 0, 2]));
+        d.extend(seg(SEGMENT_PDS, &pds(0, &[WHITE])));
+        d.extend(ods(0, 2, 2, &[1, 1, 0, 0, 0, 0x82, 1, 0, 0], 1).concat());
+        d.extend(end());
+        d
+    }
+
+    pub(crate) fn clear_display_set() -> Vec<u8> {
+        let mut d = seg(SEGMENT_PCS, &pcs(1920, 1080, 0x00, 0, &[]));
+        d.extend(end());
+        d
+    }
+
+    /// Wraps bare segments in `.sup` framing, every segment at `pts`.
+    pub(crate) fn sup_frame(segments: &[u8], pts_secs: f64) -> Vec<u8> {
+        let pts = (pts_secs * PTS_HZ).round() as u32;
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos + 3 <= segments.len() {
+            let len = usize::from(u16::from_be_bytes([segments[pos + 1], segments[pos + 2]]));
+            out.extend_from_slice(b"PG");
+            out.extend_from_slice(&pts.to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&segments[pos..pos + 3 + len]);
+            pos += 3 + len;
+        }
+        out
+    }
+
+    /// A `.sup` file: white at 10 s, cleared at 12 s, a normal-state
+    /// palette update to red at 20 s (same epoch), cleared at 22 s.
+    pub(crate) fn sample_sup() -> Vec<u8> {
+        let mut sup = sup_frame(&white_display_set(), 10.0);
+        sup.extend(sup_frame(&clear_display_set(), 12.0));
+        let mut update = seg(
+            SEGMENT_PCS,
+            &pcs(1920, 1080, 0x00, 0, &[(0, 100, 900, None)]),
+        );
+        update.extend(seg(SEGMENT_PDS, &pds(0, &[[1, 63, 240, 102, 255]])));
+        update.extend(end());
+        sup.extend(sup_frame(&update, 20.0));
+        sup.extend(sup_frame(&clear_display_set(), 22.0));
+        sup
+    }
+
+    #[test]
+    fn sup_file_is_indexed_and_decoded_lazily() {
+        let sup = sample_sup();
+        assert!(looks_like_sup(&sup));
+        assert!(!looks_like_sup(b"1\n00:00:01,000 --> 00:00:02,000\n"));
+        let timeline = SupTimeline::parse(sup).expect("display sets");
+        let sets = timeline.display_sets();
+        assert_eq!(sets.len(), 4);
+        assert_eq!(
+            sets.iter()
+                .map(|s| (s.start_secs, s.end_secs, s.has_objects))
+                .collect::<Vec<_>>(),
+            [
+                (10.0, 12.0, true),
+                (12.0, 20.0, false),
+                (20.0, 22.0, true),
+                (22.0, 30.0, false)
+            ]
+        );
+        assert_eq!(timeline.cached_count(), 0);
+
+        let white = timeline.active_at(11.0).expect("white bitmap");
+        assert_eq!(
+            (white.width, white.height, white.x, white.y),
+            (2, 2, 100, 900)
+        );
+        assert_eq!(white.rgba, [255u8, 255, 255, 255].repeat(4));
+        assert!(timeline.active_at(9.9).is_none());
+        assert!(timeline.active_at(12.0).is_none());
+        assert!(timeline.active_at(f64::NAN).is_none());
+
+        // The update needs the object from the earlier display set in its epoch.
+        let red = timeline.active_at(21.0).expect("red bitmap");
+        assert!(
+            red.rgba[0] >= 254 && red.rgba[1] <= 2,
+            "{:?}",
+            &red.rgba[..4]
+        );
+        assert_ne!(red.id, white.id);
+        assert_eq!(timeline.active_at(10.5).unwrap().id, white.id);
+        assert!(white.id & SUP_ID_TAG != 0);
+        assert_eq!(timeline.cached_count(), 2);
+    }
+
+    #[test]
+    fn sup_cache_trim_and_corrupt_files() {
+        // 40 subtitles, 10 s apart, each cleared after 2 s.
+        let mut long = Vec::new();
+        for i in 0..40 {
+            long.extend(sup_frame(&white_display_set(), f64::from(i) * 10.0));
+            long.extend(sup_frame(&clear_display_set(), f64::from(i) * 10.0 + 2.0));
+        }
+        let mut timeline = SupTimeline::parse(long).unwrap();
+        assert_eq!(timeline.display_sets().len(), 80);
+        let id = timeline.active_at(1.0).unwrap().id;
+        for i in 0..40 {
+            assert!(timeline.active_at(f64::from(i) * 10.0 + 1.0).is_some());
+        }
+        assert_eq!(timeline.cached_count(), 40);
+        timeline.trim_cache(201.0);
+        let kept = timeline.cached_count();
+        assert!(kept > 0 && kept <= SUP_CACHE_KEEP * 2, "{kept}");
+        assert!(timeline.active_at(201.0).is_some());
+        timeline.trim_cache(-1000.0);
+        assert!(timeline.cached_count() <= SUP_CACHE_KEEP);
+        // Re-decoding gives the same id.
+        assert_eq!(timeline.active_at(1.0).unwrap().id, id);
+
+        // Garbage before, between and after segments is skipped.
+        let mut noisy = b"junk".to_vec();
+        noisy.extend(sup_frame(&white_display_set(), 1.0));
+        noisy.extend_from_slice(&[0, 1, 2]);
+        noisy.extend(sup_frame(&clear_display_set(), 2.0));
+        noisy.extend_from_slice(b"PG\x00");
+        let t = SupTimeline::parse(noisy).unwrap();
+        assert!(t.active_at(1.5).is_some());
+        assert!(t.active_at(2.5).is_none());
+
+        // Every truncation parses or fails without panicking.
+        let full = sample_sup();
+        for cut in 0..full.len() {
+            if let Some(t) = SupTimeline::parse(full[..cut].to_vec()) {
+                let _ = t.active_at(11.0);
+                let _ = t.active_at(21.0);
+            }
+        }
+        assert!(SupTimeline::parse(Vec::new()).is_none());
+        assert!(SupTimeline::parse(b"not a sup file at all".to_vec()).is_none());
+    }
+
+    #[test]
+    fn palette_conversion_bt709_and_bt601() {
+        assert_eq!(
+            ycbcr_to_rgba(235, 128, 128, 255, true),
+            [255, 255, 255, 255]
+        );
+        assert_eq!(ycbcr_to_rgba(16, 128, 128, 7, true), [0, 0, 0, 7]);
+        let [r, g, b, a] = ycbcr_to_rgba(63, 240, 102, 200, true);
+        assert!(r >= 254 && g <= 2 && b <= 2, "{r} {g} {b}");
+        assert_eq!(a, 200);
+        // BT.601 red differs.
+        let [r, g, b, _] = ycbcr_to_rgba(81, 240, 90, 255, false);
+        assert!(r >= 254 && g <= 2 && b <= 2, "{r} {g} {b}");
+        let bt709 = ycbcr_to_rgba(81, 240, 90, 255, true);
+        assert_ne!(bt709, ycbcr_to_rgba(81, 240, 90, 255, false));
+        // Extreme values clamp.
+        assert_eq!(ycbcr_to_rgba(255, 255, 255, 1, true)[0], 255);
+        assert_eq!(ycbcr_to_rgba(0, 0, 0, 1, true)[0], 0);
+    }
+
+    #[test]
+    fn rle_literals_and_runs() {
+        // Line 0: 1, 2, run of 3 zeros (00 03), run of 2 x colour 5 (00 82 05).
+        // Line 1: long zero run of 4 (00 40 04), then long run of 3 x 9 (00 C0 03 09), clipped at 7.
+        let rle = [
+            1, 2, 0, 3, 0, 0x82, 5, 0, 0, 0, 0x40, 4, 0, 0xC0, 3, 9, 0, 0,
+        ];
+        let px = decode_rle(&rle, 7, 2).unwrap();
+        assert_eq!(&px[..7], &[1, 2, 0, 0, 0, 5, 5]);
+        assert_eq!(&px[7..], &[0, 0, 0, 0, 9, 9, 9]);
+
+        // Long run of 300 pixels of colour 4: 00 C1 2C 04.
+        let px = decode_rle(&[0, 0xC1, 0x2C, 4, 0, 0], 300, 1).unwrap();
+        assert!(px.iter().all(|&p| p == 4));
+    }
+
+    #[test]
+    fn rle_malformed_input_is_safe() {
+        // Runs past the line end, extra lines, truncated codes.
+        let px = decode_rle(&[0, 0xFF, 0xFF, 7, 0, 0, 3, 3, 3, 0, 0, 1, 0, 0, 1], 4, 2).unwrap();
+        assert_eq!(px, vec![7, 7, 7, 7, 3, 3, 3, 0]);
+        for data in [&[0][..], &[0, 0x40], &[0, 0xC0, 1], &[0, 0x80], &[]] {
+            assert_eq!(decode_rle(data, 3, 3).unwrap().len(), 9);
+        }
+        assert!(decode_rle(&[1], 0, 1).is_none());
+        assert!(decode_rle(&[1], 4097, 1).is_none());
+        assert!(decode_rle(&[1], 1, 2161).is_none());
+        assert!(decode_rle(&[1], 4096, 2160).is_some());
+    }
+
+    #[test]
+    fn decodes_display_set_into_bitmap() {
+        let mut d = PgsDecoder::new();
+        d.push_packet(&packet(10.0, white_display_set()));
+        let bmp = d.active_at(10.5).expect("bitmap");
+        assert_eq!((bmp.x, bmp.y, bmp.width, bmp.height), (100, 900, 2, 2));
+        assert_eq!((bmp.video_width, bmp.video_height), (1920, 1080));
+        assert_eq!(bmp.rgba, [255u8, 255, 255, 255].repeat(4));
+        assert_eq!(d.windows().len(), 1);
+        assert_eq!(
+            (d.windows()[0].x, d.windows()[0].y, d.windows()[0].width),
+            (100, 900, 2)
+        );
+        assert!(d.active_at(9.99).is_none());
+        // No clear arrives: falls back after FALLBACK_DISPLAY_SECS.
+        assert!(d.active_at(10.0 + FALLBACK_DISPLAY_SECS - 0.01).is_some());
+        assert!(d.active_at(10.0 + FALLBACK_DISPLAY_SECS).is_none());
+    }
+
+    #[test]
+    fn zero_object_composition_clears_screen() {
+        let mut d = PgsDecoder::new();
+        d.push_packet(&packet(10.0, white_display_set()));
+        d.push_packet(&packet(12.0, clear_display_set()));
+        assert!(d.active_at(11.9).is_some());
+        assert!(d.active_at(12.0).is_none());
+        assert!(d.active_at(15.0).is_none());
+        assert_eq!(d.events().len(), 2);
+        assert_eq!(d.events()[0].end_secs, 12.0);
+        assert!(d.events()[1].bitmap.is_none());
+    }
+
+    #[test]
+    fn multi_fragment_ods_and_sup_headers() {
+        // 3x2 object: line 0 = 1 1 1, line 1 = 1 0 1, split into 3 fragments.
+        let rle = [1, 1, 1, 0, 0, 1, 0, 1, 1, 0, 0];
+        let mut segments = vec![seg(
+            SEGMENT_PCS,
+            &pcs(720, 480, 0x80, 3, &[(7, 10, 20, None)]),
+        )];
+        segments.push(seg(SEGMENT_PDS, &pds(3, &[WHITE])));
+        segments.extend(ods(7, 3, 2, &rle, 3));
+        segments.push(end());
+        // `.sup` framing: "PG", pts (90 kHz), dts, then the segment.
+        let mut sup = Vec::new();
+        for s in &segments {
+            sup.extend_from_slice(b"PG");
+            sup.extend_from_slice(&(90_000u32 * 5).to_be_bytes());
+            sup.extend_from_slice(&0u32.to_be_bytes());
+            sup.extend_from_slice(s);
+        }
+        let mut d = PgsDecoder::new();
+        d.push_data(&sup, f64::NAN);
+        let bmp = d.active_at(5.0).expect("bitmap from .sup");
+        assert_eq!((bmp.width, bmp.height, bmp.x, bmp.y), (3, 2, 10, 20));
+        let alpha: Vec<u8> = bmp.rgba.chunks(4).map(|p| p[3]).collect();
+        assert_eq!(alpha, [255, 255, 255, 255, 0, 255]);
+        // SD video: BT.601 is used (white is white either way).
+        assert_eq!(&bmp.rgba[..4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn multi_object_composition_with_crop() {
+        let mut d = PgsDecoder::new();
+        let mut set = seg(
+            SEGMENT_PCS,
+            &pcs(
+                1920,
+                1080,
+                0x80,
+                0,
+                &[(0, 100, 50, None), (1, 110, 60, Some([1, 0, 2, 1]))],
+            ),
+        );
+        set.extend(seg(SEGMENT_PDS, &pds(0, &[WHITE, HALF_RED])));
+        set.extend(ods(0, 2, 1, &[1, 1, 0, 0], 1).concat());
+        // Object 1: 4x1 = 2 2 2 2; crop takes x 1..3 of row 0.
+        set.extend(ods(1, 4, 1, &[0, 0x84, 2, 0, 0], 1).concat());
+        set.extend(end());
+        d.push_packet(&packet(1.0, set));
+        let bmp = d.active_at(1.0).unwrap();
+        // Bounding box: x 100..112, y 50..61.
+        assert_eq!((bmp.x, bmp.y, bmp.width, bmp.height), (100, 50, 12, 11));
+        let px = |x: u32, y: u32| {
+            let i = ((y * bmp.width + x) * 4) as usize;
+            [
+                bmp.rgba[i],
+                bmp.rgba[i + 1],
+                bmp.rgba[i + 2],
+                bmp.rgba[i + 3],
+            ]
+        };
+        assert_eq!(px(0, 0), [255, 255, 255, 255]);
+        assert_eq!(px(1, 0), [255, 255, 255, 255]);
+        assert_eq!(px(2, 0)[3], 0);
+        let red = px(10, 10);
+        assert!(red[0] >= 254 && red[3] == 128, "{red:?}");
+        assert_eq!(px(11, 10), red);
+        assert_eq!(px(5, 5)[3], 0);
+    }
+
+    #[test]
+    fn epoch_start_drops_old_objects_and_palette_updates_recomposite() {
+        let mut d = PgsDecoder::new();
+        d.push_packet(&packet(1.0, white_display_set()));
+        let first_id = d.active_at(1.0).unwrap().id;
+
+        // Normal-state palette update reusing object 0 with a new colour.
+        let mut update = seg(
+            SEGMENT_PCS,
+            &pcs(1920, 1080, 0x00, 0, &[(0, 100, 900, None)]),
+        );
+        update.extend(seg(SEGMENT_PDS, &pds(0, &[[1, 63, 240, 102, 255]])));
+        update.extend(end());
+        d.push_packet(&packet(2.0, update));
+        let bmp = d.active_at(2.0).unwrap();
+        assert!(bmp.id > first_id);
+        assert!(bmp.rgba[0] >= 254 && bmp.rgba[1] <= 2);
+
+        // A new epoch that references object 0 without sending it: nothing shows.
+        let mut epoch = seg(
+            SEGMENT_PCS,
+            &pcs(1920, 1080, 0x80, 0, &[(0, 100, 900, None)]),
+        );
+        epoch.extend(seg(SEGMENT_PDS, &pds(0, &[WHITE])));
+        epoch.extend(end());
+        d.push_packet(&packet(3.0, epoch));
+        assert!(d.active_at(3.0).is_none());
+        assert!(d.active_at(2.5).is_some());
+    }
+
+    #[test]
+    fn re_read_display_set_keeps_id_and_reset_keeps_ids_growing() {
+        let mut d = PgsDecoder::new();
+        d.push_packet(&packet(4.0, white_display_set()));
+        let id = d.active_at(4.0).unwrap().id;
+        d.push_packet(&packet(4.0, white_display_set()));
+        assert_eq!(d.events().len(), 1);
+        assert_eq!(d.active_at(4.0).unwrap().id, id);
+        d.reset();
+        assert!(d.active_at(4.0).is_none());
+        assert!(d.events().is_empty());
+        d.push_packet(&packet(4.0, white_display_set()));
+        assert!(d.active_at(4.0).unwrap().id > id);
+    }
+
+    #[test]
+    fn corrupt_and_truncated_packets_never_panic() {
+        let full = white_display_set();
+        let mut d = PgsDecoder::new();
+        for cut in 0..full.len() {
+            d.push_packet(&packet(1.0, full[..cut].to_vec()));
+            d.reset();
+        }
+        // Garbage, oversized object, END without PCS, ODS continuation without start.
+        d.push_data(&[0xFF; 64], 0.0);
+        d.push_data(&end(), 0.0);
+        let mut big = seg(SEGMENT_PCS, &pcs(1920, 1080, 0x80, 0, &[(0, 0, 0, None)]));
+        big.extend(seg(SEGMENT_PDS, &pds(0, &[WHITE])));
+        big.extend(ods(0, 5000, 10, &[1, 0, 0], 1).concat());
+        let mut cont = ods(9, 2, 2, &[1, 1, 0, 0, 1, 1, 0, 0], 2);
+        big.extend(cont.remove(1));
+        big.extend(end());
+        d.push_data(&big, 0.0);
+        assert!(d.active_at(0.0).is_none());
+        // Objects placed outside the video are skipped.
+        let mut off = seg(
+            SEGMENT_PCS,
+            &pcs(1920, 1080, 0x80, 0, &[(0, 3000, 10, None)]),
+        );
+        off.extend(seg(SEGMENT_PDS, &pds(0, &[WHITE])));
+        off.extend(ods(0, 2, 2, &[1, 1, 0, 0, 1, 1, 0, 0], 1).concat());
+        off.extend(end());
+        d.push_data(&off, 1.0);
+        assert!(d.active_at(1.0).is_none());
+        // A non-finite pts never enters the timeline.
+        d.push_data(&white_display_set(), f64::NAN);
+        assert!(d.events().iter().all(|e| e.start_secs.is_finite()));
+    }
+
+    #[test]
+    fn timeline_is_pruned() {
+        let mut d = PgsDecoder::new();
+        for i in 0..400 {
+            d.push_packet(&packet(f64::from(i), white_display_set()));
+        }
+        assert!(d.events().len() <= MAX_EVENTS);
+        assert!(d.active_at(399.5).is_some());
+        assert!(d.active_at(10.0).is_none());
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// The display set `white_display_set`-like stream (8x4 video, one 2x2
+    /// object), as produced by Python's `zlib` (stored and fixed Huffman).
+    const DS_HEX: &str = "16001300080004100001800000010001000000020001140007000001eb8080ff150014000100c000000d00020002010100000082010000800000";
+
+    #[test]
+    fn zlib_compressed_packets_are_inflated() {
+        let plain = hex(DS_HEX);
+        let stored = hex("7801013a00c5ff16001300080004100001800000010001000000020001140007000001eb8080ff150014000100c000000d00020002010100000082010000800000982e05d2");
+        let fixed = hex("780113631066e060601160606c6060600442060626064611067620ef7543c37f510611a0e00106065ea038132348be094800150300982e05d2");
+        assert_eq!(inflate_zlib(&stored, 1 << 20).unwrap(), plain);
+        assert_eq!(inflate_zlib(&fixed, 1 << 20).unwrap(), plain);
+        assert!(inflate_zlib(&fixed, 10).is_none());
+        assert!(inflate_zlib(&fixed[..20], 1 << 20).is_none());
+
+        let mut d = PgsDecoder::new();
+        d.push_packet(&packet(3.0, fixed));
+        let bmp = d.active_at(3.0).expect("bitmap from zlib packet");
+        assert_eq!((bmp.width, bmp.height), (2, 2));
+        assert_eq!(bmp.rgba, [255u8, 255, 255, 255].repeat(4));
+    }
+
+    #[test]
+    fn inflates_dynamic_huffman() {
+        let expected: String = (0..40)
+            .map(|i| {
+                format!(
+                    "Veylo PGS line {}: the quick brown fox jumps over the lazy dog\n",
+                    i * i % 97
+                )
+            })
+            .collect();
+        let z = hex("78daa5953b0ec23010447b4eb147208ebf5c801609293d1f030193854080707a243a4af46a6bb4b3333be3268f4565315f4a69bb2cd399dc0f59ae43bb39c9bad767273b7dc971385f6ea28fdc7f9fcbea3dca56f793e6175d21b445e8c4987b04370ec16b36ddb2dd3d133e32d76b263ce36e038207c3c833e198ee9e4d4ff0e299ed01f614dbdd31f209a61df6242c69b83b23ef98ef9125869dbc615d131979c784372c3111fe50f08b61c6556c7a6471f77fc23ffcd565d3");
+        assert_eq!(inflate_zlib(&z, 1 << 20).unwrap(), expected.as_bytes());
+        // Corrupting the stream fails cleanly.
+        let mut bad = z.clone();
+        for b in bad.iter_mut().skip(2) {
+            *b ^= 0x5A;
+        }
+        let _ = inflate_zlib(&bad, 1 << 20);
+        assert!(!is_zlib(&[SEGMENT_PCS, 0]) && !is_zlib(b"PG") && !is_zlib(&[SEGMENT_END, 0, 0]));
+    }
+}

@@ -121,9 +121,9 @@ else
             echo "Missing runtime system libraries for Veylo:" >&2
             printf '  %s\n' "$missing" >&2
             echo "Install the required system libraries first:" >&2
-            echo "  Arch / Omarchy: sudo pacman -S mpv gtk3" >&2
-            echo "  Debian / Ubuntu: sudo apt install libmpv2 libgtk-3-0" >&2
-            echo "  Fedora:          sudo dnf install mpv-libs gtk3" >&2
+            echo "  Arch / Omarchy: sudo pacman -S mpv gtk3 alsa-lib" >&2
+            echo "  Debian / Ubuntu: sudo apt install libmpv2 libgtk-3-0 libasound2t64" >&2
+            echo "  Fedora:          sudo dnf install mpv-libs gtk3 alsa-lib" >&2
             exit 1
         fi
     fi

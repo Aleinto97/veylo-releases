@@ -431,6 +431,105 @@ class VeyloBridge {
 
   Future<Map<String, dynamic>> screenSummary() => call('screen_summary');
 
+  // Native Rust player: the engine decodes; each runner presents its picture (a Wayland
+  // subsurface or GL texture on Linux, a Core Animation layer on macOS, a Direct3D 11 window
+  // or texture on Windows, a SurfaceView on Android).
+
+  /// The C symbol whose address the runner's `attachRust` takes on [os] (as
+  /// `Platform.operatingSystem` names it): the render hooks vtable on Linux and macOS, the
+  /// Direct3D 11 presenter (`VeyloRustWinPresenter`) on Windows. Null where no pointer is
+  /// handed over: Android (see [rustPresenterViaJni]) and platforms without the player.
+  static String? rustPresenterSymbol(String os) => switch (os) {
+    'linux' || 'macos' => 'veylo_rust_player_render_hooks',
+    'windows' => 'veylo_rust_player_win_presenter',
+    _ => null,
+  };
+
+  /// Whether the runner on [os] reaches the engine itself over JNI (Android's Kotlin
+  /// `nativeRustAttach`), so `attachRust` needs no pointer and takes `0`.
+  static bool rustPresenterViaJni(String os) => os == 'android';
+
+  /// What the runner's `attachRust` takes as `hooks`: the address of [rustPresenterSymbol]
+  /// (Linux, macOS, Windows), or `0` on Android, whose runner needs no pointer. Null when the
+  /// platform has no native player, or the bridge library was built without it.
+  int? rustPlayerRenderHooksPtr() {
+    final os = Platform.operatingSystem;
+    if (rustPresenterViaJni(os)) return 0;
+    final symbol = rustPresenterSymbol(os);
+    if (symbol == null) return null;
+    try {
+      final hooks = _lib
+          .lookupFunction<Pointer<Void> Function(), Pointer<Void> Function()>(
+            symbol,
+          );
+      final address = hooks().address;
+      return address == 0 ? null : address;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// What the native player supports on this machine: `supported`, `platform`, `hw_backend`
+  /// (VA-API, VideoToolbox, Media Foundation, MediaCodec), its codecs, the software decoders
+  /// and zero-copy, plus Linux's `vaapi_*` details. See `RustPlayerProbe.fromJson`.
+  Future<Map<String, dynamic>> rustPlayerProbe() => call('rust_player_probe');
+
+  /// Opens [url] in the native player. `{'opened': true}` on success, otherwise `{'opened':
+  /// false, 'fallback': true, 'reason': ...}` (an unsupported codec, no hardware decoder, ...):
+  /// Linux then tries the next source, other platforms play the same source in libmpv.
+  Future<Map<String, dynamic>> rustPlayerOpen({
+    required String url,
+    Map<String, String> headers = const {},
+    double startSecs = 0,
+    String? externalSub,
+    String? audioUrl,
+    bool preferHwdec = true,
+    bool preferDmabuf = true,
+    int diskCacheBytes = 0,
+    int parallelConnections = 1,
+  }) => call('rust_player_open', {
+    'url': url,
+    if (audioUrl != null && audioUrl.isNotEmpty) 'audio_url': audioUrl,
+    'prefer_hwdec': preferHwdec,
+    'headers': headers.entries.map((e) => [e.key, e.value]).toList(),
+    'start_secs': startSecs,
+    'external_sub': ?externalSub,
+    'prefer_dmabuf': preferDmabuf,
+    'disk_cache_bytes': diskCacheBytes,
+    'parallel_connections': parallelConnections,
+  });
+
+  /// The bitmap subtitle (PGS) on screen now: `id`, `width`, `height`, `x`, `y`,
+  /// `video_width`, `video_height` and `rgba_base64`.
+  Future<Map<String, dynamic>> rustPlayerSubtitleBitmap() =>
+      call('rust_player_subtitle_bitmap');
+
+  /// Fetches the first [bytes] of the next source into the cache so it starts at once.
+  Future<Map<String, dynamic>> rustPlayerPrewarm({
+    required String url,
+    Map<String, String> headers = const {},
+    int bytes = 4 * 1024 * 1024,
+  }) => call('rust_player_prewarm', {
+    'url': url,
+    'headers': headers,
+    'bytes': bytes,
+  });
+
+  /// The engine's latest state snapshot; [diag] adds the playback-quality `diag` object.
+  Future<Map<String, dynamic>> rustPlayerState({bool diag = false}) =>
+      call('rust_player_state', diag ? const {'diag': true} : null);
+
+  /// Sends one engine command (`play`, `seek`, ...) with its arguments.
+  Future<Map<String, dynamic>> rustPlayerCommand(
+    String cmd, [
+    Map<String, dynamic>? extra,
+  ]) => call('rust_player_command', {'cmd': cmd, ...?extra});
+
+  /// Stops playback and releases the engine.
+  Future<void> rustPlayerClose() async {
+    await call('rust_player_close');
+  }
+
   Future<Map<String, dynamic>> settingsGet() => call('settings_get');
   Future<Map<String, dynamic>> settingsUpdate(Map<String, dynamic> patch) =>
       call('settings_update', {'patch': patch});
@@ -610,6 +709,9 @@ class VeyloBridge {
       await call('open_external', {'url': url});
     }
   }
+
+  Future<Map<String, dynamic>> youtubeStream(String id) =>
+      call('youtube_stream', {'id': id});
 }
 
 class MediaItem {

@@ -1,20 +1,61 @@
 import 'dart:async';
 import 'dart:io' show Platform;
+import 'dart:ui' as ui;
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:media_kit/media_kit.dart';
 
 import 'hdr_policy.dart';
+import 'rust_player.dart'
+    show RustStyledSubtitle, RustSubtitleAlign, RustSubtitleBitmap;
 
 export 'hdr_policy.dart' show NativeScreen;
 
 class NativeAttach {
-  const NativeAttach({this.ok = false, this.path = '', this.error});
+  const NativeAttach({
+    this.ok = false,
+    this.path = '',
+    this.error,
+    this.textureId,
+  });
+
+  /// The Rust player's picture drawn by Flutter as a GL texture (X11 / XWayland, where the
+  /// Wayland subsurface can't attach): show it with `Texture(textureId: textureId!)`.
+  static const rustTexturePath = 'flutter-gl-texture-rust';
+
+  /// Windows: the Rust player's Direct3D 11 picture shared with Flutter as a GPU texture
+  /// (where the video window can't sit behind a see-through Flutter window).
+  static const rustWindowsTexturePath = 'windows-gpu-texture-rust';
+
+  /// The paths where the runner presents the Rust player's picture natively, behind a
+  /// transparent Flutter view: Linux's Wayland subsurface, macOS's Core Animation layer,
+  /// Windows' video window and Android's SurfaceView.
+  static const rustNativePaths = {
+    'wayland-subsurface',
+    'wayland-subsurface-rust',
+    'rust-wayland',
+    'macos-layer-rust',
+    'windows-window-rust',
+    'android-surface-rust',
+  };
+
+  /// The paths where Flutter draws the Rust player's picture as a [Texture].
+  static const rustTexturePaths = {rustTexturePath, rustWindowsTexturePath};
+
+  /// Whether [path] is one of the Rust player's Flutter texture paths (Linux GL, Windows D3D).
+  static bool isRustTexturePath(String path) => rustTexturePaths.contains(path);
 
   final bool ok;
   final String path;
   final String? error;
+
+  /// The Flutter texture to show when [path] is one of [rustTexturePaths]; null for the
+  /// native paths (the picture is behind a transparent Flutter window there).
+  final int? textureId;
+
+  /// Whether Flutter itself must draw the picture (a [Texture]) instead of leaving a hole.
+  bool get isTexture => ok && textureId != null;
 }
 
 class NativePicture {
@@ -38,8 +79,62 @@ class NativePicture {
   };
 }
 
+/// What the Rust player's Wayland video asked the compositor for, as
+/// [NativeVideo.setRustColor] reports it.
+@immutable
+class RustColorResult {
+  const RustColorResult({
+    required this.hdrActive,
+    required this.p3Active,
+    required this.wideGamut,
+    required this.transfer,
+  });
+
+  /// A plain SDR BT.709 picture: no colour management, unsupported runner or an error.
+  static const none = RustColorResult(
+    hdrActive: false,
+    p3Active: false,
+    wideGamut: false,
+    transfer: 'bt.1886',
+  );
+
+  /// The compositor shows HDR natively.
+  final bool hdrActive;
+
+  /// The compositor takes a Display P3 picture.
+  final bool p3Active;
+
+  /// The surface's colour space is wider than BT.709 (P3 or BT.2020).
+  final bool wideGamut;
+
+  /// The transfer function the surface was described with (`pq`, `hlg`, `bt.1886`, ...).
+  final String transfer;
+
+  @override
+  bool operator ==(Object other) =>
+      other is RustColorResult &&
+      other.hdrActive == hdrActive &&
+      other.p3Active == p3Active &&
+      other.wideGamut == wideGamut &&
+      other.transfer == transfer;
+
+  @override
+  int get hashCode => Object.hash(hdrActive, p3Active, wideGamut, transfer);
+
+  @override
+  String toString() =>
+      'RustColorResult(hdrActive: $hdrActive, p3Active: $p3Active, '
+      'wideGamut: $wideGamut, transfer: $transfer)';
+}
+
 class NativeVideo {
   static const _channel = MethodChannel('veylo/video');
+  static int? _textureId;
+
+  /// The Rust player's Flutter texture while it is attached as one (see
+  /// [NativeAttach.rustTexturePaths]: Linux's GL texture, Windows' D3D texture); null
+  /// otherwise.
+  static int? get textureId => _textureId;
   static final _changes = StreamController<void>.broadcast();
   static bool _listening = false;
 
@@ -98,6 +193,101 @@ class NativeVideo {
     );
   }
 
+  /// Hands the runner's video the native Rust player instead of an mpv handle. [hooksPtr] is
+  /// `VeyloBridge.rustPlayerRenderHooksPtr`: the render hooks vtable on Linux
+  /// (`wayland-subsurface` / [NativeAttach.rustTexturePath]) and macOS (`macos-layer-rust`),
+  /// the Direct3D 11 presenter on Windows (`windows-window-rust` /
+  /// [NativeAttach.rustWindowsTexturePath]), and `0` on Android (`android-surface-rust`), whose
+  /// runner reaches the engine over JNI and ignores it.
+  static Future<NativeAttach> attachRust(
+    int hooksPtr, {
+    required bool hdrOutput,
+  }) async {
+    _textureId = null;
+    final result = await _invoke('attachRust', {
+      'hooks': hooksPtr,
+      'hdrOutput': hdrOutput,
+    });
+    if (result is bool) {
+      return NativeAttach(ok: result, path: result ? 'rust-wayland' : '');
+    }
+    if (result is! Map) return const NativeAttach(error: 'unavailable');
+    final ok = result['ok'] == true;
+    final textureId = ok ? (result['textureId'] as num?)?.toInt() : null;
+    _textureId = textureId;
+    return NativeAttach(
+      ok: ok,
+      path: result['path'] as String? ?? '',
+      error: result['error'] as String?,
+      textureId: textureId,
+    );
+  }
+
+  /// The Rust player's texture size in physical pixels (the [Texture] widget's size times the
+  /// device pixel ratio), so the picture is drawn at the size it is shown. False when no
+  /// texture is attached.
+  static Future<bool> setTextureSize(int width, int height) async {
+    if (_textureId == null || width <= 0 || height <= 0) return false;
+    return await _invoke('setSize', {'width': width, 'height': height}) == true;
+  }
+
+  /// The native picture's fit mode: 0 contain, 1 cover (crop), 2 fill (stretch).
+  static int fitModeToInt(BoxFit fit) => switch (fit) {
+    BoxFit.cover => 1,
+    BoxFit.fill => 2,
+    _ => 0,
+  };
+
+  /// Sets how the native picture fills the window (the Rust player's Wayland video).
+  static Future<bool> setFit(BoxFit fit) async =>
+      await _invoke('setFit', fitModeToInt(fit)) == true;
+
+  /// Tells the Rust player's Wayland video what the picture is: [hdr] with its [transfer]
+  /// (`pq`, `hlg`) asks the compositor for native HDR, `sdr` for a plain picture. [gamut] is
+  /// the user's output-gamut choice (`auto`, `bt709`, `p3`): with `auto` or `p3` the runner
+  /// asks the compositor for Display P3 where its colour management offers it.
+  ///
+  /// [RustColorResult.hdrActive] means the compositor now shows HDR natively (the engine should
+  /// pass HDR through instead of tone mapping it); [RustColorResult.p3Active] means it takes a
+  /// Display P3 picture. Both are false where that isn't supported (other platforms, old
+  /// runners).
+  static Future<RustColorResult> setRustColor({
+    required bool hdr,
+    required String transfer,
+    String gamut = 'auto',
+  }) async {
+    final result = await _invoke('setRustColor', {
+      'hdr': hdr,
+      'transfer': hdr ? transfer : 'sdr',
+      'gamut': gamut,
+    });
+    if (result is bool) {
+      final active = hdr && result;
+      return active
+          ? RustColorResult(
+              hdrActive: true,
+              p3Active: false,
+              wideGamut: true,
+              transfer: transfer,
+            )
+          : RustColorResult.none;
+    }
+    if (result is! Map) return RustColorResult.none;
+    final hdrActive = hdr && result['hdrActive'] == true;
+    final p3Active = result['p3Active'] == true;
+    final wideGamut = result['wideGamut'] == true || hdrActive || p3Active;
+    if (!hdrActive && !p3Active && !wideGamut) return RustColorResult.none;
+    final name = result['transfer'];
+    return RustColorResult(
+      hdrActive: hdrActive,
+      p3Active: p3Active,
+      wideGamut: wideGamut,
+      transfer: name is String && name.isNotEmpty
+          ? name
+          : (hdrActive ? transfer : RustColorResult.none.transfer),
+    );
+  }
+
   static Future<NativePicture?> refresh() async {
     final result = await _invoke('refresh');
     if (result is! Map) return null;
@@ -138,6 +328,7 @@ class NativeVideo {
       true;
 
   static Future<void> detach() async {
+    _textureId = null;
     await _invoke('detach');
   }
 }
@@ -581,54 +772,324 @@ class NativeTextSubtitles extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final rgb =
-        int.tryParse(color.replaceFirst('#', ''), radix: 16) ?? 0xF2EFEA;
     return IgnorePointer(
       child: StreamBuilder<List<String>>(
         stream: player.stream.subtitle,
         initialData: player.state.subtitle,
-        builder: (context, snapshot) {
-          final text = (snapshot.data ?? [])
-              .where((s) => s.isNotEmpty)
-              .join('\n');
-          if (text.isEmpty) return const SizedBox.shrink();
-          return LayoutBuilder(
-            builder: (context, constraints) => Padding(
-              padding: EdgeInsets.fromLTRB(
-                16,
-                0,
-                16,
-                constraints.maxHeight * (100 - position) / 100,
-              ),
-              child: Align(
-                alignment: Alignment.bottomCenter,
-                child: ColoredBox(
-                  color: background
-                      ? const Color(0xA8000000)
-                      : const Color(0x00000000),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 2,
-                    ),
-                    child: Text(
-                      text,
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        color: Color(0xFF000000 | rgb),
-                        fontSize: constraints.maxHeight * 0.05 * scale,
-                        shadows: const [
-                          Shadow(color: Color(0xDD000000), blurRadius: 4),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          );
-        },
+        builder: (context, snapshot) => SubtitleTextView(
+          text: (snapshot.data ?? []).where((s) => s.isNotEmpty).join('\n'),
+          color: color,
+          scale: scale,
+          position: position,
+          background: background,
+        ),
       ),
     );
   }
+}
+
+/// One subtitle cue drawn by Flutter, with the player's subtitle appearance settings.
+///
+/// With [styled] spans it draws the engine's inline styling (bold, italic, underline,
+/// colour) and placement; otherwise the plain [text] at the bottom. With [regions] it
+/// draws every region at once, each at its own placement (a sign at the top while the
+/// dialogue stays at the viewer's subtitle position).
+class SubtitleTextView extends StatelessWidget {
+  const SubtitleTextView({
+    super.key,
+    required this.text,
+    required this.color,
+    required this.scale,
+    required this.position,
+    required this.background,
+    this.styled,
+    this.regions = const [],
+  });
+
+  final String text;
+  final String color;
+  final double scale;
+  final int position;
+  final bool background;
+  final RustStyledSubtitle? styled;
+  final List<RustStyledSubtitle> regions;
+
+  @override
+  Widget build(BuildContext context) {
+    final shown = [
+      for (final r in regions)
+        if (r.spans.any((s) => s.text.isNotEmpty)) r,
+    ];
+    if (shown.isNotEmpty) return _buildRegions(shown);
+    final rich = styled != null && styled!.spans.isNotEmpty ? styled : null;
+    if (rich == null && text.isEmpty) return const SizedBox.shrink();
+    final baseColor = _baseColor;
+    final align = rich?.align ?? RustSubtitleAlign.bottom;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final height = _height(context, constraints);
+        final baseStyle = _baseStyle(height, baseColor);
+        final Widget label = rich == null
+            ? Text(text, textAlign: TextAlign.center, style: baseStyle)
+            : _richLabel(rich, baseStyle, baseColor);
+        return _place(align, height, _boxed(label));
+      },
+    );
+  }
+
+  /// Every region at once; regions sharing a placement stack in reading order.
+  Widget _buildRegions(List<RustStyledSubtitle> shown) {
+    final baseColor = _baseColor;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final height = _height(context, constraints);
+        final baseStyle = _baseStyle(height, baseColor);
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            for (final align in RustSubtitleAlign.values)
+              if (shown.any((r) => r.align == align))
+                _place(
+                  align,
+                  height,
+                  Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (final r in shown)
+                        if (r.align == align)
+                          _boxed(_richLabel(r, baseStyle, baseColor)),
+                    ],
+                  ),
+                ),
+          ],
+        );
+      },
+    );
+  }
+
+  Color get _baseColor {
+    final rgb =
+        int.tryParse(color.replaceFirst('#', ''), radix: 16) ?? 0xF2EFEA;
+    return Color(0xFF000000 | rgb);
+  }
+
+  static double _height(BuildContext context, BoxConstraints constraints) =>
+      constraints.maxHeight.isFinite
+      ? constraints.maxHeight
+      : MediaQuery.sizeOf(context).height;
+
+  TextStyle _baseStyle(double height, Color baseColor) => TextStyle(
+    color: baseColor,
+    fontSize: height * 0.05 * scale,
+    shadows: const [Shadow(color: Color(0xDD000000), blurRadius: 4)],
+  );
+
+  static Widget _richLabel(
+    RustStyledSubtitle rich,
+    TextStyle baseStyle,
+    Color baseColor,
+  ) => Text.rich(
+    TextSpan(
+      style: baseStyle,
+      children: [
+        for (final span in rich.spans)
+          TextSpan(
+            text: span.text,
+            style: TextStyle(
+              fontWeight: span.bold ? FontWeight.w700 : null,
+              fontStyle: span.italic ? FontStyle.italic : null,
+              decoration: span.underline ? TextDecoration.underline : null,
+              decorationColor: span.underline
+                  ? span.flutterColor ?? baseColor
+                  : null,
+              color: span.flutterColor ?? baseColor,
+            ),
+          ),
+      ],
+    ),
+    textAlign: TextAlign.center,
+  );
+
+  Widget _boxed(Widget label) => ColoredBox(
+    color: background ? const Color(0xA8000000) : const Color(0x00000000),
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      child: label,
+    ),
+  );
+
+  /// Places [child] at [align]: signs near the top, dialogue at the viewer's position.
+  Widget _place(RustSubtitleAlign align, double height, Widget child) {
+    final (alignment, padding) = switch (align) {
+      RustSubtitleAlign.top => (
+        Alignment.topCenter,
+        EdgeInsets.fromLTRB(16, height * 0.06, 16, 0),
+      ),
+      RustSubtitleAlign.middle => (
+        Alignment.center,
+        const EdgeInsets.symmetric(horizontal: 16),
+      ),
+      RustSubtitleAlign.bottom => (
+        Alignment.bottomCenter,
+        EdgeInsets.fromLTRB(16, 0, 16, height * (100 - position) / 100),
+      ),
+    };
+    return Padding(
+      padding: padding,
+      child: Align(alignment: alignment, child: child),
+    );
+  }
+}
+
+/// A bitmap subtitle (Blu-ray PGS) drawn over the picture where the disc placed it.
+///
+/// [fit] must match the video's fit so the bitmap lands on the displayed video rectangle.
+class PgsSubtitleOverlay extends StatefulWidget {
+  const PgsSubtitleOverlay({
+    super.key,
+    required this.bitmap,
+    this.fit = BoxFit.contain,
+  });
+
+  final RustSubtitleBitmap? bitmap;
+  final BoxFit fit;
+
+  @override
+  State<PgsSubtitleOverlay> createState() => _PgsSubtitleOverlayState();
+}
+
+class _PgsSubtitleOverlayState extends State<PgsSubtitleOverlay> {
+  ui.Image? _image;
+  RustSubtitleBitmap? _shown;
+  int _decoding = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _decode(widget.bitmap);
+  }
+
+  @override
+  void didUpdateWidget(PgsSubtitleOverlay old) {
+    super.didUpdateWidget(old);
+    if (widget.bitmap?.id != old.bitmap?.id) _decode(widget.bitmap);
+  }
+
+  void _decode(RustSubtitleBitmap? bitmap) {
+    final token = ++_decoding;
+    if (bitmap == null ||
+        bitmap.width <= 0 ||
+        bitmap.height <= 0 ||
+        bitmap.rgba.length < bitmap.width * bitmap.height * 4) {
+      _replace(null, null);
+      return;
+    }
+    ui.decodeImageFromPixels(
+      bitmap.rgba,
+      bitmap.width,
+      bitmap.height,
+      ui.PixelFormat.rgba8888,
+      (image) {
+        if (!mounted || token != _decoding) {
+          image.dispose();
+          return;
+        }
+        _replace(image, bitmap);
+      },
+    );
+  }
+
+  void _replace(ui.Image? image, RustSubtitleBitmap? bitmap) {
+    final old = _image;
+    if (old == null && image == null) {
+      _shown = null;
+      return;
+    }
+    if (mounted) {
+      setState(() {
+        _image = image;
+        _shown = bitmap;
+      });
+    } else {
+      _image = image;
+      _shown = bitmap;
+    }
+    old?.dispose();
+  }
+
+  @override
+  void dispose() {
+    _decoding++;
+    _image?.dispose();
+    _image = null;
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final image = _image;
+    final bitmap = _shown;
+    if (image == null || bitmap == null) return const SizedBox.expand();
+    return IgnorePointer(
+      child: CustomPaint(
+        size: Size.infinite,
+        painter: _PgsPainter(image: image, bitmap: bitmap, fit: widget.fit),
+      ),
+    );
+  }
+}
+
+class _PgsPainter extends CustomPainter {
+  _PgsPainter({required this.image, required this.bitmap, required this.fit});
+
+  final ui.Image image;
+  final RustSubtitleBitmap bitmap;
+  final BoxFit fit;
+
+  /// Where [bitmap] lands in a [size] box showing the video with [fit].
+  static Rect? placement(RustSubtitleBitmap bitmap, BoxFit fit, Size size) {
+    if (size.isEmpty) return null;
+    final video = bitmap.videoWidth > 0 && bitmap.videoHeight > 0
+        ? Size(bitmap.videoWidth.toDouble(), bitmap.videoHeight.toDouble())
+        : size;
+    final fitted = applyBoxFit(fit, video, size);
+    if (fitted.source.isEmpty || fitted.destination.isEmpty) return null;
+    final source = Alignment.center.inscribe(
+      fitted.source,
+      Offset.zero & video,
+    );
+    final dest = Alignment.center.inscribe(
+      fitted.destination,
+      Offset.zero & size,
+    );
+    final sx = dest.width / source.width;
+    final sy = dest.height / source.height;
+    return Rect.fromLTWH(
+      dest.left + (bitmap.x - source.left) * sx,
+      dest.top + (bitmap.y - source.top) * sy,
+      bitmap.width * sx,
+      bitmap.height * sy,
+    );
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final dst = placement(bitmap, fit, size);
+    if (dst == null) return;
+    canvas.save();
+    canvas.clipRect(Offset.zero & size);
+    canvas.drawImageRect(
+      image,
+      Rect.fromLTWH(0, 0, image.width.toDouble(), image.height.toDouble()),
+      dst,
+      Paint()
+        ..filterQuality = FilterQuality.medium
+        ..isAntiAlias = true,
+    );
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_PgsPainter old) =>
+      old.image != image || old.bitmap.id != bitmap.id || old.fit != fit;
 }

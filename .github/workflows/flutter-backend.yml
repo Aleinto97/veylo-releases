@@ -5,9 +5,9 @@ name: flutter-backend-smoke
 # backend runtime errors and panics show up here instead of in the app. No UI, no tokens.
 on:
   push:
-    paths: ["apps/veylo-flutter/rust/**", "apps/veylo-dx/src/**", "crates/**", ".github/workflows/flutter-backend.yml"]
+    paths: ["apps/veylo-flutter/rust/**", "apps/veylo-dx/src/**", "crates/**", ".github/workflows/flutter-backend.yml", ".github/scripts/**"]
   pull_request:
-    paths: ["apps/veylo-flutter/rust/**", "apps/veylo-dx/src/**", "crates/**", ".github/workflows/flutter-backend.yml"]
+    paths: ["apps/veylo-flutter/rust/**", "apps/veylo-dx/src/**", "crates/**", ".github/workflows/flutter-backend.yml", ".github/scripts/**"]
   workflow_dispatch:
   # release.yml runs it as the app's self-test: nothing publishes unless it passes.
   workflow_call:
@@ -37,9 +37,49 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: apps/veylo-flutter/rust -> target
+      # crates/veylo-player is part of the bridge on every OS. Linux: cpal -> alsa-sys links ALSA
+      # (VA-API is opened at run time). macOS: Xcode's SDK has Core Audio, VideoToolbox, Core
+      # Video and IOSurface, and its libclang serves coreaudio-sys' bindgen. Windows: the
+      # `windows` crate ships the Direct3D 11, DXGI, Media Foundation and WASAPI import libraries,
+      # so MSVC needs nothing more.
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config libasound2-dev
+      - name: macOS SDK and libclang
+        if: runner.os == 'macOS'
+        run: |
+          xcrun --sdk macosx --show-sdk-path
+          ls "$(xcode-select -p)"/Toolchains/XcodeDefault.xctoolchain/usr/lib/libclang.dylib \
+            || ls "$(xcode-select -p)"/usr/lib/libclang.dylib
       # Picks AI needs the bundled ONNX Runtime, which the bridge tests don't ship: skip those two.
       - name: Unit tests
         # ci-reports: the Sentry envelope test needs forced reports (never in a shipped build).
         run: cargo test --release --locked --features ci-reports -- --skip picks_ai::tests::bundled_model --skip picks_ai::tests::long_synopses
       - name: Backend smoke test (network)
         run: cargo test --release --locked --features ci-reports -- --ignored smoke --nocapture
+      # The bridge DLL the app ships: every DLL it imports must be a Windows system DLL (the
+      # native player's Direct3D 11 / DXGI / Media Foundation included), never a DLL the
+      # installer doesn't carry.
+      - name: Bridge DLL imports (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find "VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin.exe not found" }
+          $deps = & $dumpbin /nologo /dependents target\release\veylo_bridge.dll |
+            ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[A-Za-z0-9_.-]+\.dll$' }
+          $deps | ForEach-Object { Write-Host "  imports $_" }
+          $missing = $deps | Where-Object {
+            $_ -notmatch '^(api|ext)-ms-' -and -not (Test-Path (Join-Path "$env:SystemRoot\System32" $_))
+          }
+          if ($missing) { throw "veylo_bridge.dll imports non-system DLLs: $($missing -join ', ')" }
+          # Optional Windows/ANGLE DLLs must be loaded at runtime, never statically imported,
+          # even though the CI runner's System32 happens to have them (e.g. Windows N lacks mfplat).
+          $forbidden = @(
+            'mfplat.dll', 'mf.dll', 'mfuuid.dll', 'mfreadwrite.dll',
+            'dcomp.dll', 'd3dcompiler_47.dll', 'libegl.dll', 'libglesv2.dll'
+          )
+          $bad = $deps | Where-Object { $forbidden -contains $_.ToLowerInvariant() }
+          if ($bad) { throw "veylo_bridge.dll statically imports runtime-only DLLs: $($bad -join ', ')" }

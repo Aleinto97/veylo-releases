@@ -1,0 +1,799 @@
+//! Pure-Rust bitstream helpers: an MSB-first bit reader with Exp-Golomb
+//! codes, emulation-prevention removal, NAL unit splitting (AVCC length
+//! prefixed and Annex B start codes), the ISO 14496-15 `avcC` record, and
+//! the H.264 parameter-set / slice-header parsers plus the decoded picture
+//! buffer in [`h264`] and [`h264_dpb`], and their HEVC counterparts (with
+//! the `hvcC` record) in [`hevc`] and [`hevc_dpb`]. VP9 superframes, frame
+//! headers and the reference slot pool live in [`vp9`]; AV1 OBUs, sequence
+//! and frame headers and the reference state in [`av1`]. Colour signalling
+//! shared by the codecs (VUI tables, HDR SEI, track fallbacks) is here.
+
+pub mod av1;
+pub mod h264;
+pub mod h264_dpb;
+pub mod hevc;
+pub mod hevc_dpb;
+pub mod vp9;
+
+use crate::{
+    ColorRange, ColorSpace, HdrMetadata, PlayerError, Result, TransferFunction, VideoTrackInfo,
+};
+
+fn err(msg: impl Into<String>) -> PlayerError {
+    PlayerError::Bitstream(msg.into())
+}
+
+/// Sample aspect ratio of `aspect_ratio_idc` (H.264 Table E-1, HEVC Table
+/// E.1): 1..=16 are fixed ratios, 255 (`EXTENDED_SAR`) takes the explicit
+/// `sar_width:sar_height`. 0 (unspecified), reserved values and a zero
+/// explicit term give `None`.
+pub fn sar_from_aspect_ratio_idc(idc: u8, sar_width: u16, sar_height: u16) -> Option<(u32, u32)> {
+    const TABLE: [(u32, u32); 17] = [
+        (0, 0),
+        (1, 1),
+        (12, 11),
+        (10, 11),
+        (16, 11),
+        (40, 33),
+        (24, 11),
+        (20, 11),
+        (32, 11),
+        (80, 33),
+        (18, 11),
+        (15, 11),
+        (64, 33),
+        (160, 99),
+        (4, 3),
+        (3, 2),
+        (2, 1),
+    ];
+    match idc {
+        1..=16 => Some(TABLE[idc as usize]),
+        255 if sar_width > 0 && sar_height > 0 => {
+            Some((u32::from(sar_width), u32::from(sar_height)))
+        }
+        _ => None,
+    }
+}
+
+/// Transfer function of an ITU-T H.273 `transfer_characteristics` code
+/// (shared by H.264/HEVC VUI and the AV1 colour config). 2 (unspecified)
+/// and reserved codes give `None`.
+pub fn transfer_from_characteristics(tc: u8) -> Option<TransferFunction> {
+    match tc {
+        16 => Some(TransferFunction::Pq),
+        18 => Some(TransferFunction::Hlg),
+        1 | 4..=15 | 17 => Some(TransferFunction::Sdr),
+        _ => None,
+    }
+}
+
+/// YUV matrix of an ITU-T H.273 `matrix_coefficients` code. Unspecified,
+/// identity (RGB) and matrices the renderer has no shader for give `None`.
+pub fn color_space_from_matrix(mc: u8) -> Option<ColorSpace> {
+    match mc {
+        1 => Some(ColorSpace::Bt709),
+        5 | 6 => Some(ColorSpace::Bt601),
+        9 | 10 => Some(ColorSpace::Bt2020),
+        _ => None,
+    }
+}
+
+/// `video_full_range_flag` / AV1 `color_range` as a [`ColorRange`].
+pub fn color_range_from_flag(full: bool) -> ColorRange {
+    if full {
+        ColorRange::Full
+    } else {
+        ColorRange::Limited
+    }
+}
+
+/// Picture description as one source signals it (the bitstream or the
+/// container); `None` / empty fields are not signalled there.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ColorSignal {
+    pub color_space: Option<ColorSpace>,
+    pub transfer: Option<TransferFunction>,
+    pub color_range: Option<ColorRange>,
+    pub sar: Option<(u32, u32)>,
+    pub hdr_metadata: HdrMetadata,
+    pub rotation_deg: Option<u16>,
+}
+
+impl ColorSignal {
+    /// What the container signalled for `track`.
+    pub fn from_track(track: &VideoTrackInfo) -> Self {
+        let (n, d) = track.sar;
+        Self {
+            color_space: track.color_space,
+            transfer: track.transfer,
+            color_range: track.color_range,
+            sar: (n > 0 && d > 0).then_some((n, d)),
+            hdr_metadata: track.hdr_metadata,
+            rotation_deg: Some(track.rotation_deg % 360),
+        }
+    }
+
+    /// Fields of `self`, each missing one taken from `fallback` (bitstream
+    /// over container).
+    pub fn or(&self, fallback: &ColorSignal) -> ColorSignal {
+        ColorSignal {
+            color_space: self.color_space.or(fallback.color_space),
+            transfer: self.transfer.or(fallback.transfer),
+            color_range: self.color_range.or(fallback.color_range),
+            sar: self.sar.or(fallback.sar),
+            hdr_metadata: self.hdr_metadata.merge_fallback(&fallback.hdr_metadata),
+            rotation_deg: self.rotation_deg.or(fallback.rotation_deg),
+        }
+    }
+
+    /// Final values for a picture: unsignalled fields get `guess_space`
+    /// (the SD/HD convention on the picture size), SDR, limited range,
+    /// square pixels and no rotation.
+    pub fn resolve(&self, guess_space: ColorSpace) -> PictureColor {
+        PictureColor {
+            color_space: self.color_space.unwrap_or(guess_space),
+            transfer: self.transfer.unwrap_or_default(),
+            color_range: self.color_range.unwrap_or_default(),
+            hdr_metadata: self.hdr_metadata,
+            sar: self.sar.unwrap_or((1, 1)),
+            rotation_deg: self.rotation_deg.unwrap_or(0),
+        }
+    }
+}
+
+/// Resolved colour and geometry description carried by every decoded
+/// picture ([`crate::VideoFrame`] / [`crate::ZeroCopyFrame`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PictureColor {
+    pub color_space: ColorSpace,
+    pub transfer: TransferFunction,
+    pub color_range: ColorRange,
+    pub hdr_metadata: HdrMetadata,
+    pub sar: (u32, u32),
+    pub rotation_deg: u16,
+}
+
+impl Default for PictureColor {
+    fn default() -> Self {
+        ColorSignal::default().resolve(ColorSpace::Bt709)
+    }
+}
+
+/// SEI `payloadType` of `mastering_display_colour_volume` (SMPTE ST 2086).
+pub const SEI_MASTERING_DISPLAY_COLOUR_VOLUME: u32 = 137;
+/// SEI `payloadType` of `content_light_level_info` (CTA-861.3).
+pub const SEI_CONTENT_LIGHT_LEVEL_INFO: u32 = 144;
+
+/// Static HDR metadata from one SEI RBSP (`sei_rbsp()`, H.264 7.3.2.3 /
+/// HEVC 7.3.5, without the NAL header): every `mastering_display_colour_
+/// volume` (137) and `content_light_level_info` (144) message. Other
+/// payloads are skipped; a truncated message ends the walk keeping what
+/// was read before it.
+pub fn parse_sei_hdr_metadata(rbsp: &[u8]) -> HdrMetadata {
+    let mut hdr = HdrMetadata::default();
+    let mut pos = 0usize;
+    let read_ff_coded = |pos: &mut usize| -> Option<u32> {
+        let mut value = 0u32;
+        loop {
+            let b = *rbsp.get(*pos)?;
+            *pos += 1;
+            value = value.checked_add(u32::from(b))?;
+            if b != 0xff {
+                return Some(value);
+            }
+        }
+    };
+    // A message needs at least type + size bytes before the trailing 0x80.
+    while pos + 2 <= rbsp.len() && !(rbsp[pos] == 0x80 && rbsp[pos + 1..].iter().all(|&b| b == 0))
+    {
+        let Some(payload_type) = read_ff_coded(&mut pos) else {
+            break;
+        };
+        let Some(size) = read_ff_coded(&mut pos) else {
+            break;
+        };
+        let size = size as usize;
+        let Some(payload) = rbsp.get(pos..pos + size) else {
+            break;
+        };
+        pos += size;
+        let be16 = |o: usize| u16::from_be_bytes([payload[o], payload[o + 1]]);
+        let be32 = |o: usize| {
+            u32::from_be_bytes([payload[o], payload[o + 1], payload[o + 2], payload[o + 3]])
+        };
+        match payload_type {
+            SEI_MASTERING_DISPLAY_COLOUR_VOLUME if size >= 24 => {
+                // display_primaries_x/y[3] and white_point_x/y (16 bits
+                // each) come first; luminances are in 0.0001 cd/m².
+                let max = be32(16);
+                let min = be32(20);
+                if max > 0 {
+                    hdr.mastering_max_luminance = Some(max as f32 / 10000.0);
+                    hdr.mastering_min_luminance = Some(min as f32 / 10000.0);
+                }
+            }
+            SEI_CONTENT_LIGHT_LEVEL_INFO if size >= 4 => {
+                hdr.max_cll = Some(u32::from(be16(0)));
+                hdr.max_fall = Some(u32::from(be16(2)));
+            }
+            _ => {}
+        }
+    }
+    hdr
+}
+
+/// MSB-first bit reader over an RBSP (emulation prevention already removed).
+#[derive(Debug, Clone)]
+pub struct BitReader<'a> {
+    data: &'a [u8],
+    /// Position in bits from the start of `data`.
+    pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    pub fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    /// Bits consumed so far.
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    pub fn bits_left(&self) -> usize {
+        (self.data.len() * 8).saturating_sub(self.pos)
+    }
+
+    pub fn is_byte_aligned(&self) -> bool {
+        self.pos % 8 == 0
+    }
+
+    pub fn skip_bits(&mut self, n: usize) -> Result<()> {
+        if n > self.bits_left() {
+            return Err(err("bit reader: skip past end of data"));
+        }
+        self.pos += n;
+        Ok(())
+    }
+
+    pub fn read_bit(&mut self) -> Result<bool> {
+        if self.pos >= self.data.len() * 8 {
+            return Err(err("bit reader: read past end of data"));
+        }
+        let byte = self.data[self.pos / 8];
+        let bit = (byte >> (7 - (self.pos % 8))) & 1;
+        self.pos += 1;
+        Ok(bit == 1)
+    }
+
+    /// Read `n` (0..=32) bits as an unsigned big-endian value.
+    pub fn read_bits(&mut self, n: u32) -> Result<u32> {
+        if n > 32 {
+            return Err(err(format!("bit reader: cannot read {n} bits at once")));
+        }
+        if n as usize > self.bits_left() {
+            return Err(err("bit reader: read past end of data"));
+        }
+        let mut value: u64 = 0;
+        let mut remaining = n as usize;
+        while remaining > 0 {
+            let byte = self.data[self.pos / 8] as u64;
+            let bit_in_byte = self.pos % 8;
+            let available = 8 - bit_in_byte;
+            let take = available.min(remaining);
+            let shift = available - take;
+            let chunk = (byte >> shift) & ((1u64 << take) - 1);
+            value = (value << take) | chunk;
+            self.pos += take;
+            remaining -= take;
+        }
+        Ok(value as u32)
+    }
+
+    pub fn read_flag(&mut self) -> Result<bool> {
+        self.read_bit()
+    }
+
+    /// Unsigned Exp-Golomb `ue(v)`.
+    pub fn read_ue(&mut self) -> Result<u32> {
+        let mut leading_zeros = 0u32;
+        while !self.read_bit()? {
+            leading_zeros += 1;
+            if leading_zeros > 31 {
+                return Err(err("bit reader: Exp-Golomb code longer than 32 bits"));
+            }
+        }
+        if leading_zeros == 0 {
+            return Ok(0);
+        }
+        let suffix = self.read_bits(leading_zeros)? as u64;
+        let value = (1u64 << leading_zeros) - 1 + suffix;
+        u32::try_from(value).map_err(|_| err("bit reader: Exp-Golomb value overflows u32"))
+    }
+
+    /// Signed Exp-Golomb `se(v)`.
+    pub fn read_se(&mut self) -> Result<i32> {
+        let k = self.read_ue()? as i64;
+        let value = if k % 2 == 1 { (k + 1) / 2 } else { -(k / 2) };
+        Ok(value as i32)
+    }
+
+    /// `more_rbsp_data()`: true while unread bits remain before the
+    /// `rbsp_stop_one_bit` (the last set bit of the RBSP).
+    pub fn more_rbsp_data(&self) -> bool {
+        let Some(last) = self.data.iter().rposition(|&b| b != 0) else {
+            return false;
+        };
+        let trailing = self.data[last].trailing_zeros() as usize;
+        let stop_bit_pos = last * 8 + (7 - trailing);
+        self.pos < stop_bit_pos
+    }
+}
+
+/// Remove `emulation_prevention_three_byte`s (`00 00 03` -> `00 00`),
+/// turning an encapsulated byte sequence payload into an RBSP.
+pub fn rbsp_from_ebsp(ebsp: &[u8]) -> Vec<u8> {
+    rbsp_from_ebsp_with_positions(ebsp).0
+}
+
+/// Like [`rbsp_from_ebsp`], also returning the EBSP byte index of every
+/// removed `0x03`, so RBSP offsets can be mapped back to the raw stream.
+pub fn rbsp_from_ebsp_with_positions(ebsp: &[u8]) -> (Vec<u8>, Vec<usize>) {
+    let mut out = Vec::with_capacity(ebsp.len());
+    let mut removed = Vec::new();
+    let mut zeros = 0usize;
+    for (i, &b) in ebsp.iter().enumerate() {
+        if zeros >= 2 && b == 0x03 {
+            removed.push(i);
+            zeros = 0;
+            continue;
+        }
+        if b == 0 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+        out.push(b);
+    }
+    (out, removed)
+}
+
+/// Header fields of one NAL unit (`forbidden_zero_bit`, `nal_ref_idc`,
+/// `nal_unit_type`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NalHeader {
+    pub nal_ref_idc: u8,
+    pub nal_unit_type: u8,
+}
+
+impl NalHeader {
+    pub fn parse(nal: &[u8]) -> Result<Self> {
+        let &first = nal.first().ok_or_else(|| err("empty NAL unit"))?;
+        if first & 0x80 != 0 {
+            return Err(err("NAL forbidden_zero_bit is set"));
+        }
+        Ok(Self {
+            nal_ref_idc: (first >> 5) & 3,
+            nal_unit_type: first & 0x1f,
+        })
+    }
+}
+
+/// Split length-prefixed (AVCC / MP4 sample) data into NAL units.
+pub fn split_avcc_nals(data: &[u8], nal_length_size: u8) -> Result<Vec<&[u8]>> {
+    if !(1..=4).contains(&nal_length_size) {
+        return Err(err(format!("invalid NAL length size {nal_length_size}")));
+    }
+    let n = nal_length_size as usize;
+    let mut nals = Vec::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        if pos + n > data.len() {
+            return Err(err("truncated NAL length prefix"));
+        }
+        let len = data[pos..pos + n]
+            .iter()
+            .fold(0usize, |acc, &b| (acc << 8) | b as usize);
+        pos += n;
+        if len > data.len() - pos {
+            return Err(err(format!(
+                "NAL length {len} exceeds remaining {} bytes",
+                data.len() - pos
+            )));
+        }
+        if len > 0 {
+            nals.push(&data[pos..pos + len]);
+        }
+        pos += len;
+    }
+    Ok(nals)
+}
+
+/// Split an Annex B byte stream (`00 00 01` / `00 00 00 01` start codes)
+/// into NAL units without their start codes. Trailing zero bytes of each
+/// unit (`trailing_zero_8bits`) are dropped.
+pub fn split_annexb_nals(data: &[u8]) -> Vec<&[u8]> {
+    let mut starts = Vec::new();
+    let mut i = 0usize;
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            starts.push(i + 3);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    let mut nals = Vec::with_capacity(starts.len());
+    for (k, &start) in starts.iter().enumerate() {
+        let mut end = if k + 1 < starts.len() {
+            starts[k + 1] - 3
+        } else {
+            data.len()
+        };
+        while end > start && data[end - 1] == 0 {
+            end -= 1;
+        }
+        if end > start {
+            nals.push(&data[start..end]);
+        }
+    }
+    nals
+}
+
+/// True when `data` begins with an Annex B start code.
+pub fn looks_like_annexb(data: &[u8]) -> bool {
+    data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1])
+}
+
+/// Convert length-prefixed NAL units to an Annex B byte stream.
+pub fn avcc_to_annexb(data: &[u8], nal_length_size: u8) -> Result<Vec<u8>> {
+    let nals = split_avcc_nals(data, nal_length_size)?;
+    let mut out = Vec::with_capacity(data.len() + nals.len());
+    for nal in nals {
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(nal);
+    }
+    Ok(out)
+}
+
+/// Join NAL units (without start codes) into an Annex B byte stream.
+pub fn avcc_to_annexb_from(nals: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(nals.iter().map(|n| n.len() + 4).sum());
+    for nal in nals {
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(nal);
+    }
+    out
+}
+
+/// ISO 14496-15 `AVCDecoderConfigurationRecord` (the `avcC` box payload).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AvccConfig {
+    pub configuration_version: u8,
+    pub profile_indication: u8,
+    pub profile_compatibility: u8,
+    pub level_indication: u8,
+    pub nal_length_size: u8,
+    /// SPS NAL units, including their NAL header byte (EBSP form).
+    pub sps: Vec<Vec<u8>>,
+    /// PPS NAL units, including their NAL header byte (EBSP form).
+    pub pps: Vec<Vec<u8>>,
+}
+
+impl AvccConfig {
+    pub fn parse(extra_data: &[u8]) -> Result<Self> {
+        let d = extra_data;
+        if d.len() < 7 {
+            return Err(err("avcC record too short"));
+        }
+        if d[0] != 1 {
+            return Err(err(format!(
+                "unsupported avcC configurationVersion {}",
+                d[0]
+            )));
+        }
+        let nal_length_size = (d[4] & 0x03) + 1;
+        if nal_length_size == 3 {
+            return Err(err("avcC lengthSizeMinusOne of 2 is not allowed"));
+        }
+        let mut pos = 5usize;
+        let read_sets = |pos: &mut usize, count: usize| -> Result<Vec<Vec<u8>>> {
+            let mut sets = Vec::with_capacity(count);
+            for _ in 0..count {
+                if *pos + 2 > d.len() {
+                    return Err(err("avcC parameter set length truncated"));
+                }
+                let len = u16::from_be_bytes([d[*pos], d[*pos + 1]]) as usize;
+                *pos += 2;
+                if *pos + len > d.len() {
+                    return Err(err("avcC parameter set truncated"));
+                }
+                sets.push(d[*pos..*pos + len].to_vec());
+                *pos += len;
+            }
+            Ok(sets)
+        };
+        let num_sps = (d[pos] & 0x1f) as usize;
+        pos += 1;
+        let sps = read_sets(&mut pos, num_sps)?;
+        if pos >= d.len() {
+            return Err(err("avcC record missing PPS count"));
+        }
+        let num_pps = d[pos] as usize;
+        pos += 1;
+        let pps = read_sets(&mut pos, num_pps)?;
+        // High-profile trailing fields (chroma_format etc.) are optional and
+        // duplicated in the SPS, so they are not needed here.
+        Ok(Self {
+            configuration_version: d[0],
+            profile_indication: d[1],
+            profile_compatibility: d[2],
+            level_indication: d[3],
+            nal_length_size,
+            sps,
+            pps,
+        })
+    }
+
+    /// Serialise back to an `avcC` payload (no trailing high-profile fields).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = vec![
+            1,
+            self.profile_indication,
+            self.profile_compatibility,
+            self.level_indication,
+            0xfc | (self.nal_length_size.clamp(1, 4) - 1),
+            0xe0 | (self.sps.len() as u8 & 0x1f),
+        ];
+        for s in &self.sps {
+            out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            out.extend_from_slice(s);
+        }
+        out.push(self.pps.len() as u8);
+        for p in &self.pps {
+            out.extend_from_slice(&(p.len() as u16).to_be_bytes());
+            out.extend_from_slice(p);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A `sei_message()` with ff-coded type and size.
+    fn sei_message(ty: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for mut v in [ty, payload.len() as u32] {
+            while v >= 255 {
+                out.push(0xff);
+                v -= 255;
+            }
+            out.push(v as u8);
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    pub(crate) fn hdr10_sei_rbsp(max_nits: u32, min_e4: u32, cll: u16, fall: u16) -> Vec<u8> {
+        let mut mdcv = Vec::new();
+        // BT.2020 primaries (G, B, R) and D65 in 0.00002 units.
+        for v in [8500u16, 39850, 6550, 2300, 35400, 14600, 15635, 16450] {
+            mdcv.extend_from_slice(&v.to_be_bytes());
+        }
+        mdcv.extend_from_slice(&(max_nits * 10000).to_be_bytes());
+        mdcv.extend_from_slice(&min_e4.to_be_bytes());
+        let mut cll_payload = cll.to_be_bytes().to_vec();
+        cll_payload.extend_from_slice(&fall.to_be_bytes());
+        let mut rbsp = sei_message(5, &[0xaa; 300]); // user_data_unregistered, ff-coded size
+        rbsp.extend(sei_message(SEI_MASTERING_DISPLAY_COLOUR_VOLUME, &mdcv));
+        rbsp.extend(sei_message(SEI_CONTENT_LIGHT_LEVEL_INFO, &cll_payload));
+        rbsp.push(0x80);
+        rbsp
+    }
+
+    #[test]
+    fn sei_hdr10_mastering_display_and_light_level() {
+        let hdr = parse_sei_hdr_metadata(&hdr10_sei_rbsp(1000, 50, 1203, 402));
+        assert_eq!(hdr.max_cll, Some(1203));
+        assert_eq!(hdr.max_fall, Some(402));
+        assert_eq!(hdr.mastering_max_luminance, Some(1000.0));
+        assert_eq!(hdr.mastering_min_luminance, Some(0.005));
+        assert_eq!(hdr.peak_nits(), Some(1203.0));
+
+        // Truncated: the CLL message is cut, the MDCV one is kept.
+        let full = hdr10_sei_rbsp(4000, 1, 0, 0);
+        let hdr = parse_sei_hdr_metadata(&full[..full.len() - 4]);
+        assert_eq!(hdr.mastering_max_luminance, Some(4000.0));
+        assert_eq!(hdr.max_cll, None);
+        assert_eq!(parse_sei_hdr_metadata(&[]), HdrMetadata::default());
+        assert_eq!(parse_sei_hdr_metadata(&[0x80]), HdrMetadata::default());
+        // Short payloads are ignored, not misread.
+        let mut short = sei_message(SEI_CONTENT_LIGHT_LEVEL_INFO, &[1, 2]);
+        short.push(0x80);
+        assert_eq!(parse_sei_hdr_metadata(&short), HdrMetadata::default());
+    }
+
+    #[test]
+    fn aspect_ratio_table_and_colour_codes() {
+        assert_eq!(sar_from_aspect_ratio_idc(0, 0, 0), None);
+        assert_eq!(sar_from_aspect_ratio_idc(1, 0, 0), Some((1, 1)));
+        assert_eq!(sar_from_aspect_ratio_idc(2, 0, 0), Some((12, 11)));
+        assert_eq!(sar_from_aspect_ratio_idc(5, 0, 0), Some((40, 33)));
+        assert_eq!(sar_from_aspect_ratio_idc(13, 0, 0), Some((160, 99)));
+        assert_eq!(sar_from_aspect_ratio_idc(16, 0, 0), Some((2, 1)));
+        assert_eq!(sar_from_aspect_ratio_idc(17, 0, 0), None);
+        assert_eq!(sar_from_aspect_ratio_idc(255, 64, 45), Some((64, 45)));
+        assert_eq!(sar_from_aspect_ratio_idc(255, 0, 45), None);
+        assert_eq!(transfer_from_characteristics(16), Some(TransferFunction::Pq));
+        assert_eq!(transfer_from_characteristics(18), Some(TransferFunction::Hlg));
+        assert_eq!(transfer_from_characteristics(1), Some(TransferFunction::Sdr));
+        assert_eq!(transfer_from_characteristics(2), None);
+        assert_eq!(color_space_from_matrix(9), Some(ColorSpace::Bt2020));
+        assert_eq!(color_space_from_matrix(2), None);
+    }
+
+    #[test]
+    fn color_signal_prefers_bitstream_over_track() {
+        let track = ColorSignal {
+            color_space: Some(ColorSpace::Bt2020),
+            transfer: Some(TransferFunction::Pq),
+            color_range: Some(ColorRange::Full),
+            sar: Some((4, 3)),
+            hdr_metadata: HdrMetadata {
+                max_cll: Some(1000),
+                max_fall: Some(400),
+                ..Default::default()
+            },
+            rotation_deg: Some(90),
+        };
+        let bitstream = ColorSignal {
+            color_range: Some(ColorRange::Limited),
+            sar: Some((1, 1)),
+            hdr_metadata: HdrMetadata {
+                max_cll: Some(600),
+                mastering_max_luminance: Some(1000.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let c = bitstream.or(&track).resolve(ColorSpace::Bt709);
+        assert_eq!(c.color_space, ColorSpace::Bt2020);
+        assert_eq!(c.transfer, TransferFunction::Pq);
+        assert_eq!(c.color_range, ColorRange::Limited);
+        assert_eq!(c.sar, (1, 1));
+        assert_eq!(c.rotation_deg, 90);
+        assert_eq!(c.hdr_metadata.max_cll, Some(600));
+        assert_eq!(c.hdr_metadata.max_fall, Some(400));
+        assert_eq!(c.hdr_metadata.mastering_max_luminance, Some(1000.0));
+        let d = ColorSignal::default().resolve(ColorSpace::Bt601);
+        assert_eq!(
+            (d.color_space, d.transfer, d.color_range, d.sar, d.rotation_deg),
+            (ColorSpace::Bt601, TransferFunction::Sdr, ColorRange::Limited, (1, 1), 0)
+        );
+    }
+
+    #[test]
+    fn bit_reader_reads_fields() {
+        let data = [0b1011_0011, 0b0101_1111, 0xff, 0x00];
+        let mut r = BitReader::new(&data);
+        assert!(r.read_bit().unwrap());
+        assert_eq!(r.read_bits(3).unwrap(), 0b011);
+        assert_eq!(r.read_bits(8).unwrap(), 0b0011_0101);
+        assert_eq!(r.read_bits(20).unwrap(), 0b1111_1111_1111_0000_0000);
+        assert_eq!(r.bits_left(), 0);
+        assert!(r.read_bit().is_err());
+        assert_eq!(
+            BitReader::new(&[1, 2, 3, 4]).read_bits(32).unwrap(),
+            0x0102_0304
+        );
+    }
+
+    #[test]
+    fn exp_golomb_codes() {
+        // ue: 1 -> 0, 010 -> 1, 011 -> 2, 00100 -> 3, 00111 -> 6, 0001000 -> 7
+        // bits: 1 010 011 00100 00111 0001000 (+ padding)
+        let bits = "1010011001000011100010000";
+        let mut bytes = vec![0u8; bits.len().div_ceil(8)];
+        for (i, c) in bits.chars().enumerate() {
+            if c == '1' {
+                bytes[i / 8] |= 0x80 >> (i % 8);
+            }
+        }
+        let mut r = BitReader::new(&bytes);
+        let got: Vec<u32> = (0..6).map(|_| r.read_ue().unwrap()).collect();
+        assert_eq!(got, [0, 1, 2, 3, 6, 7]);
+        let mut r = BitReader::new(&bytes);
+        let got: Vec<i32> = (0..6).map(|_| r.read_se().unwrap()).collect();
+        assert_eq!(got, [0, 1, -1, 2, -3, 4]);
+    }
+
+    #[test]
+    fn large_exp_golomb() {
+        // 31 leading zeros, then 1, then 31 bits of ones -> 2^32 - 2.
+        let mut bytes = vec![0u8; 8];
+        let mut pos = 31;
+        bytes[pos / 8] |= 0x80 >> (pos % 8);
+        pos += 1;
+        for _ in 0..31 {
+            bytes[pos / 8] |= 0x80 >> (pos % 8);
+            pos += 1;
+        }
+        assert_eq!(BitReader::new(&bytes).read_ue().unwrap(), u32::MAX - 1);
+        assert!(BitReader::new(&[0, 0, 0, 0, 0, 0]).read_ue().is_err());
+    }
+
+    #[test]
+    fn more_rbsp_data_honours_stop_bit() {
+        let data = [0b1100_0000];
+        let mut r = BitReader::new(&data);
+        assert!(r.more_rbsp_data());
+        r.read_bit().unwrap();
+        assert!(!r.more_rbsp_data());
+        let data = [0b1010_0000, 0x00];
+        let mut r = BitReader::new(&data);
+        r.read_bits(2).unwrap();
+        assert!(!r.more_rbsp_data());
+    }
+
+    #[test]
+    fn emulation_prevention_removed() {
+        let ebsp = [0x00, 0x00, 0x03, 0x01, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03];
+        let (rbsp, removed) = rbsp_from_ebsp_with_positions(&ebsp);
+        assert_eq!(rbsp, [0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(removed, [2, 6, 9]);
+        // A 0x03 not preceded by two zeros stays.
+        assert_eq!(
+            rbsp_from_ebsp(&[0x00, 0x03, 0x00, 0x00, 0x03, 0x03]),
+            [0x00, 0x03, 0x00, 0x00, 0x03]
+        );
+    }
+
+    #[test]
+    fn splits_avcc_and_annexb() {
+        let avcc = [
+            0, 0, 0, 2, 0x67, 0xaa, 0, 0, 0, 1, 0x68, 0, 0, 0, 3, 0x65, 1, 2,
+        ];
+        let nals = split_avcc_nals(&avcc, 4).unwrap();
+        assert_eq!(
+            nals,
+            vec![&[0x67, 0xaa][..], &[0x68][..], &[0x65, 1, 2][..]]
+        );
+        assert!(split_avcc_nals(&avcc[..avcc.len() - 1], 4).is_err());
+        let two = [0, 2, 0x09, 0xf0, 0, 1, 0x41];
+        assert_eq!(
+            split_avcc_nals(&two, 2).unwrap(),
+            vec![&[0x09, 0xf0][..], &[0x41][..]]
+        );
+
+        let annexb = avcc_to_annexb(&avcc, 4).unwrap();
+        assert!(looks_like_annexb(&annexb));
+        assert_eq!(split_annexb_nals(&annexb), nals);
+        let mixed = [
+            0, 0, 1, 0x09, 0x10, 0, 0, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xce, 0x00,
+        ];
+        assert_eq!(
+            split_annexb_nals(&mixed),
+            vec![&[0x09, 0x10][..], &[0x67, 0x42][..], &[0x68, 0xce][..]]
+        );
+    }
+
+    #[test]
+    fn parses_avcc_record() {
+        let cfg = AvccConfig {
+            configuration_version: 1,
+            profile_indication: 100,
+            profile_compatibility: 0,
+            level_indication: 30,
+            nal_length_size: 4,
+            sps: vec![vec![0x67, 0x64, 0x00, 0x1e]],
+            pps: vec![vec![0x68, 0xeb, 0xe3], vec![0x68, 0x01]],
+        };
+        let bytes = cfg.to_bytes();
+        assert_eq!(AvccConfig::parse(&bytes).unwrap(), cfg);
+        assert!(AvccConfig::parse(&bytes[..bytes.len() - 1]).is_err());
+        assert!(AvccConfig::parse(&[0, 1, 2]).is_err());
+    }
+}

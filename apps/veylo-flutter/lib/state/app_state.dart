@@ -680,12 +680,6 @@ class AppState extends ChangeNotifier {
 
   void openTheatre(TheatreSession session) {
     if (session.clips.isEmpty) return;
-    final clip =
-        session.clips[session.initialIndex.clamp(0, session.clips.length - 1)];
-    if (clip.youtube case final id? when id.isNotEmpty) {
-      unawaited(openYouTube(id));
-      return;
-    }
     _advancePlayTicket();
     _inflightPlayKey = null;
     pendingPlayerTitle = null;
@@ -744,6 +738,8 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  /// Play a trailer or extra clip directly inside Veylo's own player (never an external browser).
+  /// Leaves `media: null` so watching trailers never affects Continue Watching or watch history.
   Future<void> playTrailer({
     required String title,
     required List<TrailerClip> clips,
@@ -752,16 +748,13 @@ class AppState extends ChangeNotifier {
     if (clips.isEmpty) return;
     final idx = startIndex.clamp(0, clips.length - 1);
     final clip = clips[idx];
-    if (clip.youtube case final id? when id.isNotEmpty) {
-      await openYouTube(id);
-      return;
-    }
-    final url = clip.url;
-    if (url == null || url.isEmpty) {
-      showToast('Trailer stream is unavailable.', isError: true);
-      return;
-    }
+    final requestKey = 'trailer|$title|${clip.id}';
+    if (pendingPlayerTitle != null && _inflightPlayKey == requestKey) return;
+
+    _inflightPlayKey = requestKey;
     dismissToast();
+    final ticket = _advancePlayTicket();
+
     final displayName =
         clip.name.isNotEmpty &&
             clip.name.toLowerCase() != clip.label.toLowerCase()
@@ -770,16 +763,76 @@ class AppState extends ChangeNotifier {
     final subtitle = clips.length > 1
         ? '$title · ${clip.label} (${idx + 1}/${clips.length})'
         : '$title · ${clip.label}';
-    startPlaySession(
-      PlaySession(
-        title: displayName,
-        subtitle: subtitle,
-        url: url,
-        clips: clips,
-        clipIndex: idx,
-        clipContextTitle: title,
-      ),
-    );
+
+    // Direct stream URL from an add-on needs no YouTube resolution.
+    if ((clip.youtube == null || clip.youtube!.isEmpty) &&
+        clip.url != null &&
+        clip.url!.isNotEmpty) {
+      startPlaySession(
+        PlaySession(
+          title: displayName,
+          subtitle: subtitle,
+          url: clip.url!,
+          clips: clips,
+          clipIndex: idx,
+          clipContextTitle: title,
+        ),
+      );
+      return;
+    }
+
+    final ytId = clip.youtube ?? '';
+    if (ytId.isEmpty) {
+      _inflightPlayKey = null;
+      showToast('Trailer stream is unavailable.', isError: true);
+      return;
+    }
+
+    pendingPlayerTitle = displayName;
+    pendingPlayerStep = 'Loading ${clip.label.toLowerCase()}';
+    notifyListeners();
+
+    try {
+      final res = await bridge.youtubeStream(ytId);
+      if (_playTicket != ticket) return;
+
+      final bestMap = res['best'] as Map<String, dynamic>?;
+      if (bestMap == null) {
+        throw Exception('No playable stream returned');
+      }
+      final best = SourceItem.fromJson(bestMap);
+      final sources = (res['sources'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(SourceItem.fromJson)
+          .toList();
+      final captions = (res['captions'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .toList();
+
+      startPlaySession(
+        PlaySession(
+          title: displayName,
+          subtitle: subtitle,
+          url: best.url,
+          audioUrl: best.audioUrl,
+          headers: best.headers,
+          size: best.size,
+          hdr: best.hdr,
+          quality: best.quality,
+          sources: sources.isNotEmpty ? sources : [best],
+          initialSubtitles: captions,
+          clips: clips,
+          clipIndex: idx,
+          clipContextTitle: title,
+        ),
+      );
+    } catch (e) {
+      if (_playTicket != ticket) return;
+      _inflightPlayKey = null;
+      pendingPlayerTitle = null;
+      showToast('Could not load trailer: $e', isError: true, durationMs: 6000);
+      notifyListeners();
+    }
   }
 
   Future<void> autoplayMedia(
