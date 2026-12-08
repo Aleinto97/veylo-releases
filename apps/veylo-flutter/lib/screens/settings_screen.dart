@@ -136,6 +136,41 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   ValueNotifier<int>? _addonsWatch;
 
+  /// The AppState this page listens to, and what of it the page shows. AppState notifies for
+  /// every title opened, play started, Picks refresh and Home reload; only a change in these
+  /// rebuilds the page (scroll, toasts and the lamp have their own notifiers already).
+  AppState? _appWatch;
+  Object? _appShown;
+
+  static Object _shownOf(AppState app) => (
+    app.openAddonsOnEntry,
+    app.version,
+    app.isTv,
+    app.demoStream,
+    app.accountsAvailable,
+    app.googleAvailable,
+  );
+
+  void _onAppChanged() {
+    final app = _appWatch;
+    if (!mounted || app == null) return;
+    final shown = _shownOf(app);
+    if (shown == _appShown) return;
+    _appShown = shown;
+    setState(() {});
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final app = AppStateScope.read(context);
+    if (!identical(app, _appWatch)) {
+      _appWatch?.removeListener(_onAppChanged);
+      _appWatch = app..addListener(_onAppChanged);
+      _appShown = _shownOf(app);
+    }
+  }
+
   /// An add-on was installed from an outside link: refresh the list shown here.
   void _onAddonsChanged() {
     if (mounted) unawaited(_load());
@@ -158,6 +193,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _dirUrlFocus.removeListener(_onFocus);
     _histImportFocus.removeListener(_onFocus);
     _scroll.removeListener(_onScroll);
+    _appWatch?.removeListener(_onAppChanged);
     _app?.detachPageScroll(VeyloTab.settings, _scroll);
     _scroll.dispose();
     _addonUrlCtrl.dispose();
@@ -258,10 +294,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final app = AppStateScope.of(context);
+    // Not AppStateScope.of: _onAppChanged rebuilds the page for the AppState it shows.
+    final app = AppStateScope.read(context);
     if (app.openAddonsOnEntry) {
       _cat = _SettingsCat.addons;
       app.openAddonsOnEntry = false;
+      _appShown = _shownOf(app);
     }
     final gutter = VeyloLayout.gutter(MediaQuery.sizeOf(context).width);
     final insets = MediaQuery.viewPaddingOf(context);

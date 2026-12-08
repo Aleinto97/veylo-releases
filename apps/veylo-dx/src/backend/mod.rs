@@ -73,6 +73,36 @@ static SHARED_RUNTIME: LazyLock<std::io::Result<Runtime>> = LazyLock::new(|| {
 pub(crate) fn runtime() -> Result<&'static Runtime> {
     SHARED_RUNTIME.as_ref().map_err(|err| anyhow!("Couldn't start backend runtime: {err}"))
 }
+
+/// The loopback media relay's own small runtime: playback bytes and the relay's upstream
+/// connections are never queued behind a burst of Home catalog refreshes or metadata work on
+/// the shared runtime (a 2-core TV has only two workers there).
+static RELAY_RUNTIME: LazyLock<std::io::Result<Runtime>> = LazyLock::new(|| {
+    let workers = std::thread::available_parallelism().map(|n| n.get().clamp(1, 2)).unwrap_or(1);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(4)
+        .thread_name("veylo-relay")
+        .enable_all()
+        .build()
+});
+
+/// The relay runtime, or the shared one if a separate runtime could not start.
+fn relay_runtime() -> Result<&'static Runtime> {
+    match RELAY_RUNTIME.as_ref() {
+        Ok(relay) => Ok(relay),
+        Err(_) => runtime(),
+    }
+}
+
+/// Run relay work (the `MediaProxy`'s probes and leases) on the relay runtime from any executor;
+/// dropping the returned future cancels the work.
+pub(crate) async fn on_relay<T: Send + 'static>(f: impl Future<Output = T> + Send + 'static) -> Result<T> {
+    let relay = relay_runtime()?;
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn_on(f, relay.handle());
+    tasks.join_next().await.context("Relay task missing")?.map_err(|e| anyhow!("Relay task failed: {e}"))
+}
 static BACKEND: OnceLock<Backend> = OnceLock::new();
 
 /// The app's own store (library, settings, caches). Override with VEYLO_DX_DATA.
@@ -135,7 +165,8 @@ pub fn init() -> Result<()> {
         .timeout(Duration::from_secs(8))
         .user_agent(concat!("Veylo/", env!("CARGO_PKG_VERSION"), " (+https://github.com/Aleinto97/veylo-releases)"))
         .build()?;
-    let proxy = { let _inside = runtime.enter(); rustmedia_media_proxy::MediaProxy::new() };
+    // Created inside the relay runtime, whose tasks then serve its leases and connections.
+    let proxy = { let _inside = relay_runtime()?.enter(); rustmedia_media_proxy::MediaProxy::new() };
     // The settings the backend keeps in memory, read once.
     let saved: Value = std::fs::read_to_string(dir.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     BETTER_POSTERS.store(saved["better_posters"].as_bool().unwrap_or(true), std::sync::atomic::Ordering::Relaxed);

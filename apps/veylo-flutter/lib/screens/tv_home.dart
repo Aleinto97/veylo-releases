@@ -7,6 +7,7 @@ import '../bridge/veylo_bridge.dart';
 import '../state/app_state.dart';
 import '../theme/veylo_theme.dart';
 import '../widgets/glass.dart';
+import '../widgets/veylo_focus.dart';
 
 /// Home on a TV, built for the remote. The top of the screen always describes the poster the
 /// remote is on, over that title's own art, so the posters below need no small print; the shelves
@@ -56,7 +57,8 @@ class _TvHomeState extends State<TvHome> {
   void _onFocus(int shelf, MediaItem media, bool focused) {
     if (!focused) return;
     // The focused shelf sits at the top of the shelf area (shelves share one height), so the
-    // one above never peeks out under the synopsis. After the traversal's own centring.
+    // one above never peeks out under the synopsis. This is the only thing that moves the
+    // shelves up and down: VeyloOwnScroll keeps the traversal from also animating them.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_rows.hasClients) return;
       final target = (shelf * _shelfExtent).clamp(
@@ -146,39 +148,42 @@ class _TvHomeState extends State<TvHome> {
               right: 0,
               bottom: 0,
               height: size.height * 0.48,
-              child: ListView.builder(
+              child: VeyloOwnScroll(
                 controller: _rows,
-                padding: EdgeInsets.only(bottom: 40 + insets.bottom),
-                scrollCacheExtent: const ScrollCacheExtent.pixels(400),
-                itemExtent: _shelfExtent,
-                itemCount: 2 + rows.length,
-                itemBuilder: (_, idx) {
-                  if (idx == 0) {
-                    return shelf(
-                      0,
-                      'Continue watching',
-                      app.homeLibraryReady ? continuing : null,
-                      empty: 'Nothing to continue',
+                child: ListView.builder(
+                  controller: _rows,
+                  padding: EdgeInsets.only(bottom: 40 + insets.bottom),
+                  scrollCacheExtent: const ScrollCacheExtent.pixels(400),
+                  itemExtent: _shelfExtent,
+                  itemCount: 2 + rows.length,
+                  itemBuilder: (_, idx) {
+                    if (idx == 0) {
+                      return shelf(
+                        0,
+                        'Continue watching',
+                        app.homeLibraryReady ? continuing : null,
+                        empty: 'Nothing to continue',
+                      );
+                    }
+                    if (idx == 1) {
+                      return shelf(
+                        1,
+                        'Tonight',
+                        tonight.isNotEmpty || app.homeSettled ? tonight : null,
+                        empty: 'Picks for tonight show up here',
+                      );
+                    }
+                    final row = rows[idx - 2];
+                    return ValueListenableBuilder<List<MediaItem>?>(
+                      valueListenable: app.shelfNotifier(row.key),
+                      builder: (_, items, _) => shelf(
+                        idx,
+                        row.title,
+                        items == null ? null : keep(items),
+                      ),
                     );
-                  }
-                  if (idx == 1) {
-                    return shelf(
-                      1,
-                      'Tonight',
-                      tonight.isNotEmpty || app.homeSettled ? tonight : null,
-                      empty: 'Picks for tonight show up here',
-                    );
-                  }
-                  final row = rows[idx - 2];
-                  return ValueListenableBuilder<List<MediaItem>?>(
-                    valueListenable: app.shelfNotifier(row.key),
-                    builder: (_, items, _) => shelf(
-                      idx,
-                      row.title,
-                      items == null ? null : keep(items),
-                    ),
-                  );
-                },
+                  },
+                ),
               ),
             ),
           ],
@@ -430,6 +435,7 @@ class _TvShelf extends StatelessWidget {
             media: list[i],
             width: posterWidth,
             animateMotion: false,
+            lite: true,
             focusNode: i == 0 ? entry : null,
             autofocus: i == 0 && autofocus,
             onFocusChanged: (focused) => onFocus(index, list[i], focused),

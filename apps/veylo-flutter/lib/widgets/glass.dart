@@ -38,6 +38,20 @@ const List<double> veyloSaturate140Matrix = <double>[
   0,
 ];
 
+/// Whether this is a TV, read without subscribing to AppState (false outside an AppStateScope).
+/// A TV's GPU and renderer (often Skia, where BackdropFilter.grouped doesn't share its pass)
+/// can't afford a blur under every pill, and from the sofa a denser smoked fill looks the same.
+bool _onTv(BuildContext context) {
+  final scope = context
+      .getElementForInheritedWidgetOfExactType<AppStateScope>()
+      ?.widget;
+  return scope is AppStateScope && (scope.notifier?.isTv ?? false);
+}
+
+/// The default `.glass` fill on TV, where nothing is blurred behind it: dense enough that the
+/// art behind doesn't show through sharp, still a smoked surface rather than a solid one.
+const Color _tvGlass = Color.fromRGBO(24, 25, 30, 0.76);
+
 /// Paints CSS `box-shadow: inset 0 1px 0 sheen, inset 0 0 0 1px edge` cleanly without muddying the fill.
 class SpecularRimPainter extends CustomPainter {
   const SpecularRimPainter({
@@ -144,18 +158,21 @@ class GlassBox extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (lamp != null) return _buildWithLamp(lamp!);
+    final tv = _onTv(context);
+    if (lamp != null) return _buildWithLamp(lamp!, tv);
     final app = AppStateScope.read(context);
     return ValueListenableBuilder<Color>(
       valueListenable: app.lampColorNotifier,
-      builder: (_, l, _) => _buildWithLamp(l),
+      builder: (_, l, _) => _buildWithLamp(l, tv),
     );
   }
 
-  Widget _buildWithLamp(Color l) {
+  Widget _buildWithLamp(Color l, bool tv) {
     final baseBg =
         backgroundOverride ??
-        (strong ? VeyloColors.glassStrong : VeyloColors.glass);
+        (strong
+            ? VeyloColors.glassStrong
+            : (tv && blur ? _tvGlass : VeyloColors.glass));
     final bg = VeyloColors.mixLamp(l, baseBg, 0.08);
     final br = BorderRadius.circular(borderRadius);
 
@@ -175,7 +192,8 @@ class GlassBox extends StatelessWidget {
       ),
     );
 
-    if (blur) {
+    // On TV the denser fill and the 1px rim stand in for the blur (see _onTv).
+    if (blur && !tv) {
       inner = BackdropFilter.grouped(
         filter: ImageFilter.compose(
           outer: const ColorFilter.matrix(veyloSaturate140Matrix),
@@ -321,15 +339,16 @@ class _VeyloOrbState extends State<VeyloOrb> {
 
   @override
   Widget build(BuildContext context) {
-    if (widget.lamp != null) return _buildWithLamp(widget.lamp!);
+    final tv = _onTv(context);
+    if (widget.lamp != null) return _buildWithLamp(widget.lamp!, tv);
     final app = AppStateScope.read(context);
     return ValueListenableBuilder<Color>(
       valueListenable: app.lampColorNotifier,
-      builder: (_, l, _) => _buildWithLamp(l),
+      builder: (_, l, _) => _buildWithLamp(l, tv),
     );
   }
 
-  Widget _buildWithLamp(Color l) {
+  Widget _buildWithLamp(Color l, bool tv) {
     final iSize =
         widget.iconSize ??
         (widget.size >= 56 ? 24 : (widget.size <= 40 ? 18 : 22));
@@ -352,7 +371,9 @@ class _VeyloOrbState extends State<VeyloOrb> {
     } else if (widget.glass) {
       bg = VeyloColors.mixLamp(
         l,
-        _hovered ? const Color.fromRGBO(40, 41, 46, 0.62) : VeyloColors.glass,
+        _hovered
+            ? const Color.fromRGBO(40, 41, 46, 0.62)
+            : (tv ? _tvGlass : VeyloColors.glass),
         _hovered ? 0.14 : 0.08,
       );
     } else {
@@ -393,7 +414,8 @@ class _VeyloOrbState extends State<VeyloOrb> {
       ),
     );
 
-    if (widget.glass &&
+    if (!tv &&
+        widget.glass &&
         !widget.accent &&
         !widget.active &&
         widget.backgroundOverride == null) {
@@ -502,15 +524,17 @@ class _VeyloPillState extends State<VeyloPill> {
 
   @override
   Widget build(BuildContext context) {
-    if (widget.lamp != null) return _buildWithLamp(widget.lamp!);
+    final tv = _onTv(context);
+    if (widget.lamp != null) return _buildWithLamp(widget.lamp!, tv);
     final app = AppStateScope.read(context);
     return ValueListenableBuilder<Color>(
       valueListenable: app.lampColorNotifier,
-      builder: (_, l, _) => _buildWithLamp(l),
+      builder: (_, l, _) => _buildWithLamp(l, tv),
     );
   }
 
-  Widget _buildWithLamp(Color l) {
+  Widget _buildWithLamp(Color l, bool tv) {
+    final glass = tv ? _tvGlass : VeyloColors.glass;
     final height = widget.big ? 56.0 : (widget.small ? 38.0 : 48.0);
     final radius = height / 2;
     final padLeft = widget.big ? 24.0 : (widget.small ? 14.0 : 20.0);
@@ -534,7 +558,7 @@ class _VeyloPillState extends State<VeyloPill> {
     } else if (widget.danger) {
       bg = _hovered
           ? const Color.fromRGBO(210, 58, 58, 0.22)
-          : VeyloColors.mixLamp(l, VeyloColors.glass, 0.08);
+          : VeyloColors.mixLamp(l, glass, 0.08);
       fg = _hovered ? const Color(0xFFFFD7D2) : VeyloColors.dangerText;
       edgeColor = VeyloColors.edge;
       sheenColor = VeyloColors.sheen;
@@ -542,7 +566,7 @@ class _VeyloPillState extends State<VeyloPill> {
     } else {
       bg = VeyloColors.mixLamp(
         l,
-        _hovered ? const Color.fromRGBO(40, 41, 46, 0.65) : VeyloColors.glass,
+        _hovered ? const Color.fromRGBO(40, 41, 46, 0.65) : glass,
         _hovered ? 0.14 : 0.08,
       );
       fg = VeyloColors.bone;
@@ -596,7 +620,7 @@ class _VeyloPillState extends State<VeyloPill> {
       ),
     );
 
-    if (useGlassBlur) {
+    if (useGlassBlur && !tv) {
       pillInner = BackdropFilter.grouped(
         filter: ImageFilter.blur(
           sigmaX: 14,
@@ -934,6 +958,10 @@ class AmbientBackground extends StatelessWidget {
 /// Poster card matching `.card` + `.card-art.tall` with 120fps isolated glare ValueNotifier,
 /// hover lift (`translateY(-4) scale(1.055)`), specular top sheen, watched check, progress bar,
 /// and an optional `overlayBuilder` mounted *inside* the transform so card actions ride 1:1 with the lift.
+///
+/// [lite] is the remote-driven TV card: the same artwork, watched check and progress bar under
+/// one still rim, with VeyloFocus's own scale and outline as the only motion (no hover glare,
+/// lift, lamp-tinted rim or animated shadow, none of which a remote can show).
 class PosterCard extends StatefulWidget {
   const PosterCard({
     super.key,
@@ -949,6 +977,8 @@ class PosterCard extends StatefulWidget {
     this.autofocus = false,
     this.focusNode,
     this.onFocusChanged,
+    this.onPlay,
+    this.lite = false,
   });
 
   final MediaItem media;
@@ -965,6 +995,12 @@ class PosterCard extends StatefulWidget {
   /// The remote's focus arriving at or leaving this card (TV Home's spotlight follows it).
   final ValueChanged<bool>? onFocusChanged;
   final bool autofocus;
+
+  /// The remote's Play key on this card; plays the title by default.
+  final VoidCallback? onPlay;
+
+  /// The lean TV card (see the class docs).
+  final bool lite;
 
   @override
   State<PosterCard> createState() => _PosterCardState();
@@ -993,9 +1029,154 @@ class _PosterCardState extends State<PosterCard> {
     super.dispose();
   }
 
+  void _onHighlight(bool focused) {
+    _focused = focused;
+    if (focused) _schedulePrefetch();
+    widget.onFocusChanged?.call(focused);
+  }
+
+  static Widget _poster(MediaItem m) => FallbackImage(
+    sources: m.posters,
+    alignment: Alignment.topCenter,
+    cacheWidth: 320,
+    fallback: Container(
+      padding: const EdgeInsets.all(12),
+      alignment: Alignment.center,
+      child: Text(
+        m.name,
+        textAlign: TextAlign.center,
+        style: VeyloText.display(
+          18,
+          weight: 700,
+          height: 1.15,
+          color: const Color.fromRGBO(255, 255, 255, 0.6),
+        ),
+      ),
+    ),
+  );
+
+  static Widget _watchedBadge() => Positioned(
+    top: 6,
+    right: 6,
+    child: Container(
+      width: 24,
+      height: 24,
+      decoration: BoxDecoration(
+        color: const Color.fromRGBO(0, 0, 0, 0.72),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color.fromRGBO(255, 255, 255, 0.16)),
+      ),
+      alignment: Alignment.center,
+      child: const VeyloIcon('Check', size: 14, color: VeyloColors.bone),
+    ),
+  );
+
+  Widget _metaBelow(MediaItem m) => Text(
+    m.metaLine,
+    maxLines: 1,
+    overflow: TextOverflow.ellipsis,
+    style: VeyloText.ui(
+      13,
+      weight: 500,
+      color: VeyloColors.dust,
+      tabular: true,
+    ),
+  );
+
+  /// The TV card: built once per focus change at most, painted from its own layer while
+  /// VeyloFocus scales it.
+  Widget _buildLite(AppState app) {
+    final m = widget.media;
+    final done = m.watched;
+    final frac = m.progressFraction.clamp(0.0, 1.0);
+    final open = widget.onTap ?? () => app.openTitle(m);
+    final radius = BorderRadius.circular(12);
+
+    Widget content = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        RepaintBoundary(
+          child: AspectRatio(
+            aspectRatio: 2 / 3,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: radius,
+                color: const Color.fromRGBO(255, 255, 255, 0.06),
+                boxShadow: const [
+                  BoxShadow(
+                    color: Color.fromRGBO(0, 0, 0, 0.34),
+                    blurRadius: 10,
+                    offset: Offset(0, 6),
+                  ),
+                ],
+              ),
+              child: DecoratedBox(
+                position: DecorationPosition.foreground,
+                decoration: BoxDecoration(
+                  borderRadius: radius,
+                  border: Border.all(
+                    color: const Color.fromRGBO(255, 255, 255, 0.10),
+                  ),
+                ),
+                child: ClipRRect(
+                  borderRadius: radius,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: open,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        _poster(m),
+                        if (done) _watchedBadge(),
+                        if (frac > 0 && !done)
+                          Positioned(
+                            left: 0,
+                            right: 0,
+                            bottom: 0,
+                            child: Container(
+                              height: 3,
+                              color: const Color.fromRGBO(0, 0, 0, 0.55),
+                              alignment: Alignment.centerLeft,
+                              child: FractionallySizedBox(
+                                widthFactor: frac,
+                                child: const ColoredBox(
+                                  color: VeyloColors.bone,
+                                ),
+                              ),
+                            ),
+                          ),
+                        if (widget.overlayBuilder != null)
+                          widget.overlayBuilder!(context, false),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        if (widget.showMetaBelow) ...[const SizedBox(height: 6), _metaBelow(m)],
+      ],
+    );
+    if (widget.width != null) {
+      content = SizedBox(width: widget.width, child: content);
+    }
+    return VeyloFocus(
+      autofocus: widget.autofocus,
+      focusNode: widget.focusNode,
+      onHighlight: _onHighlight,
+      onActivate: open,
+      onPlay: widget.onPlay ?? () => app.autoplayMedia(m),
+      radius: 12,
+      child: content,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final app = AppStateScope.read(context);
+    if (widget.lite) return _buildLite(app);
     final m = widget.media;
     final done = m.watched;
     final frac = m.progressFraction;
@@ -1015,25 +1196,7 @@ class _PosterCardState extends State<PosterCard> {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              FallbackImage(
-                sources: m.posters,
-                alignment: Alignment.topCenter,
-                cacheWidth: 320,
-                fallback: Container(
-                  padding: const EdgeInsets.all(12),
-                  alignment: Alignment.center,
-                  child: Text(
-                    m.name,
-                    textAlign: TextAlign.center,
-                    style: VeyloText.display(
-                      18,
-                      weight: 700,
-                      height: 1.15,
-                      color: const Color.fromRGBO(255, 255, 255, 0.6),
-                    ),
-                  ),
-                ),
-              ),
+              _poster(m),
               IgnorePointer(
                 child: AnimatedOpacity(
                   opacity: showGlare ? 1.0 : 0.0,
@@ -1065,28 +1228,7 @@ class _PosterCardState extends State<PosterCard> {
                   ),
                 ),
               ),
-              if (done)
-                Positioned(
-                  top: 6,
-                  right: 6,
-                  child: Container(
-                    width: 24,
-                    height: 24,
-                    decoration: BoxDecoration(
-                      color: const Color.fromRGBO(0, 0, 0, 0.72),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                        color: const Color.fromRGBO(255, 255, 255, 0.16),
-                      ),
-                    ),
-                    alignment: Alignment.center,
-                    child: const VeyloIcon(
-                      'Check',
-                      size: 14,
-                      color: VeyloColors.bone,
-                    ),
-                  ),
-                ),
+              if (done) _watchedBadge(),
               if (frac > 0 && !done)
                 Positioned(
                   left: 0,
@@ -1221,20 +1363,7 @@ class _PosterCardState extends State<PosterCard> {
       mainAxisSize: MainAxisSize.min,
       children: [
         cardArt,
-        if (widget.showMetaBelow) ...[
-          const SizedBox(height: 6),
-          Text(
-            m.metaLine,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: VeyloText.ui(
-              13,
-              weight: 500,
-              color: VeyloColors.dust,
-              tabular: true,
-            ),
-          ),
-        ],
+        if (widget.showMetaBelow) ...[const SizedBox(height: 6), _metaBelow(m)],
       ],
     );
 
@@ -1275,13 +1404,9 @@ class _PosterCardState extends State<PosterCard> {
       child: VeyloFocus(
         autofocus: widget.autofocus,
         focusNode: widget.focusNode,
-        onHighlight: (focused) {
-          _focused = focused;
-          if (focused) _schedulePrefetch();
-          widget.onFocusChanged?.call(focused);
-        },
+        onHighlight: _onHighlight,
         onActivate: widget.onTap ?? () => app.openTitle(m),
-        onPlay: () => app.autoplayMedia(m),
+        onPlay: widget.onPlay ?? () => app.autoplayMedia(m),
         radius: 12,
         child: content,
       ),
@@ -1687,7 +1812,8 @@ class GroupHead extends StatelessWidget {
   }
 }
 
-/// GPU shimmer skeleton block powered by `flutter_animate`.
+/// GPU shimmer skeleton block powered by `flutter_animate`. On TV a still block: a shimmer is
+/// a ticker plus a ShaderMask layer per box, and a loading TV Home shows dozens of them.
 class SkeletonBox extends StatelessWidget {
   const SkeletonBox({
     super.key,
@@ -1701,14 +1827,16 @@ class SkeletonBox extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-          width: width,
-          height: height,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(borderRadius),
-            color: const Color.fromRGBO(255, 255, 255, 0.05),
-          ),
-        )
+    final box = Container(
+      width: width,
+      height: height,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(borderRadius),
+        color: const Color.fromRGBO(255, 255, 255, 0.05),
+      ),
+    );
+    if (_onTv(context)) return box;
+    return box
         .animate(onPlay: (c) => c.repeat())
         .shimmer(
           duration: const Duration(milliseconds: 1400),

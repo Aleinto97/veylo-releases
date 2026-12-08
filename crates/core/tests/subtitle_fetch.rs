@@ -301,3 +301,24 @@ async fn heuristic_freshness_subtracts_existing_age() {
     }
     assert_eq!(hits.load(Ordering::Relaxed), 2);
 }
+
+#[tokio::test]
+async fn unwritable_cache_still_returns_the_subtitle() {
+    let server = Server::new(|_| Reply {
+        status: 200,
+        headers: "Cache-Control: max-age=600\r\n",
+        body: SRT,
+    });
+    let data = Data::new();
+    // A file where the cache directory belongs: every cache write fails, like a Windows
+    // sharing violation or an antivirus lock would.
+    std::fs::write(data.0.join("subtitles"), b"not a directory").unwrap();
+    let core = data.core();
+    let result = core
+        .execute(json!({"op":"subtitle_file", "url":server.url("/file")}))
+        .await
+        .unwrap();
+    assert_eq!(result["count"], 1);
+    assert_eq!(result["cues"][0]["text"], "Hello");
+    assert!(result["cache_path"].is_null());
+}

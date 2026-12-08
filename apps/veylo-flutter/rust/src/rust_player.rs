@@ -1089,10 +1089,12 @@ mod imp {
 
     // ------------------------------------------------------------------ Android render thread
 
-    /// android_rust_video.rs: `cb(null)` whenever a new picture is due (`None` stops it).
+    /// android_rust_video.rs: `cb(token)` whenever a new picture is due (`None` clears only if
+    /// `token` matches the currently installed wakeup, so a departing GL thread cannot wipe a
+    /// newer session's wakeup).
     #[cfg(target_os = "android")]
-    pub(crate) fn android_set_wakeup(cb: Option<WakeupFn>) {
-        set_wakeup(cb, std::ptr::null_mut());
+    pub(crate) fn android_set_wakeup(cb: Option<WakeupFn>, token: usize) {
+        set_wakeup(cb, token as *mut c_void);
     }
 
     /// android_rust_video.rs: a renderer for the EGL context current on its `veylo-gl` thread.

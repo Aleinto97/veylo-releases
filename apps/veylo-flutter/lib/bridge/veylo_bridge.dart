@@ -373,8 +373,11 @@ class VeyloBridge {
   }
 
   /// Download and validate an online subtitle; returns the local file path for the player.
-  Future<String> fetchSubtitle(String url) async {
-    final r = await call('fetch_subtitle', {'url': url});
+  Future<String> fetchSubtitle(String url, {String? lang}) async {
+    final r = await call('fetch_subtitle', {
+      'url': url,
+      if (lang != null && lang.isNotEmpty) 'lang': lang,
+    });
     return r['path'] as String;
   }
 

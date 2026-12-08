@@ -298,7 +298,62 @@ pub(crate) struct Fetched {
     pub persist: bool,
     pub must_revalidate: bool,
 }
+
+/// Longest one add-on request may take, counting every redirect hop and the body read; a
+/// retried request shares it with its retry.
+pub(crate) const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
+
+/// A failure worth one retry: the add-on could not be reached, did not answer in time, or its
+/// gateway said it is briefly unavailable (502/503/504, optionally with `Retry-After`).
+#[derive(Debug)]
+pub(crate) struct Transient {
+    message: String,
+    pub retry_after: Option<Duration>,
+}
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for Transient {}
+fn transient(message: impl Into<String>, retry_after: Option<Duration>) -> anyhow::Error {
+    anyhow::Error::new(Transient {
+        message: message.into(),
+        retry_after,
+    })
+}
+
+/// `Retry-After` as delta-seconds or an HTTP date, relative to now.
+pub(crate) fn retry_after(headers: &header::HeaderMap) -> Option<Duration> {
+    let value = headers.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let at = httpdate::parse_http_date(value).ok()?;
+    Some(
+        at.duration_since(std::time::SystemTime::now())
+            .unwrap_or_default(),
+    )
+}
+
+/// Fetches one add-on resource within `budget` (redirects and body included).
 pub(crate) async fn fetch(
+    client: &Client,
+    target: &str,
+    allow_http: bool,
+    default_ttl: i64,
+    max_ttl: i64,
+    budget: Duration,
+) -> Result<Fetched> {
+    tokio::time::timeout(
+        budget,
+        fetch_hops(client, target, allow_http, default_ttl, max_ttl),
+    )
+    .await
+    .unwrap_or_else(|_| Err(transient("Addon request timed out", None)))
+}
+
+async fn fetch_hops(
     client: &Client,
     target: &str,
     allow_http: bool,
@@ -313,9 +368,12 @@ pub(crate) async fn fetch(
             allow_loopback || !is_loopback(&url),
             "Remote addon cannot redirect to loopback"
         );
+        // reqwest errors name their URL (with the add-on's key in it): keep only the kind.
         let mut response = client.get(url.clone()).send().await.map_err(|e| {
             if e.is_timeout() {
-                anyhow!("Addon request timed out")
+                transient("Addon request timed out", None)
+            } else if e.is_connect() {
+                transient("Addon request failed", None)
             } else {
                 anyhow!("Addon request failed")
             }
@@ -332,10 +390,20 @@ pub(crate) async fn fetch(
                 .map_err(|_| anyhow!("Invalid addon redirect"))?;
             continue;
         }
+        let status = response.status();
+        if matches!(
+            status,
+            StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+        ) {
+            return Err(transient(
+                format!("Addon returned HTTP {}", status.as_u16()),
+                retry_after(response.headers()),
+            ));
+        }
         ensure!(
-            response.status() == StatusCode::OK,
+            status == StatusCode::OK,
             "Addon returned HTTP {}",
-            response.status().as_u16()
+            status.as_u16()
         );
         // Repeated Cache-Control field lines are one directive list. In particular,
         // a restrictive second line must never be hidden by a permissive first one.
@@ -470,6 +538,58 @@ mod tests {
         ] {
             assert!(!loopback(u), "{u}");
         }
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    use std::io::Read;
+
+    #[tokio::test]
+    async fn one_deadline_covers_a_server_that_never_answers() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/manifest.json", listener.local_addr().unwrap());
+        // Accepts and reads the request, then stays silent.
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf);
+            std::thread::sleep(Duration::from_millis(600));
+        });
+        let started = std::time::Instant::now();
+        let error = fetch(
+            &client().unwrap(),
+            &url,
+            false,
+            0,
+            0,
+            Duration::from_millis(200),
+        )
+        .await
+        .err()
+        .expect("deadline");
+        assert!(started.elapsed() < Duration::from_millis(550));
+        let transient = error.downcast_ref::<Transient>().expect("transient");
+        assert_eq!(transient.to_string(), "Addon request timed out");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn retry_after_reads_seconds_and_dates() {
+        let mut headers = header::HeaderMap::new();
+        assert_eq!(retry_after(&headers), None);
+        headers.insert(header::RETRY_AFTER, "2".parse().unwrap());
+        assert_eq!(retry_after(&headers), Some(Duration::from_secs(2)));
+        let soon = std::time::SystemTime::now() + Duration::from_secs(60);
+        headers.insert(
+            header::RETRY_AFTER,
+            httpdate::fmt_http_date(soon).parse().unwrap(),
+        );
+        let after = retry_after(&headers).unwrap();
+        assert!(after > Duration::from_secs(55) && after <= Duration::from_secs(60));
+        headers.insert(header::RETRY_AFTER, "soon".parse().unwrap());
+        assert_eq!(retry_after(&headers), None);
     }
 }
 

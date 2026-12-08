@@ -2924,9 +2924,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (rust != null) {
       rust.state.removeListener(_onRustState);
       rust.wantDiagnostics = false;
-      if (identical(PlayerScreen.debugRust.value, rust)) {
-        PlayerScreen.debugRust.value = null;
-      }
     }
     _statsHudFocus.dispose();
     _videoTeardown = _shutdownPlayer(_videoTeardown);
@@ -3426,7 +3423,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
     try {
       final url = sub['url']?.toString() ?? '';
       if (url.isEmpty) throw StateError('Missing subtitle source');
-      final path = await VeyloBridge.instance.fetchSubtitle(url);
+      final langHint =
+          (sub['code'] ?? sub['language'])?.toString().trim();
+      final path = await VeyloBridge.instance.fetchSubtitle(
+        url,
+        lang: (langHint != null && langHint.isNotEmpty) ? langHint : null,
+      );
       if (!stillWanted()) return;
       final language = sub['language']?.toString() ?? 'Subtitle';
       final track = SubtitleTrack.uri(

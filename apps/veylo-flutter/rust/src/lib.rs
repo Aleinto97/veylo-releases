@@ -1156,7 +1156,8 @@ async fn handle_request(req: Value) -> Result<Value> {
             // Download + validate through core, then hand the player a local file (never an
             // unvalidated remote URL), like the DX app.
             let url = req["url"].as_str().unwrap_or("");
-            let path = backend::fetch_subtitle(url).await?;
+            let lang = req["lang"].as_str();
+            let path = backend::fetch_subtitle_for_lang(url, lang).await?;
             Ok(json!({ "path": path }))
         }
         "online_subtitles" => {
@@ -1413,7 +1414,12 @@ async fn handle_request(req: Value) -> Result<Value> {
             Ok(json!({ "available": crash::active() }))
         }
         "flush_reports" => {
-            tokio::task::spawn_blocking(crash::flush).await.ok();
+            tokio::task::spawn_blocking(|| {
+                backend::flush_writes();
+                crash::flush();
+            })
+            .await
+            .ok();
             Ok(json!({}))
         }
         "diagnostic_report" => {

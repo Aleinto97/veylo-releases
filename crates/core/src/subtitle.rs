@@ -42,7 +42,14 @@ struct Pending {
 /// Cues are sorted by start then end; cues with a non-positive duration or no
 /// text are dropped. Malformed input is tolerated: whatever timed text can be
 /// extracted is returned, and only oversized documents are an error.
+#[allow(dead_code)]
 pub(crate) fn parse(bytes: &[u8]) -> Result<Vec<Cue>> {
+    parse_for_lang(bytes, None)
+}
+
+/// [`parse`] with the subtitle's declared language (ISO 639-1/639-2 code or English name), which
+/// picks the legacy code page when the document is neither UTF-8 nor UTF-16.
+pub(crate) fn parse_for_lang(bytes: &[u8], lang: Option<&str>) -> Result<Vec<Cue>> {
     if bytes.len() > LIMIT {
         bail!("subtitle too large");
     }
@@ -50,7 +57,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Vec<Cue>> {
         return Ok(Vec::new());
     }
 
-    let document = decode(bytes);
+    let document = decode_bytes_for_lang(bytes, lang);
     let mut cues: Vec<Cue> = Vec::new();
     let mut pending: Option<Pending> = None;
     let mut line_count = 0usize;
@@ -155,17 +162,36 @@ fn push_cue(cues: &mut Vec<Cue>, pending: Pending) {
     });
 }
 
-/// Decodes the whole document as UTF-8, falling back to Windows-1252, removes
-/// every U+FEFF, and normalizes line endings to '\n'.
-fn decode(bytes: &[u8]) -> String {
-    let bytes = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        &bytes[3..]
+/// Whether the document is an ASS/SSA script (passed to the player verbatim), in any of the
+/// Unicode encodings [`decode_bytes_for_lang`] understands.
+pub(crate) fn is_ass(bytes: &[u8]) -> bool {
+    // Only the head matters; an even length keeps UTF-16 code units whole.
+    let head = &bytes[..bytes.len().min(512)];
+    decode_bytes_for_lang(head, None)
+        .trim_start()
+        .starts_with("[Script Info]")
+}
+
+/// Decodes a whole subtitle document: UTF-16 LE/BE (BOM, or the unmistakable NUL pattern of
+/// BOM-less UTF-16), UTF-8 with or without BOM, else a legacy Windows code page chosen from the
+/// declared language or, without one, detected from the bytes. Every U+FEFF is removed and line
+/// endings are normalized to '\n'.
+pub(crate) fn decode_bytes_for_lang(bytes: &[u8], lang: Option<&str>) -> String {
+    let mut text = if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        utf16(rest, false)
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        utf16(rest, true)
+    } else if let Some(big_endian) = bomless_utf16(bytes) {
+        utf16(bytes, big_endian)
     } else {
-        bytes
-    };
-    let mut text = match std::str::from_utf8(bytes) {
-        Ok(valid) => valid.to_string(),
-        Err(_) => bytes.iter().map(|&byte| cp1252(byte)).collect(),
+        let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        match std::str::from_utf8(bytes) {
+            Ok(valid) => valid.to_string(),
+            Err(_) => {
+                let page = legacy_page(bytes, lang);
+                bytes.iter().map(|&byte| page.decode(byte)).collect()
+            }
+        }
     };
     if text.contains('\u{feff}') {
         text = text.replace('\u{feff}', "");
@@ -174,6 +200,168 @@ fn decode(bytes: &[u8]) -> String {
         text = text.replace("\r\n", "\n").replace('\r', "\n");
     }
     text
+}
+
+fn utf16(bytes: &[u8], big_endian: bool) -> String {
+    let units = bytes.chunks_exact(2).map(|pair| {
+        if big_endian {
+            u16::from_be_bytes([pair[0], pair[1]])
+        } else {
+            u16::from_le_bytes([pair[0], pair[1]])
+        }
+    });
+    char::decode_utf16(units)
+        .map(|unit| unit.unwrap_or('\u{FFFD}'))
+        .collect()
+}
+
+/// UTF-16 without a BOM: text subtitles are mostly ASCII (digits, arrows, punctuation), so one
+/// byte of nearly every pair is NUL. UTF-8 and legacy subtitles never contain NUL bytes.
+fn bomless_utf16(bytes: &[u8]) -> Option<bool> {
+    let head = &bytes[..bytes.len().min(4096) & !1];
+    let pairs = head.len() / 2;
+    if pairs < 8 {
+        return None;
+    }
+    let zero_even = head.iter().step_by(2).filter(|&&b| b == 0).count();
+    let zero_odd = head.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+    if zero_odd * 10 >= pairs * 6 && zero_even * 20 <= pairs {
+        Some(false)
+    } else if zero_even * 10 >= pairs * 6 && zero_odd * 20 <= pairs {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Legacy single-byte Windows code pages for subtitles that are not Unicode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CodePage {
+    /// Western European (the historical default).
+    W1252,
+    /// Central European Latin.
+    W1250,
+    /// Cyrillic.
+    W1251,
+    /// Greek.
+    W1253,
+    /// Turkish.
+    W1254,
+    /// Hebrew.
+    W1255,
+    /// Arabic.
+    W1256,
+}
+
+impl CodePage {
+    fn decode(self, byte: u8) -> char {
+        if byte < 0x80 {
+            return byte as char;
+        }
+        let table = match self {
+            CodePage::W1252 => return cp1252(byte),
+            CodePage::W1250 => &CP1250,
+            CodePage::W1251 => &CP1251,
+            CodePage::W1253 => &CP1253,
+            CodePage::W1254 => &CP1254,
+            CodePage::W1255 => &CP1255,
+            CodePage::W1256 => &CP1256,
+        };
+        char::from_u32(u32::from(table[usize::from(byte - 0x80)])).unwrap_or('\u{FFFD}')
+    }
+
+    /// Letters that are frequent in this page's languages and tell it apart from the other
+    /// pages decoding the same bytes (detection only).
+    fn telltale_letters(self) -> &'static str {
+        match self {
+            CodePage::W1252 => "àâäæçèéêëîïñôöùûüœßáíóúãõøåìò¿¡ºª",
+            CodePage::W1250 => "ąćęłńśźżčďěňřšťůžőűăşţđ",
+            CodePage::W1254 => "ğışĞİŞ",
+            CodePage::W1251 => "оеаинтсрвл",
+            CodePage::W1253 => "αοιετσνηάέίό",
+            CodePage::W1255 => "יוהאלמרבנת",
+            CodePage::W1256 => "اليمونهرتب",
+        }
+    }
+}
+
+/// Candidate code pages for a declared subtitle language; empty when the language says nothing
+/// about the code page (then the bytes decide).
+fn pages_for_lang(lang: &str) -> &'static [CodePage] {
+    let lang = lang.trim().to_ascii_lowercase();
+    let code = lang.split(['-', '_', ' ']).next().unwrap_or("");
+    match code {
+        "ru" | "rus" | "russian" | "uk" | "ukr" | "ukrainian" | "be" | "bel" | "belarusian"
+        | "bg" | "bul" | "bulgarian" | "mk" | "mac" | "mkd" | "macedonian" | "kk" | "kaz"
+        | "ky" | "kir" | "tg" | "tgk" | "mn" | "mon" => &[CodePage::W1251],
+        // Serbian and Bosnian subtitles come in either script.
+        "sr" | "srp" | "serbian" | "bs" | "bos" | "bosnian" => &[CodePage::W1250, CodePage::W1251],
+        "pl" | "pol" | "polish" | "cs" | "cze" | "ces" | "czech" | "sk" | "slo" | "slk"
+        | "slovak" | "hu" | "hun" | "hungarian" | "ro" | "rum" | "ron" | "romanian" | "hr"
+        | "hrv" | "scr" | "croatian" | "sl" | "slv" | "slovenian" | "sq" | "alb" | "sqi"
+        | "albanian" => &[CodePage::W1250],
+        "el" | "gre" | "ell" | "greek" => &[CodePage::W1253],
+        "tr" | "tur" | "turkish" | "az" | "aze" | "azerbaijani" => &[CodePage::W1254],
+        "he" | "heb" | "hebrew" | "iw" | "yi" | "yid" | "yiddish" => &[CodePage::W1255],
+        "ar" | "ara" | "arabic" | "fa" | "per" | "fas" | "persian" | "farsi" | "ur" | "urd"
+        | "urdu" | "ps" | "pus" | "pashto" => &[CodePage::W1256],
+        _ => &[],
+    }
+}
+
+/// The legacy code page a non-Unicode document most likely uses.
+fn legacy_page(bytes: &[u8], lang: Option<&str>) -> CodePage {
+    let hinted = lang.map(pages_for_lang).unwrap_or(&[]);
+    if let [only] = hinted {
+        return *only;
+    }
+    let candidates: &[CodePage] = if !hinted.is_empty() {
+        hinted
+    } else {
+        // Latin-script languages use high bytes for a minority of letters; Cyrillic, Greek,
+        // Hebrew and Arabic text is almost entirely high bytes.
+        let high = bytes.iter().filter(|&&b| b >= 0x80).count();
+        let latin = bytes.iter().filter(|b| b.is_ascii_alphabetic()).count();
+        if high == 0 {
+            return CodePage::W1252;
+        }
+        if high > latin {
+            &[
+                CodePage::W1251,
+                CodePage::W1253,
+                CodePage::W1255,
+                CodePage::W1256,
+            ]
+        } else {
+            &[CodePage::W1252, CodePage::W1250, CodePage::W1254]
+        }
+    };
+    let mut counts = [0usize; 256];
+    for &byte in bytes {
+        counts[usize::from(byte)] += 1;
+    }
+    let score = |page: CodePage| -> usize {
+        let telltale = page.telltale_letters();
+        (0x80..=0xFFu8)
+            .filter(|&byte| counts[usize::from(byte)] > 0)
+            .filter(|&byte| {
+                let c = page.decode(byte);
+                telltale.contains(c) || telltale.contains(c.to_lowercase().next().unwrap_or(c))
+            })
+            .map(|byte| counts[usize::from(byte)])
+            .sum()
+    };
+    // The first candidate wins a tie.
+    let mut best = candidates[0];
+    let mut best_score = score(best);
+    for &page in &candidates[1..] {
+        let page_score = score(page);
+        if page_score > best_score {
+            best = page;
+            best_score = page_score;
+        }
+    }
+    best
 }
 
 /// Windows-1252 decoding: the 0x80..=0x9F table plus 0xA0..=0xFF pass-through.
@@ -190,6 +378,123 @@ fn cp1252(byte: u8) -> char {
         other => other as char,
     }
 }
+
+// Bytes 0x80..=0xFF of the Windows code pages (U+FFFD where a page leaves a byte undefined),
+// generated from the WHATWG/Unicode mapping tables.
+#[rustfmt::skip]
+const CP1250: [u16; 128] = [
+    0x20AC, 0xFFFD, 0x201A, 0xFFFD, 0x201E, 0x2026, 0x2020, 0x2021,
+    0xFFFD, 0x2030, 0x0160, 0x2039, 0x015A, 0x0164, 0x017D, 0x0179,
+    0xFFFD, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0xFFFD, 0x2122, 0x0161, 0x203A, 0x015B, 0x0165, 0x017E, 0x017A,
+    0x00A0, 0x02C7, 0x02D8, 0x0141, 0x00A4, 0x0104, 0x00A6, 0x00A7,
+    0x00A8, 0x00A9, 0x015E, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x017B,
+    0x00B0, 0x00B1, 0x02DB, 0x0142, 0x00B4, 0x00B5, 0x00B6, 0x00B7,
+    0x00B8, 0x0105, 0x015F, 0x00BB, 0x013D, 0x02DD, 0x013E, 0x017C,
+    0x0154, 0x00C1, 0x00C2, 0x0102, 0x00C4, 0x0139, 0x0106, 0x00C7,
+    0x010C, 0x00C9, 0x0118, 0x00CB, 0x011A, 0x00CD, 0x00CE, 0x010E,
+    0x0110, 0x0143, 0x0147, 0x00D3, 0x00D4, 0x0150, 0x00D6, 0x00D7,
+    0x0158, 0x016E, 0x00DA, 0x0170, 0x00DC, 0x00DD, 0x0162, 0x00DF,
+    0x0155, 0x00E1, 0x00E2, 0x0103, 0x00E4, 0x013A, 0x0107, 0x00E7,
+    0x010D, 0x00E9, 0x0119, 0x00EB, 0x011B, 0x00ED, 0x00EE, 0x010F,
+    0x0111, 0x0144, 0x0148, 0x00F3, 0x00F4, 0x0151, 0x00F6, 0x00F7,
+    0x0159, 0x016F, 0x00FA, 0x0171, 0x00FC, 0x00FD, 0x0163, 0x02D9,
+];
+#[rustfmt::skip]
+const CP1251: [u16; 128] = [
+    0x0402, 0x0403, 0x201A, 0x0453, 0x201E, 0x2026, 0x2020, 0x2021,
+    0x20AC, 0x2030, 0x0409, 0x2039, 0x040A, 0x040C, 0x040B, 0x040F,
+    0x0452, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0xFFFD, 0x2122, 0x0459, 0x203A, 0x045A, 0x045C, 0x045B, 0x045F,
+    0x00A0, 0x040E, 0x045E, 0x0408, 0x00A4, 0x0490, 0x00A6, 0x00A7,
+    0x0401, 0x00A9, 0x0404, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x0407,
+    0x00B0, 0x00B1, 0x0406, 0x0456, 0x0491, 0x00B5, 0x00B6, 0x00B7,
+    0x0451, 0x2116, 0x0454, 0x00BB, 0x0458, 0x0405, 0x0455, 0x0457,
+    0x0410, 0x0411, 0x0412, 0x0413, 0x0414, 0x0415, 0x0416, 0x0417,
+    0x0418, 0x0419, 0x041A, 0x041B, 0x041C, 0x041D, 0x041E, 0x041F,
+    0x0420, 0x0421, 0x0422, 0x0423, 0x0424, 0x0425, 0x0426, 0x0427,
+    0x0428, 0x0429, 0x042A, 0x042B, 0x042C, 0x042D, 0x042E, 0x042F,
+    0x0430, 0x0431, 0x0432, 0x0433, 0x0434, 0x0435, 0x0436, 0x0437,
+    0x0438, 0x0439, 0x043A, 0x043B, 0x043C, 0x043D, 0x043E, 0x043F,
+    0x0440, 0x0441, 0x0442, 0x0443, 0x0444, 0x0445, 0x0446, 0x0447,
+    0x0448, 0x0449, 0x044A, 0x044B, 0x044C, 0x044D, 0x044E, 0x044F,
+];
+#[rustfmt::skip]
+const CP1253: [u16; 128] = [
+    0x20AC, 0xFFFD, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+    0xFFFD, 0x2030, 0xFFFD, 0x2039, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD,
+    0xFFFD, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0xFFFD, 0x2122, 0xFFFD, 0x203A, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD,
+    0x00A0, 0x0385, 0x0386, 0x00A3, 0x00A4, 0x00A5, 0x00A6, 0x00A7,
+    0x00A8, 0x00A9, 0xFFFD, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x2015,
+    0x00B0, 0x00B1, 0x00B2, 0x00B3, 0x0384, 0x00B5, 0x00B6, 0x00B7,
+    0x0388, 0x0389, 0x038A, 0x00BB, 0x038C, 0x00BD, 0x038E, 0x038F,
+    0x0390, 0x0391, 0x0392, 0x0393, 0x0394, 0x0395, 0x0396, 0x0397,
+    0x0398, 0x0399, 0x039A, 0x039B, 0x039C, 0x039D, 0x039E, 0x039F,
+    0x03A0, 0x03A1, 0xFFFD, 0x03A3, 0x03A4, 0x03A5, 0x03A6, 0x03A7,
+    0x03A8, 0x03A9, 0x03AA, 0x03AB, 0x03AC, 0x03AD, 0x03AE, 0x03AF,
+    0x03B0, 0x03B1, 0x03B2, 0x03B3, 0x03B4, 0x03B5, 0x03B6, 0x03B7,
+    0x03B8, 0x03B9, 0x03BA, 0x03BB, 0x03BC, 0x03BD, 0x03BE, 0x03BF,
+    0x03C0, 0x03C1, 0x03C2, 0x03C3, 0x03C4, 0x03C5, 0x03C6, 0x03C7,
+    0x03C8, 0x03C9, 0x03CA, 0x03CB, 0x03CC, 0x03CD, 0x03CE, 0xFFFD,
+];
+#[rustfmt::skip]
+const CP1254: [u16; 128] = [
+    0x20AC, 0xFFFD, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+    0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0xFFFD, 0xFFFD, 0xFFFD,
+    0xFFFD, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0xFFFD, 0xFFFD, 0x0178,
+    0x00A0, 0x00A1, 0x00A2, 0x00A3, 0x00A4, 0x00A5, 0x00A6, 0x00A7,
+    0x00A8, 0x00A9, 0x00AA, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x00AF,
+    0x00B0, 0x00B1, 0x00B2, 0x00B3, 0x00B4, 0x00B5, 0x00B6, 0x00B7,
+    0x00B8, 0x00B9, 0x00BA, 0x00BB, 0x00BC, 0x00BD, 0x00BE, 0x00BF,
+    0x00C0, 0x00C1, 0x00C2, 0x00C3, 0x00C4, 0x00C5, 0x00C6, 0x00C7,
+    0x00C8, 0x00C9, 0x00CA, 0x00CB, 0x00CC, 0x00CD, 0x00CE, 0x00CF,
+    0x011E, 0x00D1, 0x00D2, 0x00D3, 0x00D4, 0x00D5, 0x00D6, 0x00D7,
+    0x00D8, 0x00D9, 0x00DA, 0x00DB, 0x00DC, 0x0130, 0x015E, 0x00DF,
+    0x00E0, 0x00E1, 0x00E2, 0x00E3, 0x00E4, 0x00E5, 0x00E6, 0x00E7,
+    0x00E8, 0x00E9, 0x00EA, 0x00EB, 0x00EC, 0x00ED, 0x00EE, 0x00EF,
+    0x011F, 0x00F1, 0x00F2, 0x00F3, 0x00F4, 0x00F5, 0x00F6, 0x00F7,
+    0x00F8, 0x00F9, 0x00FA, 0x00FB, 0x00FC, 0x0131, 0x015F, 0x00FF,
+];
+#[rustfmt::skip]
+const CP1255: [u16; 128] = [
+    0x20AC, 0xFFFD, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+    0x02C6, 0x2030, 0xFFFD, 0x2039, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD,
+    0xFFFD, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0xFFFD, 0x203A, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD,
+    0x00A0, 0x00A1, 0x00A2, 0x00A3, 0x20AA, 0x00A5, 0x00A6, 0x00A7,
+    0x00A8, 0x00A9, 0x00D7, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x00AF,
+    0x00B0, 0x00B1, 0x00B2, 0x00B3, 0x00B4, 0x00B5, 0x00B6, 0x00B7,
+    0x00B8, 0x00B9, 0x00F7, 0x00BB, 0x00BC, 0x00BD, 0x00BE, 0x00BF,
+    0x05B0, 0x05B1, 0x05B2, 0x05B3, 0x05B4, 0x05B5, 0x05B6, 0x05B7,
+    0x05B8, 0x05B9, 0xFFFD, 0x05BB, 0x05BC, 0x05BD, 0x05BE, 0x05BF,
+    0x05C0, 0x05C1, 0x05C2, 0x05C3, 0x05F0, 0x05F1, 0x05F2, 0x05F3,
+    0x05F4, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD,
+    0x05D0, 0x05D1, 0x05D2, 0x05D3, 0x05D4, 0x05D5, 0x05D6, 0x05D7,
+    0x05D8, 0x05D9, 0x05DA, 0x05DB, 0x05DC, 0x05DD, 0x05DE, 0x05DF,
+    0x05E0, 0x05E1, 0x05E2, 0x05E3, 0x05E4, 0x05E5, 0x05E6, 0x05E7,
+    0x05E8, 0x05E9, 0x05EA, 0xFFFD, 0xFFFD, 0x200E, 0x200F, 0xFFFD,
+];
+#[rustfmt::skip]
+const CP1256: [u16; 128] = [
+    0x20AC, 0x067E, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+    0x02C6, 0x2030, 0x0679, 0x2039, 0x0152, 0x0686, 0x0698, 0x0688,
+    0x06AF, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x06A9, 0x2122, 0x0691, 0x203A, 0x0153, 0x200C, 0x200D, 0x06BA,
+    0x00A0, 0x060C, 0x00A2, 0x00A3, 0x00A4, 0x00A5, 0x00A6, 0x00A7,
+    0x00A8, 0x00A9, 0x06BE, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x00AF,
+    0x00B0, 0x00B1, 0x00B2, 0x00B3, 0x00B4, 0x00B5, 0x00B6, 0x00B7,
+    0x00B8, 0x00B9, 0x061B, 0x00BB, 0x00BC, 0x00BD, 0x00BE, 0x061F,
+    0x06C1, 0x0621, 0x0622, 0x0623, 0x0624, 0x0625, 0x0626, 0x0627,
+    0x0628, 0x0629, 0x062A, 0x062B, 0x062C, 0x062D, 0x062E, 0x062F,
+    0x0630, 0x0631, 0x0632, 0x0633, 0x0634, 0x0635, 0x0636, 0x00D7,
+    0x0637, 0x0638, 0x0639, 0x063A, 0x0640, 0x0641, 0x0642, 0x0643,
+    0x00E0, 0x0644, 0x00E2, 0x0645, 0x0646, 0x0647, 0x0648, 0x00E7,
+    0x00E8, 0x00E9, 0x00EA, 0x00EB, 0x0649, 0x064A, 0x00EE, 0x00EF,
+    0x064B, 0x064C, 0x064D, 0x064E, 0x00F4, 0x064F, 0x0650, 0x00F7,
+    0x0651, 0x00F9, 0x0652, 0x00FB, 0x00FC, 0x200E, 0x200F, 0x06D2,
+];
 
 /// Splits one timing line ("start --> end [settings]") into millisecond bounds.
 fn parse_timing(line: &str) -> Option<(u64, u64)> {
@@ -511,6 +816,111 @@ mod tests {
         let cues = parse(&bom).expect("utf-8 bom");
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].text, "Hello");
+    }
+
+    fn encode(page: CodePage, text: &str) -> Vec<u8> {
+        text.chars()
+            .map(|c| {
+                if c.is_ascii() {
+                    c as u8
+                } else {
+                    (0x80..=0xFFu8)
+                        .find(|&b| page.decode(b) == c)
+                        .unwrap_or_else(|| panic!("{c} not in {page:?}"))
+                }
+            })
+            .collect()
+    }
+
+    fn srt(text: &str) -> String {
+        format!("1\r\n00:00:01,000 --> 00:00:02,000\r\n{text}\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000\r\n{text}\r\n")
+    }
+
+    #[test]
+    fn decodes_utf16_with_and_without_bom() {
+        let text = srt("Привет, мир — ça va?");
+        let le: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let be: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for (name, bytes) in [
+            ("le bom", [&[0xFF, 0xFE][..], &le].concat()),
+            ("be bom", [&[0xFE, 0xFF][..], &be].concat()),
+            ("le bare", le.clone()),
+            ("be bare", be.clone()),
+        ] {
+            let cues = parse(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(cues.len(), 2, "{name}");
+            assert_eq!(cues[0].text, "Привет, мир — ça va?", "{name}");
+        }
+        let ass: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain(
+                "[Script Info]\nTitle: x"
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes),
+            )
+            .collect();
+        assert!(is_ass(&ass));
+        assert!(is_ass(b"\xef\xbb\xbf  [Script Info]\n"));
+        assert!(!is_ass(srt("x").as_bytes()));
+    }
+
+    #[test]
+    fn language_hint_picks_the_legacy_code_page() {
+        let cases = [
+            (CodePage::W1251, "rus", "Он сказал, что это неправда."),
+            (CodePage::W1250, "pol", "Zażółć gęślą jaźń, proszę."),
+            (CodePage::W1250, "cze", "Příliš žluťoučký kůň."),
+            (CodePage::W1253, "ell", "Καλημέρα, τι κάνεις;"),
+            (CodePage::W1254, "tr", "Işık ağaçta, şimdi gidiyoruz."),
+            (CodePage::W1255, "heb", "שלום, מה שלומך היום?"),
+            (CodePage::W1256, "ara", "مرحبا، كيف حالك اليوم؟"),
+        ];
+        for (page, lang, text) in cases {
+            let bytes = encode(page, &srt(text));
+            let cues = parse_for_lang(&bytes, Some(lang)).unwrap();
+            assert_eq!(cues.len(), 2, "{lang}");
+            assert_eq!(cues[0].text, text, "{lang}");
+        }
+        // An unrelated hint keeps the Western default.
+        let cues = parse_for_lang(b"00:00:01,000 --> 00:00:02,000\nCaf\xe9", Some("fre")).unwrap();
+        assert_eq!(cues[0].text, "Café");
+    }
+
+    #[test]
+    fn detects_the_script_without_a_language_hint() {
+        let cases = [
+            (
+                CodePage::W1251,
+                "Он сказал мне, что они ничего не знают о том, что произошло вчера вечером.",
+            ),
+            (
+                CodePage::W1253,
+                "Δεν ξέρω τι να σου πω, αλλά πιστεύω ότι όλα θα πάνε καλά από εδώ και πέρα.",
+            ),
+            (
+                CodePage::W1255,
+                "אני לא יודע מה לומר לך, אבל אני מאמין שהכול יהיה בסדר מעכשיו והלאה.",
+            ),
+            (
+                CodePage::W1256,
+                "لا أعرف ماذا أقول لك، لكنني أعتقد أن كل شيء سيكون على ما يرام من الآن.",
+            ),
+            (CodePage::W1250, "Mój błąd, przepraszam. Właśnie tak było."),
+            (
+                CodePage::W1252,
+                "¡Hola! ¿Qué tal? Está aquí, señor. Très bien, à bientôt.",
+            ),
+        ];
+        for (page, text) in cases {
+            let bytes = encode(page, &srt(text));
+            assert_eq!(legacy_page(&bytes, None), page, "{text}");
+            assert_eq!(parse(&bytes).unwrap()[0].text, text);
+        }
+        // A bilingual hint (Serbian) still chooses between its scripts by content.
+        let cyrillic = encode(CodePage::W1251, &srt("Он је рекао да то није истина."));
+        assert_eq!(legacy_page(&cyrillic, Some("srp")), CodePage::W1251);
+        let latin = encode(CodePage::W1250, &srt("Šta želiš? Čekaj, đače."));
+        assert_eq!(legacy_page(&latin, Some("srp")), CodePage::W1250);
     }
 
     #[test]

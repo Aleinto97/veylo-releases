@@ -353,7 +353,17 @@ pub(super) fn sanitize_cue_text(text: &str) -> String {
 /// Download and validate one subtitle through core and return its local file path for the player.
 /// Never falls back to handing an unvalidated remote URL directly to libmpv.
 pub async fn fetch_subtitle(url: &str) -> Result<String> {
-    let v = exec(json!({"op":"subtitle_file","url":url})).await?;
+    fetch_subtitle_for_lang(url, None).await
+}
+
+/// Download and validate one subtitle with an optional language hint (ISO 639-1/2 code or name)
+/// so legacy non-UTF-8 encodings decode using the right code page.
+pub async fn fetch_subtitle_for_lang(url: &str, lang: Option<&str>) -> Result<String> {
+    let mut req = json!({"op":"subtitle_file","url":url});
+    if let Some(l) = lang.map(str::trim).filter(|s| !s.is_empty()) {
+        req["lang"] = json!(l);
+    }
+    let v = exec(req).await?;
     if let Some(path) = v["cache_path"].as_str().filter(|p| !p.is_empty()) {
         return Ok(path.to_owned());
     }

@@ -11,6 +11,10 @@ use std::{
 /// one saved/history row without bound; that row is never evicted.
 const META_BUDGET_BYTES: usize = 1 << 20;
 
+/// How stale a history-free row's recency may get before an unchanged catalog re-fetch refreshes
+/// it (eviction order only; an unchanged row is otherwise not rewritten).
+const RECENCY_REFRESH_SECS: i64 = 3600;
+
 /// How far ahead of this clock a remote device's change time may be before it is clamped.
 const MAX_REMOTE_SKEW_SECS: i64 = 300;
 
@@ -32,6 +36,9 @@ pub(crate) fn open(path: &Path) -> Result<Connection> {
     }
     db.busy_timeout(std::time::Duration::from_secs(5))?;
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON;")?;
+    // Bounded WAL file after checkpoints and an ~8 MiB page cache. No mmap: 32-bit Android TVs
+    // have little address space, and the page cache already holds the hot rows.
+    db.execute_batch("PRAGMA journal_size_limit=16777216; PRAGMA cache_size=-8000;")?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version > 3 {
         bail!("Database was created by a newer core");
@@ -113,6 +120,9 @@ pub(crate) fn open(path: &Path) -> Result<Connection> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS deleted_media(key TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL);",
     )?;
+    // SQLite's recommended open-time form: refreshes only drifted statistics, with a bounded
+    // analysis, so even a large store opens quickly. A failure is harmless.
+    let _ = db.execute_batch("PRAGMA optimize=0x10002;");
     Ok(db)
 }
 
@@ -298,22 +308,28 @@ fn upsert_meta_with(
         )?;
         return Ok(key);
     }
-    let old: Option<(String, String, bool)> = db
+    let old: Option<(String, String, bool, i64)> = db
         .query_row(
-            "SELECT meta,addon_url,(saved<>0 OR watched<>0 OR position_ms>0 OR watched_ms>0 OR liked<>0)
+            "SELECT meta,addon_url,(saved<>0 OR watched<>0 OR position_ms>0 OR watched_ms>0 OR liked<>0),updated
              FROM media WHERE key=?1",
             [&key],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let protected = passive && old.as_ref().is_some_and(|(_, _, history)| *history);
-    let foreign = old.as_ref().is_some_and(|(_, source, _)| source != addon);
+    // What is stored now, to skip a write that would change nothing.
+    let unchanged_from = old
+        .as_ref()
+        .map(|(meta, _, history, updated)| (meta.clone(), *history, *updated));
+    let protected = passive && old.as_ref().is_some_and(|(_, _, history, _)| *history);
+    let foreign = old
+        .as_ref()
+        .is_some_and(|(_, source, _, _)| source != addon);
     let replace_source = foreign
         && !protected
         && value
             .as_object()
             .is_some_and(|object| object.keys().any(|key| key != "id" && key != "type"));
-    let old = old.map(|(meta, source, _)| (meta, source));
+    let old = old.map(|(meta, source, _, _)| (meta, source));
     let mut merged = old
         .and_then(|(s, _)| serde_json::from_str::<Value>(&s).ok())
         .filter(Value::is_object)
@@ -358,13 +374,29 @@ fn upsert_meta_with(
     strip_streams(&mut merged);
     merged["id"] = json!(id);
     merged["type"] = json!(kind);
+    let merged_text = merged.to_string();
+    if let Some((stored, history, updated)) = unchanged_from {
+        if !replace_source && stored == merged_text {
+            // A catalog re-fetch of unchanged metadata: no WAL churn and no sync change. A row
+            // without history still counts as recently seen for eviction, refreshed at most hourly.
+            let now = now();
+            if !history && updated < now - RECENCY_REFRESH_SECS {
+                db.execute(
+                    "UPDATE media SET updated=?2 WHERE key=?1 AND saved=0 AND watched=0
+                     AND position_ms=0 AND watched_ms=0 AND liked=0",
+                    params![key, now],
+                )?;
+            }
+            return Ok(key);
+        }
+    }
     db.execute(
         "INSERT INTO media(key,type,raw_id,addon_url,meta,updated) VALUES(?1,?2,?3,?4,?5,?6)
         ON CONFLICT(key) DO UPDATE SET meta=excluded.meta, addon_url=CASE WHEN ?7 THEN excluded.addon_url ELSE media.addon_url END,
         -- Recency for cache eviction. Rows with history keep their activity time.
         updated=CASE WHEN media.saved=0 AND media.watched=0 AND media.position_ms=0
           AND media.watched_ms=0 AND media.liked=0 THEN excluded.updated ELSE media.updated END",
-        params![key, kind, id, addon, merged.to_string(), now(),replace_source],
+        params![key, kind, id, addon, merged_text, now(), replace_source],
     )?;
     Ok(key)
 }
@@ -649,6 +681,52 @@ mod tests {
             "catalog row must count as recently seen"
         );
         assert_eq!(updated(&saved), 1, "history order must not change");
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unchanged_catalog_metadata_is_not_rewritten() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("target/test-data/db-noop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = open(&dir).unwrap();
+        let addon = "https://a.test/manifest.json";
+        let body = json!({"metas":[{"id":"tt1","type":"movie","name":"Film"}]});
+        cache_metas(&mut db, &body, "movie", addon).unwrap();
+        let key = identity("movie", "tt1", addon);
+        let recent = now() - 10;
+        db.execute(
+            "UPDATE media SET updated=?2 WHERE key=?1",
+            params![key, recent],
+        )
+        .unwrap();
+        let changes = |db: &Connection| -> i64 {
+            db.query_row("SELECT total_changes()", [], |r| r.get(0))
+                .unwrap()
+        };
+        let before = changes(&db);
+        cache_metas(&mut db, &body, "movie", addon).unwrap();
+        assert_eq!(changes(&db), before, "an identical re-fetch writes nothing");
+        let updated = |db: &Connection| -> i64 {
+            db.query_row("SELECT updated FROM media WHERE key=?1", [&key], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(updated(&db), recent);
+        // A stale recency is still refreshed so eviction keeps seen titles.
+        db.execute("UPDATE media SET updated=1 WHERE key=?1", [&key])
+            .unwrap();
+        cache_metas(&mut db, &body, "movie", addon).unwrap();
+        assert!(updated(&db) > 1);
+        // Changed metadata is written.
+        let changed = json!({"metas":[{"id":"tt1","type":"movie","name":"Film 2"}]});
+        cache_metas(&mut db, &changed, "movie", addon).unwrap();
+        let meta: String = db
+            .query_row("SELECT meta FROM media WHERE key=?1", [&key], |r| r.get(0))
+            .unwrap();
+        assert!(meta.contains("Film 2"));
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
     }

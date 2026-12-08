@@ -112,84 +112,109 @@ class _VeyloTopBarState extends State<VeyloTopBar> {
                 opacity: scrolled ? 1.0 : 0.0,
                 duration: const Duration(milliseconds: 180),
                 curve: Curves.ease,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    // Multi-band progressive blur fade across 0..116px without ShaderMask isolating BackdropFilter!
-                    Positioned(
-                      top: 0,
-                      left: 0,
-                      right: 0,
-                      height: insets.top + 70,
-                      child: ClipRect(
-                        child: BackdropFilter(
-                          filter: ImageFilter.compose(
-                            outer: const ColorFilter.matrix(
-                              veyloSaturate140Matrix,
+                // On TV one plain smoke gradient, a shade darker, instead of three full-width
+                // blur passes: from across the room it reads the same, and a TV's GPU (often
+                // on Skia, where these passes aren't shared) spends its frame elsewhere.
+                child: app.isTv
+                    ? DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            stops: [
+                              0.0,
+                              (insets.top +
+                                      0.58 * (_barHeight + _smokeHeight)) /
+                                  (insets.top + _barHeight + _smokeHeight),
+                              1.0,
+                            ],
+                            colors: const [
+                              Color.fromRGBO(6, 6, 8, 0.88),
+                              Color.fromRGBO(6, 6, 8, 0.62),
+                              Color(0x00000000),
+                            ],
+                          ),
+                        ),
+                      )
+                    : Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          // Multi-band progressive blur fade across 0..116px without ShaderMask isolating BackdropFilter!
+                          Positioned(
+                            top: 0,
+                            left: 0,
+                            right: 0,
+                            height: insets.top + 70,
+                            child: ClipRect(
+                              child: BackdropFilter(
+                                filter: ImageFilter.compose(
+                                  outer: const ColorFilter.matrix(
+                                    veyloSaturate140Matrix,
+                                  ),
+                                  inner: ImageFilter.blur(
+                                    sigmaX: 14,
+                                    sigmaY: 14,
+                                    tileMode: TileMode.clamp,
+                                  ),
+                                ),
+                                child: const SizedBox.expand(),
+                              ),
                             ),
-                            inner: ImageFilter.blur(
-                              sigmaX: 14,
-                              sigmaY: 14,
-                              tileMode: TileMode.clamp,
+                          ),
+                          Positioned(
+                            top: insets.top + 70,
+                            left: 0,
+                            right: 0,
+                            height: 22,
+                            child: ClipRect(
+                              child: BackdropFilter(
+                                filter: ImageFilter.blur(
+                                  sigmaX: 8,
+                                  sigmaY: 8,
+                                  tileMode: TileMode.clamp,
+                                ),
+                                child: const SizedBox.expand(),
+                              ),
                             ),
                           ),
-                          child: const SizedBox.expand(),
-                        ),
-                      ),
-                    ),
-                    Positioned(
-                      top: insets.top + 70,
-                      left: 0,
-                      right: 0,
-                      height: 22,
-                      child: ClipRect(
-                        child: BackdropFilter(
-                          filter: ImageFilter.blur(
-                            sigmaX: 8,
-                            sigmaY: 8,
-                            tileMode: TileMode.clamp,
+                          Positioned(
+                            top: insets.top + 92,
+                            left: 0,
+                            right: 0,
+                            height: 24,
+                            child: ClipRect(
+                              child: BackdropFilter(
+                                filter: ImageFilter.blur(
+                                  sigmaX: 3,
+                                  sigmaY: 3,
+                                  tileMode: TileMode.clamp,
+                                ),
+                                child: const SizedBox.expand(),
+                              ),
+                            ),
                           ),
-                          child: const SizedBox.expand(),
-                        ),
-                      ),
-                    ),
-                    Positioned(
-                      top: insets.top + 92,
-                      left: 0,
-                      right: 0,
-                      height: 24,
-                      child: ClipRect(
-                        child: BackdropFilter(
-                          filter: ImageFilter.blur(
-                            sigmaX: 3,
-                            sigmaY: 3,
-                            tileMode: TileMode.clamp,
+                          DecoratedBox(
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.topCenter,
+                                end: Alignment.bottomCenter,
+                                stops: [
+                                  0.0,
+                                  (insets.top +
+                                          0.58 * (_barHeight + _smokeHeight)) /
+                                      (insets.top + _barHeight + _smokeHeight),
+                                  1.0,
+                                ],
+                                colors: const [
+                                  Color.fromRGBO(0, 0, 0, 0.78),
+                                  Color.fromRGBO(0, 0, 0, 0.52),
+                                  Color(0x00000000),
+                                ],
+                              ),
+                            ),
                           ),
-                          child: const SizedBox.expand(),
-                        ),
+                        ],
                       ),
-                    ),
-                    DecoratedBox(
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          stops: [
-                            0.0,
-                            (insets.top + 0.58 * (_barHeight + _smokeHeight)) /
-                                (insets.top + _barHeight + _smokeHeight),
-                            1.0,
-                          ],
-                          colors: const [
-                            Color.fromRGBO(0, 0, 0, 0.78),
-                            Color.fromRGBO(0, 0, 0, 0.52),
-                            Color(0x00000000),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
               ),
             ),
           ),

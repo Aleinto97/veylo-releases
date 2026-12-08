@@ -1733,3 +1733,99 @@ async fn removing_an_addon_keeps_its_neighbours_cache() {
         ]
     );
 }
+
+#[tokio::test]
+async fn interactive_requests_retry_a_transient_failure_once() {
+    let streams = Arc::new(AtomicUsize::new(0));
+    let (stream_calls, catalog_calls) = (streams.clone(), Arc::new(AtomicUsize::new(0)));
+    let catalogs = catalog_calls.clone();
+    let s = Server::new(move |p| {
+        if p.contains("manifest.json") {
+            Reply::ok(manifest())
+        } else if p.contains("/stream/") {
+            // The first stream request meets a gateway hiccup; the retry succeeds.
+            if stream_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Reply {
+                    status: 503,
+                    body: json!({}),
+                    cache: "no-store",
+                    location: None,
+                }
+            } else {
+                Reply::ok(json!({"streams":[{"url":"https://example.test/v.mkv"}]}))
+            }
+        } else {
+            catalogs.fetch_add(1, Ordering::SeqCst);
+            Reply {
+                status: 503,
+                body: json!({}),
+                cache: "no-store",
+                location: None,
+            }
+        }
+    });
+    let d = Data::new();
+    let core = d.core();
+    empty(&core).await;
+    install(&core, &s).await;
+    let started = std::time::Instant::now();
+    let result = core
+        .execute(json!({"op":"streams","type":"series","id":"tt1:1:1"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        result["groups"][0]["streams"][0]["url"],
+        "https://example.test/v.mkv"
+    );
+    assert_eq!(streams.load(Ordering::SeqCst), 2);
+    let waited = started.elapsed();
+    assert!(
+        waited >= std::time::Duration::from_millis(250),
+        "{waited:?}"
+    );
+    // Background catalog rows are not retried: Home moves on and refreshes later.
+    let catalog = core
+        .execute(json!({"op":"catalog","addon_url":s.url(),"type":"movie","id":"top"}))
+        .await;
+    assert!(catalog.unwrap_err().to_string().contains("HTTP 503"));
+    assert_eq!(catalog_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn concurrent_identical_requests_share_one_fetch() {
+    let s = Server::new(|p| {
+        if p.contains("manifest.json") {
+            Reply::ok(manifest())
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Reply::ok(json!({"meta":{"id":"tt7","type":"movie","name":"Shared"}}))
+        }
+    });
+    let d = Data::new();
+    let core = d.core();
+    empty(&core).await;
+    install(&core, &s).await;
+    let request = json!({"op":"meta","addon_url":s.url(),"type":"movie","id":"tt7"});
+    let answers = futures_join(&core, &request, 4).await;
+    for answer in &answers {
+        assert_eq!(answer["meta"]["name"], "Shared");
+    }
+    assert_eq!(s.count("/meta/"), 1, "one network request for four callers");
+    // A later call is served from the cache the shared fetch stored.
+    let again = core.execute(request).await.unwrap();
+    assert_eq!(again["cached"], true);
+    assert_eq!(s.count("/meta/"), 1);
+}
+
+async fn futures_join(core: &Core, request: &Value, n: usize) -> Vec<Value> {
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..n {
+        let (core, request) = (core.clone(), request.clone());
+        tasks.spawn(async move { core.execute(request).await.unwrap() });
+    }
+    let mut answers = Vec::new();
+    while let Some(answer) = tasks.join_next().await {
+        answers.push(answer.unwrap());
+    }
+    answers
+}

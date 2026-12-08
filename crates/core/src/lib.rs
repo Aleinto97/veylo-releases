@@ -15,12 +15,15 @@ use std::{
     collections::HashMap,
     path::Path,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
 };
-use tokio::{sync::Semaphore, task::JoinSet};
+use tokio::{
+    sync::{OnceCell, Semaphore},
+    task::JoinSet,
+};
 
 /// Bounds one user search: a hostile manifest can otherwise declare thousands of
 /// search catalogs and make the whole manifest get copied once per catalog.
@@ -28,9 +31,38 @@ const MAX_SEARCH_CATALOGS_PER_ADDON: usize = 32;
 const MAX_SEARCH_TASKS: usize = 64;
 /// Manifest id of the legacy embedded metadata addon (kept for history migration compatibility).
 const LOCAL_ADDON_ID: &str = "com.aio.metadata.rs";
-/// Cache size accounting and media eviction are whole-table scans; run them once per
-/// this many persisted responses instead of after every fetch.
+/// Cache size accounting and media eviction are whole-table scans; run them at most once per
+/// this many persisted responses, and no more often than `PRUNE_INTERVAL`.
 const PRUNE_EVERY: u32 = 16;
+const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+/// Concurrent add-on requests per lane. Play's streams, metadata, subtitles and installs never
+/// queue behind a Home/Search burst of catalog requests, and the reverse.
+const INTERACTIVE_REQUESTS: usize = 4;
+const BACKGROUND_REQUESTS: usize = 6;
+/// A retry needs at least this much of the request deadline left to be worth starting.
+const MIN_RETRY_BUDGET: Duration = Duration::from_secs(5);
+/// Longest `Retry-After` an interactive retry honours.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(3);
+
+/// Which network lane a request waits in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    /// Something the user is waiting on right now: streams, metadata, subtitles, installs.
+    /// Transient failures are retried once.
+    Interactive,
+    /// Catalog rows, search, manifest refresh.
+    Background,
+}
+
+/// One in-flight network answer shared by every concurrent caller asking for the same URL.
+type Flight = Arc<OnceCell<std::result::Result<Value, String>>>;
+
+/// When the response cache was last pruned, and how many responses were stored since.
+#[derive(Default)]
+struct PruneState {
+    writes: u32,
+    last: Option<Instant>,
+}
 
 /// Which loopback port the embedded metadata addon is actually serving on.
 /// `Unknown` (standalone core, tests) keeps every installed addon usable.
@@ -55,14 +87,17 @@ pub struct Core {
 struct Inner {
     db: Mutex<rusqlite::Connection>,
     client: reqwest::Client,
-    network: Semaphore,
+    interactive: Semaphore,
+    background: Semaphore,
     streams: Mutex<HashMap<String, (Instant, Value, usize)>>,
     subtitles: subtitle_cache::SubtitleCache,
     local_addon: Mutex<LocalAddon>,
     /// Parsed installed manifests, dropped whenever the addons table changes.
     addons: Mutex<Option<Vec<Addon>>>,
-    /// Persisted resource responses since start; paces `prune_cache`.
-    cache_writes: AtomicU32,
+    /// Paces `prune_cache`.
+    prune: Mutex<PruneState>,
+    /// Network fetches in progress, by resource URL (single flight).
+    flights: Mutex<HashMap<String, Flight>>,
 }
 impl Core {
     /// Creates/migrates local storage synchronously. No network requests occur here.
@@ -72,12 +107,14 @@ impl Core {
             inner: Arc::new(Inner {
                 db: Mutex::new(db::open(&data_dir)?),
                 client: addon::client()?,
-                network: Semaphore::new(8),
+                interactive: Semaphore::new(INTERACTIVE_REQUESTS),
+                background: Semaphore::new(BACKGROUND_REQUESTS),
                 streams: Mutex::new(HashMap::new()),
                 subtitles: subtitle_cache::SubtitleCache::new(&data_dir),
                 local_addon: Mutex::new(LocalAddon::Unknown),
                 addons: Mutex::new(None),
-                cache_writes: AtomicU32::new(0),
+                prune: Mutex::new(PruneState::default()),
+                flights: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -87,9 +124,24 @@ impl Core {
         let mut db = self.inner.db.lock().unwrap_or_else(|p| p.into_inner());
         f(&mut db)
     }
+    /// Storage work from async code: SQLite (and waiting for its lock behind a long transaction)
+    /// runs on the blocking pool, never on an async worker, which on a 2-core TV would stall
+    /// every other request and the media relay with it.
+    async fn db<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Core, &mut rusqlite::Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let core = self.clone();
+        blocking(move || core.with_db(|db| f(&core, db))).await
+    }
     fn installed(&self) -> Result<Vec<Addon>> {
-        // Read and fill the cache under the storage lock; every write to the addons table clears
-        // it under the same lock, so a reader never sees a list older than the table.
+        // Fast path without the storage lock: writers clear the cache after changing the table,
+        // so a list read here is never older than the last completed addon write.
+        if let Some(cached) = self.inner.addons.lock().ok().and_then(|a| a.clone()) {
+            return Ok(cached);
+        }
+        // Fill the cache under the storage lock; every write to the addons table clears it under
+        // the same lock, so a reader never stores a list older than the table.
         self.with_db(|db| {
             if let Some(cached) = self.inner.addons.lock().ok().and_then(|a| a.clone()) {
                 return Ok(cached);
@@ -232,34 +284,82 @@ impl Core {
             .find(|a| Self::local_revision(a).is_some())
             .context("The embedded metadata addon is not running")
     }
+    fn lane(&self, lane: Lane) -> &Semaphore {
+        match lane {
+            Lane::Interactive => &self.inner.interactive,
+            Lane::Background => &self.inner.background,
+        }
+    }
+    /// One add-on request in its lane. The whole request (redirects and body) has one deadline,
+    /// so a slow add-on never holds a permit for long; an interactive request that failed
+    /// transiently (connect error, timeout, 502/503/504) is retried once after a short jittered
+    /// pause, or the server's `Retry-After` up to 3 s, with its permit released meanwhile.
     async fn fetch(
         &self,
         url: &str,
         allow_http: bool,
         ttl: i64,
         cap: i64,
+        lane: Lane,
     ) -> Result<addon::Fetched> {
+        let (result, first) = self.attempt(url, allow_http, ttl, cap, lane, None).await?;
+        let Err(error) = &result else { return result };
+        let Some(transient) = error
+            .downcast_ref::<addon::Transient>()
+            .filter(|_| lane == Lane::Interactive)
+        else {
+            return result;
+        };
+        let pause = transient
+            .retry_after
+            .map(|after| after.min(MAX_RETRY_AFTER))
+            .unwrap_or_else(jitter);
+        if first.elapsed() + pause + MIN_RETRY_BUDGET > addon::REQUEST_DEADLINE {
+            return result;
+        }
+        tokio::time::sleep(pause).await;
+        self.attempt(url, allow_http, ttl, cap, lane, Some(first))
+            .await?
+            .0
+    }
+    /// One try under the lane's permit, within what is left of the deadline that started with
+    /// the first try (time spent waiting for a permit does not count against the add-on).
+    async fn attempt(
+        &self,
+        url: &str,
+        allow_http: bool,
+        ttl: i64,
+        cap: i64,
+        lane: Lane,
+        first: Option<Instant>,
+    ) -> Result<(Result<addon::Fetched>, Instant)> {
         let _permit = self
-            .inner
-            .network
+            .lane(lane)
             .acquire()
             .await
             .context("Network scheduler closed")?;
-        addon::fetch(&self.inner.client, url, allow_http, ttl, cap).await
+        let first = first.unwrap_or_else(Instant::now);
+        let budget = addon::REQUEST_DEADLINE.saturating_sub(first.elapsed());
+        let result = addon::fetch(&self.inner.client, url, allow_http, ttl, cap, budget).await;
+        Ok((result, first))
     }
     async fn install(&self, url: &str, allow_http: bool) -> Result<Value> {
         let url = addon::normalize(url, allow_http)?;
-        let fetched = self.fetch(&url, allow_http, 3600, 86400).await?;
+        let fetched = self
+            .fetch(&url, allow_http, 3600, 86400, Lane::Interactive)
+            .await?;
         let manifest = addon::validate_manifest(fetched.body)?;
-        self.with_db(|db| {
+        let (stored_url, stored_manifest) = (url.clone(), manifest.to_string());
+        self.db(move |core, db| {
             db.execute(
                 "INSERT INTO addons(url,manifest,allow_http,generation) VALUES(?1,?2,?3,lower(hex(randomblob(16))))
                  ON CONFLICT(url) DO UPDATE SET manifest=excluded.manifest,allow_http=excluded.allow_http,generation=excluded.generation",
-                params![url,manifest.to_string(),allow_http],
+                params![stored_url,stored_manifest,allow_http],
             )?;
-            self.addons_changed();
+            core.addons_changed();
             Ok(())
-        })?;
+        })
+        .await?;
         Ok(Addon {
             url,
             manifest: manifest.into(),
@@ -272,9 +372,6 @@ impl Core {
     pub async fn execute(&self, request: Value) -> Result<Value> {
         ensure!(request.is_object(), "Request must be an object");
         match text(&request, "op")? {
-            "addons" => Ok(
-                json!({"addons":self.installed()?.iter().map(Addon::descriptor).collect::<Vec<_>>()}),
-            ),
             "install_addon" => {
                 self.install(
                     text(&request, "url")?,
@@ -282,6 +379,29 @@ impl Core {
                 )
                 .await
             }
+            "refresh_addons" => self.refresh().await,
+            "catalog" => self.catalog_request(&request).await,
+            "meta" => self.meta_request(&request).await,
+            "streams" => self.streams(&request).await,
+            "streams_targets" => self.streams_targets(&request).await,
+            "subtitles" => self.subtitles(&request).await,
+            "subtitle_file" => self.subtitle_file(&request).await,
+            "search" => self.search(&request).await,
+            "search_targets" => self.search_targets(&request).await,
+            // Everything else is local storage, history and recommendation work: synchronous
+            // SQLite and CPU, run on the blocking pool so async workers stay free.
+            _ => {
+                let core = self.clone();
+                blocking(move || core.execute_local(request)).await
+            }
+        }
+    }
+    /// The operations that never touch the network.
+    fn execute_local(&self, request: Value) -> Result<Value> {
+        match text(&request, "op")? {
+            "addons" => Ok(
+                json!({"addons":self.installed()?.iter().map(Addon::descriptor).collect::<Vec<_>>()}),
+            ),
             "remove_addon" => {
                 let url = addon::normalize(text(&request, "url")?, true)?;
                 let removed = self.with_db(|db| {
@@ -301,9 +421,6 @@ impl Core {
                 }
                 Ok(json!({"removed":removed}))
             }
-            "refresh_addons" => self.refresh().await,
-            "catalog" => self.catalog_request(&request).await,
-            "meta" => self.meta_request(&request).await,
             // Catalog titles fetched outside the add-on path (curated charts, release feeds) join the
             // same local index add-on catalogs feed, so recommendations work before any history exists.
             "index_metas" => {
@@ -313,17 +430,11 @@ impl Core {
                 self.with_db(|db| db::cache_metas(db, &body, &kind, &addon))?;
                 Ok(json!({"indexed": body["metas"].as_array().map_or(0, Vec::len)}))
             }
-            "streams" => self.streams(&request).await,
-            "streams_targets" => self.streams_targets(&request).await,
-            "subtitles" => self.subtitles(&request).await,
-            "subtitle_file" => self.subtitle_file(&request).await,
             "subtitle_cache" => self.inner.subtitles.stats(),
             "clear_subtitle_cache" => {
                 self.inner.subtitles.clear()?;
                 self.inner.subtitles.stats()
             }
-            "search" => self.search(&request).await,
-            "search_targets" => self.search_targets(&request).await,
             "library" => {
                 let items = self
                     .with_db(|db| db::library(db))?
@@ -399,16 +510,21 @@ impl Core {
         }
     }
     async fn refresh_addon(&self, a: &Addon) -> Result<Value> {
-        let fetched = self.fetch(&a.url, a.allow_http, 3600, 86400).await?;
+        let fetched = self
+            .fetch(&a.url, a.allow_http, 3600, 86400, Lane::Background)
+            .await?;
         let manifest = addon::validate_manifest(fetched.body)?;
-        let updated = self.with_db(|db| {
-            let updated = db.execute(
-                "UPDATE addons SET manifest=?2,generation=lower(hex(randomblob(16))) WHERE url=?1 AND generation=?3",
-                params![a.url,manifest.to_string(),a.generation],
-            )? > 0;
-            self.addons_changed();
-            Ok(updated)
-        })?;
+        let (url, stored, generation) = (a.url.clone(), manifest.to_string(), a.generation.clone());
+        let updated = self
+            .db(move |core, db| {
+                let updated = db.execute(
+                    "UPDATE addons SET manifest=?2,generation=lower(hex(randomblob(16))) WHERE url=?1 AND generation=?3",
+                    params![url, stored, generation],
+                )? > 0;
+                core.addons_changed();
+                Ok(updated)
+            })
+            .await?;
         ensure!(
             updated,
             "Addon changed or was removed during refresh; stale response ignored"
@@ -463,7 +579,7 @@ impl Core {
             .context("Catalog not declared by addon")?;
         addon::validate_extras(catalog, extras)?;
         let url = addon::endpoint(&a.url, "catalog", kind, id, extras)?;
-        self.cached_resource(a, &url, kind, "metas", force, 900)
+        self.cached_resource(a, &url, kind, "metas", force, 900, Lane::Background)
             .await
     }
     async fn meta_request(&self, req: &Value) -> Result<Value> {
@@ -475,9 +591,11 @@ impl Core {
             "Addon does not support this metadata identity"
         );
         let url = addon::endpoint(&a.url, "meta", kind, id, &Map::new())?;
-        self.cached_resource(&a, &url, kind, "meta", boolean(req, "force", false)?, 21600)
+        let force = boolean(req, "force", false)?;
+        self.cached_resource(&a, &url, kind, "meta", force, 21600, Lane::Interactive)
             .await
     }
+    #[allow(clippy::too_many_arguments)]
     async fn cached_resource(
         &self,
         a: &Addon,
@@ -486,14 +604,18 @@ impl Core {
         field: &str,
         force: bool,
         default_ttl: i64,
+        lane: Lane,
     ) -> Result<Value> {
-        let stored: Option<(String, i64)> = self.with_db(|db| {
-            Ok(db
-                .query_row("SELECT body,expires FROM cache WHERE key=?1", [url], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
-                .optional()?)
-        })?;
+        let key = url.to_owned();
+        let stored: Option<(String, i64)> = self
+            .db(move |_, db| {
+                Ok(db
+                    .query_row("SELECT body,expires FROM cache WHERE key=?1", [key], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .optional()?)
+            })
+            .await?;
         let cached =
             stored.and_then(|(s, e)| serde_json::from_str::<Value>(&s).ok().map(|v| (v, e)));
         if !force {
@@ -505,7 +627,29 @@ impl Core {
                 }
             }
         }
-        let fetched = match self.fetch(url, a.allow_http, default_ttl, 86400).await {
+        // Concurrent callers for the same URL (a Home row and its prefetch, two screens asking
+        // for one title) share one network request and its stored result.
+        self.single_flight(
+            format!("resource:{url}"),
+            self.fetch_resource(a, url, kind, field, default_ttl, lane, cached),
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_resource(
+        &self,
+        a: &Addon,
+        url: &str,
+        kind: &str,
+        field: &str,
+        default_ttl: i64,
+        lane: Lane,
+        cached: Option<(Value, i64)>,
+    ) -> Result<Value> {
+        let fetched = match self
+            .fetch(url, a.allow_http, default_ttl, 86400, lane)
+            .await
+        {
             Ok(f) => f,
             Err(e) => return stale_or_error(cached, e),
         };
@@ -524,30 +668,81 @@ impl Core {
         let has_inline_streams = db::contains_streams(&body);
         let mut persistent_body = body.clone();
         db::strip_streams(&mut persistent_body);
-        self.with_db(|db| {
-            if fetched.persist {
+        let (key, kind, addon_url) = (url.to_owned(), kind.to_owned(), a.url.clone());
+        let (persist, must_revalidate, ttl) =
+            (fetched.persist, fetched.must_revalidate, fetched.ttl);
+        self.db(move |core, db| {
+            if persist {
                 // Dropping inline streams would change exclusive playback semantics, and `no-cache`
                 // must never be served stale without revalidation. Keep only sanitized metadata index.
-                if has_inline_streams || fetched.must_revalidate {
-                    db.execute("DELETE FROM cache WHERE key=?1",[url])?;
+                if has_inline_streams || must_revalidate {
+                    db.execute("DELETE FROM cache WHERE key=?1", [&key])?;
                 } else {
-                db.execute(
-                    "INSERT INTO cache(key,body,expires,updated) VALUES(?1,?2,?3,?4)
-                     ON CONFLICT(key) DO UPDATE SET body=excluded.body,expires=excluded.expires,updated=excluded.updated",
-                    params![url,persistent_body.to_string(),db::now()+fetched.ttl,db::now()],
-                )?;
+                    db.execute(
+                        "INSERT INTO cache(key,body,expires,updated) VALUES(?1,?2,?3,?4)
+                         ON CONFLICT(key) DO UPDATE SET body=excluded.body,expires=excluded.expires,updated=excluded.updated",
+                        params![key, persistent_body.to_string(), db::now() + ttl, db::now()],
+                    )?;
                 }
-                db::cache_metas(db,&persistent_body,kind,&a.url)?;
-                if self.inner.cache_writes.fetch_add(1, Ordering::Relaxed) % PRUNE_EVERY == 0 {
+                db::cache_metas(db, &persistent_body, &kind, &addon_url)?;
+                if core.prune_due() {
                     prune_cache(db)?;
                 }
             } else {
-                db.execute("DELETE FROM cache WHERE key=?1",[url])?;
+                db.execute("DELETE FROM cache WHERE key=?1", [&key])?;
             }
             Ok(())
-        })?;
+        })
+        .await?;
         body["cached"] = json!(false);
         Ok(body)
+    }
+    /// Runs `work` once for every concurrent caller asking with the same `key`; callers that
+    /// arrive while it runs get its answer. A finished answer is not kept: the next caller after
+    /// it fetches (or reads its cache) again.
+    async fn single_flight(
+        &self,
+        key: String,
+        work: impl std::future::Future<Output = Result<Value>>,
+    ) -> Result<Value> {
+        let flight: Flight = {
+            let mut flights = self
+                .inner
+                .flights
+                .lock()
+                .map_err(|_| anyhow!("Request state lock poisoned"))?;
+            flights.entry(key.clone()).or_default().clone()
+        };
+        let answer = flight
+            .get_or_init(|| async { work.await.map_err(|e| addon::redact(e.to_string())) })
+            .await
+            .clone();
+        if let Ok(mut flights) = self.inner.flights.lock() {
+            if flights
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &flight))
+            {
+                flights.remove(&key);
+            }
+        }
+        answer.map_err(|e| anyhow!(e))
+    }
+    /// Whether this stored response should also prune the cache: at most once per
+    /// `PRUNE_EVERY` stored responses and `PRUNE_INTERVAL`, the first one always.
+    fn prune_due(&self) -> bool {
+        let Ok(mut state) = self.inner.prune.lock() else {
+            return false;
+        };
+        state.writes = state.writes.saturating_add(1);
+        let due = match state.last {
+            None => true,
+            Some(last) => state.writes >= PRUNE_EVERY && last.elapsed() >= PRUNE_INTERVAL,
+        };
+        if due {
+            state.writes = 0;
+            state.last = Some(Instant::now());
+        }
+        due
     }
     fn matching(&self, req: &Value, resource: &str, kind: &str, id: &str) -> Result<Vec<Addon>> {
         let addons = if let Some(url) = req.get("addon_url") {
@@ -608,7 +803,14 @@ impl Core {
                 return Ok(v.clone());
             }
         }
-        let fetched = self.fetch(url, a.allow_http, 60, 180).await?;
+        // Play and a background prefetch of the same title share one request.
+        self.single_flight(format!("streams:{url}"), self.fetch_streams(a, url))
+            .await
+    }
+    async fn fetch_streams(&self, a: &Addon, url: &str) -> Result<Value> {
+        let fetched = self
+            .fetch(url, a.allow_http, 60, 180, Lane::Interactive)
+            .await?;
         let streams = fetched.body.get("streams").cloned().unwrap_or(json!([]));
         ensure!(streams.is_array(), "Addon streams must be an array");
         if fetched.persist && fetched.ttl > 0 {
@@ -651,7 +853,7 @@ impl Core {
             let url = addon::endpoint(&a.url, "subtitles", kind, id, &extra)?;
             let core = self.clone();
             jobs.spawn(async move {
-                let v=match core.fetch(&url,a.allow_http,0,0).await {
+                let v=match core.fetch(&url,a.allow_http,0,0,Lane::Interactive).await {
                     Ok(f)=>match f.body.get("subtitles") {
                         None=>json!({"subtitles":[]}),
                         Some(v) if v.is_array()=>json!({"subtitles":v}),
@@ -1052,7 +1254,9 @@ impl Core {
             Ok(json!({
                 "schema_version":3,"addons":count("addons")?,"cache_entries":count("cache")?,
                 "items":count("media")?,"playback_entries":count("playback")?,
-                "network_concurrency":8,"stream_urls_persisted":false
+                "network_concurrency":INTERACTIVE_REQUESTS+BACKGROUND_REQUESTS,
+                "network_lanes":{"interactive":INTERACTIVE_REQUESTS,"background":BACKGROUND_REQUESTS},
+                "stream_urls_persisted":false
             }))
         })?;
         result["memory_stream_entries"] = json!(self
@@ -1075,65 +1279,91 @@ impl Core {
         let parsed = url::Url::parse(&url).context("Invalid subtitle URL")?;
         let allow_http = boolean(req, "allow_http", false)?;
         addon::validate_transport(&parsed, allow_http)?;
-        let is_ass = |bytes: &[u8]| {
-            let content = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-            let first = content
-                .iter()
-                .position(|b| !b.is_ascii_whitespace())
-                .unwrap_or(content.len());
-            content[first..].starts_with(b"[Script Info]")
-        };
+        // The subtitle's declared language picks the legacy code page of a non-Unicode file.
+        let lang = req
+            .get("lang")
+            .and_then(Value::as_str)
+            .filter(|l| !l.is_empty() && l.len() <= 64)
+            .map(str::to_owned);
         // Parse a cache hit once; an unreadable cached file is dropped and refetched.
         // ASS/SSA subtitles are passed verbatim to libmpv, so they are cached without cue parsing.
-        let cached = self
-            .inner
-            .subtitles
-            .read_with_policy(&url, allow_http)
-            .and_then(|(bytes, path)| {
-                if is_ass(&bytes) {
-                    return Some((bytes, path, Vec::new(), true));
-                }
-                match subtitle::parse(&bytes) {
-                    Ok(cues) if !cues.is_empty() => Some((bytes, path, cues, false)),
-                    _ => {
-                        self.inner.subtitles.remove(&url);
-                        None
-                    }
-                }
-            });
+        // File reads and parsing run on the blocking pool.
+        let cached = {
+            let (core, url, lang) = (self.clone(), url.clone(), lang.clone());
+            blocking(move || {
+                let hit = core
+                    .inner
+                    .subtitles
+                    .read_with_policy(&url, allow_http)
+                    .and_then(|(bytes, path)| {
+                        if subtitle::is_ass(&bytes) {
+                            return Some((bytes, path, Vec::new(), true));
+                        }
+                        match subtitle::parse_for_lang(&bytes, lang.as_deref()) {
+                            Ok(cues) if !cues.is_empty() => Some((bytes, path, cues, false)),
+                            _ => {
+                                core.inner.subtitles.remove(&url);
+                                None
+                            }
+                        }
+                    });
+                Ok(hit)
+            })
+            .await?
+        };
         let from_cache = cached.is_some();
         let (bytes, existing_path, cacheable, expiry, used_http, cues, ass) = match cached {
             Some((bytes, path, cues, ass)) => (bytes, Some(path), true, None, false, cues, ass),
             None => {
                 let (bytes, cacheable, expiry, used_http) =
                     self.download_subtitle(&url, allow_http).await?;
-                if is_ass(&bytes) {
-                    (bytes, None, cacheable, expiry, used_http, Vec::new(), true)
-                } else {
-                    let cues = subtitle::parse(&bytes)?;
-                    (bytes, None, cacheable, expiry, used_http, cues, false)
-                }
+                let lang = lang.clone();
+                blocking(move || {
+                    if subtitle::is_ass(&bytes) {
+                        Ok((bytes, None, cacheable, expiry, used_http, Vec::new(), true))
+                    } else {
+                        let cues = subtitle::parse_for_lang(&bytes, lang.as_deref())?;
+                        Ok((bytes, None, cacheable, expiry, used_http, cues, false))
+                    }
+                })
+                .await?
             }
         };
         ensure!(ass || !cues.is_empty(), "Subtitle has no readable cues");
         // On a hit keep its original deadline: reading must not refresh it.
         // no-store never leaves a file; no-cache gets an already-expired
         // marker but its path remains available for the user's export action.
-        let path = if let Some(path) = existing_path {
-            Some(path.to_string_lossy().into_owned())
-        } else if cacheable {
-            Some(
-                self.inner
-                    .subtitles
-                    .store_with_policy(&url, &bytes, expiry, used_http)?
-                    .to_string_lossy()
-                    .into_owned(),
-            )
+        // The disk copy is best effort: a cache that cannot be written right now (Windows
+        // sharing violation, antivirus, a full disk) still returns the subtitle, uncached.
+        let (path, bytes) = if let Some(path) = existing_path {
+            (Some(path.to_string_lossy().into_owned()), bytes)
         } else {
-            self.inner.subtitles.remove(&url);
-            None
+            let (core, url) = (self.clone(), url.clone());
+            blocking(move || {
+                let path = if cacheable {
+                    match core
+                        .inner
+                        .subtitles
+                        .store_with_policy(&url, &bytes, expiry, used_http)
+                    {
+                        Ok(path) => Some(path.to_string_lossy().into_owned()),
+                        Err(error) => {
+                            // The cache path names no URL; the error chain is the store's own.
+                            eprintln!("veylo-core: subtitle cache write skipped: {error:#}");
+                            core.inner.subtitles.remove(&url);
+                            None
+                        }
+                    }
+                } else {
+                    core.inner.subtitles.remove(&url);
+                    None
+                };
+                Ok((path, bytes))
+            })
+            .await?
         };
-        let raw_ass = (ass && path.is_none()).then(|| String::from_utf8_lossy(&bytes).into_owned());
+        let raw_ass = (ass && path.is_none())
+            .then(|| subtitle::decode_bytes_for_lang(&bytes, lang.as_deref()));
         Ok(json!({
             "url": url,
             "count": cues.len(),
@@ -1154,11 +1384,23 @@ impl Core {
         allow_http: bool,
     ) -> Result<(Vec<u8>, bool, Option<std::time::SystemTime>, bool)> {
         let _permit = self
-            .inner
-            .network
+            .lane(Lane::Interactive)
             .acquire()
             .await
             .context("Network scheduler closed")?;
+        // One deadline for every redirect hop and the body, like add-on requests.
+        tokio::time::timeout(
+            addon::REQUEST_DEADLINE,
+            self.download_subtitle_hops(url, allow_http),
+        )
+        .await
+        .map_err(|_| anyhow!("Subtitle download failed: timed out"))?
+    }
+    async fn download_subtitle_hops(
+        &self,
+        url: &str,
+        allow_http: bool,
+    ) -> Result<(Vec<u8>, bool, Option<std::time::SystemTime>, bool)> {
         let mut target = url::Url::parse(url).context("Invalid subtitle URL")?;
         let allow_loopback = addon::is_loopback(&target);
         let mut cacheable = true;
@@ -1350,7 +1592,7 @@ fn prune_cache(db: &mut rusqlite::Connection) -> Result<()> {
     let tx = db.transaction()?;
     tx.execute("DELETE FROM cache WHERE key IN (SELECT key FROM cache ORDER BY updated DESC,key LIMIT -1 OFFSET 500)",[])?;
     tx.execute("DELETE FROM cache WHERE key IN (
-        SELECT key FROM (SELECT key,SUM(length(CAST(body AS BLOB))) OVER (ORDER BY updated DESC,key) AS bytes FROM cache)
+        SELECT key FROM (SELECT key,SUM(octet_length(body)) OVER (ORDER BY updated DESC,key) AS bytes FROM cache)
         WHERE bytes>67108864)",[])?;
     // Saved/history/feedback/episode-activity rows are never removed by catalog eviction.
     tx.execute("DELETE FROM media WHERE saved=0 AND watched=0 AND position_ms=0 AND watched_ms=0 AND liked=0
@@ -1361,6 +1603,32 @@ fn prune_cache(db: &mut rusqlite::Connection) -> Result<()> {
         ORDER BY updated DESC,key LIMIT -1 OFFSET 10000)",[])?;
     tx.commit()?;
     Ok(())
+}
+/// Runs synchronous storage/CPU work on the blocking pool. A panic inside becomes an error for
+/// this one request instead of taking down the caller's task.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| {
+        if e.is_panic() {
+            anyhow!("Storage task panicked")
+        } else {
+            anyhow!("Storage task cancelled")
+        }
+    })?
+}
+/// A retry pause of 250–600 ms, spread so retries from many callers do not arrive together.
+fn jitter() -> Duration {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos() as u64);
+    let mut x = SEQUENCE.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed) ^ nanos;
+    // SplitMix64 finalizer.
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    Duration::from_millis(250 + x % 351)
 }
 /// A URL-free description of a transport failure; never `Display`/`source()` of the error itself.
 fn describe_http_error(e: &reqwest::Error) -> &'static str {

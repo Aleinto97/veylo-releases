@@ -3915,7 +3915,7 @@ dependencies = [
 
 [[package]]
 name = "veylo_bridge"
-version = "0.14.9"
+version = "0.14.10"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

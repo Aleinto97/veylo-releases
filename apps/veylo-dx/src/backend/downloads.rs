@@ -489,6 +489,52 @@ fn dl_same_origin(a: &url::Url, b: &url::Url) -> bool {
     a.scheme() == b.scheme() && a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default()
 }
 
+/// One client for every download: connections and TLS sessions are reused, and nothing is built
+/// per job. Redirects are followed by hand (`send_download_request`) so each hop is checked.
+static DOWNLOAD_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .build()
+        .expect("download http client")
+});
+
+/// Loopback, unspecified, private, link-local or unique-local: a host on this device or its LAN.
+fn dl_local_host(url: &url::Url) -> bool {
+    use std::net::IpAddr;
+    let local_ip = |ip: IpAddr| match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+            || v4.is_broadcast() || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified()
+            || (v6.segments()[0] & 0xFE00) == 0xFC00
+            || (v6.segments()[0] & 0xFFC0) == 0xFE80,
+    };
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => local_ip(IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => local_ip(IpAddr::V6(ip)),
+        Some(url::Host::Domain(domain)) => {
+            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+            domain == "localhost" || domain.ends_with(".localhost") || domain.ends_with(".local")
+        }
+        None => true,
+    }
+}
+
+/// A redirect may not downgrade HTTPS to plain HTTP, nor send a download that started on a public
+/// HTTPS host to this device or the local network.
+fn check_download_redirect(origin: &url::Url, next: &url::Url) -> Result<()> {
+    anyhow::ensure!(matches!(next.scheme(), "http" | "https"), "Download redirected to an unsupported address");
+    anyhow::ensure!(next.username().is_empty() && next.password().is_none(), "Download redirected to an unsupported address");
+    if origin.scheme() == "https" {
+        anyhow::ensure!(next.scheme() == "https", "Download redirect left HTTPS");
+        anyhow::ensure!(dl_local_host(origin) || !dl_local_host(next), "Download redirected to a local address");
+    }
+    Ok(())
+}
+
 /// Follow up to 5 redirects while stripping request headers whenever a redirect leaves the origin.
 async fn send_download_request(
     client: &reqwest::Client,
@@ -513,7 +559,9 @@ async fn send_download_request(
         let resp = req.send().await.map_err(|_| anyhow!("Could not reach download source"))?;
         if resp.status().is_redirection() {
             if let Some(loc) = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) {
-                current = current.join(loc).context("Invalid redirect URL")?;
+                let next = current.join(loc).context("Invalid redirect URL")?;
+                check_download_redirect(&origin, &next)?;
+                current = next;
                 continue;
             }
         }
@@ -545,15 +593,11 @@ async fn run_download_to(
     } else {
         0
     };
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+    let client = &*DOWNLOAD_HTTP;
     let mut resp = tokio::select! {
         biased;
         _ = cancel_rx.wait_for(|&c| c) => anyhow::bail!("Cancelled"),
-        r = send_download_request(&client, &url, &headers, existing, stored_validator.as_deref()) => r?,
+        r = send_download_request(client, &url, &headers, existing, stored_validator.as_deref()) => r?,
     };
     // Verify Content-Range starts at `existing` and covers through EOF on 206 so a server returning
     // a different object or partial slice never corrupts `.part`.
@@ -579,7 +623,7 @@ async fn run_download_to(
             resp = tokio::select! {
                 biased;
                 _ = cancel_rx.wait_for(|&c| c) => anyhow::bail!("Cancelled"),
-                r = send_download_request(&client, &url, &headers, 0, None) => r?,
+                r = send_download_request(client, &url, &headers, 0, None) => r?,
             };
             (false, 0u64, None)
         }
@@ -587,7 +631,7 @@ async fn run_download_to(
         resp = tokio::select! {
             biased;
             _ = cancel_rx.wait_for(|&c| c) => anyhow::bail!("Cancelled"),
-            r = send_download_request(&client, &url, &headers, 0, None) => r?,
+            r = send_download_request(client, &url, &headers, 0, None) => r?,
         };
         (false, 0u64, None)
     } else {
@@ -813,6 +857,33 @@ mod tests {
         assert!(!superseded("nobody", 1));
         cancel_download(&key);
         assert!(!active_downloads().iter().any(|d| d.key == key), "a cancelled job leaves the list at once");
+    }
+
+    #[test]
+    fn redirects_never_downgrade_https_or_reach_local_hosts() {
+        let url = |s: &str| url::Url::parse(s).unwrap();
+        let public = url("https://cdn.example.com/film.mkv");
+        assert!(check_download_redirect(&public, &url("https://edge.example.net/film.mkv")).is_ok());
+        for bad in [
+            "http://edge.example.net/film.mkv",
+            "https://127.0.0.1/film.mkv",
+            "https://localhost:8080/film.mkv",
+            "https://192.168.1.20/film.mkv",
+            "https://10.0.0.5/film.mkv",
+            "https://[::1]/film.mkv",
+            "https://[fd00::1]/film.mkv",
+            "https://[::ffff:192.168.0.1]/film.mkv",
+            "https://nas.local/film.mkv",
+            "file:///etc/passwd",
+        ] {
+            assert!(check_download_redirect(&public, &url(bad)).is_err(), "{bad}");
+        }
+        // A download that starts on the local network (a home media server) may stay there.
+        let lan = url("https://192.168.1.20/film.mkv");
+        assert!(check_download_redirect(&lan, &url("https://192.168.1.21/film.mkv")).is_ok());
+        // Plain HTTP sources were already plain: their redirects are not a downgrade.
+        let plain = url("http://cdn.example.com/film.mkv");
+        assert!(check_download_redirect(&plain, &url("http://edge.example.net/film.mkv")).is_ok());
     }
 
     #[test]

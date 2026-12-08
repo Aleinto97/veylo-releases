@@ -520,12 +520,17 @@ Future<Map<String, Object?>> _play(
               'rErr=${diag?.render.errors ?? -1} '
               'late=${diag?.drops.lateSync ?? -1} '
               'rebuf=${diag?.rebuffer.count ?? -1}(${diag?.rebuffer.lastCause ?? ""})';
-          if (advanced.inMilliseconds < 500) {
+          final playedToEnd =
+              s.ended &&
+              s.duration.inMilliseconds >= 1000 &&
+              s.position.inMilliseconds >= s.duration.inMilliseconds - 500 &&
+              s.decodedFrames >= 24;
+          if (!playedToEnd && advanced.inMilliseconds < 500) {
             throw StateError(
               'rust playback stalled (advanced ${advanced.inMilliseconds} ms in 3 s; ${diagSummary()})',
             );
           }
-          if (decodedDelta <= 0) {
+          if (!playedToEnd && decodedDelta <= 0) {
             throw StateError(
               'rust decoded no new frames in 3 s (${diagSummary()})',
             );
@@ -1006,11 +1011,13 @@ Future<Map<String, Object?>> _rustRapidSwitch(
       final before = rust.state.value.decodedFrames;
       await _settle(t, const Duration(seconds: 2));
       await rust.refresh();
-      final delta = rust.state.value.decodedFrames - before;
-      if (delta <= 0) {
+      final s = rust.state.value;
+      final delta = s.decodedFrames - before;
+      final playedToEnd = s.ended && s.decodedFrames >= 24;
+      if (!playedToEnd && delta <= 0) {
         throw StateError('second clip decoded 0 frames after rapid switch');
       }
-      return {'engine': 'rust', 'decoded_frames': delta};
+      return {'engine': 'rust', 'decoded_frames': playedToEnd ? s.decodedFrames : delta};
     }
     final p = PlayerScreen.debugActivePlayer.value!;
     await _until(
@@ -1282,9 +1289,14 @@ void main() {
 
     // Pin the boot viewport on Linux so the compositor's initial window
     // configure cannot be mistaken for content shifting inside a viewport.
+    // Pin it at the window's own physical size: Flutter discards every frame
+    // whose size differs from the view's, so on X11 (where the Rust video is a
+    // Flutter texture) a mismatched size prevents populate() from ever running.
     if (Platform.isLinux) {
+      final windowSize = t.view.physicalSize;
       t.view.devicePixelRatio = 1;
-      t.view.physicalSize = const Size(1280, 800);
+      t.view.physicalSize =
+          windowSize.isEmpty ? const Size(1280, 800) : windowSize;
       addTearDown(t.view.resetPhysicalSize);
       addTearDown(t.view.resetDevicePixelRatio);
     }

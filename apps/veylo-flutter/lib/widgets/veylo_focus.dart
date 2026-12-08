@@ -108,21 +108,92 @@ class _VeyloTraversalState extends State<VeyloTraversal> {
         (node, {alignmentPolicy, alignment, duration, curve}) {
           node.requestFocus();
           if (node.context case final context?) {
-            Scrollable.ensureVisible(
+            _reveal(
               context,
               alignmentPolicy:
                   alignmentPolicy ?? ScrollPositionAlignmentPolicy.explicit,
               alignment: alignment ?? 0.5,
-              duration: const Duration(milliseconds: 160),
-              curve: Curves.easeOut,
             );
           }
         },
   );
 
+  /// Scrolls every scrollable around [context] to show it, like [Scrollable.ensureVisible], but
+  /// leaves alone any scrollable a [VeyloOwnScroll] says its page moves itself: two animations
+  /// on one list (ours and the page's) fight and the list visibly jitters.
+  static void _reveal(
+    BuildContext context, {
+    required ScrollPositionAlignmentPolicy alignmentPolicy,
+    required double alignment,
+  }) {
+    const duration = Duration(milliseconds: 160);
+    const curve = Curves.easeOut;
+    var owned = false;
+    for (
+      var s = Scrollable.maybeOf(context);
+      s != null;
+      s = Scrollable.maybeOf(s.context)
+    ) {
+      if (VeyloOwnScroll._owns(s)) {
+        owned = true;
+        break;
+      }
+    }
+    if (!owned) {
+      Scrollable.ensureVisible(
+        context,
+        alignmentPolicy: alignmentPolicy,
+        alignment: alignment,
+        duration: duration,
+        curve: curve,
+      );
+      return;
+    }
+    final target = context.findRenderObject();
+    if (target == null || !target.attached) return;
+    for (
+      var s = Scrollable.maybeOf(context);
+      s != null;
+      s = Scrollable.maybeOf(s.context)
+    ) {
+      if (VeyloOwnScroll._owns(s)) continue;
+      s.position.ensureVisible(
+        target,
+        alignment: alignment,
+        alignmentPolicy: alignmentPolicy,
+        duration: duration,
+        curve: curve,
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) =>
       FocusTraversalGroup(policy: _policy, child: widget.child);
+}
+
+/// Marks the list driven by [controller] as scrolled by its page itself (TV Home puts the
+/// focused shelf at a fixed place), so focus traversal doesn't also animate it. Scrollables
+/// inside it (a shelf's own row) are still revealed as focus moves along them.
+class VeyloOwnScroll extends InheritedWidget {
+  const VeyloOwnScroll({
+    super.key,
+    required this.controller,
+    required super.child,
+  });
+
+  final ScrollController controller;
+
+  static bool _owns(ScrollableState scrollable) {
+    final marker = scrollable.context
+        .getInheritedWidgetOfExactType<VeyloOwnScroll>();
+    return marker != null &&
+        marker.controller.hasClients &&
+        marker.controller.positions.contains(scrollable.position);
+  }
+
+  @override
+  bool updateShouldNotify(VeyloOwnScroll oldWidget) => false;
 }
 
 /// Page scopes remember their last control and can reach the dock at an edge.

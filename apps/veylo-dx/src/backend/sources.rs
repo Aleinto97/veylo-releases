@@ -1300,10 +1300,14 @@ pub(super) static PROBE_GATES: OnceLock<Mutex<HashMap<String, std::sync::Arc<tok
 fn header_http() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
+        // Autoplay reads many headers from a few CDN hosts: keep warm connections to each, and
+        // let idle ones go before a CDN closes them under us.
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(4))
             .timeout(Duration::from_secs(8))
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(30))
             .build()
             .expect("header http client")
     })
@@ -1336,10 +1340,15 @@ pub(super) async fn probe_one(src: Source, allow_speed_burst: bool) -> Option<Pr
             gates.entry(src.addon.clone()).or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(PROBES_PER_ADDON))).clone()
         };
         let headers = Value::Object(src.headers.iter().map(|(k, v)| (k.clone(), json!(v))).collect());
-        let check = || tokio::time::timeout(PROBE_TIMEOUT, backend().proxy.probe(&src.url, &headers, false));
+        // The relay's own client and runtime do the check, so its connections live where playback
+        // streams them, not on the shared runtime.
+        let check = || {
+            let (url, headers) = (src.url.clone(), headers.clone());
+            tokio::time::timeout(PROBE_TIMEOUT, on_relay(async move { backend().proxy.probe(&url, &headers, false).await }))
+        };
         let mut probe = {
             let _turn = gate.clone().acquire_owned().await.map_err(|_| None)?;
-            check().await.map_err(|_| None)?.map_err(|_| None)?
+            check().await.map_err(|_| None)?.map_err(|_| None)?.map_err(|_| None)?
         };
         if probe["status"] == 429 {
             // Release semaphore during backoff and honour Retry-After (clamped 500..=3000 ms) with jitter.
@@ -1349,7 +1358,7 @@ pub(super) async fn probe_one(src: Source, allow_speed_burst: bool) -> Option<Pr
             let jitter = rand_u64() % 250;
             tokio::time::sleep(Duration::from_millis(base_ms + jitter)).await;
             let _turn = gate.clone().acquire_owned().await.map_err(|_| None)?;
-            probe = check().await.map_err(|_| None)?.map_err(|_| None)?;
+            probe = check().await.map_err(|_| None)?.map_err(|_| None)?.map_err(|_| None)?;
         }
         let ok = probe["ok"] == true;
         let status = probe["status"].as_u64().unwrap_or(0);

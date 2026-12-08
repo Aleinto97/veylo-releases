@@ -543,12 +543,14 @@ fn gl_thread(window: NativeWindow, hdr_output: bool, ready: SyncSender<bool>) {
         return;
     }
     gl.publish();
-    android_set_wakeup(Some(gl_wake));
+    static GL_WAKE_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+    let wake_token = GL_WAKE_SEQ.fetch_add(1, Ordering::Relaxed).max(1);
+    android_set_wakeup(Some(gl_wake), wake_token);
     let _ = ready.send(true);
 
     let _ = catch_unwind(AssertUnwindSafe(|| render_loop(&mut gl)));
 
-    android_set_wakeup(None);
+    android_set_wakeup(None, wake_token);
     // The renderer goes while its context is still current, then the surface and the window.
     android_shutdown_gl();
     gl.destroy();
