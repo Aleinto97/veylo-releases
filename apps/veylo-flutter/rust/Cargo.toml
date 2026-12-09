@@ -3,7 +3,7 @@ members = ["."]
 
 [package]
 name = "veylo_bridge"
-version = "0.14.10"
+version = "0.14.11"
 edition = "2021"
 license = "MIT"
 publish = false
