@@ -1318,6 +1318,13 @@ void main() {
 
 /// GLSL port of `shader.wgsl`'s colour pipeline. `VEYLO_EXTERNAL` selects
 /// one driver-converted `samplerExternalOES` image instead of two planes.
+///
+/// Without defines this is the full uber-shader. The `VEYLO_NO_*` defines
+/// ([`ShaderFeatures`]) compile optional stages out, so a frame that does
+/// not use a stage never pays for it in compile time (software GL such as
+/// SwiftShader JIT-compiles the whole program on its first draw), registers
+/// or battery. A stage is only compiled out where its uniforms would skip
+/// it anyway, so every variant draws exactly what the full shader does.
 pub(super) const FRAGMENT_BODY: &str = r#"
 in vec2 v_uv;
 out vec4 frag_color;
@@ -1409,6 +1416,7 @@ const float DEBAND_THRESHOLD = 0.035;
 // Hable filmic curve exposure bias.
 const float HABLE_EXPOSURE = 2.0;
 
+#ifndef VEYLO_NO_HDR
 // Dolby Vision IPT-PQ-c2 -> PQ-coded L'M'S' (libplacebo pl_ipt_ipt2lms,
 // the inverse of the Ebner & Fairchild LMS -> IPT matrix: the first column
 // is 1, so I with P = T = 0 is a neutral L' = M' = S' = I).
@@ -1429,14 +1437,18 @@ vec3 dv_lms_to_bt2020(vec3 c) {
         dot(vec3(-0.7910608328, 1.9836047542, -0.1925439214), c),
         dot(vec3(-0.0257268905, -0.0991419206, 1.1248688111), c));
 }
+#endif
 
 // Y' in [0, 1], Cb/Cr in [-0.5, 0.5]; returns non-linear RGB in [0, 1]
 // (for CS_DV_IPT: I, P, T in -> PQ-coded L'M'S' out).
 vec3 ycbcr_norm_to_rgb(float y, float cb, float cr, int cs) {
     vec3 rgb;
+#ifndef VEYLO_NO_HDR
     if (cs == CS_DV_IPT) {
         rgb = dv_ipt_to_lms_pq(y, cb, cr);
-    } else if (cs == CS_BT601) {
+    } else
+#endif
+    if (cs == CS_BT601) {
         rgb = vec3(y + 1.402 * cr, y - 0.344136 * cb - 0.714136 * cr, y + 1.772 * cb);
     } else if (cs == CS_BT2020) {
         rgb = vec3(y + 1.4746 * cr, y - 0.164553 * cb - 0.571353 * cr, y + 1.8814 * cb);
@@ -1487,6 +1499,7 @@ vec3 luma_weights(int cs) {
     return LUMA_709;
 }
 
+#ifndef VEYLO_NO_HDR
 float pq_eotf(float e) {
     float p = pow(max(clamp(e, 0.0, 1.0), TINY), 1.0 / PQ_M2);
     float num = max(p - PQ_C1, 0.0);
@@ -1525,6 +1538,7 @@ vec3 signal_to_nits(vec3 rgb, int cs) {
     }
     return u_transfer == TRANSFER_HLG ? hlg_to_nits(rgb, cs) : pq_to_nits(rgb);
 }
+#endif
 
 vec3 bt2020_to_bt709(vec3 c) {
     return vec3(
@@ -1562,6 +1576,7 @@ vec3 to_target_primaries(vec3 c, int cs) {
     return u_output_gamut == GAMUT_P3 ? bt709_to_display_p3(c) : c;
 }
 
+#ifndef VEYLO_NO_OKLAB
 // Linear output-gamut RGB -> Oklab LMS, and back.
 vec3 target_to_lms(vec3 c) {
     if (u_output_gamut == GAMUT_P3) {
@@ -1691,15 +1706,18 @@ vec3 gamut_map_oklab(vec3 rgb) {
     }
     return clamp(chroma_scaled(l, dq, d * s_max), 0.0, 1.0);
 }
+#endif
 
 vec3 gamut_clip(vec3 rgb, float y_in);
 
 // Brings linear output-gamut RGB into [0, 1]: the Oklab soft mapping or
 // the desaturating clip, per u_perceptual_gamut.
 vec3 map_gamut(vec3 rgb) {
+#ifndef VEYLO_NO_OKLAB
     if (u_perceptual_gamut == 1) {
         return gamut_map_oklab(rgb);
     }
+#endif
     return gamut_clip(rgb, dot(target_luma(), rgb));
 }
 
@@ -1718,6 +1736,7 @@ vec3 gamut_clip(vec3 rgb, float y_in) {
     return clamp(mapped, 0.0, 1.0);
 }
 
+#ifndef VEYLO_NO_HDR
 float bt2390_eetf(float e1, float max_lum) {
     float ks = max(1.5 * max_lum - 0.5, 0.0);
     if (e1 <= ks || ks >= 1.0) {
@@ -1798,10 +1817,12 @@ float tone_curve_pq(float x, float ref_white, float peak) {
     float y = tone_curve(pq_eotf(x) * PQ_MAX_NITS, ref_white, peak);
     return pq_inverse_eotf(y * ref_white / PQ_MAX_NITS);
 }
+#endif
 
 // Picture UV of the fragment being shaded, for the luminance grid.
 vec2 g_pic_uv = vec2(0.5);
 
+#ifndef VEYLO_NO_HDR
 // Tone curve on luminance, in the source primaries (`weights` are their
 // luma coefficients), so saturated BT.2020 colours never feed negative
 // BT.709 components into the luminance. With u_contrast_recovery, the
@@ -1824,6 +1845,7 @@ vec3 tone_map(vec3 nits, vec3 weights) {
         // recovery straight from the curve (no PQ round trips).
         float x = pq_inverse_eotf(y_in / PQ_MAX_NITS);
         float out_pq = tone_pq(x);
+#ifndef VEYLO_NO_CONTRAST
         if (u_contrast_recovery > 0.0) {
             vec4 grid = textureLod(u_luma_low, g_pic_uv, 0.0);
             float low_pq = grid.r + grid.b / 255.0;
@@ -1835,10 +1857,12 @@ vec3 tone_map(vec3 nits, vec3 weights) {
                 0.0,
                 1.0);
         }
+#endif
         y_out = clamp(pq_eotf(out_pq) * PQ_MAX_NITS / ref_white, 0.0, 1.0);
     } else {
         // Hable / Reinhard work in linear light.
         y_out = tone_curve(y_in, ref_white, peak);
+#ifndef VEYLO_NO_CONTRAST
         if (u_contrast_recovery > 0.0) {
             vec4 grid = textureLod(u_luma_low, g_pic_uv, 0.0);
             float low_pq = grid.r + grid.b / 255.0;
@@ -1851,11 +1875,13 @@ vec3 tone_map(vec3 nits, vec3 weights) {
                 + u_contrast_recovery * clamp(1.0 - slope, 0.0, 1.0) * (x - low_pq);
             y_out = clamp(pq_eotf(clamp(out_pq, 0.0, 1.0)) * PQ_MAX_NITS / ref_white, 0.0, 1.0);
         }
+#endif
     }
     vec3 rgb = nits * (y_out / y_in);
     float desat = HIGHLIGHT_DESAT * clamp(1.0 - ref_white / y_in, 0.0, 1.0);
     return mix(rgb, vec3(y_out), desat);
 }
+#endif
 
 vec3 srgb_oetf(vec3 c) {
     vec3 lo = c * 12.92;
@@ -1870,6 +1896,7 @@ vec3 srgb_eotf(vec3 c) {
 }
 
 vec3 to_display(vec3 rgb) {
+#ifndef VEYLO_NO_HDR
     // Dolby Vision IPT-PQ-c2 is always PQ.
     if (u_transfer == TRANSFER_PQ || u_transfer == TRANSFER_HLG || u_color_space == CS_DV_IPT) {
         if (u_hdr_mode == HDR_PASSTHROUGH) {
@@ -1885,6 +1912,7 @@ vec3 to_display(vec3 rgb) {
         vec3 lin = tone_map(nits, luma_weights(u_color_space));
         return srgb_oetf(map_gamut(to_target_primaries(lin, u_color_space)));
     }
+#endif
     if (u_color_space == CS_BT2020) {
         vec3 lin = to_target_primaries(pow(max(rgb, vec3(TINY)), vec3(2.4)), CS_BT2020);
         return pow(max(map_gamut(lin), vec3(TINY)), vec3(1.0 / 2.4));
@@ -1925,6 +1953,7 @@ vec3 picture_adjust(vec3 rgb) {
     return clamp(c, 0.0, 1.0);
 }
 
+#ifndef VEYLO_NO_ENHANCE
 // Luma (or RGBA / driver-converted RGB brought to Rec.709 luma) at texture
 // coordinate `p`, clamped to the visible picture.
 float luma_at(vec2 p) {
@@ -1977,8 +2006,9 @@ float luma_delta(float y, vec2 p) {
     }
     return delta;
 }
+#endif
 
-#ifndef VEYLO_EXTERNAL
+#if !defined(VEYLO_EXTERNAL) && !defined(VEYLO_NO_HQ)
 // Catmull-Rom bicubic of y_tex (luma, or the RGBA picture) from 9 bilinear
 // taps: on each axis the two middle taps of the 4-tap kernel share one
 // bilinear fetch placed at w2 / (w1 + w2), so the 16-texel footprint costs
@@ -2078,7 +2108,7 @@ void main() {
     // Crop the coded surface to the visible picture; clamping to the last
     // visible texel centres keeps padding rows out of the bilinear filter.
     vec2 tex_uv = uv * u_crop;
-#ifndef VEYLO_EXTERNAL
+#if !defined(VEYLO_EXTERNAL) && !defined(VEYLO_NO_HQ)
     // Source texels per output pixel, taken before any branch so the
     // derivatives are well defined. Bicubic only when high-quality scaling
     // is on, the picture is enlarged on at least one axis and the texture
@@ -2091,29 +2121,41 @@ void main() {
     bool upscaling = any(lessThan(footprint, vec2(0.99)));
     bool bicubic = u_hq == 1 && upscaling && all(greaterThanEqual(luma_size, vec2(4.0)));
 #endif
+#ifndef VEYLO_NO_ENHANCE
     bool enhance = u_sharpness > 0.001 || u_deband > 0.001;
+#endif
 #ifdef VEYLO_EXTERNAL
     vec3 rgb = texture(ext_tex, clamp(tex_uv, u_chroma_bounds.xy, u_chroma_bounds.zw)).rgb;
+#ifndef VEYLO_NO_ENHANCE
     if (enhance) {
         rgb = clamp(rgb + luma_delta(dot(rgb, LUMA_709), tex_uv), 0.0, 1.0);
     }
+#endif
 #else
+    // Luma, or the RGBA picture: bicubic or bilinear.
+#ifdef VEYLO_NO_HQ
+    vec4 base = textureLod(y_tex, clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw), 0.0);
+#else
+    vec4 base = bicubic
+        ? catmull_rom9(tex_uv, luma_size)
+        : textureLod(y_tex, clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw), 0.0);
+#endif
     vec3 rgb;
     if (u_format == FORMAT_RGBA) {
         // CPU RGBA8 pictures (one plane in y_tex) are shown as is.
-        rgb = bicubic
-            ? catmull_rom9(tex_uv, luma_size).rgb
-            : textureLod(y_tex, clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw), 0.0).rgb;
+        rgb = base.rgb;
+#ifndef VEYLO_NO_ENHANCE
         if (enhance) {
             rgb = clamp(rgb + luma_delta(dot(rgb, LUMA_709), tex_uv), 0.0, 1.0);
         }
+#endif
     } else {
-        float y = bicubic
-            ? catmull_rom9(tex_uv, luma_size).r
-            : textureLod(y_tex, clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw), 0.0).r;
+        float y = base.r;
+#ifndef VEYLO_NO_ENHANCE
         if (enhance) {
             y = clamp(y + luma_delta(y, tex_uv), 0.0, 1.0);
         }
+#endif
         // 4:2:0 chroma is co-sited with the left luma column (MPEG-2,
         // H.264, HEVC default) and centred vertically: a quarter chroma
         // texel to the right of the centred position.
@@ -2243,15 +2285,133 @@ unsafe fn info_log(object: GLuint, getiv: PfnGetiv, get_log: PfnInfoLog) -> Stri
     String::from_utf8_lossy(&buf).trim().to_string()
 }
 
-/// Links the display program, or with `analysis` the luminance-analysis
-/// variant of the same source (`VEYLO_ANALYSIS`).
-fn build_program(gl: &GlApi, gles: bool, external: bool, analysis: bool) -> Result<Program> {
-    let mut header = shader_header(gles, external);
-    if analysis {
-        header.push_str("#define VEYLO_ANALYSIS 1\n");
+/// Optional stages of [`FRAGMENT_BODY`], as a bit set: a program built
+/// without a stage has it compiled out (`VEYLO_NO_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+struct ShaderFeatures(u8);
+
+impl ShaderFeatures {
+    /// PQ / HLG / Dolby Vision decoding and tone mapping (`VEYLO_NO_HDR`).
+    const HDR: Self = Self(1);
+    /// Catmull-Rom bicubic luma / RGBA (`VEYLO_NO_HQ`).
+    const HQ: Self = Self(2);
+    /// Debanding and CAS sharpening (`VEYLO_NO_ENHANCE`).
+    const ENHANCE: Self = Self(4);
+    /// Oklab perceptual gamut mapping (`VEYLO_NO_OKLAB`).
+    const OKLAB: Self = Self(8);
+    /// Contrast recovery from the luminance grid (`VEYLO_NO_CONTRAST`).
+    const CONTRAST: Self = Self(16);
+    /// Plain SDR: bilinear Y'CbCr -> R'G'B', picture controls and dither.
+    const NONE: Self = Self(0);
+    /// The full uber-shader.
+    const ALL: Self = Self(31);
+
+    const DEFINES: [(Self, &'static str); 5] = [
+        (Self::HDR, "VEYLO_NO_HDR"),
+        (Self::HQ, "VEYLO_NO_HQ"),
+        (Self::ENHANCE, "VEYLO_NO_ENHANCE"),
+        (Self::OKLAB, "VEYLO_NO_OKLAB"),
+        (Self::CONTRAST, "VEYLO_NO_CONTRAST"),
+    ];
+
+    fn has(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
     }
+
+    fn with(self, other: Self, on: bool) -> Self {
+        if on {
+            Self(self.0 | other.0)
+        } else {
+            self
+        }
+    }
+
+    /// The stages a draw of `spec` with `settings` and the given contrast
+    /// recovery strength reaches in the full shader; every other stage is
+    /// skipped there by its uniforms and can be compiled out.
+    fn for_draw(
+        spec: &DrawSpec,
+        settings: &VideoRenderSettings,
+        external: bool,
+        contrast_recovery: f32,
+    ) -> Self {
+        let enhance = settings.sharpness > 0.001 || settings.deband > 0.001;
+        // The external path never scales bicubically.
+        let hq = settings.high_quality_scaling && !external;
+        if !external && spec.format == 1 {
+            // RGBA returns before the colour pipeline.
+            return Self::NONE.with(Self::HQ, hq).with(Self::ENHANCE, enhance);
+        }
+        let hdr = transfer_mode(spec.transfer) != 0
+            || spec.color_space == ColorSpace::DolbyVisionIpt;
+        // map_gamut runs for HDR and for SDR BT.2020 only.
+        let oklab = settings.perceptual_gamut && (hdr || spec.color_space == ColorSpace::Bt2020);
+        Self::NONE
+            .with(Self::HDR, hdr)
+            .with(Self::HQ, hq)
+            .with(Self::ENHANCE, enhance)
+            .with(Self::OKLAB, oklab)
+            .with(Self::CONTRAST, hdr && contrast_recovery > 0.0)
+    }
+
+    /// `#define`s that compile the missing stages out.
+    fn defines(self) -> String {
+        Self::DEFINES
+            .iter()
+            .filter(|(f, _)| !self.has(*f))
+            .map(|(_, name)| format!("#define {name} 1\n"))
+            .collect()
+    }
+}
+
+/// A shader variant: display or luminance-analysis program, two-plane /
+/// CPU or external OES, and its stages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ShaderKey {
+    external: bool,
+    analysis: bool,
+    features: ShaderFeatures,
+}
+
+impl ShaderKey {
+    fn display(external: bool, features: ShaderFeatures) -> Self {
+        Self {
+            external,
+            analysis: false,
+            features,
+        }
+    }
+
+    /// The analysis pass decodes HDR and nothing else.
+    fn analysis(external: bool) -> Self {
+        Self {
+            external,
+            analysis: true,
+            features: ShaderFeatures::HDR,
+        }
+    }
+
+    /// Full GLSL source of the fragment shader for a context flavour.
+    fn fragment_source(self, gles: bool) -> String {
+        format!("{}{FRAGMENT_BODY}", self.header(gles))
+    }
+
+    fn header(self, gles: bool) -> String {
+        let mut header = shader_header(gles, self.external);
+        if self.analysis {
+            header.push_str("#define VEYLO_ANALYSIS 1\n");
+        }
+        header.push_str(&self.features.defines());
+        header
+    }
+}
+
+/// Links the program of shader variant `key`.
+fn build_program(gl: &GlApi, gles: bool, key: ShaderKey) -> Result<Program> {
+    let external = key.external;
+    let header = key.header(gles);
     let vs = compile_shader(gl, GL_VERTEX_SHADER, &format!("{header}{VERTEX_BODY}"))?;
-    let fs = match compile_shader(gl, GL_FRAGMENT_SHADER, &format!("{header}{FRAGMENT_BODY}")) {
+    let fs = match compile_shader(gl, GL_FRAGMENT_SHADER, &key.fragment_source(gles)) {
         Ok(fs) => fs,
         Err(e) => {
             unsafe { (gl.delete_shader)(vs) };
@@ -2948,11 +3108,20 @@ pub struct EglDmaBufRenderer {
     peak_nits: Option<f32>,
     /// Picture controls, sharpening, debanding and HDR mapping (clamped).
     settings: VideoRenderSettings,
-    /// Luminance-analysis programs (two-plane / CPU and external OES).
-    analysis_program: Option<Program>,
-    analysis_external: Option<Program>,
-    /// Luminance grid; zero ids when the driver refused it.
+    /// Shader variants built on first use (`None`: the driver refused
+    /// it), besides the plain `program` / `external_program` built at
+    /// init: display programs with optional stages and the luminance
+    /// analysis programs.
+    variants: Vec<(ShaderKey, Option<Program>)>,
+    /// Luminance grid; zero ids when the driver refused it or before the
+    /// first luminance analysis.
     luma: LumaGrid,
+    /// The luminance grid was set up (or refused): it comes with the first
+    /// analysis program.
+    luma_tried: bool,
+    /// Draw with the full uber-shader whatever the frame needs (the tests
+    /// compare every variant with it).
+    full_shader_only: bool,
     /// Asynchronous readback ring of the luminance grid.
     readback: LumaReadback,
     /// Read the luminance grid back synchronously (offscreen captures,
@@ -2974,8 +3143,8 @@ pub struct EglDmaBufRenderer {
     /// `eglCreateImageKHR`, `glEGLImageTargetTexture2DOES`, Linux). CPU
     /// frames draw either way.
     dmabuf_import: bool,
-    /// A software / paravirtual GL (Apple Software Renderer, Apple
-    /// Paravirtual device): the heavy passes stay off
+    /// A software / paravirtual GL (SwiftShader, Apple Software Renderer,
+    /// ...; see [`is_software_gl`]): the heavy passes stay off
     /// ([`reduced_settings`]).
     reduced_quality: bool,
     /// Dropped last: GL objects are deleted in `Drop::drop` first.
@@ -3102,9 +3271,10 @@ impl EglDmaBufRenderer {
             cpu_p010_norm16,
             peak_nits: None,
             settings,
-            analysis_program: None,
-            analysis_external: None,
+            variants: Vec::new(),
             luma: LumaGrid::default(),
+            luma_tried: false,
+            full_shader_only: false,
             readback: LumaReadback::default(),
             sync_analysis: false,
             peak_tracker: PeakTracker::default(),
@@ -3151,31 +3321,19 @@ impl EglDmaBufRenderer {
         gl.drain_errors();
         let saved = SavedState::capture(gl, false);
         let result = (|| {
-            self.program = build_program(gl, self.flavor.gles, false, false)?;
+            // Only the plain programs (bilinear SDR) are built up front; the
+            // stages a frame needs (HDR, bicubic, sharpening / debanding,
+            // Oklab, contrast recovery) and the luminance analysis come in
+            // variants built on first use (see `variant`).
+            self.program = build_program(
+                gl,
+                self.flavor.gles,
+                ShaderKey::display(false, ShaderFeatures::NONE),
+            )?;
             if self.flavor.external_essl3 {
-                match build_program(gl, true, true, false) {
+                match build_program(gl, true, ShaderKey::display(true, ShaderFeatures::NONE)) {
                     Ok(p) => self.external_program = Some(p),
                     Err(e) => log::debug!("dmabuf_egl: external OES program unavailable: {e}"),
-                }
-            }
-            // Dynamic peak and contrast recovery are optional: without them
-            // HDR is tone-mapped to the static peak.
-            match build_program(gl, self.flavor.gles, false, true) {
-                Ok(p) => self.analysis_program = Some(p),
-                Err(e) => log::debug!("dmabuf_egl: luminance analysis unavailable: {e}"),
-            }
-            if self.external_program.is_some() {
-                match build_program(gl, true, true, true) {
-                    Ok(p) => self.analysis_external = Some(p),
-                    Err(e) => {
-                        log::debug!("dmabuf_egl: external luminance analysis unavailable: {e}")
-                    }
-                }
-            }
-            if self.analysis_program.is_some() || self.analysis_external.is_some() {
-                match self.create_luma_grid() {
-                    Ok(()) => self.create_readback_ring(),
-                    Err(e) => log::debug!("dmabuf_egl: luminance grid unavailable: {e}"),
                 }
             }
             self.gpu_timer = GpuTimer::load(gl, self.flavor);
@@ -3611,14 +3769,9 @@ impl EglDmaBufRenderer {
         }
         let timed = self.gpu_begin();
         spec.analysis = self.analyze(false, &spec, (frame.width, frame.height));
-        let result = self.draw_with(
-            &self.program,
-            &spec,
-            width,
-            height,
-            flip_y,
-            "CPU frame draw",
-        );
+        let result = self.display_program(false, &spec).and_then(|program| {
+            self.draw_with(&program, &spec, width, height, flip_y, "CPU frame draw")
+        });
         self.gpu_end(timed);
         result
     }
@@ -3815,12 +3968,10 @@ impl EglDmaBufRenderer {
         fit: FitMode,
         flip_y: f32,
     ) -> Result<()> {
-        let program = match path {
-            DmaBufImportPath::TwoPlaneTexture2D => self.program,
-            DmaBufImportPath::ExternalOes => self
-                .external_program
-                .ok_or_else(|| render_err("no external OES program"))?,
-        };
+        let external = path == DmaBufImportPath::ExternalOes;
+        if external && self.external_program.is_none() {
+            return Err(render_err("no external OES program"));
+        }
         let geo = dmabuf_geometry_view(
             (layout.width, layout.height),
             (frame.display_width, frame.display_height),
@@ -3846,11 +3997,98 @@ impl EglDmaBufRenderer {
             analysis: None,
         };
         spec.analysis = self.analyze(
-            path == DmaBufImportPath::ExternalOes,
+            external,
             &spec,
             (frame.display_width, frame.display_height),
         );
+        let program = self.display_program(external, &spec)?;
         self.draw_with(&program, &spec, width, height, flip_y, "DMA-BUF draw")
+    }
+
+    /// The program of shader variant `key`, built on first use: `None`
+    /// when the driver refused it (remembered, not retried) or for the
+    /// external OES path without an external program. An error means GL
+    /// errors were pending before the build (the draw in progress failed).
+    fn variant(&mut self, key: ShaderKey) -> Result<Option<Program>> {
+        if key.external && self.external_program.is_none() {
+            return Ok(None);
+        }
+        if !key.analysis && key.features == ShaderFeatures::NONE {
+            return Ok(if key.external {
+                self.external_program
+            } else {
+                Some(self.program)
+            });
+        }
+        if let Some(&(_, program)) = self.variants.iter().find(|(k, _)| *k == key) {
+            return Ok(program);
+        }
+        let gl = self.gl;
+        // build_program's own check must only see its own errors.
+        gl.check("draw before a shader build")?;
+        let started = Instant::now();
+        // External OES programs exist on GLES only (as at init).
+        let program = match build_program(gl, self.flavor.gles || key.external, key) {
+            Ok(program) => {
+                log::debug!(
+                    "dmabuf_egl: built shader variant {key:?} in {:.1} ms",
+                    started.elapsed().as_secs_f32() * 1000.0
+                );
+                Some(program)
+            }
+            Err(e) => {
+                log::warn!("dmabuf_egl: shader variant {key:?} unavailable: {e}");
+                gl.drain_errors();
+                None
+            }
+        };
+        self.variants.push((key, program));
+        Ok(program)
+    }
+
+    /// The display program for `spec`: the variant with just the stages
+    /// the draw reaches, else (the driver refused it) the full shader,
+    /// which draws the same.
+    fn display_program(&mut self, external: bool, spec: &DrawSpec) -> Result<Program> {
+        let contrast = spec.analysis.map_or(0.0, |a| a.contrast_recovery);
+        let features = if self.full_shader_only {
+            ShaderFeatures::ALL
+        } else {
+            ShaderFeatures::for_draw(spec, &self.settings, external, contrast)
+        };
+        if let Some(program) = self.variant(ShaderKey::display(external, features))? {
+            return Ok(program);
+        }
+        self.variant(ShaderKey::display(external, ShaderFeatures::ALL))?
+            .ok_or_else(|| {
+                render_err(if external {
+                    "no external OES program"
+                } else {
+                    "no display program"
+                })
+            })
+    }
+
+    /// Creates the luminance grid and its readback ring once, keeping the
+    /// texture bound to unit 0 (the frame's plane, mid-draw) as it was.
+    fn ensure_luma_grid(&mut self) {
+        if self.luma_tried {
+            return;
+        }
+        self.luma_tried = true;
+        let gl = self.gl;
+        let active = gl.integer(GL_ACTIVE_TEXTURE);
+        unsafe { (gl.active_texture)(GL_TEXTURE0) };
+        let unit0 = gl.integer(GL_TEXTURE_BINDING_2D);
+        match self.create_luma_grid() {
+            Ok(()) => self.create_readback_ring(),
+            Err(e) => log::debug!("dmabuf_egl: luminance grid unavailable: {e}"),
+        }
+        unsafe {
+            (gl.active_texture)(GL_TEXTURE0);
+            (gl.bind_texture)(GL_TEXTURE_2D, unit0 as GLuint);
+            (gl.active_texture)(active as GLenum);
+        }
     }
 
     /// Luminance analysis of an HDR frame whose planes are bound: draws the
@@ -3875,15 +4113,27 @@ impl EglDmaBufRenderer {
             self.reset_dynamic_peak();
             return None;
         }
-        let program = if external {
-            self.analysis_external
-        } else {
-            self.analysis_program
-        };
         let wanted = settings.hdr_tone_map != HdrToneMapMode::Passthrough
             && spec.format != 1
             && (settings.dynamic_peak || settings.contrast_recovery > 0.0);
-        let (Some(program), true, true) = (program, wanted, self.luma.fbo != 0) else {
+        if !wanted {
+            self.dynamic_peak = None;
+            return None;
+        }
+        // Dynamic peak and contrast recovery are optional: without the
+        // analysis program or the grid, HDR is tone-mapped to the static
+        // peak.
+        let program = match self.variant(ShaderKey::analysis(external)) {
+            Ok(program) => program,
+            Err(e) => {
+                log::debug!("dmabuf_egl: luminance analysis skipped: {e}");
+                None
+            }
+        };
+        if program.is_some() {
+            self.ensure_luma_grid();
+        }
+        let (Some(program), true) = (program, self.luma.fbo != 0) else {
             self.dynamic_peak = None;
             return None;
         };
@@ -4567,14 +4817,11 @@ impl Drop for EglDmaBufRenderer {
         };
         let gl = self.gl;
         unsafe {
-            for program in [
-                Some(&self.program),
-                self.external_program.as_ref(),
-                self.analysis_program.as_ref(),
-                self.analysis_external.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
+            let variants = self.variants.iter().filter_map(|(_, p)| p.as_ref());
+            for program in [Some(&self.program), self.external_program.as_ref()]
+                .into_iter()
+                .flatten()
+                .chain(variants)
             {
                 if program.id != 0 {
                     (gl.delete_program)(program.id);
@@ -4620,15 +4867,28 @@ impl Drop for EglDmaBufRenderer {
 }
 
 /// True for software / paravirtualised GL implementations too slow for the
-/// heavy passes (macOS CI runs on these).
+/// heavy passes, matched case-insensitively: SwiftShader (Android
+/// emulators, also behind ANGLE), softpipe, Mesa's "Software Rasterizer",
+/// Microsoft Basic Render Driver (behind ANGLE) and Apple's Software
+/// Renderer / Paravirtual device (macOS CI). llvmpipe is left out: its
+/// threaded JIT runs the full shader at video rates on desktop CPUs, and
+/// the headless renderer tests exercise every pass on it.
 fn is_software_gl(gl_renderer: &str) -> bool {
-    ["Apple Software Renderer", "Apple Paravirtual"]
-        .iter()
-        .any(|name| gl_renderer.contains(name))
+    let renderer = gl_renderer.to_ascii_lowercase();
+    [
+        "swiftshader",
+        "softpipe",
+        "software",
+        "basic render driver",
+        "apple paravirtual",
+    ]
+    .iter()
+    .any(|name| renderer.contains(name))
 }
 
 /// `settings` without the heavy shader passes: bilinear scaling, no
-/// debanding or sharpening, no dynamic peak analysis or contrast recovery.
+/// debanding or sharpening, no dynamic peak analysis or contrast recovery,
+/// and the desaturating gamut clip instead of the Oklab search.
 fn reduced_settings(settings: VideoRenderSettings) -> VideoRenderSettings {
     VideoRenderSettings {
         high_quality_scaling: false,
@@ -4636,6 +4896,7 @@ fn reduced_settings(settings: VideoRenderSettings) -> VideoRenderSettings {
         sharpness: 0.0,
         dynamic_peak: false,
         contrast_recovery: 0.0,
+        perceptual_gamut: false,
         ..settings
     }
 }
@@ -4644,23 +4905,208 @@ fn reduced_settings(settings: VideoRenderSettings) -> VideoRenderSettings {
 mod portable_tests {
     use super::*;
 
+    fn spec(format: GLint, color_space: ColorSpace, transfer: TransferFunction) -> DrawSpec {
+        DrawSpec {
+            geo: dmabuf_geometry((64, 64), (64, 64), (64, 64), FitMode::Fit),
+            format,
+            color_space,
+            transfer: effective_transfer(color_space, transfer),
+            color_range: ColorRange::Limited,
+            hdr_metadata: HdrMetadata::default(),
+            analysis: None,
+        }
+    }
+
+    #[test]
+    fn shader_variants_take_only_the_stages_a_frame_reaches() {
+        use ShaderFeatures as F;
+        let sdr = spec(0, ColorSpace::Bt709, TransferFunction::Sdr);
+        let defaults = VideoRenderSettings::default();
+        // The library default on plain SDR: the light program.
+        assert_eq!(F::for_draw(&sdr, &defaults, false, 0.0), F::NONE);
+        // The app's defaults (bicubic, Oklab, dynamic peak, contrast
+        // recovery) on SDR BT.709: only bicubic scaling is reachable.
+        let app = VideoRenderSettings {
+            high_quality_scaling: true,
+            perceptual_gamut: true,
+            dynamic_peak: true,
+            contrast_recovery: 0.3,
+            hdr_tone_map: HdrToneMapMode::Spline,
+            ..defaults
+        };
+        assert_eq!(F::for_draw(&sdr, &app, false, 0.0), F::HQ);
+        assert_eq!(F::for_draw(&sdr, &app, true, 0.0), F::NONE, "OES never scales bicubically");
+        // Oklab only where map_gamut runs: SDR BT.2020 and HDR.
+        let sdr2020 = spec(0, ColorSpace::Bt2020, TransferFunction::Sdr);
+        assert_eq!(F::for_draw(&sdr2020, &app, false, 0.0), F(F::HQ.0 | F::OKLAB.0));
+        let pq = spec(2, ColorSpace::Bt2020, TransferFunction::Pq);
+        assert_eq!(
+            F::for_draw(&pq, &app, false, 0.3),
+            F(F::HDR.0 | F::HQ.0 | F::OKLAB.0 | F::CONTRAST.0)
+        );
+        // Contrast recovery follows the analysis, not the setting.
+        assert_eq!(
+            F::for_draw(&pq, &app, false, 0.0),
+            F(F::HDR.0 | F::HQ.0 | F::OKLAB.0)
+        );
+        let hlg = spec(2, ColorSpace::Bt2020, TransferFunction::Hlg);
+        assert_eq!(F::for_draw(&hlg, &defaults, false, 0.0), F(F::HDR.0 | F::OKLAB.0));
+        // Dolby Vision IPT is HDR whatever its transfer says.
+        let dv = spec(2, ColorSpace::DolbyVisionIpt, TransferFunction::Sdr);
+        assert!(F::for_draw(&dv, &defaults, false, 0.0).has(F::HDR));
+        // Sharpening or debanding bring the enhance stage.
+        let sharp = VideoRenderSettings {
+            sharpness: 0.5,
+            ..defaults
+        };
+        assert_eq!(F::for_draw(&sdr, &sharp, false, 0.0), F::ENHANCE);
+        let deband = VideoRenderSettings {
+            deband: 0.2,
+            ..defaults
+        };
+        assert_eq!(F::for_draw(&sdr, &deband, true, 0.0), F::ENHANCE);
+        // RGBA leaves before the colour pipeline: scaling and enhance only.
+        let rgba = spec(1, ColorSpace::Bt2020, TransferFunction::Pq);
+        let all = VideoRenderSettings {
+            sharpness: 0.5,
+            ..app
+        };
+        assert_eq!(F::for_draw(&rgba, &all, false, 0.3), F(F::HQ.0 | F::ENHANCE.0));
+        // The software profile keeps every SDR frame on the light program.
+        assert_eq!(F::for_draw(&sdr, &reduced_settings(all), false, 0.0), F::NONE);
+        assert_eq!(
+            F::for_draw(&pq, &reduced_settings(all), false, 0.0),
+            F::HDR,
+            "software HDR: tone curve and clip only"
+        );
+    }
+
+    #[test]
+    fn shader_variant_sources_define_the_missing_stages() {
+        use ShaderFeatures as F;
+        let light = ShaderKey::display(false, F::NONE).fragment_source(true);
+        for (_, name) in F::DEFINES {
+            assert!(light.contains(&format!("#define {name} 1\n")), "{name}");
+        }
+        assert!(light.starts_with("#version 300 es\n"));
+        let full = ShaderKey::display(true, F::ALL).fragment_source(true);
+        assert!(!full.contains("#define VEYLO_NO_"));
+        assert!(full.contains("#define VEYLO_EXTERNAL 1\n"));
+        let analysis = ShaderKey::analysis(false).fragment_source(false);
+        assert!(analysis.contains("#define VEYLO_ANALYSIS 1\n"));
+        assert!(!analysis.contains("VEYLO_NO_HDR 1"));
+        assert!(analysis.contains("#define VEYLO_NO_HQ 1\n"));
+        // Every conditional block of the shader is closed.
+        let opened = FRAGMENT_BODY
+            .lines()
+            .filter(|l| l.starts_with("#if"))
+            .count();
+        let closed = FRAGMENT_BODY
+            .lines()
+            .filter(|l| l.starts_with("#endif"))
+            .count();
+        assert_eq!(opened, closed);
+        // The light SDR program is a fraction of the uber-shader: none of
+        // the HDR, Oklab, bicubic or sharpening code survives the
+        // preprocessor (checked on a crude expansion of the #if blocks).
+        let kept = expand(&light);
+        for gone in [
+            "pq_eotf",
+            "tone_map(",
+            "gamut_map_oklab",
+            "catmull_rom9",
+            "luma_delta",
+            "dv_ipt_to_lms_pq",
+            "u_luma_low,",
+        ] {
+            assert!(!kept.contains(gone), "{gone} left in the light program");
+        }
+        let full_kept = expand(&ShaderKey::display(false, F::ALL).fragment_source(true));
+        assert!(full_kept.contains("gamut_map_oklab(rgb)") && full_kept.contains("catmull_rom9("));
+        eprintln!(
+            "fragment shader lines: light {}, full {}",
+            kept.lines().count(),
+            full_kept.lines().count()
+        );
+        assert!(kept.lines().count() * 2 < full_kept.lines().count());
+    }
+
+    /// The lines a GLSL preprocessor keeps from `src`, for its `#define X 1`
+    /// / `#ifdef` / `#ifndef` / `#if !defined(A) && !defined(B)` / `#else`
+    /// / `#endif` subset.
+    fn expand(src: &str) -> String {
+        let mut defined = std::collections::HashSet::new();
+        let mut stack: Vec<(bool, bool)> = Vec::new(); // (parent live, this branch live)
+        let mut out = String::new();
+        let live = |stack: &[(bool, bool)]| stack.iter().all(|&(p, b)| p && b);
+        for line in src.lines() {
+            let t = line.trim_start();
+            if let Some(rest) = t.strip_prefix("#ifdef ") {
+                let parent = live(&stack);
+                stack.push((parent, defined.contains(rest.trim())));
+            } else if let Some(rest) = t.strip_prefix("#ifndef ") {
+                let parent = live(&stack);
+                stack.push((parent, !defined.contains(rest.trim())));
+            } else if let Some(rest) = t.strip_prefix("#if ") {
+                let parent = live(&stack);
+                let all_undefined = rest.split("&&").all(|term| {
+                    let name = term.trim().trim_start_matches("!defined(").trim_end_matches(')');
+                    !defined.contains(name)
+                });
+                stack.push((parent, all_undefined));
+            } else if t.starts_with("#else") {
+                let top = stack.last_mut().expect("#else without #if");
+                top.1 = !top.1;
+            } else if t.starts_with("#endif") {
+                stack.pop().expect("#endif without #if");
+            } else if live(&stack) {
+                if let Some(rest) = t.strip_prefix("#define ") {
+                    defined.insert(rest.split_whitespace().next().unwrap_or("").to_string());
+                } else {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        }
+        assert!(stack.is_empty(), "unbalanced #if");
+        out
+    }
+
     #[test]
     fn software_gl_turns_heavy_passes_off() {
-        assert!(is_software_gl("Apple Software Renderer"));
-        assert!(is_software_gl("Apple Paravirtual device"));
-        assert!(!is_software_gl("AMD Radeon Graphics (radeonsi, gfx1103)"));
-        assert!(!is_software_gl("llvmpipe (LLVM 19.1.7, 256 bits)"));
+        for software in [
+            "Apple Software Renderer",
+            "Apple Paravirtual device",
+            "Android Emulator OpenGL ES Translator (Google SwiftShader)",
+            "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), \
+             SwiftShader driver-5.0.0)",
+            "softpipe",
+            "Software Rasterizer",
+            "ANGLE (Microsoft, Microsoft Basic Render Driver Direct3D11 vs_5_0 ps_5_0)",
+        ] {
+            assert!(is_software_gl(software), "{software}");
+        }
+        for hardware in [
+            "AMD Radeon Graphics (radeonsi, gfx1103)",
+            "llvmpipe (LLVM 19.1.7, 256 bits)",
+            "Mali-G78",
+            "Adreno (TM) 650",
+            "ANGLE (Apple, ANGLE Metal Renderer: Apple M2, Unspecified Version)",
+        ] {
+            assert!(!is_software_gl(hardware), "{hardware}");
+        }
         let heavy = VideoRenderSettings {
             high_quality_scaling: true,
             deband: 0.5,
             sharpness: 0.5,
             dynamic_peak: true,
             contrast_recovery: 0.3,
+            perceptual_gamut: true,
             brightness: 0.1,
             ..VideoRenderSettings::default()
         };
         let light = reduced_settings(heavy);
-        assert!(!light.high_quality_scaling && !light.dynamic_peak);
+        assert!(!light.high_quality_scaling && !light.dynamic_peak && !light.perceptual_gamut);
         assert_eq!(
             (light.deband, light.sharpness, light.contrast_recovery),
             (0.0, 0.0, 0.0)
@@ -6217,6 +6663,189 @@ mod tests {
     }
 
     #[test]
+    fn every_shader_variant_compiles_and_links() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let _current = renderer.bind_owned().expect("current");
+        let externals: &[bool] = if renderer.external_program.is_some() {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &external in externals {
+            for bits in 0..=ShaderFeatures::ALL.0 {
+                let key = ShaderKey::display(external, ShaderFeatures(bits));
+                let built = renderer.variant(key).expect("no pending GL error");
+                assert!(built.is_some(), "{key:?} did not build");
+            }
+            let analysis = renderer.variant(ShaderKey::analysis(external));
+            assert!(matches!(analysis, Ok(Some(_))), "analysis {external}");
+        }
+        assert!(renderer.gl.check("variant builds").is_ok());
+    }
+
+    #[test]
+    fn plain_sdr_builds_no_extra_shader() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let display = (160, 90);
+        let frame = cpu_nv12(display, (display.0, display.0), quadrants(display));
+        renderer
+            .render_cpu_to_fbo(&frame, 240, 136, FitMode::Fit)
+            .expect("render");
+        assert!(renderer.variants.is_empty(), "{:?}", renderer.variants);
+        assert_eq!(renderer.luma.fbo, 0, "no luminance grid for SDR");
+        // The app's defaults on SDR add bicubic scaling only.
+        renderer.set_settings(VideoRenderSettings {
+            high_quality_scaling: true,
+            perceptual_gamut: true,
+            dynamic_peak: true,
+            contrast_recovery: 0.3,
+            ..VideoRenderSettings::default()
+        });
+        for _ in 0..3 {
+            renderer
+                .render_cpu_to_fbo(&frame, 240, 136, FitMode::Fit)
+                .expect("render");
+        }
+        let keys: Vec<ShaderKey> = renderer.variants.iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, [ShaderKey::display(false, ShaderFeatures::HQ)]);
+        // HDR brings the HDR variant and the analysis program, once.
+        for _ in 0..2 {
+            renderer
+                .render_cpu_to_fbo(&split_scene((96, 54), 1000.0), 96, 54, FitMode::Fit)
+                .expect("HDR render");
+        }
+        let keys: Vec<ShaderKey> = renderer.variants.iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys.len(), 3, "{keys:?}");
+        assert!(keys.contains(&ShaderKey::analysis(false)));
+        assert!(keys.iter().any(|k| !k.analysis && k.features.has(ShaderFeatures::HDR)));
+    }
+
+    /// Every variant draws exactly what the full uber-shader draws.
+    #[test]
+    fn shader_variants_match_the_full_shader() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let display = (160, 90);
+        let nv12 = cpu_nv12(display, (display.0, display.0), quadrants(display));
+        let mut full_range = nv12.clone();
+        full_range.color_range = crate::ColorRange::Full;
+        let mut sdr2020 = cpu_p010(display, (display.0 * 2, display.0 * 2), |x, _| {
+            [64 + (x * 5).min(876) as u16, 300 + x as u16, 700 - x as u16]
+        });
+        sdr2020.color_space = ColorSpace::Bt2020;
+        sdr2020.transfer = TransferFunction::Sdr;
+        let hdr = split_scene(display, 4000.0);
+        let mut hlg = hdr.clone();
+        hlg.transfer = TransferFunction::Hlg;
+        let saturated = cpu_p010(display, (display.0 * 2, display.0 * 2), |x, y| {
+            pq_codes([1000.0, 5.0 + f64::from(y), 40.0 + f64::from(x)])
+        });
+        let dv = dv_ipt_frame(display, |x, _| [0.2 + f64::from(x) / 400.0, 0.05, -0.04]);
+        let mut rgba_plane = Vec::new();
+        for y in 0..display.1 {
+            for x in 0..display.0 {
+                rgba_plane.extend_from_slice(&[(x * 3) as u8, (y * 2) as u8, 200, 255]);
+            }
+        }
+        let rgba = VideoFrame {
+            format: PixelFormat::Rgba8,
+            y_plane: rgba_plane,
+            y_stride: display.0 * 4,
+            uv_plane: Vec::new(),
+            uv_stride: 0,
+            ..nv12.clone()
+        };
+        let frames = [
+            ("NV12", nv12),
+            ("NV12 full range", full_range),
+            ("SDR BT.2020", sdr2020),
+            ("PQ", hdr),
+            ("HLG", hlg),
+            ("PQ saturated", saturated),
+            ("DV IPT", dv),
+            ("RGBA", rgba),
+        ];
+        let base = VideoRenderSettings::default();
+        let settings = [
+            ("defaults", base),
+            ("static", static_hdr()),
+            ("bicubic", hq()),
+            (
+                "app",
+                VideoRenderSettings {
+                    high_quality_scaling: true,
+                    perceptual_gamut: true,
+                    dynamic_peak: true,
+                    contrast_recovery: 0.3,
+                    hdr_tone_map: HdrToneMapMode::Spline,
+                    ..base
+                },
+            ),
+            (
+                "enhance",
+                VideoRenderSettings {
+                    sharpness: 0.6,
+                    deband: 0.4,
+                    brightness: 0.05,
+                    perceptual_gamut: false,
+                    hdr_tone_map: HdrToneMapMode::Hable,
+                    ..base
+                },
+            ),
+            (
+                "reinhard p3",
+                VideoRenderSettings {
+                    hdr_tone_map: HdrToneMapMode::Reinhard,
+                    output_gamut: OutputGamut::DisplayP3,
+                    contrast_recovery: 0.6,
+                    ..base
+                },
+            ),
+            ("software", reduced_settings(hq())),
+        ];
+        // Upscaled, so bicubic scaling takes effect.
+        let (w, h) = (300, 170);
+        let mut checked = 0;
+        let mut worst_seen = 0;
+        for (frame_name, frame) in &frames {
+            for (settings_name, s) in &settings {
+                let mut draw = |full: bool| {
+                    renderer.full_shader_only = full;
+                    renderer.set_settings(*s);
+                    renderer.reset_dynamic_peak();
+                    renderer
+                        .render_cpu_to_fbo(frame, w, h, FitMode::Fit)
+                        .expect("render")
+                };
+                let variant = draw(false);
+                let full = draw(true);
+                let worst = variant
+                    .iter()
+                    .zip(&full)
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    worst <= 1,
+                    "{frame_name} / {settings_name}: variant differs from the full shader by {worst}"
+                );
+                worst_seen = worst_seen.max(worst);
+                checked += 1;
+            }
+        }
+        renderer.full_shader_only = false;
+        eprintln!(
+            "{checked} draws matched (worst difference {worst_seen}); {} variants built",
+            renderer.variants.len()
+        );
+    }
+
+    #[test]
     fn cpu_full_range_decodes_every_code() {
         let Some(mut renderer) = headless() else {
             return;
@@ -7230,6 +7859,13 @@ mod tests {
         let Some(mut renderer) = headless() else {
             return;
         };
+        // The grid comes with the first analysis program.
+        {
+            let _current = renderer.bind_owned().expect("current");
+            if matches!(renderer.variant(ShaderKey::analysis(false)), Ok(Some(_))) {
+                renderer.ensure_luma_grid();
+            }
+        }
         if renderer.luma.fbo == 0 || renderer.readback.slots.is_empty() {
             return skip("no luminance grid or readback buffers");
         }
