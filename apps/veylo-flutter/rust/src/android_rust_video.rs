@@ -320,8 +320,10 @@ impl GlOutput {
                 out.destroy();
                 return Err(format!("eglMakeCurrent failed (0x{error:x})"));
             }
-            // Swaps wait for the display (no tearing, no busy loop).
-            (egl.swap_interval)(display, 1);
+            // Swaps never wait for the consumer: the engine paces pictures and render_loop sleeps
+            // on CV (no busy loop). With interval 1 a SurfaceView whose BLAST queue holds buffers
+            // (an API 34 resize sync) parks this thread in dequeueBuffer after one picture.
+            (egl.swap_interval)(display, 0);
             Ok(out)
         }
     }
@@ -370,7 +372,7 @@ impl GlOutput {
             } else if (egl.make_current)(self.display, surface, surface, self.context) == 0 {
                 log(&format!("eglMakeCurrent failed (0x{:x})", (egl.get_error)()));
             } else {
-                (egl.swap_interval)(self.display, 1);
+                (egl.swap_interval)(self.display, 0);
             }
         }
         self.publish();
@@ -543,6 +545,7 @@ fn gl_thread(window: NativeWindow, hdr_output: bool, ready: SyncSender<bool>) {
         return;
     }
     gl.publish();
+    log(&format!("EGL window surface {}-bit", if gl.ten_bit { 10 } else { 8 }));
     static GL_WAKE_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
     let wake_token = GL_WAKE_SEQ.fetch_add(1, Ordering::Relaxed).max(1);
     android_set_wakeup(Some(gl_wake), wake_token);
@@ -563,6 +566,7 @@ const SWAP_ERROR_LOG_EVERY: u64 = 300;
 fn render_loop(gl: &mut GlOutput) {
     let mut commit_seq = 0u64;
     let mut swap_errors = 0u64;
+    let mut slow_presents = 0u64;
     loop {
         let mut c = lock(&CTL);
         while !c.stop && !c.dirty && c.color_seq == c.color_done {
@@ -598,6 +602,16 @@ fn render_loop(gl: &mut GlOutput) {
             rc = -1;
         }
         let swap_end = veylo_player::time::host_clock_ns();
+        if swap_end.saturating_sub(start) >= 250_000_000 {
+            slow_presents += 1;
+            if slow_presents == 1 || slow_presents.is_multiple_of(100) {
+                log(&format!(
+                    "slow present: render {} ms, swap {} ms (rc {rc}, {width}x{height}; {slow_presents} so far)",
+                    end.saturating_sub(start) / 1_000_000,
+                    swap_end.saturating_sub(end) / 1_000_000,
+                ));
+            }
+        }
         if rc == -2 {
             continue;
         }

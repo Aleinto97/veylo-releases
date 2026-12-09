@@ -487,6 +487,14 @@ internal class VeyloVideo(
                     return@post
                 }
                 completeAttach(ok)
+                // A resize during the attach (immersive mode hiding the nav bar) went to
+                // attachSurface and was dropped: hand Rust the current size.
+                val frame = holder.surfaceFrame
+                if (ok && frame.width() > 0 && frame.height() > 0 &&
+                    (frame.width() != width || frame.height() != height)
+                ) {
+                    onMpv { if (rustNative) rustCall(Unit) { nativeRustResize(frame.width(), frame.height()) } }
+                }
                 changed()
             }
         }

@@ -911,6 +911,12 @@ Future<Map<String, Object?>> _rustSeekAndPause(
     );
     await _settle(t, const Duration(seconds: 1));
     await rust.pause();
+    await _until(
+      t,
+      () => rust.state.value.paused,
+      const Duration(seconds: 4),
+      'rust pause state',
+    );
     await _settle(t, const Duration(milliseconds: 300));
     await rust.refresh();
     final pausedAt = rust.state.value.position;
