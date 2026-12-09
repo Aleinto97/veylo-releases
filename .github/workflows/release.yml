@@ -160,6 +160,16 @@ jobs:
                   maven { url = gcsMirror }
               }
           }
+          gradle.allprojects {
+              buildscript.repositories.all { repo ->
+                  if (repo instanceof org.gradle.api.artifacts.repositories.MavenArtifactRepository) {
+                      def u = repo.url?.toString() ?: ""
+                      if (u.startsWith("https://repo.maven.apache.org/maven2") || u.startsWith("https://repo1.maven.org/maven2")) {
+                          repo.url = gcsMirror
+                      }
+                  }
+              }
+          }
           EOF
       - name: Tools
         run: |

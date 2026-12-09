@@ -1407,35 +1407,49 @@ class _TitleScreenState extends State<TitleScreen> {
                                                 null,
                                               ),
                                             ),
-                                          ] else if (regularEps.isNotEmpty) ...[
-                                            VeyloPill(
-                                              label: allSeriesWatched
-                                                  ? 'Series watched'
-                                                  : 'Mark series watched',
-                                              icon: allSeriesWatched
-                                                  ? 'Check'
-                                                  : 'EyeOff',
-                                              active: allSeriesWatched,
-                                              onTap: () async {
-                                                final next = !allSeriesWatched;
-                                                final ids = regularEps
-                                                    .map((e) => e.id)
-                                                    .toList();
-                                                setState(() {
-                                                  if (next) {
-                                                    _watchedEps.addAll(ids);
-                                                  } else {
-                                                    _watchedEps.removeAll(ids);
+                                          ] else ...[
+                                            // Keep mounted from frame 1 (disabled until episodes land) so
+                                            // the pill appearing after hero reveal never widens title.actions.
+                                            ConstrainedBox(
+                                              constraints: const BoxConstraints(
+                                                minWidth: 224,
+                                              ),
+                                              child: VeyloPill(
+                                                label: allSeriesWatched
+                                                    ? 'Series watched'
+                                                    : 'Mark series watched',
+                                                icon: allSeriesWatched
+                                                    ? 'Check'
+                                                    : 'EyeOff',
+                                                active: allSeriesWatched,
+                                                disabled: regularEps.isEmpty,
+                                                onTap: () async {
+                                                  if (regularEps.isEmpty) {
+                                                    return;
                                                   }
-                                                });
-                                                await app.bridge
-                                                    .setEpisodesWatched(
-                                                      _media,
-                                                      ids,
-                                                      next,
-                                                    );
-                                                app.bumpPicksDirty();
-                                              },
+                                                  final next =
+                                                      !allSeriesWatched;
+                                                  final ids = regularEps
+                                                      .map((e) => e.id)
+                                                      .toList();
+                                                  setState(() {
+                                                    if (next) {
+                                                      _watchedEps.addAll(ids);
+                                                    } else {
+                                                      _watchedEps.removeAll(
+                                                        ids,
+                                                      );
+                                                    }
+                                                  });
+                                                  await app.bridge
+                                                      .setEpisodesWatched(
+                                                        _media,
+                                                        ids,
+                                                        next,
+                                                      );
+                                                  app.bumpPicksDirty();
+                                                },
+                                              ),
                                             ),
                                           ],
                                           if (_revealed
