@@ -167,61 +167,99 @@ void report_surface(State* s) {
   s->hooks.report_surface(&info);
 }
 
-bool gl_es() { return !epoxy_is_desktop_gl(); }
-bool gl3() { return epoxy_gl_version() >= 30; }
+// Flutter's raster context: GLES or desktop GL, and its version. epoxy answers both by reading
+// and parsing GL_VERSION on every call, so they are asked once (populate always runs on the
+// raster thread, with Flutter's context current; its API and version never change).
+struct GlInfo {
+  bool es = false;
+  int version = 0;
+};
 
-// The GL state populate touches, put back exactly as Skia/Impeller left it.
+const GlInfo& gl_info() {
+  thread_local bool known = false;
+  thread_local GlInfo info;
+  if (!known) {
+    info.es = !epoxy_is_desktop_gl();
+    info.version = epoxy_gl_version();
+    known = true;
+  }
+  return info;
+}
+
+bool gl_es() { return gl_info().es; }
+bool gl3() { return gl_info().version >= 30; }
+
+// The GL state populate itself changes, put back exactly as Skia/Impeller left it. render_gl
+// runs on this shared context and puts back everything it changes itself (rust_player.rs keeps
+// the renderer non-exclusive on the texture path), so a populate that only draws captures just
+// what it sets around render_gl: the framebuffer bindings, viewport, scissor test and colour
+// mask. The texture, unpack-buffer and clear-colour state (three more glGet* per frame, each a
+// pipeline sync on threaded drivers) is captured by capture_more, before a populate that
+// allocates the output texture, initialises the renderer or clears.
 struct SavedGl {
   GLint draw_fb = 0;
   GLint read_fb = 0;
   GLint viewport[4] = {0, 0, 0, 0};
+  GLboolean scissor = GL_FALSE;
+  GLboolean color_mask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
+  bool has3 = false;
+  // capture_more's part.
+  bool more = false;
   GLint active_texture = GL_TEXTURE0;
   GLint texture_2d = 0;
   GLint unpack_buffer = 0;
-  GLboolean scissor = GL_FALSE;
   GLfloat clear_color[4] = {0, 0, 0, 0};
-  GLboolean color_mask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
-  bool has3 = false;
 
   void capture() {
     has3 = gl3();
     if (has3) {
       glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fb);
       glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fb);
-      glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_buffer);
     } else {
       glGetIntegerv(GL_FRAMEBUFFER_BINDING, &draw_fb);
       read_fb = draw_fb;
     }
     glGetIntegerv(GL_VIEWPORT, viewport);
+    scissor = glIsEnabled(GL_SCISSOR_TEST);
+    glGetBooleanv(GL_COLOR_WRITEMASK, color_mask);
+  }
+
+  // Before populate binds a texture, specifies texture storage or clears (after capture). Leaves
+  // texture unit 0 active and no unpack buffer bound (glTexImage2D(nullptr) must not read from
+  // one).
+  void capture_more() {
+    if (more) return;
+    more = true;
+    if (has3) glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_buffer);
     glGetIntegerv(GL_ACTIVE_TEXTURE, &active_texture);
     glActiveTexture(GL_TEXTURE0);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture_2d);
-    scissor = glIsEnabled(GL_SCISSOR_TEST);
     glGetFloatv(GL_COLOR_CLEAR_VALUE, clear_color);
-    glGetBooleanv(GL_COLOR_WRITEMASK, color_mask);
+    if (has3) glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
   }
 
   void restore() const {
     if (has3) {
       glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(draw_fb));
       glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(read_fb));
-      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(unpack_buffer));
     } else {
       glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(draw_fb));
     }
     glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texture_2d));
-    glActiveTexture(static_cast<GLenum>(active_texture));
     if (scissor) glEnable(GL_SCISSOR_TEST);
     else glDisable(GL_SCISSOR_TEST);
-    glClearColor(clear_color[0], clear_color[1], clear_color[2], clear_color[3]);
     glColorMask(color_mask[0], color_mask[1], color_mask[2], color_mask[3]);
+    if (more) {
+      if (has3) glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(unpack_buffer));
+      glActiveTexture(GL_TEXTURE0);
+      glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texture_2d));
+      glActiveTexture(static_cast<GLenum>(active_texture));
+      glClearColor(clear_color[0], clear_color[1], clear_color[2], clear_color[3]);
+    }
   }
 };
 
-// Inside a SavedGl capture: may change the texture, framebuffer and unpack bindings.
+// After SavedGl::capture_more: may change the texture, framebuffer and unpack bindings.
 bool alloc_target(GlTarget* target, int w, int h, std::string* error) {
   if (!target->tex) glGenTextures(1, &target->tex);
   if (!target->fbo) glGenFramebuffers(1, &target->fbo);
@@ -259,9 +297,14 @@ void bury_target(GlTarget* target) {
 
 void set_error(State* s, std::string error);
 
-// Inside a SavedGl capture. The output target at w x h, cleared black when (re)made.
+// The output target already exists at w x h (ensure_targets has nothing to do).
+bool targets_ready(const State* s, int w, int h) {
+  return s->tex_w == w && s->tex_h == h && s->output.tex;
+}
+
+// After SavedGl::capture_more. The output target at w x h, cleared black when (re)made.
 bool ensure_targets(State* s, int w, int h) {
-  if (s->tex_w == w && s->tex_h == h && s->output.tex) return true;
+  if (targets_ready(s, w, h)) return true;
   if (s->tex_w != w || s->tex_h != h) {
     // The output texture is what Flutter composited last, possibly still in a frame in
     // flight: bury it.
@@ -335,8 +378,12 @@ static gboolean veylo_rust_gl_texture_populate(FlTextureGL* texture,
   saved.capture();
   glDisable(GL_SCISSOR_TEST);
   glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-  // glTexImage2D(nullptr) must not read from a bound unpack buffer.
-  if (saved.has3) glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+  // (Re)allocating the output texture, initialising the renderer (init_gl may leave its own
+  // bindings behind) and the last clear touch texture, unpack and clear-colour state too; a
+  // populate that only draws does not.
+  if ((!s->gl_released && !targets_ready(s, w, h)) || !s->init_tried || closing) {
+    saved.capture_more();
+  }
   bool ok = !s->gl_released && ensure_targets(s, w, h);
 
   if (ok && !closing) {

@@ -62,11 +62,15 @@ const DBA_NONE: u8 = 2;
 
 /// Fixed-point mantissa unit: 1.0 == 2^23 (as A/52 integer decoders use).
 const MANT_ONE: f32 = 8_388_608.0;
-/// Overall output gain applied after the IMDCT. Coefficients are in units of
-/// 2^-23 full scale; the half-length IMDCT below has no normalisation, and
-/// A/52's synthesis (`pcm = 2 * (x + delay)` with its -2 * IFFT kernel)
-/// works out to 2 / 2^23 = 1 / 4194304.
-const OUTPUT_GAIN: f32 = 1.0 / 4_194_304.0;
+/// Overall output gain of the synthesis, as a power of two: coefficients are
+/// in units of 2^-23 full scale; the half-length IMDCT below has no
+/// normalisation, and A/52's synthesis (`pcm = 2 * (x + delay)` with its
+/// -2 * IFFT kernel) works out to 2 / 2^23 = 2^-22. Being an exact power of
+/// two it is folded into every coefficient's scale ([`exp_scale`]) instead
+/// of being applied to the output samples: scaling by 2^k commutes with
+/// every float operation after it (the IMDCT, the window, the downmix), so
+/// the PCM is bit-identical and a whole pass over the output disappears.
+const OUTPUT_GAIN_LOG2: u32 = 22;
 
 type Res<T> = std::result::Result<T, DecodeError>;
 
@@ -484,6 +488,29 @@ struct ToolStats {
     dither: usize,
 }
 
+/// Everything besides the exponents that the bit allocation of one channel
+/// depends on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BitAllocKey {
+    start: usize,
+    end: usize,
+    snr_offset: i32,
+    fast_gain: i32,
+    uses_aht: bool,
+    sdecay: i32,
+    fdecay: i32,
+    sgain: i32,
+    dbknee: i32,
+    floor: i32,
+    cpl_fleak: i32,
+    cpl_sleak: i32,
+    dba_mode: u8,
+    dba_nsegs: usize,
+    dba_offsets: [u8; 8],
+    dba_lengths: [u8; 8],
+    dba_values: [u8; 8],
+}
+
 struct Core {
     #[cfg(test)]
     stats: ToolStats,
@@ -569,6 +596,11 @@ struct Core {
     band_psd: [[i32; N_BANDS]; MAX_CH],
     mask: [[i32; N_BANDS]; MAX_CH],
     bap: [[u8; 256]; MAX_CH],
+    /// What `psd` / `mask` / `bap` of each channel were last computed from
+    /// in this syncframe (`None`: stale). Same inputs, same result, so a
+    /// block whose exponents are reused and whose parameters did not change
+    /// skips the recomputation.
+    ba_key: [Option<BitAllocKey>; MAX_CH],
 
     /// AHT mantissas for all six blocks, decoded in block 0.
     pre_mantissa: [[[i32; 6]; 256]; MAX_CH],
@@ -661,6 +693,7 @@ impl Core {
             dba_values: [[0; 8]; MAX_CH],
             psd: [[0; 256]; MAX_CH],
             band_psd: [[0; N_BANDS]; MAX_CH],
+            ba_key: [None; MAX_CH],
             mask: [[0; N_BANDS]; MAX_CH],
             bap: [[0; 256]; MAX_CH],
             pre_mantissa: [[[0; 6]; 256]; MAX_CH],
@@ -687,6 +720,8 @@ impl Core {
     fn parse_header(&mut self, br: &mut Bits, h: &FrameHeader) -> Res<()> {
         br.skip(16); // syncword
         self.eac3 = h.eac3;
+        // The first block of a frame always computes its bit allocation.
+        self.ba_key = [None; MAX_CH];
         self.strmtyp = h.strmtyp;
         self.num_blocks = h.num_blocks;
         self.acmod = h.acmod;
@@ -1862,6 +1897,7 @@ impl Core {
                 &mut self.dexps[ch],
                 start,
             )?;
+            self.ba_key[ch] = None;
             if ch != CPL && ch != self.lfe_ch {
                 br.skip(2); // gainrng
             }
@@ -1943,11 +1979,36 @@ impl Core {
         } else if blk == 0 {
             self.dba_mode = [DBA_NONE; MAX_CH];
         }
-        // Bit allocation (always recomputed: cheap, and equal to reusing it).
+        // Bit allocation: recomputed only when an input changed since the
+        // last time (new exponents, bandwidth, offsets, gains, delta
+        // allocation, ...); otherwise the earlier result is the same.
         for ch in ch0..=self.channels {
+            let key = BitAllocKey {
+                start: self.start_freq[ch],
+                end: self.end_freq[ch],
+                snr_offset: self.snr_offset[ch],
+                fast_gain: self.fast_gain[ch],
+                uses_aht: self.channel_uses_aht[ch],
+                sdecay: self.sdecay,
+                fdecay: self.fdecay,
+                sgain: self.sgain,
+                dbknee: self.dbknee,
+                floor: self.floor,
+                cpl_fleak: self.cpl_fleak,
+                cpl_sleak: self.cpl_sleak,
+                dba_mode: self.dba_mode[ch],
+                dba_nsegs: self.dba_nsegs[ch],
+                dba_offsets: self.dba_offsets[ch],
+                dba_lengths: self.dba_lengths[ch],
+                dba_values: self.dba_values[ch],
+            };
+            if self.ba_key[ch] == Some(key) {
+                continue;
+            }
             self.calc_psd(ch);
             self.calc_mask(ch)?;
             self.calc_bap(ch);
+            self.ba_key[ch] = Some(key);
         }
         // Skip field.
         if self.skip_syntax && br.get1() {
@@ -2002,10 +2063,11 @@ impl Core {
     }
 }
 
-/// 2^-exp in the 2^23 fixed-point mantissa unit.
+/// 2^-exp in the 2^23 fixed-point mantissa unit, times the synthesis gain
+/// ([`OUTPUT_GAIN_LOG2`]).
 #[inline]
 fn exp_scale(exp: u8) -> f32 {
-    f32::from_bits((127 - u32::from(exp.min(24))) << 23)
+    f32::from_bits((127 - OUTPUT_GAIN_LOG2 - u32::from(exp.min(24))) << 23)
 }
 
 /// dynrng code -> linear gain (A/52 7.7.1.2).
@@ -2109,6 +2171,9 @@ pub struct Ac3Decoder {
     short_in: [f32; 128],
     warnings: u64,
     last_layout: Option<(u8, bool, u32)>,
+    /// Output channel map of the layout last seen (`map_for`).
+    map: (usize, Vec<(usize, usize, f32)>),
+    map_for: Option<(u8, bool)>,
 }
 
 impl Default for Ac3Decoder {
@@ -2140,6 +2205,8 @@ impl Ac3Decoder {
             short_in: [0.0; 128],
             warnings: 0,
             last_layout: None,
+            map: (0, Vec::new()),
+            map_for: None,
         }
     }
 
@@ -2245,25 +2312,38 @@ impl Ac3Decoder {
         let channels = self.core.channels;
         let nblocks = h.num_blocks;
         let n = nblocks * 256;
-        let mut planar = vec![0.0f32; channels * n];
-        for blk in 0..nblocks {
-            self.core.decode_block(&mut br, blk)?;
-            for ch in 1..=channels {
-                let out = &mut planar[(ch - 1) * n + blk * 256..(ch - 1) * n + blk * 256 + 256];
-                self.synthesize(ch, out);
-            }
+        if self.map_for != Some((h.acmod, h.lfe_on)) {
+            self.map = output_map(h.acmod, h.lfe_on);
+            self.map_for = Some((h.acmod, h.lfe_on));
         }
-        let (nch, map) = output_map(h.acmod, h.lfe_on);
+        let (nch, map) = std::mem::take(&mut self.map);
         let mut samples = vec![0.0f32; n * nch];
-        for &(src, dst, gain) in &map {
-            if src > channels {
-                continue;
+        // One block (256 samples per channel) at a time: synthesise it, then
+        // route it into the interleaved output. Per output sample the
+        // contributions are added in map order, as for a whole frame.
+        let mut block = [[0.0f32; 256]; 6];
+        let mut result = Ok(());
+        for blk in 0..nblocks {
+            if let Err(e) = self.core.decode_block(&mut br, blk) {
+                result = Err(e);
+                break;
             }
-            let p = &planar[(src - 1) * n..src * n];
-            for (i, &v) in p.iter().enumerate() {
-                samples[i * nch + dst] += v * gain;
+            for ch in 1..=channels {
+                self.synthesize(ch, &mut block[ch - 1]);
+            }
+            let base = blk * 256;
+            for &(src, dst, gain) in &map {
+                if src > channels {
+                    continue;
+                }
+                let frames = samples[base * nch..(base + 256) * nch].chunks_exact_mut(nch);
+                for (frame, &v) in frames.zip(&block[src - 1]) {
+                    frame[dst] += v * gain;
+                }
             }
         }
+        self.map = (nch, map);
+        result?;
         Ok(AudioFrame {
             pts_secs: 0.0,
             sample_rate: h.sample_rate,
@@ -2290,9 +2370,6 @@ impl Ac3Decoder {
             self.imdct512.half(&coeffs, &mut self.tmp);
             window_overlap(out, delay, &self.tmp[..128], &self.window);
             delay.copy_from_slice(&self.tmp[128..]);
-        }
-        for v in out.iter_mut() {
-            *v *= OUTPUT_GAIN;
         }
     }
 }

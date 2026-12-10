@@ -20,6 +20,8 @@
 //! is skipped; nothing panics and allocations are bounded.
 
 use std::collections::HashMap;
+use std::io::Read;
+use std::sync::Arc;
 
 use crate::{Packet, SubtitleBitmap};
 
@@ -108,7 +110,9 @@ pub struct Window {
 pub struct PgsEvent {
     pub start_secs: f64,
     pub end_secs: f64,
-    pub bitmap: Option<SubtitleBitmap>,
+    /// Shared so the engine can hand the picture to the renderer with an
+    /// `Arc::clone` instead of copying the RGBA bytes.
+    pub bitmap: Option<Arc<SubtitleBitmap>>,
 }
 
 /// RGBA bytes held by an event.
@@ -116,12 +120,28 @@ fn event_bytes(e: &PgsEvent) -> usize {
     e.bitmap.as_ref().map_or(0, |b| b.rgba.len())
 }
 
-/// A decoded object: 8-bit palette indices, row-major.
+/// An object of the epoch. The RLE data is kept as received and expanded to
+/// 8-bit palette indices only when a composition first needs the picture, so
+/// the earlier display sets of an epoch replayed for a seek cost almost
+/// nothing.
 #[derive(Debug, Clone)]
 struct Object {
     width: u32,
     height: u32,
-    pixels: Vec<u8>,
+    /// RLE bytes until decoded (then empty).
+    rle: Vec<u8>,
+    /// Palette indices, row-major, once decoded.
+    pixels: Option<Vec<u8>>,
+}
+
+impl Object {
+    fn ensure_pixels(&mut self) {
+        if self.pixels.is_none() {
+            let rle = std::mem::take(&mut self.rle);
+            // Sizes were validated when the object was stored.
+            self.pixels = Some(decode_rle(&rle, self.width, self.height).unwrap_or_default());
+        }
+    }
 }
 
 /// An ODS being assembled from fragments.
@@ -133,13 +153,58 @@ struct PendingObject {
 }
 
 /// Raw `[Y, Cr, Cb, A]` palette entries; undefined entries are transparent.
-type RawPalette = Box<[[u8; 4]; 256]>;
 const TRANSPARENT_ENTRY: [u8; 4] = [16, 128, 128, 0];
+
+/// A palette with its RGBA conversion cached: the table of packed
+/// little-endian `0xAABBGGRR` pixels is rebuilt only after an entry changed
+/// (or the colour matrix switched), not on every composition.
+#[derive(Debug, Clone)]
+struct Palette {
+    raw: Box<[[u8; 4]; 256]>,
+    lut: Box<[u32; 256]>,
+    /// The matrix `lut` was built for (`None`: stale).
+    lut_matrix: Option<bool>,
+}
+
+impl Palette {
+    fn new() -> Self {
+        Self {
+            raw: Box::new([TRANSPARENT_ENTRY; 256]),
+            lut: Box::new([0; 256]),
+            lut_matrix: None,
+        }
+    }
+
+    fn set(&mut self, index: u8, entry: [u8; 4]) {
+        let slot = &mut self.raw[usize::from(index)];
+        if *slot != entry {
+            *slot = entry;
+            self.lut_matrix = None;
+        }
+    }
+
+    /// The straight-alpha RGBA table (`u32::from_le_bytes([r, g, b, a])`).
+    fn lut(&mut self, bt709: bool) -> &[u32; 256] {
+        if self.lut_matrix != Some(bt709) {
+            for (dst, &[y, cr, cb, a]) in self.lut.iter_mut().zip(self.raw.iter()) {
+                *dst = u32::from_le_bytes(ycbcr_to_rgba(y, cr, cb, a, bt709));
+            }
+            self.lut_matrix = Some(bt709);
+        }
+        &self.lut
+    }
+}
+
+/// Alpha byte of a packed LUT pixel.
+#[inline(always)]
+fn lut_alpha(px: u32) -> u8 {
+    (px >> 24) as u8
+}
 
 /// Stateful PGS display-set decoder with an on-screen timeline.
 #[derive(Debug, Clone, Default)]
 pub struct PgsDecoder {
-    palettes: HashMap<u8, RawPalette>,
+    palettes: HashMap<u8, Palette>,
     objects: HashMap<u16, Object>,
     pending: HashMap<u16, PendingObject>,
     /// PCS of the display set being read, with its presentation time.
@@ -148,6 +213,10 @@ pub struct PgsDecoder {
     events: Vec<PgsEvent>,
     /// Last bitmap id handed out (never reset, so ids stay unique).
     last_id: u64,
+    /// When set, only the display set presented at this time is composed:
+    /// earlier ones of an epoch replay just update palettes, objects and
+    /// windows (see [`SupTimeline`]).
+    compose_only_at: Option<f64>,
 }
 
 impl PgsDecoder {
@@ -231,12 +300,9 @@ impl PgsDecoder {
             return;
         };
         let entries = payload.get(2..).unwrap_or(&[]);
-        let palette = self
-            .palettes
-            .entry(id)
-            .or_insert_with(|| Box::new([TRANSPARENT_ENTRY; 256]));
+        let palette = self.palettes.entry(id).or_insert_with(Palette::new);
         for e in entries.chunks_exact(5) {
-            palette[usize::from(e[0])] = [e[1], e[2], e[3], e[4]];
+            palette.set(e[0], [e[1], e[2], e[3], e[4]]);
         }
     }
 
@@ -281,16 +347,16 @@ impl PgsDecoder {
             if self.objects.len() >= MAX_OBJECTS && !self.objects.contains_key(&id) {
                 return;
             }
-            if let Some(pixels) = decode_rle(&p.data, p.width, p.height) {
-                self.objects.insert(
-                    id,
-                    Object {
-                        width: p.width,
-                        height: p.height,
-                        pixels,
-                    },
-                );
-            }
+            // The RLE is expanded lazily, when a composition shows it.
+            self.objects.insert(
+                id,
+                Object {
+                    width: p.width,
+                    height: p.height,
+                    rle: p.data,
+                    pixels: None,
+                },
+            );
         }
     }
 
@@ -301,28 +367,46 @@ impl PgsDecoder {
         if !pts.is_finite() {
             return;
         }
+        if let Some(target) = self.compose_only_at {
+            // Replaying an epoch for one display set: the others only had to
+            // update the state above.
+            if (target - pts).abs() > SAME_PTS_EPSILON {
+                return;
+            }
+        }
         let bitmap = if comp.objects.is_empty() {
             None
         } else {
-            self.compose(&comp)
+            self.compose(&comp).map(Arc::new)
         };
         self.insert_event(pts, bitmap);
     }
 
-    /// Composites the placed objects into one bitmap covering their
-    /// bounding box. `None` when nothing visible results (missing palette or
-    /// objects, e.g. right after a seek into an epoch).
+    /// Composites the placed objects into one bitmap covering the visible
+    /// (non-transparent) part of their bounding box. `None` when nothing
+    /// visible results (missing palette or objects, e.g. right after a seek
+    /// into an epoch).
+    ///
+    /// The bitmap is cropped to the tightest box holding every pixel with
+    /// alpha > 0: the cropped-away border is fully transparent, so the
+    /// picture on the video is unchanged while the composition, the RGBA
+    /// bytes and the texture upload shrink to the visible area.
     fn compose(&mut self, comp: &Composition) -> Option<SubtitleBitmap> {
-        let palette = self.palettes.get(&comp.palette_id)?;
+        let palette = self.palettes.get_mut(&comp.palette_id)?;
         let bt709 = comp.video_height >= 720;
-        let lut: Vec<[u8; 4]> = palette
-            .iter()
-            .map(|&[y, cr, cb, a]| ycbcr_to_rgba(y, cr, cb, a, bt709))
-            .collect();
+        let lut: [u32; 256] = *palette.lut(bt709);
         let (vw, vh) = (u32::from(comp.video_width), u32::from(comp.video_height));
 
+        // Expand the RLE of the objects this display set actually shows.
+        for co in &comp.objects {
+            if let Some(obj) = self.objects.get_mut(&co.object_id) {
+                obj.ensure_pixels();
+            }
+        }
+
         struct Piece<'a> {
-            obj: &'a Object,
+            width: usize,
+            pixels: &'a [u8],
             sx: u32,
             sy: u32,
             w: u32,
@@ -330,11 +414,17 @@ impl PgsDecoder {
             dx: u32,
             dy: u32,
         }
-        let mut pieces = Vec::new();
+        let mut pieces = Vec::with_capacity(comp.objects.len());
         for co in &comp.objects {
             let Some(obj) = self.objects.get(&co.object_id) else {
                 continue;
             };
+            let Some(pixels) = obj.pixels.as_deref() else {
+                continue;
+            };
+            if pixels.len() < obj.width as usize * obj.height as usize {
+                continue;
+            }
             let (sx, sy, mut w, mut h) = match co.crop {
                 Some(c) => {
                     let sx = u32::from(c.x).min(obj.width);
@@ -360,7 +450,8 @@ impl PgsDecoder {
                 continue;
             }
             pieces.push(Piece {
-                obj,
+                width: obj.width as usize,
+                pixels,
                 sx,
                 sy,
                 w,
@@ -373,50 +464,79 @@ impl PgsDecoder {
         let y0 = pieces.iter().map(|p| p.dy).min()?;
         let x1 = pieces.iter().map(|p| p.dx + p.w).max()?;
         let y1 = pieces.iter().map(|p| p.dy + p.h).max()?;
-        let bw = (x1 - x0).min(MAX_OBJECT_WIDTH);
-        let bh = (y1 - y0).min(MAX_OBJECT_HEIGHT);
-        let mut rgba = vec![0u8; bw as usize * bh as usize * 4];
-        let mut visible = false;
+        let bw = (x1 - x0).min(MAX_OBJECT_WIDTH) as usize;
+        let bh = (y1 - y0).min(MAX_OBJECT_HEIGHT) as usize;
+        // Untouched pages of this zeroed allocation are never faulted in.
+        let mut rgba = vec![0u8; bw * bh * 4];
+        // Bounding box of the pixels written, in canvas coordinates.
+        let (mut min_x, mut max_x) = (usize::MAX, 0usize);
+        let (mut min_y, mut max_y) = (usize::MAX, 0usize);
+        // Index 0 is transparent in practically every palette: lets runs of
+        // it be skipped eight pixels at a time.
+        let zero_clear = lut_alpha(lut[0]) == 0;
         for p in &pieces {
-            for row in 0..p.h {
-                let ty = p.dy - y0 + row;
-                if ty >= bh {
-                    break;
-                }
-                let src_row = (p.sy + row) as usize * p.obj.width as usize;
-                for col in 0..p.w {
-                    let tx = p.dx - x0 + col;
-                    if tx >= bw {
-                        break;
-                    }
-                    let index = p.obj.pixels[src_row + (p.sx + col) as usize];
-                    let src = lut[usize::from(index)];
-                    if src[3] == 0 {
+            let tx0 = (p.dx - x0) as usize;
+            let ty0 = (p.dy - y0) as usize;
+            if tx0 >= bw || ty0 >= bh {
+                continue;
+            }
+            let w = (p.w as usize).min(bw - tx0);
+            let h = (p.h as usize).min(bh - ty0);
+            for row in 0..h {
+                let src_at = (p.sy as usize + row) * p.width + p.sx as usize;
+                let src = &p.pixels[src_at..src_at + w];
+                let Some(lo) = first_visible(src, &lut, zero_clear) else {
+                    continue;
+                };
+                // `lo` exists, so does a last visible pixel.
+                let hi = last_visible(src, &lut, zero_clear).unwrap_or(lo);
+                let ty = ty0 + row;
+                let at = (ty * bw + tx0 + lo) * 4;
+                let dst = &mut rgba[at..at + (hi - lo + 1) * 4];
+                for (&index, d) in src[lo..=hi].iter().zip(dst.chunks_exact_mut(4)) {
+                    let px = lut[usize::from(index)];
+                    let sa = lut_alpha(px);
+                    if sa == 0 {
                         continue;
                     }
-                    visible = true;
-                    let at = (ty as usize * bw as usize + tx as usize) * 4;
-                    blend_over(&mut rgba[at..at + 4], src);
+                    if sa == 255 || d[3] == 0 {
+                        d.copy_from_slice(&px.to_le_bytes());
+                    } else {
+                        blend_over(d, px.to_le_bytes());
+                    }
                 }
+                min_x = min_x.min(tx0 + lo);
+                max_x = max_x.max(tx0 + hi);
+                min_y = min_y.min(ty);
+                max_y = max_y.max(ty);
             }
         }
-        if !visible {
+        if min_y == usize::MAX {
             return None;
+        }
+        let (cw, ch) = (max_x - min_x + 1, max_y - min_y + 1);
+        if (cw, ch) != (bw, bh) {
+            let mut cropped = Vec::with_capacity(cw * ch * 4);
+            for row in min_y..=max_y {
+                let at = (row * bw + min_x) * 4;
+                cropped.extend_from_slice(&rgba[at..at + cw * 4]);
+            }
+            rgba = cropped;
         }
         self.last_id += 1;
         Some(SubtitleBitmap {
             id: self.last_id,
-            width: bw,
-            height: bh,
-            x: x0,
-            y: y0,
+            width: cw as u32,
+            height: ch as u32,
+            x: x0 + min_x as u32,
+            y: y0 + min_y as u32,
             video_width: vw,
             video_height: vh,
             rgba,
         })
     }
 
-    fn insert_event(&mut self, pts: f64, bitmap: Option<SubtitleBitmap>) {
+    fn insert_event(&mut self, pts: f64, bitmap: Option<Arc<SubtitleBitmap>>) {
         // The same display set read again after a seek: keep the cached id
         // when the picture is unchanged.
         if let Some(e) = self
@@ -425,7 +545,7 @@ impl PgsDecoder {
             .find(|e| (e.start_secs - pts).abs() <= SAME_PTS_EPSILON)
         {
             let same = match (&e.bitmap, &bitmap) {
-                (Some(a), Some(b)) => same_picture(a, b),
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || same_picture(a, b),
                 (None, None) => true,
                 _ => false,
             };
@@ -473,7 +593,22 @@ impl PgsDecoder {
         let idx = self.events.partition_point(|e| e.start_secs <= time_secs);
         let e = self.events.get(idx.checked_sub(1)?)?;
         if time_secs < e.end_secs {
-            e.bitmap.as_ref()
+            e.bitmap.as_deref()
+        } else {
+            None
+        }
+    }
+
+    /// Like [`PgsDecoder::active_at`], but a shared handle: cloning it copies
+    /// no pixels.
+    pub fn active_bitmap_arc_at(&self, time_secs: f64) -> Option<Arc<SubtitleBitmap>> {
+        if !time_secs.is_finite() {
+            return None;
+        }
+        let idx = self.events.partition_point(|e| e.start_secs <= time_secs);
+        let e = self.events.get(idx.checked_sub(1)?)?;
+        if time_secs < e.end_secs {
+            e.bitmap.clone()
         } else {
             None
         }
@@ -542,7 +677,7 @@ pub struct SupTimeline {
     /// The file as loaded: the `Vec` is moved into the `Arc`, never copied.
     data: std::sync::Arc<Vec<u8>>,
     sets: Vec<SupDisplaySet>,
-    cache: Vec<std::sync::OnceLock<Option<SubtitleBitmap>>>,
+    cache: Vec<std::sync::OnceLock<Option<Arc<SubtitleBitmap>>>>,
     serial: u64,
     /// The window centre of the last [`SupTimeline::trim_cache`], so an
     /// unchanged position costs nothing.
@@ -659,7 +794,14 @@ impl SupTimeline {
     /// first use.
     pub fn active_at(&self, time_secs: f64) -> Option<&SubtitleBitmap> {
         let i = self.index_at(time_secs)?;
-        self.cache[i].get_or_init(|| self.decode(i)).as_ref()
+        self.cache[i].get_or_init(|| self.decode(i)).as_deref()
+    }
+
+    /// Like [`SupTimeline::active_at`], but a shared handle: cloning it
+    /// copies no pixels.
+    pub fn active_bitmap_arc_at(&self, time_secs: f64) -> Option<Arc<SubtitleBitmap>> {
+        let i = self.index_at(time_secs)?;
+        self.cache[i].get_or_init(|| self.decode(i)).clone()
     }
 
     /// Drops cached bitmaps other than the few around `time_secs`, bounding
@@ -689,10 +831,13 @@ impl SupTimeline {
         self.cache.iter().filter(|s| s.get().is_some()).count()
     }
 
-    fn decode(&self, i: usize) -> Option<SubtitleBitmap> {
+    fn decode(&self, i: usize) -> Option<Arc<SubtitleBitmap>> {
         let set = &self.sets[i];
         let bytes = self.data.get(set.replay_from..set.replay_to)?;
         let mut decoder = PgsDecoder::new();
+        // Replay the epoch up to this set, but compose only this set: the
+        // earlier ones just feed palettes, objects and windows.
+        decoder.compose_only_at = Some(set.start_secs);
         decoder.push_data(bytes, f64::NAN);
         let event = decoder
             .events
@@ -700,8 +845,10 @@ impl SupTimeline {
             .find(|e| (e.start_secs - set.start_secs).abs() <= SAME_PTS_EPSILON)?;
         // The decoder is throwaway: take the picture instead of copying it.
         let mut bitmap = event.bitmap.take()?;
-        // Stable per file and display set, distinct from streamed ids.
-        bitmap.id = SUP_ID_TAG | ((self.serial & 0x7FFF_FFFF) << 32) | (i as u64 + 1);
+        // Stable per file and display set, distinct from streamed ids. The
+        // handle is unique here, so this does not copy.
+        Arc::make_mut(&mut bitmap).id =
+            SUP_ID_TAG | ((self.serial & 0x7FFF_FFFF) << 32) | (i as u64 + 1);
         Some(bitmap)
     }
 }
@@ -738,6 +885,46 @@ fn same_picture(a: &SubtitleBitmap, b: &SubtitleBitmap) -> bool {
     (a.width, a.height, a.x, a.y, a.video_width, a.video_height)
         == (b.width, b.height, b.x, b.y, b.video_width, b.video_height)
         && a.rgba == b.rgba
+}
+
+/// Index of the first pixel whose palette entry is not fully transparent.
+fn first_visible(src: &[u8], lut: &[u32; 256], zero_clear: bool) -> Option<usize> {
+    let mut i = 0;
+    if zero_clear {
+        while let Some(word) = src.get(i..i + 8) {
+            if u64::from_ne_bytes([
+                word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
+            ]) != 0
+            {
+                break;
+            }
+            i += 8;
+        }
+    }
+    while i < src.len() {
+        if lut_alpha(lut[usize::from(src[i])]) != 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Index of the last pixel whose palette entry is not fully transparent.
+fn last_visible(src: &[u8], lut: &[u32; 256], zero_clear: bool) -> Option<usize> {
+    let mut end = src.len();
+    if zero_clear {
+        while end >= 8 {
+            let w = &src[end - 8..end];
+            if u64::from_ne_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]) != 0 {
+                break;
+            }
+            end -= 8;
+        }
+    }
+    (0..end)
+        .rev()
+        .find(|&i| lut_alpha(lut[usize::from(src[i])]) != 0)
 }
 
 /// Straight-alpha "source over destination".
@@ -916,227 +1103,18 @@ fn is_zlib(d: &[u8]) -> bool {
         && (u16::from(d[0]) << 8 | u16::from(d[1])) % 31 == 0
 }
 
-/// Inflates a zlib stream (RFC 1950/1951). `None` on corrupt data, a preset
-/// dictionary, or output beyond `max_out` bytes. The Adler-32 trailer is not
-/// checked.
+/// Inflates a zlib stream (RFC 1950/1951). `None` on corrupt or truncated
+/// data, a preset dictionary, or output beyond `max_out` bytes. The Adler-32
+/// trailer is not checked (the deflate body is inflated on its own).
 pub fn inflate_zlib(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
     if !is_zlib(data) || data[1] & 0x20 != 0 {
         return None;
     }
-    inflate(&data[2..], max_out)
-}
-
-struct Bits<'a> {
-    data: &'a [u8],
-    pos: usize,
-    buf: u32,
-    count: u32,
-}
-
-impl Bits<'_> {
-    /// `n` (<= 16) bits, LSB first.
-    fn bits(&mut self, n: u32) -> Option<u32> {
-        while self.count < n {
-            let byte = *self.data.get(self.pos)?;
-            self.pos += 1;
-            self.buf |= u32::from(byte) << self.count;
-            self.count += 8;
-        }
-        let v = self.buf & ((1u32 << n) - 1);
-        self.buf >>= n;
-        self.count -= n;
-        Some(v)
-    }
-
-    fn align(&mut self) {
-        self.buf = 0;
-        self.count = 0;
-    }
-}
-
-/// Canonical Huffman decoding table (counts per length, symbols by code).
-struct Huffman {
-    counts: [u16; 16],
-    symbols: Vec<u16>,
-}
-
-impl Huffman {
-    fn new(lengths: &[u8]) -> Option<Self> {
-        let mut counts = [0u16; 16];
-        for &l in lengths {
-            counts[usize::from(l)] += 1;
-        }
-        counts[0] = 0;
-        let mut left: i32 = 1;
-        for &c in &counts[1..] {
-            left = (left << 1) - i32::from(c);
-            if left < 0 {
-                return None; // over-subscribed
-            }
-        }
-        let mut offsets = [0u16; 16];
-        for len in 1..15 {
-            offsets[len + 1] = offsets[len] + counts[len];
-        }
-        let mut symbols = vec![0u16; lengths.len()];
-        for (sym, &l) in lengths.iter().enumerate() {
-            if l != 0 {
-                let o = &mut offsets[usize::from(l)];
-                symbols[usize::from(*o)] = sym as u16;
-                *o += 1;
-            }
-        }
-        Some(Self { counts, symbols })
-    }
-
-    fn decode(&self, bits: &mut Bits<'_>) -> Option<u16> {
-        let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
-        for len in 1..16 {
-            code |= bits.bits(1)? as i32;
-            let count = i32::from(self.counts[len]);
-            if code - count < first {
-                return self.symbols.get((index + code - first) as usize).copied();
-            }
-            index += count;
-            first = (first + count) << 1;
-            code <<= 1;
-        }
-        None
-    }
-}
-
-const LEN_BASE: [u16; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
-    163, 195, 227, 258,
-];
-const LEN_EXTRA: [u8; 29] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-];
-const DIST_BASE: [u16; 30] = [
-    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
-    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-];
-const DIST_EXTRA: [u8; 30] = [
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
-    13,
-];
-const CODE_LENGTH_ORDER: [usize; 19] = [
-    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-];
-
-/// Raw deflate.
-fn inflate(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
-    let mut bits = Bits {
-        data,
-        pos: 0,
-        buf: 0,
-        count: 0,
-    };
-    let mut out: Vec<u8> = Vec::new();
-    loop {
-        let last = bits.bits(1)? == 1;
-        match bits.bits(2)? {
-            0 => {
-                bits.align();
-                let len = bits.bits(16)? as usize;
-                let nlen = bits.bits(16)? as usize;
-                if len != !nlen & 0xFFFF || out.len() + len > max_out {
-                    return None;
-                }
-                let chunk = bits.data.get(bits.pos..bits.pos + len)?;
-                out.extend_from_slice(chunk);
-                bits.pos += len;
-            }
-            1 => {
-                let mut lengths = [0u8; 288 + 30];
-                lengths[..144].fill(8);
-                lengths[144..256].fill(9);
-                lengths[256..280].fill(7);
-                lengths[280..288].fill(8);
-                lengths[288..].fill(5);
-                let lit = Huffman::new(&lengths[..288])?;
-                let dist = Huffman::new(&lengths[288..])?;
-                inflate_block(&mut bits, &mut out, &lit, &dist, max_out)?;
-            }
-            2 => {
-                let nlit = bits.bits(5)? as usize + 257;
-                let ndist = bits.bits(5)? as usize + 1;
-                let ncode = bits.bits(4)? as usize + 4;
-                if nlit > 286 || ndist > 30 {
-                    return None;
-                }
-                let mut cl = [0u8; 19];
-                for &k in &CODE_LENGTH_ORDER[..ncode] {
-                    cl[k] = bits.bits(3)? as u8;
-                }
-                let cl = Huffman::new(&cl)?;
-                let mut lengths = vec![0u8; nlit + ndist];
-                let mut i = 0;
-                while i < lengths.len() {
-                    let sym = cl.decode(&mut bits)?;
-                    let (value, repeat) = match sym {
-                        0..=15 => (sym as u8, 1),
-                        16 => (*lengths.get(i.checked_sub(1)?)?, 3 + bits.bits(2)? as usize),
-                        17 => (0, 3 + bits.bits(3)? as usize),
-                        18 => (0, 11 + bits.bits(7)? as usize),
-                        _ => return None,
-                    };
-                    if i + repeat > lengths.len() {
-                        return None;
-                    }
-                    lengths[i..i + repeat].fill(value);
-                    i += repeat;
-                }
-                if lengths[256] == 0 {
-                    return None; // no end-of-block code
-                }
-                let lit = Huffman::new(&lengths[..nlit])?;
-                let dist = Huffman::new(&lengths[nlit..])?;
-                inflate_block(&mut bits, &mut out, &lit, &dist, max_out)?;
-            }
-            _ => return None,
-        }
-        if last {
-            return Some(out);
-        }
-    }
-}
-
-fn inflate_block(
-    bits: &mut Bits<'_>,
-    out: &mut Vec<u8>,
-    lit: &Huffman,
-    dist: &Huffman,
-    max_out: usize,
-) -> Option<()> {
-    loop {
-        let sym = usize::from(lit.decode(bits)?);
-        match sym {
-            0..=255 => {
-                if out.len() >= max_out {
-                    return None;
-                }
-                out.push(sym as u8);
-            }
-            256 => return Some(()),
-            _ => {
-                let i = sym - 257;
-                let len =
-                    usize::from(*LEN_BASE.get(i)?) + bits.bits(u32::from(LEN_EXTRA[i]))? as usize;
-                let d = usize::from(dist.decode(bits)?);
-                let distance =
-                    usize::from(*DIST_BASE.get(d)?) + bits.bits(u32::from(DIST_EXTRA[d]))? as usize;
-                if distance > out.len() || out.len() + len > max_out {
-                    return None;
-                }
-                let from = out.len() - distance;
-                for k in 0..len {
-                    let byte = out[from + k];
-                    out.push(byte);
-                }
-            }
-        }
-    }
+    let mut out = Vec::with_capacity(data.len().saturating_mul(4).min(max_out).min(1 << 20));
+    // One byte past the limit tells "exactly full" from "too big".
+    let mut decoder = flate2::read::DeflateDecoder::new(&data[2..]).take(max_out as u64 + 1);
+    decoder.read_to_end(&mut out).ok()?;
+    (out.len() <= max_out).then_some(out)
 }
 
 #[cfg(test)]
@@ -1628,8 +1606,8 @@ pub(crate) mod tests {
         assert!(d.active_at(10.0).is_none());
     }
 
-    fn big_bitmap(bytes: usize) -> SubtitleBitmap {
-        SubtitleBitmap {
+    fn big_bitmap(bytes: usize) -> Arc<SubtitleBitmap> {
+        Arc::new(SubtitleBitmap {
             id: 0,
             width: 1,
             height: 1,
@@ -1638,7 +1616,7 @@ pub(crate) mod tests {
             video_width: 1,
             video_height: 1,
             rgba: vec![0u8; bytes],
-        }
+        })
     }
 
     #[test]
@@ -1656,6 +1634,264 @@ pub(crate) mod tests {
         let mut d = PgsDecoder::new();
         d.insert_event(0.0, Some(big_bitmap(MAX_EVENT_BYTES + 1)));
         assert_eq!(d.events().len(), 1);
+    }
+
+    /// The pre-optimisation compositor: an uncropped bounding-box bitmap,
+    /// per-pixel float palette conversion, byte-wise blending.
+    fn reference_canvas(
+        palette: &[[u8; 4]; 256],
+        objects: &[TestObject],
+        video: (u32, u32),
+    ) -> Vec<[u8; 4]> {
+        let bt709 = video.1 >= 720;
+        let lut: Vec<[u8; 4]> = palette
+            .iter()
+            .map(|&[y, cr, cb, a]| ycbcr_to_rgba(y, cr, cb, a, bt709))
+            .collect();
+        let mut canvas = vec![[0u8; 4]; (video.0 * video.1) as usize];
+        for (x, y, w, h, pixels, crop) in objects {
+            let (sx, sy, cw, ch) = match crop {
+                Some([cx, cy, cw, ch]) => (
+                    u32::from(*cx).min(u32::from(*w)),
+                    u32::from(*cy).min(u32::from(*h)),
+                    u32::from(*cw),
+                    u32::from(*ch),
+                ),
+                None => (0, 0, u32::from(*w), u32::from(*h)),
+            };
+            let cw = cw.min(u32::from(*w) - sx);
+            let ch = ch.min(u32::from(*h) - sy);
+            for row in 0..ch {
+                for col in 0..cw {
+                    let (tx, ty) = (u32::from(*x) + col, u32::from(*y) + row);
+                    if tx >= video.0 || ty >= video.1 {
+                        continue;
+                    }
+                    let idx = pixels[((sy + row) * u32::from(*w) + sx + col) as usize];
+                    let src = lut[usize::from(idx)];
+                    if src[3] == 0 {
+                        continue;
+                    }
+                    let at = (ty * video.0 + tx) as usize;
+                    blend_over(&mut canvas[at], src);
+                }
+            }
+        }
+        canvas
+    }
+
+    fn rasterize(b: &SubtitleBitmap) -> Vec<[u8; 4]> {
+        let mut canvas = vec![[0u8; 4]; (b.video_width * b.video_height) as usize];
+        for row in 0..b.height {
+            for col in 0..b.width {
+                let i = ((row * b.width + col) * 4) as usize;
+                let at = ((b.y + row) * b.video_width + b.x + col) as usize;
+                canvas[at] = [b.rgba[i], b.rgba[i + 1], b.rgba[i + 2], b.rgba[i + 3]];
+            }
+        }
+        canvas
+    }
+
+    /// RLE-encodes `pixels` (rows of `w`) with the run codes the decoder knows.
+    fn encode_rle(pixels: &[u8], w: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for row in pixels.chunks(w) {
+            let mut i = 0;
+            while i < row.len() {
+                let c = row[i];
+                let mut n = 1;
+                while i + n < row.len() && row[i + n] == c && n < 0x3FFF {
+                    n += 1;
+                }
+                if c == 0 {
+                    out.extend_from_slice(&[0, 0x40 | (n >> 8) as u8, n as u8]);
+                } else if n > 2 {
+                    out.extend_from_slice(&[0, 0xC0 | (n >> 8) as u8, n as u8, c]);
+                } else {
+                    out.extend(std::iter::repeat_n(c, n));
+                }
+                i += n;
+            }
+            out.extend_from_slice(&[0, 0]);
+        }
+        out
+    }
+
+    #[test]
+    fn composition_matches_reference_and_is_cropped_to_visible_pixels() {
+        // Two overlapping objects with semi-transparent colours, a fully
+        // transparent coloured index, a transparent border and a crop.
+        let (w0, h0, w1, h1) = (9u16, 7u16, 6u16, 5u16);
+        let mut a = vec![0u8; usize::from(w0) * usize::from(h0)];
+        for y in 2..5 {
+            for x in 3..8 {
+                a[y * usize::from(w0) + x] = if (x + y) % 3 == 0 { 2 } else { 1 };
+            }
+        }
+        a[2 * usize::from(w0) + 4] = 4; // transparent index 4 inside
+        let mut b = vec![0u8; usize::from(w1) * usize::from(h1)];
+        for y in 1..4 {
+            for x in 0..5 {
+                b[y * usize::from(w1) + x] = 3;
+            }
+        }
+        let mut palette = [TRANSPARENT_ENTRY; 256];
+        palette[1] = [235, 128, 128, 255];
+        palette[2] = [63, 240, 102, 128];
+        palette[3] = [180, 100, 150, 200];
+        palette[4] = [120, 128, 128, 0];
+        let mut set = seg(
+            SEGMENT_PCS,
+            &pcs(
+                1920,
+                1080,
+                0x80,
+                0,
+                &[(0, 100, 50, None), (1, 103, 52, Some([1, 0, 4, 4]))],
+            ),
+        );
+        set.extend(seg(
+            SEGMENT_PDS,
+            &pds(
+                0,
+                &[
+                    [1, 235, 128, 128, 255],
+                    [2, 63, 240, 102, 128],
+                    [3, 180, 100, 150, 200],
+                    [4, 120, 128, 128, 0],
+                ],
+            ),
+        ));
+        set.extend(ods(0, w0, h0, &encode_rle(&a, usize::from(w0)), 2).concat());
+        set.extend(ods(1, w1, h1, &encode_rle(&b, usize::from(w1)), 1).concat());
+        set.extend(end());
+        let mut d = PgsDecoder::new();
+        d.push_packet(&packet(1.0, set));
+        let bmp = d.active_at(1.0).expect("bitmap");
+        let reference = reference_canvas(
+            &palette,
+            &[
+                (100, 50, w0, h0, a.clone(), None),
+                (103, 52, w1, h1, b.clone(), Some([1, 0, 4, 4])),
+            ],
+            (1920, 1080),
+        );
+        assert_eq!(rasterize(bmp), reference, "picture differs from the reference");
+        // Cropped to the visible box: every edge row and column has a pixel.
+        let px = |x: u32, y: u32| bmp.rgba[((y * bmp.width + x) * 4 + 3) as usize];
+        assert!((0..bmp.width).any(|x| px(x, 0) != 0));
+        assert!((0..bmp.width).any(|x| px(x, bmp.height - 1) != 0));
+        assert!((0..bmp.height).any(|y| px(0, y) != 0));
+        assert!((0..bmp.height).any(|y| px(bmp.width - 1, y) != 0));
+        assert!((bmp.width, bmp.height) < (u32::from(w0), u32::from(h0)));
+        // The shared handle is the stored picture.
+        let arc = d.active_bitmap_arc_at(1.0).unwrap();
+        assert!(std::ptr::eq(&*arc, bmp));
+        assert!(d.active_bitmap_arc_at(0.5).is_none());
+    }
+
+    #[test]
+    fn fully_transparent_composition_shows_nothing() {
+        let mut set = seg(SEGMENT_PCS, &pcs(1920, 1080, 0x80, 0, &[(0, 10, 10, None)]));
+        set.extend(seg(SEGMENT_PDS, &pds(0, &[[1, 235, 128, 128, 0]])));
+        set.extend(ods(0, 2, 2, &[1, 1, 0, 0, 1, 1, 0, 0], 1).concat());
+        set.extend(end());
+        let mut d = PgsDecoder::new();
+        d.push_packet(&packet(1.0, set));
+        assert!(d.active_at(1.0).is_none());
+        assert_eq!(d.events().len(), 1);
+    }
+
+    #[test]
+    fn palette_lut_follows_palette_updates() {
+        let mut p = Palette::new();
+        assert_eq!(lut_alpha(p.lut(true)[5]), 0);
+        p.set(5, [235, 128, 128, 255]);
+        assert_eq!(p.lut(true)[5], u32::from_le_bytes([255, 255, 255, 255]));
+        let before = p.lut(true)[5];
+        p.set(5, [63, 240, 102, 255]);
+        assert_ne!(p.lut(true)[5], before);
+        // The colour matrix is part of the cache key.
+        p.set(6, [81, 240, 90, 255]);
+        let bt709 = p.lut(true)[6];
+        assert_ne!(bt709, p.lut(false)[6]);
+        assert_eq!(
+            p.lut(false)[6],
+            u32::from_le_bytes(ycbcr_to_rgba(81, 240, 90, 255, false))
+        );
+    }
+
+    /// `(x, y, width, height, pixels, crop)` of one test object.
+    type TestObject = (u16, u16, u16, u16, Vec<u8>, Option<[u16; 4]>);
+
+    /// One epoch of several display sets: the first opens it with two
+    /// objects, later ones switch objects, palettes and positions.
+    fn multi_set_epoch() -> (Vec<u8>, Vec<f64>) {
+        let mut sup = Vec::new();
+        let mut times = Vec::new();
+        let obj = |w: usize, h: usize, seed: usize| -> Vec<u8> {
+            (0..w * h)
+                .map(|i| match (i * 7 + seed) % 11 {
+                    0..=5 => 0,
+                    6 | 7 => 1,
+                    8 => 2,
+                    _ => 3,
+                })
+                .collect()
+        };
+        for i in 0..6u16 {
+            let t = 1.0 + f64::from(i) * 2.0;
+            times.push(t);
+            let state = if i == 0 { 0x80 } else { 0x00 };
+            let objects: Vec<(u16, u16, u16, Option<[u16; 4]>)> = match i % 3 {
+                0 => vec![(0, 100, 900, None)],
+                1 => vec![(1, 140, 920, None), (0, 130, 905, Some([2, 1, 10, 6]))],
+                _ => vec![(1, 300, 800, None)],
+            };
+            let mut set = seg(SEGMENT_PCS, &pcs(1920, 1080, state, 0, &objects));
+            set.extend(seg(
+                SEGMENT_PDS,
+                &pds(
+                    0,
+                    &[
+                        [1, 235, 128, 128, 255],
+                        [2, 63, 240, 102, 128 + i as u8],
+                        [3, 180, 100, 150, 90],
+                    ],
+                ),
+            ));
+            if i == 0 {
+                set.extend(ods(0, 16, 9, &encode_rle(&obj(16, 9, 1), 16), 2).concat());
+                set.extend(ods(1, 12, 8, &encode_rle(&obj(12, 8, 5), 12), 1).concat());
+            }
+            set.extend(end());
+            sup.extend(sup_frame(&set, t));
+        }
+        (sup, times)
+    }
+
+    #[test]
+    fn sup_replay_composes_only_the_target_and_matches_streaming() {
+        let (sup, times) = multi_set_epoch();
+        // Streamed: every display set is composed in order.
+        let mut streamed = PgsDecoder::new();
+        streamed.push_data(&sup, f64::NAN);
+        assert_eq!(streamed.events().len(), times.len());
+        let timeline = SupTimeline::parse(sup).unwrap();
+        // Look the sets up out of order, so each one replays its epoch.
+        for &i in &[4usize, 0, 5, 2, 1, 3] {
+            let at = times[i] + 0.5;
+            let want = streamed.active_at(at).expect("streamed bitmap");
+            let got = timeline.active_at(at).expect("sup bitmap");
+            assert_eq!(
+                (got.x, got.y, got.width, got.height, &got.rgba),
+                (want.x, want.y, want.width, want.height, &want.rgba),
+                "set {i}"
+            );
+            assert_eq!(rasterize(got), rasterize(want), "set {i}");
+            let arc = timeline.active_bitmap_arc_at(at).unwrap();
+            assert!(std::ptr::eq(&*arc, got));
+        }
     }
 
     fn hex(s: &str) -> Vec<u8> {

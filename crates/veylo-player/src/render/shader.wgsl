@@ -13,7 +13,8 @@
 // lightness kept) or the fast desaturating clip. `rotation` turns the picture in
 // quarter turns; brightness / contrast / saturation / gamma run last and are
 // skipped when neutral. `high_quality` swaps bilinear luma (or RGBA) for a
-// 16-tap Catmull-Rom bicubic; chroma always stays bilinear.
+// 16-tap Catmull-Rom bicubic; chroma always stays bilinear, sampled at its
+// left-cosited 4:2:0 position.
 
 struct Params {
     // picture_uv = surface_uv * scale + offset
@@ -341,6 +342,14 @@ fn sample_luma(uv: vec2<f32>) -> f32 {
     return textureSampleLevel(y_tex, picture_sampler, uv, 0.0).r;
 }
 
+// 4:2:0 chroma is co-sited with the left luma column (MPEG-2, H.264, HEVC
+// default) and centred vertically: its sample for picture position `uv` is
+// a quarter chroma texel right of the centred position, as the GLES and
+// HLSL shaders sample it.
+fn chroma_uv(uv: vec2<f32>, chroma_width: u32) -> vec2<f32> {
+    return uv + vec2<f32>(0.25 / f32(max(chroma_width, 1u)), 0.0);
+}
+
 // P010 keeps each 10-bit code in bits 6..15 of a little-endian u16, so a
 // sample v (0..=65535) holds the code v / 64. R16Unorm returns v / 65535.
 fn sample_p010_codes(uv: vec2<f32>) -> vec3<f32> {
@@ -353,11 +362,11 @@ fn sample_p010_codes(uv: vec2<f32>) -> vec3<f32> {
         } else {
             y = bilinear_u16_r(y_u16, uv);
         }
-        let c = bilinear_u16(uv_u16, uv);
+        let c = bilinear_u16(uv_u16, chroma_uv(uv, textureDimensions(uv_u16).x));
         return vec3<f32>(y, c.x, c.y) / 64.0;
     }
     let y = sample_luma(uv);
-    let c = textureSampleLevel(uv_tex, picture_sampler, uv, 0.0).rg;
+    let c = textureSampleLevel(uv_tex, picture_sampler, chroma_uv(uv, textureDimensions(uv_tex).x), 0.0).rg;
     return vec3<f32>(y, c.x, c.y) * (65535.0 / 64.0);
 }
 
@@ -784,9 +793,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     // Explicit LOD keeps sampling valid in this non-uniform branch.
     if (params.format_mode == FORMAT_RGBA8) {
-        var rgba = textureSampleLevel(rgba_tex, picture_sampler, uv, 0.0);
+        // One filter per picture: bicubic replaces the bilinear fetch
+        // instead of running after it.
+        var rgba: vec4<f32>;
         if (params.high_quality == 1u) {
             rgba = catmull_rom_f32(rgba_tex, uv);
+        } else {
+            rgba = textureSampleLevel(rgba_tex, picture_sampler, uv, 0.0);
         }
         var shown = rgba.rgb;
         if (params.output_gamut == GAMUT_P3) {
@@ -801,7 +814,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         rgb = p010_to_rgb(sample_p010_codes(uv), params.color_space);
     } else {
         let y_code = sample_luma(uv);
-        let chroma = textureSampleLevel(uv_tex, picture_sampler, uv, 0.0).rg;
+        let chroma = textureSampleLevel(uv_tex, picture_sampler, chroma_uv(uv, textureDimensions(uv_tex).x), 0.0).rg;
         rgb = ycbcr_to_rgb(y_code, chroma.x, chroma.y, params.color_space);
     }
     return vec4<f32>(picture_adjust(to_display(rgb)), 1.0);

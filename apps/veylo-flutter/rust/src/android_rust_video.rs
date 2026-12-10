@@ -11,12 +11,14 @@
 //! `nativeRustSetColor` switches it to BT.2020 PQ or HLG where EGL supports that colour space.
 //! `nativeRustStatus` only reads atomics. `nativeRustDetach` is idempotent and waits (bounded)
 //! for the `veylo-gl` thread to let go of the window, so `surfaceDestroyed` can return safely.
+//! `nativeRustSetRefreshRate` passes the display's refresh rate (at attach and on display
+//! changes) to the presentation stamps and the cadence diagnostics.
 //! Only numbers and fixed text reach the log.
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -26,8 +28,9 @@ use serde_json::{json, Value};
 use veylo_player::hwdec::mediacodec::{register_device_codecs, AndroidCodecDescriptor};
 
 use crate::rust_player::{
-    android_init_gl, android_render_gl, android_report_present, android_report_surface, android_set_wakeup,
-    android_shutdown_gl, VeyloPresentSample, VeyloSurfaceInfo, SURFACE_PATH_ANDROID_SURFACE,
+    android_init_gl, android_render_gl, android_report_present, android_report_surface, android_set_display_refresh,
+    android_set_wakeup, android_shutdown_gl, PresentPacer, VeyloPresentSample, VeyloSurfaceInfo,
+    SURFACE_PATH_ANDROID_SURFACE,
 };
 
 // ------------------------------------------------------------------ JNI
@@ -179,6 +182,10 @@ type EglConfig = *mut c_void;
 type EglContext = *mut c_void;
 type EglSurface = *mut c_void;
 type EglBoolean = u32;
+/// `EGLnsecsANDROID`: nanoseconds of `CLOCK_MONOTONIC` (`khronos_stime_nanoseconds_t`).
+type EglNsecsAndroid = i64;
+/// `eglPresentationTimeANDROID` (`EGL_ANDROID_presentation_time`).
+type PresentationTimeFn = unsafe extern "C" fn(EglDisplay, EglSurface, EglNsecsAndroid) -> EglBoolean;
 
 const EGL_NONE: i32 = 0x3038;
 const EGL_ALPHA_SIZE: i32 = 0x3021;
@@ -210,6 +217,8 @@ struct Egl {
     query_string: unsafe extern "C" fn(EglDisplay, i32) -> *const c_char,
     get_error: unsafe extern "C" fn() -> i32,
     release_thread: unsafe extern "C" fn() -> EglBoolean,
+    /// For extension entry points (`eglPresentationTimeANDROID`); optional, like them.
+    get_proc_address: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
 }
 
 static EGL: LazyLock<Option<Egl>> = LazyLock::new(|| {
@@ -233,6 +242,7 @@ static EGL: LazyLock<Option<Egl>> = LazyLock::new(|| {
             query_string: symbol(library, c"eglQueryString")?,
             get_error: symbol(library, c"eglGetError")?,
             release_thread: symbol(library, c"eglReleaseThread")?,
+            get_proc_address: symbol(library, c"eglGetProcAddress"),
         })
     }
 });
@@ -264,6 +274,10 @@ struct GlOutput {
     can_pq: bool,
     can_hlg: bool,
     colorspace: Colorspace,
+    /// `eglPresentationTimeANDROID` where the display offers `EGL_ANDROID_presentation_time`.
+    presentation_time: Option<PresentationTimeFn>,
+    /// The stamps handed to EGL: on the display's refresh grid, only ever moving forward.
+    pacer: PresentPacer,
 }
 
 impl GlOutput {
@@ -308,6 +322,12 @@ impl GlOutput {
                 can_pq: ten_bit && colorspaces && has("EGL_EXT_gl_colorspace_bt2020_pq"),
                 can_hlg: ten_bit && colorspaces && has("EGL_EXT_gl_colorspace_bt2020_hlg"),
                 colorspace: Colorspace::Sdr,
+                presentation_time: if has("EGL_ANDROID_presentation_time") {
+                    presentation_time_fn(egl)
+                } else {
+                    None
+                },
+                pacer: PresentPacer::default(),
             };
             out.surface = out.create_surface(Colorspace::Sdr);
             if out.surface.is_null() {
@@ -402,6 +422,27 @@ impl GlOutput {
         android_report_surface(&info);
     }
 
+    /// Tells SurfaceFlinger which refresh the coming swap's picture, due at `due_ns` on
+    /// `CLOCK_MONOTONIC` (the clock `host_clock_ns` reads), belongs to: the [`PresentPacer`]
+    /// stamp on the display's refresh grid ([`REFRESH_HZ_BITS`]), so its frame-rate detection
+    /// and frame timeline see the content's cadence in whole refreshes rather than the render
+    /// thread's wake-up jitter, and a superseded buffer is dropped. Never ahead of now (a
+    /// buffer held back would stall the queue). A no-op without the extension, for an unknown
+    /// time (`due_ns <= 0`) and when no stamp past the last one is left.
+    fn stamp_presentation(&mut self, due_ns: i64) {
+        let Some(set_time) = self.presentation_time else { return };
+        if self.surface.is_null() {
+            return;
+        }
+        self.pacer.set_refresh_hz(f32::from_bits(REFRESH_HZ_BITS.load(Ordering::Relaxed)));
+        let now = veylo_player::time::host_clock_ns();
+        let Some(stamp) = self.pacer.stamp(due_ns, now) else { return };
+        // SAFETY: the current display and surface of this thread, before their swap.
+        if unsafe { set_time(self.display, self.surface, stamp) } != 0 {
+            self.pacer.stamped(stamp);
+        }
+    }
+
     fn swap(&self) -> bool {
         // SAFETY: the current display and surface of this thread.
         !self.surface.is_null() && unsafe { (self.egl.swap_buffers)(self.display, self.surface) } != 0
@@ -429,6 +470,15 @@ impl GlOutput {
             (egl.release_thread)();
         }
     }
+}
+
+/// `eglPresentationTimeANDROID` through `eglGetProcAddress` (an extension entry point).
+fn presentation_time_fn(egl: &Egl) -> Option<PresentationTimeFn> {
+    let get_proc_address = egl.get_proc_address?;
+    // SAFETY: a NUL-terminated name; eglGetProcAddress has no other preconditions.
+    let p = unsafe { get_proc_address(c"eglPresentationTimeANDROID".as_ptr()) };
+    // SAFETY: non-null, the entry point of that name, whose C signature PresentationTimeFn is.
+    (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, PresentationTimeFn>(p) })
 }
 
 /// A window config with exactly `[red, green, blue, alpha]` bits that renders OpenGL ES 3.
@@ -496,6 +546,11 @@ static ATTACH: Mutex<()> = Mutex::new(());
 
 /// `nativeRustStatus`: read without ever waiting on the `veylo-gl` thread.
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// `CLOCK_MONOTONIC` time of the player's last "a new picture is due" wakeup (0: none since
+/// the last present): the presentation time of the picture drawn next.
+static DUE_NS: AtomicI64 = AtomicI64::new(0);
+/// The display's refresh rate in Hz (`f32::to_bits`, 0 = unknown), from `nativeRustSetRefreshRate`.
+static REFRESH_HZ_BITS: AtomicU32 = AtomicU32::new(0);
 static TRANSFER_CODE: AtomicI32 = AtomicI32::new(0);
 static FRAMES_PRESENTED: AtomicU64 = AtomicU64::new(0);
 
@@ -509,6 +564,7 @@ const COLOR_TIMEOUT: Duration = Duration::from_millis(1000);
 /// The player's wakeup: a new picture is due.
 extern "C" fn gl_wake(_: *mut c_void) {
     let _ = catch_unwind(|| {
+        DUE_NS.store(veylo_player::time::host_clock_ns(), Ordering::Release);
         lock(&CTL).dirty = true;
         CV.notify_all();
     });
@@ -564,15 +620,16 @@ fn gl_thread(window: NativeWindow, hdr_output: bool, ready: SyncSender<bool>) {
 /// Failed swaps are logged for the first one and then every this many.
 const SWAP_ERROR_LOG_EVERY: u64 = 300;
 
-/// Android's `THREAD_PRIORITY_DISPLAY`: the nice value of the system's own display threads.
-const THREAD_PRIORITY_DISPLAY: libc::c_int = -4;
+/// Android's `THREAD_PRIORITY_URGENT_DISPLAY`: the nice value of the system's own frame
+/// presentation threads (the engine's `veylo-engine` worker runs at it too).
+const THREAD_PRIORITY_URGENT_DISPLAY: libc::c_int = -8;
 
-/// Runs this (the `veylo-gl`) thread at display priority, so presentation keeps its cadence
-/// while decoding and the Flutter UI load the CPU. On Linux / Android `setpriority` with
+/// Runs this (the `veylo-gl`) thread at urgent display priority, so presentation keeps its
+/// cadence while decoding and the Flutter UI load the CPU. On Linux / Android `setpriority` with
 /// `PRIO_PROCESS` and 0 acts on the calling thread only. A refusal leaves the default.
 fn raise_display_priority() {
     // SAFETY: plain syscall wrapper, no pointers.
-    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, THREAD_PRIORITY_DISPLAY) };
+    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, THREAD_PRIORITY_URGENT_DISPLAY) };
     if rc != 0 {
         log(&format!("render thread priority unchanged ({})", std::io::Error::last_os_error()));
     }
@@ -593,6 +650,8 @@ fn render_loop(gl: &mut GlOutput) {
         let (width, height, fit) = (c.width, c.height, c.fit);
         let color = (c.color_seq != c.color_done).then_some((c.color_seq, c.hdr, c.transfer));
         c.dirty = false;
+        // Taken with the dirty flag: a wakeup after this marks the next picture.
+        let due = DUE_NS.swap(0, Ordering::AcqRel);
         drop(c);
 
         if let Some((seq, hdr, transfer)) = color {
@@ -608,6 +667,10 @@ fn render_loop(gl: &mut GlOutput) {
         let start = veylo_player::time::host_clock_ns();
         let mut rc = android_render_gl(width, height, fit);
         let end = veylo_player::time::host_clock_ns();
+        if rc == 1 {
+            // A new picture (redraws after a resize or a colour change have no due time).
+            gl.stamp_presentation(due);
+        }
         if rc >= 0 && !gl.swap() {
             // The picture never reaches the screen: say why rather than count it silently.
             swap_errors += 1;
@@ -883,6 +946,19 @@ extern "system" fn Java_app_veylo_veylo_1flutter_VeyloVideo_nativeRustStatus(env
         }
     }))
     .unwrap_or(null_mut())
+}
+
+#[no_mangle]
+extern "system" fn Java_app_veylo_veylo_1flutter_VeyloVideo_nativeRustSetRefreshRate(
+    _env: JniEnv,
+    _this: Object,
+    hz: f32,
+) {
+    let _ = catch_unwind(|| {
+        let hz = if hz.is_finite() && hz > 0.0 { hz } else { 0.0 };
+        REFRESH_HZ_BITS.store(hz.to_bits(), Ordering::Relaxed);
+        android_set_display_refresh(hz);
+    });
 }
 
 #[no_mangle]

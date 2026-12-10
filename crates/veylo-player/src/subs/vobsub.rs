@@ -134,7 +134,7 @@ pub struct SpuDisplay {
     pub forced: bool,
     /// The picture cropped to its visible pixels (`id` is 0); `None` when
     /// nothing visible is drawn.
-    pub bitmap: Option<SubtitleBitmap>,
+    pub bitmap: Option<Arc<SubtitleBitmap>>,
 }
 
 fn be16(b: &[u8], at: usize) -> Option<usize> {
@@ -185,8 +185,42 @@ impl Nibbles<'_> {
     }
 }
 
+/// Bounding box of the visible pixels, accumulated run by run.
+#[derive(Debug, Clone, Copy)]
+struct Bbox {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+}
+
+impl Bbox {
+    const EMPTY: Self = Self {
+        x0: usize::MAX,
+        y0: usize::MAX,
+        x1: 0,
+        y1: 0,
+    };
+
+    /// Adds columns `xa..=xb` of `row`.
+    #[inline]
+    fn add(&mut self, row: usize, xa: usize, xb: usize) {
+        self.x0 = self.x0.min(xa);
+        self.x1 = self.x1.max(xb);
+        self.y0 = self.y0.min(row);
+        self.y1 = self.y1.max(row);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.x0 == usize::MAX
+    }
+}
+
 /// Decodes one interlaced field (every other row from `first_row`) into
-/// `pixels`. Running out of data leaves the remaining rows transparent.
+/// `pixels`, adding every run of a `visible` colour to `bbox`. Running out of
+/// data leaves the remaining rows transparent (colour 0, which counts as
+/// visible when its alpha is not 0).
+#[allow(clippy::too_many_arguments)]
 fn decode_field(
     data: &[u8],
     offset: usize,
@@ -194,23 +228,39 @@ fn decode_field(
     height: usize,
     first_row: usize,
     pixels: &mut [u8],
+    visible: &[bool; 4],
+    bbox: &mut Bbox,
 ) {
     let mut r = Nibbles {
         data,
         pos: offset * 2,
     };
-    for row in (first_row..height).step_by(2) {
+    let mut row = first_row;
+    while row < height {
         let line = &mut pixels[row * width..(row + 1) * width];
         let mut x = 0;
         while x < width {
             let Some((len, colour)) = r.run() else {
+                if visible[0] {
+                    // The unwritten rest of this field is colour 0.
+                    bbox.add(row, x, width - 1);
+                    row += 2;
+                    while row < height {
+                        bbox.add(row, 0, width - 1);
+                        row += 2;
+                    }
+                }
                 return;
             };
             let len = len.unwrap_or(width - x).min(width - x);
             line[x..x + len].fill(colour);
+            if len > 0 && visible[usize::from(colour & 3)] {
+                bbox.add(row, x, x + len - 1);
+            }
             x += len;
         }
         r.align();
+        row += 2;
     }
 }
 
@@ -324,10 +374,12 @@ pub fn decode_spu(data: &[u8], header: &VobSubHeader) -> Option<SpuDisplay> {
     };
     let (w, h) = (width as usize, height as usize);
     let mut pixels = vec![0u8; w * h];
-    decode_field(rle, top, w, h, 0, &mut pixels);
-    decode_field(rle, bottom, w, h, 1, &mut pixels);
+    let visible = alpha.map(|a| a != 0);
+    let mut bbox = Bbox::EMPTY;
+    decode_field(rle, top, w, h, 0, &mut pixels, &visible, &mut bbox);
+    decode_field(rle, bottom, w, h, 1, &mut pixels, &visible, &mut bbox);
 
-    let bitmap = to_bitmap(&pixels, w, h, x1, y1, &colours, &alpha, header);
+    let bitmap = to_bitmap(&pixels, w, bbox, x1, y1, &colours, &alpha, header).map(Arc::new);
     Some(SpuDisplay {
         start_secs: start.unwrap_or(0.0),
         end_secs: stop,
@@ -336,46 +388,39 @@ pub fn decode_spu(data: &[u8], header: &VobSubHeader) -> Option<SpuDisplay> {
     })
 }
 
-/// Paints 2-bit pixels through the SPU colour/alpha choice and crops to the
-/// visible ones.
+/// Paints 2-bit pixels through the SPU colour/alpha choice, cropped to the
+/// visible pixels' bounding box (found while decoding the runs).
 #[allow(clippy::too_many_arguments)]
 fn to_bitmap(
     pixels: &[u8],
     w: usize,
-    h: usize,
+    bbox: Bbox,
     x: u32,
     y: u32,
     colours: &[u8; 4],
     alpha: &[u8; 4],
     header: &VobSubHeader,
 ) -> Option<SubtitleBitmap> {
-    let visible = |p: u8| alpha[usize::from(p)] != 0;
-    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
-    for row in 0..h {
-        for col in 0..w {
-            if visible(pixels[row * w + col]) {
-                x0 = x0.min(col);
-                x1 = x1.max(col);
-                y0 = y0.min(row);
-                y1 = y1.max(row);
-            }
-        }
-    }
-    if x0 == usize::MAX {
+    if bbox.is_empty() {
         return None;
     }
+    let Bbox { x0, y0, x1, y1 } = bbox;
     let (cw, ch) = (x1 - x0 + 1, y1 - y0 + 1);
-    let mut rgba = Vec::with_capacity(cw * ch * 4);
-    for row in y0..=y1 {
-        for &p in &pixels[row * w + x0..=row * w + x1] {
-            let p = usize::from(p);
-            let a = alpha[p];
-            if a == 0 {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-            } else {
-                let [r, g, b] = header.palette[usize::from(colours[p] & 0x0F)];
-                rgba.extend_from_slice(&[r, g, b, a * 17]);
-            }
+    // The four possible pixels, packed little-endian RGBA.
+    let lut: [u32; 4] = std::array::from_fn(|p| {
+        let a = alpha[p];
+        if a == 0 {
+            0
+        } else {
+            let [r, g, b] = header.palette[usize::from(colours[p] & 0x0F)];
+            u32::from_le_bytes([r, g, b, a * 17])
+        }
+    });
+    let mut rgba = vec![0u8; cw * ch * 4];
+    for (row, out) in (y0..=y1).zip(rgba.chunks_exact_mut(cw * 4)) {
+        let src = &pixels[row * w + x0..=row * w + x1];
+        for (d, &p) in out.chunks_exact_mut(4).zip(src) {
+            d.copy_from_slice(&lut[usize::from(p & 3)].to_le_bytes());
         }
     }
     let bx = x + x0 as u32;
@@ -428,7 +473,8 @@ fn same_picture(a: &SubtitleBitmap, b: &SubtitleBitmap) -> bool {
 pub struct VobSubEvent {
     pub start_secs: f64,
     pub end_secs: f64,
-    pub bitmap: Option<SubtitleBitmap>,
+    /// Shared so the engine can hand the picture on without copying it.
+    pub bitmap: Option<Arc<SubtitleBitmap>>,
 }
 
 /// RGBA bytes held by an event.
@@ -486,7 +532,7 @@ impl VobSubDecoder {
         self.insert_event(start, end, disp.bitmap);
     }
 
-    fn insert_event(&mut self, start: f64, end: f64, bitmap: Option<SubtitleBitmap>) {
+    fn insert_event(&mut self, start: f64, end: f64, bitmap: Option<Arc<SubtitleBitmap>>) {
         // The same SPU read again after a seek: keep the cached id when the
         // picture is unchanged.
         if let Some(e) = self
@@ -502,7 +548,8 @@ impl VobSubDecoder {
             if !same {
                 e.bitmap = bitmap.map(|mut b| {
                     self.last_id += 1;
-                    b.id = STREAM_ID_TAG | self.last_id;
+                    // Fresh from the decoder: unique, so no copy.
+                    Arc::make_mut(&mut b).id = STREAM_ID_TAG | self.last_id;
                     b
                 });
             }
@@ -510,7 +557,7 @@ impl VobSubDecoder {
         }
         let bitmap = bitmap.map(|mut b| {
             self.last_id += 1;
-            b.id = STREAM_ID_TAG | self.last_id;
+            Arc::make_mut(&mut b).id = STREAM_ID_TAG | self.last_id;
             b
         });
         let at = self.events.partition_point(|e| e.start_secs <= start);
@@ -552,7 +599,22 @@ impl VobSubDecoder {
         let idx = self.events.partition_point(|e| e.start_secs <= time_secs);
         let e = self.events.get(idx.checked_sub(1)?)?;
         if time_secs < e.end_secs {
-            e.bitmap.as_ref()
+            e.bitmap.as_deref()
+        } else {
+            None
+        }
+    }
+
+    /// Like [`VobSubDecoder::active_at`], but a shared handle: cloning it
+    /// copies no pixels.
+    pub fn active_bitmap_arc_at(&self, time_secs: f64) -> Option<Arc<SubtitleBitmap>> {
+        if !time_secs.is_finite() {
+            return None;
+        }
+        let idx = self.events.partition_point(|e| e.start_secs <= time_secs);
+        let e = self.events.get(idx.checked_sub(1)?)?;
+        if time_secs < e.end_secs {
+            e.bitmap.clone()
         } else {
             None
         }
@@ -789,7 +851,7 @@ impl VobSubFile {
         let mut disp = decode_spu(&spu, &self.header)?;
         if let Some(b) = &mut disp.bitmap {
             // Stable per file and subtitle, distinct from streamed ids.
-            b.id = FILE_ID_TAG | ((self.serial & 0x1FFF_FFFF) << 32) | (i as u64 + 1);
+            Arc::make_mut(b).id = FILE_ID_TAG | ((self.serial & 0x1FFF_FFFF) << 32) | (i as u64 + 1);
         }
         Some(disp)
     }
@@ -797,6 +859,16 @@ impl VobSubFile {
     /// The bitmap on screen at `time_secs` (file time, no delay), decoded on
     /// first use.
     pub fn active_at(&self, time_secs: f64) -> Option<&SubtitleBitmap> {
+        self.active_bitmap_ref_at(time_secs).map(|b| &**b)
+    }
+
+    /// Like [`VobSubFile::active_at`], but a shared handle: cloning it copies
+    /// no pixels.
+    pub fn active_bitmap_arc_at(&self, time_secs: f64) -> Option<Arc<SubtitleBitmap>> {
+        self.active_bitmap_ref_at(time_secs).cloned()
+    }
+
+    fn active_bitmap_ref_at(&self, time_secs: f64) -> Option<&Arc<SubtitleBitmap>> {
         if !time_secs.is_finite() {
             return None;
         }
@@ -1093,6 +1165,96 @@ pub(crate) mod tests {
         assert_eq!(pixel(&b, 2, 2), [255, 0, 0, 255]);
     }
 
+    /// The `to_bitmap` this one replaced: a per-pixel bounding-box scan and
+    /// four byte pushes per pixel.
+    #[allow(clippy::too_many_arguments)]
+    fn reference_to_bitmap(
+        pixels: &[u8],
+        w: usize,
+        h: usize,
+        colours: &[u8; 4],
+        alpha: &[u8; 4],
+        header: &VobSubHeader,
+    ) -> Option<(usize, usize, usize, usize, Vec<u8>)> {
+        let visible = |p: u8| alpha[usize::from(p)] != 0;
+        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+        for row in 0..h {
+            for col in 0..w {
+                if visible(pixels[row * w + col]) {
+                    x0 = x0.min(col);
+                    x1 = x1.max(col);
+                    y0 = y0.min(row);
+                    y1 = y1.max(row);
+                }
+            }
+        }
+        if x0 == usize::MAX {
+            return None;
+        }
+        let mut rgba = Vec::new();
+        for row in y0..=y1 {
+            for &p in &pixels[row * w + x0..=row * w + x1] {
+                let p = usize::from(p);
+                let a = alpha[p];
+                if a == 0 {
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    let [r, g, b] = header.palette[usize::from(colours[p] & 0x0F)];
+                    rgba.extend_from_slice(&[r, g, b, a * 17]);
+                }
+            }
+        }
+        Some((x0, y0, x1 - x0 + 1, y1 - y0 + 1, rgba))
+    }
+
+    #[test]
+    fn run_level_bbox_and_lut_match_the_per_pixel_original() {
+        let mut state = 0xC0FFEEu64;
+        let mut next = |n: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        let mut header = VobSubHeader::default();
+        for (i, c) in header.palette.iter_mut().enumerate() {
+            *c = [(i * 16) as u8, (255 - i * 11) as u8, (i * 7 + 3) as u8];
+        }
+        let mut shown = 0;
+        for round in 0..30_000 {
+            let (w, h) = (1 + next(40) as usize, 1 + next(12) as usize);
+            // Random (often truncated or garbled) RLE; alpha[0] sometimes set.
+            let data: Vec<u8> = (0..next(60)).map(|_| next(256) as u8).collect();
+            let alpha = [
+                if next(3) == 0 { 1 + next(15) as u8 } else { 0 },
+                if next(5) == 0 { 0 } else { 15 },
+                next(16) as u8,
+                if next(4) == 0 { 0 } else { 8 },
+            ];
+            let colours = [0u8, 1, 2, 3].map(|c| c.wrapping_add(round as u8) & 15);
+            let visible = alpha.map(|a| a != 0);
+            let mut pixels = vec![0u8; w * h];
+            let mut bbox = Bbox::EMPTY;
+            let (top, bottom) = (next(data.len() as u64 + 1) as usize, next(data.len() as u64 + 1) as usize);
+            decode_field(&data, top, w, h, 0, &mut pixels, &visible, &mut bbox);
+            decode_field(&data, bottom, w, h, 1, &mut pixels, &visible, &mut bbox);
+            let got = to_bitmap(&pixels, w, bbox, 7, 9, &colours, &alpha, &header);
+            let want = reference_to_bitmap(&pixels, w, h, &colours, &alpha, &header);
+            match (got, want) {
+                (None, None) => {}
+                (Some(g), Some((x0, y0, cw, ch, rgba))) => {
+                    shown += 1;
+                    assert_eq!(
+                        (g.x, g.y, g.width as usize, g.height as usize),
+                        (7 + x0 as u32, 9 + y0 as u32, cw, ch),
+                        "round {round}"
+                    );
+                    assert_eq!(g.rgba, rgba, "round {round}");
+                }
+                (g, w) => panic!("round {round}: {:?} vs {:?}", g.is_some(), w.is_some()),
+            }
+        }
+        assert!(shown > 5000, "{shown}");
+    }
+
     #[test]
     fn long_runs_use_wide_codes() {
         let header = parse_idx_header(IDX_HEADER);
@@ -1189,7 +1351,7 @@ pub(crate) mod tests {
         let mut d = VobSubDecoder::new();
         for i in 0..10 {
             let t = f64::from(i);
-            d.insert_event(t, t + 0.9, Some(big_bitmap(6 << 20)));
+            d.insert_event(t, t + 0.9, Some(Arc::new(big_bitmap(6 << 20))));
         }
         let bytes: usize = d.events().iter().map(event_bytes).sum();
         assert!(bytes <= MAX_EVENT_BYTES, "{bytes}");

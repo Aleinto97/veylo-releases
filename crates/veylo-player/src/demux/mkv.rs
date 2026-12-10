@@ -138,6 +138,8 @@ const EPS: f64 = 1e-6;
 /// Read buffer in front of the byte source: one `HttpRangeReader` block,
 /// so remote reads map 1:1 onto its cache blocks.
 const READ_BUFFER: usize = 256 << 10;
+/// Bytes [`Reader::find_cluster`] searches at a time.
+const FIND_CLUSTER_BUFFER: usize = 64 << 10;
 /// Uncued files up to this size are indexed exactly (every block header)
 /// for seeking. Larger ones are bisected on cluster timestamps instead, so
 /// a remote file is never walked end to end.
@@ -213,18 +215,23 @@ fn read_string(b: &[u8]) -> String {
     String::from_utf8_lossy(&b[..end]).into_owned()
 }
 
-/// Child elements of an in-memory master element. An unknown size takes the
-/// rest of the buffer; truncated trailing data is ignored.
-fn elements(b: &[u8]) -> Vec<(u32, &[u8])> {
-    let mut out = Vec::new();
-    let mut p = 0usize;
-    while p < b.len() {
-        let Some((id, id_len)) = element_id(&b[p..]) else {
-            break;
-        };
-        let Some((size, size_len)) = vint(&b[p + id_len..]) else {
-            break;
-        };
+/// Iterator over the child elements of an in-memory master element.
+struct Elements<'a> {
+    b: &'a [u8],
+    p: usize,
+}
+
+impl<'a> Iterator for Elements<'a> {
+    type Item = (u32, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let b = self.b;
+        let p = self.p;
+        if p >= b.len() {
+            return None;
+        }
+        let (id, id_len) = element_id(&b[p..])?;
+        let (size, size_len) = vint(&b[p + id_len..])?;
         let start = p + id_len + size_len;
         let end = if is_unknown_size(size, size_len) {
             b.len()
@@ -234,13 +241,28 @@ fn elements(b: &[u8]) -> Vec<(u32, &[u8])> {
                 .and_then(|s| start.checked_add(s))
             {
                 Some(e) if e <= b.len() => e,
-                _ => break,
+                _ => {
+                    // Truncated trailing data ends the walk.
+                    self.p = b.len();
+                    return None;
+                }
             }
         };
-        out.push((id, &b[start..end]));
-        p = end;
+        self.p = end;
+        Some((id, &b[start..end]))
     }
-    out
+}
+
+/// Child elements of an in-memory master element, without collecting them.
+/// An unknown size takes the rest of the buffer; truncated trailing data is
+/// ignored.
+fn element_iter(b: &[u8]) -> Elements<'_> {
+    Elements { b, p: 0 }
+}
+
+/// [`element_iter`], collected.
+fn elements(b: &[u8]) -> Vec<(u32, &[u8])> {
+    element_iter(b).collect()
 }
 
 /// The frames of a block payload.
@@ -335,6 +357,8 @@ struct Reader {
     r: BufReader<Box<dyn ReadSeek>>,
     pos: u64,
     len: u64,
+    /// Search buffer of [`Reader::find_cluster`], allocated once.
+    scratch: Vec<u8>,
 }
 
 /// An element header read from the file.
@@ -418,17 +442,24 @@ impl Reader {
     fn find_cluster(&mut self, from: u64) -> Result<Option<u64>> {
         let magic = CLUSTER.to_be_bytes();
         let mut pos = from;
-        let mut buf = vec![0u8; 64 << 10];
-        while pos + 4 <= self.len {
-            self.seek(pos)?;
-            let n = ((self.len - pos) as usize).min(buf.len());
-            self.read_exact(&mut buf[..n])?;
-            if let Some(i) = buf[..n].windows(4).position(|w| w == magic) {
-                return Ok(Some(pos + i as u64));
-            }
-            pos += (n as u64).saturating_sub(3).max(1);
+        let mut buf = std::mem::take(&mut self.scratch);
+        if buf.len() < FIND_CLUSTER_BUFFER {
+            buf.resize(FIND_CLUSTER_BUFFER, 0);
         }
-        Ok(None)
+        let found = (|| {
+            while pos + 4 <= self.len {
+                self.seek(pos)?;
+                let n = ((self.len - pos) as usize).min(buf.len());
+                self.read_exact(&mut buf[..n])?;
+                if let Some(i) = buf[..n].windows(4).position(|w| w == magic) {
+                    return Ok(Some(pos + i as u64));
+                }
+                pos += (n as u64).saturating_sub(3).max(1);
+            }
+            Ok(None)
+        })();
+        self.scratch = buf;
+        found
     }
 }
 
@@ -543,17 +574,63 @@ fn track_sar(t: &TrackEntry) -> (u32, u32) {
 
 /// Inflates a zlib stream, refusing output larger than `cap` bytes.
 fn inflate(data: &[u8], cap: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    flate2::read::ZlibDecoder::new(data)
-        .take(cap as u64 + 1)
-        .read_to_end(&mut out)
-        .ok()?;
-    (out.len() <= cap).then_some(out)
+    Inflater::new().inflate(data, cap)
+}
+
+/// A zlib decompressor reused for every compressed frame (a new decoder
+/// carries a ~40 KiB window and tables, allocated and freed per frame).
+struct Inflater {
+    d: flate2::Decompress,
+}
+
+impl Inflater {
+    fn new() -> Self {
+        Self {
+            d: flate2::Decompress::new(true),
+        }
+    }
+
+    /// Inflates a whole zlib stream; `None` if it is corrupt, truncated or
+    /// larger than `cap` bytes inflated. Bytes after the end of the stream
+    /// are ignored.
+    fn inflate(&mut self, data: &[u8], cap: usize) -> Option<Vec<u8>> {
+        use flate2::{FlushDecompress, Status};
+        self.d.reset(true);
+        let mut out: Vec<u8> = Vec::with_capacity(data.len().saturating_mul(3).clamp(256, 1 << 20));
+        loop {
+            if out.len() > cap {
+                return None;
+            }
+            if out.len() == out.capacity() {
+                // One byte past the cap is room enough to notice a bomb.
+                let room = out.len().max(4096).min(cap + 1 - out.len());
+                out.reserve_exact(room.max(1));
+            }
+            let (before_in, before_out) = (self.d.total_in(), self.d.total_out());
+            let input = &data[usize::try_from(before_in).ok()?.min(data.len())..];
+            let status = self
+                .d
+                .decompress_vec(input, &mut out, FlushDecompress::None)
+                .ok()?;
+            match status {
+                Status::StreamEnd => break,
+                Status::Ok | Status::BufError => {
+                    let progressed =
+                        self.d.total_in() != before_in || self.d.total_out() != before_out;
+                    if !progressed && out.len() < out.capacity() {
+                        // Input ended inside the stream.
+                        return None;
+                    }
+                }
+            }
+        }
+        (out.len() <= cap).then_some(out)
+    }
 }
 
 /// Undoes the content encodings of one frame; `None` on corrupt data. A
 /// frame without encodings (nearly all) is passed through as it is.
-fn decode_frame(encodings: &[Encoding], frame: Vec<u8>) -> Option<Vec<u8>> {
+fn decode_frame(inflater: &mut Inflater, encodings: &[Encoding], frame: Vec<u8>) -> Option<Vec<u8>> {
     let mut data = frame;
     for e in encodings {
         match e {
@@ -563,7 +640,7 @@ fn decode_frame(encodings: &[Encoding], frame: Vec<u8>) -> Option<Vec<u8>> {
                 v.extend_from_slice(&data);
                 data = v;
             }
-            Encoding::Zlib => data = inflate(&data, MAX_INFLATED_FRAME)?,
+            Encoding::Zlib => data = inflater.inflate(&data, MAX_INFLATED_FRAME)?,
         }
     }
     Some(data)
@@ -782,19 +859,21 @@ fn parse_chapters(b: &[u8]) -> Vec<ChapterInfo> {
 
 fn parse_cues(b: &[u8], segment_start: u64) -> Vec<CueEntry> {
     let mut cues = Vec::new();
-    for (id, point) in elements(b) {
+    // Reused by every cue point.
+    let mut positions: Vec<(u64, u64)> = Vec::new();
+    for (id, point) in element_iter(b) {
         if id != CUE_POINT {
             continue;
         }
         let mut time = None;
-        let mut positions = Vec::new();
-        for (id, body) in elements(point) {
+        positions.clear();
+        for (id, body) in element_iter(point) {
             match id {
                 CUE_TIME => time = Some(read_uint(body)),
                 CUE_TRACK_POSITIONS => {
                     let mut track = 0;
                     let mut cluster = None;
-                    for (id, body) in elements(body) {
+                    for (id, body) in element_iter(body) {
                         match id {
                             CUE_TRACK => track = read_uint(body),
                             CUE_CLUSTER_POSITION => cluster = Some(read_uint(body)),
@@ -809,7 +888,7 @@ fn parse_cues(b: &[u8], segment_start: u64) -> Vec<CueEntry> {
             }
         }
         if let Some(time) = time {
-            cues.extend(positions.into_iter().map(|(track, cluster)| CueEntry {
+            cues.extend(positions.iter().map(|&(track, cluster)| CueEntry {
                 time,
                 track,
                 cluster,
@@ -987,6 +1066,8 @@ pub struct MkvDemuxer {
     cluster_ts: i64,
     pending: VecDeque<Packet>,
     gate: Option<Gate>,
+    /// Decompressor of zlib-compressed frames, reused between frames.
+    inflater: Inflater,
 }
 
 /// A raw block before lacing and timestamp resolution.
@@ -1012,6 +1093,7 @@ impl MkvDemuxer {
             r: BufReader::with_capacity(READ_BUFFER, reader),
             pos: 0,
             len,
+            scratch: Vec::new(),
         };
 
         let ebml = rd.read_header()?;
@@ -1255,6 +1337,7 @@ impl MkvDemuxer {
             cluster_ts: 0,
             pending: VecDeque::new(),
             gate: None,
+            inflater: Inflater::new(),
         })
     }
 
@@ -1337,7 +1420,7 @@ impl MkvDemuxer {
                 Some(d) => Self::ticks_to_secs_with(self.scale, d as i64),
                 None => sel.frame_secs,
             };
-            let Some(data) = decode_frame(&sel.encodings, block.payload) else {
+            let Some(data) = decode_frame(&mut self.inflater, &sel.encodings, block.payload) else {
                 drop_frame(sel);
                 return Ok(());
             };
@@ -1362,7 +1445,7 @@ impl MkvDemuxer {
         };
         for (i, frame) in frames.into_iter().enumerate() {
             let pts = start + i as f64 * frame_secs;
-            let Some(data) = decode_frame(&sel.encodings, frame.to_vec()) else {
+            let Some(data) = decode_frame(&mut self.inflater, &sel.encodings, frame.to_vec()) else {
                 drop_frame(sel);
                 continue;
             };
@@ -1379,30 +1462,70 @@ impl MkvDemuxer {
         Ok(())
     }
 
-    /// Parses a BlockGroup payload into a raw block plus keyframe/duration.
-    fn parse_block_group(&self, body: &[u8]) -> Option<(RawBlock, bool, Option<u64>)> {
-        let mut block = None;
+    /// Walks the children of a BlockGroup one by one, so what is not wanted
+    /// is never read: the payload of an unselected track is skipped, and a
+    /// selected one is read once, straight into its own buffer (no copy of
+    /// the whole group, no second copy of the block). With `payload ==
+    /// false` (index building) no payload is read at all.
+    ///
+    /// Returns the last valid Block of a selected track with whether it is a
+    /// keyframe (no ReferenceBlock) and its BlockDuration. Malformed or
+    /// truncated children end the walk, as they do in [`element_iter`].
+    fn walk_group(
+        &mut self,
+        h: Header,
+        size: u64,
+        payload: bool,
+    ) -> Result<Option<(RawBlock, bool, Option<u64>)>> {
+        let end = h.data + size;
+        let mut block: Option<RawBlock> = None;
         let mut keyframe = true;
         let mut duration = None;
-        for (id, b) in elements(body) {
-            match id {
-                BLOCK => block = Some(b),
-                BLOCK_DURATION => duration = Some(read_uint(b)),
+        let mut pos = h.data;
+        while pos < end {
+            self.rd.seek(pos)?;
+            let c = match self.rd.read_header() {
+                Ok(c) => c,
+                Err(e) if is_io(&e) || is_eof(&e) => return Err(e),
+                Err(_) => break,
+            };
+            let csize = c.size.unwrap_or_else(|| end.saturating_sub(c.data));
+            if c.data.saturating_add(csize) > end {
+                break;
+            }
+            match c.id {
+                BLOCK => {
+                    block = None;
+                    let (track, track_len) = match self.rd.read_vint(false) {
+                        Ok(v) => v,
+                        Err(e) if is_io(&e) || is_eof(&e) => return Err(e),
+                        Err(_) => break,
+                    };
+                    let header_len = track_len as u64 + 3;
+                    if csize >= header_len && self.selected(track).is_some() {
+                        let mut hdr = [0u8; 3];
+                        self.rd.read_exact(&mut hdr)?;
+                        block = Some(RawBlock {
+                            track,
+                            rel_ts: i16::from_be_bytes([hdr[0], hdr[1]]),
+                            flags: hdr[2],
+                            payload: if payload {
+                                self.rd.read_vec(csize - header_len)?
+                            } else {
+                                Vec::new()
+                            },
+                        });
+                    }
+                }
+                BLOCK_DURATION if csize <= 8 => {
+                    duration = Some(read_uint(&self.rd.read_vec(csize)?));
+                }
                 REFERENCE_BLOCK => keyframe = false,
                 _ => {}
             }
+            pos = c.data + csize;
         }
-        let b = block?;
-        let (track, len) = vint(b)?;
-        self.selected(track)?;
-        let hdr = b.get(len..len + 3)?;
-        let raw = RawBlock {
-            track,
-            rel_ts: i16::from_be_bytes([hdr[0], hdr[1]]),
-            flags: hdr[2],
-            payload: b[len + 3..].to_vec(),
-        };
-        Some((raw, keyframe, duration))
+        Ok(block.map(|b| (b, keyframe, duration)))
     }
 
     /// Reads the next element at `self.pos`, queueing any packets it holds.
@@ -1441,13 +1564,13 @@ impl MkvDemuxer {
                 Err(_) => return self.resync(),
             },
             (BLOCK_GROUP, Some(size)) if size <= MAX_BLOCK => {
-                let body = match self.rd.read_vec(size) {
-                    Ok(b) => b,
+                let group = match self.walk_group(h, size, true) {
+                    Ok(g) => g,
                     Err(e) if is_eof(&e) => return Ok(false),
                     Err(e) => return Err(e),
                 };
                 self.pos = h.data + size;
-                if let Some((block, keyframe, duration)) = self.parse_block_group(&body) {
+                if let Some((block, keyframe, duration)) = group {
                     self.emit(block, keyframe, duration)?;
                 }
             }
@@ -1543,10 +1666,10 @@ impl MkvDemuxer {
                     pos = h.data + size;
                 }
                 (BLOCK_GROUP, Some(size)) if size <= MAX_BLOCK => {
-                    let Ok(body) = self.rd.read_vec(size) else {
+                    let Ok(group) = self.walk_group(h, size, false) else {
                         break;
                     };
-                    if let Some((block, true, _)) = self.parse_block_group(&body) {
+                    if let Some((block, true, _)) = group {
                         if Some(block.track) == video_track {
                             index
                                 .video_keys
@@ -1609,9 +1732,23 @@ impl MkvDemuxer {
     }
 
     /// Last cluster in `[first_cluster, end)` timestamped at or before
-    /// `target` (or the first one, when all are later), by bisection on
-    /// byte offsets; cluster timestamps grow with the offset.
-    fn bisect_cluster(&mut self, target: i64, end: u64) -> Result<Option<(u64, i64)>> {
+    /// `target` (or the first one, when all are later); cluster timestamps
+    /// grow with the offset. `end_ts` is the timestamp of the cluster at
+    /// `end`, when known (else the file's duration stands in for the end of
+    /// the file).
+    ///
+    /// The window is narrowed by interpolating between the known
+    /// `(offset, timestamp)` ends (a few probes a quarter window either
+    /// side of the estimate, where bisection of a large remote file needs
+    /// ten or more round trips), then by bisection if that does not close
+    /// in. Every probe is the same test as plain bisection, so the answer is
+    /// the same cluster.
+    fn bisect_cluster(
+        &mut self,
+        target: i64,
+        end: u64,
+        end_ts: Option<i64>,
+    ) -> Result<Option<(u64, i64)>> {
         let Some(mut best) = self.next_cluster(self.first_cluster, end)? else {
             return Ok(None);
         };
@@ -1619,14 +1756,43 @@ impl MkvDemuxer {
             return Ok(Some(best));
         }
         let (mut lo, mut hi) = (best.0, end);
+        let mut t_lo = best.1 as f64;
+        let mut t_hi = match end_ts {
+            Some(t) => t as f64,
+            None if end >= self.segment_end && self.info.duration_secs > 0.0 => {
+                self.info.duration_secs * 1e9 / self.scale.max(1) as f64
+            }
+            None => f64::NAN,
+        };
+        let mut interpolated = 0;
+        let mut last_left = false;
         while hi - lo > BISECT_WINDOW {
-            let mid = lo + (hi - lo) / 2;
+            let mut mid = lo + (hi - lo) / 2;
+            if interpolated < 4 && t_hi > t_lo + 1.0 && target as f64 >= t_lo {
+                let frac = ((target as f64 - t_lo) / (t_hi - t_lo)).clamp(0.0, 1.0);
+                let estimate = lo as f64 + frac * (hi - lo) as f64;
+                let side = (BISECT_WINDOW / 4) as f64;
+                let probe = if last_left { estimate + side } else { estimate - side };
+                let probe = probe.clamp(lo as f64 + 1.0, hi as f64 - 1.0) as u64;
+                if probe > lo && probe < hi {
+                    mid = probe;
+                }
+                interpolated += 1;
+            }
             match self.next_cluster(mid, hi)? {
                 Some(c) if c.1 <= target => {
                     best = c;
                     lo = c.0;
+                    t_lo = c.1 as f64;
+                    last_left = true;
                 }
-                _ => hi = mid,
+                found => {
+                    if let Some(c) = found {
+                        t_hi = c.1 as f64;
+                    }
+                    hi = mid;
+                    last_left = false;
+                }
             }
         }
         // Clusters left inside the final window.
@@ -1648,8 +1814,9 @@ impl MkvDemuxer {
         let mut round_target = target;
         let mut budget = LOCAL_SCAN_BYTES;
         let mut fallback = None;
+        let mut end_ts = None;
         for _ in 0..LOCAL_SCAN_ROUNDS {
-            let Some(c) = self.bisect_cluster(round_target, end)? else {
+            let Some(c) = self.bisect_cluster(round_target, end, end_ts)? else {
                 break;
             };
             if self.video.is_none() {
@@ -1666,6 +1833,7 @@ impl MkvDemuxer {
                 break;
             }
             end = c.0;
+            end_ts = Some(c.1);
             round_target = c.1 - 1;
         }
         Ok(fallback)
@@ -2365,6 +2533,7 @@ mod tests {
         assert_eq!(inflate(&zlib(b"abc"), 3).as_deref(), Some(&b"abc"[..]));
         assert_eq!(
             decode_frame(
+                &mut Inflater::new(),
                 &[Encoding::Zlib, Encoding::Strip(vec![9, 9])],
                 zlib(&[1, 2])
             ),

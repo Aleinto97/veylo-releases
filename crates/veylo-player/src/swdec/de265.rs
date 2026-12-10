@@ -15,7 +15,7 @@ use super::{
     planar_from_raw, pts_to_us, resolve_color, symbol, us_to_pts, Chroma,
 };
 use crate::bitstream::hevc::{self, HvccConfig};
-use crate::bitstream::ColorSignal;
+use crate::bitstream::{self, AuScan, ColorSignal, NalCodec, PreRollGate};
 use crate::{HdrMetadata, Packet, PlayerError, Result, VideoDecoder, VideoFrame, VideoTrackInfo};
 
 type Ctx = c_void;
@@ -126,6 +126,12 @@ pub struct De265Decoder {
     seek_floor: Option<f64>,
     /// `de265_flush_data` was called: the next reset recreates the context.
     flushed: bool,
+    /// Which access units a seek pre-roll may leave undecoded.
+    pre_roll: PreRollGate,
+    /// A key frame went in since open / the last reset.
+    keyframe_seen: bool,
+    /// Access units dropped undecoded before the current seek floor.
+    pub(super) skipped_decodes: u32,
 }
 
 // SAFETY: the context is only touched through `&mut self`; libde265's own
@@ -165,7 +171,12 @@ impl De265Decoder {
             sei_hdr: HdrMetadata::default(),
             seek_floor: None,
             flushed: false,
+            pre_roll: PreRollGate::new(NalCodec::Hevc),
+            keyframe_seen: false,
+            skipped_decodes: 0,
         };
+        dec.pre_roll
+            .observe_config(dec.config_nals.iter().map(Vec::as_slice));
         dec.ctx = dec.create_context()?;
         Ok(dec)
     }
@@ -357,8 +368,32 @@ impl VideoDecoder for De265Decoder {
             self.reset()?;
         }
         let pts_us = pts_to_us(packet.pts_secs);
+        let nals = match packet_nals(&packet.data, self.nal_length_size) {
+            Ok(nals) => nals,
+            Err(e) => {
+                self.push_config(pts_us)?;
+                return Err(e);
+            }
+        };
+        // `push` ignores units shorter than two bytes.
+        let mut scan = AuScan::default();
+        for nal in nals.iter().filter(|n| n.len() >= 2) {
+            self.pre_roll.scan(&mut scan, nal);
+        }
+        if self.keyframe_seen
+            && !self.config_pending
+            && bitstream::seek_skips_decode(self.seek_floor, packet.pts_secs)
+            && self.pre_roll.disposable(&scan)
+        {
+            self.skipped_decodes += 1;
+            // Not decoded, but its SEI still updates the HDR metadata.
+            for nal in nals.iter().filter(|n| n.len() >= 2) {
+                self.inspect_nal(nal);
+            }
+            return Ok(Vec::new());
+        }
+        self.keyframe_seen |= packet.is_keyframe;
         self.push_config(pts_us)?;
-        let nals = packet_nals(&packet.data, self.nal_length_size)?;
         for nal in nals {
             self.push(nal, pts_us)?;
         }
@@ -398,10 +433,18 @@ impl VideoDecoder for De265Decoder {
         }
         self.config_pending = true;
         self.seek_floor = None;
+        self.keyframe_seen = false;
         Ok(())
     }
 
     fn set_seek_floor(&mut self, floor_secs: Option<f64>) {
         self.seek_floor = floor_secs.filter(|f| f.is_finite());
+        if self.skipped_decodes > 0 {
+            log::debug!(
+                "libde265: {} access units before the seek floor not decoded",
+                self.skipped_decodes
+            );
+        }
+        self.skipped_decodes = 0;
     }
 }

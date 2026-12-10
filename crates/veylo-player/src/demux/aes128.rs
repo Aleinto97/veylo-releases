@@ -5,6 +5,17 @@
 //! RFC 8216 §4.3.2.4 specifies for whole-segment encryption. The S-boxes and
 //! GF(2^8) multiplication tables are computed at compile time. No external
 //! crates. Keys are never logged or formatted by this module.
+//!
+//! Decryption has three tiers behind runtime feature detection, all
+//! producing bit-identical output:
+//!
+//! * AArch64 ARMv8 Crypto (`aesd` / `aesimc`), 4 CBC blocks in flight;
+//! * x86 / x86_64 AES-NI (`aesdec` / `aesdeclast`), 4 CBC blocks in flight;
+//! * a portable software fallback: the equivalent inverse cipher with four
+//!   1 KiB inverse T-tables (`TD0..TD3`) over 32-bit columns, 4 blocks
+//!   interleaved. In CBC mode the blocks of a ciphertext decrypt
+//!   independently (only the final XOR needs the previous ciphertext block),
+//!   which is what the interleaving exploits.
 
 use std::fmt;
 
@@ -88,6 +99,7 @@ const fn invert(s: &[u8; 256]) -> [u8; 256] {
     inv
 }
 
+#[cfg(test)]
 const fn mul_table(k: u8) -> [u8; 256] {
     let mut t = [0u8; 256];
     let mut x = 0usize;
@@ -100,15 +112,61 @@ const fn mul_table(k: u8) -> [u8; 256] {
 
 const SBOX: [u8; 256] = make_sbox();
 const INV_SBOX: [u8; 256] = invert(&SBOX);
+#[cfg(test)]
 const MUL9: [u8; 256] = mul_table(9);
+#[cfg(test)]
 const MUL11: [u8; 256] = mul_table(11);
+#[cfg(test)]
 const MUL13: [u8; 256] = mul_table(13);
+#[cfg(test)]
 const MUL14: [u8; 256] = mul_table(14);
+
+/// Inverse T-table: the InvSubBytes + InvMixColumns contribution of the byte
+/// `x` in row 0 of a column (little-endian column word, row 0 in the low
+/// byte).
+const fn make_td0() -> [u32; 256] {
+    let mut t = [0u32; 256];
+    let mut x = 0usize;
+    while x < 256 {
+        let s = INV_SBOX[x];
+        t[x] = u32::from_le_bytes([gmul(s, 14), gmul(s, 9), gmul(s, 13), gmul(s, 11)]);
+        x += 1;
+    }
+    t
+}
+
+const fn rotate_table(t: &[u32; 256], bits: u32) -> [u32; 256] {
+    let mut r = [0u32; 256];
+    let mut x = 0usize;
+    while x < 256 {
+        r[x] = t[x].rotate_left(bits);
+        x += 1;
+    }
+    r
+}
+
+/// The four 1 KiB inverse T-tables (rows 0..=3 of a column).
+static TD0: [u32; 256] = make_td0();
+static TD1: [u32; 256] = rotate_table(&make_td0(), 8);
+static TD2: [u32; 256] = rotate_table(&make_td0(), 16);
+static TD3: [u32; 256] = rotate_table(&make_td0(), 24);
 
 /// An expanded AES-128 key (11 round keys).
 #[derive(Clone)]
 pub struct Aes128 {
+    #[cfg_attr(
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "x86_64",
+            test
+        )),
+        allow(dead_code)
+    )]
     round_keys: [[u8; BLOCK]; ROUNDS + 1],
+    /// Equivalent-inverse-cipher key words (little-endian columns): the
+    /// round keys, with InvMixColumns applied to rounds 1..=9.
+    dec_words: [u32; 4 * (ROUNDS + 1)],
 }
 
 impl fmt::Debug for Aes128 {
@@ -145,20 +203,105 @@ impl Aes128 {
                 rk[4 * c..4 * c + 4].copy_from_slice(&w[4 * r + c]);
             }
         }
-        Self { round_keys }
+        let mut dec_words = [0u32; 4 * (ROUNDS + 1)];
+        for (i, word) in dec_words.iter_mut().enumerate() {
+            let w = u32::from_le_bytes(w[i]);
+            let round = i / 4;
+            *word = if round == 0 || round == ROUNDS {
+                w
+            } else {
+                // InvMixColumns of the key word.
+                TD0[usize::from(SBOX[(w & 0xFF) as usize])]
+                    ^ TD1[usize::from(SBOX[((w >> 8) & 0xFF) as usize])]
+                    ^ TD2[usize::from(SBOX[((w >> 16) & 0xFF) as usize])]
+                    ^ TD3[usize::from(SBOX[(w >> 24) as usize])]
+            };
+        }
+        Self {
+            round_keys,
+            dec_words,
+        }
     }
 
+    #[cfg(test)]
     fn add_round_key(state: &mut [u8; BLOCK], rk: &[u8; BLOCK]) {
         for (s, k) in state.iter_mut().zip(rk) {
             *s ^= k;
         }
     }
 
-    /// FIPS-197 §5.3 `InvCipher` of one block, in place.
+    #[cfg(test)]
+    /// FIPS-197 §5.3 `InvCipher` of one block, in place (table based).
     pub fn decrypt_block(&self, state: &mut [u8; BLOCK]) {
+        let mut cols = [0u32; 4];
+        for (c, ch) in cols.iter_mut().zip(state.chunks_exact(4)) {
+            *c = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+        }
+        let out = self.td_decrypt_cols([cols])[0];
+        for (ch, c) in state.chunks_exact_mut(4).zip(out) {
+            ch.copy_from_slice(&c.to_le_bytes());
+        }
+    }
+
+    /// Equivalent inverse cipher over `N` independent blocks at once
+    /// (interleaved so the table loads of different blocks overlap).
+    #[inline(always)]
+    fn td_decrypt_cols<const N: usize>(&self, mut s: [[u32; 4]; N]) -> [[u32; 4]; N] {
+        let k = &self.dec_words;
+        for st in s.iter_mut() {
+            for c in 0..4 {
+                st[c] ^= k[4 * ROUNDS + c];
+            }
+        }
+        for round in (1..ROUNDS).rev() {
+            let rk = &k[4 * round..4 * round + 4];
+            for st in s.iter_mut() {
+                let [s0, s1, s2, s3] = *st;
+                // InvShiftRows picks row r of column c from column c - r.
+                st[0] = TD0[(s0 & 0xFF) as usize]
+                    ^ TD1[((s3 >> 8) & 0xFF) as usize]
+                    ^ TD2[((s2 >> 16) & 0xFF) as usize]
+                    ^ TD3[(s1 >> 24) as usize]
+                    ^ rk[0];
+                st[1] = TD0[(s1 & 0xFF) as usize]
+                    ^ TD1[((s0 >> 8) & 0xFF) as usize]
+                    ^ TD2[((s3 >> 16) & 0xFF) as usize]
+                    ^ TD3[(s2 >> 24) as usize]
+                    ^ rk[1];
+                st[2] = TD0[(s2 & 0xFF) as usize]
+                    ^ TD1[((s1 >> 8) & 0xFF) as usize]
+                    ^ TD2[((s0 >> 16) & 0xFF) as usize]
+                    ^ TD3[(s3 >> 24) as usize]
+                    ^ rk[2];
+                st[3] = TD0[(s3 & 0xFF) as usize]
+                    ^ TD1[((s2 >> 8) & 0xFF) as usize]
+                    ^ TD2[((s1 >> 16) & 0xFF) as usize]
+                    ^ TD3[(s0 >> 24) as usize]
+                    ^ rk[3];
+            }
+        }
+        for st in s.iter_mut() {
+            let [s0, s1, s2, s3] = *st;
+            let inv = |a: u32, b: u32, c: u32, d: u32| -> u32 {
+                u32::from(INV_SBOX[(a & 0xFF) as usize])
+                    | u32::from(INV_SBOX[((b >> 8) & 0xFF) as usize]) << 8
+                    | u32::from(INV_SBOX[((c >> 16) & 0xFF) as usize]) << 16
+                    | u32::from(INV_SBOX[(d >> 24) as usize]) << 24
+            };
+            st[0] = inv(s0, s3, s2, s1) ^ k[0];
+            st[1] = inv(s1, s0, s3, s2) ^ k[1];
+            st[2] = inv(s2, s1, s0, s3) ^ k[2];
+            st[3] = inv(s3, s2, s1, s0) ^ k[3];
+        }
+        s
+    }
+
+    /// Reference byte-wise `InvCipher` (the straight FIPS-197 transcription
+    /// the fast paths are checked against).
+    #[cfg(test)]
+    pub fn decrypt_block_reference(&self, state: &mut [u8; BLOCK]) {
         Self::add_round_key(state, &self.round_keys[ROUNDS]);
         for round in (0..ROUNDS).rev() {
-            // InvShiftRows + InvSubBytes. State byte (row r, column c) is at r + 4c.
             let old = *state;
             for c in 0..4 {
                 for r in 0..4 {
@@ -167,7 +310,6 @@ impl Aes128 {
             }
             Self::add_round_key(state, &self.round_keys[round]);
             if round > 0 {
-                // InvMixColumns.
                 for col in state.chunks_exact_mut(4) {
                     let [a0, a1, a2, a3] = [col[0], col[1], col[2], col[3]].map(usize::from);
                     col[0] = MUL14[a0] ^ MUL11[a1] ^ MUL13[a2] ^ MUL9[a3];
@@ -205,25 +347,252 @@ impl Aes128 {
     }
 }
 
+/// Which implementation decrypts the blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    /// Portable inverse T-tables.
+    Table,
+    /// ARMv8 Crypto extensions.
+    #[cfg(target_arch = "aarch64")]
+    ArmCrypto,
+    /// x86 AES-NI.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    AesNi,
+}
+
+/// The fastest tier this CPU supports (detection is cached by `std`).
+fn best_tier() -> Tier {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("aes") {
+            return Tier::ArmCrypto;
+        }
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("aes") && std::arch::is_x86_feature_detected!("sse2")
+        {
+            return Tier::AesNi;
+        }
+    }
+    Tier::Table
+}
+
 /// CBC-decrypts whole blocks in place (no unpadding).
 pub fn cbc_decrypt_blocks(key: &[u8; 16], iv: &[u8; 16], data: &mut [u8]) -> Result<(), AesError> {
+    cbc_decrypt_blocks_with(best_tier(), key, iv, data)
+}
+
+fn cbc_decrypt_blocks_with(
+    tier: Tier,
+    key: &[u8; 16],
+    iv: &[u8; 16],
+    data: &mut [u8],
+) -> Result<(), AesError> {
     if data.len() % BLOCK != 0 {
         return Err(AesError::Length(data.len()));
     }
+    if data.is_empty() {
+        return Ok(());
+    }
     let aes = Aes128::new(key);
-    let mut prev = *iv;
-    for chunk in data.chunks_exact_mut(BLOCK) {
-        let mut block = [0u8; BLOCK];
-        block.copy_from_slice(chunk);
-        let cipher = block;
-        aes.decrypt_block(&mut block);
-        for (b, p) in block.iter_mut().zip(&prev) {
-            *b ^= p;
-        }
-        chunk.copy_from_slice(&block);
-        prev = cipher;
+    match tier {
+        Tier::Table => cbc_decrypt_table(&aes, iv, data),
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: `Tier::ArmCrypto` is only chosen after the `aes` feature was detected
+        // (or by tests that check it first).
+        Tier::ArmCrypto => unsafe { arm::cbc_decrypt(&aes, iv, data) },
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        // SAFETY: `Tier::AesNi` is only chosen after `aes` + `sse2` were detected
+        // (or by tests that check them first).
+        Tier::AesNi => unsafe { x86::cbc_decrypt(&aes, iv, data) },
     }
     Ok(())
+}
+
+/// Software tier: 4 blocks per step with the inverse T-tables.
+fn cbc_decrypt_table(aes: &Aes128, iv: &[u8; 16], data: &mut [u8]) {
+    #[inline(always)]
+    fn load(b: &[u8]) -> [u32; 4] {
+        [
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+        ]
+    }
+    #[inline(always)]
+    fn store(b: &mut [u8], w: [u32; 4]) {
+        for (dst, v) in b.chunks_exact_mut(4).zip(w) {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    let mut prev = load(iv);
+    let mut quads = data.chunks_exact_mut(4 * BLOCK);
+    for quad in quads.by_ref() {
+        let c = [
+            load(&quad[..16]),
+            load(&quad[16..32]),
+            load(&quad[32..48]),
+            load(&quad[48..]),
+        ];
+        let mut p = aes.td_decrypt_cols(c);
+        let chain = [prev, c[0], c[1], c[2]];
+        for (i, blk) in p.iter_mut().enumerate() {
+            for (w, x) in blk.iter_mut().zip(chain[i]) {
+                *w ^= x;
+            }
+            store(&mut quad[16 * i..16 * i + 16], *blk);
+        }
+        prev = c[3];
+    }
+    for chunk in quads.into_remainder().chunks_exact_mut(BLOCK) {
+        let c = load(chunk);
+        let mut p = aes.td_decrypt_cols([c])[0];
+        for (w, x) in p.iter_mut().zip(prev) {
+            *w ^= x;
+        }
+        store(chunk, p);
+        prev = c;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod arm {
+    use super::{Aes128, BLOCK, ROUNDS};
+    use std::arch::aarch64::*;
+
+    /// # Safety
+    /// The CPU must support the ARMv8 `aes` extension; `data` is a whole
+    /// number of blocks.
+    #[target_feature(enable = "aes")]
+    pub unsafe fn cbc_decrypt(aes: &Aes128, iv: &[u8; 16], data: &mut [u8]) {
+        // Equivalent inverse cipher keys: `aesd` XORs the key before the
+        // inverse rounds, so rounds 1..=9 take InvMixColumns(rk).
+        let mut dk = [vdupq_n_u8(0); ROUNDS + 1];
+        for (r, k) in dk.iter_mut().enumerate() {
+            let rk = vld1q_u8(aes.round_keys[r].as_ptr());
+            *k = if r == 0 || r == ROUNDS { rk } else { vaesimcq_u8(rk) };
+        }
+        let last = dk[0];
+        #[target_feature(enable = "aes")]
+        #[inline]
+        unsafe fn one(dk: &[uint8x16_t; ROUNDS + 1], last: uint8x16_t, c: uint8x16_t) -> uint8x16_t {
+            let mut s = vaesdq_u8(c, dk[ROUNDS]);
+            for r in (1..ROUNDS).rev() {
+                s = vaesimcq_u8(s);
+                s = vaesdq_u8(s, dk[r]);
+            }
+            veorq_u8(s, last)
+        }
+        let mut prev = vld1q_u8(iv.as_ptr());
+        let mut p = data.as_mut_ptr();
+        let mut left = data.len() / BLOCK;
+        while left >= 4 {
+            let c0 = vld1q_u8(p);
+            let c1 = vld1q_u8(p.add(16));
+            let c2 = vld1q_u8(p.add(32));
+            let c3 = vld1q_u8(p.add(48));
+            let (mut s0, mut s1, mut s2, mut s3) = (
+                vaesdq_u8(c0, dk[ROUNDS]),
+                vaesdq_u8(c1, dk[ROUNDS]),
+                vaesdq_u8(c2, dk[ROUNDS]),
+                vaesdq_u8(c3, dk[ROUNDS]),
+            );
+            for r in (1..ROUNDS).rev() {
+                let k = dk[r];
+                s0 = vaesdq_u8(vaesimcq_u8(s0), k);
+                s1 = vaesdq_u8(vaesimcq_u8(s1), k);
+                s2 = vaesdq_u8(vaesimcq_u8(s2), k);
+                s3 = vaesdq_u8(vaesimcq_u8(s3), k);
+            }
+            // Final AddRoundKey(rk0) folded with the CBC XOR of the
+            // previous ciphertext block.
+            vst1q_u8(p, veorq_u8(veorq_u8(s0, last), prev));
+            vst1q_u8(p.add(16), veorq_u8(veorq_u8(s1, last), c0));
+            vst1q_u8(p.add(32), veorq_u8(veorq_u8(s2, last), c1));
+            vst1q_u8(p.add(48), veorq_u8(veorq_u8(s3, last), c2));
+            prev = c3;
+            p = p.add(4 * BLOCK);
+            left -= 4;
+        }
+        while left > 0 {
+            let c = vld1q_u8(p);
+            vst1q_u8(p, veorq_u8(one(&dk, last, c), prev));
+            prev = c;
+            p = p.add(BLOCK);
+            left -= 1;
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod x86 {
+    use super::{Aes128, BLOCK, ROUNDS};
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    /// # Safety
+    /// The CPU must support `aes` and `sse2`; `data` is a whole number of
+    /// blocks.
+    #[target_feature(enable = "aes,sse2")]
+    pub unsafe fn cbc_decrypt(aes: &Aes128, iv: &[u8; 16], data: &mut [u8]) {
+        // Equivalent inverse cipher keys: InvMixColumns(rk) for rounds 1..=9.
+        let mut dk = [_mm_setzero_si128(); ROUNDS + 1];
+        for (r, k) in dk.iter_mut().enumerate() {
+            let rk = _mm_loadu_si128(aes.round_keys[r].as_ptr().cast());
+            *k = if r == 0 || r == ROUNDS { rk } else { _mm_aesimc_si128(rk) };
+        }
+        let mut prev = _mm_loadu_si128(iv.as_ptr().cast());
+        let mut p = data.as_mut_ptr();
+        let mut left = data.len() / BLOCK;
+        while left >= 4 {
+            let c0 = _mm_loadu_si128(p.cast());
+            let c1 = _mm_loadu_si128(p.add(16).cast());
+            let c2 = _mm_loadu_si128(p.add(32).cast());
+            let c3 = _mm_loadu_si128(p.add(48).cast());
+            let k = dk[ROUNDS];
+            let (mut s0, mut s1, mut s2, mut s3) = (
+                _mm_xor_si128(c0, k),
+                _mm_xor_si128(c1, k),
+                _mm_xor_si128(c2, k),
+                _mm_xor_si128(c3, k),
+            );
+            for r in (1..ROUNDS).rev() {
+                let k = dk[r];
+                s0 = _mm_aesdec_si128(s0, k);
+                s1 = _mm_aesdec_si128(s1, k);
+                s2 = _mm_aesdec_si128(s2, k);
+                s3 = _mm_aesdec_si128(s3, k);
+            }
+            let k = dk[0];
+            s0 = _mm_aesdeclast_si128(s0, k);
+            s1 = _mm_aesdeclast_si128(s1, k);
+            s2 = _mm_aesdeclast_si128(s2, k);
+            s3 = _mm_aesdeclast_si128(s3, k);
+            _mm_storeu_si128(p.cast(), _mm_xor_si128(s0, prev));
+            _mm_storeu_si128(p.add(16).cast(), _mm_xor_si128(s1, c0));
+            _mm_storeu_si128(p.add(32).cast(), _mm_xor_si128(s2, c1));
+            _mm_storeu_si128(p.add(48).cast(), _mm_xor_si128(s3, c2));
+            prev = c3;
+            p = p.add(4 * BLOCK);
+            left -= 4;
+        }
+        while left > 0 {
+            let c = _mm_loadu_si128(p.cast());
+            let mut s = _mm_xor_si128(c, dk[ROUNDS]);
+            for r in (1..ROUNDS).rev() {
+                s = _mm_aesdec_si128(s, dk[r]);
+            }
+            s = _mm_aesdeclast_si128(s, dk[0]);
+            _mm_storeu_si128(p.cast(), _mm_xor_si128(s, prev));
+            prev = c;
+            p = p.add(BLOCK);
+            left -= 1;
+        }
+    }
 }
 
 /// Length of `data` without its PKCS#7 padding.
@@ -398,5 +767,112 @@ mod tests {
                 assert_eq!(cbc_decrypt(&wrong, &iv, enc), Err(AesError::Padding));
             }
         }
+    }
+
+    /// Tiers this CPU can run (the table tier always).
+    fn tiers() -> Vec<Tier> {
+        let mut v = vec![Tier::Table];
+        let best = best_tier();
+        if best != Tier::Table {
+            v.push(best);
+        }
+        v
+    }
+
+    /// Deterministic pseudo-random bytes.
+    fn noise(len: usize, mut seed: u64) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (seed >> 33) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn table_block_matches_reference_inverse_cipher() {
+        for k in 0..32u64 {
+            let key: [u8; 16] = noise(16, k).try_into().unwrap();
+            let aes = Aes128::new(&key);
+            for b in 0..32u64 {
+                let blk: [u8; 16] = noise(16, 1000 * k + b).try_into().unwrap();
+                let (mut fast, mut slow) = (blk, blk);
+                aes.decrypt_block(&mut fast);
+                aes.decrypt_block_reference(&mut slow);
+                assert_eq!(fast, slow);
+            }
+        }
+    }
+
+    #[test]
+    fn every_tier_matches_sp800_38a() {
+        let key = arr("2b7e151628aed2a6abf7158809cf4f3c");
+        let iv = arr("000102030405060708090a0b0c0d0e0f");
+        let cipher = hex(
+            "7649abac8119b246cee98e9b12e9197d 5086cb9b507219ee95db113a917678b2
+             73bed6b8e3c1743b7116e69e22229516 3ff1caa1681fac09120eca307586e1a7",
+        );
+        let plain = hex(
+            "6bc1bee22e409f96e93d7e117393172a ae2d8a571e03ac9c9eb76fac45af8e51
+             30c81c46a35ce411e5fbc1191a0a52ef f69f2445df4f9b17ad2b417be66c3710",
+        );
+        for tier in tiers() {
+            let mut data = cipher.clone();
+            cbc_decrypt_blocks_with(tier, &key, &iv, &mut data).unwrap();
+            assert_eq!(data, plain, "{tier:?}");
+            // One block at a time (the single-block tails).
+            for n in 1..=4 {
+                let mut part = cipher[..16 * n].to_vec();
+                cbc_decrypt_blocks_with(tier, &key, &iv, &mut part).unwrap();
+                assert_eq!(part, plain[..16 * n], "{tier:?} {n} blocks");
+            }
+        }
+    }
+
+    #[test]
+    fn tiers_agree_on_aligned_and_unaligned_buffers() {
+        let key: [u8; 16] = noise(16, 77).try_into().unwrap();
+        let iv: [u8; 16] = noise(16, 78).try_into().unwrap();
+        // Lengths around the 4-block step and multi-KiB runs.
+        let mut lens: Vec<usize> = (0..=17).collect();
+        lens.extend([63, 64, 65, 255, 256, 257, 1024, 4099]);
+        for blocks in lens {
+            let plain = noise(blocks * 16, blocks as u64 + 5);
+            // Encrypt with the independent reference encryptor (no padding).
+            let aes = Aes128::new(&key);
+            let mut enc = plain.clone();
+            let mut prev = iv;
+            for chunk in enc.chunks_exact_mut(16) {
+                let mut b = [0u8; 16];
+                for ((o, c), p) in b.iter_mut().zip(chunk.iter()).zip(&prev) {
+                    *o = c ^ p;
+                }
+                aes.encrypt_block(&mut b);
+                chunk.copy_from_slice(&b);
+                prev = b;
+            }
+            for offset in 0..4 {
+                for tier in tiers() {
+                    // `offset` bytes of slack in front: misaligned data pointer.
+                    let mut backing = vec![0xA5u8; offset + enc.len()];
+                    backing[offset..].copy_from_slice(&enc);
+                    cbc_decrypt_blocks_with(tier, &key, &iv, &mut backing[offset..]).unwrap();
+                    assert_eq!(&backing[offset..], &plain[..], "{tier:?} {blocks} blocks +{offset}");
+                    assert!(backing[..offset].iter().all(|&b| b == 0xA5), "front guard");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hardware_tier_equals_table_tier_on_a_large_buffer() {
+        let key: [u8; 16] = noise(16, 9).try_into().unwrap();
+        let iv: [u8; 16] = noise(16, 10).try_into().unwrap();
+        let cipher = noise(256 * 1024, 11);
+        let mut a = cipher.clone();
+        let mut b = cipher;
+        cbc_decrypt_blocks_with(Tier::Table, &key, &iv, &mut a).unwrap();
+        cbc_decrypt_blocks_with(best_tier(), &key, &iv, &mut b).unwrap();
+        assert_eq!(a, b);
     }
 }

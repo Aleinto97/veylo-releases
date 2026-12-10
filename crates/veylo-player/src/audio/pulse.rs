@@ -4,7 +4,9 @@
 //! `pipewire-pulse`, which follows the default sink across hot-plugs
 //! (Bluetooth headphones connecting mid-playback), reports the full sink
 //! latency (A2DP included) for lip-sync, and flushes instantly on pause and
-//! seek. One thread renders a fixed chunk and hands it to the blocking
+//! seek. A pause puts back what its flush dropped (see [`Rewind`]), so
+//! resuming neither skips audio nor jumps the clock; a seek drops it all.
+//! One thread renders a fixed chunk and hands it to the blocking
 //! `pa_simple_write`, which paces the loop: no busy-waiting, even when the
 //! player has nothing queued and the chunk is silence.
 //!
@@ -17,6 +19,7 @@
 //! No build-time C library: the five functions are resolved with
 //! `libloading`, so a system without libpulse simply falls back to cpal.
 
+use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,6 +46,9 @@ const TARGET_BUFFER_SECS: f64 = 0.060;
 const FALLBACK_LATENCY_SECS: f64 = TARGET_BUFFER_SECS;
 /// Latency above this is treated as bogus and clamped.
 const MAX_LATENCY_SECS: f64 = 2.0;
+/// Written audio kept for a pause to put back what its flush drops (at
+/// most `tlength`, see [`pause_dropped_secs`]), with room to spare.
+const HISTORY_SECS: f64 = 0.150;
 /// First pause between reconnect attempts after the server went away;
 /// doubled per failed attempt up to [`RECONNECT_MAX_DELAY`].
 const RECONNECT_DELAY: Duration = Duration::from_millis(100);
@@ -295,9 +301,18 @@ impl Conn {
     }
 
     fn latency_secs(&mut self) -> f64 {
+        latency_secs(self.latency_usec())
+    }
+
+    /// The latency, or `None` when the server cannot report one.
+    fn latency_checked(&mut self) -> Option<f64> {
+        checked_latency_secs(self.latency_usec())
+    }
+
+    fn latency_usec(&mut self) -> u64 {
         let mut err: c_int = 0;
         // SAFETY: handle is live.
-        latency_secs(unsafe { (self.api.get_latency)(self.handle, &mut err) })
+        unsafe { (self.api.get_latency)(self.handle, &mut err) }
     }
 
     fn flush(&mut self) {
@@ -318,11 +333,143 @@ impl Drop for Conn {
 
 /// `pa_usec_t` latency to seconds; `(pa_usec_t)-1` is an error.
 fn latency_secs(usec: u64) -> f64 {
-    if usec == u64::MAX {
-        FALLBACK_LATENCY_SECS
-    } else {
-        (usec as f64 * 1e-6).clamp(0.0, MAX_LATENCY_SECS)
+    checked_latency_secs(usec).unwrap_or(FALLBACK_LATENCY_SECS)
+}
+
+/// [`latency_secs`] without the fallback: `None` for the error value.
+fn checked_latency_secs(usec: u64) -> Option<f64> {
+    (usec != u64::MAX).then(|| (usec as f64 * 1e-6).clamp(0.0, MAX_LATENCY_SECS))
+}
+
+/// The tail of what was written, so a pause can put back what its flush
+/// dropped. `pa_simple_flush` throws away everything the server still holds
+/// (60–80 ms): without this every pause/resume skipped that much audio, and
+/// the clock, frozen on the audible sample, jumped as far on resume. A seek
+/// or reconnect clears it all.
+#[derive(Debug)]
+struct Rewind {
+    channels: usize,
+    /// The last samples written (interleaved, whole frames), oldest first.
+    history: VecDeque<f32>,
+    /// Most samples `history` keeps.
+    cap: usize,
+    /// Samples at the end of `history` rendered while paused: silence
+    /// outside the timeline, dropped by a rewind but never written again.
+    silent_tail: usize,
+    /// Samples to write again before rendering more, oldest first.
+    replay: VecDeque<f32>,
+}
+
+impl Rewind {
+    fn new(rate: u32, channels: u8) -> Self {
+        let channels = usize::from(channels.max(1));
+        // At least `tlength` and two chunks, even at 8 kHz where one chunk
+        // is 128 ms.
+        let frames = ((f64::from(rate) * HISTORY_SECS).ceil() as usize)
+            .max((f64::from(rate) * TARGET_BUFFER_SECS).ceil() as usize + 2 * CHUNK_FRAMES);
+        let cap = frames * channels;
+        Self {
+            channels,
+            history: VecDeque::with_capacity(cap),
+            cap,
+            silent_tail: 0,
+            replay: VecDeque::new(),
+        }
     }
+
+    /// `samples` reached the server; `live` is false for pause silence.
+    fn record(&mut self, samples: &[f32], live: bool) {
+        self.history.extend(samples.iter().copied());
+        self.silent_tail = if live {
+            0
+        } else {
+            self.silent_tail + samples.len()
+        };
+        let excess = self.history.len().saturating_sub(self.cap);
+        if excess > 0 {
+            self.history.drain(..excess);
+        }
+        self.silent_tail = self.silent_tail.min(self.history.len());
+    }
+
+    /// A flush dropped the last `dropped_secs` written: queue them to be
+    /// written again, ahead of anything still waiting from an earlier
+    /// rewind. Returns the samples queued.
+    fn rewind(&mut self, dropped_secs: f64, rate: u32) -> usize {
+        let (dropped, replay) = rewind_span(
+            dropped_secs,
+            rate,
+            self.channels,
+            self.history.len(),
+            self.silent_tail,
+        );
+        let start = self.history.len() - dropped;
+        // Written again later, they return to the history then.
+        let mut tail: Vec<f32> = self.history.drain(start..).collect();
+        tail.truncate(replay);
+        for s in tail.into_iter().rev() {
+            self.replay.push_front(s);
+        }
+        self.silent_tail = 0;
+        replay
+    }
+
+    /// Move the next replayed samples (whole frames) into `buf`; returns
+    /// how many, 0 when nothing waits.
+    fn take_replay(&mut self, buf: &mut [f32]) -> usize {
+        let n = self.replay.len().min(buf.len() / self.channels * self.channels);
+        for (dst, src) in buf.iter_mut().zip(self.replay.drain(..n)) {
+            *dst = src;
+        }
+        n
+    }
+
+    /// A seek or a new connection: nothing written before plays again.
+    fn clear(&mut self) {
+        self.history.clear();
+        self.replay.clear();
+        self.silent_tail = 0;
+    }
+}
+
+/// Seconds of written audio a pause's flush threw away, from the latency
+/// just before and just after it. What still counts after the flush (a
+/// device buffer no flush reaches, e.g. Bluetooth on PulseAudio) plays out
+/// during the pause. The flush only empties the stream's own buffer, which
+/// never holds more than `tlength`: PipeWire-Pulse reports no latency at
+/// all right after a flush, though the device (e.g. a speaker DSP chain
+/// worth 170 ms) still plays what it had, so its whole figure would replay
+/// audio already heard.
+fn pause_dropped_secs(before: f64, after: f64) -> f64 {
+    let dropped = before - after;
+    if dropped.is_finite() {
+        dropped.clamp(0.0, TARGET_BUFFER_SECS)
+    } else {
+        0.0
+    }
+}
+
+/// Of `history_len` written samples (interleaved, `channels` per frame),
+/// those the last `dropped_secs` at `rate` cover (whole frames, at most the
+/// history), and how many of them to write again: all but the
+/// `silent_tail` of pause silence at the end. `(dropped, replay)`.
+fn rewind_span(
+    dropped_secs: f64,
+    rate: u32,
+    channels: usize,
+    history_len: usize,
+    silent_tail: usize,
+) -> (usize, usize) {
+    let channels = channels.max(1);
+    let frames = if dropped_secs.is_finite() && dropped_secs > 0.0 {
+        (dropped_secs * f64::from(rate)).round() as usize
+    } else {
+        0
+    };
+    let whole = history_len / channels * channels;
+    let dropped = frames.saturating_mul(channels).min(whole);
+    let silent = silent_tail.min(dropped);
+    (dropped, dropped - silent)
 }
 
 fn sample_spec(rate: u32, channels: u8) -> PaSampleSpec {
@@ -375,11 +522,13 @@ impl PulseStream {
     /// Connect synchronously (an error here means "use another backend"),
     /// then start the output thread calling `render(buf, latency_secs)` for
     /// each interleaved f32 chunk, where `latency_secs` is how long until the
-    /// chunk's first sample is audible.
+    /// chunk's first sample is audible. `render` returns `false` when the
+    /// chunk is pause silence outside the timeline (nothing consumed), which
+    /// a pause's rewind must not write again.
     #[allow(dead_code)]
     pub(super) fn open<F>(rate: u32, channels: u8, render: F) -> Result<Self>
     where
-        F: FnMut(&mut [f32], f64) + Send + 'static,
+        F: FnMut(&mut [f32], f64) -> bool + Send + 'static,
     {
         Self::open_on(rate, channels, None, render)
     }
@@ -393,7 +542,7 @@ impl PulseStream {
         render: F,
     ) -> Result<Self>
     where
-        F: FnMut(&mut [f32], f64) + Send + 'static,
+        F: FnMut(&mut [f32], f64) -> bool + Send + 'static,
     {
         let rate = rate.clamp(8_000, 192_000);
         let channels = channels.clamp(1, PA_CHANNELS_MAX as u8);
@@ -447,13 +596,15 @@ impl PulseStream {
         self.near_underruns.load(Ordering::Relaxed)
     }
 
-    /// Stop writing and drop what the server still holds; resume on `false`.
+    /// Stop writing and drop what the server still holds; resume on `false`
+    /// with what that flush dropped, so nothing is skipped.
     pub(super) fn set_paused(&self, paused: bool) {
         lock(&self.control).paused = paused;
         self.control.1.notify_all();
     }
 
-    /// Drop what the server still holds (seek) before the next chunk.
+    /// Drop what the server still holds (seek) before the next chunk, and
+    /// anything a pause kept to write again.
     pub(super) fn request_flush(&self) {
         let mut c = lock(&self.control);
         c.flush_gen = c.flush_gen.wrapping_add(1);
@@ -491,7 +642,7 @@ fn output_loop<F>(
     near_underruns: &AtomicU64,
     mut render: F,
 ) where
-    F: FnMut(&mut [f32], f64),
+    F: FnMut(&mut [f32], f64) -> bool,
 {
     // Below one chunk of queued audio the next write is close to late.
     let chunk_secs = CHUNK_FRAMES as f64 / f64::from(params.spec.rate.max(1));
@@ -506,6 +657,8 @@ fn output_loop<F>(
     let mut failures = 0u32;
     let mut last_flush_gen = 0u64;
     let mut flushed_for_pause = false;
+    let rate = params.spec.rate;
+    let mut rewind = Rewind::new(rate, params.spec.channels);
     loop {
         let c = lock(control);
         if c.shutdown {
@@ -516,7 +669,21 @@ fn output_loop<F>(
             if !flushed_for_pause {
                 drop(c);
                 if let Some(conn) = conn.as_mut() {
+                    // The flush drops what the server holds and has not
+                    // played: measure it to write it again on resume.
+                    let before = conn.latency_checked();
                     conn.flush();
+                    if let Some(before) = before {
+                        let after = conn.latency_checked().unwrap_or(0.0);
+                        let dropped = pause_dropped_secs(before, after);
+                        let kept = rewind.rewind(dropped, rate);
+                        log::trace!(
+                            "pulse: pause flush: latency {:.1} -> {:.1} ms, replaying {:.1} ms",
+                            before * 1e3,
+                            after * 1e3,
+                            (kept / rewind.channels) as f64 * 1e3 / f64::from(rate.max(1))
+                        );
+                    }
                 }
                 flushed_for_pause = true;
                 continue;
@@ -550,6 +717,7 @@ fn output_loop<F>(
                     writes = 0;
                     // What the old connection held is gone: start clean.
                     last_flush_gen = lock(control).flush_gen;
+                    rewind.clear();
                 }
                 Err(e) => {
                     failures = failures.saturating_add(1);
@@ -566,14 +734,24 @@ fn output_loop<F>(
         if flush {
             stream.flush();
             writes = 0;
+            // A seek: nothing from before it plays again.
+            rewind.clear();
         }
-        let latency = stream.latency_secs();
-        if writes >= warm_after && latency < chunk_secs {
-            near_underruns.fetch_add(1, Ordering::Relaxed);
-        }
+        // What a pause dropped goes first, then new audio; both are already
+        // counted on the clock, so the replay renders nothing.
+        let replayed = rewind.take_replay(&mut buf);
+        let (len, live) = if replayed > 0 {
+            (replayed, true)
+        } else {
+            let latency = stream.latency_secs();
+            if writes >= warm_after && latency < chunk_secs {
+                near_underruns.fetch_add(1, Ordering::Relaxed);
+            }
+            (buf.len(), render(&mut buf, latency))
+        };
         writes = writes.saturating_add(1);
-        render(&mut buf, latency);
-        if let Err(e) = stream.write(&buf) {
+        let chunk = &buf[..len];
+        if let Err(e) = stream.write(chunk) {
             log::warn!("audio output: pulse write failed ({e}); reconnecting");
             // Free the broken connection before the first reconnect attempt.
             conn = None;
@@ -581,6 +759,8 @@ fn output_loop<F>(
             if wait_shutdown(control, RECONNECT_DELAY) {
                 break;
             }
+        } else {
+            rewind.record(chunk, live);
         }
     }
 }
@@ -692,7 +872,7 @@ mod tests {
             Pos::Other(_) => -1,
         };
         for ch in [2u8, 6, 8] {
-            let want: Vec<i32> = layout(usize::from(ch)).into_iter().map(to_pa).collect();
+            let want: Vec<i32> = layout(usize::from(ch)).iter().copied().map(to_pa).collect();
             assert_eq!(&channel_map(ch).unwrap().map[..usize::from(ch)], &want[..]);
         }
     }
@@ -727,6 +907,135 @@ mod tests {
         // Bluetooth-sized latency passes; absurd values clamp to 2 s.
         assert!((latency_secs(1_500_000) - 1.5).abs() < 1e-12);
         assert_eq!(latency_secs(60_000_000), MAX_LATENCY_SECS);
+        // The rewind needs the real figure: no fallback guess.
+        assert_eq!(checked_latency_secs(u64::MAX), None);
+        assert_eq!(checked_latency_secs(80_000), Some(0.08));
+    }
+
+    #[test]
+    fn a_pause_drops_at_most_the_stream_buffer() {
+        // PulseAudio, rewinding ALSA sink: the flush reaches the sink too.
+        assert!((pause_dropped_secs(0.055, 0.002) - 0.053).abs() < 1e-12);
+        // PulseAudio, Bluetooth: the sink part stays and plays out.
+        assert!((pause_dropped_secs(0.230, 0.180) - 0.050).abs() < 1e-12);
+        // PipeWire-Pulse reads 0 after the flush (measured 237.5 -> 0 ms on
+        // a speaker DSP chain): only the stream buffer was dropped.
+        assert_eq!(pause_dropped_secs(0.2375, 0.0), TARGET_BUFFER_SECS);
+        // Never negative, never garbage.
+        assert_eq!(pause_dropped_secs(0.010, 0.040), 0.0);
+        assert_eq!(pause_dropped_secs(f64::NAN, 0.0), 0.0);
+        assert_eq!(pause_dropped_secs(f64::INFINITY, 0.0), 0.0);
+    }
+
+    #[test]
+    fn rewind_span_is_the_dropped_time_in_whole_frames() {
+        // 80 ms at 48 kHz stereo: 3840 frames, 7680 samples.
+        assert_eq!(rewind_span(0.080, 48_000, 2, 20_000, 0), (7680, 7680));
+        // Rounded to whole frames: 0.504 frames is one.
+        assert_eq!(rewind_span(0.000_010_5, 48_000, 2, 20_000, 0), (2, 2));
+        assert_eq!(rewind_span(0.000_010_5, 48_000, 6, 20_000, 0), (6, 6));
+        // Never more than the history holds (whole frames of it).
+        assert_eq!(rewind_span(1.0, 48_000, 2, 1001, 0), (1000, 1000));
+        assert_eq!(rewind_span(1.0, 48_000, 2, 0, 0), (0, 0));
+        // Pause silence at the end is dropped but not written again.
+        assert_eq!(rewind_span(0.080, 48_000, 2, 20_000, 2048), (7680, 5632));
+        assert_eq!(rewind_span(0.010, 48_000, 2, 20_000, 2048), (960, 0));
+        // Nothing for no time, a negative difference or garbage.
+        for secs in [0.0, -0.02, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(rewind_span(secs, 48_000, 2, 20_000, 0), (0, 0), "{secs}");
+        }
+    }
+
+    /// Interleaved stereo frames `range`, each `(i, -i)`.
+    fn frames(range: std::ops::Range<usize>) -> Vec<f32> {
+        range.flat_map(|i| [i as f32, -(i as f32)]).collect()
+    }
+
+    /// Write out everything queued for replay in `chunk`-frame pieces,
+    /// recording it as the output loop does.
+    fn drain_replay(r: &mut Rewind, chunk: usize) -> Vec<f32> {
+        let mut buf = vec![0.0; chunk * 2];
+        let mut out = Vec::new();
+        loop {
+            let n = r.take_replay(&mut buf);
+            if n == 0 {
+                return out;
+            }
+            out.extend_from_slice(&buf[..n]);
+            r.record(&buf[..n], true);
+        }
+    }
+
+    #[test]
+    fn a_pause_writes_what_its_flush_dropped_again_in_order() {
+        // 1 kHz: one frame per millisecond.
+        let mut r = Rewind::new(1000, 2);
+        for chunk in frames(0..100).chunks(20) {
+            r.record(chunk, true);
+        }
+        // The flush dropped the last 30 ms written: frames 70..100.
+        assert_eq!(r.rewind(0.030, 1000), 60);
+        assert_eq!(r.history.len(), 140);
+        assert_eq!(drain_replay(&mut r, 16), frames(70..100));
+        // Written again, they are history again, in place.
+        assert_eq!(r.history.iter().copied().collect::<Vec<_>>(), frames(0..100));
+        // Nothing left: new audio renders next.
+        assert_eq!(r.take_replay(&mut [0.0; 8]), 0);
+    }
+
+    #[test]
+    fn pause_silence_is_dropped_not_replayed() {
+        let mut r = Rewind::new(1000, 2);
+        r.record(&frames(0..50), true);
+        // The host froze the clock first: one chunk of pause silence.
+        r.record(&[0.0; 20], false);
+        assert_eq!(r.silent_tail, 20);
+        // 20 ms dropped: 10 frames of audio, 10 of silence.
+        assert_eq!(r.rewind(0.020, 1000), 20);
+        assert_eq!(r.silent_tail, 0);
+        assert_eq!(drain_replay(&mut r, 1024), frames(40..50));
+        assert_eq!(r.history.iter().copied().collect::<Vec<_>>(), frames(0..50));
+        // Live audio ends a silent tail.
+        r.record(&[0.0; 4], false);
+        r.record(&frames(50..52), true);
+        assert_eq!(r.silent_tail, 0);
+    }
+
+    #[test]
+    fn a_second_pause_mid_replay_keeps_the_order() {
+        let mut r = Rewind::new(1000, 2);
+        r.record(&frames(0..100), true);
+        assert_eq!(r.rewind(0.030, 1000), 60);
+        // Resume writes 10 of the 30 frames, then pauses again with the
+        // last 5 written still unplayed.
+        let mut buf = [0.0; 20];
+        assert_eq!(r.take_replay(&mut buf), 20);
+        r.record(&buf, true);
+        assert_eq!(r.rewind(0.005, 1000), 10);
+        assert_eq!(drain_replay(&mut r, 7), frames(75..100));
+    }
+
+    #[test]
+    fn the_history_is_bounded_and_a_seek_clears_everything() {
+        let mut r = Rewind::new(48_000, 2);
+        // 150 ms at 48 kHz.
+        assert_eq!(r.cap, 7200 * 2);
+        for _ in 0..20 {
+            r.record(&[0.5; 2048], true);
+        }
+        assert_eq!(r.history.len(), r.cap);
+        // At most the history goes back, however much the server held.
+        assert_eq!(r.rewind(1.0, 48_000), r.cap);
+        assert!(r.history.is_empty());
+        r.clear();
+        assert_eq!(r.take_replay(&mut [0.0; 64]), 0);
+        // Odd buffers take whole frames only.
+        r.record(&frames(0..4), true);
+        r.rewind(0.004, 1000);
+        let mut odd = [0.0; 5];
+        assert_eq!(r.take_replay(&mut odd), 4);
+        // 8 kHz chunks are 128 ms: the history still holds two and `tlength`.
+        assert_eq!(Rewind::new(8_000, 1).cap, 480 + 2 * CHUNK_FRAMES);
     }
 
     /// Needs a running PulseAudio / PipeWire-Pulse server:
@@ -741,6 +1050,7 @@ mod tests {
             buf.fill(0.0);
             c.fetch_add(1, Ordering::Relaxed);
             l.store(latency.to_bits(), Ordering::Relaxed);
+            true
         })
         .expect("pulse server");
         assert_eq!((stream.rate(), stream.channels()), (48_000, 2));

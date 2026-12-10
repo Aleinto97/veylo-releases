@@ -1109,6 +1109,110 @@ impl Av1TileGroup {
 }
 
 // ---------------------------------------------------------------------
+// Disposable temporal units (seek pre-roll).
+
+/// `refresh_frame_flags` of a frame header OBU payload, read from the
+/// header's first fields only (no reference state is needed or changed).
+///
+/// `None` for anything that may touch decoder state beyond the reference
+/// slots, or that needs reference state to interpret: a
+/// `show_existing_frame` header (showing a key frame reloads every slot)
+/// and an error-resilient frame (its `ref_order_hint[]` can invalidate
+/// slots). Also `None` when the header is truncated.
+pub fn frame_header_refresh_flags(
+    seq: &Av1SequenceHeader,
+    payload: &[u8],
+    temporal_id: u8,
+    spatial_id: u8,
+) -> Option<u8> {
+    if seq.reduced_still_picture_header {
+        // A shown key frame.
+        return Some(0xff);
+    }
+    let mut r = BitReader::new(payload);
+    if r.read_flag().ok()? {
+        return None; // show_existing_frame
+    }
+    let frame_type = r.read_bits(2).ok()? as u8;
+    let frame_is_intra = matches!(frame_type, KEY_FRAME | INTRA_ONLY_FRAME);
+    let show_frame = r.read_flag().ok()?;
+    if show_frame && seq.decoder_model_info_present_flag && !seq.equal_picture_interval {
+        r.read_bits(u32::from(seq.frame_presentation_time_length_minus_1) + 1)
+            .ok()?;
+    }
+    if !show_frame {
+        r.read_flag().ok()?; // showable_frame
+    }
+    if frame_type == SWITCH_FRAME || (frame_type == KEY_FRAME && show_frame) {
+        // Error resilient, and refreshes every slot.
+        return None;
+    }
+    if r.read_flag().ok()? {
+        return None; // error_resilient_mode
+    }
+    r.read_flag().ok()?; // disable_cdf_update
+    let allow_screen_content_tools =
+        if seq.seq_force_screen_content_tools == SELECT_SCREEN_CONTENT_TOOLS {
+            r.read_flag().ok()?
+        } else {
+            seq.seq_force_screen_content_tools == 1
+        };
+    if allow_screen_content_tools && seq.seq_force_integer_mv == SELECT_INTEGER_MV {
+        r.read_flag().ok()?; // force_integer_mv
+    }
+    if seq.frame_id_numbers_present_flag {
+        r.read_bits(seq.id_len()).ok()?; // current_frame_id
+    }
+    r.read_flag().ok()?; // frame_size_override_flag
+    r.read_bits(seq.order_hint_bits).ok()?; // order_hint
+    if !frame_is_intra {
+        r.read_bits(3).ok()?; // primary_ref_frame
+    }
+    if seq.decoder_model_info_present_flag && r.read_flag().ok()? {
+        for op in &seq.operating_points {
+            if op.decoder_model_present {
+                let in_t = (op.idc >> temporal_id) & 1 == 1;
+                let in_s = (op.idc >> (u32::from(spatial_id) + 8)) & 1 == 1;
+                if op.idc == 0 || (in_t && in_s) {
+                    r.read_bits(u32::from(seq.buffer_removal_time_length_minus_1) + 1)
+                        .ok()?;
+                }
+            }
+        }
+    }
+    Some(r.read_bits(8).ok()? as u8)
+}
+
+/// True when decoding the temporal unit `data` cannot change what any
+/// later frame decodes to, so a seek pre-roll may drop it undecoded: it
+/// holds at least one frame, every frame header refreshes no reference
+/// slot (see [`frame_header_refresh_flags`]), and besides frame headers,
+/// frames and tile groups it carries only temporal delimiters, redundant
+/// frame headers and padding (a sequence header, metadata or tile list
+/// keeps it).
+pub fn temporal_unit_is_disposable(seq: &Av1SequenceHeader, data: &[u8]) -> bool {
+    let Ok(obus) = split_obus(data) else {
+        return false;
+    };
+    let mut frames = 0usize;
+    for obu in &obus {
+        match obu.obu_type {
+            OBU_FRAME_HEADER | OBU_FRAME => {
+                let flags =
+                    frame_header_refresh_flags(seq, obu.payload, obu.temporal_id, obu.spatial_id);
+                if flags != Some(0) {
+                    return false;
+                }
+                frames += 1;
+            }
+            OBU_TEMPORAL_DELIMITER | OBU_TILE_GROUP | OBU_REDUNDANT_FRAME_HEADER | OBU_PADDING => {}
+            _ => return false,
+        }
+    }
+    frames > 0
+}
+
+// ---------------------------------------------------------------------
 // The parser.
 
 /// Frame header parser with the reference state it reads (`RefValid`,
@@ -3107,6 +3211,7 @@ pub(crate) mod tests {
         let mut global = 0;
         let mut tiles = 0;
         let mut pending: Option<Av1FrameHeader> = None;
+        let mut disposable_frames = 0usize;
         for obu in split_obus(&data).unwrap() {
             match obu.obu_type {
                 OBU_SEQUENCE_HEADER => {
@@ -3116,6 +3221,28 @@ pub(crate) mod tests {
                     let h = parser
                         .parse_frame_header(obu.payload, obu.temporal_id, obu.spatial_id)
                         .unwrap_or_else(|e| panic!("{label}: frame header {checked}: {e}"));
+                    // The state-free prefix reader agrees with the full
+                    // parser wherever it answers.
+                    let seq = parser.seq.as_ref().unwrap();
+                    let quick = frame_header_refresh_flags(
+                        seq,
+                        obu.payload,
+                        obu.temporal_id,
+                        obu.spatial_id,
+                    );
+                    let expect = if seq.reduced_still_picture_header {
+                        Some(0xff)
+                    } else {
+                        (!h.show_existing_frame && !h.error_resilient_mode)
+                            .then_some(h.refresh_frame_flags)
+                    };
+                    assert_eq!(
+                        quick, expect,
+                        "{label}: frame header {checked}: refresh flags"
+                    );
+                    if quick == Some(0) {
+                        disposable_frames += 1;
+                    }
                     let t = traced
                         .get(checked)
                         .unwrap_or_else(|| panic!("{label}: FFmpeg saw fewer frame headers"));
@@ -3183,7 +3310,7 @@ pub(crate) mod tests {
         assert_eq!(checked, traced.len(), "{label}: frame header count");
         eprintln!(
             "{label}: {checked} frame headers ({total_compared} fields, {global} global motion \
-             models), {tiles} tiles match FFmpeg"
+             models), {tiles} tiles match FFmpeg; {disposable_frames} refresh no slot"
         );
         if label == "global-motion" {
             assert!(global > 0, "{label}: no global motion coded");

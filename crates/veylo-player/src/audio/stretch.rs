@@ -38,6 +38,113 @@ pub fn is_unity(speed: f64) -> bool {
     !speed.is_finite() || (speed - 1.0).abs() < BYPASS_TOLERANCE
 }
 
+/// Accumulators of the correlation kernels: independent partial sums break
+/// the add dependency chain and let the compiler use full-width SIMD (SSE2,
+/// NEON, or AVX2 where the CPU has it).
+const LANES: usize = 16;
+
+/// Dot product of two equal-length slices with `LANES` partial sums.
+#[inline(always)]
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let mut acc = [0.0f32; LANES];
+    let (ca, cb) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
+    let (ra, rb) = (ca.remainder(), cb.remainder());
+    for (x, y) in ca.zip(cb) {
+        for i in 0..LANES {
+            acc[i] += x[i] * y[i];
+        }
+    }
+    let mut tail = 0.0f32;
+    for (x, y) in ra.iter().zip(rb) {
+        tail += x * y;
+    }
+    reduce(&acc) + tail
+}
+
+/// Sum of squares with eight partial sums, in f64 (the squares are exact).
+#[inline(always)]
+fn energy(a: &[f32]) -> f64 {
+    let mut acc = [0.0f64; 8];
+    let c = a.chunks_exact(8);
+    let r = c.remainder();
+    for x in c {
+        for i in 0..8 {
+            acc[i] += f64::from(x[i]) * f64::from(x[i]);
+        }
+    }
+    let mut tail = 0.0;
+    for &x in r {
+        tail += f64::from(x) * f64::from(x);
+    }
+    ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7])) + tail
+}
+
+#[inline(always)]
+fn reduce(acc: &[f32; LANES]) -> f32 {
+    let mut half = [0.0f32; LANES / 2];
+    for i in 0..LANES / 2 {
+        half[i] = acc[i] + acc[i + LANES / 2];
+    }
+    let mut quarter = [0.0f32; LANES / 4];
+    for i in 0..LANES / 4 {
+        quarter[i] = half[i] + half[i + LANES / 4];
+    }
+    (quarter[0] + quarter[2]) + (quarter[1] + quarter[3])
+}
+
+/// Normalised similarity: the correlation over the segment's norm (the
+/// template's norm is the same for every candidate).
+#[inline(always)]
+fn similarity(dot: f32, energy: f64) -> f32 {
+    let energy = energy as f32;
+    if energy <= f32::EPSILON {
+        0.0
+    } else {
+        dot / energy.sqrt()
+    }
+}
+
+/// Scores of the `steps + 1` coarse candidates: candidate `k` correlates
+/// `template` with `window[COARSE_STEP / 2 * k..]`. Energies slide along the
+/// window (add the samples entering, drop those leaving).
+#[inline(always)]
+fn scan_grid_impl(template: &[f32], window: &[f32], steps: usize) -> Vec<f32> {
+    const SHIFT: usize = COARSE_STEP / 2;
+    let n = template.len();
+    let mut scores = Vec::with_capacity(steps + 1);
+    let mut e = energy(&window[..n]);
+    for k in 0..=steps {
+        let at = SHIFT * k;
+        scores.push(similarity(dot(template, &window[at..at + n]), e));
+        if k < steps {
+            for i in 0..SHIFT {
+                let (gone, came) = (window[at + i], window[at + n + i]);
+                e += f64::from(came) * f64::from(came) - f64::from(gone) * f64::from(gone);
+            }
+        }
+    }
+    scores
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_grid_avx2(template: &[f32], window: &[f32], steps: usize) -> Vec<f32> {
+    scan_grid_impl(template, window, steps)
+}
+
+fn scan_grid(template: &[f32], window: &[f32], steps: usize) -> Vec<f32> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU supports AVX2 (checked just above).
+            return unsafe { scan_grid_avx2(template, window, steps) };
+        }
+    }
+    scan_grid_impl(template, window, steps)
+}
+
 /// Streaming WSOLA over interleaved frames of a fixed channel count.
 #[derive(Debug, Clone)]
 pub struct TimeStretch {
@@ -45,7 +152,8 @@ pub struct TimeStretch {
     hop: usize,
     seek: usize,
     /// Rising (first) and falling (second) half of a periodic Hann window
-    /// of `2 * hop`: `rise[j] + fall[j] == 1`.
+    /// of `2 * hop`: `rise[j] + fall[j] == 1`. Repeated per channel
+    /// (`[j * channels + c]`) so the overlap-add is a plain element-wise loop.
     rise: Vec<f32>,
     fall: Vec<f32>,
     /// Input frames (interleaved) from absolute frame `start` on.
@@ -61,6 +169,13 @@ pub struct TimeStretch {
     prev: u64,
     /// Nominal (unshifted) input position of the last placed segment.
     tau: f64,
+    /// Search scratch, reused every hop: the template and the search window
+    /// of the channel sum, every second sample (contiguous, so the
+    /// correlation runs on plain slices).
+    template: Vec<f32>,
+    window: Vec<f32>,
+    /// One output hop, before it is appended to the caller's queue.
+    chunk: Vec<f32>,
 }
 
 impl TimeStretch {
@@ -75,12 +190,17 @@ impl TimeStretch {
         let rise: Vec<f32> = (0..hop).map(w).collect();
         // Exactly complementary, so a constant passes through unchanged.
         let fall: Vec<f32> = rise.iter().map(|r| 1.0 - r).collect();
+        let per_channel = |half: &[f32]| -> Vec<f32> {
+            half.iter()
+                .flat_map(|&v| std::iter::repeat_n(v, channels))
+                .collect()
+        };
         Self {
             channels,
             hop,
             seek,
-            rise,
-            fall,
+            rise: per_channel(&rise),
+            fall: per_channel(&fall),
             buf: Vec::new(),
             mono: Vec::new(),
             start: 0,
@@ -88,6 +208,9 @@ impl TimeStretch {
             primed: false,
             prev: 0,
             tau: 0.0,
+            template: Vec::with_capacity(hop / 2 + 1),
+            window: Vec::with_capacity(seek + hop + 2),
+            chunk: Vec::with_capacity(hop * channels),
         }
     }
 
@@ -132,14 +255,46 @@ impl TimeStretch {
 
     fn pull(&mut self, src: &mut VecDeque<f32>, frames: usize) {
         let ch = self.channels;
-        for _ in 0..frames {
-            let mut sum = 0.0;
-            for _ in 0..ch {
-                let s = src.pop_front().unwrap_or(0.0);
-                sum += s;
-                self.buf.push(s);
+        let mut left = frames;
+        while left > 0 {
+            let head = src.as_slices().0;
+            let whole = (head.len() / ch).min(left);
+            if whole > 0 {
+                // Whole frames in the contiguous front part: copy in bulk.
+                self.take_frames(&head[..whole * ch]);
+                src.drain(..whole * ch);
+                left -= whole;
+            } else {
+                // A frame straddling the ring's seam.
+                let mut sum = 0.0;
+                for _ in 0..ch {
+                    let s = src.pop_front().unwrap_or(0.0);
+                    sum += s;
+                    self.buf.push(s);
+                }
+                self.mono.push(sum);
+                left -= 1;
             }
-            self.mono.push(sum);
+        }
+    }
+
+    /// Appends whole interleaved frames to the input buffers.
+    fn take_frames(&mut self, samples: &[f32]) {
+        let ch = self.channels;
+        self.buf.extend_from_slice(samples);
+        self.mono.reserve(samples.len() / ch);
+        match ch {
+            1 => self.mono.extend(samples.iter().map(|&s| 0.0 + s)),
+            2 => self
+                .mono
+                .extend(samples.chunks_exact(2).map(|f| 0.0 + f[0] + f[1])),
+            _ => self.mono.extend(samples.chunks_exact(ch).map(|f| {
+                let mut sum = 0.0;
+                for &s in f {
+                    sum += s;
+                }
+                sum
+            })),
         }
     }
 
@@ -158,48 +313,69 @@ impl TimeStretch {
         (want - end).max(1) as usize
     }
 
-    /// Normalised similarity of the segment at `p` to the template at
-    /// `prev`, every `dec`-th sample.
-    fn score(&self, p: u64, dec: usize) -> f32 {
-        let t = &self.mono[(self.prev - self.start) as usize..][..self.hop];
-        let x = &self.mono[(p - self.start) as usize..][..self.hop];
-        let (mut dot, mut energy) = (0.0f32, 0.0f32);
-        for j in (0..self.hop).step_by(dec) {
-            dot += t[j] * x[j];
-            energy += x[j] * x[j];
-        }
-        if energy <= f32::EPSILON {
-            0.0
-        } else {
-            dot / energy.sqrt()
-        }
-    }
-
     /// Best segment start in `lo..=hi`, preferring `centre` on ties.
-    fn best_start(&self, lo: u64, hi: u64, centre: u64) -> u64 {
+    ///
+    /// Coarse pass: every `COARSE_STEP`-th start, correlated on every second
+    /// sample. The template and the window are decimated once into
+    /// contiguous scratch, so each candidate is one dot product of two plain
+    /// slices, and the candidates' energies slide along the window instead of
+    /// being summed again. Fine pass: the starts around the coarse winner,
+    /// sample-exact.
+    fn best_start(&mut self, lo: u64, hi: u64, centre: u64) -> u64 {
+        let hop = self.hop;
+        let n = hop.div_ceil(2);
+        let prev_at = (self.prev - self.start) as usize;
+        let lo_at = (lo - self.start) as usize;
+        let steps = ((hi - lo) / COARSE_STEP as u64) as usize;
+        // Candidate k starts at `lo + COARSE_STEP * k`: its decimated
+        // samples are `window[COARSE_STEP / 2 * k..][..n]`.
+        let window_len = COARSE_STEP / 2 * steps + n;
+        self.template.clear();
+        self.template
+            .extend(self.mono[prev_at..prev_at + hop].iter().step_by(2).copied());
+        self.window.clear();
+        self.window.extend(
+            self.mono[lo_at..lo_at + 2 * window_len - 1]
+                .iter()
+                .step_by(2)
+                .copied(),
+        );
+        // The nominal position need not sit on the coarse grid.
+        let centre_at = (centre - self.start) as usize;
+        let centre_dec: Vec<f32> = self.mono[centre_at..centre_at + hop]
+            .iter()
+            .step_by(2)
+            .copied()
+            .collect();
         let mut best = centre;
-        let mut best_score = self.score(centre, 2);
-        let mut p = lo;
-        while p <= hi {
-            let s = self.score(p, 2);
+        let mut best_score = similarity(dot(&self.template, &centre_dec), energy(&centre_dec));
+        let grid = scan_grid(&self.template, &self.window, steps);
+        // `grid[k]` is candidate k's score; strictly greater wins, so the
+        // earliest of equals (and `centre` over all) is kept.
+        for (k, &s) in grid.iter().enumerate() {
             if s > best_score {
-                best = p;
+                best = lo + (COARSE_STEP * k) as u64;
                 best_score = s;
             }
-            p += COARSE_STEP as u64;
         }
         let from = best.saturating_sub(COARSE_STEP as u64 - 1).max(lo);
         let to = (best + COARSE_STEP as u64 - 1).min(hi);
-        let mut fine = best;
-        let mut fine_score = self.score(best, 1);
+        let template = &self.mono[prev_at..prev_at + hop];
+        let fine = |p: u64| {
+            let at = (p - self.start) as usize;
+            let x = &self.mono[at..at + hop];
+            similarity(dot(template, x), energy(x))
+        };
+        let mut found = best;
+        let mut found_score = fine(best);
         for p in from..=to {
-            let s = self.score(p, 1);
-            if s > fine_score {
-                fine = p;
-                fine_score = s;
+            let s = fine(p);
+            if s > found_score {
+                found = p;
+                found_score = s;
             }
         }
-        fine
+        found
     }
 
     /// One WSOLA step: append `hop` frames to `out`. `false` (nothing done)
@@ -213,10 +389,13 @@ impl TimeStretch {
             // Pretend a segment ended just before the first frame: its
             // falling half is the input itself, so output starts at full
             // level and continues the audio already played seamlessly.
-            for (j, f) in self.fall.iter().enumerate() {
-                for c in 0..ch {
-                    self.acc[j * ch + c] = self.buf[j * ch + c] * f;
-                }
+            for ((a, &x), &f) in self
+                .acc
+                .iter_mut()
+                .zip(&self.buf[..hop * ch])
+                .zip(&self.fall)
+            {
+                *a = x * f;
             }
             self.prev = self.start;
             self.tau = self.start as f64 - hop as f64;
@@ -231,20 +410,23 @@ impl TimeStretch {
         let lo = centre.saturating_sub(self.seek as u64).max(self.start);
         let p = self.best_start(lo, hi, centre);
         let at = (p - self.start) as usize * ch;
-        for j in 0..hop {
-            let r = self.rise[j];
-            for c in 0..ch {
-                let i = j * ch + c;
-                out.push_back(self.acc[i] + self.buf[at + i] * r);
-            }
-        }
-        let tail = at + hop * ch;
-        for j in 0..hop {
-            let f = self.fall[j];
-            for c in 0..ch {
-                let i = j * ch + c;
-                self.acc[i] = self.buf[tail + i] * f;
-            }
+        let n = hop * ch;
+        self.chunk.clear();
+        self.chunk.extend(
+            self.acc[..n]
+                .iter()
+                .zip(&self.buf[at..at + n])
+                .zip(&self.rise[..n])
+                .map(|((&a, &x), &r)| a + x * r),
+        );
+        out.extend(self.chunk.iter());
+        let tail = at + n;
+        for ((a, &x), &f) in self.acc[..n]
+            .iter_mut()
+            .zip(&self.buf[tail..tail + n])
+            .zip(&self.fall[..n])
+        {
+            *a = x * f;
         }
         self.prev = p + hop as u64;
         self.tau = tau;
@@ -300,7 +482,7 @@ impl TimeStretch {
     pub fn drain(&mut self, out: &mut VecDeque<f32>) -> usize {
         let from = if self.primed { self.prev } else { self.start };
         let at = ((from - self.start) as usize * self.channels).min(self.buf.len());
-        out.extend(self.buf[at..].iter().copied());
+        out.extend(self.buf[at..].iter());
         let n = (self.buf.len() - at) / self.channels;
         self.reset();
         n
@@ -462,5 +644,98 @@ mod tests {
             out.iter().copied().collect::<Vec<_>>(),
             (0..100).map(|i| i as f32).collect::<Vec<_>>()
         );
+    }
+
+    /// The search this one replaced: strided scalar dot products with the
+    /// energy summed again for every candidate.
+    fn reference_score(mono: &[f32], prev: usize, p: usize, hop: usize, dec: usize) -> f32 {
+        let t = &mono[prev..][..hop];
+        let x = &mono[p..][..hop];
+        let (mut dot, mut energy) = (0.0f32, 0.0f32);
+        for j in (0..hop).step_by(dec) {
+            dot += t[j] * x[j];
+            energy += x[j] * x[j];
+        }
+        if energy <= f32::EPSILON {
+            0.0
+        } else {
+            dot / energy.sqrt()
+        }
+    }
+
+    fn reference_best(mono: &[f32], prev: usize, hop: usize, lo: usize, hi: usize, centre: usize) -> (usize, f32) {
+        let mut best = centre;
+        let mut best_score = reference_score(mono, prev, centre, hop, 2);
+        let mut p = lo;
+        while p <= hi {
+            let s = reference_score(mono, prev, p, hop, 2);
+            if s > best_score {
+                best = p;
+                best_score = s;
+            }
+            p += COARSE_STEP;
+        }
+        let from = best.saturating_sub(COARSE_STEP - 1).max(lo);
+        let to = (best + COARSE_STEP - 1).min(hi);
+        let mut fine = best;
+        let mut fine_score = reference_score(mono, prev, best, hop, 1);
+        for p in from..=to {
+            let s = reference_score(mono, prev, p, hop, 1);
+            if s > fine_score {
+                fine = p;
+                fine_score = s;
+            }
+        }
+        (fine, fine_score)
+    }
+
+    #[test]
+    fn search_picks_the_segment_the_scalar_search_did() {
+        let mut state = 0x1234_5678u64;
+        let mut noise = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+        };
+        // Speech-like: a pitch with harmonics, an envelope and noise.
+        let frames = RATE as usize * 3;
+        let mono: Vec<f32> = (0..frames)
+            .map(|i| {
+                let t = i as f64 / f64::from(RATE);
+                let env = 0.2 + 0.8 * (0.5 + 0.5 * (std::f64::consts::TAU * 3.1 * t).sin());
+                let f0 = 130.0 + 20.0 * (std::f64::consts::TAU * 0.7 * t).sin();
+                let tone = (std::f64::consts::TAU * f0 * t).sin() * 0.5
+                    + (std::f64::consts::TAU * 2.0 * f0 * t).sin() * 0.3
+                    + (std::f64::consts::TAU * 3.0 * f0 * t).sin() * 0.15;
+                (tone * env) as f32 + 0.05 * noise()
+            })
+            .collect();
+        let mut ts = TimeStretch::new(1, RATE);
+        ts.buf = mono.clone();
+        ts.mono = mono.clone();
+        let (hop, seek) = (ts.hop, ts.seek);
+        let (mut same, mut total) = (0, 0);
+        let mut at = seek + 10;
+        while at + 2 * hop + seek + 2 * hop + 10 < frames {
+            ts.prev = at as u64;
+            let centre = at + hop + (total * 37) % 300;
+            let lo = centre - seek;
+            let hi = centre + seek;
+            let got = ts.best_start(lo as u64, hi as u64, centre as u64) as usize;
+            let (want, want_score) = reference_best(&mono, at, hop, lo, hi, centre);
+            total += 1;
+            if got == want {
+                same += 1;
+            } else {
+                // Only a near-tie may differ (summation order).
+                let got_score = reference_score(&mono, at, got, hop, 1);
+                assert!(
+                    (got_score - want_score).abs() <= 1e-3 * want_score.abs().max(1.0),
+                    "hop {total}: picked {got} ({got_score}), scalar search {want} ({want_score})"
+                );
+            }
+            at += hop / 2 + 113;
+        }
+        assert!(total > 80, "{total}");
+        assert!(same * 100 >= total * 97, "{same}/{total} identical picks");
     }
 }

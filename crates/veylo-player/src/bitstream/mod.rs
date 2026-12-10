@@ -257,17 +257,37 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
+    /// The next 64 bits from the current position, MSB first, with zeros
+    /// past the end of the data. At least `min(57, bits_left())` of them
+    /// are real data (one unaligned 8-byte load away from the end).
+    #[inline(always)]
+    fn peek64(&self) -> u64 {
+        let byte = self.pos >> 3;
+        let word = match self.data.get(byte..byte + 8) {
+            Some(b) => u64::from_be_bytes(b.try_into().unwrap()),
+            None => {
+                let mut b = [0u8; 8];
+                if let Some(tail) = self.data.get(byte..) {
+                    b[..tail.len()].copy_from_slice(tail);
+                }
+                u64::from_be_bytes(b)
+            }
+        };
+        word << (self.pos & 7)
+    }
+
+    #[inline]
     pub fn read_bit(&mut self) -> Result<bool> {
-        if self.pos >= self.data.len() * 8 {
+        let Some(&byte) = self.data.get(self.pos >> 3) else {
             return Err(err("bit reader: read past end of data"));
-        }
-        let byte = self.data[self.pos / 8];
-        let bit = (byte >> (7 - (self.pos % 8))) & 1;
+        };
+        let bit = (byte >> (7 - (self.pos & 7))) & 1;
         self.pos += 1;
         Ok(bit == 1)
     }
 
     /// Read `n` (0..=32) bits as an unsigned big-endian value.
+    #[inline]
     pub fn read_bits(&mut self, n: u32) -> Result<u32> {
         if n > 32 {
             return Err(err(format!("bit reader: cannot read {n} bits at once")));
@@ -275,20 +295,13 @@ impl<'a> BitReader<'a> {
         if n as usize > self.bits_left() {
             return Err(err("bit reader: read past end of data"));
         }
-        let mut value: u64 = 0;
-        let mut remaining = n as usize;
-        while remaining > 0 {
-            let byte = self.data[self.pos / 8] as u64;
-            let bit_in_byte = self.pos % 8;
-            let available = 8 - bit_in_byte;
-            let take = available.min(remaining);
-            let shift = available - take;
-            let chunk = (byte >> shift) & ((1u64 << take) - 1);
-            value = (value << take) | chunk;
-            self.pos += take;
-            remaining -= take;
+        if n == 0 {
+            return Ok(0);
         }
-        Ok(value as u32)
+        // `peek64` holds at least 57 valid bits (>= 32 = max n).
+        let value = (self.peek64() >> (64 - n)) as u32;
+        self.pos += n as usize;
+        Ok(value)
     }
 
     pub fn read_flag(&mut self) -> Result<bool> {
@@ -296,19 +309,46 @@ impl<'a> BitReader<'a> {
     }
 
     /// Unsigned Exp-Golomb `ue(v)`.
+    ///
+    /// Same results and the same position afterwards as reading the
+    /// prefix bit by bit, errors included: 32 zero bits consume 32 bits,
+    /// zeros up to the end of the data consume them all, and a suffix
+    /// that does not fit leaves the reader just after the prefix's 1.
+    #[inline]
     pub fn read_ue(&mut self) -> Result<u32> {
-        let mut leading_zeros = 0u32;
-        while !self.read_bit()? {
-            leading_zeros += 1;
-            if leading_zeros > 31 {
-                return Err(err("bit reader: Exp-Golomb code longer than 32 bits"));
-            }
+        let left = self.bits_left();
+        if left == 0 {
+            return Err(err("bit reader: read past end of data"));
         }
-        if leading_zeros == 0 {
+        let window = self.peek64();
+        // Zeros before the first 1 among the real (available) bits; the
+        // window holds >= min(57, left) real bits, so <= 32 is exact.
+        let lz = window.leading_zeros() as usize;
+        if lz >= 32 && left >= 32 {
+            self.pos += 32;
+            return Err(err("bit reader: Exp-Golomb code longer than 32 bits"));
+        }
+        if lz >= left {
+            // Only zeros remain (fewer than 32 of them).
+            self.pos += left;
+            return Err(err("bit reader: read past end of data"));
+        }
+        // `lz` < 32 and a 1 follows it within the data.
+        self.pos += lz + 1;
+        if lz == 0 {
             return Ok(0);
         }
-        let suffix = self.read_bits(leading_zeros)? as u64;
-        let value = (1u64 << leading_zeros) - 1 + suffix;
+        let n = lz as u32;
+        let suffix = if 2 * lz < 57 {
+            if lz > self.bits_left() {
+                return Err(err("bit reader: read past end of data"));
+            }
+            self.pos += lz;
+            (window << (lz + 1)) >> (64 - n)
+        } else {
+            u64::from(self.read_bits(n)?)
+        };
+        let value = (1u64 << n) - 1 + suffix;
         u32::try_from(value).map_err(|_| err("bit reader: Exp-Golomb value overflows u32"))
     }
 
@@ -461,6 +501,217 @@ pub fn sei_hdr_metadata_from_ebsp(ebsp: &[u8]) -> HdrMetadata {
     parse_sei_hdr_metadata(&rbsp_from_ebsp(ebsp))
 }
 
+/// Calls `f` with the `payloadType` of every message of an SEI payload
+/// (EBSP, without the NAL header), in order, walking the headers in place
+/// like [`sei_may_carry_hdr`]. Returns `false` when the walk hits a
+/// truncated message before the RBSP trailing bits.
+fn for_each_sei_payload_type(ebsp: &[u8], mut f: impl FnMut(u32)) -> bool {
+    let mut c = EbspCursor {
+        data: ebsp,
+        pos: 0,
+        zeros: 0,
+    };
+    loop {
+        // more_rbsp_data(): the trailing `0x80` (and any zero bytes after
+        // it, as cabac_zero_words or padding) ends the messages.
+        let rest = &ebsp[c.pos.min(ebsp.len())..];
+        if rest.first().is_none_or(|&b| b == 0x80) && rest.iter().skip(1).all(|&b| b == 0) {
+            return true;
+        }
+        let Some(payload_type) = c.read_ff_coded() else {
+            return false;
+        };
+        f(payload_type);
+        let Some(size) = c.read_ff_coded() else {
+            return false;
+        };
+        for _ in 0..size {
+            if c.next_byte().is_none() {
+                return false;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Seek pre-roll: access units nothing later depends on
+// ---------------------------------------------------------------------------
+
+/// Pictures presented more than this (seconds) before a seek floor
+/// ([`crate::VideoDecoder::set_seek_floor`]) that no later picture can
+/// depend on may be left undecoded.
+pub const SEEK_SKIP_MARGIN_SECS: f64 = 0.05;
+
+/// Whether a picture presented at `pts_secs` is far enough before `floor`
+/// to be left undecoded when nothing depends on it.
+#[inline]
+pub fn seek_skips_decode(floor: Option<f64>, pts_secs: f64) -> bool {
+    floor.is_some_and(|f| f.is_finite() && pts_secs + SEEK_SKIP_MARGIN_SECS < f)
+}
+
+/// SEI messages that carry nothing a later picture's decoding (or which
+/// pictures a decoder outputs) depends on: buffering period, picture
+/// timing, pan-scan, filler, ITU-T T.35 and unregistered user data,
+/// decoded picture hash, mastering display, content light level and
+/// alternative transfer. A recovery point, film grain (persistent) or
+/// anything unknown keeps its access unit.
+const SEI_PAYLOADS_SAFE_TO_DROP: &[u32] = &[0, 1, 2, 3, 4, 5, 132, 137, 144, 147];
+
+fn sei_safe_to_drop(ebsp: &[u8]) -> bool {
+    let mut safe = true;
+    let complete =
+        for_each_sei_payload_type(ebsp, |t| safe &= SEI_PAYLOADS_SAFE_TO_DROP.contains(&t));
+    complete && safe
+}
+
+/// NAL unit syntax a [`PreRollGate`] classifies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NalCodec {
+    H264,
+    Hevc,
+}
+
+/// Decides which access units a seek pre-roll may drop before they reach
+/// a decoder, with exactly the rules the VA-API decoders use:
+///
+/// * H.264: every slice has `nal_ref_idc == 0` (7.4.1: never a reference,
+///   and it leaves POC / frame_num history alone).
+/// * HEVC: every slice is a sub-layer non-reference picture (`TRAIL_N`,
+///   `TSA_N`, `STSA_N`, `RADL_N`, `RASL_N`) in the highest sub-layer
+///   (`TemporalId >= sps_max_sub_layers_minus1`), base layer only.
+///
+/// On top of that, for decoders whose internals are not ours, an access
+/// unit is only dropped when it carries nothing else that could matter:
+/// besides such slices only access unit delimiters, filler data,
+/// unspecified NAL types and SEI messages from a fixed list. Parameter
+/// sets, end-of-sequence units, data partitions, extensions, recovery
+/// points or film grain keep it. H.264 drops only once every SPS seen
+/// is progressive (`frame_mbs_only_flag`): a reference first field with
+/// a non-reference second field in the next packet would otherwise be
+/// left unpaired. HEVC drops only once an SPS was seen, and uses the
+/// highest `sps_max_sub_layers_minus1` of all of them.
+///
+/// Dropped access units therefore change neither the reference pictures
+/// nor any state later pictures are decoded with: every picture that is
+/// decoded comes out bit-identical.
+#[derive(Debug, Clone)]
+pub struct PreRollGate {
+    codec: NalCodec,
+    /// H.264: `Some(true)` while every SPS seen is frame-only.
+    h264_progressive: Option<bool>,
+    /// HEVC: highest `sps_max_sub_layers_minus1` seen.
+    hevc_max_sub_layers_minus1: Option<u8>,
+}
+
+/// One access unit being classified by [`PreRollGate::scan`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AuScan {
+    slices: u32,
+    keep: bool,
+}
+
+impl AuScan {
+    /// Every NAL unit was scanned and the access unit may be dropped.
+    pub fn disposable(&self) -> bool {
+        !self.keep && self.slices > 0
+    }
+}
+
+impl PreRollGate {
+    pub fn new(codec: NalCodec) -> Self {
+        Self {
+            codec,
+            h264_progressive: None,
+            hevc_max_sub_layers_minus1: None,
+        }
+    }
+
+    /// Note the parameter sets among `nals` (configuration record units)
+    /// without classifying them.
+    pub fn observe_config<'a>(&mut self, nals: impl IntoIterator<Item = &'a [u8]>) {
+        let mut scratch = AuScan::default();
+        for nal in nals {
+            self.scan(&mut scratch, nal);
+        }
+    }
+
+    /// Classify one NAL unit (without start code or length prefix) of an
+    /// access unit into `au`; parameter sets are noted on the way.
+    pub fn scan(&mut self, au: &mut AuScan, nal: &[u8]) {
+        let Some(&first) = nal.first() else {
+            return;
+        };
+        match self.codec {
+            NalCodec::H264 => match first & 0x1f {
+                1 => {
+                    if (first >> 5) & 3 == 0 {
+                        au.slices += 1;
+                    } else {
+                        au.keep = true;
+                    }
+                }
+                6 => au.keep |= !sei_safe_to_drop(&nal[1..]),
+                9 | 12 | 24..=31 => {}
+                7 => {
+                    let progressive = h264::ParsedNal::new(nal)
+                        .ok()
+                        .and_then(|p| h264::Sps::parse(&p.rbsp).ok())
+                        .is_some_and(|sps| sps.frame_mbs_only_flag);
+                    self.h264_progressive =
+                        Some(self.h264_progressive.unwrap_or(true) && progressive);
+                    au.keep = true;
+                }
+                _ => au.keep = true,
+            },
+            NalCodec::Hevc => {
+                let Some(&second) = nal.get(1) else {
+                    au.keep = true;
+                    return;
+                };
+                let nal_type = (first >> 1) & 0x3f;
+                let layer_id = ((first & 1) << 5) | (second >> 3);
+                let temporal_id = (second & 7).saturating_sub(1);
+                if layer_id != 0 {
+                    au.keep = true;
+                    return;
+                }
+                match nal_type {
+                    0 | 2 | 4 | 6 | 8 => {
+                        let top = self
+                            .hevc_max_sub_layers_minus1
+                            .is_some_and(|m| temporal_id >= m);
+                        if top {
+                            au.slices += 1;
+                        } else {
+                            au.keep = true;
+                        }
+                    }
+                    33 => {
+                        if let Some(&b) = nal.get(2) {
+                            let m = (b >> 1) & 7;
+                            self.hevc_max_sub_layers_minus1 =
+                                Some(self.hevc_max_sub_layers_minus1.map_or(m, |o| o.max(m)));
+                        }
+                        au.keep = true;
+                    }
+                    35 | 38 | 48..=63 => {}
+                    39 | 40 => au.keep |= !sei_safe_to_drop(&nal[2..]),
+                    _ => au.keep = true,
+                }
+            }
+        }
+    }
+
+    /// A finished scan, with the stream-level conditions applied.
+    pub fn disposable(&self, au: &AuScan) -> bool {
+        au.disposable()
+            && match self.codec {
+                NalCodec::H264 => self.h264_progressive == Some(true),
+                NalCodec::Hevc => self.hevc_max_sub_layers_minus1.is_some(),
+            }
+    }
+}
+
 /// Header fields of one NAL unit (`forbidden_zero_bit`, `nal_ref_idc`,
 /// `nal_unit_type`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -516,31 +767,46 @@ pub fn split_avcc_nals(data: &[u8], nal_length_size: u8) -> Result<Vec<&[u8]>> {
 /// into NAL units without their start codes. Trailing zero bytes of each
 /// unit (`trailing_zero_8bits`) are dropped.
 pub fn split_annexb_nals(data: &[u8]) -> Vec<&[u8]> {
-    let mut starts = Vec::new();
-    let mut i = 0usize;
-    while i + 3 <= data.len() {
-        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            starts.push(i + 3);
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    let mut nals = Vec::with_capacity(starts.len());
-    for (k, &start) in starts.iter().enumerate() {
-        let mut end = if k + 1 < starts.len() {
-            starts[k + 1] - 3
-        } else {
-            data.len()
-        };
+    let mut nals = Vec::new();
+    for_each_annexb_nal(data, |nal| nals.push(nal));
+    nals
+}
+
+/// [`split_annexb_nals`] without the `Vec`: calls `f` with each NAL unit
+/// in order.
+///
+/// One pass: the scan jumps between `0x01` bytes eight at a time (SWAR)
+/// and checks the two bytes before each for zero, so a start code is
+/// found exactly where a byte-by-byte `00 00 01` scan would find it
+/// (the scan resumes right after each start code, as that one does).
+pub fn for_each_annexb_nal<'a>(data: &'a [u8], mut f: impl FnMut(&'a [u8])) {
+    let mut emit = |start: usize, mut end: usize| {
         while end > start && data[end - 1] == 0 {
             end -= 1;
         }
         if end > start {
-            nals.push(&data[start..end]);
+            f(&data[start..end]);
+        }
+    };
+    // Start of the current NAL unit (just past its start code).
+    let mut current: Option<usize> = None;
+    // Index of the next possible start code's `0x01`: two bytes in, and
+    // after a start code two bytes past it (start codes never overlap).
+    let mut i = 2usize;
+    while let Some(j) = find_byte_from(data, 0x01, i) {
+        if data[j - 1] == 0 && data[j - 2] == 0 {
+            if let Some(start) = current {
+                emit(start, j - 2);
+            }
+            current = Some(j + 1);
+            i = j + 3;
+        } else {
+            i = j + 1;
         }
     }
-    nals
+    if let Some(start) = current {
+        emit(start, data.len());
+    }
 }
 
 /// True when `data` begins with an Annex B start code.
@@ -557,6 +823,48 @@ pub fn avcc_to_annexb(data: &[u8], nal_length_size: u8) -> Result<Vec<u8>> {
         out.extend_from_slice(nal);
     }
     Ok(out)
+}
+
+/// Walk a packet of 4-byte length-prefixed NAL units, calling `f` with
+/// each unit. Returns `false` (possibly after some calls) unless every
+/// length is non-zero and the units exactly fill `data`: the packets
+/// whose in-place start-code rewrite ([`avcc4_to_annexb_in_place`]) gives
+/// the same bytes as [`avcc_to_annexb`].
+pub fn walk_avcc4<'a>(data: &'a [u8], mut f: impl FnMut(&'a [u8])) -> bool {
+    if data.is_empty() {
+        return false;
+    }
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let Some(prefix) = data.get(pos..pos + 4) else {
+            return false;
+        };
+        let len = u32::from_be_bytes(prefix.try_into().unwrap()) as usize;
+        pos += 4;
+        if len == 0 || len > data.len() - pos {
+            return false;
+        }
+        f(&data[pos..pos + len]);
+        pos += len;
+    }
+    true
+}
+
+/// Rewrite 4-byte length-prefixed NAL units as Annex B in place, each
+/// length becoming a `00 00 00 01` start code: the same bytes as
+/// [`avcc_to_annexb`]`(buf, 4)` without a second buffer. Returns `false`
+/// and leaves `buf` untouched when [`walk_avcc4`] refuses it.
+pub fn avcc4_to_annexb_in_place(buf: &mut [u8]) -> bool {
+    if !walk_avcc4(buf, |_| {}) {
+        return false;
+    }
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let len = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+        buf[pos..pos + 4].copy_from_slice(&[0, 0, 0, 1]);
+        pos += 4 + len;
+    }
+    true
 }
 
 /// Join NAL units (without start codes) into an Annex B byte stream.
@@ -993,6 +1301,310 @@ pub(crate) mod tests {
             split_annexb_nals(&mixed),
             vec![&[0x09, 0x10][..], &[0x67, 0x42][..], &[0x68, 0xce][..]]
         );
+    }
+
+    /// The byte-at-a-time Annex B splitter the single-pass one replaced.
+    fn reference_split_annexb(data: &[u8]) -> Vec<&[u8]> {
+        let mut starts = Vec::new();
+        let mut i = 0usize;
+        while i + 3 <= data.len() {
+            if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+                starts.push(i + 3);
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        let mut nals = Vec::new();
+        for (k, &start) in starts.iter().enumerate() {
+            let mut end = starts.get(k + 1).map_or(data.len(), |&s| s - 3);
+            while end > start && data[end - 1] == 0 {
+                end -= 1;
+            }
+            if end > start {
+                nals.push(&data[start..end]);
+            }
+        }
+        nals
+    }
+
+    #[test]
+    fn single_pass_annexb_split_matches_reference() {
+        let mut seed = 0x1234_5678u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        // Zero / one heavy soup: 00 00 01, 00 00 00 01, 00 00 01 01,
+        // 00 00 00 00 01, start codes at every word offset, trailing
+        // zeros, empty NALs and truncated start codes at the end.
+        for len in (0..80).chain([255, 256, 257, 1000, 4099]) {
+            for _ in 0..60 {
+                let data: Vec<u8> = (0..len)
+                    .map(|_| match next() % 8 {
+                        0..=3 => 0,
+                        4 | 5 => 1,
+                        _ => next() as u8,
+                    })
+                    .collect();
+                assert_eq!(
+                    split_annexb_nals(&data),
+                    reference_split_annexb(&data),
+                    "{data:02x?}"
+                );
+            }
+        }
+        for case in [
+            &[][..],
+            &[0, 0, 1],
+            &[0, 0, 0, 1],
+            &[0, 0, 1, 0, 0, 1],
+            &[0, 0, 1, 1, 0, 0, 1, 0x65, 0, 0],
+            &[0, 0, 0, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x68, 0, 0, 0],
+            &[0, 0, 1, 0x41, 0, 0],
+            &[0, 1, 0x41, 0, 0, 1],
+            &[0x41, 0, 0, 1, 0x42],
+            &[0, 0, 1, 0, 0, 1, 1],
+        ] {
+            assert_eq!(
+                split_annexb_nals(case),
+                reference_split_annexb(case),
+                "{case:02x?}"
+            );
+        }
+        let mut count = 0;
+        for_each_annexb_nal(&[0, 0, 1, 0x09, 0, 0, 0, 1, 0x41, 0x80], |n| {
+            count += 1;
+            assert!(n == [0x09] || n == [0x41, 0x80]);
+        });
+        assert_eq!(count, 2);
+    }
+
+    /// The bit-at-a-time reader the 64-bit peek one replaced: same
+    /// values, same errors, same position after every call.
+    struct RefReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+
+    impl RefReader<'_> {
+        fn bits_left(&self) -> usize {
+            (self.data.len() * 8).saturating_sub(self.pos)
+        }
+        fn read_bit(&mut self) -> Option<bool> {
+            if self.pos >= self.data.len() * 8 {
+                return None;
+            }
+            let bit = (self.data[self.pos / 8] >> (7 - self.pos % 8)) & 1;
+            self.pos += 1;
+            Some(bit == 1)
+        }
+        fn read_bits(&mut self, n: u32) -> Option<u32> {
+            if n > 32 || n as usize > self.bits_left() {
+                return None;
+            }
+            let mut v = 0u64;
+            for _ in 0..n {
+                v = (v << 1) | u64::from(self.read_bit()?);
+            }
+            Some(v as u32)
+        }
+        fn read_ue(&mut self) -> Option<u32> {
+            let mut lz = 0u32;
+            while !self.read_bit()? {
+                lz += 1;
+                if lz > 31 {
+                    return None;
+                }
+            }
+            if lz == 0 {
+                return Some(0);
+            }
+            let suffix = u64::from(self.read_bits(lz)?);
+            u32::try_from((1u64 << lz) - 1 + suffix).ok()
+        }
+        fn read_se(&mut self) -> Option<i32> {
+            let k = i64::from(self.read_ue()?);
+            Some((if k % 2 == 1 { (k + 1) / 2 } else { -(k / 2) }) as i32)
+        }
+        fn skip_bits(&mut self, n: usize) -> Option<()> {
+            (n <= self.bits_left()).then(|| self.pos += n)
+        }
+    }
+
+    #[test]
+    fn peek_bit_reader_matches_bitwise_reference() {
+        let mut seed = 0xdead_beefu32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for len in (0..24).chain([31, 32, 33, 64, 100]) {
+            for round in 0..300 {
+                // Mostly-zero data gives long Exp-Golomb prefixes, 32+
+                // zero runs and suffixes running off the end.
+                let data: Vec<u8> = (0..len)
+                    .map(|_| match (next() % 16, round % 3) {
+                        (0..=11, 0) => 0,
+                        (0..=3, 1) => 0,
+                        (_, 1) => 0xff,
+                        _ => next() as u8,
+                    })
+                    .collect();
+                let mut fast = BitReader::new(&data);
+                let mut slow = RefReader {
+                    data: &data,
+                    pos: 0,
+                };
+                for _ in 0..200 {
+                    match next() % 5 {
+                        0 => assert_eq!(fast.read_ue().ok(), slow.read_ue(), "{data:02x?}"),
+                        1 => assert_eq!(fast.read_se().ok(), slow.read_se(), "{data:02x?}"),
+                        2 => {
+                            let n = next() % 34;
+                            assert_eq!(fast.read_bits(n).ok(), slow.read_bits(n), "{data:02x?}");
+                        }
+                        3 => assert_eq!(fast.read_bit().ok(), slow.read_bit()),
+                        _ => {
+                            let n = (next() % 12) as usize;
+                            assert_eq!(fast.skip_bits(n).ok(), slow.skip_bits(n));
+                        }
+                    }
+                    assert_eq!(fast.position(), slow.pos, "{data:02x?}");
+                    assert_eq!(fast.bits_left(), slow.bits_left());
+                }
+            }
+        }
+        // Exact error positions of the edge cases.
+        let mut r = BitReader::new(&[0, 0, 0, 0, 0xff]);
+        assert!(r.read_ue().is_err());
+        assert_eq!(r.position(), 32, "32 zero bits are consumed");
+        let mut r = BitReader::new(&[0, 0]);
+        assert!(r.read_ue().is_err());
+        assert_eq!(r.position(), 16, "zeros to the end are consumed");
+        let mut r = BitReader::new(&[0b0000_0010]);
+        assert!(r.read_ue().is_err());
+        assert_eq!(
+            r.position(),
+            7,
+            "a cut suffix leaves the reader after the 1"
+        );
+        let mut r = BitReader::new(&[]);
+        assert!(r.read_ue().is_err() && r.position() == 0);
+        assert!(BitReader::new(&[0xff; 8]).read_bits(33).is_err());
+        assert_eq!(BitReader::new(&[0xab]).read_bits(0).unwrap(), 0);
+    }
+
+    #[test]
+    fn in_place_len4_rewrite_matches_copying_conversion() {
+        let avcc = [
+            0, 0, 0, 2, 0x67, 0xaa, 0, 0, 0, 1, 0x68, 0, 0, 0, 3, 0x65, 1, 2,
+        ];
+        let mut buf = avcc.to_vec();
+        assert!(avcc4_to_annexb_in_place(&mut buf));
+        assert_eq!(buf, avcc_to_annexb(&avcc, 4).unwrap());
+        // Zero-length units (dropped by the copying path), bad lengths and
+        // truncated prefixes are refused and leave the buffer untouched.
+        for bad in [
+            &[0, 0, 0, 0, 0, 0, 0, 1, 0x41][..],
+            &[0, 0, 0, 5, 0x41],
+            &[0, 0, 0, 1, 0x41, 0, 0],
+            &[],
+        ] {
+            let mut b = bad.to_vec();
+            assert!(!avcc4_to_annexb_in_place(&mut b), "{bad:02x?}");
+            assert_eq!(b, bad);
+        }
+        let mut walked = Vec::new();
+        assert!(walk_avcc4(&avcc, |n| walked.push(n.to_vec())));
+        assert_eq!(walked, vec![vec![0x67, 0xaa], vec![0x68], vec![0x65, 1, 2]]);
+    }
+
+    #[test]
+    fn pre_roll_gate_follows_the_vaapi_rules() {
+        use crate::bitstream::hevc::tests::BitWriter;
+        let h264_sps = |frame_only: bool| {
+            let mut w = BitWriter::new();
+            w.u(8, 66).u(8, 0b1100_0000).u(8, 30).ue(0);
+            w.ue(0).ue(0).ue(2); // frame_num bits, poc type 0, poc lsb bits
+            w.ue(2).f(false).ue(19).ue(14);
+            w.f(frame_only);
+            if !frame_only {
+                w.f(false); // mb_adaptive_frame_field_flag
+            }
+            w.f(true).f(false).f(false);
+            let mut nal = vec![0x67];
+            nal.extend(escape(&w.trailing()));
+            nal
+        };
+        let sei = |ty: u32| {
+            let mut n = vec![0x06];
+            n.extend(sei_message(ty, &[0x11, 0x22]));
+            n.push(0x80);
+            n
+        };
+        let au = |g: &mut PreRollGate, nals: &[&[u8]]| {
+            let mut scan = AuScan::default();
+            for n in nals {
+                g.scan(&mut scan, n);
+            }
+            g.disposable(&scan)
+        };
+        let b_slice: &[u8] = &[0x01, 0x9e, 0x12];
+        let mut g = PreRollGate::new(NalCodec::H264);
+        assert!(!au(&mut g, &[b_slice]), "no SPS seen yet");
+        g.observe_config([h264_sps(true).as_slice(), &[0x68, 0xce, 0x38, 0x80]]);
+        assert!(au(&mut g, &[b_slice]));
+        assert!(au(&mut g, &[&[0x09, 0xf0], b_slice, b_slice, &sei(5), &sei(1)]));
+        assert!(!au(&mut g, &[&[0x21, 0x9a]]), "nal_ref_idc 1");
+        assert!(!au(&mut g, &[b_slice, &[0x41, 0x9a]]), "one reference slice");
+        assert!(!au(&mut g, &[&[0x65, 0x88]]), "IDR");
+        assert!(!au(&mut g, &[b_slice, &sei(6)]), "recovery point SEI");
+        assert!(!au(&mut g, &[b_slice, &sei(19)]), "film grain SEI");
+        assert!(!au(&mut g, &[b_slice, &[0x68, 0xce, 0x38, 0x80]]), "PPS");
+        assert!(!au(&mut g, &[b_slice, &[0x0a]]), "end of sequence");
+        assert!(!au(&mut g, &[b_slice, &[0x02, 0x80]]), "data partition");
+        assert!(!au(&mut g, &[&[0x09, 0xf0]]), "no slice");
+        assert!(!au(&mut g, &[]));
+        // Once a field-capable SPS shows up, nothing is dropped any more.
+        g.observe_config([h264_sps(false).as_slice()]);
+        assert!(!au(&mut g, &[b_slice]));
+        g.observe_config([h264_sps(true).as_slice()]);
+        assert!(!au(&mut g, &[b_slice]));
+
+        // HEVC: sps_max_sub_layers_minus1 = 2.
+        let hevc_sps: &[u8] = &[0x42, 0x01, (2 << 1) | 1, 0x01, 0x60];
+        let trail_n = |tid: u8| vec![0x00, tid + 1, 0xaf];
+        let mut g = PreRollGate::new(NalCodec::Hevc);
+        assert!(!au(&mut g, &[&trail_n(2)]), "no SPS seen yet");
+        g.observe_config([&[0x40, 0x01, 0x0c][..], hevc_sps, &[0x44, 0x01, 0xc1]]);
+        assert!(au(&mut g, &[&trail_n(2)]));
+        assert!(au(&mut g, &[&[0x46, 0x01, 0x50], &trail_n(2), &[0x50, 0x01, 132, 2, 1, 2, 0x80]]));
+        assert!(!au(&mut g, &[&trail_n(1)]), "lower sub-layer");
+        for t in [1u8, 3, 5, 7, 9, 10, 19, 21] {
+            assert!(!au(&mut g, &[&[t << 1, 0x03, 0xaf]]), "type {t}");
+        }
+        for t in [2u8, 4, 6, 8] {
+            assert!(au(&mut g, &[&[t << 1, 0x03, 0xaf]]), "type {t}");
+        }
+        assert!(au(&mut g, &[&trail_n(2), &[62 << 1, 0x01, 0x10]]), "unspecified type");
+        assert!(!au(&mut g, &[&[0x00, (1 << 3) | 3, 0xaf]]), "nuh_layer_id 1");
+        assert!(!au(&mut g, &[&trail_n(2), &[0x4e, 0x01, 19, 1, 0, 0x80]]), "film grain");
+        assert!(!au(&mut g, &[&trail_n(2), &[36 << 1, 0x01]]), "end of sequence");
+        assert!(!au(&mut g, &[&trail_n(2), hevc_sps]), "SPS");
+        // A later SPS with fewer sub-layers never lowers the bar.
+        g.observe_config([&[0x42, 0x01, 1][..]]);
+        assert!(!au(&mut g, &[&trail_n(1)]));
+        assert!(au(&mut g, &[&trail_n(2)]));
+
+        assert!(seek_skips_decode(Some(10.0), 9.94));
+        assert!(!seek_skips_decode(Some(10.0), 9.96));
+        assert!(!seek_skips_decode(None, 0.0));
+        assert!(!seek_skips_decode(Some(f64::NAN), 0.0));
     }
 
     #[test]

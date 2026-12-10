@@ -56,7 +56,9 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 
-use crate::bitstream::{self, av1::Av1Config, hevc::HvccConfig, AvccConfig, ColorSignal};
+use crate::bitstream::{
+    self, av1::Av1Config, hevc::HvccConfig, AuScan, AvccConfig, ColorSignal, NalCodec, PreRollGate,
+};
 use crate::{
     ColorRange, ColorSpace, HdrMetadata, Packet, PixelFormat, PlayerError, Result,
     TransferFunction, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo,
@@ -441,6 +443,32 @@ pub struct MfVideoDecoder {
     seek_floor: Option<f64>,
     frame_duration: f64,
     last_pts: f64,
+    /// Which access units a seek pre-roll may leave unsent (H.264 / HEVC).
+    pre_roll: Option<PreRollGate>,
+    /// A key frame went in since open / the last reset.
+    keyframe_seen: bool,
+    /// Access units not sent before the current seek floor.
+    skipped_decodes: u32,
+}
+
+/// One packet's payload as the MFT wants it, before the copy into the MF
+/// buffer.
+enum Body<'a> {
+    /// Sent as they are (Annex B, VP9, AV1, or a rewritten copy).
+    Bytes(Cow<'a, [u8]>),
+    /// 4-byte length-prefixed NAL units that [`bitstream::walk_avcc4`]
+    /// accepted: copied once into the locked buffer, lengths overwritten
+    /// by start codes there.
+    Len4(&'a [u8]),
+}
+
+impl Body<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Body::Bytes(b) => b.len(),
+            Body::Len4(b) => b.len(),
+        }
+    }
 }
 
 // SAFETY: the MFT, its D3D11 device and manager are free-threaded COM
@@ -517,6 +545,13 @@ impl MfVideoDecoder {
                     1.0 / 24.0
                 },
                 last_pts: 0.0,
+                pre_roll: match track.codec {
+                    VideoCodec::H264 => Some(PreRollGate::new(NalCodec::H264)),
+                    VideoCodec::Hevc => Some(PreRollGate::new(NalCodec::Hevc)),
+                    _ => None,
+                },
+                keyframe_seen: false,
+                skipped_decodes: 0,
             };
             decoder.parse_config(track);
 
@@ -559,6 +594,9 @@ impl MfVideoDecoder {
             // Annex B extradata (TS, some MKV): already in-band or usable as is.
             if bitstream::looks_like_annexb(extra) {
                 self.headers = extra.clone();
+                if let Some(gate) = self.pre_roll.as_mut() {
+                    gate.observe_config(bitstream::split_annexb_nals(extra));
+                }
             }
             return;
         }
@@ -580,6 +618,9 @@ impl MfVideoDecoder {
             _ => Vec::new(),
         };
         let refs: Vec<&[u8]> = sets.iter().map(Vec::as_slice).collect();
+        if let Some(gate) = self.pre_roll.as_mut() {
+            gate.observe_config(refs.iter().copied());
+        }
         self.headers = bitstream::avcc_to_annexb_from(&refs);
     }
 
@@ -726,32 +767,48 @@ impl MfVideoDecoder {
         }
     }
 
-    /// One packet as the MFT wants it: borrowed when it already is (VP9,
-    /// AV1, Annex B without pending headers), so only the copy into the
-    /// MF buffer remains.
-    fn input_bytes<'a>(&mut self, packet: &'a Packet) -> Result<Cow<'a, [u8]>> {
+    /// One packet as the MFT wants it: whether the parameter sets go
+    /// first, and the body, borrowed when it already is (VP9, AV1, Annex
+    /// B) or 4-byte length-prefixed (rewritten in the MF buffer), so only
+    /// the copy into the MF buffer remains. `None` when a seek pre-roll
+    /// drops the access unit.
+    fn input_bytes<'a>(&mut self, packet: &'a Packet) -> Result<Option<(bool, Body<'a>)>> {
         match self.codec {
             VideoCodec::H264 | VideoCodec::Hevc => {
+                let mut scan = AuScan::default();
                 let body = if bitstream::looks_like_annexb(&packet.data) {
-                    Cow::Borrowed(packet.data.as_slice())
+                    if let Some(gate) = self.pre_roll.as_mut() {
+                        bitstream::for_each_annexb_nal(&packet.data, |n| gate.scan(&mut scan, n));
+                    }
+                    Body::Bytes(Cow::Borrowed(packet.data.as_slice()))
+                } else if self.nal_length_size == 4 && bitstream::walk_avcc4(&packet.data, |_| {}) {
+                    if let Some(gate) = self.pre_roll.as_mut() {
+                        bitstream::walk_avcc4(&packet.data, |n| gate.scan(&mut scan, n));
+                    }
+                    Body::Len4(&packet.data)
                 } else {
-                    Cow::Owned(bitstream::avcc_to_annexb(
-                        &packet.data,
-                        self.nal_length_size,
-                    )?)
+                    let annexb = bitstream::avcc_to_annexb(&packet.data, self.nal_length_size)?;
+                    if let Some(gate) = self.pre_roll.as_mut() {
+                        bitstream::for_each_annexb_nal(&annexb, |n| gate.scan(&mut scan, n));
+                    }
+                    Body::Bytes(Cow::Owned(annexb))
                 };
-                if self.send_headers && !self.headers.is_empty() {
-                    self.send_headers = false;
-                    let mut out = Vec::with_capacity(self.headers.len() + body.len());
-                    out.extend_from_slice(&self.headers);
-                    out.extend_from_slice(&body);
-                    Ok(Cow::Owned(out))
-                } else {
-                    self.send_headers = false;
-                    Ok(body)
+                let headers = self.send_headers && !self.headers.is_empty();
+                self.send_headers = false;
+                if !headers
+                    && self.keyframe_seen
+                    && bitstream::seek_skips_decode(self.seek_floor, packet.pts_secs)
+                    && self.pre_roll.as_ref().is_some_and(|g| g.disposable(&scan))
+                {
+                    self.skipped_decodes += 1;
+                    return Ok(None);
                 }
+                Ok(Some((headers, body)))
             }
-            _ => Ok(Cow::Borrowed(packet.data.as_slice())),
+            _ => Ok(Some((
+                false,
+                Body::Bytes(Cow::Borrowed(packet.data.as_slice())),
+            ))),
         }
     }
 
@@ -781,17 +838,30 @@ impl MfVideoDecoder {
         }
     }
 
-    fn make_sample(&self, data: &[u8], packet: &Packet) -> Result<IMFSample> {
-        let len = u32::try_from(data.len())
-            .map_err(|_| PlayerError::HwDec("packet too large".into()))?;
+    /// One input sample: `prefix` then `body`, copied straight into the
+    /// locked MF buffer.
+    fn make_sample(&self, prefix: &[u8], body: &Body<'_>, packet: &Packet) -> Result<IMFSample> {
+        let total = prefix.len() + body.len();
+        let len =
+            u32::try_from(total).map_err(|_| PlayerError::HwDec("packet too large".into()))?;
         let buffer = self.api.memory_buffer(len)?;
-        // SAFETY: the locked buffer holds at least `len` bytes.
+        // SAFETY: the locked buffer holds at least `len` bytes, ours until
+        // Unlock.
         unsafe {
             let mut ptr = std::ptr::null_mut();
             buffer
                 .Lock(&mut ptr, None, None)
                 .map_err(|e| hwdec_err("IMFMediaBuffer::Lock", e))?;
-            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+            let dst = std::slice::from_raw_parts_mut(ptr, total);
+            dst[..prefix.len()].copy_from_slice(prefix);
+            match body {
+                Body::Bytes(b) => dst[prefix.len()..].copy_from_slice(b),
+                Body::Len4(b) => {
+                    dst[prefix.len()..].copy_from_slice(b);
+                    let rewritten = bitstream::avcc4_to_annexb_in_place(&mut dst[prefix.len()..]);
+                    debug_assert!(rewritten, "walk_avcc4 accepted the packet");
+                }
+            }
             let _ = buffer.Unlock();
             buffer
                 .SetCurrentLength(len)
@@ -1266,11 +1336,15 @@ impl VideoDecoder for MfVideoDecoder {
 
     fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>> {
         ensure_com();
-        let data = self.input_bytes(packet)?;
-        if data.is_empty() {
+        let Some((headers, body)) = self.input_bytes(packet)? else {
+            return Ok(Vec::new());
+        };
+        let prefix: &[u8] = if headers { &self.headers } else { &[] };
+        if prefix.is_empty() && body.len() == 0 {
             return Ok(Vec::new());
         }
-        let sample = self.make_sample(&data, packet)?;
+        let sample = self.make_sample(prefix, &body, packet)?;
+        self.keyframe_seen |= packet.is_keyframe;
         let mut frames = Vec::new();
         let mut attempts = 0;
         loop {
@@ -1319,10 +1393,18 @@ impl VideoDecoder for MfVideoDecoder {
         }
         self.discontinuity = true;
         self.send_headers = true;
+        self.keyframe_seen = false;
         Ok(())
     }
 
     fn set_seek_floor(&mut self, floor_secs: Option<f64>) {
         self.seek_floor = floor_secs.filter(|f| f.is_finite());
+        if self.skipped_decodes > 0 {
+            log::debug!(
+                "mf: {} access units before the seek floor not sent",
+                self.skipped_decodes
+            );
+        }
+        self.skipped_decodes = 0;
     }
 }

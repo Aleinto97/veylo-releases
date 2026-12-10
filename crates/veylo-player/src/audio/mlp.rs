@@ -347,6 +347,13 @@ impl<'a> Bits<'a> {
             return 0;
         }
         let byte = self.pos >> 3;
+        // The common case: one 64-bit big-endian load covers the 39 bits
+        // (7 of offset, 32 of field) any read can need.
+        if let Some(w) = self.buf.get(byte..byte + 8) {
+            let v = u64::from_be_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+            return ((v << (self.pos & 7)) >> (64 - n)) as u32;
+        }
+        // Near the end of the buffer: zero padding.
         let mut v: u64 = 0;
         for i in 0..5 {
             v = (v << 8) | u64::from(self.buf.get(byte + i).copied().unwrap_or(0));
@@ -460,6 +467,9 @@ pub struct MlpDecoder {
     matrix_changed: u32,
     filter_changed: [[u32; 2]; MAX_CHANNELS],
     out_mask: u64,
+    /// Scratch: the PCM of the access unit being decoded, reused from unit
+    /// to unit.
+    au_buf: Vec<f32>,
     /// Integrity failures seen (checksums and lossless checks); decoding
     /// continues past them, like FFmpeg, but tests assert they stay zero.
     checks_failed: u64,
@@ -503,6 +513,7 @@ impl MlpDecoder {
             matrix_changed: 0,
             filter_changed: [[0; 2]; MAX_CHANNELS],
             out_mask: 0,
+            au_buf: Vec::new(),
             checks_failed: 0,
             access_units: 0,
         }
@@ -537,6 +548,7 @@ impl MlpDecoder {
         let mut frames: Vec<AudioFrame> = Vec::new();
         let mut off = 0;
         let mut produced: u64 = 0;
+        let mut scratch = std::mem::take(&mut self.au_buf);
         while data.len() - off >= 4 {
             let rest = &data[off..];
             // Blu-ray TrueHD streams interleave an AC-3 core in the same PID.
@@ -557,8 +569,9 @@ impl MlpDecoder {
             }
             off += len;
             self.access_units += 1;
-            match self.decode_access_unit(&rest[..len]) {
-                Ok(Some(samples)) => {
+            match self.decode_access_unit(&rest[..len], &mut scratch) {
+                Ok(true) => {
+                    let samples = &scratch;
                     let info = self.info.expect("output implies a major sync");
                     let channels = (self.out_mask.count_ones() as u16).max(1);
                     let n = samples.len() as u64 / u64::from(channels);
@@ -570,28 +583,31 @@ impl MlpDecoder {
                             if last.sample_rate == info.sample_rate
                                 && last.channels == channels =>
                         {
-                            last.samples.extend_from_slice(&samples);
+                            last.samples.extend_from_slice(samples);
                         }
                         _ => frames.push(AudioFrame {
                             pts_secs: pts_secs + produced as f64 / f64::from(info.sample_rate),
                             sample_rate: info.sample_rate,
                             channels,
-                            samples,
+                            samples: samples.to_vec(),
                         }),
                     }
                     produced += n;
                 }
-                Ok(None) => {}
+                Ok(false) => {}
                 Err(e) => {
                     log::warn!("{e}; resyncing at the next major sync");
                     self.params_valid = false;
                 }
             }
         }
+        self.au_buf = scratch;
         Ok(frames)
     }
 
-    fn decode_access_unit(&mut self, au: &[u8]) -> Result<Option<Vec<f32>>> {
+    /// Decodes one access unit; `Ok(true)` when it produced PCM, left in
+    /// `out`.
+    fn decode_access_unit(&mut self, au: &[u8], out: &mut Vec<f32>) -> Result<bool> {
         let mut header_size = 4;
         let major = au.len() >= 8
             && u32::from_be_bytes([au[4], au[5], au[6], au[7]]) >> 1 == 0xF872_6FBA >> 1;
@@ -600,7 +616,7 @@ impl MlpDecoder {
             header_size += self.info.map_or(0, |i| i.header_size);
         }
         if !self.params_valid {
-            return Ok(None);
+            return Ok(false);
         }
         let info = self.info.expect("params_valid implies a major sync");
         let length = au.len();
@@ -671,7 +687,7 @@ impl MlpDecoder {
             }
         }
 
-        let out = self.output(self.max_decoded_substream);
+        let produced = self.output(self.max_decoded_substream, out);
 
         for s in self.subs.iter_mut().take(self.max_decoded_substream + 1) {
             if s.end_of_stream {
@@ -680,7 +696,7 @@ impl MlpDecoder {
                 self.params_valid = false;
             }
         }
-        out
+        produced
     }
 
     fn read_major_sync(&mut self, buf: &[u8]) -> Result<()> {
@@ -1258,12 +1274,13 @@ impl MlpDecoder {
         Ok(())
     }
 
-    /// Rematrix, shift and pack the final substream into interleaved f32.
-    fn output(&mut self, ss: usize) -> Result<Option<Vec<f32>>> {
+    /// Rematrix, shift and pack the final substream into interleaved f32 in
+    /// `out` (cleared first). `Ok(false)` when there is nothing to output.
+    fn output(&mut self, ss: usize, out: &mut Vec<f32>) -> Result<bool> {
         let info = self.info.expect("output after major sync");
         let s = &mut self.subs[ss];
         if !s.restart_seen || s.blockpos == 0 {
-            return Ok(None);
+            return Ok(false);
         }
         let n = s.max_matrix_channel + 1;
         if s.mask.count_ones() as usize != n {
@@ -1296,69 +1313,152 @@ impl MlpDecoder {
 
         for mat in 0..s.num_matrices {
             let dest = s.matrix_out_ch[mat];
-            let coeffs = s.matrix_coeff[mat];
             let noise_shift = s.matrix_noise_shift[mat];
             let mask = msb_mask(s.quant_step[dest]);
             let mut index = s.num_matrices - mat;
             let index2 = 2 * index + 1;
-            for (i, row) in rows.iter_mut().enumerate() {
-                let mut acc: i64 = 0;
-                for src in 0..=maxchan {
-                    acc += i64::from(row[src]) * i64::from(coeffs[src]);
+            // Matrices are mostly sparse: keep only the non-zero terms
+            // (a zero coefficient adds nothing).
+            let mut terms = [(0usize, 0i64); BUF_CH];
+            let mut count = 0;
+            for (src, &c) in s.matrix_coeff[mat][..=maxchan].iter().enumerate() {
+                if c != 0 {
+                    terms[count] = (src, i64::from(c));
+                    count += 1;
                 }
-                if noise_shift != 0 {
+            }
+            let terms = &terms[..count];
+            let lsbs = &self.bypassed_lsbs[..blockpos];
+            if noise_shift == 0 {
+                for (row, lsb) in rows.iter_mut().zip(lsbs) {
+                    let mut acc: i64 = 0;
+                    for &(src, c) in terms {
+                        acc += i64::from(row[src]) * c;
+                    }
+                    row[dest] = ((acc >> 14) as i32 & mask).wrapping_add(i32::from(lsb[mat]));
+                }
+            } else {
+                for (row, lsb) in rows.iter_mut().zip(lsbs) {
+                    let mut acc: i64 = 0;
+                    for &(src, c) in terms {
+                        acc += i64::from(row[src]) * c;
+                    }
                     index &= info.access_unit_size_pow2 - 1;
                     acc += i64::from(self.noise[index]) << (noise_shift + 7);
                     index += index2;
+                    row[dest] = ((acc >> 14) as i32 & mask).wrapping_add(i32::from(lsb[mat]));
                 }
-                row[dest] =
-                    ((acc >> 14) as i32 & mask).wrapping_add(i32::from(self.bypassed_lsbs[i][mat]));
             }
         }
 
-        let mut out = Vec::with_capacity(blockpos * n);
-        let mut check = s.lossless_check.unwrap_or(0);
+        out.clear();
+        out.resize(blockpos * n, 0.0);
+        let mut assign = [0usize; MAX_CHANNELS];
+        let mut shift = [0u32; MAX_CHANNELS];
+        for o in 0..n {
+            assign[o] = s.ch_assign[o];
+            shift[o] = s.output_shift[assign[o]];
+        }
+        let (assign, shift) = (&assign[..n], &shift[..n]);
         let wide = info.bits > 16;
-        for row in rows.iter() {
-            for o in 0..n {
-                let m = s.ch_assign[o];
-                let sample = row[m].wrapping_shl(s.output_shift[m]);
-                check ^= ((sample & 0xFF_FFFF) as u32) << m;
-                out.push(if wide {
-                    sample.wrapping_mul(256) as f32 * (1.0 / 2_147_483_648.0)
-                } else {
-                    f32::from((sample >> 8) as i16) * (1.0 / 32_768.0)
-                });
+        match (wide, s.lossless_check) {
+            (true, Some(c)) => s.lossless_check = Some(pack::<true, true>(rows, assign, shift, c, out)),
+            (true, None) => {
+                pack::<true, false>(rows, assign, shift, 0, out);
+            }
+            (false, Some(c)) => s.lossless_check = Some(pack::<false, true>(rows, assign, shift, c, out)),
+            (false, None) => {
+                pack::<false, false>(rows, assign, shift, 0, out);
             }
         }
-        if s.lossless_check.is_some() {
-            s.lossless_check = Some(check);
-        }
         self.out_mask = s.mask;
-        Ok(Some(out))
+        Ok(true)
     }
 }
 
+/// Shifts the decoded rows into the output channel order as `f32`. With
+/// `CHECK` the lossless check word is folded in (returned); without it
+/// nothing is computed for it.
+#[inline(always)]
+fn pack<const WIDE: bool, const CHECK: bool>(
+    rows: &[[i32; BUF_CH]],
+    assign: &[usize],
+    shift: &[u32],
+    mut check: u32,
+    out: &mut [f32],
+) -> u32 {
+    let n = assign.len();
+    for (row, dst) in rows.iter().zip(out.chunks_exact_mut(n)) {
+        for (o, d) in dst.iter_mut().enumerate() {
+            let m = assign[o];
+            let sample = row[m].wrapping_shl(shift[o]);
+            if CHECK {
+                check ^= ((sample & 0xFF_FFFF) as u32) << m;
+            }
+            *d = if WIDE {
+                sample.wrapping_mul(256) as f32 * (1.0 / 2_147_483_648.0)
+            } else {
+                f32::from((sample >> 8) as i16) * (1.0 / 32_768.0)
+            };
+        }
+    }
+    check
+}
+
 /// FIR + IIR prediction of one channel over a block, in place.
+///
+/// The filter histories are kept in flat arrays with the newest value last
+/// (a window slides over them), so no per-sample state shifting is needed;
+/// the coefficients are zero-padded to the fixed 8 / 4 taps, so the
+/// multiply-accumulates are straight-line code.
 fn filter_channel(cp: &mut Channel, rows: &mut [[i32; BUF_CH]], ch: usize, mask: i32) {
+    const FIR: usize = MAX_FIR_ORDER;
+    const IIR: usize = MAX_IIR_ORDER;
+    const CHUNK: usize = MAX_BLOCKSIZE_POW2;
     let shift = cp.fir.shift;
     let (fo, io) = (cp.fir.order, cp.iir.order);
-    for row in rows {
-        let residual = row[ch];
-        let mut acc: i64 = 0;
-        for k in 0..fo {
-            acc += i64::from(cp.fir.state[k]) * i64::from(cp.fir.coeff[k]);
+    // Oldest tap first, to line up with the history window.
+    let mut fir_c = [0i64; FIR];
+    for k in 0..fo {
+        fir_c[FIR - 1 - k] = i64::from(cp.fir.coeff[k]);
+    }
+    let mut iir_c = [0i64; IIR];
+    for k in 0..io {
+        iir_c[IIR - 1 - k] = i64::from(cp.iir.coeff[k]);
+    }
+    let mut fir_h = [0i32; FIR + CHUNK];
+    let mut iir_h = [0i32; IIR + CHUNK];
+    for chunk in rows.chunks_mut(CHUNK) {
+        for k in 0..FIR {
+            fir_h[FIR - 1 - k] = cp.fir.state[k];
         }
-        for k in 0..io {
-            acc += i64::from(cp.iir.state[k]) * i64::from(cp.iir.coeff[k]);
+        for k in 0..IIR {
+            iir_h[IIR - 1 - k] = cp.iir.state[k];
         }
-        let acc = (acc >> shift) as i32;
-        let result = acc.wrapping_add(residual) & mask;
-        cp.fir.state.copy_within(0..MAX_FIR_ORDER - 1, 1);
-        cp.fir.state[0] = result;
-        cp.iir.state.copy_within(0..MAX_IIR_ORDER - 1, 1);
-        cp.iir.state[0] = result.wrapping_sub(acc);
-        row[ch] = result;
+        for (n, row) in chunk.iter_mut().enumerate() {
+            let residual = row[ch];
+            let fw: &[i32; FIR] = fir_h[n..n + FIR].try_into().expect("window");
+            let iw: &[i32; IIR] = iir_h[n..n + IIR].try_into().expect("window");
+            let mut acc: i64 = 0;
+            for k in 0..FIR {
+                acc += i64::from(fw[k]) * fir_c[k];
+            }
+            for k in 0..IIR {
+                acc += i64::from(iw[k]) * iir_c[k];
+            }
+            let acc = (acc >> shift) as i32;
+            let result = acc.wrapping_add(residual) & mask;
+            fir_h[n + FIR] = result;
+            iir_h[n + IIR] = result.wrapping_sub(acc);
+            row[ch] = result;
+        }
+        let len = chunk.len();
+        for k in 0..FIR {
+            cp.fir.state[k] = fir_h[len + FIR - 1 - k];
+        }
+        for k in 0..IIR {
+            cp.iir.state[k] = iir_h[len + IIR - 1 - k];
+        }
     }
 }
 

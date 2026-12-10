@@ -11,9 +11,12 @@
 //! [`NUM_BUFFERS`] 16-bit PCM buffers, the format every Android release
 //! takes. The queue's completion callback only signals a condvar: the
 //! `veylo-opensles` thread renders f32 through `render`, converts to s16
-//! and enqueues, so no player code runs on OpenSL's own thread. Pause and
-//! seek stop and clear the queue (like the other outputs); a player whose
-//! callbacks stop arriving (audio server restart) is rebuilt.
+//! and enqueues, so no player code runs on OpenSL's own thread. Pause only
+//! pauses the player: what it holds plays on resume, so the clock carries on
+//! without a jump. A seek stops and clears the queue; a player whose
+//! callbacks stop arriving (audio server restart) is rebuilt. The play
+//! position is read in whole milliseconds, so the latency past the queue is
+//! median-filtered before it reaches the clock.
 
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -36,6 +39,7 @@ const SL_DATAFORMAT_PCM: SLuint32 = 0x0000_0002;
 const SL_PCMSAMPLEFORMAT_FIXED_16: SLuint32 = 16;
 const SL_BYTEORDER_LITTLEENDIAN: SLuint32 = 2;
 const SL_PLAYSTATE_STOPPED: SLuint32 = 1;
+const SL_PLAYSTATE_PAUSED: SLuint32 = 2;
 const SL_PLAYSTATE_PLAYING: SLuint32 = 3;
 
 const SL_SPEAKER_FRONT_LEFT: SLuint32 = 0x0000_0001;
@@ -58,8 +62,14 @@ const WAIT_SLICE: Duration = Duration::from_millis(200);
 /// Latency above this is treated as bogus and clamped.
 const MAX_LATENCY_SECS: f64 = 2.0;
 /// Output pipeline (AudioTrack and mixer) latency assumed past the queue
-/// when the play position cannot be read.
+/// before the play position was ever readable.
 const FALLBACK_DEVICE_LATENCY_SECS: f64 = 0.040;
+/// Latency samples past the queue whose median is reported: the play
+/// position moves in whole milliseconds and in mixer-period steps, and the
+/// raw reading would swing across the clock's 15 ms snap threshold.
+const LATENCY_MEDIAN_WINDOW: usize = 8;
+/// The most latency past the queue a position reading may report.
+const MAX_PIPELINE_SECS: f64 = 0.5;
 const REBUILD_DELAY: Duration = Duration::from_millis(100);
 const REBUILD_MAX_DELAY: Duration = Duration::from_secs(2);
 
@@ -351,32 +361,77 @@ fn buffer_frames(rate: u32) -> usize {
     frames.div_ceil(16).max(1) * 16
 }
 
-/// Seconds until a frame enqueued now is heard: frames enqueued since the
-/// player (re)started minus the frames its play position says it played,
-/// or, without a position, the queued buffers plus the pipeline estimate.
+/// The latency past the buffer queue (AudioTrack, mixer and device), as the
+/// median of the last [`LATENCY_MEDIAN_WINDOW`] position readings.
+#[derive(Debug, Default, Clone)]
+struct LatencyFilter {
+    samples: [f64; LATENCY_MEDIAN_WINDOW],
+    len: usize,
+    next: usize,
+    /// The last filtered value: used while no position is readable (after
+    /// a start or seek) instead of a fixed guess, so the reported latency
+    /// does not step and snap the clock.
+    last: Option<f64>,
+}
+
+impl LatencyFilter {
+    /// Adds a reading; returns the median of the window.
+    fn push(&mut self, pipeline: f64) -> f64 {
+        self.samples[self.next] = pipeline;
+        self.next = (self.next + 1) % LATENCY_MEDIAN_WINDOW;
+        self.len = (self.len + 1).min(LATENCY_MEDIAN_WINDOW);
+        let mut sorted = self.samples;
+        let window = &mut sorted[..self.len];
+        window.sort_unstable_by(f64::total_cmp);
+        let mid = self.len / 2;
+        let median = if self.len % 2 == 0 {
+            (window[mid - 1] + window[mid]) / 2.0
+        } else {
+            window[mid]
+        };
+        self.last = Some(median);
+        median
+    }
+
+    /// The pipeline latency to assume without a reading.
+    fn fallback(&self) -> f64 {
+        self.last.unwrap_or(FALLBACK_DEVICE_LATENCY_SECS)
+    }
+
+    /// The pipeline restarted empty (a seek) or was rebuilt: old readings
+    /// no longer describe it, but the last value stays the fallback.
+    fn restart(&mut self) {
+        self.len = 0;
+        self.next = 0;
+    }
+}
+
+/// Seconds until a frame enqueued now is heard: the queued buffers plus the
+/// pipeline past them, which is frames enqueued since the player (re)started
+/// minus the frames its play position says it played (median-filtered by
+/// `filter`), or, without a usable position, the last filtered value.
 fn queue_latency(
     enqueued: u64,
     played: Option<u64>,
     queued_buffers: usize,
     frames: usize,
     rate: u32,
+    filter: &mut LatencyFilter,
 ) -> f64 {
     let rate = f64::from(rate.max(1));
     let queued = (queued_buffers * frames) as f64 / rate;
-    let estimate = queued + FALLBACK_DEVICE_LATENCY_SECS;
-    let latency = match played {
+    let buffer = frames as f64 / rate;
+    let pipeline = match played {
         Some(p) if p <= enqueued => {
             let l = (enqueued - p) as f64 / rate;
             // A position far off the queue (reset late, stale) is ignored.
-            if l + frames as f64 / rate >= queued && l <= queued + 0.5 {
-                l
-            } else {
-                estimate
-            }
+            (l + buffer >= queued && l <= queued + MAX_PIPELINE_SECS)
+                .then(|| filter.push((l - queued).clamp(-buffer, MAX_PIPELINE_SECS)))
         }
-        _ => estimate,
+        _ => None,
     };
-    latency.clamp(0.0, MAX_LATENCY_SECS)
+    let pipeline = pipeline.unwrap_or_else(|| filter.fallback());
+    (queued + pipeline).clamp(0.0, MAX_LATENCY_SECS)
 }
 
 #[derive(Debug, Default)]
@@ -427,6 +482,8 @@ struct Player {
     enqueued: u64,
     /// Play position (ms) when the count restarted, once read.
     position_base: Option<u32>,
+    /// Stopped and cleared (not paused): playing on needs a restart.
+    cleared: bool,
 }
 
 // SAFETY: OpenSL ES objects may be used from any thread (thread-safe
@@ -536,6 +593,7 @@ impl Player {
                 rate,
                 enqueued: 0,
                 position_base: None,
+                cleared: true,
             };
             player.restart(shared)?;
             Ok(player)
@@ -555,6 +613,30 @@ impl Player {
         lock(shared).free = NUM_BUFFERS;
         self.enqueued = 0;
         self.position_base = None;
+        self.cleared = true;
+    }
+
+    /// Pause, keeping the queue and the play position: what is queued plays
+    /// on [`Player::resume`]. A player that refuses to pause is stopped and
+    /// cleared instead (the old behaviour), and restarts on resume.
+    fn pause(&mut self, shared: &Shared) {
+        let r = self.set_state(SL_PLAYSTATE_PAUSED);
+        if r != SL_RESULT_SUCCESS {
+            log::debug!("opensles: SetPlayState(PAUSED) failed (SLresult {r}); clearing instead");
+            self.stop_and_clear(shared);
+        }
+    }
+
+    /// Play on from a pause (or from an empty queue after a clear).
+    fn resume(&mut self, shared: &Shared) -> Result<()> {
+        if self.cleared {
+            return self.restart(shared);
+        }
+        let r = self.set_state(SL_PLAYSTATE_PLAYING);
+        if r != SL_RESULT_SUCCESS {
+            return Err(sl_err("SetPlayState(PLAYING)", r));
+        }
+        Ok(())
     }
 
     /// Clear, then play from an empty queue.
@@ -564,6 +646,7 @@ impl Player {
         if r != SL_RESULT_SUCCESS {
             return Err(sl_err("SetPlayState(PLAYING)", r));
         }
+        self.cleared = false;
         Ok(())
     }
 
@@ -574,7 +657,7 @@ impl Player {
         (r == SL_RESULT_SUCCESS).then_some(ms)
     }
 
-    fn latency_secs(&mut self, free: usize) -> f64 {
+    fn latency_secs(&mut self, free: usize, filter: &mut LatencyFilter) -> f64 {
         let played = self.position_ms().map(|ms| {
             let base = *self.position_base.get_or_insert(ms);
             if ms < base {
@@ -590,6 +673,7 @@ impl Player {
             NUM_BUFFERS.saturating_sub(free + 1),
             self.frames,
             self.rate,
+            filter,
         )
     }
 
@@ -668,7 +752,8 @@ impl OpenSlStream {
         })
     }
 
-    /// Stop / resume pulling audio (the queue is stopped and cleared).
+    /// Stop / resume pulling audio (the player is paused; what it holds
+    /// plays on resume).
     pub(super) fn set_paused(&self, paused: bool) {
         lock(&self.shared).paused = paused;
         self.shared.1.notify_all();
@@ -728,6 +813,7 @@ fn output_loop<F>(
     let mut failures = 0u32;
     let mut last_progress = Instant::now();
     let mut last_callbacks = 0u64;
+    let mut filter = LatencyFilter::default();
     loop {
         let c = lock(shared);
         if c.shutdown {
@@ -736,8 +822,10 @@ fn output_loop<F>(
         if c.paused {
             if !paused_applied {
                 drop(c);
+                // Paused, not cleared: dropping the queued audio would skip
+                // it on resume and step the clock forward.
                 if let Some(p) = player.as_mut() {
-                    p.stop_and_clear(shared);
+                    p.pause(shared);
                 }
                 paused_applied = true;
                 continue;
@@ -759,6 +847,7 @@ fn output_loop<F>(
                     player = Some(p);
                     failures = 0;
                     paused_applied = false;
+                    filter.restart();
                     last_progress = Instant::now();
                     last_flush_gen = lock(shared).flush_gen;
                 }
@@ -777,7 +866,14 @@ fn output_loop<F>(
             continue;
         };
         if paused_applied || flush {
-            if let Err(e) = p.restart(shared) {
+            let resumed = if flush {
+                // A seek: drop what is queued and start the count over.
+                filter.restart();
+                p.restart(shared)
+            } else {
+                p.resume(shared)
+            };
+            if let Err(e) = resumed {
                 log::warn!("opensles: restart failed ({e}); rebuilding");
                 player = None;
                 continue;
@@ -818,7 +914,8 @@ fn output_loop<F>(
 
         let samples = p.frames * usize::from(channels);
         buf.resize(samples, 0.0);
-        let latency = p.latency_secs(free);
+        // Read right before the buffer it is reported with is rendered.
+        let latency = p.latency_secs(free, &mut filter);
         render(&mut buf, latency);
         let r = p.enqueue(&buf);
         if r != SL_RESULT_SUCCESS {
@@ -865,20 +962,100 @@ mod tests {
     fn latency_from_position_or_queue() {
         // 48 kHz, 960-frame buffers, two queued: position says 1920 frames
         // still to play.
-        let l = queue_latency(9600, Some(7680), 2, 960, 48_000);
+        let l = queue_latency(
+            9600,
+            Some(7680),
+            2,
+            960,
+            48_000,
+            &mut LatencyFilter::default(),
+        );
         assert!((l - 0.040).abs() < 1e-9, "{l}");
-        // No position: queued buffers plus the pipeline estimate.
-        let l = queue_latency(9600, None, 2, 960, 48_000);
+        // No position yet: queued buffers plus the pipeline estimate.
+        let l = queue_latency(9600, None, 2, 960, 48_000, &mut LatencyFilter::default());
         assert!(
             (l - (0.040 + FALLBACK_DEVICE_LATENCY_SECS)).abs() < 1e-9,
             "{l}"
         );
         // A position past what was enqueued is ignored.
-        let l = queue_latency(960, Some(9600), 1, 960, 48_000);
+        let l = queue_latency(
+            960,
+            Some(9600),
+            1,
+            960,
+            48_000,
+            &mut LatencyFilter::default(),
+        );
         assert!(
             (l - (0.020 + FALLBACK_DEVICE_LATENCY_SECS)).abs() < 1e-9,
             "{l}"
         );
+    }
+
+    #[test]
+    fn millisecond_positions_are_median_filtered() {
+        // Two buffers queued (40 ms) and a pipeline of ~30 ms whose reading
+        // jumps by whole milliseconds and an occasional 20 ms mixer step.
+        let mut filter = LatencyFilter::default();
+        let rate = 48_000u32;
+        let mut reported = Vec::new();
+        for (i, extra_ms) in [30u64, 31, 29, 50, 30, 10, 31, 30, 52, 29, 30, 30]
+            .iter()
+            .enumerate()
+        {
+            let enqueued = 96_000 + i as u64 * 960;
+            let played = enqueued - (40 + extra_ms) * 48;
+            reported.push(queue_latency(
+                enqueued,
+                Some(played),
+                2,
+                960,
+                rate,
+                &mut filter,
+            ));
+        }
+        // Once the window has a few readings the outliers no longer move it
+        // by more than a couple of milliseconds (far below the 15 ms snap).
+        for l in &reported[4..] {
+            assert!((l - 0.070).abs() <= 0.0015, "{reported:?}");
+        }
+    }
+
+    #[test]
+    fn missing_positions_fall_back_to_the_measured_pipeline() {
+        let mut filter = LatencyFilter::default();
+        for i in 0..8u64 {
+            let enqueued = 9600 + i * 960;
+            queue_latency(
+                enqueued,
+                Some(enqueued - 1920 - 3360),
+                2,
+                960,
+                48_000,
+                &mut filter,
+            );
+        }
+        // A seek: the queue starts over and the position is not readable
+        // yet, so the 70 ms measured pipeline is assumed, not the 40 ms guess.
+        filter.restart();
+        let l = queue_latency(960, None, 0, 960, 48_000, &mut filter);
+        assert!((l - 0.070).abs() < 1e-9, "{l}");
+        // The first reading after the restart counts on its own.
+        let l = queue_latency(2880, Some(0), 2, 960, 48_000, &mut filter);
+        assert!((l - 0.060).abs() < 1e-9, "{l}");
+    }
+
+    #[test]
+    fn median_of_even_and_odd_windows() {
+        let mut f = LatencyFilter::default();
+        assert_eq!(f.push(0.010), 0.010);
+        assert!((f.push(0.030) - 0.020).abs() < 1e-12);
+        assert_eq!(f.push(0.020), 0.020);
+        for _ in 0..LATENCY_MEDIAN_WINDOW {
+            f.push(0.050);
+        }
+        assert_eq!(f.push(0.0), 0.050);
+        assert_eq!(f.fallback(), 0.050);
     }
 
     #[test]

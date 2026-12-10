@@ -15,6 +15,7 @@ import 'package:veylo_flutter/screens/player_screen.dart'
     show
         rustAudioNeedsFallback,
         rustAudioStartError,
+        ChapterSpanCursor,
         RustTextureView,
         rustErrorNeedsFallback,
         rustStreamDropped;
@@ -167,6 +168,54 @@ class FakeBackend implements RustPlayerBackend {
   @override
   Future<void> close() async => calls.add('close');
 }
+
+/// A revision-aware backend (like the bridge): remembers what each poll asked for and answers
+/// from [script] (the last answer repeats).
+class RevisionBackend extends FakeBackend
+    implements RustPlayerRevisionBackend {
+  RevisionBackend({super.openResponse});
+
+  /// (diag, since, metaRev, session) of every `stateSince` poll.
+  final polls = <({bool diag, int? since, int? metaRev, int? session})>[];
+  final script = <Map<String, dynamic>>[];
+  int _next = 0;
+
+  @override
+  Future<Map<String, dynamic>> stateSince({
+    bool diag = false,
+    int? since,
+    int? metaRev,
+    int? session,
+  }) async {
+    polls.add((diag: diag, since: since, metaRev: metaRev, session: session));
+    final answer = script[_next < script.length ? _next : script.length - 1];
+    _next++;
+    return answer;
+  }
+}
+
+Map<String, dynamic> _revAnswer({
+  required int session,
+  required int rev,
+  required int metaRev,
+  double position = 1,
+  bool withTracks = true,
+  bool metaUnchanged = false,
+}) => {
+  'active': true,
+  'session': session,
+  'rev': rev,
+  'meta_rev': metaRev,
+  'meta_unchanged': ?(metaUnchanged ? true : null),
+  'state': {
+    'loaded': true,
+    'position_secs': position,
+    if (withTracks)
+      'audio_tracks': [
+        {'id': 1, 'codec': 'aac', 'channels': 2, 'sample_rate': 48000},
+      ],
+  },
+};
 
 void main() {
   group('RustPlayerState.fromJson', () {
@@ -2909,6 +2958,377 @@ void main() {
         'MediaCodec decoding with native OpenGL ES 3 / AAudio playback and automatic libmpv fallback.',
       );
       expect(nativePlayerAbout('ios'), isNull);
+    });
+  });
+
+  group('session-scoped delta polling', () {
+    RustPlayerController make(RevisionBackend b, {Duration? diagEvery}) =>
+        RustPlayerController(
+          backend: b,
+          pollInterval: const Duration(hours: 1),
+          diagInterval: diagEvery ?? RustPlayerController.diagEvery,
+        );
+
+    test('sends since, meta_rev and session; unchanged answers are skipped', () async {
+      final b = RevisionBackend(openResponse: {'opened': true, 'session': 7})
+        ..script.addAll([
+          _revAnswer(session: 7, rev: 1, metaRev: 1),
+          {'unchanged': true, 'session': 7, 'rev': 1},
+          {'unchanged': true, 'session': 7, 'rev': 1},
+        ]);
+      final c = make(b);
+      await c.open(url: 'https://example.invalid/v');
+      await pumpEventQueue();
+      // The open's own first poll knows the session but no revision yet.
+      expect(b.polls.first.since, isNull);
+      expect(b.polls.first.metaRev, isNull);
+      expect(b.polls.first.session, 7);
+      expect(c.state.value.audioTracks, hasLength(1));
+
+      var notified = 0;
+      c.state.addListener(() => notified++);
+      await c.refresh();
+      await c.refresh();
+      expect(b.polls[1], (diag: false, since: 1, metaRev: 1, session: 7));
+      expect(b.polls[2], (diag: false, since: 1, metaRev: 1, session: 7));
+      expect(notified, 0, reason: 'unchanged polls notify nobody');
+      await c.close();
+      c.dispose();
+    });
+
+    test('meta_unchanged keeps the track list instance', () async {
+      final b = RevisionBackend(openResponse: {'opened': true, 'session': 3})
+        ..script.addAll([
+          _revAnswer(session: 3, rev: 1, metaRev: 5),
+          _revAnswer(
+            session: 3,
+            rev: 2,
+            metaRev: 5,
+            position: 2,
+            withTracks: false,
+            metaUnchanged: true,
+          ),
+        ]);
+      final c = make(b);
+      await c.open(url: 'https://example.invalid/v');
+      await pumpEventQueue();
+      final tracks = c.state.value.audioTracks;
+      expect(tracks, hasLength(1));
+      await c.refresh();
+      expect(c.state.value.position, const Duration(seconds: 2));
+      expect(identical(c.state.value.audioTracks, tracks), isTrue);
+      await c.close();
+      c.dispose();
+    });
+
+    test('a new session resets the revisions and never reuses old metadata', () async {
+      final b = RevisionBackend(openResponse: {'opened': true, 'session': 1})
+        ..script.addAll([
+          _revAnswer(session: 1, rev: 4, metaRev: 4),
+          // The engine was reopened underneath: session 2 restarts its counters.
+          _revAnswer(
+            session: 2,
+            rev: 1,
+            metaRev: 4,
+            position: 9,
+            withTracks: false,
+            metaUnchanged: true,
+          ),
+          _revAnswer(session: 2, rev: 2, metaRev: 4),
+        ]);
+      final c = make(b);
+      await c.open(url: 'https://example.invalid/v');
+      await pumpEventQueue();
+      expect(c.state.value.audioTracks, hasLength(1));
+      await c.refresh();
+      expect(c.state.value.position, const Duration(seconds: 9));
+      expect(
+        c.state.value.audioTracks,
+        isEmpty,
+        reason: 'metadata of the previous session must not survive',
+      );
+      // The poll after the switch starts from the new session's own revision.
+      await c.refresh();
+      expect(b.polls[2].session, 2);
+      expect(b.polls[2].since, 1);
+      expect(b.polls[2].metaRev, isNull, reason: 'meta_rev was reset');
+      expect(c.state.value.audioTracks, hasLength(1));
+      await c.close();
+      c.dispose();
+    });
+
+    test('an unchanged answer from another session is not trusted', () async {
+      final b = RevisionBackend(openResponse: {'opened': true, 'session': 1})
+        ..script.addAll([
+          _revAnswer(session: 1, rev: 3, metaRev: 3),
+          {'unchanged': true, 'session': 2, 'rev': 3},
+          _revAnswer(session: 2, rev: 3, metaRev: 3, position: 5),
+        ]);
+      final c = make(b);
+      await c.open(url: 'https://example.invalid/v');
+      await pumpEventQueue();
+      await c.refresh();
+      // Nothing was applied, and the next poll asks in full.
+      expect(c.state.value.position, const Duration(seconds: 1));
+      await c.refresh();
+      expect(b.polls[2], (diag: false, since: null, metaRev: null, session: null));
+      expect(c.state.value.position, const Duration(seconds: 5));
+      await c.close();
+      c.dispose();
+    });
+
+    test('a backend that ignores session still works (no session sent)', () async {
+      final b = RevisionBackend()
+        ..script.addAll([
+          {
+            'active': true,
+            'rev': 1,
+            'state': {'loaded': true, 'position_secs': 1.0},
+          },
+          {'unchanged': true, 'rev': 1},
+        ]);
+      final c = make(b);
+      await c.open(url: 'https://example.invalid/v');
+      await pumpEventQueue();
+      await c.refresh();
+      expect(b.polls[1].since, 1);
+      expect(b.polls[1].session, isNull);
+      await c.close();
+      c.dispose();
+    });
+
+    test('a plain backend is polled with state() as before', () async {
+      final b = FakeBackend();
+      final c = RustPlayerController(
+        backend: b,
+        pollInterval: const Duration(hours: 1),
+      );
+      await c.open(url: 'https://example.invalid/v');
+      await pumpEventQueue();
+      await c.refresh();
+      expect(b.calls.where((x) => x == 'state'), isNotEmpty);
+      await c.close();
+      c.dispose();
+    });
+  });
+
+  group('diagnostics throttle', () {
+    test('full diagnostics about once a second, deltas in between', () async {
+      final b = RevisionBackend(openResponse: {'opened': true, 'session': 1})
+        ..script.add(_revAnswer(session: 1, rev: 1, metaRev: 1));
+      final c = RustPlayerController(
+        backend: b,
+        pollInterval: const Duration(hours: 1),
+        diagInterval: const Duration(milliseconds: 120),
+      );
+      await c.open(url: 'https://example.invalid/v');
+      await pumpEventQueue();
+      b.polls.clear();
+
+      // Turning the HUD on asks at once.
+      c.wantDiagnostics = true;
+      await pumpEventQueue();
+      expect(b.polls.map((p) => p.diag), [true]);
+      expect(b.polls.first.since, isNull, reason: 'diagnostics come with a full answer');
+
+      // Fast ticks inside the interval are lightweight delta polls.
+      for (var i = 0; i < 4; i++) {
+        await c.refresh();
+      }
+      expect(b.polls.skip(1).every((p) => !p.diag && p.since != null), isTrue);
+      expect(b.polls.where((p) => p.diag), hasLength(1));
+
+      // Past the interval the next tick asks again.
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      await c.refresh();
+      expect(b.polls.where((p) => p.diag), hasLength(2));
+
+      // Off and on again: instant first fetch.
+      c.wantDiagnostics = false;
+      c.wantDiagnostics = true;
+      await pumpEventQueue();
+      expect(b.polls.where((p) => p.diag), hasLength(3));
+      await c.close();
+      c.dispose();
+    });
+
+    test('default cadence is one full fetch per second', () async {
+      final b = RevisionBackend(openResponse: {'opened': true})
+        ..script.add(_revAnswer(session: 1, rev: 1, metaRev: 1));
+      final c = RustPlayerController(
+        backend: b,
+        pollInterval: const Duration(hours: 1),
+      );
+      expect(RustPlayerController.diagEvery, const Duration(seconds: 1));
+      await c.open(url: 'https://example.invalid/v');
+      await pumpEventQueue();
+      c.wantDiagnostics = true;
+      await pumpEventQueue();
+      for (var i = 0; i < 20; i++) {
+        await c.refresh();
+      }
+      expect(b.polls.where((p) => p.diag), hasLength(1));
+      await c.close();
+      c.dispose();
+    });
+  });
+
+  group('chapter span cursor', () {
+    final chapters = <({double start, String title})>[
+      for (var i = 0; i < 40; i++) (start: i * 120.0, title: 'C$i'),
+    ];
+
+    int naive(double secs) {
+      for (var i = chapters.length - 1; i >= 0; i--) {
+        if (secs >= chapters[i].start) return i;
+      }
+      return -1;
+    }
+
+    test('ticks inside a chapter never rescan', () {
+      final cursor = ChapterSpanCursor();
+      // 10 minutes of 200 ms ticks across 5 chapters.
+      var ticks = 0;
+      for (var t = 0.0; t < 600; t += 0.2) {
+        expect(cursor.indexAt(chapters, t), naive(t));
+        ticks++;
+      }
+      expect(ticks, greaterThan(2900));
+      // One scan to learn the first chapter, one per chapter boundary crossed.
+      expect(cursor.scans, 5);
+    });
+
+    test('matches a plain scan for seeks, scrubs and odd positions', () {
+      final cursor = ChapterSpanCursor();
+      var seed = 12345;
+      double next() {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        return (seed % 6000) - 100.0;
+      }
+
+      for (var i = 0; i < 5000; i++) {
+        final t = next();
+        expect(cursor.indexAt(chapters, t), naive(t), reason: 't=$t');
+      }
+      expect(cursor.indexAt(chapters, double.nan), -1);
+      expect(cursor.indexAt(chapters, double.infinity), chapters.length - 1);
+    });
+
+    test('a new list (or none) is never answered from the old span', () {
+      final cursor = ChapterSpanCursor();
+      expect(cursor.indexAt(chapters, 130), 1);
+      const other = <({double start, String title})>[
+        (start: 0, title: 'a'),
+        (start: 500, title: 'b'),
+      ];
+      expect(cursor.indexAt(other, 130), 0);
+      expect(cursor.indexAt(const [], 130), -1);
+      expect(cursor.indexAt(other, 130), 0);
+      cursor.reset();
+      final before = cursor.scans;
+      cursor.indexAt(other, 130);
+      expect(cursor.scans, before + 1);
+    });
+
+    test('unsorted starts still agree with the plain scan', () {
+      const odd = <({double start, String title})>[
+        (start: 100, title: 'a'),
+        (start: 0, title: 'b'),
+        (start: 50, title: 'c'),
+      ];
+      final cursor = ChapterSpanCursor();
+      for (var t = -10.0; t < 200; t += 5) {
+        var want = -1;
+        for (var i = odd.length - 1; i >= 0; i--) {
+          if (t >= odd[i].start) {
+            want = i;
+            break;
+          }
+        }
+        expect(cursor.indexAt(odd, t), want, reason: 't=$t');
+      }
+    });
+  });
+
+  group('state polling cost', () {
+    test('delta polls and metadata reuse are cheaper than full parses', () async {
+      final tracks = [
+        for (var i = 0; i < 12; i++)
+          {'id': i + 1, 'codec': 'aac', 'lang': 'eng', 'title': 'Track $i'},
+      ];
+      final full = {
+        'active': true,
+        'session': 1,
+        'rev': 1,
+        'meta_rev': 1,
+        'state': {
+          'loaded': true,
+          'position_secs': 10.0,
+          'audio_tracks': tracks,
+          'subtitle_tracks': tracks,
+          'chapters': [
+            for (var i = 0; i < 40; i++)
+              {'start_secs': i * 60.0, 'title': 'Chapter $i'},
+          ],
+        },
+      };
+      final light = {
+        'active': true,
+        'session': 1,
+        'rev': 2,
+        'meta_rev': 1,
+        'meta_unchanged': true,
+        'state': {'loaded': true, 'position_secs': 11.0},
+      };
+      final first = RustPlayerState.fromResponse(full)!;
+      const n = 3000;
+      final sw = Stopwatch()..start();
+      for (var i = 0; i < n; i++) {
+        RustPlayerState.fromResponse(full, previous: first);
+      }
+      final fullUs = sw.elapsedMicroseconds;
+      sw
+        ..reset()
+        ..start();
+      RustPlayerState? last;
+      for (var i = 0; i < n; i++) {
+        last = RustPlayerState.fromResponse(
+          light,
+          previous: first,
+          reuseMeta: true,
+        );
+      }
+      final lightUs = sw.elapsedMicroseconds;
+      // ignore: avoid_print
+      print(
+        'fromResponse x$n: full ${fullUs / n} us, '
+        'metadata reused ${lightUs / n} us',
+      );
+      expect(identical(last!.audioTracks, first.audioTracks), isTrue);
+      expect(identical(last.chapters, first.chapters), isTrue);
+      expect(lightUs, lessThan(fullUs));
+
+      // And 100 unchanged polls cost no state notification at all.
+      final b = RevisionBackend(openResponse: {'opened': true, 'session': 1})
+        ..script.addAll([
+          full,
+          {'unchanged': true, 'session': 1, 'rev': 1},
+        ]);
+      final c = RustPlayerController(
+        backend: b,
+        pollInterval: const Duration(hours: 1),
+      );
+      await c.open(url: 'https://example.invalid/v');
+      await pumpEventQueue();
+      var notified = 0;
+      c.state.addListener(() => notified++);
+      for (var i = 0; i < 100; i++) {
+        await c.refresh();
+      }
+      expect(notified, 0);
+      expect(b.polls.length, greaterThanOrEqualTo(100));
+      await c.close();
+      c.dispose();
     });
   });
 }

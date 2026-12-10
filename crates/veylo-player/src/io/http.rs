@@ -125,6 +125,11 @@ const PROBE_RESTART_BLOCKS: u8 = 2;
 /// Blocks [`HttpRangeReader`] keeps handy without taking the cache lock
 /// (a progressive MP4 alternates between its video and audio chunks).
 const CURRENT_SLOTS: usize = 3;
+/// A bounded fetch starting this close to the end of the resource (in
+/// blocks; 4 MiB of 256 KiB blocks) runs on to the end in the same request:
+/// MP4 `moov` at the end, MKV Cues and MPEG-TS tail scans then cost one
+/// round trip instead of two.
+const TAIL_FETCH_BLOCKS: u64 = 16;
 /// Most heads [`prewarm_head`] keeps for a later [`HttpRangeReader::open`].
 pub const PREWARM_MAX_ENTRIES: usize = 4;
 /// Most bytes all prewarmed heads together keep.
@@ -343,56 +348,117 @@ enum ProbeReply {
     Empty,
 }
 
-/// What a [`Client`] is built from, kept to rebuild it after connection
-/// failures. Header values are marked sensitive.
+/// What one source sends with every request: its headers (values marked
+/// sensitive), plus the timeout and URL kind that pick its pooled [`Client`],
+/// which is process-wide (see [`shared_client`]).
 struct ClientSpec {
     timeout: Duration,
     headers: HeaderMap,
     loopback: bool,
 }
 
-impl ClientSpec {
-    /// The client of the main stream (`helper == false`) or of the helper
-    /// connections. Helpers get their own HTTP/1-only client: with HTTP/2
-    /// their concurrent requests would be multiplexed onto the one socket
-    /// the stream already uses, and `parallel_connections` would open no
-    /// extra connection at all (and share one congestion window). A client
-    /// of their own also keeps their pooled connections apart from the
-    /// stream's.
-    fn build(&self, helper: bool) -> std::result::Result<Client, reqwest::Error> {
-        // Blocking reqwest applies `timeout` per wait (send, each body read):
-        // a stalled socket fails, a long healthy stream does not.
-        let mut builder = Client::builder()
-            .timeout(self.timeout)
-            .connect_timeout(self.timeout.min(Duration::from_secs(10)))
-            .user_agent(concat!("veylo-player/", env!("CARGO_PKG_VERSION")))
-            .default_headers(self.headers.clone())
-            .tcp_keepalive(Some(TCP_KEEPALIVE));
-        if helper {
-            builder = builder.http1_only();
+/// Longest wait for a TCP connect.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A process-wide pooled client, the settings it was built for, and how many
+/// times it was replaced.
+struct PooledClient {
+    loopback: bool,
+    timeout: Duration,
+    client: Client,
+    generation: u64,
+}
+
+/// The shared clients: in practice one standard client and one `no_proxy`
+/// loopback client (local relays such as the media proxy and tests must never
+/// use a system proxy); a source that configures another timeout gets (and
+/// shares) a client of its own, since blocking reqwest takes its per-wait
+/// timeout from the client (a per-request timeout would instead cap the
+/// whole body, and cut long healthy streams).
+static CLIENTS: Mutex<Vec<PooledClient>> = Mutex::new(Vec::new());
+
+fn build_shared_client(
+    loopback: bool,
+    timeout: Duration,
+) -> std::result::Result<Client, reqwest::Error> {
+    // No client-level headers: those are per source and go on every request.
+    // (Blocking reqwest applies `timeout` per wait: send, each body read; a
+    // stalled socket fails, a long healthy stream does not.) Every
+    // connection is HTTP/1.1 (reqwest's `http2` feature is off), so the
+    // stream and its helper connections simply take different sockets from
+    // the one pool.
+    let mut builder = Client::builder()
+        .timeout(timeout)
+        .connect_timeout(timeout.min(CONNECT_TIMEOUT))
+        .user_agent(concat!("veylo-player/", env!("CARGO_PKG_VERSION")))
+        .tcp_keepalive(Some(TCP_KEEPALIVE));
+    if loopback {
+        builder = builder.no_proxy();
+    }
+    builder.build()
+}
+
+/// The process-wide client for `loopback` URLs and `timeout`, with its
+/// generation, built on first use. Cloning a [`Client`] shares its pool, so
+/// sources, probes, prewarms, dual sources and HLS all reuse warm
+/// connections (and TLS sessions) to the same host.
+pub(crate) fn shared_client(
+    loopback: bool,
+    timeout: Duration,
+) -> std::result::Result<(Client, u64), reqwest::Error> {
+    let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = clients
+        .iter()
+        .find(|c| c.loopback == loopback && c.timeout == timeout)
+    {
+        return Ok((c.client.clone(), c.generation));
+    }
+    let client = build_shared_client(loopback, timeout)?;
+    clients.push(PooledClient {
+        loopback,
+        timeout,
+        client: client.clone(),
+        generation: 0,
+    });
+    Ok((client, 0))
+}
+
+/// Replaces the shared client (a new, empty connection pool) unless another
+/// source already did since the caller got generation `seen`. Requests in
+/// flight keep their old client. Returns whether a fresh pool is in place.
+pub(crate) fn reset_shared_client(loopback: bool, timeout: Duration, seen: u64) -> bool {
+    let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(slot) = clients
+        .iter_mut()
+        .find(|c| c.loopback == loopback && c.timeout == timeout)
+    else {
+        return false;
+    };
+    if slot.generation != seen {
+        // Somebody else already dropped the pool after our failure.
+        return true;
+    }
+    match build_shared_client(loopback, timeout) {
+        Ok(c) => {
+            slot.client = c;
+            slot.generation = slot.generation.wrapping_add(1);
+            true
         }
-        // (`http2_adaptive_window(true)` would let a long single-stream
-        // download grow its flow-control window with the measured
-        // bandwidth-delay product, but reqwest only offers it, and HTTP/2
-        // at all, with its `http2` cargo feature, which this crate's
-        // manifest leaves off: every connection is HTTP/1.1 today.)
-        if self.loopback {
-            // Local relays (media proxy, tests) must never go through a system proxy.
-            builder = builder.no_proxy();
+        Err(e) => {
+            log::debug!("http: client rebuild failed: {}", describe(e).1);
+            false
         }
-        builder.build()
     }
 }
 
 /// Issues requests for one resource; shared by the reader and its prefetch
 /// thread.
 struct Fetcher {
-    /// Replaced (new connection pool) after repeated connection failures.
-    client: Mutex<Client>,
-    /// HTTP/1-only client of the helper connections, built on first use.
-    helper_client: Mutex<Option<Client>>,
     spec: ClientSpec,
-    /// Times the client was rebuilt.
+    /// Generation of the shared client this source last used (see
+    /// [`reset_shared_client`]).
+    client_gen: AtomicU64,
+    /// Times this source dropped the shared connection pool.
     client_resets: AtomicU64,
     /// URL as given; never logged.
     origin: Url,
@@ -409,58 +475,35 @@ struct Fetcher {
 }
 
 impl Fetcher {
-    fn client(&self) -> Client {
-        self.client
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+    /// The shared client for this source's kind of URL.
+    fn client(&self) -> std::result::Result<Client, Failure> {
+        let (client, generation) = shared_client(self.spec.loopback, self.spec.timeout)
+            .map_err(|e| Failure::Fatal(format!("HTTP client setup: {}", describe(e).1)))?;
+        self.client_gen.store(generation, Ordering::Relaxed);
+        Ok(client)
     }
 
-    /// The client of the helper connections (the main one if a dedicated
-    /// HTTP/1 client cannot be built).
-    fn helper_client(&self) -> Client {
-        let mut slot = self
-            .helper_client
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = slot.as_ref() {
-            return c.clone();
-        }
-        match self.spec.build(true) {
-            Ok(c) => {
-                *slot = Some(c.clone());
-                c
-            }
-            Err(e) => {
-                log::debug!(
-                    "http: {} helper client setup failed: {}",
-                    self.label,
-                    describe(e).1
-                );
-                drop(slot);
-                self.client()
-            }
-        }
+    /// A request carrying this source's headers.
+    fn request(
+        &self,
+        client: &Client,
+        method: reqwest::Method,
+        url: Url,
+    ) -> reqwest::blocking::RequestBuilder {
+        client
+            .request(method, url)
+            .headers(self.spec.headers.clone())
     }
 
     /// Drops the connection pool: later requests open fresh connections.
     /// Requests in flight keep their (old) client.
     fn reset_client(&self) {
-        match self.spec.build(false) {
-            Ok(c) => {
-                *self.client.lock().unwrap_or_else(|e| e.into_inner()) = c;
-                // Rebuilt lazily by the next helper request.
-                *self
-                    .helper_client
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
-                self.client_resets.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(e) => log::debug!(
-                "http: {} client rebuild failed: {}",
-                self.label,
-                describe(e).1
-            ),
+        if reset_shared_client(
+            self.spec.loopback,
+            self.spec.timeout,
+            self.client_gen.load(Ordering::Relaxed),
+        ) {
+            self.client_resets.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -484,9 +527,9 @@ impl Fetcher {
     /// `HEAD`: `Some(len)` when the server states a length and byte ranges.
     fn try_head(&self) -> std::result::Result<Option<u64>, Failure> {
         self.requests.fetch_add(1, Ordering::Relaxed);
+        let client = self.client()?;
         let resp = self
-            .client()
-            .head(self.url())
+            .request(&client, reqwest::Method::HEAD, self.url())
             .send()
             .map_err(send_failure)?;
         let status = resp.status();
@@ -511,17 +554,7 @@ impl Fetcher {
         start: u64,
         end: Option<u64>,
     ) -> std::result::Result<(Response, Span), Failure> {
-        let (resp, redirected) = self.get_range(start, end, false)?;
-        self.check_range(resp, redirected, start, end)
-    }
-
-    /// [`Fetcher::send_range`] on the helper connections' own client.
-    fn send_range_helper(
-        &self,
-        start: u64,
-        end: Option<u64>,
-    ) -> std::result::Result<(Response, Span), Failure> {
-        let (resp, redirected) = self.get_range(start, end, true)?;
+        let (resp, redirected) = self.get_range(start, end)?;
         self.check_range(resp, redirected, start, end)
     }
 
@@ -531,7 +564,6 @@ impl Fetcher {
         &self,
         start: u64,
         end: Option<u64>,
-        helper: bool,
     ) -> std::result::Result<(Response, bool), Failure> {
         self.requests.fetch_add(1, Ordering::Relaxed);
         let url = self.url();
@@ -540,13 +572,9 @@ impl Fetcher {
             Some(end) => format!("bytes={start}-{end}"),
             None => format!("bytes={start}-"),
         };
-        let client = if helper {
-            self.helper_client()
-        } else {
-            self.client()
-        };
-        let resp = client
-            .get(url)
+        let client = self.client()?;
+        let resp = self
+            .request(&client, reqwest::Method::GET, url)
             .header(RANGE, range)
             .send()
             .map_err(send_failure)?;
@@ -612,7 +640,7 @@ impl Fetcher {
     /// The open probe: one ranged `GET` of bytes `0..=end` that also learns
     /// the length and whether ranges work.
     fn try_probe(&self, end: u64) -> std::result::Result<ProbeReply, Failure> {
-        let (resp, redirected) = self.get_range(0, Some(end), false)?;
+        let (resp, redirected) = self.get_range(0, Some(end))?;
         if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
             // `bytes */0`: an empty resource (no byte 0 to send).
             let total = header_str(&resp, CONTENT_RANGE)
@@ -812,6 +840,9 @@ struct State {
     ram_bytes: u64,
     /// Evicted blocks waiting to be written to disk (`None`: no disk cache).
     spill: Option<Vec<Spilled>>,
+    /// Leading entries of `spill` already handed to a writer (see
+    /// [`State::take_spill`]); they stay listed, and findable, until written.
+    spill_taken: usize,
     /// Bumped by the reader whenever the wanted stream changes.
     generation: u64,
     /// First block of the wanted stream; `None` when no stream is wanted
@@ -860,6 +891,7 @@ impl State {
             max_cached,
             ram_bytes: 0,
             spill: disk.then(Vec::new),
+            spill_taken: 0,
             generation: 0,
             target: None,
             window_start: 0,
@@ -1025,8 +1057,17 @@ impl State {
 
     /// Evicted blocks to hand to the disk cache (after unlocking). They stay
     /// listed (and findable) until [`Shared::spill`] has written them.
+    ///
+    /// Only entries queued since the last call are returned (and so written
+    /// once): earlier ones are already in some writer's hands, and the list
+    /// is neither copied whole nor written twice.
     fn take_spill(&mut self) -> Vec<Spilled> {
-        self.spill.as_ref().map(|s| s.to_vec()).unwrap_or_default()
+        let Some(spill) = &self.spill else {
+            return Vec::new();
+        };
+        let from = self.spill_taken.min(spill.len());
+        self.spill_taken = spill.len();
+        spill[from..].to_vec()
     }
 
     /// An evicted block still waiting for its disk write.
@@ -1212,7 +1253,9 @@ impl Shared {
                 }
             }
         }
-        let done: Vec<u64> = blocks.iter().map(|(i, ..)| *i).collect();
+        let mut done: Vec<u64> = blocks.iter().map(|(i, ..)| *i).collect();
+        done.sort_unstable();
+        done.dedup();
         // Our references first: the pending list's may then be the last, and
         // its buffers are worth recycling.
         drop(blocks);
@@ -1220,10 +1263,20 @@ impl Shared {
         // same bytes, so dropping every entry for it is fine).
         let mut st = self.lock();
         if let Some(pending) = st.spill.take() {
-            let (finished, keep): (Vec<Spilled>, Vec<Spilled>) = pending
-                .into_iter()
-                .partition(|(i, ..)| done.contains(i));
+            let taken = st.spill_taken;
+            let mut keep = Vec::with_capacity(pending.len());
+            let mut finished = Vec::new();
+            let mut finished_taken = 0usize;
+            for (pos, entry) in pending.into_iter().enumerate() {
+                if done.binary_search(&entry.0).is_ok() {
+                    finished_taken += usize::from(pos < taken);
+                    finished.push(entry);
+                } else {
+                    keep.push(entry);
+                }
+            }
             st.spill = Some(keep);
+            st.spill_taken = taken - finished_taken;
             for (_, block, _) in finished {
                 st.recycle(block);
             }
@@ -1679,7 +1732,7 @@ fn fetch_chunk(
     let bs = shared.block_size;
     let start = claim.first * bs;
     let end = ((claim.last + 1) * bs).min(shared.len) - 1;
-    let (mut resp, span) = shared.fetcher.send_range_helper(start, Some(end))?;
+    let (mut resp, span) = shared.fetcher.send_range(start, Some(end))?;
     if span.whole {
         return Err(Failure::Fatal("server ignored the byte range".into()));
     }
@@ -1769,6 +1822,12 @@ impl CurrentSlots {
         self.slots[i].as_ref().map(|(_, b)| b.clone())
     }
 
+    fn contains(&self, idx: u64) -> bool {
+        self.slots[..self.active]
+            .iter()
+            .any(|s| s.as_ref().is_some_and(|(k, _)| *k == idx))
+    }
+
     fn put(&mut self, idx: u64, block: Block) {
         let active = self.active;
         let i = self.slots[..active]
@@ -1830,13 +1889,12 @@ fn new_fetcher(url: &str, config: &HttpConfig) -> Result<Fetcher> {
         headers: build_headers(&config.headers)?,
         loopback: is_loopback(&parsed),
     };
-    let client = spec
-        .build(false)
+    // Surfaces a client that cannot be built at open time.
+    let (_, generation) = shared_client(spec.loopback, spec.timeout)
         .map_err(|e| PlayerError::Network(format!("HTTP client setup: {}", describe(e).1)))?;
     Ok(Fetcher {
-        client: Mutex::new(client),
-        helper_client: Mutex::new(None),
         spec,
+        client_gen: AtomicU64::new(generation),
         client_resets: AtomicU64::new(0),
         origin: parsed.clone(),
         url: Mutex::new(parsed),
@@ -2284,6 +2342,17 @@ impl HttpRangeReader {
         Ok(block)
     }
 
+    /// Whether block `idx` can be served right now without waiting for the
+    /// network or the disk: it is one of the reader's current blocks, in the
+    /// RAM cache, or only waiting for its disk write.
+    fn try_block(&mut self, idx: u64) -> bool {
+        if self.current.contains(idx) {
+            return true;
+        }
+        let st = self.shared.lock();
+        st.blocks.contains_key(&idx) || st.spilled(idx).is_some()
+    }
+
     /// Points the background stream at block `idx` (the reader being at
     /// block `consumer`, `idx` or just before it), spawning the thread (and
     /// any helper connections) on first use. Returns at once.
@@ -2374,12 +2443,23 @@ impl HttpRangeReader {
             self.readahead = 1;
         }
         let shared = self.shared.clone();
-        let max_cached = shared.lock().max_cached as u64;
+        let (max_cached, streaming) = {
+            let st = shared.lock();
+            (st.max_cached as u64, st.target.is_some())
+        };
         let cap = (max_cached / 2).max(1);
+        let count = shared.block_count();
         let mut end_block = last.max(first + self.readahead - 1);
+        if first + TAIL_FETCH_BLOCKS >= count && !streaming {
+            // Open-time probe near the end (moov-at-end MP4, MKV Cues, TS
+            // tail scan): the rest comes along in this one request. Not
+            // while a stream runs: a probe then is a side trip, and must not
+            // push the playback window out of the cache.
+            end_block = count.saturating_sub(1);
+        }
         end_block = end_block
             .min(first + cap - 1)
-            .min(shared.block_count().saturating_sub(1));
+            .min(count.saturating_sub(1));
         // Stop the run at the first block we already have.
         {
             let st = shared.lock();
@@ -2481,6 +2561,7 @@ impl Drop for HttpRangeReader {
         st.lru.clear();
         st.ram_bytes = 0;
         st.spill = None;
+        st.spill_taken = 0;
         st.pool.clear();
         st.disk = None;
         st.ahead_valid = false;
@@ -2529,10 +2610,26 @@ impl Read for HttpRangeReader {
         let bs = self.shared.block_size;
         let end = self.pos.saturating_add(buf.len() as u64).min(len);
         let last = (end - 1) / bs;
+        // A buffer of at most one block (a `BufReader` top-off, a small
+        // record) needs just the block it starts in: the request is sized to
+        // that, not stretched over the next block as well. A bigger buffer
+        // wants all of its bytes, so one request covers them.
+        let wanted_last = if buf.len() as u64 > bs {
+            last
+        } else {
+            self.pos / bs
+        };
         let mut done = 0usize;
         while self.pos < end {
             let idx = self.pos / bs;
-            let block = match self.block(idx, last) {
+            // Short read: once something was copied, go on only through
+            // blocks that are already in memory. Waiting for another
+            // network block just to fill the caller's buffer would delay
+            // the bytes it already has.
+            if done > 0 && !self.try_block(idx) {
+                break;
+            }
+            let block = match self.block(idx, wanted_last.max(idx)) {
                 Ok(b) => b,
                 // Report what was copied (and `pos` covers); the error comes
                 // back on the next read, which retries the block.
@@ -3080,11 +3177,14 @@ mod tests {
         assert_eq!(s.ram_cached_bytes, 8 * 4096, "{s:?}");
         // Every block not in RAM went to disk (the disk look-ahead also
         // keeps copies of blocks since promoted into RAM).
+        // (A write another thread has in flight lands a moment later.)
         assert!(
-            s.disk_cached_bytes >= 40 * 4096 - s.ram_cached_bytes + 4096,
-            "{s:?}"
+            eventually(|| handle.stats().disk_cached_bytes
+                >= 40 * 4096 - s.ram_cached_bytes + 4096),
+            "{:?}",
+            handle.stats()
         );
-        assert!(s.disk_cached_bytes <= 40 * 4096, "{s:?}");
+        assert!(handle.stats().disk_cached_bytes <= 40 * 4096, "{s:?}");
         assert!(s.disk_hits >= 1, "{s:?}");
         assert!(s.total_downloaded_bytes >= data.len() as u64, "{s:?}");
         assert!(s.throughput_bps > 0, "{s:?}");

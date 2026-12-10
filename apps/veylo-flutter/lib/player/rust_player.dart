@@ -724,6 +724,7 @@ class RustPlayerState {
     this.audioDsp = const RustAudioDsp(),
     this.audioSyncOffsetMs = 0,
     this.fps = 0,
+    this.videoFps = 0,
     this.httpStats,
     this.chapters = const [],
     this.buffering = false,
@@ -836,6 +837,7 @@ class RustPlayerState {
       audioDsp: RustAudioDsp.fromJson(json['audio_dsp']),
       audioSyncOffsetMs: _double(json['audio_sync_offset_ms']),
       fps: _double(json['fps']),
+      videoFps: _double(json['video_fps']),
       httpStats: RustHttpStats.fromJson(json['http_stats']),
       chapters: chapterJson is! List && keep != null
           ? keep.chapters
@@ -908,6 +910,11 @@ class RustPlayerState {
 
   /// Frames presented per second, measured.
   final double fps;
+
+  /// The video's nominal frame rate (the container's, else the one the engine's per-picture
+  /// budget implies; 0 when unknown), for matching the display's refresh rate to it. See
+  /// [snapVideoFrameRate].
+  final double videoFps;
 
   /// Network and cache counters (null for local files).
   final RustHttpStats? httpStats;
@@ -985,6 +992,7 @@ class RustPlayerState {
           other.decodedFrames == decodedFrames &&
           other.droppedFrames == droppedFrames &&
           other.fps == fps &&
+          other.videoFps == videoFps &&
           other.bufferedAheadSecs == bufferedAheadSecs &&
           other.audioSyncOffsetMs == audioSyncOffsetMs &&
           other.httpStats == httpStats &&
@@ -1058,6 +1066,7 @@ class RustPlayerState {
       audioDsp,
       audioSyncOffsetMs,
       fps,
+      videoFps,
       httpStats,
       buffering,
       bufferedAheadSecs,
@@ -1069,6 +1078,34 @@ class RustPlayerState {
     Object.hashAll(subtitleTracks),
     Object.hashAll(chapters),
   );
+}
+
+/// The standard video frame rates a display mode can match.
+const standardVideoFrameRates = <double>[
+  24000 / 1001,
+  24,
+  25,
+  30000 / 1001,
+  30,
+  50,
+  60000 / 1001,
+  60,
+];
+
+/// [fps] as the frame rate to ask the display for: the standard rate within 0.5 % of it
+/// (23.976, 24, 25, 29.97, 30, 50, 59.94 or 60, so a container's 23.98 or a measured 24.0004
+/// lands on the rate a display mode actually has), else [fps] itself; 0 when [fps] is unknown or
+/// implausible (outside 1 to 1000).
+double snapVideoFrameRate(double fps) {
+  if (!fps.isFinite || fps < 1 || fps > 1000) return 0;
+  double? best;
+  for (final rate in standardVideoFrameRates) {
+    final error = (fps - rate).abs() / rate;
+    if (error <= 0.005 && (best == null || error < (fps - best).abs() / best)) {
+      best = rate;
+    }
+  }
+  return best ?? fps;
 }
 
 /// The outcome of [RustPlayerController.open]: active, or why the source could not be opened.
@@ -1328,12 +1365,16 @@ abstract class RustPlayerBackend {
 /// [since] is the last state revision (`rev`) the controller applied; a bridge that knows it
 /// may answer `{"unchanged": true}`. [metaRev] is the last metadata revision (`meta_rev`); a
 /// bridge may then leave the track and chapter lists out, or say `"meta_unchanged": true`.
+/// [session] is the id of the session those revisions belong to (`session`, sent by `open`
+/// and every state answer): a bridge whose session differs answers in full instead of
+/// `unchanged`, so a revision from an earlier session never hides a new one's state.
 /// A bridge that does not know these fields ignores them and answers in full.
 abstract interface class RustPlayerRevisionBackend {
   Future<Map<String, dynamic>> stateSince({
     bool diag = false,
     int? since,
     int? metaRev,
+    int? session,
   });
 }
 
@@ -1389,12 +1430,14 @@ class _BridgeBackend implements RustPlayerBackend, RustPlayerRevisionBackend {
     bool diag = false,
     int? since,
     int? metaRev,
+    int? session,
   }) {
     if (since == null && metaRev == null) return state(diag: diag);
     return VeyloBridge.instance.call('rust_player_state', {
       if (diag) 'diag': true,
       'since': ?since,
       'meta_rev': ?metaRev,
+      'session': ?session,
     });
   }
 
@@ -1474,12 +1517,22 @@ bool rustErrorIsHwDecodeCrash(String? reason) {
 class RustPlayerController {
   /// Without [pollInterval] the controller polls adaptively (see [setPollProfile]); with one
   /// it polls at exactly that interval.
-  RustPlayerController({RustPlayerBackend? backend, Duration? pollInterval})
-    : _backend = backend ?? const _BridgeBackend(),
-      _fixedPollInterval = pollInterval;
+  RustPlayerController({
+    RustPlayerBackend? backend,
+    Duration? pollInterval,
+    this.diagInterval = diagEvery,
+  }) : _backend = backend ?? const _BridgeBackend(),
+       _fixedPollInterval = pollInterval;
 
   final RustPlayerBackend _backend;
   final Duration? _fixedPollInterval;
+
+  /// The least time between two full diagnostics answers while the stats HUD shows.
+  final Duration diagInterval;
+
+  /// How often the stats HUD gets a full diagnostics answer; the polls in between are
+  /// ordinary `since` deltas.
+  static const diagEvery = Duration(seconds: 1);
 
   /// Playing with the controls or the stats HUD on screen (the engine's own state cadence).
   static const pollVisible = Duration(milliseconds: 200);
@@ -1558,9 +1611,14 @@ class RustPlayerController {
   int? _lastRev;
   int? _lastMetaRev;
 
+  /// The bridge's id of the session the revisions above belong to (`session`); null until a
+  /// bridge that numbers its sessions says so.
+  int? _sessionId;
+
   void _resetRevisions() {
     _lastRev = null;
     _lastMetaRev = null;
+    _sessionId = null;
   }
 
   /// The latest engine state; listeners hear every change.
@@ -1598,7 +1656,13 @@ class RustPlayerController {
     if (want) unawaited(refresh());
   }
 
+  /// When the last full diagnostics answer was asked for (null: none yet, so the next poll
+  /// asks at once).
+  int? _lastDiagMs;
+  final Stopwatch _diagClock = Stopwatch()..start();
+
   void _resetDiagnostics() {
+    _lastDiagMs = null;
     if (_disposed) return;
     diagnostics.value = null;
     diagHistory.value.reset();
@@ -1728,6 +1792,7 @@ class RustPlayerController {
       _active = true;
       _resetDiagnostics();
       _resetRevisions();
+      _sessionId = _revOf(resp, 'session');
       _setState(RustPlayerState.fromResponse(resp) ?? RustPlayerState.empty);
       _syncBitmap(state.value.subtitleBitmapId);
       _stopPoll();
@@ -1740,24 +1805,41 @@ class RustPlayerController {
   }
 
   /// Reads the engine's state now (the timer does this every [pollInterval]).
+  ///
+  /// While the stats HUD wants diagnostics, a full diagnostics answer is asked for at most
+  /// once per [diagEvery] (at once when the HUD turns on); the polls in between are the
+  /// ordinary lightweight `since` deltas.
   Future<void> refresh() async {
     if (!_active || _polling) return;
     _polling = true;
     final generation = _generation;
-    final diag = _wantDiagnostics;
+    final nowMs = _diagClock.elapsedMilliseconds;
+    final diag =
+        _wantDiagnostics &&
+        (_lastDiagMs == null ||
+            nowMs - _lastDiagMs! >= diagInterval.inMilliseconds);
+    if (diag) _lastDiagMs = nowMs;
     try {
       final resp = switch (_backend) {
         final RustPlayerRevisionBackend revisions => await revisions.stateSince(
           diag: diag,
-          // Diagnostics need a full answer every time.
+          // Diagnostics need a full answer.
           since: diag ? null : _lastRev,
           metaRev: _lastMetaRev,
+          session: _sessionId,
         ),
         final backend => await backend.state(diag: diag),
       };
       if (_active && !_disposed && generation == _generation) {
-        // Nothing moved since the revision we hold: no parsing, no notification.
-        if (resp['unchanged'] == true && !diag) return;
+        if (resp['unchanged'] == true && !diag) {
+          // Nothing moved since the revision we hold: no parsing, no notification. An
+          // answer from another session says nothing about ours, though: start over.
+          final session = _revOf(resp, 'session');
+          if (session != null && _sessionId != null && session != _sessionId) {
+            _resetRevisions();
+          }
+          return;
+        }
         _apply(resp);
         if (diag && _wantDiagnostics) _recordDiagnostics(resp);
       }
@@ -1796,11 +1878,21 @@ class RustPlayerController {
   }
 
   void _apply(Map<String, dynamic> resp) {
+    final session = _revOf(resp, 'session');
+    var newSession = false;
+    if (session != null) {
+      // Another session's state: its revisions mean nothing for the one held, so stale
+      // metadata and "unchanged" answers can never carry over.
+      newSession = _sessionId != null && session != _sessionId;
+      if (newSession) _resetRevisions();
+      _sessionId = session;
+    }
     final rev = _revOf(resp, 'rev');
     final metaRev = _revOf(resp, 'meta_rev');
     final reuseMeta =
-        resp['meta_unchanged'] == true ||
-        (metaRev != null && metaRev == _lastMetaRev);
+        !newSession &&
+        (resp['meta_unchanged'] == true ||
+            (metaRev != null && metaRev == _lastMetaRev));
     final next = RustPlayerState.fromResponse(
       resp,
       previous: state.value,
@@ -1808,7 +1900,11 @@ class RustPlayerController {
     );
     if (next != null) {
       _lastRev = rev;
-      if (metaRev != null) _lastMetaRev = metaRev;
+      // A new session's "metadata unchanged" came without the metadata: the revision names
+      // lists this controller does not hold, so it must not be echoed back.
+      if (metaRev != null && !(newSession && resp['meta_unchanged'] == true)) {
+        _lastMetaRev = metaRev;
+      }
       _setState(next);
       _syncBitmap(next.subtitleBitmapId);
     } else if (resp['active'] == false) {

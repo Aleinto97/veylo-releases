@@ -187,11 +187,23 @@ impl Demuxer for DualSourceDemuxer {
         self.audio.reset();
         self.audio_skip_before = None;
         self.position = Some(time_secs);
-        self.video.demuxer.seek(time_secs)?;
-        if self.external {
-            self.audio.demuxer.seek(time_secs)?;
+        if !self.external {
+            return self.video.demuxer.seek(time_secs);
         }
-        Ok(())
+        // Two independent sources (typically two remote files): seek them
+        // concurrently so the network round trips overlap. The video
+        // source's error wins, as it did when they ran one after the other.
+        let (video, audio) = (&mut self.video.demuxer, &mut self.audio.demuxer);
+        let (v, a) = std::thread::scope(|scope| {
+            let audio_seek = scope.spawn(move || audio.seek(time_secs));
+            let v = video.seek(time_secs);
+            let a = audio_seek
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            (v, a)
+        });
+        v?;
+        a
     }
 
     fn select_audio_track(&mut self, track_id: u32) -> Result<()> {

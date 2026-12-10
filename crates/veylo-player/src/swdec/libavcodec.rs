@@ -54,7 +54,7 @@ use super::{
     pack, pack_semi_planar_raw, packet_nals, planar_from_raw, pts_to_us, resolve_color, us_to_pts,
     Chroma,
 };
-use crate::bitstream::{self, av1, hevc, AvccConfig, ColorSignal};
+use crate::bitstream::{self, av1, hevc, AuScan, AvccConfig, ColorSignal, NalCodec, PreRollGate};
 use crate::{
     ColorRange, HdrMetadata, Packet, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame,
     VideoTrackInfo,
@@ -543,6 +543,16 @@ pub struct LibavcodecDecoder {
     last_pts: Option<f64>,
     /// Annex B staging buffer, reused between packets.
     annexb: Vec<u8>,
+    /// Which access units a seek pre-roll may leave undecoded (H.264 /
+    /// HEVC).
+    pre_roll: Option<PreRollGate>,
+    /// A key frame went in since open / the last reset: pre-roll skips
+    /// only start after one.
+    keyframe_seen: bool,
+    /// Access units dropped undecoded before the current seek floor.
+    pub(super) skipped_decodes: u32,
+    /// AV1: the active sequence header, for reading frame headers.
+    av1_seq: Option<av1::Av1SequenceHeader>,
     /// Worker threads the context was opened with.
     threads: usize,
     /// Layout of the last `AVFrame.format` seen, so the name lookup and
@@ -588,6 +598,14 @@ impl LibavcodecDecoder {
             draining: false,
             last_pts: None,
             annexb: Vec::new(),
+            pre_roll: match kind {
+                Kind::H264 => Some(PreRollGate::new(NalCodec::H264)),
+                Kind::Hevc => Some(PreRollGate::new(NalCodec::Hevc)),
+                _ => None,
+            },
+            keyframe_seen: false,
+            skipped_decodes: 0,
+            av1_seq: None,
             threads: 0,
             last_pix_fmt: None,
             ctx_signal: None,
@@ -638,6 +656,9 @@ impl LibavcodecDecoder {
             self.nal_length_size = cfg.nal_length_size;
             cfg.sps.into_iter().chain(cfg.pps).collect()
         };
+        if let Some(gate) = self.pre_roll.as_mut() {
+            gate.observe_config(nals.iter().map(Vec::as_slice));
+        }
         for nal in &nals {
             self.inspect_nal(nal);
             self.config.extend_from_slice(&[0, 0, 0, 1]);
@@ -738,66 +759,159 @@ impl LibavcodecDecoder {
             return;
         };
         for obu in obus {
-            if obu.obu_type == av1::OBU_METADATA {
-                if let Ok(Some(hdr)) = av1::parse_metadata_hdr(obu.payload) {
-                    self.sei_hdr = hdr.merge_fallback(&self.sei_hdr);
+            match obu.obu_type {
+                av1::OBU_METADATA => {
+                    if let Ok(Some(hdr)) = av1::parse_metadata_hdr(obu.payload) {
+                        self.sei_hdr = hdr.merge_fallback(&self.sei_hdr);
+                    }
                 }
+                av1::OBU_SEQUENCE_HEADER => {
+                    self.av1_seq = av1::Av1SequenceHeader::parse(obu.payload).ok();
+                }
+                _ => {}
             }
         }
     }
 
-    /// Build this packet's Annex B payload in `self.annexb`.
-    fn stage_annexb(&mut self, data: &[u8]) -> Result<()> {
+    /// Build this packet's Annex B payload in `self.annexb` (the
+    /// copying path, for 1- and 2-byte length prefixes, Annex B input and
+    /// packets the 4-byte walk refuses). Returns the pre-roll scan.
+    fn stage_annexb(&mut self, data: &[u8]) -> Result<AuScan> {
         let mut buf = std::mem::take(&mut self.annexb);
         buf.clear();
-        if self.config_pending {
-            self.config_pending = false;
-            buf.extend_from_slice(&self.config);
-        }
         let nals = match packet_nals(data, self.nal_length_size) {
             Ok(n) => n,
             Err(e) => {
+                // As before: a packet that cannot be framed still uses up
+                // the pending parameter sets.
+                self.config_pending = false;
                 self.annexb = buf;
                 return Err(e);
             }
         };
+        if self.config_pending {
+            buf.extend_from_slice(&self.config);
+        }
+        let mut scan = AuScan::default();
         for nal in nals {
             self.inspect_nal(nal);
+            if let Some(gate) = self.pre_roll.as_mut() {
+                gate.scan(&mut scan, nal);
+            }
             buf.extend_from_slice(&[0, 0, 0, 1]);
             buf.extend_from_slice(nal);
         }
         self.annexb = buf;
-        Ok(())
+        Ok(scan)
+    }
+
+    /// Walk a 4-byte length-prefixed packet for the single-copy path:
+    /// inspects every NAL unit and scans it for the pre-roll. `None` when
+    /// the packet needs the copying path (the walk inspects nothing then:
+    /// it fails before any unit or the packet is refused as a whole).
+    fn walk_len4(&mut self, data: &[u8]) -> Option<AuScan> {
+        if self.nal_length_size != 4 || !bitstream::walk_avcc4(data, |_| {}) {
+            return None;
+        }
+        let mut scan = AuScan::default();
+        bitstream::walk_avcc4(data, |nal| {
+            self.inspect_nal(nal);
+            if let Some(gate) = self.pre_roll.as_mut() {
+                gate.scan(&mut scan, nal);
+            }
+        });
+        Some(scan)
+    }
+
+    /// Whether a pre-roll may drop this access unit: before the seek
+    /// floor, after a key frame, and nothing later depends on it.
+    fn pre_roll_skips(&self, scan: &AuScan, pts_secs: f64) -> bool {
+        self.keyframe_seen
+            && !self.config_pending
+            && bitstream::seek_skips_decode(self.seek_floor, pts_secs)
+            && self.pre_roll.as_ref().is_some_and(|g| g.disposable(scan))
+    }
+
+    /// AV1: whether a pre-roll may drop this temporal unit (no frame in it
+    /// refreshes a reference slot).
+    fn av1_pre_roll_skips(&self, data: &[u8], pts_secs: f64) -> bool {
+        self.keyframe_seen
+            && bitstream::seek_skips_decode(self.seek_floor, pts_secs)
+            && self
+                .av1_seq
+                .as_ref()
+                .is_some_and(|seq| av1::temporal_unit_is_disposable(seq, data))
+    }
+
+    /// Send a 4-byte length-prefixed packet, copied once straight into the
+    /// `AVPacket` (after the pending parameter sets) with its lengths
+    /// overwritten by start codes in place: the same bytes the copying
+    /// path builds.
+    fn send_len4(&mut self, data: &[u8], pts_us: i64, out: &mut Vec<VideoFrame>) -> Result<()> {
+        let prefix = if self.config_pending {
+            self.config_pending = false;
+            std::mem::take(&mut self.config)
+        } else {
+            Vec::new()
+        };
+        let r = self.send_with(prefix.len() + data.len(), pts_us, out, |dst| {
+            dst[..prefix.len()].copy_from_slice(&prefix);
+            dst[prefix.len()..].copy_from_slice(data);
+            let rewritten = bitstream::avcc4_to_annexb_in_place(&mut dst[prefix.len()..]);
+            debug_assert!(rewritten, "walk_avcc4 accepted the packet");
+        });
+        if !prefix.is_empty() {
+            self.config = prefix;
+        }
+        r
     }
 
     /// Send one packet (`None`: end of stream), receiving pictures whenever
     /// the decoder's input queue is full.
     fn send(&mut self, payload: Option<(&[u8], i64)>, out: &mut Vec<VideoFrame>) -> Result<()> {
-        let api = self.api;
-        let pkt: *const AvPacket = match payload {
+        match payload {
             Some((bytes, pts_us)) => {
-                let len = c_int::try_from(bytes.len())
-                    .map_err(|_| decode_error("libavcodec: packet too large"))?;
-                // SAFETY: valid packet; av_new_packet allocates `len` bytes
-                // plus zeroed padding and resets the other fields.
-                let r = unsafe { (api.new_packet)(self.pkt, len) };
-                if r < 0 {
-                    return Err(decode_error(format!(
-                        "av_new_packet: {}",
-                        api.error_text(r)
-                    )));
-                }
-                // SAFETY: `data` holds at least `len` bytes (checked at load
-                // that av_new_packet fills `data` / `size`).
-                unsafe {
-                    let head = self.pkt as *mut PacketHead;
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), (*head).data, bytes.len());
-                    std::ptr::addr_of_mut!((*head).pts).write(pts_us);
-                }
-                self.pkt
+                self.send_with(bytes.len(), pts_us, out, |dst| dst.copy_from_slice(bytes))
             }
-            None => std::ptr::null(),
-        };
+            None => self.send_packet(std::ptr::null(), out),
+        }
+    }
+
+    /// Send a `len`-byte packet whose payload `fill` writes straight into
+    /// the `AVPacket`.
+    fn send_with(
+        &mut self,
+        len: usize,
+        pts_us: i64,
+        out: &mut Vec<VideoFrame>,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<()> {
+        let api = self.api;
+        let size =
+            c_int::try_from(len).map_err(|_| decode_error("libavcodec: packet too large"))?;
+        // SAFETY: valid packet; av_new_packet allocates `size` bytes plus
+        // zeroed padding and resets the other fields.
+        let r = unsafe { (api.new_packet)(self.pkt, size) };
+        if r < 0 {
+            return Err(decode_error(format!(
+                "av_new_packet: {}",
+                api.error_text(r)
+            )));
+        }
+        // SAFETY: `data` holds at least `len` bytes (checked at load that
+        // av_new_packet fills `data` / `size`); the slice ends before the
+        // packet is sent or unreferenced.
+        unsafe {
+            let head = self.pkt as *mut PacketHead;
+            fill(std::slice::from_raw_parts_mut((*head).data, len));
+            std::ptr::addr_of_mut!((*head).pts).write(pts_us);
+        }
+        self.send_packet(self.pkt, out)
+    }
+
+    /// `avcodec_send_packet` of a filled packet (or null: end of stream).
+    fn send_packet(&mut self, pkt: *const AvPacket, out: &mut Vec<VideoFrame>) -> Result<()> {
+        let api = self.api;
         let mut result = Ok(());
         let mut stalls = 0;
         loop {
@@ -1006,6 +1120,10 @@ impl LibavcodecDecoder {
         }
     }
 
+    fn note_skipped_decode(&mut self) {
+        self.skipped_decodes += 1;
+    }
+
     fn close(&mut self) {
         let api = self.api;
         // SAFETY: each pointer is live or null; the free functions accept
@@ -1041,14 +1159,30 @@ impl VideoDecoder for LibavcodecDecoder {
             unsafe { (self.api.flush_buffers)(self.ctx) };
             self.draining = false;
             self.config_pending = !self.config.is_empty();
+            self.keyframe_seen = false;
         }
         let pts_us = pts_to_us(packet.pts_secs);
         let mut out = Vec::new();
         if self.kind.is_nal_based() {
-            self.stage_annexb(&packet.data)?;
+            if let Some(scan) = self.walk_len4(&packet.data) {
+                if self.pre_roll_skips(&scan, packet.pts_secs) {
+                    self.note_skipped_decode();
+                    return Ok(out);
+                }
+                self.keyframe_seen |= packet.is_keyframe;
+                self.send_len4(&packet.data, pts_us, &mut out)?;
+                return Ok(out);
+            }
+            let scan = self.stage_annexb(&packet.data)?;
             if self.annexb.is_empty() {
                 return Ok(out);
             }
+            if self.pre_roll_skips(&scan, packet.pts_secs) {
+                self.note_skipped_decode();
+                return Ok(out);
+            }
+            self.config_pending = false;
+            self.keyframe_seen |= packet.is_keyframe;
             let buf = std::mem::take(&mut self.annexb);
             let r = self.send(Some((&buf, pts_us)), &mut out);
             self.annexb = buf;
@@ -1059,10 +1193,15 @@ impl VideoDecoder for LibavcodecDecoder {
             }
             if self.kind == Kind::Av1 {
                 self.inspect_av1(&packet.data);
+                if self.av1_pre_roll_skips(&packet.data, packet.pts_secs) {
+                    self.note_skipped_decode();
+                    return Ok(out);
+                }
             }
             if packet.is_keyframe {
                 self.ctx_signal_refresh = self.threads + 4;
             }
+            self.keyframe_seen |= packet.is_keyframe;
             self.send(Some((&packet.data, pts_us)), &mut out)?;
         }
         Ok(out)
@@ -1087,11 +1226,19 @@ impl VideoDecoder for LibavcodecDecoder {
         self.last_pts = None;
         self.ctx_signal = None;
         self.ctx_signal_refresh = 0;
+        self.keyframe_seen = false;
         Ok(())
     }
 
     fn set_seek_floor(&mut self, floor_secs: Option<f64>) {
         self.seek_floor = floor_secs.filter(|f| f.is_finite());
+        if self.skipped_decodes > 0 {
+            log::debug!(
+                "libavcodec: {} access units before the seek floor not decoded",
+                self.skipped_decodes
+            );
+        }
+        self.skipped_decodes = 0;
     }
 }
 

@@ -52,9 +52,22 @@ impl AssStyles {
     /// The named style; unknown names (and `*Default`) fall back to
     /// `Default`, then to a plain style.
     pub fn get(&self, name: &str) -> AssStyle {
-        let name = name.trim().trim_start_matches('*').to_ascii_lowercase();
-        self.styles
-            .get(&name)
+        let name = name.trim().trim_start_matches('*');
+        // Style names are short: lower-case into a stack buffer instead of
+        // allocating a `String` for every event.
+        let mut buf = [0u8; 64];
+        let found = if name.len() <= buf.len() {
+            let lower = &mut buf[..name.len()];
+            lower.copy_from_slice(name.as_bytes());
+            lower.make_ascii_lowercase();
+            // ASCII lower-casing keeps valid UTF-8 valid.
+            std::str::from_utf8(lower)
+                .ok()
+                .and_then(|n| self.styles.get(n))
+        } else {
+            self.styles.get(&name.to_ascii_lowercase())
+        };
+        found
             .or_else(|| self.styles.get("default"))
             .copied()
             .unwrap_or_default()
@@ -77,7 +90,11 @@ impl AssStyles {
 /// Parses the `[V4+ Styles]` (ASS) or `[V4 Styles]` (SSA) section of a
 /// script or of a Matroska ASS track's codec private data.
 pub fn parse_ass_styles(input: &str) -> AssStyles {
-    let text = normalize_newlines(input);
+    parse_ass_styles_normalized(&normalize_newlines(input))
+}
+
+/// [`parse_ass_styles`] for text whose newlines are already normalised.
+fn parse_ass_styles_normalized(text: &str) -> AssStyles {
     let mut section_legacy: Option<bool> = None;
     let mut format: Option<StyleFormat> = None;
     let mut out = AssStyles::default();
@@ -236,7 +253,7 @@ pub fn parse_ass_file(input: &str) -> Result<Vec<SubtitleCue>> {
 /// `[V4+ Styles]` plus inline overrides).
 pub fn parse_ass_file_styled(input: &str) -> Result<Vec<StyledCue>> {
     let text = normalize_newlines(input);
-    let styles = parse_ass_styles(&text);
+    let styles = parse_ass_styles_normalized(&text);
     let mut in_events = false;
     let mut format = EventFormat::ASS_DEFAULT;
     let mut cues = Vec::new();
@@ -255,10 +272,13 @@ pub fn parse_ass_file_styled(input: &str) -> Result<Vec<StyledCue>> {
             let Some((start, end, style, raw)) = format.split(body) else {
                 continue;
             };
-            let text = clean_ass_text(raw);
-            if end > start && !text.is_empty() {
-                let styled = styled_ass_text(raw, &styles, styles.get(style));
-                cues.push(styled.into_cue(start, end, text));
+            if end > start {
+                // One scan of the event gives both the styled runs and the
+                // plain text.
+                let (styled, text) = styled_ass_event(raw, &styles, styles.get(style));
+                if !text.is_empty() {
+                    cues.push(styled.into_cue(start, end, text));
+                }
             }
         }
     }
@@ -347,6 +367,38 @@ const HARD_SPACE: char = '\u{a0}';
 /// top, middle or bottom third from `y` against the script's `PlayResY`.
 /// Other tags (`\fad`, `\t(...)`, `\clip`, fonts, borders) are ignored.
 pub fn styled_ass_text(raw: &str, styles: &AssStyles, base: AssStyle) -> StyledText {
+    scan_ass_event(raw, styles, base).0
+}
+
+/// An event's styled runs and its plain text (what [`clean_ass_text`]
+/// returns) from a single scan of `raw`.
+pub(crate) fn styled_ass_event(
+    raw: &str,
+    styles: &AssStyles,
+    base: AssStyle,
+) -> (StyledText, String) {
+    let (styled, agrees) = scan_ass_event(raw, styles, base);
+    let text = if agrees {
+        let len = styled.spans.iter().map(|s| s.text.len()).sum();
+        let mut text = String::with_capacity(len);
+        for span in &styled.spans {
+            text.push_str(&span.text);
+        }
+        text
+    } else {
+        clean_ass_text(raw)
+    };
+    (styled, text)
+}
+
+/// Scans `raw` once. The flag says the runs' text is exactly
+/// [`clean_ass_text`]'s: the two differ only when the drawing mode (`\p`)
+/// resolves differently, e.g. for a bare `{\p}` that ends drawing for the
+/// styled scan but is ignored by the plain one.
+fn scan_ass_event(raw: &str, styles: &AssStyles, base: AssStyle) -> (StyledText, bool) {
+    let mut agrees = true;
+    // The drawing flag `clean_ass_text` would hold.
+    let mut clean_drawing = false;
     let mut b = SpanBuilder {
         style: base.span_style(),
         ..SpanBuilder::default()
@@ -370,6 +422,10 @@ pub fn styled_ass_text(raw: &str, styles: &AssStyles, base: AssStyle) -> StyledT
                         base,
                     };
                     apply_overrides(&rest[1..close], &mut ctx);
+                    if let Some(level) = drawing_level(&rest[1..close]) {
+                        clean_drawing = level > 0;
+                    }
+                    agrees &= clean_drawing == drawing;
                     rest = &rest[close + 1..];
                     continue;
                 }
@@ -409,10 +465,13 @@ pub fn styled_ass_text(raw: &str, styles: &AssStyles, base: AssStyle) -> StyledT
             align = position_align(y, res);
         }
     }
-    StyledText {
-        spans: b.finish(),
-        align,
-    }
+    (
+        StyledText {
+            spans: b.finish(),
+            align,
+        },
+        agrees,
+    )
 }
 
 /// The screen third holding `y` of a `play_res_y`-high script.
@@ -615,14 +674,15 @@ pub fn parse_mkv_ass_packet_styled(
             (style, raw)
         }
         None => {
-            let parts: Vec<&str> = line.splitn(9, ',').collect();
-            (*parts.get(2)?, *parts.get(8)?)
+            let mut parts = line.splitn(9, ',');
+            let style = parts.nth(2)?;
+            (style, parts.nth(5)?)
         }
     };
-    let cue = packet_cue(pts_secs, duration_secs, clean_ass_text(raw))?;
     let empty = AssStyles::default();
     let styles = styles.unwrap_or(&empty);
-    let styled = styled_ass_text(raw, styles, styles.get(style));
+    let (styled, text) = styled_ass_event(raw, styles, styles.get(style));
+    let cue = packet_cue(pts_secs, duration_secs, text)?;
     Some(styled.into_cue(cue.start_secs, cue.end_secs, cue.text))
 }
 
@@ -665,11 +725,24 @@ impl EventFormat {
     /// Start, end, style name and raw text of a `Dialogue:` body. `Text` is
     /// the last field in valid scripts, so it keeps any commas.
     fn split(self, body: &str) -> Option<(f64, f64, &str, &str)> {
-        let parts: Vec<&str> = body.splitn(self.fields, ',').collect();
-        let start = parse_timestamp(parts.get(self.start)?)?;
-        let end = parse_timestamp(parts.get(self.end)?)?;
-        let style = self.style.and_then(|i| parts.get(i)).copied().unwrap_or("");
-        Some((start, end, style, parts.get(self.text)?))
+        let (mut start, mut end, mut style, mut text) = (None, None, "", None);
+        for (i, part) in body.splitn(self.fields, ',').enumerate() {
+            if i == self.start {
+                start = Some(part);
+            }
+            if i == self.end {
+                end = Some(part);
+            }
+            if Some(i) == self.style {
+                style = part;
+            }
+            if i == self.text {
+                text = Some(part);
+            }
+        }
+        let start = parse_timestamp(start?)?;
+        let end = parse_timestamp(end?)?;
+        Some((start, end, style, text?))
     }
 }
 
@@ -1073,5 +1146,47 @@ Dialogue: 0,1:02:03.04,1:02:04.00,Default,,0,0,0,,Hard\\hspace\r\n";
         assert!(parse_mkv_ass_packet(b"1,0,Sign,,0,0,0,,{\\p1}m 0 0 l 1 1", 0.0, 1.0).is_none());
         assert!(parse_mkv_ass_packet(b"too,few,fields", 0.0, 1.0).is_none());
         assert!(parse_mkv_ass_packet(b"", 0.0, 1.0).is_none());
+    }
+    #[test]
+    fn one_scan_gives_the_plain_text_of_clean_ass_text() {
+        // Fragments covering overrides, drawings, escapes and odd braces.
+        let frags = [
+            "Hello", " ", "world", "{\\i1}", "{\\i0}", "{\\b1}", "{\\an8}", "{\\pos(1,2)}",
+            "{\\p1}", "{\\p0}", "{\\p}", "{\\p2\\p0}", "{\\fs20\\p1}", "m 0 0 l 1 1", "\\N",
+            "\\n", "\\h", "\\x", "{", "}", "{unclosed", "{comment}", "é", "  ", "\\",
+            "{\\c&H0000FF&}", "{\\r}", "{\\pbo-10}", "{\\t(\\p1)}", "{\\p99999999999}",
+        ];
+        let styles = AssStyles::default();
+        let mut state = 0x5eedu64;
+        let mut next = |n: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) as usize) % n
+        };
+        let mut diverged = 0;
+        for _ in 0..60_000 {
+            let mut raw = String::new();
+            for _ in 0..1 + next(8) {
+                raw.push_str(frags[next(frags.len())]);
+            }
+            let (styled, text) = styled_ass_event(&raw, &styles, AssStyle::default());
+            assert_eq!(text, clean_ass_text(&raw), "{raw:?}");
+            assert_eq!(styled, styled_ass_text(&raw, &styles, AssStyle::default()));
+            diverged += usize::from(!scan_ass_event(&raw, &styles, AssStyle::default()).1);
+        }
+        // The fallback (bare `{\p}` etc.) is exercised too.
+        assert!(diverged > 0);
+    }
+
+    #[test]
+    fn style_lookup_ignores_case_stars_and_long_names() {
+        let styles = parse_ass_styles(
+            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,20,&H00FFFFFF,0,0,0,0,0,0,0,100,100,0,0,1,2,1,2,10,10,10,1\nStyle: Loud,Arial,20,&H00FFFFFF,0,0,0,-1,0,0,0,100,100,0,0,1,2,1,2,10,10,10,1\n",
+        );
+        assert!(styles.get("loud").bold);
+        assert!(styles.get("  *LOUD ").bold);
+        assert!(!styles.get("missing").bold);
+        assert!(!styles.get(&"x".repeat(200)).bold);
+        assert!(!styles.get("").bold);
+        assert!(!styles.get("Lo\u{fc}d").bold);
     }
 }

@@ -66,6 +66,47 @@ int _chapterIndexAt(List<_Chapter> chapters, double seconds) {
   return -1;
 }
 
+/// Finds the chapter at a position without scanning the list on every tick: it remembers the
+/// current chapter's `[start, end)` span, so a position still inside it (nearly every tick of
+/// a playing video) answers at once. A new chapter list, a seek or a scrub out of the span
+/// falls back to one scan (and the span is learned again).
+@visibleForTesting
+class ChapterSpanCursor {
+  Object? _list;
+  int _index = -1;
+  double _start = double.infinity;
+  double _end = double.negativeInfinity;
+
+  /// How many full scans the cursor had to make.
+  int scans = 0;
+
+  /// Forgets the span (the chapter list changed under the same identity).
+  void reset() {
+    _list = null;
+    _start = double.infinity;
+    _end = double.negativeInfinity;
+  }
+
+  /// The index of the chapter at [seconds] (as [_chapterIndexAt]), -1 before the first.
+  int indexAt(List<({double start, String title})> chapters, double seconds) {
+    if (identical(chapters, _list) && seconds >= _start && seconds < _end) {
+      return _index;
+    }
+    scans++;
+    final index = _chapterIndexAt(chapters, seconds);
+    // Every later chapter starts after [seconds]; the span ends at the earliest of them.
+    var end = double.infinity;
+    for (var i = index + 1; i < chapters.length; i++) {
+      if (chapters[i].start < end) end = chapters[i].start;
+    }
+    _list = chapters;
+    _index = index;
+    _start = index < 0 ? double.negativeInfinity : chapters[index].start;
+    _end = end;
+    return index;
+  }
+}
+
 /// Whether a native-player state should give up on the source right away: the engine
 /// stopped on an error, or it reported one before decoding any picture (a hardware decoder that
 /// died on frame 0 never shows one, so waiting for "no picture in time" only wastes seconds).
@@ -448,8 +489,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
   bool _upNextDismissed = false;
 
   // Center button kick animation counters
-  int _rewKick = 0;
-  int _fwdKick = 0;
+  // (ValueNotifiers: a press animates only its own button, not the whole screen).
+  final ValueNotifier<int> _rewKickN = ValueNotifier<int>(0);
+  final ValueNotifier<int> _fwdKickN = ValueNotifier<int>(0);
 
   final List<StreamSubscription<dynamic>> _subs = [];
 
@@ -868,6 +910,20 @@ class _PlayerScreenState extends State<PlayerScreen> {
     policy: _enginePolicy,
   );
 
+  /// Whether this screen is still the one the app shows as playing: a screen the app replaced
+  /// with a newer one (another episode, a clip) is not. Screens the app does not track (no
+  /// active session at all) count as active.
+  bool get _isActiveSession {
+    final app = _appRef ?? AppStateScope.read(context);
+    final active = app.activePlayer;
+    return active == null || identical(active, widget.session);
+  }
+
+  /// The screen's native controller, made on first use.
+  RustPlayerController _ensureRust() => _rustPlayer ??= RustPlayerController()
+    ..state.addListener(_onRustState)
+    ..wantDiagnostics = _showStatsHud;
+
   /// Opens the source in the native Rust player; false (with [_rustErrorReason] set) means it
   /// could not, and the caller moves on to the next source.
   Future<bool> _openRust(
@@ -875,20 +931,22 @@ class _PlayerScreenState extends State<PlayerScreen> {
     String url,
     Map<String, String> headers,
   ) async {
+    // A screen that was replaced (rapid clip switching) must not spend 150-300 ms opening and
+    // tearing down an engine nobody will watch, nor publish it as the active one.
     bool current() =>
         mounted &&
         !_closing &&
         _finalProgress == null &&
-        generation == _sourceGeneration;
+        generation == _sourceGeneration &&
+        _isActiveSession;
+    if (!current()) return false;
     // Settings that only libmpv serves (audio passthrough where libmpv is the fallback).
     final skip = _rustRouting.skipReason;
     if (skip != null) {
       _rustErrorReason = skip;
       return false;
     }
-    final rust = _rustPlayer ??= RustPlayerController()
-      ..state.addListener(_onRustState)
-      ..wantDiagnostics = _showStatsHud;
+    final rust = _ensureRust();
     _syncPollProfile();
     // A machine with no usable decoder at all (asked once per run).
     final probe = await rust.probeOnce();
@@ -904,7 +962,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _rustAudioErrorShown = null;
     setState(() => _rustAttaching = true);
     try {
-      // Let the transparent player reach the screen before the subsurface goes below it.
+      // `_rustAttaching` makes the player transparent, so these frames have to follow it.
       // Bounded: under a test binding frames only run while the test pumps.
       for (var i = 0; i < 2; i++) {
         await Future.any([
@@ -1104,6 +1162,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
 
     if (s.duration != _durN.value) _onDuration(s.duration);
+    // The frame rate can arrive after the duration (estimated from the picture timing).
+    if (s.videoFps != previous.videoFps && s.videoFps > 0) {
+      unawaited(_readFrameRate());
+    }
     final buffered = s.bufferedUntil;
     if (buffered != _bufN.value) _bufN.value = buffered;
     // The picture's colour, once decoded: native HDR on the compositor, or tone mapping.
@@ -1336,14 +1398,21 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   Future<void> _readFrameRate() async {
-    final platform = _player?.platform;
-    if (_useRustPlayer ||
-        !Platform.isAndroid ||
-        platform is! NativePlayer ||
-        _checkingFrameRate ||
-        _reportedFrameRate) {
+    if (!Platform.isAndroid || _checkingFrameRate || _reportedFrameRate) {
       return;
     }
+    if (_useRustPlayer) {
+      // The native engine's state carries the video's frame rate (the container's, or the one
+      // its picture timing implies), snapped to the standard rate a display mode has.
+      final fps = snapVideoFrameRate(_rustState.videoFps);
+      if (fps > 0 && mounted && _monitorSource) {
+        _reportedFrameRate = true;
+        _mediaSession.setFrameRate(_mediaToken, fps);
+      }
+      return;
+    }
+    final platform = _player?.platform;
+    if (platform is! NativePlayer) return;
     final generation = _sourceGeneration;
     _checkingFrameRate = true;
     bool current() =>
@@ -1907,6 +1976,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   Future<void> _configureAndOpen() async {
+    // The machine probe (asked once per run) overlaps the settings read and the previous
+    // screen's teardown instead of following them.
+    if (_rustWanted && _isActiveSession) unawaited(_ensureRust().probeOnce());
     bool hdrOutput = true;
     bool passthrough = false;
     bool nightMode = false;
@@ -2910,6 +2982,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
       PlayerScreen.debugVideo = null;
       PlayerScreen.debugActivePlayer.value = null;
     }
+    // Cleared before any await, like the libmpv handles above: a test or a status read must
+    // never find the controller of a screen that is already going away (a replaced screen
+    // whose open finished late would otherwise shadow its successor for the whole teardown).
+    final closing = _rustPlayer;
+    if (closing != null && identical(PlayerScreen.debugRust.value, closing)) {
+      PlayerScreen.debugRust.value = null;
+    }
     await previous;
     final rust = _rustPlayer;
     if (rust != null) {
@@ -2984,6 +3063,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _skipBannerN.dispose();
     _chapterIndexN.dispose();
     _osdN.dispose();
+    _rewKickN.dispose();
+    _fwdKickN.dispose();
     _sleepLabelN.dispose();
     _closing = true;
     final rust = _rustPlayer;
@@ -3094,21 +3175,46 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _syncChapterIndex();
   }
 
+  /// The chapter at the playhead. A position still inside the current chapter's span (nearly
+  /// every tick) answers without scanning the list.
+  final ChapterSpanCursor _chapterCursor = ChapterSpanCursor();
+
   void _syncChapterIndex() {
     if (_chapters.isEmpty && _chapterIndexN.value == -1) return;
-    _chapterIndexN.value = _chapterIndexAt(
+    _chapterIndexN.value = _chapterCursor.indexAt(
       _chapters,
       _scrubValue ?? _position.inMilliseconds / 1000.0,
     );
   }
 
-  /// Every rebuild may change what the skip pill, the Up Next card and the chapter highlight
+  /// What [_syncSkipBanner] last read; a rebuild that left all of it as it was has nothing
+  /// to recompute.
+  Object? _skipInputs;
+
+  /// A rebuild may change what the skip pill, the Up Next card and the chapter highlight
   /// depend on (the sheet, an undo offer, a dismissal, new segments or chapters), so the
-  /// derived notifiers follow it.
+  /// derived notifiers follow it, but only when one of their inputs actually moved: a
+  /// rebuild for anything else (an OSD, a button, the chrome) redoes no work.
   @override
   void setState(VoidCallback fn) {
     super.setState(fn);
-    _syncSkipBanner();
+    final inputs = (
+      _closing,
+      _sheet,
+      _undoSegment,
+      _upNextDismissed,
+      _segments,
+      _autoSkipIntro,
+      _monitorSource,
+      _firstFrame,
+      _scrubValue,
+      _position,
+      _duration,
+    );
+    if (inputs != _skipInputs) {
+      _skipInputs = inputs;
+      _syncSkipBanner();
+    }
     _syncChapterIndex();
   }
 
@@ -3689,13 +3795,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
         ? _duration.inMilliseconds.clamp(0, maxPosition)
         : maxPosition;
     _seekTo(Duration(milliseconds: rawTarget.clamp(0, limit)));
-    setState(() {
-      if (secs < 0) {
-        _rewKick++;
-      } else {
-        _fwdKick++;
-      }
-    });
+    if (secs < 0) {
+      _rewKickN.value++;
+    } else {
+      _fwdKickN.value++;
+    }
     _say(secs >= 0 ? '+$secs s' : '−${secs.abs()} s');
     if (showChrome) _pokeChrome();
   }
@@ -4925,9 +5029,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                     child: Row(
                                       mainAxisSize: MainAxisSize.min,
                                       children: [
-                                        _KickIconButton(
-                                          kick: _rewKick,
-                                          direction: -1,
+                                        ValueListenableBuilder<int>(
+                                          valueListenable: _rewKickN,
+                                          builder: (_, kick, orb) =>
+                                              _KickIconButton(
+                                                kick: kick,
+                                                direction: -1,
+                                                child: orb!,
+                                              ),
                                           child: VeyloOrb(
                                             icon: 'Rewind10',
                                             glass: false,
@@ -4947,9 +5056,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                           },
                                         ),
                                         const SizedBox(width: 52),
-                                        _KickIconButton(
-                                          kick: _fwdKick,
-                                          direction: 1,
+                                        ValueListenableBuilder<int>(
+                                          valueListenable: _fwdKickN,
+                                          builder: (_, kick, orb) =>
+                                              _KickIconButton(
+                                                kick: kick,
+                                                direction: 1,
+                                                child: orb!,
+                                              ),
                                           child: VeyloOrb(
                                             icon: 'Forward10',
                                             glass: false,

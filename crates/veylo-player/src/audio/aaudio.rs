@@ -11,10 +11,13 @@
 //! a fixed chunk and hands it to the blocking `AAudioStream_write`, which
 //! paces the loop. Latency for lip-sync comes from `AAudioStream_getTimestamp`
 //! (the frame being presented right now, on `CLOCK_MONOTONIC`) against the
-//! frames written so far. Pause pauses and flushes the stream (like Pulse),
-//! a seek flushes it, and a disconnected stream (headphones unplugged, a
-//! Bluetooth or HDMI route change) is closed and reopened with a bounded
-//! backoff, on the default device once a chosen one stays gone.
+//! frames written so far; while no fresh timestamp exists (start, seek,
+//! resume) it is what the buffer holds plus the output latency the last
+//! timestamp measured past it. Pause only pauses the stream: what it holds
+//! plays on resume, so the clock carries on without a jump. A seek flushes
+//! it, and a disconnected stream (headphones unplugged, a Bluetooth or HDMI
+//! route change) is closed and reopened with a bounded backoff, on the
+//! default device once a chosen one stays gone.
 
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -43,7 +46,8 @@ const MIN_SDK: i32 = 27;
 /// Rendered frames per write when the burst size is unknown (~21 ms at
 /// 48 kHz): half the wakeups of 512 and more slack on low-end devices.
 const DEFAULT_CHUNK_FRAMES: usize = 1024;
-/// Stream buffer asked for, in milliseconds (the device may grant less).
+/// Stream buffer asked for, in milliseconds (the device may grant less), when
+/// the stream opened with less: a deeper buffer is never shrunk.
 const BUFFER_MS: u32 = 48;
 /// Nice value of the writer thread (the audio priority class).
 const WRITER_NICE: i32 = -16;
@@ -53,9 +57,12 @@ const WRITE_TIMEOUT_NS: i64 = 100_000_000;
 const STATE_TIMEOUT_NS: i64 = 100_000_000;
 /// Latency above this is treated as bogus and clamped.
 const MAX_LATENCY_SECS: f64 = 2.0;
-/// Output pipeline latency assumed past the AAudio buffer when the stream
-/// cannot report a timestamp yet.
+/// Output pipeline latency assumed past the AAudio buffer before the stream
+/// reported its first timestamp.
 const FALLBACK_DEVICE_LATENCY_SECS: f64 = 0.020;
+/// The most output latency past the buffer that a timestamp may teach the
+/// fallback (HDMI and Bluetooth routes sit well inside it).
+const MAX_FALLBACK_EXTRA_SECS: f64 = 0.5;
 /// First pause between reopen attempts, doubled per failure up to
 /// [`REOPEN_MAX_DELAY`].
 const REOPEN_DELAY: Duration = Duration::from_millis(100);
@@ -117,6 +124,8 @@ struct Api {
     get_frames_read: StreamI64Fn,
     get_timestamp: TimestampFn,
     get_state: StreamResultFn,
+    /// Underruns so far (diagnostics).
+    get_xrun_count: Option<StreamResultFn>,
     wait_for_state_change: Option<WaitStateFn>,
     result_text: Option<ResultTextFn>,
     _lib: libloading::Library,
@@ -168,6 +177,7 @@ impl Api {
                 get_frames_read: sym!("AAudioStream_getFramesRead"),
                 get_timestamp: sym!("AAudioStream_getTimestamp"),
                 get_state: sym!("AAudioStream_getState"),
+                get_xrun_count: opt!("AAudioStream_getXRunCount"),
                 wait_for_state_change: opt!("AAudioStream_waitForStateChange"),
                 result_text: opt!("AAudio_convertResultToText"),
                 _lib: lib,
@@ -242,6 +252,60 @@ fn timestamp_latency(written: i64, frame: i64, time_ns: i64, now_ns: i64, rate: 
     ((written as f64 - presented) / rate).clamp(0.0, MAX_LATENCY_SECS)
 }
 
+/// What [`Stream::latency_secs`] is built from besides the stream's counters.
+#[derive(Debug, Default, Clone, Copy)]
+struct LatencyTracker {
+    /// Output latency past the stream's buffer that the last valid timestamp
+    /// measured: the fallback whenever no fresh timestamp exists (after a
+    /// start, seek or resume), so the reported latency does not step by the
+    /// difference to a fixed guess and snap the clock.
+    hw_extra: Option<f64>,
+    /// `CLOCK_MONOTONIC` time of the last (re)start: a timestamp older than
+    /// it describes frames played before a pause or flush.
+    started_ns: i64,
+}
+
+impl LatencyTracker {
+    fn restarted(&mut self, now_ns: i64) {
+        self.started_ns = now_ns;
+    }
+
+    /// Seconds until a frame written now is heard: `written` and `read` are
+    /// the stream's frame counters, `timestamp` the presented frame and its
+    /// time when `getTimestamp` answered.
+    fn latency(
+        &mut self,
+        written: i64,
+        read: i64,
+        timestamp: Option<(i64, i64)>,
+        now_ns: i64,
+        rate: u32,
+    ) -> f64 {
+        let queued =
+            ((written - read).max(0) as f64 / f64::from(rate.max(1))).min(MAX_LATENCY_SECS);
+        let fresh = timestamp.filter(|&(_, time)| time > 0 && time >= self.started_ns);
+        if let Some((frame, time)) = fresh {
+            // Frames still in the buffer cannot have been heard yet.
+            let latency = timestamp_latency(written, frame, time, now_ns, rate).max(queued);
+            self.hw_extra = Some((latency - queued).clamp(0.0, MAX_FALLBACK_EXTRA_SECS));
+            return latency;
+        }
+        let extra = self.hw_extra.unwrap_or(FALLBACK_DEVICE_LATENCY_SECS);
+        (queued + extra).clamp(0.0, MAX_LATENCY_SECS)
+    }
+}
+
+/// The buffer size to ask a stream holding `current` frames for: about
+/// [`BUFFER_MS`] and at least two write chunks, but never less than it has.
+/// Power-saving streams open with 100-200 ms deep buffers, and shrinking one
+/// to 48 ms underruns (and snaps the clock) on TVs and slow phones. `None`
+/// when the stream holds enough already.
+fn buffer_request(rate: u32, chunk: usize, current: i32) -> Option<i32> {
+    let want = (u64::from(rate) * u64::from(BUFFER_MS) / 1000) as usize;
+    let want = i32::try_from(want.max(2 * chunk)).unwrap_or(i32::MAX);
+    (want > current).then_some(want)
+}
+
 /// Frames per write: a whole number of bursts near 1024 frames.
 fn chunk_frames(burst: i32) -> usize {
     match usize::try_from(burst) {
@@ -273,6 +337,9 @@ struct Stream {
     channels: usize,
     float: bool,
     burst: i32,
+    latency: LatencyTracker,
+    /// Underruns reported so far.
+    xruns: i32,
 }
 
 // SAFETY: an AAudioStream may be used from any one thread at a time; it is
@@ -330,13 +397,15 @@ impl Stream {
                 (api.get_frames_per_burst)(raw),
             )
         };
-        let stream = Self {
+        let mut stream = Self {
             api,
             ptr: raw,
             rate: rate.max(0) as u32,
             channels: channels.max(0) as usize,
             float: format == AAUDIO_FORMAT_PCM_FLOAT,
             burst,
+            latency: LatencyTracker::default(),
+            xruns: 0,
         };
         // The player renders at exactly this rate and layout.
         if stream.rate != params.rate
@@ -357,6 +426,7 @@ impl Stream {
                 api.describe(r)
             )));
         }
+        stream.latency.restarted(monotonic_ns());
         Ok(stream)
     }
 
@@ -366,18 +436,24 @@ impl Stream {
 
     fn start(&mut self) -> i32 {
         // SAFETY: live stream.
-        unsafe { (self.api.request_start)(self.ptr) }
+        let r = unsafe { (self.api.request_start)(self.ptr) };
+        if r == AAUDIO_OK {
+            self.latency.restarted(monotonic_ns());
+        }
+        r
     }
 
-    /// Pause, wait (briefly) until paused, then drop what is queued.
-    fn pause_and_flush(&mut self) {
+    /// Pause and wait (briefly) until paused, keeping what the stream holds:
+    /// it plays on resume, so neither the audio nor the clock jumps. `false`
+    /// when the pause was refused.
+    fn pause(&mut self) -> bool {
         let api = self.api;
         // SAFETY: live stream; the state wait is bounded.
         unsafe {
             let r = (api.request_pause)(self.ptr);
             if r != AAUDIO_OK {
                 log::debug!("aaudio: pause failed: {}", api.describe(r));
-                return;
+                return false;
             }
             if let Some(wait) = api.wait_for_state_change {
                 let mut next = 0i32;
@@ -388,10 +464,39 @@ impl Stream {
                     STATE_TIMEOUT_NS,
                 );
             }
-            let r = (api.request_flush)(self.ptr);
-            if r != AAUDIO_OK {
-                log::debug!("aaudio: flush failed: {}", api.describe(r));
-            }
+        }
+        true
+    }
+
+    /// Drop what a paused stream holds (a seek).
+    fn flush(&mut self) {
+        // SAFETY: live (paused) stream.
+        let r = unsafe { (self.api.request_flush)(self.ptr) };
+        if r != AAUDIO_OK {
+            log::debug!("aaudio: flush failed: {}", self.api.describe(r));
+        }
+    }
+
+    /// Logs underruns the stream reported since the last call (the first and
+    /// then every power of two, so a struggling device cannot flood the log).
+    fn note_xruns(&mut self) {
+        let Some(get) = self.api.get_xrun_count else {
+            return;
+        };
+        // SAFETY: live stream.
+        let count = unsafe { get(self.ptr) };
+        if count <= self.xruns {
+            return;
+        }
+        let before = self.xruns;
+        self.xruns = count;
+        if before == 0 || (count as u32).is_power_of_two() {
+            log::info!(
+                "aaudio: {count} underruns so far (buffer {} frames)",
+                self.buffer_frames()
+            );
+        } else {
+            log::debug!("aaudio: {count} underruns so far");
         }
     }
 
@@ -400,25 +505,22 @@ impl Stream {
         unsafe { (self.api.get_state)(self.ptr) == AAUDIO_STREAM_STATE_DISCONNECTED }
     }
 
-    /// How long until a frame written now is heard.
-    fn latency_secs(&self) -> f64 {
+    /// How long until a frame written now is heard. Sampled right before the
+    /// chunk it is reported with is rendered: that chunk follows `written`.
+    fn latency_secs(&mut self) -> f64 {
         let api = self.api;
         let (mut frame, mut time) = (0i64, 0i64);
         // SAFETY: live stream, valid out pointers.
-        let (r, written) = unsafe {
+        let (r, written, read) = unsafe {
             (
                 (api.get_timestamp)(self.ptr, libc::CLOCK_MONOTONIC, &mut frame, &mut time),
                 (api.get_frames_written)(self.ptr),
+                (api.get_frames_read)(self.ptr),
             )
         };
-        if r == AAUDIO_OK && time > 0 {
-            return timestamp_latency(written, frame, time, monotonic_ns(), self.rate);
-        }
-        // No timestamp before the first frames play: what the buffer holds.
-        // SAFETY: live stream.
-        let read = unsafe { (api.get_frames_read)(self.ptr) };
-        let queued = (written - read).max(0) as f64 / f64::from(self.rate.max(1));
-        (queued + FALLBACK_DEVICE_LATENCY_SECS).clamp(0.0, MAX_LATENCY_SECS)
+        let timestamp = (r == AAUDIO_OK).then_some((frame, time));
+        self.latency
+            .latency(written, read, timestamp, monotonic_ns(), self.rate)
     }
 
     /// Write interleaved frames (blocking up to [`WRITE_TIMEOUT_NS`]):
@@ -450,15 +552,17 @@ impl Stream {
     }
 
     /// Ask for about [`BUFFER_MS`] of buffer (at least two write chunks), so
-    /// a scheduling hiccup on a slow device does not underrun. The device
-    /// clamps it to its capacity; failure leaves the default size.
+    /// a scheduling hiccup on a slow device does not underrun, unless the
+    /// stream already holds more (see [`buffer_request`]). The device clamps
+    /// it to its capacity; failure leaves the default size.
     fn request_buffer_size(&self) {
         let Some(set) = self.api.set_buffer_size else {
             return;
         };
-        let want = (u64::from(self.rate) * u64::from(BUFFER_MS) / 1000) as usize;
-        let want = want.max(2 * self.chunk_frames());
-        let want = i32::try_from(want).unwrap_or(i32::MAX);
+        let Some(want) = buffer_request(self.rate, self.chunk_frames(), self.buffer_frames())
+        else {
+            return;
+        };
         // SAFETY: live stream; the result is the size now in effect.
         let got = unsafe { set(self.ptr, want) };
         if got < 0 {
@@ -558,7 +662,8 @@ impl AAudioStream {
         })
     }
 
-    /// Stop / resume pulling audio (the stream is paused and flushed).
+    /// Stop / resume pulling audio (the stream is paused; what it holds plays
+    /// on resume).
     pub(super) fn set_paused(&self, paused: bool) {
         lock(&self.control).paused = paused;
         self.control.1.notify_all();
@@ -611,6 +716,9 @@ fn output_loop<F>(
     let mut failures = 0u32;
     let mut last_flush_gen = 0u64;
     let mut paused_applied = false;
+    // A chunk a pause interrupted: (frames written, frames in it). The rest
+    // is written on resume, so a pause loses no audio; a seek drops it.
+    let mut carry: Option<(usize, usize)> = None;
     loop {
         let c = lock(control);
         if c.shutdown {
@@ -619,8 +727,10 @@ fn output_loop<F>(
         if c.paused {
             if !paused_applied {
                 drop(c);
+                // Paused, not flushed: throwing the buffered audio away would
+                // skip it on resume and step the clock forward.
                 if let Some(s) = stream.as_mut() {
-                    s.pause_and_flush();
+                    s.pause();
                 }
                 paused_applied = true;
                 continue;
@@ -650,6 +760,7 @@ fn output_loop<F>(
                     stream = Some(s);
                     failures = 0;
                     paused_applied = false;
+                    carry = None;
                     // What the old stream held is gone: start clean.
                     last_flush_gen = lock(control).flush_gen;
                 }
@@ -666,8 +777,13 @@ fn output_loop<F>(
             continue;
         };
         if paused_applied || flush {
-            if flush && !paused_applied {
-                s.pause_and_flush();
+            if flush {
+                // A seek: drop what the stream holds (flushing needs it
+                // paused), and what was left of an interrupted chunk.
+                if paused_applied || s.pause() {
+                    s.flush();
+                }
+                carry = None;
             }
             let r = s.start();
             if r != AAUDIO_OK {
@@ -678,12 +794,18 @@ fn output_loop<F>(
             }
             paused_applied = false;
         }
-        let frames = s.chunk_frames();
-        buf.resize(frames * channels, 0.0);
-        render(&mut buf, s.latency_secs());
+        let (mut done, frames) = match carry.take() {
+            Some(rest) => rest,
+            None => {
+                let frames = s.chunk_frames();
+                buf.resize(frames * channels, 0.0);
+                let latency = s.latency_secs();
+                render(&mut buf, latency);
+                (0, frames)
+            }
+        };
 
         // Write the whole chunk, unless pause / seek / shutdown interrupts.
-        let mut done = 0usize;
         let mut lost = false;
         while done < frames {
             match s.write(&buf[done * channels..], &mut scratch) {
@@ -704,6 +826,12 @@ fn output_loop<F>(
                     break;
                 }
             }
+        }
+        if !lost {
+            if done < frames {
+                carry = Some((done, frames));
+            }
+            s.note_xruns();
         }
         if lost {
             // Close the broken stream before the first reopen attempt.
@@ -749,6 +877,51 @@ mod tests {
         assert_eq!(chunk_frames(960), 960);
         assert_eq!(chunk_frames(0), DEFAULT_CHUNK_FRAMES);
         assert_eq!(chunk_frames(-5), DEFAULT_CHUNK_FRAMES);
+    }
+
+    #[test]
+    fn buffer_is_never_shrunk() {
+        // 48 kHz, 1024-frame chunks: 48 ms is 2304 frames.
+        assert_eq!(buffer_request(48_000, 1024, 1024), Some(2304));
+        // Two chunks win over 48 ms when they are larger.
+        assert_eq!(buffer_request(48_000, 2048, 1024), Some(4096));
+        // A power-saving stream opened with a deep 160 ms buffer keeps it.
+        assert_eq!(buffer_request(48_000, 1024, 7680), None);
+        assert_eq!(buffer_request(48_000, 1024, 2304), None);
+    }
+
+    #[test]
+    fn latency_fallback_remembers_the_measured_device_latency() {
+        const RATE: u32 = 48_000;
+        let mut t = LatencyTracker::default();
+        t.restarted(1_000_000_000);
+        // Before any timestamp: the buffer (4800 queued = 100 ms) plus 20 ms.
+        let l = t.latency(9600, 4800, None, 1_000_000_000, RATE);
+        assert!((l - 0.120).abs() < 1e-9, "{l}");
+        // A timestamp: 9600 written, frame 3360 presented right now = 130 ms,
+        // of which 100 ms are still queued: 30 ms past the buffer.
+        let l = t.latency(9600, 4800, Some((3360, 1_100_000_000)), 1_100_000_000, RATE);
+        assert!((l - 0.130).abs() < 1e-9, "{l}");
+        // After a seek (restart) the stale timestamp is ignored and the
+        // fallback uses the measured 30 ms, not the 20 ms guess.
+        t.restarted(2_000_000_000);
+        let l = t.latency(2400, 0, Some((3360, 1_100_000_000)), 2_000_000_000, RATE);
+        assert!((l - (0.050 + 0.030)).abs() < 1e-9, "{l}");
+        let l = t.latency(2400, 0, None, 2_000_000_000, RATE);
+        assert!((l - 0.080).abs() < 1e-9, "{l}");
+    }
+
+    #[test]
+    fn latency_never_reads_below_what_the_buffer_holds() {
+        let mut t = LatencyTracker::default();
+        // The timestamp says 10 ms, but 50 ms are still queued.
+        let l = t.latency(4800, 2400, Some((4320, 5)), 5, 48_000);
+        assert!((l - 0.050).abs() < 1e-9, "{l}");
+        // A bogus learned extra is bounded.
+        let l = t.latency(4800, 2400, Some((-1_000_000, 5)), 5, 48_000);
+        assert!(l <= MAX_LATENCY_SECS, "{l}");
+        let l = t.latency(4800, 2400, None, 10, 48_000);
+        assert!((l - (0.050 + MAX_FALLBACK_EXTRA_SECS)).abs() < 1e-9, "{l}");
     }
 
     #[test]

@@ -13,8 +13,8 @@ use std::sync::OnceLock;
 use libloading::Library;
 
 use super::{
-    below_seek_floor, decode_error, decoder_threads, library_error, load_library, make_frame, pack,
-    planar_from_raw, pts_to_us, resolve_color, symbol, us_to_pts, Chroma,
+    below_seek_floor, decode_error, decoder_threads_for_track, library_error, load_library,
+    make_frame, pack, planar_from_raw, pts_to_us, resolve_color, symbol, us_to_pts, Chroma,
 };
 use crate::bitstream::{self, ColorSignal};
 use crate::{ColorSpace, Packet, PlayerError, Result, VideoDecoder, VideoFrame, VideoTrackInfo};
@@ -163,7 +163,10 @@ impl VpxDecoder {
 
     fn init(&mut self) -> Result<()> {
         let cfg = VpxDecCfg {
-            threads: decoder_threads() as c_uint,
+            // The same resolution / frame-rate aware cap as the other
+            // backends: tile and row threads past it only cost wakeups.
+            threads: decoder_threads_for_track(self.track.width, self.track.height, self.track.fps)
+                as c_uint,
             w: 0,
             h: 0,
         };

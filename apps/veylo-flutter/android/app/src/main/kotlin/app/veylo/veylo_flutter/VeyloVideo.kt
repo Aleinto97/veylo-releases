@@ -1,6 +1,8 @@
 package app.veylo.veylo_flutter
 
 import android.app.Activity
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.hardware.display.DisplayManager
 import android.media.MediaCodecInfo
@@ -75,6 +77,15 @@ internal class VeyloVideo(
     @Volatile private var rustColor: Triple<Boolean, String, String>? = null
     /** Theatre mode's video rectangle (x, y, w, h in logical pixels), or null for the whole window. */
     private var rect: DoubleArray? = null
+    /**
+     * A TV (television UI mode or Leanback), as MainActivity decides it: there the display mode
+     * follows the video's frame rate even when the switch is not seamless.
+     */
+    private val tv: Boolean by lazy {
+        val uiMode = activity.resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK
+        uiMode == Configuration.UI_MODE_TYPE_TELEVISION ||
+            activity.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+    }
 
     init {
         current = java.lang.ref.WeakReference(this)
@@ -467,6 +478,7 @@ internal class VeyloVideo(
         attaching = true
         val surface = holder.surface
         val hdr = hdrOutput
+        val refreshHz = displayRefreshRate()
         onMpv {
             val ok = rustCall(false) { nativeRustAttach(surface, width, height, hdr) }
             rustNative = ok
@@ -474,6 +486,7 @@ internal class VeyloVideo(
                 // A new Surface (after PiP or the background) gets the current fit and colour.
                 rustCall(Unit) { nativeRustSetFit(rustFit) }
                 rustColor?.let { (h, t, g) -> rustCall(null) { nativeRustSetColor(h, t, g) } }
+                rustCall(Unit) { nativeRustSetRefreshRate(refreshHz) }
             }
             Log.i(TAG, "rust surface ${width}x$height attached=$ok (hdrOutput=$hdr)")
             mainHandler.post {
@@ -538,8 +551,18 @@ internal class VeyloVideo(
     override fun onDisplayAdded(displayId: Int) = changed()
     override fun onDisplayRemoved(displayId: Int) = changed()
     override fun onDisplayChanged(displayId: Int) {
-        if (displayId == currentDisplay()?.displayId) changed()
+        if (displayId != currentDisplay()?.displayId) return
+        // A refresh rate switch (frame-rate matching) reaches the Rust player's stamps too.
+        if (rustMode) {
+            val hz = displayRefreshRate()
+            onMpv { if (rustNative) rustCall(Unit) { nativeRustSetRefreshRate(hz) } }
+        }
+        changed()
     }
+
+    /** The current display's refresh rate in Hz, or 0 when unknown. Main thread. */
+    private fun displayRefreshRate(): Float =
+        currentDisplay()?.refreshRate?.takeIf { it.isFinite() && it > 0f } ?: 0f
 
     private fun changed() = channel.invokeMethod("changed", null)
 
@@ -743,15 +766,24 @@ internal class VeyloVideo(
     /** `[hdr (0/1), transfer (0 sdr, 1 pq, 2 hlg), peakNits, framesPresented]`: an atomic read. */
     private external fun nativeRustStatus(): LongArray?
     private external fun nativeRustDetach()
+    /** The display's refresh rate in Hz (0 = unknown) for presentation stamps and diagnostics. */
+    private external fun nativeRustSetRefreshRate(hz: Float)
 
-    /** The video's frame rate for the display (Android 11+), so 24p content can get a 24 Hz mode. */
+    /**
+     * The video's frame rate for the display (Android 11+), so 24p content can get a 24 Hz mode.
+     * TVs (Android 12+) switch even when the switch is not seamless (a brief blank on HDMI), the
+     * way dedicated players match frame rates; the user's "match content frame rate" setting
+     * still decides. Phones and tablets only take seamless switches.
+     */
     private fun applyFrameRate() {
         val surface = view?.holder?.surface ?: return
         if (!surface.isValid || Build.VERSION.SDK_INT < 30) return
         val rate = frameRate
         runCatching {
             if (Build.VERSION.SDK_INT >= 31) {
-                surface.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE, Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
+                val strategy =
+                    if (tv) Surface.CHANGE_FRAME_RATE_ALWAYS else Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
+                surface.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE, strategy)
             } else {
                 surface.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
             }

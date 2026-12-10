@@ -143,55 +143,58 @@ impl SpanBuilder {
 /// [`tidy_lines`] for styled runs: the result's concatenated text equals
 /// `tidy_lines` of the input's, and adjacent runs of equal style are merged.
 pub(crate) fn tidy_spans(spans: Vec<SubtitleSpan>) -> Vec<SubtitleSpan> {
-    let mut lines: Vec<Vec<SubtitleSpan>> = vec![Vec::new()];
-    for span in spans {
-        for (i, piece) in span.text.split('\n').enumerate() {
-            if i > 0 {
-                lines.push(Vec::new());
-            }
-            if !piece.is_empty() {
-                if let Some(line) = lines.last_mut() {
-                    line.push(SubtitleSpan {
-                        text: piece.to_owned(),
-                        ..span.clone()
-                    });
-                }
-            }
+    // One run on one already tidy line (the common event): nothing to do.
+    if let [only] = spans.as_slice() {
+        if !only.text.is_empty() && !only.text.contains('\n') && only.text.trim() == only.text {
+            return spans;
         }
     }
-    let mut out: Vec<SubtitleSpan> = Vec::new();
-    for mut line in lines {
-        while let Some(first) = line.first_mut() {
-            let trimmed = first.text.trim_start();
-            if trimmed.is_empty() {
-                line.remove(0);
-            } else {
-                first.text = trimmed.to_owned();
-                break;
-            }
-        }
-        while let Some(last) = line.last_mut() {
-            let trimmed = last.text.trim_end();
-            if trimmed.is_empty() {
-                line.pop();
-            } else {
-                last.text = trimmed.to_owned();
-                break;
-            }
-        }
-        if line.is_empty() {
-            continue;
-        }
+    let mut out: Vec<SubtitleSpan> = Vec::with_capacity(spans.len());
+    // The non-empty pieces of the line being read: (run it came from, text).
+    let mut line: Vec<(&SubtitleSpan, &str)> = Vec::new();
+    let flush = |line: &mut Vec<(&SubtitleSpan, &str)>, out: &mut Vec<SubtitleSpan>| {
+        // Trim the line: drop leading / trailing pieces that are only
+        // whitespace, then trim the outermost remaining ones.
+        let Some(first) = line.iter().position(|(_, t)| !t.trim_start().is_empty()) else {
+            line.clear();
+            return;
+        };
+        let last = line
+            .iter()
+            .rposition(|(_, t)| !t.trim_end().is_empty())
+            .unwrap_or(first);
+        let pieces = &mut line[first..=last];
+        let n = pieces.len();
+        pieces[0].1 = pieces[0].1.trim_start();
+        pieces[n - 1].1 = pieces[n - 1].1.trim_end();
         if let Some(prev) = out.last_mut() {
             prev.text.push('\n');
         }
-        for seg in line {
+        for &(span, text) in pieces.iter() {
             match out.last_mut() {
-                Some(prev) if span_style(prev) == span_style(&seg) => prev.text.push_str(&seg.text),
-                _ => out.push(seg),
+                Some(prev) if span_style(prev) == span_style(span) => prev.text.push_str(text),
+                _ => out.push(SubtitleSpan {
+                    text: text.to_owned(),
+                    bold: span.bold,
+                    italic: span.italic,
+                    underline: span.underline,
+                    color_rgba: span.color_rgba,
+                }),
+            }
+        }
+        line.clear();
+    };
+    for span in &spans {
+        for (i, piece) in span.text.split('\n').enumerate() {
+            if i > 0 {
+                flush(&mut line, &mut out);
+            }
+            if !piece.is_empty() {
+                line.push((span, piece));
             }
         }
     }
+    flush(&mut line, &mut out);
     out
 }
 
@@ -822,6 +825,25 @@ impl SubtitleEngine {
         self.pgs.active_at(t).or_else(|| self.vobsub.active_at(t))
     }
 
+    /// [`SubtitleEngine::active_bitmap_at`] as a shared handle: the caller
+    /// keeps the picture with an `Arc` clone instead of copying its RGBA
+    /// bytes.
+    pub fn active_bitmap_arc_at(&self, time_secs: f64) -> Option<std::sync::Arc<SubtitleBitmap>> {
+        if !self.enabled || !time_secs.is_finite() {
+            return None;
+        }
+        let t = time_secs - self.delay_secs;
+        if let Some(sup) = &self.sup {
+            return sup.active_bitmap_arc_at(t);
+        }
+        if let Some(file) = &self.vobsub_file {
+            return file.active_bitmap_arc_at(t);
+        }
+        self.pgs
+            .active_bitmap_arc_at(t)
+            .or_else(|| self.vobsub.active_bitmap_arc_at(t))
+    }
+
     /// The PGS decoder holding the bitmap timeline.
     pub fn pgs(&self) -> &pgs::PgsDecoder {
         &self.pgs
@@ -973,22 +995,40 @@ fn mp4_boxes(data: &[u8]) -> Option<Vec<(&[u8; 4], &[u8])>> {
     Some(boxes)
 }
 
-/// Removes a leading BOM and turns `\r\n` / `\r` into `\n`.
-pub(crate) fn normalize_newlines(input: &str) -> String {
-    input
-        .trim_start_matches('\u{feff}')
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
+/// Removes a leading BOM and turns `\r\n` / `\r` into `\n`. Text that needs
+/// neither (almost every file) is borrowed, not copied, so normalising twice
+/// costs one scan.
+pub(crate) fn normalize_newlines(input: &str) -> std::borrow::Cow<'_, str> {
+    let input = input.trim_start_matches('\u{feff}');
+    if !input.as_bytes().contains(&b'\r') {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(i) = rest.find('\r') {
+        out.push_str(&rest[..i]);
+        out.push('\n');
+        rest = &rest[i + 1..];
+        // `\r\n` is one line break.
+        rest = rest.strip_prefix('\n').unwrap_or(rest);
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
 }
 
 /// Seconds from `HH:MM:SS.fff`, `MM:SS.fff` (any number of hour digits,
 /// `.` or `,` before the fraction, fraction of any length).
 pub(crate) fn parse_timestamp(s: &str) -> Option<f64> {
-    let parts: Vec<&str> = s.trim().split(':').collect();
-    let (hours, minutes, seconds) = match parts.as_slice() {
-        [m, s] => (0, digits(m)?, *s),
-        [h, m, s] => (digits(h)?, digits(m)?, *s),
-        _ => return None,
+    let mut parts = s.trim().split(':');
+    let first = parts.next()?;
+    let second = parts.next()?;
+    let third = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let (hours, minutes, seconds) = match third {
+        None => (0, digits(first)?, second),
+        Some(sec) => (digits(first)?, digits(second)?, sec),
     };
     let (whole, fraction) = match seconds.find(['.', ',']) {
         Some(i) => (&seconds[..i], &seconds[i + 1..]),
@@ -998,17 +1038,48 @@ pub(crate) fn parse_timestamp(s: &str) -> Option<f64> {
     let fraction = if fraction.is_empty() {
         0.0
     } else {
-        digits(fraction)?;
-        format!("0.{fraction}").parse::<f64>().ok()?
+        fraction_value(fraction)?
     };
-    Some((hours * 3600 + minutes * 60 + whole) as f64 + fraction)
+    // Absurd inputs wrap (as they did in release builds) instead of
+    // panicking in debug ones.
+    let secs = hours
+        .wrapping_mul(3600)
+        .wrapping_add(minutes.wrapping_mul(60))
+        .wrapping_add(whole);
+    Some(secs as f64 + fraction)
 }
 
+/// The value of `0.<digits>`: correctly rounded, like parsing the string.
+fn fraction_value(fraction: &str) -> Option<f64> {
+    // Validates the digits (and, like the integer parse it replaced, rejects
+    // fractions that overflow a `u64`).
+    let int = digits(fraction)?;
+    const POW10: [f64; 16] = [
+        1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    ];
+    let n = fraction.len();
+    if n < POW10.len() {
+        // Both operands are exact in an f64, so the quotient is the
+        // correctly rounded value of the decimal fraction.
+        Some(int as f64 / POW10[n])
+    } else {
+        format!("0.{fraction}").parse::<f64>().ok()
+    }
+}
+
+/// A non-empty run of ASCII digits as a `u64` (`None` on overflow).
 fn digits(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+    if s.is_empty() {
         return None;
     }
-    s.parse().ok()
+    let mut value = 0u64;
+    for b in s.bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(value)
 }
 
 /// Start and end of a `start --> end [settings]` line.
@@ -1208,6 +1279,193 @@ mod tests {
             "00:01:+1.000",
         ] {
             assert!(parse_timestamp(bad).is_none(), "{bad}");
+        }
+    }
+
+    /// Tiny deterministic generator for differential tests.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// The `parse_timestamp` this one replaced (allocating).
+    fn reference_parse_timestamp(s: &str) -> Option<f64> {
+        fn ref_digits(s: &str) -> Option<u64> {
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            s.parse().ok()
+        }
+        let parts: Vec<&str> = s.trim().split(':').collect();
+        let (hours, minutes, seconds) = match parts.as_slice() {
+            [m, s] => (0, ref_digits(m)?, *s),
+            [h, m, s] => (ref_digits(h)?, ref_digits(m)?, *s),
+            _ => return None,
+        };
+        let (whole, fraction) = match seconds.find(['.', ',']) {
+            Some(i) => (&seconds[..i], &seconds[i + 1..]),
+            None => (seconds, ""),
+        };
+        let whole = ref_digits(whole)?;
+        let fraction = if fraction.is_empty() {
+            0.0
+        } else {
+            ref_digits(fraction)?;
+            format!("0.{fraction}").parse::<f64>().ok()?
+        };
+        let secs = hours
+            .wrapping_mul(3600u64)
+            .wrapping_add(minutes.wrapping_mul(60))
+            .wrapping_add(whole);
+        Some(secs as f64 + fraction)
+    }
+
+    #[test]
+    fn timestamp_parser_matches_the_allocating_original_bit_for_bit() {
+        let mut rng = Lcg(0x7357);
+        let pieces = [
+            "0", "00", "1", "59", "07", "123", "1:", ":", "::", ".", ",", ".5", ",250", ".999",
+            "0001", " ", "-", "+", "x", "99999999999999999999", "18446744073709551615",
+            "123456789012345678", "3600",
+        ];
+        let mut checked = 0;
+        for _ in 0..200_000 {
+            let n = 1 + rng.below(7);
+            let mut s = String::new();
+            for _ in 0..n {
+                s.push_str(pieces[rng.below(pieces.len() as u64) as usize]);
+            }
+            let (a, b) = (parse_timestamp(&s), reference_parse_timestamp(&s));
+            assert_eq!(a.map(f64::to_bits), b.map(f64::to_bits), "{s:?}");
+            checked += usize::from(a.is_some());
+        }
+        assert!(checked > 1000, "too few valid samples: {checked}");
+        // Realistic stamps: every centisecond / millisecond fraction.
+        for ms in 0..10_000u32 {
+            for s in [
+                format!("00:00:01,{:03}", ms % 1000),
+                format!("1:23:45.{:02}", ms % 100),
+                format!("12:{:02}.{:01}", ms % 60, ms % 10),
+                format!("0:00:00.{:016}", u64::from(ms) * 7919),
+            ] {
+                assert_eq!(
+                    parse_timestamp(&s).map(f64::to_bits),
+                    reference_parse_timestamp(&s).map(f64::to_bits),
+                    "{s}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn newline_normalisation_matches_replace_chain() {
+        let mut rng = Lcg(99);
+        let pieces = ["a", "\r", "\n", "\r\n", "\u{feff}", " ", "é", "\r\r\n"];
+        for _ in 0..20_000 {
+            let mut s = String::new();
+            for _ in 0..rng.below(10) {
+                s.push_str(pieces[rng.below(pieces.len() as u64) as usize]);
+            }
+            let want = s
+                .trim_start_matches('\u{feff}')
+                .replace("\r\n", "\n")
+                .replace('\r', "\n");
+            assert_eq!(normalize_newlines(&s), want, "{s:?}");
+        }
+        // Text that needs nothing is borrowed.
+        assert!(matches!(
+            normalize_newlines("plain\ntext"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    /// The `tidy_spans` this one replaced.
+    fn reference_tidy_spans(spans: Vec<SubtitleSpan>) -> Vec<SubtitleSpan> {
+        let mut lines: Vec<Vec<SubtitleSpan>> = vec![Vec::new()];
+        for span in spans {
+            for (i, piece) in span.text.split('\n').enumerate() {
+                if i > 0 {
+                    lines.push(Vec::new());
+                }
+                if !piece.is_empty() {
+                    if let Some(line) = lines.last_mut() {
+                        line.push(SubtitleSpan {
+                            text: piece.to_owned(),
+                            ..span.clone()
+                        });
+                    }
+                }
+            }
+        }
+        let mut out: Vec<SubtitleSpan> = Vec::new();
+        for mut line in lines {
+            while let Some(first) = line.first_mut() {
+                let trimmed = first.text.trim_start();
+                if trimmed.is_empty() {
+                    line.remove(0);
+                } else {
+                    first.text = trimmed.to_owned();
+                    break;
+                }
+            }
+            while let Some(last) = line.last_mut() {
+                let trimmed = last.text.trim_end();
+                if trimmed.is_empty() {
+                    line.pop();
+                } else {
+                    last.text = trimmed.to_owned();
+                    break;
+                }
+            }
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(prev) = out.last_mut() {
+                prev.text.push('\n');
+            }
+            for seg in line {
+                match out.last_mut() {
+                    Some(prev) if span_style(prev) == span_style(&seg) => {
+                        prev.text.push_str(&seg.text)
+                    }
+                    _ => out.push(seg),
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn tidy_spans_matches_the_original_and_tidy_lines() {
+        let mut rng = Lcg(2024);
+        let texts = [
+            "", " ", "a", "b c", " lead", "trail ", "\n", "x\ny", "\n\n", "  \n  ", "\u{a0}",
+            "é\u{a0}", "end\n", "\nstart",
+        ];
+        for _ in 0..50_000 {
+            let spans: Vec<SubtitleSpan> = (0..rng.below(6))
+                .map(|_| SubtitleSpan {
+                    text: texts[rng.below(texts.len() as u64) as usize].to_owned(),
+                    bold: rng.below(2) == 1,
+                    italic: rng.below(3) == 1,
+                    underline: false,
+                    color_rgba: (rng.below(4) == 0).then_some(0xFF00_00FF),
+                })
+                .collect();
+            let joined: String = spans.iter().map(|s| s.text.as_str()).collect();
+            let got = tidy_spans(spans.clone());
+            assert_eq!(got, reference_tidy_spans(spans.clone()), "{spans:?}");
+            let text: String = got.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(text, tidy_lines(&joined), "{spans:?}");
         }
     }
 

@@ -255,14 +255,21 @@ internal class VeyloMedia private constructor(
         return null
     }
 
+    /**
+     * [rate] for [surface]'s frame rate vote. TVs (Android 12+) switch display modes even when the
+     * switch is not seamless (the user's "match content frame rate" setting still decides); phones
+     * and tablets only take seamless switches.
+     */
     private fun applySurfaceRate(surface: Surface, rate: Float) {
         if (!surface.isValid) return
         runCatching {
             if (Build.VERSION.SDK_INT >= 31) {
-                surface.setFrameRate(
-                    rate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
-                )
+                val strategy = if (isTv()) {
+                    Surface.CHANGE_FRAME_RATE_ALWAYS
+                } else {
+                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
+                }
+                surface.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE, strategy)
             } else if (Build.VERSION.SDK_INT >= 30) {
                 surface.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
             }
@@ -286,27 +293,46 @@ internal class VeyloMedia private constructor(
             surfaceView = view
             view?.holder?.addCallback(surfaceCallback)
         }
-        if (view != null) {
+        if (rate <= 0f) {
+            restoreDisplayMode()
+        } else if (Build.VERSION.SDK_INT < 31 && isTv()) {
+            // Before Android 12 a Surface's vote only ever switches seamlessly, which a TV's
+            // HDMI modes rarely are: pick the display mode outright, whatever Flutter renders in.
+            preferDisplayMode(rate)
+            view?.let { applySurfaceRate(it.holder.surface, rate) }
+        } else if (view != null) {
             restoreDisplayMode()
             applySurfaceRate(view.holder.surface, rate)
         } else if (renderView is FlutterTextureView && isTv()) {
-            val display = activity.windowManager.defaultDisplay
-            val current = display.mode
-            val mode = display.supportedModes
-                .filter { candidate ->
-                    val multiple = (candidate.refreshRate / rate).roundToInt()
-                    candidate.physicalWidth == current.physicalWidth &&
-                        candidate.physicalHeight == current.physicalHeight &&
-                        multiple >= 1 && abs(candidate.refreshRate - rate * multiple) < 0.15f
-                }
-                .minByOrNull { abs(it.refreshRate - current.refreshRate) }
-            if (mode != null) {
-                val attributes = activity.window.attributes
-                if (originalDisplayMode == null) originalDisplayMode = attributes.preferredDisplayModeId
+            preferDisplayMode(rate)
+        } else {
+            restoreDisplayMode()
+        }
+    }
+
+    /**
+     * Asks the window for the display mode at the current resolution whose refresh rate is a
+     * whole multiple of [rate] (the one closest to the current refresh rate), or restores the
+     * original mode when none fits.
+     */
+    @Suppress("DEPRECATION")
+    private fun preferDisplayMode(rate: Float) {
+        val display = activity.windowManager.defaultDisplay
+        val current = display.mode
+        val mode = display.supportedModes
+            .filter { candidate ->
+                val multiple = (candidate.refreshRate / rate).roundToInt()
+                candidate.physicalWidth == current.physicalWidth &&
+                    candidate.physicalHeight == current.physicalHeight &&
+                    multiple >= 1 && abs(candidate.refreshRate - rate * multiple) < 0.15f
+            }
+            .minByOrNull { abs(it.refreshRate - current.refreshRate) }
+        if (mode != null) {
+            val attributes = activity.window.attributes
+            if (originalDisplayMode == null) originalDisplayMode = attributes.preferredDisplayModeId
+            if (attributes.preferredDisplayModeId != mode.modeId) {
                 attributes.preferredDisplayModeId = mode.modeId
                 activity.window.attributes = attributes
-            } else {
-                restoreDisplayMode()
             }
         } else {
             restoreDisplayMode()

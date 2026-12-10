@@ -515,8 +515,13 @@ fn soft_limit(s: f32) -> f32 {
 
 /// Soft-limit a block, skipping the per-sample work when nothing reaches the
 /// knee. A NaN or infinite sample fails the `<=` test, so it is still caught.
+/// The peak test folds the whole block without an early exit, which lets the
+/// compiler vectorise it; the common all-quiet block costs one pass.
 fn limit_block(block: &mut [f32]) {
-    if block.iter().all(|s| s.abs() <= LIMITER_KNEE) {
+    if block
+        .iter()
+        .fold(true, |ok, s| ok & (s.abs() <= LIMITER_KNEE))
+    {
         return;
     }
     block.iter_mut().for_each(|s| *s = soft_limit(*s));
@@ -524,8 +529,23 @@ fn limit_block(block: &mut [f32]) {
 
 /// `gain` then the soft limiter in one pass over `block`. Samples below the
 /// knee come out as `s * gain` exactly, as with two passes.
+///
+/// Works a cache-sized chunk at a time: scale it (branch-free, vectorised)
+/// while folding the peak test, and run the soft limiter over the chunk only
+/// if something reached the knee. `soft_limit` returns an in-range sample
+/// unchanged, so the result equals `soft_limit(s * gain)` per sample.
 fn scale_and_limit(block: &mut [f32], gain: f32) {
-    block.iter_mut().for_each(|s| *s = soft_limit(*s * gain));
+    for chunk in block.chunks_mut(256) {
+        let mut ok = true;
+        for s in chunk.iter_mut() {
+            let v = *s * gain;
+            ok &= v.abs() <= LIMITER_KNEE;
+            *s = v;
+        }
+        if !ok {
+            chunk.iter_mut().for_each(|s| *s = soft_limit(*s));
+        }
+    }
 }
 
 /// A fixed device buffer of [`DEVICE_BUFFER_FRAMES`] when the device reports
@@ -868,7 +888,10 @@ struct Inner {
     clock: Arc<MasterClock>,
     /// Rate of the queue (fixed at open).
     stream_rate: u32,
-    device_rate: u32,
+    /// Rate the device plays at: fixed at open, except that a cpal reopen
+    /// may land on a device running at another rate (a new default device,
+    /// e.g. a 44.1 kHz Bluetooth headset); see [`Inner::set_device_rate`].
+    device_rate: AtomicU32,
     device_channels: usize,
     /// cpal stream-error recovery (unused by the Pulse backend, which
     /// reconnects on its own thread).
@@ -976,7 +999,7 @@ impl Inner {
             sync_offset: AtomicU64::new(0.0f64.to_bits()),
             clock,
             stream_rate,
-            device_rate,
+            device_rate: AtomicU32::new(device_rate),
             device_channels,
             reopen: ReopenState::default(),
             reopen_tx: Mutex::new(None),
@@ -1017,10 +1040,33 @@ impl Inner {
             gap_fill_frames: self.gap_fill_frames.load(Ordering::Relaxed),
             server_near_underruns: 0,
             device_latency_secs: f64::from_bits(self.device_latency_bits.load(Ordering::Relaxed)),
-            device_rate: self.device_rate,
+            device_rate: self.device_rate(),
             stream_rate,
             callback_interval: ring.stats(),
         }
+    }
+
+    /// The rate the device plays at now.
+    fn device_rate(&self) -> u32 {
+        self.device_rate.load(Ordering::Acquire)
+    }
+
+    /// The device now plays at `rate` (a reopened stream landed on a device
+    /// with another rate): the callback resamples the queue, which stays at
+    /// the stream rate, to `rate` from its next call on. The resampler's
+    /// history and Night Mode's time constants belonged to the old rate;
+    /// the clock re-anchors (the device latency changes with the device).
+    /// Call it before the new stream starts calling back.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    fn set_device_rate(&self, rate: u32) {
+        let rate = rate.clamp(8_000, 192_000);
+        let mut sh = self.lock();
+        if self.device_rate.swap(rate, Ordering::AcqRel) == rate {
+            return;
+        }
+        sh.resampler.reset();
+        sh.night.set_sample_rate(rate);
+        sh.needs_sync = true;
     }
 
     /// After a stream error: ask the owner thread to rebuild the stream,
@@ -1191,7 +1237,12 @@ impl Inner {
         sh.resampler.reset();
         sh.stretch.reset();
         sh.stretched.clear();
-        sh.stretched.shrink_to(keep);
+        // At 1x nothing stretched is coming: give it all back.
+        sh.stretched.shrink_to(if stretch::is_unity(self.clock.speed()) {
+            0
+        } else {
+            keep
+        });
         sh.stretched_media = 0.0;
         sh.consumed = 0;
         sh.empty_timeline = true;
@@ -1235,7 +1286,9 @@ impl Inner {
 
     /// Device callback body: fill `out` (interleaved, device layout) and move
     /// the clock. `device_latency` is wall seconds until `out` is audible.
-    fn render(&self, out: &mut [f32], device_latency: f64) {
+    /// Returns `false` when paused: `out` is silence outside the timeline and
+    /// nothing was consumed (a pause's rewind must not write it again).
+    fn render(&self, out: &mut [f32], device_latency: f64) -> bool {
         out.fill(0.0);
         // A frozen master clock (pause, re-buffer) counts as paused too: the
         // host may pause the clock before the output flag catches up, and
@@ -1243,7 +1296,7 @@ impl Inner {
         if self.paused.load(Ordering::Acquire) || self.clock.is_paused() {
             // A pause is no callback gap: restart the interval timing.
             self.lock().last_callback = None;
-            return;
+            return false;
         }
         if device_latency.is_finite() {
             self.device_latency_bits
@@ -1259,22 +1312,24 @@ impl Inner {
         let ch = self.device_channels.max(1);
         let frames_out = out.len() / ch;
         if sh.empty_timeline {
-            return;
+            return true;
         }
         let idle = sh.queue.is_empty() && sh.stretched.is_empty() && !sh.stretch.is_active();
         if !sh.needs_sync && idle {
             // Nothing queued: the whole callback is silence.
             self.note_short_callback(frames_out, 0);
-            return;
+            return true;
         }
         let rate = sh.stream_rate;
         let speed = self.clock.speed();
         let stretching = !stretch::is_unity(speed);
-        // Media frames per device frame, whichever path plays them.
-        let media_step = f64::from(rate) * speed / f64::from(self.device_rate);
+        // Media frames per device frame, whichever path plays them (the
+        // device rate is read under the shared lock `set_device_rate` takes).
+        let device_rate = f64::from(self.device_rate());
+        let media_step = f64::from(rate) * speed / device_rate;
         // Device frames per stretched frame: the WSOLA output already plays
         // at `speed`, so the resampler only converts the rate.
-        let stretch_step = f64::from(rate) / f64::from(self.device_rate);
+        let stretch_step = f64::from(rate) / device_rate;
 
         // Media time of the queue head before this callback takes anything.
         let head = sh.head_pts();
@@ -1312,6 +1367,11 @@ impl Inner {
                     break;
                 }
             } else {
+                if sh.stretched.capacity() > 0 {
+                    // Back at 1x with nothing stretched left to play: the
+                    // buffer is dead weight until the speed changes again.
+                    sh.stretched = VecDeque::new();
+                }
                 let r = sh.resampler.fill(&mut sh.queue, rest, media_step);
                 taken += r.consumed;
                 written += r.written;
@@ -1326,7 +1386,7 @@ impl Inner {
             // yet): output silence and leave the clock alone. Re-anchoring
             // it here would pin the master clock at `head` on every callback
             // and starve the video presenter waiting for it.
-            return;
+            return true;
         }
 
         // The clock follows the audio shifted by the user's audio delay: a
@@ -1389,6 +1449,7 @@ impl Inner {
         if offset.is_finite() {
             self.sync_offset.store(offset.to_bits(), Ordering::Release);
         }
+        true
     }
 }
 
@@ -1450,7 +1511,7 @@ impl OutputBackend {
 impl std::fmt::Debug for AudioOutput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AudioOutput")
-            .field("device_rate", &self.inner.device_rate)
+            .field("device_rate", &self.inner.device_rate())
             .field("device_channels", &self.inner.device_channels)
             .field("backend", &self.backend.name())
             .finish()
@@ -1639,20 +1700,60 @@ fn open_stream(
     Ok((stream, inner))
 }
 
+/// The rate a reopened stream plays at on a device offering `ranges`: the
+/// current one when the device takes it with `channels` (nothing changes),
+/// else the device's own default rate, else the supported rate nearest to
+/// the current one. `None` when no range has `channels` at all (the queue's
+/// layout cannot change under a running stream).
+#[cfg(not(target_os = "android"))]
+fn reopen_rate(
+    ranges: &[cpal::SupportedStreamConfigRange],
+    channels: u16,
+    current: u32,
+    default_rate: Option<u32>,
+) -> Option<u32> {
+    let takes = |rate: u32| {
+        ranges.iter().any(|r| {
+            r.channels() == channels
+                && r.min_sample_rate().0 <= rate
+                && rate <= r.max_sample_rate().0
+        })
+    };
+    if takes(current) {
+        return Some(current);
+    }
+    if let Some(rate) = default_rate.filter(|&r| takes(r)) {
+        return Some(rate);
+    }
+    ranges
+        .iter()
+        .filter(|r| r.channels() == channels)
+        .map(|r| current.clamp(r.min_sample_rate().0, r.max_sample_rate().0))
+        .min_by_key(|&rate| rate.abs_diff(current))
+}
+
 /// Rebuild the stream for an existing `inner` after a stream error, with the
-/// same rate and channel count (the queue is already in that layout), on the
-/// named device or else the default one.
+/// same channel count (the queue is already in that layout), on the named
+/// device or else the default one. The rate stays unless the device cannot
+/// play it (a new default device, such as a 44.1 kHz Bluetooth headset
+/// replacing a 48 kHz output): the stream then opens at the device's rate
+/// and the callback resamples to it ([`Inner::set_device_rate`]) instead of
+/// failing every retry into silence.
 #[cfg(not(target_os = "android"))]
 fn reopen_stream(inner: &Arc<Inner>, device_name: Option<&str>) -> Result<cpal::Stream> {
     let host = cpal::default_host();
     let device = find_device(&host, device_name)
         .ok_or_else(|| PlayerError::Audio("no audio output device".into()))?;
     let channels = inner.device_channels as u16;
-    let rate = inner.device_rate;
+    let current = inner.device_rate();
     let ranges: Vec<_> = device
         .supported_output_configs()
         .map_err(|e| audio_err("querying output configs", e))?
         .collect();
+    let default_rate = device.default_output_config().ok().map(|c| c.sample_rate().0);
+    let rate = reopen_rate(&ranges, channels, current, default_rate).ok_or_else(|| {
+        PlayerError::Audio(format!("device cannot play {channels} ch (was {current} Hz)"))
+    })?;
     let fits = |r: &&cpal::SupportedStreamConfigRange| {
         r.channels() == channels && r.min_sample_rate().0 <= rate && rate <= r.max_sample_rate().0
     };
@@ -1670,6 +1771,11 @@ fn reopen_stream(inner: &Arc<Inner>, device_name: Option<&str>) -> Result<cpal::
         sample_rate: cpal::SampleRate(rate),
         buffer_size: device_buffer_size(range.buffer_size()),
     };
+    if rate != current {
+        log::info!("audio output: the device plays {rate} Hz now (was {current} Hz); resampling to it");
+    }
+    // Before the new stream's first callback: it renders at `rate`.
+    inner.set_device_rate(rate);
     let stream = match build_for_format(&device, &config, format, inner) {
         Ok(s) => s,
         Err(_) if config.buffer_size != cpal::BufferSize::Default => {
@@ -1848,7 +1954,9 @@ impl AudioOutput {
             clock,
         ));
         let render_inner = Arc::clone(&inner);
-        let render = move |buf: &mut [f32], latency: f64| render_inner.render(buf, latency);
+        let render = move |buf: &mut [f32], latency: f64| {
+            render_inner.render(buf, latency);
+        };
         let backend = match backend {
             AndroidBackend::AAudio => OutputBackend::AAudio(aaudio::AAudioStream::open(
                 device_rate,
@@ -1890,7 +1998,7 @@ impl AudioOutput {
         let render_inner = Arc::clone(&inner);
         let stream =
             pulse::PulseStream::open_on(device_rate, channels, device, move |buf, latency| {
-                render_inner.render(buf, latency);
+                render_inner.render(buf, latency)
             })?;
         debug_assert_eq!(stream.rate(), device_rate);
         debug_assert_eq!(stream.channels(), channels);
@@ -2091,7 +2199,7 @@ impl AudioOutput {
     }
 
     pub fn device_sample_rate(&self) -> u32 {
-        self.inner.device_rate
+        self.inner.device_rate()
     }
 
     pub fn device_channels(&self) -> u16 {
@@ -2976,6 +3084,67 @@ mod tests {
         assert_eq!(soft_limit(f32::NAN), 0.0);
     }
 
+    #[test]
+    fn block_limiters_match_the_per_sample_originals_bit_for_bit() {
+        let mut x = 0x1234_5678_9abc_def1u64;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let specials = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            -0.0,
+            0.9,
+            -0.9,
+            0.900_000_1,
+            1.0,
+            -1.0,
+            3.5,
+            -17.0,
+            f32::MAX,
+            f32::MIN_POSITIVE,
+        ];
+        for len in [0usize, 1, 7, 255, 256, 257, 1000, 4096] {
+            for loud in [0u32, 1, 8, 100] {
+                for gain in [1.0f32, 0.5, 1.7, 3.0, 0.0] {
+                    let mut block: Vec<f32> = (0..len)
+                        .map(|_| ((rnd() % 20001) as f32 - 10000.0) / 11000.0)
+                        .collect();
+                    for _ in 0..loud.min(len as u32) {
+                        let i = (rnd() % len as u64) as usize;
+                        block[i] = if rnd() % 3 == 0 {
+                            specials[(rnd() % specials.len() as u64) as usize]
+                        } else {
+                            ((rnd() % 4001) as f32 - 2000.0) / 500.0
+                        };
+                    }
+                    let bits = |v: &[f32]| v.iter().map(|s| s.to_bits()).collect::<Vec<_>>();
+
+                    let mut want = block.clone();
+                    want.iter_mut().for_each(|s| *s = soft_limit(*s));
+                    let mut got = block.clone();
+                    limit_block(&mut got);
+                    assert_eq!(bits(&got), bits(&want), "limit len {len} loud {loud}");
+
+                    let mut want = block.clone();
+                    want.iter_mut().for_each(|s| *s = soft_limit(*s * gain));
+                    let mut got = block;
+                    scale_and_limit(&mut got, gain);
+                    assert_eq!(
+                        bits(&got),
+                        bits(&want),
+                        "scale len {len} loud {loud} gain {gain}"
+                    );
+                }
+            }
+        }
+    }
+
     #[cfg(not(target_os = "android"))]
     #[test]
     fn device_buffer_is_fixed_within_the_supported_range() {
@@ -3493,6 +3662,66 @@ mod tests {
         assert_eq!(c.channels(), 4);
         // Nothing usable: use the default config.
         assert!(pick_config(&[], &default_cfg(2), 48_000, 6).is_none());
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn reopen_keeps_the_rate_or_follows_a_device_at_another_one() {
+        use cpal::SampleFormat::F32;
+        let fixed = |ch: u16, rate: u32| {
+            cpal::SupportedStreamConfigRange::new(
+                ch,
+                cpal::SampleRate(rate),
+                cpal::SampleRate(rate),
+                cpal::SupportedBufferSize::Unknown,
+                F32,
+            )
+        };
+        // The same device back: nothing changes.
+        assert_eq!(reopen_rate(&[range(2, F32)], 2, 48_000, Some(44_100)), Some(48_000));
+        // A 44.1 kHz-only Bluetooth headset is the default now: its rate,
+        // where the old code refused the stream on every retry.
+        assert_eq!(reopen_rate(&[fixed(2, 44_100)], 2, 48_000, Some(44_100)), Some(44_100));
+        // No default config: the supported rate nearest the old one.
+        let two = [fixed(2, 32_000), fixed(2, 96_000), fixed(2, 44_100)];
+        assert_eq!(reopen_rate(&two, 2, 48_000, None), Some(44_100));
+        // A default the device cannot play in this layout is skipped.
+        assert_eq!(reopen_rate(&two, 2, 48_000, Some(22_050)), Some(44_100));
+        // The queue's channel layout cannot change under a running stream.
+        assert_eq!(reopen_rate(&[fixed(6, 48_000)], 2, 48_000, Some(48_000)), None);
+        assert_eq!(reopen_rate(&[], 2, 48_000, Some(48_000)), None);
+    }
+
+    #[test]
+    fn a_new_device_rate_resamples_the_same_queue() {
+        let clock = paused_clock();
+        clock.set_paused(false);
+        let inner = Inner::new(48_000, 48_000, 2, Arc::clone(&clock));
+        inner.set_dsp(AudioDspSettings {
+            night_mode: true,
+            ..AudioDspSettings::default()
+        });
+        inner.push(&frame(0.0, 48_000, 2, 48_000, 0.25)).unwrap();
+        let mut out = vec![0.0f32; 4_800 * 2];
+        inner.render(&mut out, 0.0);
+        assert!((inner.buffered_secs() - 0.9).abs() < 0.001, "{}", inner.buffered_secs());
+
+        // The stream reopened on a 44.1 kHz device: 0.1 s of device time is
+        // 4410 frames now and still eats 0.1 s of the (48 kHz) queue.
+        inner.set_device_rate(44_100);
+        assert_eq!(inner.device_rate(), 44_100);
+        assert_eq!(inner.diag_counters().device_rate, 44_100);
+        assert_eq!(inner.lock().night.sample_rate(), 44_100);
+        assert!(inner.lock().needs_sync, "the clock re-anchors on the new device");
+        let mut out = vec![0.0f32; 4_410 * 2];
+        inner.render(&mut out, 0.0);
+        assert!((inner.buffered_secs() - 0.8).abs() < 0.001, "{}", inner.buffered_secs());
+        assert!(!inner.lock().needs_sync);
+        // The picture's clock follows the audible sample, not a stale rate.
+        assert!((clock.current_time() - 0.1).abs() < 0.01, "{}", clock.current_time());
+        // Unchanged rate: nothing is reset.
+        inner.set_device_rate(44_100);
+        assert!(!inner.lock().needs_sync);
     }
 
     #[test]

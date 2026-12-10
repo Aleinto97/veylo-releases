@@ -114,6 +114,97 @@ pub const SURFACE_PATH_WINDOWS_WINDOW: u8 = 3;
 pub const SURFACE_PATH_ANDROID_SURFACE: u8 = 4;
 pub const SURFACE_PATH_WINDOWS_TEXTURE: u8 = 5;
 
+/// Presentation times for `eglPresentationTimeANDROID` (android_rust_video.rs), on the display's
+/// refresh grid.
+///
+/// The `veylo-gl` thread draws each picture when it comes due and swaps without waiting
+/// (`eglSwapInterval(0)`), so a stamp never lies ahead of now: SurfaceFlinger would hold a
+/// buffer stamped in the future and stall the queue. Within that, the stamp says which refresh
+/// the picture belongs to. With the refresh period known, due times are put on a grid of whole
+/// periods anchored a quarter period after the first picture (so cadences of whole and half
+/// periods, 3:2 pulldown included, round the same way under up to a quarter period of wake-up
+/// jitter) and stamped half a period ahead of their grid line, the way ExoPlayer releases ahead
+/// of the vsync. Stamps then step by whole refresh periods in the content's cadence (2-3-2-3
+/// for 23.976 fps at 60 Hz) instead of carrying the render thread's jitter into
+/// SurfaceFlinger's frame-rate detection and frame timeline. After a gap (pause, seek, stall)
+/// the grid starts over. Without a known refresh rate the due time passes through unchanged.
+/// Stamps only ever move forward.
+#[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(crate) struct PresentPacer {
+    /// One refresh in ns (0: unknown).
+    period_ns: i64,
+    /// The grid's anchor (0: none yet).
+    grid_ns: i64,
+    last_due_ns: i64,
+    /// The last stamp EGL took.
+    last_ns: i64,
+}
+
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+impl PresentPacer {
+    /// A gap between two due times past which the grid starts over.
+    const REANCHOR_NS: i64 = 250_000_000;
+
+    /// Follows the display's refresh rate in Hz (outside 10 to 500 Hz: unknown).
+    pub(crate) fn set_refresh_hz(&mut self, hz: f32) {
+        let period = if hz.is_finite() && (10.0..=500.0).contains(&hz) {
+            (1e9 / f64::from(hz)).round() as i64
+        } else {
+            0
+        };
+        if period != self.period_ns {
+            self.period_ns = period;
+            self.grid_ns = 0;
+        }
+    }
+
+    /// The stamp for a picture due at `due_ns` and drawn at `now_ns` (both on
+    /// `CLOCK_MONOTONIC`), never after `now_ns`; `None` for an unknown due time or when no time
+    /// is left after the last stamp. [`Self::stamped`] records a stamp EGL took.
+    pub(crate) fn stamp(&mut self, due_ns: i64, now_ns: i64) -> Option<i64> {
+        if due_ns <= 0 || now_ns <= 0 {
+            return None;
+        }
+        let due = due_ns.min(now_ns);
+        let gap = due - self.last_due_ns;
+        self.last_due_ns = due;
+        let p = self.period_ns;
+        let mut stamp = due;
+        if p > 0 {
+            if self.grid_ns == 0 || !(0..=Self::REANCHOR_NS).contains(&gap) {
+                self.grid_ns = due + p / 4;
+            }
+            // The nearest grid line, half a period ahead of it.
+            let k = (due - self.grid_ns + p / 2).div_euclid(p);
+            stamp = self.grid_ns + k * p - p / 2;
+        }
+        let stamp = stamp.max(self.last_ns + 1).min(now_ns);
+        (stamp > self.last_ns).then_some(stamp)
+    }
+
+    /// EGL took `stamp_ns` for the coming swap.
+    pub(crate) fn stamped(&mut self, stamp_ns: i64) {
+        self.last_ns = self.last_ns.max(stamp_ns);
+    }
+}
+
+/// The frame rate the state JSON reports for display matching: the container's nominal rate,
+/// else the one the engine's per-picture budget implies (`content_frame_ms`), else 0.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows, target_os = "android")), allow(dead_code))]
+fn reported_video_fps(container_fps: f64, content_frame_ms: f32) -> f64 {
+    if container_fps.is_finite() && container_fps > 0.0 {
+        return container_fps;
+    }
+    let ms = f64::from(content_frame_ms);
+    if ms.is_finite() && ms > 1.0 {
+        let fps = 1000.0 / ms;
+        // Three decimals: 41.708 ms reads as 23.976, not 23.976178...
+        return (fps * 1000.0).round() / 1000.0;
+    }
+    0.0
+}
+
 // The layouts wayland_video.h and VeyloVideo.swift declare (and wayland_video.h static_asserts).
 // The three report structs have the same layout on every target (u64 / i64 are 8-aligned on
 // armv7 too); the vtable is `version` followed by one function pointer per word.
@@ -170,8 +261,8 @@ pub extern "C" fn veylo_rust_player_render_hooks() -> *const VeyloRustRenderHook
 // What android_rust_video.rs drives on its `veylo-gl` thread.
 #[cfg(target_os = "android")]
 pub(crate) use imp::{
-    android_init_gl, android_render_gl, android_report_present, android_report_surface, android_set_wakeup,
-    android_shutdown_gl,
+    android_init_gl, android_render_gl, android_report_present, android_report_surface, android_set_display_refresh,
+    android_set_wakeup, android_shutdown_gl,
 };
 
 /// Handles the `rust_player_*` ops.
@@ -214,12 +305,14 @@ mod imp {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-    use std::sync::{LazyLock, Mutex, MutexGuard};
+    use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
     use veylo_player::audio::AudioDspSettings;
     use veylo_player::diag::{PlaybackDiagnostics, Ring, WindowStats};
-    use veylo_player::engine::{EngineCommand, EngineConfig, EngineFrame, EngineState, PlayerEngine, PlayerHandle};
+    use veylo_player::engine::{
+        EngineCommand, EngineConfig, EngineFrame, EngineState, PlayerEngine, PlayerHandle, StateWatch,
+    };
     use veylo_player::io::{HttpConfig, HttpStats};
     #[cfg(not(windows))]
     use veylo_player::render::dmabuf_egl::EglDmaBufRenderer;
@@ -315,6 +408,17 @@ mod imp {
         *lock(&LAST_SENT) = Some(SentState { session, rev, presenter });
     }
 
+    /// Whether a state poll may be answered `{"unchanged": true}`: not a diagnostics poll, its
+    /// `since` names the active session's current revision, the `session` it names (if any) is
+    /// the active one, and the last full answer was for that very session and revision. A
+    /// revision alone is ambiguous across sessions (each counts from its own start).
+    fn is_unchanged_poll(want_diag: bool, since: Option<u64>, want_session: Option<u64>, active: u64, rev: u64) -> bool {
+        !want_diag
+            && since == Some(rev)
+            && want_session.is_none_or(|w| w == active)
+            && unchanged_since_sent(active, rev)
+    }
+
     /// Whether the full answer for `session` at state revision `rev` was the last one sent and
     /// the presenter still shows what it carried, so `{"unchanged": true}` is enough.
     fn unchanged_since_sent(session: u64, rev: u64) -> bool {
@@ -385,6 +489,14 @@ mod imp {
     /// Flutter's raster context and must not. Set by `report_surface`, read by `render_gl`.
     #[cfg(target_os = "linux")]
     static EXCLUSIVE_GL: AtomicBool = AtomicBool::new(false);
+    /// Bits per channel of the output surface as the runner reported it (0: unknown, the
+    /// renderer then reads it from the framebuffer), so the dither is one LSB of that target.
+    static SURFACE_DEPTH: AtomicU32 = AtomicU32::new(0);
+    /// Android: the display's refresh period in ms (`f32::to_bits`, 0 = unknown) as
+    /// `VeyloVideo.kt` reports it. Without compositor feedback it is the only refresh figure the
+    /// cadence check has.
+    #[cfg(target_os = "android")]
+    static HOST_REFRESH_MS_BITS: AtomicU32 = AtomicU32::new(0);
     /// What the last full state answer carried besides the engine's own state (the presenter's
     /// peak and render error), and for which session and state revision: a poll that names
     /// that revision gets `{"unchanged": true}` only while these still hold.
@@ -704,6 +816,16 @@ mod imp {
             self.handoff_ms.push(ms);
         }
 
+        /// The host's own word on the display's refresh period (Android's
+        /// `Display.getRefreshRate`), used while the compositor sends no feedback, which
+        /// carries the period itself. A refresh rate switch (frame-rate matching) follows.
+        #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+        pub(super) fn note_host_refresh(&mut self, refresh_ms: f32) {
+            if !self.feedback && refresh_ms.is_finite() && refresh_ms > 0.0 {
+                self.refresh_ms = refresh_ms;
+            }
+        }
+
         /// The renderer's figures for a picture it just drew.
         pub(super) fn note_draw(&mut self, info: &DrawInfo) {
             match info.path {
@@ -890,6 +1012,8 @@ mod imp {
             let Some(s) = (unsafe { read_sized(sample) }) else { return };
             let still = PICTURE_STILL.load(Ordering::Acquire);
             with_window(|w| {
+                #[cfg(target_os = "android")]
+                w.note_host_refresh(f32::from_bits(HOST_REFRESH_MS_BITS.load(Ordering::Relaxed)));
                 w.on_present(&s, content_frame_ms(), still);
                 maybe_publish(w);
             });
@@ -916,8 +1040,15 @@ mod imp {
             // in Flutter's shared raster context.
             #[cfg(target_os = "linux")]
             EXCLUSIVE_GL.store(info.path == super::SURFACE_PATH_WAYLAND, Ordering::Release);
+            SURFACE_DEPTH.store(surface_depth(info.depth), Ordering::Release);
             *lock(&SURFACE) = Some(info);
         }));
+    }
+
+    /// A reported surface depth the renderer can dither for (8, 10, 16 for a float target...),
+    /// 0 for none.
+    pub(super) fn surface_depth(depth: i32) -> u32 {
+        if (1..=32).contains(&depth) { depth as u32 } else { 0 }
     }
 
     #[cfg_attr(windows, allow(dead_code))]
@@ -966,13 +1097,77 @@ mod imp {
         *lock(&DRAW_INFO) = None;
     }
 
-    /// What the render thread needs from a state read.
-    fn note_state(state: &EngineState, diag: Option<&PlaybackDiagnostics>) {
+    /// What the render thread needs from a state read: whether the picture holds still and
+    /// (when read) the engine's per-picture time budget.
+    fn note_state(state: &EngineState, content_frame_ms: Option<f32>) {
         PICTURE_STILL.store(state.paused || state.ended, Ordering::Release);
-        if let Some(d) = diag {
-            let ms = if d.content_frame_ms.is_finite() && d.content_frame_ms > 0.0 { d.content_frame_ms } else { 0.0 };
+        if let Some(ms) = content_frame_ms {
+            let ms = if ms.is_finite() && ms > 0.0 { ms } else { 0.0 };
             CONTENT_FRAME_MS_BITS.store(ms.to_bits(), Ordering::Relaxed);
         }
+    }
+
+    /// How often the frame pump looks at the engine's state revision while no picture arrives
+    /// (paused, ended, buffering), so [`PICTURE_STILL`] follows a pause, the end or a resume
+    /// within this long instead of at the next state poll.
+    const STILL_WATCH_INTERVAL: Duration = Duration::from_millis(40);
+
+    /// The frame pump's view of the engine's published state: refreshes [`PICTURE_STILL`]
+    /// whenever the state revision moves (an atomic load per wake; the state itself is shared,
+    /// never copied).
+    struct StillWatch {
+        watch: StateWatch,
+        rev: Option<u64>,
+    }
+
+    impl StillWatch {
+        fn new(watch: StateWatch) -> Self { Self { watch, rev: None } }
+
+        fn check(&mut self) {
+            let rev = self.watch.rev();
+            if self.rev == Some(rev) { return; }
+            self.rev = Some(rev);
+            let st = self.watch.state_arc();
+            let still = st.paused || st.ended;
+            if PICTURE_STILL.swap(still, Ordering::AcqRel) != still {
+                // A picture that went still must be redrawn and kept; one that moves again
+                // has the next frame coming anyway.
+                wake();
+            }
+        }
+    }
+
+    /// Delay before the plane pool and the allocator are trimmed after a session ends. An open
+    /// within it (switching titles) cancels the trim: the new session reuses the warm buffers
+    /// and its start never waits on `munmap` / `malloc_trim`.
+    const TEARDOWN_TRIM_DELAY: Duration = Duration::from_millis(250);
+    /// Bumped by every session end (which schedules a trim) and every open (which cancels it).
+    static TEARDOWN_GEN: AtomicU64 = AtomicU64::new(0);
+
+    /// Cancels a pending [`schedule_trim`].
+    pub(super) fn cancel_trim() { TEARDOWN_GEN.fetch_add(1, Ordering::AcqRel); }
+
+    /// Hands the pooled plane buffers and the allocator's free arenas back to the OS shortly,
+    /// on a background thread, unless a session opens (or another one ends) before then.
+    pub(super) fn schedule_trim() -> u64 {
+        let generation = TEARDOWN_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let spawned = std::thread::Builder::new().name("veylo-trim".into()).spawn(move || {
+            std::thread::sleep(TEARDOWN_TRIM_DELAY);
+            run_trim_if_current(generation);
+        });
+        // No thread to spare: leave the (bounded) pool as it is.
+        drop(spawned);
+        generation
+    }
+
+    /// The deferred trim itself; `false` when a newer open or close superseded it.
+    pub(super) fn run_trim_if_current(generation: u64) -> bool {
+        if TEARDOWN_GEN.load(Ordering::Acquire) != generation || lock(&SESSION).is_some() {
+            return false;
+        }
+        veylo_player::pool::clear();
+        veylo_player::pool::trim_process_memory();
+        true
     }
 
     // ------------------------------------------------------------------ render hooks
@@ -1008,7 +1203,15 @@ mod imp {
                 // A second init replaces the renderer (its context is current).
                 slot.take();
                 match unsafe { new_renderer(egl_display) } {
-                    Ok(renderer) => { *slot = Some(renderer); 0 }
+                    Ok(renderer) => {
+                        *slot = Some(renderer);
+                        // VeyloVideo.swift's CGL context is its own (never shared with
+                        // Flutter), and Core Animation sets the framebuffer and viewport before
+                        // every draw: skip saving and restoring the GL state around each one.
+                        #[cfg(target_os = "macos")]
+                        if let Some(renderer) = slot.as_mut() { renderer.set_exclusive_context(true); }
+                        0
+                    }
                     Err(e) => {
                         note_render_error("init_gl", &e);
                         -1
@@ -1102,6 +1305,11 @@ mod imp {
                 if width <= 0 || height <= 0 { return 0; }
                 let settings = *lock(&VIDEO_SETTINGS);
                 renderer.set_settings(settings);
+                // Dither one LSB of the surface the runner described (10-bit, float...).
+                let depth = SURFACE_DEPTH.load(Ordering::Acquire);
+                if depth != 0 {
+                    renderer.set_output_depth(u8::try_from(depth).unwrap_or(u8::MAX));
+                }
                 // Wayland's own context skips the ~25 glGet* state queries a shared one needs.
                 #[cfg(target_os = "linux")]
                 renderer.set_exclusive_context(EXCLUSIVE_GL.load(Ordering::Acquire));
@@ -1167,6 +1375,7 @@ mod imp {
             lock(&LATEST_FRAME).take();
             DETECTED_PEAK_NITS.store(0, Ordering::Release);
             // The presenter is gone: the next one describes its own surface.
+            SURFACE_DEPTH.store(0, Ordering::Release);
             *lock(&SURFACE) = None;
         }));
     }
@@ -1215,6 +1424,14 @@ mod imp {
     #[cfg(target_os = "android")]
     pub(crate) fn android_report_surface(info: &VeyloSurfaceInfo) {
         report_surface(info);
+    }
+
+    /// android_rust_video.rs: the display's refresh rate in Hz (`VeyloVideo.kt`, at attach and
+    /// on every display change); 0 or nonsense means unknown.
+    #[cfg(target_os = "android")]
+    pub(crate) fn android_set_display_refresh(hz: f32) {
+        let ms = if hz.is_finite() && (10.0..=500.0).contains(&hz) { 1000.0 / hz } else { 0.0 };
+        HOST_REFRESH_MS_BITS.store(ms.to_bits(), Ordering::Relaxed);
     }
 
     // ------------------------------------------------------------------ Windows presenter
@@ -1850,9 +2067,9 @@ mod imp {
         clear_frames();
         for file in temp_files { let _ = std::fs::remove_file(file); }
         // The decoder's and the frames' buffers are gone: hand the pooled planes and the
-        // allocator's free arenas back to the OS now rather than at the next session's peak.
-        veylo_player::pool::clear();
-        veylo_player::pool::trim_process_memory();
+        // allocator's free arenas back to the OS soon, off this (the next open's) path, unless
+        // a new session opens first and can reuse them.
+        let _ = schedule_trim();
     }
 
     fn clear_frames() {
@@ -1932,6 +2149,8 @@ mod imp {
             // Taken first so SESSION is not held while the old engine is joined (render_gl asks it).
             let old = lock(&SESSION).take();
             if let Some(old) = old { shut_down(old); }
+            // Opening: keep the warm plane pool for this session.
+            cancel_trim();
             clear_frames();
             reset_present_diagnostics();
         }
@@ -1967,12 +2186,20 @@ mod imp {
         // Nothing else installs a session for this epoch, but never leak one if it did.
         let other = lock(&SESSION).take();
         if let Some(other) = other { shut_down(other); }
-        // `_state_rx` is dropped: the engine keeps a drain receiver of its own, and Dart reads
-        // `handle.state()` snapshots.
+        // `_state_rx` is dropped: the engine keeps a drain receiver of its own (and stops copying
+        // states into it once nobody reads), Dart reads `handle.state_arc()` snapshots and the
+        // pump follows the published state through a `StateWatch`.
+        let mut still = StillWatch::new(handle.state_watch());
         let pump = std::thread::Builder::new()
             .name("veylo-frame-pump".into())
             .spawn(move || {
-                while let Ok(mut frame) = frame_rx.recv() {
+                loop {
+                    still.check();
+                    let mut frame = match frame_rx.recv_timeout(STILL_WATCH_INTERVAL) {
+                        Ok(frame) => frame,
+                        Err(e) if e.is_timeout() => continue,
+                        Err(_) => break,
+                    };
                     // Only the newest picture matters; the others count as superseded.
                     while let Ok(newer) = frame_rx.try_recv() {
                         frame = newer;
@@ -1996,10 +2223,12 @@ mod imp {
         let id = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
         // Revisions before the state they describe: a newer state only makes the next poll full.
         let (rev, meta_rev) = (handle.state_rev(), handle.meta_rev());
-        let st = handle.state();
+        let st = handle.state_arc();
         note_state(&st, None);
         let presenter = PresenterSnapshot::current();
         let state = state_to_json_with(&st, true, &presenter);
+        // Again, in case a close slipped in between (it found no session to retire).
+        cancel_trim();
         *lock(&SESSION) = Some(ActiveSession { id, handle, pump: Some(pump), temp_files });
         note_sent(id, rev, presenter);
         json!({ "opened": true, "fallback": false, "session": id, "rev": rev, "meta_rev": meta_rev, "state": state })
@@ -2296,6 +2525,9 @@ mod imp {
         } else {
             state["meta_unchanged"] = json!(true);
         }
+        // The nominal frame rate for display refresh matching (Dart snaps it to a standard one);
+        // state polls fill in the per-picture budget's rate when the container names none.
+        state["video_fps"] = json!(super::reported_video_fps(s.video_fps, 0.0));
         let peak = if s.transfer == TransferFunction::Sdr { None } else { presenter.peak_nits() };
         state["detected_peak_nits"] = json!(peak);
         // Why the presenter draws nothing (init or draw failures), redacted; null while fine.
@@ -2857,37 +3089,43 @@ mod imp {
                 let have_meta = req.get("meta_rev").and_then(Value::as_u64);
                 enum Snapshot {
                     Unchanged { id: u64, rev: u64, meta_rev: u64 },
-                    Full { id: u64, rev: u64, meta_rev: u64, st: Box<EngineState>, engine: Box<PlaybackDiagnostics> },
+                    Full {
+                        id: u64,
+                        rev: u64,
+                        meta_rev: u64,
+                        st: Arc<EngineState>,
+                        frame_ms: f32,
+                        engine: Option<Box<PlaybackDiagnostics>>,
+                    },
                 }
                 let snapshot = lock(&SESSION).as_ref().and_then(|s| {
                     if want_session.is_some_and(|w| w != s.id) { return None; }
                     // Lock-free revision reads, before the state they describe: a state newer
                     // than its revision only makes the next poll a full one.
                     let (rev, meta_rev) = (s.handle.state_rev(), s.handle.meta_rev());
-                    if !want_diag && since == Some(rev) && unchanged_since_sent(s.id, rev) {
+                    if is_unchanged_poll(want_diag, since, want_session, s.id, rev) {
                         // Nothing moved: no state clone, no JSON.
                         return Some(Snapshot::Unchanged { id: s.id, rev, meta_rev });
                     }
-                    Some(Snapshot::Full {
-                        id: s.id,
-                        rev,
-                        meta_rev,
-                        st: Box::new(s.handle.state()),
-                        engine: Box::new(s.handle.diagnostics()),
-                    })
+                    // The diagnostics are copied only when asked for; ordinary polls need just
+                    // the frame budget. The state is the engine's shared snapshot, not a copy.
+                    let engine = want_diag.then(|| Box::new(s.handle.diagnostics()));
+                    let frame_ms = engine.as_ref().map_or_else(|| s.handle.content_frame_ms(), |d| d.content_frame_ms);
+                    Some(Snapshot::Full { id: s.id, rev, meta_rev, st: s.handle.state_arc(), frame_ms, engine })
                 });
                 Ok(match snapshot {
                     Some(Snapshot::Unchanged { id, rev, meta_rev }) => {
                         json!({ "active": true, "session": id, "rev": rev, "meta_rev": meta_rev, "unchanged": true })
                     }
-                    Some(Snapshot::Full { id, rev, meta_rev, st, engine }) => {
-                        note_state(&st, Some(&engine));
+                    Some(Snapshot::Full { id, rev, meta_rev, st, frame_ms, engine }) => {
+                        note_state(&st, Some(frame_ms));
                         let with_meta = have_meta != Some(meta_rev);
                         let presenter = PresenterSnapshot::current();
                         let mut state = state_to_json_with(&st, with_meta, &presenter);
+                        state["video_fps"] = json!(super::reported_video_fps(st.video_fps, frame_ms));
                         note_sent(id, rev, presenter);
                         // Only when asked: ordinary polls stay small.
-                        if want_diag { state["diag"] = diag_json(&DiagInputs::current(*engine, &st)); }
+                        if let Some(engine) = engine { state["diag"] = diag_json(&DiagInputs::current(*engine, &st)); }
                         let mut out = json!({ "active": true, "session": id, "rev": rev, "meta_rev": meta_rev, "state": state });
                         if !with_meta { out["meta_unchanged"] = json!(true); }
                         out
@@ -2922,9 +3160,9 @@ mod imp {
                 } else {
                     // Only the commands that read the current state pay for a copy of it.
                     let current = if command_reads_state(req["cmd"].as_str().unwrap_or("")) {
-                        lock(&SESSION).as_ref().map(|s| s.handle.state()).unwrap_or_default()
+                        lock(&SESSION).as_ref().map(|s| s.handle.state_arc()).unwrap_or_default()
                     } else {
-                        EngineState::default()
+                        Arc::default()
                     };
                     let command = engine_command(&req, &current)?;
                     still_after = match command {
@@ -2939,7 +3177,7 @@ mod imp {
                 let Some(s) = session.as_ref() else { bail!("The native player is not playing anything."); };
                 s.handle.send(command).map_err(|e| anyhow!("The native player stopped ({}).", redact(&e.to_string())))?;
                 let (id, rev, meta_rev) = (s.id, s.handle.state_rev(), s.handle.meta_rev());
-                let st = s.handle.state();
+                let st = s.handle.state_arc();
                 drop(session);
                 note_state(&st, None);
                 if let Some(still) = still_after { PICTURE_STILL.store(still, Ordering::Release); }
@@ -3172,6 +3410,51 @@ mod tests {
     }
 
     #[test]
+    fn deferred_trim_runs_only_without_a_newer_open_or_close() {
+        let _g = serial();
+        let rt = rt();
+        call(&rt, "rust_player_close", json!({}));
+        // Superseded by an open (or another close) before it fires: skipped.
+        let stale = imp::schedule_trim();
+        imp::cancel_trim();
+        assert!(!imp::run_trim_if_current(stale));
+        let older = imp::schedule_trim();
+        let newer = imp::schedule_trim();
+        assert!(!imp::run_trim_if_current(older));
+        // The newest one, with no session open, trims.
+        assert!(imp::run_trim_if_current(newer));
+    }
+
+    #[test]
+    fn picture_still_follows_the_engine_without_polls() {
+        let _g = serial();
+        let rt = rt();
+        call(&rt, "rust_player_close", json!({}));
+        let Some(path) = audio_clip(&temp_dir().join("still")) else {
+            eprintln!("skipping the still watch: ffmpeg could not make the clip");
+            return;
+        };
+        let out = call(&rt, "rust_player_open", json!({ "url": path.to_string_lossy(), "audio_output": false }));
+        assert_eq!(out["opened"], true, "{out}");
+        let session = out["session"].as_u64().expect("session");
+        // Playing: the picture moves (set eagerly by the command).
+        call(&rt, "rust_player_command", json!({ "cmd": "play" }));
+        assert!(!imp::picture_still_for_test());
+        // Nobody polls the state: the end still reaches the presenter, through the pump.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !imp::picture_still_for_test() {
+            assert!(Instant::now() < deadline, "the end never reached PICTURE_STILL");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let st = call(&rt, "rust_player_state", json!({ "session": session }));
+        assert_eq!(st["session"], session, "{st}");
+        assert!(st["state"]["ended"] == true || st["state"]["paused"] == true, "{st}");
+        call(&rt, "rust_player_close", json!({}));
+        assert!(imp::picture_still_for_test());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn state_since_rev_answers_unchanged_until_something_moves() {
         let _g = serial();
         let rt = rt();
@@ -3207,6 +3490,14 @@ mod tests {
             assert!(Instant::now() < deadline, "the paused engine never settled: {again}");
             std::thread::sleep(Duration::from_millis(50));
         };
+        // The revision is per session: naming the active one keeps the short answer, naming
+        // another never gets `unchanged` (a stale poll from a closed session).
+        let session = full["session"].as_u64().expect("session");
+        let same = call(&rt, "rust_player_state", json!({ "since": rev, "session": session }));
+        assert_eq!(same["unchanged"], true, "{same}");
+        assert_eq!(same["session"], session, "{same}");
+        let other = call(&rt, "rust_player_state", json!({ "since": rev, "session": session + 1_000 }));
+        assert!(other.get("unchanged").is_none(), "{other}");
         // A stale revision, or diagnostics, always get the full state.
         let stale = call(&rt, "rust_player_state", json!({ "since": rev.wrapping_add(1_000_000) }));
         assert!(stale.get("unchanged").is_none() && stale["state"].is_object(), "{stale}");
@@ -3467,6 +3758,148 @@ mod tests {
         assert!(s.interval_ms.max < 41.0, "{s:?}");
         assert_eq!(s.spark_interval.seq(), 10);
         assert_eq!(s.spark_render.seq(), 13);
+    }
+
+    #[test]
+    fn present_window_takes_the_host_refresh_until_feedback_comes() {
+        let (refresh, film) = (1000.0 / 60.0, 1000.0 / 23.976);
+        let mut w = imp::PresentWindow::new(1);
+        // Android: no compositor feedback, the display's refresh rate from the host.
+        w.note_host_refresh(refresh as f32);
+        let mut at = 1000.0;
+        for (i, hold) in [0.0, 2.0, 3.0, 2.0, 1.0, 3.0].iter().enumerate() {
+            at += hold * refresh;
+            w.on_present(&sample(1, i as u64 + 1, at, 2.0, 0.2), film as f32, false);
+        }
+        let s = w.summary();
+        assert!((s.refresh_ms - refresh as f32).abs() < 0.01, "{s:?}");
+        assert_eq!(s.irregular_holds, 1, "the single-refresh hold breaks 3:2: {s:?}");
+        // A refresh switch (frame-rate matching to 24 Hz) is followed; nonsense is not.
+        w.note_host_refresh(film as f32);
+        w.note_host_refresh(f32::NAN);
+        w.note_host_refresh(0.0);
+        assert!((w.summary().refresh_ms - film as f32).abs() < 0.01);
+        // Compositor feedback carries the period itself and wins from then on.
+        w.on_feedback(&presented(6, at + 20.0, refresh, 0x1), film as f32);
+        w.note_host_refresh(20.0);
+        assert!((w.summary().refresh_ms - refresh as f32).abs() < 0.01);
+    }
+
+    /// Due times for `n` pictures of `fps` content from `t0`, with `jitter_ms` of alternating
+    /// wake-up jitter.
+    fn due_times(t0: i64, fps: f64, n: usize, jitter_ms: f64) -> Vec<i64> {
+        (0..n)
+            .map(|i| {
+                let jitter = if i % 2 == 0 { jitter_ms } else { -jitter_ms };
+                t0 + ((i as f64 / fps * 1000.0 + jitter) * MS as f64) as i64
+            })
+            .collect()
+    }
+
+    /// The pacer's stamps for `due`, each drawn a little after it comes due.
+    fn stamps(pacer: &mut PresentPacer, due: &[i64]) -> Vec<i64> {
+        due.iter()
+            .map(|&d| {
+                let now = d + 300_000;
+                let stamp = pacer.stamp(d, now).expect("a stamp");
+                assert!(stamp <= now, "never ahead of now");
+                pacer.stamped(stamp);
+                stamp
+            })
+            .collect()
+    }
+
+    /// Steps between stamps in whole refresh periods (and how far off whole they are).
+    fn steps(stamps: &[i64], hz: f64) -> Vec<f64> {
+        let period = 1e9 / hz;
+        stamps.windows(2).map(|w| (w[1] - w[0]) as f64 / period).collect()
+    }
+
+    #[test]
+    fn present_pacer_steps_by_whole_refreshes_in_the_content_cadence() {
+        let t0 = 5_000 * MS;
+        for (fps, hz, want) in [
+            (24000.0 / 1001.0, 60.0, &[2.0, 3.0][..]),
+            (24.0, 120.0, &[5.0][..]),
+            (30.0, 60.0, &[2.0][..]),
+            (25.0, 50.0, &[2.0][..]),
+            (60.0, 60.0, &[1.0][..]),
+            (24.0, 24.0, &[1.0][..]),
+        ] {
+            let mut pacer = PresentPacer::default();
+            pacer.set_refresh_hz(hz as f32);
+            let s = stamps(&mut pacer, &due_times(t0, fps, 48, 1.0));
+            let steps = steps(&s, hz);
+            for step in &steps {
+                assert!((step - step.round()).abs() < 1e-3, "{fps} fps at {hz} Hz: {steps:?}");
+                assert!(want.contains(&step.round()), "{fps} fps at {hz} Hz: {steps:?}");
+            }
+            // Over time the content's own rate.
+            let mean = steps.iter().sum::<f64>() / steps.len() as f64;
+            assert!((mean - hz / fps).abs() < 0.1, "{fps} fps at {hz} Hz: mean {mean}");
+            if want.len() == 2 {
+                // 3:2 pulldown alternates.
+                assert!(steps.windows(2).all(|w| w[0] != w[1]), "{steps:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn present_pacer_passes_through_without_a_refresh_rate_and_starts_over_after_a_gap() {
+        let t0 = 5_000 * MS;
+        // Unknown refresh rate: the due time as it is (the plain monotonic stamp).
+        let mut pacer = PresentPacer::default();
+        pacer.set_refresh_hz(0.0);
+        let due = due_times(t0, 24.0, 4, 1.0);
+        assert_eq!(stamps(&mut pacer, &due), due);
+        // A due time in the future is stamped now, never later; unknown ones are skipped.
+        assert_eq!(pacer.stamp(t0 + 10_000 * MS, t0 + 9_000 * MS), Some(t0 + 9_000 * MS));
+        assert_eq!(pacer.stamp(0, t0), None);
+        // Stamps only move forward: nothing left before an earlier `now`.
+        pacer.stamped(t0 + 9_000 * MS);
+        assert_eq!(pacer.stamp(t0 + 100 * MS, t0 + 100 * MS), None);
+
+        // A pause: the grid starts over at the first picture after it.
+        let mut pacer = PresentPacer::default();
+        pacer.set_refresh_hz(60.0);
+        let before = stamps(&mut pacer, &due_times(t0, 24.0, 6, 0.0));
+        let resume = t0 + 3_000 * MS + 7 * MS;
+        let after = stamps(&mut pacer, &due_times(resume, 24.0, 6, 0.0));
+        assert!(after[0] > *before.last().unwrap());
+        let period = (1e9f64 / 60.0).round() as i64;
+        assert_eq!(after[0], resume + period / 4 - period / 2, "a quarter period before the due time");
+        let after_steps = steps(&after, 60.0);
+        assert!(
+            after_steps.iter().all(|s| (s - s.round()).abs() < 1e-3 && [2.0, 3.0].contains(&s.round())),
+            "{after_steps:?}"
+        );
+        // A refresh switch re-anchors too; nonsense rates mean unknown.
+        pacer.set_refresh_hz(f32::NAN);
+        let d = resume + 4_000 * MS;
+        assert_eq!(pacer.stamp(d, d), Some(d));
+    }
+
+    #[test]
+    fn video_fps_prefers_the_container_rate() {
+        use veylo_player::engine::EngineState;
+        assert_eq!(super::reported_video_fps(23.976, 40.0), 23.976);
+        assert_eq!(super::reported_video_fps(0.0, 1000.0 / 23.976), 23.976);
+        assert_eq!(super::reported_video_fps(f64::NAN, 40.0), 25.0);
+        assert_eq!(super::reported_video_fps(0.0, 0.0), 0.0);
+        assert_eq!(super::reported_video_fps(0.0, f32::NAN), 0.0);
+        let st = EngineState { video_fps: 50.0, ..EngineState::default() };
+        assert_eq!(imp::state_to_json(&st)["video_fps"], 50.0);
+        assert_eq!(imp::state_to_json(&EngineState::default())["video_fps"], 0.0);
+    }
+
+    #[test]
+    fn surface_depth_reports_reach_the_dither() {
+        assert_eq!(imp::surface_depth(8), 8);
+        assert_eq!(imp::surface_depth(10), 10);
+        assert_eq!(imp::surface_depth(16), 16);
+        for junk in [0, -1, 33, i32::MAX] {
+            assert_eq!(imp::surface_depth(junk), 0, "{junk}");
+        }
     }
 
     #[test]

@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use libloading::os::windows::{Library, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::core::{Interface, BOOL, GUID, HRESULT, PCSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND, LUID, RECT};
+use windows::Win32::Foundation::{CloseHandle, DXGI_STATUS_OCCLUDED, HANDLE, HMODULE, HWND, LUID, RECT};
 use windows::Win32::Graphics::Direct3D::{
     ID3DBlob, D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
     D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
@@ -49,7 +49,8 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
     D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_CULL_NONE, D3D11_FEATURE_D3D11_OPTIONS2, D3D11_FEATURE_DATA_D3D11_OPTIONS2,
+    D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE,
     D3D11_MAP_WRITE_DISCARD, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RASTERIZER_DESC,
     D3D11_RESOURCE_MISC_SHARED, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
     D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
@@ -69,9 +70,10 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory2, IDXGIFactory4,
     IDXGIOutput, IDXGIOutput5_Vtbl, IDXGIOutput6, IDXGIResource, IDXGISwapChain1,
     IDXGISwapChain2, IDXGISwapChain3, IDXGISwapChain4, DXGI_ADAPTER_FLAG_SOFTWARE,
-    DXGI_HDR_METADATA_HDR10,
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_HDR_METADATA_HDR10,
     DXGI_HDR_METADATA_TYPE_HDR10, DXGI_MWA_NO_ALT_ENTER, DXGI_MWA_NO_WINDOW_CHANGES,
-    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT,
+    DXGI_PRESENT, DXGI_PRESENT_TEST, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT,
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
     DXGI_SWAP_EFFECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
@@ -84,7 +86,7 @@ use super::{
     OutputGamut, RenderParams, UploadIdentity, VideoRenderSettings, PQ_DEFAULT_PEAK_NITS,
     SDR_REFERENCE_WHITE_NITS,
 };
-use crate::{FitMode, PixelFormat, PlayerError, Result, TransferFunction, VideoFrame};
+use crate::{FitMode, HdrMetadata, PixelFormat, PlayerError, Result, TransferFunction, VideoFrame};
 
 fn render_err(what: &str, e: windows::core::Error) -> PlayerError {
     PlayerError::Render(format!("D3D11: {what} failed: {e}"))
@@ -106,6 +108,20 @@ const SHARED_SYNC_SLEEP: Duration = Duration::from_micros(250);
 /// Longest wait on the swap chain's frame-latency object before drawing a
 /// window frame anyway (a stalled compositor must not stall playback).
 const LATENCY_WAIT_MS: u32 = 100;
+/// While the window is occluded (minimised, under an exclusive full-screen
+/// app, a locked session) frames are neither uploaded nor drawn; a
+/// `DXGI_PRESENT_TEST` present this often checks whether it shows again.
+const OCCLUSION_PROBE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// A `Present` / `ResizeBuffers` / query result meaning the GPU device is
+/// gone (driver update or crash, TDR, GPU unplugged): everything made on it
+/// must be made again.
+fn is_device_lost(hr: HRESULT) -> bool {
+    hr == DXGI_ERROR_DEVICE_REMOVED
+        || hr == DXGI_ERROR_DEVICE_RESET
+        || hr == DXGI_ERROR_DEVICE_HUNG
+        || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR
+}
 
 // ---------------------------------------------------------------------------
 // Run-time loaded d3dcompiler_47.dll and dcomp.dll
@@ -419,6 +435,17 @@ struct DeviceBundle {
     adapter_name: String,
     warp: bool,
     feature_level: D3D_FEATURE_LEVEL,
+    /// `D3D11_FEATURE_DATA_D3D11_OPTIONS2::UnifiedMemoryArchitecture`
+    /// (`None`: the runtime cannot say).
+    uma: Option<bool>,
+}
+
+impl DeviceBundle {
+    /// Planes as dynamic textures (UMA GPUs and WARP), see
+    /// [`D3d11Renderer::dynamic_planes`].
+    fn dynamic_planes(&self) -> bool {
+        self.warp || self.uma != Some(false)
+    }
 }
 
 const FEATURE_LEVELS: [D3D_FEATURE_LEVEL; 4] = [
@@ -543,6 +570,7 @@ fn create_device(adapter_luid: Option<u64>) -> Result<DeviceBundle> {
             .GetParent()
             .map_err(|e| render_err("IDXGIAdapter::GetParent", e))?;
         let feature_level = device.GetFeatureLevel();
+        let uma = unified_memory(&device);
         Ok(DeviceBundle {
             device,
             context,
@@ -550,8 +578,27 @@ fn create_device(adapter_luid: Option<u64>) -> Result<DeviceBundle> {
             adapter_name,
             warp,
             feature_level,
+            uma,
         })
     }
+}
+
+/// Whether the GPU shares the CPU's memory (integrated GPUs, WARP), from
+/// `D3D11_FEATURE_D3D11_OPTIONS2`; `None` where the runtime does not
+/// answer (before Windows 10).
+fn unified_memory(device: &ID3D11Device) -> Option<bool> {
+    let mut options = D3D11_FEATURE_DATA_D3D11_OPTIONS2::default();
+    // SAFETY: `options` is a D3D11_FEATURE_DATA_D3D11_OPTIONS2 of exactly
+    // the size passed, written by the call.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D11_FEATURE_D3D11_OPTIONS2,
+            (&mut options as *mut D3D11_FEATURE_DATA_D3D11_OPTIONS2).cast(),
+            std::mem::size_of::<D3D11_FEATURE_DATA_D3D11_OPTIONS2>() as u32,
+        )
+    }
+    .ok()
+    .map(|()| options.UnifiedMemoryArchitecture.as_bool())
 }
 
 // ---------------------------------------------------------------------------
@@ -600,8 +647,9 @@ struct Planes {
     y: (ID3D11Texture2D, ID3D11ShaderResourceView),
     uv: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
     /// `D3D11_USAGE_DYNAMIC` textures, written through
-    /// `Map(WRITE_DISCARD)`; `false` (the driver refused dynamic planes):
-    /// `DEFAULT` textures written with `UpdateSubresource`.
+    /// `Map(WRITE_DISCARD)`; `false` (a discrete GPU, or the driver
+    /// refused dynamic planes): `DEFAULT` textures written with
+    /// `UpdateSubresource`.
     dynamic: bool,
 }
 
@@ -623,6 +671,13 @@ struct WindowTarget {
     latency: Option<HANDLE>,
     /// The latency object was waited on since the last present.
     latency_waited: bool,
+    /// The last present found the window occluded: frames are skipped
+    /// until a probe (or a resize) finds it visible again.
+    occluded: bool,
+    /// When the occlusion was last probed.
+    probed_at: Instant,
+    /// The last draw was skipped (occluded): its present shows nothing.
+    skipped_draw: bool,
 }
 
 impl Drop for WindowTarget {
@@ -658,13 +713,21 @@ pub struct D3d11Renderer {
     adapter_name: String,
     warp: bool,
     vs: ID3D11VertexShader,
-    /// The full pixel shader (every stage), built at creation.
-    ps: ID3D11PixelShader,
+    /// The full pixel shader (every stage): compiled only if a draw needs
+    /// it (a variant the driver refused), never ahead of the first frame.
+    ps: Option<ID3D11PixelShader>,
     /// Pixel shader profile (`ps_5_0` / `ps_4_0`) for the variants.
     ps_target: &'static str,
     /// Specialised pixel shaders built on first use (`None`: refused, the
     /// full shader draws instead).
     ps_variants: Vec<(PsFeatures, Option<ID3D11PixelShader>)>,
+    /// Planes are `D3D11_USAGE_DYNAMIC` textures the shader samples where
+    /// they were written: on UMA GPUs (and WARP) that is the GPU's own
+    /// memory. On a discrete GPU dynamic textures live in system memory,
+    /// so every bilinear / bicubic tap would cross PCIe: planes there are
+    /// `DEFAULT` (VRAM) textures, filled by `UpdateSubresource` through
+    /// the driver's staging ring, one PCIe copy per frame.
+    dynamic_planes: bool,
     params: ID3D11Buffer,
     sampler: ID3D11SamplerState,
     rasterizer: ID3D11RasterizerState,
@@ -684,6 +747,19 @@ pub struct D3d11Renderer {
     output_pq: bool,
     draw_info: DrawInfo,
     frames_presented: u64,
+    /// The adapter asked for, picked again for a recreated device.
+    adapter_luid: Option<u64>,
+    /// The last [`set_hdr_output`](Self::set_hdr_output) request, applied
+    /// again to a recreated swap chain.
+    hdr_request: Option<(bool, TransferFunction)>,
+    /// A device-lost result seen and not recovered from yet.
+    device_lost: Option<HRESULT>,
+    /// A window to attach again: its swap chain could not be made on the
+    /// recreated device yet.
+    reattach: Option<(HWND, bool)>,
+    /// The shown picture was lost with the device (see
+    /// [`take_redraw_request`](Self::take_redraw_request)).
+    redraw_requested: bool,
 }
 
 // SAFETY: the presenter is owned by one render thread at a time; the
@@ -735,6 +811,136 @@ fn texel_bounds(width: u32, height: u32) -> [f32; 4] {
     [0.5 / w, 0.5 / h, (w - 0.5) / w, (h - 0.5) / h]
 }
 
+/// DXGI's HDR10 metadata for a picture with `m` and a source peak of `peak`
+/// nits, in the units of the CTA-861.3 infoframe DXGI hands the display
+/// (as Chromium and libplacebo fill it): the mastering maximum in whole
+/// nits, the minimum in 0.0001 nits, the light levels in nits. Primaries
+/// are BT.2020's (the surface's), in 0.00002 steps.
+fn hdr10_metadata(m: &HdrMetadata, peak: f32) -> DXGI_HDR_METADATA_HDR10 {
+    let to_u16 = |v: Option<u32>| v.map_or(0, |v| v.min(u32::from(u16::MAX)) as u16);
+    DXGI_HDR_METADATA_HDR10 {
+        RedPrimary: [35400, 14600],
+        GreenPrimary: [8500, 39850],
+        BluePrimary: [6550, 2300],
+        WhitePoint: [15635, 16450],
+        // NaN casts to 0.
+        MaxMasteringLuminance: m
+            .mastering_max_luminance
+            .unwrap_or(peak)
+            .clamp(0.0, 10000.0)
+            .round() as u32,
+        MinMasteringLuminance: (m.mastering_min_luminance.unwrap_or(0.005).clamp(0.0, 100.0)
+            * 10000.0)
+            .round() as u32,
+        MaxContentLightLevel: to_u16(m.max_cll),
+        MaxFrameAverageLightLevel: to_u16(m.max_fall),
+    }
+}
+
+/// Pipeline objects bound to one device (made again on a recreated one).
+struct Pipeline {
+    vs: ID3D11VertexShader,
+    ps_target: &'static str,
+    params: ID3D11Buffer,
+    sampler: ID3D11SamplerState,
+    rasterizer: ID3D11RasterizerState,
+    rasterizer_scissor: ID3D11RasterizerState,
+}
+
+/// The vertex shader, constants, sampler and rasterizer states on
+/// `bundle`'s device (the pixel shaders follow on first draw).
+fn create_pipeline(bundle: &DeviceBundle) -> Result<Pipeline> {
+    let modern = bundle.feature_level.0 >= D3D_FEATURE_LEVEL_11_0.0;
+    let (vs_target, ps_target) = if modern {
+        ("vs_5_0", "ps_5_0")
+    } else {
+        ("vs_4_0", "ps_4_0")
+    };
+    // Only the small vertex shader up front (it also proves the HLSL
+    // compiler loads): the pixel shader the first frame needs is
+    // compiled for exactly its stages when it arrives, and the full
+    // uber-shader only if a variant is ever refused.
+    let vs_code = compile("vs_main", vs_target, PsFeatures::ALL)?;
+    let device = &bundle.device;
+    // SAFETY: resource creation on a live device; out values owned.
+    let (vs, params, sampler, rasterizer, rasterizer_scissor) = unsafe {
+        let mut vs = None;
+        device
+            .CreateVertexShader(&vs_code, None, Some(&mut vs))
+            .map_err(|e| render_err("CreateVertexShader", e))?;
+        let mut params = None;
+        device
+            .CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: std::mem::size_of::<ShaderParams>() as u32,
+                    Usage: D3D11_USAGE_DYNAMIC,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                    MiscFlags: 0,
+                    StructureByteStride: 0,
+                },
+                None,
+                Some(&mut params),
+            )
+            .map_err(|e| render_err("CreateBuffer", e))?;
+        let mut sampler = None;
+        device
+            .CreateSamplerState(
+                &D3D11_SAMPLER_DESC {
+                    Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                    AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    MipLODBias: 0.0,
+                    MaxAnisotropy: 1,
+                    ComparisonFunc: D3D11_COMPARISON_NEVER,
+                    BorderColor: [0.0; 4],
+                    MinLOD: 0.0,
+                    MaxLOD: 0.0,
+                },
+                Some(&mut sampler),
+            )
+            .map_err(|e| render_err("CreateSamplerState", e))?;
+        let rasterizer_desc = |scissor: bool| D3D11_RASTERIZER_DESC {
+            FillMode: D3D11_FILL_SOLID,
+            // The full-screen triangle winds counter-clockwise.
+            CullMode: D3D11_CULL_NONE,
+            FrontCounterClockwise: false.into(),
+            DepthBias: 0,
+            DepthBiasClamp: 0.0,
+            SlopeScaledDepthBias: 0.0,
+            DepthClipEnable: true.into(),
+            ScissorEnable: scissor.into(),
+            MultisampleEnable: false.into(),
+            AntialiasedLineEnable: false.into(),
+        };
+        let mut rasterizer = None;
+        device
+            .CreateRasterizerState(&rasterizer_desc(false), Some(&mut rasterizer))
+            .map_err(|e| render_err("CreateRasterizerState", e))?;
+        let mut rasterizer_scissor = None;
+        device
+            .CreateRasterizerState(&rasterizer_desc(true), Some(&mut rasterizer_scissor))
+            .map_err(|e| render_err("CreateRasterizerState (scissor)", e))?;
+        let missing = || PlayerError::Render("D3D11: resource creation returned nothing".into());
+        (
+            vs.ok_or_else(missing)?,
+            params.ok_or_else(missing)?,
+            sampler.ok_or_else(missing)?,
+            rasterizer.ok_or_else(missing)?,
+            rasterizer_scissor.ok_or_else(missing)?,
+        )
+    };
+    Ok(Pipeline {
+    vs,
+    ps_target,
+    params,
+    sampler,
+    rasterizer,
+    rasterizer_scissor,
+    })
+}
+
 /// ST 2084 inverse EOTF of `nits`.
 fn nits_to_pq(nits: f32) -> f32 {
     const M1: f64 = 0.1593017578125;
@@ -775,92 +981,17 @@ impl D3d11Renderer {
 
     fn with_target(adapter_luid: Option<u64>, target: Target) -> Result<Self> {
         let bundle = create_device(adapter_luid)?;
-        let modern = bundle.feature_level.0 >= D3D_FEATURE_LEVEL_11_0.0;
-        let (vs_target, ps_target) = if modern {
-            ("vs_5_0", "ps_5_0")
-        } else {
-            ("vs_4_0", "ps_4_0")
-        };
-        let vs_code = compile("vs_main", vs_target, PsFeatures::ALL)?;
-        let ps_code = compile("ps_main", ps_target, PsFeatures::ALL)?;
-        let device = &bundle.device;
-        // SAFETY: resource creation on a live device; out values owned.
-        let (vs, ps, params, sampler, rasterizer, rasterizer_scissor) = unsafe {
-            let mut vs = None;
-            device
-                .CreateVertexShader(&vs_code, None, Some(&mut vs))
-                .map_err(|e| render_err("CreateVertexShader", e))?;
-            let mut ps = None;
-            device
-                .CreatePixelShader(&ps_code, None, Some(&mut ps))
-                .map_err(|e| render_err("CreatePixelShader", e))?;
-            let mut params = None;
-            device
-                .CreateBuffer(
-                    &D3D11_BUFFER_DESC {
-                        ByteWidth: std::mem::size_of::<ShaderParams>() as u32,
-                        Usage: D3D11_USAGE_DYNAMIC,
-                        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-                        MiscFlags: 0,
-                        StructureByteStride: 0,
-                    },
-                    None,
-                    Some(&mut params),
-                )
-                .map_err(|e| render_err("CreateBuffer", e))?;
-            let mut sampler = None;
-            device
-                .CreateSamplerState(
-                    &D3D11_SAMPLER_DESC {
-                        Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-                        AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-                        AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-                        AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-                        MipLODBias: 0.0,
-                        MaxAnisotropy: 1,
-                        ComparisonFunc: D3D11_COMPARISON_NEVER,
-                        BorderColor: [0.0; 4],
-                        MinLOD: 0.0,
-                        MaxLOD: 0.0,
-                    },
-                    Some(&mut sampler),
-                )
-                .map_err(|e| render_err("CreateSamplerState", e))?;
-            let rasterizer_desc = |scissor: bool| D3D11_RASTERIZER_DESC {
-                FillMode: D3D11_FILL_SOLID,
-                // The full-screen triangle winds counter-clockwise.
-                CullMode: D3D11_CULL_NONE,
-                FrontCounterClockwise: false.into(),
-                DepthBias: 0,
-                DepthBiasClamp: 0.0,
-                SlopeScaledDepthBias: 0.0,
-                DepthClipEnable: true.into(),
-                ScissorEnable: scissor.into(),
-                MultisampleEnable: false.into(),
-                AntialiasedLineEnable: false.into(),
-            };
-            let mut rasterizer = None;
-            device
-                .CreateRasterizerState(&rasterizer_desc(false), Some(&mut rasterizer))
-                .map_err(|e| render_err("CreateRasterizerState", e))?;
-            let mut rasterizer_scissor = None;
-            device
-                .CreateRasterizerState(&rasterizer_desc(true), Some(&mut rasterizer_scissor))
-                .map_err(|e| render_err("CreateRasterizerState (scissor)", e))?;
-            let missing = || PlayerError::Render("D3D11: resource creation returned nothing".into());
-            (
-                vs.ok_or_else(missing)?,
-                ps.ok_or_else(missing)?,
-                params.ok_or_else(missing)?,
-                sampler.ok_or_else(missing)?,
-                rasterizer.ok_or_else(missing)?,
-                rasterizer_scissor.ok_or_else(missing)?,
-            )
-        };
+        let pipeline = create_pipeline(&bundle)?;
         if bundle.warp {
             log::info!("d3d11: WARP ({}): heavy passes off", bundle.adapter_name);
         }
+        let dynamic_planes = bundle.dynamic_planes();
+        log::debug!(
+            "d3d11: {} (UMA {:?}): {} plane textures",
+            bundle.adapter_name,
+            bundle.uma,
+            if dynamic_planes { "dynamic" } else { "VRAM" }
+        );
         let settings = if bundle.warp {
             reduced_settings(VideoRenderSettings::default())
         } else {
@@ -872,14 +1003,15 @@ impl D3d11Renderer {
             factory: bundle.factory,
             adapter_name: bundle.adapter_name,
             warp: bundle.warp,
-            vs,
-            ps,
-            ps_target,
+            vs: pipeline.vs,
+            ps: None,
+            ps_target: pipeline.ps_target,
             ps_variants: Vec::new(),
-            params,
-            sampler,
-            rasterizer,
-            rasterizer_scissor,
+            dynamic_planes,
+            params: pipeline.params,
+            sampler: pipeline.sampler,
+            rasterizer: pipeline.rasterizer,
+            rasterizer_scissor: pipeline.rasterizer_scissor,
             target,
             rtv: None,
             internal: None,
@@ -892,6 +1024,11 @@ impl D3d11Renderer {
             output_pq: false,
             draw_info: DrawInfo::default(),
             frames_presented: 0,
+            adapter_luid,
+            hdr_request: None,
+            device_lost: None,
+            reattach: None,
+            redraw_requested: false,
         })
     }
 
@@ -936,6 +1073,9 @@ impl D3d11Renderer {
             flags,
             latency,
             latency_waited: false,
+            occluded: false,
+            probed_at: Instant::now(),
+            skipped_draw: false,
         });
         self.width = width;
         self.height = height;
@@ -1096,23 +1236,35 @@ impl D3d11Renderer {
     }
 
     /// Resizes the swap chain (window) or the internal and shared textures
-    /// to `width` x `height` physical pixels.
+    /// to `width` x `height` physical pixels. A lost device is recreated.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
+        self.resize_inner(width, height, true)
+    }
+
+    fn resize_inner(&mut self, width: u32, height: u32, recover: bool) -> Result<()> {
         let (width, height) = (width.max(1), height.max(1));
         if width == self.width && height == self.height && self.rtv.is_some() {
             return Ok(());
         }
-        match &self.target {
+        match &mut self.target {
             Target::Window(window) => {
+                // A new size (a minimised window restored): draw again
+                // without waiting for the next occlusion probe.
+                window.occluded = false;
                 let format = window.format;
                 let flags = DXGI_SWAP_CHAIN_FLAG(window.flags as i32);
                 let swapchain = window.swapchain.clone();
                 self.release_back_buffer();
                 // SAFETY: no view of the back buffers is alive any more.
-                unsafe {
-                    swapchain
-                        .ResizeBuffers(0, width, height, format, flags)
-                        .map_err(|e| render_err("IDXGISwapChain::ResizeBuffers", e))?;
+                let resized = unsafe { swapchain.ResizeBuffers(0, width, height, format, flags) };
+                drop(swapchain);
+                if let Err(e) = resized {
+                    if recover && is_device_lost(e.code()) {
+                        self.device_lost = Some(e.code());
+                        self.recover_device()?;
+                        return self.resize_inner(width, height, false);
+                    }
+                    return Err(render_err("IDXGISwapChain::ResizeBuffers", e));
                 }
                 self.width = width;
                 self.height = height;
@@ -1275,6 +1427,7 @@ impl D3d11Renderer {
     /// the content's (HLG is converted to PQ on an HDR10 surface).
     /// Shared and offscreen targets are always SDR.
     pub fn set_hdr_output(&mut self, hdr: bool, transfer: TransferFunction) -> HdrSurfaceState {
+        self.hdr_request = Some((hdr, transfer));
         let display = self.display().unwrap_or_default();
         let Target::Window(window) = &self.target else {
             self.output_pq = false;
@@ -1308,11 +1461,19 @@ impl D3d11Renderer {
                 swapchain.ResizeBuffers(0, self.width.max(1), self.height.max(1), format, flags)
             };
             if let Target::Window(window) = &mut self.target {
-                if resized.is_ok() {
-                    window.format = format;
-                    window.hdr_metadata = None;
-                } else {
-                    active = false;
+                match &resized {
+                    Ok(()) => {
+                        window.format = format;
+                        window.hdr_metadata = None;
+                    }
+                    Err(e) => {
+                        active = false;
+                        if is_device_lost(e.code()) {
+                            // Recreated before the next draw, which asks
+                            // for this mode again.
+                            self.device_lost = Some(e.code());
+                        }
+                    }
                 }
             }
             if self.create_back_buffer_view().is_err() {
@@ -1360,20 +1521,7 @@ impl D3d11Renderer {
         let Target::Window(window) = &mut self.target else {
             return;
         };
-        let m = frame.hdr_metadata;
-        let to_u16 = |v: Option<u32>| v.map_or(0, |v| v.min(u32::from(u16::MAX)) as u16);
-        let metadata = DXGI_HDR_METADATA_HDR10 {
-            // BT.2020 primaries and D65, in units of 0.00002.
-            RedPrimary: [35400, 14600],
-            GreenPrimary: [8500, 39850],
-            BluePrimary: [6550, 2300],
-            WhitePoint: [15635, 16450],
-            // Units of 0.0001 nits.
-            MaxMasteringLuminance: (m.mastering_max_luminance.unwrap_or(peak).clamp(0.0, 10000.0) * 10000.0) as u32,
-            MinMasteringLuminance: (m.mastering_min_luminance.unwrap_or(0.005).clamp(0.0, 100.0) * 10000.0) as u32,
-            MaxContentLightLevel: to_u16(m.max_cll),
-            MaxFrameAverageLightLevel: to_u16(m.max_fall),
-        };
+        let metadata = hdr10_metadata(&frame.hdr_metadata, peak);
         if window.hdr_metadata == Some(metadata) {
             return;
         }
@@ -1429,16 +1577,20 @@ impl D3d11Renderer {
         };
         if !reuse {
             self.planes = None;
-            // Dynamic textures take a CPU write straight into GPU-visible
-            // memory (Map WRITE_DISCARD, renamed per frame by the driver)
-            // instead of UpdateSubresource's extra staging copy.
-            let made = self.make_planes(frame.format, (w, h), y_format, uv_format, true);
-            let planes = match made {
-                Ok(planes) => planes,
-                Err(e) => {
-                    log::debug!("d3d11: dynamic plane textures refused ({e}); using default ones");
-                    self.make_planes(frame.format, (w, h), y_format, uv_format, false)?
+            // On UMA GPUs dynamic textures take a CPU write straight into
+            // GPU-visible memory (Map WRITE_DISCARD, renamed per frame by
+            // the driver) instead of UpdateSubresource's extra staging
+            // copy. Discrete GPUs sample VRAM copies (`dynamic_planes`).
+            let planes = if self.dynamic_planes {
+                match self.make_planes(frame.format, (w, h), y_format, uv_format, true) {
+                    Ok(planes) => planes,
+                    Err(e) => {
+                        log::debug!("d3d11: dynamic plane textures refused ({e}); using default ones");
+                        self.make_planes(frame.format, (w, h), y_format, uv_format, false)?
+                    }
                 }
+            } else {
+                self.make_planes(frame.format, (w, h), y_format, uv_format, false)?
             };
             self.planes = Some(planes);
         }
@@ -1568,7 +1720,11 @@ impl D3d11Renderer {
     /// Draws `frame` into a `width` x `height` target, scaled per `fit`
     /// and the view settings. Call [`present`](Self::present) to show it.
     pub fn render_frame(&mut self, frame: &VideoFrame, width: u32, height: u32, fit: FitMode) -> Result<()> {
+        self.ensure_device()?;
         self.ensure_target(width, height)?;
+        if self.skip_occluded() {
+            return Ok(());
+        }
         self.wait_for_swap_chain();
         let started = Instant::now();
         self.upload(frame)?;
@@ -1650,15 +1806,176 @@ impl D3d11Renderer {
         let _ = unsafe { WaitForSingleObjectEx(handle, LATENCY_WAIT_MS, false) };
     }
 
+    /// While the window is occluded, `true`: skip this frame's upload and
+    /// draw (and its present). A `DXGI_PRESENT_TEST` present probes at most
+    /// every [`OCCLUSION_PROBE_INTERVAL`]; once the window shows again (or
+    /// is resized) drawing resumes on that very frame.
+    fn skip_occluded(&mut self) -> bool {
+        let Target::Window(window) = &mut self.target else {
+            return false;
+        };
+        window.skipped_draw = false;
+        if !window.occluded {
+            return false;
+        }
+        let now = Instant::now();
+        if now.saturating_duration_since(window.probed_at) >= OCCLUSION_PROBE_INTERVAL {
+            window.probed_at = now;
+            // SAFETY: a test present shows and queues nothing.
+            let hr = unsafe { window.swapchain.Present(0, DXGI_PRESENT_TEST) };
+            if hr != DXGI_STATUS_OCCLUDED {
+                // Visible again (or failing: the real present reports it).
+                window.occluded = false;
+                log::debug!("d3d11: window visible again");
+                return false;
+            }
+        }
+        window.skipped_draw = true;
+        true
+    }
+
+    /// Before a draw: notices a device removed since the last frame (also
+    /// where nothing presents, like the shared texture), recreates a lost
+    /// one, and attaches the window again if that failed before.
+    fn ensure_device(&mut self) -> Result<()> {
+        if self.device_lost.is_none() {
+            // SAFETY: plain query; S_OK while the device works.
+            if let Err(e) = unsafe { self.device.GetDeviceRemovedReason() } {
+                self.device_lost = Some(e.code());
+            }
+        }
+        if self.device_lost.is_some() {
+            return self.recover_device();
+        }
+        if let Some((hwnd, hdr_allowed)) = self.reattach.take() {
+            self.attach_after_recovery(hwnd, hdr_allowed)?;
+        }
+        Ok(())
+    }
+
+    /// Recreates the device after a loss (driver update or crash, TDR,
+    /// GPU removed), then everything made on it: the pipeline, the
+    /// window's swap chain with its HDR mode (or the internal and shared
+    /// textures). Shaders and planes follow on the next draw, which
+    /// uploads the picture again. If no new device can be made yet, the
+    /// loss stays noted and the next draw tries again.
+    fn recover_device(&mut self) -> Result<()> {
+        let lost = self.device_lost.unwrap_or(DXGI_ERROR_DEVICE_REMOVED);
+        // SAFETY: plain query of the old device.
+        let reason = unsafe { self.device.GetDeviceRemovedReason() }
+            .err()
+            .map_or(lost, |e| e.code());
+        log::warn!(
+            "d3d11: device lost on {} ({:#010x}, removed reason {:#010x}); recreating it",
+            self.adapter_name,
+            lost.0 as u32,
+            reason.0 as u32
+        );
+        let bundle = create_device(self.adapter_luid)?;
+        let pipeline = create_pipeline(&bundle)?;
+        let window = match &self.target {
+            Target::Window(w) => Some((w.hwnd, w.hdr_allowed)),
+            _ => self.reattach.take(),
+        };
+        // Release everything on the old device, the swap chain last: a
+        // window takes one flip-model swap chain at a time, and D3D11 only
+        // lets go of the back buffers once the context is cleared.
+        self.rtv = None;
+        self.internal = None;
+        self.planes = None;
+        self.last_upload = None;
+        self.ps = None;
+        self.ps_variants.clear();
+        // SAFETY: unbinds and flushes the old context.
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+        }
+        self.target = match self.target {
+            Target::Shared(_) => Target::Shared(None),
+            Target::Window(_) | Target::Offscreen => Target::Offscreen,
+        };
+        self.output_pq = false;
+        self.dynamic_planes = bundle.dynamic_planes();
+        self.device = bundle.device;
+        self.context = bundle.context;
+        self.factory = bundle.factory;
+        self.adapter_name = bundle.adapter_name;
+        self.warp = bundle.warp;
+        self.vs = pipeline.vs;
+        self.ps_target = pipeline.ps_target;
+        self.params = pipeline.params;
+        self.sampler = pipeline.sampler;
+        self.rasterizer = pipeline.rasterizer;
+        self.rasterizer_scissor = pipeline.rasterizer_scissor;
+        self.device_lost = None;
+        self.redraw_requested = true;
+        // Heavy passes off if this is WARP now.
+        self.set_settings(self.settings);
+        log::info!("d3d11: device recreated on {}", self.adapter_name);
+        match window {
+            Some((hwnd, hdr_allowed)) => self.attach_after_recovery(hwnd, hdr_allowed),
+            None if self.width > 0 && self.height > 0 => self.create_internal_target(),
+            None => Ok(()),
+        }
+    }
+
+    /// A new swap chain for `hwnd` on the recreated device, in the HDR
+    /// mode asked for last; on failure tried again before the next draw.
+    fn attach_after_recovery(&mut self, hwnd: HWND, hdr_allowed: bool) -> Result<()> {
+        if let Err(e) = self.attach_window(hwnd, hdr_allowed) {
+            self.target = Target::Offscreen;
+            self.rtv = None;
+            self.reattach = Some((hwnd, hdr_allowed));
+            return Err(e);
+        }
+        if let Some((hdr, transfer)) = self.hdr_request {
+            self.set_hdr_output(hdr, transfer);
+        }
+        self.redraw_requested = true;
+        Ok(())
+    }
+
+    /// `true` once after the presenter lost what it showed (its device was
+    /// recreated after a driver reset, update or TDR): a host that draws
+    /// only on new pictures should draw the current one again, or a paused
+    /// player keeps a blank window.
+    pub fn take_redraw_request(&mut self) -> bool {
+        std::mem::take(&mut self.redraw_requested)
+    }
+
+    /// The full pixel shader, compiled on first use.
+    fn full_pixel_shader(&mut self) -> Result<ID3D11PixelShader> {
+        if let Some(ps) = &self.ps {
+            return Ok(ps.clone());
+        }
+        let started = Instant::now();
+        let code = compile("ps_main", self.ps_target, PsFeatures::ALL)?;
+        let mut ps = None;
+        // SAFETY: shader creation on a live device from fresh bytecode.
+        unsafe { self.device.CreatePixelShader(&code, None, Some(&mut ps)) }
+            .map_err(|e| render_err("CreatePixelShader", e))?;
+        let ps = ps.ok_or_else(|| PlayerError::Render("D3D11: no pixel shader".into()))?;
+        log::debug!(
+            "d3d11: built the full pixel shader in {:.1} ms",
+            started.elapsed().as_secs_f32() * 1000.0
+        );
+        self.ps = Some(ps.clone());
+        Ok(ps)
+    }
+
     /// The pixel shader for `shader`'s constants: the specialised variant
-    /// (built on first use), else the full shader, which draws the same.
-    fn pixel_shader(&mut self, shader: &ShaderParams) -> ID3D11PixelShader {
+    /// (compiled on first use), else the full shader, which draws the same.
+    fn pixel_shader(&mut self, shader: &ShaderParams) -> Result<ID3D11PixelShader> {
         let features = PsFeatures::for_draw(shader);
         if features == PsFeatures::ALL {
-            return self.ps.clone();
+            return self.full_pixel_shader();
         }
         if let Some((_, ps)) = self.ps_variants.iter().find(|(f, _)| *f == features) {
-            return ps.clone().unwrap_or_else(|| self.ps.clone());
+            return match ps.clone() {
+                Some(ps) => Ok(ps),
+                None => self.full_pixel_shader(),
+            };
         }
         let started = Instant::now();
         let built = compile("ps_main", self.ps_target, features).and_then(|code| {
@@ -1682,7 +1999,10 @@ impl D3d11Renderer {
             }
         };
         self.ps_variants.push((features, ps.clone()));
-        ps.unwrap_or_else(|| self.ps.clone())
+        match ps {
+            Some(ps) => Ok(ps),
+            None => self.full_pixel_shader(),
+        }
     }
 
     fn draw(&mut self, shader: &ShaderParams) -> Result<()> {
@@ -1692,7 +2012,7 @@ impl D3d11Renderer {
         if self.planes.is_none() {
             return Err(PlayerError::Render("D3D11: no picture uploaded".into()));
         }
-        let ps = self.pixel_shader(shader);
+        let ps = self.pixel_shader(shader)?;
         let Some(planes) = &self.planes else {
             return Err(PlayerError::Render("D3D11: no picture uploaded".into()));
         };
@@ -1756,7 +2076,15 @@ impl D3d11Renderer {
 
     /// Fills a `width` x `height` target with black (no picture yet).
     pub fn clear(&mut self, width: u32, height: u32) -> Result<()> {
+        self.ensure_device()?;
         self.ensure_target(width, height)?;
+        if self.skip_occluded() {
+            return Ok(());
+        }
+        // Like a picture, a clear is presented: wait for the swap chain
+        // first, or the latency object counts one frame too many and every
+        // later wait returns at once (a frame of extra latency).
+        self.wait_for_swap_chain();
         let Some(rtv) = &self.rtv else {
             return Err(PlayerError::Render("D3D11: no render target".into()));
         };
@@ -1767,14 +2095,41 @@ impl D3d11Renderer {
 
     /// Shows what was drawn: `Present(1, 0)` on a window; on a shared
     /// texture copies the picture over and waits (bounded) for the GPU so
-    /// Flutter never samples a half-written frame.
+    /// Flutter never samples a half-written frame. A lost device is
+    /// recreated (the picture is lost: an error, and
+    /// [`take_redraw_request`](Self::take_redraw_request) asks for it again).
     pub fn present(&mut self) -> Result<()> {
+        if let Target::Window(window) = &mut self.target {
+            if std::mem::take(&mut window.skipped_draw) {
+                // Occluded: nothing was drawn and nothing would show.
+                return Ok(());
+            }
+        }
+        // Every present follows a wait on the latency object (a no-op after
+        // `render_frame` / `clear`), keeping the queue at one frame.
+        self.wait_for_swap_chain();
         match &mut self.target {
             Target::Window(window) => {
                 window.latency_waited = false;
                 // SAFETY: plain present of a live swap chain.
                 let hr = unsafe { window.swapchain.Present(1, DXGI_PRESENT(0)) };
+                if hr == DXGI_STATUS_OCCLUDED {
+                    // Nothing shows the window: stop uploading and drawing
+                    // until a probe finds it visible again.
+                    if !window.occluded {
+                        log::debug!("d3d11: window occluded, skipping frames");
+                    }
+                    window.occluded = true;
+                    window.probed_at = Instant::now();
+                    return Ok(());
+                }
                 if hr.is_err() {
+                    if is_device_lost(hr) {
+                        self.device_lost = Some(hr);
+                        if let Err(e) = self.recover_device() {
+                            log::warn!("d3d11: device not recreated yet: {e}");
+                        }
+                    }
                     return Err(render_err("IDXGISwapChain::Present", hr.into()));
                 }
             }
@@ -1784,6 +2139,7 @@ impl D3d11Renderer {
                 };
                 // SAFETY: copy between same-size BGRA8 textures and an
                 // event query polled until the GPU passed it.
+                let mut lost = None;
                 unsafe {
                     self.context.CopyResource(&shared.texture, internal);
                     self.context.End(&shared.query);
@@ -1798,6 +2154,9 @@ impl D3d11Renderer {
                             std::mem::size_of::<BOOL>() as u32,
                             0,
                         );
+                        if let Err(e) = &polled {
+                            lost = Some(e.code()).filter(|&hr| is_device_lost(hr));
+                        }
                         if polled.is_err() || done.as_bool() || Instant::now() >= deadline {
                             break;
                         }
@@ -1811,6 +2170,13 @@ impl D3d11Renderer {
                             std::thread::sleep(SHARED_SYNC_SLEEP);
                         }
                     }
+                }
+                if let Some(hr) = lost {
+                    // Flutter must not sample the dead texture; the next
+                    // draw recreates the device and a new shared texture.
+                    shared.ready = false;
+                    self.device_lost = Some(hr);
+                    return Err(render_err("ID3D11DeviceContext::GetData", hr.into()));
                 }
                 shared.ready = true;
             }
@@ -2560,3 +2926,75 @@ float4 ps_main(VsOut input) : SV_Target {
     return float4(dither(picture_adjust(to_display(rgb)), frag), 1.0);
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hdr10_metadata_uses_the_infoframe_units() {
+        let m = HdrMetadata {
+            max_cll: Some(1000),
+            max_fall: Some(400),
+            mastering_max_luminance: Some(1000.0),
+            mastering_min_luminance: Some(0.005),
+        };
+        let md = hdr10_metadata(&m, 1000.0);
+        // Whole nits: 1000, not 10,000,000 (which read as a 10,000-nit
+        // master and made displays tone-map everything far too dark).
+        assert_eq!(md.MaxMasteringLuminance, 1000);
+        // 0.0001 nits.
+        assert_eq!(md.MinMasteringLuminance, 50);
+        // Rounded, not truncated: 0.0045 * 10000 is 44.999996 in f32.
+        let m45 = HdrMetadata {
+            mastering_min_luminance: Some(0.0045),
+            ..m
+        };
+        assert_eq!(hdr10_metadata(&m45, 1000.0).MinMasteringLuminance, 45);
+        assert_eq!(md.MaxContentLightLevel, 1000);
+        assert_eq!(md.MaxFrameAverageLightLevel, 400);
+        assert_eq!(md.RedPrimary, [35400, 14600]);
+        assert_eq!(md.WhitePoint, [15635, 16450]);
+
+        // No mastering metadata: the source peak and a 0.005-nit black.
+        let md = hdr10_metadata(&HdrMetadata::default(), 4000.4);
+        assert_eq!(md.MaxMasteringLuminance, 4000);
+        assert_eq!(md.MinMasteringLuminance, 50);
+        assert_eq!((md.MaxContentLightLevel, md.MaxFrameAverageLightLevel), (0, 0));
+
+        // Out of range and garbage clamp.
+        let m = HdrMetadata {
+            max_cll: Some(70_000),
+            max_fall: None,
+            mastering_max_luminance: Some(20_000.0),
+            mastering_min_luminance: Some(0.0001),
+        };
+        let md = hdr10_metadata(&m, 1000.0);
+        assert_eq!(md.MaxMasteringLuminance, 10_000);
+        assert_eq!(md.MinMasteringLuminance, 1);
+        assert_eq!(md.MaxContentLightLevel, u16::MAX);
+        let m = HdrMetadata {
+            mastering_max_luminance: Some(f32::NAN),
+            mastering_min_luminance: Some(-1.0),
+            ..HdrMetadata::default()
+        };
+        let md = hdr10_metadata(&m, 1000.0);
+        assert_eq!((md.MaxMasteringLuminance, md.MinMasteringLuminance), (0, 0));
+    }
+
+    #[test]
+    fn device_lost_results() {
+        for hr in [
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DEVICE_HUNG,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        ] {
+            assert!(is_device_lost(hr));
+        }
+        // Occlusion is a success status, not a loss.
+        assert!(!is_device_lost(DXGI_STATUS_OCCLUDED));
+        assert!(!is_device_lost(HRESULT(0)));
+        assert!(!is_device_lost(windows::Win32::Foundation::E_INVALIDARG));
+    }
+}

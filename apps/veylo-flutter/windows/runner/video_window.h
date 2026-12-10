@@ -139,6 +139,8 @@ class VideoWindow {
   bool SetRect(const flutter::EncodableValue* arguments);
   void Detach();
   bool DetachRust();
+  bool RetryPendingDetach();
+  void FinishPendingDetach();
   void UpdateRustSize();
   bool CreateVideoWindow();
   void DestroyVideoWindow();
@@ -160,6 +162,13 @@ class VideoWindow {
   // The Rust presenter while attached, in the window or the texture mode.
   const VeyloRustWinPresenter* rust_ = nullptr;
   bool rust_window_ = false;
+  // A window-mode detach timed out: the presenter's thread may still present into
+  // `pending_window_` through its swap chain, so that HWND is kept (hidden) and never destroyed
+  // until a later detach (or a successful attach, which joins that thread) says it stopped. A new
+  // attach meanwhile gets a fresh window.
+  bool rust_detach_pending_ = false;
+  const VeyloRustWinPresenter* pending_presenter_ = nullptr;
+  HWND pending_window_ = nullptr;
   std::unique_ptr<flutter::TextureRegistrar> texture_registrar_;
   std::shared_ptr<RustTexture> rust_texture_;
   uint64_t adapter_luid_ = 0;

@@ -628,8 +628,12 @@ void* mpv_egl_get_proc_address(void*, const char* name) {
 struct RenderShared {
   std::mutex mutex;
   std::condition_variable cv;
+  // The subsurface's buffer size in physical pixels and its buffer scale. The platform thread
+  // only writes them here: the render thread sets the scale and the opaque region on the surface
+  // itself, with the buffer of that size, so both always land in the same commit.
   int width = 1;
   int height = 1;
+  int scale = 1;
   bool frame = true;
   bool quit = false;
   bool redraw = false;
@@ -668,6 +672,24 @@ void set_opaque_region(wl_compositor* compositor,
   wl_region_add(region, 0, 0, w, h);
   wl_surface_set_opaque_region(surface, region);
   wl_region_destroy(region);
+}
+
+// Render thread, before drawing the first buffer of a new size or scale: resizes the EGL window
+// and sets the surface's buffer scale and opaque region (surface coordinates), all of which go out
+// with the commit eglSwapBuffers makes for that buffer. Never from the platform thread while the
+// render thread commits buffers: a commit in between would pair the new scale with a buffer of
+// the old size (a protocol error when the scale doesn't divide it, a wrongly sized picture
+// otherwise).
+void apply_surface_geometry(wl_compositor* compositor,
+                            wl_surface* surface,
+                            wl_egl_window* egl_win,
+                            int width,
+                            int height,
+                            int scale) {
+  scale = scale > 1 ? scale : 1;
+  wl_egl_window_resize(egl_win, width, height, 0, 0);
+  wl_surface_set_buffer_scale(surface, scale);
+  set_opaque_region(compositor, surface, width / scale, height / scale);
 }
 
 void get_view_geometry(GtkWidget* view,
@@ -1514,9 +1536,10 @@ static void apply_geometry(VeyloWaylandVideo* self) {
   }
   int x = 0, y = 0, w = 1, h = 1, scale = 1;
   compute_target_geometry(self, &x, &y, &w, &h, &scale);
+  // The position is the parent's state (applied with GTK's commit). The buffer scale and the
+  // opaque region belong to the video surface, which the render thread commits: it sets them
+  // with the buffer of the new size (apply_surface_geometry), never from this thread.
   wl_subsurface_set_position(self->subsurface, x, y);
-  wl_surface_set_buffer_scale(self->surface, scale);
-  set_opaque_region(self->compositor, self->surface, w, h);
   if (self->wl_dpy) {
     wl_display_flush(self->wl_dpy);
   }
@@ -1525,6 +1548,7 @@ static void apply_geometry(VeyloWaylandVideo* self) {
       std::lock_guard<std::mutex> lock(self->shared->mutex);
       self->shared->width = w * scale;
       self->shared->height = h * scale;
+      self->shared->scale = scale;
       self->shared->frame = true;
     }
     self->shared->cv.notify_all();
@@ -1663,6 +1687,7 @@ gboolean veylo_wayland_video_attach(VeyloWaylandVideo* self,
   auto shared = std::make_shared<RenderShared>();
   shared->width = phys_w;
   shared->height = phys_h;
+  shared->scale = scale;
   shared->frame = true;
   shared->quit = false;
 
@@ -1688,7 +1713,9 @@ gboolean veylo_wayland_video_attach(VeyloWaylandVideo* self,
   self->mpv = mpv;
   set_mpv_target(mpv, 0);
 
-  self->render_thread = std::thread([wl_dpy, egl_win, mpv, shared, prefer_ten_bit,
+  wl_compositor* compositor = globals.compositor;
+  self->render_thread = std::thread([wl_dpy, egl_win, surface, compositor, mpv, shared,
+                                     prefer_ten_bit,
                                      init_promise = std::move(init_promise)]() mutable {
     pthread_setname_np(pthread_self(), "veylo-video");
 
@@ -1751,8 +1778,9 @@ gboolean veylo_wayland_video_attach(VeyloWaylandVideo* self,
 
     int cur_w = 0;
     int cur_h = 0;
+    int cur_scale = 0;
     while (true) {
-      int w = 1, h = 1;
+      int w = 1, h = 1, scale = 1;
       bool quit = false;
       bool redraw = false;
       {
@@ -1761,17 +1789,20 @@ gboolean veylo_wayland_video_attach(VeyloWaylandVideo* self,
         shared->frame = false;
         w = shared->width;
         h = shared->height;
+        scale = shared->scale;
         quit = shared->quit;
         redraw = shared->redraw;
         shared->redraw = false;
       }
       if (quit) break;
 
-      bool resized = (w != cur_w || h != cur_h);
+      // A new scale at the same buffer size redraws too: the swap commits it.
+      bool resized = (w != cur_w || h != cur_h || scale != cur_scale);
       if (resized) {
         cur_w = w;
         cur_h = h;
-        wl_egl_window_resize(egl_win, w, h, 0, 0);
+        cur_scale = scale;
+        apply_surface_geometry(compositor, surface, egl_win, w, h, scale);
       }
 
       uint64_t flags = mpv_render_context_update(render);
@@ -1979,6 +2010,7 @@ gboolean veylo_wayland_video_attach_rust(VeyloWaylandVideo* self,
   auto shared = std::make_shared<RenderShared>();
   shared->width = phys_w;
   shared->height = phys_h;
+  shared->scale = scale;
   shared->frame = true;
   shared->quit = false;
   shared->fit_mode.store(self->fit_mode);
@@ -2007,8 +2039,9 @@ gboolean veylo_wayland_video_attach_rust(VeyloWaylandVideo* self,
 #endif
   self->presentation_feedback = presentation != nullptr;
 
-  self->render_thread = std::thread([wl_dpy, egl_win, surface, presentation, hooks, shared,
-                                     prefer_ten_bit,
+  wl_compositor* compositor = globals.compositor;
+  self->render_thread = std::thread([wl_dpy, egl_win, surface, compositor, presentation, hooks,
+                                     shared, prefer_ten_bit,
                                      init_promise = std::move(init_promise)]() mutable {
     pthread_setname_np(pthread_self(), "veylo-rust-vid");
 
@@ -2053,14 +2086,19 @@ gboolean veylo_wayland_video_attach_rust(VeyloWaylandVideo* self,
     // new picture wakes the thread (paused, or the last frames of a session).
     constexpr auto kFeedbackPoll = std::chrono::milliseconds(50);
 #else
-    (void)surface;
     (void)presentation;
 #endif
     uint64_t commit_seq = 1;
     int cur_w = 0;
     int cur_h = 0;
+    int cur_scale = 0;
+    // The size of the buffer on screen (the last swap's), and whether a buffer scale / opaque
+    // region set by apply_surface_geometry still waits for a commit.
+    int shown_w = 0;
+    int shown_h = 0;
+    bool geometry_pending = false;
     while (true) {
-      int w = 1, h = 1;
+      int w = 1, h = 1, scale = 1;
       bool quit = false;
       bool woken = false;
       {
@@ -2076,6 +2114,7 @@ gboolean veylo_wayland_video_attach_rust(VeyloWaylandVideo* self,
         shared->frame = false;
         w = shared->width;
         h = shared->height;
+        scale = shared->scale;
         quit = shared->quit;
         if (woken) shared->redraw = false;
       }
@@ -2085,10 +2124,12 @@ gboolean veylo_wayland_video_attach_rust(VeyloWaylandVideo* self,
 #endif
       if (!woken) continue;
 
-      if (w != cur_w || h != cur_h) {
+      if (w != cur_w || h != cur_h || scale != cur_scale) {
         cur_w = w;
         cur_h = h;
-        wl_egl_window_resize(egl_win, w, h, 0, 0);
+        cur_scale = scale;
+        apply_surface_geometry(compositor, surface, egl_win, w, h, scale);
+        geometry_pending = true;
       }
 
       // 1: a new picture, 0: cleared (black), -2: nothing new, keep what is
@@ -2097,6 +2138,14 @@ gboolean veylo_wayland_video_attach_rust(VeyloWaylandVideo* self,
       const int32_t rc = hooks.render_gl(w, h, shared->fit_mode.load());
       const int64_t render_end = monotonic_ns();
       if (rc < 0) {
+        if (rc == -2 && geometry_pending && shown_w == w && shown_h == h) {
+          // Only the scale changed (the buffer size did not) and nothing new was drawn: commit
+          // the new scale and opaque region with the buffer already on screen, whose size the
+          // new scale divides. Only this thread commits the surface.
+          wl_surface_commit(surface);
+          wl_display_flush(wl_dpy);
+          geometry_pending = false;
+        }
         if (rc != -2) report_present(hooks, rc, 0, render_start, render_end, render_end);
         continue;
       }
@@ -2129,6 +2178,9 @@ gboolean veylo_wayland_video_attach_rust(VeyloWaylandVideo* self,
           if (rc > 0) ++shared->frames_presented;
           shared->presented_peak.store(shared->target_peak);
           shared->presented_transfer.store(shared->target_transfer);
+          shown_w = w;
+          shown_h = h;
+          geometry_pending = false;
         }
       }
       const int64_t swap_end = monotonic_ns();

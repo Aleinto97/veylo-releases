@@ -29,6 +29,7 @@ import 'package:veylo_flutter/main.dart';
 import 'package:veylo_flutter/platform/app_channel.dart';
 import 'package:veylo_flutter/player/mpv_profile.dart';
 import 'package:veylo_flutter/player/native_video.dart';
+import 'package:veylo_flutter/player/rust_player.dart';
 import 'package:veylo_flutter/screens/home_screen.dart';
 import 'package:veylo_flutter/screens/player_screen.dart';
 import 'package:veylo_flutter/screens/picks_screen.dart';
@@ -1008,12 +1009,27 @@ Future<Map<String, Object?>> _rustRapidSwitch(
     PlaySession(title: 'Switch B', subtitle: 'Runtime test', url: '$_clipBase/$fileB'),
   );
   try {
+    // The engine is read afresh on every tick: a controller seen once may be a replaced
+    // screen's that is already closing, while the one that matters is the successor's.
+    RustPlayerController? playing;
+    bool secondRustPlaying() {
+      final r = PlayerScreen.debugRust.value;
+      final ready =
+          r != null &&
+          !identical(r, firstRust) &&
+          r.active &&
+          r.state.value.width > 0 &&
+          r.state.value.decodedFrames > 0;
+      if (ready) playing = r;
+      return ready;
+    }
+
     await _until(
       t,
       () {
         final r = PlayerScreen.debugRust.value;
         final m = PlayerScreen.debugActivePlayer.value;
-        return (r != null && !identical(r, firstRust)) ||
+        return (r != null && !identical(r, firstRust) && r.active) ||
             (m != null && !identical(m, firstMpv));
       },
       const Duration(seconds: 20),
@@ -1021,16 +1037,30 @@ Future<Map<String, Object?>> _rustRapidSwitch(
     );
     final rust = PlayerScreen.debugRust.value;
     if (rust != null && !identical(rust, firstRust)) {
-      await _until(
-        t,
-        () => rust.state.value.width > 0 && rust.state.value.decodedFrames > 0,
-        const Duration(seconds: 30),
-        'second clip first frame',
-      );
-      final before = rust.state.value.decodedFrames;
+      try {
+        await _until(
+          t,
+          secondRustPlaying,
+          const Duration(seconds: 30),
+          'second clip first frame',
+        );
+      } on TimeoutException {
+        final r = PlayerScreen.debugRust.value;
+        throw StateError(
+          'second clip first frame timed out: '
+          'rust=${r == null ? 'null' : 'set'} '
+          'active=${r?.active} '
+          'sameAsFirst=${identical(r, firstRust)} '
+          'width=${r?.state.value.width} '
+          'decoded=${r?.state.value.decodedFrames} '
+          'engineLog=${PlayerScreen.debugEngineLog}',
+        );
+      }
+      final live = playing!;
+      final before = live.state.value.decodedFrames;
       await _settle(t, const Duration(seconds: 2));
-      await rust.refresh();
-      final s = rust.state.value;
+      await live.refresh();
+      final s = live.state.value;
       final delta = s.decodedFrames - before;
       final playedToEnd = s.ended && s.decodedFrames >= 24;
       if (!playedToEnd && delta <= 0) {

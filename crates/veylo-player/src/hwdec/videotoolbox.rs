@@ -236,6 +236,26 @@ impl NalCodec {
     }
 }
 
+/// Which access units a seek pre-roll may leave out, primed with the
+/// track's parameter sets (in-band ones are seen by [`PreRollGate::scan`]).
+///
+/// [`PreRollGate::scan`]: bitstream::PreRollGate::scan
+pub(crate) fn pre_roll_gate(codec: NalCodec, params: &ParamSets) -> bitstream::PreRollGate {
+    let mut gate = bitstream::PreRollGate::new(match codec {
+        NalCodec::H264 => bitstream::NalCodec::H264,
+        NalCodec::Hevc => bitstream::NalCodec::Hevc,
+    });
+    gate.observe_config(
+        params
+            .vps
+            .iter()
+            .chain(&params.sps)
+            .chain(&params.pps)
+            .map(Vec::as_slice),
+    );
+    gate
+}
+
 /// A valid AVCC NAL length size (1, 2 or 4), or 0 for Annex B.
 pub(crate) fn valid_nal_length_size(n: u8) -> u8 {
     if matches!(n, 1 | 2 | 4) {
@@ -1654,6 +1674,8 @@ mod imp {
         open_gop: bool,
         /// HEVC: every slice is a RASL picture.
         rasl: bool,
+        /// Nothing later depends on it ([`bitstream::PreRollGate`]).
+        disposable: bool,
     }
 
     /// VideoToolbox decoding into system-memory NV12 / P010 frames.
@@ -1683,6 +1705,10 @@ mod imp {
         /// The session was recreated and has not produced a frame since.
         recovering: bool,
         consecutive_errors: u32,
+        /// H.264 / HEVC: which access units a seek pre-roll may leave out.
+        pre_roll: Option<bitstream::PreRollGate>,
+        /// Access units not submitted before the current seek floor.
+        skipped_decodes: u32,
     }
 
     impl VideoToolboxDecoder {
@@ -1733,8 +1759,11 @@ mod imp {
                 next_seq: 1,
                 recovering: false,
                 consecutive_errors: 0,
+                pre_roll: None,
+                skipped_decodes: 0,
             };
             dec.spec = dec.initial_spec()?;
+            dec.pre_roll = nal_codec.map(|codec| pre_roll_gate(codec, &dec.params));
             if let Some(spec) = &dec.spec {
                 // Fail now (so the engine picks a software decoder) when
                 // VideoToolbox cannot take this stream.
@@ -1872,6 +1901,13 @@ mod imp {
                     }
                 }
             }
+            let mut scan = bitstream::AuScan::default();
+            if let Some(gate) = self.pre_roll.as_mut() {
+                for nal in &nals {
+                    gate.scan(&mut scan, nal);
+                }
+            }
+            let disposable = self.pre_roll.as_ref().is_some_and(|g| g.disposable(&scan));
             let mut irap = None;
             let mut slices = 0;
             let mut rasl_slices = 0;
@@ -1903,6 +1939,7 @@ mod imp {
                 keyframe: irap.is_some() || packet.is_keyframe,
                 open_gop: irap.is_some_and(|t| codec == NalCodec::Hevc && !hevc::is_idr(t)),
                 rasl: slices > 0 && rasl_slices == slices,
+                disposable,
             })
         }
 
@@ -1924,6 +1961,9 @@ mod imp {
                 keyframe,
                 open_gop: false,
                 rasl: false,
+                // VP9 is never skipped: its "non-reference" frames still
+                // update the probability contexts.
+                disposable: false,
             }
         }
 
@@ -1960,7 +2000,13 @@ mod imp {
                     }
                 }
             }
-            Prepared { sample, keyframe, open_gop: false, rasl: false }
+            Prepared {
+                sample,
+                keyframe,
+                open_gop: false,
+                rasl: false,
+                disposable: false,
+            }
         }
 
         // -- Sessions -------------------------------------------------------
@@ -2233,6 +2279,15 @@ mod imp {
                 // Their references precede the CRA the decode started at.
                 return self.collect(false);
             }
+            if !prepared.keyframe
+                && prepared.disposable
+                && bitstream::seek_skips_decode(self.seek_floor, packet.pts_secs)
+            {
+                // Seek pre-roll: hidden anyway, and no later picture
+                // references it.
+                self.skipped_decodes += 1;
+                return self.collect(false);
+            }
             self.ensure_session()?;
             let hide = below_seek_floor(self.seek_floor, packet.pts_secs);
             let mut status = self.submit(&prepared.sample, packet, hide)?;
@@ -2287,6 +2342,14 @@ mod imp {
         fn set_seek_floor(&mut self, floor_secs: Option<f64>) {
             self.seek_floor = floor_secs.filter(|f| f.is_finite());
             lock(&self.shared).seek_floor = self.seek_floor;
+            if self.skipped_decodes > 0 {
+                log::debug!(
+                    "{}: {} access units before the seek floor not decoded",
+                    self.name,
+                    self.skipped_decodes
+                );
+            }
+            self.skipped_decodes = 0;
         }
     }
 
@@ -2307,6 +2370,34 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pre_roll_gate_is_primed_with_the_track_parameter_sets() {
+        // HEVC SPS header with sps_max_sub_layers_minus1 = 0.
+        let params = ParamSets {
+            vps: Vec::new(),
+            sps: vec![vec![0x42, 0x01, 0x01, 0x60]],
+            pps: Vec::new(),
+        };
+        let gate = pre_roll_gate(NalCodec::Hevc, &params);
+        let scan = |nals: &[&[u8]]| {
+            let mut gate = gate.clone();
+            let mut au = bitstream::AuScan::default();
+            for nal in nals {
+                gate.scan(&mut au, nal);
+            }
+            gate.disposable(&au)
+        };
+        // TRAIL_N, TemporalId 0: nothing refers to it.
+        assert!(scan(&[&[0x00, 0x01, 0xaa]]));
+        // TRAIL_R is a reference picture.
+        assert!(!scan(&[&[0x02, 0x01, 0xaa]]));
+        // Without an SPS the sub-layer count is unknown: keep everything.
+        let unprimed = pre_roll_gate(NalCodec::Hevc, &ParamSets::default());
+        let mut au = bitstream::AuScan::default();
+        unprimed.clone().scan(&mut au, &[0x00, 0x01, 0xaa]);
+        assert!(!unprimed.disposable(&au));
+    }
 
     fn track(codec: crate::VideoCodec) -> VideoTrackInfo {
         VideoTrackInfo {

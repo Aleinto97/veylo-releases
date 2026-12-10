@@ -96,6 +96,15 @@ impl<'a> Bits<'a> {
 
     /// Up to 32 bits, unsigned.
     fn get(&mut self, n: u32) -> u32 {
+        let v = self.peek(n);
+        self.pos += n as usize;
+        v
+    }
+
+    /// The next `n` (<= 32) bits without consuming them; zero bits past the
+    /// end.
+    #[inline(always)]
+    fn peek(&self, n: u32) -> u32 {
         if n == 0 {
             return 0;
         }
@@ -112,9 +121,7 @@ impl<'a> Bits<'a> {
                 u64::from_be_bytes(buf)
             }
         };
-        let v = ((acc << (self.pos & 7)) >> (64 - n)) as u32;
-        self.pos += n as usize;
-        v
+        ((acc << (self.pos & 7)) >> (64 - n)) as u32
     }
 
     fn bit(&mut self) -> bool {
@@ -150,9 +157,15 @@ struct Vlc {
     /// otherwise the index of the next inner node (the root is node 0).
     nodes: Vec<[u32; 2]>,
     symbols: Vec<i32>,
+    /// Peek table indexed by the next `PEEK_BITS` bits: `len << 16 |
+    /// symbol` (a 16-bit two's complement value) for codes of at most
+    /// `PEEK_BITS` bits, `0` for longer or invalid ones (the tree decides).
+    peek: Vec<u32>,
 }
 
 const LEAF: u32 = 1 << 31;
+/// Width of the Huffman peek table.
+const PEEK_BITS: u32 = 10;
 
 impl Vlc {
     /// Build from `(symbol, code length)` pairs listed in code order: codes
@@ -161,6 +174,7 @@ impl Vlc {
         let mut vlc = Vlc {
             nodes: vec![[0, 0]],
             symbols: Vec::with_capacity(src.len()),
+            peek: vec![0; 1 << PEEK_BITS],
         };
         let mut code: u64 = 0;
         for &(sym, len) in src {
@@ -170,6 +184,14 @@ impl Vlc {
             }
             let value = (code >> (32 - len)) as u32;
             code += 1u64 << (32 - len);
+            if len <= PEEK_BITS {
+                let symbol = i32::from(sym) + offset;
+                if let Ok(symbol) = i16::try_from(symbol) {
+                    let first = (value << (PEEK_BITS - len)) as usize;
+                    let entry = len << 16 | u32::from(symbol as u16);
+                    vlc.peek[first..first + (1 << (PEEK_BITS - len))].fill(entry);
+                }
+            }
             let mut node = 0usize;
             for depth in (0..len).rev() {
                 let b = ((value >> depth) & 1) as usize;
@@ -192,7 +214,19 @@ impl Vlc {
         vlc
     }
 
+    #[inline]
     fn decode(&self, bits: &mut Bits) -> DecodeResult<i32> {
+        let entry = self.peek[bits.peek(PEEK_BITS) as usize];
+        if entry != 0 {
+            bits.pos += (entry >> 16) as usize;
+            return Ok(i32::from(entry as u16 as i16));
+        }
+        self.decode_tree(bits)
+    }
+
+    /// Bit-by-bit walk: codes longer than the peek table, and the error
+    /// cases.
+    fn decode_tree(&self, bits: &mut Bits) -> DecodeResult<i32> {
         let mut node = 0usize;
         for _ in 0..32 {
             let next = self.nodes[node][usize::from(bits.bit())];
@@ -519,23 +553,29 @@ impl Synth {
         let off = self.offset;
         imdct_half_32(input, &mut self.hist1[off..off + 32]);
         let buf = &self.hist1;
-        for i in 0..16 {
-            let mut a = self.hist2[i];
-            let mut b = self.hist2[i + 16];
-            let mut c = 0.0f32;
-            let mut d = 0.0f32;
-            for j in (0..512).step_by(64) {
-                let base = (off + j) & 511;
-                a += window[i + j] * -buf[base + 15 - i];
-                b += window[i + j + 16] * buf[base + i];
-                c += window[i + j + 32] * buf[base + 16 + i];
-                d += window[i + j + 48] * buf[base + 31 - i];
+        let mut a: [f32; 16] = self.hist2[..16].try_into().expect("16 samples");
+        let mut b: [f32; 16] = self.hist2[16..].try_into().expect("16 samples");
+        let mut c = [0.0f32; 16];
+        let mut d = [0.0f32; 16];
+        // Eight 64-tap rows, newest first; the outputs accumulate in row
+        // order, so the sums are the same as an output-by-output loop.
+        for j in (0..512).step_by(64) {
+            let base = (off + j) & 511;
+            let blk: &[f32; 32] = buf[base..base + 32].try_into().expect("32 samples");
+            let w: &[f32; 64] = window[j..j + 64].try_into().expect("64 taps");
+            for i in 0..16 {
+                a[i] += w[i] * -blk[15 - i];
+                b[i] += w[16 + i] * blk[i];
+                c[i] += w[32 + i] * blk[16 + i];
+                d[i] += w[48 + i] * blk[31 - i];
             }
-            out[i] = a * scale;
-            out[i + 16] = b * scale;
-            self.hist2[i] = c;
-            self.hist2[i + 16] = d;
         }
+        for i in 0..16 {
+            out[i] = a[i] * scale;
+            out[i + 16] = b[i] * scale;
+        }
+        self.hist2[..16].copy_from_slice(&c);
+        self.hist2[16..].copy_from_slice(&d);
         self.offset = (off + 512 - 32) & 511;
     }
 }
@@ -543,22 +583,32 @@ impl Synth {
 /// Half-length inverse MDCT: 32 coefficients -> the middle 32 of 64 output
 /// samples, unscaled. Precomputed as a dense matrix (it is linear).
 fn imdct_half_32(input: &[f32; 32], out: &mut [f32]) {
+    // `m[k]` is the response to unit coefficient `k`: output sample `n` is
+    // the sum over `k` of `m[k][n] * input[k]`, accumulated in order of `k`
+    // exactly as a row-by-row dot product would, but the 32 outputs are
+    // independent accumulators, so the loop vectorises.
     static MATRIX: OnceLock<Vec<[f32; 32]>> = OnceLock::new();
     let m = MATRIX.get_or_init(|| {
-        let mut m = vec![[0.0f32; 32]; 32];
-        for k in 0..32 {
-            let mut unit = [0.0f64; 32];
-            unit[k] = 1.0;
-            let col = imdct_half_32_f64(&unit);
-            for (n, v) in col.iter().enumerate() {
-                m[n][k] = *v as f32;
-            }
-        }
-        m
+        (0..32)
+            .map(|k| {
+                let mut unit = [0.0f64; 32];
+                unit[k] = 1.0;
+                let col = imdct_half_32_f64(&unit);
+                let mut resp = [0.0f32; 32];
+                for (r, v) in resp.iter_mut().zip(col.iter()) {
+                    *r = *v as f32;
+                }
+                resp
+            })
+            .collect()
     });
-    for (o, row) in out.iter_mut().zip(m.iter()) {
-        *o = row.iter().zip(input).map(|(a, b)| a * b).sum();
+    let mut acc = [0.0f32; 32];
+    for (resp, &x) in m.iter().zip(input) {
+        for (a, &r) in acc.iter_mut().zip(resp) {
+            *a += r * x;
+        }
     }
+    out[..32].copy_from_slice(&acc);
 }
 
 /// Reference half IMDCT (pre-twiddle, 16-point inverse FFT, post-twiddle).
@@ -628,6 +678,8 @@ pub struct DtsDecoder {
     planes: Vec<Vec<f32>>,
     /// Scratch: source subband samples of joint-intensity coding.
     joint_src: Vec<i32>,
+    /// Scratch: one channel's subband samples as `[block][band]`.
+    blocks: Vec<f32>,
     frames_decoded: u64,
     errors: u64,
 }
@@ -658,6 +710,7 @@ impl DtsDecoder {
             norm: Vec::new(),
             planes: vec![Vec::new(); SPEAKERS],
             joint_src: Vec::new(),
+            blocks: Vec::new(),
             frames_decoded: 0,
             errors: 0,
         }
@@ -691,10 +744,16 @@ impl DtsDecoder {
         };
         let mut pts = pts_secs;
         while pos < data.len() && packing_at(&data[pos..]) == Some(packing) {
-            let mut norm = std::mem::take(&mut self.norm);
-            normalize(&data[pos..], packing, &mut norm);
-            let result = self.decode_frame(&norm, pts);
-            self.norm = norm;
+            let result = if packing == Packing::Be16 {
+                // Already plain 16-bit big-endian: no copy of the packet.
+                self.decode_frame(&data[pos..], pts)
+            } else {
+                let mut norm = std::mem::take(&mut self.norm);
+                normalize(&data[pos..], packing, &mut norm);
+                let result = self.decode_frame(&norm, pts);
+                self.norm = norm;
+                result
+            };
             match result {
                 Ok((frame, frame_size)) => {
                     self.frames_decoded += 1;
@@ -874,10 +933,11 @@ impl DtsDecoder {
                 let coeff = &ADPCM_VB[s.prediction_vq[ch][band]];
                 let buf = &mut self.subband[ch * SUBBANDS + band];
                 for p in ADPCM_COEFFS + *sub_pos..ADPCM_COEFFS + *sub_pos + nsamples {
-                    let mut pred = 0i64;
-                    for (i, &c) in coeff.iter().enumerate() {
-                        pred += i64::from(buf[p - 1 - i]) * i64::from(c);
-                    }
+                    let past = &buf[p - ADPCM_COEFFS..p];
+                    let pred = i64::from(past[3]) * i64::from(coeff[0])
+                        + i64::from(past[2]) * i64::from(coeff[1])
+                        + i64::from(past[1]) * i64::from(coeff[2])
+                        + i64::from(past[0]) * i64::from(coeff[3]);
                     let x = clip23(norm(pred, 13));
                     buf[p] = clip23(buf[p].wrapping_add(x));
                 }
@@ -928,14 +988,26 @@ impl DtsDecoder {
             let mut pcm = std::mem::take(&mut planes[spkr]);
             pcm.clear();
             pcm.resize(nsamples, 0.0);
-            let mut input = [0.0f32; 32];
-            for (j, out) in pcm.chunks_exact_mut(PCMBLOCK_SAMPLES).enumerate() {
-                for (i, x) in input.iter_mut().enumerate() {
-                    let v = self.subband[ch * SUBBANDS + i][ADPCM_COEFFS + j] as f32;
-                    // Subbands 0, 3, 4, 7, 8, ... are spectrally inverted.
-                    *x = if (i as i32 - 1) & 2 != 0 { -v } else { v };
+            // Transpose the band-major subband samples into one contiguous
+            // `[block][band]` array (spectral inversion folded in), so each
+            // block's 32 inputs are adjacent.
+            let blocks = &mut self.blocks;
+            blocks.clear();
+            blocks.resize(h.npcmblocks * SUBBANDS, 0.0);
+            for i in 0..SUBBANDS {
+                let band = &self.subband[ch * SUBBANDS + i][ADPCM_COEFFS..ADPCM_COEFFS + h.npcmblocks];
+                // Subbands 0, 3, 4, 7, 8, ... are spectrally inverted.
+                let sign = if (i as i32 - 1) & 2 != 0 { -1.0f32 } else { 1.0 };
+                for (j, &v) in band.iter().enumerate() {
+                    blocks[j * SUBBANDS + i] = sign * v as f32;
                 }
-                self.synth[ch].run(&input, window, out, scale);
+            }
+            for (input, out) in blocks
+                .chunks_exact(SUBBANDS)
+                .zip(pcm.chunks_exact_mut(PCMBLOCK_SAMPLES))
+            {
+                let input: &[f32; 32] = input.try_into().expect("32 subbands");
+                self.synth[ch].run(input, window, out, scale);
             }
             planes[spkr] = pcm;
         }
@@ -1028,10 +1100,14 @@ fn pcm_to_frame(h: &FrameHeader, planes: &mut [Vec<f32>], pts: f64) -> AudioFram
     } else {
         &[SPK_C]
     };
-    let mut samples = Vec::with_capacity(nsamples * order.len());
-    for n in 0..nsamples {
-        for &spk in order {
-            samples.push(planes[spk].get(n).copied().unwrap_or(0.0));
+    let nch = order.len();
+    // Absent speakers stay silent; present ones fill their column.
+    let mut samples = vec![0.0f32; nsamples * nch];
+    for (c, &spk) in order.iter().enumerate() {
+        let plane = &planes[spk];
+        let n = plane.len().min(nsamples);
+        for (frame, &v) in samples.chunks_exact_mut(nch).zip(&plane[..n]) {
+            frame[c] = v;
         }
     }
     AudioFrame {

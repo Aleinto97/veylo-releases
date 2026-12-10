@@ -37,7 +37,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::bitstream::{self, BitReader};
@@ -67,6 +67,13 @@ const PROBE_SOFT_LIMIT: u64 = 1 << 20;
 const FPS_SAMPLES: usize = 24;
 /// Bytes read at the end of the source to find the last timestamp.
 const TAIL_SCAN: u64 = 2 << 20;
+/// The first, cheaper look at the end of the source for the duration; the
+/// full [`TAIL_SCAN`] only if it shows fewer than [`TAIL_MIN_PES`] picture
+/// starts (very high bitrates).
+const TAIL_SCAN_FAST: u64 = 512 << 10;
+/// Picture starts the fast tail scan needs to cover the reordering depth
+/// (the latest presentation time is among the last few pictures).
+const TAIL_MIN_PES: usize = 8;
 /// Largest accepted PES packet (guards against corrupt streams).
 const MAX_PES_SIZE: usize = 32 << 20;
 /// Bytes of an incomplete audio frame carried to the next PES.
@@ -77,6 +84,19 @@ const SEEK_WINDOW: u64 = 1 << 20;
 const SEEK_PROBE: u64 = 4 << 20;
 /// Bytes kept per PES while looking for keyframe NAL units.
 const KEY_SCAN_BYTES: usize = 512 * 1024;
+/// A seek's keyframe scan first looks at this much of a picture: the first
+/// picture slice (or recovery-point SEI) nearly always lies in it, and then
+/// the rest of the picture is not copied at all.
+const KEY_SCAN_QUICK: usize = 32 * 1024;
+/// Most `(offset, time)` points a seek remembers for the next one.
+const SEEK_POINTS_MAX: usize = 256;
+/// Most interpolated probes of one seek before plain bisection takes over.
+const SEEK_INTERPOLATIONS: u32 = 4;
+/// Ranges up to this wide are bisected: plain halving already needs only
+/// a few probes there, and interpolation just widens the scan that follows.
+const SEEK_INTERPOLATE_MIN: u64 = 8 * SEEK_WINDOW;
+/// Transport packets copied out of the read buffer in one go.
+const BATCH_PACKETS: usize = 32;
 /// PCR steps outside `-PCR_MAX_BACK..=PCR_MAX_FORWARD` (90 kHz ticks) are a
 /// new time base even without a `discontinuity_indicator` (the PCR must be
 /// sent at least every 100 ms).
@@ -740,6 +760,14 @@ fn next_start_code(data: &[u8], mut from: usize) -> Option<usize> {
 /// of a picture are alike, and its SEI comes first), so the rest of the
 /// frame, megabytes of a 4K one, is never scanned.
 pub(crate) fn is_keyframe(codec: &VideoCodec, data: &[u8]) -> bool {
+    keyframe_verdict(codec, data, true).unwrap_or(false)
+}
+
+/// [`is_keyframe`] on a prefix: `Some(verdict)` once a NAL unit decides it,
+/// `None` when `data` ends first. With `complete == false`, `data` is the
+/// start of a longer access unit, so a last NAL unit that may be cut short
+/// (an SEI whose payload type is not yet readable) leaves it undecided.
+pub(crate) fn keyframe_verdict(codec: &VideoCodec, data: &[u8], complete: bool) -> Option<bool> {
     let mut at = next_start_code(data, 0);
     while let Some(start) = at {
         let following = next_start_code(data, start);
@@ -752,18 +780,19 @@ pub(crate) fn is_keyframe(codec: &VideoCodec, data: &[u8]) -> bool {
             let t = nal_type(codec, nal);
             match codec {
                 // VCL NAL units are types 0..=31: the first one decides.
-                VideoCodec::Hevc if t < 32 => return (16..=21).contains(&t),
+                VideoCodec::Hevc if t < 32 => return Some((16..=21).contains(&t)),
                 VideoCodec::Hevc => {}
-                _ if t == 5 => return true,
-                _ if t == 6 && sei_first_payload_type(&nal[1..]) == Some(6) => return true,
+                _ if t == 5 => return Some(true),
+                _ if t == 6 && following.is_none() && !complete => return None,
+                _ if t == 6 && sei_first_payload_type(&nal[1..]) == Some(6) => return Some(true),
                 // A non-IDR slice (or slice data partition).
-                _ if (1..=4).contains(&t) => return false,
+                _ if (1..=4).contains(&t) => return Some(false),
                 _ => {}
             }
         }
         at = following;
     }
-    false
+    complete.then_some(false)
 }
 
 fn sei_first_payload_type(b: &[u8]) -> Option<u32> {
@@ -864,6 +893,35 @@ impl PacketReader {
     fn packet<'a>(&self, buf: &'a [u8; 192]) -> &'a [u8] {
         &buf[self.prefix..self.prefix + TS_PACKET_SIZE]
     }
+
+    /// Copies the whole, in-sync packets that sit in the read buffer (at
+    /// most [`BATCH_PACKETS`]) into `out` with one copy; returns how many.
+    /// Zero at a refill boundary, at lost sync or at the end: the caller
+    /// then takes the one-packet path, which handles those.
+    fn batch(&mut self, out: &mut [u8]) -> Result<usize> {
+        let size = self.size;
+        let avail = self.r.fill_buf()?;
+        let whole = (avail.len() / size).min(BATCH_PACKETS);
+        let mut good = 0;
+        while good < whole && avail[good * size + self.prefix] == TS_SYNC_BYTE {
+            good += 1;
+        }
+        out[..good * size].copy_from_slice(&avail[..good * size]);
+        self.r.consume(good * size);
+        self.pos += (good * size) as u64;
+        Ok(good)
+    }
+
+    /// Gives the last `packets` packets of a [`PacketReader::batch`] back
+    /// (they were not processed after all).
+    fn unread(&mut self, packets: usize) -> Result<()> {
+        if packets > 0 {
+            let bytes = packets * self.size;
+            self.r.seek_relative(-(bytes as i64))?;
+            self.pos -= bytes as u64;
+        }
+        Ok(())
+    }
 }
 
 /// A PES packet being reassembled.
@@ -927,46 +985,117 @@ impl PesPacket {
     }
 }
 
-/// PES packets being reassembled, per PID.
-#[derive(Default)]
+/// One PID's reassembly state.
+struct AsmSlot {
+    pid: u16,
+    pending: Option<PesPending>,
+    /// Size of the last PES payload of the PID: the next one is likely about
+    /// as large, so its buffer is allocated once, not grown by doubling (and
+    /// copying) through a 4K frame.
+    size: usize,
+}
+
+/// PES packets being reassembled, per PID. PIDs are 13 bits wide, so they
+/// index a direct table (no hashing per transport packet).
 struct PesAssembler {
-    bufs: HashMap<u16, PesPending>,
-    /// Size of the last PES payload of each PID: the next one is likely
-    /// about as large, so its buffer is allocated once, not grown by
-    /// doubling (and copying) through a 4K frame.
-    sizes: HashMap<u16, usize>,
+    /// PID -> slot index + 1 (0: no slot yet).
+    slot_of: Box<[u8; 8192]>,
+    slots: Vec<AsmSlot>,
+}
+
+impl Default for PesAssembler {
+    fn default() -> Self {
+        let table: Box<[u8; 8192]> = vec![0u8; 8192]
+            .into_boxed_slice()
+            .try_into()
+            .expect("8192-byte table");
+        Self {
+            slot_of: table,
+            slots: Vec::new(),
+        }
+    }
 }
 
 impl PesAssembler {
+    fn slot(&self, pid: u16) -> Option<usize> {
+        match self.slot_of[usize::from(pid & 0x1FFF)] {
+            0 => None,
+            n => Some(usize::from(n) - 1),
+        }
+    }
+
+    /// The slot of `pid`, created on first use (`None` past 255 PIDs, which
+    /// no real stream feeds).
+    fn slot_or_new(&mut self, pid: u16) -> Option<usize> {
+        if let Some(i) = self.slot(pid) {
+            return Some(i);
+        }
+        if self.slots.len() >= usize::from(u8::MAX) {
+            return None;
+        }
+        self.slots.push(AsmSlot {
+            pid,
+            pending: None,
+            size: 0,
+        });
+        self.slot_of[usize::from(pid & 0x1FFF)] = self.slots.len() as u8;
+        Some(self.slots.len() - 1)
+    }
+
+    /// Whether a PES of `pid` is being reassembled.
+    #[cfg(test)]
+    fn pending(&self, pid: u16) -> Option<&PesPending> {
+        self.slots[self.slot(pid)?].pending.as_ref()
+    }
+
+    /// Drops the PES being reassembled for `pid`.
+    fn remove(&mut self, pid: u16) {
+        if let Some(i) = self.slot(pid) {
+            self.slots[i].pending = None;
+        }
+    }
+
     /// Feeds one payload; completed PES packets are appended to `out`.
     fn feed(&mut self, pid: u16, pusi: bool, payload: &[u8], out: &mut Vec<(u16, PesPacket)>) {
-        if pusi {
-            if let Some(prev) = self.bufs.remove(&pid) {
-                self.finish(pid, prev, out);
+        let i = if pusi {
+            let Some(i) = self.slot_or_new(pid) else {
+                return;
+            };
+            if let Some(prev) = self.slots[i].pending.take() {
+                self.finish(i, prev, out);
             }
-            let hint = self.sizes.get(&pid).map_or(0, |&n| n + n / 8);
-            self.bufs.insert(pid, PesPending::start(payload, hint));
-        } else if let Some(b) = self.bufs.get_mut(&pid) {
+            let hint = self.slots[i].size;
+            self.slots[i].pending = Some(PesPending::start(payload, hint + hint / 8));
+            i
+        } else {
+            // Continuation of a PES whose start we did not see (after a
+            // seek) is ignored.
+            let Some(i) = self.slot(pid) else { return };
+            let Some(b) = self.slots[i].pending.as_mut() else {
+                return;
+            };
             b.data.extend_from_slice(payload);
             if b.raw_len() > MAX_PES_SIZE {
                 log::warn!("ts: dropping oversized PES on PID {pid:#x}");
-                self.bufs.remove(&pid);
+                self.slots[i].pending = None;
                 return;
             }
-        } else {
-            // Continuation of a PES whose start we did not see (after a seek).
-            return;
-        }
+            i
+        };
         // Bounded PES packets complete without waiting for the next start.
-        if self.bufs.get(&pid).is_some_and(PesPending::complete) {
-            if let Some(b) = self.bufs.remove(&pid) {
-                self.finish(pid, b, out);
+        if self.slots[i]
+            .pending
+            .as_ref()
+            .is_some_and(PesPending::complete)
+        {
+            if let Some(b) = self.slots[i].pending.take() {
+                self.finish(i, b, out);
             }
         }
     }
 
     /// Hands a PES over: cut to its stated length, without slack capacity.
-    fn finish(&mut self, pid: u16, pending: PesPending, out: &mut Vec<(u16, PesPacket)>) {
+    fn finish(&mut self, slot: usize, pending: PesPending, out: &mut Vec<(u16, PesPacket)>) {
         let PesPending { header, mut data } = pending;
         if let Some(h) = header {
             if h.packet_length != 0 {
@@ -977,28 +1106,32 @@ impl PesAssembler {
                 };
                 data.truncate(keep);
             }
-            self.sizes.insert(pid, data.len().min(MAX_PES_SIZE));
+            self.slots[slot].size = data.len().min(MAX_PES_SIZE);
         }
         // A buffer sized from a larger predecessor (or grown past the
         // frame) would sit in the packet queue with its slack.
         if data.capacity() > data.len() + data.len() / 4 + 4096 {
             data.shrink_to_fit();
         }
-        out.push((pid, PesPacket { header, data }));
+        out.push((self.slots[slot].pid, PesPacket { header, data }));
     }
 
     fn flush(&mut self, out: &mut Vec<(u16, PesPacket)>) {
-        let mut pids: Vec<u16> = self.bufs.keys().copied().collect();
-        pids.sort_unstable();
-        for pid in pids {
-            if let Some(b) = self.bufs.remove(&pid) {
-                self.finish(pid, b, out);
+        let mut order: Vec<usize> = (0..self.slots.len())
+            .filter(|&i| self.slots[i].pending.is_some())
+            .collect();
+        order.sort_unstable_by_key(|&i| self.slots[i].pid);
+        for i in order {
+            if let Some(b) = self.slots[i].pending.take() {
+                self.finish(i, b, out);
             }
         }
     }
 
     fn clear(&mut self) {
-        self.bufs.clear();
+        for slot in &mut self.slots {
+            slot.pending = None;
+        }
     }
 }
 
@@ -1069,6 +1202,12 @@ pub struct TsDemuxer {
     frame_secs: f64,
     last_video_dts: Option<f64>,
     eof: bool,
+    /// Sparse `(byte offset, first PES start time)` points learnt by seeks,
+    /// sorted by offset: later seeks start their search from the nearest
+    /// ones (times are on the first time base).
+    seek_points: Vec<(u64, f64)>,
+    /// Scratch for [`PacketReader::batch`].
+    batch: Vec<u8>,
 }
 
 /// The time base before the last PCR discontinuity, for PES packets that
@@ -1109,7 +1248,20 @@ impl TsDemuxer {
     }
 
     /// Opens a transport stream from any seekable byte source.
-    pub fn open_reader(mut reader: Box<dyn ReadSeek>) -> Result<Self> {
+    pub fn open_reader(reader: Box<dyn ReadSeek>) -> Result<Self> {
+        Self::open_reader_with(reader, true)
+    }
+
+    /// Opens a transport stream segment held in memory (HLS). Its duration
+    /// is only scanned for when `with_duration`: a caller that takes the
+    /// timeline from elsewhere skips reading the end of the segment. The
+    /// packets are the same either way (without it `info().duration_secs`
+    /// is 0).
+    pub fn open_segment(bytes: Vec<u8>, with_duration: bool) -> Result<Self> {
+        Self::open_reader_with(Box::new(std::io::Cursor::new(bytes)), with_duration)
+    }
+
+    fn open_reader_with(mut reader: Box<dyn ReadSeek>, with_duration: bool) -> Result<Self> {
         let len = reader.seek(SeekFrom::End(0))?;
         reader.seek(SeekFrom::Start(0))?;
         let mut head = vec![0u8; (len as usize).min(SYNC_SEARCH)];
@@ -1212,6 +1364,8 @@ impl TsDemuxer {
             frame_secs: 0.0,
             last_video_dts: None,
             eof: false,
+            seek_points: Vec::new(),
+            batch: vec![0u8; BATCH_PACKETS * 192],
         };
         let probes = d.probe_streams()?;
         d.first_ts = earliest(probes.values().filter_map(|p| p.first_ts));
@@ -1225,7 +1379,7 @@ impl TsDemuxer {
             }
         }
         d.frame_secs = if fps > 0.0 { 1.0 / fps } else { 0.0 };
-        let duration = d.scan_duration()?;
+        let duration = if with_duration { d.scan_duration()? } else { 0.0 };
         d.reader.seek(d.data_start)?;
 
         d.info.duration_secs = duration;
@@ -1478,10 +1632,27 @@ impl TsDemuxer {
         let Some(pid) = self.video.as_ref().map(|(p, _)| *p).or(self.audio_pid()) else {
             return Ok(0.0);
         };
-        let from = self.align(self.reader.len.saturating_sub(TAIL_SCAN));
+        // A short look at the very end is nearly always enough (and, over
+        // HTTP, a quarter of the bytes); a stream whose pictures are so
+        // large that few start in it gets the full window.
+        let fast_from = self.align(self.reader.len.saturating_sub(TAIL_SCAN_FAST));
+        let full_from = self.align(self.reader.len.saturating_sub(TAIL_SCAN));
+        let (mut last, starts) = self.scan_tail(fast_from, pid)?;
+        if starts < TAIL_MIN_PES && full_from < fast_from {
+            last = self.scan_tail(full_from, pid)?.0;
+        }
+        Ok(last.map_or(0.0, |l| {
+            (l + self.frame_secs - self.clock.anchor_secs()).max(0.0)
+        }))
+    }
+
+    /// The latest presentation time (seconds) of the PES starts of `pid`
+    /// from `from` to the end, and how many starts there were.
+    fn scan_tail(&mut self, from: u64, pid: u16) -> Result<(Option<f64>, usize)> {
         self.reader.seek(from)?;
         let mut buf = [0u8; 192];
         let mut last: Option<f64> = None;
+        let mut starts = 0;
         while self.reader.next(&mut buf)?.is_some() {
             let Some(p) = parse_ts_packet(self.reader.packet(&buf)) else {
                 continue;
@@ -1492,11 +1663,10 @@ impl TsDemuxer {
             if let Some(ts) = parse_pes_header(p.payload).and_then(|h| h.pts) {
                 let s = self.clock.peek_secs(ts);
                 last = Some(last.map_or(s, |l: f64| l.max(s)));
+                starts += 1;
             }
         }
-        Ok(last.map_or(0.0, |l| {
-            (l + self.frame_secs - self.clock.anchor_secs()).max(0.0)
-        }))
+        Ok((last, starts))
     }
 
     /// Rounds `pos` down to a packet boundary at or after the data start.
@@ -1506,31 +1676,69 @@ impl TsDemuxer {
         self.data_start + (pos - self.data_start) / size * size
     }
 
-    /// Reads one packet; `false` at end of stream (pending PES flushed).
+    /// Reads packets until one yields output; `false` at end of stream
+    /// (pending PES flushed). Whole runs of packets come out of the read
+    /// buffer with one copy; the ones after the packet that produced output
+    /// are given back, so the result is exactly that of one packet at a time.
     fn read_more(&mut self) -> Result<bool> {
-        let mut buf = [0u8; 192];
         let mut done = Vec::new();
-        let more = match self.reader.next(&mut buf)? {
-            Some(_) => {
-                if let Some(p) = parse_ts_packet(self.reader.packet(&buf)) {
-                    if Some(p.pid) == self.pcr_pid && (p.pcr.is_some() || p.discontinuity) {
-                        self.on_pcr(p.pcr, p.discontinuity);
-                    }
-                    if self.selected(p.pid) {
-                        self.assembler.feed(p.pid, p.pusi, p.payload, &mut done);
-                    }
-                }
-                true
+        let size = self.reader.size;
+        let prefix = self.reader.prefix;
+        let mut batch = std::mem::take(&mut self.batch);
+        let more = loop {
+            let n = self.reader.batch(&mut batch)?;
+            if n == 0 {
+                break self.read_one(&mut done)?;
             }
-            None => {
-                self.assembler.flush(&mut done);
-                false
+            let mut used = 0;
+            while used < n {
+                let at = used * size + prefix;
+                used += 1;
+                self.packet_in(&batch[at..at + TS_PACKET_SIZE], &mut done);
+                if !done.is_empty() || !self.queue.is_empty() {
+                    break;
+                }
+            }
+            if used < n {
+                self.reader.unread(n - used)?;
+            }
+            if !done.is_empty() || !self.queue.is_empty() {
+                break true;
             }
         };
+        self.batch = batch;
         for (pid, pes) in done {
             self.finish_pes(pid, pes);
         }
         Ok(more)
+    }
+
+    /// The one-packet path: lost sync, refill boundaries, the end.
+    fn read_one(&mut self, done: &mut Vec<(u16, PesPacket)>) -> Result<bool> {
+        let mut buf = [0u8; 192];
+        Ok(match self.reader.next(&mut buf)? {
+            Some(_) => {
+                let prefix = self.reader.prefix;
+                self.packet_in(&buf[prefix..prefix + TS_PACKET_SIZE], done);
+                true
+            }
+            None => {
+                self.assembler.flush(done);
+                false
+            }
+        })
+    }
+
+    /// Feeds one transport packet to the PCR tracker and the assembler.
+    fn packet_in(&mut self, packet: &[u8], done: &mut Vec<(u16, PesPacket)>) {
+        if let Some(p) = parse_ts_packet(packet) {
+            if Some(p.pid) == self.pcr_pid && (p.pcr.is_some() || p.discontinuity) {
+                self.on_pcr(p.pcr, p.discontinuity);
+            }
+            if self.selected(p.pid) {
+                self.assembler.feed(p.pid, p.pusi, p.payload, done);
+            }
+        }
     }
 
     fn finish_pes(&mut self, pid: u16, pes: PesPacket) {
@@ -1607,8 +1815,15 @@ impl TsDemuxer {
             return;
         }
         let carried = self.splitter.carry.len();
-        let mut buf = std::mem::take(&mut self.splitter.carry);
-        buf.extend_from_slice(&payload);
+        // Without a carried partial frame the payload itself is the buffer
+        // (no copy); otherwise the payload is appended to the carry.
+        let mut buf = if carried == 0 {
+            payload
+        } else {
+            let mut carry = std::mem::take(&mut self.splitter.carry);
+            carry.extend_from_slice(&payload);
+            carry
+        };
         let mut used_pes_pts = false;
         let mut o = 0;
         while o < buf.len() {
@@ -1635,9 +1850,15 @@ impl TsDemuxer {
             self.queue.push_back(packet(pts, dur, data));
             o += fh.frame_len;
         }
-        let rest = &buf[o..];
-        if rest.len() <= MAX_AUDIO_CARRY {
-            self.splitter.carry = rest.to_vec();
+        if buf.len() - o <= MAX_AUDIO_CARRY {
+            // The unfinished tail becomes the carry, in the buffer already
+            // at hand (moved to its front) instead of a fresh copy.
+            buf.copy_within(o.., 0);
+            buf.truncate(buf.len() - o);
+            if buf.capacity() > 4 * MAX_AUDIO_CARRY {
+                buf.shrink_to(MAX_AUDIO_CARRY);
+            }
+            self.splitter.carry = buf;
         }
     }
 
@@ -1656,6 +1877,93 @@ impl TsDemuxer {
             Some((pid, _)) => Some((*pid, true)),
             None => self.audio_pid().map(|p| (p, false)),
         }
+    }
+
+    /// Remembers that the first primary PES at or after `pos` starts at `t`.
+    fn note_seek_point(&mut self, pos: u64, t: f64) {
+        if let Err(i) = self.seek_points.binary_search_by_key(&pos, |p| p.0) {
+            if self.seek_points.len() >= SEEK_POINTS_MAX {
+                // Keep the spread: drop a point from the middle.
+                self.seek_points.remove(self.seek_points.len() / 2);
+            }
+            let i = i.min(self.seek_points.len());
+            self.seek_points.insert(i, (pos, t));
+        }
+    }
+
+    /// Narrows the byte range holding the first picture at or before
+    /// `time_secs` down to [`SEEK_WINDOW`]: returns `(lo, hi)` where the
+    /// first PES after `lo` starts at or before the target.
+    ///
+    /// The search interpolates between the known `(offset, time)` ends
+    /// (media is close to constant bitrate over a long stretch), probing a
+    /// quarter window either side of its estimate, so a seek costs about
+    /// two probes where plain bisection of a large file needs ten or more.
+    /// Over HTTP each probe is a round trip. Probes are remembered, so later
+    /// seeks start from the nearest known points; bisection takes over if
+    /// interpolation does not close in. Every probe applies the same test
+    /// as bisection (`first start after offset <= target`), so the result
+    /// is the same keyframe.
+    fn locate(&mut self, time_secs: f64, pid: u16, start: f64) -> Result<(u64, u64)> {
+        let mut lo = self.data_start;
+        let mut t_lo = start;
+        let mut hi = self.reader.len;
+        let duration = self.info.duration_secs;
+        let mut t_hi = if duration > 0.0 {
+            start + duration
+        } else {
+            f64::NAN
+        };
+        for &(pos, t) in &self.seek_points {
+            if t <= time_secs {
+                if pos > lo && pos < hi {
+                    lo = pos;
+                    t_lo = t;
+                }
+            } else if pos < hi && pos > lo {
+                hi = pos;
+                t_hi = t;
+            }
+        }
+        let mut interpolated = 0;
+        let mut last_left = false;
+        while hi - lo > SEEK_WINDOW {
+            let mut mid = lo + (hi - lo) / 2;
+            let usable = t_hi > t_lo + 1e-3 && time_secs >= t_lo;
+            if usable && interpolated < SEEK_INTERPOLATIONS && hi - lo > SEEK_INTERPOLATE_MIN {
+                let frac = ((time_secs - t_lo) / (t_hi - t_lo)).clamp(0.0, 1.0);
+                let estimate = lo as f64 + frac * (hi - lo) as f64;
+                let side = (SEEK_WINDOW / 4) as f64;
+                let probe = if last_left { estimate + side } else { estimate - side };
+                let probe = probe.clamp(lo as f64 + 1.0, hi as f64 - 1.0) as u64;
+                let aligned = self.align(probe);
+                if aligned > lo && aligned < hi {
+                    mid = aligned;
+                }
+                interpolated += 1;
+            }
+            let mid = if mid > lo && mid < hi { mid } else { self.align(lo + (hi - lo) / 2) };
+            if mid <= lo || mid >= hi {
+                break;
+            }
+            match self.first_start_after(mid, pid)? {
+                Some(t) if t <= time_secs => {
+                    self.note_seek_point(mid, t);
+                    lo = mid;
+                    t_lo = t;
+                    last_left = true;
+                }
+                found => {
+                    if let Some(t) = found {
+                        self.note_seek_point(mid, t);
+                        t_hi = t;
+                    }
+                    hi = mid;
+                    last_left = false;
+                }
+            }
+        }
+        Ok((lo, hi))
     }
 
     /// Decode time of the first primary-stream PES starting at or after `from`.
@@ -1690,20 +1998,22 @@ impl TsDemuxer {
         self.reader.seek(from)?;
         let codec = self.video.as_ref().map(|(_, c)| c.clone());
         let mut keys = Vec::new();
-        let mut current: Option<(u64, Vec<u8>)> = None;
+        let mut current: Option<KeyCandidate> = None;
         let mut buf = [0u8; 192];
-        let check = |cur: Option<(u64, Vec<u8>)>, keys: &mut Vec<(u64, f64)>, clock: &TsClock| {
-            let Some((pos, data)) = cur else { return };
-            let Some(h) = parse_pes_header(&data) else {
+        let check = |cur: Option<KeyCandidate>, keys: &mut Vec<(u64, f64)>, clock: &TsClock| {
+            let Some(cur) = cur else { return };
+            let Some(h) = parse_pes_header(&cur.data) else {
                 return;
             };
             let Some(pts) = h.pts else { return };
             let key = !video
-                || codec
-                    .as_ref()
-                    .is_some_and(|c| is_keyframe(c, data.get(h.payload_offset..).unwrap_or(&[])));
+                || codec.as_ref().is_some_and(|c| {
+                    cur.verdict.unwrap_or_else(|| {
+                        is_keyframe(c, cur.data.get(h.payload_offset..).unwrap_or(&[]))
+                    })
+                });
             if key {
-                keys.push((pos, clock.peek_secs(pts)));
+                keys.push((cur.pos, clock.peek_secs(pts)));
             }
         };
         loop {
@@ -1725,15 +2035,44 @@ impl TsDemuxer {
                         break;
                     }
                 }
-                current = Some((at, p.payload.to_vec()));
-            } else if let Some((_, data)) = current.as_mut() {
-                if data.len() < KEY_SCAN_BYTES {
-                    data.extend_from_slice(p.payload);
+                current = Some(KeyCandidate {
+                    pos: at,
+                    data: p.payload.to_vec(),
+                    verdict: None,
+                    next_check: KEY_SCAN_QUICK,
+                });
+            } else if let Some(cur) = current.as_mut() {
+                // Collect the picture only until its first slice decides.
+                if video && cur.verdict.is_none() && cur.data.len() < KEY_SCAN_BYTES {
+                    cur.data.extend_from_slice(p.payload);
+                    if cur.data.len() >= cur.next_check {
+                        cur.next_check = cur.data.len() * 2;
+                        if let (Some(h), Some(c)) = (parse_pes_header(&cur.data), &codec) {
+                            cur.verdict = keyframe_verdict(
+                                c,
+                                cur.data.get(h.payload_offset..).unwrap_or(&[]),
+                                false,
+                            );
+                        }
+                    }
+                } else if !video && cur.data.len() < KEY_SCAN_BYTES {
+                    cur.data.extend_from_slice(p.payload);
                 }
             }
         }
         Ok(keys)
     }
+}
+
+/// A PES start the keyframe scan is looking at.
+struct KeyCandidate {
+    pos: u64,
+    /// The PES bytes collected so far.
+    data: Vec<u8>,
+    /// Decided early from a prefix (see [`keyframe_verdict`]).
+    verdict: Option<bool>,
+    /// Collected size at which the prefix is looked at next.
+    next_check: usize,
 }
 
 /// The earliest of several raw timestamps, across the wrap.
@@ -1919,19 +2258,7 @@ impl Demuxer for TsDemuxer {
             self.clock.expect_near(start);
             return self.reader.seek(self.data_start);
         }
-        // Binary search: `lo` stays at a position whose next PES starts at or before the target.
-        let mut lo = self.data_start;
-        let mut hi = self.reader.len;
-        while hi - lo > SEEK_WINDOW {
-            let mid = self.align(lo + (hi - lo) / 2);
-            if mid <= lo {
-                break;
-            }
-            match self.first_start_after(mid, pid)? {
-                Some(t) if t <= time_secs => lo = mid,
-                _ => hi = mid,
-            }
-        }
+        let (lo, _) = self.locate(time_secs, pid, start)?;
         // Walk back until a keyframe at or before the target turns up.
         let mut from = lo;
         let mut window = SEEK_WINDOW;
@@ -1960,7 +2287,7 @@ impl Demuxer for TsDemuxer {
             return Ok(());
         }
         if let Some(old) = self.audio_pid() {
-            self.assembler.bufs.remove(&old);
+            self.assembler.remove(old);
         }
         self.queue.retain(|p| p.kind != TrackKind::Audio);
         self.splitter = AudioSplitter::default();
@@ -1982,7 +2309,7 @@ impl Demuxer for TsDemuxer {
         };
         if pid != self.subtitle {
             if let Some(old) = self.subtitle {
-                self.assembler.bufs.remove(&old);
+                self.assembler.remove(old);
             }
             self.queue.retain(|p| p.kind != TrackKind::Subtitle);
             self.subtitle = pid;
@@ -2513,7 +2840,7 @@ mod tests {
         assert_eq!(done.data, big);
         assert!(done.data.capacity() <= big.len() + big.len() / 4 + 4096);
         // The next PES reserves room for a frame like the last one.
-        assert!(asm.bufs[&0x100].data.capacity() >= big.len());
+        assert!(asm.pending(0x100).unwrap().data.capacity() >= big.len());
         asm.flush(&mut out);
         let (_, tiny) = out.pop().unwrap();
         assert_eq!(tiny.data, b"tiny");
@@ -2541,7 +2868,7 @@ mod tests {
         assert_eq!((h.pts, payload.as_slice()), (Some(500), &b"hello world"[..]));
         // A continuation without a start is ignored.
         asm.feed(0x102, false, b"stray", &mut out);
-        assert!(out.is_empty() && !asm.bufs.contains_key(&0x102));
+        assert!(out.is_empty() && asm.pending(0x102).is_none());
     }
 
     #[test]

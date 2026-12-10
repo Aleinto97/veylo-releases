@@ -51,7 +51,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -290,10 +290,12 @@ pub struct Segment {
     /// Discontinuity sequence number.
     pub discontinuity: u64,
     pub byte_range: Option<ByteRange>,
-    /// Init section of an fMP4 segment (`None`: MPEG-TS).
-    pub init: Option<InitSection>,
-    /// AES-128 decryption, when an `#EXT-X-KEY` applies.
-    pub key: Option<SegmentKey>,
+    /// Init section of an fMP4 segment (`None`: MPEG-TS). Shared by every
+    /// segment the `#EXT-X-MAP` covers.
+    pub init: Option<Arc<InitSection>>,
+    /// AES-128 decryption, when an `#EXT-X-KEY` applies (shared by the
+    /// segments of a key with an explicit IV).
+    pub key: Option<Arc<SegmentKey>>,
 }
 
 /// A media playlist.
@@ -431,10 +433,13 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
     // End of the previous segment's byte range, for `len` without `@offset`.
     let mut prev_range_end: Option<(Location, u64)> = None;
     let mut start = 0.0f64;
-    let mut init: Option<InitSection> = None;
+    let mut init: Option<Arc<InitSection>> = None;
     let mut renditions: Vec<Rendition> = Vec::new();
     // The AES-128 key in effect: (key URI, explicit IV).
     let mut key: Option<(Location, Option<[u8; 16]>)> = None;
+    // The key as the segments share it (explicit IV only: an implicit IV
+    // is the sequence number, which differs per segment).
+    let mut key_shared: Option<Arc<SegmentKey>> = None;
 
     for line in lines {
         if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
@@ -492,6 +497,14 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
                 KeyTag::None => None,
                 KeyTag::Aes128 { uri, iv } => Some((uri, iv)),
             };
+            key_shared = key.as_ref().and_then(|(uri, iv)| {
+                iv.map(|iv| {
+                    Arc::new(SegmentKey {
+                        uri: uri.clone(),
+                        iv,
+                    })
+                })
+            });
         } else if let Some(rest) = line.strip_prefix("#EXT-X-SESSION-KEY:") {
             check_session_key(&parse_attributes(rest), base)?;
         } else if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
@@ -510,14 +523,14 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
             // Without an IV the init section uses the sequence number of
             // the segment that follows it.
             let next_sequence = media_sequence + segments.len() as u64;
-            init = Some(InitSection {
+            init = Some(Arc::new(InitSection {
                 location: base.resolve(uri)?,
                 byte_range,
                 key: key.as_ref().map(|(uri, iv)| SegmentKey {
                     uri: uri.clone(),
                     iv: iv.unwrap_or_else(|| sequence_iv(next_sequence)),
                 }),
-            });
+            }));
         } else if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA:") {
             let attrs = parse_attributes(rest);
             if attr(&attrs, "TYPE").is_some_and(|t| t.eq_ignore_ascii_case("AUDIO")) {
@@ -585,10 +598,14 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
                 discontinuity,
                 byte_range,
                 init: init.clone(),
-                key: key.as_ref().map(|(uri, iv)| SegmentKey {
-                    uri: uri.clone(),
-                    iv: iv.unwrap_or_else(|| sequence_iv(sequence)),
-                }),
+                key: match (&key, &key_shared) {
+                    (Some(_), Some(shared)) => Some(Arc::clone(shared)),
+                    (Some((uri, _)), None) => Some(Arc::new(SegmentKey {
+                        uri: uri.clone(),
+                        iv: sequence_iv(sequence),
+                    })),
+                    (None, _) => None,
+                },
             });
             start += d;
         }
@@ -732,6 +749,9 @@ fn read_limited(
 /// Loads playlists and segments from HTTP(S) or local files.
 struct Fetcher {
     headers: Vec<(String, String)>,
+    /// `headers` as a sensitive-flagged map, put on every request (the
+    /// client is shared process-wide and carries no per-source headers).
+    header_map: Option<HeaderMap>,
     client: Option<Client>,
     timeout: Duration,
     max_retries: u32,
@@ -743,6 +763,7 @@ impl Fetcher {
     fn new(headers: &[(String, String)]) -> Self {
         Self {
             headers: headers.to_vec(),
+            header_map: None,
             client: None,
             timeout: Duration::from_secs(30),
             max_retries: 3,
@@ -755,6 +776,7 @@ impl Fetcher {
     fn worker_copy(&self) -> Self {
         Self {
             headers: self.headers.clone(),
+            header_map: self.header_map.clone(),
             client: self.client.clone(),
             timeout: self.timeout,
             max_retries: self.max_retries,
@@ -762,25 +784,31 @@ impl Fetcher {
         }
     }
 
+    /// The process-wide HTTP client (shared with the HTTP source, so its
+    /// warm connections and TLS sessions are reused) and this fetcher's
+    /// request headers.
     fn client(&mut self, url: &Url) -> Result<Client> {
         if let Some(c) = &self.client {
             return Ok(c.clone());
         }
-        let mut builder = Client::builder()
-            .timeout(self.timeout)
-            .connect_timeout(self.timeout.min(Duration::from_secs(10)))
-            .user_agent(concat!("veylo-player/", env!("CARGO_PKG_VERSION")))
-            .default_headers(build_headers(&self.headers)?);
-        if is_loopback(url) {
-            // Local relays (media proxy, tests) must never go through a system proxy.
-            builder = builder.no_proxy();
-        }
-        let client = builder.build().map_err(|e| {
-            let (Failure::Transient(m) | Failure::Fatal(m)) = describe(e);
-            PlayerError::Network(format!("HTTP client setup: {m}"))
-        })?;
+        let headers = build_headers(&self.headers)?;
+        let (client, _) = crate::io::http::shared_client(is_loopback(url), self.timeout)
+            .map_err(|e| {
+                let (Failure::Transient(m) | Failure::Fatal(m)) = describe(e);
+                PlayerError::Network(format!("HTTP client setup: {m}"))
+            })?;
+        self.header_map = Some(headers);
         self.client = Some(client.clone());
         Ok(client)
+    }
+
+    /// A GET for `url` carrying this fetcher's headers.
+    fn get(&self, client: &Client, url: &Url) -> reqwest::blocking::RequestBuilder {
+        let req = client.get(url.clone());
+        match &self.header_map {
+            Some(h) => req.headers(h.clone()),
+            None => req,
+        }
     }
 
     /// Fetches a whole resource or one byte range of it. Setting `cancel`
@@ -813,13 +841,14 @@ impl Fetcher {
             }
             Location::Url(url) => {
                 let client = self.client(url)?;
+                let headers = self.header_map.clone().unwrap_or_default();
                 let label = host_label(url);
                 let mut tries = 0u32;
                 loop {
                     if is_cancelled(cancel) {
                         return Err(PlayerError::Network(format!("HLS {what}: {CANCELLED}")));
                     }
-                    match Self::try_get(&client, url, range, limit, cancel) {
+                    match Self::try_get(&client, &headers, url, range, limit, cancel) {
                         Ok(body) => return Ok(body),
                         Err(Failure::Transient(msg))
                             if tries < self.max_retries && !is_cancelled(cancel) =>
@@ -848,12 +877,13 @@ impl Fetcher {
 
     fn try_get(
         client: &Client,
+        headers: &HeaderMap,
         url: &Url,
         range: Option<ByteRange>,
         limit: u64,
         cancel: Option<&AtomicBool>,
     ) -> std::result::Result<Vec<u8>, Failure> {
-        let mut req = client.get(url.clone());
+        let mut req = client.get(url.clone()).headers(headers.clone());
         if let Some(r) = range {
             if r.length == 0 {
                 return Ok(Vec::new());
@@ -911,7 +941,12 @@ impl Fetcher {
 
 /// A downloaded segment and how long the download took.
 struct Fetched {
+    /// The segment (already decrypted when `decrypted`).
     bytes: Vec<u8>,
+    /// Bytes on the wire (what ABR measures).
+    wire_bytes: usize,
+    /// The prefetch thread already applied the segment's AES-128 key.
+    decrypted: bool,
     secs: f64,
     retries: u32,
 }
@@ -922,6 +957,8 @@ struct PrefetchJob {
     sequence: u64,
     location: Location,
     range: Option<ByteRange>,
+    /// Key and IV to decrypt the download with on the prefetch thread.
+    decrypt: Option<([u8; 16], [u8; 16])>,
     /// Set when the job is discarded, so its download stops early.
     cancel: Arc<AtomicBool>,
 }
@@ -1030,10 +1067,31 @@ impl Prefetcher {
                     MAX_SEGMENT_BYTES,
                     Some(&job.cancel),
                 )
-                .map(|bytes| Fetched {
-                    bytes,
-                    secs: started.elapsed().as_secs_f64(),
-                    retries: fetcher.last_retries,
+                .and_then(|bytes| {
+                    // The download's own time: decryption is not network.
+                    let secs = started.elapsed().as_secs_f64();
+                    let retries = fetcher.last_retries;
+                    let wire_bytes = bytes.len();
+                    match job.decrypt {
+                        Some((secret, iv)) => aes128::cbc_decrypt(&secret, &iv, bytes)
+                            .map(|bytes| Fetched {
+                                bytes,
+                                wire_bytes,
+                                decrypted: true,
+                                secs,
+                                retries,
+                            })
+                            .map_err(|e| {
+                                err(format!("HLS {what}: AES-128 decryption failed: {e}"))
+                            }),
+                        None => Ok(Fetched {
+                            bytes,
+                            wire_bytes,
+                            decrypted: false,
+                            secs,
+                            retries,
+                        }),
+                    }
                 });
             let mut st = shared.lock();
             let current = matches!(
@@ -1292,8 +1350,13 @@ impl Shared {
             return Ok(*k);
         }
         let bytes = self.fetcher.fetch(uri, None, "key", MAX_KEY_BYTES, None)?;
+        self.insert_key(uri, &bytes)
+    }
+
+    /// Records the key `bytes` fetched from `uri`.
+    fn insert_key(&mut self, uri: &Location, bytes: &[u8]) -> Result<[u8; 16]> {
         self.key_fetches += 1;
-        let key: [u8; 16] = bytes.as_slice().try_into().map_err(|_| {
+        let key: [u8; 16] = bytes.try_into().map_err(|_| {
             err(format!(
                 "HLS AES-128 key from {} has {} bytes, expected 16",
                 uri.label(),
@@ -1345,7 +1408,7 @@ struct Stream {
     /// Clock of the last finished segment (linear playback).
     clock: Option<(usize, TsClock)>,
     /// The last fMP4 init section fetched (decrypted).
-    init_cache: Option<(InitSection, Arc<Vec<u8>>)>,
+    init_cache: Option<(Arc<InitSection>, Arc<Vec<u8>>)>,
     /// Muxed audio: index of the track to play among a segment's audio tracks.
     audio_index: Option<usize>,
     /// Emit audio packets (false while a separate rendition plays the audio).
@@ -1407,10 +1470,20 @@ impl Stream {
     }
 
     /// Starts downloading segment `i` in the background, if it exists.
-    fn prefetch(&mut self, sh: &Shared, i: usize) {
+    fn prefetch(&mut self, sh: &mut Shared, i: usize) {
         let Some(seg) = self.playlist.segments.get(i) else {
             return;
         };
+        let (sequence, location, range, key) = (
+            seg.sequence,
+            seg.location.clone(),
+            seg.byte_range,
+            seg.key.clone(),
+        );
+        // The prefetch thread decrypts what it downloads, so the main
+        // thread finds a ready segment. A key that cannot be fetched now
+        // leaves the segment encrypted: the main thread reports it.
+        let decrypt = key.and_then(|k| sh.key(&k.uri).ok().map(|secret| (secret, k.iv)));
         if self.prefetcher.is_none() {
             match Prefetcher::spawn(sh.fetcher.worker_copy(), self.label.clone()) {
                 Ok(p) => self.prefetcher = Some(p),
@@ -1423,9 +1496,10 @@ impl Stream {
         if let Some(p) = &self.prefetcher {
             p.request(PrefetchJob {
                 index: i,
-                sequence: seg.sequence,
-                location: seg.location.clone(),
-                range: seg.byte_range,
+                sequence,
+                location,
+                range,
+                decrypt,
                 cancel: Arc::new(AtomicBool::new(false)),
             });
         }
@@ -1434,12 +1508,23 @@ impl Stream {
     /// Fetches, decrypts and opens segment `i`, optionally seeking inside it.
     /// Uses the prefetched copy when there is one, then prefetches `i + 1`.
     fn load_segment(&mut self, sh: &mut Shared, i: usize, seek_to: Option<f64>) -> Result<()> {
-        let seg = self.playlist.segments[i].clone();
-        let what = format!("segment {}", seg.sequence);
+        let (sequence, duration, start, discontinuity, is_url, key, init) = {
+            let seg = &self.playlist.segments[i];
+            (
+                seg.sequence,
+                seg.duration,
+                seg.start,
+                seg.discontinuity,
+                matches!(seg.location, Location::Url(_)),
+                seg.key.clone(),
+                seg.init.clone(),
+            )
+        };
+        let what = format!("segment {sequence}");
         let prefetched = match self
             .prefetcher
             .as_ref()
-            .and_then(|p| p.take(i, seg.sequence))
+            .and_then(|p| p.take(i, sequence))
         {
             Some(Ok(f)) => Some(f),
             Some(Err(e)) => {
@@ -1451,6 +1536,8 @@ impl Stream {
             }
             None => None,
         };
+        // An init section downloaded together with the segment.
+        let mut raw_init: Option<Vec<u8>> = None;
         let fetched = match prefetched {
             Some(f) => {
                 self.prefetch_hits += 1;
@@ -1458,47 +1545,119 @@ impl Stream {
             }
             None => {
                 let started = Instant::now();
-                let bytes = sh.fetcher.fetch(
-                    &seg.location,
-                    seg.byte_range,
-                    &what,
-                    MAX_SEGMENT_BYTES,
-                    None,
-                )?;
+                // What the segment needs and is not here yet (the first
+                // segment, or the first after a key or map change): the key
+                // and the init section download while the segment does,
+                // instead of one round trip after another.
+                let key_loc = key
+                    .as_deref()
+                    .filter(|k| is_url && !sh.keys.contains_key(&k.uri))
+                    .map(|k| k.uri.clone());
+                let init_missing = init
+                    .as_ref()
+                    .filter(|m| {
+                        is_url
+                            && !matches!(&self.init_cache, Some((c, _))
+                                if Arc::ptr_eq(c, m) || **c == ***m)
+                    })
+                    .cloned();
+                let seg = &self.playlist.segments[i];
+                let bytes = if key_loc.is_none() && init_missing.is_none() {
+                    sh.fetcher.fetch(
+                        &seg.location,
+                        seg.byte_range,
+                        &what,
+                        MAX_SEGMENT_BYTES,
+                        None,
+                    )?
+                } else {
+                    let (segment, key_res, init_res) = std::thread::scope(|scope| {
+                        let key_job = key_loc.as_ref().map(|uri| {
+                            let mut f = sh.fetcher.worker_copy();
+                            scope.spawn(move || f.fetch(uri, None, "key", MAX_KEY_BYTES, None))
+                        });
+                        let init_job = init_missing.as_ref().map(|m| {
+                            let mut f = sh.fetcher.worker_copy();
+                            scope.spawn(move || {
+                                f.fetch(
+                                    &m.location,
+                                    m.byte_range,
+                                    "init section",
+                                    MAX_INIT_BYTES,
+                                    None,
+                                )
+                            })
+                        });
+                        let segment = sh.fetcher.fetch(
+                            &seg.location,
+                            seg.byte_range,
+                            &what,
+                            MAX_SEGMENT_BYTES,
+                            None,
+                        );
+                        let join = |h: std::thread::ScopedJoinHandle<'_, Result<Vec<u8>>>| {
+                            h.join()
+                                .unwrap_or_else(|_| Err(err("HLS download thread panicked")))
+                        };
+                        (segment, key_job.map(join), init_job.map(join))
+                    });
+                    // Errors surface in the order the sequential code met them.
+                    let bytes = segment?;
+                    if let (Some(uri), Some(res)) = (&key_loc, key_res) {
+                        sh.insert_key(uri, &res?)?;
+                    }
+                    if let Some(res) = init_res {
+                        raw_init = Some(res?);
+                    }
+                    bytes
+                };
                 Fetched {
+                    wire_bytes: bytes.len(),
                     bytes,
+                    decrypted: false,
                     secs: started.elapsed().as_secs_f64(),
                     retries: sh.fetcher.last_retries,
                 }
             }
         };
         self.segments_fetched += 1;
-        if matches!(seg.location, Location::Url(_)) {
+        if is_url {
             self.last_stat = Some(FetchStat {
-                bytes: fetched.bytes.len(),
+                bytes: fetched.wire_bytes,
                 secs: fetched.secs,
                 retries: fetched.retries,
-                media_secs: seg.duration,
+                media_secs: duration,
             });
         }
+        // The key first (fetched once, then cached): the next segment's
+        // download is decrypted by the prefetch thread with it.
+        if !fetched.decrypted {
+            if let Some(k) = key.as_deref() {
+                sh.key(&k.uri)?;
+            }
+        }
         self.prefetch(sh, i + 1);
-        let bytes = sh.decrypt(seg.key.as_ref(), fetched.bytes, &what)?;
+        let bytes = if fetched.decrypted {
+            fetched.bytes
+        } else {
+            sh.decrypt(key.as_deref(), fetched.bytes, &what)?
+        };
         let in_segment = |e: PlayerError| match e {
             PlayerError::Demux(m) => err(format!("HLS {what}: {m}")),
             e => e,
         };
         self.inject = None;
         self.relength = None;
-        if let Some(init) = &seg.init {
-            let init = self.init_section(sh, init)?;
+        if let Some(init) = &init {
+            let init = self.init_section(sh, init, raw_init)?;
             // The segment moves into the demuxer: no copy of it, and none of
             // `init` + segment joined.
             let mut mp4 = Mp4Demuxer::open_segment_owned(&init, bytes).map_err(in_segment)?;
-            let offset = match sh.run_offsets.get(&seg.discontinuity) {
+            let offset = match sh.run_offsets.get(&discontinuity) {
                 Some(&o) => o,
                 None => {
-                    let o = seg.start - mp4.first_dts().unwrap_or(0.0);
-                    sh.run_offsets.insert(seg.discontinuity, o);
+                    let o = start - mp4.first_dts().unwrap_or(0.0);
+                    sh.run_offsets.insert(discontinuity, o);
                     o
                 }
             };
@@ -1520,23 +1679,25 @@ impl Stream {
             self.current_index = Some(i);
             return Ok(());
         }
-        let mut ts = TsDemuxer::open_reader(Box::new(Cursor::new(bytes))).map_err(in_segment)?;
+        // The duration comes from the playlist: the segment's own end is
+        // only read when a seek inside it can use it.
+        let mut ts = TsDemuxer::open_segment(bytes, seek_to.is_some()).map_err(in_segment)?;
         let linear = self
             .clock
             .filter(|(prev, _)| prev + 1 == i && i > 0)
-            .filter(|_| self.playlist.segments[i - 1].discontinuity == seg.discontinuity)
+            .filter(|_| self.playlist.segments[i - 1].discontinuity == discontinuity)
             .map(|(_, c)| c);
         let clock = match linear {
             Some(c) => c,
-            None => match sh.run_clocks.get(&seg.discontinuity) {
+            None => match sh.run_clocks.get(&discontinuity) {
                 Some(c) => {
                     let mut c = *c;
-                    c.expect_near(seg.start);
+                    c.expect_near(start);
                     c
                 }
                 None => {
-                    let c = TsClock::new(ts.first_timestamp().unwrap_or(0), seg.start);
-                    sh.run_clocks.insert(seg.discontinuity, c);
+                    let c = TsClock::new(ts.first_timestamp().unwrap_or(0), start);
+                    sh.run_clocks.insert(discontinuity, c);
                     c
                 }
             },
@@ -1577,21 +1738,29 @@ impl Stream {
 
     /// The bytes of an fMP4 init section (decrypted), fetched once while it
     /// stays the same.
-    fn init_section(&mut self, sh: &mut Shared, init: &InitSection) -> Result<Arc<Vec<u8>>> {
+    fn init_section(
+        &mut self,
+        sh: &mut Shared,
+        init: &Arc<InitSection>,
+        downloaded: Option<Vec<u8>>,
+    ) -> Result<Arc<Vec<u8>>> {
         if let Some((cached, bytes)) = &self.init_cache {
-            if cached == init {
+            if Arc::ptr_eq(cached, init) || **cached == **init {
                 return Ok(Arc::clone(bytes));
             }
         }
-        let bytes = sh.fetcher.fetch(
-            &init.location,
-            init.byte_range,
-            "init section",
-            MAX_INIT_BYTES,
-            None,
-        )?;
+        let bytes = match downloaded {
+            Some(bytes) => bytes,
+            None => sh.fetcher.fetch(
+                &init.location,
+                init.byte_range,
+                "init section",
+                MAX_INIT_BYTES,
+                None,
+            )?,
+        };
         let bytes = Arc::new(sh.decrypt(init.key.as_ref(), bytes, "init section")?);
-        self.init_cache = Some((init.clone(), Arc::clone(&bytes)));
+        self.init_cache = Some((Arc::clone(init), Arc::clone(&bytes)));
         Ok(bytes)
     }
 
@@ -1961,7 +2130,7 @@ impl HlsDemuxer {
         let parsed = Url::parse(url).ok()?;
         let mut fetcher = Fetcher::new(headers);
         let client = fetcher.client(&parsed).ok()?;
-        let resp = client.get(parsed.clone()).send().ok()?;
+        let resp = fetcher.get(&client, &parsed).send().ok()?;
         if !resp.status().is_success() {
             return None;
         }
@@ -2490,7 +2659,7 @@ impl Demuxer for HlsDemuxer {
             // keyframe's time or earlier, nearly always inside the same
             // segment; a different one just discards this download.
             let i = a.playlist.segment_at(time_secs);
-            a.prefetch(&self.sh, i);
+            a.prefetch(&mut self.sh, i);
         }
         self.main.seek(&mut self.sh, time_secs)?;
         self.main_peek = None;
@@ -2743,15 +2912,15 @@ mod tests {
             }),
             key: None,
         };
-        assert_eq!(s[1].init.as_ref(), Some(&first));
+        assert_eq!(s[1].init.as_deref(), Some(&first));
         assert_eq!(
-            s[2].init.as_ref(),
+            s[2].init.as_deref(),
             Some(&first),
             "the map applies until replaced"
         );
         assert_eq!(
-            s[3].init,
-            Some(InitSection {
+            s[3].init.as_deref(),
+            Some(&InitSection {
                 location: url("https://cdn.example/b/init2.mp4"),
                 byte_range: None,
                 key: None,
@@ -3277,7 +3446,7 @@ mod tests {
             uri: url("https://keys.example/k1?token=SECRET"),
             iv: core::array::from_fn(|i| i as u8),
         };
-        assert_eq!(s[1].key.as_ref(), Some(&k1));
+        assert_eq!(s[1].key.as_deref(), Some(&k1));
         let seq_iv = |n: u8| {
             let mut iv = [0u8; 16];
             iv[15] = n;
@@ -3287,14 +3456,22 @@ mod tests {
             uri: url("https://h/v/k2.bin"),
             iv,
         };
-        assert_eq!(s[2].key, Some(k2(seq_iv(7))), "sequence number as IV");
-        assert_eq!(s[3].key, Some(k2(seq_iv(8))));
+        assert_eq!(
+            s[2].key.as_deref(),
+            Some(&k2(seq_iv(7))),
+            "sequence number as IV"
+        );
+        assert_eq!(s[3].key.as_deref(), Some(&k2(seq_iv(8))));
         // The init section is under the key in effect where #EXT-X-MAP
         // appears, with the next segment's sequence number as IV.
         assert_eq!(s[3].init.as_ref().unwrap().key, Some(k2(seq_iv(8))));
         assert_eq!(s[4].key, None, "METHOD=NONE ends encryption");
         assert_eq!(s[4].init, s[3].init);
-        assert_eq!(s[5].key, Some(k2(seq_iv(1))), "short IV is zero-extended");
+        assert_eq!(
+            s[5].key.as_deref(),
+            Some(&k2(seq_iv(1))),
+            "short IV is zero-extended"
+        );
         assert_eq!(sequence_iv(0x0102), {
             let mut iv = [0u8; 16];
             iv[14..].copy_from_slice(&[1, 2]);

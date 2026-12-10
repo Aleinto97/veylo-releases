@@ -401,10 +401,14 @@ impl OpusDecoder {
             return Ok(Vec::new());
         }
         let ch = usize::from(self.head.channels);
-        let mut samples = self.pcm[skip * ch..frames * ch].to_vec();
-        if self.gain != 1.0 {
-            samples.iter_mut().for_each(|s| *s *= self.gain);
-        }
+        let src = &self.pcm[skip * ch..frames * ch];
+        // One pass: copy and apply the header gain together.
+        let samples: Vec<f32> = if self.gain != 1.0 {
+            let g = self.gain;
+            src.iter().map(|&s| s * g).collect()
+        } else {
+            src.to_vec()
+        };
         Ok(vec![AudioFrame {
             pts_secs: pts,
             sample_rate: OPUS_RATE,
@@ -519,14 +523,14 @@ mod tests {
                     RearRight,
                     Lfe,
                 ],
-                n => layout(n),
+                n => layout(n).to_vec(),
             }
         };
         for n in 1..=8 {
             let order = vorbis_to_wave(n).unwrap();
             let src = vorbis(n);
             let mapped: Vec<Pos> = order.iter().map(|&i| src[i]).collect();
-            assert_eq!(mapped, layout(n), "{n} channels");
+            assert_eq!(mapped, layout(n).to_vec(), "{n} channels");
         }
         assert!(vorbis_to_wave(9).is_none());
     }

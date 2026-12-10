@@ -65,16 +65,22 @@ pub fn take_plane_empty(capacity: usize) -> Vec<u8> {
 /// completely overwritten by the caller.
 ///
 /// Recycled buffers retain their previous initialized length so reusing a
-/// same-sized plane avoids `memset(0)` entirely in safe Rust.
+/// same-sized plane avoids `memset(0)` entirely in safe Rust. Among the
+/// buffers that fit, one already initialized to at least `len` bytes is
+/// preferred, so only a pool holding nothing but shorter buffers pays a
+/// (tail-only) zero fill. The returned bytes are always initialized: stale
+/// contents of a previous frame, or zeros.
 pub fn take_plane_writable(len: usize) -> Vec<u8> {
     if len >= MIN_POOLED_BYTES {
         if let Ok(mut pool) = PLANE_POOL.lock() {
-            if let Some(idx) = pool.buffers.iter().position(|b| fits(b.capacity(), len)) {
+            if let Some(idx) = pick_writable(&pool.buffers, len) {
                 let mut buf = pool.buffers.swap_remove(idx);
                 pool.total_cap = pool.total_cap.saturating_sub(buf.capacity());
+                drop(pool);
                 if buf.len() >= len {
                     buf.truncate(len);
                 } else {
+                    // Zero only the never-initialized tail, outside the lock.
                     buf.resize(len, 0);
                 }
                 return buf;
@@ -84,6 +90,26 @@ pub fn take_plane_writable(len: usize) -> Vec<u8> {
     vec![0u8; len]
 }
 
+/// The pooled buffer to reuse for a `len`-byte writable plane: the first
+/// fitting buffer whose initialized length already covers `len` (no zero
+/// fill at all), else the fitting buffer with the longest initialized
+/// prefix (smallest tail to zero).
+fn pick_writable(buffers: &[Vec<u8>], len: usize) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    for (i, b) in buffers.iter().enumerate() {
+        if !fits(b.capacity(), len) {
+            continue;
+        }
+        if b.len() >= len {
+            return Some(i);
+        }
+        if best.is_none_or(|(_, l)| b.len() > l) {
+            best = Some((i, b.len()));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
 /// Return a plane buffer to the pool if it is large enough to benefit from
 /// reuse and fits within the pool's memory budget.
 pub fn recycle_plane(buf: Vec<u8>) {
@@ -91,34 +117,64 @@ pub fn recycle_plane(buf: Vec<u8>) {
     if !(MIN_POOLED_BYTES..=MAX_SINGLE_POOLED_BYTES).contains(&cap) {
         return;
     }
-    let Ok(mut pool) = PLANE_POOL.lock() else {
-        return;
-    };
-    while pool.buffers.len() >= MAX_POOLED_BUFFERS
-        || pool.total_cap.saturating_add(cap) > MAX_POOLED_TOTAL_BYTES
-    {
-        if pool.buffers.is_empty() {
-            break;
+    // Evicted buffers (and `buf` itself when it no longer fits) are dropped
+    // after the lock is released: freeing a multi-MiB plane is a `munmap`,
+    // which must never stall decoders waiting on `PLANE_POOL`.
+    let mut evicted: Vec<Vec<u8>> = Vec::new();
+    let rejected = {
+        let Ok(mut pool) = PLANE_POOL.lock() else {
+            return;
+        };
+        while pool.buffers.len() >= MAX_POOLED_BUFFERS
+            || pool.total_cap.saturating_add(cap) > MAX_POOLED_TOTAL_BYTES
+        {
+            if pool.buffers.is_empty() {
+                break;
+            }
+            let old = pool.buffers.remove(0);
+            pool.total_cap = pool.total_cap.saturating_sub(old.capacity());
+            evicted.push(old);
         }
-        let evicted = pool.buffers.remove(0);
-        pool.total_cap = pool.total_cap.saturating_sub(evicted.capacity());
-    }
-    if pool.total_cap.saturating_add(cap) <= MAX_POOLED_TOTAL_BYTES {
-        pool.total_cap += cap;
-        pool.buffers.push(buf);
-    }
+        if pool.total_cap.saturating_add(cap) <= MAX_POOLED_TOTAL_BYTES {
+            pool.total_cap += cap;
+            pool.buffers.push(buf);
+            None
+        } else {
+            Some(buf)
+        }
+    };
+    drop(rejected);
+    drop(evicted);
 }
 
 /// Drop every pooled plane buffer so memory is released on playback stop/close.
+///
+/// The buffers are moved out under the lock and freed after it is released.
 pub fn clear() {
-    if let Ok(mut pool) = PLANE_POOL.lock() {
-        pool.buffers.clear();
-        pool.total_cap = 0;
-    }
+    let drained = match PLANE_POOL.lock() {
+        Ok(mut pool) => {
+            pool.total_cap = 0;
+            std::mem::take(&mut pool.buffers)
+        }
+        Err(_) => return,
+    };
+    drop(drained);
+}
+
+/// Idle plane buffers and their total capacity in bytes (diagnostics/tests).
+pub fn stats() -> (usize, usize) {
+    PLANE_POOL
+        .lock()
+        .map(|p| (p.buffers.len(), p.total_cap))
+        .unwrap_or((0, 0))
 }
 
 /// Hint the platform C allocator to return freed heap arenas to the OS.
 /// Useful after closing a player session (large decoder/frame buffers).
+///
+/// glibc Linux: `malloc_trim(0)`. Android: bionic `mallopt(M_PURGE, 0)`
+/// (API 28+), looked up at run time so older releases (no `mallopt`, or
+/// one that rejects `M_PURGE`) simply skip it.
 pub fn trim_process_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
@@ -130,6 +186,41 @@ pub fn trim_process_memory() {
             let _ = malloc_trim(0);
         }
     }
+    #[cfg(target_os = "android")]
+    {
+        android_purge();
+    }
+}
+
+#[cfg(target_os = "android")]
+fn android_purge() {
+    use std::sync::OnceLock;
+    /// bionic `M_PURGE` (API 28+): release all cached/free pages.
+    const M_PURGE: libc::c_int = -101;
+    type Mallopt = unsafe extern "C" fn(libc::c_int, libc::c_int) -> libc::c_int;
+    static MALLOPT: OnceLock<Option<Mallopt>> = OnceLock::new();
+    let f = MALLOPT.get_or_init(|| {
+        // SAFETY: looking up a libc symbol by a NUL-terminated name.
+        let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"mallopt".as_ptr()) };
+        if sym.is_null() {
+            None
+        } else {
+            // SAFETY: bionic's `int mallopt(int, int)`.
+            Some(unsafe { std::mem::transmute::<*mut libc::c_void, Mallopt>(sym) })
+        }
+    });
+    if let Some(mallopt) = f {
+        // SAFETY: thread-safe; an unsupported option just returns 0.
+        let _ = unsafe { mallopt(M_PURGE, 0) };
+    }
+}
+
+/// The pool is process-global and tests run in parallel: tests that
+/// inspect or clear it hold this lock.
+#[cfg(test)]
+pub(crate) fn test_serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 #[cfg(test)]
@@ -138,6 +229,7 @@ mod tests {
 
     #[test]
     fn recycles_and_clears_large_planes() {
+        let _g = serial();
         clear();
         let len = 128 * 1024;
         let mut buf = take_plane_writable(len);
@@ -158,5 +250,66 @@ mod tests {
         recycle_plane(empty);
 
         clear();
+    }
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        test_serial()
+    }
+
+    #[test]
+    fn writable_prefers_initialized_buffers() {
+        let _g = serial();
+        clear();
+        let len = 256 * 1024;
+        let short = Vec::<u8>::with_capacity(len + 1024);
+        let short_ptr = short.as_ptr();
+        let mut full = vec![7u8; len + 1024];
+        full.truncate(len + 512);
+        let full_ptr = full.as_ptr();
+        recycle_plane(short);
+        recycle_plane(full);
+
+        let got = take_plane_writable(len);
+        assert_eq!(got.len(), len);
+        assert_eq!(got.as_ptr(), full_ptr, "initialized buffer preferred");
+        assert!(got.iter().all(|&b| b == 7), "no zero fill of reused bytes");
+
+        // Only the short one left: it is zero-filled up to `len`.
+        let tail = take_plane_writable(len);
+        assert_eq!(tail.as_ptr(), short_ptr);
+        assert_eq!(tail.len(), len);
+        assert!(tail.iter().all(|&b| b == 0));
+        clear();
+    }
+
+    #[test]
+    fn eviction_and_clear_keep_the_budget() {
+        let _g = serial();
+        clear();
+        let len = 128 * 1024;
+        for _ in 0..(MAX_POOLED_BUFFERS + 3) {
+            recycle_plane(vec![1u8; len]);
+        }
+        let (n, total) = stats();
+        assert_eq!(n, MAX_POOLED_BUFFERS);
+        assert!(total <= MAX_POOLED_TOTAL_BYTES);
+        // A plane too big for the remaining budget evicts older ones.
+        recycle_plane(vec![2u8; MAX_SINGLE_POOLED_BYTES]);
+        let (_, total) = stats();
+        assert!(total <= MAX_POOLED_TOTAL_BYTES);
+        clear();
+        assert_eq!(stats(), (0, 0));
+        // Trimming is always safe to call.
+        trim_process_memory();
+    }
+
+    #[test]
+    fn clear_does_not_hold_the_lock_while_freeing() {
+        let _g = serial();
+        clear();
+        recycle_plane(vec![0u8; 512 * 1024]);
+        clear();
+        // The lock is free (and not poisoned) right after.
+        assert!(PLANE_POOL.try_lock().is_ok());
     }
 }

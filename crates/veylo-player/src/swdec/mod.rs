@@ -5,9 +5,10 @@
 //! Every backend is a system C library opened with `libloading` at run
 //! time, so the build needs no C headers and the binary does not link
 //! them. FFmpeg's libavcodec comes first for HEVC and H.264 (fastest, and
-//! the only one with 10-bit H.264), with libde265 and OpenH264 behind it;
-//! VP9 goes through libvpx and AV1 through dav1d, each with libavcodec as
-//! the fallback. A library that is not installed only disables its
+//! the only one with 10-bit H.264), with libde265 and OpenH264 behind it.
+//! VP9 goes through libavcodec's native decoder first (bit-exact with
+//! libvpx and faster), with libvpx as the fallback; AV1 goes through
+//! dav1d with libavcodec as the fallback. A library that is not installed only disables its
 //! backend ([`probe_software`] lists the codecs left usable).
 //!
 //! Decoded planar YUV is packed into the same system-memory layouts the
@@ -51,7 +52,10 @@ pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     let backends: &[Opener] = match track.codec {
         VideoCodec::H264 => &[open_libavcodec, open_openh264],
         VideoCodec::Hevc => &[open_libavcodec, open_de265],
-        VideoCodec::Vp9 => &[open_vpx, open_libavcodec],
+        // FFmpeg's native VP9 decoder (`vp9`) is bit-exact with libvpx
+        // (both are conformance decoders) and frame + slice threaded with
+        // hand-written SIMD, so it goes first.
+        VideoCodec::Vp9 => &[open_libavcodec, open_vpx],
         VideoCodec::Av1 => &[open_dav1d, open_libavcodec],
         ref other => {
             return Err(PlayerError::UnsupportedCodec(format!(
@@ -617,6 +621,58 @@ pub(crate) fn interleave_row_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) 
     }
 }
 
+/// Interleave every other 8-bit U and V sample (4:4:4 chroma point-
+/// subsampled to 4:2:0's width) into NV12 pairs: pair `k` is
+/// `(u[2k], v[2k])`, for as many pairs as `out / 2` and the rows allow.
+#[inline]
+pub(crate) fn interleave_even_row_8(out: &mut [u8], u: &[u8], v: &[u8]) {
+    let n = (out.len() / 2)
+        .min(u.len().div_ceil(2))
+        .min(v.len().div_ceil(2));
+    let done = simd::interleave_even_8(&mut out[..2 * n], u, v);
+    for k in done..n {
+        out[2 * k] = u[2 * k];
+        out[2 * k + 1] = v[2 * k];
+    }
+}
+
+/// The 16-bit LE form of [`interleave_even_row_8`]: pair `k` is sample
+/// `2k` of U and of V, each shifted up by `shift`, as P010 words.
+#[inline]
+pub(crate) fn interleave_even_row_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) {
+    let n = (out.len() / 4)
+        .min((u.len() / 2).div_ceil(2))
+        .min((v.len() / 2).div_ceil(2));
+    let done = if shift < 16 {
+        simd::interleave_even_16(&mut out[..4 * n], u, v, shift)
+    } else {
+        0
+    };
+    for k in done..n {
+        let u = u16::from_le_bytes([u[4 * k], u[4 * k + 1]]) << shift;
+        let v = u16::from_le_bytes([v[4 * k], v[4 * k + 1]]) << shift;
+        out[4 * k..4 * k + 2].copy_from_slice(&u.to_le_bytes());
+        out[4 * k + 2..4 * k + 4].copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+/// Swap the two bytes of every pair: an 8-bit NV21 (`VUVU...`) chroma row
+/// to NV12 (`UVUV...`), for as many whole pairs as both slices hold.
+// Only MediaCodec (Android) hands out NV21; the tests use it everywhere.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[inline]
+pub(crate) fn swap_pairs_row_8(out: &mut [u8], src: &[u8]) {
+    let n = out.len().min(src.len()) / 2;
+    let done = simd::swap_pairs_8(&mut out[..2 * n], &src[..2 * n]);
+    for (o, s) in out[2 * done..2 * n]
+        .chunks_exact_mut(2)
+        .zip(src[2 * done..2 * n].chunks_exact(2))
+    {
+        let w = u16::from_ne_bytes([s[0], s[1]]).swap_bytes();
+        o.copy_from_slice(&w.to_ne_bytes());
+    }
+}
+
 /// Vector bodies of the row packers. Each takes exactly-sized slices,
 /// handles whole 16-byte blocks and returns how many samples (pairs for
 /// the interleavers) it wrote; the caller finishes the tail in scalar
@@ -680,15 +736,271 @@ mod simd {
         }
         blocks * 8
     }
+
+    /// `out.len() == src.len()`, even. Returns the pairs swapped.
+    #[inline]
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(super) fn swap_pairs_8(out: &mut [u8], src: &[u8]) -> usize {
+        let blocks = src.len() / 16;
+        let (o, s) = (out.as_mut_ptr(), src.as_ptr());
+        for i in 0..blocks {
+            // SAFETY: NEON is baseline; block `i` covers bytes
+            // 16i..16i + 16 of both slices.
+            unsafe { vst1q_u8(o.add(16 * i), vrev16q_u8(vld1q_u8(s.add(16 * i)))) };
+        }
+        blocks * 8
+    }
+
+    /// `out.len() == 2 * n` pairs; `u` / `v` hold at least `2n - 1`
+    /// samples. Returns the pairs written (whole 16-pair blocks whose 32
+    /// source bytes lie inside both rows).
+    #[inline]
+    pub(super) fn interleave_even_8(out: &mut [u8], u: &[u8], v: &[u8]) -> usize {
+        let blocks = (out.len() / 32).min(u.len() / 32).min(v.len() / 32);
+        let (o, u, v) = (out.as_mut_ptr(), u.as_ptr(), v.as_ptr());
+        for i in 0..blocks {
+            // SAFETY: NEON is baseline. Block `i` reads u/v[32i..32i + 32]
+            // and writes out[32i..32i + 32], all in bounds (`i < blocks`).
+            unsafe {
+                let a = vld2q_u8(u.add(32 * i));
+                let b = vld2q_u8(v.add(32 * i));
+                vst2q_u8(o.add(32 * i), uint8x16x2_t(a.0, b.0));
+            }
+        }
+        blocks * 16
+    }
+
+    /// `out.len() == 4 * n`; 16-bit LE rows; `shift < 16`.
+    #[inline]
+    pub(super) fn interleave_even_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) -> usize {
+        let blocks = (out.len() / 32).min(u.len() / 32).min(v.len() / 32);
+        let (o, u, v) = (out.as_mut_ptr(), u.as_ptr(), v.as_ptr());
+        // SAFETY: NEON is baseline; register-only.
+        let by = unsafe { vdupq_n_s16(shift as i16) };
+        for i in 0..blocks {
+            // SAFETY: block `i` reads u/v[32i..32i + 32] (16 samples, byte
+            // loads so no alignment is assumed) and writes 8 pairs to
+            // out[32i..32i + 32], all in bounds.
+            unsafe {
+                let even = |p: *const u8| {
+                    let lo = vreinterpretq_u16_u8(vld1q_u8(p));
+                    let hi = vreinterpretq_u16_u8(vld1q_u8(p.add(16)));
+                    vshlq_u16(vuzp1q_u16(lo, hi), by)
+                };
+                let a = even(u.add(32 * i));
+                let b = even(v.add(32 * i));
+                vst1q_u8(o.add(32 * i), vreinterpretq_u8_u16(vzip1q_u16(a, b)));
+                vst1q_u8(o.add(32 * i + 16), vreinterpretq_u8_u16(vzip2q_u16(a, b)));
+            }
+        }
+        blocks * 8
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 mod simd {
     use std::arch::x86_64::*;
 
+    /// AVX2 is detected at run time (std caches the answer).
+    #[inline]
+    fn has_avx2() -> bool {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+
     /// `out.len() == 2 * u.len() == 2 * v.len()`.
     #[inline]
     pub(super) fn interleave_8(out: &mut [u8], u: &[u8], v: &[u8]) -> usize {
+        let done = if has_avx2() {
+            // SAFETY: AVX2 is available; same slice contract.
+            unsafe { avx2::interleave_8(out, u, v) }
+        } else {
+            0
+        };
+        done + sse2_interleave_8(&mut out[2 * done..], &u[done..], &v[done..])
+    }
+
+    /// `out.len() == src.len()`, even; `shift < 16`.
+    #[inline]
+    pub(super) fn shift_16(out: &mut [u8], src: &[u8], shift: u32) -> usize {
+        let done = if has_avx2() {
+            // SAFETY: AVX2 is available; same slice contract.
+            unsafe { avx2::shift_16(out, src, shift) }
+        } else {
+            0
+        };
+        done + sse2_shift_16(&mut out[2 * done..], &src[2 * done..], shift)
+    }
+
+    /// `out.len() == 2 * u.len() == 2 * v.len()`, `u` even; `shift < 16`.
+    #[inline]
+    pub(super) fn interleave_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) -> usize {
+        let done = if has_avx2() {
+            // SAFETY: AVX2 is available; same slice contract.
+            unsafe { avx2::interleave_16(out, u, v, shift) }
+        } else {
+            0
+        };
+        done + sse2_interleave_16(&mut out[4 * done..], &u[2 * done..], &v[2 * done..], shift)
+    }
+
+    /// `out.len() == src.len()`, even. Returns the pairs swapped.
+    #[inline]
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(super) fn swap_pairs_8(out: &mut [u8], src: &[u8]) -> usize {
+        let blocks = src.len() / 16;
+        let (o, s) = (out.as_mut_ptr(), src.as_ptr());
+        for i in 0..blocks {
+            // SAFETY: SSE2 is baseline; block `i` covers bytes
+            // 16i..16i + 16 of both slices, unaligned.
+            unsafe {
+                let x = _mm_loadu_si128(s.add(16 * i).cast());
+                let y = _mm_or_si128(_mm_slli_epi16::<8>(x), _mm_srli_epi16::<8>(x));
+                _mm_storeu_si128(o.add(16 * i).cast(), y);
+            }
+        }
+        blocks * 8
+    }
+
+    /// `out.len() == 2 * n` pairs; `u` / `v` hold at least `2n - 1`
+    /// samples. Returns the pairs written (whole 16-pair blocks whose 32
+    /// source bytes lie inside both rows).
+    #[inline]
+    pub(super) fn interleave_even_8(out: &mut [u8], u: &[u8], v: &[u8]) -> usize {
+        let blocks = (out.len() / 32).min(u.len() / 32).min(v.len() / 32);
+        let (o, u, v) = (out.as_mut_ptr(), u.as_ptr(), v.as_ptr());
+        // SAFETY: SSE2 is baseline; register-only.
+        let mask = unsafe { _mm_set1_epi16(0x00ff) };
+        for i in 0..blocks {
+            // SAFETY: block `i` reads u/v[32i..32i + 32] and writes
+            // out[32i..32i + 32], in bounds; unaligned loads and stores.
+            // After the mask every 16-bit lane is <= 255, so the unsigned
+            // saturating pack keeps the even bytes exactly.
+            unsafe {
+                let even = |p: *const u8| {
+                    let lo = _mm_and_si128(_mm_loadu_si128(p.cast()), mask);
+                    let hi = _mm_and_si128(_mm_loadu_si128(p.add(16).cast()), mask);
+                    _mm_packus_epi16(lo, hi)
+                };
+                let a = even(u.add(32 * i));
+                let b = even(v.add(32 * i));
+                _mm_storeu_si128(o.add(32 * i).cast(), _mm_unpacklo_epi8(a, b));
+                _mm_storeu_si128(o.add(32 * i + 16).cast(), _mm_unpackhi_epi8(a, b));
+            }
+        }
+        blocks * 16
+    }
+
+    /// `out.len() == 4 * n`; 16-bit LE rows; `shift < 16`.
+    #[inline]
+    pub(super) fn interleave_even_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) -> usize {
+        let blocks = (out.len() / 32).min(u.len() / 32).min(v.len() / 32);
+        let (o, u, v) = (out.as_mut_ptr(), u.as_ptr(), v.as_ptr());
+        // SAFETY: SSE2 is baseline; register-only.
+        let by = unsafe { _mm_cvtsi32_si128(shift as i32) };
+        for i in 0..blocks {
+            // SAFETY: block `i` reads u/v[32i..32i + 32] (16 samples) and
+            // writes 8 pairs to out[32i..32i + 32], in bounds. Each even
+            // sample is sign-extended to 32 bits, which the signed
+            // saturating pack returns bit for bit.
+            unsafe {
+                let even = |p: *const u8| {
+                    let ext = |x: __m128i| _mm_srai_epi32::<16>(_mm_slli_epi32::<16>(x));
+                    let lo = ext(_mm_loadu_si128(p.cast()));
+                    let hi = ext(_mm_loadu_si128(p.add(16).cast()));
+                    _mm_sll_epi16(_mm_packs_epi32(lo, hi), by)
+                };
+                let a = even(u.add(32 * i));
+                let b = even(v.add(32 * i));
+                _mm_storeu_si128(o.add(32 * i).cast(), _mm_unpacklo_epi16(a, b));
+                _mm_storeu_si128(o.add(32 * i + 16).cast(), _mm_unpackhi_epi16(a, b));
+            }
+        }
+        blocks * 8
+    }
+
+    /// 256-bit bodies; `unpack*` work per 128-bit lane, so the two halves
+    /// are put back in order with `permute2x128`.
+    pub(super) mod avx2 {
+        use std::arch::x86_64::*;
+
+        /// See [`super::interleave_8`]. Returns whole 32-pair blocks.
+        #[target_feature(enable = "avx2")]
+        pub(in crate::swdec) unsafe fn interleave_8(out: &mut [u8], u: &[u8], v: &[u8]) -> usize {
+            let blocks = u.len() / 32;
+            let (o, u, v) = (out.as_mut_ptr(), u.as_ptr(), v.as_ptr());
+            for i in 0..blocks {
+                // SAFETY: block `i` reads u/v[32i..32i + 32] and writes
+                // out[64i..64i + 64], in bounds; unaligned accesses.
+                unsafe {
+                    let a = _mm256_loadu_si256(u.add(32 * i).cast());
+                    let b = _mm256_loadu_si256(v.add(32 * i).cast());
+                    let lo = _mm256_unpacklo_epi8(a, b);
+                    let hi = _mm256_unpackhi_epi8(a, b);
+                    _mm256_storeu_si256(
+                        o.add(64 * i).cast(),
+                        _mm256_permute2x128_si256::<0x20>(lo, hi),
+                    );
+                    _mm256_storeu_si256(
+                        o.add(64 * i + 32).cast(),
+                        _mm256_permute2x128_si256::<0x31>(lo, hi),
+                    );
+                }
+            }
+            blocks * 32
+        }
+
+        /// See [`super::shift_16`]. Returns whole 16-sample blocks.
+        #[target_feature(enable = "avx2")]
+        pub(in crate::swdec) unsafe fn shift_16(out: &mut [u8], src: &[u8], shift: u32) -> usize {
+            let blocks = src.len() / 32;
+            let (o, s) = (out.as_mut_ptr(), src.as_ptr());
+            let by = _mm_cvtsi32_si128(shift as i32);
+            for i in 0..blocks {
+                // SAFETY: block `i` covers bytes 32i..32i + 32 of both.
+                unsafe {
+                    let x = _mm256_loadu_si256(s.add(32 * i).cast());
+                    _mm256_storeu_si256(o.add(32 * i).cast(), _mm256_sll_epi16(x, by));
+                }
+            }
+            blocks * 16
+        }
+
+        /// See [`super::interleave_16`]. Returns whole 16-pair blocks.
+        #[target_feature(enable = "avx2")]
+        pub(in crate::swdec) unsafe fn interleave_16(
+            out: &mut [u8],
+            u: &[u8],
+            v: &[u8],
+            shift: u32,
+        ) -> usize {
+            let blocks = u.len() / 32;
+            let (o, u, v) = (out.as_mut_ptr(), u.as_ptr(), v.as_ptr());
+            let by = _mm_cvtsi32_si128(shift as i32);
+            for i in 0..blocks {
+                // SAFETY: block `i` reads u/v[32i..32i + 32] (16 samples)
+                // and writes 16 pairs to out[64i..64i + 64], in bounds.
+                unsafe {
+                    let a = _mm256_sll_epi16(_mm256_loadu_si256(u.add(32 * i).cast()), by);
+                    let b = _mm256_sll_epi16(_mm256_loadu_si256(v.add(32 * i).cast()), by);
+                    let lo = _mm256_unpacklo_epi16(a, b);
+                    let hi = _mm256_unpackhi_epi16(a, b);
+                    _mm256_storeu_si256(
+                        o.add(64 * i).cast(),
+                        _mm256_permute2x128_si256::<0x20>(lo, hi),
+                    );
+                    _mm256_storeu_si256(
+                        o.add(64 * i + 32).cast(),
+                        _mm256_permute2x128_si256::<0x31>(lo, hi),
+                    );
+                }
+            }
+            blocks * 16
+        }
+    }
+
+    /// `out.len() == 2 * u.len() == 2 * v.len()`.
+    #[inline]
+    pub(super) fn sse2_interleave_8(out: &mut [u8], u: &[u8], v: &[u8]) -> usize {
         let blocks = u.len() / 16;
         let (o, u, v) = (out.as_mut_ptr(), u.as_ptr(), v.as_ptr());
         for i in 0..blocks {
@@ -707,7 +1019,7 @@ mod simd {
 
     /// `out.len() == src.len()`, even; `shift < 16`.
     #[inline]
-    pub(super) fn shift_16(out: &mut [u8], src: &[u8], shift: u32) -> usize {
+    pub(super) fn sse2_shift_16(out: &mut [u8], src: &[u8], shift: u32) -> usize {
         let blocks = src.len() / 16;
         let (o, s) = (out.as_mut_ptr(), src.as_ptr());
         // SAFETY: SSE2 is baseline; register-only.
@@ -724,7 +1036,7 @@ mod simd {
 
     /// `out.len() == 2 * u.len() == 2 * v.len()`, `u` even; `shift < 16`.
     #[inline]
-    pub(super) fn interleave_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) -> usize {
+    pub(super) fn sse2_interleave_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) -> usize {
         let blocks = u.len() / 16;
         let (o, u, v) = (out.as_mut_ptr(), u.as_ptr(), v.as_ptr());
         // SAFETY: SSE2 is baseline; register-only.
@@ -762,6 +1074,22 @@ mod simd {
 
     #[inline]
     pub(super) fn interleave_16(_: &mut [u8], _: &[u8], _: &[u8], _: u32) -> usize {
+        0
+    }
+
+    #[inline]
+    pub(super) fn interleave_even_8(_: &mut [u8], _: &[u8], _: &[u8]) -> usize {
+        0
+    }
+
+    #[inline]
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(super) fn swap_pairs_8(_: &mut [u8], _: &[u8]) -> usize {
+        0
+    }
+
+    #[inline]
+    pub(super) fn interleave_even_16(_: &mut [u8], _: &[u8], _: &[u8], _: u32) -> usize {
         0
     }
 }
@@ -851,28 +1179,17 @@ pub(crate) fn pack(p: &Planar<'_>) -> Packed {
         // Source chroma row for output row r: r for 4:2:0, 2r otherwise.
         let row_step = 1usize << (1 - sy);
         let src_cw = (w + (1 << sx) - 1) >> sx;
-        let mut u_tmp = Vec::new();
-        let mut v_tmp = Vec::new();
         for (r, out) in uv_plane.chunks_exact_mut(uv_stride.max(1)).enumerate() {
             let sr = r * row_step;
             let u_row = &p.planes[1][sr * p.strides[1]..][..src_cw * bps];
             let v_row = &p.planes[2][sr * p.strides[2]..][..src_cw * bps];
-            let (u_row, v_row) = if sx == 1 {
-                (u_row, v_row)
-            } else {
-                // 4:4:4: keep every other sample.
-                u_tmp.clear();
-                v_tmp.clear();
-                for k in 0..cw {
-                    u_tmp.extend_from_slice(&u_row[2 * k * bps..][..bps]);
-                    v_tmp.extend_from_slice(&v_row[2 * k * bps..][..bps]);
-                }
-                (&u_tmp[..], &v_tmp[..])
-            };
-            if high {
-                interleave_row_16(out, u_row, v_row, shift);
-            } else {
-                interleave_row_8(out, u_row, v_row);
+            // 4:4:4 keeps every other sample, picked and interleaved in one
+            // pass.
+            match (sx == 1, high) {
+                (true, true) => interleave_row_16(out, u_row, v_row, shift),
+                (true, false) => interleave_row_8(out, u_row, v_row),
+                (false, true) => interleave_even_row_16(out, u_row, v_row, shift),
+                (false, false) => interleave_even_row_8(out, u_row, v_row),
             }
         }
     }
@@ -1086,6 +1403,109 @@ mod tests {
                     ref_16(&mut b[3..], u16s, v16s, shift);
                     assert_eq!(a, b, "interleave_row_16 n={n} off={off} shift={shift}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn one_pass_444_chroma_matches_pick_then_interleave() {
+        // The old 4:4:4 path: copy every other sample out, then interleave.
+        fn reference(out: &mut [u8], u: &[u8], v: &[u8], bps: usize, shift: u32) {
+            let n = (out.len() / (2 * bps))
+                .min((u.len() / bps).div_ceil(2))
+                .min((v.len() / bps).div_ceil(2));
+            let (mut ut, mut vt) = (Vec::new(), Vec::new());
+            for k in 0..n {
+                ut.extend_from_slice(&u[2 * k * bps..][..bps]);
+                vt.extend_from_slice(&v[2 * k * bps..][..bps]);
+            }
+            if bps == 2 {
+                interleave_row_16(out, &ut, &vt, shift);
+            } else {
+                interleave_row_8(out, &ut, &vt);
+            }
+        }
+        let mut seed = 0x8765_4321u32;
+        let src: Vec<u8> = (0..32768)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        // Odd, block-edge, 1080p and 4K luma widths, at unaligned offsets.
+        for w in (1usize..70).chain([95, 96, 97, 127, 128, 129, 1919, 1920, 3839, 3840, 4096]) {
+            let cw = w.div_ceil(2);
+            for off in [0usize, 1, 5] {
+                let u = &src[off..off + w];
+                let v = &src[off + 9000..off + 9000 + w];
+                let (mut a, mut b) = (vec![0xaa; 2 * cw + off], vec![0xaa; 2 * cw + off]);
+                interleave_even_row_8(&mut a[off..], u, v);
+                reference(&mut b[off..], u, v, 1, 0);
+                assert_eq!(a, b, "8-bit w={w} off={off}");
+                for shift in [0u32, 4, 6, 7] {
+                    let u = &src[off..off + 2 * w];
+                    let v = &src[off + 16000..off + 16000 + 2 * w];
+                    let (mut a, mut b) = (vec![0x55; 4 * cw + 3], vec![0x55; 4 * cw + 3]);
+                    interleave_even_row_16(&mut a[3..], u, v, shift);
+                    reference(&mut b[3..], u, v, 2, shift);
+                    assert_eq!(a, b, "16-bit w={w} off={off} shift={shift}");
+                }
+            }
+        }
+        // Short outputs and rows bound the pair count like before.
+        let (mut a, mut b) = (vec![0; 64], vec![0; 64]);
+        interleave_even_row_8(&mut a[..10], &src[..300], &src[300..600]);
+        reference(&mut b[..10], &src[..300], &src[300..600], 1, 0);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn nv21_pair_swap_matches_scalar() {
+        let src: Vec<u8> = (0..5000u32)
+            .map(|i| (i.wrapping_mul(2_246_822_519) >> 11) as u8)
+            .collect();
+        for n in (0..70).chain([127, 128, 129, 1919, 1920, 3840, 4097]) {
+            for off in [0usize, 1, 7] {
+                let s = &src[off..off + n];
+                let (mut a, mut b) = (vec![0xcc; n + 2], vec![0xcc; n + 2]);
+                swap_pairs_row_8(&mut a[1..n + 1], s);
+                for (o, p) in b[1..n + 1].chunks_exact_mut(2).zip(s.chunks_exact(2)) {
+                    o[0] = p[1];
+                    o[1] = p[0];
+                }
+                assert_eq!(a, b, "n={n} off={off}");
+            }
+        }
+    }
+
+    /// On x86_64 the AVX2 bodies (when the CPU has AVX2) must equal the
+    /// SSE2 ones they replace, block for block.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_rows_match_sse2() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            eprintln!("skipping: no AVX2");
+            return;
+        }
+        let src: Vec<u8> = (0..16384u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        for n in [0usize, 15, 16, 31, 32, 33, 64, 100, 960, 1920, 4096] {
+            let (u, v) = (&src[..n], &src[5000..5000 + n]);
+            let (mut a, mut b) = (vec![0u8; 2 * n], vec![0u8; 2 * n]);
+            let done = unsafe { simd::avx2::interleave_8(&mut a, u, v) };
+            simd::sse2_interleave_8(&mut b, u, v);
+            assert_eq!(&a[..2 * done], &b[..2 * done], "interleave_8 n={n}");
+            for shift in [0u32, 6, 15] {
+                let (u, v) = (&src[..2 * n], &src[8000..8000 + 2 * n]);
+                let (mut a, mut b) = (vec![0u8; 2 * n], vec![0u8; 2 * n]);
+                let done = unsafe { simd::avx2::shift_16(&mut a, u, shift) };
+                simd::sse2_shift_16(&mut b, u, shift);
+                assert_eq!(&a[..2 * done], &b[..2 * done], "shift_16 n={n}");
+                let (mut a, mut b) = (vec![0u8; 4 * n], vec![0u8; 4 * n]);
+                let done = unsafe { simd::avx2::interleave_16(&mut a, u, v, shift) };
+                simd::sse2_interleave_16(&mut b, u, v, shift);
+                assert_eq!(&a[..4 * done], &b[..4 * done], "interleave_16 n={n}");
             }
         }
     }
@@ -1876,6 +2296,254 @@ mod tests {
             return;
         };
         check_clip(&clip, open_dav1d, "sw-av1 (dav1d)", PixelFormat::P010);
+    }
+
+    // ---- seek pre-roll -------------------------------------------------
+
+    /// Decode a clip in full, then again with a seek floor at frame 75
+    /// (2.5 s, mid-GOP): access units nothing depends on are dropped before
+    /// the floor (`skipped` counts them), and every picture from the floor
+    /// on is bit-identical to the full decode, none missing or added.
+    fn check_pre_roll<D: VideoDecoder>(
+        label: &str,
+        codec_args: &[&str],
+        pix_fmt: &str,
+        open: impl Fn(&VideoTrackInfo) -> Result<D>,
+        skipped: impl Fn(&D) -> u32,
+        expect_skips: bool,
+    ) {
+        let mut files = TempFiles(Vec::new());
+        let Some(clip) = make_clip(codec_args, pix_fmt, 4.0, &mut files) else {
+            skip(&format!("{label}: could not encode the clip"));
+            return;
+        };
+        let mut full_dec = open(&clip.track).expect("open");
+        let full = decode_all(&mut full_dec, &clip.packets);
+        assert_eq!(full.len(), clip.packets.len(), "{label}: full decode");
+        let mut by_pts: Vec<&VideoFrame> = full.iter().collect();
+        by_pts.sort_by(|a, b| a.pts_secs.total_cmp(&b.pts_secs));
+        for k in [75usize, 40, 100] {
+            let target = by_pts[k].pts_secs;
+            let mut dec = open(&clip.track).expect("open");
+            dec.set_seek_floor(Some(target));
+            let mut got = Vec::new();
+            for p in &clip.packets {
+                got.extend(dec.decode(p).expect("decode"));
+            }
+            let skips = skipped(&dec);
+            got.extend(dec.flush().expect("flush"));
+            let want: Vec<&VideoFrame> = full
+                .iter()
+                .filter(|f| !below_seek_floor(Some(target), f.pts_secs))
+                .collect();
+            eprintln!(
+                "{label}: floor {target:.3} s: {skips} access units not decoded, {} pictures out",
+                got.len()
+            );
+            if expect_skips {
+                assert!(skips > 0, "{label}: nothing skipped before {target}");
+            } else {
+                assert_eq!(skips, 0, "{label}: skipped before {target}");
+            }
+            assert_eq!(got.len(), want.len(), "{label}: pictures from the floor on");
+            for (g, w) in got.iter().zip(&want) {
+                assert_eq!(g.pts_secs, w.pts_secs, "{label}: output order");
+                assert!(
+                    g.y_plane == w.y_plane
+                        && g.uv_plane == w.uv_plane
+                        && (g.format, g.width, g.height, g.y_stride, g.uv_stride)
+                            == (w.format, w.width, w.height, w.y_stride, w.uv_stride),
+                    "{label}: picture at {:.3} s differs from the full decode",
+                    g.pts_secs
+                );
+            }
+        }
+    }
+
+    const X264_PYRAMID: &[&str] = &[
+        "-c:v",
+        "libx264",
+        "-x264-params",
+        "bframes=3:b-pyramid=normal:ref=4:keyint=60:min-keyint=60:scenecut=0",
+    ];
+    const X265_PYRAMID: &[&str] = &[
+        "-c:v",
+        "libx265",
+        "-x265-params",
+        "log-level=error:bframes=4:b-pyramid=1:ref=4:keyint=60:min-keyint=60:scenecut=0",
+    ];
+    const X265_TEMPORAL_LAYERS: &[&str] = &[
+        "-c:v",
+        "libx265",
+        "-x265-params",
+        "log-level=error:bframes=4:b-pyramid=1:keyint=60:min-keyint=60:scenecut=0:temporal-layers=3",
+    ];
+
+    #[test]
+    fn live_pre_roll_libavcodec_h264() {
+        if !lavc(VideoCodec::H264, "libx264") {
+            return;
+        }
+        let open = |t: &VideoTrackInfo| LibavcodecDecoder::new(t);
+        let skipped = |d: &LibavcodecDecoder| d.skipped_decodes;
+        check_pre_roll("lavc-h264", X264_PYRAMID, "yuv420p", open, skipped, true);
+        // Every picture a reference: nothing to drop.
+        check_pre_roll(
+            "lavc-h264-ip",
+            &[
+                "-c:v",
+                "libx264",
+                "-x264-params",
+                "bframes=0:keyint=60:min-keyint=60:scenecut=0",
+            ],
+            "yuv420p",
+            open,
+            skipped,
+            false,
+        );
+    }
+
+    #[test]
+    fn live_pre_roll_libavcodec_hevc() {
+        if !lavc(VideoCodec::Hevc, "libx265") {
+            return;
+        }
+        let open = |t: &VideoTrackInfo| LibavcodecDecoder::new(t);
+        let skipped = |d: &LibavcodecDecoder| d.skipped_decodes;
+        check_pre_roll("lavc-hevc", X265_PYRAMID, "yuv420p", open, skipped, true);
+        check_pre_roll(
+            "lavc-hevc-tl",
+            X265_TEMPORAL_LAYERS,
+            "yuv420p",
+            open,
+            skipped,
+            true,
+        );
+        check_pre_roll(
+            "lavc-hevc-10",
+            X265_PYRAMID,
+            "yuv420p10le",
+            open,
+            skipped,
+            true,
+        );
+    }
+
+    #[test]
+    fn live_pre_roll_openh264() {
+        if !live("OpenH264", openh264::available(), "libx264") {
+            return;
+        }
+        let open = |t: &VideoTrackInfo| OpenH264Decoder::new(t);
+        let skipped = |d: &OpenH264Decoder| d.skipped_decodes;
+        let args = [X264_PYRAMID, &["-profile:v", "high"]].concat();
+        check_pre_roll("openh264", &args, "yuv420p", open, skipped, true);
+    }
+
+    #[test]
+    fn live_pre_roll_de265() {
+        if !live("libde265", de265::available(), "libx265") {
+            return;
+        }
+        let open = |t: &VideoTrackInfo| De265Decoder::new(t);
+        let skipped = |d: &De265Decoder| d.skipped_decodes;
+        check_pre_roll("de265", X265_PYRAMID, "yuv420p", open, skipped, true);
+        check_pre_roll(
+            "de265-tl",
+            X265_TEMPORAL_LAYERS,
+            "yuv420p",
+            open,
+            skipped,
+            true,
+        );
+    }
+
+    /// libaom with alt-refs codes shown frames that refresh no slot.
+    const AOM_ARGS: &[&str] = &[
+        "-c:v",
+        "libaom-av1",
+        "-cpu-used",
+        "8",
+        "-g",
+        "60",
+        "-lag-in-frames",
+        "19",
+    ];
+
+    #[test]
+    fn live_pre_roll_dav1d() {
+        if !live("dav1d", dav1d::available(), "libaom-av1") {
+            return;
+        }
+        let open = |t: &VideoTrackInfo| Dav1dDecoder::new(t);
+        let skipped = |d: &Dav1dDecoder| d.skipped_decodes;
+        check_pre_roll("dav1d", AOM_ARGS, "yuv420p", open, skipped, true);
+    }
+
+    #[test]
+    fn live_pre_roll_libavcodec_av1() {
+        if !lavc(VideoCodec::Av1, "libaom-av1") {
+            return;
+        }
+        let open = |t: &VideoTrackInfo| LibavcodecDecoder::new(t);
+        let skipped = |d: &LibavcodecDecoder| d.skipped_decodes;
+        check_pre_roll("lavc-av1", AOM_ARGS, "yuv420p", open, skipped, true);
+    }
+
+    /// VP9 is never dropped (later frames use the previous frame's motion
+    /// vectors and the frame contexts it updates), so the floor only
+    /// withholds output; libavcodec's VP9 matches libvpx bit for bit.
+    #[test]
+    fn live_vp9_libavcodec_matches_libvpx_bit_for_bit() {
+        if !lavc(VideoCodec::Vp9, "libvpx-vp9") || !vpx::available() {
+            return;
+        }
+        for (pix_fmt, profile) in [("yuv420p", "0"), ("yuv420p10le", "2")] {
+            let mut files = TempFiles(Vec::new());
+            let Some(clip) = make_clip(
+                &[
+                    "-c:v",
+                    "libvpx-vp9",
+                    "-profile:v",
+                    profile,
+                    "-deadline",
+                    "realtime",
+                    "-cpu-used",
+                    "8",
+                    "-g",
+                    "30",
+                    "-auto-alt-ref",
+                    "1",
+                    "-lag-in-frames",
+                    "10",
+                ],
+                pix_fmt,
+                2.0,
+                &mut files,
+            ) else {
+                skip(&format!("VP9 {pix_fmt}: could not encode"));
+                continue;
+            };
+            let mut lavc = open_libavcodec(&clip.track).unwrap();
+            let mut vpx = open_vpx(&clip.track).unwrap();
+            assert_eq!(
+                open_software(&clip.track).unwrap().name(),
+                "sw-vp9 (libavcodec)"
+            );
+            let a = decode_all(lavc.as_mut(), &clip.packets);
+            let b = decode_all(vpx.as_mut(), &clip.packets);
+            assert_eq!(a.len(), b.len(), "VP9 {pix_fmt}: frame count");
+            assert!(!a.is_empty());
+            for (x, y) in a.iter().zip(&b) {
+                assert_eq!(x.pts_secs, y.pts_secs);
+                assert_eq!(x.format, y.format);
+                assert!(
+                    x.y_plane == y.y_plane && x.uv_plane == y.uv_plane,
+                    "VP9 {pix_fmt}: libavcodec and libvpx differ at {:.3} s",
+                    x.pts_secs
+                );
+            }
+        }
     }
 
     // ---- libavcodec ----------------------------------------------------

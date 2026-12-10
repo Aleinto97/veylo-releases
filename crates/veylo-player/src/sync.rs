@@ -27,6 +27,11 @@ struct ClockState {
     /// towards the audio position instead of stepping it, so audio callback
     /// jitter never makes the video clock jump (or run backwards).
     slew: f64,
+    /// Wall seconds after `anchor_instant` during which `slew` applies; past
+    /// it the clock runs at exactly `speed` again. Bounds a trim meant for
+    /// one callback period so a late burst (48 ms AAudio bursts) or an audio
+    /// stall cannot keep it running and overshoot before the next snap.
+    slew_window: f64,
     /// The timeline was just (re)set: the next audio advance establishes
     /// the output latency and snaps instead of slewing.
     fresh: bool,
@@ -42,11 +47,20 @@ impl ClockState {
             let elapsed = now
                 .saturating_duration_since(self.anchor_instant)
                 .as_secs_f64();
-            self.anchor_media + elapsed * self.speed * (1.0 + self.slew)
+            let slewed = elapsed.min(self.slew_window);
+            self.anchor_media + self.speed * (elapsed + slewed * self.slew)
         }
     }
 
+    /// Re-anchor at `media`, keeping whatever is left of the slew window.
     fn anchor(&mut self, media: f64, now: Instant) {
+        let elapsed = now
+            .saturating_duration_since(self.anchor_instant)
+            .as_secs_f64();
+        self.slew_window = (self.slew_window - elapsed).max(0.0);
+        if self.slew_window == 0.0 {
+            self.slew = 0.0;
+        }
         self.anchor_media = media;
         self.anchor_instant = now;
     }
@@ -56,6 +70,7 @@ impl ClockState {
     fn snap(&mut self, media: f64, now: Instant) {
         self.anchor(media, now);
         self.slew = 0.0;
+        self.slew_window = 0.0;
     }
 
     /// The audio output handed `played_secs` more media time to the device.
@@ -84,6 +99,9 @@ impl ClockState {
             let slew = (err * AUDIO_SLEW_GAIN / played_secs).clamp(-MAX_SLEW, MAX_SLEW);
             self.anchor(predicted.max(0.0), now);
             self.slew = slew;
+            // The trim covers the next callback period only (in wall time),
+            // capped, then the clock returns to rate 1.0 by itself.
+            self.slew_window = (played_secs / self.speed.max(MIN_SPEED)).min(MAX_SLEW_WINDOW_SECS);
         } else {
             self.snap(target, now);
             self.snaps = self.snaps.wrapping_add(1);
@@ -101,6 +119,8 @@ const AUDIO_SLEW_GAIN: f64 = 0.25;
 /// Largest rate trim applied while slewing (25 % of the period, i.e. at most
 /// a few ms of a ~21 ms callback period: invisible in frame timing).
 const MAX_SLEW: f64 = 0.25;
+/// Longest wall time one slew trim stays applied.
+const MAX_SLEW_WINDOW_SECS: f64 = 0.1;
 
 /// Thread-safe playback clock in media seconds.
 ///
@@ -131,6 +151,7 @@ impl MasterClock {
                 audio_pos: 0.0,
                 output_latency: 0.0,
                 slew: 0.0,
+                slew_window: 0.0,
                 fresh: true,
                 snaps: 0,
             }),
@@ -296,7 +317,8 @@ pub enum SyncAction {
 /// Frames more than this far ahead of the clock wait (well under a 60 Hz
 /// vsync, so 24 fps cadence does not wobble).
 pub const EARLY_THRESHOLD_SECS: f64 = 0.002;
-/// Frames more than this far behind the clock are dropped.
+/// Frames more than this far behind the clock are dropped (in wall time:
+/// above 1x it is scaled by the speed, see [`late_threshold`]).
 pub const LATE_THRESHOLD_SECS: f64 = 0.080;
 /// Longest single wait, so pause/seek/speed changes stay responsive.
 pub const MAX_WAIT: Duration = Duration::from_millis(100);
@@ -349,11 +371,22 @@ fn decide(frame_pts: f64, now: f64, speed: f64, paused: bool) -> SyncAction {
         let wall = ahead / speed.max(MIN_SPEED);
         let wait = Duration::try_from_secs_f64(wall).unwrap_or(MAX_WAIT);
         SyncAction::Wait(wait.min(MAX_WAIT))
-    } else if -ahead > LATE_THRESHOLD_SECS {
+    } else if -ahead > late_threshold(speed) {
         SyncAction::Drop
     } else {
         SyncAction::PresentNow
     }
+}
+
+/// Media seconds behind the clock past which a frame is dropped at `speed`.
+///
+/// [`LATE_THRESHOLD_SECS`] is a wall-time budget; above 1x the clock covers
+/// more media per wall second, so the media threshold grows with the speed
+/// (2x keeps the same 80 ms of wall time instead of halving it). Slower
+/// speeds keep the 1x threshold.
+pub fn late_threshold(speed: f64) -> f64 {
+    let speed = if speed.is_finite() { speed.max(1.0) } else { 1.0 };
+    LATE_THRESHOLD_SECS * speed
 }
 
 #[cfg(test)]
@@ -566,6 +599,7 @@ mod tests {
             audio_pos: media,
             output_latency: 0.0,
             slew: 0.0,
+            slew_window: 0.0,
             fresh: false,
             snaps: 0,
         }
@@ -674,6 +708,14 @@ mod tests {
             SyncAction::Wait(d) => assert!((d.as_secs_f64() - 0.02).abs() < 1e-6),
             other => panic!("expected Wait, got {other:?}"),
         }
+        // At 2x the late budget is 80 ms of wall time = 160 ms of media.
+        assert_eq!(decide(0.88, 1.0, 2.0, false), SyncAction::PresentNow);
+        assert_eq!(decide(0.83, 1.0, 2.0, false), SyncAction::Drop);
+        // Below 1x the 1x threshold stays.
+        assert_eq!(decide(0.95, 1.0, 0.5, false), SyncAction::PresentNow);
+        assert_eq!(decide(0.9, 1.0, 0.5, false), SyncAction::Drop);
+        assert_eq!(late_threshold(4.0), LATE_THRESHOLD_SECS * 4.0);
+        assert_eq!(late_threshold(f64::NAN), LATE_THRESHOLD_SECS);
         // Paused and early: poll at the cap.
         assert_eq!(decide(1.02, 1.0, 1.0, true), SyncAction::Wait(MAX_WAIT));
         assert_eq!(decide(f64::NAN, 1.0, 1.0, false), SyncAction::PresentNow);
@@ -747,5 +789,54 @@ mod tests {
         assert_eq!(clock.snap_count(), 3);
         clock.set_output_latency(0.025);
         assert!(approx(clock.output_latency_secs(), 0.025, 1e-12));
+    }
+
+    #[test]
+    fn slew_expires_after_its_window() {
+        const PERIOD: f64 = 0.021_333;
+        let t0 = Instant::now();
+        let at = |secs: f64| t0 + Duration::from_secs_f64(secs);
+
+        // A callback 4 ms early starts a positive trim ...
+        let mut st = running_state(10.0, t0);
+        let now = at(PERIOD - 0.004);
+        st.advance_audio(PERIOD, now);
+        assert!(st.slew > 0.0);
+        assert!(st.slew_window > 0.0 && st.slew_window <= MAX_SLEW_WINDOW_SECS);
+        let start = st.now_media(now);
+        let correction = st.slew * st.slew_window;
+        // ... then the audio stalls for a whole second: the clock gains the
+        // one-period correction and then runs at exactly 1x, instead of
+        // running 1 s * (1 + slew) ahead.
+        let stalled = st.now_media(now + Duration::from_secs(1));
+        assert!(approx(stalled - start, 1.0 + correction, 1e-9), "{stalled}");
+        assert!(correction < 0.004 * AUDIO_SLEW_GAIN + 1e-9);
+        // After the window the rate is exactly 1.0.
+        let a = st.now_media(now + Duration::from_millis(500));
+        let b = st.now_media(now + Duration::from_millis(600));
+        assert!(approx(b - a, 0.1, 1e-9));
+
+        // A late callback (negative trim) stops slowing the clock too.
+        let mut st = running_state(10.0, t0);
+        let late = at(PERIOD + 0.004);
+        st.advance_audio(PERIOD, late);
+        assert!(st.slew < 0.0);
+        let a = st.now_media(late + Duration::from_millis(300));
+        let b = st.now_media(late + Duration::from_millis(400));
+        assert!(approx(b - a, 0.1, 1e-9));
+
+        // A speed change keeps only what is left of the window.
+        let mut st = running_state(10.0, t0);
+        let now = at(PERIOD - 0.004);
+        st.advance_audio(PERIOD, now);
+        let window = st.slew_window;
+        let later = now + Duration::from_secs_f64(window / 2.0);
+        let m = st.now_media(later);
+        st.anchor(m, later);
+        assert!(approx(st.slew_window, window / 2.0, 1e-9));
+        let past = later + Duration::from_secs_f64(window);
+        st.anchor(st.now_media(past), past);
+        assert_eq!(st.slew_window, 0.0);
+        assert_eq!(st.slew, 0.0);
     }
 }

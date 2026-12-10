@@ -62,12 +62,10 @@ impl PcmFormat {
                     | u32::from(b[0]) << 16))
             }
             Self::S32Le => {
-                each!(4, |b| (f64::from(i32::from_le_bytes(*b)) / 2_147_483_648.0)
-                    as f32)
+                each!(4, |b| s32(i32::from_le_bytes(*b)))
             }
             Self::S32Be => {
-                each!(4, |b| (f64::from(i32::from_be_bytes(*b)) / 2_147_483_648.0)
-                    as f32)
+                each!(4, |b| s32(i32::from_be_bytes(*b)))
             }
             Self::F32Le => each!(4, |b| float(f64::from(f32::from_le_bytes(*b)))),
             Self::F32Be => each!(4, |b| float(f64::from(f32::from_be_bytes(*b)))),
@@ -75,6 +73,14 @@ impl PcmFormat {
             Self::F64Be => each!(8, |b| float(f64::from_be_bytes(*b))),
         }
     }
+}
+
+/// Full-scale-normalised 32-bit sample. `i as f32` rounds to nearest even
+/// at 24 bits and the power-of-two scale is exact, so this equals the
+/// `f64` divide it replaces bit for bit, without the double conversion.
+#[inline(always)]
+fn s32(i: i32) -> f32 {
+    (i as f32) * (1.0 / 2_147_483_648.0)
 }
 
 /// Raw PCM track decoder.
@@ -198,6 +204,23 @@ mod tests {
         assert_close(&mono(PcmFormat::S32Le, &le), &want);
         assert_close(&mono(PcmFormat::S32Be, &be), &want);
         assert!(mono(PcmFormat::S32Le, &i32::MAX.to_le_bytes())[0] <= 1.0);
+    }
+
+    #[test]
+    fn s32_scaling_matches_the_f64_divide_bit_for_bit() {
+        let mut vals = vec![i32::MIN, i32::MAX, 0, 1, -1, 255, -255, 1 << 7, (1 << 24) + 1];
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..200_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            vals.push(x as i32);
+            vals.push((x as i32) >> (x >> 59) as u32);
+        }
+        for v in vals {
+            let old = (f64::from(v) / 2_147_483_648.0) as f32;
+            assert_eq!(s32(v).to_bits(), old.to_bits(), "{v}");
+        }
     }
 
     #[test]

@@ -273,6 +273,21 @@ fn probe_lists_driver_and_profiles() {
     }
 }
 
+#[test]
+fn every_open_shares_one_initialised_display() {
+    let first = match vaapi::Display::open() {
+        Ok(d) => d,
+        Err(e) => return skip(&format!("{e}")),
+    };
+    let second = vaapi::Display::open().expect("the shared display opens again");
+    assert_eq!(first.dpy, second.dpy, "one vaInitialize per process");
+    drop(first);
+    // Dropping one handle leaves the display usable for the others.
+    assert!(!second.profiles().expect("profiles").is_empty());
+    let third = vaapi::Display::open().expect("still shared");
+    assert_eq!(third.dpy, second.dpy);
+}
+
 /// Decode Annex B access units and compare with software output.
 fn check_annexb(label: &str, w: u32, h: u32, x264: &[&str]) {
     if !ready() {

@@ -182,10 +182,24 @@ struct Output {
   int peak_nits = 0;
 };
 
+// The DXGI factory the platform thread reads outputs through: made once and again only when it
+// went stale (IsCurrent() turns false once an adapter, a display or its HDR mode changed), not on
+// every "screen" / "refresh" call. Platform thread only; never destroyed, so nothing is released
+// during static destruction at exit.
+IDXGIFactory1* CurrentFactory() {
+  static auto* cached = new ComPtr<IDXGIFactory1>();
+  if (*cached && (*cached)->IsCurrent()) return cached->Get();
+  if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(cached->ReleaseAndGetAddressOf())))) {
+    cached->Reset();
+    return nullptr;
+  }
+  return cached->Get();
+}
+
 Output ReadOutput(HMONITOR monitor) {
   Output out;
-  ComPtr<IDXGIFactory1> factory;
-  if (!monitor || FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return out;
+  IDXGIFactory1* factory = monitor ? CurrentFactory() : nullptr;
+  if (!factory) return out;
   ComPtr<IDXGIAdapter1> adapter;
   for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
     ComPtr<IDXGIOutput> output;
@@ -206,8 +220,8 @@ Output ReadOutput(HMONITOR monitor) {
 // Whether the monitor's DXGI adapter renders in software (WARP / Microsoft Basic Render Driver:
 // VMs, remote sessions, GPU-less machines such as CI's).
 bool SoftwareAdapter(HMONITOR monitor) {
-  ComPtr<IDXGIFactory1> factory;
-  if (!monitor || FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
+  IDXGIFactory1* factory = monitor ? CurrentFactory() : nullptr;
+  if (!factory) return false;
   ComPtr<IDXGIAdapter1> adapter;
   for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
     ComPtr<IDXGIOutput> output;
@@ -683,6 +697,9 @@ EncodableValue VideoWindow::AttachRust(const EncodableValue* arguments) {
       PositionWindow();
       const int32_t rc = presenter->attach_window(video_, adapter_luid_, hdr_output ? 1u : 0u);
       if (rc >= 0) {
+        // The attach joined any presenter thread an earlier detach left running: the window it
+        // drew into can go now.
+        if (rust_detach_pending_) FinishPendingDetach();
         rust_ = presenter;
         rust_->set_fit(fit_);
         UpdateRustSize();
@@ -709,6 +726,8 @@ EncodableValue VideoWindow::AttachRustTexture(const VeyloRustWinPresenter* prese
   if (!texture_registrar_) return fail("Flutter's texture registrar isn't available.");
   const int32_t rc = presenter->attach_texture(adapter_luid_);
   if (rc < 0) return fail("The Rust presenter couldn't draw into a texture (" + std::to_string(rc) + ").");
+  // As in the window mode: an earlier presenter thread is gone once an attach succeeded.
+  if (rust_detach_pending_) FinishPendingDetach();
   auto texture = std::make_shared<RustTexture>();
   texture->presenter = presenter;
   texture->registrar = texture_registrar_.get();
@@ -799,8 +818,29 @@ void VideoWindow::UpdateRustSize() {
   if (w > 0 && h > 0) rust_->set_size(w, h);
 }
 
+// Retries a window-mode detach that timed out earlier. True once no presenter thread can present
+// into a window of ours any more.
+bool VideoWindow::RetryPendingDetach() {
+  if (!rust_detach_pending_) return true;
+  if (pending_presenter_ && !DetachPresenter(pending_presenter_)) return false;
+  FinishPendingDetach();
+  return true;
+}
+
+// The presenter let go of the window its timed-out detach kept alive (a later detach finished, or
+// an attach joined its thread): destroy that window, unless it is the current one again.
+void VideoWindow::FinishPendingDetach() {
+  HWND window = pending_window_;
+  rust_detach_pending_ = false;
+  pending_presenter_ = nullptr;
+  pending_window_ = nullptr;
+  if (window && window != video_) DestroyWindow(window);
+}
+
+// Stops the Rust presenter. False while its thread may still present into the video window (the
+// window is then kept, hidden, until RetryPendingDetach or a later attach finds the thread gone).
 bool VideoWindow::DetachRust() {
-  if (!rust_) return true;
+  if (!rust_) return RetryPendingDetach();
   const VeyloRustWinPresenter* presenter = rust_;
   const bool had_window = rust_window_;
   rust_ = nullptr;
@@ -821,6 +861,11 @@ bool VideoWindow::DetachRust() {
   rust_window_ = false;
   if (!stopped && had_window && video_) {
     // Keep the HWND alive while the presenter thread still holds its swap chain; just hide it.
+    // Every later Attach / AttachRust / Detach / DestroyVideoWindow sees the pending detach and
+    // leaves this window alone until the thread is known to be gone.
+    rust_detach_pending_ = true;
+    pending_presenter_ = presenter;
+    pending_window_ = video_;
     ShowWindow(video_, SW_HIDE);
     return false;
   }
@@ -828,7 +873,7 @@ bool VideoWindow::DetachRust() {
 }
 
 void VideoWindow::Detach() {
-  const bool can_destroy_window = DetachRust();
+  DetachRust();
   if (mpv_) {
     // mpv lets go of the window (and its swapchain) before the window goes away.
     mpv_->Set("vo", "null");
@@ -836,7 +881,9 @@ void VideoWindow::Detach() {
     mpv_->Set("target-peak", "auto");
     mpv_.reset();
   }
-  if (can_destroy_window) DestroyVideoWindow();
+  // Destroys the window, or (a stopping presenter still draws into it) only hides it and lets go
+  // of it, so the next attach makes a fresh one instead of sharing a swap chain's window.
+  DestroyVideoWindow();
   ExtendFrame(false);
 }
 
@@ -855,8 +902,15 @@ bool VideoWindow::CreateVideoWindow() {
 
 void VideoWindow::DestroyVideoWindow() {
   if (!video_) return;
-  DestroyWindow(video_);
+  HWND window = video_;
   video_ = nullptr;
+  if (rust_detach_pending_ && window == pending_window_) {
+    // A presenter thread that hasn't stopped yet still presents into it: hidden now, destroyed
+    // by FinishPendingDetach once that thread is gone (left to process exit otherwise).
+    ShowWindow(window, SW_HIDE);
+    return;
+  }
+  DestroyWindow(window);
 }
 
 // Per-pixel alpha for the runner's client area. Extending the frame into it (with or without an
@@ -893,12 +947,17 @@ void VideoWindow::PositionWindow() {
   if (rust_window_ && rect_) {
     // The Rust picture's area ("setRect"), logical pixels at the runner's DPI.
     const double scale = static_cast<double>(FlutterDesktopGetDpiForHWND(runner_)) / 96.0;
+    // Each edge is rounded from its own logical position (not the left edge plus a rounded
+    // width), as Flutter rounds the picture's edges: at fractional scales a rounded width could
+    // end a pixel short of (or past) Flutter's right / bottom edge and leave a 1 px seam.
     const LONG left = client.left + static_cast<LONG>(std::lround(rect_->x * scale));
     const LONG top = client.top + static_cast<LONG>(std::lround(rect_->y * scale));
+    const LONG right = client.left + static_cast<LONG>(std::lround((rect_->x + rect_->w) * scale));
+    const LONG bottom = client.top + static_cast<LONG>(std::lround((rect_->y + rect_->h) * scale));
     area.left = std::max(left, client.left);
     area.top = std::max(top, client.top);
-    area.right = std::min(left + static_cast<LONG>(std::lround(rect_->w * scale)), client.right);
-    area.bottom = std::min(top + static_cast<LONG>(std::lround(rect_->h * scale)), client.bottom);
+    area.right = std::min(right, client.right);
+    area.bottom = std::min(bottom, client.bottom);
     if (area.right <= area.left || area.bottom <= area.top) {
       ShowWindow(video_, SW_HIDE);
       return;
@@ -981,10 +1040,20 @@ void VideoWindow::OnWindowMessage(UINT message) {
   }
   if (!video_) return;
   switch (message) {
+    case WM_DPICHANGED: {
+      // The same logical picture rect at the new scale. The runner has applied the suggested
+      // window rect by now; while its client area is still empty (mid-transition) the WM_SIZE
+      // that follows positions the window instead.
+      RECT client{};
+      if (GetClientRect(runner_, &client) && client.right > client.left && client.bottom > client.top) {
+        PositionWindow();
+        UpdateRustSize();
+      }
+      break;
+    }
     case WM_MOVE:
     case WM_SIZE:
     case WM_WINDOWPOSCHANGED:
-    case WM_DPICHANGED:
     case WM_ACTIVATE:
     case WM_ACTIVATEAPP:
     case WM_SHOWWINDOW:

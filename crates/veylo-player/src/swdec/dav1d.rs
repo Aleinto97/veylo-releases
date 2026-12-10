@@ -12,10 +12,10 @@ use std::sync::OnceLock;
 use libloading::Library;
 
 use super::{
-    below_seek_floor, decode_error, decoder_threads_for_track, library_error, load_library, make_frame,
-    pack, planar_from_raw, pts_to_us, resolve_color, signal_from_h273, symbol, us_to_pts, Chroma,
+    below_seek_floor, decode_error, library_error, load_library, make_frame, pack, planar_from_raw,
+    pts_to_us, resolve_color, signal_from_h273, symbol, threads_for_track, us_to_pts, Chroma,
 };
-use crate::bitstream::{self, ColorSignal};
+use crate::bitstream::{self, av1, ColorSignal};
 use crate::{HdrMetadata, Packet, PlayerError, Result, VideoDecoder, VideoFrame, VideoTrackInfo};
 
 /// `DAV1D_ERR(EAGAIN)`.
@@ -208,6 +208,30 @@ pub struct Dav1dDecoder {
     /// Last static HDR metadata seen in metadata OBUs.
     hdr: HdrMetadata,
     seek_floor: Option<f64>,
+    /// The latest sequence header, for reading frame headers.
+    seq: Option<av1::Av1SequenceHeader>,
+    /// A key frame went in since open / the last reset.
+    keyframe_seen: bool,
+    /// Temporal units dropped undecoded before the current seek floor.
+    pub(super) skipped_decodes: u32,
+}
+
+/// dav1d's `(n_threads, max_frame_delay)` for a stream.
+///
+/// Decoded-picture memory grows with the frames in flight
+/// (`max_frame_delay`), not with `n_threads`: the extra threads only
+/// work on tiles, rows and loop filters of those frames. The delay is
+/// pinned to what dav1d derived from the old, resolution-capped thread
+/// count (`ceil(sqrt(n))`, at most 3), so no extra picture buffers are
+/// held, while every core (2 to 8) joins the pool.
+fn dav1d_threading(cores: usize, width: u32, height: u32, fps: f64) -> (c_int, c_int) {
+    let capped = threads_for_track(cores, width, height, fps);
+    let mut delay = 1usize;
+    while delay * delay < capped {
+        delay += 1;
+    }
+    let threads = cores.clamp(2, 8);
+    (threads as c_int, delay.clamp(1, 3).min(threads) as c_int)
 }
 
 // SAFETY: the context is only used through `&mut self`; dav1d's worker
@@ -220,8 +244,9 @@ impl Dav1dDecoder {
         // SAFETY: the settings struct is fully initialised by dav1d.
         let mut settings: Dav1dSettings = unsafe { std::mem::zeroed() };
         unsafe { (api.default_settings)(&mut settings) };
-        settings.n_threads =
-            decoder_threads_for_track(track.width, track.height, track.fps) as c_int;
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        (settings.n_threads, settings.max_frame_delay) =
+            dav1d_threading(cores, track.width, track.height, track.fps);
         // Scalable streams: decode and output only operating point 0's
         // highest layer, never every spatial layer as its own picture.
         settings.operating_point = 0;
@@ -235,24 +260,57 @@ impl Dav1dDecoder {
         // SAFETY: static version string.
         let version = unsafe { CStr::from_ptr((api.version)()) };
         log::debug!(
-            "dav1d {} with {} threads",
+            "dav1d {} with {} threads, {} frames in flight",
             version.to_string_lossy(),
-            settings.n_threads
+            settings.n_threads,
+            settings.max_frame_delay
         );
         // av1C: marker/version byte 0x81, three header bytes, then configOBUs.
         let config_obus = match track.extra_data.as_slice() {
             [m, _, _, _, obus @ ..] if m & 0x80 != 0 && !obus.is_empty() => obus.to_vec(),
             _ => Vec::new(),
         };
-        Ok(Self {
+        let mut dec = Self {
             api,
             ctx,
             track: track.clone(),
             config_pending: !config_obus.is_empty(),
-            config_obus,
+            config_obus: Vec::new(),
             hdr: HdrMetadata::default(),
             seek_floor: None,
-        })
+            seq: None,
+            keyframe_seen: false,
+            skipped_decodes: 0,
+        };
+        dec.note_sequence_header(&config_obus);
+        dec.config_obus = config_obus;
+        Ok(dec)
+    }
+
+    /// Adopt the last sequence header OBU of `data`, if any.
+    fn note_sequence_header(&mut self, data: &[u8]) {
+        let Ok(obus) = av1::split_obus(data) else {
+            return;
+        };
+        for obu in obus
+            .iter()
+            .filter(|o| o.obu_type == av1::OBU_SEQUENCE_HEADER)
+        {
+            self.seq = av1::Av1SequenceHeader::parse(obu.payload).ok();
+        }
+    }
+
+    /// Whether a seek pre-roll may drop this temporal unit: well before
+    /// the floor, after a key frame, and no frame in it refreshes a
+    /// reference slot (nor carries a sequence header or metadata).
+    fn pre_roll_skips(&self, packet: &Packet) -> bool {
+        self.keyframe_seen
+            && !self.config_pending
+            && bitstream::seek_skips_decode(self.seek_floor, packet.pts_secs)
+            && self
+                .seq
+                .as_ref()
+                .is_some_and(|seq| av1::temporal_unit_is_disposable(seq, &packet.data))
     }
 
     /// Send one buffer (copied) and collect what the decoder outputs.
@@ -389,6 +447,16 @@ impl VideoDecoder for Dav1dDecoder {
     fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>> {
         let pts_us = pts_to_us(packet.pts_secs);
         let mut out = Vec::new();
+        // Sequence headers travel with key frames; while a seek floor is
+        // set every unit is checked (it is cheap: OBU headers only).
+        if packet.is_keyframe || self.seek_floor.is_some() {
+            self.note_sequence_header(&packet.data);
+        }
+        if self.pre_roll_skips(packet) {
+            self.skipped_decodes += 1;
+            return Ok(out);
+        }
+        self.keyframe_seen |= packet.is_keyframe;
         if self.config_pending {
             self.config_pending = false;
             let obus = std::mem::take(&mut self.config_obus);
@@ -413,11 +481,46 @@ impl VideoDecoder for Dav1dDecoder {
         unsafe { (self.api.flush)(self.ctx) };
         self.config_pending = !self.config_obus.is_empty();
         self.seek_floor = None;
+        self.keyframe_seen = false;
         Ok(())
     }
 
     fn set_seek_floor(&mut self, floor_secs: Option<f64>) {
         self.seek_floor = floor_secs.filter(|f| f.is_finite());
+        if self.skipped_decodes > 0 {
+            log::debug!(
+                "dav1d: {} temporal units before the seek floor not decoded",
+                self.skipped_decodes
+            );
+        }
+        self.skipped_decodes = 0;
+    }
+}
+
+#[cfg(test)]
+mod threading_tests {
+    use super::*;
+
+    #[test]
+    fn threads_grow_but_frames_in_flight_do_not() {
+        for cores in 1..=32 {
+            for (w, h, fps) in [
+                (1280, 720, 30.0),
+                (1920, 1080, 60.0),
+                (3840, 2160, 24.0),
+                (3840, 2160, 60.0),
+                (0, 0, 0.0),
+            ] {
+                let (threads, delay) = dav1d_threading(cores, w, h, fps);
+                let old = threads_for_track(cores, w, h, fps);
+                assert_eq!(threads as usize, cores.clamp(2, 8));
+                assert!(threads as usize >= old);
+                // dav1d's own default for the old count: ceil(sqrt(n)).
+                let auto = (old as f64).sqrt().ceil() as c_int;
+                assert_eq!(delay, auto.min(3), "{cores} cores {w}x{h}@{fps}");
+                assert!((1..=3).contains(&delay));
+            }
+        }
     }
 }
 

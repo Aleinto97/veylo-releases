@@ -16,6 +16,13 @@
 //! [`VideoFrame`]s. Vendor tiled / compressed layouts are refused with
 //! [`PlayerError::HwDec`] so the engine falls back to software decoding.
 //!
+//! On a thread that opted in with [`set_nonblocking_input`] (the engine's
+//! worker), a codec without a free input buffer never holds the caller up:
+//! [`VideoDecoder::decode`] drains ready output once and, if the codec
+//! still has no free input, returns [`PlayerError::Io`] with
+//! [`std::io::ErrorKind::WouldBlock`] without consuming the packet (the
+//! caller decodes it again shortly). End of stream still drains fully.
+//!
 //! Which codec opens is deterministic: the app registers the device's
 //! decoder catalog once ([`register_device_codecs`], from Kotlin's
 //! `MediaCodecList`); hardware decoders come first on real devices (10-bit
@@ -26,14 +33,16 @@
 //! `AMediaCodec_createDecoderByType`.
 
 use std::borrow::Cow;
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use super::HwProbe;
 use crate::bitstream::av1::Av1Config;
 use crate::bitstream::hevc::HvccConfig;
-use crate::bitstream::{self, AvccConfig, ColorSignal};
+use crate::bitstream::{self, AuScan, AvccConfig, ColorSignal, NalCodec, PreRollGate};
 use crate::{
     ColorRange, ColorSpace, HdrMetadata, Packet, PixelFormat, PlayerError, Result,
     TransferFunction, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo,
@@ -67,6 +76,103 @@ struct Catalog {
 }
 
 static CATALOG: RwLock<Option<Catalog>> = RwLock::new(None);
+
+/// A codec configuration that opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Opened {
+    /// `None`: the platform's choice for the MIME type.
+    name: Option<String>,
+    color_format: i32,
+    /// The configuration carried `operating-rate`.
+    operating_rate: bool,
+}
+
+/// The configuration that last opened per `(MIME type, 10-bit)`. Later
+/// opens try it first, skipping the create / configure / release of
+/// candidates that failed before it.
+static OPENED: Mutex<Option<HashMap<(&'static str, bool), Opened>>> = Mutex::new(None);
+
+fn remembered_choice(mime: &'static str, ten_bit: bool) -> Option<Opened> {
+    OPENED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .get(&(mime, ten_bit))
+        .cloned()
+}
+
+fn remember_choice(mime: &'static str, ten_bit: bool, opened: Opened) {
+    OPENED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert((mime, ten_bit), opened);
+}
+
+/// `(name, colour format)` attempts, name by name. The remembered pair
+/// goes first when it is one of them, unless that would put an Android
+/// software codec ahead of a hardware one (whose earlier failure may have
+/// been passing, such as another instance holding the decoder).
+fn ordered_attempts(
+    names: &[Option<String>],
+    color_formats: &[i32],
+    remembered: Option<&Opened>,
+) -> Vec<(Option<String>, i32)> {
+    let mut attempts: Vec<(Option<String>, i32)> = names
+        .iter()
+        .flat_map(|n| color_formats.iter().map(move |&cf| (n.clone(), cf)))
+        .collect();
+    let Some(r) = remembered else {
+        return attempts;
+    };
+    let Some(pos) = attempts
+        .iter()
+        .position(|(n, cf)| *n == r.name && *cf == r.color_format)
+    else {
+        return attempts;
+    };
+    let to_software = r.name.as_deref().is_some_and(is_android_software);
+    let jumps_hardware = attempts[..pos]
+        .iter()
+        .any(|(n, _)| *n != r.name && n.as_deref().is_some_and(|n| !is_android_software(n)));
+    if !(to_software && jumps_hardware) {
+        let first = attempts.remove(pos);
+        attempts.insert(0, first);
+    }
+    attempts
+}
+
+/// `configure` refused a format that carried `operating-rate`.
+struct OperatingRateRefused;
+
+impl OperatingRateRefused {
+    const TAG: &'static str = "configuration with operating-rate refused";
+
+    fn into_error(self, codec: &str, color_format: i32, status: i32) -> PlayerError {
+        hwdec(format!(
+            "{}: {codec} (colour format {color_format:#x}): status {status}",
+            Self::TAG
+        ))
+    }
+
+    fn is(e: &PlayerError) -> bool {
+        matches!(e, PlayerError::HwDec(m) if m.starts_with(Self::TAG))
+    }
+}
+
+/// `operating-rate` for a stream: its frame rate, or `Short.MAX_VALUE`
+/// ("as fast as possible") for 4K at 50 fps and up, so the SoC clocks the
+/// decoder for the load up front instead of ramping. `None` when the
+/// frame rate is unknown.
+fn operating_rate(width: u32, height: u32, fps: f64) -> Option<i32> {
+    if !fps.is_finite() || fps <= 0.0 {
+        return None;
+    }
+    if u64::from(width) * u64::from(height) >= 3840 * 2160 && fps >= 49.0 {
+        return Some(i16::MAX as i32);
+    }
+    Some((fps.ceil() as i32).clamp(1, i16::MAX as i32))
+}
 
 /// Registers the device's video decoders (once per process is enough;
 /// a later call replaces the list). `is_emulator`: an Android emulator,
@@ -1175,6 +1281,12 @@ fn pack_frame(buf: &[u8], p: &Planes) -> Result<Packed> {
         && p.v.col_inc == p.u.col_inc
         && p.v.row_inc == p.u.row_inc
         && p.v.offset == p.u.offset + bps;
+    // NV21 (`VUVU...`, 8-bit): one pair swap per row.
+    let swapped = bps == 1
+        && p.u.col_inc == 2
+        && p.v.col_inc == 2
+        && p.v.row_inc == p.u.row_inc
+        && p.u.offset == p.v.offset + 1;
     for (r, out) in uv_plane.chunks_exact_mut(uv_stride).enumerate() {
         if interleaved && (shift == 0 || bps == 2) {
             let row = span(buf, u_origin + r * p.u.row_inc, uv_stride)?;
@@ -1183,6 +1295,13 @@ fn pack_frame(buf: &[u8], p: &Planes) -> Result<Packed> {
             } else {
                 crate::swdec::shift_row_16(out, row, shift);
             }
+            continue;
+        }
+        if swapped {
+            // The same bytes the per-sample walk reads: V from v_origin,
+            // U one byte on, through v_origin + 2 * cw.
+            let row = span(buf, v_origin + r * p.v.row_inc, uv_stride)?;
+            crate::swdec::swap_pairs_row_8(out, row);
             continue;
         }
         let u_row = span(
@@ -1383,6 +1502,10 @@ const INPUT_STALL: Duration = Duration::from_secs(2);
 const EOS_DRAIN: Duration = Duration::from_secs(2);
 /// Output wait per poll while blocked on input or draining (µs).
 const POLL_US: i64 = 10_000;
+/// Gap between two attempts at a free input buffer (non-blocking input)
+/// after which the stall timer starts over: the caller stopped feeding for
+/// a while (paused, or a full picture queue), which is no stall.
+const INPUT_RETRY_GAP: Duration = Duration::from_millis(250);
 /// Keyframes without parameter sets after which an H.264 / HEVC stream
 /// without a configuration record is opened anyway (in-band only).
 const KEYFRAMES_WITHOUT_PS: u32 = 3;
@@ -1390,9 +1513,73 @@ const KEYFRAMES_WITHOUT_PS: u32 = 3;
 /// stops waiting (a demuxer that never flags keyframes).
 const MAX_KEYFRAME_WAIT: u32 = 600;
 
+thread_local! {
+    /// Whether MediaCodec decoders called on this thread turn a packet away
+    /// instead of waiting for a free input buffer.
+    static NONBLOCKING_INPUT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Make MediaCodec decoders called on this thread return
+/// [`PlayerError::Io`] with [`std::io::ErrorKind::WouldBlock`] when the
+/// codec has no free input buffer, instead of waiting for one: the packet
+/// was not consumed and is decoded again later. Pictures drained meanwhile
+/// come out of the next decode or flush. The engine's worker opts in so a
+/// busy codec never makes a due picture late; other callers keep the
+/// blocking behaviour.
+pub fn set_nonblocking_input(on: bool) {
+    NONBLOCKING_INPUT.with(|c| c.set(on));
+}
+
+fn nonblocking_input() -> bool {
+    NONBLOCKING_INPUT.with(Cell::get)
+}
+
+fn would_block() -> PlayerError {
+    PlayerError::Io(std::io::ErrorKind::WouldBlock.into())
+}
+
+/// When a codec that keeps turning input away has stalled: attempts made
+/// without long gaps between them found no free input buffer for
+/// [`INPUT_STALL`].
+#[derive(Debug, Default)]
+struct InputStall {
+    since: Option<Instant>,
+    last: Option<Instant>,
+}
+
+impl InputStall {
+    /// Note an attempt at `now` that found no free input buffer; `true`
+    /// once the codec counts as stalled.
+    fn blocked(&mut self, now: Instant) -> bool {
+        let resumed = self
+            .last
+            .is_none_or(|last| now.saturating_duration_since(last) > INPUT_RETRY_GAP);
+        if resumed || self.since.is_none() {
+            self.since = Some(now);
+        }
+        self.last = Some(now);
+        self.since
+            .is_some_and(|since| now.saturating_duration_since(since) > INPUT_STALL)
+    }
+
+    /// An input buffer came free.
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// A MediaCodec decoder for `track`.
 pub fn create_video_decoder(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     Ok(Box::new(MediaCodecDecoder::new(track)?))
+}
+
+/// Input of one packet for [`MediaCodecDecoder::queue`].
+enum Input<'a> {
+    /// Queued as they are.
+    Bytes(Cow<'a, [u8]>),
+    /// 4-byte length-prefixed NAL units, turned into Annex B in place in
+    /// the codec's input buffer (one copy instead of two).
+    Len4(&'a [u8]),
 }
 
 struct MediaCodecDecoder {
@@ -1419,6 +1606,22 @@ struct MediaCodecDecoder {
     track_signal: ColorSignal,
     sei_hdr: HdrMetadata,
     seek_floor: Option<f64>,
+    /// Which access units a seek pre-roll may leave unqueued (H.264 /
+    /// HEVC).
+    pre_roll: Option<PreRollGate>,
+    /// Access units not queued before the current seek floor.
+    skipped_decodes: u32,
+    /// Configure with `operating-rate` (cleared for a codec that refused
+    /// a configuration carrying it).
+    use_operating_rate: bool,
+    /// An input buffer dequeued before [`Self::prepare`] (non-blocking
+    /// input) and not filled yet. Invalid after `AMediaCodec_flush` or a
+    /// reopen, so both clear it.
+    free_input: Option<usize>,
+    /// Pictures drained while a packet was turned away for want of an
+    /// input buffer, handed out first by the next decode or flush.
+    ready: Vec<VideoFrame>,
+    input_stall: InputStall,
 }
 
 impl MediaCodecDecoder {
@@ -1459,7 +1662,18 @@ impl MediaCodecDecoder {
             signal: ColorSignal::default(),
             track_signal: ColorSignal::from_track(track),
             seek_floor: None,
+            pre_roll: match kind {
+                Kind::H264 => Some(PreRollGate::new(NalCodec::H264)),
+                Kind::Hevc => Some(PreRollGate::new(NalCodec::Hevc)),
+                Kind::Vp9 | Kind::Av1 => None,
+            },
+            skipped_decodes: 0,
+            use_operating_rate: true,
+            free_input: None,
+            ready: Vec::new(),
+            input_stall: InputStall::default(),
         };
+        dec.note_csd();
         if dec.csd.is_some() {
             // Open now so a refusal falls back to software before playback.
             dec.open_codec()?;
@@ -1481,6 +1695,11 @@ impl MediaCodecDecoder {
         f.set_i32(c"color-format", color_format);
         // Realtime.
         f.set_i32(c"priority", 0);
+        if self.use_operating_rate {
+            if let Some(rate) = operating_rate(w, h, self.track.fps) {
+                f.set_i32(c"operating-rate", rate);
+            }
+        }
         let (standard, transfer, range) = format_color_keys(&self.track);
         if let Some(v) = standard {
             f.set_i32(c"color-standard", v);
@@ -1540,6 +1759,12 @@ impl MediaCodecDecoder {
             )
         };
         drop(format);
+        if status != AMEDIA_OK
+            && self.use_operating_rate
+            && operating_rate(self.track.width, self.track.height, self.track.fps).is_some()
+        {
+            return Err(OperatingRateRefused.into_error(&codec.name, color_format, status));
+        }
         if status != AMEDIA_OK {
             return Err(hwdec(format!(
                 "{} refused the configuration (colour format {color_format:#x}): status {status}",
@@ -1576,47 +1801,85 @@ impl MediaCodecDecoder {
         } else {
             &[COLOR_FORMAT_YUV420_FLEXIBLE]
         };
-        let attempts: Vec<Option<String>> = match names {
+        let names: Vec<Option<String>> = match names {
             Some(names) => names.into_iter().map(Some).collect(),
             None => vec![None],
         };
-        let mut last = hwdec(format!("no MediaCodec decoder for {}", self.kind.mime()));
-        for name in &attempts {
-            for &cf in color_formats {
-                match self.try_open(name.as_deref(), cf) {
-                    Ok(codec) => {
-                        log::info!(
-                            "mediacodec: {} decoding {} {}x{}{}",
-                            codec.name,
-                            self.kind.label(),
-                            self.track.width,
-                            self.track.height,
-                            if self.ten_bit { " (10-bit)" } else { "" }
-                        );
-                        self.name = format!("mediacodec ({})", codec.name);
-                        self.codec = Some(codec);
-                        self.layout = None;
-                        self.planes = None;
-                        self.eos_sent = false;
-                        self.need_keyframe = true;
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        log::debug!("mediacodec: {e}");
-                        last = e;
-                    }
+        let mime = self.kind.mime();
+        let remembered = remembered_choice(mime, self.ten_bit);
+        let attempts = ordered_attempts(&names, color_formats, remembered.as_ref());
+        let mut last = hwdec(format!("no MediaCodec decoder for {mime}"));
+        for (name, cf) in &attempts {
+            let (name, cf) = (name.as_deref(), *cf);
+            // The remembered pair also says whether it took
+            // `operating-rate`.
+            let remembered_rate = remembered
+                .as_ref()
+                .filter(|r| r.name.as_deref() == name && r.color_format == cf)
+                .map(|r| r.operating_rate);
+            self.use_operating_rate = remembered_rate.unwrap_or(true);
+            let mut opened = self.try_open(name, cf);
+            if self.use_operating_rate && opened.as_ref().is_err_and(OperatingRateRefused::is) {
+                // Some codecs refuse a configuration carrying
+                // `operating-rate`: the same codec once more without it.
+                self.use_operating_rate = false;
+                opened = self.try_open(name, cf);
+            }
+            match opened {
+                Ok(codec) => {
+                    remember_choice(
+                        mime,
+                        self.ten_bit,
+                        Opened {
+                            name: name.map(str::to_owned),
+                            color_format: cf,
+                            operating_rate: self.use_operating_rate,
+                        },
+                    );
+                    log::info!(
+                        "mediacodec: {} decoding {} {}x{}{}",
+                        codec.name,
+                        self.kind.label(),
+                        self.track.width,
+                        self.track.height,
+                        if self.ten_bit { " (10-bit)" } else { "" }
+                    );
+                    self.name = format!("mediacodec ({})", codec.name);
+                    self.codec = Some(codec);
+                    self.free_input = None;
+                    self.input_stall.clear();
+                    self.layout = None;
+                    self.planes = None;
+                    self.eos_sent = false;
+                    self.need_keyframe = true;
+                    return Ok(());
+                }
+                Err(e) => {
+                    log::debug!("mediacodec: {e}");
+                    last = e;
                 }
             }
         }
         Err(last)
     }
 
+    /// Feed the parameter sets of the configuration record to the
+    /// pre-roll gate.
+    fn note_csd(&mut self) {
+        if let (Some(gate), Some(csd)) = (self.pre_roll.as_mut(), self.csd.as_ref()) {
+            gate.observe_config(bitstream::split_annexb_nals(&csd.prefix));
+        }
+    }
+
     /// Input bytes for one packet (Annex B for H.264 / HEVC, parameter
     /// sets re-sent ahead of the first keyframe after a flush), or `None`
-    /// to skip it while waiting for a keyframe / parameter sets. VP9 /
-    /// AV1 packets are borrowed as they are; the Annex B rewrite reuses
-    /// [`Self::stage`] (handed back with [`Self::restage`]).
-    fn prepare<'a>(&mut self, packet: &'a Packet) -> Result<Option<Cow<'a, [u8]>>> {
+    /// to skip it while waiting for a keyframe / parameter sets, or while
+    /// a seek pre-roll drops an access unit nothing depends on. VP9 / AV1
+    /// packets are borrowed as they are, and so are 4-byte length-prefixed
+    /// ones (rewritten in the codec's input buffer, [`Input::Len4`]); the
+    /// other Annex B rewrites reuse [`Self::stage`] (handed back with
+    /// [`Self::restage`]).
+    fn prepare<'a>(&mut self, packet: &'a Packet) -> Result<Option<Input<'a>>> {
         if !self.kind.uses_nals() {
             if self.need_keyframe && !packet.is_keyframe {
                 self.keyframe_wait += 1;
@@ -1629,10 +1892,27 @@ impl MediaCodecDecoder {
             }
             self.need_keyframe = false;
             self.keyframe_wait = 0;
-            return Ok(Some(Cow::Borrowed(&packet.data)));
+            return Ok(Some(Input::Bytes(Cow::Borrowed(&packet.data))));
         }
         let nals = packet_nals(&packet.data, self.nal_length_size)?;
         let keyframe = packet.is_keyframe || has_random_access(self.kind, &nals);
+        let mut scan = AuScan::default();
+        if let Some(gate) = self.pre_roll.as_mut() {
+            for nal in &nals {
+                gate.scan(&mut scan, nal);
+            }
+        }
+        // Seek pre-roll: an access unit no later picture depends on, well
+        // before the floor, is not queued at all (its picture would only
+        // be dropped on output).
+        if !self.need_keyframe
+            && self.codec.is_some()
+            && bitstream::seek_skips_decode(self.seek_floor, packet.pts_secs)
+            && self.pre_roll.as_ref().is_some_and(|g| g.disposable(&scan))
+        {
+            self.skipped_decodes += 1;
+            return Ok(None);
+        }
         if self.need_keyframe && !keyframe {
             self.keyframe_wait += 1;
             if self.keyframe_wait < MAX_KEYFRAME_WAIT || self.codec.is_none() {
@@ -1653,6 +1933,7 @@ impl MediaCodecDecoder {
                         self.ten_bit |= csd.ten_bit;
                         self.sei_hdr = csd.hdr.merge_fallback(&self.sei_hdr);
                         self.csd = Some(csd);
+                        self.note_csd();
                     }
                     None => {
                         self.keyframes_without_ps += 1;
@@ -1669,24 +1950,34 @@ impl MediaCodecDecoder {
             self.open_codec()?;
         }
         let in_band = has_parameter_sets(self.kind, &nals);
-        let mut out = std::mem::take(&mut self.stage);
-        out.clear();
-        out.reserve(packet.data.len() + nals.len() * 4 + 256);
-        if keyframe && self.resend_csd && !in_band {
-            if let Some(csd) = &self.csd {
-                out.extend_from_slice(&csd.prefix);
+        let prefix = (keyframe && self.resend_csd && !in_band)
+            .then(|| self.csd.as_ref().map(|c| c.prefix.as_slice()))
+            .flatten()
+            .filter(|p| !p.is_empty());
+        let single_copy = prefix.is_none()
+            && self.nal_length_size == 4
+            && bitstream::walk_avcc4(&packet.data, |_| {});
+        let input = if single_copy {
+            Input::Len4(&packet.data)
+        } else {
+            let mut out = std::mem::take(&mut self.stage);
+            out.clear();
+            out.reserve(packet.data.len() + nals.len() * 4 + 256);
+            if let Some(prefix) = prefix {
+                out.extend_from_slice(prefix);
             }
-        }
+            for nal in &nals {
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(nal);
+            }
+            Input::Bytes(Cow::Owned(out))
+        };
         if keyframe {
             self.resend_csd = false;
         }
-        for nal in &nals {
-            out.extend_from_slice(&[0, 0, 0, 1]);
-            out.extend_from_slice(nal);
-        }
         self.need_keyframe = false;
         self.keyframe_wait = 0;
-        Ok(Some(Cow::Owned(out)))
+        Ok(Some(input))
     }
 
     /// Keep an Annex B buffer from [`Self::prepare`] for the next packet
@@ -1707,10 +1998,13 @@ impl MediaCodecDecoder {
     }
 
     /// Queue one input buffer, draining output while the codec has no
-    /// free input buffer.
+    /// free input buffer. With `len4_in_place`, `data` is 4-byte length-
+    /// prefixed NAL units that [`bitstream::walk_avcc4`] accepted: their
+    /// lengths become start codes in the input buffer after the copy.
     fn queue(
         &mut self,
         data: &[u8],
+        len4_in_place: bool,
         pts_us: i64,
         flags: u32,
         frames: &mut Vec<VideoFrame>,
@@ -1718,10 +2012,14 @@ impl MediaCodecDecoder {
         let api = self.api;
         let start = Instant::now();
         let mut timeout = 0i64;
+        let mut free = self.free_input.take();
         loop {
             let codec = self.codec_ptr()?;
-            // SAFETY: live codec.
-            let idx = unsafe { (api.dequeue_input)(codec, timeout) };
+            let idx = match free.take() {
+                Some(idx) => idx as isize,
+                // SAFETY: live codec.
+                None => unsafe { (api.dequeue_input)(codec, timeout) },
+            };
             if idx >= 0 {
                 let idx = idx as usize;
                 let mut cap = 0usize;
@@ -1736,8 +2034,16 @@ impl MediaCodecDecoder {
                     self.need_keyframe = true;
                     (0, flags)
                 } else {
-                    // SAFETY: `ptr` is valid for `cap >= data.len()` bytes.
-                    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
+                    // SAFETY: `ptr` is valid for `cap >= data.len()` bytes,
+                    // ours until the buffer is queued below.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+                        if len4_in_place {
+                            let buf = std::slice::from_raw_parts_mut(ptr, data.len());
+                            let rewritten = bitstream::avcc4_to_annexb_in_place(buf);
+                            debug_assert!(rewritten, "walk_avcc4 accepted the packet");
+                        }
+                    }
                     (data.len(), flags)
                 };
                 // SAFETY: returns the dequeued buffer with `len` valid bytes.
@@ -1762,6 +2068,58 @@ impl MediaCodecDecoder {
                 return Err(hwdec("MediaCodec stopped accepting input"));
             }
         }
+    }
+
+    /// A free input buffer without waiting: ready output is drained once
+    /// in between when the codec has none. `None` while it still has none
+    /// (an error once that went on for [`INPUT_STALL`]).
+    fn try_dequeue_input(&mut self, frames: &mut Vec<VideoFrame>) -> Result<Option<usize>> {
+        let api = self.api;
+        for attempt in 0..2 {
+            let codec = self.codec_ptr()?;
+            // SAFETY: live codec.
+            let idx = unsafe { (api.dequeue_input)(codec, 0) };
+            if idx >= 0 {
+                self.input_stall.clear();
+                return Ok(Some(idx as usize));
+            }
+            if idx != INFO_TRY_AGAIN_LATER {
+                return Err(hwdec(format!("AMediaCodec_dequeueInputBuffer: {idx}")));
+            }
+            if attempt == 0 {
+                // Taking pictures out is what lets the codec move on.
+                self.drain(frames, 0)?;
+            }
+        }
+        if self.input_stall.blocked(Instant::now()) {
+            return Err(hwdec("MediaCodec stopped accepting input"));
+        }
+        Ok(None)
+    }
+
+    /// Decode `packet` into `frames`; see [`set_nonblocking_input`] for
+    /// the would-block case (checked before the packet is looked at, so a
+    /// packet turned away leaves no trace).
+    fn decode_into(&mut self, packet: &Packet, frames: &mut Vec<VideoFrame>) -> Result<()> {
+        if nonblocking_input() && self.codec.is_some() && self.free_input.is_none() {
+            let idx = self.try_dequeue_input(frames)?.ok_or_else(would_block)?;
+            self.free_input = Some(idx);
+        }
+        let Some(input) = self.prepare(packet)? else {
+            return Ok(());
+        };
+        let pts_us = pts_to_us(packet.pts_secs);
+        let queued = match input {
+            Input::Len4(data) => self.queue(data, true, pts_us, 0, frames),
+            Input::Bytes(data) => {
+                let queued = self.queue(&data, false, pts_us, 0, frames);
+                self.restage(data);
+                queued
+            }
+        };
+        queued?;
+        self.drain(frames, 0)?;
+        Ok(())
     }
 
     /// Take every ready output buffer (waiting up to `timeout_us` for the
@@ -1934,6 +2292,9 @@ impl MediaCodecDecoder {
         self.need_keyframe = true;
         self.keyframe_wait = 0;
         self.resend_csd = true;
+        self.free_input = None;
+        self.ready.clear();
+        self.input_stall.clear();
     }
 }
 
@@ -1946,23 +2307,23 @@ impl VideoDecoder for MediaCodecDecoder {
         if self.eos_sent {
             self.flush_codec();
         }
-        let Some(data) = self.prepare(packet)? else {
-            return Ok(Vec::new());
-        };
-        let mut frames = Vec::new();
-        let queued = self.queue(&data, pts_to_us(packet.pts_secs), 0, &mut frames);
-        self.restage(data);
-        queued?;
-        self.drain(&mut frames, 0)?;
-        Ok(frames)
+        let mut frames = std::mem::take(&mut self.ready);
+        match self.decode_into(packet, &mut frames) {
+            Ok(()) => Ok(frames),
+            Err(e) => {
+                // Pictures drained before the error come out next time.
+                self.ready = frames;
+                Err(e)
+            }
+        }
     }
 
     fn flush(&mut self) -> Result<Vec<VideoFrame>> {
-        let mut frames = Vec::new();
+        let mut frames = std::mem::take(&mut self.ready);
         if self.codec.is_none() || self.eos_sent {
             return Ok(frames);
         }
-        self.queue(&[], 0, BUFFER_FLAG_END_OF_STREAM, &mut frames)?;
+        self.queue(&[], false, 0, BUFFER_FLAG_END_OF_STREAM, &mut frames)?;
         self.eos_sent = true;
         let start = Instant::now();
         while start.elapsed() < EOS_DRAIN {
@@ -1982,6 +2343,13 @@ impl VideoDecoder for MediaCodecDecoder {
 
     fn set_seek_floor(&mut self, floor_secs: Option<f64>) {
         self.seek_floor = floor_secs.filter(|f| f.is_finite());
+        if self.skipped_decodes > 0 {
+            log::debug!(
+                "mediacodec: {} access units before the seek floor not queued",
+                self.skipped_decodes
+            );
+        }
+        self.skipped_decodes = 0;
     }
 }
 
@@ -2020,6 +2388,50 @@ mod tests {
             rotation_deg: 0,
             dolby_vision_profile: None,
         }
+    }
+
+    #[test]
+    fn input_stall_needs_attempts_without_long_gaps() {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        // Attempts every 2 ms: a stall only once they went on for INPUT_STALL.
+        let mut stall = InputStall::default();
+        let mut t = t0;
+        while t < t0 + INPUT_STALL {
+            assert!(!stall.blocked(t));
+            t += ms(2);
+        }
+        assert!(stall.blocked(t0 + INPUT_STALL + ms(3)));
+        // A caller that stopped feeding for a while (paused) starts over.
+        let mut stall = InputStall::default();
+        assert!(!stall.blocked(t0));
+        assert!(!stall.blocked(t0 + INPUT_STALL * 3));
+        assert!(!stall.blocked(t0 + INPUT_STALL * 3 + ms(2)));
+        // A free input buffer clears it.
+        let mut stall = InputStall::default();
+        let mut t = t0;
+        while t < t0 + INPUT_STALL - ms(10) {
+            assert!(!stall.blocked(t));
+            t += ms(2);
+        }
+        stall.clear();
+        assert!(!stall.blocked(t0 + INPUT_STALL + ms(5)));
+    }
+
+    #[test]
+    fn nonblocking_input_is_per_thread() {
+        assert!(!nonblocking_input());
+        set_nonblocking_input(true);
+        assert!(nonblocking_input());
+        std::thread::spawn(|| assert!(!nonblocking_input()))
+            .join()
+            .expect("thread");
+        set_nonblocking_input(false);
+        assert!(!nonblocking_input());
+        assert!(matches!(
+            would_block(),
+            PlayerError::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
     }
 
     #[test]
@@ -2310,6 +2722,83 @@ mod tests {
         let l = layout(COLOR_FORMAT_QCOM_YVU420_SEMIPLANAR, 4, 4, 4, 4, None);
         let (_, _, _, uv, _) = pack_frame(&buf, &planes_for(&l, 4, 4, false).unwrap()).unwrap();
         assert_eq!(uv, vec![200, 100, 201, 100, 200, 101, 201, 101]);
+    }
+
+    #[test]
+    fn wide_nv21_swaps_pairs_like_the_sample_walk() {
+        // 1918x6 in a 1920-stride buffer with pseudo-random chroma.
+        let (w, h, stride, slice) = (1918usize, 6usize, 1920usize, 6usize);
+        let mut buf = vec![0u8; stride * slice + stride * slice / 2];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = (i as u32).wrapping_mul(2_654_435_761).rotate_left(7) as u8;
+        }
+        let l = layout(
+            COLOR_FORMAT_QCOM_YVU420_SEMIPLANAR,
+            w as u32,
+            h as u32,
+            stride as u32,
+            slice as u32,
+            None,
+        );
+        let (fmt, _, _, uv, uvs) =
+            pack_frame(&buf, &planes_for(&l, w as u32, h as u32, false).unwrap()).unwrap();
+        assert_eq!((fmt, uvs as usize), (PixelFormat::Nv12, w));
+        let base = stride * slice;
+        for r in 0..h / 2 {
+            for c in 0..w / 2 {
+                let at = base + r * stride + 2 * c;
+                assert_eq!(uv[r * w + 2 * c], buf[at + 1], "U r={r} c={c}");
+                assert_eq!(uv[r * w + 2 * c + 1], buf[at], "V r={r} c={c}");
+            }
+        }
+    }
+
+    #[test]
+    fn remembered_codec_goes_first_but_never_software_over_hardware() {
+        let names = vec![
+            Some("c2.qti.hevc.decoder".to_owned()),
+            Some("c2.android.hevc.decoder".to_owned()),
+        ];
+        let cfs = [COLOR_FORMAT_YUVP010, COLOR_FORMAT_YUV420_FLEXIBLE];
+        let plain = ordered_attempts(&names, &cfs, None);
+        assert_eq!(plain.len(), 4);
+        assert_eq!(plain[0], (names[0].clone(), COLOR_FORMAT_YUVP010));
+        // The hardware codec took the flexible format: tried first.
+        let hw = Opened {
+            name: names[0].clone(),
+            color_format: COLOR_FORMAT_YUV420_FLEXIBLE,
+            operating_rate: true,
+        };
+        let got = ordered_attempts(&names, &cfs, Some(&hw));
+        assert_eq!(got[0], (names[0].clone(), COLOR_FORMAT_YUV420_FLEXIBLE));
+        assert_eq!(got.len(), 4);
+        // The software codec won once: hardware still goes first.
+        let sw = Opened {
+            name: names[1].clone(),
+            color_format: COLOR_FORMAT_YUVP010,
+            operating_rate: false,
+        };
+        assert_eq!(ordered_attempts(&names, &cfs, Some(&sw)), plain);
+        // A remembered codec that is not a candidate changes nothing.
+        let gone = Opened {
+            name: Some("c2.exynos.hevc.decoder".to_owned()),
+            ..hw
+        };
+        assert_eq!(ordered_attempts(&names, &cfs, Some(&gone)), plain);
+    }
+
+    #[test]
+    fn operating_rate_follows_frame_rate() {
+        assert_eq!(operating_rate(1920, 1080, 0.0), None);
+        assert_eq!(operating_rate(1920, 1080, f64::NAN), None);
+        assert_eq!(operating_rate(1920, 1080, 23.976), Some(24));
+        assert_eq!(operating_rate(1920, 1080, 60.0), Some(60));
+        assert_eq!(operating_rate(3840, 2160, 30.0), Some(30));
+        assert_eq!(operating_rate(3840, 2160, 59.94), Some(32767));
+        assert!(OperatingRateRefused::is(
+            &OperatingRateRefused.into_error("c", 0x15, -10000)
+        ));
+        assert!(!OperatingRateRefused::is(&hwdec("other")));
     }
 
     #[test]

@@ -23,7 +23,7 @@ use super::{
     planar_from_raw, pts_to_us, resolve_color, symbol, us_to_pts, Chroma,
 };
 use crate::bitstream::h264::{ParsedNal, Sps};
-use crate::bitstream::{AvccConfig, ColorSignal};
+use crate::bitstream::{self, AuScan, AvccConfig, ColorSignal, NalCodec, PreRollGate};
 use crate::{Packet, PlayerError, Result, VideoDecoder, VideoFrame, VideoTrackInfo};
 
 /// `DECODING_STATE` bits that leave the decoder unusable.
@@ -162,6 +162,12 @@ pub struct OpenH264Decoder {
     seek_floor: Option<f64>,
     /// Annex B staging buffer, reused between packets.
     annexb: Vec<u8>,
+    /// Which access units a seek pre-roll may leave undecoded.
+    pre_roll: PreRollGate,
+    /// A key frame went in since open / the last reset.
+    keyframe_seen: bool,
+    /// Access units dropped undecoded before the current seek floor.
+    pub(super) skipped_decodes: u32,
 }
 
 // SAFETY: the decoder is only used through `&mut self`.
@@ -180,10 +186,15 @@ impl OpenH264Decoder {
             signal: ColorSignal::default(),
             seek_floor: None,
             annexb: Vec::new(),
+            pre_roll: PreRollGate::new(NalCodec::H264),
+            keyframe_seen: false,
+            skipped_decodes: 0,
         };
         if !track.extra_data.is_empty() {
             let cfg = AvccConfig::parse(&track.extra_data)?;
             dec.nal_length_size = cfg.nal_length_size;
+            dec.pre_roll
+                .observe_config(cfg.sps.iter().chain(&cfg.pps).map(Vec::as_slice));
             for nal in cfg.sps.iter().chain(&cfg.pps) {
                 dec.inspect_nal(nal);
                 dec.config.extend_from_slice(&[0, 0, 0, 1]);
@@ -262,6 +273,14 @@ impl OpenH264Decoder {
                 }
             }
         }
+    }
+
+    /// Whether a seek pre-roll may drop this access unit undecoded.
+    fn pre_roll_skips(&self, scan: &AuScan, pts_secs: f64) -> bool {
+        self.keyframe_seen
+            && !self.config_pending
+            && bitstream::seek_skips_decode(self.seek_floor, pts_secs)
+            && self.pre_roll.disposable(scan)
     }
 
     fn check_state(&self, state: c_int, what: &str) -> Result<()> {
@@ -357,29 +376,65 @@ impl VideoDecoder for OpenH264Decoder {
     }
 
     fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>> {
+        let data = &packet.data[..];
         let mut buf = std::mem::take(&mut self.annexb);
         buf.clear();
-        if self.config_pending {
-            self.config_pending = false;
-            buf.extend_from_slice(&self.config);
-        }
-        let nals = packet_nals(&packet.data, self.nal_length_size);
-        let nals = match nals {
-            Ok(n) => n,
-            Err(e) => {
+        let mut scan = AuScan::default();
+        if self.nal_length_size == 4 && bitstream::walk_avcc4(data, |_| {}) {
+            // Single copy: the packet goes in whole and its 4-byte lengths
+            // become start codes in place (the bytes the NAL-by-NAL path
+            // builds).
+            bitstream::walk_avcc4(data, |nal| {
+                self.inspect_nal(nal);
+                self.pre_roll.scan(&mut scan, nal);
+            });
+            if self.pre_roll_skips(&scan, packet.pts_secs) {
+                self.skipped_decodes += 1;
                 self.annexb = buf;
-                return Err(e);
+                return Ok(Vec::new());
             }
-        };
-        for nal in nals {
-            self.inspect_nal(nal);
-            buf.extend_from_slice(&[0, 0, 0, 1]);
-            buf.extend_from_slice(nal);
+            if self.config_pending {
+                self.config_pending = false;
+                buf.extend_from_slice(&self.config);
+            }
+            let at = buf.len();
+            buf.extend_from_slice(data);
+            let rewritten = bitstream::avcc4_to_annexb_in_place(&mut buf[at..]);
+            debug_assert!(rewritten);
+        } else {
+            let nals = match packet_nals(data, self.nal_length_size) {
+                Ok(n) => n,
+                Err(e) => {
+                    // A packet that cannot be framed still uses up the
+                    // pending parameter sets.
+                    self.config_pending = false;
+                    self.annexb = buf;
+                    return Err(e);
+                }
+            };
+            for &nal in &nals {
+                self.inspect_nal(nal);
+                self.pre_roll.scan(&mut scan, nal);
+            }
+            if self.pre_roll_skips(&scan, packet.pts_secs) {
+                self.skipped_decodes += 1;
+                self.annexb = buf;
+                return Ok(Vec::new());
+            }
+            if self.config_pending {
+                self.config_pending = false;
+                buf.extend_from_slice(&self.config);
+            }
+            for nal in nals {
+                buf.extend_from_slice(&[0, 0, 0, 1]);
+                buf.extend_from_slice(nal);
+            }
         }
         self.annexb = buf;
         if self.annexb.is_empty() {
             return Ok(Vec::new());
         }
+        self.keyframe_seen |= packet.is_keyframe;
         self.decode_annexb(pts_to_us(packet.pts_secs))
     }
 
@@ -416,11 +471,19 @@ impl VideoDecoder for OpenH264Decoder {
         self.open()?;
         self.config_pending = !self.config.is_empty();
         self.seek_floor = None;
+        self.keyframe_seen = false;
         Ok(())
     }
 
     fn set_seek_floor(&mut self, floor_secs: Option<f64>) {
         self.seek_floor = floor_secs.filter(|f| f.is_finite());
+        if self.skipped_decodes > 0 {
+            log::debug!(
+                "OpenH264: {} access units before the seek floor not decoded",
+                self.skipped_decodes
+            );
+        }
+        self.skipped_decodes = 0;
     }
 }
 

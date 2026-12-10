@@ -96,10 +96,18 @@ const IDLE_SLICE: Duration = Duration::from_millis(50);
 /// A head frame due within this long is waited for before any decode work,
 /// so a slow decode never delays it past its time.
 const PRESENT_SPIN: Duration = Duration::from_millis(2);
-/// With two or more pictures queued, a head picture due within the
-/// predicted decode time (p95 of recent decodes plus [`PRESENT_SPIN`]) is
-/// waited for before decoding, up to this long.
+/// With two or more pictures queued (any number with a hardware decoder),
+/// a head picture due within the predicted decode time (p95 of recent
+/// decodes plus [`PRESENT_SPIN`]) is waited for before decoding, up to
+/// this long.
 const MAX_DECODE_GUARD: Duration = Duration::from_millis(25);
+/// A packet the video decoder turned away (no free input buffer, see
+/// [`is_would_block`]) is offered again after this long.
+const VIDEO_INPUT_RETRY: Duration = Duration::from_millis(2);
+/// Android `THREAD_PRIORITY_URGENT_DISPLAY`: the nice value the worker runs
+/// at, so presentation deadlines win over background work.
+#[cfg(target_os = "android")]
+const ENGINE_THREAD_NICE: libc::c_int = -8;
 /// Shortest sleep while waiting for the audio buffer to drain to its
 /// refill point.
 const MIN_AUDIO_REFILL_WAIT: Duration = Duration::from_millis(4);
@@ -128,6 +136,11 @@ const FRAME_CHANNEL_DEPTH: usize = 2;
 const STATE_CHANNEL_DEPTH: usize = 2;
 /// Periodic state update interval while playing.
 const STATE_INTERVAL: Duration = Duration::from_millis(250);
+/// A host that has read nothing from a full state channel for this long is
+/// not listening (hosts that poll [`PlayerHandle::state_arc`] drop the
+/// receiver): stop deep-copying the state into the channel until it reads
+/// again. The final state is always sent.
+const STATE_HOST_IDLE_AFTER: Duration = Duration::from_secs(2);
 /// Frames this close before a seek target still count as "at" the target.
 const SEEK_FLOOR_TOLERANCE_SECS: f64 = 0.001;
 /// Compressed video packets read ahead of a full picture queue so the
@@ -438,6 +451,9 @@ pub struct EngineState {
     pub audio_sync_offset_ms: f64,
     /// Decoded frames per second of playing time, over about one second.
     pub fps: f64,
+    /// The video track's nominal frame rate from the container (0 when it
+    /// does not say), for matching the display refresh rate to it.
+    pub video_fps: f64,
     /// Network and cache figures of an HTTP source.
     pub http_stats: Option<HttpStats>,
     pub decoded_frames: u64,
@@ -494,6 +510,7 @@ impl Default for EngineState {
             audio_dsp: AudioDspSettings::default(),
             audio_sync_offset_ms: 0.0,
             fps: 0.0,
+            video_fps: 0.0,
             http_stats: None,
             decoded_frames: 0,
             dropped_frames: 0,
@@ -642,6 +659,11 @@ fn lock_state<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
 /// handing it out never copies the pixels).
 type SharedBitmap = Arc<Mutex<Option<Arc<SubtitleBitmap>>>>;
 
+/// The newest published [`EngineState`], shared with [`PlayerHandle`] as an
+/// immutable snapshot: readers clone the `Arc`, never the state, under the
+/// lock.
+type SharedState = Arc<Mutex<Arc<EngineState>>>;
+
 fn stopped_error() -> PlayerError {
     PlayerError::Io(std::io::Error::new(
         std::io::ErrorKind::BrokenPipe,
@@ -655,7 +677,7 @@ pub struct PlayerHandle {
     /// The worker's master clock, frozen right away on a pause so it does
     /// not run on behind a decode iteration that is still busy.
     clock: Arc<MasterClock>,
-    state: Arc<Mutex<EngineState>>,
+    state: SharedState,
     diagnostics: Arc<Mutex<PlaybackDiagnostics>>,
     subtitle_bitmap: SharedBitmap,
     /// Bumped on every state publish.
@@ -686,7 +708,7 @@ impl PlayerHandle {
         }
         let pausing = match cmd {
             EngineCommand::Pause | EngineCommand::StepFrame => true,
-            EngineCommand::TogglePause => !lock_state(&self.state).paused,
+            EngineCommand::TogglePause => self.state_arc().paused,
             _ => false,
         };
         if pausing {
@@ -711,15 +733,36 @@ impl PlayerHandle {
         })
     }
 
-    /// The latest published state.
+    /// The latest published state (a deep copy, made outside the lock).
     pub fn state(&self) -> EngineState {
-        lock_state(&self.state).clone()
+        EngineState::clone(&self.state_arc())
+    }
+
+    /// The latest published state without copying it: the engine publishes
+    /// an immutable snapshot, so this is one lock and a reference count.
+    pub fn state_arc(&self) -> Arc<EngineState> {
+        Arc::clone(&lock_state(&self.state))
     }
 
     /// The latest playback-quality diagnostics, published with the state
     /// (a plain copy: no allocation, no source strings).
     pub fn diagnostics(&self) -> PlaybackDiagnostics {
         *lock_state(&self.diagnostics)
+    }
+
+    /// A cheap, cloneable reader of the published state for another thread
+    /// (a host's frame pump): no channel, no copies.
+    pub fn state_watch(&self) -> StateWatch {
+        StateWatch {
+            state: Arc::clone(&self.state),
+            rev: Arc::clone(&self.state_rev),
+        }
+    }
+
+    /// [`PlaybackDiagnostics::content_frame_ms`] alone, for hosts that need
+    /// the frame duration on every poll but not the whole diagnostics copy.
+    pub fn content_frame_ms(&self) -> f32 {
+        lock_state(&self.diagnostics).content_frame_ms
     }
 
     /// The PGS picture on screen now, with its pixels (`None` when none is
@@ -806,6 +849,35 @@ impl PlayerHandle {
 impl Drop for PlayerHandle {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// Reads the engine's published state from any thread (see
+/// [`PlayerHandle::state_watch`]); outlives neither more nor less than the
+/// shared snapshot it points at, and never keeps the engine running.
+#[derive(Clone)]
+pub struct StateWatch {
+    state: SharedState,
+    rev: Arc<AtomicU64>,
+}
+
+impl fmt::Debug for StateWatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StateWatch")
+            .field("rev", &self.rev())
+            .finish_non_exhaustive()
+    }
+}
+
+impl StateWatch {
+    /// The same as [`PlayerHandle::state_rev`].
+    pub fn rev(&self) -> u64 {
+        self.rev.load(Ordering::Acquire)
+    }
+
+    /// The same as [`PlayerHandle::state_arc`].
+    pub fn state_arc(&self) -> Arc<EngineState> {
+        Arc::clone(&lock_state(&self.state))
     }
 }
 
@@ -941,11 +1013,27 @@ fn is_playlist_url(source: &str) -> bool {
 /// playlists, servers without byte ranges) goes through
 /// [`crate::demux::open_source`].
 fn open_source(config: &EngineConfig) -> Result<(Box<dyn Demuxer>, Option<HttpStatsHandle>)> {
-    let (video, stats) = open_one(&config.source, config, false)?;
     let Some(audio_url) = config.audio_url() else {
-        return Ok((video, stats));
+        return open_one(&config.source, config, false);
     };
-    let (audio, _) = open_one(audio_url, config, true)?;
+    // Both are network round trips (connect, probe, index): open them side
+    // by side instead of one after the other.
+    let (video, audio) = thread::scope(|s| {
+        let audio = thread::Builder::new()
+            .name("veylo-open-audio".into())
+            .spawn_scoped(s, || open_one(audio_url, config, true));
+        let video = open_one(&config.source, config, false);
+        let audio = match audio {
+            Ok(handle) => handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            // No thread to spare: open it here.
+            Err(_) => open_one(audio_url, config, true),
+        };
+        (video, audio)
+    });
+    let (video, stats) = video?;
+    let (audio, _) = audio?;
     Ok((
         Box::new(crate::demux::DualSourceDemuxer::new(video, audio)),
         stats,
@@ -1025,8 +1113,16 @@ fn launch_with(
     let thread = thread::Builder::new()
         .name("veylo-engine".into())
         .spawn(move || {
+            #[cfg(target_os = "android")]
+            {
+                raise_engine_priority();
+                // A codec without a free input buffer hands the packet back
+                // instead of blocking presentation.
+                crate::hwdec::mediacodec::set_nonblocking_input(true);
+            }
             if std::panic::catch_unwind(AssertUnwindSafe(move || worker.run())).is_err() {
-                let mut st = lock_state(&panic_state);
+                let mut guard = lock_state(&panic_state);
+                let st = Arc::make_mut(&mut guard);
                 st.loaded = false;
                 st.error = Some("playback thread panicked".into());
             }
@@ -1051,7 +1147,7 @@ struct BuiltWorker {
     worker: Worker,
     cmd_tx: Sender<EngineCommand>,
     clock: Arc<MasterClock>,
-    shared: Arc<Mutex<EngineState>>,
+    shared: SharedState,
     diagnostics: Arc<Mutex<PlaybackDiagnostics>>,
     bitmap: SharedBitmap,
     state_rev: Arc<AtomicU64>,
@@ -1125,7 +1221,7 @@ fn build_worker_with(
     let (frame_tx, frame_rx) = crossbeam_channel::bounded(FRAME_CHANNEL_DEPTH);
     let (state_tx, state_rx) = crossbeam_channel::bounded(STATE_CHANNEL_DEPTH);
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
-    let shared = Arc::new(Mutex::new(EngineState::default()));
+    let shared: SharedState = Arc::new(Mutex::new(Arc::new(EngineState::default())));
     let diagnostics = Arc::new(Mutex::new(PlaybackDiagnostics::default()));
     let bitmap: SharedBitmap = Arc::new(Mutex::new(None));
     let state_rev = Arc::new(AtomicU64::new(0));
@@ -1165,12 +1261,12 @@ fn build_worker_with(
         stopped: Arc::clone(&stopped),
         frame_tx,
         frame_drain: frame_rx.clone(),
-        state_tx,
-        state_drain: state_rx.clone(),
+        state_out: StateOutlet::new(state_tx, state_rx.clone()),
         shared: Arc::clone(&shared),
         state: EngineState::default(),
         queue: VecDeque::new(),
         pending_video: PendingVideo::default(),
+        video_input_retry_at: None,
         paused: false,
         buffering: true,
         demux_eos: false,
@@ -1215,6 +1311,7 @@ fn build_worker_with(
         stepped: false,
         last_cpu_frame: None,
         last_cpu_missed: false,
+        last_clock_frozen: None,
         capture_armed: false,
         pending_captures: Vec::new(),
         diag: EngineDiag::new(),
@@ -1464,6 +1561,12 @@ impl PendingVideo {
         self.packets.push_back(packet);
     }
 
+    /// Put back a packet the decoder turned away, first in line.
+    fn push_front(&mut self, packet: Packet) {
+        self.bytes += packet.data.len();
+        self.packets.push_front(packet);
+    }
+
     fn pop_front(&mut self) -> Option<Packet> {
         let packet = self.packets.pop_front()?;
         self.bytes = self.bytes.saturating_sub(packet.data.len());
@@ -1519,6 +1622,75 @@ fn hwdec_session_dead(msg: &str) -> bool {
         || msg.to_ascii_lowercase().contains("internal decoding error")
 }
 
+/// A decoder that turned the packet away because it has no room for input
+/// right now (MediaCodec's non-blocking input): nothing was consumed, the
+/// packet is offered again shortly. Not a decode error.
+fn is_would_block(e: &PlayerError) -> bool {
+    matches!(e, PlayerError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+/// A container frame rate worth matching the display to (0 otherwise).
+fn nominal_fps(fps: f64) -> f64 {
+    if fps.is_finite() && (1.0..=1000.0).contains(&fps) {
+        fps
+    } else {
+        0.0
+    }
+}
+
+/// How close to its due time the head picture must be for the worker to
+/// wait for it instead of starting a decode (see [`Worker::decode_guard`]):
+/// the decode time recent packets took at worst (p95) plus
+/// [`PRESENT_SPIN`], at most 35 % of a frame (within [`PRESENT_SPIN`] and
+/// [`MAX_DECODE_GUARD`]). Just [`PRESENT_SPIN`] while the clock is frozen,
+/// without decode figures, without queue headroom (three pictures, or a
+/// frame of 30 ms or more), and for a software decoder with fewer than two
+/// pictures queued, whose decode is what keeps the queue from running dry.
+/// A hardware decoder only hands the packet over (its input never blocks),
+/// so it keeps the guard with a short queue as well.
+fn decode_guard_for(
+    queued: usize,
+    frozen: bool,
+    hardware: bool,
+    frame_ms: f32,
+    decode: &crate::diag::WindowStats,
+) -> Duration {
+    if frozen || (queued < 2 && !hardware) {
+        return PRESENT_SPIN;
+    }
+    let has_headroom = queued >= 3 || (frame_ms.is_finite() && frame_ms >= 30.0);
+    if !has_headroom {
+        return PRESENT_SPIN;
+    }
+    if decode.n == 0 || !decode.p95.is_finite() || decode.p95 <= 0.0 {
+        return PRESENT_SPIN;
+    }
+    let max_guard = if frame_ms.is_finite() && frame_ms > 0.0 {
+        Duration::try_from_secs_f32((frame_ms * 0.35) / 1000.0)
+            .unwrap_or(MAX_DECODE_GUARD)
+            .clamp(PRESENT_SPIN, MAX_DECODE_GUARD)
+    } else {
+        MAX_DECODE_GUARD
+    };
+    // The p95 covers the slow decodes that would otherwise make a soon-due
+    // picture late; the 35 % cap keeps most of every frame for decoding.
+    let predicted = Duration::try_from_secs_f32(decode.p95 / 1000.0).unwrap_or(max_guard);
+    (predicted + PRESENT_SPIN).clamp(PRESENT_SPIN, max_guard)
+}
+
+/// Run the calling (worker) thread at [`ENGINE_THREAD_NICE`].
+#[cfg(target_os = "android")]
+fn raise_engine_priority() {
+    // SAFETY: plain syscall; `0` is the calling thread on Linux.
+    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, ENGINE_THREAD_NICE) };
+    if rc != 0 {
+        log::debug!(
+            "engine thread priority unchanged ({})",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
 /// Decode one packet, preferring zero-copy export when asked.
 fn decode_frames(
     dec: &mut dyn VideoDecoder,
@@ -1557,6 +1729,102 @@ fn send_newest<T>(tx: &Sender<T>, drain: &Receiver<T>, item: T) -> u64 {
             stolen + u64::from(tx.try_send(item).is_err())
         }
         Err(TrySendError::Disconnected(_)) => 1,
+    }
+}
+
+/// The worker's end of the host's [`EngineState`] channel.
+///
+/// The worker keeps a receiver of its own to drop stale states, so a host
+/// that dropped (or never reads) its receiver never disconnects the
+/// channel. Instead the outlet counts what the host read: once a full
+/// channel went unread for [`STATE_HOST_IDLE_AFTER`] it stops making the
+/// deep copy for the channel, until the host reads again (or the final
+/// state, which is always sent).
+#[derive(Debug)]
+struct StateOutlet {
+    tx: Sender<EngineState>,
+    drain: Receiver<EngineState>,
+    /// States put into the channel by us.
+    sent: u64,
+    /// States we took back out of it (stale ones).
+    taken: u64,
+    /// What the host had read at the last check.
+    host_reads: u64,
+    /// When the host was last seen reading (or the channel had room).
+    host_seen: Instant,
+    /// The host is not listening: skip the copy.
+    idle: bool,
+    /// The newest state was not sent while idle.
+    behind: bool,
+}
+
+impl StateOutlet {
+    fn new(tx: Sender<EngineState>, drain: Receiver<EngineState>) -> Self {
+        Self {
+            tx,
+            drain,
+            sent: 0,
+            taken: 0,
+            host_reads: 0,
+            host_seen: Instant::now(),
+            idle: false,
+            behind: false,
+        }
+    }
+
+    /// States the host has received so far.
+    fn reads(&self) -> u64 {
+        self.sent
+            .wrapping_sub(self.taken)
+            .wrapping_sub(self.tx.len() as u64)
+    }
+
+    /// Whether the host read since the last check, or the channel has
+    /// room; updates the idle detection.
+    fn host_active(&mut self, now: Instant) -> bool {
+        let reads = self.reads();
+        let active = reads != self.host_reads || self.tx.len() < STATE_CHANNEL_DEPTH;
+        self.host_reads = reads;
+        if active {
+            self.host_seen = now;
+            self.idle = false;
+        } else if now.saturating_duration_since(self.host_seen) >= STATE_HOST_IDLE_AFTER {
+            self.idle = true;
+        }
+        active
+    }
+
+    /// An idle outlet whose host read again (cheap: a few atomic loads).
+    fn wants_catch_up(&self) -> bool {
+        self.behind && self.idle && self.reads() != self.host_reads
+    }
+
+    /// Sends the newest state (`make` is only called when it is sent);
+    /// `force` sends even to an idle host. Returns the states discarded.
+    fn publish(&mut self, now: Instant, force: bool, make: impl FnOnce() -> EngineState) -> u64 {
+        self.host_active(now);
+        if self.idle && !force {
+            self.behind = true;
+            return 0;
+        }
+        self.behind = false;
+        match self.tx.try_send(make()) {
+            Ok(()) => {
+                self.sent += 1;
+                0
+            }
+            Err(TrySendError::Full(item)) => {
+                let stolen = self.drain.try_recv().is_ok();
+                self.taken += u64::from(stolen);
+                let resent = self.tx.try_send(item).is_ok();
+                self.sent += u64::from(resent);
+                u64::from(stolen) + u64::from(!resent)
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.idle = true;
+                1
+            }
+        }
     }
 }
 
@@ -1697,16 +1965,19 @@ struct Worker {
     frame_tx: Sender<EngineFrame>,
     /// Our end of the frame channel, to drop stale frames.
     frame_drain: Receiver<EngineFrame>,
-    state_tx: Sender<EngineState>,
-    state_drain: Receiver<EngineState>,
-    shared: Arc<Mutex<EngineState>>,
-    /// Working copy, published to `shared` / `state_tx`.
+    /// The host's state channel (see [`StateOutlet`]).
+    state_out: StateOutlet,
+    shared: SharedState,
+    /// Working copy, published to `shared` / `state_out`.
     state: EngineState,
     /// Decoded frames in presentation order, waiting for their time.
     queue: VecDeque<EngineFrame>,
     /// Demuxed video packets waiting for room in `queue`, so a full picture
     /// queue never stops audio from being read.
     pending_video: PendingVideo,
+    /// When the packet the video decoder last turned away (no free input
+    /// buffer) is offered again; `None` once a decode went through.
+    video_input_retry_at: Option<Instant>,
     /// Paused by the host.
     paused: bool,
     /// After a start or seek: the clock waits for the first data.
@@ -1802,6 +2073,10 @@ struct Worker {
     last_cpu_frame: Option<VideoFrame>,
     /// The picture on screen is a CPU frame that was not copied.
     last_cpu_missed: bool,
+    /// The frozen state last asserted on the clock by
+    /// [`Worker::process_commands`], so an idle loop iteration skips the
+    /// clock lock.
+    last_clock_frozen: Option<bool>,
     /// A capture was asked for: copy every CPU picture from now on.
     capture_armed: bool,
     /// Captures waiting for the next picture shown.
@@ -2048,6 +2323,7 @@ impl Worker {
             st.codec = codec_label(&video.codec);
             st.width = video.width;
             st.height = video.height;
+            st.video_fps = nominal_fps(video.fps);
         }
         if let Some(dec) = &self.video_dec {
             st.hwdec = dec.name().to_string();
@@ -2142,39 +2418,20 @@ impl Worker {
     }
 
     /// How long a head picture due in `wait` is waited for instead of
-    /// starting a decode: with two or more queued, the predicted decode
-    /// time (recent p95 plus [`PRESENT_SPIN`], at most [`MAX_DECODE_GUARD`]),
-    /// so a slow decode never makes a soon-due picture late; with one,
-    /// [`PRESENT_SPIN`], so the queue never starves.
+    /// starting a decode: the predicted decode time (recent p95 plus
+    /// [`PRESENT_SPIN`], bounded), so a slow decode never makes a soon-due
+    /// picture late; with a software decoder and one picture queued,
+    /// [`PRESENT_SPIN`], so the queue never starves. See
+    /// [`decode_guard_for`].
     fn decode_guard(&self) -> Duration {
-        if self.queue.len() < 2 || self.clock_frozen() {
-            return PRESENT_SPIN;
-        }
-        // Only hold back decoding beyond `PRESENT_SPIN` when we have plenty
-        // of queue headroom (3+ frames, or a cinema-rate stream >= 30 ms/frame)
-        // so high-fps hardware decoders never starve or drop clocks between
-        // frames.
-        let frame_ms = self.diag.snap.content_frame_ms;
-        let has_headroom = self.queue.len() >= 3 || (frame_ms.is_finite() && frame_ms >= 30.0);
-        if !has_headroom {
-            return PRESENT_SPIN;
-        }
-        // Refreshed with every published diagnostics snapshot.
-        let decode = self.diag.snap.decode_ms;
-        if decode.n == 0 || !decode.p50.is_finite() || decode.p50 <= 0.0 {
-            return PRESENT_SPIN;
-        }
-        let max_guard = if frame_ms.is_finite() && frame_ms > 0.0 {
-            Duration::try_from_secs_f32((frame_ms * 0.35) / 1000.0)
-                .unwrap_or(MAX_DECODE_GUARD)
-                .clamp(PRESENT_SPIN, MAX_DECODE_GUARD)
-        } else {
-            MAX_DECODE_GUARD
-        };
-        // Use median decode time so a single slow outlier doesn't stall
-        // subsequent frames into starvation.
-        let predicted = Duration::try_from_secs_f32(decode.p50 / 1000.0).unwrap_or(max_guard);
-        (predicted + PRESENT_SPIN).clamp(PRESENT_SPIN, max_guard)
+        // Decode figures are refreshed with every diagnostics snapshot.
+        decode_guard_for(
+            self.queue.len(),
+            self.clock_frozen(),
+            self.using_hwdec,
+            self.diag.snap.content_frame_ms,
+            &self.diag.snap.decode_ms,
+        )
     }
 
     /// How long the worker may sleep with nothing to do: until its earliest
@@ -2199,7 +2456,18 @@ impl Worker {
         if let Some(reconnect) = &self.reconnect {
             timeout = timeout.min(until(reconnect.next_at));
         }
+        if let Some(retry) = self.video_input_retry_at.filter(|&at| at > now) {
+            // A packet the decoder turned away is offered again then (a
+            // passed deadline is ignored: nothing to wake for).
+            timeout = timeout.min(until(retry));
+        }
         timeout
+    }
+
+    /// A packet the decoder turned away waits for its retry time.
+    fn video_input_waiting(&self) -> bool {
+        self.video_input_retry_at
+            .is_some_and(|at| Instant::now() < at)
     }
 
     /// With the device buffer above its refill point: how long until it
@@ -2231,10 +2499,11 @@ impl Worker {
         self.clock.set_paused(true);
         self.refresh_state();
         self.state.loaded = false;
-        self.publish(Instant::now());
-        // Idle plane buffers go back to the system now, not at the next
-        // title.
-        crate::pool::clear();
+        // The final state reaches the channel even when the host looked idle.
+        self.publish_with(Instant::now(), true);
+        // The global plane pool is not cleared here: a session opened right
+        // after this one (rapid title switches) may already be using it.
+        // Hosts trim it once no session is active (see `crate::pool::clear`).
     }
 
     fn poll_commands(&mut self) -> Flow {
@@ -2254,6 +2523,17 @@ impl Worker {
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Flow::Stop,
             }
+        }
+        if batch.is_empty() {
+            // No command, so no eager freeze from `PlayerHandle::send` to
+            // undo: touch the clock only when the worker's own frozen
+            // state changed since it was last asserted.
+            let frozen = self.clock_frozen();
+            if self.last_clock_frozen != Some(frozen) {
+                self.clock.set_paused(frozen);
+                self.last_clock_frozen = Some(frozen);
+            }
+            return Flow::Continue;
         }
         if batch.iter().any(|c| matches!(c, EngineCommand::Stop)) {
             return Flow::Stop;
@@ -2304,7 +2584,9 @@ impl Worker {
         // turned out a no-op (a `StepFrame` without video or after the end, a stale
         // `TogglePause`): the worker's own state decides. The audio device already matches it
         // (only `apply_clock` moves it), so only the clock is re-asserted.
-        self.clock.set_paused(self.clock_frozen());
+        let frozen = self.clock_frozen();
+        self.clock.set_paused(frozen);
+        self.last_clock_frozen = Some(frozen);
         Flow::Continue
     }
 
@@ -2695,16 +2977,19 @@ impl Worker {
     /// is dropped: playback goes on video-only on the wall clock and
     /// `audio_error` says why (never the fatal `error`).
     fn check_audio_clock_stall(&mut self) {
-        let driving = self.audio_out.is_some()
-            && !self.clock_frozen()
-            && !self.clock.is_paused()
-            && self.reconnect.is_none();
+        let driving =
+            self.audio_out.is_some() && !self.clock_frozen() && self.reconnect.is_none();
         if !driving {
             self.clock_watch = None;
             return;
         }
+        // Time, speed and the paused flag under one clock lock.
+        let (time, speed, clock_paused) = self.clock.snapshot();
+        if clock_paused {
+            self.clock_watch = None;
+            return;
+        }
         let now = Instant::now();
-        let time = self.clock.current_time();
         let Some((since, start)) = self.clock_watch else {
             self.clock_watch = Some((now, time));
             return;
@@ -2714,7 +2999,7 @@ impl Worker {
             return;
         }
         self.clock_watch = Some((now, time));
-        let expected = wall.as_secs_f64() * self.clock.speed();
+        let expected = wall.as_secs_f64() * speed;
         if time - start >= expected * AUDIO_CLOCK_STALL_RATIO {
             return;
         }
@@ -2851,6 +3136,7 @@ impl Worker {
         self.invalidate_subtitle_text();
         self.queue.clear();
         self.pending_video.clear();
+        self.video_input_retry_at = None;
         self.floor_holdback = None;
         // Pictures from before the seek must not reach the host afterwards.
         while self.frame_drain.try_recv().is_ok() {}
@@ -3033,6 +3319,18 @@ impl Worker {
         }
     }
 
+    /// [`Self::active_subtitle_bitmap`] as a shared handle (no pixel copy).
+    fn active_subtitle_bitmap_arc(&self, time_secs: f64) -> Option<Arc<SubtitleBitmap>> {
+        match self.subtitle_source {
+            SubtitleSource::Track(_) => self.streamed_subs.active_bitmap_arc_at(time_secs),
+            SubtitleSource::External => self
+                .external_subs
+                .as_ref()
+                .and_then(|engine| engine.active_bitmap_arc_at(time_secs)),
+            SubtitleSource::Off => None,
+        }
+    }
+
     // -- decoding -------------------------------------------------------------
 
     fn wants_packet(&self) -> bool {
@@ -3067,9 +3365,13 @@ impl Worker {
             self.pending_video.clear();
         }
         let may_decode = !self.paused || (self.preview_pending && self.queue.is_empty());
-        if may_decode && self.queue.len() < self.max_video_queue() {
+        if may_decode && self.queue.len() < self.max_video_queue() && !self.video_input_waiting() {
             if let Some(packet) = self.pending_video.pop_front() {
-                self.decode_video(&packet);
+                if self.decode_video(&packet) {
+                    // Turned away: first in line again, retried shortly.
+                    self.pending_video.push_front(packet);
+                    return false;
+                }
                 return true;
             }
         }
@@ -3113,8 +3415,13 @@ impl Worker {
                 if self.video_dec.is_none() {
                     return;
                 }
-                if self.pending_video.is_empty() && self.queue.len() < self.max_video_queue() {
-                    self.decode_video(&packet);
+                if self.pending_video.is_empty()
+                    && self.queue.len() < self.max_video_queue()
+                    && !self.video_input_waiting()
+                {
+                    if self.decode_video(&packet) {
+                        self.pending_video.push_back(packet);
+                    }
                 } else {
                     // The picture queue is full: hold the packet so audio
                     // keeps being read while the head frame waits.
@@ -3226,12 +3533,21 @@ impl Worker {
         }
     }
 
-    fn decode_video(&mut self, packet: &Packet) {
+    /// Decode one video packet. `true` when the decoder turned it away for
+    /// now ([`is_would_block`]): the caller keeps it and offers it again
+    /// after [`VIDEO_INPUT_RETRY`].
+    fn decode_video(&mut self, packet: &Packet) -> bool {
         let Some(dec) = self.video_dec.as_mut() else {
-            return;
+            return false;
         };
         let started = Instant::now();
         let result = decode_frames(dec.as_mut(), packet, self.prefer_dmabuf);
+        if matches!(&result, Err(e) if is_would_block(e)) {
+            // Not a decode: no timing sample, no error, nothing dropped.
+            self.video_input_retry_at = Some(Instant::now() + VIDEO_INPUT_RETRY);
+            return true;
+        }
+        self.video_input_retry_at = None;
         let decode_ms = started.elapsed().as_secs_f32() * 1000.0;
         self.diag.snap.spark_decode.push(decode_ms);
         match result {
@@ -3280,7 +3596,16 @@ impl Worker {
                          decoding this title in software"
                     );
                 }
-                self.record_error(format!("video decode at {:.3} s: {e}", packet.pts_secs));
+                let message = format!("video decode at {:.3} s: {e}", packet.pts_secs);
+                if self.state.decoded_frames == 0 {
+                    // Before the first picture an `error` reads as "fall
+                    // back to another player" to hosts: a recoverable error
+                    // stays in the logs and diagnostics (`drops.decode_error`)
+                    // and only giving up below reports it.
+                    log::warn!("{message}");
+                } else {
+                    self.record_error(message.clone());
+                }
                 if (fatal || dead_hw || stuck_hw) && self.using_hwdec {
                     let reason = if dead_hw || stuck_hw {
                         FallbackReason::SessionDead
@@ -3293,6 +3618,7 @@ impl Worker {
                         self.diag.snap.decoder.fallback_reason = FallbackReason::NoSoftwareDecoder;
                         self.diag.snap.decoder.fallback_at_secs = self.position();
                         self.diag.snap.decoder.fallback_after_frames = self.state.decoded_frames;
+                        self.record_error(message);
                         self.abandon_video();
                     } else {
                         // A live session with nothing to replace it: keep
@@ -3300,10 +3626,12 @@ impl Worker {
                         self.mid_stream_hwdec_failures = 0;
                     }
                 } else if fatal {
+                    self.record_error(message);
                     self.abandon_video();
                 }
             }
         }
+        false
     }
 
     /// Whether a decode error before the first picture means the hardware
@@ -3371,6 +3699,7 @@ impl Worker {
         let mut flushed = (self.queue.len() + self.pending_video.len()) as u64;
         self.queue.clear();
         self.pending_video.clear();
+        self.video_input_retry_at = None;
         self.floor_holdback = None;
         while self.frame_drain.try_recv().is_ok() {
             flushed += 1;
@@ -3682,7 +4011,11 @@ impl Worker {
         self.last_delivered_pts = Some(frame.pts_secs());
         match &frame {
             EngineFrame::Cpu(f) => {
-                if self.capture_armed || self.clock_frozen() || !self.pending_captures.is_empty() {
+                // Held while paused (or ended) so a capture there answers at
+                // once; not while merely buffering (startup, rebuffer): those
+                // pictures are shown during playback, a capture gets the next.
+                let hold = self.paused || self.ended;
+                if self.capture_armed || hold || !self.pending_captures.is_empty() {
                     copy_frame_into(&mut self.last_cpu_frame, f);
                     self.last_cpu_missed = false;
                     for reply in self.pending_captures.drain(..) {
@@ -3817,11 +4150,11 @@ impl Worker {
             }
         }
         // Bitmap timelines (PGS, VobSub) are their own: a lookup, no copy.
-        let bitmap = self.active_subtitle_bitmap(position);
-        let bitmap_id = bitmap.map_or(0, |b| b.id);
+        let bitmap_id = self.active_subtitle_bitmap(position).map_or(0, |b| b.id);
         if bitmap_id != self.last_bitmap_id {
-            // Only on a change: the pixels never ride along with snapshots.
-            let bitmap = bitmap.cloned().map(Arc::new);
+            // Only on a change, and shared: the pixels are never copied
+            // and never ride along with snapshots.
+            let bitmap = self.active_subtitle_bitmap_arc(position);
             *lock_state(&self.bitmap_shared) = bitmap;
             self.last_bitmap_id = bitmap_id;
             self.dirty = true;
@@ -3922,6 +4255,10 @@ impl Worker {
             self.sample_audio_diag();
             self.diag.next_audio_sample = now + AUDIO_DIAG_INTERVAL;
         }
+        if self.state_out.wants_catch_up() {
+            // A host that stopped reading reads again: bring it the newest.
+            self.dirty = true;
+        }
         let periodic = !self.paused && !self.ended && now >= self.next_publish;
         if !self.dirty && !periodic && self.subtitles_due(now) {
             let position = self.position();
@@ -3940,8 +4277,20 @@ impl Worker {
     }
 
     fn publish(&mut self, now: Instant) {
-        *lock_state(&self.shared) = self.state.clone();
-        send_newest(&self.state_tx, &self.state_drain, self.state.clone());
+        self.publish_with(now, false);
+    }
+
+    /// Publishes the working state: one deep copy into the shared snapshot,
+    /// and a second one for the host's channel only while it is read
+    /// (`force`: even when it looks idle).
+    fn publish_with(&mut self, now: Instant, force: bool) {
+        let snapshot = Arc::new(self.state.clone());
+        let old = std::mem::replace(&mut *lock_state(&self.shared), Arc::clone(&snapshot));
+        // The previous snapshot (track lists, subtitle text) is freed
+        // outside the lock.
+        drop(old);
+        self.state_out
+            .publish(now, force, || EngineState::clone(&snapshot));
         if !self
             .published_meta
             .as_ref()
@@ -5022,6 +5371,156 @@ mod tests {
         w.refresh_state();
         assert_ne!(w.state.subtitle_bitmap_id, 0);
         assert!(lock_state(&b.bitmap).is_some());
+        // The handle shares the cached picture: no pixel copy.
+        let shared = w.active_subtitle_bitmap_arc(10.5).expect("shared bitmap");
+        assert_eq!(shared.id, w.state.subtitle_bitmap_id);
+        let published = lock_state(&b.bitmap).clone().expect("published bitmap");
+        assert!(Arc::ptr_eq(&published, &shared));
+        assert!(w.active_subtitle_bitmap_arc(12.5).is_none());
+    }
+
+    #[test]
+    fn decode_guard_uses_the_p95_and_keeps_hardware_guarded_with_one_picture() {
+        let stats = |p50: f32, p95: f32| crate::diag::WindowStats {
+            p50,
+            p95,
+            max: p95,
+            mean: p50,
+            n: 30,
+        };
+        let close = |d: Duration, want_ms: f64| {
+            let got = d.as_secs_f64() * 1000.0;
+            assert!((got - want_ms).abs() < 0.01, "{got} ms, want {want_ms} ms");
+        };
+        let slow_tail = stats(3.0, 9.0);
+        // The p95 (not the median) plus the spin, within 35 % of a 24p frame.
+        close(decode_guard_for(3, false, false, 41.7, &slow_tail), 11.0);
+        close(
+            decode_guard_for(3, false, false, 41.7, &stats(3.0, 30.0)),
+            41.7 * 0.35,
+        );
+        close(
+            decode_guard_for(3, false, false, 16.7, &slow_tail),
+            16.7 * 0.35,
+        );
+        close(
+            decode_guard_for(3, false, false, f32::NAN, &stats(3.0, 40.0)),
+            25.0,
+        );
+        // Software with one picture: decoding is what keeps the queue fed.
+        assert_eq!(
+            decode_guard_for(1, false, false, 41.7, &slow_tail),
+            PRESENT_SPIN
+        );
+        // Hardware only hands the packet over: the guard stays.
+        close(decode_guard_for(1, false, true, 41.7, &slow_tail), 11.0);
+        // ... but not without headroom (one 60p picture), frozen, or blind.
+        assert_eq!(
+            decode_guard_for(1, false, true, 16.7, &slow_tail),
+            PRESENT_SPIN
+        );
+        assert_eq!(
+            decode_guard_for(3, true, true, 41.7, &slow_tail),
+            PRESENT_SPIN
+        );
+        let none = crate::diag::WindowStats {
+            n: 0,
+            ..stats(0.0, 0.0)
+        };
+        assert_eq!(decode_guard_for(3, false, true, 41.7, &none), PRESENT_SPIN);
+        assert_eq!(
+            decode_guard_for(3, false, true, 41.7, &stats(3.0, f32::NAN)),
+            PRESENT_SPIN
+        );
+    }
+
+    #[test]
+    fn container_frame_rate_is_reported_for_display_matching() {
+        let (b, _, _, _) = manual_worker(2.0);
+        assert_eq!(b.worker.state.video_fps, FPS);
+        assert_eq!(EngineState::default().video_fps, 0.0);
+        assert_eq!(nominal_fps(23.976), 23.976);
+        for junk in [0.0, -24.0, f64::NAN, f64::INFINITY, 5000.0] {
+            assert_eq!(nominal_fps(junk), 0.0, "{junk}");
+        }
+    }
+
+    /// Turns the first `busy` packets away (no free input buffer), then
+    /// decodes one picture per packet, logging their times.
+    struct BusyDecoder {
+        busy: usize,
+        decoded: Arc<Mutex<Vec<f64>>>,
+    }
+
+    impl VideoDecoder for BusyDecoder {
+        fn name(&self) -> &str {
+            "busy"
+        }
+        fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>> {
+            if self.busy > 0 {
+                self.busy -= 1;
+                return Err(PlayerError::Io(std::io::ErrorKind::WouldBlock.into()));
+            }
+            self.decoded.lock().unwrap().push(packet.pts_secs);
+            Ok(vec![cpu_frame(packet.pts_secs)])
+        }
+        fn flush(&mut self) -> Result<Vec<VideoFrame>> {
+            Ok(Vec::new())
+        }
+        fn reset(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn turned_away_packets_are_retried_first_without_errors() {
+        let decoded: Arc<Mutex<Vec<f64>>> = Arc::default();
+        let decoder = Box::new(BusyDecoder {
+            busy: 3,
+            decoded: Arc::clone(&decoded),
+        });
+        let config = EngineConfig {
+            source: "fake.mkv".into(),
+            enable_audio_output: false,
+            ..EngineConfig::default()
+        };
+        let demuxer = FakeDemuxer::new(2.0, Arc::default());
+        let mut b =
+            build_worker_with(config, Box::new(demuxer), Some(decoder), true, None).expect("build");
+        let w = &mut b.worker;
+        pump_until(w, "a turned-away packet", |w| {
+            w.video_input_retry_at.is_some()
+        });
+        assert!(w.video_input_waiting());
+        let first = w.pending_video.packets.front().expect("kept").pts_secs;
+        assert!(
+            w.idle_timeout(Duration::from_secs(1)) <= VIDEO_INPUT_RETRY,
+            "the worker wakes for the retry"
+        );
+        for _ in 0..1000 {
+            if decoded.lock().unwrap().len() >= 6 {
+                break;
+            }
+            pump(w);
+            std::thread::sleep(Duration::from_micros(500));
+        }
+        let decoded = decoded.lock().unwrap().clone();
+        assert!(decoded.len() >= 6, "{decoded:?}");
+        assert_eq!(decoded[0], first, "the turned-away packet goes first");
+        assert!(
+            decoded.windows(2).all(|p| p[0] < p[1]),
+            "in order, none twice: {decoded:?}"
+        );
+        let d = w.diag.snap;
+        assert_eq!(d.drops.decode_error, 0);
+        assert_eq!(d.decoder.hw_faults, 0);
+        assert!(w.using_hwdec);
+        assert_eq!(w.state.error, None);
+        assert_eq!(w.video_input_retry_at, None);
+        // A seek forgets the wait along with the packets.
+        w.video_input_retry_at = Some(Instant::now() + Duration::from_secs(5));
+        w.seek_to(1.0);
+        assert_eq!(w.video_input_retry_at, None);
     }
 
     #[test]
@@ -6068,7 +6567,10 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         let ((handle, frames, _), _) = fake.start();
         frame_where(&frames, "frame after the bad first packet", |_| true);
         let st = wait_for(&handle, "end", |s| s.ended);
-        assert!(st.error.as_deref().unwrap_or("").contains("corrupt slice"));
+        // Recovered before the first picture: never a fatal `error` (hosts
+        // fall back to another player on one), only the diagnostics.
+        assert_eq!(st.error, None);
+        assert!(handle.diagnostics().drops.decode_error >= 1);
         assert_eq!(st.decoded_frames, 24);
         assert!(st.loaded);
         drop(handle);
@@ -7236,5 +7738,145 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         assert!(alone.info().audio_tracks.is_empty());
         test_util::remove(&video);
         test_util::remove(&audio);
+    }
+
+    #[test]
+    fn state_outlet_stops_copying_for_a_host_that_never_reads() {
+        let (tx, rx) = crossbeam_channel::bounded(STATE_CHANNEL_DEPTH);
+        let mut out = StateOutlet::new(tx, rx.clone());
+        let t0 = Instant::now();
+        let mut made = 0;
+        let mut st = |n: u64| {
+            made += 1;
+            EngineState {
+                decoded_frames: n,
+                ..EngineState::default()
+            }
+        };
+        // The channel fills; the newest wins.
+        for n in 0..4 {
+            out.publish(t0, false, || st(n));
+        }
+        assert!(!out.idle);
+        // Nobody reads for longer than the idle window: no more copies.
+        let later = t0 + STATE_HOST_IDLE_AFTER + Duration::from_millis(1);
+        out.publish(later, false, || st(10));
+        assert!(out.idle);
+        out.publish(later, false, || st(11));
+        assert!(out.behind);
+        assert!(!out.wants_catch_up());
+        // The host reads again: it catches up with the newest.
+        assert_eq!(rx.try_recv().unwrap().decoded_frames, 2);
+        assert!(out.wants_catch_up());
+        out.publish(later, false, || st(12));
+        assert!(!out.idle && !out.behind);
+        let got: Vec<u64> = rx.try_iter().map(|s| s.decoded_frames).collect();
+        assert_eq!(got, vec![3, 12]);
+        // The final state is forced through an idle outlet.
+        for n in 20..23 {
+            out.publish(later, false, || st(n));
+        }
+        let much_later = later + STATE_HOST_IDLE_AFTER * 2;
+        out.publish(much_later, false, || st(30));
+        assert!(out.idle);
+        out.publish(much_later, true, || st(31));
+        assert_eq!(rx.try_iter().last().unwrap().decoded_frames, 31);
+        drop(st);
+        // 0..4, the catch-up (12), 20..23 and the forced final state: the
+        // idle publishes (10, 11, 30) made no copy.
+        assert_eq!(made, 4 + 1 + 3 + 1, "idle publishes made no copy");
+    }
+
+    #[test]
+    fn published_state_is_shared_without_copies() {
+        let mut b = playing_worker(10.0);
+        let shared = Arc::clone(&b.shared);
+        let w = &mut b.worker;
+        w.state.decoded_frames = 7;
+        w.publish(Instant::now());
+        let a = Arc::clone(&lock_state(&shared));
+        assert_eq!(a.decoded_frames, 7);
+        // A second reader sees the very same snapshot.
+        let again = Arc::clone(&lock_state(&shared));
+        assert!(Arc::ptr_eq(&a, &again));
+        // A new publish swaps in a new snapshot; old readers keep theirs.
+        w.state.decoded_frames = 8;
+        w.publish(Instant::now());
+        assert_eq!(a.decoded_frames, 7);
+        assert_eq!(lock_state(&shared).decoded_frames, 8);
+    }
+
+    #[test]
+    fn handle_state_arc_matches_state() {
+        let ((handle, _frames, _states), _) = Fake::new(1.0).start();
+        let st = wait_for(&handle, "load", |s| s.loaded);
+        assert!(st.loaded);
+        let arc = handle.state_arc();
+        assert!(arc.loaded);
+        assert_eq!(arc.codec, handle.state().codec);
+        assert!(handle.content_frame_ms() >= 0.0);
+        let watch = handle.state_watch();
+        assert!(watch.rev() > 0 && watch.rev() <= handle.state_rev());
+        assert_eq!(watch.state_arc().codec, handle.state_arc().codec);
+        drop(handle);
+        // The worker is gone; the watch still reads the final snapshot.
+        assert!(!watch.state_arc().loaded);
+    }
+
+    #[test]
+    fn startup_buffering_pictures_are_not_copied() {
+        let (mut b, _, _, _) = manual_worker(10.0);
+        let w = &mut b.worker;
+        assert!(w.buffering && !w.paused);
+        assert!(w.clock_frozen());
+        w.deliver(EngineFrame::Cpu(cpu_frame(0.0)));
+        assert!(w.last_cpu_frame.is_none(), "no copy while only buffering");
+        assert!(w.last_cpu_missed);
+        // Paused: held for an immediate capture.
+        w.paused = true;
+        w.deliver(EngineFrame::Cpu(cpu_frame(0.04)));
+        assert_eq!(w.last_cpu_frame.as_ref().map(|f| f.pts_secs), Some(0.04));
+    }
+
+    #[test]
+    fn idle_iterations_do_not_reassert_the_clock() {
+        let mut b = playing_worker(10.0);
+        let w = &mut b.worker;
+        assert!(matches!(w.poll_commands(), Flow::Continue));
+        assert_eq!(w.last_clock_frozen, Some(false));
+        // Something outside the worker froze the clock without a command
+        // (not something hosts do): an idle iteration leaves the clock lock
+        // alone ...
+        w.clock.set_paused(true);
+        assert!(matches!(w.poll_commands(), Flow::Continue));
+        assert!(w.clock.is_paused());
+        // ... while a change of the worker's own frozen state applies.
+        w.paused = true;
+        assert!(matches!(w.poll_commands(), Flow::Continue));
+        assert_eq!(w.last_clock_frozen, Some(true));
+        w.paused = false;
+        assert!(matches!(w.poll_commands(), Flow::Continue));
+        assert!(!w.clock.is_paused());
+        // Any command re-asserts it.
+        w.clock.set_paused(true);
+        b.cmd_tx.send(EngineCommand::SetVolume(1.0)).unwrap();
+        assert!(matches!(b.worker.poll_commands(), Flow::Continue));
+        assert!(!b.worker.clock.is_paused());
+    }
+
+    #[test]
+    fn finishing_a_session_leaves_the_plane_pool_alone() {
+        let mut b = playing_worker(1.0);
+        let _serial = crate::pool::test_serial();
+        // A large plane parked by another (newer) session; an odd size no
+        // other test asks for.
+        const LEN: usize = 3_333_333;
+        let plane = vec![0u8; LEN];
+        let ptr = plane.as_ptr();
+        crate::pool::recycle_plane(plane);
+        b.worker.finish();
+        assert!(!b.worker.state.loaded);
+        let reused = crate::pool::take_plane_empty(LEN);
+        assert_eq!(reused.as_ptr(), ptr, "the pool survived the old session's end");
     }
 }

@@ -370,7 +370,7 @@ impl Binaural {
         }
         self.routes.clear();
         self.routes
-            .extend(layout(channels).into_iter().map(role).enumerate());
+            .extend(layout(channels).iter().copied().map(role).enumerate());
         self.routes_for = channels;
         // Front speakers land at the near ear exactly as loud as in the
         // plain stereo downmix; the soft limiter rounds off the rare

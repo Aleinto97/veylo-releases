@@ -107,6 +107,15 @@ fn below_seek_floor(floor: Option<f64>, pts_secs: f64) -> bool {
     floor.is_some_and(|f| pts_secs + EMIT_FLOOR_SLACK < f)
 }
 
+/// A frame below the seek floor that refreshes no reference slot: it is
+/// never shown, and AV1 keeps every piece of decoder state (reference
+/// pictures, CDFs, motion fields, segmentation, loop filter deltas, film
+/// grain) only through the slots `refresh_frame_flags` names, so not
+/// decoding it changes no later picture.
+fn skips_before_floor(hdr: &Av1FrameHeader, floor: Option<f64>, pts_secs: f64) -> bool {
+    !hdr.show_existing_frame && hdr.refresh_frame_flags == 0 && below_seek_floor(floor, pts_secs)
+}
+
 /// VA profile, render-target format and image fourcc for a sequence.
 fn va_format(seq: &Av1SequenceHeader) -> Result<(VAProfile, c_uint, u32)> {
     let c = &seq.color;
@@ -382,6 +391,8 @@ pub struct VaapiAv1Decoder {
     /// Seek target: pictures well before it are decoded (they may be
     /// references) but never output.
     seek_floor: Option<f64>,
+    /// Frames before the seek floor left undecoded since it was set.
+    skipped_decodes: u32,
     available_profiles: Vec<VAProfile>,
     /// Container-level colour, HDR metadata, aspect ratio and rotation.
     track_signal: ColorSignal,
@@ -429,6 +440,7 @@ impl VaapiAv1Decoder {
             pending: None,
             need_keyframe: true,
             seek_floor: None,
+            skipped_decodes: 0,
             available_profiles,
             track_signal: ColorSignal::from_track(track),
             obu_hdr: HdrMetadata::default(),
@@ -711,6 +723,14 @@ impl VaapiAv1Decoder {
                 hdr.ref_frame_idx
             );
             self.need_keyframe = true;
+            self.pending = Some(pending);
+            return Ok(());
+        }
+        if skips_before_floor(hdr, self.seek_floor, pts_secs) {
+            // Never output, and nothing is kept from it: no surface, no
+            // tile data, no submit (`finish_frame` drops target-less
+            // frames, and the parser keeps nothing from it either).
+            self.skipped_decodes += 1;
             self.pending = Some(pending);
             return Ok(());
         }
@@ -1153,6 +1173,13 @@ impl VideoDecoder for VaapiAv1Decoder {
 
     fn set_seek_floor(&mut self, floor_secs: Option<f64>) {
         self.seek_floor = floor_secs.filter(|f| f.is_finite());
+        if self.skipped_decodes > 0 {
+            log::debug!(
+                "vaapi-av1: {} frames before the seek floor not decoded",
+                self.skipped_decodes
+            );
+        }
+        self.skipped_decodes = 0;
     }
 
     fn decode_dmabuf(&mut self, packet: &Packet) -> Result<Option<Vec<ZeroCopyFrame>>> {
@@ -1208,6 +1235,20 @@ mod tests {
         assert!(below_seek_floor(Some(10.0), 9.8));
         assert!(!below_seek_floor(Some(10.0), 9.9));
         assert!(!below_seek_floor(Some(10.0), 12.0));
+    }
+
+    #[test]
+    fn only_unreferenced_frames_well_before_the_floor_go_undecoded() {
+        let mut h = sample_header();
+        // Refreshes slots 1 and 2: later frames predict from it.
+        assert!(!skips_before_floor(&h, Some(10.0), 2.0));
+        h.refresh_frame_flags = 0;
+        assert!(skips_before_floor(&h, Some(10.0), 2.0));
+        // Within the output slack, or no floor: decoded and shown.
+        assert!(!skips_before_floor(&h, Some(10.0), 9.9));
+        assert!(!skips_before_floor(&h, None, 2.0));
+        h.show_existing_frame = true;
+        assert!(!skips_before_floor(&h, Some(10.0), 2.0));
     }
 
     #[test]

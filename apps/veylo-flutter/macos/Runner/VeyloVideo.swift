@@ -177,16 +177,20 @@ private final class VideoGL: @unchecked Sendable {
   static func candidates() -> [([CGLPixelFormatAttribute], Bool)] {
     let core = CGLPixelFormatAttribute(kCGLOGLPVersion_3_2_Core.rawValue)
     let legacy = CGLPixelFormatAttribute(kCGLOGLPVersion_Legacy.rawValue)
-    let accelerated = [kCGLPFAAccelerated, kCGLPFADoubleBuffer, kCGLPFAAllowOfflineRenderers]
+    // Every candidate allows offline renderers: on dual-GPU Macs a context without it pins the
+    // discrete GPU on (and keeps it from switching with the display), together with the
+    // Info.plist's NSSupportsAutomaticGraphicsSwitching.
+    let offline = kCGLPFAAllowOfflineRenderers
+    let accelerated = [kCGLPFAAccelerated, kCGLPFADoubleBuffer, offline]
     let acceleratedCore = [kCGLPFAOpenGLProfile, core] + accelerated
     let end = CGLPixelFormatAttribute(0)
     return [
       (acceleratedCore + [kCGLPFAColorSize, CGLPixelFormatAttribute(64), kCGLPFAColorFloat, end], true),
       (acceleratedCore + [end], false),
       ([kCGLPFAOpenGLProfile, legacy] + accelerated + [end], false),
-      ([kCGLPFAOpenGLProfile, core, kCGLPFADoubleBuffer, end], false),
+      ([kCGLPFAOpenGLProfile, core, kCGLPFADoubleBuffer, offline, end], false),
       ([kCGLPFAOpenGLProfile, core, kCGLPFARendererID,
-        CGLPixelFormatAttribute(UInt32(kCGLRendererGenericFloatID)), kCGLPFADoubleBuffer, end], false),
+        CGLPixelFormatAttribute(UInt32(kCGLRendererGenericFloatID)), kCGLPFADoubleBuffer, offline, end], false),
     ]
   }
 }
@@ -196,6 +200,9 @@ private final class VideoGL: @unchecked Sendable {
 // Darwin atomics because the Runner's macOS 12 target predates Synchronization.Atomic.
 private let videoPending: UInt32 = 1
 private let videoDirty: UInt32 = 2
+// Nothing was asked of the layer for a while (a paused or stalled picture): its per-refresh
+// polling is off until the next wakeup.
+private let videoIdle: UInt32 = 4
 
 private func monotonicNanos() -> Int64 {
   Int64(bitPattern: clock_gettime_nsec_np(CLOCK_MONOTONIC))
@@ -226,14 +233,14 @@ private final class MPVSource: VideoSource {
 
   let api: MPV
   private let handle: OpaquePointer
-  private let flags: UnsafeMutablePointer<UInt32>
+  private let wakeData: UnsafeMutableRawPointer
   private let depth: CInt
   private var context: OpaquePointer?
 
-  init(api: MPV, handle: OpaquePointer, flags: UnsafeMutablePointer<UInt32>, float: Bool) {
+  init(api: MPV, handle: OpaquePointer, wakeData: UnsafeMutableRawPointer, float: Bool) {
     self.api = api
     self.handle = handle
-    self.flags = flags
+    self.wakeData = wakeData
     depth = float ? 16 : 8
   }
 
@@ -259,10 +266,8 @@ private final class MPVSource: VideoSource {
     }
     self.context = context
     api.setUpdateCallback(context, { data in
-      if let data {
-        OSAtomicOr32OrigBarrier(videoPending, data.assumingMemoryBound(to: UInt32.self))
-      }
-    }, UnsafeMutableRawPointer(flags))
+      if let data { VideoRenderState.wake(data) }
+    }, wakeData)
   }
 
   func stop() {
@@ -362,16 +367,16 @@ private struct RustHooks: @unchecked Sendable {
 // Veylo's own player: the Rust renderer draws into Core Animation's framebuffer.
 private final class RustSource: VideoSource {
   let hooks: RustHooks
-  private let flags: UnsafeMutablePointer<UInt32>
+  private let wakeData: UnsafeMutableRawPointer
   private var fit: Int32 = 0
   private var started = false
   private var renderStart: Int64 = 0
   private var renderEnd: Int64 = 0
   private var commitSeq: UInt64 = 0
 
-  init(hooks: RustHooks, flags: UnsafeMutablePointer<UInt32>, fit: Int32) {
+  init(hooks: RustHooks, wakeData: UnsafeMutableRawPointer, fit: Int32) {
     self.hooks = hooks
-    self.flags = flags
+    self.wakeData = wakeData
     self.fit = fit
   }
 
@@ -381,10 +386,8 @@ private final class RustSource: VideoSource {
     }
     started = true
     hooks.setWakeup({ data in
-      if let data {
-        OSAtomicOr32OrigBarrier(videoPending, data.assumingMemoryBound(to: UInt32.self))
-      }
-    }, UnsafeMutableRawPointer(flags))
+      if let data { VideoRenderState.wake(data) }
+    }, wakeData)
   }
 
   func stop() {
@@ -433,19 +436,53 @@ private final class RustSource: VideoSource {
 
 // Owns the GL context, the flags word the player's callbacks raise, and the active
 // source. Core Animation's draw callbacks and the main thread meet under `lock`.
+//
+// An asynchronous CAOpenGLLayer asks `canDraw` on every display refresh. After `idleAfter`
+// with nothing to draw (paused, or a stalled stream) the state raises `videoIdle` and
+// `onIdle` turns that polling off; the next player wakeup clears the bit and `onWake`
+// turns it back on. Explicit `setNeedsDisplay` redraws work either way.
 private final class VideoRenderState: @unchecked Sendable {
+  private static let idleAfter: Int64 = 500_000_000
+
   let gl: VideoGL
   let flags = UnsafeMutablePointer<UInt32>.allocate(capacity: 1)
   private let lock = NSLock()
   private var source: VideoSource?
   private var frames: Int64 = 0
+  // When `canDraw` last saw a request (Core Animation's thread).
+  private var lastRequest: Int64 = 0
+  private let onIdle: @Sendable () -> Void
+  private let onWake: @Sendable () -> Void
 
-  init(gl: VideoGL) {
+  init(gl: VideoGL, onIdle: @escaping @Sendable () -> Void, onWake: @escaping @Sendable () -> Void) {
     self.gl = gl
+    self.onIdle = onIdle
+    self.onWake = onWake
     flags.initialize(to: 0)
   }
 
   deinit { flags.deallocate() }
+
+  /// The player callbacks' context pointer. The state outlives them: the sources clear their
+  /// callbacks in `stop` (or never install them when `start` throws), and the owner keeps
+  /// the state alive while a source is started.
+  var wakeData: UnsafeMutableRawPointer { Unmanaged.passUnretained(self).toOpaque() }
+
+  /// The player's update / wakeup callbacks (any thread, possibly under the player's locks).
+  static func wake(_ data: UnsafeMutableRawPointer) {
+    Unmanaged<VideoRenderState>.fromOpaque(data).takeUnretainedValue().wake()
+  }
+
+  private func wake() {
+    let previous = UInt32(bitPattern: OSAtomicOr32OrigBarrier(videoPending, flags))
+    guard previous & videoIdle != 0 else { return }
+    // Exactly one waker restarts the polling.
+    if UInt32(bitPattern: OSAtomicAnd32OrigBarrier(~videoIdle, flags)) & videoIdle != 0 {
+      onWake()
+    }
+  }
+
+  var isIdle: Bool { UInt32(bitPattern: OSAtomicOr32OrigBarrier(0, flags)) & videoIdle != 0 }
 
   func start(_ source: VideoSource) throws {
     try gl.withCurrent {
@@ -454,6 +491,8 @@ private final class VideoRenderState: @unchecked Sendable {
       try source.start()
       self.source = source
       frames = 0
+      lastRequest = monotonicNanos()
+      OSAtomicAnd32OrigBarrier(~videoIdle, flags)
     }
   }
 
@@ -489,8 +528,15 @@ private final class VideoRenderState: @unchecked Sendable {
   func canDraw(in context: CGLContextObj) -> Bool {
     guard context == gl.context else { return false }
     let requested = UInt32(bitPattern: OSAtomicOr32OrigBarrier(0, flags))
+    guard requested & (videoDirty | videoPending) != 0 else {
+      if requested & videoIdle == 0, monotonicNanos() - lastRequest > Self.idleAfter,
+         UInt32(bitPattern: OSAtomicOr32OrigBarrier(videoIdle, flags)) & videoIdle == 0 {
+        onIdle()
+      }
+      return false
+    }
+    lastRequest = monotonicNanos()
     if requested & videoDirty != 0 { return true }
-    guard requested & videoPending != 0 else { return false }
 
     func checkForFrame() -> Bool {
       lock.lock()
@@ -530,7 +576,9 @@ private final class VideoRenderState: @unchecked Sendable {
       return
     }
 
-    OSAtomicAnd32OrigBarrier(0, flags)
+    // Keep only `videoIdle`: an explicit redraw while idle must not lose the bit, or the
+    // next wakeup would not restart the polling.
+    OSAtomicAnd32OrigBarrier(videoIdle, flags)
     guard let source else {
       clear()
       present()
@@ -703,7 +751,7 @@ final class VeyloVideo: NSObject {
         throw MPVError("Could not set the mpv video output")
       }
       do {
-        try startSource { MPVSource(api: api, handle: handle, flags: $0.flags, float: $0.gl.float) }
+        try startSource { MPVSource(api: api, handle: handle, wakeData: $0.wakeData, float: $0.gl.float) }
       } catch {
         if let previousVO { api.set(handle, "vo", previousVO) }
         throw error
@@ -717,6 +765,7 @@ final class VeyloVideo: NSObject {
       }
       player = AttachedPlayer(api: api, handle: handle)
       self.hdrOutput = hdrOutput
+      setLayerFloat(true)
       updateScale()
       layer?.isAsynchronous = true
       view.isHidden = false
@@ -741,10 +790,11 @@ final class VeyloVideo: NSObject {
       }
       let hooks = try RustHooks(address: address)
       let fit = self.fit
-      try startSource { RustSource(hooks: hooks, flags: $0.flags, fit: fit) }
+      try startSource { RustSource(hooks: hooks, wakeData: $0.wakeData, fit: fit) }
       rust = hooks
       self.hdrOutput = hdrOutput
       setLayerColor(nil, edr: false)
+      setLayerFloat(false)
       rustHdrActive = false
       rustTransfer = "sdr"
       rustPeakNits = 0
@@ -768,7 +818,16 @@ final class VeyloVideo: NSObject {
     var error = MPVError("No OpenGL context is available")
     for (attributes, float) in VideoGL.candidates() {
       guard let gl = VideoGL(attributes: attributes, float: float) else { continue }
-      let candidate = VideoRenderState(gl: gl)
+      let candidate = VideoRenderState(
+        gl: gl,
+        onIdle: { [weak self] in
+          let video = self
+          DispatchQueue.main.async { MainActor.assumeIsolated { video?.setPolling(false) } }
+        },
+        onWake: { [weak self] in
+          let video = self
+          DispatchQueue.main.async { MainActor.assumeIsolated { video?.setPolling(true) } }
+        })
       do {
         try candidate.start(makeSource(candidate))
       } catch let failure as MPVError {
@@ -809,6 +868,7 @@ final class VeyloVideo: NSObject {
     if hdr, hdrOutput, potential > 1, state.gl.float,
        let space = CGColorSpace(name: hlg ? CGColorSpace.itur_2100_HLG : CGColorSpace.itur_2100_PQ) {
       setLayerColor(space, edr: true)
+      setLayerFloat(true)
       rustHdrActive = true
       rustTransfer = hlg ? "hlg" : "pq"
       rustPeakNits = peakNits(current: current, potential: potential)
@@ -817,6 +877,7 @@ final class VeyloVideo: NSObject {
     } else if gamut == "p3" || gamut == "auto", window?.screen?.canRepresent(.p3) == true,
               let space = CGColorSpace(name: CGColorSpace.displayP3) {
       setLayerColor(space, edr: false)
+      setLayerFloat(false)
       rustHdrActive = false
       rustTransfer = "sdr"
       rustPeakNits = 0
@@ -824,6 +885,7 @@ final class VeyloVideo: NSObject {
       rustWideGamut = true
     } else {
       setLayerColor(CGColorSpace(name: CGColorSpace.sRGB), edr: false)
+      setLayerFloat(false)
       rustHdrActive = false
       rustTransfer = "sdr"
       rustPeakNits = 0
@@ -968,6 +1030,30 @@ final class VeyloVideo: NSObject {
     CATransaction.commit()
   }
 
+  /// The layer's backing store: half-float for EDR and for mpv (which renders at depth 16), 8-bit
+  /// for the Rust player's SDR. Its SDR output is dithered to 8 bits already, and an 8-bit
+  /// layer halves the bytes Core Animation composites every frame.
+  private func setLayerFloat(_ float: Bool) {
+    guard let layer, let state else { return }
+    let format: CALayerContentsFormat = float && state.gl.float ? .RGBA16Float : .RGBA8Uint
+    guard layer.contentsFormat != format else { return }
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    layer.contentsFormat = format
+    CATransaction.commit()
+    layer.setNeedsDisplay()
+  }
+
+  private var layerIsFloat: Bool { layer?.contentsFormat == .RGBA16Float }
+
+  /// Core Animation's per-refresh polling: off while the state is idle, back on at the
+  /// player's next wakeup (VideoRenderState raises both; either may arrive after the other).
+  private func setPolling(_ on: Bool) {
+    guard teardown == nil, isAttached, let state, let layer, state.isIdle != on else { return }
+    layer.isAsynchronous = on
+    if on { layer.setNeedsDisplay() }
+  }
+
   /// Describes the layer to the Rust player's diagnostics (a 32-byte VeyloSurfaceInfo).
   private func reportRustSurface() {
     guard let rust, rust.version >= 2, let report = rust.reportSurface, let state else { return }
@@ -978,7 +1064,7 @@ final class VeyloVideo: NSObject {
     withUnsafeTemporaryAllocation(byteCount: 32, alignment: 8) { info in
       info.initializeMemory(as: UInt8.self, repeating: 0)
       info.storeBytes(of: UInt32(32), toByteOffset: 0, as: UInt32.self) // size
-      info.storeBytes(of: Int32(state.gl.float ? 16 : 8), toByteOffset: 4, as: Int32.self) // depth
+      info.storeBytes(of: Int32(layerIsFloat ? 16 : 8), toByteOffset: 4, as: Int32.self) // depth
       info.storeBytes(of: transfer, toByteOffset: 8, as: Int32.self)
       info.storeBytes(of: UInt32(clamping: rustPeakNits), toByteOffset: 12, as: UInt32.self)
       info.storeBytes(of: UInt8(2), toByteOffset: 16, as: UInt8.self) // path: macOS layer

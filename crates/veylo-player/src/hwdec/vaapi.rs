@@ -10,7 +10,8 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use super::ffi::{self, *};
 use super::zerocopy::{self, Decoded, ExportInfo, ExportSupport, ZeroCopy, OUTPUT_HOLD};
@@ -132,16 +133,52 @@ unsafe extern "C" fn log_va_info(_ctx: *mut c_void, msg: *const c_char) {
     }
 }
 
-/// An initialised VA display on a DRM render node.
+/// An initialised VA display on a DRM render node: a handle to the one
+/// the process shares (see [`Display::open`]).
 pub(crate) struct Display {
     pub(super) api: Arc<VaApi>,
     pub(super) dpy: VADisplay,
-    // Keeps the render node fd open for the display's lifetime.
-    _file: File,
     pub device_path: String,
     pub major: i32,
     pub minor: i32,
+    // Keeps the display initialised while this handle lives.
+    _shared: Arc<SharedDisplay>,
 }
+
+/// The process's VA display: `vaInitialize` (loading and setting up the
+/// driver, tens of milliseconds) runs once, not for every probe, decoder
+/// and track switch. Every VA object (config, context, surface, buffer,
+/// image) belongs to the decoder that made it and is destroyed by it, so
+/// decoders sharing the display see nothing of each other.
+struct SharedDisplay {
+    api: Arc<VaApi>,
+    dpy: VADisplay,
+    // Keeps the render node fd open for the display's lifetime.
+    _file: File,
+    device_path: String,
+    major: i32,
+    minor: i32,
+}
+
+// SAFETY: libva serialises calls on one display internally; separate
+// threads (the probe, decoders on their decode threads) using one
+// `VADisplay` with their own contexts is what libva supports, as FFmpeg
+// and GStreamer do.
+unsafe impl Send for SharedDisplay {}
+unsafe impl Sync for SharedDisplay {}
+
+impl Drop for SharedDisplay {
+    fn drop(&mut self) {
+        // Also valid after a failed vaInitialize.
+        unsafe {
+            (self.api.vaTerminate)(self.dpy);
+        }
+    }
+}
+
+/// The display [`Display::open`] hands out. Kept for the process's life:
+/// the driver stays loaded between decoders, as in any player.
+static SHARED_DISPLAY: Mutex<Option<Arc<SharedDisplay>>> = Mutex::new(None);
 
 /// Bytes of a NAL unit unescaped for slice-header parsing: headers are a
 /// few dozen to a few hundred bytes, so the multi-megabyte slice data
@@ -209,7 +246,7 @@ impl Display {
         )))
     }
 
-    fn open_path(api: &Arc<VaApi>, path: &str) -> Result<Self> {
+    fn open_path(api: &Arc<VaApi>, path: &str) -> Result<SharedDisplay> {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -225,7 +262,7 @@ impl Display {
             (api.vaSetInfoCallback)(dpy, Some(log_va_info), std::ptr::null_mut());
             let (mut major, mut minor) = (0, 0);
             let status = (api.vaInitialize)(dpy, &mut major, &mut minor);
-            let display = Display {
+            let display = SharedDisplay {
                 api: api.clone(),
                 dpy,
                 _file: file,
@@ -234,7 +271,7 @@ impl Display {
                 minor,
             };
             if status != VA_STATUS_SUCCESS {
-                let e = display
+                let e = Display::from_shared(Arc::new(display))
                     .check(status, &format!("vaInitialize({path})"))
                     .unwrap_err();
                 // Drop calls vaTerminate, which is valid after a failed init.
@@ -244,8 +281,32 @@ impl Display {
         }
     }
 
-    /// Open `/dev/dri/renderD128`, else the first render node that initialises.
+    fn from_shared(shared: Arc<SharedDisplay>) -> Self {
+        Display {
+            api: shared.api.clone(),
+            dpy: shared.dpy,
+            device_path: shared.device_path.clone(),
+            major: shared.major,
+            minor: shared.minor,
+            _shared: shared,
+        }
+    }
+
+    /// The process's display: `/dev/dri/renderD128`, else the first render
+    /// node that initialises, opened by the first call and shared after.
+    /// A failed open is retried by the next call.
     pub(crate) fn open() -> Result<Self> {
+        // Held across the open so concurrent first calls initialise once.
+        let mut shared = SHARED_DISPLAY.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(display) = shared.as_ref() {
+            return Ok(Self::from_shared(display.clone()));
+        }
+        let display = Arc::new(Self::open_first()?);
+        *shared = Some(display.clone());
+        Ok(Self::from_shared(display))
+    }
+
+    fn open_first() -> Result<SharedDisplay> {
         let api = api()?;
         let mut nodes: Vec<String> = std::fs::read_dir("/dev/dri")
             .map(|rd| {
@@ -348,14 +409,6 @@ impl Display {
     }
 }
 
-impl Drop for Display {
-    fn drop(&mut self) {
-        unsafe {
-            (self.api.vaTerminate)(self.dpy);
-        }
-    }
-}
-
 /// What [`super::probe_vaapi`] reports.
 pub(crate) fn probe() -> Result<super::VaapiProbeInfo> {
     let d = Display::open()?;
@@ -443,11 +496,94 @@ pub(super) enum Readback {
     GetImage,
 }
 
+/// Frames timed per readback path before [`ReadbackTrial`] picks one.
+pub(super) const READBACK_TRIAL_FRAMES: usize = 4;
+
+/// Times the two CPU readback paths on a decoder's first frames and keeps
+/// the faster. `vaDeriveImage` maps the surface itself, which some drivers
+/// back with uncached (write-combined) or tiled memory that CPU reads crawl
+/// through, while `vaGetImage` first has the GPU copy the picture into a
+/// cacheable linear image. Both give the same pixels, so the trial frames
+/// look no different.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ReadbackTrial {
+    derive: Vec<Duration>,
+    get_image: Vec<Duration>,
+    done: bool,
+}
+
+impl ReadbackTrial {
+    /// The path to time on the next frame; `None` once decided.
+    /// Alternates, derive first, so both see the same warm-up and content.
+    pub(super) fn next(&self) -> Option<Readback> {
+        if self.done {
+            None
+        } else if self.derive.len() <= self.get_image.len() {
+            Some(Readback::Derive)
+        } else {
+            Some(Readback::GetImage)
+        }
+    }
+
+    /// `path` read a frame back in `took`. Once both paths have
+    /// [`READBACK_TRIAL_FRAMES`] samples, returns the one to keep: the copy
+    /// only when clearly (10%) faster, since mapping costs no GPU blit and
+    /// no extra image memory.
+    pub(super) fn record(&mut self, path: Readback, took: Duration) -> Option<Readback> {
+        if self.done {
+            return None;
+        }
+        match path {
+            Readback::Derive => self.derive.push(took),
+            Readback::GetImage => self.get_image.push(took),
+        }
+        if self.derive.len() < READBACK_TRIAL_FRAMES
+            || self.get_image.len() < READBACK_TRIAL_FRAMES
+        {
+            return None;
+        }
+        self.done = true;
+        let (derive, get_image) = (typical(&mut self.derive), typical(&mut self.get_image));
+        Some(if get_image.as_secs_f64() < derive.as_secs_f64() * 0.9 {
+            Readback::GetImage
+        } else {
+            Readback::Derive
+        })
+    }
+
+    /// Stop timing: one path failed or was forced.
+    pub(super) fn stop(&mut self) {
+        self.done = true;
+    }
+
+    /// The median time per path so far, `(derive, get_image)`.
+    pub(super) fn medians(&self) -> (Duration, Duration) {
+        (
+            typical(&mut self.derive.clone()),
+            typical(&mut self.get_image.clone()),
+        )
+    }
+}
+
+/// Median of `samples` (mean of the middle two for an even count), so one
+/// preempted frame or a first-use page fault does not decide.
+fn typical(samples: &mut [Duration]) -> Duration {
+    samples.sort_unstable();
+    match samples.len() {
+        0 => Duration::ZERO,
+        n if n % 2 == 1 => samples[n / 2],
+        n => (samples[n / 2 - 1] + samples[n / 2]) / 2,
+    }
+}
+
 /// Hardware H.264 decoder over VA-API.
 pub struct VaapiH264Decoder {
     session: Option<Session>,
     nv12_image: Option<VAImage>,
+    /// The CPU readback path in use (the one decided, or tried last).
     readback: Readback,
+    /// Picks between the paths on the first frames read back.
+    trial: ReadbackTrial,
     name: String,
     /// 0 = Annex B input, otherwise the AVCC length-prefix size.
     nal_length_size: u8,
@@ -515,6 +651,7 @@ impl VaapiH264Decoder {
             session: None,
             nv12_image: None,
             readback: Readback::Derive,
+            trial: ReadbackTrial::default(),
             name,
             nal_length_size: 0,
             sps: HashMap::new(),
@@ -1201,7 +1338,8 @@ impl VaapiH264Decoder {
         self.read_frame(pic).map(Decoded::Frame)
     }
 
-    /// Sync `pic`'s surface and copy it out as an NV12 [`VideoFrame`].
+    /// Sync `pic`'s surface and copy it out as an NV12 [`VideoFrame`],
+    /// timing the readback paths on the first frames (see [`ReadbackTrial`]).
     fn read_frame(&mut self, pic: &DpbPicture) -> Result<VideoFrame> {
         let surface = pic.id;
         let dpy = self.dpy();
@@ -1210,54 +1348,128 @@ impl VaapiH264Decoder {
             self.display
                 .check((api.vaSyncSurface)(dpy, surface), "vaSyncSurface")?;
         }
-        if self.readback == Readback::Derive {
-            let mut image = VAImage::default();
-            let status = unsafe { (api.vaDeriveImage)(dpy, surface, &mut image) };
-            if status == VA_STATUS_SUCCESS && image.format.fourcc == VA_FOURCC_NV12 {
-                let frame = self.copy_image(&image, pic.pts_secs);
-                unsafe {
-                    (api.vaDestroyImage)(dpy, image.image_id);
-                }
-                return frame;
+        let path = self.trial.next().unwrap_or(self.readback);
+        if path == Readback::GetImage && self.trial.next().is_some() {
+            // Creating the image is a one-time cost, not the path's.
+            if let Err(e) = self.ensure_nv12_image() {
+                log::info!("vaCreateImage failed ({e}), keeping vaDeriveImage");
+                self.trial.stop();
+                self.readback = Readback::Derive;
+                return self.read_derived_or_copied(surface, pic.pts_secs);
             }
-            if status == VA_STATUS_SUCCESS {
-                unsafe {
-                    (api.vaDestroyImage)(dpy, image.image_id);
-                }
-                log::info!(
-                    "vaDeriveImage gave fourcc {:#x}, using vaGetImage",
-                    image.format.fourcc
-                );
-            } else {
-                log::info!("vaDeriveImage unsupported (VAStatus {status:#x}), using vaGetImage");
-            }
-            self.readback = Readback::GetImage;
         }
-        let image = match self.nv12_image {
-            Some(img) => img,
-            None => {
-                let session = self
-                    .session
-                    .as_ref()
-                    .ok_or_else(|| hw_err("no VA session"))?;
-                let mut format = self.display.nv12_format();
-                let mut image = VAImage::default();
-                unsafe {
-                    self.display.check(
-                        (api.vaCreateImage)(
-                            dpy,
-                            &mut format,
-                            session.coded_width as c_int,
-                            session.coded_height as c_int,
-                            &mut image,
-                        ),
-                        "vaCreateImage",
-                    )?;
+        let started = Instant::now();
+        let frame = match path {
+            Readback::Derive => match self.derive_frame(surface, pic.pts_secs)? {
+                Some(frame) => frame,
+                None => {
+                    self.trial.stop();
+                    self.readback = Readback::GetImage;
+                    return self.get_image_frame(surface, pic.pts_secs);
                 }
-                self.nv12_image = Some(image);
-                image
-            }
+            },
+            Readback::GetImage => match self.get_image_frame(surface, pic.pts_secs) {
+                Ok(frame) => frame,
+                Err(e) if self.trial.next().is_some() => {
+                    // Mid-trial: derive already worked, keep it.
+                    log::info!("vaGetImage failed ({e}), keeping vaDeriveImage");
+                    self.trial.stop();
+                    self.readback = Readback::Derive;
+                    return self.read_derived_or_copied(surface, pic.pts_secs);
+                }
+                Err(e) => return Err(e),
+            },
         };
+        self.readback = path;
+        if let Some(keep) = self.trial.record(path, started.elapsed()) {
+            let (derive, get_image) = self.trial.medians();
+            log::info!(
+                "VA readback: vaDeriveImage {:.2} ms, vaGetImage {:.2} ms per frame: keeping {}",
+                derive.as_secs_f64() * 1e3,
+                get_image.as_secs_f64() * 1e3,
+                match keep {
+                    Readback::Derive => "vaDeriveImage",
+                    Readback::GetImage => "vaGetImage",
+                }
+            );
+            self.readback = keep;
+        }
+        Ok(frame)
+    }
+
+    /// Read back through `vaDeriveImage`, or `vaGetImage` for good if the
+    /// driver cannot derive an NV12 image.
+    fn read_derived_or_copied(&mut self, surface: VASurfaceID, pts_secs: f64) -> Result<VideoFrame> {
+        if let Some(frame) = self.derive_frame(surface, pts_secs)? {
+            return Ok(frame);
+        }
+        self.readback = Readback::GetImage;
+        self.get_image_frame(surface, pts_secs)
+    }
+
+    /// Map `surface` with `vaDeriveImage` and copy it out; `Ok(None)` when
+    /// the driver cannot derive an NV12 image (logged once per decoder:
+    /// the caller then moves to `vaGetImage`).
+    fn derive_frame(&mut self, surface: VASurfaceID, pts_secs: f64) -> Result<Option<VideoFrame>> {
+        let dpy = self.dpy();
+        let api = self.display.api.clone();
+        let mut image = VAImage::default();
+        let status = unsafe { (api.vaDeriveImage)(dpy, surface, &mut image) };
+        if status == VA_STATUS_SUCCESS && image.format.fourcc == VA_FOURCC_NV12 {
+            let frame = self.copy_image(&image, pts_secs);
+            unsafe {
+                (api.vaDestroyImage)(dpy, image.image_id);
+            }
+            return frame.map(Some);
+        }
+        if status == VA_STATUS_SUCCESS {
+            unsafe {
+                (api.vaDestroyImage)(dpy, image.image_id);
+            }
+            log::info!(
+                "vaDeriveImage gave fourcc {:#x}, using vaGetImage",
+                image.format.fourcc
+            );
+        } else {
+            log::info!("vaDeriveImage unsupported (VAStatus {status:#x}), using vaGetImage");
+        }
+        Ok(None)
+    }
+
+    /// The session's NV12 image for `vaGetImage`, created on first use.
+    fn ensure_nv12_image(&mut self) -> Result<VAImage> {
+        if let Some(img) = self.nv12_image {
+            return Ok(img);
+        }
+        let session = self
+            .session
+            .as_ref()
+            .ok_or_else(|| hw_err("no VA session"))?;
+        let dpy = self.dpy();
+        let api = self.display.api.clone();
+        let mut format = self.display.nv12_format();
+        let mut image = VAImage::default();
+        unsafe {
+            self.display.check(
+                (api.vaCreateImage)(
+                    dpy,
+                    &mut format,
+                    session.coded_width as c_int,
+                    session.coded_height as c_int,
+                    &mut image,
+                ),
+                "vaCreateImage",
+            )?;
+        }
+        self.nv12_image = Some(image);
+        Ok(image)
+    }
+
+    /// Copy `surface` into the session image with `vaGetImage`, then out.
+    fn get_image_frame(&mut self, surface: VASurfaceID, pts_secs: f64) -> Result<VideoFrame> {
+        let image = self.ensure_nv12_image()?;
+        let dpy = self.dpy();
+        let api = self.display.api.clone();
         unsafe {
             self.display.check(
                 (api.vaGetImage)(
@@ -1272,7 +1484,7 @@ impl VaapiH264Decoder {
                 "vaGetImage",
             )?;
         }
-        self.copy_image(&image, pic.pts_secs)
+        self.copy_image(&image, pts_secs)
     }
 
     fn copy_image(&self, image: &VAImage, pts_secs: f64) -> Result<VideoFrame> {
@@ -1352,7 +1564,9 @@ impl VaapiH264Decoder {
     }
 
     /// Whether frames are read back with `vaDeriveImage` (false once the
-    /// driver forced the `vaCreateImage` + `vaGetImage` copy path).
+    /// driver forced the `vaCreateImage` + `vaGetImage` copy path, or the
+    /// first frames found that copy faster; during that trial, the path
+    /// the last frame used).
     pub fn uses_derive_image(&self) -> bool {
         self.readback == Readback::Derive
     }
@@ -1360,6 +1574,7 @@ impl VaapiH264Decoder {
     /// Always read back through `vaGetImage` (test hook for the fallback).
     #[cfg(test)]
     pub(crate) fn force_get_image(&mut self) {
+        self.trial.stop();
         self.readback = Readback::GetImage;
     }
 
@@ -1746,5 +1961,88 @@ pub(super) mod seek_tests {
             |d: &VaapiH264Decoder| d.seek.skipped(),
             false,
         );
+    }
+}
+
+#[cfg(test)]
+mod readback_tests {
+    use super::{typical, Readback, ReadbackTrial, READBACK_TRIAL_FRAMES};
+    use std::time::Duration;
+
+    fn ms(v: u64) -> Duration {
+        Duration::from_millis(v)
+    }
+
+    /// Run a whole trial with per-path times; returns the order tried and
+    /// the path kept.
+    fn run(derive: &[u64], get_image: &[u64]) -> (Vec<Readback>, Option<Readback>) {
+        let mut t = ReadbackTrial::default();
+        let (mut d, mut g) = (derive.iter(), get_image.iter());
+        let mut order = Vec::new();
+        let mut keep = None;
+        while let Some(path) = t.next() {
+            order.push(path);
+            let took = match path {
+                Readback::Derive => *d.next().unwrap(),
+                Readback::GetImage => *g.next().unwrap(),
+            };
+            if let Some(k) = t.record(path, ms(took)) {
+                assert!(keep.is_none(), "decided twice");
+                keep = Some(k);
+            }
+        }
+        // Decided for good: nothing more is timed.
+        assert_eq!(t.next(), None);
+        assert_eq!(t.record(Readback::Derive, ms(1)), None);
+        (order, keep)
+    }
+
+    #[test]
+    fn alternates_then_keeps_the_faster_path() {
+        // A mapped surface in write-combined memory: 9 ms against 3 ms.
+        let (order, keep) = run(&[9, 9, 9, 9], &[3, 3, 3, 3]);
+        assert_eq!(order.len(), 2 * READBACK_TRIAL_FRAMES);
+        assert!(order
+            .chunks(2)
+            .all(|p| p == [Readback::Derive, Readback::GetImage]));
+        assert_eq!(keep, Some(Readback::GetImage));
+        // Cached mapping: derive wins.
+        assert_eq!(run(&[2, 2, 2, 2], &[4, 4, 4, 4]).1, Some(Readback::Derive));
+    }
+
+    #[test]
+    fn mapping_stays_unless_the_copy_is_clearly_faster() {
+        // 5% faster is not worth a GPU blit and an extra image.
+        assert_eq!(run(&[20, 20, 20, 20], &[19, 19, 19, 19]).1, Some(Readback::Derive));
+        // 15% is.
+        assert_eq!(run(&[20, 20, 20, 20], &[17, 17, 17, 17]).1, Some(Readback::GetImage));
+        // A tie keeps the mapping.
+        assert_eq!(run(&[5, 5, 5, 5], &[5, 5, 5, 5]).1, Some(Readback::Derive));
+    }
+
+    #[test]
+    fn one_slow_frame_does_not_decide() {
+        // A preempted or page-faulting first frame on either side.
+        assert_eq!(run(&[60, 2, 2, 2], &[3, 3, 3, 3]).1, Some(Readback::Derive));
+        assert_eq!(run(&[9, 9, 9, 9], &[40, 3, 3, 3]).1, Some(Readback::GetImage));
+    }
+
+    #[test]
+    fn a_stopped_trial_times_nothing() {
+        let mut t = ReadbackTrial::default();
+        assert_eq!(t.next(), Some(Readback::Derive));
+        assert_eq!(t.record(Readback::Derive, ms(3)), None);
+        assert_eq!(t.next(), Some(Readback::GetImage));
+        t.stop();
+        assert_eq!(t.next(), None);
+        assert_eq!(t.record(Readback::GetImage, ms(1)), None);
+    }
+
+    #[test]
+    fn typical_is_the_median() {
+        assert_eq!(typical(&mut []), Duration::ZERO);
+        assert_eq!(typical(&mut [ms(7)]), ms(7));
+        assert_eq!(typical(&mut [ms(9), ms(1), ms(5)]), ms(5));
+        assert_eq!(typical(&mut [ms(40), ms(2), ms(4), ms(3)]), Duration::from_micros(3500));
     }
 }

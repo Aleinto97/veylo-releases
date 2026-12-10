@@ -481,13 +481,24 @@ impl DiskCache {
     #[cfg(unix)]
     fn read_slot(&self, slot: usize, buf: &mut [u8]) -> io::Result<()> {
         use std::os::unix::fs::FileExt;
-        self.file()?.read_exact_at(buf, self.offset(slot))
+        let file = self.file()?;
+        file.read_exact_at(buf, self.offset(slot))?;
+        // The block is going to live in the RAM cache: do not keep a second
+        // copy in the kernel's page cache.
+        drop_page_cache(file, self.offset(slot), buf.len());
+        Ok(())
     }
 
     #[cfg(unix)]
     fn write_slot(&self, slot: usize, data: &[u8]) -> io::Result<()> {
         use std::os::unix::fs::FileExt;
-        self.file()?.write_all_at(data, self.offset(slot))
+        let file = self.file()?;
+        file.write_all_at(data, self.offset(slot))?;
+        // Written blocks were in RAM already (and a ring this size is only
+        // re-read after a backwards seek): do not let them sit in the page
+        // cache as a second copy. Starts writeback, then drops clean pages.
+        drop_page_cache(file, self.offset(slot), data.len());
+        Ok(())
     }
 
     // Windows has positional I/O too (`seek_read` / `seek_write` move the
@@ -561,6 +572,23 @@ const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 
 /// A usable base directory from an environment value: set, non-empty and
 /// absolute (the XDG spec says relative values are to be ignored).
+/// `posix_fadvise(DONTNEED)` on a byte range (Linux and Android; a hint,
+/// failures are ignored).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn drop_page_cache(file: &File, offset: u64, len: usize) {
+    use std::os::fd::AsRawFd;
+    let (Ok(off), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) else {
+        return;
+    };
+    // SAFETY: plain syscall on a file descriptor owned by `file`.
+    unsafe {
+        libc::posix_fadvise(file.as_raw_fd(), off, len, libc::POSIX_FADV_DONTNEED);
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn drop_page_cache(_file: &File, _offset: u64, _len: usize) {}
+
 fn usable_base(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
     let path = PathBuf::from(value?);
     (!path.as_os_str().is_empty() && path.is_absolute()).then_some(path)

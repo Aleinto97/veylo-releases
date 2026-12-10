@@ -22,38 +22,60 @@ pub(crate) enum Pos {
     Other(bool),
 }
 
-pub(crate) fn layout(channels: usize) -> Vec<Pos> {
+const LAYOUT_8: [Pos; 8] = [
+    Pos::FrontLeft,
+    Pos::FrontRight,
+    Pos::FrontCentre,
+    Pos::Lfe,
+    Pos::RearLeft,
+    Pos::RearRight,
+    Pos::SideLeft,
+    Pos::SideRight,
+];
+
+/// Speaker layout for `channels` interleaved channels. Counts 1..=8 are
+/// static tables; larger counts (and 0, which gets the 8-channel layout)
+/// are built once per distinct count and kept for the process lifetime, so
+/// no call allocates after the first.
+pub(crate) fn layout(channels: usize) -> &'static [Pos] {
     use Pos::*;
+    static L1: [Pos; 1] = [FrontCentre];
+    static L2: [Pos; 2] = [FrontLeft, FrontRight];
+    static L3: [Pos; 3] = [FrontLeft, FrontRight, FrontCentre];
+    static L4: [Pos; 4] = [FrontLeft, FrontRight, RearLeft, RearRight];
+    static L5: [Pos; 5] = [FrontLeft, FrontRight, FrontCentre, RearLeft, RearRight];
+    static L6: [Pos; 6] = [FrontLeft, FrontRight, FrontCentre, Lfe, RearLeft, RearRight];
+    static L7: [Pos; 7] = [
+        FrontLeft,
+        FrontRight,
+        FrontCentre,
+        Lfe,
+        RearCentre,
+        SideLeft,
+        SideRight,
+    ];
     match channels {
-        1 => vec![FrontCentre],
-        2 => vec![FrontLeft, FrontRight],
-        3 => vec![FrontLeft, FrontRight, FrontCentre],
-        4 => vec![FrontLeft, FrontRight, RearLeft, RearRight],
-        5 => vec![FrontLeft, FrontRight, FrontCentre, RearLeft, RearRight],
-        6 => vec![FrontLeft, FrontRight, FrontCentre, Lfe, RearLeft, RearRight],
-        7 => vec![
-            FrontLeft,
-            FrontRight,
-            FrontCentre,
-            Lfe,
-            RearCentre,
-            SideLeft,
-            SideRight,
-        ],
-        8 => vec![
-            FrontLeft,
-            FrontRight,
-            FrontCentre,
-            Lfe,
-            RearLeft,
-            RearRight,
-            SideLeft,
-            SideRight,
-        ],
+        1 => &L1,
+        2 => &L2,
+        3 => &L3,
+        4 => &L4,
+        5 => &L5,
+        6 => &L6,
+        7 => &L7,
+        8 => &LAYOUT_8,
         n => {
-            let mut v = layout(8);
-            v.extend((8..n).map(|i| Other(i % 2 == 0)));
-            v
+            use std::collections::HashMap;
+            use std::sync::{Mutex, OnceLock, PoisonError};
+            static WIDE: OnceLock<Mutex<HashMap<usize, &'static [Pos]>>> = OnceLock::new();
+            let mut cache = WIDE
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            cache.entry(n).or_insert_with(|| {
+                let mut v = LAYOUT_8.to_vec();
+                v.extend((8..n).map(|i| Other(i % 2 == 0)));
+                Box::leak(v.into_boxed_slice())
+            })
         }
     }
 }
@@ -180,7 +202,7 @@ impl Remixer {
         } else if out_ch >= 3 {
             let out_pos = layout(out_ch);
             for (i, p) in layout(in_ch).iter().enumerate() {
-                for (o, w) in route(*p, &out_pos) {
+                for (o, w) in route(*p, out_pos) {
                     set(o, i, w);
                 }
             }
@@ -386,6 +408,129 @@ impl Resampler {
         m
     }
 
+    /// Slice form of the general loop of [`fill`](Self::fill) for 2, 6 and 8
+    /// channels. Runs the very same state machine and interpolation on the
+    /// queue's first contiguous slice, then writes the history back and
+    /// drops what it read. Returns `true` when `out` is full; `false` hands
+    /// over to the per-sample path (slice exhausted, other width, or the
+    /// unity bulk case became applicable).
+    fn fill_slices(
+        &mut self,
+        src: &mut VecDeque<f32>,
+        out: &mut [f32],
+        written: &mut usize,
+        step: f64,
+        consumed: &mut usize,
+    ) -> bool {
+        match self.channels {
+            2 => self.fill_slices_n::<2>(src, out, written, step, consumed),
+            6 => self.fill_slices_n::<6>(src, out, written, step, consumed),
+            8 => self.fill_slices_n::<8>(src, out, written, step, consumed),
+            _ => false,
+        }
+    }
+
+    fn fill_slices_n<const N: usize>(
+        &mut self,
+        src: &mut VecDeque<f32>,
+        out: &mut [f32],
+        written: &mut usize,
+        step: f64,
+        consumed: &mut usize,
+    ) -> bool {
+        let total = out.len() / N;
+        let (a, _) = src.as_slices();
+        let avail = a.len() / N;
+        let load = |i: usize| -> [f32; N] { a[i * N..(i + 1) * N].try_into().unwrap() };
+        let mut h = [[0.0f32; N]; 4];
+        h[0].copy_from_slice(&self.p0);
+        h[1].copy_from_slice(&self.p1);
+        h[2].copy_from_slice(&self.p2);
+        h[3].copy_from_slice(&self.p3);
+        let mut have_next = self.have_next;
+        let mut frac = self.frac;
+        let mut pos = 0usize;
+        let mut w = *written;
+        let start = w;
+        while w < total {
+            if w > start && step == 1.0 && frac == 1.0 && !have_next {
+                break; // the bulk unity path takes over
+            }
+            while frac >= 1.0 {
+                if !have_next {
+                    if pos >= avail {
+                        // Dry (or at the ring seam): nothing consumed for this
+                        // frame, exactly where the per-sample path would stop.
+                        return self.finish_slices(
+                            src, h, have_next, frac, pos, w, written, consumed, false,
+                        );
+                    }
+                    h[3] = load(pos);
+                    pos += 1;
+                }
+                h[0] = h[1];
+                h[1] = h[2];
+                h[2] = h[3];
+                have_next = false;
+                frac -= 1.0;
+            }
+            let frame = &mut out[w * N..(w + 1) * N];
+            if frac == 0.0 {
+                frame.copy_from_slice(&h[1]);
+            } else {
+                if !have_next {
+                    if pos >= avail {
+                        return self.finish_slices(
+                            src, h, have_next, frac, pos, w, written, consumed, false,
+                        );
+                    }
+                    h[3] = load(pos);
+                    pos += 1;
+                    have_next = true;
+                }
+                let t = frac as f32;
+                for (c, o) in frame.iter_mut().enumerate() {
+                    let (p0, p1, p2, p3) = (h[0][c], h[1][c], h[2][c], h[3][c]);
+                    *o = p1
+                        + 0.5
+                            * t
+                            * (p2 - p0
+                                + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3
+                                    + t * (3.0 * (p1 - p2) + p3 - p0)));
+                }
+            }
+            frac += step;
+            w += 1;
+        }
+        let done = w >= total;
+        self.finish_slices(src, h, have_next, frac, pos, w, written, consumed, done)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_slices<const N: usize>(
+        &mut self,
+        src: &mut VecDeque<f32>,
+        h: [[f32; N]; 4],
+        have_next: bool,
+        frac: f64,
+        pos: usize,
+        w: usize,
+        written: &mut usize,
+        consumed: &mut usize,
+        done: bool,
+    ) -> bool {
+        self.p0.copy_from_slice(&h[0]);
+        self.p1.copy_from_slice(&h[1]);
+        self.p2.copy_from_slice(&h[2]);
+        self.p3.copy_from_slice(&h[3]);
+        self.have_next = have_next;
+        self.frac = frac;
+        src.drain(..pos * N);
+        *consumed += pos;
+        *written = w;
+        done
+    }
+
     /// Fill `out` (interleaved, `channels` wide) from `src`, advancing `step`
     /// input frames per output frame. Stops early when `src` runs dry; the
     /// rest of `out` is left untouched. Never consumes input without writing
@@ -428,6 +573,12 @@ impl Resampler {
                 if written < total {
                     return FillResult { written, consumed };
                 }
+                break;
+            }
+            // Common widths run over the queue's contiguous front slice with
+            // the history in registers; seams and odd widths take the
+            // per-sample path below for one frame, then retry.
+            if self.fill_slices(src, out, &mut written, step, &mut consumed) {
                 break;
             }
             let frame = &mut out[written * ch..(written + 1) * ch];
@@ -529,6 +680,168 @@ mod tests {
 
     fn close(a: &[f32], b: &[f32]) -> bool {
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5)
+    }
+
+    /// The per-sample general loop of `Resampler::fill` exactly as it was
+    /// before the slice fast path: the reference the fast path must match.
+    fn fill_reference(
+        r: &mut Resampler,
+        src: &mut VecDeque<f32>,
+        out: &mut [f32],
+        step: f64,
+    ) -> FillResult {
+        let ch = r.channels;
+        let step = if step.is_finite() && step > 0.0 {
+            step
+        } else {
+            1.0
+        };
+        let mut consumed = 0;
+        if !r.primed {
+            if src.len() < 2 * ch || out.len() < ch {
+                return FillResult {
+                    written: 0,
+                    consumed,
+                };
+            }
+            Resampler::pop_frame(src, &mut r.p1);
+            Resampler::pop_frame(src, &mut r.p2);
+            for ((p0, a), b) in r.p0.iter_mut().zip(&r.p1).zip(&r.p2) {
+                *p0 = 2.0 * a - b;
+            }
+            consumed += 2;
+            r.have_next = false;
+            r.frac = 0.0;
+            r.primed = true;
+        }
+        let total = out.len() / ch;
+        let mut written = 0;
+        while written < total {
+            if step == 1.0 && r.frac == 1.0 && !r.have_next {
+                let n = r.fill_unity(src, &mut out[written * ch..total * ch], &mut consumed);
+                written += n;
+                if written < total {
+                    return FillResult { written, consumed };
+                }
+                break;
+            }
+            let frame = &mut out[written * ch..(written + 1) * ch];
+            while r.frac >= 1.0 {
+                if !r.load_next(src, &mut consumed) {
+                    return FillResult { written, consumed };
+                }
+                std::mem::swap(&mut r.p0, &mut r.p1);
+                std::mem::swap(&mut r.p1, &mut r.p2);
+                std::mem::swap(&mut r.p2, &mut r.p3);
+                r.have_next = false;
+                r.frac -= 1.0;
+            }
+            if r.frac == 0.0 {
+                frame.copy_from_slice(&r.p1);
+            } else {
+                if !r.load_next(src, &mut consumed) {
+                    return FillResult { written, consumed };
+                }
+                let t = r.frac as f32;
+                for (c, o) in frame.iter_mut().enumerate() {
+                    let (p0, p1, p2, p3) = (r.p0[c], r.p1[c], r.p2[c], r.p3[c]);
+                    *o = p1
+                        + 0.5
+                            * t
+                            * (p2 - p0
+                                + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3
+                                    + t * (3.0 * (p1 - p2) + p3 - p0)));
+                }
+            }
+            r.frac += step;
+            written += 1;
+        }
+        FillResult { written, consumed }
+    }
+
+    #[test]
+    fn slice_fast_path_matches_the_per_sample_resampler_bit_for_bit() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let steps = [1.0, 0.5, 1.25, 1.5, 2.0, 3.7, 0.9999, 44100.0 / 48000.0, 48000.0 / 44100.0, 5.5];
+        for ch in [1usize, 2, 3, 6, 8] {
+            for &step in &steps {
+                let mut fast = Resampler::new(ch);
+                let mut slow = Resampler::new(ch);
+                let mut qa: VecDeque<f32> = VecDeque::with_capacity(8);
+                let mut qb: VecDeque<f32> = VecDeque::with_capacity(8);
+                for round in 0..200 {
+                    // Feed a random number of whole and partial frames; spin
+                    // the ring now and then so the data straddles the seam.
+                    let n = (rnd() % 60) as usize * ch + (rnd() % 3) as usize;
+                    for _ in 0..n {
+                        let v = ((rnd() % 20001) as f32 - 10000.0) / 10000.0;
+                        qa.push_back(v);
+                        qb.push_back(v);
+                    }
+                    if round % 7 == 3 {
+                        let k = (rnd() % 11) as usize;
+                        for _ in 0..k.min(qa.len()) {
+                            let v = qa.pop_front().unwrap();
+                            qa.push_back(v);
+                            let v = qb.pop_front().unwrap();
+                            qb.push_back(v);
+                        }
+                    }
+                    let want = (rnd() % 50) as usize * ch + (rnd() % ch as u64) as usize;
+                    let st = if round % 5 == 4 { step * 0.8 } else { step };
+                    let mut oa = vec![7.0f32; want];
+                    let mut ob = vec![7.0f32; want];
+                    let ra = fast.fill(&mut qa, &mut oa, st);
+                    let rb = fill_reference(&mut slow, &mut qb, &mut ob, st);
+                    assert_eq!(ra, rb, "ch {ch} step {step} round {round}");
+                    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                    assert_eq!(bits(&oa), bits(&ob), "ch {ch} step {step} round {round}");
+                    assert_eq!(qa, qb, "queue ch {ch} step {step} round {round}");
+                    assert_eq!(fast.frac.to_bits(), slow.frac.to_bits());
+                    assert_eq!(fast.have_next, slow.have_next);
+                    assert_eq!(fast.lag_frames(), slow.lag_frames());
+                    if fast.have_next {
+                        assert_eq!(bits(&fast.p3), bits(&slow.p3));
+                    }
+                    for (x, y) in [
+                        (&fast.p0, &slow.p0),
+                        (&fast.p1, &slow.p1),
+                        (&fast.p2, &slow.p2),
+                    ] {
+                        assert_eq!(bits(x), bits(y));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn layout_tables_are_stable_and_cached() {
+        use Pos::*;
+        assert_eq!(layout(1), &[FrontCentre]);
+        assert_eq!(layout(2), &[FrontLeft, FrontRight]);
+        assert_eq!(
+            layout(6),
+            &[FrontLeft, FrontRight, FrontCentre, Lfe, RearLeft, RearRight]
+        );
+        assert_eq!(
+            layout(7),
+            &[FrontLeft, FrontRight, FrontCentre, Lfe, RearCentre, SideLeft, SideRight]
+        );
+        assert_eq!(layout(8).len(), 8);
+        // 0 keeps meaning the 8-channel layout; wider counts add alternating
+        // unknown channels and are the same slice on every call.
+        assert_eq!(layout(0), layout(8));
+        let w = layout(11);
+        assert_eq!(&w[..8], layout(8));
+        assert_eq!(&w[8..], &[Other(true), Other(false), Other(true)]);
+        assert!(std::ptr::eq(layout(11), layout(11)));
     }
 
     #[test]

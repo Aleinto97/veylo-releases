@@ -226,11 +226,17 @@ const GL_STREAM_READ: GLenum = 0x88E1;
 const GL_STREAM_DRAW: GLenum = 0x88E0;
 const GL_MAP_READ_BIT: GLbitfield = 0x0001;
 const GL_MAP_WRITE_BIT: GLbitfield = 0x0002;
-const GL_MAP_INVALIDATE_BUFFER_BIT: GLbitfield = 0x0008;
+const GL_MAP_INVALIDATE_RANGE_BIT: GLbitfield = 0x0004;
 const GL_MAP_UNSYNCHRONIZED_BIT: GLbitfield = 0x0020;
 const GL_SYNC_GPU_COMMANDS_COMPLETE: GLenum = 0x9117;
 const GL_ALREADY_SIGNALED: GLenum = 0x911A;
 const GL_CONDITION_SATISFIED: GLenum = 0x911C;
+const GL_COMPLETION_STATUS_KHR: GLenum = 0x91B1;
+const GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE: GLenum = 0x8212;
+const GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE: GLenum = 0x8211;
+const GL_FLOAT: GLenum = 0x1406;
+const GL_BACK: GLenum = 0x0405;
+const GL_BACK_LEFT: GLenum = 0x0402;
 // GL_EXT_disjoint_timer_query / GL_ARB_timer_query.
 const GL_TIME_ELAPSED_EXT: GLenum = 0x88BF;
 const GL_QUERY_RESULT_EXT: GLenum = 0x8866;
@@ -337,6 +343,10 @@ type PfnCreateImageKhr = unsafe extern "C" fn(
 type PfnDestroyImageKhr = unsafe extern "C" fn(EglDisplay, EglImage) -> EglBoolean;
 type PfnImageTargetTexture2dOes = unsafe extern "C" fn(GLenum, *mut c_void);
 type PfnGetStringi = unsafe extern "C" fn(GLenum, GLuint) -> *const GLubyte;
+type PfnTexStorage2d = unsafe extern "C" fn(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+type PfnMaxShaderCompilerThreads = unsafe extern "C" fn(GLuint);
+type PfnGetFramebufferAttachmentParameteriv =
+    unsafe extern "C" fn(GLenum, GLenum, GLenum, *mut GLint);
 
 /// The EGL entry points this module uses.
 struct EglApi {
@@ -456,6 +466,13 @@ macro_rules! gl_api {
             lookup: ProcLookup,
             get_stringi: Option<PfnGetStringi>,
             egl_image_target_texture_2d_oes: Option<PfnImageTargetTexture2dOes>,
+            /// `glTexStorage2D` (GLES 3.0, GL 4.2, `GL_ARB_texture_storage`);
+            /// used only where [`GlFlavor::tex_storage`] says it works.
+            tex_storage_2d: Option<PfnTexStorage2d>,
+            /// `glMaxShaderCompilerThreadsKHR` / `...ARB`
+            /// (`GL_KHR_parallel_shader_compile`).
+            max_shader_compiler_threads: Option<PfnMaxShaderCompilerThreads>,
+            get_framebuffer_attachment_parameteriv: Option<PfnGetFramebufferAttachmentParameteriv>,
             $( $field: unsafe extern "C" fn($($arg),*) $(-> $ret)?, )*
         }
 
@@ -474,6 +491,14 @@ macro_rules! gl_api {
                     get_stringi: unsafe { gl_fn(&lookup, lib.as_ref(), "glGetStringi") },
                     egl_image_target_texture_2d_oes: unsafe {
                         gl_fn(&lookup, lib.as_ref(), "glEGLImageTargetTexture2DOES")
+                    },
+                    tex_storage_2d: unsafe { gl_fn(&lookup, lib.as_ref(), "glTexStorage2D") },
+                    max_shader_compiler_threads: unsafe {
+                        gl_fn(&lookup, lib.as_ref(), "glMaxShaderCompilerThreadsKHR")
+                            .or_else(|| gl_fn(&lookup, lib.as_ref(), "glMaxShaderCompilerThreadsARB"))
+                    },
+                    get_framebuffer_attachment_parameteriv: unsafe {
+                        gl_fn(&lookup, lib.as_ref(), "glGetFramebufferAttachmentParameteriv")
                     },
                     $( $field: unsafe { gl_fn(&lookup, lib.as_ref(), $name) }
                         .ok_or_else(|| format!("no GL entry point {}", $name))?, )*
@@ -616,6 +641,27 @@ impl GlApi {
             Ok(())
         } else {
             Err(render_err(format!("{what}: {}", errors.join(", "))))
+        }
+    }
+
+    /// [`check`](Self::check) for a routine per-frame step (an upload into
+    /// storage that already took one, a draw, a clear, a queued luminance
+    /// readback). `glGetError` waits for the driver to catch up (a
+    /// pipeline sync under Mesa's `glthread` and threaded vendor drivers),
+    /// so release builds skip it: an error still surfaces through the
+    /// checks that stay (storage allocation, shader builds, framebuffers,
+    /// readbacks, EGL image imports), and each render call drains errors
+    /// left over from before it. Debug builds and tests check every step.
+    #[inline]
+    fn check_routine(&self, what: &str) -> Result<()> {
+        #[cfg(debug_assertions)]
+        {
+            self.check(what)
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = what;
+            Ok(())
         }
     }
 }
@@ -1109,6 +1155,13 @@ struct GlFlavor {
     /// GPU timer queries: `GL_EXT_disjoint_timer_query` (GLES), or
     /// `GL_ARB_timer_query` / core GL 3.3 (desktop GL).
     timer_query: bool,
+    /// Immutable texture storage (`glTexStorage2D`): GLES 3.0, GL 4.2 or
+    /// `GL_ARB_texture_storage`, with the entry point resolved.
+    tex_storage: bool,
+    /// `GL_KHR_parallel_shader_compile` / `GL_ARB_parallel_shader_compile`:
+    /// shaders compile on driver threads and `GL_COMPLETION_STATUS_KHR`
+    /// says, without waiting, when a program has linked.
+    parallel_compile: bool,
 }
 
 /// Queries the display and the current GL context.
@@ -1174,6 +1227,15 @@ fn collect_probe(
                 // GL_TIME_ELAPSED queries are core since GL 3.3.
                 has_gl("GL_ARB_timer_query") || major > 3 || (major == 3 && minor >= 3)
             },
+            tex_storage: gl.tex_storage_2d.is_some()
+                && if gles {
+                    major >= 3
+                } else {
+                    major > 4 || (major == 4 && minor >= 2) || has_gl("GL_ARB_texture_storage")
+                },
+            parallel_compile: gl.max_shader_compiler_threads.is_some()
+                && (has_gl("GL_KHR_parallel_shader_compile")
+                    || has_gl("GL_ARB_parallel_shader_compile")),
         },
     )
 }
@@ -1334,9 +1396,42 @@ pub(super) const FRAGMENT_BODY: &str = r#"
 in vec2 v_uv;
 out vec4 frag_color;
 
+// A specialised program (ShaderKey::spec) defines VEYLO_<MODE> for the
+// per-stream modes: each is then a compile-time constant, and the
+// compiler folds every branch on it.
+#ifdef VEYLO_FORMAT
+const int u_format = VEYLO_FORMAT;
+#else
 uniform int u_format;        // 0 = NV12 (8-bit), 1 = RGBA8, 2 = P010 (16-bit unorm), 3 = P010 as bytes (RG8 / RGBA8)
+#endif
+#ifdef VEYLO_COLOR_SPACE
+const int u_color_space = VEYLO_COLOR_SPACE;
+#else
 uniform int u_color_space;   // 0 = BT.709, 1 = BT.601, 2 = BT.2020, 3 = DV IPT-PQ-c2
+#endif
+#ifdef VEYLO_TRANSFER
+const int u_transfer = VEYLO_TRANSFER;
+#else
 uniform int u_transfer;      // 0 = SDR, 1 = PQ, 2 = HLG
+#endif
+#ifdef VEYLO_HDR_MODE
+const int u_hdr_mode = VEYLO_HDR_MODE;
+#else
+uniform int u_hdr_mode;      // 0 = BT.2390, 1 = Hable, 2 = Reinhard, 3 = passthrough, 4 = spline
+#endif
+#ifdef VEYLO_OUTPUT_GAMUT
+const int u_output_gamut = VEYLO_OUTPUT_GAMUT;
+#else
+uniform int u_output_gamut;  // 0 = BT.709, 1 = Display P3
+#endif
+#ifdef VEYLO_RANGE
+const int u_range = VEYLO_RANGE;
+#else
+uniform int u_range;         // 0 = limited ("TV"), 1 = full ("PC") range
+#endif
+// Dither amplitude: one LSB of the target (1/255 for 8 bits, 1/1023 for
+// 10 bits), 0 for a floating-point target.
+uniform float u_dither_lsb;
 uniform float u_ref_white;   // HDR target: nits shown as output white (1.0)
 uniform float u_peak;        // brightest source nits
 // PQ signals of max(u_peak, white) and of the white (max(u_ref_white, 1)),
@@ -1345,8 +1440,6 @@ uniform vec2 u_tone_pq;
 uniform vec2 u_crop;         // visible share of the coded surface
 uniform vec4 u_luma_bounds;  // min.xy, max.xy texel centres
 uniform vec4 u_chroma_bounds;
-uniform int u_hdr_mode;      // 0 = BT.2390, 1 = Hable, 2 = Reinhard, 3 = passthrough, 4 = spline
-uniform int u_output_gamut;  // 0 = BT.709, 1 = Display P3
 uniform int u_perceptual_gamut; // 1 = Oklab soft gamut mapping, 0 = desaturating clip
 uniform float u_contrast_recovery; // 0 = off; needs this frame's u_luma_low
 uniform vec2 u_analysis_size;  // luminance grid (VEYLO_ANALYSIS)
@@ -1356,7 +1449,6 @@ uniform highp sampler2D u_luma_low;
 uniform vec4 u_bcsg;         // brightness, contrast, saturation, gamma
 uniform float u_sharpness;   // CAS strength, 0 = off
 uniform float u_deband;      // debanding strength, 0 = off
-uniform int u_range;         // 0 = limited ("TV"), 1 = full ("PC") range
 uniform int u_rotation;      // clockwise display rotation, quarter turns
 uniform int u_hq;            // 1 = Catmull-Rom bicubic luma / RGBA
 #ifdef VEYLO_EXTERNAL
@@ -1937,12 +2029,13 @@ float ign(vec2 p) {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
-// Triangular-PDF dither of +-1 LSB at 8 bits, so 10-bit and tone-mapped
-// gradients do not band. Exact 0 and 1 (black, letterbox, clipped white)
-// are left alone, so solid fields stay exact.
-vec3 dither8(vec3 c) {
+// Triangular-PDF dither of +-1 LSB of the target (u_dither_lsb: 8 or 10
+// bits; none on a float target), so 10-bit and tone-mapped gradients do
+// not band. Exact 0 and 1 (black, letterbox, clipped white) are left
+// alone, so solid fields stay exact.
+vec3 dither(vec3 c) {
     vec2 p = gl_FragCoord.xy;
-    float d = (ign(p) - ign(p + vec2(17.0, 31.0))) / 255.0;
+    float d = (ign(p) - ign(p + vec2(17.0, 31.0))) * u_dither_lsb;
     vec3 inside = vec3(greaterThan(c, vec3(0.0))) * vec3(lessThan(c, vec3(1.0)));
     return clamp(c + d * inside, 0.0, 1.0);
 }
@@ -2207,13 +2300,13 @@ void main() {
             rgb = srgb_oetf(clamp(bt709_to_display_p3(srgb_eotf(rgb)), 0.0, 1.0));
         }
         if (u_bcsg != vec4(0.0, 1.0, 1.0, 1.0)) {
-            rgb = dither8(picture_adjust(rgb));
+            rgb = dither(picture_adjust(rgb));
         }
         frag_color = vec4(rgb, 1.0);
         return;
     }
 #endif
-    frag_color = vec4(dither8(picture_adjust(to_display(rgb))), 1.0);
+    frag_color = vec4(dither(picture_adjust(to_display(rgb))), 1.0);
 }
 #endif
 "#;
@@ -2262,36 +2355,11 @@ struct Program {
     perceptual_gamut: GLint,
     contrast_recovery: GLint,
     analysis_size: GLint,
+    dither_lsb: GLint,
 }
 
 /// Texture unit of the luminance grid (`u_luma_low`).
 const LUMA_UNIT: GLint = 2;
-
-fn compile_shader(gl: &GlApi, kind: GLenum, source: &str) -> Result<GLuint> {
-    unsafe {
-        let shader = (gl.create_shader)(kind);
-        if shader == 0 {
-            return Err(render_err("glCreateShader failed"));
-        }
-        let ptr = source.as_ptr().cast::<GLchar>();
-        let len = source.len() as GLint;
-        (gl.shader_source)(shader, 1, &ptr, &len);
-        (gl.compile_shader)(shader);
-        let mut ok = GL_FALSE;
-        (gl.get_shaderiv)(shader, GL_COMPILE_STATUS, &mut ok);
-        if ok == GL_FALSE {
-            let log = info_log(shader, gl.get_shaderiv, gl.get_shader_info_log);
-            (gl.delete_shader)(shader);
-            let stage = if kind == GL_VERTEX_SHADER {
-                "vertex"
-            } else {
-                "fragment"
-            };
-            return Err(render_err(format!("{stage} shader: {log}")));
-        }
-        Ok(shader)
-    }
-}
 
 type PfnGetiv = unsafe extern "C" fn(GLuint, GLenum, *mut GLint);
 type PfnInfoLog = unsafe extern "C" fn(GLuint, GLsizei, *mut GLsizei, *mut GLchar);
@@ -2390,13 +2458,66 @@ impl ShaderFeatures {
     }
 }
 
+/// The per-stream modes a specialised display program compiles in as
+/// constants (`VEYLO_SPEC`): plane format, colour space, transfer, HDR
+/// mapping, output gamut and range. Each holds the exact value the
+/// uniform of the same name gets in [`EglDmaBufRenderer::draw_with`], so a
+/// specialised program draws what the uniform one does, with every branch
+/// on them folded away by the compiler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SpecConsts {
+    format: GLint,
+    color_space: GLint,
+    transfer: GLint,
+    hdr_mode: GLint,
+    output_gamut: GLint,
+    range: GLint,
+}
+
+impl SpecConsts {
+    fn of(spec: &DrawSpec, settings: &VideoRenderSettings) -> Self {
+        Self {
+            format: spec.format,
+            color_space: color_space_mode(spec.color_space) as GLint,
+            transfer: transfer_mode(spec.transfer) as GLint,
+            hdr_mode: settings.hdr_tone_map.shader_mode(),
+            output_gamut: settings.output_gamut.shader_mode(),
+            range: color_range_mode(spec.color_range) as GLint,
+        }
+    }
+
+    /// The `VEYLO_<MODE>` defines. A specialised program must draw bit for
+    /// bit what the uniform one does, so for HDR (PQ / HLG, Dolby Vision)
+    /// the colour space and transfer stay uniforms: as constants they turn
+    /// the matrix and PQ coefficients into immediates the compiler
+    /// contracts differently (measured on Mesa AGX: a few pixels one 8-bit
+    /// code apart). The other modes only pick code paths, and SDR (where
+    /// the HDR stage is compiled out) folds everything.
+    fn defines(self) -> String {
+        let sdr = self.transfer == 0 && self.color_space != 3;
+        [
+            ("VEYLO_FORMAT", Some(self.format)),
+            ("VEYLO_COLOR_SPACE", sdr.then_some(self.color_space)),
+            ("VEYLO_TRANSFER", sdr.then_some(self.transfer)),
+            ("VEYLO_HDR_MODE", Some(self.hdr_mode)),
+            ("VEYLO_OUTPUT_GAMUT", Some(self.output_gamut)),
+            ("VEYLO_RANGE", Some(self.range)),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some(format!("#define {name} {}\n", value?)))
+        .collect()
+    }
+}
+
 /// A shader variant: display or luminance-analysis program, two-plane /
-/// CPU or external OES, and its stages.
+/// CPU or external OES, its stages and (display programs) optionally the
+/// stream's modes as constants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ShaderKey {
     external: bool,
     analysis: bool,
     features: ShaderFeatures,
+    spec: Option<SpecConsts>,
 }
 
 impl ShaderKey {
@@ -2405,6 +2526,7 @@ impl ShaderKey {
             external,
             analysis: false,
             features,
+            spec: None,
         }
     }
 
@@ -2414,6 +2536,15 @@ impl ShaderKey {
             external,
             analysis: true,
             features: ShaderFeatures::HDR,
+            spec: None,
+        }
+    }
+
+    /// This display variant with the stream's modes compiled in.
+    fn specialised(self, spec: SpecConsts) -> Self {
+        Self {
+            spec: Some(spec),
+            ..self
         }
     }
 
@@ -2428,16 +2559,60 @@ impl ShaderKey {
             header.push_str("#define VEYLO_ANALYSIS 1\n");
         }
         header.push_str(&self.features.defines());
+        if let Some(spec) = self.spec {
+            header.push_str(&spec.defines());
+        }
         header
     }
 }
 
-/// Links the program of shader variant `key`.
-fn build_program(gl: &GlApi, gles: bool, key: ShaderKey) -> Result<Program> {
-    let external = key.external;
+/// A program whose shaders were handed to the compiler and linked, not
+/// checked yet. With `GL_KHR_parallel_shader_compile` the driver compiles
+/// and links it on its own threads meanwhile; [`finish_program`] waits for
+/// the result (at once when [`program_ready`] said so).
+#[derive(Debug)]
+struct PendingProgram {
+    id: GLuint,
+    vs: GLuint,
+    fs: GLuint,
+    external: bool,
+}
+
+impl PendingProgram {
+    /// Deletes the program and its shaders unchecked (a build nobody
+    /// waits for any more).
+    fn discard(self, gl: &GlApi) {
+        unsafe {
+            (gl.delete_shader)(self.vs);
+            (gl.delete_shader)(self.fs);
+            (gl.delete_program)(self.id);
+        }
+    }
+}
+
+/// Creates one shader of `kind` from `source` and starts its compile
+/// (status not read).
+fn start_shader(gl: &GlApi, kind: GLenum, source: &str) -> Result<GLuint> {
+    unsafe {
+        let shader = (gl.create_shader)(kind);
+        if shader == 0 {
+            return Err(render_err("glCreateShader failed"));
+        }
+        let ptr = source.as_ptr().cast::<GLchar>();
+        let len = source.len() as GLint;
+        (gl.shader_source)(shader, 1, &ptr, &len);
+        (gl.compile_shader)(shader);
+        Ok(shader)
+    }
+}
+
+/// Starts compiling and linking the program of shader variant `key`
+/// without reading any status back, so several builds (or the frames
+/// drawn meanwhile) overlap the driver's compile threads.
+fn start_program(gl: &GlApi, gles: bool, key: ShaderKey) -> Result<PendingProgram> {
     let header = key.header(gles);
-    let vs = compile_shader(gl, GL_VERTEX_SHADER, &format!("{header}{VERTEX_BODY}"))?;
-    let fs = match compile_shader(gl, GL_FRAGMENT_SHADER, &key.fragment_source(gles)) {
+    let vs = start_shader(gl, GL_VERTEX_SHADER, &format!("{header}{VERTEX_BODY}"))?;
+    let fs = match start_shader(gl, GL_FRAGMENT_SHADER, &key.fragment_source(gles)) {
         Ok(fs) => fs,
         Err(e) => {
             unsafe { (gl.delete_shader)(vs) };
@@ -2446,19 +2621,68 @@ fn build_program(gl: &GlApi, gles: bool, key: ShaderKey) -> Result<Program> {
     };
     unsafe {
         let id = (gl.create_program)();
+        if id == 0 {
+            (gl.delete_shader)(vs);
+            (gl.delete_shader)(fs);
+            return Err(render_err("glCreateProgram failed"));
+        }
         (gl.attach_shader)(id, vs);
         (gl.attach_shader)(id, fs);
         (gl.link_program)(id);
+        Ok(PendingProgram {
+            id,
+            vs,
+            fs,
+            external: key.external,
+        })
+    }
+}
+
+/// Whether the driver finished compiling and linking `pending` (needs
+/// `GL_KHR_parallel_shader_compile`; reading it never waits).
+fn program_ready(gl: &GlApi, pending: &PendingProgram) -> bool {
+    let mut done = GL_FALSE;
+    unsafe { (gl.get_programiv)(pending.id, GL_COMPLETION_STATUS_KHR, &mut done) };
+    done != GL_FALSE
+}
+
+/// Checks a started build (waiting for it if the driver is still busy)
+/// and looks up its uniforms.
+fn finish_program(gl: &GlApi, pending: PendingProgram) -> Result<Program> {
+    let PendingProgram {
+        id,
+        vs,
+        fs,
+        external,
+    } = pending;
+    unsafe {
+        let mut linked = GL_FALSE;
+        (gl.get_programiv)(id, GL_LINK_STATUS, &mut linked);
+        if linked == GL_FALSE {
+            // Report the stage that failed, as a compile error, else the link.
+            let mut error = None;
+            for (shader, stage) in [(vs, "vertex"), (fs, "fragment")] {
+                let mut ok = GL_FALSE;
+                (gl.get_shaderiv)(shader, GL_COMPILE_STATUS, &mut ok);
+                if ok == GL_FALSE && error.is_none() {
+                    let log = info_log(shader, gl.get_shaderiv, gl.get_shader_info_log);
+                    error = Some(format!("{stage} shader: {log}"));
+                }
+            }
+            let error = error.unwrap_or_else(|| {
+                format!(
+                    "shader link: {}",
+                    info_log(id, gl.get_programiv, gl.get_program_info_log)
+                )
+            });
+            (gl.delete_shader)(vs);
+            (gl.delete_shader)(fs);
+            (gl.delete_program)(id);
+            return Err(render_err(error));
+        }
         // The program keeps the compiled code; the shader objects can go.
         (gl.delete_shader)(vs);
         (gl.delete_shader)(fs);
-        let mut ok = GL_FALSE;
-        (gl.get_programiv)(id, GL_LINK_STATUS, &mut ok);
-        if ok == GL_FALSE {
-            let log = info_log(id, gl.get_programiv, gl.get_program_info_log);
-            (gl.delete_program)(id);
-            return Err(render_err(format!("shader link: {log}")));
-        }
         let loc = |name: &str| {
             let cname = format!("{name}\0");
             (gl.get_uniform_location)(id, cname.as_ptr().cast())
@@ -2487,6 +2711,7 @@ fn build_program(gl: &GlApi, gles: bool, key: ShaderKey) -> Result<Program> {
             perceptual_gamut: loc("u_perceptual_gamut"),
             contrast_recovery: loc("u_contrast_recovery"),
             analysis_size: loc("u_analysis_size"),
+            dither_lsb: loc("u_dither_lsb"),
         };
         (gl.use_program)(id);
         if external {
@@ -2503,6 +2728,11 @@ fn build_program(gl: &GlApi, gles: bool, key: ShaderKey) -> Result<Program> {
     }
 }
 
+/// Links the program of shader variant `key`.
+fn build_program(gl: &GlApi, gles: bool, key: ShaderKey) -> Result<Program> {
+    finish_program(gl, start_program(gl, gles, key)?)
+}
+
 // ---------------------------------------------------------------------------
 // Renderer
 // ---------------------------------------------------------------------------
@@ -2513,6 +2743,13 @@ type PfnBeginQuery = unsafe extern "C" fn(GLenum, GLuint);
 type PfnEndQuery = unsafe extern "C" fn(GLenum);
 type PfnGetQueryObjectuiv = unsafe extern "C" fn(GLuint, GLenum, *mut GLuint);
 type PfnGetQueryObjectui64v = unsafe extern "C" fn(GLuint, GLenum, *mut GLuint64);
+
+/// Specialised display programs kept (see [`SpecConsts`]): enough for the
+/// streams and settings of a session, bounded when they keep changing.
+const MAX_SPECIALISED: usize = 12;
+
+/// Background program builds in flight at once.
+const MAX_PENDING: usize = 4;
 
 /// Timer queries in flight: a result is read two draws later, and only
 /// once `GL_QUERY_RESULT_AVAILABLE` says so, so timing never stalls.
@@ -2889,6 +3126,9 @@ struct CpuTexture {
     internal: GLint,
     width: u32,
     height: u32,
+    /// Allocated with `glTexStorage2D` (immutable): a new size or format
+    /// takes a new texture.
+    immutable: bool,
 }
 
 /// One plane ready for `glTexImage2D`.
@@ -3014,38 +3254,79 @@ fn frame_planes(
 }
 
 /// Slots of the pixel-unpack buffer ring CPU planes are staged through.
-const UPLOAD_SLOTS: usize = 2;
+const UPLOAD_SLOTS: usize = 3;
 
 /// Alignment of each plane inside a staging buffer (a multiple of every
 /// texel's component size, as `glTexSubImage2D` offsets must be).
 const UPLOAD_ALIGN: usize = 64;
 
+/// One staging buffer of the [`UploadRing`] and the fence after the
+/// texture updates that last read it.
+#[derive(Debug)]
+struct UploadSlot {
+    buffer: GLuint,
+    /// Bytes of storage allocated (0: none yet, or must be orphaned).
+    capacity: usize,
+    /// Signalled once the GPU has copied this buffer into the textures;
+    /// null when nothing reads it.
+    fence: GLsync,
+}
+
+impl Default for UploadSlot {
+    fn default() -> Self {
+        Self {
+            buffer: 0,
+            capacity: 0,
+            fence: std::ptr::null_mut(),
+        }
+    }
+}
+
 /// A ring of `GL_PIXEL_UNPACK_BUFFER`s for CPU plane uploads: the frame is
-/// copied into a freshly orphaned buffer (`glBufferData(NULL)`, then
-/// mapped write-only, invalidated and unsynchronised, so the CPU never
-/// waits for the GPU to finish reading the previous frame) and the texture
+/// copied into a buffer the GPU no longer reads (mapped write-only and
+/// unsynchronised, so the CPU never waits for the GPU) and the texture
 /// update reads it asynchronously, instead of the driver copying client
 /// memory synchronously inside `glTexSubImage2D`.
+///
+/// Each slot is fenced after the texture updates that read it. A slot
+/// whose fence has signalled (polled, never waited on) is rewritten in
+/// place; only when all of them are still in flight is one orphaned
+/// (`glBufferData(NULL)`: the driver hands out fresh storage while the GPU
+/// keeps reading the old), so steady playback reuses the same few buffers
+/// instead of reallocating one every frame.
 #[derive(Debug, Default)]
 struct UploadRing {
-    buffers: [GLuint; UPLOAD_SLOTS],
+    slots: [UploadSlot; UPLOAD_SLOTS],
     next: usize,
     /// The driver refused a buffer or a mapping: uploads read client
     /// memory from then on.
     disabled: bool,
+    /// Stagings that rewrote a signalled buffer in place / that had to
+    /// orphan one (all slots in flight, a bigger frame, or a first use).
+    reused: u64,
+    orphaned: u64,
 }
 
 impl UploadRing {
-    /// Copies `planes` into the next buffer, left bound to
-    /// `GL_PIXEL_UNPACK_BUFFER`; returns each plane's byte offset in it.
-    /// `None` (nothing bound) means "upload from client memory".
-    fn stage(&mut self, gl: &GlApi, planes: &[&PlaneUpload]) -> Option<Vec<usize>> {
+    /// Copies `planes` into a free buffer, left bound to
+    /// `GL_PIXEL_UNPACK_BUFFER`; returns its slot and each plane's byte
+    /// offset in it. `None` (nothing bound) means "upload from client
+    /// memory". Call [`Self::fence`] with the slot once the texture
+    /// updates that read it are issued.
+    fn stage(&mut self, gl: &GlApi, planes: &[&PlaneUpload]) -> Option<(usize, Vec<usize>)> {
         if self.disabled {
             return None;
         }
-        if self.buffers[0] == 0 {
-            unsafe { (gl.gen_buffers)(UPLOAD_SLOTS as GLsizei, self.buffers.as_mut_ptr()) };
-            if gl.check("upload buffers").is_err() || self.buffers.contains(&0) {
+        if self.slots[0].buffer == 0 {
+            let mut ids = [0 as GLuint; UPLOAD_SLOTS];
+            unsafe { (gl.gen_buffers)(UPLOAD_SLOTS as GLsizei, ids.as_mut_ptr()) };
+            for (slot, id) in self.slots.iter_mut().zip(ids) {
+                *slot = UploadSlot {
+                    buffer: id,
+                    ..UploadSlot::default()
+                };
+            }
+            if gl.check("upload buffers").is_err() || ids.contains(&0) {
                 self.disable(gl, "no pixel-unpack buffers");
                 return None;
             }
@@ -3057,22 +3338,33 @@ impl UploadRing {
             offsets.push(total);
             total += plane.data.len();
         }
-        let buffer = self.buffers[self.next];
-        self.next = (self.next + 1) % UPLOAD_SLOTS;
+        let (index, idle) = self.free_slot(gl);
+        self.next = (index + 1) % UPLOAD_SLOTS;
+        let slot = &mut self.slots[index];
+        let grown = slot.capacity < total;
+        let orphan = !idle || grown;
         unsafe {
-            (gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, buffer);
-            // Orphan: the GPU keeps reading the old storage meanwhile.
-            (gl.buffer_data)(
-                GL_PIXEL_UNPACK_BUFFER,
-                total as GLsizeiptr,
-                std::ptr::null(),
-                GL_STREAM_DRAW,
-            );
+            (gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, slot.buffer);
+            if orphan {
+                // Fresh storage; the GPU keeps reading the old meanwhile.
+                (gl.buffer_data)(
+                    GL_PIXEL_UNPACK_BUFFER,
+                    total as GLsizeiptr,
+                    std::ptr::null(),
+                    GL_STREAM_DRAW,
+                );
+                slot.capacity = total;
+                self.orphaned += 1;
+            } else {
+                self.reused += 1;
+            }
+            // Unsynchronised: either fresh storage or one the GPU has
+            // finished with (its fence signalled).
             let ptr = (gl.map_buffer_range)(
                 GL_PIXEL_UNPACK_BUFFER,
                 0,
                 total as GLsizeiptr,
-                GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT | GL_MAP_UNSYNCHRONIZED_BIT,
+                GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_UNSYNCHRONIZED_BIT,
             );
             if ptr.is_null() {
                 (gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, 0);
@@ -3090,16 +3382,66 @@ impl UploadRing {
             // this frame uploads from client memory instead.
             if (gl.unmap_buffer)(GL_PIXEL_UNPACK_BUFFER) == 0 {
                 (gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, 0);
+                slot.capacity = 0;
                 gl.drain_errors();
                 return None;
             }
         }
-        if gl.check("upload buffer staging").is_err() {
+        // A buffer's first (or a bigger) storage is checked; restaging a
+        // buffer of that size is routine (a failed map shows as null).
+        let staged = if grown {
+            gl.check("upload buffer staging")
+        } else {
+            gl.check_routine("upload buffer staging")
+        };
+        if staged.is_err() {
             unsafe { (gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, 0) };
             self.disable(gl, "staging failed");
             return None;
         }
-        Some(offsets)
+        Some((index, offsets))
+    }
+
+    /// The first slot from `next` on that the GPU no longer reads (its
+    /// fence signalled, or never fenced) and `true`; else (all in flight)
+    /// `next` and `false`, to be orphaned. Fences are polled with a zero
+    /// timeout: this never waits.
+    fn free_slot(&mut self, gl: &GlApi) -> (usize, bool) {
+        for k in 0..UPLOAD_SLOTS {
+            let index = (self.next + k) % UPLOAD_SLOTS;
+            let slot = &mut self.slots[index];
+            if slot.fence.is_null() {
+                return (index, true);
+            }
+            let status = unsafe { (gl.client_wait_sync)(slot.fence, 0, 0) };
+            if status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED {
+                unsafe { (gl.delete_sync)(slot.fence) };
+                slot.fence = std::ptr::null_mut();
+                return (index, true);
+            }
+        }
+        let index = self.next;
+        let slot = &mut self.slots[index];
+        // Orphaned below: the old storage's fence no longer matters.
+        unsafe { (gl.delete_sync)(slot.fence) };
+        slot.fence = std::ptr::null_mut();
+        (index, false)
+    }
+
+    /// Fences `slot` after the texture updates that read it. Without a
+    /// fence (the driver refused one) the slot is orphaned on its next use.
+    fn fence(&mut self, gl: &GlApi, slot: usize) {
+        let slot = &mut self.slots[slot];
+        unsafe {
+            if !slot.fence.is_null() {
+                (gl.delete_sync)(slot.fence);
+            }
+            slot.fence = (gl.fence_sync)(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        }
+        if slot.fence.is_null() {
+            slot.capacity = 0;
+            gl.drain_errors();
+        }
     }
 
     fn disable(&mut self, gl: &GlApi, why: &str) {
@@ -3109,27 +3451,51 @@ impl UploadRing {
         self.disabled = true;
     }
 
+    /// Deletes the buffers and their fences (context current).
     fn delete(&mut self, gl: &GlApi) {
-        if self.buffers.iter().any(|&b| b != 0) {
-            unsafe { (gl.delete_buffers)(UPLOAD_SLOTS as GLsizei, self.buffers.as_ptr()) };
+        for slot in &mut self.slots {
+            unsafe {
+                if !slot.fence.is_null() {
+                    (gl.delete_sync)(slot.fence);
+                }
+                if slot.buffer != 0 {
+                    (gl.delete_buffers)(1, &slot.buffer);
+                }
+            }
+            *slot = UploadSlot::default();
         }
-        self.buffers = [0; UPLOAD_SLOTS];
+        self.next = 0;
     }
 }
 
 /// Uploads `plane` into `tex` on texture `unit` (creating the texture on
 /// first use). Expects [`UnpackState::reset`] state; `staged` is the
 /// plane's offset in the bound pixel-unpack buffer ([`UploadRing::stage`]),
-/// `None` to read client memory (no buffer bound).
+/// `None` to read client memory (no buffer bound). With `tex_storage` new
+/// storage is immutable (`glTexStorage2D`: the driver never re-checks the
+/// texture's completeness or reallocates it behind a draw); a size or
+/// format change then replaces the texture.
 fn upload_plane(
     gl: &GlApi,
     tex: &mut CpuTexture,
     unit: GLenum,
     plane: &PlaneUpload,
     staged: Option<usize>,
+    tex_storage: bool,
 ) -> Result<()> {
+    let storage_fits = tex.id != 0
+        && tex.internal == plane.internal
+        && tex.width == plane.width
+        && tex.height == plane.height;
+    let mut immutable = tex.immutable;
     unsafe {
         (gl.active_texture)(unit);
+        if !storage_fits && tex.id != 0 && tex.immutable {
+            // Immutable storage cannot be respecified: a new texture.
+            (gl.delete_textures)(1, &tex.id);
+            tex.id = 0;
+            immutable = false;
+        }
         if tex.id == 0 {
             (gl.gen_textures)(1, &mut tex.id);
             (gl.bind_texture)(GL_TEXTURE_2D, tex.id);
@@ -3146,38 +3512,78 @@ fn upload_plane(
             Some(offset) => offset as *const c_void,
             None => plane.data.as_ptr().cast::<c_void>(),
         };
-        if tex.internal == plane.internal && tex.width == plane.width && tex.height == plane.height
-        {
-            (gl.tex_sub_image_2d)(GL_TEXTURE_2D, 0, 0, 0, w, h, plane.format, plane.ty, pixels);
-        } else {
-            (gl.tex_image_2d)(
-                GL_TEXTURE_2D,
-                0,
-                plane.internal,
-                w,
-                h,
-                0,
-                plane.format,
-                plane.ty,
-                pixels,
-            );
+        match (storage_fits, tex_storage.then_some(gl.tex_storage_2d).flatten()) {
+            (true, _) => {
+                (gl.tex_sub_image_2d)(GL_TEXTURE_2D, 0, 0, 0, w, h, plane.format, plane.ty, pixels);
+            }
+            (false, Some(tex_storage_2d)) => {
+                tex_storage_2d(GL_TEXTURE_2D, 1, plane.internal as GLenum, w, h);
+                // Whether or not it worked, never respecify this texture.
+                immutable = true;
+                (gl.tex_sub_image_2d)(GL_TEXTURE_2D, 0, 0, 0, w, h, plane.format, plane.ty, pixels);
+            }
+            (false, None) => {
+                (gl.tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    plane.internal,
+                    w,
+                    h,
+                    0,
+                    plane.format,
+                    plane.ty,
+                    pixels,
+                );
+            }
         }
     }
-    let result = gl.check("CPU plane upload");
+    // New storage is always checked (a refused format falls back: 16-bit
+    // P010 to byte-split, staged to client memory); refilling storage that
+    // took a picture already is routine.
+    let result = if storage_fits {
+        gl.check_routine("CPU plane upload")
+    } else {
+        gl.check("CPU plane upload")
+    };
     *tex = match result {
         Ok(()) => CpuTexture {
             id: tex.id,
             internal: plane.internal,
             width: plane.width,
             height: plane.height,
+            immutable,
         },
         // Unknown storage after a failed upload: reallocate next time.
         Err(_) => CpuTexture {
             id: tex.id,
+            immutable,
             ..CpuTexture::default()
         },
     };
     result
+}
+
+/// Allocates `width` x `height` RGBA8 storage for the texture bound to
+/// `GL_TEXTURE_2D`: immutable through `tex_storage` when given.
+///
+/// # Safety
+/// A context is current and a texture is bound to `GL_TEXTURE_2D`.
+unsafe fn alloc_rgba8(gl: &GlApi, tex_storage: Option<PfnTexStorage2d>, width: u32, height: u32) {
+    let (w, h) = (width as GLsizei, height as GLsizei);
+    match tex_storage {
+        Some(tex_storage_2d) => tex_storage_2d(GL_TEXTURE_2D, 1, GL_RGBA8 as GLenum, w, h),
+        None => (gl.tex_image_2d)(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA8,
+            w,
+            h,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            std::ptr::null(),
+        ),
+    }
 }
 
 /// Uniform values of one draw besides the program.
@@ -3230,7 +3636,8 @@ struct ReadbackSlot {
 /// `glReadPixels` into a buffer returns at once, and the grid is mapped a
 /// frame or two later, once its fence has signalled, so the CPU never
 /// waits for the decoder fence or the GPU (a full pipeline drain on tile
-/// renderers). Without buffers (zero ids) every readback is synchronous.
+/// renderers), not even on the first HDR frame of a stream. Without
+/// buffers (zero ids) every readback is synchronous.
 #[derive(Debug, Default)]
 struct LumaReadback {
     slots: Vec<ReadbackSlot>,
@@ -3238,10 +3645,6 @@ struct LumaReadback {
     next: usize,
     /// Bumped by every reset: grids of older epochs are dropped unread.
     epoch: u64,
-    /// The current epoch already had a synchronous (exact) readback; until
-    /// then the first HDR frame of a stream is read back synchronously, so
-    /// it is tone-mapped to its own peak.
-    primed: bool,
 }
 
 /// How [`EglDmaBufRenderer::run_analysis`] reads the luminance grid back.
@@ -3257,11 +3660,9 @@ enum Readback {
 
 impl LumaReadback {
     /// Forgets queued grids (they are dropped, fences and all, on the next
-    /// readback, when a context is current) and asks for a synchronous
-    /// first readback.
+    /// readback, when a context is current).
     fn reset(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
-        self.primed = false;
     }
 
     /// Slot indices from the oldest write to the newest.
@@ -3328,6 +3729,30 @@ pub struct EglDmaBufRenderer {
     /// Draw with the full uber-shader whatever the frame needs (the tests
     /// compare every variant with it).
     full_shader_only: bool,
+    /// Programs being compiled on the driver's threads
+    /// (`GL_KHR_parallel_shader_compile`), oldest first: specialised
+    /// display programs, and variants started ahead of the draw that
+    /// needs them.
+    pending: Vec<(ShaderKey, PendingProgram)>,
+    /// Draw with programs specialised on the stream's modes
+    /// ([`SpecConsts`]) once the driver has built them in the background.
+    /// Needs parallel shader compiles (never a stall); off on software GL.
+    specialize: bool,
+    /// Build specialised programs synchronously on first use (tests: a
+    /// deterministic program choice).
+    specialize_sync: bool,
+    /// Bit depth of the framebuffers `render_*_to_current_fb*` draw into,
+    /// as set by [`set_output_depth`](Self::set_output_depth).
+    output_depth: Option<u8>,
+    /// Bit depth read from the first current framebuffer drawn into, when
+    /// none was set (10-bit fixed-point targets; anything else stays 8).
+    detected_depth: Option<u8>,
+    /// `u_dither_lsb` of the draw in progress.
+    draw_dither_lsb: f32,
+    /// The framebuffer the draw in progress renders into, when the
+    /// renderer bound it itself (offscreen): the luminance analysis binds
+    /// it back without asking GL.
+    draw_fb: Option<GLuint>,
     /// Asynchronous readback ring of the luminance grid.
     readback: LumaReadback,
     /// Read the luminance grid back synchronously (offscreen captures,
@@ -3337,6 +3762,10 @@ pub struct EglDmaBufRenderer {
     peak_tracker: PeakTracker,
     /// Smoothed scene peak of the last HDR frame (dynamic peak on).
     dynamic_peak: Option<f32>,
+    /// The last HDR frame was tone-mapped to the static peak because no
+    /// grid of its stream had come back yet (live playback reads the first
+    /// frames' grids back asynchronously).
+    peak_pending: bool,
     /// Size and transfer of the last analysed stream: a change resets the
     /// tracker.
     analysis_stream: Option<(u32, u32, TransferFunction)>,
@@ -3486,10 +3915,18 @@ impl EglDmaBufRenderer {
             luma: LumaGrid::default(),
             luma_tried: false,
             full_shader_only: false,
+            pending: Vec::new(),
+            specialize: flavor.parallel_compile && !reduced_quality,
+            specialize_sync: false,
+            output_depth: None,
+            detected_depth: None,
+            draw_dither_lsb: dither_lsb(8),
+            draw_fb: None,
             readback: LumaReadback::default(),
             sync_analysis: false,
             peak_tracker: PeakTracker::default(),
             dynamic_peak: None,
+            peak_pending: false,
             analysis_stream: None,
             live_images: 0,
             draw_info: Cell::new(DrawInfo::default()),
@@ -3536,17 +3973,31 @@ impl EglDmaBufRenderer {
             // stages a frame needs (HDR, bicubic, sharpening / debanding,
             // Oklab, contrast recovery) and the luminance analysis come in
             // variants built on first use (see `variant`).
-            self.program = build_program(
+            if self.flavor.parallel_compile {
+                if let Some(threads) = gl.max_shader_compiler_threads {
+                    // 0xFFFFFFFF: as many compiler threads as the driver likes.
+                    unsafe { threads(u32::MAX) };
+                    gl.drain_errors();
+                }
+            }
+            // Both programs are handed to the compiler before either is
+            // checked, so with parallel compiles they build side by side.
+            let plain = start_program(
                 gl,
                 self.flavor.gles,
                 ShaderKey::display(false, ShaderFeatures::NONE),
-            )?;
-            if self.flavor.external_essl3 {
-                match build_program(gl, true, ShaderKey::display(true, ShaderFeatures::NONE)) {
-                    Ok(p) => self.external_program = Some(p),
-                    Err(e) => log::debug!("dmabuf_egl: external OES program unavailable: {e}"),
-                }
+            );
+            let external = self
+                .flavor
+                .external_essl3
+                .then(|| start_program(gl, true, ShaderKey::display(true, ShaderFeatures::NONE)));
+            let plain = plain.and_then(|p| finish_program(gl, p));
+            match external.map(|e| e.and_then(|e| finish_program(gl, e))) {
+                Some(Ok(p)) => self.external_program = Some(p),
+                Some(Err(e)) => log::debug!("dmabuf_egl: external OES program unavailable: {e}"),
+                None => {}
             }
+            self.program = plain?;
             self.gpu_timer = GpuTimer::load(gl, self.flavor);
             unsafe {
                 (gl.gen_vertex_arrays)(1, &mut self.vao);
@@ -3610,6 +4061,88 @@ impl EglDmaBufRenderer {
     /// See [`set_exclusive_context`](Self::set_exclusive_context).
     pub fn exclusive_context(&self) -> bool {
         self.exclusive_context
+    }
+
+    /// Declares the bit depth per channel of the framebuffers the
+    /// `render_*_to_current_fb*` calls draw into, so the dither that keeps
+    /// gradients from banding is one LSB of *that* target:
+    ///
+    /// * `8` (and anything below 9): RGBA8, ±1/255 (the default);
+    /// * `10` (9 to 15): an `RGB10_A2` / HDR10 surface, ±1/1023, so a 10-bit
+    ///   picture keeps its precision instead of carrying 8-bit dither noise
+    ///   (±4 codes at 10 bits);
+    /// * `16` and up: a floating-point target (macOS EDR `RGBA16F`), no
+    ///   dither at all.
+    ///
+    /// Until this is called the depth is read once from the framebuffer
+    /// bound at the first current-framebuffer draw: a 10-bit fixed-point
+    /// target is detected as 10, anything else (float included) as 8.
+    /// Offscreen renders (`render_*_to_fbo`, an RGBA8 target) always
+    /// dither for 8 bits.
+    pub fn set_output_depth(&mut self, bits: u8) {
+        self.output_depth = Some(bits);
+    }
+
+    /// The bit depth the current-framebuffer draws dither for: the one set
+    /// with [`set_output_depth`](Self::set_output_depth), else the detected
+    /// one, else 8.
+    pub fn output_depth(&self) -> u8 {
+        self.output_depth.or(self.detected_depth).unwrap_or(8)
+    }
+
+    /// Prepares a draw into the framebuffer bound now: its dither depth
+    /// (detected on the first such draw unless set) and no known target.
+    fn begin_current_fb_draw(&mut self) {
+        if self.output_depth.is_none() && self.detected_depth.is_none() {
+            self.detected_depth = Some(self.detect_target_depth().unwrap_or(8));
+            log::debug!(
+                "dmabuf_egl: current framebuffer dithered for {} bits",
+                self.output_depth()
+            );
+        }
+        self.draw_dither_lsb = dither_lsb(self.output_depth());
+        self.draw_fb = None;
+    }
+
+    /// Prepares a draw into the renderer's own RGBA8 target (bound now).
+    fn begin_offscreen_draw(&mut self) {
+        self.draw_dither_lsb = dither_lsb(8);
+        self.draw_fb = Some(self.target.fbo);
+    }
+
+    /// Bits per channel of the bound draw framebuffer's colour buffer:
+    /// `Some(10)` for a 10-bit fixed-point one, `Some(8)` for anything
+    /// else (a float target included: only an explicit
+    /// [`set_output_depth`](Self::set_output_depth) turns the dither off),
+    /// `None` when GL cannot say. Runs once per renderer.
+    fn detect_target_depth(&self) -> Option<u8> {
+        let gl = self.gl;
+        let query = gl.get_framebuffer_attachment_parameteriv?;
+        let fb = gl.integer(GL_DRAW_FRAMEBUFFER_BINDING);
+        let attachment = match (fb, self.flavor.gles) {
+            (0, true) => GL_BACK,
+            (0, false) => GL_BACK_LEFT,
+            _ => GL_COLOR_ATTACHMENT0,
+        };
+        let (mut red, mut kind) = (0, 0);
+        unsafe {
+            query(
+                GL_DRAW_FRAMEBUFFER,
+                attachment,
+                GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE,
+                &mut red,
+            );
+            query(
+                GL_DRAW_FRAMEBUFFER,
+                attachment,
+                GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE,
+                &mut kind,
+            );
+        }
+        if gl.check("framebuffer depth query").is_err() || red <= 0 {
+            return None;
+        }
+        Some(if kind as GLenum != GL_FLOAT && red == 10 { 10 } else { 8 })
     }
 
     /// The caller's GL state a draw touches, unless the context is
@@ -3685,7 +4218,9 @@ impl EglDmaBufRenderer {
     /// The smoothed scene peak, in nits, that dynamic peak detection
     /// measured on the last HDR frame (at most the metadata / forced /
     /// per-transfer peak). `None` for SDR, passthrough, with
-    /// [`VideoRenderSettings::dynamic_peak`] off, or before an HDR frame.
+    /// [`VideoRenderSettings::dynamic_peak`] off, before an HDR frame, or
+    /// while the first grid of a live stream is still on its way
+    /// ([`Self::dynamic_peak_pending`]).
     pub fn dynamic_peak_nits(&self) -> Option<f32> {
         self.dynamic_peak
     }
@@ -3697,7 +4232,19 @@ impl EglDmaBufRenderer {
         self.peak_tracker.reset();
         self.readback.reset();
         self.dynamic_peak = None;
+        self.peak_pending = false;
         self.analysis_stream = None;
+    }
+
+    /// The last HDR frame was drawn live with dynamic peak on before any
+    /// grid of its stream came back (the first frame or two of a stream:
+    /// live playback never waits for its own grid), so it was tone-mapped
+    /// to the static peak (metadata / forced / per-transfer, as with
+    /// dynamic peak off). A host that will not draw again soon (paused on
+    /// a stream's first picture) can redraw it once the GPU caught up: the
+    /// redraw picks the measured peak up.
+    pub fn dynamic_peak_pending(&self) -> bool {
+        self.peak_pending
     }
 
     /// The settings in use (already clamped).
@@ -3760,6 +4307,7 @@ impl EglDmaBufRenderer {
             .ensure_target(out_width, out_height)
             .and_then(|()| {
                 unsafe { (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.target.fbo) };
+                self.begin_offscreen_draw();
                 self.sync_analysis = true;
                 let drawn = self.draw_frame(frame, out_width, out_height, fit, -1.0);
                 self.sync_analysis = false;
@@ -3804,6 +4352,7 @@ impl EglDmaBufRenderer {
         let gl = self.gl;
         gl.drain_errors();
         let saved = self.save_state(self.external_program.is_some(), false);
+        self.begin_current_fb_draw();
         let result = self.draw_frame(frame, vp_width, vp_height, fit, flip_y);
         restore_state(gl, saved);
         result
@@ -3850,6 +4399,7 @@ impl EglDmaBufRenderer {
         let gl = self.gl;
         gl.drain_errors();
         let saved = self.save_state(false, false);
+        self.begin_current_fb_draw();
         let result = self.draw_cpu_frame(frame, vp_width, vp_height, fit, flip_y);
         restore_state(gl, saved);
         result
@@ -3876,6 +4426,7 @@ impl EglDmaBufRenderer {
             .ensure_target(out_width, out_height)
             .and_then(|()| {
                 unsafe { (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.target.fbo) };
+                self.begin_offscreen_draw();
                 self.sync_analysis = true;
                 let drawn = self.draw_cpu_frame(frame, out_width, out_height, fit, -1.0);
                 self.sync_analysis = false;
@@ -4003,7 +4554,7 @@ impl EglDmaBufRenderer {
                 (gl.disable)(GL_SCISSOR_TEST);
             }
         }
-        if let Err(e) = gl.check("clear") {
+        if let Err(e) = gl.check_routine("clear") {
             log::debug!("dmabuf_egl: {e}");
         }
     }
@@ -4055,6 +4606,7 @@ impl EglDmaBufRenderer {
             (gl.active_texture)(GL_TEXTURE1);
             (gl.bind_texture)(GL_TEXTURE_2D, self.cpu_uv.id);
         }
+        self.prefetch_programs(false, &spec)?;
         let timed = self.gpu_begin();
         spec.analysis = self.analyze(false, &spec, (frame.width, frame.height));
         let result = self.display_program(false, &spec).and_then(|program| {
@@ -4127,12 +4679,13 @@ impl EglDmaBufRenderer {
         let gl = self.gl;
         let mut planes = vec![y];
         planes.extend(uv);
-        let staged = self.upload_ring.stage(gl, &planes);
-        let result = self.upload_textures_from(y, uv, staged.as_deref());
-        if staged.is_none() {
-            return result;
-        }
+        let Some((slot, offsets)) = self.upload_ring.stage(gl, &planes) else {
+            return self.upload_textures_from(y, uv, None);
+        };
+        let result = self.upload_textures_from(y, uv, Some(&offsets));
         unsafe { (gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, 0) };
+        // The GPU may read the buffer until the texture updates complete.
+        self.upload_ring.fence(gl, slot);
         match result {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -4154,9 +4707,10 @@ impl EglDmaBufRenderer {
     ) -> Result<()> {
         let gl = self.gl;
         let offset = |i: usize| offsets.map(|o| o[i]);
-        upload_plane(gl, &mut self.cpu_y, GL_TEXTURE0, y, offset(0))?;
+        let storage = self.flavor.tex_storage;
+        upload_plane(gl, &mut self.cpu_y, GL_TEXTURE0, y, offset(0), storage)?;
         if let Some(uv) = uv {
-            upload_plane(gl, &mut self.cpu_uv, GL_TEXTURE1, uv, offset(1))?;
+            upload_plane(gl, &mut self.cpu_uv, GL_TEXTURE1, uv, offset(1), storage)?;
         }
         Ok(())
     }
@@ -4195,7 +4749,13 @@ impl EglDmaBufRenderer {
             return Ok(());
         }
         let gl = self.gl;
+        let storage = self.flavor.tex_storage.then_some(gl.tex_storage_2d).flatten();
         unsafe {
+            if self.target.texture != 0 && storage.is_some() {
+                // Immutable storage cannot be resized: a new texture.
+                (gl.delete_textures)(1, &self.target.texture);
+                self.target.texture = 0;
+            }
             if self.target.texture == 0 {
                 (gl.gen_textures)(1, &mut self.target.texture);
             }
@@ -4204,17 +4764,7 @@ impl EglDmaBufRenderer {
             }
             (gl.active_texture)(GL_TEXTURE0);
             (gl.bind_texture)(GL_TEXTURE_2D, self.target.texture);
-            (gl.tex_image_2d)(
-                GL_TEXTURE_2D,
-                0,
-                GL_RGBA8,
-                width as GLsizei,
-                height as GLsizei,
-                0,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                std::ptr::null(),
-            );
+            alloc_rgba8(gl, storage, width, height);
             (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
             (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.target.fbo);
@@ -4327,6 +4877,7 @@ impl EglDmaBufRenderer {
             hdr_metadata: frame.hdr_metadata,
             analysis: None,
         };
+        self.prefetch_programs(external, &spec)?;
         spec.analysis = self.analyze(
             external,
             &spec,
@@ -4336,15 +4887,17 @@ impl EglDmaBufRenderer {
         self.draw_with(&program, &spec, width, height, flip_y, "DMA-BUF draw")
     }
 
-    /// The program of shader variant `key`, built on first use: `None`
-    /// when the driver refused it (remembered, not retried) or for the
-    /// external OES path without an external program. An error means GL
-    /// errors were pending before the build (the draw in progress failed).
+    /// The program of shader variant `key`, built on first use (or
+    /// finished, when it was started ahead on the driver's threads):
+    /// `None` when the driver refused it (remembered, not retried) or for
+    /// the external OES path without an external program. An error means
+    /// GL errors were pending before the build (the draw in progress
+    /// failed).
     fn variant(&mut self, key: ShaderKey) -> Result<Option<Program>> {
         if key.external && self.external_program.is_none() {
             return Ok(None);
         }
-        if !key.analysis && key.features == ShaderFeatures::NONE {
+        if !key.analysis && key.features == ShaderFeatures::NONE && key.spec.is_none() {
             return Ok(if key.external {
                 self.external_program
             } else {
@@ -4358,8 +4911,12 @@ impl EglDmaBufRenderer {
         // build_program's own check must only see its own errors.
         gl.check("draw before a shader build")?;
         let started = Instant::now();
-        // External OES programs exist on GLES only (as at init).
-        let program = match build_program(gl, self.flavor.gles || key.external, key) {
+        let built = match self.pending.iter().position(|(k, _)| *k == key) {
+            Some(i) => finish_program(gl, self.pending.remove(i).1),
+            // External OES programs exist on GLES only (as at init).
+            None => build_program(gl, self.flavor.gles || key.external, key),
+        };
+        let program = match built {
             Ok(program) => {
                 log::debug!(
                     "dmabuf_egl: built shader variant {key:?} in {:.1} ms",
@@ -4373,13 +4930,83 @@ impl EglDmaBufRenderer {
                 None
             }
         };
+        if key.spec.is_some() {
+            self.evict_specialised();
+        }
         self.variants.push((key, program));
         Ok(program)
     }
 
-    /// The display program for `spec`: the variant with just the stages
-    /// the draw reaches, else (the driver refused it) the full shader,
-    /// which draws the same.
+    /// Keeps at most [`MAX_SPECIALISED`] - 1 specialised programs before
+    /// another is added, deleting the oldest (settings or streams that
+    /// changed since).
+    fn evict_specialised(&mut self) {
+        let count = self.variants.iter().filter(|(k, _)| k.spec.is_some()).count();
+        if count < MAX_SPECIALISED {
+            return;
+        }
+        if let Some(i) = self.variants.iter().position(|(k, _)| k.spec.is_some()) {
+            if let (_, Some(program)) = self.variants.remove(i) {
+                unsafe { (self.gl.delete_program)(program.id) };
+            }
+        }
+    }
+
+    /// Hands variant `key` to the driver's compiler threads now (parallel
+    /// shader compiles only), unless it is built or building already; it
+    /// is finished by [`Self::variant`] when a draw needs it. An error
+    /// means GL errors were pending (the draw in progress failed).
+    fn start_pending(&mut self, key: ShaderKey) -> Result<()> {
+        if !self.flavor.parallel_compile
+            || (key.external && self.external_program.is_none())
+            || (!key.analysis && key.features == ShaderFeatures::NONE && key.spec.is_none())
+            || self.variants.iter().any(|(k, _)| *k == key)
+            || self.pending.iter().any(|(k, _)| *k == key)
+        {
+            return Ok(());
+        }
+        let gl = self.gl;
+        gl.check("draw before a shader build")?;
+        if self.pending.len() >= MAX_PENDING {
+            self.pending.remove(0).1.discard(gl);
+        }
+        match start_program(gl, self.flavor.gles || key.external, key) {
+            Ok(pending) => self.pending.push((key, pending)),
+            Err(e) => {
+                log::debug!("dmabuf_egl: background build of {key:?} not started: {e}");
+                gl.drain_errors();
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts the programs the coming draw of `spec` will most likely ask
+    /// for (its display variant, and the luminance analysis for HDR) on
+    /// the driver's threads, so on the first frame of a stream they compile
+    /// side by side instead of one after the other.
+    fn prefetch_programs(&mut self, external: bool, spec: &DrawSpec) -> Result<()> {
+        if !self.flavor.parallel_compile || self.full_shader_only {
+            return Ok(());
+        }
+        let settings = self.settings;
+        let hdr = matches!(spec.transfer, TransferFunction::Pq | TransferFunction::Hlg);
+        let analysed = hdr
+            && settings.hdr_tone_map != HdrToneMapMode::Passthrough
+            && spec.format != FORMAT_RGBA
+            && (settings.dynamic_peak || settings.contrast_recovery > 0.0);
+        let contrast = if analysed { settings.contrast_recovery } else { 0.0 };
+        let features = ShaderFeatures::for_draw(spec, &settings, external, contrast);
+        self.start_pending(ShaderKey::display(external, features))?;
+        if analysed {
+            self.start_pending(ShaderKey::analysis(external))?;
+        }
+        Ok(())
+    }
+
+    /// The display program for `spec`: the program specialised on the
+    /// stream's modes once it is built, else the variant with just the
+    /// stages the draw reaches, else (the driver refused it) the full
+    /// shader. All of them draw the same picture.
     fn display_program(&mut self, external: bool, spec: &DrawSpec) -> Result<Program> {
         let contrast = spec.analysis.map_or(0.0, |a| a.contrast_recovery);
         let features = if self.full_shader_only {
@@ -4387,7 +5014,14 @@ impl EglDmaBufRenderer {
         } else {
             ShaderFeatures::for_draw(spec, &self.settings, external, contrast)
         };
-        if let Some(program) = self.variant(ShaderKey::display(external, features))? {
+        let key = ShaderKey::display(external, features);
+        if self.specialize && !self.full_shader_only {
+            let special = key.specialised(SpecConsts::of(spec, &self.settings));
+            if let Some(program) = self.specialised_program(special)? {
+                return Ok(program);
+            }
+        }
+        if let Some(program) = self.variant(key)? {
             return Ok(program);
         }
         self.variant(ShaderKey::display(external, ShaderFeatures::ALL))?
@@ -4398,6 +5032,25 @@ impl EglDmaBufRenderer {
                     "no display program"
                 })
             })
+    }
+
+    /// The specialised program `key` if it is ready: built on the driver's
+    /// threads in the background (started on the first draw that wants
+    /// it, polled without waiting on later ones), or synchronously with
+    /// [`Self::specialize_sync`]. `None` meanwhile, or when the driver
+    /// refused it: the uniform-driven variant draws instead.
+    fn specialised_program(&mut self, key: ShaderKey) -> Result<Option<Program>> {
+        if let Some(&(_, program)) = self.variants.iter().find(|(k, _)| *k == key) {
+            return Ok(program);
+        }
+        if self.specialize_sync {
+            return self.variant(key);
+        }
+        match self.pending.iter().position(|(k, _)| *k == key) {
+            Some(i) if program_ready(self.gl, &self.pending[i].1) => self.variant(key),
+            Some(_) => Ok(None),
+            None => self.start_pending(key).map(|()| None),
+        }
     }
 
     /// Creates the luminance grid and its readback ring once, keeping the
@@ -4426,10 +5079,11 @@ impl EglDmaBufRenderer {
     /// [`LUMA_GRID`] (left on [`LUMA_UNIT`]'s texture for contrast
     /// recovery) and, with dynamic peak on, reads it back (2304 bytes) and
     /// updates the dynamic peak. Live playback reads back asynchronously
-    /// (see [`LumaReadback`]): the peak follows the grids of earlier frames
-    /// a frame or two late, while the first HDR frame of a stream and
-    /// offscreen captures ([`Self::sync_analysis`]) read their own grid
-    /// synchronously.
+    /// from a stream's first frame on (see [`LumaReadback`]): the peak
+    /// follows the grids of earlier frames a frame or two late, and the
+    /// frames drawn before the first grid came back use the static peak
+    /// ([`Self::dynamic_peak_pending`]). Offscreen captures
+    /// ([`Self::sync_analysis`]) read their own grid synchronously.
     /// `None` (static peak, no contrast recovery) for SDR, RGBA,
     /// passthrough, both features off, or when the driver cannot run it.
     fn analyze(
@@ -4438,6 +5092,7 @@ impl EglDmaBufRenderer {
         spec: &DrawSpec,
         stream_size: (u32, u32),
     ) -> Option<HdrAnalysis> {
+        self.peak_pending = false;
         let settings = self.settings;
         let hdr = matches!(spec.transfer, TransferFunction::Pq | TransferFunction::Hlg);
         if !hdr {
@@ -4477,13 +5132,13 @@ impl EglDmaBufRenderer {
         let mode = if !settings.dynamic_peak {
             // Contrast recovery alone reads the grid on the GPU only.
             Readback::None
-        } else if self.sync_analysis
-            || !self.readback.primed
-            || self.dynamic_peak.is_none()
-            || self.readback.slots.is_empty()
-        {
+        } else if self.sync_analysis || self.readback.slots.is_empty() {
+            // Offscreen captures must not depend on earlier frames' timing;
+            // without pixel-pack buffers there is nothing to queue into.
             Readback::Sync
         } else {
+            // Live playback never stalls on the GPU, not even for a stream's
+            // first frame: its grid comes back with a later one.
             Readback::Async
         };
         let grids = match self.run_analysis(&program, spec, mode) {
@@ -4498,7 +5153,6 @@ impl EglDmaBufRenderer {
             if mode == Readback::Sync {
                 // This frame's own grid; queued older grids are dropped.
                 self.readback.epoch = self.readback.epoch.wrapping_add(1);
-                self.readback.primed = true;
                 // A missing or ragged grid means no analysis for this frame.
                 FrameLuminance::from_rgba8(grids.first()?)?;
             }
@@ -4511,9 +5165,19 @@ impl EglDmaBufRenderer {
             for stats in grids.iter().filter_map(|t| FrameLuminance::from_rgba8(t)) {
                 scene = Some(self.peak_tracker.update(stats).min(max_peak));
             }
-            let scene = scene?;
-            self.dynamic_peak = Some(scene);
-            Some(dynamic_source_peak(scene, target, max_peak))
+            match scene {
+                Some(scene) => {
+                    self.dynamic_peak = Some(scene);
+                    Some(dynamic_source_peak(scene, target, max_peak))
+                }
+                // No grid of this stream is back yet (its first frames, or
+                // a synchronous grid without texels): the static peak, as
+                // with dynamic peak off; contrast recovery still applies.
+                None => {
+                    self.peak_pending = mode == Readback::Async;
+                    None
+                }
+            }
         } else {
             self.peak_tracker.reset();
             self.dynamic_peak = None;
@@ -4541,10 +5205,26 @@ impl EglDmaBufRenderer {
         let gl = self.gl;
         let (gw, gh) = LUMA_GRID;
         let geo = &spec.geo;
-        let draw_fb = gl.integer(GL_DRAW_FRAMEBUFFER_BINDING);
-        let read_fb = gl.integer(GL_READ_FRAMEBUFFER_BINDING);
-        let pack_alignment = gl.integer(GL_PACK_ALIGNMENT);
-        let pack_buffer = gl.integer(GL_PIXEL_PACK_BUFFER_BINDING);
+        // The state to put back after the grid draw. A shared context's is
+        // read from GL. On an exclusive one it is known without asking
+        // (each glGet* is a pipeline sync under Mesa's glthread): pack
+        // alignment 4 and no pack buffer are what the renderer leaves
+        // behind itself, and an offscreen draw's framebuffer is its own
+        // target; only a current-framebuffer draw asks for the binding.
+        let restore = if self.exclusive_context {
+            let fb = self
+                .draw_fb
+                .map_or_else(|| gl.integer(GL_DRAW_FRAMEBUFFER_BINDING), |fb| fb as GLint);
+            [fb, fb, 4, 0]
+        } else {
+            [
+                gl.integer(GL_DRAW_FRAMEBUFFER_BINDING),
+                gl.integer(GL_READ_FRAMEBUFFER_BINDING),
+                gl.integer(GL_PACK_ALIGNMENT),
+                gl.integer(GL_PIXEL_PACK_BUFFER_BINDING),
+            ]
+        };
+        let [draw_fb, read_fb, pack_alignment, pack_buffer] = restore;
         let mut grids = Vec::new();
         unsafe {
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.luma.fbo);
@@ -4601,7 +5281,13 @@ impl EglDmaBufRenderer {
             (gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, draw_fb as GLuint);
             (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, read_fb as GLuint);
         }
-        gl.check("luminance analysis")?;
+        // A synchronous readback waited for the GPU anyway: its grid is
+        // checked. The live (queued or GPU-only) analysis is routine.
+        if mode == Readback::Sync {
+            gl.check("luminance analysis")?;
+        } else {
+            gl.check_routine("luminance analysis")?;
+        }
         Ok(grids)
     }
 
@@ -4730,16 +5416,11 @@ impl EglDmaBufRenderer {
             (gl.gen_framebuffers)(1, &mut self.luma.fbo);
             (gl.active_texture)(GL_TEXTURE0);
             (gl.bind_texture)(GL_TEXTURE_2D, self.luma.texture);
-            (gl.tex_image_2d)(
-                GL_TEXTURE_2D,
-                0,
-                GL_RGBA8,
-                gw as GLsizei,
-                gh as GLsizei,
-                0,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                std::ptr::null(),
+            alloc_rgba8(
+                gl,
+                self.flavor.tex_storage.then_some(gl.tex_storage_2d).flatten(),
+                gw,
+                gh,
             );
             (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
             (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -4851,6 +5532,7 @@ impl EglDmaBufRenderer {
                 GLint::from(settings.perceptual_gamut),
             );
             (gl.uniform1f)(program.contrast_recovery, contrast_recovery);
+            (gl.uniform1f)(program.dither_lsb, self.draw_dither_lsb);
             if self.luma.texture != 0 {
                 (gl.active_texture)(GL_TEXTURE2);
                 (gl.bind_texture)(GL_TEXTURE_2D, self.luma.texture);
@@ -4886,7 +5568,8 @@ impl EglDmaBufRenderer {
                 (gl.disable)(GL_SCISSOR_TEST);
             }
         }
-        gl.check(what)
+        // Offscreen renders are checked by their readback (`read_target`).
+        gl.check_routine(what)
     }
 
     /// Imports the frame through the cached path, falling back to the other.
@@ -5162,6 +5845,9 @@ impl Drop for EglDmaBufRenderer {
             return;
         };
         let gl = self.gl;
+        for (_, pending) in self.pending.drain(..) {
+            pending.discard(gl);
+        }
         unsafe {
             let variants = self.variants.iter().filter_map(|(_, p)| p.as_ref());
             for program in [Some(&self.program), self.external_program.as_ref()]
@@ -5210,6 +5896,17 @@ impl Drop for EglDmaBufRenderer {
         gl.drain_errors();
         // `_current` restores the previous binding, then `owned` (if any)
         // destroys the context and releases the display.
+    }
+}
+
+/// `u_dither_lsb` for a `bits`-per-channel target: one LSB of a fixed-point
+/// target of up to 15 bits (8-bit and below: 1/255), none on a float one
+/// (16 bits and up).
+fn dither_lsb(bits: u8) -> f32 {
+    match bits {
+        0..=8 => 1.0 / 255.0,
+        9..=15 => 1.0 / ((1u32 << bits) - 1) as f32,
+        _ => 0.0,
     }
 }
 
@@ -6874,7 +7571,7 @@ mod tests {
             let staged = renderer
                 .render_cpu_to_fbo(frame, 200, 120, FitMode::Fit)
                 .expect("staged upload");
-            assert_ne!(renderer.upload_ring.buffers[0], 0, "staging buffers in use");
+            assert_ne!(renderer.upload_ring.slots[0].buffer, 0, "staging buffers in use");
             assert!(!renderer.upload_ring.disabled);
             renderer.upload_ring.disabled = true;
             renderer.last_upload = None;
@@ -6884,6 +7581,17 @@ mod tests {
             assert_eq!(staged, client, "{:?}", frame.format);
         }
         renderer.upload_ring.disabled = false;
+        // Steady playback rewrites buffers the GPU has finished with instead
+        // of orphaning one per frame (each readback above drained the GPU).
+        let before = renderer.upload_ring.orphaned;
+        for i in 0..6u32 {
+            let frame = cpu_nv12(display, (325, 331), move |x, y| [16 + ((x + y + i) % 200) as u16, 128, 128]);
+            renderer
+                .render_cpu_to_fbo(&frame, 200, 120, FitMode::Fit)
+                .expect("staged upload");
+        }
+        assert!(renderer.upload_ring.reused >= 5, "{:?}", renderer.upload_ring);
+        assert!(renderer.upload_ring.orphaned - before <= 1, "{:?}", renderer.upload_ring);
     }
 
     /// An exclusive context skips saving and restoring the caller's state
@@ -7347,6 +8055,25 @@ mod tests {
             }
             let analysis = renderer.variant(ShaderKey::analysis(external));
             assert!(matches!(analysis, Ok(Some(_))), "analysis {external}");
+            // Specialised on every format, colour space, transfer, HDR
+            // mode, gamut and range value (each at least once).
+            for (i, features) in [ShaderFeatures::NONE, ShaderFeatures::ALL].into_iter().enumerate() {
+                for format in 0..4 {
+                    for color_space in 0..4 {
+                        let spec = SpecConsts {
+                            format,
+                            color_space,
+                            transfer: (format + color_space) % 3,
+                            hdr_mode: (format + color_space + i as GLint) % 5,
+                            output_gamut: color_space % 2,
+                            range: (format + i as GLint) % 2,
+                        };
+                        let key = ShaderKey::display(external, features).specialised(spec);
+                        let built = renderer.variant(key).expect("no pending GL error");
+                        assert!(built.is_some(), "{key:?} did not build");
+                    }
+                }
+            }
         }
         assert!(renderer.gl.check("variant builds").is_ok());
     }
@@ -7356,6 +8083,9 @@ mod tests {
         let Some(mut renderer) = headless() else {
             return;
         };
+        // The uniform-driven variants only (specialised programs have their
+        // own tests).
+        renderer.specialize = false;
         let display = (160, 90);
         let frame = cpu_nv12(display, (display.0, display.0), quadrants(display));
         renderer
@@ -7390,12 +8120,10 @@ mod tests {
         assert!(keys.iter().any(|k| !k.analysis && k.features.has(ShaderFeatures::HDR)));
     }
 
-    /// Every variant draws exactly what the full uber-shader draws.
-    #[test]
-    fn shader_variants_match_the_full_shader() {
-        let Some(mut renderer) = headless() else {
-            return;
-        };
+    /// Frames that reach every stage and mode of the colour pipeline: 8-bit
+    /// limited and full range, SDR BT.2020, PQ, HLG, saturated PQ, Dolby
+    /// Vision IPT and RGBA.
+    fn equivalence_frames() -> [(&'static str, VideoFrame); 8] {
         let display = (160, 90);
         let nv12 = cpu_nv12(display, (display.0, display.0), quadrants(display));
         let mut full_range = nv12.clone();
@@ -7426,7 +8154,7 @@ mod tests {
             uv_stride: 0,
             ..nv12.clone()
         };
-        let frames = [
+        [
             ("NV12", nv12),
             ("NV12 full range", full_range),
             ("SDR BT.2020", sdr2020),
@@ -7435,9 +8163,13 @@ mod tests {
             ("PQ saturated", saturated),
             ("DV IPT", dv),
             ("RGBA", rgba),
-        ];
+        ]
+    }
+
+    /// Settings that switch every optional stage and HDR mode on and off.
+    fn equivalence_settings() -> [(&'static str, VideoRenderSettings); 7] {
         let base = VideoRenderSettings::default();
-        let settings = [
+        [
             ("defaults", base),
             ("static", static_hdr()),
             ("bicubic", hq()),
@@ -7473,7 +8205,18 @@ mod tests {
                 },
             ),
             ("software", reduced_settings(hq())),
-        ];
+        ]
+    }
+
+    /// Every variant draws exactly what the full uber-shader draws.
+    #[test]
+    fn shader_variants_match_the_full_shader() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        renderer.specialize = false;
+        let frames = equivalence_frames();
+        let settings = equivalence_settings();
         // Upscaled, so bicubic scaling takes effect.
         let (w, h) = (300, 170);
         let mut checked = 0;
@@ -7509,6 +8252,204 @@ mod tests {
             "{checked} draws matched (worst difference {worst_seen}); {} variants built",
             renderer.variants.len()
         );
+    }
+
+    /// A program specialised on the stream's modes draws bit for bit what
+    /// the uniform-driven variant draws, for every frame kind and setting:
+    /// it may replace the variant mid-stream without a visible change.
+    #[test]
+    fn specialised_programs_draw_exactly_the_variants() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let (w, h) = (300, 170);
+        let mut checked = 0;
+        for (frame_name, frame) in &equivalence_frames() {
+            for (settings_name, s) in &equivalence_settings() {
+                let mut draw = |special: bool| {
+                    renderer.specialize = special;
+                    renderer.specialize_sync = special;
+                    renderer.set_settings(*s);
+                    renderer.reset_dynamic_peak();
+                    renderer
+                        .render_cpu_to_fbo(frame, w, h, FitMode::Fit)
+                        .expect("render")
+                };
+                let variant = draw(false);
+                let special = draw(true);
+                let differing = variant.iter().zip(&special).filter(|(a, b)| a != b).count();
+                assert_eq!(
+                    differing, 0,
+                    "{frame_name} / {settings_name}: the specialised program differs in {differing} bytes"
+                );
+                checked += 1;
+            }
+        }
+        let specialised = renderer.variants.iter().filter(|(k, _)| k.spec.is_some());
+        assert!(
+            specialised.clone().all(|(_, p)| p.is_some()),
+            "a specialised program did not build"
+        );
+        eprintln!(
+            "{checked} specialised draws identical; {} specialised programs kept",
+            specialised.count()
+        );
+        assert!(renderer.variants.iter().filter(|(k, _)| k.spec.is_some()).count() <= MAX_SPECIALISED);
+    }
+
+    /// With parallel shader compiles the specialised program builds in
+    /// the background while the uniform variant draws, then takes over;
+    /// the picture never changes.
+    #[test]
+    fn specialised_program_takes_over_in_the_background() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        if !renderer.flavor.parallel_compile {
+            skip("no GL_KHR_parallel_shader_compile");
+            return;
+        }
+        assert!(renderer.specialize, "specialisation is on with parallel compiles");
+        let display = (160, 90);
+        let frame = cpu_nv12(display, (display.0, display.0), quadrants(display));
+        let first = renderer
+            .render_cpu_to_fbo(&frame, 240, 136, FitMode::Fit)
+            .expect("render");
+        assert!(
+            renderer.variants.iter().all(|(k, _)| k.spec.is_none()),
+            "the first frame never waits for a specialised build"
+        );
+        assert_eq!(renderer.pending.len(), 1, "{:?}", renderer.pending);
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while renderer.variants.iter().all(|(k, _)| k.spec.is_none()) {
+            assert!(Instant::now() < deadline, "the specialised program never took over");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let again = renderer
+                .render_cpu_to_fbo(&frame, 240, 136, FitMode::Fit)
+                .expect("render");
+            assert_eq!(first, again);
+        }
+        assert!(renderer.pending.is_empty());
+        let specialised = renderer
+            .render_cpu_to_fbo(&frame, 240, 136, FitMode::Fit)
+            .expect("render");
+        assert_eq!(first, specialised, "the specialised program draws the same picture");
+    }
+
+    /// The dither is one LSB of the target: on a 10-bit framebuffer an
+    /// HDR10 passthrough picture keeps its 10-bit precision (±1 code)
+    /// instead of carrying the 8-bit dither's ±4 codes, a float target gets
+    /// none, a 10-bit target is detected on its own, and the offscreen
+    /// RGBA8 output does not change at all.
+    #[test]
+    fn output_depth_sets_the_dither_of_the_target() {
+        const GL_RGB10_A2: GLint = 0x8059;
+        const GL_UNSIGNED_INT_2_10_10_10_REV: GLenum = 0x8368;
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        assert_eq!(renderer.output_depth(), 8, "8 bits until told or detected");
+        // A smooth PQ ramp over the 10-bit code range.
+        let (w, h) = (256u32, 64u32);
+        let frame = cpu_p010((w, h), (w * 2, w * 2), |x, y| {
+            let code = 64 + (x * 876 / (w - 1) + y % 3).min(876);
+            [code as u16, 512, 512]
+        });
+        renderer.set_settings(VideoRenderSettings {
+            hdr_tone_map: HdrToneMapMode::Passthrough,
+            ..VideoRenderSettings::default()
+        });
+        let offscreen = renderer
+            .render_cpu_to_fbo(&frame, w, h, FitMode::Stretch)
+            .expect("offscreen render");
+        let gl = renderer.gl;
+        let _current = renderer.bind_owned().expect("current");
+        let (mut fbo, mut tex) = (0, 0);
+        unsafe {
+            (gl.gen_textures)(1, &mut tex);
+            (gl.active_texture)(GL_TEXTURE0);
+            (gl.bind_texture)(GL_TEXTURE_2D, tex);
+            (gl.tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGB10_A2,
+                w as GLsizei,
+                h as GLsizei,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_INT_2_10_10_10_REV,
+                std::ptr::null(),
+            );
+            (gl.gen_framebuffers)(1, &mut fbo);
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
+            (gl.framebuffer_texture_2d)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+            assert_eq!((gl.check_framebuffer_status)(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+        }
+        gl.check("10-bit target").expect("RGB10_A2 framebuffer");
+        // 10-bit R'G'B' codes of the picture drawn into the 10-bit target.
+        let draw = |r: &mut EglDmaBufRenderer| -> Vec<[i32; 3]> {
+            unsafe { (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo) };
+            r.render_cpu_to_current_fb(&frame, w, h, FitMode::Stretch)
+                .expect("10-bit draw");
+            let mut words = vec![0u32; (w * h) as usize];
+            unsafe {
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
+                (gl.pixel_storei)(GL_PACK_ALIGNMENT, 4);
+                (gl.read_pixels)(
+                    0,
+                    0,
+                    w as GLsizei,
+                    h as GLsizei,
+                    GL_RGBA,
+                    GL_UNSIGNED_INT_2_10_10_10_REV,
+                    words.as_mut_ptr().cast(),
+                );
+            }
+            gl.check("10-bit readback").expect("readback");
+            words
+                .iter()
+                .map(|v| [0, 10, 20].map(|shift| ((v >> shift) & 0x3ff) as i32))
+                .collect()
+        };
+        let detected = draw(&mut renderer);
+        assert_eq!(renderer.output_depth(), 10, "the 10-bit target is detected");
+        renderer.set_output_depth(16);
+        let exact = draw(&mut renderer);
+        renderer.set_output_depth(10);
+        let ten = draw(&mut renderer);
+        renderer.set_output_depth(8);
+        let eight = draw(&mut renderer);
+        let error = |dithered: &[[i32; 3]]| {
+            let diffs: Vec<i32> = dithered
+                .iter()
+                .zip(&exact)
+                .flat_map(|(a, b)| (0..3).map(move |c| (a[c] - b[c]).abs()))
+                .collect();
+            let worst = diffs.iter().copied().max().unwrap_or(0);
+            let mean = diffs.iter().map(|&d| f64::from(d)).sum::<f64>() / diffs.len() as f64;
+            (worst, mean)
+        };
+        let (ten_worst, ten_mean) = error(&ten);
+        let (eight_worst, eight_mean) = error(&eight);
+        eprintln!(
+            "10-bit target: 10-bit dither worst {ten_worst} mean {ten_mean:.3} codes, \
+             8-bit dither worst {eight_worst} mean {eight_mean:.3} codes"
+        );
+        assert_eq!(detected, ten, "detected 10 bits dithers as set_output_depth(10)");
+        assert!(ten_worst <= 1, "10-bit dither moves a code by {ten_worst}");
+        assert!(eight_worst >= 3, "8-bit dither on 10 bits: ±{eight_worst} codes");
+        assert!(ten_mean * 2.0 < eight_mean);
+        unsafe {
+            (gl.delete_framebuffers)(1, &fbo);
+            (gl.delete_textures)(1, &tex);
+        }
+        drop(_current);
+        // The offscreen RGBA8 output dithers for 8 bits whatever the setting.
+        renderer.last_upload = None;
+        let again = renderer
+            .render_cpu_to_fbo(&frame, w, h, FitMode::Stretch)
+            .expect("offscreen render");
+        assert_eq!(offscreen, again, "offscreen RGBA8 output changed");
     }
 
     #[test]
@@ -8546,7 +9487,7 @@ mod tests {
             contrast_recovery: 0.0,
             ..VideoRenderSettings::default()
         });
-        let live = |r: &mut EglDmaBufRenderer, highlight: f64| {
+        let draw = |r: &mut EglDmaBufRenderer, highlight: f64| {
             r.render_cpu_to_current_fb(
                 &split_scene(size, highlight),
                 size.0,
@@ -8554,11 +9495,26 @@ mod tests {
                 FitMode::Stretch,
             )
             .expect("live HDR frame");
-            r.dynamic_peak_nits().expect("peak")
+            r.dynamic_peak_nits()
         };
-        // The first frame of a stream reads its own grid back.
+        let live = |r: &mut EglDmaBufRenderer, highlight: f64| draw(r, highlight).expect("peak");
+        // The first frame of a stream does not wait for its own grid: it is
+        // tone-mapped to the static peak (no metadata: the PQ default) while
+        // the grid is read back behind it.
+        assert_eq!(draw(&mut renderer, 250.0), None, "frame 0 never waits");
+        assert!(renderer.dynamic_peak_pending());
+        let static_peak = source_peak_nits(
+            TransferFunction::Pq,
+            &split_scene(size, 250.0).hdr_metadata,
+            None,
+        )
+        .max(renderer.settings().hdr_target_nits);
+        assert_eq!(renderer.draw_info().source_peak_nits, static_peak);
+        // Its grid comes back with the next frame once the GPU is done.
+        unsafe { finish() };
         let first = live(&mut renderer, 250.0);
         assert!((240.0..=275.0).contains(&first), "{first}");
+        assert!(!renderer.dynamic_peak_pending());
         // Later frames queue their grid and use those of earlier frames: a
         // brighter frame shows up one frame late, once the GPU is done.
         let same = live(&mut renderer, 4000.0);
@@ -8572,8 +9528,12 @@ mod tests {
             let peak = live(&mut renderer, 4000.0);
             assert!((3700.0..=4300.0).contains(&peak), "{peak}");
         }
-        // A stop forgets the queue: the next stream starts synchronously.
+        // A stop forgets the queue: the next stream starts over, again
+        // without waiting, and never sees the old stream's grids.
         renderer.clear_current_fb(0, 0);
+        assert!(!renderer.dynamic_peak_pending());
+        assert_eq!(draw(&mut renderer, 250.0), None, "restart never waits");
+        unsafe { finish() };
         let restart = live(&mut renderer, 250.0);
         assert!((240.0..=275.0).contains(&restart), "{restart}");
         assert!(gl.check("live readback").is_ok());
