@@ -711,7 +711,8 @@ Future<Map<String, Object?>> _play(
       t,
       () =>
           PlayerScreen.debugActivePlayer.value == null &&
-          PlayerScreen.debugRust.value == null,
+          PlayerScreen.debugRust.value == null &&
+          PlayerScreen.debugPendingShutdowns == 0,
       const Duration(seconds: 10),
       'player close',
     );
@@ -863,7 +864,8 @@ Future<Map<String, Object?>> _slowDecodeSwitch(
       t,
       () =>
           PlayerScreen.debugActivePlayer.value == null &&
-          PlayerScreen.debugRust.value == null,
+          PlayerScreen.debugRust.value == null &&
+          PlayerScreen.debugPendingShutdowns == 0,
       const Duration(seconds: 10),
       'player close',
     );
@@ -982,7 +984,8 @@ Future<Map<String, Object?>> _rustSeekAndPause(
       t,
       () =>
           PlayerScreen.debugActivePlayer.value == null &&
-          PlayerScreen.debugRust.value == null,
+          PlayerScreen.debugRust.value == null &&
+          PlayerScreen.debugPendingShutdowns == 0,
       const Duration(seconds: 10),
       'player close',
     );
@@ -1082,7 +1085,8 @@ Future<Map<String, Object?>> _rustRapidSwitch(
       t,
       () =>
           PlayerScreen.debugActivePlayer.value == null &&
-          PlayerScreen.debugRust.value == null,
+          PlayerScreen.debugRust.value == null &&
+          PlayerScreen.debugPendingShutdowns == 0,
       const Duration(seconds: 10),
       'player close',
     );

@@ -204,6 +204,10 @@ class PlayerScreen extends StatefulWidget {
   static final ValueNotifier<RustPlayerController?> debugRust =
       ValueNotifier<RustPlayerController?>(null);
 
+  /// Number of player teardowns still closing their native engine/surface, for runtime tests.
+  @visibleForTesting
+  static int debugPendingShutdowns = 0;
+
   /// Engine events (open failures, libmpv fallbacks), oldest first, for runtime tests.
   @visibleForTesting
   static final List<String> debugEngineLog = <String>[];
@@ -2989,25 +2993,30 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (closing != null && identical(PlayerScreen.debugRust.value, closing)) {
       PlayerScreen.debugRust.value = null;
     }
-    await previous;
-    final rust = _rustPlayer;
-    if (rust != null) {
-      try {
-        await rust.close();
-      } catch (_) {}
-      if (identical(PlayerScreen.debugRust.value, rust)) {
-        PlayerScreen.debugRust.value = null;
-      }
-      rust.dispose();
-    }
-    PlayerScreen.debugFatalError.value = null;
+    PlayerScreen.debugPendingShutdowns++;
     try {
-      await video?.close();
-    } catch (_) {}
-    // The next player waits for this one's picture to be released (the returned future), not
-    // for mpv's shutdown: that can take long (a hardware decoder winding down) and needs nothing
-    // from the screen.
-    unawaited(player?.dispose().catchError((_) {}) ?? Future.value());
+      await previous;
+      final rust = _rustPlayer;
+      if (rust != null) {
+        try {
+          await rust.close();
+        } catch (_) {}
+        if (identical(PlayerScreen.debugRust.value, rust)) {
+          PlayerScreen.debugRust.value = null;
+        }
+        rust.dispose();
+      }
+      PlayerScreen.debugFatalError.value = null;
+      try {
+        await video?.close();
+      } catch (_) {}
+      // The next player waits for this one's picture to be released (the returned future), not
+      // for mpv's shutdown: that can take long (a hardware decoder winding down) and needs nothing
+      // from the screen.
+      unawaited(player?.dispose().catchError((_) {}) ?? Future.value());
+    } finally {
+      PlayerScreen.debugPendingShutdowns--;
+    }
   }
 
   @override
