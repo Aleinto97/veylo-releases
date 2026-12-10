@@ -269,6 +269,66 @@ mod imp {
     /// that finishes after a newer open or Back press shuts itself down instead of taking over.
     static OPEN_EPOCH: AtomicU64 = AtomicU64::new(0);
 
+    /// `render_gl`'s `fit` flag: draw upside down for GL (the picture's top row at framebuffer
+    /// row 0), for a host that samples the target top row first (the X11 texture). The low byte
+    /// stays the [`FitMode`], so hook version 2 is unchanged.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) const FIT_FLIP_Y_FLAG: i32 = 0x100;
+
+    /// The presenter's contribution to a state answer, read once so the JSON and the record of
+    /// what was sent agree.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(super) struct PresenterSnapshot {
+        /// [`DETECTED_PEAK_NITS`] as sent (bits, 0 = none).
+        peak_bits: u32,
+        render_error: Option<String>,
+    }
+
+    impl PresenterSnapshot {
+        pub(super) fn current() -> Self {
+            Self { peak_bits: DETECTED_PEAK_NITS.load(Ordering::Acquire), render_error: last_render_error() }
+        }
+
+        fn peak_nits(&self) -> Option<f32> {
+            match self.peak_bits {
+                0 => None,
+                bits => Some(f32::from_bits(bits)),
+            }
+        }
+
+        /// Whether this is still what the presenter shows, without cloning the error text.
+        fn is_current(&self) -> bool {
+            self.peak_bits == DETECTED_PEAK_NITS.load(Ordering::Acquire)
+                && *lock(&RENDER_ERROR) == self.render_error
+        }
+    }
+
+    /// See [`LAST_SENT`].
+    struct SentState {
+        session: u64,
+        rev: u64,
+        presenter: PresenterSnapshot,
+    }
+
+    /// Records a full state answer (see [`LAST_SENT`]).
+    fn note_sent(session: u64, rev: u64, presenter: PresenterSnapshot) {
+        *lock(&LAST_SENT) = Some(SentState { session, rev, presenter });
+    }
+
+    /// Whether the full answer for `session` at state revision `rev` was the last one sent and
+    /// the presenter still shows what it carried, so `{"unchanged": true}` is enough.
+    fn unchanged_since_sent(session: u64, rev: u64) -> bool {
+        lock(&LAST_SENT)
+            .as_ref()
+            .is_some_and(|sent| sent.session == session && sent.rev == rev && sent.presenter.is_current())
+    }
+
+    /// Splits `render_gl`'s `fit` into the [`FitMode`] and the [`FIT_FLIP_Y_FLAG`].
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(super) fn split_fit(fit: i32) -> (FitMode, bool) {
+        (fit_mode(fit & 0xFF), fit & FIT_FLIP_Y_FLAG != 0)
+    }
+
     /// The open session (one at a time).
     static SESSION: Mutex<Option<ActiveSession>> = Mutex::new(None);
     /// Serialises open and close, which take a while (network, joining threads), so `SESSION`
@@ -320,6 +380,15 @@ mod imp {
     static DRAW_INFO: Mutex<Option<DrawInfo>> = Mutex::new(None);
     /// The output surface as the runner last described it (`report_surface`).
     static SURFACE: Mutex<Option<VeyloSurfaceInfo>> = Mutex::new(None);
+    /// The renderer's context is the presenter's own (Wayland's `veylo-rust-vid` thread): it
+    /// may skip saving and restoring the GL state around each draw. The X11 texture shares
+    /// Flutter's raster context and must not. Set by `report_surface`, read by `render_gl`.
+    #[cfg(target_os = "linux")]
+    static EXCLUSIVE_GL: AtomicBool = AtomicBool::new(false);
+    /// What the last full state answer carried besides the engine's own state (the presenter's
+    /// peak and render error), and for which session and state revision: a poll that names
+    /// that revision gets `{"unchanged": true}` only while these still hold.
+    static LAST_SENT: Mutex<Option<SentState>> = Mutex::new(None);
 
     /// The settings a fresh process starts with: neutral picture controls, Catmull-Rom bicubic
     /// scaling (the Flutter view always had it) and the spline HDR curve with dynamic peak,
@@ -843,6 +912,10 @@ mod imp {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             // SAFETY: the runner passes a VeyloSurfaceInfo it owns (or null).
             let Some(info) = (unsafe { read_sized(info) }) else { return };
+            // Wayland's presenter owns its EGL context on its own thread; the X11 texture draws
+            // in Flutter's shared raster context.
+            #[cfg(target_os = "linux")]
+            EXCLUSIVE_GL.store(info.path == super::SURFACE_PATH_WAYLAND, Ordering::Release);
             *lock(&SURFACE) = Some(info);
         }));
     }
@@ -1029,6 +1102,10 @@ mod imp {
                 if width <= 0 || height <= 0 { return 0; }
                 let settings = *lock(&VIDEO_SETTINGS);
                 renderer.set_settings(settings);
+                // Wayland's own context skips the ~25 glGet* state queries a shared one needs.
+                #[cfg(target_os = "linux")]
+                renderer.set_exclusive_context(EXCLUSIVE_GL.load(Ordering::Acquire));
+                let (fit, flip_y) = split_fit(fit);
                 let (w, h) = (width as u32, height as u32);
                 let still = picture_still();
                 let (frame, handoff, generation) = take_frame_to_draw();
@@ -1050,7 +1127,12 @@ mod imp {
                     return 0;
                 };
                 // Drawn with no frame lock held: the pump and a close never wait on the GPU.
-                let rc = match renderer.render_engine_frame_to_current_fb(&frame, w, h, fit_mode(fit)) {
+                let drawn = if flip_y {
+                    renderer.render_engine_frame_to_current_fb_flipped(&frame, w, h, fit)
+                } else {
+                    renderer.render_engine_frame_to_current_fb(&frame, w, h, fit)
+                };
+                let rc = match drawn {
                     Ok(()) => 1,
                     Err(e) => {
                         note_render_error("render_gl", &e);
@@ -1077,6 +1159,8 @@ mod imp {
     extern "C" fn shutdown_gl() {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             with_renderer(|slot| drop(slot.take()));
+            #[cfg(target_os = "linux")]
+            EXCLUSIVE_GL.store(false, Ordering::Release);
             set_last_surface_size((0, 0));
             with_window_raw(|w| w.reset_baselines());
             FRAME_GEN.fetch_add(1, Ordering::AcqRel);
@@ -1100,7 +1184,15 @@ mod imp {
     /// android_rust_video.rs: a renderer for the EGL context current on its `veylo-gl` thread.
     #[cfg(target_os = "android")]
     pub(crate) fn android_init_gl(egl_display: *mut c_void) -> i32 {
-        init_gl(egl_display)
+        let rc = init_gl(egl_display);
+        if rc == 0 {
+            // The `veylo-gl` thread owns its EGL context and does no GL of its own between
+            // draws: skip saving and restoring the GL state (~25 glGet* calls) every frame.
+            with_renderer(|slot| {
+                if let Some(renderer) = slot.as_mut() { renderer.set_exclusive_context(true); }
+            });
+        }
+        rc
     }
 
     /// android_rust_video.rs: draws into the current EGL window surface (see `render_gl`).
@@ -1757,6 +1849,10 @@ mod imp {
         if let Some(pump) = pump { let _ = pump.join(); }
         clear_frames();
         for file in temp_files { let _ = std::fs::remove_file(file); }
+        // The decoder's and the frames' buffers are gone: hand the pooled planes and the
+        // allocator's free arenas back to the OS now rather than at the next session's peak.
+        veylo_player::pool::clear();
+        veylo_player::pool::trim_process_memory();
     }
 
     fn clear_frames() {
@@ -1898,11 +1994,15 @@ mod imp {
             }
         };
         let id = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+        // Revisions before the state they describe: a newer state only makes the next poll full.
+        let (rev, meta_rev) = (handle.state_rev(), handle.meta_rev());
         let st = handle.state();
         note_state(&st, None);
-        let state = state_to_json(&st);
+        let presenter = PresenterSnapshot::current();
+        let state = state_to_json_with(&st, true, &presenter);
         *lock(&SESSION) = Some(ActiveSession { id, handle, pump: Some(pump), temp_files });
-        json!({ "opened": true, "fallback": false, "session": id, "state": state })
+        note_sent(id, rev, presenter);
+        json!({ "opened": true, "fallback": false, "session": id, "rev": rev, "meta_rev": meta_rev, "state": state })
     }
 
     // ------------------------------------------------------------------ JSON
@@ -2118,6 +2218,12 @@ mod imp {
     }
 
     pub(super) fn state_to_json(s: &EngineState) -> Value {
+        state_to_json_with(s, true, &PresenterSnapshot::current())
+    }
+
+    /// The state JSON; without `with_meta` the track and chapter lists are left out (the caller
+    /// holds them already: its `meta_rev` is current) and `"meta_unchanged": true` says so.
+    pub(super) fn state_to_json_with(s: &EngineState, with_meta: bool, presenter: &PresenterSnapshot) -> Value {
         let mut state = json!({
             "loaded": s.loaded,
             "position_secs": s.position_secs,
@@ -2135,30 +2241,7 @@ mod imp {
             "transfer": transfer(s.transfer),
             "hdr": s.transfer != TransferFunction::Sdr,
             "color_space": color_space(s.color_space),
-            "audio_tracks": s.audio_tracks.iter().map(|t| json!({
-                "id": t.track_id,
-                "codec": audio_codec(&t.codec),
-                "lang": t.lang,
-                "title": t.title,
-                "default": t.default,
-                "forced": t.forced,
-                "channels": t.channels,
-                "sample_rate": t.sample_rate,
-            })).collect::<Vec<_>>(),
             "selected_audio_id": s.selected_audio_id,
-            "subtitle_tracks": s.subtitle_tracks.iter().map(|t| json!({
-                "id": t.track_id,
-                "codec": subtitle_codec(&t.codec),
-                "lang": t.lang,
-                "title": t.title,
-                "default": t.default,
-                "forced": t.forced,
-            })).collect::<Vec<_>>(),
-            "chapters": s.chapters.iter().map(|c| json!({
-                "time": c.start_secs,
-                "end": c.end_secs,
-                "title": c.title,
-            })).collect::<Vec<_>>(),
             "selected_subtitle_id": s.selected_subtitle_id,
             "has_external_subtitle": s.has_external_subtitle,
             "using_external_subtitle": s.using_external_subtitle,
@@ -2186,10 +2269,37 @@ mod imp {
             "audio_error": s.audio_error.as_deref().map(redact),
         });
         // Added outside `json!`, whose expansion of this object is at the recursion limit.
-        let peak = if s.transfer == TransferFunction::Sdr { None } else { detected_peak_nits() };
+        if with_meta {
+            state["audio_tracks"] = s.audio_tracks.iter().map(|t| json!({
+                "id": t.track_id,
+                "codec": audio_codec(&t.codec),
+                "lang": t.lang,
+                "title": t.title,
+                "default": t.default,
+                "forced": t.forced,
+                "channels": t.channels,
+                "sample_rate": t.sample_rate,
+            })).collect::<Value>();
+            state["subtitle_tracks"] = s.subtitle_tracks.iter().map(|t| json!({
+                "id": t.track_id,
+                "codec": subtitle_codec(&t.codec),
+                "lang": t.lang,
+                "title": t.title,
+                "default": t.default,
+                "forced": t.forced,
+            })).collect::<Value>();
+            state["chapters"] = s.chapters.iter().map(|c| json!({
+                "time": c.start_secs,
+                "end": c.end_secs,
+                "title": c.title,
+            })).collect::<Value>();
+        } else {
+            state["meta_unchanged"] = json!(true);
+        }
+        let peak = if s.transfer == TransferFunction::Sdr { None } else { presenter.peak_nits() };
         state["detected_peak_nits"] = json!(peak);
         // Why the presenter draws nothing (init or draw failures), redacted; null while fine.
-        state["render_error"] = json!(last_render_error());
+        state["render_error"] = json!(presenter.render_error);
         state
     }
 
@@ -2661,6 +2771,12 @@ mod imp {
         })
     }
 
+    /// Whether [`engine_command`] reads `current` for `cmd` (the others get a default state, so
+    /// a command does not copy the engine's state twice).
+    pub(super) fn command_reads_state(cmd: &str) -> bool {
+        matches!(cmd, "toggle_pause" | "audio_dsp")
+    }
+
     pub(super) fn engine_command(req: &Value, current: &EngineState) -> Result<EngineCommand> {
         let cmd = req["cmd"].as_str().unwrap_or("");
         Ok(match cmd {
@@ -2737,17 +2853,44 @@ mod imp {
             "rust_player_state" => {
                 let want_diag = req.get("diag").and_then(Value::as_bool).unwrap_or(false);
                 let want_session = req.get("session").and_then(Value::as_u64);
+                let since = req.get("since").and_then(Value::as_u64);
+                let have_meta = req.get("meta_rev").and_then(Value::as_u64);
+                enum Snapshot {
+                    Unchanged { id: u64, rev: u64, meta_rev: u64 },
+                    Full { id: u64, rev: u64, meta_rev: u64, st: Box<EngineState>, engine: Box<PlaybackDiagnostics> },
+                }
                 let snapshot = lock(&SESSION).as_ref().and_then(|s| {
                     if want_session.is_some_and(|w| w != s.id) { return None; }
-                    Some((s.id, s.handle.state(), s.handle.diagnostics()))
+                    // Lock-free revision reads, before the state they describe: a state newer
+                    // than its revision only makes the next poll a full one.
+                    let (rev, meta_rev) = (s.handle.state_rev(), s.handle.meta_rev());
+                    if !want_diag && since == Some(rev) && unchanged_since_sent(s.id, rev) {
+                        // Nothing moved: no state clone, no JSON.
+                        return Some(Snapshot::Unchanged { id: s.id, rev, meta_rev });
+                    }
+                    Some(Snapshot::Full {
+                        id: s.id,
+                        rev,
+                        meta_rev,
+                        st: Box::new(s.handle.state()),
+                        engine: Box::new(s.handle.diagnostics()),
+                    })
                 });
                 Ok(match snapshot {
-                    Some((id, st, engine)) => {
+                    Some(Snapshot::Unchanged { id, rev, meta_rev }) => {
+                        json!({ "active": true, "session": id, "rev": rev, "meta_rev": meta_rev, "unchanged": true })
+                    }
+                    Some(Snapshot::Full { id, rev, meta_rev, st, engine }) => {
                         note_state(&st, Some(&engine));
-                        let mut state = state_to_json(&st);
+                        let with_meta = have_meta != Some(meta_rev);
+                        let presenter = PresenterSnapshot::current();
+                        let mut state = state_to_json_with(&st, with_meta, &presenter);
+                        note_sent(id, rev, presenter);
                         // Only when asked: ordinary polls stay small.
-                        if want_diag { state["diag"] = diag_json(&DiagInputs::current(engine, &st)); }
-                        json!({ "active": true, "session": id, "state": state })
+                        if want_diag { state["diag"] = diag_json(&DiagInputs::current(*engine, &st)); }
+                        let mut out = json!({ "active": true, "session": id, "rev": rev, "meta_rev": meta_rev, "state": state });
+                        if !with_meta { out["meta_unchanged"] = json!(true); }
+                        out
                     }
                     None => json!({ "active": false, "state": Value::Null }),
                 })
@@ -2777,9 +2920,12 @@ mod imp {
                     s.temp_files.extend(temp);
                     EngineCommand::LoadExternalSubtitle(path)
                 } else {
-                    let session = lock(&SESSION);
-                    let current = session.as_ref().map(|s| s.handle.state()).unwrap_or_default();
-                    drop(session);
+                    // Only the commands that read the current state pay for a copy of it.
+                    let current = if command_reads_state(req["cmd"].as_str().unwrap_or("")) {
+                        lock(&SESSION).as_ref().map(|s| s.handle.state()).unwrap_or_default()
+                    } else {
+                        EngineState::default()
+                    };
                     let command = engine_command(&req, &current)?;
                     still_after = match command {
                         EngineCommand::Pause | EngineCommand::StepFrame | EngineCommand::Stop => Some(true),
@@ -2792,10 +2938,15 @@ mod imp {
                 let session = lock(&SESSION);
                 let Some(s) = session.as_ref() else { bail!("The native player is not playing anything."); };
                 s.handle.send(command).map_err(|e| anyhow!("The native player stopped ({}).", redact(&e.to_string())))?;
+                let (id, rev, meta_rev) = (s.id, s.handle.state_rev(), s.handle.meta_rev());
                 let st = s.handle.state();
+                drop(session);
                 note_state(&st, None);
                 if let Some(still) = still_after { PICTURE_STILL.store(still, Ordering::Release); }
-                Ok(json!({ "ok": true, "state": state_to_json(&st) }))
+                let presenter = PresenterSnapshot::current();
+                let state = state_to_json_with(&st, true, &presenter);
+                note_sent(id, rev, presenter);
+                Ok(json!({ "ok": true, "session": id, "rev": rev, "meta_rev": meta_rev, "state": state }))
             }
             "rust_player_close" => {
                 let want_session = req.get("session").and_then(Value::as_u64);
@@ -2803,8 +2954,9 @@ mod imp {
                 Ok(json!({ "closed": true, "was_active": had }))
             }
             "rust_player_subtitle_bitmap" => {
-                let bitmap = lock(&SESSION).as_ref().and_then(|s| s.handle.subtitle_bitmap());
-                Ok(json!({ "bitmap": bitmap.as_ref().map(bitmap_to_json) }))
+                // Shared, not copied: the picture can be several MB of RGBA.
+                let bitmap = lock(&SESSION).as_ref().and_then(|s| s.handle.subtitle_bitmap_arc());
+                Ok(json!({ "bitmap": bitmap.as_deref().map(bitmap_to_json) }))
             }
             "rust_player_prewarm" => blocking(move || prewarm(&req)).await,
             #[cfg(windows)]
@@ -2964,6 +3116,135 @@ mod tests {
         assert_eq!(v["buffered_ahead_secs"], 12.5);
         let err = v["audio_error"].as_str().expect("audio_error is a string");
         assert!(err.contains("ALSA open failed") && !err.contains("AUDIOSECRET"), "{err}");
+    }
+
+    #[test]
+    fn known_meta_rev_leaves_the_track_and_chapter_lists_out() {
+        use veylo_player::engine::EngineState;
+        use veylo_player::ChapterInfo;
+        let st = EngineState {
+            chapters: vec![ChapterInfo { start_secs: 0.0, end_secs: None, title: "Intro".into() }],
+            selected_audio_id: Some(1),
+            ..EngineState::default()
+        };
+        let presenter = imp::PresenterSnapshot::current();
+        let full = imp::state_to_json_with(&st, true, &presenter);
+        for key in ["audio_tracks", "subtitle_tracks", "chapters"] {
+            assert!(full[key].is_array(), "{key}: {full}");
+        }
+        assert!(full.get("meta_unchanged").is_none(), "{full}");
+        // Same as the long-standing entry point.
+        assert_eq!(full, imp::state_to_json(&st));
+        let delta = imp::state_to_json_with(&st, false, &presenter);
+        for key in ["audio_tracks", "subtitle_tracks", "chapters"] {
+            assert!(delta.get(key).is_none(), "{key}: {delta}");
+        }
+        assert_eq!(delta["meta_unchanged"], true);
+        // Everything else is there as before.
+        assert_eq!(delta["selected_audio_id"], 1);
+        let mut without = full.as_object().unwrap().clone();
+        for key in ["audio_tracks", "subtitle_tracks", "chapters"] { without.remove(key); }
+        without.insert("meta_unchanged".into(), json!(true));
+        assert_eq!(Value::Object(without), delta);
+    }
+
+    #[test]
+    fn fit_flip_y_flag_keeps_the_fit_mode_in_the_low_byte() {
+        use veylo_player::FitMode;
+        assert_eq!(imp::FIT_FLIP_Y_FLAG, 0x100);
+        for (raw, mode) in [(0, FitMode::Fit), (1, FitMode::Fill), (2, FitMode::Stretch), (7, FitMode::Fit)] {
+            assert_eq!(imp::split_fit(raw), (mode, false), "{raw}");
+            assert_eq!(imp::split_fit(raw | imp::FIT_FLIP_Y_FLAG), (mode, true), "{raw} flipped");
+        }
+    }
+
+    #[test]
+    fn only_state_reading_commands_copy_the_state() {
+        for cmd in ["toggle_pause", "audio_dsp"] {
+            assert!(imp::command_reads_state(cmd), "{cmd}");
+        }
+        for cmd in [
+            "play", "pause", "seek", "seek_by", "speed", "volume", "muted", "toggle_mute", "select_audio",
+            "select_subtitle", "subtitle_enabled", "subtitle_delay", "audio_delay", "step_frame", "stop",
+        ] {
+            assert!(!imp::command_reads_state(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn state_since_rev_answers_unchanged_until_something_moves() {
+        let _g = serial();
+        let rt = rt();
+        call(&rt, "rust_player_close", json!({}));
+        imp::set_detected_peak_nits_for_test(None);
+        // No session: `since` changes nothing.
+        assert_eq!(call(&rt, "rust_player_state", json!({ "since": 0 })), json!({ "active": false, "state": null }));
+        let Some(path) = audio_clip(&temp_dir().join("since")) else {
+            eprintln!("skipping state revisions: ffmpeg could not make the clip");
+            return;
+        };
+        let out = call(&rt, "rust_player_open", json!({ "url": path.to_string_lossy(), "audio_output": false }));
+        assert_eq!(out["opened"], true, "{out}");
+        assert!(out["rev"].is_u64() && out["meta_rev"].is_u64(), "{out}");
+        let r = call(&rt, "rust_player_command", json!({ "cmd": "pause" }));
+        assert!(r["rev"].is_u64() && r["meta_rev"].is_u64() && r["state"]["audio_tracks"].is_array(), "{r}");
+
+        // Paused, the engine settles: a poll naming the current revision gets the short answer.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (full, rev) = loop {
+            let full = call(&rt, "rust_player_state", json!({}));
+            assert_eq!(full["active"], true, "{full}");
+            let rev = full["rev"].as_u64().expect("rev");
+            assert!(full["state"]["audio_tracks"].is_array(), "no meta_rev sent: full lists {full}");
+            let again = call(&rt, "rust_player_state", json!({ "since": rev }));
+            if again["unchanged"] == true {
+                assert_eq!(again["rev"], rev);
+                assert_eq!(again["session"], full["session"]);
+                assert_eq!(again["active"], true);
+                assert!(again.get("state").is_none(), "no state in a short answer: {again}");
+                break (full, rev);
+            }
+            assert!(Instant::now() < deadline, "the paused engine never settled: {again}");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        // A stale revision, or diagnostics, always get the full state.
+        let stale = call(&rt, "rust_player_state", json!({ "since": rev.wrapping_add(1_000_000) }));
+        assert!(stale.get("unchanged").is_none() && stale["state"].is_object(), "{stale}");
+        let diag = call(&rt, "rust_player_state", json!({ "since": rev, "diag": true }));
+        assert!(diag.get("unchanged").is_none() && diag["state"]["diag"].is_object(), "{diag}");
+
+        // A presenter change the engine's revision does not see (a measured peak) is not missed.
+        let rev = loop {
+            let st = call(&rt, "rust_player_state", json!({}));
+            let rev = st["rev"].as_u64().unwrap();
+            if call(&rt, "rust_player_state", json!({ "since": rev }))["unchanged"] == true { break rev; }
+            assert!(Instant::now() < deadline, "the paused engine never settled");
+        };
+        imp::set_detected_peak_nits_for_test(Some(640.0));
+        let moved = call(&rt, "rust_player_state", json!({ "since": rev }));
+        assert!(moved.get("unchanged").is_none() && moved["state"].is_object(), "{moved}");
+        imp::set_detected_peak_nits_for_test(None);
+
+        // The metadata revision: lists left out while the caller's is current.
+        let meta_rev = full["meta_rev"].as_u64().expect("meta_rev");
+        let delta = loop {
+            let delta = call(&rt, "rust_player_state", json!({ "meta_rev": meta_rev }));
+            if delta["meta_rev"] == meta_rev { break delta; }
+            assert!(Instant::now() < deadline, "metadata kept changing: {delta}");
+        };
+        assert_eq!(delta["meta_unchanged"], true, "{delta}");
+        assert_eq!(delta["state"]["meta_unchanged"], true, "{delta}");
+        for key in ["audio_tracks", "subtitle_tracks", "chapters"] {
+            assert!(delta["state"].get(key).is_none(), "{key}: {delta}");
+        }
+        assert!(delta["state"]["position_secs"].is_number(), "{delta}");
+        let other = call(&rt, "rust_player_state", json!({ "meta_rev": meta_rev.wrapping_add(1_000_000) }));
+        assert!(other.get("meta_unchanged").is_none(), "{other}");
+        assert!(other["state"]["audio_tracks"].is_array() && other["state"]["chapters"].is_array(), "{other}");
+
+        call(&rt, "rust_player_close", json!({}));
+        assert_eq!(call(&rt, "rust_player_state", json!({ "since": rev })), json!({ "active": false, "state": null }));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

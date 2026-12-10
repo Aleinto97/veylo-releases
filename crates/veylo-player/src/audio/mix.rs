@@ -148,6 +148,12 @@ pub struct Remixer {
     in_ch: usize,
     out_ch: usize,
     matrix: Vec<f32>,
+    /// The matrix is the identity (same layout in and out).
+    identity: bool,
+    /// Non-zero `(input channel, weight)` taps of every output row, row
+    /// after row; `row_ends[o]` is where row `o` stops.
+    taps: Vec<(usize, f32)>,
+    row_ends: Vec<usize>,
 }
 
 impl Remixer {
@@ -196,10 +202,24 @@ impl Remixer {
                 set(1, i, r / sum_r.max(1.0));
             }
         }
+        let mut taps = Vec::new();
+        let mut row_ends = Vec::with_capacity(out_ch);
+        for row in m.chunks_exact(in_ch) {
+            taps.extend(
+                row.iter()
+                    .enumerate()
+                    .filter(|(_, w)| **w != 0.0)
+                    .map(|(i, w)| (i, *w)),
+            );
+            row_ends.push(taps.len());
+        }
         Self {
             in_ch,
             out_ch,
+            identity: in_ch == out_ch,
             matrix: m,
+            taps,
+            row_ends,
         }
     }
 
@@ -215,10 +235,20 @@ impl Remixer {
     /// append the result to `out`.
     pub fn process_into(&self, input: &[f32], out: &mut Vec<f32>) {
         let frames = input.len() / self.in_ch;
+        if self.identity {
+            out.extend_from_slice(&input[..frames * self.in_ch]);
+            return;
+        }
         out.reserve(frames * self.out_ch);
         for frame in input.chunks_exact(self.in_ch) {
-            for row in self.matrix.chunks_exact(self.in_ch) {
-                out.push(row.iter().zip(frame).map(|(w, s)| w * s).sum());
+            let mut start = 0;
+            for &end in &self.row_ends {
+                let mut acc = 0.0f32;
+                for &(i, w) in &self.taps[start..end] {
+                    acc += w * frame[i];
+                }
+                out.push(acc);
+                start = end;
             }
         }
     }
@@ -319,6 +349,43 @@ impl Resampler {
         true
     }
 
+    /// Bulk form of the `step == 1.0`, `frac == 1.0`, nothing-loaded state of
+    /// [`fill`](Self::fill): every output frame is the previous `p2`, then the
+    /// queued frames in order. Returns the frames written (`out` full or
+    /// `src` dry); the history ends exactly where the per-frame path leaves it.
+    fn fill_unity(
+        &mut self,
+        src: &mut VecDeque<f32>,
+        out: &mut [f32],
+        consumed: &mut usize,
+    ) -> usize {
+        let ch = self.channels;
+        let m = (out.len() / ch).min(src.len() / ch);
+        if m == 0 {
+            return 0;
+        }
+        out[..ch].copy_from_slice(&self.p2);
+        // Output frames 1..m are the first m-1 queued frames.
+        let bulk = (m - 1) * ch;
+        let (a, b) = src.as_slices();
+        let from_a = bulk.min(a.len());
+        out[ch..ch + from_a].copy_from_slice(&a[..from_a]);
+        out[ch + from_a..ch + bulk].copy_from_slice(&b[..bulk - from_a]);
+        src.drain(..bulk);
+        // New history: p0/p1 are the last two output frames, p2 the next
+        // queued frame. With one output frame only, p0 is the old p1.
+        if m == 1 {
+            std::mem::swap(&mut self.p0, &mut self.p1);
+            self.p1.copy_from_slice(&self.p2);
+        } else {
+            self.p0.copy_from_slice(&out[(m - 2) * ch..(m - 1) * ch]);
+            self.p1.copy_from_slice(&out[(m - 1) * ch..m * ch]);
+        }
+        Self::pop_frame(src, &mut self.p2);
+        *consumed += m;
+        m
+    }
+
     /// Fill `out` (interleaved, `channels` wide) from `src`, advancing `step`
     /// input frames per output frame. Stops early when `src` runs dry; the
     /// rest of `out` is left untouched. Never consumes input without writing
@@ -349,8 +416,21 @@ impl Resampler {
             self.frac = 0.0;
             self.primed = true;
         }
+        let total = out.len() / ch;
         let mut written = 0;
-        for frame in out.chunks_exact_mut(ch) {
+        while written < total {
+            // Unity step on whole-frame positions (same rate, 1x speed): the
+            // input just passes through, one frame behind the history. Move
+            // it in bulk instead of one popped sample at a time.
+            if step == 1.0 && self.frac == 1.0 && !self.have_next {
+                let n = self.fill_unity(src, &mut out[written * ch..total * ch], &mut consumed);
+                written += n;
+                if written < total {
+                    return FillResult { written, consumed };
+                }
+                break;
+            }
+            let frame = &mut out[written * ch..(written + 1) * ch];
             while self.frac >= 1.0 {
                 if !self.load_next(src, &mut consumed) {
                     return FillResult { written, consumed };
@@ -449,6 +529,63 @@ mod tests {
 
     fn close(a: &[f32], b: &[f32]) -> bool {
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5)
+    }
+
+    #[test]
+    fn unity_fill_passes_the_stream_through_in_any_chunking() {
+        // A wrapped ring buffer and odd chunk sizes exercise the bulk path;
+        // the output must be the input in order and bit-identical.
+        for ch in [1usize, 2, 6] {
+            let total = 997usize;
+            let input: Vec<f32> = (0..total * ch).map(|i| (i as f32 * 0.37).sin()).collect();
+            let mut r = Resampler::new(ch);
+            let mut src: VecDeque<f32> = VecDeque::with_capacity(16);
+            let mut fed = 0usize;
+            let mut got: Vec<f32> = Vec::new();
+            let chunks = [1usize, 3, 7, 64, 5, 129, 2];
+            let mut n = 0;
+            while fed < total || src.len() >= 2 * ch {
+                let take = (chunks[n % chunks.len()] * 3).min(total - fed);
+                src.extend(input[fed * ch..(fed + take) * ch].iter().copied());
+                fed += take;
+                let want = chunks[n % chunks.len()];
+                let mut out = vec![0.0f32; want * ch];
+                let res = r.fill(&mut src, &mut out, 1.0);
+                got.extend_from_slice(&out[..res.written * ch]);
+                n += 1;
+                if res.written == 0 && fed >= total {
+                    break;
+                }
+            }
+            assert!(got.len() >= (total - 4) * ch, "ch {ch}: {}", got.len());
+            assert_eq!(&got[..], &input[..got.len()], "ch {ch}");
+        }
+    }
+
+    #[test]
+    fn sparse_remix_matches_the_dense_matrix() {
+        for (i, o) in [
+            (6usize, 2usize),
+            (8, 2),
+            (8, 6),
+            (2, 1),
+            (6, 1),
+            (1, 2),
+            (2, 2),
+        ] {
+            let r = Remixer::new(i, o);
+            let input: Vec<f32> = (0..i * 5).map(|k| (k as f32 * 0.21).cos()).collect();
+            let want: Vec<f32> = input
+                .chunks_exact(i)
+                .flat_map(|f| {
+                    r.matrix
+                        .chunks_exact(i)
+                        .map(|row| row.iter().zip(f).map(|(w, s)| w * s).sum::<f32>())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert!(close(&r.process(&input), &want), "{i}->{o}");
+        }
     }
 
     #[test]

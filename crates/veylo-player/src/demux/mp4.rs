@@ -24,7 +24,7 @@
 //! layout.
 
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use super::{
@@ -43,8 +43,15 @@ const MAX_MOOV: u64 = 512 << 20;
 const MAX_SAMPLE: u32 = 256 << 20;
 /// Upper bound on samples per track (guards against hostile tables).
 const MAX_SAMPLES: usize = 50_000_000;
-/// Read buffer in front of the byte source.
-const READ_BUFFER: usize = 256 << 10;
+/// Size of one read window in front of a stream (two of them, see
+/// [`WindowReader`]): 256 KiB of buffer in all, as one `BufReader` had.
+const WINDOW: usize = 128 << 10;
+/// Fragment samples older than this behind the read position are dropped
+/// (seeking back further reloads the fragments).
+const FRAG_KEEP_BEHIND_SECS: f64 = 30.0;
+/// Samples a track must be able to drop before they are (amortises the
+/// shifting of the ones that stay).
+const FRAG_TRIM_MIN: usize = 1024;
 /// Largest `moof` (or `mfra`) we are willing to load.
 const MAX_MOOF: u64 = 64 << 20;
 /// Fragments are loaded until they reach this far past the next packet
@@ -172,18 +179,102 @@ fn find_path<'a>(mut b: &'a [u8], path: &[&[u8; 4]]) -> Option<&'a [u8]> {
 // Sample tables
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// One sample of a track, packed into 24 bytes (a two-hour film has a few
+/// hundred thousand per track, and every one stays in RAM): the file offset
+/// and the decode time take 48 bits each (256 TiB, 4.4 years at a
+/// 1 GHz timescale: values beyond that saturate), and the sync flag rides in
+/// the top bit of the 32-bit size (MP4 samples are far below 2 GiB; larger
+/// sizes saturate and are refused when read, like every size over
+/// [`MAX_SAMPLE`]).
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Sample {
-    offset: u64,
-    size: u32,
+    offset_lo: u32,
+    /// Low half of the decode timestamp, in track timescale units (before
+    /// the edit shift).
+    dts_lo: u32,
+    /// Bit 31: sync sample. Bits 0..=30: size in bytes.
+    size_key: u32,
     duration: u32,
-    /// Decode timestamp in track timescale units (before the edit shift).
-    dts: i64,
     /// Composition offset (pts - dts) in track timescale units.
     cts: i32,
-    keyframe: bool,
+    offset_hi: u16,
+    dts_hi: i16,
 }
 
+const _: () = assert!(std::mem::size_of::<Sample>() == 24);
+
+const SYNC_BIT: u32 = 1 << 31;
+const MAX_PACKED_SIZE: u32 = SYNC_BIT - 1;
+const MAX_PACKED_OFFSET: u64 = (1 << 48) - 1;
+const MAX_PACKED_DTS: i64 = (1 << 47) - 1;
+
+impl Sample {
+    fn new(offset: u64, size: u32, duration: u32, dts: i64, cts: i32, keyframe: bool) -> Self {
+        let mut s = Self {
+            offset_lo: 0,
+            dts_lo: 0,
+            size_key: size.min(MAX_PACKED_SIZE) | if keyframe { SYNC_BIT } else { 0 },
+            duration,
+            cts,
+            offset_hi: 0,
+            dts_hi: 0,
+        };
+        let offset = offset.min(MAX_PACKED_OFFSET);
+        s.offset_lo = offset as u32;
+        s.offset_hi = (offset >> 32) as u16;
+        s.set_dts(dts);
+        s
+    }
+
+    fn offset(&self) -> u64 {
+        u64::from(self.offset_hi) << 32 | u64::from(self.offset_lo)
+    }
+
+    fn size(&self) -> u32 {
+        self.size_key & MAX_PACKED_SIZE
+    }
+
+    fn keyframe(&self) -> bool {
+        self.size_key & SYNC_BIT != 0
+    }
+
+    fn set_keyframe(&mut self) {
+        self.size_key |= SYNC_BIT;
+    }
+
+    /// Decode timestamp in track timescale units (before the edit shift).
+    fn dts(&self) -> i64 {
+        i64::from(self.dts_hi) << 32 | i64::from(self.dts_lo)
+    }
+
+    fn set_dts(&mut self, dts: i64) {
+        let dts = dts.clamp(-MAX_PACKED_DTS - 1, MAX_PACKED_DTS);
+        self.dts_lo = dts as u32;
+        self.dts_hi = (dts >> 32) as i16;
+    }
+
+    /// Decode time just after the sample.
+    fn end(&self) -> i64 {
+        self.dts() + i64::from(self.duration)
+    }
+}
+
+impl std::fmt::Debug for Sample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sample")
+            .field("offset", &self.offset())
+            .field("size", &self.size())
+            .field("duration", &self.duration)
+            .field("dts", &self.dts())
+            .field("cts", &self.cts)
+            .field("keyframe", &self.keyframe())
+            .finish()
+    }
+}
+
+/// The compact `stbl` tables of one track (about 4 bytes per sample, against
+/// 24 for the expanded index): unselected tracks keep only these until they
+/// are played.
 #[derive(Debug, Default)]
 struct SampleTables {
     stts: Vec<(u32, u32)>,
@@ -192,6 +283,38 @@ struct SampleTables {
     stsc: Vec<(u32, u32)>,
     sizes: Vec<u32>,
     chunk_offsets: Vec<u64>,
+}
+
+impl SampleTables {
+    /// Fails for the tables [`build_samples`] would refuse.
+    fn validate(&self) -> Result<()> {
+        let n = self.sizes.len();
+        if n > MAX_SAMPLES {
+            return Err(err("too many samples"));
+        }
+        if n > 0 && (self.stsc.is_empty() || self.chunk_offsets.is_empty()) {
+            return Err(err("sample table without chunks"));
+        }
+        Ok(())
+    }
+
+    /// Decode time after the last sample (the sum of every sample's
+    /// duration), without expanding the tables; what [`build_samples`]'
+    /// last sample would report as `dts + duration`.
+    fn total_duration(&self) -> i64 {
+        let n = self.sizes.len() as u64;
+        let mut covered = 0u64;
+        let mut total = 0i64;
+        let mut last_delta = 0u32;
+        for &(count, delta) in &self.stts {
+            let take = u64::from(count).min(n - covered);
+            total = total.saturating_add(i64::from(delta).saturating_mul(take as i64));
+            covered += take;
+            last_delta = delta;
+        }
+        // Samples past the table reuse the last delta.
+        total.saturating_add(i64::from(last_delta).saturating_mul((n - covered) as i64))
+    }
 }
 
 fn parse_stts(b: &[u8]) -> Result<Vec<(u32, u32)>> {
@@ -319,15 +442,10 @@ fn parse_tables(stbl: &[u8]) -> Result<SampleTables> {
 
 /// Expands the compact sample tables into one entry per sample.
 fn build_samples(t: &SampleTables) -> Result<Vec<Sample>> {
+    t.validate()?;
     let n = t.sizes.len();
-    if n > MAX_SAMPLES {
-        return Err(err("too many samples"));
-    }
     if n == 0 {
         return Ok(Vec::new());
-    }
-    if t.stsc.is_empty() || t.chunk_offsets.is_empty() {
-        return Err(err("sample table without chunks"));
     }
     let mut samples = Vec::with_capacity(n);
 
@@ -344,11 +462,7 @@ fn build_samples(t: &SampleTables) -> Result<Vec<Sample>> {
             let Some(&size) = t.sizes.get(samples.len()) else {
                 break 'chunks;
             };
-            samples.push(Sample {
-                offset,
-                size,
-                ..Sample::default()
-            });
+            samples.push(Sample::new(offset, size, 0, 0, 0, false));
             offset = offset.saturating_add(u64::from(size));
         }
     }
@@ -360,7 +474,7 @@ fn build_samples(t: &SampleTables) -> Result<Vec<Sample>> {
     for &(count, delta) in &t.stts {
         for _ in 0..count {
             let Some(s) = samples.get_mut(i) else { break };
-            s.dts = dts;
+            s.set_dts(dts);
             s.duration = delta;
             dts += i64::from(delta);
             i += 1;
@@ -368,7 +482,7 @@ fn build_samples(t: &SampleTables) -> Result<Vec<Sample>> {
         last_delta = delta;
     }
     for s in samples.iter_mut().skip(i) {
-        s.dts = dts;
+        s.set_dts(dts);
         s.duration = last_delta;
         dts += i64::from(last_delta);
     }
@@ -385,18 +499,18 @@ fn build_samples(t: &SampleTables) -> Result<Vec<Sample>> {
 
     // stss -> keyframes; absent means every sample is a sync sample.
     match &t.stss {
-        None => samples.iter_mut().for_each(|s| s.keyframe = true),
+        None => samples.iter_mut().for_each(Sample::set_keyframe),
         Some(sync) => {
             for &number in sync {
                 if let Some(s) = (number as usize)
                     .checked_sub(1)
                     .and_then(|i| samples.get_mut(i))
                 {
-                    s.keyframe = true;
+                    s.set_keyframe();
                 }
             }
-            if !samples.iter().any(|s| s.keyframe) {
-                samples[0].keyframe = true;
+            if !samples.iter().any(|s| s.keyframe()) {
+                samples[0].set_keyframe();
             }
         }
     }
@@ -848,7 +962,11 @@ struct Track {
     title: String,
     /// Clockwise display rotation from the `tkhd` matrix.
     rotation_deg: u16,
+    /// The expanded sample index (empty while `tables` is still compact).
     samples: Vec<Sample>,
+    /// The track's samples in their compact `stbl` form, until the track is
+    /// played ([`Track::ensure_samples`]).
+    tables: Option<SampleTables>,
     /// Samples that came from `moov` (fragmented files append after them).
     moov_samples: usize,
     /// `trex` defaults for fragments.
@@ -999,14 +1117,14 @@ fn parse_moof(
                 } else {
                     0
                 };
-                samples.push(Sample {
-                    offset: data,
+                samples.push(Sample::new(
+                    data,
                     size,
                     duration,
                     dts,
                     cts,
-                    keyframe: !video || sample_flags & NON_SYNC == 0,
-                });
+                    !video || sample_flags & NON_SYNC == 0,
+                ));
                 data = data.saturating_add(u64::from(size));
                 dts += i64::from(duration);
             }
@@ -1095,18 +1213,37 @@ impl Track {
         (t + self.shift) as f64 / f64::from(self.timescale)
     }
     fn dts_secs(&self, s: &Sample) -> f64 {
-        self.secs(s.dts)
+        self.secs(s.dts())
     }
     fn pts_secs(&self, s: &Sample) -> f64 {
-        self.secs(s.dts + i64::from(s.cts))
+        self.secs(s.dts() + i64::from(s.cts))
     }
     fn duration_secs(&self) -> f64 {
         if self.duration > 0 {
             return self.duration as f64 / f64::from(self.timescale);
         }
-        self.samples.last().map_or(0.0, |s| {
-            (s.dts + i64::from(s.duration)) as f64 / f64::from(self.timescale)
-        })
+        let end = match &self.tables {
+            Some(t) => t.total_duration(),
+            None => self.samples.last().map_or(0, Sample::end),
+        };
+        end as f64 / f64::from(self.timescale)
+    }
+    /// Samples of the track, expanded or not.
+    fn sample_count(&self) -> usize {
+        self.tables
+            .as_ref()
+            .map_or(self.samples.len(), |t| t.sizes.len())
+    }
+    /// Expands the compact tables into the per-sample index (once; a track
+    /// nobody plays never pays for it).
+    fn ensure_samples(&mut self) -> Result<()> {
+        if let Some(tables) = &self.tables {
+            let samples = build_samples(tables)?;
+            self.moov_samples = samples.len();
+            self.samples = samples;
+            self.tables = None;
+        }
+        Ok(())
     }
     /// First sample whose DTS is at or after `secs`.
     fn first_at(&self, secs: f64) -> usize {
@@ -1115,7 +1252,7 @@ impl Track {
     /// First sample still showing at `secs` (end time after it).
     fn first_ending_after(&self, secs: f64) -> usize {
         self.samples
-            .partition_point(|s| self.secs(s.dts + i64::from(s.duration)) <= secs)
+            .partition_point(|s| self.secs(s.end()) <= secs)
     }
     fn audio_info(&self) -> AudioTrackInfo {
         let a = self.audio.clone().unwrap_or_else(|| AudioEntry {
@@ -1287,9 +1424,12 @@ fn parse_trak(trak: &[u8], movie_timescale: u32) -> Result<Option<Track>> {
         .map(box_string)
         .unwrap_or_default();
 
-    let samples = build_samples(&parse_tables(stbl)?)?;
+    // The tables stay compact: only the tracks that get played are expanded
+    // (see `Track::ensure_samples`), and a duplicate video track never is.
+    let tables = parse_tables(stbl)?;
+    tables.validate()?;
     let shift = parse_edit_shift(find(trak, b"edts"), movie_timescale, timescale)?;
-    let frag_dts = samples.last().map_or(0, |s| s.dts + i64::from(s.duration));
+    let frag_dts = tables.total_duration();
     Ok(Some(Track {
         id,
         kind,
@@ -1303,8 +1443,9 @@ fn parse_trak(trak: &[u8], movie_timescale: u32) -> Result<Option<Track>> {
         lang,
         title,
         rotation_deg,
-        moov_samples: samples.len(),
-        samples,
+        moov_samples: tables.sizes.len(),
+        samples: Vec::new(),
+        tables: Some(tables),
         trex: TrexDefaults::default(),
         frag_dts,
     }))
@@ -1385,6 +1526,301 @@ fn read_moov<R: Read + Seek>(r: &mut R, file_len: u64) -> Result<TopLevel> {
     Ok(top)
 }
 
+// ---------------------------------------------------------------------------
+// Byte source
+// ---------------------------------------------------------------------------
+
+/// One buffered stretch of the stream.
+struct Window {
+    /// File offset of `data[0]`.
+    start: u64,
+    data: Vec<u8>,
+    /// When it was last used (LRU).
+    stamp: u64,
+}
+
+impl Window {
+    fn end(&self) -> u64 {
+        self.start + self.data.len() as u64
+    }
+
+    fn contains(&self, at: u64) -> bool {
+        at >= self.start && at < self.end()
+    }
+}
+
+/// Buffered random access to a stream through two windows. A progressive
+/// file interleaves its tracks, and the demuxer reads their samples in DTS
+/// order: video, audio, video, ... A single read buffer is thrown away and
+/// refilled at every switch; here each track keeps its own window, which
+/// keeps rolling forward through its part of the file.
+struct WindowReader {
+    inner: Box<dyn ReadSeek>,
+    /// Where `inner` is positioned (`u64::MAX`: unknown after an error).
+    inner_pos: u64,
+    len: u64,
+    /// Cursor of the `Read` / `Seek` interface (used while opening).
+    pos: u64,
+    windows: [Window; 2],
+    tick: u64,
+}
+
+impl WindowReader {
+    fn new(mut inner: Box<dyn ReadSeek>) -> io::Result<Self> {
+        let len = inner.seek(SeekFrom::End(0))?;
+        let window = || Window {
+            start: 0,
+            data: Vec::new(),
+            stamp: 0,
+        };
+        Ok(Self {
+            inner,
+            inner_pos: len,
+            len,
+            pos: 0,
+            windows: [window(), window()],
+            tick: 0,
+        })
+    }
+
+    fn position_inner(&mut self, at: u64) -> io::Result<()> {
+        if self.inner_pos != at {
+            self.inner_pos = u64::MAX;
+            self.inner.seek(SeekFrom::Start(at))?;
+            self.inner_pos = at;
+        }
+        Ok(())
+    }
+
+    /// Reads `size` bytes at `at` straight from the stream into `out`,
+    /// without touching the windows (requests as large as a window or more
+    /// would only flush them).
+    fn read_direct(&mut self, at: u64, size: usize, out: &mut Vec<u8>) -> io::Result<()> {
+        self.position_inner(at)?;
+        let before = out.len();
+        self.inner_pos = u64::MAX;
+        let got = (&mut self.inner).take(size as u64).read_to_end(out)?;
+        self.inner_pos = at + got as u64;
+        if got != size {
+            out.truncate(before);
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(())
+    }
+
+    /// Replaces the window `slot` with the stream's bytes from `at`.
+    fn fill(&mut self, slot: usize, at: u64) -> io::Result<()> {
+        let want = WINDOW.min(self.len.saturating_sub(at) as usize);
+        self.windows[slot].data.clear();
+        self.windows[slot].start = at;
+        if want == 0 {
+            return Ok(());
+        }
+        self.position_inner(at)?;
+        self.inner_pos = u64::MAX;
+        let mut data = std::mem::take(&mut self.windows[slot].data);
+        data.reserve(want);
+        let got = (&mut self.inner).take(want as u64).read_to_end(&mut data);
+        if let Ok(n) = &got {
+            self.inner_pos = at + *n as u64;
+        }
+        self.windows[slot].data = data;
+        got.map(|_| ())
+    }
+
+    /// The window to refill for a miss at `at`: the one that ends closest
+    /// before it (the track reading on through its part of the file), else
+    /// the least recently used.
+    fn victim(&self, at: u64) -> usize {
+        let continues = |w: &Window| {
+            let end = w.end();
+            (at >= end && at - end < 4 * WINDOW as u64).then_some(at - end)
+        };
+        let next = (0..2)
+            .filter_map(|i| continues(&self.windows[i]).map(|gap| (gap, i)))
+            .min()
+            .map(|(_, i)| i);
+        next.unwrap_or_else(|| usize::from(self.windows[1].stamp < self.windows[0].stamp))
+    }
+
+    /// The window holding `at`, filling one when none does.
+    fn window_at(&mut self, at: u64) -> io::Result<usize> {
+        self.tick += 1;
+        let slot = match (0..2).find(|&i| self.windows[i].contains(at)) {
+            Some(i) => i,
+            None => {
+                let i = self.victim(at);
+                self.fill(i, at)?;
+                if !self.windows[i].contains(at) {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                i
+            }
+        };
+        self.windows[slot].stamp = self.tick;
+        Ok(slot)
+    }
+
+    fn read_at(&mut self, offset: u64, size: usize) -> io::Result<Vec<u8>> {
+        if offset.saturating_add(size as u64) > self.len {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        // Filled by copying: no zeroing of bytes about to be overwritten.
+        let mut out = Vec::with_capacity(size);
+        if size >= WINDOW {
+            self.read_direct(offset, size, &mut out)?;
+            return Ok(out);
+        }
+        let mut at = offset;
+        while out.len() < size {
+            let slot = self.window_at(at)?;
+            let w = &self.windows[slot];
+            let from = (at - w.start) as usize;
+            let n = (size - out.len()).min(w.data.len() - from);
+            out.extend_from_slice(&w.data[from..from + n]);
+            at += n as u64;
+        }
+        Ok(out)
+    }
+}
+
+impl Read for WindowReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = buf.len().min(self.len.saturating_sub(self.pos) as usize);
+        if n == 0 {
+            return Ok(0);
+        }
+        let n = if n >= WINDOW {
+            self.position_inner(self.pos)?;
+            self.inner_pos = u64::MAX;
+            let got = self.inner.read(&mut buf[..n])?;
+            self.inner_pos = self.pos + got as u64;
+            got
+        } else {
+            let slot = self.window_at(self.pos)?;
+            let w = &self.windows[slot];
+            let from = (self.pos - w.start) as usize;
+            let n = n.min(w.data.len() - from);
+            buf[..n].copy_from_slice(&w.data[from..from + n]);
+            n
+        };
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for WindowReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let target = match pos {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(d) => self.len.checked_add_signed(d),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+        };
+        self.pos = target.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "seek to a negative position")
+        })?;
+        Ok(self.pos)
+    }
+}
+
+/// A segment held in memory, as the bytes of its init section and of the
+/// media segment that follows it (the caller's own vectors: nothing is
+/// joined into a third buffer).
+struct MemSource {
+    init: Vec<u8>,
+    segment: Vec<u8>,
+    pos: u64,
+}
+
+impl MemSource {
+    fn len(&self) -> u64 {
+        (self.init.len() + self.segment.len()) as u64
+    }
+
+    fn read_at(&self, offset: u64, size: usize) -> io::Result<Vec<u8>> {
+        if offset.saturating_add(size as u64) > self.len() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let (offset, end) = (offset as usize, offset as usize + size);
+        let split = self.init.len();
+        let mut out = Vec::with_capacity(size);
+        if offset < split {
+            out.extend_from_slice(&self.init[offset..end.min(split)]);
+        }
+        if end > split {
+            out.extend_from_slice(&self.segment[offset.max(split) - split..end - split]);
+        }
+        Ok(out)
+    }
+}
+
+impl Read for MemSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = buf.len().min(self.len().saturating_sub(self.pos) as usize);
+        let data = self.read_at(self.pos, n)?;
+        buf[..n].copy_from_slice(&data);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for MemSource {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let target = match pos {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(d) => self.len().checked_add_signed(d),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+        };
+        self.pos = target.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "seek to a negative position")
+        })?;
+        Ok(self.pos)
+    }
+}
+
+/// Where the demuxer's bytes come from.
+enum Source {
+    /// A file or an HTTP stream, read through two windows.
+    Stream(WindowReader),
+    /// A segment in memory (HLS fMP4): sliced, never buffered again.
+    Memory(MemSource),
+}
+
+impl Source {
+    fn len(&self) -> u64 {
+        match self {
+            Source::Stream(r) => r.len,
+            Source::Memory(m) => m.len(),
+        }
+    }
+
+    /// `size` bytes at `offset`.
+    fn read_at(&mut self, offset: u64, size: u32) -> Result<Vec<u8>> {
+        Ok(match self {
+            Source::Stream(r) => r.read_at(offset, size as usize)?,
+            Source::Memory(m) => m.read_at(offset, size as usize)?,
+        })
+    }
+}
+
+impl Read for Source {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Source::Stream(r) => r.read(buf),
+            Source::Memory(m) => m.read(buf),
+        }
+    }
+}
+
+impl Seek for Source {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match self {
+            Source::Stream(r) => r.seek(pos),
+            Source::Memory(m) => m.seek(pos),
+        }
+    }
+}
+
 /// On-demand state of a fragmented file.
 #[derive(Debug)]
 struct Fragments {
@@ -1400,6 +1836,9 @@ struct Fragments {
     index: Vec<(f64, u64)>,
     /// Added to explicit `base_data_offset`s (see [`parse_moof`]).
     segment_base: u64,
+    /// Consumed samples were dropped from the front of the loaded ones, so
+    /// they no longer reach back to where `loaded_from` says.
+    trimmed: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1409,9 +1848,7 @@ struct Fragments {
 /// MP4 demuxer: one video track, a selectable audio track and an optional
 /// text subtitle track.
 pub struct Mp4Demuxer {
-    reader: BufReader<Box<dyn ReadSeek>>,
-    /// Current offset of `reader`, to avoid needless seeks.
-    pos: u64,
+    reader: Source,
     file_len: u64,
     info: MediaInfo,
     /// Every usable track, in container order.
@@ -1437,21 +1874,29 @@ impl Mp4Demuxer {
 
     /// Opens MP4/MOV data from any seekable byte source (file, HTTP stream).
     pub fn open_reader(reader: Box<dyn ReadSeek>) -> Result<Self> {
-        Self::open_with_base(reader, 0)
+        Self::open_with_base(Source::Stream(WindowReader::new(reader)?), 0)
     }
 
     /// Opens an fMP4 / CMAF media segment with the init segment (`ftyp` +
     /// `moov`) it refers to, as HLS `#EXT-X-MAP` and DASH deliver them.
     pub fn open_segment(init: &[u8], segment: &[u8]) -> Result<Self> {
-        let mut bytes = Vec::with_capacity(init.len() + segment.len());
-        bytes.extend_from_slice(init);
-        bytes.extend_from_slice(segment);
-        Self::open_with_base(Box::new(std::io::Cursor::new(bytes)), init.len() as u64)
+        Self::open_segment_owned(init, segment.to_vec())
     }
 
-    fn open_with_base(reader: Box<dyn ReadSeek>, segment_base: u64) -> Result<Self> {
-        let mut reader = BufReader::with_capacity(READ_BUFFER, reader);
-        let file_len = reader.seek(SeekFrom::End(0))?;
+    /// [`Mp4Demuxer::open_segment`] for a segment the caller can hand over:
+    /// it is used where it is, without a copy (and without a joined copy of
+    /// `init` and the segment).
+    pub fn open_segment_owned(init: &[u8], segment: Vec<u8>) -> Result<Self> {
+        let source = Source::Memory(MemSource {
+            init: init.to_vec(),
+            segment,
+            pos: 0,
+        });
+        Self::open_with_base(source, init.len() as u64)
+    }
+
+    fn open_with_base(mut reader: Source, segment_base: u64) -> Result<Self> {
+        let file_len = reader.len();
         let top = read_moov(&mut reader, file_len)?;
         let moov = &top.moov;
 
@@ -1503,7 +1948,7 @@ impl Mp4Demuxer {
                     continue;
                 }
             };
-            if track.samples.is_empty() && !top.fragmented {
+            if track.sample_count() == 0 && !top.fragmented {
                 continue;
             }
             track.trex = trex.get(&track.id).copied().unwrap_or_default();
@@ -1541,11 +1986,18 @@ impl Mp4Demuxer {
             .map(parse_chpl)
             .unwrap_or_default();
 
+        // Expand only what plays: the video track and the default audio
+        // track. The other audio and subtitle tracks stay in their compact
+        // form until selected (the sample index costs 24 bytes a sample).
+        // Fragmented files have no real tables to speak of: expand them all.
+        for (i, t) in tracks.iter_mut().enumerate() {
+            if top.fragmented || Some(i) == video || Some(i) == audio {
+                t.ensure_samples()?;
+            }
+        }
         let next = vec![0; tracks.len()];
-        reader.seek(SeekFrom::Start(0))?;
         let mut d = Self {
             reader,
-            pos: 0,
             file_len,
             info: MediaInfo::default(),
             tracks,
@@ -1591,6 +2043,7 @@ impl Mp4Demuxer {
                 done: top.first_moof.is_none(),
                 index,
                 segment_base,
+                trimmed: false,
             });
             if d.tracks.iter().all(|t| t.samples.is_empty()) {
                 d.load_fragment()?;
@@ -1659,9 +2112,6 @@ impl Mp4Demuxer {
             }
         }
         d.info = info;
-
-        d.reader.seek(SeekFrom::Start(0))?;
-        d.pos = 0;
         Ok(d)
     }
 
@@ -1679,18 +2129,7 @@ impl Mp4Demuxer {
     }
 
     fn read_at(&mut self, offset: u64, size: u32) -> Result<Vec<u8>> {
-        if offset != self.pos {
-            let delta = offset.wrapping_sub(self.pos);
-            if offset > self.pos && delta < (1 << 20) {
-                self.reader.seek_relative(delta as i64)?;
-            } else {
-                self.reader.seek(SeekFrom::Start(offset))?;
-            }
-        }
-        let mut data = vec![0u8; size as usize];
-        self.reader.read_exact(&mut data)?;
-        self.pos = offset + u64::from(size);
-        Ok(data)
+        self.reader.read_at(offset, size)
     }
 
     /// Box at `at`: (type, header length, total size). `None` past the end.
@@ -1812,13 +2251,11 @@ impl Mp4Demuxer {
         f.next_box = at;
         f.loaded_from = at;
         f.done = false;
+        f.trimmed = false;
         for (t, next) in self.tracks.iter_mut().zip(self.next.iter_mut()) {
             let keep = if from_start { t.moov_samples } else { 0 };
             t.samples.truncate(keep);
-            t.frag_dts = t
-                .samples
-                .last()
-                .map_or(0, |s| s.dts + i64::from(s.duration));
+            t.frag_dts = t.samples.last().map_or(0, Sample::end);
             *next = 0;
         }
     }
@@ -1830,16 +2267,16 @@ impl Mp4Demuxer {
             return Ok(());
         };
         let t = &self.tracks[slot];
-        let first_key = t.samples.iter().find(|s| s.keyframe).map(|s| t.pts_secs(s));
+        let first_key = t.samples.iter().find(|s| s.keyframe()).map(|s| t.pts_secs(s));
         let last_dts = t.samples.last().map(|s| t.dts_secs(s));
+        // The index is sorted by time: the last entry at or before the target.
+        let at_or_before = f.index.partition_point(|e| e.0 <= target + 1e-6);
         let entry = f
             .index
-            .iter()
-            .rev()
-            .find(|e| e.0 <= target + 1e-6)
-            .or(f.index.first())
+            .get(at_or_before.saturating_sub(1))
             .map(|e| e.1);
-        let before = f.loaded_from != f.first && first_key.is_none_or(|k| k > target + 1e-6);
+        let before = (f.loaded_from != f.first || f.trimmed)
+            && first_key.is_none_or(|k| k > target + 1e-6);
         // Jump when the target lies past what is loaded and the index
         // reaches further than the next unread fragment.
         let far =
@@ -1915,6 +2352,35 @@ impl Mp4Demuxer {
         Some(self.tracks[slot].secs(end))
     }
 
+    /// Drops fragment samples that lie more than [`FRAG_KEEP_BEHIND_SECS`]
+    /// behind the read position, so a multi-hour fragmented stream keeps a
+    /// bounded sample index. Never drops what an active track has yet to
+    /// deliver. Seeking back past what is kept reloads the fragments.
+    fn trim_consumed(&mut self) {
+        let (Some(position), Some(f)) = (self.position, self.frag.as_mut()) else {
+            return;
+        };
+        let cutoff = position - FRAG_KEEP_BEHIND_SECS;
+        let active = [self.video, self.audio, self.subtitle];
+        for (slot, t) in self.tracks.iter_mut().enumerate() {
+            // Samples from a `moov` that also has fragments stay (a restart
+            // from the start keeps them).
+            if t.moov_samples > 0 || t.samples.len() < FRAG_TRIM_MIN {
+                continue;
+            }
+            let mut old = t.samples.partition_point(|s| t.secs(s.end()) < cutoff);
+            if active.contains(&Some(slot)) {
+                old = old.min(self.next[slot]);
+            }
+            if old < FRAG_TRIM_MIN {
+                continue;
+            }
+            t.samples.drain(..old);
+            self.next[slot] = self.next[slot].saturating_sub(old);
+            f.trimmed = true;
+        }
+    }
+
     /// The active track whose next sample has the smallest DTS (ties go to
     /// video, then audio, then subtitles).
     fn next_slot(&self) -> Option<usize> {
@@ -1967,6 +2433,7 @@ impl Demuxer for Mp4Demuxer {
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         loop {
             self.fill_fragments()?;
+            self.trim_consumed();
             let Some(slot) = self.next_slot() else {
                 return Ok(None);
             };
@@ -1974,10 +2441,13 @@ impl Demuxer for Mp4Demuxer {
             self.next[slot] += 1;
             let track = &self.tracks[slot];
             let sample = track.samples[idx];
-            if sample.size > MAX_SAMPLE {
-                return Err(err(format!("sample of {} bytes is too large", sample.size)));
+            if sample.size() > MAX_SAMPLE {
+                return Err(err(format!(
+                    "sample of {} bytes is too large",
+                    sample.size()
+                )));
             }
-            if sample.offset.saturating_add(u64::from(sample.size)) > self.file_len {
+            if sample.offset().saturating_add(u64::from(sample.size())) > self.file_len {
                 log::warn!("mp4: sample beyond end of file (truncated download?)");
                 for (n, t) in self.next.iter_mut().zip(&self.tracks) {
                     *n = t.samples.len();
@@ -1993,11 +2463,11 @@ impl Demuxer for Mp4Demuxer {
                 pts_secs: track.pts_secs(&sample),
                 dts_secs: track.dts_secs(&sample),
                 duration_secs: f64::from(sample.duration) / f64::from(track.timescale),
-                is_keyframe: sample.keyframe,
+                is_keyframe: sample.keyframe(),
                 data: Vec::new(),
             };
             let codec = track.subtitle.as_ref().map(|s| s.codec.clone());
-            let data = self.read_at(sample.offset, sample.size)?;
+            let data = self.read_at(sample.offset(), sample.size())?;
             self.position = Some(packet.dts_secs);
             if codec.is_some_and(|c| is_empty_subtitle(&c, &data)) {
                 continue;
@@ -2018,16 +2488,30 @@ impl Demuxer for Mp4Demuxer {
         };
         self.load_fragments_for_seek(slot, target)?;
         let track = &self.tracks[slot];
-        let mut chosen: Option<usize> = None;
-        for (i, s) in track.samples.iter().enumerate() {
-            if !s.keyframe {
+        // The keyframe a seek lands on: the last one presented at or before
+        // the target, else the first. Binary search to the target's place in
+        // decode order, then a short walk over the keyframes around it.
+        let reaches = |s: &Sample| track.pts_secs(s) <= target + 1e-6;
+        let upto = track
+            .samples
+            .partition_point(|s| track.dts_secs(s) <= target);
+        let mut chosen = track.samples[..upto]
+            .iter()
+            .rposition(|s| s.keyframe() && reaches(s));
+        // Keyframes decoded after the target but presented before it
+        // (negative composition offsets) still count, up to the first one
+        // that is not.
+        for (i, s) in track.samples.iter().enumerate().skip(upto) {
+            if !s.keyframe() {
                 continue;
             }
-            if track.pts_secs(s) <= target + 1e-6 || chosen.is_none() {
-                chosen = Some(i);
-            } else if track.dts_secs(s) > target {
+            if !reaches(s) {
                 break;
             }
+            chosen = Some(i);
+        }
+        if chosen.is_none() {
+            chosen = track.samples.iter().position(Sample::keyframe);
         }
         let Some(i) = chosen else { return Ok(()) };
         let start = track.dts_secs(&track.samples[i]);
@@ -2051,6 +2535,7 @@ impl Demuxer for Mp4Demuxer {
         if self.audio == Some(slot) {
             return Ok(());
         }
+        self.tracks[slot].ensure_samples()?;
         self.next[slot] = self.position.map_or(0, |p| self.tracks[slot].first_at(p));
         self.audio = Some(slot);
         self.info.audio = Some(self.tracks[slot].audio_info());
@@ -2068,6 +2553,7 @@ impl Demuxer for Mp4Demuxer {
         if self.subtitle == Some(slot) {
             return Ok(());
         }
+        self.tracks[slot].ensure_samples()?;
         self.next[slot] = self
             .position
             .map_or(0, |p| self.tracks[slot].first_ending_after(p));
@@ -2095,11 +2581,11 @@ mod tests {
         let s = build_samples(&t).unwrap();
         assert_eq!(s.len(), 4);
         assert_eq!(
-            s.iter().map(|s| s.offset).collect::<Vec<_>>(),
+            s.iter().map(Sample::offset).collect::<Vec<_>>(),
             vec![1000, 1010, 2000, 3000]
         );
         assert_eq!(
-            s.iter().map(|s| s.dts).collect::<Vec<_>>(),
+            s.iter().map(Sample::dts).collect::<Vec<_>>(),
             vec![0, 100, 200, 300]
         );
         assert_eq!(
@@ -2111,7 +2597,7 @@ mod tests {
             vec![200, -100, 0, 0]
         );
         assert_eq!(
-            s.iter().map(|s| s.keyframe).collect::<Vec<_>>(),
+            s.iter().map(Sample::keyframe).collect::<Vec<_>>(),
             vec![true, false, false, true]
         );
     }
@@ -2125,7 +2611,7 @@ mod tests {
             chunk_offsets: vec![8],
             ..SampleTables::default()
         };
-        assert!(build_samples(&t).unwrap().iter().all(|s| s.keyframe));
+        assert!(build_samples(&t).unwrap().iter().all(Sample::keyframe));
     }
 
     #[test]

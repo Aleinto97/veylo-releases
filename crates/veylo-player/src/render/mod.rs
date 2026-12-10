@@ -88,8 +88,8 @@ pub struct DrawInfo {
     pub source_peak_nits: f32,
     pub output_gamut: OutputGamut,
     pub perceptual_gamut: bool,
-    /// The picture was sampled at 10 bits (P010 as 16-bit textures or a
-    /// P010 DMA-BUF), not shifted down to 8.
+    /// The picture was sampled at 10 bits (P010 as 16-bit or byte-split
+    /// textures, or a P010 DMA-BUF), not shifted down to 8.
     pub ten_bit_upload: bool,
 }
 
@@ -102,6 +102,121 @@ pub enum DmaBufImportPath {
     /// One `NV12`/`P010` image sampled as `GL_TEXTURE_EXTERNAL_OES`; the
     /// driver converts to R'G'B'.
     ExternalOes,
+}
+
+/// What a CPU frame's texture upload depends on, so a redraw of the same
+/// picture (a resize, a settings change while paused, a compositor redraw)
+/// can skip re-uploading planes that are already on the GPU.
+///
+/// Plane addresses and lengths, strides, size, format and timestamp are
+/// compared together with a hash of sampled plane bytes, so even a pooled
+/// buffer reused at the same address with the same timestamp does not
+/// match unless its sampled contents match too. Small planes (tests,
+/// thumbnails) are hashed whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UploadIdentity {
+    y_ptr: usize,
+    uv_ptr: usize,
+    y_len: usize,
+    uv_len: usize,
+    strides: (u32, u32),
+    size: (u32, u32),
+    format: PixelFormat,
+    pts_bits: u64,
+    sample_hash: u64,
+}
+
+impl UploadIdentity {
+    /// Planes up to this many bytes are hashed whole.
+    const FULL_HASH_BYTES: usize = 64 * 1024;
+    /// 8-byte words sampled from a larger plane (8 KiB read per plane, a
+    /// few microseconds per draw).
+    const SAMPLED_WORDS: usize = 1024;
+
+    pub(crate) fn of(frame: &VideoFrame) -> Self {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        hash = Self::hash_plane(hash, &frame.y_plane);
+        hash = Self::hash_plane(hash, &frame.uv_plane);
+        Self {
+            y_ptr: frame.y_plane.as_ptr() as usize,
+            uv_ptr: frame.uv_plane.as_ptr() as usize,
+            y_len: frame.y_plane.len(),
+            uv_len: frame.uv_plane.len(),
+            strides: (frame.y_stride, frame.uv_stride),
+            size: (frame.width, frame.height),
+            format: frame.format,
+            pts_bits: frame.pts_secs.to_bits(),
+            sample_hash: hash,
+        }
+    }
+
+    fn mix(hash: u64, word: u64) -> u64 {
+        // FNV-style xor-multiply with a final avalanche per word.
+        let h = (hash ^ word).wrapping_mul(0x0000_0100_0000_01b3);
+        h ^ (h >> 29)
+    }
+
+    fn word(bytes: &[u8]) -> u64 {
+        let mut w = [0u8; 8];
+        w[..bytes.len()].copy_from_slice(bytes);
+        u64::from_le_bytes(w)
+    }
+
+    fn hash_plane(mut hash: u64, plane: &[u8]) -> u64 {
+        hash = Self::mix(hash, plane.len() as u64);
+        if plane.len() <= Self::FULL_HASH_BYTES {
+            for chunk in plane.chunks(8) {
+                hash = Self::mix(hash, Self::word(chunk));
+            }
+            return hash;
+        }
+        // Evenly spread words, plus the very first and last ones.
+        let last = plane.len() - 8;
+        let step = last / Self::SAMPLED_WORDS;
+        for i in 0..Self::SAMPLED_WORDS {
+            let at = i * step;
+            hash = Self::mix(hash, Self::word(&plane[at..at + 8]));
+        }
+        Self::mix(hash, Self::word(&plane[last..]))
+    }
+}
+
+/// The picture's pixel rectangle `[x, y, width, height]` (top-left origin,
+/// `y` counted down from the top) inside a `width` x `height` viewport for
+/// a draw whose picture UV is `surface_uv * transform.xy + transform.zw`
+/// (picture inside `[0, 1]`), grown by one pixel on each side for rounding
+/// and filter footprints and clamped to the viewport. `None` when the
+/// picture covers the whole viewport (no letterbox bars to skip) or the
+/// transform is degenerate: then the draw needs no scissor.
+pub(crate) fn picture_scissor(transform: [f32; 4], width: u32, height: u32) -> Option<[u32; 4]> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let [sx, sy, ox, oy] = transform;
+    // Surface UV span where the picture UV is inside [0, 1] on one axis.
+    let span = |scale: f32, offset: f32| -> Option<(f32, f32)> {
+        if !scale.is_finite() || !offset.is_finite() || scale.abs() < 1e-12 {
+            return None;
+        }
+        let a = (0.0 - offset) / scale;
+        let b = (1.0 - offset) / scale;
+        Some((a.min(b).max(0.0), a.max(b).min(1.0)))
+    };
+    let (x0, x1) = span(sx, ox)?;
+    let (y0, y1) = span(sy, oy)?;
+    if x1 <= x0 || y1 <= y0 {
+        // The picture is off-screen: everything is a bar.
+        return Some([0, 0, 0, 0]);
+    }
+    let (w, h) = (width as f32, height as f32);
+    let px0 = ((x0 * w).floor() - 1.0).max(0.0) as u32;
+    let px1 = ((x1 * w).ceil() + 1.0).min(w) as u32;
+    let py0 = ((y0 * h).floor() - 1.0).max(0.0) as u32;
+    let py1 = ((y1 * h).ceil() + 1.0).min(h) as u32;
+    if px0 == 0 && py0 == 0 && px1 >= width && py1 >= height {
+        return None;
+    }
+    Some([px0, py0, px1 - px0, py1 - py0])
 }
 
 /// The presentation shader source.
@@ -1157,6 +1272,50 @@ pub fn pack_plane(
     Ok((Cow::Owned(packed), padded))
 }
 
+/// Prepares a plane for `Queue::write_texture`, which (unlike buffer to
+/// texture copies) takes any `bytes_per_row` that is a whole number of
+/// texels: `rows` rows of `row_bytes` visible bytes, `stride` bytes apart,
+/// of `texel_bytes`-byte texels. A stride of whole texels is borrowed as
+/// is (no copy); only a stride that splits a texel is repacked, tightly.
+#[cfg(feature = "wgpu-window")]
+pub fn pack_plane_texels(
+    data: &[u8],
+    stride: u32,
+    row_bytes: u32,
+    rows: u32,
+    texel_bytes: u32,
+) -> Result<(Cow<'_, [u8]>, u32)> {
+    if texel_bytes == 0 || row_bytes % texel_bytes != 0 {
+        return Err(PlayerError::Render(format!(
+            "plane row of {row_bytes} bytes is not whole {texel_bytes}-byte texels"
+        )));
+    }
+    if row_bytes == 0 || rows == 0 {
+        return Err(PlayerError::Render("empty plane".into()));
+    }
+    if stride < row_bytes {
+        return Err(PlayerError::Render(format!(
+            "plane stride {stride} is smaller than its row size {row_bytes}"
+        )));
+    }
+    let needed = stride as usize * (rows as usize - 1) + row_bytes as usize;
+    if data.len() < needed {
+        return Err(PlayerError::Render(format!(
+            "plane holds {} bytes, {rows} rows of stride {stride} need {needed}",
+            data.len()
+        )));
+    }
+    if stride % texel_bytes == 0 {
+        return Ok((Cow::Borrowed(&data[..needed]), stride));
+    }
+    let row = row_bytes as usize;
+    let mut tight = Vec::with_capacity(row * rows as usize);
+    for src in data.chunks(stride as usize).take(rows as usize) {
+        tight.extend_from_slice(&src[..row]);
+    }
+    Ok((Cow::Owned(tight), row_bytes))
+}
+
 // ---------------------------------------------------------------------------
 // Test patterns
 // ---------------------------------------------------------------------------
@@ -1674,7 +1833,11 @@ impl RenderCore {
         let (main, chroma) = frame_planes(frame.format, width, height);
         let upload = |texture: &wgpu::Texture, plane: PlaneSize, data: &[u8], stride: u32| {
             let stride = if stride == 0 { plane.row_bytes } else { stride };
-            let (data, bpr) = pack_plane(data, stride, plane.row_bytes, plane.height)?;
+            // write_texture takes any whole-texel row pitch: the decoder's
+            // own stride is uploaded in place, without a repacking copy.
+            let texel_bytes = plane.row_bytes / plane.width.max(1);
+            let (data, bpr) =
+                pack_plane_texels(data, stride, plane.row_bytes, plane.height, texel_bytes)?;
             write_plane(&self.queue, texture, &data, bpr, plane.width, plane.height);
             Ok::<(), PlayerError>(())
         };
@@ -3937,6 +4100,78 @@ mod tests {
         assert!(pack_plane(&[0u8; 100], 4, 5, 2).is_err()); // stride < row
         assert!(pack_plane(&[0u8; 10], 8, 8, 2).is_err()); // too short
         assert!(pack_plane(&[], 8, 0, 2).is_err()); // empty
+    }
+
+    #[test]
+    fn pack_plane_texels_borrows_whole_texel_strides() {
+        // A decoder stride (not 256-aligned) is uploaded in place.
+        let frame = generate_test_p010_hdr10_frame(641, 361, 3);
+        let (luma, chroma) = frame_planes(PixelFormat::P010, 641, 361);
+        let (y, bpr) =
+            pack_plane_texels(&frame.y_plane, frame.y_stride, luma.row_bytes, 361, 2).unwrap();
+        assert!(matches!(y, Cow::Borrowed(_)));
+        assert_eq!(bpr, frame.y_stride);
+        assert_eq!(y.len(), (frame.y_stride * 360 + luma.row_bytes) as usize);
+        let chroma = chroma.unwrap();
+        let (uv, bpr) =
+            pack_plane_texels(&frame.uv_plane, frame.uv_stride, chroma.row_bytes, 181, 4)
+                .unwrap();
+        assert!(matches!(uv, Cow::Borrowed(_)));
+        assert_eq!(bpr, frame.uv_stride);
+        // A stride that splits a texel is repacked tightly.
+        let data: Vec<u8> = (0..32).collect();
+        let (odd, bpr) = pack_plane_texels(&data, 9, 4, 3, 2).unwrap();
+        assert!(matches!(odd, Cow::Owned(_)));
+        assert_eq!(bpr, 4);
+        assert_eq!(&odd[..], &[0, 1, 2, 3, 9, 10, 11, 12, 18, 19, 20, 21]);
+        // Bad input.
+        assert!(pack_plane_texels(&data, 2, 4, 2, 2).is_err()); // stride < row
+        assert!(pack_plane_texels(&data, 16, 16, 3, 4).is_err()); // too short
+        assert!(pack_plane_texels(&data, 8, 6, 2, 4).is_err()); // ragged row
+        assert!(pack_plane_texels(&data, 8, 0, 2, 1).is_err()); // empty
+    }
+
+    #[test]
+    fn picture_scissor_bounds_the_letterboxed_picture() {
+        // Full coverage: no scissor.
+        assert_eq!(picture_scissor([1.0, 1.0, 0.0, 0.0], 1920, 1080), None);
+        // 2.39:1 in 16:9: picture rows 138..942 of 1080 (top-left origin).
+        let sy = 1080.0 / 803.5;
+        let oy = -(1080.0 - 803.5) / 2.0 / 803.5;
+        let [x, y, w, h] = picture_scissor([1.0, sy, 0.0, oy], 1920, 1080).unwrap();
+        assert_eq!((x, w), (0, 1920));
+        assert!((136..=138).contains(&y), "top {y}");
+        assert!((941..=944).contains(&(y + h)), "bottom {}", y + h);
+        // Pillarbox, mirrored scale (rotation keeps the unit square).
+        let [x, _, w, _] = picture_scissor([-2.0, 1.0, 1.5, 0.0], 1000, 500).unwrap();
+        assert!((249..=250).contains(&x) && (750..=751).contains(&(x + w)), "{x} {w}");
+        // Degenerate transforms draw everything.
+        assert_eq!(picture_scissor([0.0, 1.0, 0.0, 0.0], 10, 10), None);
+        assert_eq!(picture_scissor([f32::NAN, 1.0, 0.0, 0.0], 10, 10), None);
+        assert_eq!(picture_scissor([1.0, 1.0, 0.0, 0.0], 0, 10), None);
+    }
+
+    #[test]
+    fn upload_identity_tracks_content_and_layout() {
+        let frame = generate_test_nv12_frame(64, 36, 0);
+        let id = UploadIdentity::of(&frame);
+        assert_eq!(id, UploadIdentity::of(&frame));
+        let mut changed = frame.clone();
+        changed.y_plane[100] ^= 1;
+        assert_ne!(UploadIdentity::of(&changed), UploadIdentity::of(&frame));
+        let mut later = frame.clone();
+        later.pts_secs += 0.04;
+        assert_ne!(UploadIdentity::of(&later).pts_bits, id.pts_bits);
+        // A large pooled plane rewritten in place (same address, same pts)
+        // differs in its sampled bytes.
+        let mut big = generate_test_nv12_frame(1920, 1080, 0);
+        let before = UploadIdentity::of(&big);
+        for b in big.y_plane.iter_mut() {
+            *b = b.wrapping_add(1);
+        }
+        let after = UploadIdentity::of(&big);
+        assert_eq!(before.y_ptr, after.y_ptr);
+        assert_ne!(before, after);
     }
 
     #[test]

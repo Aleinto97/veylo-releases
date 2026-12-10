@@ -100,10 +100,18 @@ impl<'a> Bits<'a> {
             return 0;
         }
         let byte = self.pos >> 3;
-        let mut acc = 0u64;
-        for i in 0..8 {
-            acc = (acc << 8) | u64::from(self.data.get(byte + i).copied().unwrap_or(0));
-        }
+        // One big-endian 64-bit load; the tail of the frame (and reads past
+        // it, which `check` later reports) fall back to zero padding.
+        let acc = match self.data.get(byte..byte + 8) {
+            Some(w) => u64::from_be_bytes(w.try_into().expect("8-byte window")),
+            None => {
+                let mut buf = [0u8; 8];
+                if let Some(tail) = self.data.get(byte..) {
+                    buf[..tail.len()].copy_from_slice(tail);
+                }
+                u64::from_be_bytes(buf)
+            }
+        };
         let v = ((acc << (self.pos & 7)) >> (64 - n)) as u32;
         self.pos += n as usize;
         v
@@ -615,6 +623,11 @@ pub struct DtsDecoder {
     synth: Vec<Synth>,
     /// Scratch: the normalised (16-bit big-endian) bitstream.
     norm: Vec<u8>,
+    /// Scratch: one PCM plane per speaker (empty = speaker absent), reused
+    /// from frame to frame.
+    planes: Vec<Vec<f32>>,
+    /// Scratch: source subband samples of joint-intensity coding.
+    joint_src: Vec<i32>,
     frames_decoded: u64,
     errors: u64,
 }
@@ -643,6 +656,8 @@ impl DtsDecoder {
             lfe: vec![0; LFE_HISTORY],
             synth: vec![Synth::new(); MAX_CHANNELS],
             norm: Vec::new(),
+            planes: vec![Vec::new(); SPEAKERS],
+            joint_src: Vec::new(),
             frames_decoded: 0,
             errors: 0,
         }
@@ -714,8 +729,8 @@ impl DtsDecoder {
         let mut side = Side::new();
         self.parse_frame_data(&mut bits, &h, &mut side)?;
 
-        let pcm = self.synthesize(&h, &side);
-        Ok((pcm_to_frame(&h, pcm, pts), h.frame_size))
+        self.synthesize(&h, &side);
+        Ok((pcm_to_frame(&h, &mut self.planes, pts), h.frame_size))
     }
 
     fn prepare_buffers(&mut self, npcmblocks: usize, predictor_history: bool) {
@@ -878,9 +893,11 @@ impl DtsDecoder {
             for band in s.nsubbands[ch]..s.nsubbands[src_ch] {
                 let scale = s.joint_scale_factors[ch][band];
                 let range = ADPCM_COEFFS + *sub_pos..ADPCM_COEFFS + *sub_pos + nsamples;
-                let src: Vec<i32> = self.subband[src_ch * SUBBANDS + band][range.clone()].to_vec();
+                self.joint_src.clear();
+                self.joint_src
+                    .extend_from_slice(&self.subband[src_ch * SUBBANDS + band][range.clone()]);
                 let dst = &mut self.subband[ch * SUBBANDS + band][range];
-                for (d, v) in dst.iter_mut().zip(src) {
+                for (d, &v) in dst.iter_mut().zip(&self.joint_src) {
                     *d = clip23(mul(v, scale, 17));
                 }
             }
@@ -890,11 +907,15 @@ impl DtsDecoder {
         Ok(())
     }
 
-    /// Run the filter banks; returns one plane per DTS speaker (empty when
-    /// the speaker is absent).
-    fn synthesize(&mut self, h: &FrameHeader, s: &Side) -> Vec<Vec<f32>> {
+    /// Run the filter banks into `self.planes`: one plane per DTS speaker
+    /// (empty when the speaker is absent).
+    fn synthesize(&mut self, h: &FrameHeader, s: &Side) {
         let nsamples = h.npcmblocks * PCMBLOCK_SAMPLES;
-        let mut planes: Vec<Vec<f32>> = vec![Vec::new(); SPEAKERS];
+        let mut planes = std::mem::take(&mut self.planes);
+        planes.resize_with(SPEAKERS, Vec::new);
+        for p in &mut planes {
+            p.clear();
+        }
         let window: &[f32; 512] = if h.filter_perfect {
             &FIR_32BANDS_PERFECT
         } else {
@@ -904,7 +925,9 @@ impl DtsDecoder {
 
         for ch in 0..s.nchannels {
             let spkr = PRM_CH_TO_SPKR[h.amode][ch];
-            let mut pcm = vec![0.0f32; nsamples];
+            let mut pcm = std::mem::take(&mut planes[spkr]);
+            pcm.clear();
+            pcm.resize(nsamples, 0.0);
             let mut input = [0.0f32; 32];
             for (j, out) in pcm.chunks_exact_mut(PCMBLOCK_SAMPLES).enumerate() {
                 for (i, x) in input.iter_mut().enumerate() {
@@ -927,7 +950,9 @@ impl DtsDecoder {
             let factor = 64 << dec_select;
             let ncoeffs = 8 >> dec_select;
             let nlfe = h.npcmblocks >> (dec_select + 1);
-            let mut pcm = vec![0.0f32; nsamples];
+            let mut pcm = std::mem::take(&mut planes[SPK_LFE]);
+            pcm.clear();
+            pcm.resize(nsamples, 0.0);
             for i in 0..nlfe {
                 let cur = LFE_HISTORY + i;
                 for j in 0..factor / 2 {
@@ -953,7 +978,7 @@ impl DtsDecoder {
         if h.sumdiff_surround && h.amode >= 8 {
             butterflies(&mut planes, SPK_LS, SPK_RS);
         }
-        planes
+        self.planes = planes;
     }
 }
 
@@ -970,29 +995,33 @@ fn butterflies(planes: &mut [Vec<f32>], a: usize, b: usize) {
 /// the channel count: 1 = C; 2 = L R; 3 = L R C; 4 = L R Ls Rs;
 /// 5 = L R C Ls Rs; 6 = L R C LFE Ls Rs. A back centre (Cs) is spread over
 /// Ls/Rs at -3 dB; absent speakers in a wider layout are silent.
-fn pcm_to_frame(h: &FrameHeader, mut planes: Vec<Vec<f32>>, pts: f64) -> AudioFrame {
+fn pcm_to_frame(h: &FrameHeader, planes: &mut [Vec<f32>], pts: f64) -> AudioFrame {
     let nsamples = h.npcmblocks * PCMBLOCK_SAMPLES;
     let has = |p: &[Vec<f32>], s: usize| !p[s].is_empty();
-    if has(&planes, SPK_CS) {
+    if has(planes, SPK_CS) {
         let cs = std::mem::take(&mut planes[SPK_CS]);
         for spk in [SPK_LS, SPK_RS] {
             if planes[spk].is_empty() {
-                planes[spk] = vec![0.0; nsamples];
+                planes[spk].resize(nsamples, 0.0);
             }
             for (o, c) in planes[spk].iter_mut().zip(&cs) {
                 *o += c * std::f32::consts::FRAC_1_SQRT_2;
             }
         }
+        // Back to its slot, so its buffer is reused (the plane is now
+        // folded into Ls/Rs and must not be read again).
+        planes[SPK_CS] = cs;
+        planes[SPK_CS].clear();
     }
-    let surround = has(&planes, SPK_LS) || has(&planes, SPK_RS);
-    let front = has(&planes, SPK_L) || has(&planes, SPK_R);
-    let order: &[usize] = if has(&planes, SPK_LFE) {
+    let surround = has(planes, SPK_LS) || has(planes, SPK_RS);
+    let front = has(planes, SPK_L) || has(planes, SPK_R);
+    let order: &[usize] = if has(planes, SPK_LFE) {
         &[SPK_L, SPK_R, SPK_C, SPK_LFE, SPK_LS, SPK_RS]
-    } else if surround && has(&planes, SPK_C) {
+    } else if surround && has(planes, SPK_C) {
         &[SPK_L, SPK_R, SPK_C, SPK_LS, SPK_RS]
     } else if surround {
         &[SPK_L, SPK_R, SPK_LS, SPK_RS]
-    } else if front && has(&planes, SPK_C) {
+    } else if front && has(planes, SPK_C) {
         &[SPK_L, SPK_R, SPK_C]
     } else if front {
         &[SPK_L, SPK_R]

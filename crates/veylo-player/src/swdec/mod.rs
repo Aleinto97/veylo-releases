@@ -323,6 +323,44 @@ fn decoder_threads() -> usize {
         .clamp(2, 8)
 }
 
+/// Worker threads for one decoder of a `width` x `height` stream. Every
+/// frame thread holds its own picture buffers, so pictures above 1080p
+/// cap at 6 (4K 10-bit frame threads cost ~25 MiB each) and smaller ones
+/// at 4, where more threads add latency and memory but no needed speed.
+/// An unknown size (0) counts as 1080p.
+/// Resolution- and frame-rate-aware software decoder thread count. Each
+/// frame-threaded worker owns its own decoded picture buffers (~25 MiB at 4K
+/// 10-bit), so cinema-rate (<= 35 fps) streams use fewer threads to cut RAM
+/// and wakeup overhead while still decoding well above real time.
+pub(crate) fn decoder_threads_for_track(width: u32, height: u32, fps: f64) -> usize {
+    threads_for_track(
+        std::thread::available_parallelism().map_or(2, |n| n.get()),
+        width,
+        height,
+        fps,
+    )
+}
+
+fn threads_for_track(cores: usize, width: u32, height: u32, fps: f64) -> usize {
+    let high_fps = !fps.is_finite() || fps <= 0.0 || fps > 35.0;
+    if u64::from(width) * u64::from(height) <= 1920 * 1088 {
+        if high_fps {
+            cores.clamp(2, 4)
+        } else {
+            cores.clamp(2, 3)
+        }
+    } else if high_fps {
+        cores.clamp(2, 6)
+    } else {
+        cores.clamp(2, 4)
+    }
+}
+
+#[cfg(test)]
+fn threads_for_cores(cores: usize, width: u32, height: u32) -> usize {
+    threads_for_track(cores, width, height, 60.0)
+}
+
 // ---------------------------------------------------------------------------
 // Timestamps and the seek floor
 // ---------------------------------------------------------------------------
@@ -496,7 +534,8 @@ unsafe fn planar_from_raw<'a>(
     })
 }
 
-/// A picture packed into one of [`VideoFrame`]'s layouts.
+/// A picture packed into one of [`VideoFrame`]'s layouts. Planes that are
+/// dropped without becoming a [`VideoFrame`] go back to [`crate::pool`].
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Packed {
     pub format: PixelFormat,
@@ -506,11 +545,34 @@ pub(crate) struct Packed {
     pub uv_stride: u32,
 }
 
-/// Interleave one row of 8-bit U and V into NV12 `UVUV...`. Zipped
-/// chunk iterators compile to NEON `st2` / SSE unpack loops.
+impl Packed {
+    /// Move the planes out (the struct is left with empty planes).
+    pub(crate) fn take_planes(&mut self) -> (Vec<u8>, Vec<u8>) {
+        (
+            std::mem::take(&mut self.y_plane),
+            std::mem::take(&mut self.uv_plane),
+        )
+    }
+}
+
+impl Drop for Packed {
+    fn drop(&mut self) {
+        crate::pool::recycle_plane(std::mem::take(&mut self.y_plane));
+        crate::pool::recycle_plane(std::mem::take(&mut self.uv_plane));
+    }
+}
+
+/// Interleave one row of 8-bit U and V into NV12 `UVUV...` (as many pairs
+/// as the shortest of `out / 2`, `u` and `v` holds).
 #[inline]
-fn interleave_row_8(out: &mut [u8], u: &[u8], v: &[u8]) {
-    for ((o, &u), &v) in out.chunks_exact_mut(2).zip(u).zip(v) {
+pub(crate) fn interleave_row_8(out: &mut [u8], u: &[u8], v: &[u8]) {
+    let n = (out.len() / 2).min(u.len()).min(v.len());
+    let done = simd::interleave_8(&mut out[..2 * n], &u[..n], &v[..n]);
+    for ((o, &u), &v) in out[2 * done..2 * n]
+        .chunks_exact_mut(2)
+        .zip(&u[done..n])
+        .zip(&v[done..n])
+    {
         o[0] = u;
         o[1] = v;
     }
@@ -518,8 +580,17 @@ fn interleave_row_8(out: &mut [u8], u: &[u8], v: &[u8]) {
 
 /// Shift one row of 16-bit LE samples into the upper bits.
 #[inline]
-fn shift_row_16(out: &mut [u8], src: &[u8], shift: u32) {
-    for (o, s) in out.chunks_exact_mut(2).zip(src.chunks_exact(2)) {
+pub(crate) fn shift_row_16(out: &mut [u8], src: &[u8], shift: u32) {
+    let n = (out.len() / 2).min(src.len() / 2);
+    let done = if shift < 16 {
+        simd::shift_16(&mut out[..2 * n], &src[..2 * n], shift)
+    } else {
+        0
+    };
+    for (o, s) in out[2 * done..2 * n]
+        .chunks_exact_mut(2)
+        .zip(src[2 * done..2 * n].chunks_exact(2))
+    {
         let v = u16::from_le_bytes([s[0], s[1]]) << shift;
         o.copy_from_slice(&v.to_le_bytes());
     }
@@ -527,16 +598,171 @@ fn shift_row_16(out: &mut [u8], src: &[u8], shift: u32) {
 
 /// Interleave one row of 16-bit LE U and V into P010 pairs, shifted up.
 #[inline]
-fn interleave_row_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) {
-    for ((o, u), v) in out
+pub(crate) fn interleave_row_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) {
+    let n = (out.len() / 4).min(u.len() / 2).min(v.len() / 2);
+    let done = if shift < 16 {
+        simd::interleave_16(&mut out[..4 * n], &u[..2 * n], &v[..2 * n], shift)
+    } else {
+        0
+    };
+    for ((o, u), v) in out[4 * done..4 * n]
         .chunks_exact_mut(4)
-        .zip(u.chunks_exact(2))
-        .zip(v.chunks_exact(2))
+        .zip(u[2 * done..2 * n].chunks_exact(2))
+        .zip(v[2 * done..2 * n].chunks_exact(2))
     {
         let u = u16::from_le_bytes([u[0], u[1]]) << shift;
         let v = u16::from_le_bytes([v[0], v[1]]) << shift;
         o[..2].copy_from_slice(&u.to_le_bytes());
         o[2..].copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+/// Vector bodies of the row packers. Each takes exactly-sized slices,
+/// handles whole 16-byte blocks and returns how many samples (pairs for
+/// the interleavers) it wrote; the caller finishes the tail in scalar
+/// code. Unaligned loads and stores only, so any slice offset is fine.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod simd {
+    use std::arch::aarch64::*;
+
+    /// `out.len() == 2 * u.len() == 2 * v.len()`.
+    #[inline]
+    pub(super) fn interleave_8(out: &mut [u8], u: &[u8], v: &[u8]) -> usize {
+        let blocks = u.len() / 16;
+        let (o, u, v) = (out.as_mut_ptr(), u.as_ptr(), v.as_ptr());
+        for i in 0..blocks {
+            // SAFETY: NEON is part of the aarch64 baseline. Block `i`
+            // reads u/v[16i..16i + 16] and writes out[32i..32i + 32], all
+            // inside the slices (`i < len / 16`).
+            unsafe {
+                let a = vld1q_u8(u.add(16 * i));
+                let b = vld1q_u8(v.add(16 * i));
+                vst2q_u8(o.add(32 * i), uint8x16x2_t(a, b));
+            }
+        }
+        blocks * 16
+    }
+
+    /// `out.len() == src.len()`, even; `shift < 16`.
+    #[inline]
+    pub(super) fn shift_16(out: &mut [u8], src: &[u8], shift: u32) -> usize {
+        let blocks = src.len() / 16;
+        let (o, s) = (out.as_mut_ptr(), src.as_ptr());
+        // SAFETY: NEON is baseline; register-only.
+        let by = unsafe { vdupq_n_s16(shift as i16) };
+        for i in 0..blocks {
+            // SAFETY: block `i` covers bytes 16i..16i + 16 of both slices.
+            // Byte loads/stores keep it alignment-free; lanes are LE u16.
+            unsafe {
+                let x = vreinterpretq_u16_u8(vld1q_u8(s.add(16 * i)));
+                vst1q_u8(o.add(16 * i), vreinterpretq_u8_u16(vshlq_u16(x, by)));
+            }
+        }
+        blocks * 8
+    }
+
+    /// `out.len() == 2 * u.len() == 2 * v.len()`, `u` even; `shift < 16`.
+    #[inline]
+    pub(super) fn interleave_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) -> usize {
+        let blocks = u.len() / 16;
+        let (o, u, v) = (out.as_mut_ptr(), u.as_ptr(), v.as_ptr());
+        // SAFETY: NEON is baseline; register-only.
+        let by = unsafe { vdupq_n_s16(shift as i16) };
+        for i in 0..blocks {
+            // SAFETY: block `i` reads u/v[16i..16i + 16] (8 samples) and
+            // writes out[32i..32i + 32] (8 pairs), all in bounds.
+            unsafe {
+                let a = vshlq_u16(vreinterpretq_u16_u8(vld1q_u8(u.add(16 * i))), by);
+                let b = vshlq_u16(vreinterpretq_u16_u8(vld1q_u8(v.add(16 * i))), by);
+                vst1q_u8(o.add(32 * i), vreinterpretq_u8_u16(vzip1q_u16(a, b)));
+                vst1q_u8(o.add(32 * i + 16), vreinterpretq_u8_u16(vzip2q_u16(a, b)));
+            }
+        }
+        blocks * 8
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod simd {
+    use std::arch::x86_64::*;
+
+    /// `out.len() == 2 * u.len() == 2 * v.len()`.
+    #[inline]
+    pub(super) fn interleave_8(out: &mut [u8], u: &[u8], v: &[u8]) -> usize {
+        let blocks = u.len() / 16;
+        let (o, u, v) = (out.as_mut_ptr(), u.as_ptr(), v.as_ptr());
+        for i in 0..blocks {
+            // SAFETY: SSE2 is part of the x86_64 baseline. Block `i` reads
+            // u/v[16i..16i + 16] and writes out[32i..32i + 32], in bounds;
+            // loads and stores are unaligned.
+            unsafe {
+                let a = _mm_loadu_si128(u.add(16 * i).cast());
+                let b = _mm_loadu_si128(v.add(16 * i).cast());
+                _mm_storeu_si128(o.add(32 * i).cast(), _mm_unpacklo_epi8(a, b));
+                _mm_storeu_si128(o.add(32 * i + 16).cast(), _mm_unpackhi_epi8(a, b));
+            }
+        }
+        blocks * 16
+    }
+
+    /// `out.len() == src.len()`, even; `shift < 16`.
+    #[inline]
+    pub(super) fn shift_16(out: &mut [u8], src: &[u8], shift: u32) -> usize {
+        let blocks = src.len() / 16;
+        let (o, s) = (out.as_mut_ptr(), src.as_ptr());
+        // SAFETY: SSE2 is baseline; register-only.
+        let by = unsafe { _mm_cvtsi32_si128(shift as i32) };
+        for i in 0..blocks {
+            // SAFETY: block `i` covers bytes 16i..16i + 16 of both slices.
+            unsafe {
+                let x = _mm_loadu_si128(s.add(16 * i).cast());
+                _mm_storeu_si128(o.add(16 * i).cast(), _mm_sll_epi16(x, by));
+            }
+        }
+        blocks * 8
+    }
+
+    /// `out.len() == 2 * u.len() == 2 * v.len()`, `u` even; `shift < 16`.
+    #[inline]
+    pub(super) fn interleave_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) -> usize {
+        let blocks = u.len() / 16;
+        let (o, u, v) = (out.as_mut_ptr(), u.as_ptr(), v.as_ptr());
+        // SAFETY: SSE2 is baseline; register-only.
+        let by = unsafe { _mm_cvtsi32_si128(shift as i32) };
+        for i in 0..blocks {
+            // SAFETY: block `i` reads u/v[16i..16i + 16] (8 samples) and
+            // writes out[32i..32i + 32] (8 pairs), all in bounds.
+            unsafe {
+                let a = _mm_sll_epi16(_mm_loadu_si128(u.add(16 * i).cast()), by);
+                let b = _mm_sll_epi16(_mm_loadu_si128(v.add(16 * i).cast()), by);
+                _mm_storeu_si128(o.add(32 * i).cast(), _mm_unpacklo_epi16(a, b));
+                _mm_storeu_si128(o.add(32 * i + 16).cast(), _mm_unpackhi_epi16(a, b));
+            }
+        }
+        blocks * 8
+    }
+}
+
+/// Other targets (32-bit ARM, ...): everything goes through the scalar
+/// loops, which the compiler auto-vectorises where it can.
+#[cfg(not(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    target_arch = "x86_64"
+)))]
+mod simd {
+    #[inline]
+    pub(super) fn interleave_8(_: &mut [u8], _: &[u8], _: &[u8]) -> usize {
+        0
+    }
+
+    #[inline]
+    pub(super) fn shift_16(_: &mut [u8], _: &[u8], _: u32) -> usize {
+        0
+    }
+
+    #[inline]
+    pub(super) fn interleave_16(_: &mut [u8], _: &[u8], _: &[u8], _: u32) -> usize {
+        0
     }
 }
 
@@ -557,8 +783,7 @@ pub fn i420_to_nv12(
         planes: [y.0, u.0, v.0],
         strides: [y.1, u.1, v.1],
     };
-    let packed = pack(&p);
-    (packed.y_plane, packed.uv_plane)
+    pack(&p).take_planes()
 }
 
 /// Planar I420 with `bit_depth`-bit samples in 16-bit LE words to P010
@@ -579,8 +804,7 @@ pub fn i420_hbd_to_p010(
         planes: [y.0, u.0, v.0],
         strides: [y.1, u.1, v.1],
     };
-    let packed = pack(&p);
-    (packed.y_plane, packed.uv_plane)
+    pack(&p).take_planes()
 }
 
 /// Pack a planar picture: 8-bit to NV12, deeper to P010. 4:2:2 and 4:4:4
@@ -596,28 +820,24 @@ pub(crate) fn pack(p: &Planar<'_>) -> Packed {
     let y_stride = w * bps;
     let uv_stride = cw * 2 * bps;
 
-    // 8-bit luma rows are plain copies appended to the output, so the
-    // plane is never zero-filled first (one memcpy when the source has no
-    // stride padding). Deep samples are shifted straight into a zeroed
-    // buffer: measured faster than staging rows (calloc'd pages cost
-    // nothing until written).
+    // Both planes come from the frame pool (`VideoFrame` hands them back
+    // on drop), so a steady stream reuses the same few already-faulted
+    // buffers: no zero-fill, no page faults. 8-bit luma rows are plain
+    // copies appended to an empty buffer (one memcpy without stride
+    // padding); deep samples are shifted straight into a writable one.
     let y_plane = if high {
-        let mut y_plane = vec![0u8; y_stride * h];
-        for (r, out) in y_plane.chunks_exact_mut(y_stride).enumerate() {
-            shift_row_16(out, &p.planes[0][r * p.strides[0]..][..y_stride], shift);
+        let mut y_plane = crate::pool::take_plane_writable(y_stride * h);
+        if y_stride > 0 {
+            for (r, out) in y_plane.chunks_exact_mut(y_stride).enumerate() {
+                shift_row_16(out, &p.planes[0][r * p.strides[0]..][..y_stride], shift);
+            }
         }
         y_plane
-    } else if p.strides[0] == y_stride {
-        p.planes[0][..y_stride * h].to_vec()
     } else {
-        let mut y_plane = Vec::with_capacity(y_stride * h);
-        for r in 0..h {
-            y_plane.extend_from_slice(&p.planes[0][r * p.strides[0]..][..y_stride]);
-        }
-        y_plane
+        copy_rows(p.planes[0], p.strides[0], h, y_stride)
     };
 
-    let mut uv_plane = vec![0u8; uv_stride * ch];
+    let mut uv_plane = crate::pool::take_plane_writable(uv_stride * ch);
     if p.chroma == Chroma::Mono {
         if high {
             let mid = (1u16 << (p.bit_depth.min(16) - 1)) << shift;
@@ -633,7 +853,7 @@ pub(crate) fn pack(p: &Planar<'_>) -> Packed {
         let src_cw = (w + (1 << sx) - 1) >> sx;
         let mut u_tmp = Vec::new();
         let mut v_tmp = Vec::new();
-        for (r, out) in uv_plane.chunks_exact_mut(uv_stride).enumerate() {
+        for (r, out) in uv_plane.chunks_exact_mut(uv_stride.max(1)).enumerate() {
             let sr = r * row_step;
             let u_row = &p.planes[1][sr * p.strides[1]..][..src_cw * bps];
             let v_row = &p.planes[2][sr * p.strides[2]..][..src_cw * bps];
@@ -673,10 +893,11 @@ pub(crate) fn pack(p: &Planar<'_>) -> Packed {
 /// Copy `rows` rows of `row_bytes` out of a strided plane, without
 /// zero-filling the output first.
 fn copy_rows(src: &[u8], stride: usize, rows: usize, row_bytes: usize) -> Vec<u8> {
+    let mut out = crate::pool::take_plane_empty(rows * row_bytes);
     if stride == row_bytes {
-        return src[..rows * row_bytes].to_vec();
+        out.extend_from_slice(&src[..rows * row_bytes]);
+        return out;
     }
-    let mut out = Vec::with_capacity(rows * row_bytes);
     for r in 0..rows {
         out.extend_from_slice(&src[r * stride..][..row_bytes]);
     }
@@ -724,12 +945,13 @@ unsafe fn pack_semi_planar_raw(
 
 /// Assemble a [`VideoFrame`] from a packed picture.
 fn make_frame(
-    packed: Packed,
+    mut packed: Packed,
     width: u32,
     height: u32,
     pts_secs: f64,
     color: PictureColor,
 ) -> VideoFrame {
+    let (y_plane, uv_plane) = packed.take_planes();
     VideoFrame {
         width,
         height,
@@ -741,9 +963,9 @@ fn make_frame(
         hdr_metadata: color.hdr_metadata,
         sar: color.sar,
         rotation_deg: color.rotation_deg,
-        y_plane: packed.y_plane,
+        y_plane,
         y_stride: packed.y_stride,
-        uv_plane: packed.uv_plane,
+        uv_plane,
         uv_stride: packed.uv_stride,
     }
 }
@@ -800,6 +1022,124 @@ mod tests {
             uv,
             vec![100, 200, 101, 201, 102, 202, 104, 204, 105, 205, 106, 206]
         );
+    }
+
+    /// The vector row packers match the plain scalar definitions bit for
+    /// bit, at every length (whole blocks plus tails), unaligned offsets,
+    /// every P010 shift and with uneven input lengths.
+    #[test]
+    fn vector_rows_match_scalar_reference() {
+        fn ref_8(out: &mut [u8], u: &[u8], v: &[u8]) {
+            for ((o, &u), &v) in out.chunks_exact_mut(2).zip(u).zip(v) {
+                o[0] = u;
+                o[1] = v;
+            }
+        }
+        fn ref_shift(out: &mut [u8], src: &[u8], shift: u32) {
+            for (o, s) in out.chunks_exact_mut(2).zip(src.chunks_exact(2)) {
+                let v = u16::from_le_bytes([s[0], s[1]]) << shift;
+                o.copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        fn ref_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) {
+            for ((o, u), v) in out
+                .chunks_exact_mut(4)
+                .zip(u.chunks_exact(2))
+                .zip(v.chunks_exact(2))
+            {
+                let u = u16::from_le_bytes([u[0], u[1]]) << shift;
+                let v = u16::from_le_bytes([v[0], v[1]]) << shift;
+                o[..2].copy_from_slice(&u.to_le_bytes());
+                o[2..].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        let mut seed = 0x1234_5678u32;
+        let src: Vec<u8> = (0..8192)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        for n in (0..80).chain([127, 128, 129, 255, 256, 257, 960, 1921]) {
+            for off in [0usize, 1, 3] {
+                let u = &src[off..off + n];
+                let v = &src[off + 500..off + 500 + n];
+                let (mut a, mut b) = (vec![0xaa; 2 * n + off], vec![0xaa; 2 * n + off]);
+                interleave_row_8(&mut a[off..], u, v);
+                ref_8(&mut b[off..], u, v);
+                assert_eq!(a, b, "interleave_row_8 n={n} off={off}");
+                // A short V row bounds the output like the zip did.
+                let (mut a, mut b) = (vec![0xaa; 2 * n], vec![0xaa; 2 * n]);
+                interleave_row_8(&mut a, u, &v[..n / 2]);
+                ref_8(&mut b, u, &v[..n / 2]);
+                assert_eq!(a, b, "interleave_row_8 short n={n}");
+                for shift in [0u32, 4, 6, 7, 15] {
+                    let s16 = &src[off..off + 2 * n];
+                    let (mut a, mut b) = (vec![0x55; 2 * n + 1], vec![0x55; 2 * n + 1]);
+                    shift_row_16(&mut a[1..], s16, shift);
+                    ref_shift(&mut b[1..], s16, shift);
+                    assert_eq!(a, b, "shift_row_16 n={n} off={off} shift={shift}");
+                    let u16s = &src[off..off + 2 * n];
+                    let v16s = &src[off + 1000..off + 1000 + 2 * n];
+                    let (mut a, mut b) = (vec![0x55; 4 * n + 3], vec![0x55; 4 * n + 3]);
+                    interleave_row_16(&mut a[3..], u16s, v16s, shift);
+                    ref_16(&mut b[3..], u16s, v16s, shift);
+                    assert_eq!(a, b, "interleave_row_16 n={n} off={off} shift={shift}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn thread_count_follows_resolution() {
+        assert_eq!(threads_for_cores(1, 1920, 1080), 2);
+        assert_eq!(threads_for_cores(8, 1920, 1080), 4);
+        assert_eq!(threads_for_cores(8, 1920, 1088), 4);
+        assert_eq!(threads_for_cores(8, 0, 0), 4);
+        assert_eq!(threads_for_cores(3, 3840, 2160), 3);
+        assert_eq!(threads_for_cores(16, 3840, 2160), 6);
+        assert_eq!(threads_for_cores(16, 2560, 1440), 6);
+    }
+
+    /// Pooled planes carry stale bytes from earlier pictures; packing
+    /// must overwrite every one of them.
+    #[test]
+    fn pooled_buffers_are_fully_overwritten() {
+        let (w, h) = (640usize, 360usize);
+        let le = |n: usize, f: &dyn Fn(usize) -> u16| {
+            (0..n).flat_map(|i| f(i).to_le_bytes()).collect::<Vec<u8>>()
+        };
+        for depth in [8u32, 10] {
+            let bps = if depth > 8 { 2 } else { 1 };
+            let y = if depth > 8 {
+                le(w * h, &|i| (i % 1024) as u16)
+            } else {
+                (0..w * h).map(|i| (i % 251) as u8).collect()
+            };
+            let c = if depth > 8 {
+                le(w * h / 4, &|i| (i % 1000) as u16)
+            } else {
+                (0..w * h / 4).map(|i| (i % 241) as u8).collect()
+            };
+            let p = Planar {
+                width: w,
+                height: h,
+                bit_depth: depth,
+                chroma: Chroma::I420,
+                planes: [&y, &c, &c],
+                strides: [w * bps, w / 2 * bps, w / 2 * bps],
+            };
+            let first = pack(&p);
+            let expect = first.clone();
+            // Dirty the buffers, hand them back and pack again.
+            let mut dirty = first;
+            dirty.y_plane.fill(0xee);
+            dirty.uv_plane.fill(0xee);
+            drop(dirty);
+            for _ in 0..3 {
+                assert_eq!(pack(&p), expect, "{depth}-bit");
+            }
+        }
     }
 
     #[test]
@@ -896,15 +1236,24 @@ mod tests {
                 ],
                 strides: [w * bps, w / 2 * bps, w / 2 * bps],
             };
+            // Min and median of single frames: robust on a busy machine.
+            // Each packed frame is dropped (planes back to the pool) like a
+            // presented `VideoFrame`.
             let n = 60;
-            let t = std::time::Instant::now();
+            let mut times = Vec::with_capacity(n);
             let mut sum = 0usize;
             for _ in 0..n {
+                let t = std::time::Instant::now();
                 let out = pack(&p);
+                times.push(t.elapsed().as_secs_f64());
                 sum += out.y_plane[w] as usize + out.uv_plane.len();
             }
-            let per = t.elapsed().as_secs_f64() / n as f64;
-            eprintln!("pack 4K {label}: {:.2} ms/frame ({sum})", per * 1e3);
+            times.sort_by(f64::total_cmp);
+            eprintln!(
+                "pack 4K {label}: {:.3} ms/frame min, {:.3} ms median ({sum})",
+                times[0] * 1e3,
+                times[n / 2] * 1e3
+            );
         }
     }
 

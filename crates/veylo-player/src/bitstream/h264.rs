@@ -1267,14 +1267,29 @@ pub struct ParsedNal<'a> {
 
 impl<'a> ParsedNal<'a> {
     pub fn new(raw: &'a [u8]) -> Result<Self> {
+        Self::new_prefix(raw, usize::MAX)
+    }
+
+    /// Like [`Self::new`], but unescapes at most the first `max_bytes`
+    /// bytes of the NAL unit into `rbsp` (`raw` stays the whole unit).
+    /// Enough for a slice header, which then never touches the
+    /// macroblock data; a parse that runs out of bits must retry with
+    /// [`Self::new`] (see [`Self::is_prefix`]).
+    pub fn new_prefix(raw: &'a [u8], max_bytes: usize) -> Result<Self> {
         let header = NalHeader::parse(raw)?;
-        let (rbsp, removed_epb) = super::rbsp_from_ebsp_with_positions(&raw[1..]);
+        let end = raw.len().min(max_bytes.max(1));
+        let (rbsp, removed_epb) = super::rbsp_from_ebsp_with_positions(&raw[1..end]);
         Ok(Self {
             header,
             raw,
             rbsp,
             removed_epb,
         })
+    }
+
+    /// Whether `rbsp` covers only a prefix of the NAL unit's payload.
+    pub fn is_prefix(&self) -> bool {
+        self.rbsp.len() + self.removed_epb.len() + 1 < self.raw.len()
     }
 
     /// Map a bit offset within the RBSP payload to a bit offset within the
@@ -1671,5 +1686,17 @@ mod tests {
         assert_eq!(nal.raw_bit_offset(9), 8 + 9);
         assert_eq!(nal.raw_bit_offset(17), 8 + 25); // rbsp byte 2 sits after the 0x03
         assert_eq!(nal.raw_bit_offset(24), 8 + 32);
+
+        // A prefix parse agrees with the full one over its bytes.
+        let mut raw = vec![0x65];
+        raw.extend((0..9000u32).map(|i| if i % 7 < 3 { 0 } else { (i % 5) as u8 }));
+        let full = ParsedNal::new(&raw).unwrap();
+        let short = ParsedNal::new_prefix(&raw, 4096).unwrap();
+        assert!(short.is_prefix() && !full.is_prefix());
+        assert!(full.rbsp.starts_with(&short.rbsp));
+        for bits in [0usize, 9, 17, 8 * 3000] {
+            assert_eq!(short.raw_bit_offset(bits), full.raw_bit_offset(bits));
+        }
+        assert!(!ParsedNal::new_prefix(&raw, raw.len()).unwrap().is_prefix());
     }
 }

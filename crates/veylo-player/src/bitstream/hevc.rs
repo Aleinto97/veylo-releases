@@ -124,7 +124,7 @@ pub fn sei_hdr_metadata(raw: &[u8]) -> Option<HdrMetadata> {
     if !matches!(header.nal_unit_type, NAL_PREFIX_SEI | NAL_SUFFIX_SEI) {
         return None;
     }
-    let hdr = super::parse_sei_hdr_metadata(&super::rbsp_from_ebsp(&raw[2..]));
+    let hdr = super::sei_hdr_metadata_from_ebsp(&raw[2..]);
     (hdr != HdrMetadata::default()).then_some(hdr)
 }
 
@@ -142,14 +142,29 @@ pub struct ParsedNal<'a> {
 
 impl<'a> ParsedNal<'a> {
     pub fn new(raw: &'a [u8]) -> Result<Self> {
+        Self::new_prefix(raw, usize::MAX)
+    }
+
+    /// Like [`Self::new`], but unescapes at most the first `max_bytes`
+    /// bytes of the NAL unit into `rbsp` (`raw` stays the whole unit).
+    /// Enough for a slice segment header, which then never touches the
+    /// slice data; a parse that runs out of bits must retry with
+    /// [`Self::new`] (see [`Self::is_prefix`]).
+    pub fn new_prefix(raw: &'a [u8], max_bytes: usize) -> Result<Self> {
         let header = HevcNalHeader::parse(raw)?;
-        let (rbsp, removed_epb) = super::rbsp_from_ebsp_with_positions(&raw[2..]);
+        let end = raw.len().min(max_bytes.max(2));
+        let (rbsp, removed_epb) = super::rbsp_from_ebsp_with_positions(&raw[2..end]);
         Ok(Self {
             header,
             raw,
             rbsp,
             removed_epb,
         })
+    }
+
+    /// Whether `rbsp` covers only a prefix of the NAL unit's payload.
+    pub fn is_prefix(&self) -> bool {
+        self.rbsp.len() + self.removed_epb.len() + 2 < self.raw.len()
     }
 
     /// Emulation-prevention bytes removed from the first `rbsp_bytes`
@@ -2953,6 +2968,24 @@ pub(crate) mod tests {
         assert_eq!(sh.st_rps.delta_poc_s0, [-2]);
         assert_eq!(sh.st_rps.delta_poc_s1, [1]);
         assert_eq!(sh.st_rps.used_by_curr_pic_s1, [false]);
+    }
+
+    #[test]
+    fn prefix_parse_is_a_prefix_of_the_full_parse() {
+        let mut raw = vec![0x02, 0x01];
+        raw.extend((0..9000u32).map(|i| if i % 7 < 3 { 0 } else { (i % 5) as u8 }));
+        let full = ParsedNal::new(&raw).unwrap();
+        assert!(!full.is_prefix());
+        let short = ParsedNal::new_prefix(&raw, 4096).unwrap();
+        assert!(short.is_prefix());
+        assert!(full.rbsp.starts_with(&short.rbsp));
+        assert!(full.removed_epb.starts_with(&short.removed_epb));
+        for b in [0usize, 1, 100, short.rbsp.len()] {
+            assert_eq!(short.epb_count_before(b), full.epb_count_before(b));
+        }
+        let all = ParsedNal::new_prefix(&raw, raw.len()).unwrap();
+        assert!(!all.is_prefix());
+        assert_eq!(all.rbsp, full.rbsp);
     }
 
     #[test]

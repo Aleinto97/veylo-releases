@@ -30,9 +30,9 @@ const AAUDIO_DIRECTION_OUTPUT: i32 = 0;
 const AAUDIO_FORMAT_PCM_I16: i32 = 1;
 const AAUDIO_FORMAT_PCM_FLOAT: i32 = 2;
 const AAUDIO_SHARING_MODE_SHARED: i32 = 1;
-/// Deep buffers through the normal mixer path: robust media playback,
-/// with the latency reported for lip-sync.
-const AAUDIO_PERFORMANCE_MODE_NONE: i32 = 10;
+/// Power-saving path: the largest buffers and the fewest wakeups, the right
+/// trade for media playback (latency is reported for lip-sync anyway).
+const AAUDIO_PERFORMANCE_MODE_POWER_SAVING: i32 = 11;
 const AAUDIO_USAGE_MEDIA: i32 = 1;
 const AAUDIO_CONTENT_TYPE_MOVIE: i32 = 3;
 const AAUDIO_STREAM_STATE_PAUSING: i32 = 5;
@@ -40,8 +40,13 @@ const AAUDIO_STREAM_STATE_DISCONNECTED: i32 = 13;
 
 /// First Android release whose AAudio is used.
 const MIN_SDK: i32 = 27;
-/// Rendered frames per write when the burst size is unknown.
-const DEFAULT_CHUNK_FRAMES: usize = 512;
+/// Rendered frames per write when the burst size is unknown (~21 ms at
+/// 48 kHz): half the wakeups of 512 and more slack on low-end devices.
+const DEFAULT_CHUNK_FRAMES: usize = 1024;
+/// Stream buffer asked for, in milliseconds (the device may grant less).
+const BUFFER_MS: u32 = 48;
+/// Nice value of the writer thread (the audio priority class).
+const WRITER_NICE: i32 = -16;
 /// Longest one blocking write may wait before control is re-checked.
 const WRITE_TIMEOUT_NS: i64 = 100_000_000;
 /// Longest wait for a requested pause to take effect.
@@ -74,6 +79,7 @@ type OpenStreamFn = unsafe extern "C" fn(*mut AAudioStreamBuilder, *mut *mut Raw
 type BuilderDeleteFn = unsafe extern "C" fn(*mut AAudioStreamBuilder) -> i32;
 type StreamResultFn = unsafe extern "C" fn(*mut RawStream) -> i32;
 type StreamI64Fn = unsafe extern "C" fn(*mut RawStream) -> i64;
+type SetBufferSizeFn = unsafe extern "C" fn(*mut RawStream, i32) -> i32;
 type WriteFn = unsafe extern "C" fn(*mut RawStream, *const c_void, i32, i64) -> i32;
 type TimestampFn = unsafe extern "C" fn(*mut RawStream, libc::clockid_t, *mut i64, *mut i64) -> i32;
 type WaitStateFn = unsafe extern "C" fn(*mut RawStream, i32, *mut i32, i64) -> i32;
@@ -106,6 +112,7 @@ struct Api {
     get_format: StreamResultFn,
     get_frames_per_burst: StreamResultFn,
     get_buffer_size: StreamResultFn,
+    set_buffer_size: Option<SetBufferSizeFn>,
     get_frames_written: StreamI64Fn,
     get_frames_read: StreamI64Fn,
     get_timestamp: TimestampFn,
@@ -156,6 +163,7 @@ impl Api {
                 get_format: sym!("AAudioStream_getFormat"),
                 get_frames_per_burst: sym!("AAudioStream_getFramesPerBurst"),
                 get_buffer_size: sym!("AAudioStream_getBufferSizeInFrames"),
+                set_buffer_size: opt!("AAudioStream_setBufferSizeInFrames"),
                 get_frames_written: sym!("AAudioStream_getFramesWritten"),
                 get_frames_read: sym!("AAudioStream_getFramesRead"),
                 get_timestamp: sym!("AAudioStream_getTimestamp"),
@@ -234,7 +242,7 @@ fn timestamp_latency(written: i64, frame: i64, time_ns: i64, now_ns: i64, rate: 
     ((written as f64 - presented) / rate).clamp(0.0, MAX_LATENCY_SECS)
 }
 
-/// Frames per write: a whole number of bursts near 512 frames.
+/// Frames per write: a whole number of bursts near 1024 frames.
 fn chunk_frames(burst: i32) -> usize {
     match usize::try_from(burst) {
         Ok(b @ 16..=4096) => b * (DEFAULT_CHUNK_FRAMES / b).max(1),
@@ -291,7 +299,7 @@ impl Stream {
             (api.set_channel_count)(builder, i32::from(params.channels));
             (api.set_format)(builder, AAUDIO_FORMAT_PCM_FLOAT);
             (api.set_sharing_mode)(builder, AAUDIO_SHARING_MODE_SHARED);
-            (api.set_performance_mode)(builder, AAUDIO_PERFORMANCE_MODE_NONE);
+            (api.set_performance_mode)(builder, AAUDIO_PERFORMANCE_MODE_POWER_SAVING);
             if let (true, Some(id)) = (use_device, params.device) {
                 (api.set_device_id)(builder, id);
             }
@@ -340,6 +348,7 @@ impl Stream {
                 stream.rate, stream.channels, params.rate, params.channels
             )));
         }
+        stream.request_buffer_size();
         // SAFETY: live stream.
         let r = unsafe { (api.request_start)(stream.ptr) };
         if r != AAUDIO_OK {
@@ -437,6 +446,23 @@ impl Stream {
             Err(r)
         } else {
             Ok(r as usize)
+        }
+    }
+
+    /// Ask for about [`BUFFER_MS`] of buffer (at least two write chunks), so
+    /// a scheduling hiccup on a slow device does not underrun. The device
+    /// clamps it to its capacity; failure leaves the default size.
+    fn request_buffer_size(&self) {
+        let Some(set) = self.api.set_buffer_size else {
+            return;
+        };
+        let want = (u64::from(self.rate) * u64::from(BUFFER_MS) / 1000) as usize;
+        let want = want.max(2 * self.chunk_frames());
+        let want = i32::try_from(want).unwrap_or(i32::MAX);
+        // SAFETY: live stream; the result is the size now in effect.
+        let got = unsafe { set(self.ptr, want) };
+        if got < 0 {
+            log::debug!("aaudio: setBufferSizeInFrames({want}) failed ({got})");
         }
     }
 
@@ -558,6 +584,16 @@ impl Drop for AAudioStream {
     }
 }
 
+/// Move the calling (writer) thread to the audio priority class so a busy
+/// decoder cannot starve it into underruns. Failure (no permission) is fine.
+fn raise_writer_priority() {
+    // SAFETY: plain syscall; `who` 0 is the calling thread on Linux/Android.
+    let r = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, WRITER_NICE) };
+    if r != 0 {
+        log::debug!("aaudio: cannot raise the writer thread priority");
+    }
+}
+
 fn output_loop<F>(
     stream: Stream,
     api: &'static Api,
@@ -567,6 +603,7 @@ fn output_loop<F>(
 ) where
     F: FnMut(&mut [f32], f64),
 {
+    raise_writer_priority();
     let channels = usize::from(params.channels);
     let mut stream = Some(stream);
     let mut buf = vec![0.0f32; DEFAULT_CHUNK_FRAMES * channels];
@@ -707,8 +744,8 @@ mod tests {
 
     #[test]
     fn chunks_are_whole_bursts() {
-        assert_eq!(chunk_frames(192), 384);
-        assert_eq!(chunk_frames(240), 480);
+        assert_eq!(chunk_frames(192), 960);
+        assert_eq!(chunk_frames(240), 960);
         assert_eq!(chunk_frames(960), 960);
         assert_eq!(chunk_frames(0), DEFAULT_CHUNK_FRAMES);
         assert_eq!(chunk_frames(-5), DEFAULT_CHUNK_FRAMES);

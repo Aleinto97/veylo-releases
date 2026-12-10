@@ -12,8 +12,8 @@ use std::sync::OnceLock;
 use libloading::Library;
 
 use super::{
-    below_seek_floor, decode_error, decoder_threads, library_error, load_library, make_frame, pack,
-    planar_from_raw, pts_to_us, resolve_color, signal_from_h273, symbol, us_to_pts, Chroma,
+    below_seek_floor, decode_error, decoder_threads_for_track, library_error, load_library, make_frame,
+    pack, planar_from_raw, pts_to_us, resolve_color, signal_from_h273, symbol, us_to_pts, Chroma,
 };
 use crate::bitstream::{self, ColorSignal};
 use crate::{HdrMetadata, Packet, PlayerError, Result, VideoDecoder, VideoFrame, VideoTrackInfo};
@@ -220,7 +220,12 @@ impl Dav1dDecoder {
         // SAFETY: the settings struct is fully initialised by dav1d.
         let mut settings: Dav1dSettings = unsafe { std::mem::zeroed() };
         unsafe { (api.default_settings)(&mut settings) };
-        settings.n_threads = decoder_threads() as c_int;
+        settings.n_threads =
+            decoder_threads_for_track(track.width, track.height, track.fps) as c_int;
+        // Scalable streams: decode and output only operating point 0's
+        // highest layer, never every spatial layer as its own picture.
+        settings.operating_point = 0;
+        settings.all_layers = 0;
         let mut ctx = std::ptr::null_mut();
         // SAFETY: valid out-pointer and settings.
         let r = unsafe { (api.open)(&mut ctx, &settings) };

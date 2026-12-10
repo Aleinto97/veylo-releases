@@ -339,24 +339,126 @@ pub fn rbsp_from_ebsp(ebsp: &[u8]) -> Vec<u8> {
 
 /// Like [`rbsp_from_ebsp`], also returning the EBSP byte index of every
 /// removed `0x03`, so RBSP offsets can be mapped back to the raw stream.
+///
+/// A `0x03` is removed when the two bytes before it in the EBSP are
+/// zero: zeros are never removed themselves, so that is exactly "two
+/// zero RBSP bytes since the last removal". The scan jumps between
+/// `0x03` candidates eight bytes at a time and copies the clean spans in
+/// between in bulk.
 pub fn rbsp_from_ebsp_with_positions(ebsp: &[u8]) -> (Vec<u8>, Vec<usize>) {
     let mut out = Vec::with_capacity(ebsp.len());
     let mut removed = Vec::new();
-    let mut zeros = 0usize;
-    for (i, &b) in ebsp.iter().enumerate() {
-        if zeros >= 2 && b == 0x03 {
-            removed.push(i);
-            zeros = 0;
-            continue;
+    let mut copied = 0usize;
+    let mut i = 2usize;
+    while let Some(j) = find_byte_from(ebsp, 0x03, i) {
+        if ebsp[j - 1] == 0 && ebsp[j - 2] == 0 {
+            out.extend_from_slice(&ebsp[copied..j]);
+            removed.push(j);
+            copied = j + 1;
         }
-        if b == 0 {
-            zeros += 1;
-        } else {
-            zeros = 0;
-        }
-        out.push(b);
+        i = j + 1;
     }
+    out.extend_from_slice(&ebsp[copied..]);
     (out, removed)
+}
+
+/// Index of the first `needle` in `data[from..]`, testing eight bytes at
+/// a time (SWAR) so long runs without it cost one load per word.
+#[inline]
+fn find_byte_from(data: &[u8], needle: u8, from: usize) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let pattern = LO * u64::from(needle);
+    let mut i = from;
+    while i + 8 <= data.len() {
+        let word = u64::from_le_bytes(data[i..i + 8].try_into().unwrap()) ^ pattern;
+        // Exact "has a zero byte" test: the lowest flagged byte is the
+        // first match (borrows only propagate upwards).
+        let found = word.wrapping_sub(LO) & !word & HI;
+        if found != 0 {
+            return Some(i + (found.trailing_zeros() / 8) as usize);
+        }
+        i += 8;
+    }
+    data.get(i..)?
+        .iter()
+        .position(|&b| b == needle)
+        .map(|k| i + k)
+}
+
+/// Streaming emulation-prevention removal over an EBSP, for walking
+/// structures without building the whole RBSP.
+struct EbspCursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+    zeros: usize,
+}
+
+impl EbspCursor<'_> {
+    fn next_byte(&mut self) -> Option<u8> {
+        let mut b = *self.data.get(self.pos)?;
+        if self.zeros >= 2 && b == 0x03 {
+            self.pos += 1;
+            self.zeros = 0;
+            b = *self.data.get(self.pos)?;
+        }
+        self.pos += 1;
+        self.zeros = if b == 0 { self.zeros + 1 } else { 0 };
+        Some(b)
+    }
+
+    fn read_ff_coded(&mut self) -> Option<u32> {
+        let mut value = 0u32;
+        loop {
+            let b = self.next_byte()?;
+            value = value.checked_add(u32::from(b))?;
+            if b != 0xff {
+                return Some(value);
+            }
+        }
+    }
+}
+
+/// Whether an SEI payload (EBSP, without the NAL header) may carry a
+/// `mastering_display_colour_volume` or `content_light_level_info`
+/// message: walks the message headers in place, without unescaping or
+/// allocating. It visits every message [`parse_sei_hdr_metadata`] would
+/// (and possibly more), so `false` is exact.
+pub fn sei_may_carry_hdr(ebsp: &[u8]) -> bool {
+    let mut c = EbspCursor {
+        data: ebsp,
+        pos: 0,
+        zeros: 0,
+    };
+    loop {
+        let Some(payload_type) = c.read_ff_coded() else {
+            return false;
+        };
+        if matches!(
+            payload_type,
+            SEI_MASTERING_DISPLAY_COLOUR_VOLUME | SEI_CONTENT_LIGHT_LEVEL_INFO
+        ) {
+            return true;
+        }
+        let Some(size) = c.read_ff_coded() else {
+            return false;
+        };
+        for _ in 0..size {
+            if c.next_byte().is_none() {
+                return false;
+            }
+        }
+    }
+}
+
+/// Static HDR metadata of an SEI payload in EBSP form (the NAL unit
+/// without its header): [`parse_sei_hdr_metadata`] of its RBSP, skipping
+/// the unescape entirely for SEI units without an HDR message.
+pub fn sei_hdr_metadata_from_ebsp(ebsp: &[u8]) -> HdrMetadata {
+    if !sei_may_carry_hdr(ebsp) {
+        return HdrMetadata::default();
+    }
+    parse_sei_hdr_metadata(&rbsp_from_ebsp(ebsp))
 }
 
 /// Header fields of one NAL unit (`forbidden_zero_bit`, `nal_ref_idc`,
@@ -592,6 +694,119 @@ pub(crate) mod tests {
         rbsp.extend(sei_message(SEI_CONTENT_LIGHT_LEVEL_INFO, &cll_payload));
         rbsp.push(0x80);
         rbsp
+    }
+
+    /// The plain byte-at-a-time unescape the fast one must equal.
+    fn reference_unescape(ebsp: &[u8]) -> (Vec<u8>, Vec<usize>) {
+        let mut out = Vec::new();
+        let mut removed = Vec::new();
+        let mut zeros = 0usize;
+        for (i, &b) in ebsp.iter().enumerate() {
+            if zeros >= 2 && b == 0x03 {
+                removed.push(i);
+                zeros = 0;
+                continue;
+            }
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+            out.push(b);
+        }
+        (out, removed)
+    }
+
+    /// RBSP to EBSP: an `0x03` after two zeros when the next byte is
+    /// 0..=3 (and at the end after two zeros).
+    fn escape(rbsp: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut zeros = 0;
+        for &b in rbsp {
+            if zeros >= 2 && b <= 3 {
+                out.push(3);
+                zeros = 0;
+            }
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+            out.push(b);
+        }
+        out
+    }
+
+    #[test]
+    fn fast_unescape_matches_reference() {
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        // Zero-heavy byte soup so 00 00 03, 00 00 00 03, 00 00 03 03 and
+        // runs at every word offset all occur.
+        for len in (0..64).chain([255, 256, 257, 1000, 4097]) {
+            for _ in 0..40 {
+                let data: Vec<u8> = (0..len)
+                    .map(|_| match next() % 8 {
+                        0..=3 => 0,
+                        4 | 5 => 3,
+                        _ => next() as u8,
+                    })
+                    .collect();
+                assert_eq!(
+                    rbsp_from_ebsp_with_positions(&data),
+                    reference_unescape(&data),
+                    "{data:02x?}"
+                );
+            }
+        }
+        for case in [
+            &[][..],
+            &[3],
+            &[0, 0, 3],
+            &[0, 0, 3, 3],
+            &[0, 0, 0, 3, 0, 0, 3, 1],
+            &[0, 0, 3, 0, 3],
+            &[1, 0, 0, 3, 0, 0, 3, 0, 0, 3],
+        ] {
+            assert_eq!(
+                rbsp_from_ebsp_with_positions(case),
+                reference_unescape(case)
+            );
+        }
+        assert_eq!(find_byte_from(&[0; 20], 3, 0), None);
+        assert_eq!(find_byte_from(&[3; 20], 3, 19), Some(19));
+        assert_eq!(find_byte_from(&[3; 4], 3, 9), None);
+    }
+
+    #[test]
+    fn sei_prescan_skips_only_sei_without_hdr() {
+        let hdr = hdr10_sei_rbsp(1000, 50, 1000, 400);
+        let ebsp = escape(&hdr);
+        assert!(sei_may_carry_hdr(&ebsp));
+        assert_eq!(
+            sei_hdr_metadata_from_ebsp(&ebsp),
+            parse_sei_hdr_metadata(&hdr)
+        );
+        assert!(sei_hdr_metadata_from_ebsp(&ebsp).max_cll.is_some());
+        // Picture timing + user data with escaped zero runs: no HDR.
+        let mut rbsp = sei_message(1, &[0, 0, 0, 1, 0, 0, 2]);
+        rbsp.extend(sei_message(5, &[0; 600]));
+        rbsp.push(0x80);
+        let ebsp = escape(&rbsp);
+        assert!(ebsp.len() > rbsp.len());
+        assert!(!sei_may_carry_hdr(&ebsp));
+        assert_eq!(sei_hdr_metadata_from_ebsp(&ebsp), HdrMetadata::default());
+        // An HDR message after an escaped one is still found.
+        let mut rbsp = sei_message(5, &[0, 0, 1, 0, 0, 0]);
+        rbsp.extend(sei_message(SEI_CONTENT_LIGHT_LEVEL_INFO, &[0, 0, 0, 0x10]));
+        rbsp.push(0x80);
+        let ebsp = escape(&rbsp);
+        assert!(sei_may_carry_hdr(&ebsp));
+        assert_eq!(
+            sei_hdr_metadata_from_ebsp(&ebsp),
+            parse_sei_hdr_metadata(&rbsp_from_ebsp(&ebsp))
+        );
+        assert_eq!(sei_hdr_metadata_from_ebsp(&ebsp).max_fall, Some(0x10));
+        // Truncated and empty payloads.
+        assert!(!sei_may_carry_hdr(&[]));
+        assert!(!sei_may_carry_hdr(&[0xff, 0xff]));
     }
 
     #[test]

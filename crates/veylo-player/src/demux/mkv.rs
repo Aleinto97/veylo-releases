@@ -243,11 +243,35 @@ fn elements(b: &[u8]) -> Vec<(u32, &[u8])> {
     out
 }
 
+/// The frames of a block payload.
+#[derive(Debug, PartialEq)]
+enum Lacing<'a> {
+    /// No lacing (nearly every block): the payload is the one frame.
+    Single(&'a [u8]),
+    Laced(Vec<&'a [u8]>),
+}
+
+impl<'a> Lacing<'a> {
+    #[cfg(test)]
+    fn frames(&self) -> Vec<&'a [u8]> {
+        match self {
+            Lacing::Single(f) => vec![f],
+            Lacing::Laced(v) => v.clone(),
+        }
+    }
+}
+
+/// Lacing mode bits of a block's flags (0: none).
+fn lacing_mode(flags: u8) -> u8 {
+    (flags >> 1) & 0x03
+}
+
 /// Splits a block payload (after track/timestamp/flags) into laced frames.
-fn split_lacing(flags: u8, data: &[u8]) -> Option<Vec<&[u8]>> {
-    let lacing = (flags >> 1) & 0x03;
+/// The unlaced case allocates nothing.
+fn split_lacing(flags: u8, data: &[u8]) -> Option<Lacing<'_>> {
+    let lacing = lacing_mode(flags);
     if lacing == 0 {
-        return Some(vec![data]);
+        return Some(Lacing::Single(data));
     }
     let count = usize::from(*data.first()?) + 1;
     let mut p = 1usize;
@@ -300,7 +324,7 @@ fn split_lacing(flags: u8, data: &[u8]) -> Option<Vec<&[u8]>> {
         frames.push(data.get(p..p + size)?);
         p += size;
     }
-    Some(frames)
+    Some(Lacing::Laced(frames))
 }
 
 // ---------------------------------------------------------------------------
@@ -343,10 +367,17 @@ impl Reader {
         if n > self.len.saturating_sub(self.pos) {
             return Err(PlayerError::Io(ErrorKind::UnexpectedEof.into()));
         }
-        let mut buf = vec![0u8; n as usize];
-        self.read_exact(&mut buf)?;
+        // Read into spare capacity: no zero-filling of bytes about to be
+        // overwritten. A short read is still an error.
+        let mut buf = Vec::with_capacity(n as usize);
+        let got = (&mut self.r).take(n).read_to_end(&mut buf)?;
+        self.pos += got as u64;
+        if got as u64 != n {
+            return Err(PlayerError::Io(ErrorKind::UnexpectedEof.into()));
+        }
         Ok(buf)
     }
+
 
     fn read_u8(&mut self) -> Result<u8> {
         let mut b = [0u8; 1];
@@ -520,9 +551,10 @@ fn inflate(data: &[u8], cap: usize) -> Option<Vec<u8>> {
     (out.len() <= cap).then_some(out)
 }
 
-/// Undoes the content encodings of one frame; `None` on corrupt data.
-fn decode_frame(encodings: &[Encoding], frame: &[u8]) -> Option<Vec<u8>> {
-    let mut data = frame.to_vec();
+/// Undoes the content encodings of one frame; `None` on corrupt data. A
+/// frame without encodings (nearly all) is passed through as it is.
+fn decode_frame(encodings: &[Encoding], frame: Vec<u8>) -> Option<Vec<u8>> {
+    let mut data = frame;
     for e in encodings {
         match e {
             Encoding::Strip(prefix) => {
@@ -1227,18 +1259,30 @@ impl MkvDemuxer {
     }
 
     fn selected(&self, track: u64) -> Option<&Selected> {
-        [
-            self.video.as_ref(),
-            self.audio.as_ref(),
-            self.subtitle.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|s| s.number == track)
+        Self::pick(&self.video, &self.audio, &self.subtitle, track)
+    }
+
+    /// [`MkvDemuxer::selected`] on the fields themselves, so the result can
+    /// be held while other fields (the packet queue) are written.
+    fn pick<'a>(
+        video: &'a Option<Selected>,
+        audio: &'a Option<Selected>,
+        subtitle: &'a Option<Selected>,
+        track: u64,
+    ) -> Option<&'a Selected> {
+        [video.as_ref(), audio.as_ref(), subtitle.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|s| s.number == track)
     }
 
     fn ticks_to_secs(&self, ticks: i64) -> f64 {
-        ticks as f64 * self.scale as f64 / 1e9
+        Self::ticks_to_secs_with(self.scale, ticks)
+    }
+
+    /// [`MkvDemuxer::ticks_to_secs`] without borrowing the demuxer.
+    fn ticks_to_secs_with(scale: u64, ticks: i64) -> f64 {
+        ticks as f64 * scale as f64 / 1e9
     }
 
     /// Reads a block payload, skipping data of unselected tracks.
@@ -1249,12 +1293,21 @@ impl MkvDemuxer {
         if size < header_len || size > MAX_BLOCK {
             return Err(err("malformed SimpleBlock"));
         }
-        if self.selected(track).is_none() {
+        let Some(kind) = self.selected(track).map(|s| s.kind) else {
+            self.pos = h.data + size;
+            return Ok(None);
+        };
+        let mut hdr = [0u8; 3];
+        self.rd.read_exact(&mut hdr)?;
+        // After a seek, video before the first usable keyframe is dropped
+        // by the gate whatever it holds: skip its payload unread.
+        if kind == TrackKind::Video
+            && hdr[2] & 0x80 == 0
+            && self.gate.is_some_and(|g| !g.video_open)
+        {
             self.pos = h.data + size;
             return Ok(None);
         }
-        let mut hdr = [0u8; 3];
-        self.rd.read_exact(&mut hdr)?;
         let payload = self.rd.read_vec(size - header_len)?;
         self.pos = h.data + size;
         Ok(Some(RawBlock {
@@ -1267,24 +1320,50 @@ impl MkvDemuxer {
 
     /// Turns a raw block into packets on the pending queue.
     fn emit(&mut self, block: RawBlock, keyframe: bool, duration_ticks: Option<u64>) -> Result<()> {
-        let Some(sel) = self.selected(block.track).cloned() else {
+        let start = self.ticks_to_secs(self.cluster_ts + i64::from(block.rel_ts));
+        let Some(sel) = Self::pick(&self.video, &self.audio, &self.subtitle, block.track) else {
             return Ok(());
         };
-        let frames = split_lacing(block.flags, &block.payload)
-            .ok_or_else(|| err("malformed block lacing"))?;
+        let drop_frame = |sel: &Selected| {
+            log::warn!(
+                "mkv: dropping a frame of track {} that does not decompress",
+                sel.number
+            );
+        };
+        if lacing_mode(block.flags) == 0 {
+            // One frame (nearly every block): its payload moves into the
+            // packet as it is, with no copy and no lacing vector.
+            let frame_secs = match duration_ticks {
+                Some(d) => Self::ticks_to_secs_with(self.scale, d as i64),
+                None => sel.frame_secs,
+            };
+            let Some(data) = decode_frame(&sel.encodings, block.payload) else {
+                drop_frame(sel);
+                return Ok(());
+            };
+            self.pending.push_back(Packet {
+                track_id: sel.number as u32,
+                kind: sel.kind,
+                pts_secs: start,
+                dts_secs: start,
+                duration_secs: frame_secs,
+                is_keyframe: keyframe,
+                data,
+            });
+            return Ok(());
+        }
+        let Some(Lacing::Laced(frames)) = split_lacing(block.flags, &block.payload) else {
+            return Err(err("malformed block lacing"));
+        };
         let n = frames.len() as f64;
-        let start = self.ticks_to_secs(self.cluster_ts + i64::from(block.rel_ts));
         let frame_secs = match duration_ticks {
-            Some(d) => self.ticks_to_secs(d as i64) / n,
+            Some(d) => Self::ticks_to_secs_with(self.scale, d as i64) / n,
             None => sel.frame_secs,
         };
         for (i, frame) in frames.into_iter().enumerate() {
             let pts = start + i as f64 * frame_secs;
-            let Some(data) = decode_frame(&sel.encodings, frame) else {
-                log::warn!(
-                    "mkv: dropping a frame of track {} that does not decompress",
-                    sel.number
-                );
+            let Some(data) = decode_frame(&sel.encodings, frame.to_vec()) else {
+                drop_frame(sel);
                 continue;
             };
             self.pending.push_back(Packet {
@@ -1603,12 +1682,15 @@ impl MkvDemuxer {
         if !self.cues.is_empty() {
             let any_for_track = self.cues.iter().any(|c| Some(c.track) == seek_track);
             let usable = |c: &&CueEntry| !any_for_track || Some(c.track) == seek_track;
-            let cue = self
+            // Cues are sorted by time: binary-search the last one at or
+            // before the target, then step back to the nearest usable one.
+            let upto = self
                 .cues
+                .partition_point(|c| i64::try_from(c.time).is_ok_and(|t| t <= target));
+            let cue = self.cues[..upto]
                 .iter()
                 .rev()
-                .filter(usable)
-                .find(|c| c.time as i64 <= target)
+                .find(usable)
                 .or_else(|| self.cues.iter().find(usable))
                 .copied();
             if let Some(c) = cue {
@@ -1803,27 +1885,27 @@ mod tests {
         // No lacing.
         assert_eq!(
             split_lacing(0x80, &[1, 2, 3]).unwrap(),
-            vec![&[1u8, 2, 3][..]]
+            Lacing::Single(&[1u8, 2, 3][..])
         );
         // Xiph: 3 frames of sizes 2, 256, rest(1).
         let mut x = vec![2u8, 2, 255, 1];
         x.extend([7, 7]);
         x.extend(std::iter::repeat_n(8, 256));
         x.push(9);
-        let f = split_lacing(0x02, &x).unwrap();
+        let f = split_lacing(0x02, &x).unwrap().frames();
         assert_eq!(
             f.iter().map(|f| f.len()).collect::<Vec<_>>(),
             vec![2, 256, 1]
         );
         assert_eq!(f[2], &[9]);
         // Fixed: 2 frames of 2 bytes.
-        let f = split_lacing(0x04, &[1, 1, 2, 3, 4]).unwrap();
+        let f = split_lacing(0x04, &[1, 1, 2, 3, 4]).unwrap().frames();
         assert_eq!(f, vec![&[1u8, 2][..], &[3, 4][..]]);
         // EBML: 3 frames: 3, 3 + (-1) = 2, rest.
         // First size 3 = 0x83; delta -1 as 1-byte signed VINT: raw = 63 - 1 = 62 -> 0x80|62.
         let mut e = vec![2u8, 0x83, 0x80 | 62];
         e.extend([1, 1, 1, 2, 2, 3, 3, 3, 3]);
-        let f = split_lacing(0x06, &e).unwrap();
+        let f = split_lacing(0x06, &e).unwrap().frames();
         assert_eq!(f.iter().map(|f| f.len()).collect::<Vec<_>>(), vec![3, 2, 4]);
         // Inconsistent sizes are rejected.
         assert!(split_lacing(0x02, &[1, 10, 0]).is_none());
@@ -2284,7 +2366,7 @@ mod tests {
         assert_eq!(
             decode_frame(
                 &[Encoding::Zlib, Encoding::Strip(vec![9, 9])],
-                &zlib(&[1, 2])
+                zlib(&[1, 2])
             ),
             Some(vec![9, 9, 1, 2])
         );

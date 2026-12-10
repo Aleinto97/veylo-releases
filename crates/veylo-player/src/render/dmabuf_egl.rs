@@ -53,8 +53,9 @@ use std::time::Instant;
 use libloading::Library;
 
 use super::{
-    color_range_mode, color_space_mode, dynamic_source_peak, effective_transfer, rotation_mode,
-    source_peak_nits, transfer_mode, uv_transform_view, FrameLuminance, PeakTracker, LUMA_GRID,
+    color_range_mode, color_space_mode, dynamic_source_peak, effective_transfer, picture_scissor,
+    rotation_mode, source_peak_nits, transfer_mode, uv_transform_view, FrameLuminance,
+    PeakTracker, UploadIdentity, LUMA_GRID,
 };
 pub use super::{DmaBufImportPath, DrawInfo, DrawPath};
 pub use super::{HdrToneMapMode, OutputGamut, VideoRenderSettings};
@@ -222,7 +223,11 @@ const GL_COLOR_CLEAR_VALUE: GLenum = 0x0C22;
 const GL_COLOR_WRITEMASK: GLenum = 0x0C23;
 const GL_TRUE: GLboolean = 1;
 const GL_STREAM_READ: GLenum = 0x88E1;
+const GL_STREAM_DRAW: GLenum = 0x88E0;
 const GL_MAP_READ_BIT: GLbitfield = 0x0001;
+const GL_MAP_WRITE_BIT: GLbitfield = 0x0002;
+const GL_MAP_INVALIDATE_BUFFER_BIT: GLbitfield = 0x0008;
+const GL_MAP_UNSYNCHRONIZED_BIT: GLbitfield = 0x0020;
 const GL_SYNC_GPU_COMMANDS_COMPLETE: GLenum = 0x9117;
 const GL_ALREADY_SIGNALED: GLenum = 0x911A;
 const GL_CONDITION_SATISFIED: GLenum = 0x911C;
@@ -1329,7 +1334,7 @@ pub(super) const FRAGMENT_BODY: &str = r#"
 in vec2 v_uv;
 out vec4 frag_color;
 
-uniform int u_format;        // 0 = NV12 (8-bit), 1 = RGBA8, 2 = P010 (16-bit unorm)
+uniform int u_format;        // 0 = NV12 (8-bit), 1 = RGBA8, 2 = P010 (16-bit unorm), 3 = P010 as bytes (RG8 / RGBA8)
 uniform int u_color_space;   // 0 = BT.709, 1 = BT.601, 2 = BT.2020, 3 = DV IPT-PQ-c2
 uniform int u_transfer;      // 0 = SDR, 1 = PQ, 2 = HLG
 uniform float u_ref_white;   // HDR target: nits shown as output white (1.0)
@@ -1363,6 +1368,7 @@ uniform highp sampler2D uv_tex;
 
 const int FORMAT_RGBA = 1;
 const int FORMAT_P010 = 2;
+const int FORMAT_P010_RG8 = 3;
 const int CS_BT601 = 1;
 const int CS_BT2020 = 2;
 // Dolby Vision Profile 5 IPT-PQ-c2 (full range, PQ; never ExternalOes).
@@ -1953,6 +1959,25 @@ vec3 picture_adjust(vec3 rgb) {
     return clamp(c, 0.0, 1.0);
 }
 
+#ifndef VEYLO_EXTERNAL
+// A 16-bit sample uploaded as two unorm bytes (low, high), as R16 unorm
+// would return it (v / 65535). Linear, so it holds for filtered taps too.
+float u16_of_bytes(vec2 lo_hi) {
+    return dot(lo_hi, vec2(255.0, 65280.0)) / 65535.0;
+}
+
+// Luma of a luma-plane texel (or bilinear / bicubic tap), whatever the
+// plane format.
+float plane_luma(vec4 t) {
+    return u_format == FORMAT_P010_RG8 ? u16_of_bytes(t.rg) : t.r;
+}
+
+// Cb / Cr of a chroma-plane texel, whatever the plane format.
+vec2 plane_chroma(vec4 t) {
+    return u_format == FORMAT_P010_RG8 ? vec2(u16_of_bytes(t.rg), u16_of_bytes(t.ba)) : t.rg;
+}
+#endif
+
 #ifndef VEYLO_NO_ENHANCE
 // Luma (or RGBA / driver-converted RGB brought to Rec.709 luma) at texture
 // coordinate `p`, clamped to the visible picture.
@@ -1961,7 +1986,7 @@ float luma_at(vec2 p) {
     return dot(texture(ext_tex, clamp(p, u_chroma_bounds.xy, u_chroma_bounds.zw)).rgb, LUMA_709);
 #else
     vec4 t = textureLod(y_tex, clamp(p, u_luma_bounds.xy, u_luma_bounds.zw), 0.0);
-    return u_format == FORMAT_RGBA ? dot(t.rgb, LUMA_709) : t.r;
+    return u_format == FORMAT_RGBA ? dot(t.rgb, LUMA_709) : plane_luma(t);
 #endif
 }
 
@@ -2016,6 +2041,7 @@ float luma_delta(float y, vec2 p) {
 // visible texel centres (u_luma_bounds), so coded padding rows (1920x1088)
 // and the texture edge never ring or bleed into the picture: a clamped
 // bilinear tap reads the edge texel, as a clamp-to-edge 16-tap filter would.
+// Unclamped: byte-split P010 joins its channels first (see main).
 vec4 catmull_rom9(vec2 uv, vec2 size) {
     vec2 sample_pos = uv * size;
     vec2 tex_pos1 = floor(sample_pos - 0.5) + 0.5;
@@ -2042,8 +2068,7 @@ vec4 catmull_rom9(vec2 uv, vec2 size) {
         + (textureLod(y_tex, vec2(t0.x, t3.y), 0.0) * w0.x
             + textureLod(y_tex, vec2(t12.x, t3.y), 0.0) * w12.x
             + textureLod(y_tex, vec2(t3.x, t3.y), 0.0) * w3.x) * w3.y;
-    // The kernel overshoots at hard edges: keep it in range.
-    return clamp(sum, 0.0, 1.0);
+    return sum;
 }
 #endif
 
@@ -2068,9 +2093,9 @@ vec3 analysis_rgb(vec2 tex_uv) {
 #ifdef VEYLO_EXTERNAL
     return texture(ext_tex, clamp(tex_uv, u_chroma_bounds.xy, u_chroma_bounds.zw)).rgb;
 #else
-    float y = textureLod(y_tex, clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw), 0.0).r;
-    vec2 c = textureLod(uv_tex, clamp(tex_uv, u_chroma_bounds.xy, u_chroma_bounds.zw), 0.0).rg;
-    if (u_format == FORMAT_P010) {
+    float y = plane_luma(textureLod(y_tex, clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw), 0.0));
+    vec2 c = plane_chroma(textureLod(uv_tex, clamp(tex_uv, u_chroma_bounds.xy, u_chroma_bounds.zw), 0.0));
+    if (u_format == FORMAT_P010 || u_format == FORMAT_P010_RG8) {
         return p010_to_rgb(vec3(y, c) * (65535.0 / 64.0), u_color_space);
     }
     return ycbcr8_to_rgb(vec3(y, c), u_color_space);
@@ -2142,15 +2167,16 @@ void main() {
 #endif
     vec3 rgb;
     if (u_format == FORMAT_RGBA) {
-        // CPU RGBA8 pictures (one plane in y_tex) are shown as is.
-        rgb = base.rgb;
+        // CPU RGBA8 pictures (one plane in y_tex) are shown as is. The
+        // bicubic kernel overshoots at hard edges: keep it in range.
+        rgb = clamp(base.rgb, 0.0, 1.0);
 #ifndef VEYLO_NO_ENHANCE
         if (enhance) {
             rgb = clamp(rgb + luma_delta(dot(rgb, LUMA_709), tex_uv), 0.0, 1.0);
         }
 #endif
     } else {
-        float y = base.r;
+        float y = clamp(plane_luma(base), 0.0, 1.0);
 #ifndef VEYLO_NO_ENHANCE
         if (enhance) {
             y = clamp(y + luma_delta(y, tex_uv), 0.0, 1.0);
@@ -2161,8 +2187,8 @@ void main() {
         // texel to the right of the centred position.
         float chroma_w = float(textureSize(uv_tex, 0).x);
         vec2 chroma_uv = tex_uv + vec2(0.25 / chroma_w, 0.0);
-        vec2 c = textureLod(uv_tex, clamp(chroma_uv, u_chroma_bounds.xy, u_chroma_bounds.zw), 0.0).rg;
-        if (u_format == FORMAT_P010) {
+        vec2 c = plane_chroma(textureLod(uv_tex, clamp(chroma_uv, u_chroma_bounds.xy, u_chroma_bounds.zw), 0.0));
+        if (u_format == FORMAT_P010 || u_format == FORMAT_P010_RG8) {
             // R16 unorm returns v / 65535; P010 keeps the 10-bit code in bits 6..15.
             rgb = p010_to_rgb(vec3(y, c) * (65535.0 / 64.0), u_color_space);
         } else {
@@ -2338,7 +2364,7 @@ impl ShaderFeatures {
         let enhance = settings.sharpness > 0.001 || settings.deband > 0.001;
         // The external path never scales bicubically.
         let hq = settings.high_quality_scaling && !external;
-        if !external && spec.format == 1 {
+        if !external && spec.format == FORMAT_RGBA {
             // RGBA returns before the colour pipeline.
             return Self::NONE.with(Self::HQ, hq).with(Self::ENHANCE, enhance);
         }
@@ -2700,6 +2726,8 @@ struct SavedState {
     tex_external: Option<GLint>,
     viewport: [GLint; 4],
     caps: [bool; DRAW_CAPS.len()],
+    /// The draw scissors letterboxed pictures to their own rectangle.
+    scissor_box: [GLint; 4],
     clear_color: [GLfloat; 4],
     color_mask: [GLboolean; 4],
 }
@@ -2723,6 +2751,8 @@ impl SavedState {
             (gl.active_texture)(active_texture as GLenum);
             let mut viewport = [0; 4];
             (gl.get_integerv)(GL_VIEWPORT, viewport.as_mut_ptr());
+            let mut scissor_box = [0; 4];
+            (gl.get_integerv)(GL_SCISSOR_BOX, scissor_box.as_mut_ptr());
             let mut clear_color = [0.0; 4];
             (gl.get_floatv)(GL_COLOR_CLEAR_VALUE, clear_color.as_mut_ptr());
             let mut color_mask = [GL_TRUE; 4];
@@ -2735,6 +2765,7 @@ impl SavedState {
                 tex_external,
                 viewport,
                 caps: DRAW_CAPS.map(|cap| (gl.is_enabled)(cap) != 0),
+                scissor_box,
                 clear_color,
                 color_mask,
             }
@@ -2758,6 +2789,8 @@ impl SavedState {
             (gl.bind_vertex_array)(self.vao as GLuint);
             let [x, y, w, h] = self.viewport;
             (gl.viewport)(x, y, w, h);
+            let [x, y, w, h] = self.scissor_box;
+            (gl.scissor)(x, y, w, h);
             for (cap, on) in DRAW_CAPS.into_iter().zip(self.caps) {
                 if on {
                     (gl.enable)(cap);
@@ -2791,6 +2824,14 @@ impl UnpackState {
             skip_pixels: gl.integer(GL_UNPACK_SKIP_PIXELS),
             buffer: gl.integer(GL_PIXEL_UNPACK_BUFFER_BINDING),
         };
+        Self::reset(gl);
+        saved
+    }
+
+    /// Sets the upload state without reading the caller's first (an
+    /// exclusive context: nothing to put back, and no `glGet*` round
+    /// trips through Mesa's `glthread`).
+    fn reset(gl: &GlApi) {
         unsafe {
             (gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, 0);
             (gl.pixel_storei)(GL_UNPACK_ALIGNMENT, 1);
@@ -2798,7 +2839,6 @@ impl UnpackState {
             (gl.pixel_storei)(GL_UNPACK_SKIP_ROWS, 0);
             (gl.pixel_storei)(GL_UNPACK_SKIP_PIXELS, 0);
         }
-        saved
     }
 
     fn restore(&self, gl: &GlApi) {
@@ -2810,6 +2850,31 @@ impl UnpackState {
             (gl.pixel_storei)(GL_UNPACK_SKIP_PIXELS, self.skip_pixels);
         }
     }
+}
+
+/// Everything of the caller's GL state one render call puts back (shared
+/// contexts only; see [`EglDmaBufRenderer::set_exclusive_context`]).
+struct CallerState {
+    draw: SavedState,
+    /// Draw / read framebuffer bindings and `GL_PACK_ALIGNMENT`, for
+    /// offscreen renders.
+    offscreen: Option<[GLint; 3]>,
+}
+
+/// Puts back what [`EglDmaBufRenderer::save_state`] captured (nothing on
+/// an exclusive context).
+fn restore_state(gl: &GlApi, saved: Option<CallerState>) {
+    let Some(saved) = saved else {
+        return;
+    };
+    if let Some([draw_fb, read_fb, pack_alignment]) = saved.offscreen {
+        unsafe {
+            (gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, draw_fb as GLuint);
+            (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, read_fb as GLuint);
+            (gl.pixel_storei)(GL_PACK_ALIGNMENT, pack_alignment);
+        }
+    }
+    saved.draw.restore(gl);
 }
 
 // ---------------------------------------------------------------------------
@@ -2847,6 +2912,20 @@ const NV12_CHROMA: PlaneFormat = (GL_RG8, GL_RG, GL_UNSIGNED_BYTE, 2);
 const P010_LUMA: PlaneFormat = (GL_R16, GL_RED, GL_UNSIGNED_SHORT, 2);
 const P010_CHROMA: PlaneFormat = (GL_RG16, GL_RG, GL_UNSIGNED_SHORT, 4);
 const RGBA_PLANE: PlaneFormat = (GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4);
+/// P010 without 16-bit textures (no `GL_EXT_texture_norm16`): the raw
+/// little-endian samples upload untouched, each 16-bit sample as two bytes
+/// (luma `RG8` = low, high; chroma `RGBA8` = Cb low, Cb high, Cr low, Cr
+/// high) and the shader joins them again (`u_format` 3), so the full
+/// 10 bits survive without any CPU pass over the samples. Joining is
+/// linear, so it commutes with bilinear filtering.
+const P010_RG8_LUMA: PlaneFormat = (GL_RG8, GL_RG, GL_UNSIGNED_BYTE, 2);
+const P010_RG8_CHROMA: PlaneFormat = (GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4);
+
+/// Shader `u_format` of each plane layout.
+const FORMAT_YUV8: GLint = 0;
+const FORMAT_RGBA: GLint = 1;
+const FORMAT_P010: GLint = 2;
+const FORMAT_P010_RG8: GLint = 3;
 
 /// Bytes `rows` rows of `row_bytes` visible bytes, `stride` apart, span in
 /// a plane (the last row needs no padding), after checking `data` holds
@@ -2907,38 +2986,148 @@ fn plane_upload<'a>(
     })
 }
 
-/// A P010 plane (`width` x `height` texels of `comps` 16-bit little-endian
-/// samples) reduced to 8 bits per sample, tightly packed: the high byte of
-/// each sample is the 10-bit code shifted down by two, i.e. the same
-/// limited-range level on the 8-bit scale (64..940 -> 16..235).
-fn p010_downshift(
-    data: &[u8],
-    stride: u32,
-    (width, height): (u32, u32),
-    comps: u32,
-    what: &str,
-) -> Result<PlaneUpload<'static>> {
-    let row_bytes = width * comps * 2;
-    plane_span(data, stride, row_bytes, height, what)?;
-    let mut packed = Vec::with_capacity((width * comps) as usize * height as usize);
-    for row in data.chunks(stride as usize).take(height as usize) {
-        packed.extend(row[..row_bytes as usize].chunks_exact(2).map(|s| s[1]));
+/// The planes of a CPU `frame` in the given texture formats (chroma
+/// `None`: one RGBA plane).
+fn frame_planes(
+    frame: &VideoFrame,
+    main: PlaneFormat,
+    chroma: Option<PlaneFormat>,
+) -> Result<(PlaneUpload<'_>, Option<PlaneUpload<'_>>)> {
+    let (luma_name, chroma_name) = match frame.format {
+        PixelFormat::Nv12 => ("NV12 luma", "NV12 chroma"),
+        PixelFormat::P010 => ("P010 luma", "P010 chroma"),
+        PixelFormat::Rgba8 => ("RGBA", "RGBA"),
+    };
+    let size = (frame.width, frame.height);
+    let y = plane_upload(&frame.y_plane, frame.y_stride, size, main, luma_name)?;
+    let uv = match chroma {
+        Some(chroma) => Some(plane_upload(
+            &frame.uv_plane,
+            frame.uv_stride,
+            (frame.width.div_ceil(2), frame.height.div_ceil(2)),
+            chroma,
+            chroma_name,
+        )?),
+        None => None,
+    };
+    Ok((y, uv))
+}
+
+/// Slots of the pixel-unpack buffer ring CPU planes are staged through.
+const UPLOAD_SLOTS: usize = 2;
+
+/// Alignment of each plane inside a staging buffer (a multiple of every
+/// texel's component size, as `glTexSubImage2D` offsets must be).
+const UPLOAD_ALIGN: usize = 64;
+
+/// A ring of `GL_PIXEL_UNPACK_BUFFER`s for CPU plane uploads: the frame is
+/// copied into a freshly orphaned buffer (`glBufferData(NULL)`, then
+/// mapped write-only, invalidated and unsynchronised, so the CPU never
+/// waits for the GPU to finish reading the previous frame) and the texture
+/// update reads it asynchronously, instead of the driver copying client
+/// memory synchronously inside `glTexSubImage2D`.
+#[derive(Debug, Default)]
+struct UploadRing {
+    buffers: [GLuint; UPLOAD_SLOTS],
+    next: usize,
+    /// The driver refused a buffer or a mapping: uploads read client
+    /// memory from then on.
+    disabled: bool,
+}
+
+impl UploadRing {
+    /// Copies `planes` into the next buffer, left bound to
+    /// `GL_PIXEL_UNPACK_BUFFER`; returns each plane's byte offset in it.
+    /// `None` (nothing bound) means "upload from client memory".
+    fn stage(&mut self, gl: &GlApi, planes: &[&PlaneUpload]) -> Option<Vec<usize>> {
+        if self.disabled {
+            return None;
+        }
+        if self.buffers[0] == 0 {
+            unsafe { (gl.gen_buffers)(UPLOAD_SLOTS as GLsizei, self.buffers.as_mut_ptr()) };
+            if gl.check("upload buffers").is_err() || self.buffers.contains(&0) {
+                self.disable(gl, "no pixel-unpack buffers");
+                return None;
+            }
+        }
+        let mut offsets = Vec::with_capacity(planes.len());
+        let mut total = 0usize;
+        for plane in planes {
+            total = total.next_multiple_of(UPLOAD_ALIGN);
+            offsets.push(total);
+            total += plane.data.len();
+        }
+        let buffer = self.buffers[self.next];
+        self.next = (self.next + 1) % UPLOAD_SLOTS;
+        unsafe {
+            (gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, buffer);
+            // Orphan: the GPU keeps reading the old storage meanwhile.
+            (gl.buffer_data)(
+                GL_PIXEL_UNPACK_BUFFER,
+                total as GLsizeiptr,
+                std::ptr::null(),
+                GL_STREAM_DRAW,
+            );
+            let ptr = (gl.map_buffer_range)(
+                GL_PIXEL_UNPACK_BUFFER,
+                0,
+                total as GLsizeiptr,
+                GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT | GL_MAP_UNSYNCHRONIZED_BIT,
+            );
+            if ptr.is_null() {
+                (gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, 0);
+                self.disable(gl, "glMapBufferRange failed");
+                return None;
+            }
+            for (plane, &offset) in planes.iter().zip(&offsets) {
+                std::ptr::copy_nonoverlapping(
+                    plane.data.as_ptr(),
+                    ptr.cast::<u8>().add(offset),
+                    plane.data.len(),
+                );
+            }
+            // GL_FALSE: the storage was lost (rare, e.g. a mode switch);
+            // this frame uploads from client memory instead.
+            if (gl.unmap_buffer)(GL_PIXEL_UNPACK_BUFFER) == 0 {
+                (gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, 0);
+                gl.drain_errors();
+                return None;
+            }
+        }
+        if gl.check("upload buffer staging").is_err() {
+            unsafe { (gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, 0) };
+            self.disable(gl, "staging failed");
+            return None;
+        }
+        Some(offsets)
     }
-    let (internal, format, ty, _) = if comps == 1 { NV12_LUMA } else { NV12_CHROMA };
-    Ok(PlaneUpload {
-        data: Cow::Owned(packed),
-        row_length: 0,
-        width,
-        height,
-        internal,
-        format,
-        ty,
-    })
+
+    fn disable(&mut self, gl: &GlApi, why: &str) {
+        log::debug!("dmabuf_egl: CPU uploads from client memory: {why}");
+        gl.drain_errors();
+        self.delete(gl);
+        self.disabled = true;
+    }
+
+    fn delete(&mut self, gl: &GlApi) {
+        if self.buffers.iter().any(|&b| b != 0) {
+            unsafe { (gl.delete_buffers)(UPLOAD_SLOTS as GLsizei, self.buffers.as_ptr()) };
+        }
+        self.buffers = [0; UPLOAD_SLOTS];
+    }
 }
 
 /// Uploads `plane` into `tex` on texture `unit` (creating the texture on
-/// first use). Expects [`UnpackState::capture_and_reset`] state.
-fn upload_plane(gl: &GlApi, tex: &mut CpuTexture, unit: GLenum, plane: &PlaneUpload) -> Result<()> {
+/// first use). Expects [`UnpackState::reset`] state; `staged` is the
+/// plane's offset in the bound pixel-unpack buffer ([`UploadRing::stage`]),
+/// `None` to read client memory (no buffer bound).
+fn upload_plane(
+    gl: &GlApi,
+    tex: &mut CpuTexture,
+    unit: GLenum,
+    plane: &PlaneUpload,
+    staged: Option<usize>,
+) -> Result<()> {
     unsafe {
         (gl.active_texture)(unit);
         if tex.id == 0 {
@@ -2953,7 +3142,10 @@ fn upload_plane(gl: &GlApi, tex: &mut CpuTexture, unit: GLenum, plane: &PlaneUpl
         }
         (gl.pixel_storei)(GL_UNPACK_ROW_LENGTH, plane.row_length);
         let (w, h) = (plane.width as GLsizei, plane.height as GLsizei);
-        let pixels = plane.data.as_ptr().cast::<c_void>();
+        let pixels = match staged {
+            Some(offset) => offset as *const c_void,
+            None => plane.data.as_ptr().cast::<c_void>(),
+        };
         if tex.internal == plane.internal && tex.width == plane.width && tex.height == plane.height
         {
             (gl.tex_sub_image_2d)(GL_TEXTURE_2D, 0, 0, 0, w, h, plane.format, plane.ty, pixels);
@@ -3103,8 +3295,22 @@ pub struct EglDmaBufRenderer {
     cpu_uv: CpuTexture,
     /// CPU P010 uploads as `R16`/`RG16`; false without
     /// `GL_EXT_texture_norm16` or after the driver refused them, and then
-    /// P010 is shifted down to 8 bits on the CPU.
+    /// P010 uploads byte-split as `RG8`/`RGBA8` ([`P010_RG8_LUMA`]), still
+    /// 10 bits.
     cpu_p010_norm16: bool,
+    /// Staging buffers of CPU uploads.
+    upload_ring: UploadRing,
+    /// The CPU frame whose planes `cpu_y` / `cpu_uv` hold now, with the
+    /// `cpu_p010_norm16` it was uploaded under and its shader `u_format`:
+    /// redrawing the same picture skips the upload.
+    last_upload: Option<(UploadIdentity, bool, GLint)>,
+    /// CPU frames actually uploaded (redraws that skipped it not counted).
+    cpu_uploads: u64,
+    /// Nobody else draws with this GL context (the renderer's own headless
+    /// context by default): the caller's GL state is neither read back nor
+    /// restored around each draw, which saves ~25 `glGet*` round trips (each
+    /// a `glthread` sync on Mesa) per frame.
+    exclusive_context: bool,
     peak_nits: Option<f32>,
     /// Picture controls, sharpening, debanding and HDR mapping (clamped).
     settings: VideoRenderSettings,
@@ -3159,6 +3365,7 @@ impl std::fmt::Debug for EglDmaBufRenderer {
             .field("nv12_path", &self.nv12_path)
             .field("p010_path", &self.p010_path)
             .field("cpu_p010_norm16", &self.cpu_p010_norm16)
+            .field("exclusive_context", &self.exclusive_context)
             .field("dmabuf_import", &self.dmabuf_import)
             .field("reduced_quality", &self.reduced_quality)
             .finish_non_exhaustive()
@@ -3269,6 +3476,10 @@ impl EglDmaBufRenderer {
             cpu_y: CpuTexture::default(),
             cpu_uv: CpuTexture::default(),
             cpu_p010_norm16,
+            upload_ring: UploadRing::default(),
+            last_upload: None,
+            cpu_uploads: 0,
+            exclusive_context: owned.is_some(),
             peak_nits: None,
             settings,
             variants: Vec::new(),
@@ -3381,6 +3592,45 @@ impl EglDmaBufRenderer {
     /// Whether the renderer created (and will destroy) its own context.
     pub fn owns_context(&self) -> bool {
         self.owned.is_some()
+    }
+
+    /// Declares whether anything besides this renderer draws with its GL
+    /// context. Exclusive (the default for the renderer's own headless
+    /// context, never for an attached one): the draw sets the state it
+    /// needs without first reading the caller's back (bindings, viewport,
+    /// caps, scissor, clear colour, unpack and pack state, ~25 `glGet*`
+    /// calls per frame, each a pipeline sync under Mesa's `glthread`), and
+    /// leaves it set afterwards. Shared: that state is captured and
+    /// restored around every call, so a toolkit (GTK `GLArea`, Flutter)
+    /// can keep drawing with its own.
+    pub fn set_exclusive_context(&mut self, exclusive: bool) {
+        self.exclusive_context = exclusive;
+    }
+
+    /// See [`set_exclusive_context`](Self::set_exclusive_context).
+    pub fn exclusive_context(&self) -> bool {
+        self.exclusive_context
+    }
+
+    /// The caller's GL state a draw touches, unless the context is
+    /// exclusive; put back with [`restore_state`]. `offscreen` adds the
+    /// framebuffer bindings and pack state an offscreen draw and readback
+    /// change.
+    fn save_state(&self, with_external: bool, offscreen: bool) -> Option<CallerState> {
+        if self.exclusive_context {
+            return None;
+        }
+        let gl = self.gl;
+        Some(CallerState {
+            draw: SavedState::capture(gl, with_external),
+            offscreen: offscreen.then(|| {
+                [
+                    gl.integer(GL_DRAW_FRAMEBUFFER_BINDING),
+                    gl.integer(GL_READ_FRAMEBUFFER_BINDING),
+                    gl.integer(GL_PACK_ALIGNMENT),
+                ]
+            }),
+        })
     }
 
     /// Whether DMA-BUF frames ([`ZeroCopyFrame`]) can be drawn here; CPU
@@ -3505,10 +3755,7 @@ impl EglDmaBufRenderer {
         let _current = self.bind_owned()?;
         let gl = self.gl;
         gl.drain_errors();
-        let saved = SavedState::capture(gl, self.external_program.is_some());
-        let draw_fb = gl.integer(GL_DRAW_FRAMEBUFFER_BINDING);
-        let read_fb = gl.integer(GL_READ_FRAMEBUFFER_BINDING);
-        let pack_alignment = gl.integer(GL_PACK_ALIGNMENT);
+        let saved = self.save_state(self.external_program.is_some(), true);
         let result = self
             .ensure_target(out_width, out_height)
             .and_then(|()| {
@@ -3519,12 +3766,7 @@ impl EglDmaBufRenderer {
                 drawn
             })
             .and_then(|()| self.read_target(out_width, out_height));
-        unsafe {
-            (gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, draw_fb as GLuint);
-            (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, read_fb as GLuint);
-            (gl.pixel_storei)(GL_PACK_ALIGNMENT, pack_alignment);
-        }
-        saved.restore(gl);
+        restore_state(gl, saved);
         result
     }
 
@@ -3540,15 +3782,30 @@ impl EglDmaBufRenderer {
         vp_height: u32,
         fit: FitMode,
     ) -> Result<()> {
+        self.render_dmabuf_to_current_fb_oriented(frame, vp_width, vp_height, fit, 1.0)
+    }
+
+    /// [`render_dmabuf_to_current_fb`](Self::render_dmabuf_to_current_fb)
+    /// with an explicit vertical orientation: `flip_y = 1.0` draws for a
+    /// window (bottom-left origin), `-1.0` puts the picture's top row at
+    /// framebuffer row 0 (a texture a host samples top-down).
+    fn render_dmabuf_to_current_fb_oriented(
+        &mut self,
+        frame: &ZeroCopyFrame,
+        vp_width: u32,
+        vp_height: u32,
+        fit: FitMode,
+        flip_y: f32,
+    ) -> Result<()> {
         if vp_width == 0 || vp_height == 0 {
             return Err(render_err("empty viewport"));
         }
         let _current = self.bind_owned()?;
         let gl = self.gl;
         gl.drain_errors();
-        let saved = SavedState::capture(gl, self.external_program.is_some());
-        let result = self.draw_frame(frame, vp_width, vp_height, fit, 1.0);
-        saved.restore(gl);
+        let saved = self.save_state(self.external_program.is_some(), false);
+        let result = self.draw_frame(frame, vp_width, vp_height, fit, flip_y);
+        restore_state(gl, saved);
         result
     }
 
@@ -3558,10 +3815,13 @@ impl EglDmaBufRenderer {
     /// same viewport, orientation, letterboxing, Y'CbCr conversion and
     /// PQ / HLG tone mapping. NV12 uploads as `R8` + `RG8`, P010 as `R16` +
     /// `RG16` when `GL_EXT_texture_norm16` (or desktop GL) allows it and
-    /// otherwise shifted down to 8 bits, RGBA8 as `RGBA8`. Textures are
-    /// reused while the frame size stays the same. GL state the upload and
-    /// draw touch (bindings, unpack state, viewport, caps, clear colour) is
-    /// restored.
+    /// otherwise as its raw bytes in `RG8` + `RGBA8` (joined back to 10 bits
+    /// in the shader), RGBA8 as `RGBA8`, staged through pixel-unpack
+    /// buffers. Textures are reused while the frame size stays the same,
+    /// and a redraw of the same frame skips the upload. On a shared context
+    /// ([`set_exclusive_context`](Self::set_exclusive_context)) the GL state
+    /// the upload and draw touch (bindings, unpack state, viewport, caps,
+    /// scissor, clear colour) is restored.
     pub fn render_cpu_to_current_fb(
         &mut self,
         frame: &VideoFrame,
@@ -3569,15 +3829,29 @@ impl EglDmaBufRenderer {
         vp_height: u32,
         fit: FitMode,
     ) -> Result<()> {
+        self.render_cpu_to_current_fb_oriented(frame, vp_width, vp_height, fit, 1.0)
+    }
+
+    /// [`render_cpu_to_current_fb`](Self::render_cpu_to_current_fb) with an
+    /// explicit vertical orientation (see
+    /// [`render_dmabuf_to_current_fb_oriented`](Self::render_dmabuf_to_current_fb_oriented)).
+    fn render_cpu_to_current_fb_oriented(
+        &mut self,
+        frame: &VideoFrame,
+        vp_width: u32,
+        vp_height: u32,
+        fit: FitMode,
+        flip_y: f32,
+    ) -> Result<()> {
         if vp_width == 0 || vp_height == 0 {
             return Err(render_err("empty viewport"));
         }
         let _current = self.bind_owned()?;
         let gl = self.gl;
         gl.drain_errors();
-        let saved = SavedState::capture(gl, false);
-        let result = self.draw_cpu_frame(frame, vp_width, vp_height, fit, 1.0);
-        saved.restore(gl);
+        let saved = self.save_state(false, false);
+        let result = self.draw_cpu_frame(frame, vp_width, vp_height, fit, flip_y);
+        restore_state(gl, saved);
         result
     }
 
@@ -3597,10 +3871,7 @@ impl EglDmaBufRenderer {
         let _current = self.bind_owned()?;
         let gl = self.gl;
         gl.drain_errors();
-        let saved = SavedState::capture(gl, false);
-        let draw_fb = gl.integer(GL_DRAW_FRAMEBUFFER_BINDING);
-        let read_fb = gl.integer(GL_READ_FRAMEBUFFER_BINDING);
-        let pack_alignment = gl.integer(GL_PACK_ALIGNMENT);
+        let saved = self.save_state(false, true);
         let result = self
             .ensure_target(out_width, out_height)
             .and_then(|()| {
@@ -3611,12 +3882,7 @@ impl EglDmaBufRenderer {
                 drawn
             })
             .and_then(|()| self.read_target(out_width, out_height));
-        unsafe {
-            (gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, draw_fb as GLuint);
-            (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, read_fb as GLuint);
-            (gl.pixel_storei)(GL_PACK_ALIGNMENT, pack_alignment);
-        }
-        saved.restore(gl);
+        restore_state(gl, saved);
         result
     }
 
@@ -3635,6 +3901,29 @@ impl EglDmaBufRenderer {
                 self.render_dmabuf_to_current_fb(f, vp_width, vp_height, fit)
             }
             EngineFrame::Cpu(f) => self.render_cpu_to_current_fb(f, vp_width, vp_height, fit),
+        }
+    }
+
+    /// [`render_engine_frame_to_current_fb`](Self::render_engine_frame_to_current_fb)
+    /// drawn upside down for GL: the picture's top row lands at framebuffer
+    /// row 0, the layout of a texture a host compositor samples top-down
+    /// (Flutter's X11 texture). Drawing flipped straight into the shared
+    /// texture spares the host a full-frame Y-flip blit and its extra
+    /// framebuffer. Letterbox bars and the picture scissor follow the flip.
+    pub fn render_engine_frame_to_current_fb_flipped(
+        &mut self,
+        frame: &EngineFrame,
+        vp_width: u32,
+        vp_height: u32,
+        fit: FitMode,
+    ) -> Result<()> {
+        match frame {
+            EngineFrame::ZeroCopy(f) => {
+                self.render_dmabuf_to_current_fb_oriented(f, vp_width, vp_height, fit, -1.0)
+            }
+            EngineFrame::Cpu(f) => {
+                self.render_cpu_to_current_fb_oriented(f, vp_width, vp_height, fit, -1.0)
+            }
         }
     }
 
@@ -3719,8 +4008,9 @@ impl EglDmaBufRenderer {
         }
     }
 
-    /// Whether CPU P010 frames upload as 16-bit textures (`false`: shifted
-    /// down to 8 bits per sample).
+    /// Whether CPU P010 frames upload as 16-bit textures (`false`: as their
+    /// raw bytes in `RG8` / `RGBA8` textures, joined back to 16 bits in the
+    /// shader; 10 bits either way).
     pub fn cpu_p010_is_16bit(&self) -> bool {
         self.cpu_p010_norm16
     }
@@ -3737,13 +4027,11 @@ impl EglDmaBufRenderer {
         if frame.width == 0 || frame.height == 0 {
             return Err(render_err("empty CPU frame"));
         }
-        let gl = self.gl;
-        let unpack = UnpackState::capture_and_reset(gl);
         let upload_started = Instant::now();
-        let format = self.upload_cpu_frame(frame);
+        let format = self.upload_cpu_frame_once(frame);
         let upload_ms = upload_started.elapsed().as_secs_f32() * 1000.0;
-        unpack.restore(gl);
         self.note_draw_path(DrawPath::CpuUpload, upload_ms, 0.0);
+        let gl = self.gl;
         let mut spec = DrawSpec {
             geo: dmabuf_geometry_view(
                 (frame.width, frame.height),
@@ -3776,60 +4064,101 @@ impl EglDmaBufRenderer {
         result
     }
 
+    /// Uploads `frame`'s planes unless the textures hold them already (the
+    /// same picture redrawn after a resize, a settings change while paused
+    /// or a compositor redraw); returns the shader `u_format` to draw with.
+    fn upload_cpu_frame_once(&mut self, frame: &VideoFrame) -> Result<GLint> {
+        let identity = UploadIdentity::of(frame);
+        let planes_live = self.cpu_y.id != 0
+            && (frame.format == PixelFormat::Rgba8 || self.cpu_uv.id != 0);
+        if let Some((id, norm16, format)) = self.last_upload {
+            if planes_live && id == identity && norm16 == self.cpu_p010_norm16 {
+                return Ok(format);
+            }
+        }
+        self.last_upload = None;
+        let gl = self.gl;
+        let unpack = if self.exclusive_context {
+            UnpackState::reset(gl);
+            None
+        } else {
+            Some(UnpackState::capture_and_reset(gl))
+        };
+        let format = self.upload_cpu_frame(frame);
+        self.cpu_uploads += 1;
+        if let Some(unpack) = unpack {
+            unpack.restore(gl);
+        }
+        if let Ok(format) = format {
+            self.last_upload = Some((identity, self.cpu_p010_norm16, format));
+        }
+        format
+    }
+
     /// Uploads `frame`'s planes; returns the shader `u_format` to draw with.
     fn upload_cpu_frame(&mut self, frame: &VideoFrame) -> Result<GLint> {
-        let gl = self.gl;
-        let size = (frame.width, frame.height);
-        let chroma = (frame.width.div_ceil(2), frame.height.div_ceil(2));
-        let planes = match frame.format {
-            PixelFormat::Rgba8 => {
-                let rgba = plane_upload(&frame.y_plane, frame.y_stride, size, RGBA_PLANE, "RGBA")?;
-                upload_plane(gl, &mut self.cpu_y, GL_TEXTURE0, &rgba)?;
-                return Ok(1);
+        let (main, chroma, format) = match frame.format {
+            PixelFormat::Rgba8 => (RGBA_PLANE, None, FORMAT_RGBA),
+            PixelFormat::Nv12 => (NV12_LUMA, Some(NV12_CHROMA), FORMAT_YUV8),
+            PixelFormat::P010 if self.cpu_p010_norm16 => {
+                (P010_LUMA, Some(P010_CHROMA), FORMAT_P010)
             }
-            PixelFormat::Nv12 => (
-                plane_upload(&frame.y_plane, frame.y_stride, size, NV12_LUMA, "NV12 luma")?,
-                plane_upload(
-                    &frame.uv_plane,
-                    frame.uv_stride,
-                    chroma,
-                    NV12_CHROMA,
-                    "NV12 chroma",
-                )?,
-                0,
-            ),
-            PixelFormat::P010 => {
-                if self.cpu_p010_norm16 {
-                    let y =
-                        plane_upload(&frame.y_plane, frame.y_stride, size, P010_LUMA, "P010 luma")?;
-                    let uv = plane_upload(
-                        &frame.uv_plane,
-                        frame.uv_stride,
-                        chroma,
-                        P010_CHROMA,
-                        "P010 chroma",
-                    )?;
-                    let uploaded = upload_plane(gl, &mut self.cpu_y, GL_TEXTURE0, &y)
-                        .and_then(|()| upload_plane(gl, &mut self.cpu_uv, GL_TEXTURE1, &uv));
-                    match uploaded {
-                        Ok(()) => return Ok(2),
-                        Err(e) => {
-                            log::warn!("dmabuf_egl: 16-bit P010 upload failed ({e}); using 8 bits");
-                            self.cpu_p010_norm16 = false;
-                        }
-                    }
-                }
-                (
-                    p010_downshift(&frame.y_plane, frame.y_stride, size, 1, "P010 luma")?,
-                    p010_downshift(&frame.uv_plane, frame.uv_stride, chroma, 2, "P010 chroma")?,
-                    0,
-                )
-            }
+            PixelFormat::P010 => (P010_RG8_LUMA, Some(P010_RG8_CHROMA), FORMAT_P010_RG8),
         };
-        let (y, uv, format) = planes;
-        upload_plane(gl, &mut self.cpu_y, GL_TEXTURE0, &y)?;
-        upload_plane(gl, &mut self.cpu_uv, GL_TEXTURE1, &uv)?;
-        Ok(format)
+        let (y, uv) = frame_planes(frame, main, chroma)?;
+        match self.upload_textures(&y, uv.as_ref()) {
+            Ok(()) => Ok(format),
+            Err(e) if format == FORMAT_P010 => {
+                log::warn!("dmabuf_egl: 16-bit P010 upload failed ({e}); using byte-split 10 bits");
+                self.cpu_p010_norm16 = false;
+                let (y, uv) = frame_planes(frame, P010_RG8_LUMA, Some(P010_RG8_CHROMA))?;
+                self.upload_textures(&y, uv.as_ref())
+                    .map(|()| FORMAT_P010_RG8)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Uploads the planes into `cpu_y` / `cpu_uv`, staged through the
+    /// pixel-unpack buffer ring when it works. A staged upload the driver
+    /// rejects is retried from client memory, and the ring is retired when
+    /// that works.
+    fn upload_textures(&mut self, y: &PlaneUpload, uv: Option<&PlaneUpload>) -> Result<()> {
+        let gl = self.gl;
+        let mut planes = vec![y];
+        planes.extend(uv);
+        let staged = self.upload_ring.stage(gl, &planes);
+        let result = self.upload_textures_from(y, uv, staged.as_deref());
+        if staged.is_none() {
+            return result;
+        }
+        unsafe { (gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, 0) };
+        match result {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let retry = self.upload_textures_from(y, uv, None);
+                if retry.is_ok() {
+                    self.upload_ring
+                        .disable(gl, &format!("buffer upload failed ({e})"));
+                }
+                retry
+            }
+        }
+    }
+
+    fn upload_textures_from(
+        &mut self,
+        y: &PlaneUpload,
+        uv: Option<&PlaneUpload>,
+        offsets: Option<&[usize]>,
+    ) -> Result<()> {
+        let gl = self.gl;
+        let offset = |i: usize| offsets.map(|o| o[i]);
+        upload_plane(gl, &mut self.cpu_y, GL_TEXTURE0, y, offset(0))?;
+        if let Some(uv) = uv {
+            upload_plane(gl, &mut self.cpu_uv, GL_TEXTURE1, uv, offset(1))?;
+        }
+        Ok(())
     }
 
     /// Makes the owned context current (no-op when attached to a caller's).
@@ -3939,6 +4268,8 @@ impl EglDmaBufRenderer {
         flip_y: f32,
     ) -> Result<()> {
         let layout = FrameLayout::of(frame)?;
+        // CPU-frame upload skipping restarts after any zero-copy picture.
+        self.last_upload = None;
         let import_started = Instant::now();
         let (images, path) = self.import(frame, &layout)?;
         let import_ms = import_started.elapsed().as_secs_f32() * 1000.0;
@@ -3984,9 +4315,9 @@ impl EglDmaBufRenderer {
         let mut spec = DrawSpec {
             geo,
             format: if layout.format == PixelFormat::P010 {
-                2
+                FORMAT_P010
             } else {
-                0
+                FORMAT_YUV8
             },
             color_space: frame.color_space,
             transfer: effective_transfer(frame.color_space, frame.transfer),
@@ -4114,7 +4445,7 @@ impl EglDmaBufRenderer {
             return None;
         }
         let wanted = settings.hdr_tone_map != HdrToneMapMode::Passthrough
-            && spec.format != 1
+            && spec.format != FORMAT_RGBA
             && (settings.dynamic_peak || settings.contrast_recovery > 0.0);
         if !wanted {
             self.dynamic_peak = None;
@@ -4480,7 +4811,7 @@ impl EglDmaBufRenderer {
         info.source_peak_nits = peak;
         info.output_gamut = settings.output_gamut;
         info.perceptual_gamut = settings.perceptual_gamut;
-        info.ten_bit_upload = spec.format == 2;
+        info.ten_bit_upload = spec.format == FORMAT_P010 || spec.format == FORMAT_P010_RG8;
         self.draw_info.set(info);
         unsafe {
             (gl.use_program)(program.id);
@@ -4537,8 +4868,23 @@ impl EglDmaBufRenderer {
             (gl.viewport)(0, 0, width as GLsizei, height as GLsizei);
             (gl.color_mask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
             (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+            // The whole viewport is cleared (a fast clear on tile GPUs);
+            // a letterboxed picture then runs the fragment shader only
+            // inside its own rectangle, not over the black bars.
             (gl.clear)(GL_COLOR_BUFFER_BIT);
+            let scissor = picture_scissor(geo.transform, width, height);
+            if let Some([x, top, w, h]) = scissor {
+                // Top-left rectangle to GL's bottom-left window rows: the
+                // picture's top is at the window top unless flipped
+                // (offscreen, row 0 = picture top).
+                let y = if flip_y < 0.0 { top } else { height - top - h };
+                (gl.enable)(GL_SCISSOR_TEST);
+                (gl.scissor)(x as GLint, y as GLint, w as GLsizei, h as GLsizei);
+            }
             (gl.draw_arrays)(GL_TRIANGLES, 0, 3);
+            if scissor.is_some() {
+                (gl.disable)(GL_SCISSOR_TEST);
+            }
         }
         gl.check(what)
     }
@@ -4857,6 +5203,7 @@ impl Drop for EglDmaBufRenderer {
                 (gl.delete_buffers)(1, &slot.pbo);
             }
         }
+        self.upload_ring.delete(gl);
         if let Some(timer) = self.gpu_timer.as_mut() {
             timer.delete_queries();
         }
@@ -5889,6 +6236,7 @@ mod tests {
             unsafe { EglDmaBufRenderer::new_in_current_gl_context(std::ptr::null_mut()) }
                 .expect("attach to current context");
         assert!(!renderer.owns_context());
+        assert!(!renderer.exclusive_context(), "an attached context is shared");
         assert_eq!(renderer.info().egl_platform, "current");
         assert!(renderer.info().gl_version.starts_with("OpenGL ES"));
         drop(renderer);
@@ -5930,21 +6278,33 @@ mod tests {
     }
 
     #[test]
-    fn p010_downshift_keeps_the_limited_range_level() {
+    fn p010_byte_split_uploads_the_raw_samples() {
         let codes = [64u16, 512, 940, 1019];
         let mut row: Vec<u8> = codes.iter().flat_map(|c| (c << 6).to_le_bytes()).collect();
-        row.extend([0xEE; 6]); // stride padding
+        row.extend([0xEE; 6]); // stride padding (whole RG8 texels)
         let mut data = row.clone();
         data.extend(&row);
-        let luma = p010_downshift(&data, row.len() as u32, (4, 2), 1, "luma").unwrap();
-        assert_eq!(luma.internal, GL_R8);
-        assert_eq!(luma.row_length, 0);
-        assert_eq!(&luma.data[..], &[16, 128, 235, 254, 16, 128, 235, 254]);
-        let chroma = p010_downshift(&data, row.len() as u32, (2, 2), 2, "chroma").unwrap();
-        assert_eq!(chroma.internal, GL_RG8);
-        assert_eq!(&chroma.data[..], &[16, 128, 235, 254, 16, 128, 235, 254]);
-        assert!(p010_downshift(&data, 4, (4, 2), 1, "short stride").is_err());
-        assert!(p010_downshift(&data[..20], row.len() as u32, (4, 2), 1, "short").is_err());
+        // No CPU pass: the plane is uploaded in place, row length in texels.
+        let luma = plane_upload(&data, row.len() as u32, (4, 2), P010_RG8_LUMA, "luma").unwrap();
+        assert_eq!(luma.internal, GL_RG8);
+        assert!(matches!(luma.data, Cow::Borrowed(_)));
+        assert_eq!(luma.row_length, 7, "14-byte stride / 2 bytes per texel");
+        let chroma =
+            plane_upload(&data, row.len() as u32, (2, 2), P010_RG8_CHROMA, "chroma").unwrap();
+        assert_eq!(chroma.internal, GL_RGBA8);
+        assert!(matches!(chroma.data, Cow::Owned(_)), "14 bytes is not whole RGBA texels");
+        // What the shader joins back (u16_of_bytes on unorm bytes): high
+        // byte * 256 + low byte, over 65535.
+        let join = |lo: u8, hi: u8| {
+            let (lo, hi) = (f64::from(lo) / 255.0, f64::from(hi) / 255.0);
+            (lo * 255.0 + hi * 65280.0) / 65535.0
+        };
+        for (i, &code) in codes.iter().enumerate() {
+            let v = join(luma.data[2 * i], luma.data[2 * i + 1]) * 65535.0 / 64.0;
+            assert!((v - f64::from(code)).abs() < 1e-9, "{code} -> {v}");
+        }
+        assert!(plane_upload(&data, 4, (4, 2), P010_RG8_LUMA, "short stride").is_err());
+        assert!(plane_upload(&data[..20], 14, (4, 2), P010_RG8_LUMA, "short").is_err());
     }
 
     /// An NV12 CPU frame of `size` with the given (y, uv) byte strides;
@@ -6223,7 +6583,7 @@ mod tests {
         let info = renderer.draw_info();
         assert_eq!(info.path, DrawPath::CpuUpload);
         assert!(info.passthrough);
-        assert_eq!(info.ten_bit_upload, renderer.cpu_p010_is_16bit());
+        assert!(info.ten_bit_upload, "P010 keeps 10 bits on either path");
         assert!(info.source_peak_nits >= info.target_nits, "{info:?}");
     }
 
@@ -6259,8 +6619,8 @@ mod tests {
             assert_eq!(renderer.cpu_p010_is_16bit(), norm16, "no fallback needed");
             let bright = px(&hdr, w, w / 4, h / 2);
             eprintln!(
-                "CPU P010 ({}-bit) PQ 1000-nit grey -> {bright:?}",
-                if norm16 { 16 } else { 8 }
+                "CPU P010 ({}) PQ 1000-nit grey -> {bright:?}",
+                if norm16 { "R16" } else { "RG8 bytes" }
             );
             assert!(bright[0] > 200, "bright: {bright:?}");
             assert!(
@@ -6313,8 +6673,8 @@ mod tests {
                 .map(|i| px(&pixels, w, (2 * i + 1) * w / (2 * bars), h * 5 / 8))
                 .collect();
             eprintln!(
-                "HDR10 neutral bars ({}-bit): {levels:?}",
-                if path { 16 } else { 8 }
+                "HDR10 neutral bars ({}): {levels:?}",
+                if path { "R16" } else { "RG8 bytes" }
             );
             assert!(levels[0][0] <= 2, "0 nits is black: {:?}", levels[0]);
             for pair in levels.windows(2) {
@@ -6334,6 +6694,309 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Mean of channel 0 over the pixels whose column `x` satisfies `pick`.
+    fn columns_mean(pixels: &[u8], (w, h): (u32, u32), pick: impl Fn(u32) -> bool) -> f64 {
+        let (mut sum, mut n) = (0.0, 0.0);
+        for y in 0..h {
+            for x in (0..w).filter(|&x| pick(x)) {
+                sum += f64::from(px(pixels, w, x, y)[0]);
+                n += 1.0;
+            }
+        }
+        sum / n
+    }
+
+    /// Without `GL_EXT_texture_norm16` P010 still draws at 10 bits: codes
+    /// that share their top 8 bits (500..=503) come out at distinct levels
+    /// (on average over the dither), and the byte-split picture matches the
+    /// 16-bit one, bicubic scaling included.
+    #[test]
+    fn cpu_p010_byte_split_keeps_ten_bits() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let has_norm16 = renderer.cpu_p010_is_16bit();
+        let size = (256, 64);
+        let mut frame = cpu_p010(size, (512, 512), |x, _| [500 + (x % 4) as u16, 512, 512]);
+        frame.color_space = ColorSpace::Bt709;
+        frame.transfer = TransferFunction::Sdr;
+        renderer.cpu_p010_norm16 = false;
+        let pixels = renderer
+            .render_cpu_to_fbo(&frame, size.0, size.1, FitMode::Stretch)
+            .expect("byte-split P010 render");
+        assert!(renderer.draw_info().ten_bit_upload);
+        assert!(!renderer.cpu_p010_is_16bit());
+        let low = columns_mean(&pixels, size, |x| x % 4 == 0);
+        let high = columns_mean(&pixels, size, |x| x % 4 == 3);
+        // (503 - 500) / 876 * 255 = 0.87 levels; 8 bits would give 0.
+        let expect = 3.0 / 876.0 * 255.0;
+        eprintln!("P010 500 -> {low:.3}, 503 -> {high:.3} (want +{expect:.3})");
+        assert!(
+            (high - low - expect).abs() < 0.25,
+            "10-bit steps survive: {low} -> {high}"
+        );
+        let level = (500.0 - 64.0) / 876.0 * 255.0;
+        assert!((low - level).abs() < 0.3, "500 -> {low}, want {level}");
+
+        if !has_norm16 {
+            return skip("no 16-bit textures to compare the byte-split P010 with");
+        }
+        let hdr = super::super::generate_test_p010_hdr10_frame(320, 180, 0);
+        for settings in [VideoRenderSettings::default(), hq()] {
+            renderer.set_settings(settings);
+            // Enlarged, so high-quality scaling runs bicubic.
+            let (w, h) = (480, 270);
+            let mut out = Vec::new();
+            for norm16 in [true, false] {
+                renderer.cpu_p010_norm16 = norm16;
+                out.push(
+                    renderer
+                        .render_cpu_to_fbo(&hdr, w, h, FitMode::Stretch)
+                        .expect("P010 render"),
+                );
+                assert_eq!(renderer.cpu_p010_is_16bit(), norm16);
+            }
+            let diffs: Vec<u8> = out[0]
+                .iter()
+                .zip(&out[1])
+                .map(|(a, b)| a.abs_diff(*b))
+                .collect();
+            let worst = diffs.iter().copied().max().unwrap();
+            let off = diffs.iter().filter(|&&d| d > 1).count();
+            eprintln!(
+                "R16 vs RG8 bytes (hq {}): worst channel difference {worst}, {off} of {} > 1",
+                settings.high_quality_scaling,
+                diffs.len()
+            );
+            // Texture filtering of 8-bit and 16-bit texels rounds a little
+            // differently: a stray level near black (steep sRGB slope), never
+            // a lost bit.
+            assert!(worst <= 2, "byte-split P010 matches R16: {worst}");
+            assert!(off * 10_000 <= diffs.len(), "{off} channels off by 2");
+        }
+    }
+
+    /// Redrawing the same CPU picture (resize, settings change while
+    /// paused) reuses its textures; a new picture, changed bytes or a
+    /// different P010 path uploads again.
+    #[test]
+    fn redraws_of_the_same_cpu_frame_skip_the_upload() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let display = (320, 180);
+        let mut frame = cpu_nv12(display, (352, 330), quadrants(display));
+        let uploads = |r: &EglDmaBufRenderer| r.cpu_uploads;
+        let first = renderer
+            .render_cpu_to_fbo(&frame, 160, 90, FitMode::Stretch)
+            .unwrap();
+        assert_eq!(uploads(&renderer), 1);
+        // A resize and a settings change redraw from the same textures.
+        let resized = renderer
+            .render_cpu_to_fbo(&frame, 200, 120, FitMode::Fit)
+            .unwrap();
+        assert_quadrants(&resized, (200, 120), "resized redraw");
+        renderer.set_settings(VideoRenderSettings {
+            brightness: 0.1,
+            ..VideoRenderSettings::default()
+        });
+        renderer
+            .render_cpu_to_fbo(&frame, 160, 90, FitMode::Stretch)
+            .unwrap();
+        renderer.set_settings(VideoRenderSettings::default());
+        let again = renderer
+            .render_cpu_to_fbo(&frame, 160, 90, FitMode::Stretch)
+            .unwrap();
+        assert_eq!(uploads(&renderer), 1, "redraws reuse the textures");
+        assert_eq!(first, again);
+        // The same buffer rewritten in place (same address and pts), as a
+        // frame pool does: uploaded again, and the new picture shows.
+        let before = frame.y_plane.as_ptr();
+        for b in frame.y_plane.iter_mut() {
+            *b = 16;
+        }
+        for b in frame.uv_plane.iter_mut() {
+            *b = 128;
+        }
+        assert_eq!(before, frame.y_plane.as_ptr());
+        let black = renderer
+            .render_cpu_to_fbo(&frame, 160, 90, FitMode::Stretch)
+            .unwrap();
+        assert_eq!(uploads(&renderer), 2);
+        assert_px(&black, 160, 40, 22, [0, 0, 0], 2, "rewritten frame");
+        // A new presentation time is a new picture.
+        frame.pts_secs = 1.0;
+        renderer
+            .render_cpu_to_fbo(&frame, 160, 90, FitMode::Stretch)
+            .unwrap();
+        assert_eq!(uploads(&renderer), 3);
+        // A different P010 path needs other textures.
+        let p010 = cpu_p010(display, (704, 704), |_, _| [512, 512, 512]);
+        renderer
+            .render_cpu_to_fbo(&p010, 160, 90, FitMode::Stretch)
+            .unwrap();
+        renderer
+            .render_cpu_to_fbo(&p010, 160, 90, FitMode::Stretch)
+            .unwrap();
+        assert_eq!(uploads(&renderer), 4);
+        renderer.cpu_p010_norm16 = !renderer.cpu_p010_norm16;
+        renderer
+            .render_cpu_to_fbo(&p010, 160, 90, FitMode::Stretch)
+            .unwrap();
+        assert_eq!(uploads(&renderer), 5);
+        // A failed upload forgets the textures' picture.
+        let mut short = frame.clone();
+        short.y_plane.truncate(100);
+        assert!(renderer
+            .render_cpu_to_fbo(&short, 160, 90, FitMode::Stretch)
+            .is_err());
+        assert!(renderer.last_upload.is_none());
+    }
+
+    /// Staged (pixel-unpack buffer) and client-memory uploads draw the
+    /// same picture, for every plane layout and odd strides.
+    #[test]
+    fn buffer_staged_uploads_match_client_memory() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let display = (322, 182);
+        let frames = [
+            cpu_nv12(display, (325, 331), quadrants(display)),
+            cpu_p010(display, (650, 650), |x, y| {
+                [64 + ((x * 3 + y) % 876) as u16, 300 + (x % 400) as u16, 700 - (y % 300) as u16]
+            }),
+        ];
+        for frame in &frames {
+            renderer.upload_ring.disabled = false;
+            let staged = renderer
+                .render_cpu_to_fbo(frame, 200, 120, FitMode::Fit)
+                .expect("staged upload");
+            assert_ne!(renderer.upload_ring.buffers[0], 0, "staging buffers in use");
+            assert!(!renderer.upload_ring.disabled);
+            renderer.upload_ring.disabled = true;
+            renderer.last_upload = None;
+            let client = renderer
+                .render_cpu_to_fbo(frame, 200, 120, FitMode::Fit)
+                .expect("client-memory upload");
+            assert_eq!(staged, client, "{:?}", frame.format);
+        }
+        renderer.upload_ring.disabled = false;
+    }
+
+    /// An exclusive context skips saving and restoring the caller's state
+    /// and draws exactly the same pictures.
+    #[test]
+    fn exclusive_and_shared_contexts_draw_the_same() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let display = (320, 180);
+        let frame = cpu_nv12(display, (352, 330), quadrants(display));
+        let p010 = super::super::generate_test_p010_hdr10_frame(320, 180, 0);
+        let mut out = Vec::new();
+        for exclusive in [true, false, true] {
+            renderer.set_exclusive_context(exclusive);
+            assert_eq!(renderer.exclusive_context(), exclusive);
+            out.push((
+                renderer
+                    .render_cpu_to_fbo(&frame, 200, 90, FitMode::Fit)
+                    .unwrap(),
+                renderer
+                    .render_cpu_to_fbo(&p010, 160, 90, FitMode::Stretch)
+                    .unwrap(),
+            ));
+        }
+        assert_eq!(out[0], out[1]);
+        assert_eq!(out[1], out[2]);
+        assert_quadrants(&out[0].0[..], (200, 90), "exclusive letterboxed draw");
+    }
+
+    /// Letterboxed pictures are scissored to their rectangle (the bars are
+    /// only cleared): bars stay black, the picture's edge rows and columns
+    /// are complete in both orientations, and the caller's scissor state
+    /// survives.
+    #[test]
+    fn letterbox_scissor_keeps_bars_black_and_the_picture_whole() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        // A uniform white 2.39:1 picture.
+        let display = (478, 200);
+        let frame = cpu_nv12(display, (480, 480), |_, _| [235, 128, 128]);
+        let (w, h) = (320, 180);
+        let geo = dmabuf_geometry_view(
+            display,
+            display,
+            (1, 1),
+            0,
+            (w, h),
+            FitMode::Fit,
+            &renderer.settings(),
+        );
+        let [x, top, sw, sh] = picture_scissor(geo.transform, w, h).expect("letterboxed");
+        assert_eq!((x, sw), (0, w));
+        assert!(top > 0 && sh < h, "{top} {sh}");
+        // Offscreen (row 0 = picture top).
+        let offscreen = renderer
+            .render_cpu_to_fbo(&frame, w, h, FitMode::Fit)
+            .unwrap();
+        // The bound framebuffer, GL orientation, shared context with a
+        // scissor set by the caller.
+        renderer.set_exclusive_context(false);
+        let gl = renderer.gl;
+        {
+            let _current = renderer.bind_owned().unwrap();
+            renderer.ensure_target(w, h).unwrap();
+            unsafe {
+                (gl.bind_framebuffer)(GL_FRAMEBUFFER, renderer.target.fbo);
+                (gl.scissor)(1, 2, 3, 4);
+                (gl.enable)(GL_SCISSOR_TEST);
+            }
+        }
+        renderer
+            .render_cpu_to_current_fb(&frame, w, h, FitMode::Fit)
+            .unwrap();
+        let _current = renderer.bind_owned().unwrap();
+        assert_ne!(unsafe { (gl.is_enabled)(GL_SCISSOR_TEST) }, 0);
+        let mut scissor = [0; 4];
+        unsafe { (gl.get_integerv)(GL_SCISSOR_BOX, scissor.as_mut_ptr()) };
+        assert_eq!(scissor, [1, 2, 3, 4]);
+        unsafe { (gl.disable)(GL_SCISSOR_TEST) };
+        let window = renderer.read_target(w, h).unwrap();
+        for (pixels, what) in [(&offscreen, "offscreen"), (&window, "window")] {
+            // Picture rows: the bars above and below are exactly black,
+            // every picture row is white from edge to edge.
+            let white_rows: Vec<u32> = (0..h)
+                .filter(|&y| px(pixels, w, w / 2, y)[0] > 128)
+                .collect();
+            let (first, last) = (white_rows[0], *white_rows.last().unwrap());
+            assert_eq!(white_rows.len() as u32, last - first + 1, "{what}");
+            assert!(first > 0 && last < h - 1, "{what}: bars exist");
+            let picture_h = f64::from(w) * 200.0 / 478.0;
+            assert!(
+                (f64::from(last - first + 1) - picture_h).abs() <= 2.0,
+                "{what}: {first}..={last}"
+            );
+            for y in [first + 1, last - 1] {
+                for x in [0, w - 1] {
+                    assert_px(pixels, w, x, y, [255, 255, 255], 2, what);
+                }
+            }
+            for y in (0..first.saturating_sub(1)).chain(last + 2..h) {
+                assert_px(pixels, w, w / 2, y, [0, 0, 0], 0, what);
+            }
+        }
+        // Both orientations draw the same rows.
+        let flipped: Vec<u8> = window
+            .chunks(w as usize * 4)
+            .rev()
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(flipped, offscreen, "window rows are the offscreen rows flipped");
     }
 
     #[test]
@@ -6438,6 +7101,9 @@ mod tests {
         let frame = EngineFrame::Cpu(cpu_nv12(display, (352, 330), quadrants(display)));
         let (w, h) = (160, 90);
         let gl = renderer.gl;
+        // The subsurface case: a toolkit shares the context.
+        assert!(renderer.exclusive_context(), "own headless context");
+        renderer.set_exclusive_context(false);
         {
             let _current = renderer.bind_owned().unwrap();
             renderer.ensure_target(w, h).unwrap();

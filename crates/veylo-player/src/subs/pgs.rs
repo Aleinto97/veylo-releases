@@ -39,6 +39,9 @@ pub const FALLBACK_DISPLAY_SECS: f64 = 8.0;
 const KEEP_BEHIND_SECS: f64 = 30.0;
 /// Hard cap on the timeline length.
 const MAX_EVENTS: usize = 128;
+/// Hard cap on the RGBA bytes the streamed timeline holds (a few full-size
+/// bitmaps would otherwise exhaust a low-RAM phone); oldest events go first.
+pub const MAX_EVENT_BYTES: usize = 24 << 20;
 /// PGS allows 64 objects per epoch.
 const MAX_OBJECTS: usize = 64;
 const SAME_PTS_EPSILON: f64 = 1e-3;
@@ -106,6 +109,11 @@ pub struct PgsEvent {
     pub start_secs: f64,
     pub end_secs: f64,
     pub bitmap: Option<SubtitleBitmap>,
+}
+
+/// RGBA bytes held by an event.
+fn event_bytes(e: &PgsEvent) -> usize {
+    e.bitmap.as_ref().map_or(0, |b| b.rgba.len())
 }
 
 /// A decoded object: 8-bit palette indices, row-major.
@@ -446,6 +454,15 @@ impl PgsDecoder {
             let excess = self.events.len() - MAX_EVENTS;
             self.events.drain(..excess);
         }
+        // Bounded bytes as well as count: evict the oldest, but always keep
+        // the newest event.
+        let mut total: usize = self.events.iter().map(event_bytes).sum();
+        let mut evict = 0;
+        while total > MAX_EVENT_BYTES && evict + 1 < self.events.len() {
+            total -= event_bytes(&self.events[evict]);
+            evict += 1;
+        }
+        self.events.drain(..evict);
     }
 
     /// The bitmap on screen at `time_secs` (stream time, no delay).
@@ -522,18 +539,22 @@ pub struct SupDisplaySet {
 /// position.
 #[derive(Debug, Clone)]
 pub struct SupTimeline {
-    data: std::sync::Arc<[u8]>,
+    /// The file as loaded: the `Vec` is moved into the `Arc`, never copied.
+    data: std::sync::Arc<Vec<u8>>,
     sets: Vec<SupDisplaySet>,
     cache: Vec<std::sync::OnceLock<Option<SubtitleBitmap>>>,
     serial: u64,
+    /// The window centre of the last [`SupTimeline::trim_cache`], so an
+    /// unchanged position costs nothing.
+    last_centre: Option<usize>,
 }
 
 impl SupTimeline {
     /// Indexes a `.sup` file: a sequence of `PG` segments (`"PG"`, 32-bit
     /// 90 kHz PTS and DTS, segment type, 16-bit length, payload). Corrupt
     /// data ends the index early. `None` when no display set is found.
-    pub fn parse(data: impl Into<std::sync::Arc<[u8]>>) -> Option<Self> {
-        let data: std::sync::Arc<[u8]> = data.into();
+    pub fn parse(data: impl Into<std::sync::Arc<Vec<u8>>>) -> Option<Self> {
+        let data: std::sync::Arc<Vec<u8>> = data.into();
         let mut sets: Vec<SupDisplaySet> = Vec::new();
         // PCS of the display set being read: (pts, segment offset, objects?).
         let mut open: Option<(f64, usize, bool)> = None;
@@ -612,6 +633,7 @@ impl SupTimeline {
             sets,
             cache,
             serial: SUP_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+            last_centre: None,
         })
     }
 
@@ -648,6 +670,12 @@ impl SupTimeline {
         } else {
             0
         };
+        // Lookups only decode the set on screen, which is inside the window
+        // around `centre`: nothing to drop until the position moves on.
+        if self.last_centre == Some(centre) {
+            return;
+        }
+        self.last_centre = Some(centre);
         let keep = centre.saturating_sub(SUP_CACHE_KEEP)..centre + SUP_CACHE_KEEP;
         for (i, slot) in self.cache.iter_mut().enumerate() {
             if !keep.contains(&i) && slot.get().is_some() {
@@ -668,9 +696,10 @@ impl SupTimeline {
         decoder.push_data(bytes, f64::NAN);
         let event = decoder
             .events
-            .iter()
+            .iter_mut()
             .find(|e| (e.start_secs - set.start_secs).abs() <= SAME_PTS_EPSILON)?;
-        let mut bitmap = event.bitmap.clone()?;
+        // The decoder is throwaway: take the picture instead of copying it.
+        let mut bitmap = event.bitmap.take()?;
         // Stable per file and display set, distinct from streamed ids.
         bitmap.id = SUP_ID_TAG | ((self.serial & 0x7FFF_FFFF) << 32) | (i as u64 + 1);
         Some(bitmap)
@@ -1597,6 +1626,36 @@ pub(crate) mod tests {
         assert!(d.events().len() <= MAX_EVENTS);
         assert!(d.active_at(399.5).is_some());
         assert!(d.active_at(10.0).is_none());
+    }
+
+    fn big_bitmap(bytes: usize) -> SubtitleBitmap {
+        SubtitleBitmap {
+            id: 0,
+            width: 1,
+            height: 1,
+            x: 0,
+            y: 0,
+            video_width: 1,
+            video_height: 1,
+            rgba: vec![0u8; bytes],
+        }
+    }
+
+    #[test]
+    fn timeline_bytes_are_bounded() {
+        let mut d = PgsDecoder::new();
+        // Ten 6 MiB pictures, 1 s apart: only the newest few fit the budget.
+        for i in 0..10 {
+            d.insert_event(f64::from(i), Some(big_bitmap(6 << 20)));
+        }
+        let bytes: usize = d.events().iter().map(event_bytes).sum();
+        assert!(bytes <= MAX_EVENT_BYTES, "{bytes}");
+        assert_eq!(d.events().len(), 4);
+        assert_eq!(d.events().last().map(|e| e.start_secs), Some(9.0));
+        // One picture over the budget alone is still kept.
+        let mut d = PgsDecoder::new();
+        d.insert_event(0.0, Some(big_bitmap(MAX_EVENT_BYTES + 1)));
+        assert_eq!(d.events().len(), 1);
     }
 
     fn hex(s: &str) -> Vec<u8> {

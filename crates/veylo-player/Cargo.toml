@@ -81,3 +81,7 @@ windows = { version = "0.62", features = [
 ] }
 # (windows 0.62 always exports `windows::core::implement`; there is no
 # `implement` feature any more.)
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

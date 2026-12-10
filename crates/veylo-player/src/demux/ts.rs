@@ -718,16 +718,52 @@ fn nal_type(codec: &VideoCodec, nal: &[u8]) -> u8 {
     }
 }
 
+/// Index just past the next `00 00 01` start code at or after `from`.
+fn next_start_code(data: &[u8], mut from: usize) -> Option<usize> {
+    while from + 3 <= data.len() {
+        if data[from + 2] > 1 {
+            // No start code can begin at the next two bytes either.
+            from += 3;
+        } else if data[from] == 0 && data[from + 1] == 0 && data[from + 2] == 1 {
+            return Some(from + 3);
+        } else {
+            from += 1;
+        }
+    }
+    None
+}
+
 /// Whether an Annex-B access unit starts a decodable picture: an H.264
 /// IDR (or a recovery-point SEI), or an HEVC IRAP picture (BLA/IDR/CRA).
+///
+/// The answer is known at the access unit's first picture slice (all slices
+/// of a picture are alike, and its SEI comes first), so the rest of the
+/// frame, megabytes of a 4K one, is never scanned.
 pub(crate) fn is_keyframe(codec: &VideoCodec, data: &[u8]) -> bool {
-    bitstream::split_annexb_nals(data).iter().any(|nal| {
-        let t = nal_type(codec, nal);
-        match codec {
-            VideoCodec::Hevc => (16..=21).contains(&t),
-            _ => t == 5 || (t == 6 && sei_first_payload_type(&nal[1..]) == Some(6)),
+    let mut at = next_start_code(data, 0);
+    while let Some(start) = at {
+        let following = next_start_code(data, start);
+        let mut end = following.map_or(data.len(), |n| n - 3);
+        while end > start && data[end - 1] == 0 {
+            end -= 1;
         }
-    })
+        if end > start {
+            let nal = &data[start..end];
+            let t = nal_type(codec, nal);
+            match codec {
+                // VCL NAL units are types 0..=31: the first one decides.
+                VideoCodec::Hevc if t < 32 => return (16..=21).contains(&t),
+                VideoCodec::Hevc => {}
+                _ if t == 5 => return true,
+                _ if t == 6 && sei_first_payload_type(&nal[1..]) == Some(6) => return true,
+                // A non-IDR slice (or slice data partition).
+                _ if (1..=4).contains(&t) => return false,
+                _ => {}
+            }
+        }
+        at = following;
+    }
+    false
 }
 
 fn sei_first_payload_type(b: &[u8]) -> Option<u32> {
@@ -830,23 +866,89 @@ impl PacketReader {
     }
 }
 
+/// A PES packet being reassembled.
+struct PesPending {
+    /// The PES header, parsed from the first transport packet's payload when
+    /// it arrived whole there (nearly always). `data` then holds the
+    /// elementary stream bytes only: the header is never copied in, so it
+    /// never has to be shifted out of a multi-megabyte frame again.
+    header: Option<PesHeader>,
+    /// With `header`: the payload so far. Without (a header that does not
+    /// fit the first packet, or garbage): the raw PES bytes.
+    data: Vec<u8>,
+}
+
+impl PesPending {
+    /// Starts a PES from the payload of its first transport packet, with
+    /// room for `hint` bytes (the previous PES of the PID).
+    fn start(payload: &[u8], hint: usize) -> Self {
+        let (header, first) = match parse_pes_header(payload) {
+            Some(h) => (Some(h), &payload[h.payload_offset..]),
+            None => (None, payload),
+        };
+        let mut data = Vec::with_capacity(first.len().max(hint));
+        data.extend_from_slice(first);
+        Self { header, data }
+    }
+
+    /// Bytes of the PES as transmitted so far (header included).
+    fn raw_len(&self) -> usize {
+        self.header.map_or(0, |h| h.payload_offset) + self.data.len()
+    }
+
+    /// Whether a length-bounded PES has all its bytes.
+    fn complete(&self) -> bool {
+        match self.header {
+            Some(h) => h.packet_length != 0 && self.raw_len() >= 6 + h.packet_length,
+            None => {
+                let b = &self.data;
+                b.len() >= 6 && {
+                    let len = usize::from(be16(b, 4));
+                    len != 0 && b.len() >= 6 + len
+                }
+            }
+        }
+    }
+}
+
+/// A completed PES packet: see [`PesPending::header`].
+struct PesPacket {
+    header: Option<PesHeader>,
+    data: Vec<u8>,
+}
+
+impl PesPacket {
+    /// Header and elementary stream payload; `None` for a malformed PES.
+    fn into_parts(self) -> Option<(PesHeader, Vec<u8>)> {
+        match self.header {
+            Some(h) => Some((h, self.data)),
+            None => split_pes(self.data),
+        }
+    }
+}
+
 /// PES packets being reassembled, per PID.
 #[derive(Default)]
 struct PesAssembler {
-    bufs: HashMap<u16, Vec<u8>>,
+    bufs: HashMap<u16, PesPending>,
+    /// Size of the last PES payload of each PID: the next one is likely
+    /// about as large, so its buffer is allocated once, not grown by
+    /// doubling (and copying) through a 4K frame.
+    sizes: HashMap<u16, usize>,
 }
 
 impl PesAssembler {
     /// Feeds one payload; completed PES packets are appended to `out`.
-    fn feed(&mut self, pid: u16, pusi: bool, payload: &[u8], out: &mut Vec<(u16, Vec<u8>)>) {
+    fn feed(&mut self, pid: u16, pusi: bool, payload: &[u8], out: &mut Vec<(u16, PesPacket)>) {
         if pusi {
             if let Some(prev) = self.bufs.remove(&pid) {
-                out.push((pid, prev));
+                self.finish(pid, prev, out);
             }
-            self.bufs.insert(pid, payload.to_vec());
+            let hint = self.sizes.get(&pid).map_or(0, |&n| n + n / 8);
+            self.bufs.insert(pid, PesPending::start(payload, hint));
         } else if let Some(b) = self.bufs.get_mut(&pid) {
-            b.extend_from_slice(payload);
-            if b.len() > MAX_PES_SIZE {
+            b.data.extend_from_slice(payload);
+            if b.raw_len() > MAX_PES_SIZE {
                 log::warn!("ts: dropping oversized PES on PID {pid:#x}");
                 self.bufs.remove(&pid);
                 return;
@@ -856,25 +958,41 @@ impl PesAssembler {
             return;
         }
         // Bounded PES packets complete without waiting for the next start.
-        let done = self.bufs.get(&pid).is_some_and(|b| {
-            b.len() >= 6 && {
-                let len = usize::from(be16(b, 4));
-                len != 0 && b.len() >= 6 + len
-            }
-        });
-        if done {
+        if self.bufs.get(&pid).is_some_and(PesPending::complete) {
             if let Some(b) = self.bufs.remove(&pid) {
-                out.push((pid, b));
+                self.finish(pid, b, out);
             }
         }
     }
 
-    fn flush(&mut self, out: &mut Vec<(u16, Vec<u8>)>) {
+    /// Hands a PES over: cut to its stated length, without slack capacity.
+    fn finish(&mut self, pid: u16, pending: PesPending, out: &mut Vec<(u16, PesPacket)>) {
+        let PesPending { header, mut data } = pending;
+        if let Some(h) = header {
+            if h.packet_length != 0 {
+                // `6 + length` counts the header: a PES shorter than that
+                // is malformed.
+                let Some(keep) = (6 + h.packet_length).checked_sub(h.payload_offset) else {
+                    return;
+                };
+                data.truncate(keep);
+            }
+            self.sizes.insert(pid, data.len().min(MAX_PES_SIZE));
+        }
+        // A buffer sized from a larger predecessor (or grown past the
+        // frame) would sit in the packet queue with its slack.
+        if data.capacity() > data.len() + data.len() / 4 + 4096 {
+            data.shrink_to_fit();
+        }
+        out.push((pid, PesPacket { header, data }));
+    }
+
+    fn flush(&mut self, out: &mut Vec<(u16, PesPacket)>) {
         let mut pids: Vec<u16> = self.bufs.keys().copied().collect();
         pids.sort_unstable();
         for pid in pids {
             if let Some(b) = self.bufs.remove(&pid) {
-                out.push((pid, b));
+                self.finish(pid, b, out);
             }
         }
     }
@@ -1292,8 +1410,8 @@ impl TsDemuxer {
                     eof = true;
                 }
             }
-            for (pid, data) in done.drain(..) {
-                let (Some(kind), Some((h, payload))) = (kinds.get(&pid), split_pes(data)) else {
+            for (pid, pes) in done.drain(..) {
+                let (Some(kind), Some((h, payload))) = (kinds.get(&pid), pes.into_parts()) else {
                     continue;
                 };
                 let p = probes.entry(pid).or_default();
@@ -1409,14 +1527,14 @@ impl TsDemuxer {
                 false
             }
         };
-        for (pid, data) in done {
-            self.finish_pes(pid, data);
+        for (pid, pes) in done {
+            self.finish_pes(pid, pes);
         }
         Ok(more)
     }
 
-    fn finish_pes(&mut self, pid: u16, data: Vec<u8>) {
-        let Some((h, payload)) = split_pes(data) else {
+    fn finish_pes(&mut self, pid: u16, pes: PesPacket) {
+        let Some((h, payload)) = pes.into_parts() else {
             return;
         };
         if payload.is_empty() {
@@ -2372,6 +2490,92 @@ mod tests {
         assert!(parse_pes_header(&[0, 0, 2, 0xE0, 0, 0]).is_none());
         let (h, payload) = split_pes(pes(0xC0, None, None, b"hello", true)).unwrap();
         assert_eq!((h.pts, payload.as_slice()), (None, &b"hello"[..]));
+    }
+
+    #[test]
+    fn assembler_strips_the_header_and_sizes_buffers_from_the_last_pes() {
+        let mut asm = PesAssembler::default();
+        let mut out = Vec::new();
+        let big = vec![7u8; 60_000];
+        let first = pes(0xE0, Some(9000), Some(9000), &big, false);
+        // Cut into transport-sized payloads.
+        for (k, chunk) in first.chunks(184).enumerate() {
+            asm.feed(0x100, k == 0, chunk, &mut out);
+        }
+        assert!(out.is_empty(), "an unbounded PES waits for the next start");
+        let second = pes(0xE0, Some(12_000), Some(12_000), b"tiny", false);
+        asm.feed(0x100, true, &second, &mut out);
+        let (pid, done) = out.pop().unwrap();
+        assert_eq!(pid, 0x100);
+        // Parsed from the first packet: no header bytes left in the data.
+        let h = done.header.expect("header parsed up front");
+        assert_eq!((h.pts, h.dts), (Some(9000), Some(9000)));
+        assert_eq!(done.data, big);
+        assert!(done.data.capacity() <= big.len() + big.len() / 4 + 4096);
+        // The next PES reserves room for a frame like the last one.
+        assert!(asm.bufs[&0x100].data.capacity() >= big.len());
+        asm.flush(&mut out);
+        let (_, tiny) = out.pop().unwrap();
+        assert_eq!(tiny.data, b"tiny");
+        assert!(tiny.data.capacity() <= 4 + 1 + 4096, "slack is shrunk away");
+        let (h, payload) = tiny.into_parts().unwrap();
+        assert_eq!((h.pts, payload.as_slice()), (Some(12_000), &b"tiny"[..]));
+    }
+
+    #[test]
+    fn assembler_bounded_pes_completes_and_header_split_falls_back_to_raw() {
+        let mut asm = PesAssembler::default();
+        let mut out = Vec::new();
+        let p = pes(0xC0, Some(500), None, b"hello world", true);
+        asm.feed(0x101, true, &p, &mut out);
+        let (_, done) = out.pop().expect("bounded PES completes by itself");
+        assert_eq!(done.into_parts().unwrap().1, b"hello world");
+        // A header cut across two payloads is parsed once the PES is whole.
+        let p = pes(0xC0, Some(500), None, b"hello world", true);
+        asm.feed(0x101, true, &p[..8], &mut out);
+        assert!(out.is_empty());
+        asm.feed(0x101, false, &p[8..], &mut out);
+        let (_, done) = out.pop().unwrap();
+        assert!(done.header.is_none());
+        let (h, payload) = done.into_parts().unwrap();
+        assert_eq!((h.pts, payload.as_slice()), (Some(500), &b"hello world"[..]));
+        // A continuation without a start is ignored.
+        asm.feed(0x102, false, b"stray", &mut out);
+        assert!(out.is_empty() && !asm.bufs.contains_key(&0x102));
+    }
+
+    #[test]
+    fn keyframe_scan_stops_at_the_first_picture_slice() {
+        let sc = [0u8, 0, 0, 1];
+        let au = |nals: &[&[u8]]| {
+            let mut v = Vec::new();
+            for n in nals {
+                v.extend_from_slice(&sc);
+                v.extend_from_slice(n);
+            }
+            v
+        };
+        let junk = [0x65u8; 64];
+        // AUD, SPS, then a non-IDR slice followed by (bogus) IDR bytes.
+        assert!(!is_keyframe(
+            &VideoCodec::H264,
+            &au(&[&[0x09, 0xF0], &[0x67, 1, 2], &[0x41, 1], &junk])
+        ));
+        assert!(is_keyframe(
+            &VideoCodec::H264,
+            &au(&[&[0x09, 0xF0], &[0x67, 1, 2], &[0x65, 1]])
+        ));
+        // Recovery point SEI (payload type 6) before a non-IDR slice.
+        assert!(is_keyframe(
+            &VideoCodec::H264,
+            &au(&[&[0x06, 0x06, 1, 0x80], &[0x41, 1]])
+        ));
+        // HEVC: IDR_W_RADL (19) is a keyframe, TRAIL_R (1) is not.
+        assert!(is_keyframe(&VideoCodec::Hevc, &au(&[&[0x40, 1], &[19 << 1, 1, 0xAA]])));
+        assert!(!is_keyframe(&VideoCodec::Hevc, &au(&[&[0x40, 1], &[1 << 1, 1, 0xAA]])));
+        assert!(!is_keyframe(&VideoCodec::H264, &[]));
+        // Three-byte start codes and trailing zeros.
+        assert!(is_keyframe(&VideoCodec::H264, &[0, 0, 1, 0x65, 9, 0, 0, 0]));
     }
 
     #[test]

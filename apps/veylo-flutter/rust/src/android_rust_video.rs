@@ -528,6 +528,7 @@ impl Drop for ExitGuard {
 
 fn gl_thread(window: NativeWindow, hdr_output: bool, ready: SyncSender<bool>) {
     let _exit = ExitGuard;
+    raise_display_priority();
     let mut gl = match GlOutput::create(&window, hdr_output) {
         Ok(gl) => gl,
         Err(why) => {
@@ -562,6 +563,20 @@ fn gl_thread(window: NativeWindow, hdr_output: bool, ready: SyncSender<bool>) {
 
 /// Failed swaps are logged for the first one and then every this many.
 const SWAP_ERROR_LOG_EVERY: u64 = 300;
+
+/// Android's `THREAD_PRIORITY_DISPLAY`: the nice value of the system's own display threads.
+const THREAD_PRIORITY_DISPLAY: libc::c_int = -4;
+
+/// Runs this (the `veylo-gl`) thread at display priority, so presentation keeps its cadence
+/// while decoding and the Flutter UI load the CPU. On Linux / Android `setpriority` with
+/// `PRIO_PROCESS` and 0 acts on the calling thread only. A refusal leaves the default.
+fn raise_display_priority() {
+    // SAFETY: plain syscall wrapper, no pointers.
+    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, THREAD_PRIORITY_DISPLAY) };
+    if rc != 0 {
+        log(&format!("render thread priority unchanged ({})", std::io::Error::last_os_error()));
+    }
+}
 
 fn render_loop(gl: &mut GlOutput) {
     let mut commit_seq = 0u64;

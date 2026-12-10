@@ -1969,8 +1969,13 @@ mod home_warmup {
 }
 
 fn to_cstring_ptr(v: Value) -> *mut c_char {
-    let s = v.to_string().replace('\0', "");
-    CString::new(s).unwrap_or_else(|_| CString::new("{}").unwrap()).into_raw()
+    // serde_json escapes NUL as \u0000, so the fast path avoids scanning+copying
+    // the whole response string a second time (matters for large subtitle payloads).
+    let mut bytes = serde_json::to_vec(&v).unwrap_or_else(|_| b"{}".to_vec());
+    if bytes.contains(&0) {
+        bytes.retain(|&b| b != 0);
+    }
+    CString::new(bytes).unwrap_or_else(|_| CString::new("{}").unwrap()).into_raw()
 }
 
 static AUTOPLAY_TASKS: OnceLock<Mutex<HashMap<i64, tokio::task::AbortHandle>>> = OnceLock::new();

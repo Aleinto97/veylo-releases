@@ -281,6 +281,31 @@ pub(crate) fn length_prefixed_sample(codec: NalCodec, nals: &[&[u8]]) -> Vec<u8>
     out
 }
 
+/// Whether `data` already is the sample [`length_prefixed_sample`] would
+/// build from `nals` (its split): 4-byte big-endian lengths, each unit
+/// right behind its prefix, nothing dropped and nothing left over. The
+/// usual MP4 / MKV packet then goes to VideoToolbox without a copy.
+pub(crate) fn is_length_prefixed_sample(codec: NalCodec, data: &[u8], nals: &[&[u8]]) -> bool {
+    let mut pos = 0usize;
+    for nal in nals {
+        match codec.nal_type(nal) {
+            Some(t) if !codec.is_dropped(t) => {}
+            _ => return false,
+        }
+        let Some(prefix) = data.get(pos..pos + 4) else {
+            return false;
+        };
+        let Ok(len) = u32::try_from(nal.len()) else {
+            return false;
+        };
+        if prefix != len.to_be_bytes() || !std::ptr::eq(data[pos + 4..].as_ptr(), nal.as_ptr()) {
+            return false;
+        }
+        pos += 4 + nal.len();
+    }
+    pos == data.len()
+}
+
 /// Parameter sets (NAL units with their headers, EBSP form).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ParamSets {
@@ -352,7 +377,7 @@ impl ParamSets {
 pub(crate) fn sei_hdr_metadata(codec: NalCodec, nal: &[u8]) -> Option<HdrMetadata> {
     match codec {
         NalCodec::H264 => {
-            let hdr = bitstream::parse_sei_hdr_metadata(&bitstream::rbsp_from_ebsp(nal.get(1..)?));
+            let hdr = bitstream::sei_hdr_metadata_from_ebsp(nal.get(1..)?);
             (hdr != HdrMetadata::default()).then_some(hdr)
         }
         NalCodec::Hevc => hevc::sei_hdr_metadata(nal),
@@ -892,7 +917,12 @@ pub(crate) fn pack_rows(src: &[u8], stride: usize, row_bytes: usize, rows: usize
     if row_bytes > stride || src.len() < stride.checked_mul(rows - 1)?.checked_add(row_bytes)? {
         return None;
     }
-    let mut out = Vec::with_capacity(row_bytes * rows);
+    // Pooled: the `VideoFrame` hands the plane back on drop.
+    let mut out = crate::pool::take_plane_empty(row_bytes * rows);
+    if stride == row_bytes {
+        out.extend_from_slice(&src[..row_bytes * rows]);
+        return Some(out);
+    }
     for row in src.chunks(stride).take(rows) {
         out.extend_from_slice(&row[..row_bytes]);
     }
@@ -1861,8 +1891,13 @@ mod imp {
                     irap = Some(t);
                 }
             }
+            let sample = if is_length_prefixed_sample(codec, &packet.data, &nals) {
+                Cow::Borrowed(packet.data.as_slice())
+            } else {
+                Cow::Owned(length_prefixed_sample(codec, &nals))
+            };
             Some(Prepared {
-                sample: Cow::Owned(length_prefixed_sample(codec, &nals)),
+                sample,
                 // The container's flag also admits recovery-point I pictures
                 // (open-GOP H.264 in TS); IDR / IRAP units count regardless.
                 keyframe: irap.is_some() || packet.is_keyframe,
@@ -2382,6 +2417,15 @@ mod tests {
         let nals = split_packet_nals(&data, 4, true).unwrap();
         assert_eq!(nals.len(), 5);
         let sample = length_prefixed_sample(NalCodec::H264, &nals);
+        assert!(!is_length_prefixed_sample(NalCodec::H264, &data, &nals));
+        // The rebuilt sample is its own identity; dropping SPS/PPS or a
+        // short length size is not.
+        let again = split_packet_nals(&sample, 4, false).unwrap();
+        assert!(is_length_prefixed_sample(NalCodec::H264, &sample, &again));
+        let mut with_sps = vec![0, 0, 0, 4, 0x67, 0x64, 0x00, 0x1f];
+        with_sps.extend_from_slice(&sample);
+        let nals = split_packet_nals(&with_sps, 4, false).unwrap();
+        assert!(!is_length_prefixed_sample(NalCodec::H264, &with_sps, &nals));
         // The trailing zero of the IDR is `trailing_zero_8bits`, dropped by the splitter.
         assert_eq!(
             sample,

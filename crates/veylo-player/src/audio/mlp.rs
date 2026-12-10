@@ -534,7 +534,7 @@ impl MlpDecoder {
     /// corrupt ones are dropped with a warning and decoding resumes at the
     /// next major sync.
     pub fn decode(&mut self, data: &[u8], pts_secs: f64) -> Result<Vec<AudioFrame>> {
-        let mut frames = Vec::new();
+        let mut frames: Vec<AudioFrame> = Vec::new();
         let mut off = 0;
         let mut produced: u64 = 0;
         while data.len() - off >= 4 {
@@ -562,12 +562,23 @@ impl MlpDecoder {
                     let info = self.info.expect("output implies a major sync");
                     let channels = (self.out_mask.count_ones() as u16).max(1);
                     let n = samples.len() as u64 / u64::from(channels);
-                    frames.push(AudioFrame {
-                        pts_secs: pts_secs + produced as f64 / f64::from(info.sample_rate),
-                        sample_rate: info.sample_rate,
-                        channels,
-                        samples,
-                    });
+                    // The access units of one packet are contiguous: merge
+                    // them into one frame (the first one's PTS) so the audio
+                    // queue is locked once per packet, not once per unit.
+                    match frames.last_mut() {
+                        Some(last)
+                            if last.sample_rate == info.sample_rate
+                                && last.channels == channels =>
+                        {
+                            last.samples.extend_from_slice(&samples);
+                        }
+                        _ => frames.push(AudioFrame {
+                            pts_secs: pts_secs + produced as f64 / f64::from(info.sample_rate),
+                            sample_rate: info.sample_rate,
+                            channels,
+                            samples,
+                        }),
+                    }
                     produced += n;
                 }
                 Ok(None) => {}
@@ -1711,7 +1722,11 @@ mod tests {
             }
         }
         assert_eq!(pcm, fx.reference);
-        assert!((last_pts - (10.0 + (aus.len() - 1) as f64 * au_secs)).abs() < 1e-9);
+        // The access units of one packet come out as one frame, stamped
+        // with the first unit's time: the last frame starts with the last
+        // packet.
+        let last_packet_first_au = (aus.len() - 1) / 5 * 5;
+        assert!((last_pts - (10.0 + last_packet_first_au as f64 * au_secs)).abs() < 1e-9);
     }
 
     #[test]

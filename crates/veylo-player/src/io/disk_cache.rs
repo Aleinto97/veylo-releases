@@ -22,6 +22,11 @@
 //! counter; nothing about the source (URL, host, tokens) is written to disk
 //! besides the media bytes themselves.
 //!
+//! Concurrency: the slot table lives in RAM behind a read/write lock that is
+//! never held across file I/O (positional `pread`/`pwrite`), so
+//! [`DiskCache::contains`] and friends never wait for a 256 KiB read or
+//! write in progress on another thread, and reads and writes overlap.
+//!
 //! Standard library only.
 
 use std::collections::{HashMap, VecDeque};
@@ -29,7 +34,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The embedder's cache home, set with [`set_cache_root`].
@@ -59,7 +64,49 @@ fn clear_cache_root() {
 /// Distinguishes cache files created by one process in the same instant.
 static FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Where a cached block lives in the file.
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    slot: usize,
+    /// Valid bytes in the slot.
+    len: usize,
+    /// Distinguishes two lives of the same block in the same slot, so a
+    /// positional read that raced an eviction is never mistaken for valid.
+    generation: u64,
+}
+
+/// The in-RAM index: it alone answers `contains`/`len`, so those never wait
+/// for a read or write of block data (neither holds the index lock while the
+/// kernel moves the bytes).
+struct Index {
+    /// Block index -> where it is stored. Only blocks whose bytes are fully
+    /// written are listed.
+    map: HashMap<u64, Entry>,
+    /// Cached block indices, oldest first.
+    order: VecDeque<u64>,
+    /// Slots never used or freed by a failed write.
+    free: Vec<usize>,
+    used: u64,
+    next_generation: u64,
+}
+
+impl Index {
+    fn touch(&mut self, block_idx: u64) {
+        if self.order.back() == Some(&block_idx) {
+            return;
+        }
+        if let Some(p) = self.order.iter().rposition(|&b| b == block_idx) {
+            self.order.remove(p);
+        }
+        self.order.push_back(block_idx);
+    }
+}
+
 /// Fixed-slot ring cache of blocks in one (unlinked) temporary file.
+///
+/// All methods take `&self`: readers and writers on several threads run
+/// their (positional) file I/O side by side, and only the short index
+/// updates around them are serialised.
 pub struct DiskCache {
     /// `None` only while dropping (non-Unix: closed before removal).
     file: Option<File>,
@@ -68,17 +115,11 @@ pub struct DiskCache {
     path: Option<PathBuf>,
     block_size: usize,
     slots: usize,
-    /// Block index -> (slot, valid bytes in the slot).
-    map: HashMap<u64, (usize, usize)>,
-    /// Cached block indices, oldest first.
-    order: VecDeque<u64>,
-    /// Slots never used or freed by a failed write.
-    free: Vec<usize>,
-    used: u64,
+    index: RwLock<Index>,
     hits: AtomicU64,
     /// Serialises seek + read/write pairs where there is no positional I/O.
-    #[cfg(not(unix))]
-    io_lock: std::sync::Mutex<()>,
+    #[cfg(not(any(unix, windows)))]
+    io_lock: Mutex<()>,
 }
 
 impl std::fmt::Debug for DiskCache {
@@ -86,8 +127,8 @@ impl std::fmt::Debug for DiskCache {
         f.debug_struct("DiskCache")
             .field("block_size", &self.block_size)
             .field("slots", &self.slots)
-            .field("cached_blocks", &self.map.len())
-            .field("used_bytes", &self.used)
+            .field("cached_blocks", &self.len())
+            .field("used_bytes", &self.used_bytes())
             .field("hits", &self.hits())
             .finish_non_exhaustive()
     }
@@ -235,13 +276,16 @@ impl DiskCache {
             path,
             block_size,
             slots,
-            map: HashMap::with_capacity(slots.min(1 << 16)),
-            order: VecDeque::with_capacity(slots.min(1 << 16)),
-            free: (0..slots).rev().collect(),
-            used: 0,
+            index: RwLock::new(Index {
+                map: HashMap::with_capacity(slots.min(1 << 16)),
+                order: VecDeque::with_capacity(slots.min(1 << 16)),
+                free: (0..slots).rev().collect(),
+                used: 0,
+                next_generation: 0,
+            }),
             hits: AtomicU64::new(0),
-            #[cfg(not(unix))]
-            io_lock: std::sync::Mutex::new(()),
+            #[cfg(not(any(unix, windows)))]
+            io_lock: Mutex::new(()),
         })
     }
 
@@ -251,9 +295,17 @@ impl DiskCache {
         Self::new(&Self::temp_fallback_dir(), block_size, max_bytes)
     }
 
+    fn read_index(&self) -> RwLockReadGuard<'_, Index> {
+        self.index.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write_index(&self) -> RwLockWriteGuard<'_, Index> {
+        self.index.write().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Bytes of block data currently cached.
     pub fn used_bytes(&self) -> u64 {
-        self.used
+        self.read_index().used
     }
 
     /// Most bytes the cache can hold (`slots * block_size`).
@@ -278,128 +330,142 @@ impl DiskCache {
 
     /// Blocks currently cached.
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.read_index().map.len()
     }
 
     /// Whether no block is cached.
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.read_index().map.is_empty()
     }
 
+    /// Whether `block_idx` is cached. Answered from the in-RAM index: never
+    /// waits for the file.
     pub fn contains(&self, block_idx: u64) -> bool {
-        self.map.contains_key(&block_idx)
+        self.read_index().map.contains_key(&block_idx)
     }
 
     /// The bytes of `block_idx`, or `None` when not cached (or unreadable).
     pub fn get(&self, block_idx: u64) -> Option<Vec<u8>> {
-        let &(slot, len) = self.map.get(&block_idx)?;
-        let mut buf = vec![0u8; len];
-        match self.read_slot(slot, &mut buf) {
-            Ok(()) => {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                Some(buf)
-            }
-            Err(e) => {
-                log::debug!("disk cache: read failed ({})", e.kind());
-                None
-            }
+        let mut buf = Vec::new();
+        self.get_into(block_idx, &mut buf).then_some(buf)
+    }
+
+    /// Reads `block_idx` into `buf` (resized to the block's length; a
+    /// recycled buffer that is already long enough is not zeroed again).
+    /// `false` when the block is not cached or unreadable; `buf` is then
+    /// unspecified.
+    pub fn get_into(&self, block_idx: u64, buf: &mut Vec<u8>) -> bool {
+        let Some(entry) = self.read_index().map.get(&block_idx).copied() else {
+            return false;
+        };
+        if buf.len() > entry.len {
+            buf.truncate(entry.len);
+        } else {
+            buf.resize(entry.len, 0);
         }
+        // The index lock is not held while the kernel copies the bytes.
+        if let Err(e) = self.read_slot(entry.slot, buf) {
+            log::debug!("disk cache: read failed ({})", e.kind());
+            return false;
+        }
+        // The slot may have been reclaimed (and rewritten) meanwhile: only a
+        // block still listed under the same life is what was read.
+        let intact = self
+            .read_index()
+            .map
+            .get(&block_idx)
+            .is_some_and(|e| e.generation == entry.generation);
+        if intact {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        }
+        intact
     }
 
     /// Stores `data` (at most one block) as `block_idx`. A full cache first
     /// evicts its oldest block behind `consumer`; with none behind, its block
     /// furthest ahead, unless `block_idx` lies even further ahead or behind
     /// `consumer` (then the new block is not stored). Write errors are not fatal: the block is
-    /// simply not cached.
-    pub fn put(&mut self, block_idx: u64, data: &[u8], consumer: u64) {
+    /// simply not cached. Returns the block this evicted, if any.
+    ///
+    /// The slot is chosen under the index lock, the bytes are written
+    /// without it, and the block becomes visible only once they are on
+    /// their way to the file: lookups never wait for the write.
+    pub fn put(&self, block_idx: u64, data: &[u8], consumer: u64) -> Option<u64> {
         if data.is_empty() || data.len() > self.block_size {
-            return;
+            return None;
         }
-        if let Some(&(slot, len)) = self.map.get(&block_idx) {
-            // Blocks never change: refresh its age (and fix a short copy).
-            self.touch(block_idx);
-            if len != data.len() {
-                match self.write_slot(slot, data) {
-                    Ok(()) => {
-                        self.used = self.used - len as u64 + data.len() as u64;
-                        self.map.insert(block_idx, (slot, data.len()));
-                    }
-                    Err(e) => {
-                        log::debug!("disk cache: write failed ({})", e.kind());
-                        self.remove(block_idx);
-                    }
+        let (slot, evicted) = {
+            let mut ix = self.write_index();
+            if let Some(&entry) = ix.map.get(&block_idx) {
+                // Blocks never change: refresh its age (and fix a short copy).
+                ix.touch(block_idx);
+                if entry.len == data.len() {
+                    return None;
                 }
-            }
-            return;
-        }
-        let slot = match self.free.pop() {
-            Some(s) => s,
-            None => {
-                let victim = match self.order.iter().position(|&b| b < consumer) {
+                ix.map.remove(&block_idx);
+                if let Some(p) = ix.order.iter().position(|&b| b == block_idx) {
+                    ix.order.remove(p);
+                }
+                ix.used -= entry.len as u64;
+                (entry.slot, None)
+            } else if let Some(s) = ix.free.pop() {
+                (s, None)
+            } else {
+                let victim = match ix.order.iter().position(|&b| b < consumer) {
                     Some(p) => p,
                     None => {
                         // Everything cached is still ahead of the reader:
                         // drop what it needs last, never a nearer block.
-                        let Some((p, &far)) =
-                            self.order.iter().enumerate().max_by_key(|&(_, &b)| b)
-                        else {
-                            return;
-                        };
+                        let (p, &far) = ix.order.iter().enumerate().max_by_key(|&(_, &b)| b)?;
                         if block_idx < consumer || far <= block_idx {
-                            return;
+                            return None;
                         }
                         p
                     }
                 };
-                let Some(old) = self.order.remove(victim) else {
-                    return;
-                };
-                let Some((s, len)) = self.map.remove(&old) else {
-                    return;
-                };
-                self.used -= len as u64;
-                s
+                let old = ix.order.remove(victim)?;
+                let entry = ix.map.remove(&old)?;
+                ix.used -= entry.len as u64;
+                (entry.slot, Some(old))
             }
         };
-        match self.write_slot(slot, data) {
+        let written = self.write_slot(slot, data);
+        let mut ix = self.write_index();
+        match written {
+            Ok(()) if ix.map.contains_key(&block_idx) => {
+                // Another thread stored the same block meanwhile.
+                ix.free.push(slot);
+            }
             Ok(()) => {
-                self.map.insert(block_idx, (slot, data.len()));
-                self.order.push_back(block_idx);
-                self.used += data.len() as u64;
+                let generation = ix.next_generation;
+                ix.next_generation += 1;
+                ix.map.insert(
+                    block_idx,
+                    Entry {
+                        slot,
+                        len: data.len(),
+                        generation,
+                    },
+                );
+                ix.order.push_back(block_idx);
+                ix.used += data.len() as u64;
             }
             Err(e) => {
                 log::debug!("disk cache: write failed ({})", e.kind());
-                self.free.push(slot);
+                ix.free.push(slot);
             }
         }
+        evicted
     }
 
     /// Forgets every block (the file keeps its size until reused or dropped).
     pub fn clear(&mut self) {
-        self.map.clear();
-        self.order.clear();
-        self.free = (0..self.slots).rev().collect();
-        self.used = 0;
-    }
-
-    fn remove(&mut self, block_idx: u64) {
-        if let Some((slot, len)) = self.map.remove(&block_idx) {
-            if let Some(p) = self.order.iter().position(|&b| b == block_idx) {
-                self.order.remove(p);
-            }
-            self.used -= len as u64;
-            self.free.push(slot);
-        }
-    }
-
-    fn touch(&mut self, block_idx: u64) {
-        if self.order.back() == Some(&block_idx) {
-            return;
-        }
-        if let Some(p) = self.order.iter().rposition(|&b| b == block_idx) {
-            self.order.remove(p);
-        }
-        self.order.push_back(block_idx);
+        let slots = self.slots;
+        let mut ix = self.write_index();
+        ix.map.clear();
+        ix.order.clear();
+        ix.free = (0..slots).rev().collect();
+        ix.used = 0;
     }
 
     fn file(&self) -> io::Result<&File> {
@@ -424,7 +490,50 @@ impl DiskCache {
         self.file()?.write_all_at(data, self.offset(slot))
     }
 
-    #[cfg(not(unix))]
+    // Windows has positional I/O too (`seek_read` / `seek_write` move the
+    // handle's cursor, which nothing here uses), so readers and writers do
+    // not serialise on a lock.
+    #[cfg(windows)]
+    fn read_slot(&self, slot: usize, buf: &mut [u8]) -> io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        let file = self.file()?;
+        let mut offset = self.offset(slot);
+        let mut rest = buf;
+        while !rest.is_empty() {
+            match file.seek_read(rest, offset) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => {
+                    offset += n as u64;
+                    rest = &mut std::mem::take(&mut rest)[n..];
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn write_slot(&self, slot: usize, data: &[u8]) -> io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        let file = self.file()?;
+        let mut offset = self.offset(slot);
+        let mut rest = data;
+        while !rest.is_empty() {
+            match file.seek_write(rest, offset) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    offset += n as u64;
+                    rest = &rest[n..];
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn read_slot(&self, slot: usize, buf: &mut [u8]) -> io::Result<()> {
         use std::io::{Read, Seek, SeekFrom};
         let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -433,7 +542,7 @@ impl DiskCache {
         f.read_exact(buf)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     fn write_slot(&self, slot: usize, data: &[u8]) -> io::Result<()> {
         use std::io::{Seek, SeekFrom, Write};
         let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -550,9 +659,53 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn concurrent_readers_and_a_writer_never_see_torn_blocks() {
+        use std::sync::Arc;
+        let dir = TestDir::new("conc");
+        let c = Arc::new(DiskCache::new(&dir.0, 256, 256 * 8).unwrap());
+        let writer = {
+            let c = Arc::clone(&c);
+            std::thread::spawn(move || {
+                // Twice the capacity: slots are recycled under the readers.
+                for round in 0..4u64 {
+                    for i in 0..16 {
+                        c.put(i, &block(i, 256), round);
+                    }
+                }
+            })
+        };
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                let c = Arc::clone(&c);
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    for _ in 0..400 {
+                        for i in 0..16 {
+                            if c.get_into(i, &mut buf) {
+                                assert_eq!(buf, block(i, 256), "block {i} torn");
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        writer.join().unwrap();
+        for r in readers {
+            r.join().unwrap();
+        }
+        // Whatever stayed is intact, and the index agrees with the disk.
+        for i in 0..16 {
+            if c.contains(i) {
+                assert_eq!(c.get(i).unwrap(), block(i, 256));
+            }
+        }
+        assert!(c.len() <= 8);
+    }
+
+    #[test]
     fn ring_wraps_and_evicts_behind_the_consumer_first() {
         let dir = TestDir::new("ring");
-        let mut c = DiskCache::new(&dir.0, 16, 16 * 4).unwrap();
+        let c = DiskCache::new(&dir.0, 16, 16 * 4).unwrap();
         // Ahead of the consumer first (oldest), then played blocks.
         for i in [10, 11, 12, 3] {
             c.put(i, &block(i, 16), 10);
@@ -587,7 +740,7 @@ pub(crate) mod tests {
     #[test]
     fn look_ahead_survives_played_blocks() {
         let dir = TestDir::new("ahead");
-        let mut c = DiskCache::new(&dir.0, 16, 16 * 4).unwrap();
+        let c = DiskCache::new(&dir.0, 16, 16 * 4).unwrap();
         // The stream's look-ahead fills the ring (reader at block 49).
         for i in 50..54 {
             c.put(i, &block(i, 16), 49);
@@ -609,7 +762,7 @@ pub(crate) mod tests {
     #[test]
     fn short_last_block() {
         let dir = TestDir::new("short");
-        let mut c = DiskCache::new(&dir.0, 32, 32 * 2).unwrap();
+        let c = DiskCache::new(&dir.0, 32, 32 * 2).unwrap();
         c.put(0, &block(0, 32), 0);
         c.put(1, &block(1, 7), 0);
         assert_eq!(c.get(1).unwrap(), block(1, 7));
@@ -710,7 +863,7 @@ pub(crate) mod tests {
     fn explicit_dir_is_used_as_given() {
         let dir = TestDir::new("explicit");
         let nested = dir.0.join("a/b");
-        let mut c = DiskCache::new(&nested, 32, 64).unwrap();
+        let c = DiskCache::new(&nested, 32, 64).unwrap();
         c.put(0, &block(0, 32), 0);
         assert_eq!(c.get(0).unwrap(), block(0, 32));
         assert!(nested.is_dir(), "created in the given directory");
@@ -719,7 +872,7 @@ pub(crate) mod tests {
     #[test]
     fn leaves_no_file_behind() {
         let dir = TestDir::new("drop");
-        let mut c = DiskCache::new(&dir.0, 128, 128 * 8).unwrap();
+        let c = DiskCache::new(&dir.0, 128, 128 * 8).unwrap();
         c.put(0, &block(0, 128), 0);
         // (Windows lists a delete-on-close file until its handle closes.)
         #[cfg(unix)]

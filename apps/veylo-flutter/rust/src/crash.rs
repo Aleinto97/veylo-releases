@@ -109,6 +109,10 @@ fn sending() -> bool { active() && reports_on() }
 /// A performance transaction for one bridge op, only when reports are on (no data, just timing).
 pub fn op_transaction(op: &str) -> Option<sentry::TransactionOrSpan> {
     if !sending() || op == "report_error" || op == "flush_reports" { return None; }
+    // The player polls state several times a second and sends commands and
+    // subtitle bitmaps at playback rate: tracing those floods Sentry with tens
+    // of thousands of transactions an hour. Open and probe stay traced.
+    if matches!(op, "rust_player_state" | "rust_player_command" | "rust_player_subtitle_bitmap") { return None; }
     let ctx = sentry::TransactionContext::new(&format!("bridge.{op}"), "bridge.op");
     Some(sentry::start_transaction(ctx).into())
 }

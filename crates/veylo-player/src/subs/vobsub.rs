@@ -24,6 +24,9 @@ pub const DEFAULT_DISPLAY_SECS: f64 = 5.0;
 const KEEP_BEHIND_SECS: f64 = 30.0;
 /// Hard cap on the streamed timeline length.
 const MAX_EVENTS: usize = 128;
+/// Hard cap on the RGBA bytes the streamed timeline holds; oldest events go
+/// first (a few full-size bitmaps would exhaust a low-RAM phone).
+pub const MAX_EVENT_BYTES: usize = 24 << 20;
 /// Display control sequences read per SPU (real ones hold two or three).
 const MAX_DCSQ: usize = 64;
 /// Largest accepted picture (DVDs use 720x576; HD rips stay far below).
@@ -428,6 +431,11 @@ pub struct VobSubEvent {
     pub bitmap: Option<SubtitleBitmap>,
 }
 
+/// RGBA bytes held by an event.
+fn event_bytes(e: &VobSubEvent) -> usize {
+    e.bitmap.as_ref().map_or(0, |b| b.rgba.len())
+}
+
 /// Streamed VobSub decoder (one SPU per packet) with a bounded on-screen
 /// timeline.
 #[derive(Debug, Clone, Default)]
@@ -525,6 +533,15 @@ impl VobSubDecoder {
             let excess = self.events.len() - MAX_EVENTS;
             self.events.drain(..excess);
         }
+        // Bounded bytes as well as count: evict the oldest, but always keep
+        // the newest event.
+        let mut total: usize = self.events.iter().map(event_bytes).sum();
+        let mut evict = 0;
+        while total > MAX_EVENT_BYTES && evict + 1 < self.events.len() {
+            total -= event_bytes(&self.events[evict]);
+            evict += 1;
+        }
+        self.events.drain(..evict);
     }
 
     /// The bitmap on screen at `time_secs` (stream time, no delay).
@@ -729,16 +746,20 @@ pub fn read_ps_spu(sub: &[u8], pos: usize) -> Option<Vec<u8>> {
 #[derive(Debug, Clone)]
 pub struct VobSubFile {
     header: VobSubHeader,
-    sub: Arc<[u8]>,
+    /// The `.sub` as loaded: the `Vec` is moved into the `Arc`, never copied.
+    sub: Arc<Vec<u8>>,
     entries: Vec<IdxEntry>,
     cache: Vec<OnceLock<Option<SpuDisplay>>>,
     serial: u64,
+    /// The window centre of the last [`VobSubFile::trim_cache`], so an
+    /// unchanged position costs nothing.
+    last_centre: Option<usize>,
 }
 
 impl VobSubFile {
     /// Indexes an `.idx` text and its `.sub` contents. `None` when the
     /// `.idx` lists no subtitles.
-    pub fn parse(idx_text: &str, sub: impl Into<Arc<[u8]>>) -> Option<Self> {
+    pub fn parse(idx_text: &str, sub: impl Into<Arc<Vec<u8>>>) -> Option<Self> {
         let entries = parse_idx_entries(idx_text);
         if entries.is_empty() {
             return None;
@@ -749,6 +770,7 @@ impl VobSubFile {
             cache: (0..entries.len()).map(|_| OnceLock::new()).collect(),
             entries,
             serial: FILE_SERIAL.fetch_add(1, Ordering::Relaxed) + 1,
+            last_centre: None,
         })
     }
 
@@ -801,6 +823,12 @@ impl VobSubFile {
         } else {
             0
         };
+        // Lookups only decode the entry on screen, which is inside the
+        // window around `centre`: nothing to drop until the position moves.
+        if self.last_centre == Some(centre) {
+            return;
+        }
+        self.last_centre = Some(centre);
         let keep = centre.saturating_sub(FILE_CACHE_KEEP)..centre + FILE_CACHE_KEEP;
         for (i, slot) in self.cache.iter_mut().enumerate() {
             if !keep.contains(&i) && slot.get().is_some() {
@@ -1141,6 +1169,32 @@ pub(crate) mod tests {
             let _ = decode_spu(&data, &header);
             let _ = read_ps_spu(&data, 0);
         }
+    }
+
+    fn big_bitmap(bytes: usize) -> SubtitleBitmap {
+        SubtitleBitmap {
+            id: 0,
+            width: 1,
+            height: 1,
+            x: 0,
+            y: 0,
+            video_width: 1,
+            video_height: 1,
+            rgba: vec![0u8; bytes],
+        }
+    }
+
+    #[test]
+    fn timeline_bytes_are_bounded() {
+        let mut d = VobSubDecoder::new();
+        for i in 0..10 {
+            let t = f64::from(i);
+            d.insert_event(t, t + 0.9, Some(big_bitmap(6 << 20)));
+        }
+        let bytes: usize = d.events().iter().map(event_bytes).sum();
+        assert!(bytes <= MAX_EVENT_BYTES, "{bytes}");
+        assert_eq!(d.events().len(), 4);
+        assert_eq!(d.events().last().map(|e| e.start_secs), Some(9.0));
     }
 
     #[test]

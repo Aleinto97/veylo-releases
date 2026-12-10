@@ -29,6 +29,25 @@ pub(super) fn hw_err(msg: impl Into<String>) -> PlayerError {
     PlayerError::HwDec(msg.into())
 }
 
+/// Copy `rows` rows of `row_bytes` from a mapped VA image plane (`src`
+/// starts at the first visible byte; rows are `pitch` apart) into a
+/// pooled buffer the [`VideoFrame`] hands back on drop. Unpadded planes
+/// are one bulk copy.
+pub(super) fn copy_plane(src: &[u8], pitch: usize, rows: usize, row_bytes: usize) -> Vec<u8> {
+    let mut out = crate::pool::take_plane_empty(rows * row_bytes);
+    if rows == 0 {
+        return out;
+    }
+    if pitch == row_bytes {
+        out.extend_from_slice(&src[..rows * row_bytes]);
+    } else {
+        for row in 0..rows {
+            out.extend_from_slice(&src[row * pitch..][..row_bytes]);
+        }
+    }
+    out
+}
+
 /// Non-reference pictures presented more than this before the seek floor
 /// are not decoded at all.
 pub(super) const SEEK_SKIP_MARGIN_SECS: f64 = 0.05;
@@ -124,7 +143,55 @@ pub(crate) struct Display {
     pub minor: i32,
 }
 
+/// Bytes of a NAL unit unescaped for slice-header parsing: headers are a
+/// few dozen to a few hundred bytes, so the multi-megabyte slice data
+/// behind them is never copied. A header longer than this (huge
+/// prediction-weight tables, thousands of entry points) re-parses the
+/// whole unit.
+pub(super) const SLICE_HEADER_PREFIX: usize = 4096;
+
 impl Display {
+    /// `vaCreateBuffer` of one element array, read straight from `data`:
+    /// libva copies the contents into its own storage (it never writes
+    /// through the pointer), so slices and parameter structs are passed
+    /// without a staging copy.
+    pub(super) fn create_buffer<T>(
+        &self,
+        context: VAContextID,
+        ty: VABufferType,
+        data: &[T],
+    ) -> Result<VABufferID> {
+        self.create_buffer_elements(context, ty, data, 1)
+    }
+
+    /// [`Self::create_buffer`] of `elements` equal-sized elements (an
+    /// array of slice parameters, say).
+    pub(super) fn create_buffer_elements<T>(
+        &self,
+        context: VAContextID,
+        ty: VABufferType,
+        data: &[T],
+        elements: usize,
+    ) -> Result<VABufferID> {
+        let mut id = VA_INVALID_ID;
+        // SAFETY: `data` is live and `size_of_val(data)` bytes long for
+        // the call; vaCreateBuffer only reads it (the `void *` is not
+        // const in the C prototype for historical reasons).
+        let status = unsafe {
+            (self.api.vaCreateBuffer)(
+                self.dpy,
+                context,
+                ty,
+                (std::mem::size_of_val(data) / elements.max(1)) as c_uint,
+                elements as c_uint,
+                data.as_ptr() as *mut c_void,
+                &mut id,
+            )
+        };
+        self.check(status, "vaCreateBuffer")?;
+        Ok(id)
+    }
+
     pub(super) fn check(&self, status: VAStatus, what: &str) -> Result<()> {
         if status == VA_STATUS_SUCCESS {
             return Ok(());
@@ -360,8 +427,8 @@ struct PendingSlice {
 }
 
 struct PendingPicture {
-    sps: Sps,
-    pps: Pps,
+    sps: Arc<Sps>,
+    pps: Arc<Pps>,
     cur: CurrentPicture,
     pts_secs: f64,
     slices: Vec<PendingSlice>,
@@ -384,9 +451,11 @@ pub struct VaapiH264Decoder {
     name: String,
     /// 0 = Annex B input, otherwise the AVCC length-prefix size.
     nal_length_size: u8,
-    sps: HashMap<u32, Sps>,
+    sps: HashMap<u32, Arc<Sps>>,
     pps_raw: HashMap<u32, Vec<u8>>,
-    pps_cache: HashMap<u32, Pps>,
+    /// Parsed PPS, shared with the pictures that use it (no deep copy
+    /// per slice or picture).
+    pps_cache: HashMap<u32, Arc<Pps>>,
     dpb: Dpb,
     current: Option<PendingPicture>,
     /// Skip pictures until an IDR or I picture (start / after a seek).
@@ -501,7 +570,7 @@ impl VaapiH264Decoder {
         match nal.header.nal_unit_type {
             NAL_SPS => {
                 let sps = Sps::parse(&nal.rbsp)?;
-                self.sps.insert(sps.seq_parameter_set_id, sps);
+                self.sps.insert(sps.seq_parameter_set_id, Arc::new(sps));
                 self.pps_cache.clear();
             }
             NAL_PPS => {
@@ -519,10 +588,10 @@ impl VaapiH264Decoder {
         Ok(())
     }
 
-    fn lookup_pps(&mut self, pps_id: u32) -> Result<(Sps, Pps)> {
+    fn lookup_pps(&mut self, pps_id: u32) -> Result<(Arc<Sps>, Arc<Pps>)> {
         if let Some(pps) = self.pps_cache.get(&pps_id) {
             if let Some(sps) = self.sps.get(&pps.seq_parameter_set_id) {
-                return Ok((sps.clone(), pps.clone()));
+                return Ok((Arc::clone(sps), Arc::clone(pps)));
             }
         }
         let raw = self.pps_raw.get(&pps_id).ok_or_else(|| {
@@ -536,8 +605,8 @@ impl VaapiH264Decoder {
                 PlayerError::Bitstream(format!("PPS {pps_id} references unknown SPS {sps_id}"))
             })?
             .clone();
-        let pps = Pps::parse(raw, &sps)?;
-        self.pps_cache.insert(pps_id, pps.clone());
+        let pps = Arc::new(Pps::parse(raw, &sps)?);
+        self.pps_cache.insert(pps_id, Arc::clone(&pps));
         Ok((sps, pps))
     }
 
@@ -684,7 +753,9 @@ impl VaapiH264Decoder {
     }
 
     fn handle_slice(&mut self, raw: &[u8], pts_secs: f64, frames: &mut Vec<Decoded>) -> Result<()> {
-        let nal = ParsedNal::new(raw)?;
+        // Only the slice header is parsed: unescape a prefix, and the
+        // whole unit only when the header runs past it.
+        let nal = ParsedNal::new_prefix(raw, SLICE_HEADER_PREFIX)?;
         let (first_mb, pps_id) = SliceHeader::peek_pps_id(&nal.rbsp)?;
         let (sps, pps) = match self.lookup_pps(pps_id) {
             Ok(v) => v,
@@ -693,13 +764,19 @@ impl VaapiH264Decoder {
                 return Ok(());
             }
         };
-        let sh = SliceHeader::parse(
-            &nal.rbsp,
-            nal.header.nal_unit_type,
-            nal.header.nal_ref_idc,
-            &sps,
-            &pps,
-        )?;
+        let parse = |nal: &ParsedNal<'_>| {
+            SliceHeader::parse(
+                &nal.rbsp,
+                nal.header.nal_unit_type,
+                nal.header.nal_ref_idc,
+                &sps,
+                &pps,
+            )
+        };
+        let sh = match parse(&nal) {
+            Err(_) if nal.is_prefix() => parse(&ParsedNal::new(raw)?)?,
+            r => r?,
+        };
 
         if first_mb == 0 || self.current.is_none() {
             self.finish_picture(frames)?;
@@ -752,8 +829,8 @@ impl VaapiH264Decoder {
 
     fn start_picture(
         &mut self,
-        sps: &Sps,
-        pps: &Pps,
+        sps: &Arc<Sps>,
+        pps: &Arc<Pps>,
         sh: &SliceHeader,
         pts_secs: f64,
         frames: &mut Vec<Decoded>,
@@ -771,8 +848,8 @@ impl VaapiH264Decoder {
         }
         if self.need_keyframe && !keyframe || seek_skip {
             self.current = Some(PendingPicture {
-                sps: sps.clone(),
-                pps: pps.clone(),
+                sps: Arc::clone(sps),
+                pps: Arc::clone(pps),
                 cur: CurrentPicture {
                     frame_num: sh.frame_num,
                     is_idr: false,
@@ -812,8 +889,8 @@ impl VaapiH264Decoder {
             skip = true;
         }
         self.current = Some(PendingPicture {
-            sps: sps.clone(),
-            pps: pps.clone(),
+            sps: Arc::clone(sps),
+            pps: Arc::clone(pps),
             cur,
             pts_secs,
             slices: Vec::new(),
@@ -1043,22 +1120,9 @@ impl VaapiH264Decoder {
         &self,
         context: VAContextID,
         ty: VABufferType,
-        data: &mut [T],
+        data: &[T],
     ) -> Result<VABufferID> {
-        let mut id = VA_INVALID_ID;
-        let status = unsafe {
-            (self.api().vaCreateBuffer)(
-                self.dpy(),
-                context,
-                ty,
-                std::mem::size_of_val(data) as c_uint,
-                1,
-                data.as_mut_ptr() as *mut c_void,
-                &mut id,
-            )
-        };
-        self.display.check(status, "vaCreateBuffer")?;
-        Ok(id)
+        self.display.create_buffer(context, ty, data)
     }
 
     fn submit(&self, pic: &PendingPicture, surface: VASurfaceID) -> Result<()> {
@@ -1071,17 +1135,16 @@ impl VaapiH264Decoder {
         let result = (|| -> Result<()> {
             let api = self.api();
             let dpy = self.dpy();
-            let mut pp = [self.build_picture_params(pic, surface)];
-            let mut iq = [Self::build_iq_matrix(&pic.pps)];
-            buffers.push(self.create_buffer(context, VAPictureParameterBufferType, &mut pp)?);
-            buffers.push(self.create_buffer(context, VAIQMatrixBufferType, &mut iq)?);
+            let pp = [self.build_picture_params(pic, surface)];
+            let iq = [Self::build_iq_matrix(&pic.pps)];
+            buffers.push(self.create_buffer(context, VAPictureParameterBufferType, &pp)?);
+            buffers.push(self.create_buffer(context, VAIQMatrixBufferType, &iq)?);
             let mut slice_bufs = Vec::with_capacity(pic.slices.len());
             for slice in &pic.slices {
-                let mut sp = [Self::build_slice_params(slice)];
-                let p = self.create_buffer(context, VASliceParameterBufferType, &mut sp)?;
+                let sp = [Self::build_slice_params(slice)];
+                let p = self.create_buffer(context, VASliceParameterBufferType, &sp)?;
                 buffers.push(p);
-                let mut data = slice.data.clone();
-                let d = self.create_buffer(context, VASliceDataBufferType, &mut data[..])?;
+                let d = self.create_buffer(context, VASliceDataBufferType, &slice.data[..])?;
                 buffers.push(d);
                 slice_bufs.push([p, d]);
             }
@@ -1253,16 +1316,8 @@ impl VaapiH264Decoder {
         // SAFETY: the driver mapped `data_size` bytes at `ptr` until unmap;
         // every row read below was bounds-checked against data_size.
         let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) };
-        let mut y_plane = Vec::with_capacity(w * h);
-        for row in 0..h {
-            let start = yo + (ct + row) * yp + cl;
-            y_plane.extend_from_slice(&data[start..start + w]);
-        }
-        let mut uv_plane = Vec::with_capacity(uv_w * uv_h);
-        for row in 0..uv_h {
-            let start = uvo + (ct / 2 + row) * uvp + cl;
-            uv_plane.extend_from_slice(&data[start..start + uv_w]);
-        }
+        let y_plane = copy_plane(&data[yo + ct * yp + cl..], yp, h, w);
+        let uv_plane = copy_plane(&data[uvo + ct / 2 * uvp + cl..], uvp, uv_h, uv_w);
         unsafe {
             (api.vaUnmapBuffer)(dpy, image.buf);
         }
@@ -1292,7 +1347,7 @@ impl VaapiH264Decoder {
 
     /// Record the static HDR metadata of an SEI NAL unit (header + EBSP).
     fn handle_sei(&mut self, raw: &[u8]) {
-        let hdr = bitstream::parse_sei_hdr_metadata(&bitstream::rbsp_from_ebsp(&raw[1..]));
+        let hdr = bitstream::sei_hdr_metadata_from_ebsp(&raw[1..]);
         self.sei_hdr = hdr.merge_fallback(&self.sei_hdr);
     }
 

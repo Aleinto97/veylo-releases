@@ -486,6 +486,9 @@ pub fn clamp_audio_delay(delay: f64) -> Option<f64> {
 /// the output re-anchors it.
 const RESYNC_TOLERANCE_SECS: f64 = 0.005;
 
+/// Seconds of queue capacity kept when a seek clears it (see `Inner::clear`).
+const QUEUE_KEEP_SECS: usize = 4;
+
 /// Samples up to this magnitude pass the limiter untouched.
 const LIMITER_KNEE: f32 = 0.90;
 
@@ -508,6 +511,21 @@ fn soft_limit(s: f32) -> f32 {
     }
     let room = 1.0 - LIMITER_KNEE;
     s.signum() * (LIMITER_KNEE + room * ((a - LIMITER_KNEE) / room).tanh())
+}
+
+/// Soft-limit a block, skipping the per-sample work when nothing reaches the
+/// knee. A NaN or infinite sample fails the `<=` test, so it is still caught.
+fn limit_block(block: &mut [f32]) {
+    if block.iter().all(|s| s.abs() <= LIMITER_KNEE) {
+        return;
+    }
+    block.iter_mut().for_each(|s| *s = soft_limit(*s));
+}
+
+/// `gain` then the soft limiter in one pass over `block`. Samples below the
+/// knee come out as `s * gain` exactly, as with two passes.
+fn scale_and_limit(block: &mut [f32], gain: f32) {
+    block.iter_mut().for_each(|s| *s = soft_limit(*s * gain));
 }
 
 /// A fixed device buffer of [`DEVICE_BUFFER_FRAMES`] when the device reports
@@ -720,11 +738,6 @@ struct Shared {
     /// Media frames `stretched` stands for (its frames were produced at
     /// whatever speed was current then, or 1x when drained).
     stretched_media: f64,
-    /// Streaming conversion of frames whose rate differs from the stream's.
-    converter: Option<RateConverter>,
-    /// Reused output buffer of `converter`.
-    scratch_rate: Vec<f32>,
-    remixers: Vec<Remixer>,
     stream_rate: u32,
     /// Media time of the first frame pushed since the last clear.
     base_pts: f64,
@@ -737,15 +750,8 @@ struct Shared {
     /// Gain applied at the end of the last callback; the next one ramps
     /// from here to the target so volume changes never click.
     applied_gain: f32,
-    /// Reused remix buffer for `push`, so steady playback never allocates
-    /// a fresh `Vec` per packet.
-    scratch_mix: Vec<f32>,
-    /// Reused source-layout buffer for the push-side DSP.
-    scratch_dsp: Vec<f32>,
     /// Current DSP settings (sanitised).
     dsp: AudioDspSettings,
-    /// Dialogue Boost / Spatial Audio, at the stream rate on push.
-    source_dsp: SourceDsp,
     /// Smart Night Mode, at the device rate in the callback.
     night: NightMode,
     /// When the last unpaused device callback ran (diagnostics).
@@ -801,6 +807,35 @@ impl Shared {
         r.written
     }
 
+    /// Media seconds queued and not yet handed to the device, including
+    /// what the time-stretcher holds and has produced but not played.
+    fn buffered_secs(&self, ch: usize) -> f64 {
+        let frames =
+            self.queued_frames(ch) as f64 + self.stretch.held_frames() + self.stretched_media;
+        frames / f64::from(self.stream_rate)
+    }
+}
+
+/// State only `push` touches: rate conversion, the source-layout DSP and the
+/// remix to the device layout. It sits behind its own mutex so the heavy
+/// per-packet maths never holds the lock the real-time callback needs.
+/// Lock order: `push_state` before `shared`.
+struct PushState {
+    /// Streaming conversion of frames whose rate differs from the stream's.
+    converter: Option<RateConverter>,
+    /// Reused output buffer of `converter`.
+    scratch_rate: Vec<f32>,
+    remixers: Vec<Remixer>,
+    /// Reused remix buffer for `push`, so steady playback never allocates
+    /// a fresh `Vec` per packet.
+    scratch_mix: Vec<f32>,
+    /// Reused source-layout buffer for the push-side DSP.
+    scratch_dsp: Vec<f32>,
+    /// Dialogue Boost / Spatial Audio, at the stream rate on push.
+    source_dsp: SourceDsp,
+}
+
+impl PushState {
     fn remixer(&mut self, in_ch: usize, out_ch: usize) -> &Remixer {
         let idx = match self.remixers.iter().position(|r| r.in_channels() == in_ch) {
             Some(i) => i,
@@ -817,6 +852,11 @@ impl Shared {
 /// it is testable without an audio device.
 struct Inner {
     shared: Mutex<Shared>,
+    /// Push-only DSP state; see [`PushState`].
+    push_state: Mutex<PushState>,
+    /// [`Shared::buffered_secs`] as `f64` bits, refreshed whenever the queue
+    /// changes, so reading it never contends with the device callback.
+    buffered_bits: AtomicU64,
     paused: AtomicBool,
     /// Linear output volume as `f64` bits (`1.0` = 100%).
     volume: AtomicU64,
@@ -826,6 +866,8 @@ struct Inner {
     /// Last measured master clock minus audible audio, seconds as `f64` bits.
     sync_offset: AtomicU64,
     clock: Arc<MasterClock>,
+    /// Rate of the queue (fixed at open).
+    stream_rate: u32,
     device_rate: u32,
     device_channels: usize,
     /// cpal stream-error recovery (unused by the Pulse backend, which
@@ -907,29 +949,33 @@ impl Inner {
                 stretch: TimeStretch::new(device_channels, stream_rate),
                 stretched: VecDeque::new(),
                 stretched_media: 0.0,
-                converter: None,
-                scratch_rate: Vec::new(),
-                remixers: Vec::new(),
                 stream_rate,
                 base_pts: 0.0,
                 consumed: 0,
                 empty_timeline: true,
                 needs_sync: true,
                 applied_gain: 1.0,
-                scratch_mix: Vec::new(),
-                scratch_dsp: Vec::new(),
                 dsp: AudioDspSettings::default(),
-                source_dsp: SourceDsp::new(stream_rate),
                 night: NightMode::new(device_rate),
                 last_callback: None,
                 callback_ring: Ring::new(),
             }),
+            push_state: Mutex::new(PushState {
+                converter: None,
+                scratch_rate: Vec::new(),
+                remixers: Vec::new(),
+                scratch_mix: Vec::new(),
+                scratch_dsp: Vec::new(),
+                source_dsp: SourceDsp::new(stream_rate),
+            }),
+            buffered_bits: AtomicU64::new(0.0f64.to_bits()),
             paused: AtomicBool::new(false),
             volume: AtomicU64::new(1.0f64.to_bits()),
             muted: AtomicBool::new(false),
             delay: AtomicU64::new(0.0f64.to_bits()),
             sync_offset: AtomicU64::new(0.0f64.to_bits()),
             clock,
+            stream_rate,
             device_rate,
             device_channels,
             reopen: ReopenState::default(),
@@ -1001,6 +1047,16 @@ impl Inner {
         self.shared.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    fn lock_push(&self) -> MutexGuard<'_, PushState> {
+        self.push_state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Publish the buffered duration for the lock-free reader.
+    fn publish_buffered(&self, sh: &Shared) {
+        let secs = sh.buffered_secs(self.device_channels);
+        self.buffered_bits.store(secs.to_bits(), Ordering::Release);
+    }
+
     fn push(&self, frame: &AudioFrame) -> Result<()> {
         if frame.channels == 0 || frame.sample_rate == 0 {
             return Err(PlayerError::Audio(format!(
@@ -1014,78 +1070,89 @@ impl Inner {
             return Ok(());
         }
         let out_ch = self.device_channels;
-        let mut sh = self.lock();
-        let rate = sh.stream_rate;
+        // The stream rate never changes after open.
+        let rate = self.stream_rate;
+
+        // Rate conversion, source DSP and the remix all run here, outside
+        // the lock the device callback takes.
+        let mut guard = self.lock_push();
+        let ps = &mut *guard;
         // Another rate (a track switch): a stateful streaming converter, so
         // consecutive frames join without clicks or phase jumps.
-        let mut converted = std::mem::take(&mut sh.scratch_rate);
+        let mut converted = std::mem::take(&mut ps.scratch_rate);
         let input: &[f32] = if frame.sample_rate != rate {
-            let conv = match sh.converter.take() {
+            let conv = match ps.converter.take() {
                 Some(c) if c.matches(in_ch, frame.sample_rate, rate) => c,
                 _ => RateConverter::new(in_ch, frame.sample_rate, rate),
             };
-            let conv = sh.converter.insert(conv);
+            let conv = ps.converter.insert(conv);
             converted.clear();
             conv.process_into(&frame.samples, &mut converted);
             &converted
         } else {
-            sh.converter = None;
+            ps.converter = None;
             &frame.samples
         };
 
-        if sh.empty_timeline {
-            sh.base_pts = if frame.pts_secs.is_finite() {
-                frame.pts_secs.max(0.0)
-            } else {
-                0.0
-            };
-            sh.consumed = 0;
-            sh.empty_timeline = false;
-            sh.needs_sync = true;
-        } else if frame.pts_secs.is_finite() {
-            let gap = frame.pts_secs - sh.tail_pts(out_ch);
-            if (GAP_FILL_MIN_SECS..=GAP_FILL_MAX_SECS).contains(&gap) {
-                log::debug!("audio: filling {gap:.3}s gap with silence");
-                let frames = (gap * f64::from(rate)).round() as usize;
-                let n = frames * out_ch;
-                sh.queue.extend(std::iter::repeat_n(0.0f32, n));
-                self.gap_fills.fetch_add(1, Ordering::Relaxed);
-                self.gap_fill_frames
-                    .fetch_add(frames as u64, Ordering::Relaxed);
-            }
-        }
-
-        let mut mixed = std::mem::take(&mut sh.scratch_mix);
+        let mut mixed = std::mem::take(&mut ps.scratch_mix);
         mixed.clear();
-        if sh.source_dsp.is_idle(in_ch, out_ch) {
-            sh.remixer(in_ch, out_ch).process_into(input, &mut mixed);
+        if ps.source_dsp.is_idle(in_ch, out_ch) {
+            ps.remixer(in_ch, out_ch).process_into(input, &mut mixed);
         } else {
             // Dialogue Boost on the source layout, the device remix, then
             // the Spatial Audio crossfade on a stereo output.
-            let mut pre = std::mem::take(&mut sh.scratch_dsp);
+            let mut pre = std::mem::take(&mut ps.scratch_dsp);
             pre.clear();
             pre.extend_from_slice(input);
             // Headroom for the centre boost only matters when the centre
             // is folded into a stereo (or mono) downmix.
-            sh.source_dsp
+            ps.source_dsp
                 .pre_mix(&mut pre, in_ch, out_ch <= 2 && out_ch < in_ch);
-            sh.remixer(in_ch, out_ch).process_into(&pre, &mut mixed);
+            ps.remixer(in_ch, out_ch).process_into(&pre, &mut mixed);
             if out_ch == 2 {
-                sh.source_dsp.spatial(&pre, in_ch, &mut mixed);
+                ps.source_dsp.spatial(&pre, in_ch, &mut mixed);
             }
-            sh.scratch_dsp = pre;
+            ps.scratch_dsp = pre;
         }
-        sh.queue.extend(mixed.iter().copied());
-        sh.scratch_mix = mixed;
-        sh.scratch_rate = converted;
+
+        // Only the timeline check and the queue append need the shared lock.
+        {
+            let mut sh = self.lock();
+            if sh.empty_timeline {
+                sh.base_pts = if frame.pts_secs.is_finite() {
+                    frame.pts_secs.max(0.0)
+                } else {
+                    0.0
+                };
+                sh.consumed = 0;
+                sh.empty_timeline = false;
+                sh.needs_sync = true;
+            } else if frame.pts_secs.is_finite() {
+                let gap = frame.pts_secs - sh.tail_pts(out_ch);
+                if (GAP_FILL_MIN_SECS..=GAP_FILL_MAX_SECS).contains(&gap) {
+                    log::debug!("audio: filling {gap:.3}s gap with silence");
+                    let frames = (gap * f64::from(rate)).round() as usize;
+                    let n = frames * out_ch;
+                    sh.queue.extend(std::iter::repeat_n(0.0f32, n));
+                    self.gap_fills.fetch_add(1, Ordering::Relaxed);
+                    self.gap_fill_frames
+                        .fetch_add(frames as u64, Ordering::Relaxed);
+                }
+            }
+            sh.queue.extend(mixed.iter().copied());
+            self.publish_buffered(&sh);
+        }
+        ps.scratch_mix = mixed;
+        ps.scratch_rate = converted;
         Ok(())
     }
 
     fn set_dsp(&self, settings: AudioDspSettings) {
         let s = settings.sanitized();
+        let mut ps = self.lock_push();
+        ps.source_dsp.set_settings(s);
         let mut sh = self.lock();
         sh.dsp = s;
-        sh.source_dsp.set_settings(s);
         sh.night.set_enabled(s.night_mode);
     }
 
@@ -1108,18 +1175,29 @@ impl Inner {
     }
 
     fn clear(&self) {
+        // Lock order: push state first, so a push in flight finishes before
+        // everything is dropped (as when one mutex covered both).
+        let mut ps = self.lock_push();
+        ps.converter = None;
+        ps.source_dsp.reset();
         let mut sh = self.lock();
         sh.queue.clear();
+        // A long seek-ahead can leave the ring far larger than steady
+        // playback needs: hand that memory back.
+        let keep = (self.stream_rate as usize)
+            .saturating_mul(self.device_channels)
+            .saturating_mul(QUEUE_KEEP_SECS);
+        sh.queue.shrink_to(keep);
         sh.resampler.reset();
         sh.stretch.reset();
         sh.stretched.clear();
+        sh.stretched.shrink_to(keep);
         sh.stretched_media = 0.0;
-        sh.converter = None;
         sh.consumed = 0;
         sh.empty_timeline = true;
         sh.needs_sync = true;
-        sh.source_dsp.reset();
         sh.night.reset();
+        self.publish_buffered(&sh);
     }
 
     fn set_volume(&self, volume: f64) {
@@ -1152,11 +1230,7 @@ impl Inner {
     /// Media seconds queued and not yet handed to the device, including
     /// what the time-stretcher holds and has produced but not played.
     fn buffered_secs(&self) -> f64 {
-        let sh = self.lock();
-        let frames = sh.queued_frames(self.device_channels) as f64
-            + sh.stretch.held_frames()
-            + sh.stretched_media;
-        frames / f64::from(sh.stream_rate)
+        f64::from_bits(self.buffered_bits.load(Ordering::Acquire))
     }
 
     /// Device callback body: fill `out` (interleaved, device layout) and move
@@ -1245,6 +1319,7 @@ impl Inner {
             }
         }
         sh.consumed += taken as u64;
+        self.publish_buffered(sh);
         self.note_short_callback(frames_out, written);
         if written == 0 {
             // Underrun (e.g. one leftover frame the resampler cannot use
@@ -1263,8 +1338,7 @@ impl Inner {
         // Resync on a fresh timeline, a delay change, or if someone moved the
         // clock's audio position (e.g. `MasterClock::set_time` without a
         // `clear`).
-        if (sh.needs_sync
-            || (self.clock.audio_position() - anchor).abs() > RESYNC_TOLERANCE_SECS)
+        if (sh.needs_sync || (self.clock.audio_position() - anchor).abs() > RESYNC_TOLERANCE_SECS)
             && self.clock.sync_to_audio_pts(anchor)
         {
             // A clock paused mid-callback refuses the anchor: keep asking.
@@ -1281,21 +1355,22 @@ impl Inner {
         let target = self.target_gain();
         let start = sh.applied_gain;
         let frames = out.len() / ch;
+        let block = &mut *out;
         if start == target {
-            if target != 1.0 {
-                out.iter_mut().for_each(|s| *s *= target);
+            if target == 1.0 {
+                // Unity: only the limiter, and only when a sample reaches it.
+                limit_block(block);
+            } else {
+                scale_and_limit(block, target);
             }
         } else if frames > 0 {
             let step = (target - start) / frames as f32;
-            for (i, frame) in out.chunks_mut(ch).enumerate() {
+            for (i, frame) in block.chunks_mut(ch).enumerate() {
                 let gain = start + step * (i + 1) as f32;
-                frame.iter_mut().for_each(|s| *s *= gain);
+                frame.iter_mut().for_each(|s| *s = soft_limit(*s * gain));
             }
         }
         sh.applied_gain = target;
-        for s in out.iter_mut() {
-            *s = soft_limit(*s);
-        }
         // The clock's audio position is now the queue head. What is audible
         // right now is the first sample just written, still `device_latency`
         // away, which sits behind the head by what the stretcher holds, the
@@ -1679,7 +1754,12 @@ impl AudioOutput {
     #[cfg(all(test, not(target_os = "android")))]
     pub(crate) fn without_device(sample_rate: u32, channels: u16, clock: Arc<MasterClock>) -> Self {
         Self {
-            inner: Arc::new(Inner::new(sample_rate, sample_rate, usize::from(channels.max(1)), clock)),
+            inner: Arc::new(Inner::new(
+                sample_rate,
+                sample_rate,
+                usize::from(channels.max(1)),
+                clock,
+            )),
             backend: OutputBackend::Cpal {
                 stop: None,
                 thread: None,
@@ -2925,12 +3005,12 @@ mod tests {
     fn push_reuses_its_remix_buffer() {
         let inner = Inner::new(48_000, 48_000, 2, paused_clock());
         inner.push(&frame(0.0, 48_000, 6, 1_024, 0.5)).unwrap();
-        let cap = inner.lock().scratch_mix.capacity();
+        let cap = inner.lock_push().scratch_mix.capacity();
         assert!(cap >= 2_048);
         inner
             .push(&frame(1_024.0 / 48_000.0, 48_000, 6, 1_024, 0.5))
             .unwrap();
-        assert_eq!(inner.lock().scratch_mix.capacity(), cap);
+        assert_eq!(inner.lock_push().scratch_mix.capacity(), cap);
         assert!((inner.buffered_secs() - 2_048.0 / 48_000.0).abs() < 1e-9);
     }
 

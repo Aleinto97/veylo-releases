@@ -63,7 +63,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -112,6 +112,19 @@ const PLAYING_AFTER_BLOCKS: u64 = 4;
 const METER_WINDOW: Duration = Duration::from_millis(100);
 /// Extra retries a connection failure gets on top of `max_retries`.
 const EXTRA_RECONNECTS: u32 = 2;
+/// Most block buffers kept for reuse (16 x 256 KiB = 4 MiB).
+const POOL_BUFFERS: usize = 16;
+/// TCP keep-alive interval of every connection, so a dead peer behind a NAT
+/// is noticed instead of stalling a long-idle stream until the timeout.
+const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+/// Blocks the reader reads in a row at a far-away position (after it jumped
+/// beyond the stream's reach during playback) before the background stream
+/// moves there; fewer are container probes, served by bounded requests so
+/// the playback stream and its connection survive.
+const PROBE_RESTART_BLOCKS: u8 = 2;
+/// Blocks [`HttpRangeReader`] keeps handy without taking the cache lock
+/// (a progressive MP4 alternates between its video and audio chunks).
+const CURRENT_SLOTS: usize = 3;
 /// Most heads [`prewarm_head`] keeps for a later [`HttpRangeReader::open`].
 pub const PREWARM_MAX_ENTRIES: usize = 4;
 /// Most bytes all prewarmed heads together keep.
@@ -339,14 +352,30 @@ struct ClientSpec {
 }
 
 impl ClientSpec {
-    fn build(&self) -> std::result::Result<Client, reqwest::Error> {
+    /// The client of the main stream (`helper == false`) or of the helper
+    /// connections. Helpers get their own HTTP/1-only client: with HTTP/2
+    /// their concurrent requests would be multiplexed onto the one socket
+    /// the stream already uses, and `parallel_connections` would open no
+    /// extra connection at all (and share one congestion window). A client
+    /// of their own also keeps their pooled connections apart from the
+    /// stream's.
+    fn build(&self, helper: bool) -> std::result::Result<Client, reqwest::Error> {
         // Blocking reqwest applies `timeout` per wait (send, each body read):
         // a stalled socket fails, a long healthy stream does not.
         let mut builder = Client::builder()
             .timeout(self.timeout)
             .connect_timeout(self.timeout.min(Duration::from_secs(10)))
             .user_agent(concat!("veylo-player/", env!("CARGO_PKG_VERSION")))
-            .default_headers(self.headers.clone());
+            .default_headers(self.headers.clone())
+            .tcp_keepalive(Some(TCP_KEEPALIVE));
+        if helper {
+            builder = builder.http1_only();
+        }
+        // (`http2_adaptive_window(true)` would let a long single-stream
+        // download grow its flow-control window with the measured
+        // bandwidth-delay product, but reqwest only offers it, and HTTP/2
+        // at all, with its `http2` cargo feature, which this crate's
+        // manifest leaves off: every connection is HTTP/1.1 today.)
         if self.loopback {
             // Local relays (media proxy, tests) must never go through a system proxy.
             builder = builder.no_proxy();
@@ -360,6 +389,8 @@ impl ClientSpec {
 struct Fetcher {
     /// Replaced (new connection pool) after repeated connection failures.
     client: Mutex<Client>,
+    /// HTTP/1-only client of the helper connections, built on first use.
+    helper_client: Mutex<Option<Client>>,
     spec: ClientSpec,
     /// Times the client was rebuilt.
     client_resets: AtomicU64,
@@ -385,12 +416,44 @@ impl Fetcher {
             .clone()
     }
 
+    /// The client of the helper connections (the main one if a dedicated
+    /// HTTP/1 client cannot be built).
+    fn helper_client(&self) -> Client {
+        let mut slot = self
+            .helper_client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = slot.as_ref() {
+            return c.clone();
+        }
+        match self.spec.build(true) {
+            Ok(c) => {
+                *slot = Some(c.clone());
+                c
+            }
+            Err(e) => {
+                log::debug!(
+                    "http: {} helper client setup failed: {}",
+                    self.label,
+                    describe(e).1
+                );
+                drop(slot);
+                self.client()
+            }
+        }
+    }
+
     /// Drops the connection pool: later requests open fresh connections.
     /// Requests in flight keep their (old) client.
     fn reset_client(&self) {
-        match self.spec.build() {
+        match self.spec.build(false) {
             Ok(c) => {
                 *self.client.lock().unwrap_or_else(|e| e.into_inner()) = c;
+                // Rebuilt lazily by the next helper request.
+                *self
+                    .helper_client
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
                 self.client_resets.fetch_add(1, Ordering::Relaxed);
             }
             Err(e) => log::debug!(
@@ -448,7 +511,17 @@ impl Fetcher {
         start: u64,
         end: Option<u64>,
     ) -> std::result::Result<(Response, Span), Failure> {
-        let (resp, redirected) = self.get_range(start, end)?;
+        let (resp, redirected) = self.get_range(start, end, false)?;
+        self.check_range(resp, redirected, start, end)
+    }
+
+    /// [`Fetcher::send_range`] on the helper connections' own client.
+    fn send_range_helper(
+        &self,
+        start: u64,
+        end: Option<u64>,
+    ) -> std::result::Result<(Response, Span), Failure> {
+        let (resp, redirected) = self.get_range(start, end, true)?;
         self.check_range(resp, redirected, start, end)
     }
 
@@ -458,6 +531,7 @@ impl Fetcher {
         &self,
         start: u64,
         end: Option<u64>,
+        helper: bool,
     ) -> std::result::Result<(Response, bool), Failure> {
         self.requests.fetch_add(1, Ordering::Relaxed);
         let url = self.url();
@@ -466,8 +540,12 @@ impl Fetcher {
             Some(end) => format!("bytes={start}-{end}"),
             None => format!("bytes={start}-"),
         };
-        let resp = self
-            .client()
+        let client = if helper {
+            self.helper_client()
+        } else {
+            self.client()
+        };
+        let resp = client
             .get(url)
             .header(RANGE, range)
             .send()
@@ -534,7 +612,7 @@ impl Fetcher {
     /// The open probe: one ranged `GET` of bytes `0..=end` that also learns
     /// the length and whether ranges work.
     fn try_probe(&self, end: u64) -> std::result::Result<ProbeReply, Failure> {
-        let (resp, redirected) = self.get_range(0, Some(end))?;
+        let (resp, redirected) = self.get_range(0, Some(end), false)?;
         if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
             // `bytes */0`: an empty resource (no byte 0 to send).
             let total = header_str(&resp, CONTENT_RANGE)
@@ -559,27 +637,34 @@ impl Fetcher {
         })
     }
 
-    /// Ranged `GET` of `start..=end`: (body, total length if the server
-    /// honoured the range). `known_len` is 0 while probing.
-    fn try_range(
+    /// Ranged `GET` of `start..=end` read straight into one buffer per
+    /// block of `block_size` bytes (the last may be shorter), each obtained
+    /// from `alloc`: no whole-body buffer and no second copy of the bytes.
+    fn try_blocks(
         &self,
         start: u64,
         end: u64,
-        known_len: u64,
-    ) -> std::result::Result<(Vec<u8>, Option<u64>), Failure> {
+        block_size: u64,
+        alloc: &dyn Fn(usize) -> Vec<u8>,
+    ) -> std::result::Result<Vec<Vec<u8>>, Failure> {
         let (mut resp, span) = self.send_range(start, Some(end))?;
-        let want = span.end.min(end).saturating_sub(start).saturating_add(1);
-        let body = read_body(&mut resp, want)?;
-        if span.whole {
-            if known_len == 0 {
-                // Probe: the caller reports missing range support.
-                return Ok((body, None));
-            }
-            return Ok((body, Some(known_len)));
+        let total = end - start + 1;
+        if span.end < end {
+            return Err(Failure::Fatal(format!(
+                "short read ({} of {total} bytes)",
+                span.end.saturating_sub(start).saturating_add(1)
+            )));
         }
-        // Unknown totals ("*") fall back to the length we already know.
-        let total = span.total.or((known_len > 0).then_some(known_len));
-        Ok((body, total.or(Some(span.end + 1))))
+        let mut blocks = Vec::with_capacity(total.div_ceil(block_size) as usize);
+        let mut done = 0u64;
+        while done < total {
+            let size = (total - done).min(block_size) as usize;
+            let mut buf = alloc(size);
+            read_full(&mut resp, &mut buf)?;
+            blocks.push(buf);
+            done += size as u64;
+        }
+        Ok(blocks)
     }
 
     /// Runs `attempt` with retries and exponential backoff for transient
@@ -748,6 +833,23 @@ struct State {
     worker_exited: bool,
     /// Helper threads still running.
     helpers_alive: usize,
+    /// Fetcher threads (stream, helpers) parked in [`Shared::wait`]; the
+    /// reader only wakes them when there is somebody to wake.
+    fetch_waiters: usize,
+    /// Recycled block buffers (see [`State::recycle`]).
+    pool: Vec<Vec<u8>>,
+    /// Length of the buffers worth recycling (the block size; 0: no pool).
+    pool_block: usize,
+    /// The disk tier, for presence checks under the state lock.
+    disk: Option<Arc<DiskCache>>,
+    /// Blocks in the resource (bounds the look-ahead tracking below).
+    block_count: u64,
+    /// Whether `ahead_end` is current. Look-ahead tracking: while valid,
+    /// every block in `reader_block + 1..ahead_end` is cached (RAM, pending
+    /// disk write or disk) and `ahead_end` is the first one that is not, so
+    /// the buffered bytes after the reader are known without a walk.
+    ahead_valid: bool,
+    ahead_end: u64,
 }
 
 impl State {
@@ -769,6 +871,98 @@ impl State {
             shutdown: false,
             worker_exited: false,
             helpers_alive: 0,
+            fetch_waiters: 0,
+            pool: Vec::new(),
+            pool_block: 0,
+            disk: None,
+            block_count: 0,
+            ahead_valid: false,
+            ahead_end: 0,
+        }
+    }
+
+    /// Whether `idx` is cached anywhere: RAM, waiting for its disk write, or
+    /// on disk.
+    fn have(&self, idx: u64) -> bool {
+        self.blocks.contains_key(&idx)
+            || self.spilled(idx).is_some()
+            || self.disk.as_ref().is_some_and(|d| d.contains(idx))
+    }
+
+    /// Keeps `buf` for reuse instead of freeing it, if it is a full block
+    /// buffer and the pool has room.
+    fn recycle_vec(&mut self, buf: Vec<u8>) {
+        if self.pool.len() < POOL_BUFFERS
+            && self.pool_block > 0
+            && buf.len() == self.pool_block
+            && buf.capacity() == self.pool_block
+        {
+            self.pool.push(buf);
+        }
+    }
+
+    /// Recycles an evicted block's buffer when nothing else still holds it.
+    fn recycle(&mut self, block: Block) {
+        if self.pool.len() < POOL_BUFFERS {
+            if let Ok(buf) = Arc::try_unwrap(block) {
+                self.recycle_vec(buf);
+            }
+        }
+    }
+
+    /// The reader moved to block `idx`. Keeps the look-ahead tracking valid
+    /// for the common step forward inside the buffered run.
+    fn set_reader(&mut self, idx: u64) {
+        let old = self.reader_block;
+        if idx == old {
+            return;
+        }
+        self.reader_block = idx;
+        if !(idx > old && idx < self.ahead_end) {
+            self.ahead_valid = false;
+        }
+    }
+
+    /// Block `idx` just became cached.
+    fn note_present(&mut self, idx: u64) {
+        if self.ahead_valid && idx == self.ahead_end {
+            self.advance_ahead();
+        }
+    }
+
+    /// Block `idx` just stopped being cached anywhere.
+    fn note_absent(&mut self, idx: u64) {
+        if self.ahead_valid && idx > self.reader_block && idx < self.ahead_end {
+            self.ahead_end = idx;
+        }
+    }
+
+    fn advance_ahead(&mut self) {
+        while self.ahead_end < self.block_count && self.have(self.ahead_end) {
+            self.ahead_end += 1;
+        }
+    }
+
+    /// Bytes cached contiguously after the reader's block (`len` bytes in
+    /// blocks of `block_size`). Walks the cache only after the reader moved
+    /// somewhere unexpected; otherwise it is arithmetic.
+    fn ahead_bytes(&mut self, len: u64, block_size: u64) -> u64 {
+        if !self.ahead_valid {
+            self.ahead_end = self.reader_block + 1;
+            self.advance_ahead();
+            self.ahead_valid = true;
+        }
+        let first = ((self.reader_block + 1) * block_size).min(len);
+        let end = (self.ahead_end * block_size).min(len);
+        end.saturating_sub(first)
+    }
+
+    /// Queues a block for the disk cache without putting it in RAM (the
+    /// stream's disk look-ahead).
+    fn push_spill(&mut self, idx: u64, block: Block, reader: u64) {
+        if let Some(spill) = &mut self.spill {
+            spill.push((idx, block, reader));
+            self.note_present(idx);
         }
     }
 
@@ -799,6 +993,7 @@ impl State {
             if let Some(p) = self.lru.iter().rposition(|&b| b == idx) {
                 self.lru.remove(p);
             }
+            self.recycle(old);
         }
         self.lru.push_back(idx);
         while self.lru.len() > self.max_cached {
@@ -815,11 +1010,16 @@ impl State {
                     self.ram_bytes -= b.len() as u64;
                     let reader = self.reader_block;
                     if let Some(spill) = &mut self.spill {
+                        // Still cached until its disk write finishes.
                         spill.push((old, b, reader));
+                    } else {
+                        self.note_absent(old);
+                        self.recycle(b);
                     }
                 }
             }
         }
+        self.note_present(idx);
         block
     }
 
@@ -893,9 +1093,17 @@ struct Shared {
     /// claims (room for the stream to reach without meeting a helper).
     helper_gap: u64,
     state: Mutex<State>,
+    /// Wakes the fetcher threads (stream, helpers) and timed sleeps; the
+    /// reader signals it when it moved, a seek bumps the generation, and
+    /// shutdown wakes everything.
     cond: Condvar,
-    /// Lock order: `state` may be held while taking `disk`, never the reverse.
-    disk: Mutex<Option<DiskCache>>,
+    /// Wakes the (single) reader waiting for a block: a block arrived, a
+    /// claim ended, or the stream failed or finished.
+    ready: Condvar,
+    /// The disk tier. It synchronises itself (and never holds its index lock
+    /// across file I/O), so threads share it without a lock of ours; the
+    /// `RwLock` only swaps it out on drop.
+    disk: RwLock<Option<Arc<DiskCache>>>,
     disk_enabled: bool,
     downloaded: AtomicU64,
     throughput_bps: AtomicU64,
@@ -909,12 +1117,54 @@ impl Shared {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn wait<'a>(&self, guard: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
-        self.cond.wait(guard).unwrap_or_else(|e| e.into_inner())
+    /// Parks a fetcher thread until the reader or the stream signals
+    /// [`Shared::cond`].
+    fn wait<'a>(&self, mut guard: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        guard.fetch_waiters += 1;
+        let mut guard = self.cond.wait(guard).unwrap_or_else(|e| e.into_inner());
+        guard.fetch_waiters = guard.fetch_waiters.saturating_sub(1);
+        guard
     }
 
-    fn disk(&self) -> MutexGuard<'_, Option<DiskCache>> {
-        self.disk.lock().unwrap_or_else(|e| e.into_inner())
+    /// Parks the reader until a block arrives or the stream's fate changes.
+    fn wait_ready<'a>(&self, guard: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        self.ready.wait(guard).unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wakes everything that waits on the state (shutdown, new generation,
+    /// failure).
+    fn wake_all(&self) {
+        self.cond.notify_all();
+        self.ready.notify_all();
+    }
+
+    fn disk(&self) -> Option<Arc<DiskCache>> {
+        self.disk
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Releases the disk tier (the reader is gone).
+    fn close_disk(&self) {
+        *self.disk.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// A buffer of `size` bytes for one block: a recycled one when it fits
+    /// (no allocation, no zero-fill), else a fresh one.
+    fn take_buf(&self, size: usize) -> Vec<u8> {
+        let recycled = if size as u64 == self.block_size {
+            self.lock().pool.pop()
+        } else {
+            None
+        };
+        match recycled {
+            Some(mut v) => {
+                v.resize(size, 0);
+                v
+            }
+            None => vec![0u8; size],
+        }
     }
 
     fn block_count(&self) -> u64 {
@@ -927,10 +1177,6 @@ impl Shared {
             .min(self.len.saturating_sub(idx * self.block_size))
     }
 
-    fn on_disk(&self, idx: u64) -> bool {
-        self.disk_enabled && self.disk().as_ref().is_some_and(|d| d.contains(idx))
-    }
-
     /// Whether the stream need not fetch `idx`: cached in RAM or on disk, or
     /// being fetched by a helper. Called with the state lock held.
     fn present(&self, st: &State, idx: u64) -> bool {
@@ -940,7 +1186,7 @@ impl Shared {
     /// Whether `idx` is cached: in RAM, waiting for its disk write, or on
     /// disk. Called with the state lock held.
     fn cached(&self, st: &State, idx: u64) -> bool {
-        st.blocks.contains_key(&idx) || st.spilled(idx).is_some() || self.on_disk(idx)
+        st.have(idx)
     }
 
     /// Whether at least [`REOPEN_SKIP_BLOCKS`] cached blocks follow from
@@ -955,16 +1201,39 @@ impl Shared {
         if blocks.is_empty() {
             return;
         }
-        if let Some(disk) = self.disk().as_mut() {
+        let mut evicted: Vec<u64> = Vec::new();
+        if let Some(disk) = self.disk() {
             for (idx, block, consumer) in &blocks {
-                disk.put(*idx, block, *consumer);
+                // The disk evicts blocks to make room: none of them can have
+                // been a pending block of this batch (those are not on disk
+                // yet), but they may lie in the reader's look-ahead.
+                if let Some(victim) = disk.put(*idx, block, *consumer) {
+                    evicted.push(victim);
+                }
             }
         }
+        let done: Vec<u64> = blocks.iter().map(|(i, ..)| *i).collect();
+        // Our references first: the pending list's may then be the last, and
+        // its buffers are worth recycling.
+        drop(blocks);
         // Written: no longer pending (a block evicted twice meanwhile has the
         // same bytes, so dropping every entry for it is fine).
         let mut st = self.lock();
-        if let Some(spill) = &mut st.spill {
-            spill.retain(|(i, ..)| !blocks.iter().any(|(w, ..)| w == i));
+        if let Some(pending) = st.spill.take() {
+            let (finished, keep): (Vec<Spilled>, Vec<Spilled>) = pending
+                .into_iter()
+                .partition(|(i, ..)| done.contains(i));
+            st.spill = Some(keep);
+            for (_, block, _) in finished {
+                st.recycle(block);
+            }
+        }
+        // What is neither in RAM nor on disk now (the disk declined it or
+        // evicted it) leaves the reader's look-ahead.
+        for idx in done.iter().chain(evicted.iter()) {
+            if !st.have(*idx) {
+                st.note_absent(*idx);
+            }
         }
     }
 
@@ -983,7 +1252,12 @@ impl Shared {
         if !self.disk_enabled {
             return None;
         }
-        let data = self.disk().as_ref()?.get(idx)?;
+        let disk = self.disk()?;
+        // A recycled buffer is long enough already: no zero-fill.
+        let mut data = self.lock().pool.pop().unwrap_or_default();
+        if !disk.get_into(idx, &mut data) {
+            return None;
+        }
         Some(self.insert_and_spill(idx, data))
     }
 
@@ -1015,31 +1289,17 @@ impl Shared {
     }
 
     fn stats(&self) -> HttpStats {
-        // Lock order: state, then disk.
-        let st = self.lock();
-        let disk = self.disk();
-        // Contiguous buffer after the reader: RAM, pending disk writes and
-        // the disk look-ahead.
-        let mut prefetch_ahead_bytes = 0u64;
-        let mut idx = st.reader_block + 1;
-        while idx < self.block_count() {
-            let have = st.blocks.contains_key(&idx)
-                || st.spilled(idx).is_some()
-                || disk.as_ref().is_some_and(|d| d.contains(idx));
-            if !have {
-                break;
-            }
-            prefetch_ahead_bytes += self.block_len(idx);
-            idx += 1;
-        }
+        // Contiguous buffer after the reader (RAM, pending disk writes and
+        // the disk look-ahead): tracked incrementally, not walked per call.
+        let mut st = self.lock();
+        let prefetch_ahead_bytes = st.ahead_bytes(self.len, self.block_size);
         let ram_cached_bytes = st.ram_bytes;
         let ram_capacity_bytes = st.max_cached as u64 * self.block_size;
         drop(st);
-        let (disk_cached_bytes, disk_capacity_bytes, disk_hits) = match disk.as_ref() {
+        let (disk_cached_bytes, disk_capacity_bytes, disk_hits) = match self.disk() {
             Some(d) => (d.used_bytes(), d.capacity_bytes(), d.hits()),
             None => (0, 0, 0),
         };
-        drop(disk);
         HttpStats {
             ram_cached_bytes,
             ram_capacity_bytes,
@@ -1124,7 +1384,7 @@ struct ExitGuard(Arc<Shared>);
 impl Drop for ExitGuard {
     fn drop(&mut self) {
         self.0.lock().worker_exited = true;
-        self.0.cond.notify_all();
+        self.0.wake_all();
     }
 }
 
@@ -1135,7 +1395,8 @@ impl Drop for HelperGuard {
     fn drop(&mut self) {
         let mut st = self.0.lock();
         st.helpers_alive = st.helpers_alive.saturating_sub(1);
-        self.0.cond.notify_all();
+        drop(st);
+        self.0.wake_all();
     }
 }
 
@@ -1162,7 +1423,8 @@ fn prefetch_main(shared: Arc<Shared>) {
             // Cancelled by nothing yet still marked wanted: stop it here so
             // the loop above does not spin.
             st.target = None;
-            shared.cond.notify_all();
+            drop(st);
+            shared.wake_all();
         }
     }
 }
@@ -1192,7 +1454,8 @@ fn run_stream(shared: &Shared, generation: u64, mut blk: u64) {
                 st.next = blk;
                 if blk >= count {
                     st.target = None;
-                    shared.cond.notify_all();
+                    drop(st);
+                    shared.wake_all();
                     return;
                 }
                 if blk <= st.consumer + shared.stream_ahead {
@@ -1237,7 +1500,7 @@ fn run_stream(shared: &Shared, generation: u64, mut blk: u64) {
                 }
                 continue 'open;
             }
-            let mut buf = vec![0u8; size as usize];
+            let mut buf = shared.take_buf(size as usize);
             let t = Instant::now();
             if let Err(f) = read_full(&mut resp, &mut buf) {
                 // Mid-body drop: resume from this block with a new range request.
@@ -1263,20 +1526,20 @@ fn run_stream(shared: &Shared, generation: u64, mut blk: u64) {
             if shared.cached(&st, blk) {
                 // A helper (or an earlier pass) has it: same bytes, keep
                 // reading the open connection rather than reconnecting.
+                st.recycle_vec(buf);
             } else if st.spill.is_some() && blk > st.consumer + shared.ahead {
                 // Disk look-ahead: past the RAM window, straight to disk
                 // (listed as pending, so the reader finds it meanwhile)
                 // without evicting anything from RAM.
                 let consumer = st.consumer;
-                if let Some(spill) = &mut st.spill {
-                    spill.push((blk, Arc::new(buf), consumer));
-                }
+                st.push_spill(blk, Arc::new(buf), consumer);
             } else {
                 st.insert(blk, buf);
             }
             blk += 1;
             st.next = blk;
-            shared.cond.notify_all();
+            // Only the reader can be waiting for this block.
+            shared.ready.notify_one();
             let spilled = st.take_spill();
             if blk >= count {
                 st.target = None;
@@ -1315,7 +1578,8 @@ fn fail_stream(shared: &Shared, generation: u64, e: PlayerError) {
         log::warn!("http: prefetch stopped: {e}");
         st.failed = Some((generation, e.to_string()));
         st.target = None;
-        shared.cond.notify_all();
+        drop(st);
+        shared.wake_all();
     }
 }
 
@@ -1378,7 +1642,8 @@ fn helper_main(shared: Arc<Shared>) {
         {
             let mut st = shared.lock();
             st.release(claim.generation, claim.first);
-            shared.cond.notify_all();
+            drop(st);
+            shared.wake_all();
         }
         match result {
             Ok(()) => tries = 0,
@@ -1414,7 +1679,7 @@ fn fetch_chunk(
     let bs = shared.block_size;
     let start = claim.first * bs;
     let end = ((claim.last + 1) * bs).min(shared.len) - 1;
-    let (mut resp, span) = shared.fetcher.send_range(start, Some(end))?;
+    let (mut resp, span) = shared.fetcher.send_range_helper(start, Some(end))?;
     if span.whole {
         return Err(Failure::Fatal("server ignored the byte range".into()));
     }
@@ -1428,7 +1693,7 @@ fn fetch_chunk(
                 "server range ends inside a block".into(),
             ));
         }
-        let mut buf = vec![0u8; size as usize];
+        let mut buf = shared.take_buf(size as usize);
         let t = Instant::now();
         read_full(&mut resp, &mut buf)?;
         meter.add(size, t.elapsed());
@@ -1437,7 +1702,7 @@ fn fetch_chunk(
             return Ok(());
         }
         st.insert(blk, buf);
-        shared.cond.notify_all();
+        shared.ready.notify_one();
         let spilled = st.take_spill();
         drop(st);
         shared.spill(spilled);
@@ -1450,8 +1715,9 @@ pub struct HttpRangeReader {
     shared: Arc<Shared>,
     label: String,
     pos: u64,
-    /// The block the last read used (served without locking).
-    current: Option<(u64, Block)>,
+    /// The blocks the latest reads used (served without locking): a
+    /// progressive MP4 alternates between video and audio chunks.
+    current: CurrentSlots,
     /// Index of the last block read (sequential detection).
     last_block: Option<u64>,
     /// Block index right after the last fetched run (sequential detection).
@@ -1459,11 +1725,61 @@ pub struct HttpRangeReader {
     readahead: u64,
     cache_hits: u64,
     /// Set once the reader has read on through a stream window (container
-    /// probing is over): from then on a cache miss elsewhere is a seek and
-    /// moves the stream there at once.
+    /// probing is over): from then on a cache miss close to the stream is a
+    /// seek and moves the stream there at once. A jump far beyond the
+    /// stream's reach clears it again (see `far_probe`).
     playing: bool,
+    /// Blocks read in a row since the reader jumped far away from the
+    /// stream during playback (0: not probing). A probe (a Matroska `Cues`
+    /// lookup, a TS binary search) reads one or two blocks and goes back, so
+    /// the stream, with its TCP/TLS connection, is only moved once
+    /// [`PROBE_RESTART_BLOCKS`] consecutive blocks show a real seek.
+    far_probe: u8,
     worker: Option<JoinHandle<()>>,
     helpers: Vec<JoinHandle<()>>,
+}
+
+/// A few recently used blocks, least recently used replaced first.
+struct CurrentSlots {
+    slots: [Option<(u64, Block)>; CURRENT_SLOTS],
+    stamps: [u64; CURRENT_SLOTS],
+    tick: u64,
+    active: usize,
+}
+
+impl CurrentSlots {
+    /// `active` slots (1..=[`CURRENT_SLOTS`]) are used. The blocks held here
+    /// are not part of the LRU cache's budget, so a tiny cache gets one
+    /// slot only and never holds more than it was configured to.
+    fn new(active: usize) -> Self {
+        Self {
+            slots: std::array::from_fn(|_| None),
+            stamps: [0; CURRENT_SLOTS],
+            tick: 0,
+            active: active.clamp(1, CURRENT_SLOTS),
+        }
+    }
+
+    fn get(&mut self, idx: u64) -> Option<Block> {
+        let i = self.slots[..self.active]
+            .iter()
+            .position(|s| s.as_ref().is_some_and(|(k, _)| *k == idx))?;
+        self.tick += 1;
+        self.stamps[i] = self.tick;
+        self.slots[i].as_ref().map(|(_, b)| b.clone())
+    }
+
+    fn put(&mut self, idx: u64, block: Block) {
+        let active = self.active;
+        let i = self.slots[..active]
+            .iter()
+            .position(|s| s.as_ref().is_some_and(|(k, _)| *k == idx))
+            .or_else(|| self.slots[..active].iter().position(Option::is_none))
+            .unwrap_or_else(|| (0..active).min_by_key(|&i| self.stamps[i]).unwrap_or(0));
+        self.tick += 1;
+        self.stamps[i] = self.tick;
+        self.slots[i] = Some((idx, block));
+    }
 }
 
 impl std::fmt::Debug for HttpRangeReader {
@@ -1515,10 +1831,11 @@ fn new_fetcher(url: &str, config: &HttpConfig) -> Result<Fetcher> {
         loopback: is_loopback(&parsed),
     };
     let client = spec
-        .build()
+        .build(false)
         .map_err(|e| PlayerError::Network(format!("HTTP client setup: {}", describe(e).1)))?;
     Ok(Fetcher {
         client: Mutex::new(client),
+        helper_client: Mutex::new(None),
         spec,
         client_resets: AtomicU64::new(0),
         origin: parsed.clone(),
@@ -1694,7 +2011,7 @@ impl HttpRangeReader {
                 None => DiskCache::in_default_dir(block_size as usize, config.disk_cache_bytes),
             };
             match opened {
-                Ok(d) => Some(d),
+                Ok(d) => Some(Arc::new(d)),
                 Err(e) => {
                     log::warn!("http: {label} no disk cache ({})", e.kind());
                     None
@@ -1726,6 +2043,9 @@ impl HttpRangeReader {
             _ => 0,
         };
         let mut state = State::new(max_cached, disk_enabled);
+        state.pool_block = block_size as usize;
+        state.disk = disk.clone();
+        state.block_count = len.div_ceil(block_size);
         let mut next_sequential = None;
         let first_len = first.len() as u64;
         // Cache every whole block of the probe (a short last block only at
@@ -1763,7 +2083,8 @@ impl HttpRangeReader {
             helper_gap: (ahead / 2).clamp(1, MAX_HELPER_GAP),
             state: Mutex::new(state),
             cond: Condvar::new(),
-            disk: Mutex::new(disk),
+            ready: Condvar::new(),
+            disk: RwLock::new(disk),
             disk_enabled,
             downloaded: AtomicU64::new(0),
             throughput_bps: AtomicU64::new(0),
@@ -1779,12 +2100,13 @@ impl HttpRangeReader {
             shared,
             label,
             pos: 0,
-            current: None,
+            current: CurrentSlots::new(max_cached / 2),
             last_block: None,
             next_sequential,
             readahead: 1,
             cache_hits: 0,
             playing: false,
+            far_probe: 0,
             worker: None,
             helpers: Vec::new(),
         };
@@ -1830,8 +2152,8 @@ impl HttpRangeReader {
     pub fn clear_failed(&self) {
         let mut st = self.shared.lock();
         st.failed = None;
-        self.shared.cond.notify_all();
         drop(st);
+        self.shared.wake_all();
         self.shared.fetcher.reset_client();
     }
 
@@ -1857,47 +2179,63 @@ impl HttpRangeReader {
     /// cache, the background stream, or a bounded request (fetching up to
     /// block `last`).
     fn block(&mut self, idx: u64, last: u64) -> io::Result<Block> {
-        if let Some((i, b)) = &self.current {
-            if *i == idx {
-                self.cache_hits += 1;
-                return Ok(b.clone());
-            }
+        if let Some(b) = self.current.get(idx) {
+            self.cache_hits += 1;
+            return Ok(b);
         }
         let sequential =
             idx > 0 && self.last_block == Some(idx - 1) || self.next_sequential == Some(idx);
         let ahead = self.shared.ahead;
-        let (cached, in_window, stream_next) = {
+        let (cached, in_window, stream_next, streaming) = {
             let mut st = self.shared.lock();
-            st.reader_block = idx;
+            st.set_reader(idx);
             let in_window = st.in_window(idx, ahead);
-            if in_window {
+            // Still to come from the stream or a helper connection.
+            let upcoming = idx >= st.next || st.claimed(idx);
+            let cached = st.get_or_unspill(idx);
+            let far = idx.abs_diff(st.consumer) > ahead;
+            if in_window && (upcoming || !far || cached.is_some()) {
                 if st.consumer != idx {
-                    // The reader moved inside the stream: let it run ahead.
+                    // The reader moved inside the stream: let it run ahead
+                    // (if it is parked waiting for room).
                     st.consumer = idx;
-                    self.shared.cond.notify_all();
+                    if st.fetch_waiters > 0 {
+                        self.shared.cond.notify_all();
+                    }
                 }
                 if idx >= st.window_start + PLAYING_AFTER_BLOCKS {
                     self.playing = true;
                 }
+                self.far_probe = 0;
+            } else if self.playing && far && cached.is_none() {
+                // A miss far beyond the stream's reach: a container probe or
+                // a seek. Serve it with bounded requests first, and move the
+                // stream only once the reads turn out to be sequential
+                // there, so a probe does not cost the playback connection.
+                self.playing = false;
+                self.far_probe = 1;
+            } else if self.far_probe > 0 {
+                self.far_probe = if sequential {
+                    self.far_probe.saturating_add(1)
+                } else {
+                    1
+                };
             }
-            // Still to come from the stream or a helper connection.
-            let upcoming = idx >= st.next || st.claimed(idx);
-            let cached = st.get_or_unspill(idx);
+            let probing = self.far_probe > 0 && self.far_probe < PROBE_RESTART_BLOCKS;
+            let streaming = ahead > 0 && (sequential || self.playing) && !probing;
             // Reading on through cached blocks outside any stream: start it
             // at the next missing block now, so its round trip overlaps the
             // decoding of what is cached instead of stalling there.
             let stream_next = cached.is_some()
                 && !in_window
-                && ahead > 0
-                && (sequential || self.playing)
+                && streaming
                 && idx + 1 < self.shared.block_count()
                 && !self.shared.present(&st, idx + 1);
             let spilled = st.take_spill();
             drop(st);
             self.shared.spill(spilled);
-            (cached, in_window.then_some(upcoming), stream_next)
+            (cached, in_window.then_some(upcoming), stream_next, streaming)
         };
-        let streaming = ahead > 0 && (sequential || self.playing);
         let block = match cached {
             Some(b) => {
                 self.cache_hits += 1;
@@ -1942,7 +2280,7 @@ impl HttpRangeReader {
             },
         };
         self.last_block = Some(idx);
-        self.current = Some((idx, block.clone()));
+        self.current.put(idx, block.clone());
         Ok(block)
     }
 
@@ -1986,6 +2324,8 @@ impl HttpRangeReader {
         st.consumer = consumer;
         st.failed = None;
         st.claims.clear();
+        drop(st);
+        // A new generation: the stream and the helpers start over.
         self.shared.cond.notify_all();
     }
 
@@ -2018,13 +2358,15 @@ impl HttpRangeReader {
                 return Ok(None);
             }
             stall.since.get_or_insert_with(Instant::now);
-            st = self.shared.wait(st);
+            st = self.shared.wait_ready(st);
         }
     }
 
     /// Fetches block `first` (not cached), plus following uncached blocks up
     /// to `last` or the read-ahead run, in one bounded request on the calling
-    /// thread. Returns block `first`.
+    /// thread. Returns block `first`. The body is read straight into one
+    /// buffer per block (recycled ones where possible), so a long run never
+    /// exists twice in RAM.
     fn fetch_from(&mut self, first: u64, last: u64) -> Result<Block> {
         if self.next_sequential == Some(first) {
             self.readahead = (self.readahead * 2).min(MAX_READAHEAD_BLOCKS);
@@ -2050,33 +2392,26 @@ impl HttpRangeReader {
         let end = ((end_block + 1) * bs).min(shared.len) - 1;
         let fetcher = &shared.fetcher;
         let t = Instant::now();
-        let (data, _) = fetcher.with_retries(
+        let blocks = fetcher.with_retries(
             "GET",
             &mut |d| {
                 std::thread::sleep(d);
                 true
             },
-            |f| f.try_range(start, end, shared.len),
+            |f| f.try_blocks(start, end, bs, &|size| shared.take_buf(size)),
         )?;
+        let fetched: u64 = blocks.iter().map(|b| b.len() as u64).sum();
         let mut meter = Meter::new(&shared);
-        meter.add(data.len() as u64, t.elapsed());
+        meter.add(fetched, t.elapsed());
         drop(meter);
-        if (data.len() as u64) < end - start + 1 {
-            return Err(PlayerError::Network(format!(
-                "{}: short read ({} of {} bytes)",
-                self.label,
-                data.len(),
-                end - start + 1
-            )));
-        }
         let mut st = shared.lock();
-        let mut chunks = data.chunks(bs as usize).enumerate();
-        let first_block = match chunks.next() {
-            Some((_, c)) => st.insert(first, c.to_vec()),
+        let mut blocks = blocks.into_iter().enumerate();
+        let first_block = match blocks.next() {
+            Some((_, b)) => st.insert(first, b),
             None => return Err(PlayerError::Network("empty range response".into())),
         };
-        for (i, chunk) in chunks {
-            st.insert(first + i as u64, chunk.to_vec());
+        for (i, b) in blocks {
+            st.insert(first + i as u64, b);
         }
         let spilled = st.take_spill();
         drop(st);
@@ -2126,7 +2461,7 @@ impl Drop for HttpRangeReader {
         let deadline = Instant::now() + DROP_JOIN_WAIT;
         let mut st = self.shared.lock();
         st.shutdown = true;
-        self.shared.cond.notify_all();
+        self.shared.wake_all();
         let has_worker = self.worker.is_some();
         while has_worker && !st.worker_exited || st.helpers_alive > 0 {
             let now = Instant::now();
@@ -2146,8 +2481,11 @@ impl Drop for HttpRangeReader {
         st.lru.clear();
         st.ram_bytes = 0;
         st.spill = None;
+        st.pool.clear();
+        st.disk = None;
+        st.ahead_valid = false;
         drop(st);
-        *self.shared.disk() = None;
+        self.shared.close_disk();
         if exited {
             if let Some(h) = self.worker.take() {
                 let _ = h.join();
@@ -2989,7 +3327,7 @@ mod tests {
     }
 
     #[test]
-    fn seek_during_playback_costs_one_request() {
+    fn seek_during_playback_costs_a_probe_and_one_stream() {
         let data = pattern(200 * 4096);
         let server = TestServer::start(vec![("/b", data.clone())], ServerOptions::default());
         let mut r = HttpRangeReader::open(&server.url("/b"), blocks(4096, 16)).unwrap();
@@ -3009,13 +3347,67 @@ mod tests {
             }
             assert!(got[..] == data[at..at + got.len()], "data at {at}");
             let ranges = server.state.ranges();
-            // ONE open-ended request serves the target and what follows.
-            assert_eq!(
-                ranges[before..],
-                [format!("bytes={}-", at / 4096 * 4096)],
+            // A far jump is first served by a bounded request (it may be a
+            // container probe, which must not cost the playback connection);
+            // once the reads prove sequential, ONE open-ended request serves
+            // what follows.
+            let new = &ranges[before..];
+            assert_eq!(new.len(), 2, "{ranges:?}");
+            let from = at / 4096 * 4096;
+            assert!(
+                new[0].starts_with(&format!("bytes={from}-")) && !new[0].ends_with('-'),
                 "{ranges:?}"
             );
+            assert!(
+                new[1].ends_with('-') && new[1] > new[0],
+                "open-ended after the probe: {ranges:?}"
+            );
         }
+    }
+
+    #[test]
+    fn far_probes_during_playback_keep_the_stream_connection() {
+        let data = pattern(300 * 4096);
+        let server = TestServer::start(vec![("/b", data.clone())], ServerOptions::default());
+        let mut r = HttpRangeReader::open(&server.url("/b"), blocks(4096, 16)).unwrap();
+        // Play a while: the stream runs near block 20.
+        let mut played = vec![0u8; 14 * 4096];
+        for c in played.chunks_mut(1500) {
+            r.read_exact(c).unwrap();
+        }
+        assert!(r.playing);
+        let shared = r.shared.clone();
+        let generation = shared.lock().generation;
+        let gets = server.state.gets.load(Ordering::SeqCst);
+        // Container-style probes: a few bytes far away, then back.
+        for at in [290 * 4096 + 100, 5 * 4096 + 10, 200 * 4096 + 7] {
+            r.seek(SeekFrom::Start(at as u64)).unwrap();
+            let mut b = [0u8; 64];
+            r.read_exact(&mut b).unwrap();
+            assert_eq!(&b[..], &data[at..at + 64], "probe at {at}");
+            // Back to playing where it was.
+            r.seek(SeekFrom::Start(played.len() as u64)).unwrap();
+            let mut more = [0u8; 100];
+            r.read_exact(&mut more).unwrap();
+            assert_eq!(&more[..], &data[played.len()..played.len() + 100]);
+            played.extend_from_slice(&more);
+        }
+        assert_eq!(
+            shared.lock().generation,
+            generation,
+            "no stream restart for probes"
+        );
+        // One bounded request per probe (the stream's own GET is the one
+        // already counted).
+        assert_eq!(server.state.gets.load(Ordering::SeqCst), gets + 3);
+        // A real seek (sequential blocks at the new place) moves the stream.
+        r.seek(SeekFrom::Start(250 * 4096)).unwrap();
+        let mut got = vec![0u8; 8 * 4096];
+        for c in got.chunks_mut(1500) {
+            r.read_exact(c).unwrap();
+        }
+        assert!(got[..] == data[250 * 4096..250 * 4096 + got.len()]);
+        assert!(shared.lock().generation > generation);
     }
 
     #[test]

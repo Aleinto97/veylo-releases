@@ -700,6 +700,16 @@ fn rebuild_delay(failures: u32) -> Duration {
         .min(REBUILD_MAX_DELAY)
 }
 
+/// Move the calling (renderer) thread to the audio priority class so a busy
+/// decoder cannot starve it into underruns. Failure (no permission) is fine.
+fn raise_writer_priority() {
+    // SAFETY: plain syscall; `who` 0 is the calling thread on Linux/Android.
+    let r = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -16) };
+    if r != 0 {
+        log::debug!("opensles: cannot raise the writer thread priority");
+    }
+}
+
 fn output_loop<F>(
     player: Player,
     eng: &'static Engine,
@@ -710,6 +720,7 @@ fn output_loop<F>(
 ) where
     F: FnMut(&mut [f32], f64),
 {
+    raise_writer_priority();
     let mut player = Some(player);
     let mut buf: Vec<f32> = Vec::new();
     let mut last_flush_gen = 0u64;

@@ -19,6 +19,7 @@ pub mod diag;
 pub mod engine;
 pub mod hwdec;
 pub mod io;
+pub mod pool;
 pub mod render;
 pub mod subs;
 pub mod swdec;
@@ -383,6 +384,13 @@ pub struct VideoFrame {
     /// NV12/P010: interleaved chroma plane. Rgba8: empty.
     pub uv_plane: Vec<u8>,
     pub uv_stride: u32,
+}
+
+impl Drop for VideoFrame {
+    fn drop(&mut self) {
+        pool::recycle_plane(std::mem::take(&mut self.y_plane));
+        pool::recycle_plane(std::mem::take(&mut self.uv_plane));
+    }
 }
 
 /// Decoded PCM audio.

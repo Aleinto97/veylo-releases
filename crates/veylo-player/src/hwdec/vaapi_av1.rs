@@ -14,7 +14,7 @@
 use std::ffi::{c_int, c_uint, c_void};
 
 use super::ffi::{self, *};
-use super::vaapi::{hw_err, Display, Readback};
+use super::vaapi::{copy_plane, hw_err, Display, Readback};
 use super::zerocopy::{self, Decoded, ExportInfo, ExportSupport, ZeroCopy, OUTPUT_HOLD};
 use crate::bitstream::av1::Av1ColorConfig;
 use crate::bitstream::av1::{
@@ -41,6 +41,9 @@ struct Session {
     width: u32,
     height: u32,
     bit_depth: u8,
+    /// The sequence may apply film grain: every slot can need a second
+    /// (display) surface, so the pool is twice as large.
+    film_grain: bool,
 }
 
 /// Surfaces of one reference slot.
@@ -519,15 +522,14 @@ impl VaapiAv1Decoder {
             if s.profile == profile
                 && s.bit_depth == seq.color.bit_depth
                 && (s.width, s.height) == (w, h)
+                && s.film_grain == seq.film_grain_params_present
             {
                 return Ok(true);
             }
         }
         self.destroy_session();
-        // Reference slots (each possibly with a film grain display
-        // surface), the current frame and its display surface, a spare,
-        // plus OUTPUT_HOLD for exported frames still alive.
-        let count = (2 * NUM_REF_FRAMES + 3 + OUTPUT_HOLD) as c_uint;
+        let film_grain = seq.film_grain_params_present;
+        let count = surface_count(film_grain) as c_uint;
         let api = self.display.api.clone();
         let dpy = self.dpy();
         unsafe {
@@ -586,6 +588,7 @@ impl VaapiAv1Decoder {
                 width: w,
                 height: h,
                 bit_depth: seq.color.bit_depth,
+                film_grain,
             });
         }
         if hdr.frame_type != KEY_FRAME {
@@ -805,23 +808,11 @@ impl VaapiAv1Decoder {
         &self,
         context: VAContextID,
         ty: VABufferType,
-        data: &mut [T],
+        data: &[T],
         elements: usize,
     ) -> Result<VABufferID> {
-        let mut id = VA_INVALID_ID;
-        let status = unsafe {
-            (self.api().vaCreateBuffer)(
-                self.dpy(),
-                context,
-                ty,
-                (std::mem::size_of_val(data) / elements.max(1)) as c_uint,
-                elements as c_uint,
-                data.as_mut_ptr() as *mut c_void,
-                &mut id,
-            )
-        };
-        self.display.check(status, "vaCreateBuffer")?;
-        Ok(id)
+        self.display
+            .create_buffer_elements(context, ty, data, elements)
     }
 
     fn submit(
@@ -839,24 +830,15 @@ impl VaapiAv1Decoder {
         let result = (|| -> Result<()> {
             let api = self.api();
             let dpy = self.dpy();
-            let mut pp = [pp];
-            buffers.push(self.create_buffer(context, VAPictureParameterBufferType, &mut pp, 1)?);
+            buffers.push(self.create_buffer(context, VAPictureParameterBufferType, &[pp], 1)?);
             for (data, params) in groups {
-                let mut params = params.clone();
-                let n = params.len();
-                let mut data = data.clone();
                 buffers.push(self.create_buffer(
                     context,
                     VASliceParameterBufferType,
-                    &mut params,
-                    n,
+                    params,
+                    params.len(),
                 )?);
-                buffers.push(self.create_buffer(
-                    context,
-                    VASliceDataBufferType,
-                    &mut data[..],
-                    1,
-                )?);
+                buffers.push(self.create_buffer(context, VASliceDataBufferType, data, 1)?);
             }
             unsafe {
                 self.display.check(
@@ -1090,16 +1072,8 @@ impl VaapiAv1Decoder {
         // SAFETY: the driver mapped `data_size` bytes at `ptr` until unmap;
         // every row read below was bounds-checked against data_size.
         let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) };
-        let mut y_plane = Vec::with_capacity(y_row * h);
-        for row in 0..h {
-            let start = yo + row * yp;
-            y_plane.extend_from_slice(&data[start..start + y_row]);
-        }
-        let mut uv_plane = Vec::with_capacity(uv_row * uv_h);
-        for row in 0..uv_h {
-            let start = uvo + row * uvp;
-            uv_plane.extend_from_slice(&data[start..start + uv_row]);
-        }
+        let y_plane = copy_plane(&data[yo..], yp, h, y_row);
+        let uv_plane = copy_plane(&data[uvo..], uvp, uv_h, uv_row);
         unsafe {
             (api.vaUnmapBuffer)(dpy, image.buf);
         }
@@ -1206,6 +1180,20 @@ impl Drop for VaapiAv1Decoder {
     }
 }
 
+/// VA surfaces of a session: the reference slots, the frame being
+/// decoded and a spare, plus [`OUTPUT_HOLD`] for exported frames still
+/// alive. A sequence with film grain needs a display surface next to
+/// each slot and the current frame (the driver writes the grained copy
+/// there), which at 4K 10-bit is ~150-250 MB more video memory, so only
+/// those sessions get them.
+fn surface_count(film_grain: bool) -> usize {
+    if film_grain {
+        2 * NUM_REF_FRAMES + 3 + OUTPUT_HOLD
+    } else {
+        NUM_REF_FRAMES + 2 + OUTPUT_HOLD
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1220,6 +1208,12 @@ mod tests {
         assert!(below_seek_floor(Some(10.0), 9.8));
         assert!(!below_seek_floor(Some(10.0), 9.9));
         assert!(!below_seek_floor(Some(10.0), 12.0));
+    }
+
+    #[test]
+    fn film_grain_surfaces_only_when_signalled() {
+        assert_eq!(surface_count(true), 2 * NUM_REF_FRAMES + 3 + OUTPUT_HOLD);
+        assert_eq!(surface_count(false), NUM_REF_FRAMES + 2 + OUTPUT_HOLD);
     }
 
     #[test]

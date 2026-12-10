@@ -50,11 +50,11 @@ use std::sync::OnceLock;
 use libloading::Library;
 
 use super::{
-    below_seek_floor, decode_error, decoder_threads, library_error, load_library, make_frame, pack,
-    pack_semi_planar_raw, packet_nals, planar_from_raw, pts_to_us, resolve_color, us_to_pts,
+    below_seek_floor, decode_error, decoder_threads_for_track, library_error, load_library, make_frame,
+    pack, pack_semi_planar_raw, packet_nals, planar_from_raw, pts_to_us, resolve_color, us_to_pts,
     Chroma,
 };
-use crate::bitstream::{self, hevc, AvccConfig, ColorSignal};
+use crate::bitstream::{self, av1, hevc, AvccConfig, ColorSignal};
 use crate::{
     ColorRange, HdrMetadata, Packet, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame,
     VideoTrackInfo,
@@ -543,6 +543,18 @@ pub struct LibavcodecDecoder {
     last_pts: Option<f64>,
     /// Annex B staging buffer, reused between packets.
     annexb: Vec<u8>,
+    /// Worker threads the context was opened with.
+    threads: usize,
+    /// Layout of the last `AVFrame.format` seen, so the name lookup and
+    /// match run once per stream rather than per picture.
+    last_pix_fmt: Option<(c_int, PixLayout, bool)>,
+    /// Context colour (VP9, AV1) read for the last picture's
+    /// (width, height, format).
+    ctx_signal: Option<((c_int, c_int, c_int), ColorSignal)>,
+    /// Pictures still to re-read the context colour for after a key
+    /// frame went in (a new sequence may change it at the same size;
+    /// frame threads delay its output by up to `threads` pictures).
+    ctx_signal_refresh: usize,
 }
 
 // SAFETY: the context, packet and frame are only touched through
@@ -576,6 +588,10 @@ impl LibavcodecDecoder {
             draining: false,
             last_pts: None,
             annexb: Vec::new(),
+            threads: 0,
+            last_pix_fmt: None,
+            ctx_signal: None,
+            ctx_signal_refresh: 0,
         };
         dec.read_config(track)?;
         dec.open(codec, codec_name)?;
@@ -585,6 +601,14 @@ impl LibavcodecDecoder {
     /// Parameter sets of the `avcC` / `hvcC` record as Annex B, and the
     /// NAL length size of the packets.
     fn read_config(&mut self, track: &VideoTrackInfo) -> Result<()> {
+        if self.kind == Kind::Av1 {
+            // av1C: marker/version byte, three header bytes, configOBUs.
+            if let [m, _, _, _, obus @ ..] = track.extra_data.as_slice() {
+                if m & 0x80 != 0 {
+                    self.inspect_av1(obus);
+                }
+            }
+        }
         if !self.kind.is_nal_based() {
             return Ok(());
         }
@@ -630,7 +654,12 @@ impl LibavcodecDecoder {
         if self.ctx.is_null() {
             return Err(PlayerError::HwDec("avcodec_alloc_context3 failed".into()));
         }
-        let threads = decoder_threads() as i64;
+        // Frame threads each hold their own pictures: fewer for 4K keeps
+        // tens of MiB of decoder buffers back without dropping below
+        // real time.
+        self.threads =
+            decoder_threads_for_track(self.track.width, self.track.height, self.track.fps);
+        let threads = self.threads as i64;
         for (name, value) in [
             (c"threads", threads),
             (c"thread_type", THREAD_FRAME_AND_SLICE),
@@ -698,6 +727,22 @@ impl LibavcodecDecoder {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Static HDR metadata of the metadata OBUs in an AV1 temporal unit
+    /// (or `av1C` configOBUs): libavcodec's AV1 wrappers do not hand it
+    /// back through the API used here.
+    fn inspect_av1(&mut self, data: &[u8]) {
+        let Ok(obus) = av1::split_obus(data) else {
+            return;
+        };
+        for obu in obus {
+            if obu.obu_type == av1::OBU_METADATA {
+                if let Ok(Some(hdr)) = av1::parse_metadata_hdr(obu.payload) {
+                    self.sei_hdr = hdr.merge_fallback(&self.sei_hdr);
+                }
+            }
         }
     }
 
@@ -856,22 +901,14 @@ impl LibavcodecDecoder {
             return Ok(None);
         }
         let (width, height) = (head.width.max(0) as usize, head.height.max(0) as usize);
-        // SAFETY: returns a static string or null.
-        let name = unsafe { (api.pix_fmt_name)(head.format) };
-        let name = if name.is_null() {
-            String::new()
-        } else {
-            // SAFETY: NUL-terminated static string.
-            unsafe { CStr::from_ptr(name) }
-                .to_string_lossy()
-                .into_owned()
+        let (layout, full_range) = match self.last_pix_fmt {
+            Some((format, layout, full)) if format == head.format => (layout, full),
+            _ => {
+                let found = self.pix_layout_of(head.format)?;
+                self.last_pix_fmt = Some((head.format, found.0, found.1));
+                found
+            }
         };
-        let (layout, full_range) = pix_layout(&name).ok_or_else(|| {
-            PlayerError::UnsupportedCodec(format!(
-                "libavcodec returned pixel format {name:?} ({})",
-                head.format
-            ))
-        })?;
         let ptrs = head.data.map(|p| p.cast_const());
         let strides = head.linesize.map(|s| s as isize);
         let packed = match layout {
@@ -906,7 +943,16 @@ impl LibavcodecDecoder {
         let mut signal = if self.kind.is_nal_based() {
             self.signal
         } else {
-            self.context_signal()
+            let key = (head.width, head.height, head.format);
+            match self.ctx_signal {
+                Some((k, signal)) if k == key && self.ctx_signal_refresh == 0 => signal,
+                _ => {
+                    self.ctx_signal_refresh = self.ctx_signal_refresh.saturating_sub(1);
+                    let signal = self.context_signal();
+                    self.ctx_signal = Some((key, signal));
+                    signal
+                }
+            }
         };
         signal.hdr_metadata = self.sei_hdr;
         if full_range && signal.color_range.is_none() {
@@ -920,6 +966,25 @@ impl LibavcodecDecoder {
             pts,
             color,
         )))
+    }
+
+    /// Layout of FFmpeg pixel format `format`, looked up by name.
+    fn pix_layout_of(&self, format: c_int) -> Result<(PixLayout, bool)> {
+        // SAFETY: returns a static string or null.
+        let name = unsafe { (self.api.pix_fmt_name)(format) };
+        let name = if name.is_null() {
+            String::new()
+        } else {
+            // SAFETY: NUL-terminated static string.
+            unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        pix_layout(&name).ok_or_else(|| {
+            PlayerError::UnsupportedCodec(format!(
+                "libavcodec returned pixel format {name:?} ({format})"
+            ))
+        })
     }
 
     /// Colour description the decoder exported on its context (VP9, AV1),
@@ -992,6 +1057,12 @@ impl VideoDecoder for LibavcodecDecoder {
             if packet.data.is_empty() {
                 return Ok(out);
             }
+            if self.kind == Kind::Av1 {
+                self.inspect_av1(&packet.data);
+            }
+            if packet.is_keyframe {
+                self.ctx_signal_refresh = self.threads + 4;
+            }
             self.send(Some((&packet.data, pts_us)), &mut out)?;
         }
         Ok(out)
@@ -1014,6 +1085,8 @@ impl VideoDecoder for LibavcodecDecoder {
         self.config_pending = !self.config.is_empty();
         self.seek_floor = None;
         self.last_pts = None;
+        self.ctx_signal = None;
+        self.ctx_signal_refresh = 0;
         Ok(())
     }
 

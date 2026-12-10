@@ -3,10 +3,9 @@
 // Flutter's Linux embedder renders with EGL on X11 as well as on Wayland (through
 // libepoxy), so populate runs on Flutter's raster thread with an EGL context
 // current and the Rust renderer can attach to it there (init_gl, render_gl and
-// shutdown_gl all run on that thread). The renderer draws in window orientation
-// (picture top at the top of the GL framebuffer) while Flutter samples external
-// textures top row first, so each new picture is drawn into a private FBO and
-// blitted upside down into the texture Flutter shows.
+// shutdown_gl all run on that thread). Flutter samples external textures top row
+// first, so render_gl is asked (kFitFlipY) to draw upside down for GL straight into
+// the texture Flutter shows: no private framebuffer and no full-frame Y-flip blit.
 
 #include "x11_video_texture.h"
 
@@ -57,6 +56,10 @@ std::vector<Grave> g_graves;
 // texture's init_gl replaced it already. A queue, so two textures finalized
 // before the next populate both get theirs.
 std::vector<PendingShutdown> g_pending_shutdowns;
+// render_gl's fit flag (rust_player.rs FIT_FLIP_Y_FLAG): draw upside down for GL, the
+// picture's top row at framebuffer row 0, which is how Flutter samples the texture.
+constexpr int kFitFlipY = 0x100;
+
 // Render errors are logged for the first few and then every this many.
 constexpr int64_t kRenderErrorLogEvery = 300;
 
@@ -79,8 +82,9 @@ struct State {
 
   // Raster-thread GL state; the main thread only reads error and frees leftovers.
   std::mutex gl_mutex;
-  GlTarget render;  // The Rust renderer draws here (window orientation).
-  GlTarget output;  // Flutter samples this one (top row first).
+  // Flutter samples this one (top row first). The Rust renderer draws straight into it,
+  // flipped (kFitFlipY), so there is no private render target and no Y-flip blit.
+  GlTarget output;
   int tex_w = 0;
   int tex_h = 0;
   bool init_tried = false;
@@ -217,12 +221,6 @@ struct SavedGl {
   }
 };
 
-void delete_target(GlTarget* target) {
-  if (target->fbo) glDeleteFramebuffers(1, &target->fbo);
-  if (target->tex) glDeleteTextures(1, &target->tex);
-  *target = GlTarget{};
-}
-
 // Inside a SavedGl capture: may change the texture, framebuffer and unpack bindings.
 bool alloc_target(GlTarget* target, int w, int h, std::string* error) {
   if (!target->tex) glGenTextures(1, &target->tex);
@@ -261,21 +259,17 @@ void bury_target(GlTarget* target) {
 
 void set_error(State* s, std::string error);
 
-// Inside a SavedGl capture. Both targets at w x h, cleared black when (re)made.
+// Inside a SavedGl capture. The output target at w x h, cleared black when (re)made.
 bool ensure_targets(State* s, int w, int h) {
   if (s->tex_w == w && s->tex_h == h && s->output.tex) return true;
   if (s->tex_w != w || s->tex_h != h) {
-    // Only this populate draws into the private render target: it can go now. The output
-    // texture is what Flutter composited last, possibly still in a frame in flight: bury it.
-    delete_target(&s->render);
+    // The output texture is what Flutter composited last, possibly still in a frame in
+    // flight: bury it.
     bury_target(&s->output);
   }
   std::string error;
-  const bool flip = gl3();
-  if (!alloc_target(&s->output, w, h, &error) ||
-      (flip && !alloc_target(&s->render, w, h, &error))) {
+  if (!alloc_target(&s->output, w, h, &error)) {
     set_error(s, error + " (" + std::to_string(w) + "x" + std::to_string(h) + ")");
-    delete_target(&s->render);
     bury_target(&s->output);
     s->tex_w = s->tex_h = 0;
     return false;
@@ -293,7 +287,6 @@ void release_gl(State* s) {
     s->hooks.shutdown_gl();
     g_gl_owner.store(0);
   }
-  delete_target(&s->render);
   // Flutter draws the returned texture this frame: delete it later.
   bury_target(&s->output);
 }
@@ -370,22 +363,17 @@ static gboolean veylo_rust_gl_texture_populate(FlTextureGL* texture,
       glDisable(GL_SCISSOR_TEST);
     }
     if (s->init_ok) {
-      const bool flip = s->render.fbo != 0;
-      glBindFramebuffer(GL_FRAMEBUFFER, flip ? s->render.fbo : s->output.fbo);
+      // Drawn flipped straight into the texture Flutter samples (top row first): no
+      // private render target, no full-frame Y-flip blit. 1 drew a picture, 0 cleared to
+      // black, -2 kept the frame already in the texture, other < 0 failed.
+      glBindFramebuffer(GL_FRAMEBUFFER, s->output.fbo);
       glViewport(0, 0, w, h);
       const int64_t render_start = monotonic_ns();
-      const int32_t rc = s->hooks.render_gl(w, h, s->fit.load());
+      const int32_t rc = s->hooks.render_gl(w, h, s->fit.load() | kFitFlipY);
       const int64_t render_end = monotonic_ns();
       report_present(s, rc, render_start, render_end);
       if (rc == 1) s->frames_presented.fetch_add(1);
       if (rc < 0 && rc != -2) note_render_failure(s, rc);
-      // 1 drew a picture, 0 cleared to black: copy it out. -2 kept the frame, < 0 failed.
-      if ((rc == 1 || rc == 0) && flip) {
-        glDisable(GL_SCISSOR_TEST);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, s->render.fbo);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s->output.fbo);
-        glBlitFramebuffer(0, 0, w, h, 0, h, w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-      }
     }
   }
 
@@ -428,10 +416,8 @@ static void veylo_rust_gl_texture_finalize(GObject* object) {
       std::lock_guard<std::mutex> lock(s->gl_mutex);
       if (!s->gl_released) {
         std::vector<GLuint> fbos, textures;
-        for (GlTarget* t : {&s->render, &s->output}) {
-          if (t->fbo) fbos.push_back(t->fbo);
-          if (t->tex) textures.push_back(t->tex);
-        }
+        if (s->output.fbo) fbos.push_back(s->output.fbo);
+        if (s->output.tex) textures.push_back(s->output.tex);
         bury(std::move(fbos), std::move(textures));
         if (s->init_ok) {
           std::lock_guard<std::mutex> grave_lock(g_grave_mutex);

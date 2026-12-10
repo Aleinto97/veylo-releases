@@ -29,7 +29,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -63,8 +63,16 @@ const AUDIO_HIGH_WATER_SECS: f64 = 1.5;
 const AUDIO_PREROLL_SECS: f64 = 0.06;
 /// Below this much queued audio the stream counts as fully played.
 const AUDIO_DRAINED_SECS: f64 = 0.02;
-/// Decoded CPU frames held ahead of the clock.
+/// Decoded CPU frames held ahead of the clock (at most; big pictures get
+/// fewer, see [`cpu_queue_limit`]).
 const MAX_QUEUED_VIDEO_FRAMES: usize = 4;
+/// System memory the CPU picture queue may hold ahead of the clock: 4K
+/// P010 (~25 MB a picture) queues [`MIN_CPU_QUEUE`], 4K NV12 (~12 MB)
+/// three and 1080p the full [`MAX_QUEUED_VIDEO_FRAMES`].
+const CPU_VIDEO_QUEUE_BUDGET_BYTES: usize = 48 << 20;
+/// CPU pictures queued however big they are: one decoded while the other
+/// waits for its time, so a slow decode does not make the next one late.
+const MIN_CPU_QUEUE: usize = 2;
 /// Surface memory the zero-copy queue may hold ahead of the clock. Each
 /// queued frame leases a VA surface until dropped, and on V4L2 request
 /// drivers (Apple AVD) every surface is a contiguous CMA buffer (~36 MiB for
@@ -81,19 +89,43 @@ const ZERO_COPY_QUEUE_BUDGET_BYTES: usize = 40 << 20;
 /// within `OUTPUT_HOLD` (6) spare surfaces.
 const MIN_ZERO_COPY_QUEUE: usize = 2;
 /// Longest sleep while playing (commands still wake the worker at once).
-const IDLE_SLICE: Duration = Duration::from_millis(4);
+/// The worker sleeps until its earliest real deadline (the head picture,
+/// the audio refill, the next state publish or diagnostics sample, a
+/// reconnect), and this caps it.
+const IDLE_SLICE: Duration = Duration::from_millis(50);
 /// A head frame due within this long is waited for before any decode work,
 /// so a slow decode never delays it past its time.
 const PRESENT_SPIN: Duration = Duration::from_millis(2);
+/// With two or more pictures queued, a head picture due within the
+/// predicted decode time (p95 of recent decodes plus [`PRESENT_SPIN`]) is
+/// waited for before decoding, up to this long.
+const MAX_DECODE_GUARD: Duration = Duration::from_millis(25);
+/// Shortest sleep while waiting for the audio buffer to drain to its
+/// refill point.
+const MIN_AUDIO_REFILL_WAIT: Duration = Duration::from_millis(4);
+/// Audio buffered above this far below [`AUDIO_HIGH_WATER_SECS`] needs no
+/// refill soon: the worker may sleep until it drains.
+const AUDIO_REFILL_SLACK_SECS: f64 = 0.5;
+/// While playing with subtitles on, cues are checked at least this often
+/// (and on every picture shown) instead of on every loop turn.
+const SUBTITLE_REFRESH_INTERVAL: Duration = Duration::from_millis(40);
+/// Late pictures dropped in a row before the decoder is told to skip work
+/// on pictures that would be late too (a catch-up skip floor).
+const CATCH_UP_DROP_STREAK: u32 = 2;
+/// The catch-up skip floor sits this far ahead of the clock.
+const CATCH_UP_FLOOR_LEAD_SECS: f64 = 0.015;
 /// Audio packets this far before a seek floor are skipped undecoded; the
 /// margin warms the decoder up (MDCT overlap, priming) for the floor.
 const PRE_FLOOR_AUDIO_SKIP_SECS: f64 = 0.1;
-/// Longest sleep while paused or ended.
-const PAUSED_IDLE_SLICE: Duration = Duration::from_millis(50);
-/// Frames waiting for the host.
-const FRAME_CHANNEL_DEPTH: usize = 4;
-/// State updates waiting for the host.
-const STATE_CHANNEL_DEPTH: usize = 32;
+/// Longest sleep while paused or ended (commands wake the worker at once).
+const PAUSED_IDLE_SLICE: Duration = Duration::from_millis(250);
+/// Frames waiting for the host. Two keeps 60 fps streams from overflowing
+/// across vsync boundaries while halving the old depth (4) and staying
+/// within the zero-copy `OUTPUT_HOLD` (6) surface budget.
+const FRAME_CHANNEL_DEPTH: usize = 2;
+/// State updates waiting for the host (it only needs the newest; see
+/// also [`PlayerHandle::state_rev`]).
+const STATE_CHANNEL_DEPTH: usize = 2;
 /// Periodic state update interval while playing.
 const STATE_INTERVAL: Duration = Duration::from_millis(250);
 /// Frames this close before a seek target still count as "at" the target.
@@ -103,6 +135,9 @@ const SEEK_FLOOR_TOLERANCE_SECS: f64 = 0.001;
 /// video at 24 fps, 1.2 s at 60 fps; tens of MiB of ordinary memory for a
 /// 4K remux and no surface/CMA memory).
 const MAX_PENDING_VIDEO_PACKETS: usize = 72;
+/// Compressed bytes of those read-ahead packets at most, so a high-bitrate
+/// 4K remux cannot pile up tens of MiB of packets.
+const MAX_PENDING_VIDEO_BYTES: usize = 24 << 20;
 /// Wall time the master clock must run (unfrozen, with an audio output
 /// driving it) before it is checked for an audio stall.
 const AUDIO_CLOCK_STALL_WINDOW: Duration = Duration::from_millis(1500);
@@ -603,8 +638,9 @@ fn lock_state<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
     state.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// The PGS picture on screen, shared with [`PlayerHandle`].
-type SharedBitmap = Arc<Mutex<Option<SubtitleBitmap>>>;
+/// The PGS picture on screen, shared with [`PlayerHandle`] (an `Arc`, so
+/// handing it out never copies the pixels).
+type SharedBitmap = Arc<Mutex<Option<Arc<SubtitleBitmap>>>>;
 
 fn stopped_error() -> PlayerError {
     PlayerError::Io(std::io::Error::new(
@@ -622,6 +658,10 @@ pub struct PlayerHandle {
     state: Arc<Mutex<EngineState>>,
     diagnostics: Arc<Mutex<PlaybackDiagnostics>>,
     subtitle_bitmap: SharedBitmap,
+    /// Bumped on every state publish.
+    state_rev: Arc<AtomicU64>,
+    /// Bumped when the static media description changes.
+    meta_rev: Arc<AtomicU64>,
     stopped: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -686,7 +726,29 @@ impl PlayerHandle {
     /// shown). Its `id` matches [`EngineState::subtitle_bitmap_id`]; hosts
     /// fetch it only when that id changes.
     pub fn subtitle_bitmap(&self) -> Option<SubtitleBitmap> {
+        self.subtitle_bitmap_arc().map(Arc::unwrap_or_clone)
+    }
+
+    /// [`subtitle_bitmap`](Self::subtitle_bitmap) without copying the
+    /// pixels: a shared reference to the picture on screen.
+    pub fn subtitle_bitmap_arc(&self) -> Option<Arc<SubtitleBitmap>> {
         lock_state(&self.subtitle_bitmap).clone()
+    }
+
+    /// Revision of the published state: bumped on every publish (every
+    /// change, and about 4 times a second while playing). A host polling
+    /// [`state`](Self::state) can skip the copy while it is unchanged.
+    pub fn state_rev(&self) -> u64 {
+        self.state_rev.load(Ordering::Acquire)
+    }
+
+    /// Revision of the static media description in the state
+    /// (`audio_tracks`, `subtitle_tracks`, `chapters`, `width`, `height`,
+    /// `codec`, `hwdec`, `duration_secs`): bumped, before
+    /// [`state_rev`](Self::state_rev), whenever one of them changes, so a
+    /// host can leave those lists out of its updates while it is unchanged.
+    pub fn meta_rev(&self) -> u64 {
+        self.meta_rev.load(Ordering::Acquire)
     }
 
     /// A copy of the newest picture handed to the host, when it is a CPU
@@ -879,30 +941,43 @@ fn is_playlist_url(source: &str) -> bool {
 /// playlists, servers without byte ranges) goes through
 /// [`crate::demux::open_source`].
 fn open_source(config: &EngineConfig) -> Result<(Box<dyn Demuxer>, Option<HttpStatsHandle>)> {
-    let (video, stats) = open_one(&config.source, config)?;
+    let (video, stats) = open_one(&config.source, config, false)?;
     let Some(audio_url) = config.audio_url() else {
         return Ok((video, stats));
     };
-    let (audio, _) = open_one(audio_url, config)?;
+    let (audio, _) = open_one(audio_url, config, true)?;
     Ok((
         Box::new(crate::demux::DualSourceDemuxer::new(video, audio)),
         stats,
     ))
 }
 
+/// Separate audio tracks carry a tiny fraction of video's bitrate, so a 4 MiB
+/// HTTP RAM cache (16 x 256 KiB blocks = minutes of audio) avoids holding a
+/// second 64 MiB cache alongside the video stream.
+const DUAL_AUDIO_HTTP_BLOCKS: usize = 16;
+
 /// Opens one source for [`open_source`].
 fn open_one(
     source: &str,
     config: &EngineConfig,
+    audio_only: bool,
 ) -> Result<(Box<dyn Demuxer>, Option<HttpStatsHandle>)> {
     if is_http(source) && !is_playlist_url(source) {
-        let http = HttpConfig {
+        let mut http = HttpConfig {
             headers: config.headers.clone(),
-            disk_cache_bytes: config.disk_cache_bytes,
+            disk_cache_bytes: if audio_only { 0 } else { config.disk_cache_bytes },
             disk_cache_dir: config.cache_dir.clone().map(DiskCache::dir_in),
-            parallel_connections: config.parallel_connections.max(1),
+            parallel_connections: if audio_only {
+                1
+            } else {
+                config.parallel_connections.max(1)
+            },
             ..HttpConfig::default()
         };
+        if audio_only {
+            http.max_cached_blocks = DUAL_AUDIO_HTTP_BLOCKS;
+        }
         match HttpRangeReader::open(source, http) {
             Ok(reader) => {
                 let stats = reader.stats_handle();
@@ -963,6 +1038,8 @@ fn launch_with(
         state: shared,
         diagnostics: built.diagnostics,
         subtitle_bitmap: built.bitmap,
+        state_rev: built.state_rev,
+        meta_rev: built.meta_rev,
         stopped: built.stopped,
         worker: Some(thread),
     };
@@ -977,6 +1054,8 @@ struct BuiltWorker {
     shared: Arc<Mutex<EngineState>>,
     diagnostics: Arc<Mutex<PlaybackDiagnostics>>,
     bitmap: SharedBitmap,
+    state_rev: Arc<AtomicU64>,
+    meta_rev: Arc<AtomicU64>,
     stopped: Arc<AtomicBool>,
     frame_rx: Receiver<EngineFrame>,
     state_rx: Receiver<EngineState>,
@@ -1049,6 +1128,8 @@ fn build_worker_with(
     let shared = Arc::new(Mutex::new(EngineState::default()));
     let diagnostics = Arc::new(Mutex::new(PlaybackDiagnostics::default()));
     let bitmap: SharedBitmap = Arc::new(Mutex::new(None));
+    let state_rev = Arc::new(AtomicU64::new(0));
+    let meta_rev = Arc::new(AtomicU64::new(0));
     let stopped = Arc::new(AtomicBool::new(false));
     let trace = TraceSink::from_env(video_dec.as_ref().map_or("", |d| d.name()));
 
@@ -1089,7 +1170,7 @@ fn build_worker_with(
         shared: Arc::clone(&shared),
         state: EngineState::default(),
         queue: VecDeque::new(),
-        pending_video: VecDeque::new(),
+        pending_video: PendingVideo::default(),
         paused: false,
         buffering: true,
         demux_eos: false,
@@ -1103,8 +1184,17 @@ fn build_worker_with(
         subtitle_source: SubtitleSource::Off,
         subtitle_enabled: true,
         subtitle_delay: 0.0,
+        subtitle_text_window: None,
         dirty: true,
         next_publish: Instant::now(),
+        state_rev: Arc::clone(&state_rev),
+        meta_rev: Arc::clone(&meta_rev),
+        published_meta: None,
+        next_subtitle_check: Instant::now(),
+        subtitle_tick: false,
+        last_cpu_frame_bytes: 0,
+        late_drop_streak: 0,
+        catch_up_floor: false,
         initial_hwdec_failures: 0,
         mid_stream_hwdec_failures: 0,
         fatal: false,
@@ -1146,6 +1236,8 @@ fn build_worker_with(
         shared,
         diagnostics,
         bitmap,
+        state_rev,
+        meta_rev,
         stopped,
         frame_rx,
         state_rx,
@@ -1328,6 +1420,79 @@ fn zero_copy_queue_limit(
     (ZERO_COPY_QUEUE_BUDGET_BYTES / surface).clamp(MIN_ZERO_COPY_QUEUE, MAX_QUEUED_VIDEO_FRAMES)
 }
 
+/// How many CPU pictures of `frame_bytes` each the queue may hold: as many
+/// as fit in [`CPU_VIDEO_QUEUE_BUDGET_BYTES`], within
+/// [`MIN_CPU_QUEUE`]..=[`MAX_QUEUED_VIDEO_FRAMES`] (the most while the
+/// size is unknown).
+fn cpu_queue_limit(frame_bytes: usize) -> usize {
+    if frame_bytes == 0 {
+        return MAX_QUEUED_VIDEO_FRAMES;
+    }
+    (CPU_VIDEO_QUEUE_BUDGET_BYTES / frame_bytes).clamp(MIN_CPU_QUEUE, MAX_QUEUED_VIDEO_FRAMES)
+}
+
+/// Bytes of a decoded CPU picture.
+fn cpu_frame_bytes(frame: &VideoFrame) -> usize {
+    frame.y_plane.len() + frame.uv_plane.len()
+}
+
+/// Expected bytes of a decoded CPU picture of `track` before the first
+/// one is decoded: NV12, or P010 for HDR transfers.
+fn track_frame_bytes(track: &VideoTrackInfo) -> usize {
+    let pixels = track.width as usize * track.height as usize;
+    let hdr = track
+        .transfer
+        .is_some_and(|t| t != TransferFunction::Sdr);
+    if hdr {
+        pixels * 3
+    } else {
+        pixels * 3 / 2
+    }
+}
+
+/// Demuxed video packets waiting for room in the picture queue, with their
+/// payload bytes counted as they come and go.
+#[derive(Default)]
+struct PendingVideo {
+    packets: VecDeque<Packet>,
+    bytes: usize,
+}
+
+impl PendingVideo {
+    fn push_back(&mut self, packet: Packet) {
+        self.bytes += packet.data.len();
+        self.packets.push_back(packet);
+    }
+
+    fn pop_front(&mut self) -> Option<Packet> {
+        let packet = self.packets.pop_front()?;
+        self.bytes = self.bytes.saturating_sub(packet.data.len());
+        Some(packet)
+    }
+
+    fn clear(&mut self) {
+        self.packets.clear();
+        self.bytes = 0;
+    }
+
+    fn len(&self) -> usize {
+        self.packets.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.packets.is_empty()
+    }
+
+    fn back(&self) -> Option<&Packet> {
+        self.packets.back()
+    }
+
+    /// Payload bytes of every packet held.
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 /// A hardware decode error that says surface memory ran out (VAStatus 0x2 is
 /// `VA_STATUS_ERROR_ALLOCATION_FAILED`).
 fn hwdec_allocation_failed(msg: &str) -> bool {
@@ -1441,8 +1606,10 @@ struct ReadInputs {
     /// Decoded pictures queued, and the most the queue may hold.
     queued: usize,
     max_queued: usize,
-    /// Video packets read ahead and waiting for room in the queue.
+    /// Video packets read ahead and waiting for room in the queue, and
+    /// their compressed bytes.
     pending: usize,
+    pending_bytes: usize,
     /// Less audio buffered than the high-water mark (or no audio output).
     audio_low: bool,
     /// Buffering (start, seek or re-buffer) is waiting for pictures: the
@@ -1475,14 +1642,16 @@ fn read_decision(i: &ReadInputs) -> bool {
         // The picture needs data.
         return true;
     }
-    if i.waiting_for_video && i.pending < MAX_PENDING_VIDEO_PACKETS {
+    let pending_room =
+        i.pending < MAX_PENDING_VIDEO_PACKETS && i.pending_bytes < MAX_PENDING_VIDEO_BYTES;
+    if i.waiting_for_video && pending_room {
         // Buffering for pictures: read on past a full audio buffer (an
         // interleaved stream may carry seconds of audio before the next
         // video packet, and a decoder with a deep output delay needs many
         // packets before its first picture), up to the packet cap.
         return true;
     }
-    if i.audio_low && i.pending < MAX_PENDING_VIDEO_PACKETS {
+    if i.audio_low && pending_room {
         // Audio needs data; never blocked by a full picture queue.
         return true;
     }
@@ -1537,7 +1706,7 @@ struct Worker {
     queue: VecDeque<EngineFrame>,
     /// Demuxed video packets waiting for room in `queue`, so a full picture
     /// queue never stops audio from being read.
-    pending_video: VecDeque<Packet>,
+    pending_video: PendingVideo,
     /// Paused by the host.
     paused: bool,
     /// After a start or seek: the clock waits for the first data.
@@ -1560,9 +1729,35 @@ struct Worker {
     subtitle_source: SubtitleSource,
     subtitle_enabled: bool,
     subtitle_delay: f64,
+    /// The playback window `[from, until)` over which the text cues
+    /// [`refresh_subtitles`](Self::refresh_subtitles) found last still
+    /// hold (`until`: the next cue start or end,
+    /// [`SubtitleEngine::next_change_after`]). Inside it a refresh neither
+    /// scans the timeline nor allocates. Cleared by
+    /// [`invalidate_subtitle_text`](Self::invalidate_subtitle_text) on
+    /// anything that changes the cues: a seek, a pushed cue, a track
+    /// switch, an external file, the delay or the enabled flag.
+    subtitle_text_window: Option<(f64, f64)>,
     /// Something changed: publish now.
     dirty: bool,
     next_publish: Instant,
+    /// Shared with the handle: bumped on every publish, and when the
+    /// static media description changes.
+    state_rev: Arc<AtomicU64>,
+    meta_rev: Arc<AtomicU64>,
+    /// The static media description last published (`None`: never).
+    published_meta: Option<MediaMeta>,
+    /// Playing with subtitles on: when cues are checked next.
+    next_subtitle_check: Instant,
+    /// A picture was shown since cues were last checked.
+    subtitle_tick: bool,
+    /// Bytes of the newest decoded CPU picture (0: none yet), for the
+    /// CPU queue depth.
+    last_cpu_frame_bytes: usize,
+    /// Late pictures dropped in a row.
+    late_drop_streak: u32,
+    /// The decoder holds a catch-up skip floor (not a seek's).
+    catch_up_floor: bool,
     /// Hardware decode errors in a row before the first picture.
     initial_hwdec_failures: u32,
     /// Hardware decode errors in a row after the first picture, with no
@@ -1661,6 +1856,91 @@ impl EngineDiag {
             snaps_base: 0,
             next_audio_sample: now,
             next_log: now + DIAG_LOG_INTERVAL,
+        }
+    }
+}
+
+/// The static media description in [`EngineState`]; a change bumps
+/// [`PlayerHandle::meta_rev`].
+struct MediaMeta {
+    audio_tracks: Vec<AudioTrackInfo>,
+    subtitle_tracks: Vec<SubtitleTrackInfo>,
+    chapters: Vec<ChapterInfo>,
+    width: u32,
+    height: u32,
+    codec: String,
+    hwdec: String,
+    duration_secs: f64,
+}
+
+impl MediaMeta {
+    fn of(st: &EngineState) -> Self {
+        Self {
+            audio_tracks: st.audio_tracks.clone(),
+            subtitle_tracks: st.subtitle_tracks.clone(),
+            chapters: st.chapters.clone(),
+            width: st.width,
+            height: st.height,
+            codec: st.codec.clone(),
+            hwdec: st.hwdec.clone(),
+            duration_secs: st.duration_secs,
+        }
+    }
+
+    /// Whether `st` carries this description (compared without copying).
+    fn matches(&self, st: &EngineState) -> bool {
+        self.width == st.width
+            && self.height == st.height
+            && self.duration_secs.to_bits() == st.duration_secs.to_bits()
+            && self.codec == st.codec
+            && self.hwdec == st.hwdec
+            && self.audio_tracks == st.audio_tracks
+            && self.subtitle_tracks == st.subtitle_tracks
+            && self.chapters == st.chapters
+    }
+}
+
+/// Windows: asks for 1 ms timer resolution while the worker runs, so its
+/// short sleeps until a picture is due are not rounded up to the 15.6 ms
+/// default tick. Loaded from `winmm.dll` at run time; a no-op without it.
+#[cfg(windows)]
+struct TimerResolution {
+    winmm: Option<libloading::Library>,
+}
+
+#[cfg(windows)]
+impl TimerResolution {
+    const PERIOD_MS: u32 = 1;
+
+    fn begin() -> Self {
+        type TimePeriod = unsafe extern "system" fn(u32) -> u32;
+        // SAFETY: winmm.dll is a system library whose initialisers are
+        // safe to run; `timeBeginPeriod` has this signature and only takes
+        // a period (TIMERR_NOERROR = 0 on success).
+        let winmm = unsafe {
+            let Ok(lib) = libloading::Library::new("winmm.dll") else {
+                return Self { winmm: None };
+            };
+            let began = lib
+                .get::<TimePeriod>(b"timeBeginPeriod\0")
+                .is_ok_and(|begin| begin(Self::PERIOD_MS) == 0);
+            began.then_some(lib)
+        };
+        Self { winmm }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TimerResolution {
+    fn drop(&mut self) {
+        type TimePeriod = unsafe extern "system" fn(u32) -> u32;
+        if let Some(lib) = &self.winmm {
+            // SAFETY: matches the successful `timeBeginPeriod` call above.
+            unsafe {
+                if let Ok(end) = lib.get::<TimePeriod>(b"timeEndPeriod\0") {
+                    end(Self::PERIOD_MS);
+                }
+            }
         }
     }
 }
@@ -1793,6 +2073,8 @@ impl Worker {
     }
 
     fn run(mut self) {
+        #[cfg(windows)]
+        let _timer_resolution = TimerResolution::begin();
         loop {
             if self.stopped.load(Ordering::Acquire) || self.fatal {
                 break;
@@ -1806,7 +2088,7 @@ impl Worker {
             self.check_ended();
             self.maybe_publish();
 
-            if wait <= PRESENT_SPIN && !self.queue.is_empty() && !self.clock_frozen() {
+            if !self.queue.is_empty() && !self.clock_frozen() && wait <= self.decode_guard() {
                 // The head frame is due in a moment: wait for exactly that
                 // long rather than start a decode that would make it late.
                 match self.cmd_rx.recv_timeout(wait) {
@@ -1818,6 +2100,18 @@ impl Worker {
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
+                continue;
+            }
+            // When audio is running low (e.g. just after the 60 ms preroll),
+            // feed the demuxer ahead of a multi-millisecond video decode so
+            // audio never starves and triggers a mid-startup rebuffer.
+            let audio_low = self.audio_out.as_ref().is_some_and(|out| {
+                self.audio_dec.is_some()
+                    && !self.demux_eos
+                    && out.buffered_secs() < REBUFFER_AUDIO_WATERMARK_SECS
+            });
+            if audio_low && self.wants_packet() {
+                self.read_packet();
                 continue;
             }
             // While catching up to a seek floor nothing is shown, so decode
@@ -1834,12 +2128,7 @@ impl Worker {
                 continue;
             }
 
-            let idle = if self.paused || self.ended {
-                PAUSED_IDLE_SLICE
-            } else {
-                IDLE_SLICE
-            };
-            match self.cmd_rx.recv_timeout(wait.min(idle)) {
+            match self.cmd_rx.recv_timeout(self.idle_timeout(wait)) {
                 Ok(cmd) => {
                     if let Flow::Stop = self.process_commands(Some(cmd)) {
                         break;
@@ -1852,17 +2141,100 @@ impl Worker {
         self.finish();
     }
 
+    /// How long a head picture due in `wait` is waited for instead of
+    /// starting a decode: with two or more queued, the predicted decode
+    /// time (recent p95 plus [`PRESENT_SPIN`], at most [`MAX_DECODE_GUARD`]),
+    /// so a slow decode never makes a soon-due picture late; with one,
+    /// [`PRESENT_SPIN`], so the queue never starves.
+    fn decode_guard(&self) -> Duration {
+        if self.queue.len() < 2 || self.clock_frozen() {
+            return PRESENT_SPIN;
+        }
+        // Only hold back decoding beyond `PRESENT_SPIN` when we have plenty
+        // of queue headroom (3+ frames, or a cinema-rate stream >= 30 ms/frame)
+        // so high-fps hardware decoders never starve or drop clocks between
+        // frames.
+        let frame_ms = self.diag.snap.content_frame_ms;
+        let has_headroom = self.queue.len() >= 3 || (frame_ms.is_finite() && frame_ms >= 30.0);
+        if !has_headroom {
+            return PRESENT_SPIN;
+        }
+        // Refreshed with every published diagnostics snapshot.
+        let decode = self.diag.snap.decode_ms;
+        if decode.n == 0 || !decode.p50.is_finite() || decode.p50 <= 0.0 {
+            return PRESENT_SPIN;
+        }
+        let max_guard = if frame_ms.is_finite() && frame_ms > 0.0 {
+            Duration::try_from_secs_f32((frame_ms * 0.35) / 1000.0)
+                .unwrap_or(MAX_DECODE_GUARD)
+                .clamp(PRESENT_SPIN, MAX_DECODE_GUARD)
+        } else {
+            MAX_DECODE_GUARD
+        };
+        // Use median decode time so a single slow outlier doesn't stall
+        // subsequent frames into starvation.
+        let predicted = Duration::try_from_secs_f32(decode.p50 / 1000.0).unwrap_or(max_guard);
+        (predicted + PRESENT_SPIN).clamp(PRESENT_SPIN, max_guard)
+    }
+
+    /// How long the worker may sleep with nothing to do: until its earliest
+    /// deadline (the head picture due in `head_wait`, the audio refill, the
+    /// next state publish and diagnostics sample, a reconnect), at most
+    /// [`IDLE_SLICE`] while playing and [`PAUSED_IDLE_SLICE`] while paused
+    /// or ended. Commands wake it at once either way.
+    fn idle_timeout(&self, head_wait: Duration) -> Duration {
+        let now = Instant::now();
+        let until = |at: Instant| at.saturating_duration_since(now);
+        let mut timeout = if self.paused || self.ended {
+            // The clock stands still: nothing comes due on its own.
+            PAUSED_IDLE_SLICE
+        } else {
+            let mut t = IDLE_SLICE.min(head_wait);
+            if let Some(refill) = self.audio_refill_wait() {
+                t = t.min(refill);
+            }
+            t.min(until(self.next_publish))
+                .min(until(self.diag.next_audio_sample))
+        };
+        if let Some(reconnect) = &self.reconnect {
+            timeout = timeout.min(until(reconnect.next_at));
+        }
+        timeout
+    }
+
+    /// With the device buffer above its refill point: how long until it
+    /// drains there at the current speed (at least
+    /// [`MIN_AUDIO_REFILL_WAIT`]). `None` without audio or when it is low.
+    fn audio_refill_wait(&self) -> Option<Duration> {
+        let (Some(out), Some(_)) = (&self.audio_out, &self.audio_dec) else {
+            return None;
+        };
+        let buffered = out.buffered_secs();
+        let low_mark = AUDIO_HIGH_WATER_SECS - AUDIO_REFILL_SLACK_SECS;
+        if !buffered.is_finite() || buffered <= low_mark {
+            return None;
+        }
+        let speed = self.clock.speed().max(crate::sync::MIN_SPEED);
+        let secs = (buffered - low_mark) / speed;
+        let wait = Duration::try_from_secs_f64(secs.max(0.0)).unwrap_or(IDLE_SLICE);
+        Some(wait.max(MIN_AUDIO_REFILL_WAIT))
+    }
+
     /// Release the pipeline and publish the final, unloaded state.
     fn finish(&mut self) {
         self.queue.clear();
         self.pending_video.clear();
         self.floor_holdback = None;
+        self.last_cpu_frame = None;
         // Dropping the output joins its device thread.
         self.audio_out = None;
         self.clock.set_paused(true);
         self.refresh_state();
         self.state.loaded = false;
         self.publish(Instant::now());
+        // Idle plane buffers go back to the system now, not at the next
+        // title.
+        crate::pool::clear();
     }
 
     fn poll_commands(&mut self) -> Flow {
@@ -2005,6 +2377,7 @@ impl Worker {
             EngineCommand::SetSubtitleDelay(delay) => {
                 if delay.is_finite() {
                     self.subtitle_delay = delay;
+                    self.invalidate_subtitle_text();
                     self.streamed_subs.set_delay(delay);
                     if let Some(external) = &mut self.external_subs {
                         external.set_delay(delay);
@@ -2026,8 +2399,9 @@ impl Worker {
             EngineCommand::CaptureCpuFrame(reply) => {
                 // Nothing changes: no state publish needed. A host that
                 // gave up waiting dropped the receiver; that is fine.
-                self.capture_armed = true;
                 if self.last_cpu_missed {
+                    // Copy pictures until this one is answered.
+                    self.capture_armed = true;
                     self.pending_captures.push(reply);
                     self.settle_paused_captures();
                 } else {
@@ -2089,6 +2463,11 @@ impl Worker {
         let resync = (!paused && self.stepped).then(|| self.position());
         if paused != self.paused {
             self.diag.last_deliver = None;
+        }
+        if paused {
+            // A step must show the very next picture: no catch-up skipping.
+            self.late_drop_streak = 0;
+            self.clear_catch_up_floor();
         }
         self.paused = paused;
         if !paused {
@@ -2159,7 +2538,11 @@ impl Worker {
             let (width, height, format) = self.last_zc_format.unwrap_or((0, 0, PixelFormat::P010));
             zero_copy_queue_limit(width, height, format, self.zc_allocation_tight)
         } else {
-            MAX_QUEUED_VIDEO_FRAMES
+            let bytes = match self.last_cpu_frame_bytes {
+                0 => self.video_track.as_ref().map_or(0, track_frame_bytes),
+                bytes => bytes,
+            };
+            cpu_queue_limit(bytes)
         }
     }
 
@@ -2445,6 +2828,9 @@ impl Worker {
             self.record_error(format!("seek to {target:.3} s failed: {e}"));
             return;
         }
+        // The seek's floor replaces any catch-up floor.
+        self.catch_up_floor = false;
+        self.late_drop_streak = 0;
         if let Some(dec) = self.video_dec.as_mut() {
             let reset = dec.reset();
             // Pictures before the target only rebuild references.
@@ -2462,6 +2848,7 @@ impl Worker {
         // Streamed cues are re-read from the new position; the external
         // file's cues stay.
         self.streamed_subs.clear();
+        self.invalidate_subtitle_text();
         self.queue.clear();
         self.pending_video.clear();
         self.floor_holdback = None;
@@ -2564,6 +2951,7 @@ impl Worker {
         };
         let changed = source != self.subtitle_source;
         self.streamed_subs.clear();
+        self.invalidate_subtitle_text();
         if let SubtitleSource::Track(i) = source {
             if let Some(track) = self.subtitle_tracks.get(i) {
                 // ASS `[V4+ Styles]` the track's events inherit.
@@ -2580,6 +2968,7 @@ impl Worker {
 
     fn set_subtitle_enabled(&mut self, enabled: bool) {
         self.subtitle_enabled = enabled;
+        self.invalidate_subtitle_text();
         self.streamed_subs.set_enabled(enabled);
         if let Some(external) = &mut self.external_subs {
             external.set_enabled(enabled);
@@ -2592,45 +2981,42 @@ impl Worker {
                 engine.set_delay(self.subtitle_delay);
                 engine.set_enabled(self.subtitle_enabled);
                 self.external_subs = Some(engine);
+                self.invalidate_subtitle_text();
                 self.set_subtitle_source(SubtitleSource::External, false);
             }
             Err(e) => self.record_error(format!("loading subtitles {}: {e}", redact_path(path))),
         }
     }
 
-    fn active_subtitle_text(&self, time_secs: f64) -> Option<String> {
-        match self.subtitle_source {
-            SubtitleSource::Off => None,
-            SubtitleSource::External => self
-                .external_subs
-                .as_ref()
-                .and_then(|engine| engine.active_text_at(time_secs)),
-            SubtitleSource::Track(_) => self.streamed_subs.active_text_at(time_secs),
-        }
+    /// Forgets the text-cue window of the last subtitle refresh, so the
+    /// next one scans the timeline again.
+    fn invalidate_subtitle_text(&mut self) {
+        self.subtitle_text_window = None;
     }
 
-    fn active_styled_subtitle(&self, time_secs: f64) -> Option<StyledSubtitle> {
-        match self.subtitle_source {
+    /// The text, styled cue and regions of the subtitle source shown at
+    /// `time_secs` from one scan of its timeline, and the next time they
+    /// can change (`None`: not before the cues themselves change).
+    fn active_subtitle_all(
+        &self,
+        time_secs: f64,
+    ) -> (
+        Option<String>,
+        Option<StyledSubtitle>,
+        Vec<StyledSubtitle>,
+        Option<f64>,
+    ) {
+        let engine = match self.subtitle_source {
             SubtitleSource::Off => None,
-            SubtitleSource::External => self
-                .external_subs
-                .as_ref()
-                .and_then(|engine| engine.active_styled_at(time_secs)),
-            SubtitleSource::Track(_) => self.streamed_subs.active_styled_at(time_secs),
-        }
-    }
-
-    /// The styled cues of the subtitle source shown at `time_secs`, one
-    /// per vertical region (see [`EngineState::subtitle_regions`]).
-    fn active_subtitle_regions(&self, time_secs: f64) -> Vec<StyledSubtitle> {
-        match self.subtitle_source {
-            SubtitleSource::Off => Vec::new(),
-            SubtitleSource::External => self
-                .external_subs
-                .as_ref()
-                .map(|engine| engine.active_regions_at(time_secs))
-                .unwrap_or_default(),
-            SubtitleSource::Track(_) => self.streamed_subs.active_regions_at(time_secs),
+            SubtitleSource::External => self.external_subs.as_ref(),
+            SubtitleSource::Track(_) => Some(&self.streamed_subs),
+        };
+        match engine {
+            Some(engine) => {
+                let (text, styled, regions) = engine.active_all_at(time_secs);
+                (text, styled, regions, engine.next_change_after(time_secs))
+            }
+            None => (None, None, Vec::new(), None),
         }
     }
 
@@ -2665,6 +3051,7 @@ impl Worker {
             queued: self.queue.len(),
             max_queued,
             pending: self.pending_video.len(),
+            pending_bytes: self.pending_video.bytes(),
             audio_low,
             waiting_for_video: self.buffering
                 && self.queue.len() < REBUFFER_VIDEO_WATERMARK_FRAMES.min(max_queued),
@@ -2743,6 +3130,9 @@ impl Worker {
                         .filter(|t| t.track_id == packet.track_id)
                     {
                         self.streamed_subs.push_packet(&track.codec, &packet);
+                        self.invalidate_subtitle_text();
+                        // A new cue may be due already (a paused seek).
+                        self.subtitle_tick = true;
                     }
                 }
             }
@@ -2788,7 +3178,8 @@ impl Worker {
     /// Seconds of media ready ahead of `position`: decoded and read-ahead
     /// data (the shorter of video and audio, as playback needs both), plus
     /// the HTTP read-ahead cache at the measured byte rate.
-    fn buffered_ahead(&self, position: f64) -> f64 {
+    /// `prefetch_bytes`: the HTTP source's read-ahead cache (0 for others).
+    fn buffered_ahead(&self, position: f64, prefetch_bytes: u64) -> f64 {
         let video = self.video_dec.is_some().then(|| {
             let frame_end = self.queue.back().map(EngineFrame::pts_secs);
             let packet_end = self
@@ -2811,10 +3202,7 @@ impl Worker {
             (None, Some(a)) => a,
             (None, None) => 0.0,
         };
-        let network = self
-            .http_stats
-            .as_ref()
-            .map_or(0.0, |stats| self.http_ahead_secs(stats.stats().prefetch_ahead_bytes));
+        let network = self.http_ahead_secs(prefetch_bytes);
         let total = decoded + network;
         if total.is_finite() {
             total
@@ -3126,12 +3514,15 @@ impl Worker {
 
     /// Track the picture format in the state.
     fn note_picture(&mut self, frame: &EngineFrame) {
-        if let EngineFrame::ZeroCopy(zf) = frame {
-            self.last_zc_format = Some((
-                zf.dmabuf.width.max(zf.display_width),
-                zf.dmabuf.height.max(zf.display_height),
-                zf.format,
-            ));
+        match frame {
+            EngineFrame::ZeroCopy(zf) => {
+                self.last_zc_format = Some((
+                    zf.dmabuf.width.max(zf.display_width),
+                    zf.dmabuf.height.max(zf.display_height),
+                    zf.format,
+                ));
+            }
+            EngineFrame::Cpu(f) => self.last_cpu_frame_bytes = cpu_frame_bytes(f),
         }
         let (range, hdr) = match frame {
             EngineFrame::Cpu(f) => (f.color_range, f.hdr_metadata),
@@ -3192,6 +3583,9 @@ impl Worker {
                     if ahead.is_some() {
                         self.diag.snap.spark_late.push(late_ms);
                     }
+                    // On time again: the decoder shows every picture again.
+                    self.late_drop_streak = 0;
+                    self.clear_catch_up_floor();
                     self.diag.deliver_late_ms = late_ms;
                     if let Some(frame) = self.queue.pop_front() {
                         self.preview_pending = false;
@@ -3222,6 +3616,7 @@ impl Worker {
                         self.state.dropped_frames += 1;
                         self.diag.snap.drops.late_sync += 1;
                         self.trace_event(TraceKind::DropLate, frame.pts_secs(), late_ms, 0.0);
+                        self.note_late_drop();
                     }
                 }
                 SyncAction::Wait(d) => {
@@ -3231,6 +3626,32 @@ impl Worker {
             }
         }
         wait
+    }
+
+    /// A late picture was dropped. From [`CATCH_UP_DROP_STREAK`] in a row
+    /// (and with no seek floor of its own) the decoder gets a catch-up skip
+    /// floor just ahead of the clock, so it skips the output work (plane
+    /// packing, copies) on pictures that would be dropped as late too.
+    fn note_late_drop(&mut self) {
+        self.late_drop_streak = self.late_drop_streak.saturating_add(1);
+        if self.late_drop_streak < CATCH_UP_DROP_STREAK || self.seek_floor.is_some() {
+            return;
+        }
+        let floor = self.clock.current_time() + CATCH_UP_FLOOR_LEAD_SECS;
+        if let Some(dec) = self.video_dec.as_mut() {
+            if floor.is_finite() {
+                dec.set_seek_floor(Some(floor));
+                self.catch_up_floor = true;
+            }
+        }
+    }
+
+    /// Lifts a catch-up skip floor (never a seek's floor).
+    fn clear_catch_up_floor(&mut self) {
+        if !std::mem::take(&mut self.catch_up_floor) || self.seek_floor.is_some() {
+            return;
+        }
+        self.clear_decoder_seek_floor();
     }
 
     /// Paused by the host on a picture that was not copied (it was shown
@@ -3247,6 +3668,9 @@ impl Worker {
         for reply in self.pending_captures.drain(..) {
             let _ = reply.0.try_send(Some(next.clone()));
         }
+        // Answered: stop copying pictures (while playing) until the next
+        // capture.
+        self.capture_armed = false;
     }
 
     fn deliver(&mut self, frame: EngineFrame) {
@@ -3264,6 +3688,10 @@ impl Worker {
                     for reply in self.pending_captures.drain(..) {
                         let _ = reply.0.try_send(self.last_cpu_frame.clone());
                     }
+                    // Every waiting capture is answered: a one-off
+                    // screenshot must not leave a ~25 MB copy per 4K
+                    // picture switched on for the rest of the title.
+                    self.capture_armed = false;
                 } else {
                     // Playing with nobody capturing: no copy (and no stale
                     // one kept around).
@@ -3277,8 +3705,10 @@ impl Worker {
                 for reply in self.pending_captures.drain(..) {
                     let _ = reply.0.try_send(None);
                 }
+                self.capture_armed = false;
             }
         }
+        self.subtitle_tick = true;
         let zero_copy = frame.is_zero_copy();
         if self.state.zero_copy_active != zero_copy {
             self.state.zero_copy_active = zero_copy;
@@ -3354,9 +3784,66 @@ impl Worker {
         self.dirty = true;
     }
 
+    /// Brings the on-screen subtitle fields (text, styled runs, regions,
+    /// PGS picture) up to date for `position`; marks the state dirty when
+    /// they changed.
+    fn refresh_subtitles(&mut self, position: f64) {
+        self.subtitle_tick = false;
+        self.next_subtitle_check = Instant::now() + SUBTITLE_REFRESH_INTERVAL;
+        if let Some(ext) = &mut self.external_subs {
+            ext.trim_bitmap_cache(position);
+        }
+        // Text cues: one scan, and none at all (no allocation either) while
+        // the clock stays inside the window the last scan found.
+        let text_current = self
+            .subtitle_text_window
+            .is_some_and(|(from, until)| position >= from && position < until);
+        if !text_current {
+            let (text, styled, regions, next) = self.active_subtitle_all(position);
+            self.subtitle_text_window =
+                position.is_finite().then(|| (position, next.unwrap_or(f64::INFINITY)));
+            let st = &mut self.state;
+            if st.subtitle_text != text {
+                st.subtitle_text = text;
+                self.dirty = true;
+            }
+            if st.subtitle_styled != styled {
+                st.subtitle_styled = styled;
+                self.dirty = true;
+            }
+            if st.subtitle_regions != regions {
+                st.subtitle_regions = regions;
+                self.dirty = true;
+            }
+        }
+        // Bitmap timelines (PGS, VobSub) are their own: a lookup, no copy.
+        let bitmap = self.active_subtitle_bitmap(position);
+        let bitmap_id = bitmap.map_or(0, |b| b.id);
+        if bitmap_id != self.last_bitmap_id {
+            // Only on a change: the pixels never ride along with snapshots.
+            let bitmap = bitmap.cloned().map(Arc::new);
+            *lock_state(&self.bitmap_shared) = bitmap;
+            self.last_bitmap_id = bitmap_id;
+            self.dirty = true;
+        }
+        self.state.subtitle_bitmap_id = bitmap_id;
+    }
+
+    /// Subtitles are on (or still on screen) and a picture was shown or a
+    /// cue read since they were last checked, or, while the clock runs,
+    /// [`SUBTITLE_REFRESH_INTERVAL`] passed.
+    fn subtitles_due(&self, now: Instant) -> bool {
+        let shown = self.subtitle_enabled && self.subtitle_source != SubtitleSource::Off;
+        let on_screen = self.state.subtitle_text.is_some()
+            || !self.state.subtitle_regions.is_empty()
+            || self.state.subtitle_bitmap_id != 0;
+        (shown || on_screen)
+            && (self.subtitle_tick || (!self.clock_frozen() && now >= self.next_subtitle_check))
+    }
+
     fn refresh_state(&mut self) {
         let position = self.position();
-        let text = self.active_subtitle_text(position);
+        self.refresh_subtitles(position);
         let selected_audio_id = self
             .audio_index
             .and_then(|i| self.audio_tracks.get(i))
@@ -3365,39 +3852,15 @@ impl Worker {
             SubtitleSource::Track(i) => self.subtitle_tracks.get(i).map(|t| t.track_id),
             _ => None,
         };
-        if let Some(ext) = &mut self.external_subs {
-            ext.trim_bitmap_cache(position);
-        }
-        let styled = self.active_styled_subtitle(position);
-        let regions = self.active_subtitle_regions(position);
-        let bitmap_id = self.active_subtitle_bitmap(position).map_or(0, |b| b.id);
-        if bitmap_id != self.last_bitmap_id {
-            // Only on a change: the pixels never ride along with snapshots.
-            let bitmap = self.active_subtitle_bitmap(position).cloned();
-            *lock_state(&self.bitmap_shared) = bitmap;
-            self.last_bitmap_id = bitmap_id;
-            self.dirty = true;
-        }
         self.update_fps();
         let sync_offset = self
             .audio_out
             .as_ref()
             .map_or(0.0, AudioOutput::sync_offset_ms);
+        // One stats read per refresh (it locks the reader's shared state).
         let http_stats = self.http_stats.as_ref().map(HttpStatsHandle::stats);
+        let prefetch_bytes = http_stats.map_or(0, |s| s.prefetch_ahead_bytes);
         let st = &mut self.state;
-        if st.subtitle_text != text {
-            st.subtitle_text = text;
-            self.dirty = true;
-        }
-        if st.subtitle_styled != styled {
-            st.subtitle_styled = styled;
-            self.dirty = true;
-        }
-        if st.subtitle_regions != regions {
-            st.subtitle_regions = regions;
-            self.dirty = true;
-        }
-        st.subtitle_bitmap_id = bitmap_id;
         st.audio_delay_secs = self.audio_delay;
         st.audio_dsp = self.audio_dsp;
         st.audio_sync_offset_ms = if sync_offset.is_finite() {
@@ -3422,7 +3885,7 @@ impl Worker {
             st.buffering = self.buffering;
             self.dirty = true;
         }
-        let ahead = self.buffered_ahead(position);
+        let ahead = self.buffered_ahead(position, prefetch_bytes);
         self.state.buffered_ahead_secs = ahead;
     }
 
@@ -3448,15 +3911,24 @@ impl Worker {
         }
     }
 
+    /// Publishes the state when something changed or the periodic update
+    /// is due. The full refresh (clock, audio, HTTP figures, ...) only runs
+    /// then; in between only the subtitles are checked, on every picture
+    /// shown and every [`SUBTITLE_REFRESH_INTERVAL`], so a cue change still
+    /// publishes at once.
     fn maybe_publish(&mut self) {
-        self.refresh_state();
         let now = Instant::now();
         if now >= self.diag.next_audio_sample {
             self.sample_audio_diag();
             self.diag.next_audio_sample = now + AUDIO_DIAG_INTERVAL;
         }
         let periodic = !self.paused && !self.ended && now >= self.next_publish;
+        if !self.dirty && !periodic && self.subtitles_due(now) {
+            let position = self.position();
+            self.refresh_subtitles(position);
+        }
         if self.dirty || periodic {
+            self.refresh_state();
             self.publish(now);
         }
         if now >= self.diag.next_log {
@@ -3470,6 +3942,15 @@ impl Worker {
     fn publish(&mut self, now: Instant) {
         *lock_state(&self.shared) = self.state.clone();
         send_newest(&self.state_tx, &self.state_drain, self.state.clone());
+        if !self
+            .published_meta
+            .as_ref()
+            .is_some_and(|meta| meta.matches(&self.state))
+        {
+            self.published_meta = Some(MediaMeta::of(&self.state));
+            self.meta_rev.fetch_add(1, Ordering::AcqRel);
+        }
+        self.state_rev.fetch_add(1, Ordering::AcqRel);
         self.sample_audio_diag();
         self.diag.snap.seq = self.diag.snap.seq.wrapping_add(1);
         let snapshot = self.diag_snapshot(now);
@@ -4267,6 +4748,8 @@ mod tests {
         // behind the running clock.
         w.queue.clear();
         w.pending_video.clear();
+        // The host took what was shown while buffering.
+        while w.frame_drain.try_recv().is_ok() {}
         w.last_delivered_pts = None;
         w.clock.set_time(5.0);
         for pts in [1.0, 1.04, 1.08] {
@@ -5458,6 +5941,7 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
             queued,
             max_queued,
             pending,
+            pending_bytes: 0,
             audio_low,
             waiting_for_video: false,
         }
@@ -5525,6 +6009,16 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         assert!(read_decision(&waiting(0, 3)));
         assert!(read_decision(&waiting(1, MAX_PENDING_VIDEO_PACKETS - 1)));
         assert!(!read_decision(&waiting(1, MAX_PENDING_VIDEO_PACKETS)));
+        // The packets' bytes are capped too.
+        let heavy = |audio_low, waiting_for_video, pending_bytes| ReadInputs {
+            pending_bytes,
+            waiting_for_video,
+            ..inputs(1, 1, 4, audio_low)
+        };
+        assert!(read_decision(&heavy(true, false, MAX_PENDING_VIDEO_BYTES - 1)));
+        assert!(!read_decision(&heavy(true, false, MAX_PENDING_VIDEO_BYTES)));
+        assert!(read_decision(&heavy(false, true, MAX_PENDING_VIDEO_BYTES - 1)));
+        assert!(!read_decision(&heavy(false, true, MAX_PENDING_VIDEO_BYTES)));
         // ... but never while paused (no preview), nor without video.
         assert!(!read_decision(&ReadInputs {
             paused: true,
@@ -6074,15 +6568,21 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         w.deliver(EngineFrame::Cpu(cpu_frame(1.04)));
         let got = rx.try_recv().expect("answered").expect("a CPU picture");
         assert_eq!(got.pts_secs, 1.04);
-        // From now on every picture is copied: answers come at once.
+        // Answered: copying stops again (a one-off screenshot must not
+        // leave a copy per picture switched on).
+        assert!(!w.capture_armed);
         w.deliver(EngineFrame::Cpu(cpu_frame(1.08)));
-        let got = capture(w)
-            .try_recv()
-            .expect("answered")
-            .expect("a CPU picture");
-        assert_eq!(got.pts_secs, 1.08);
+        assert!(w.last_cpu_frame.is_none(), "no copy after the capture");
+        assert!(w.last_cpu_missed);
+        // The next capture gets the next picture shown again.
+        let rx = capture(w);
+        assert!(rx.try_recv().is_err(), "waits for the next picture");
+        w.deliver(EngineFrame::Cpu(cpu_frame(1.12)));
+        let got = rx.try_recv().expect("answered").expect("a CPU picture");
+        assert_eq!(got.pts_secs, 1.12);
+        assert!(!w.capture_armed);
         // Zero-copy pictures: none, also for a waiting capture.
-        w.deliver(EngineFrame::ZeroCopy(zero_copy_frame(1.12)));
+        w.deliver(EngineFrame::ZeroCopy(zero_copy_frame(1.16)));
         assert_eq!(capture(w).try_recv().expect("answered"), None);
     }
 

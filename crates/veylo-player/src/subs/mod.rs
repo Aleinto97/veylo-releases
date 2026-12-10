@@ -367,8 +367,14 @@ pub struct SubtitleEngine {
     styles: Vec<CueStyle>,
     delay_secs: f64,
     enabled: bool,
-    /// Longest cue duration, bounding how far back a lookup scans.
-    max_duration_secs: f64,
+    /// `prefix_max_end[i]` is the latest end among the ordinary cues
+    /// `0..=i` (a long cue counts only its start), so the first index whose
+    /// value exceeds `t` bounds how far back a lookup scans, in `O(log n)`.
+    prefix_max_end: Vec<f64>,
+    /// Indices (ascending) of the cues longer than [`LONG_CUE_SECS`], such
+    /// as a whole-episode watermark: checked directly so they cannot drag
+    /// every lookup back to the start of the track.
+    long_cues: Vec<usize>,
     pgs: pgs::PgsDecoder,
     /// Bitmap timeline of an external `.sup` file, when one was loaded.
     sup: Option<pgs::SupTimeline>,
@@ -401,7 +407,8 @@ impl SubtitleEngine {
             styles: Vec::new(),
             delay_secs: 0.0,
             enabled: true,
-            max_duration_secs: 0.0,
+            prefix_max_end: Vec::new(),
+            long_cues: Vec::new(),
             pgs: pgs::PgsDecoder::new(),
             sup: None,
             vobsub: vobsub::VobSubDecoder::new(),
@@ -435,12 +442,22 @@ impl SubtitleEngine {
                 (c.cue, style)
             })
             .unzip();
-        engine.max_duration_secs = engine
-            .cues
-            .iter()
-            .map(|c| c.end_secs - c.start_secs)
-            .fold(0.0, f64::max);
+        engine.rebuild_index();
         engine
+    }
+
+    /// Recompute `prefix_max_end` and `long_cues` from `cues`.
+    fn rebuild_index(&mut self) {
+        self.prefix_max_end.clear();
+        self.long_cues.clear();
+        let mut max_end = f64::NEG_INFINITY;
+        for (i, cue) in self.cues.iter().enumerate() {
+            max_end = max_end.max(indexed_end(cue));
+            self.prefix_max_end.push(max_end);
+            if is_long(cue) {
+                self.long_cues.push(i);
+            }
+        }
     }
 
     /// Loads an external `.srt`, `.vtt`, `.ass`/`.ssa`, Blu-ray `.sup` or
@@ -577,7 +594,27 @@ impl SubtitleEngine {
         let at = self
             .cues
             .partition_point(|c| c.start_secs <= cue.start_secs);
-        self.max_duration_secs = self.max_duration_secs.max(cue.end_secs - cue.start_secs);
+        // Keep the lookup index exact: shift the long-cue indices behind the
+        // insertion, then raise the running maximum from `at` on (it stops
+        // changing as soon as the old value already covers the new one).
+        for i in self.long_cues.iter_mut().filter(|i| **i >= at) {
+            *i += 1;
+        }
+        if is_long(&cue) {
+            let pos = self.long_cues.partition_point(|&i| i < at);
+            self.long_cues.insert(pos, at);
+        }
+        let before = at
+            .checked_sub(1)
+            .map_or(f64::NEG_INFINITY, |i| self.prefix_max_end[i]);
+        let new_max = before.max(indexed_end(&cue));
+        self.prefix_max_end.insert(at, new_max);
+        for m in &mut self.prefix_max_end[at + 1..] {
+            if *m >= new_max {
+                break;
+            }
+            *m = new_max;
+        }
         self.cues.insert(at, cue);
         self.styles.insert(at, CueStyle { spans, align });
     }
@@ -601,7 +638,8 @@ impl SubtitleEngine {
     pub fn clear(&mut self) {
         self.cues.clear();
         self.styles.clear();
-        self.max_duration_secs = 0.0;
+        self.prefix_max_end.clear();
+        self.long_cues.clear();
         self.pgs.reset();
         self.vobsub.reset();
         self.sup = None;
@@ -633,7 +671,65 @@ impl SubtitleEngine {
     /// (identical texts, such as ASS layer copies, appear once). `None` when
     /// disabled or nothing is active.
     pub fn active_text_at(&self, time_secs: f64) -> Option<String> {
+        self.text_of(&self.active_indices(time_secs))
+    }
+
+    /// [`SubtitleEngine::active_text_at`] with styling: the same text and
+    /// its styled runs (cues joined by a line break). The alignment is the
+    /// cues' common one; when they differ (a top sign over bottom dialogue)
+    /// it is bottom if any cue is, so dialogue stays where viewers read it.
+    /// [`SubtitleEngine::active_regions_at`] keeps them apart instead.
+    pub fn active_styled_at(&self, time_secs: f64) -> Option<StyledSubtitle> {
+        self.styled_of(&self.active_indices(time_secs))
+    }
+
+    /// The active cues grouped by alignment: one [`StyledSubtitle`] per
+    /// screen region (top, middle, bottom, in that order), each holding its
+    /// cues in start order. Empty when disabled or nothing is active.
+    pub fn active_regions_at(&self, time_secs: f64) -> Vec<StyledSubtitle> {
+        self.regions_of(&self.active_indices(time_secs))
+    }
+
+    /// [`active_text_at`](Self::active_text_at),
+    /// [`active_styled_at`](Self::active_styled_at) and
+    /// [`active_regions_at`](Self::active_regions_at) from a single scan of
+    /// the timeline.
+    pub fn active_all_at(
+        &self,
+        time_secs: f64,
+    ) -> (Option<String>, Option<StyledSubtitle>, Vec<StyledSubtitle>) {
         let active = self.active_indices(time_secs);
+        (
+            self.text_of(&active),
+            self.styled_of(&active),
+            self.regions_of(&active),
+        )
+    }
+
+    /// The first playback time after `time_secs` at which the text lookups
+    /// can change (a cue starting or ending, delay included); `None` when
+    /// disabled, `time_secs` is not finite, or nothing changes any more.
+    /// Until the clock reaches it, the result of the last
+    /// [`active_all_at`](Self::active_all_at) still holds, unless a cue was
+    /// pushed, the timeline was cleared, or the delay or the enabled flag
+    /// changed.
+    pub fn next_change_after(&self, time_secs: f64) -> Option<f64> {
+        if !self.enabled || !time_secs.is_finite() {
+            return None;
+        }
+        let t = time_secs - self.delay_secs;
+        let end = self.cues.partition_point(|c| c.start_secs <= t);
+        let mut next = self.cues.get(end).map(|c| c.start_secs);
+        for i in self.candidates(t, end) {
+            let e = self.cues[i].end_secs;
+            if e > t && next.is_none_or(|n| e < n) {
+                next = Some(e);
+            }
+        }
+        next.map(|n| n + self.delay_secs)
+    }
+
+    fn text_of(&self, active: &[usize]) -> Option<String> {
         (!active.is_empty()).then(|| {
             active
                 .iter()
@@ -643,13 +739,7 @@ impl SubtitleEngine {
         })
     }
 
-    /// [`SubtitleEngine::active_text_at`] with styling: the same text and
-    /// its styled runs (cues joined by a line break). The alignment is the
-    /// cues' common one; when they differ (a top sign over bottom dialogue)
-    /// it is bottom if any cue is, so dialogue stays where viewers read it.
-    /// [`SubtitleEngine::active_regions_at`] keeps them apart instead.
-    pub fn active_styled_at(&self, time_secs: f64) -> Option<StyledSubtitle> {
-        let active = self.active_indices(time_secs);
+    fn styled_of(&self, active: &[usize]) -> Option<StyledSubtitle> {
         let first = *active.first()?;
         let mut align = self.styles[first].align;
         let mixed = active.iter().any(|&i| self.styles[i].align != align);
@@ -660,14 +750,10 @@ impl SubtitleEngine {
         {
             align = SubtitleAlign::Bottom;
         }
-        Some(self.merge_styled(&active, align))
+        Some(self.merge_styled(active, align))
     }
 
-    /// The active cues grouped by alignment: one [`StyledSubtitle`] per
-    /// screen region (top, middle, bottom, in that order), each holding its
-    /// cues in start order. Empty when disabled or nothing is active.
-    pub fn active_regions_at(&self, time_secs: f64) -> Vec<StyledSubtitle> {
-        let active = self.active_indices(time_secs);
+    fn regions_of(&self, active: &[usize]) -> Vec<StyledSubtitle> {
         [
             SubtitleAlign::Top,
             SubtitleAlign::Middle,
@@ -746,6 +832,30 @@ impl SubtitleEngine {
         &self.vobsub
     }
 
+    /// Indices (ascending, text duplicates included) of the cues active at
+    /// `t` (after delay); `end` is `partition_point(start <= t)`.
+    fn candidates(&self, t: f64, end: usize) -> Vec<usize> {
+        // Every ordinary cue before `begin` ended by `t` (the running maximum
+        // end is still `<= t` there).
+        let begin = self.prefix_max_end[..end].partition_point(|&m| m <= t);
+        let mut out: Vec<usize> = (begin..end)
+            .filter(|&i| t < self.cues[i].end_secs && !self.long_cues.contains(&i))
+            .collect();
+        // Long cues (a watermark) are checked on their own.
+        let long_end = self.long_cues.partition_point(|&i| i < end);
+        let before = out.len();
+        out.extend(
+            self.long_cues[..long_end]
+                .iter()
+                .copied()
+                .filter(|&i| t < self.cues[i].end_secs),
+        );
+        if out.len() != before {
+            out.sort_unstable();
+        }
+        out
+    }
+
     /// Indices of cues active at `time_secs` (after delay), in start order,
     /// identical texts once.
     fn active_indices(&self, time_secs: f64) -> Vec<usize> {
@@ -754,13 +864,10 @@ impl SubtitleEngine {
         }
         let t = time_secs - self.delay_secs;
         let end = self.cues.partition_point(|c| c.start_secs <= t);
-        // Cues starting before this ended before t.
-        let earliest = t - self.max_duration_secs - DEDUP_EPSILON_SECS;
-        let begin = self.cues[..end].partition_point(|c| c.start_secs < earliest);
         let mut out: Vec<usize> = Vec::new();
-        for i in begin..end {
+        for i in self.candidates(t, end) {
             let cue = &self.cues[i];
-            if t < cue.end_secs && !out.iter().any(|&j| self.cues[j].text == cue.text) {
+            if !out.iter().any(|&j| self.cues[j].text == cue.text) {
                 out.push(i);
             }
         }
@@ -774,6 +881,24 @@ impl SubtitleEngine {
     /// Every cue, sorted by start time.
     pub fn cues(&self) -> &[SubtitleCue] {
         &self.cues
+    }
+}
+
+/// Cues longer than this (a whole-episode watermark) are kept out of the
+/// running-maximum lookup index.
+const LONG_CUE_SECS: f64 = 120.0;
+
+fn is_long(cue: &SubtitleCue) -> bool {
+    cue.end_secs - cue.start_secs > LONG_CUE_SECS
+}
+
+/// What a cue adds to `prefix_max_end`: its end, or only its start when it
+/// is long (those are checked on their own).
+fn indexed_end(cue: &SubtitleCue) -> f64 {
+    if is_long(cue) {
+        cue.start_secs
+    } else {
+        cue.end_secs
     }
 }
 
@@ -1202,6 +1327,78 @@ mod tests {
         let engine = SubtitleEngine::from_cues(cues);
         assert_eq!(engine.active_text_at(49.2).as_deref(), Some("sign\nline"));
         assert_eq!(engine.active_text_at(99.9).as_deref(), Some("sign"));
+    }
+
+    /// Brute-force reference: the cues with `start <= t < end`, in order,
+    /// identical texts once.
+    fn reference_text(cues: &[SubtitleCue], t: f64) -> Option<String> {
+        let mut texts: Vec<&str> = Vec::new();
+        for c in cues {
+            if c.start_secs <= t && t < c.end_secs && !texts.contains(&c.text.as_str()) {
+                texts.push(&c.text);
+            }
+        }
+        (!texts.is_empty()).then(|| texts.join("\n"))
+    }
+
+    #[test]
+    fn watermark_cue_does_not_break_the_lookup_index() {
+        // A whole-episode watermark, ordinary lines, a streamed late
+        // insertion and a second long cue: every lookup must match a plain
+        // scan, and the index must stay exact through pushes.
+        let mut engine = SubtitleEngine::new();
+        let mut all: Vec<SubtitleCue> = Vec::new();
+        let mut add = |engine: &mut SubtitleEngine, c: SubtitleCue| {
+            all.push(c.clone());
+            engine.push_cue(c);
+        };
+        add(&mut engine, cue(0.0, 7200.0, "watermark"));
+        for i in 0..400 {
+            let s = f64::from(i) * 7.0;
+            add(
+                &mut engine,
+                cue(s, s + 2.5 + f64::from(i % 3), &format!("line {i}")),
+            );
+        }
+        add(&mut engine, cue(1000.0, 1300.0, "banner"));
+        add(&mut engine, cue(3.0, 3.5, "inserted early")); // out of order
+        all.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+        for k in 0..3000 {
+            let t = f64::from(k) * 0.93;
+            assert_eq!(engine.active_text_at(t), reference_text(&all, t), "t={t}");
+        }
+        // One scan gives all three answers.
+        let (text, styled, regions) = engine.active_all_at(1000.5);
+        assert_eq!(text, engine.active_text_at(1000.5));
+        assert_eq!(styled, engine.active_styled_at(1000.5));
+        assert_eq!(regions, engine.active_regions_at(1000.5));
+    }
+
+    #[test]
+    fn next_change_walks_the_cue_boundaries() {
+        let mut engine = SubtitleEngine::from_cues(vec![
+            cue(1.0, 2.0, "a"),
+            cue(1.5, 4.0, "b"),
+            cue(6.0, 7.0, "c"),
+        ]);
+        let mut t = -1.0;
+        let mut seen = Vec::new();
+        while let Some(n) = engine.next_change_after(t) {
+            assert!(n > t);
+            seen.push(n);
+            t = n;
+        }
+        assert_eq!(seen, vec![1.0, 1.5, 2.0, 4.0, 6.0, 7.0]);
+        // The delay shifts every boundary; disabled has none.
+        engine.set_delay(0.5);
+        assert!(approx(engine.next_change_after(0.0).unwrap(), 1.5));
+        engine.set_enabled(false);
+        assert_eq!(engine.next_change_after(0.0), None);
+        // Between two boundaries the answer does not change.
+        engine.set_enabled(true);
+        let first = engine.active_all_at(1.6);
+        let boundary = engine.next_change_after(1.6).unwrap();
+        assert_eq!(engine.active_all_at(boundary - 1e-6), first);
     }
 
     #[test]

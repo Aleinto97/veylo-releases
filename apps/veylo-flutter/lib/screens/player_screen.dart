@@ -43,6 +43,22 @@ enum _PlayerSheet {
 
 typedef _Chapter = ({double start, String title});
 
+/// What the skip pill and the Up Next card show: the skippable segment, the undo offer,
+/// whether the card is up and its whole-second countdown (0 when the card is not).
+typedef _SkipBanner = ({
+  Map<String, dynamic>? segment,
+  Map<String, dynamic>? undo,
+  bool upNext,
+  int countdown,
+});
+
+const _SkipBanner _noSkipBanner = (
+  segment: null,
+  undo: null,
+  upNext: false,
+  countdown: 0,
+);
+
 int _chapterIndexAt(List<_Chapter> chapters, double seconds) {
   for (var i = chapters.length - 1; i >= 0; i--) {
     if (seconds >= chapters[i].start) return i;
@@ -265,6 +281,40 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _bufN,
   ]);
   static final Listenable _timelineIdle = Listenable.merge(const []);
+
+  /// The seek bar's drag position in seconds (null when not scrubbing). A notifier, so a
+  /// 60-120 Hz drag repaints the seek bar alone instead of the whole screen.
+  final ValueNotifier<double?> _scrubN = ValueNotifier<double?>(null);
+  late final Listenable _seekBarListenable = Listenable.merge([
+    _posN,
+    _durN,
+    _bufN,
+    _scrubN,
+  ]);
+  double? get _scrubValue => _scrubN.value;
+
+  /// The skip intro/recap pill and the Up Next card, derived from the clock: changes only
+  /// when the segment, the undo offer, the card or its whole-second countdown does, so a
+  /// playing video with hidden controls draws no Flutter frames at all.
+  final ValueNotifier<_SkipBanner> _skipBannerN = ValueNotifier<_SkipBanner>(
+    _noSkipBanner,
+  );
+
+  /// The chapter the clock is in, for the Chapters sheet's highlight.
+  final ValueNotifier<int> _chapterIndexN = ValueNotifier<int>(-1);
+
+  /// The on-screen message (null when none).
+  final ValueNotifier<String?> _osdN = ValueNotifier<String?>(null);
+
+  /// The sleep timer's remaining time on its badge (ticks only while the controls show).
+  final ValueNotifier<String?> _sleepLabelN = ValueNotifier<String?>(null);
+
+  /// Mouse movement pokes the chrome at most this often, not on every pixel.
+  final Stopwatch _hoverClock = Stopwatch()..start();
+  int _lastHoverPokeMs = -1000;
+
+  /// What the effects that follow the chrome (poll cadence, sleep badge tick) last saw.
+  (bool, bool, bool)? _chromeEffectsKey;
   Duration get _position => _posN.value;
   Duration get _duration => _durN.value;
   Duration get _buffered => _bufN.value;
@@ -339,8 +389,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
   final FocusNode _statsHudFocus = FocusNode(debugLabel: 'Stats HUD');
   Timer? _hideTimer;
   _PlayerSheet? _sheet;
-  double? _scrubValue;
-  String? _osdText;
   Timer? _osdTimer;
   Timer? _progressTimer;
   int _watchedAccumMs = 0;
@@ -360,6 +408,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
   // Sleep timer
   DateTime? _sleepUntil;
   bool _sleepEndOfItem = false;
+  // Ends playback when the sleep timer runs out.
+  Timer? _sleepExpiry;
+  // Refreshes the badge's countdown once a second, only while the controls show.
   Timer? _sleepTick;
 
   // Subtitle appearance, sync delays, audio night mode & picture adjustments
@@ -447,6 +498,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
       hasPrev: _hasPreviousEpisode,
     );
     _subs.add(_mediaSession.commands.listen(_onMediaCommand));
+    _posN.addListener(_onClockChanged);
+    _durN.addListener(_onClockChanged);
+    _scrubN.addListener(_onClockChanged);
     _pokeChrome();
     unawaited(_configureAndOpen());
     _progressTimer = Timer.periodic(
@@ -690,6 +744,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       unawaited(_pause());
       _say('Sleep timer finished');
       setState(() => _sleepEndOfItem = false);
+      _sleepLabelN.value = _sleepBadgeLabel();
       return;
     }
     if (_autoNext) _playNextMedia(automatic: true);
@@ -834,6 +889,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final rust = _rustPlayer ??= RustPlayerController()
       ..state.addListener(_onRustState)
       ..wantDiagnostics = _showStatsHud;
+    _syncPollProfile();
     // A machine with no usable decoder at all (asked once per run).
     final probe = await rust.probeOnce();
     if (!current()) return false;
@@ -2909,6 +2965,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _osdTimer?.cancel();
     _undoTimer?.cancel();
     _sleepTick?.cancel();
+    _sleepExpiry?.cancel();
     _chapterRetry?.cancel();
     _subtitleFallbackTimer?.cancel();
     _saveSubPrefs();
@@ -2917,9 +2974,17 @@ class _PlayerScreenState extends State<PlayerScreen> {
     for (final s in _subs) {
       unawaited(s.cancel());
     }
+    _posN.removeListener(_onClockChanged);
+    _durN.removeListener(_onClockChanged);
+    _scrubN.removeListener(_onClockChanged);
     _posN.dispose();
     _durN.dispose();
     _bufN.dispose();
+    _scrubN.dispose();
+    _skipBannerN.dispose();
+    _chapterIndexN.dispose();
+    _osdN.dispose();
+    _sleepLabelN.dispose();
     _closing = true;
     final rust = _rustPlayer;
     if (rust != null) {
@@ -2944,6 +3009,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _statsHudExpanded = _showStatsHud && (expanded ?? _statsHudExpanded);
     });
     _rustPlayer?.wantDiagnostics = _showStatsHud;
+    _syncPollProfile();
     final focusHud = _showStatsHud && _statsHudExpanded;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _closing) return;
@@ -2957,6 +3023,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   void _setSleepMinutes(int? minutes, {bool endOfItem = false}) {
     _sleepTick?.cancel();
+    _sleepTick = null;
+    _sleepExpiry?.cancel();
+    _sleepExpiry = null;
     setState(() {
       _sleepEndOfItem = endOfItem;
       _sleepUntil = minutes != null
@@ -2964,24 +3033,126 @@ class _PlayerScreenState extends State<PlayerScreen> {
           : null;
       _sheet = null;
     });
+    _sleepLabelN.value = _sleepBadgeLabel();
     if (minutes != null) {
       _say('Sleep in $minutes min');
-      _sleepTick = Timer.periodic(const Duration(seconds: 1), (_) {
-        if (!mounted || _sleepUntil == null) return;
-        if (DateTime.now().isAfter(_sleepUntil!)) {
-          _sleepTick?.cancel();
-          setState(() => _sleepUntil = null);
-          unawaited(_pause());
-          _say('Sleep timer paused playback');
-        } else {
-          setState(() {});
-        }
-      });
+      _sleepExpiry = Timer(Duration(minutes: minutes), _onSleepExpired);
+      _syncSleepTick();
     } else if (endOfItem) {
       _say('Sleep at end of video');
     } else {
       _say('Sleep timer off');
     }
+  }
+
+  void _onSleepExpired() {
+    _sleepExpiry = null;
+    _sleepTick?.cancel();
+    _sleepTick = null;
+    if (!mounted || _sleepUntil == null) return;
+    setState(() => _sleepUntil = null);
+    _sleepLabelN.value = _sleepBadgeLabel();
+    unawaited(_pause());
+    _say('Sleep timer paused playback');
+  }
+
+  /// Runs the badge's 1 Hz countdown only while the controls (and so the badge) show.
+  void _syncSleepTick() {
+    final wanted = _sleepUntil != null && (_chromeEffectsKey?.$1 ?? true);
+    if (!wanted) {
+      _sleepTick?.cancel();
+      _sleepTick = null;
+      return;
+    }
+    _sleepLabelN.value = _sleepBadgeLabel();
+    _sleepTick ??= Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted || _sleepUntil == null) return;
+      _sleepLabelN.value = _sleepBadgeLabel();
+    });
+  }
+
+  /// Tells the native player what the screen shows, so it polls only as often as needed.
+  void _syncPollProfile() {
+    _rustPlayer?.setPollProfile(
+      controlsVisible: _chromeEffectsKey?.$1 ?? true,
+      hudVisible: _showStatsHud,
+      scrubbing: _scrubValue != null,
+    );
+  }
+
+  /// Applies what follows the chrome's visibility once a frame has shown it.
+  void _syncChromeEffects() {
+    if (!mounted || _closing) return;
+    _syncPollProfile();
+    _syncSleepTick();
+  }
+
+  /// The clock moved (or the scrub, or the duration): the derived overlays follow.
+  void _onClockChanged() {
+    if (!mounted) return;
+    _syncSkipBanner();
+    _syncChapterIndex();
+  }
+
+  void _syncChapterIndex() {
+    if (_chapters.isEmpty && _chapterIndexN.value == -1) return;
+    _chapterIndexN.value = _chapterIndexAt(
+      _chapters,
+      _scrubValue ?? _position.inMilliseconds / 1000.0,
+    );
+  }
+
+  /// Every rebuild may change what the skip pill, the Up Next card and the chapter highlight
+  /// depend on (the sheet, an undo offer, a dismissal, new segments or chapters), so the
+  /// derived notifiers follow it.
+  @override
+  void setState(VoidCallback fn) {
+    super.setState(fn);
+    _syncSkipBanner();
+    _syncChapterIndex();
+  }
+
+  /// Seconds left before the end, as the Up Next card counts them (the scrub wins).
+  double _upNextRemainingSecs() =>
+      _duration.inMilliseconds / 1000.0 -
+      (_scrubValue ?? _position.inMilliseconds / 1000.0);
+
+  /// A dense, crisp fill for glass surfaces drawn without the blur.
+  static const _flatGlassFill = Color.fromRGBO(16, 17, 21, 0.86);
+
+  /// Whether the player's glass surfaces blur what lies under them. Not on TV (GlassBox
+  /// already drops it there) and not when the native player's picture is a surface below
+  /// Flutter (Wayland subsurface, Android SurfaceView, a Windows child window, a macOS
+  /// layer): there the blur would only frost transparent pixels while costing a full
+  /// save-layer and blur pass per frame. On X11/Windows texture mode the video is inside
+  /// Flutter's picture and the frosted look stays.
+  bool get _useGlassBlur {
+    if (AppStateScope.read(context).isTv) return false;
+    return !(_useRustPlayer && NativeVideo.textureId == null);
+  }
+
+  void _syncSkipBanner() {
+    if (_closing) return;
+    final s = widget.session;
+    final durSec = _duration.inMilliseconds / 1000.0;
+    final posSec = _scrubValue ?? (_position.inMilliseconds / 1000.0);
+    final seg = _activeSkip(credits: false);
+    final undo = _sheet == null ? _undoSegment : null;
+    final remaining = durSec - posSec;
+    final upNext =
+        !_upNextDismissed &&
+        _sheet == null &&
+        s.nextEpisode != null &&
+        s.media != null &&
+        durSec > 60 &&
+        (remaining <= 25 && remaining > 0 ||
+            _activeSkip(credits: true) != null);
+    _skipBannerN.value = (
+      segment: seg,
+      undo: undo,
+      upNext: upNext,
+      countdown: upNext ? remaining.ceil().clamp(1, 99) : 0,
+    );
   }
 
   String? _sleepBadgeLabel() {
@@ -3424,8 +3595,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     try {
       final url = sub['url']?.toString() ?? '';
       if (url.isEmpty) throw StateError('Missing subtitle source');
-      final langHint =
-          (sub['code'] ?? sub['language'])?.toString().trim();
+      final langHint = (sub['code'] ?? sub['language'])?.toString().trim();
       final path = await VeyloBridge.instance.fetchSubtitle(
         url,
         lang: (langHint != null && langHint.isNotEmpty) ? langHint : null,
@@ -3481,6 +3651,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
     });
   }
 
+  /// [_pokeChrome] for mouse movement: at most every 200 ms while the chrome already shows.
+  void _pokeChromeFromHover() {
+    final now = _hoverClock.elapsedMilliseconds;
+    if (_chromeVisible && now - _lastHoverPokeMs < 200) return;
+    _lastHoverPokeMs = now;
+    _pokeChrome();
+  }
+
   void _pokeChrome() {
     if (!_chromeVisible) setState(() => _chromeVisible = true);
     _hideTimer?.cancel();
@@ -3496,10 +3674,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   void _say(String text) {
-    setState(() => _osdText = text);
+    if (!mounted) return;
+    _osdN.value = text;
     _osdTimer?.cancel();
     _osdTimer = Timer(const Duration(milliseconds: 1400), () {
-      if (mounted) setState(() => _osdText = null);
+      if (mounted) _osdN.value = null;
     });
   }
 
@@ -3631,7 +3810,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
         _scrubValue != null ||
         (!app.isTv && (!_playing || _error != null || !_loaded));
     final controlsFocusable = visible && _sheet == null;
-    final sleepBadge = _sleepBadgeLabel();
+    // The badge is there while a timer runs; its text ticks through [_sleepLabelN].
+    final sleepBadgeShown = _sleepEndOfItem || _sleepUntil != null;
+    final glassBlur = _useGlassBlur;
+    final glassFill = glassBlur ? null : _flatGlassFill;
+    // The poll cadence and the sleep badge's tick follow the chrome, after this frame.
+    final effectsKey = (visible, _showStatsHud, _scrubValue != null);
+    if (effectsKey != _chromeEffectsKey) {
+      _chromeEffectsKey = effectsKey;
+      WidgetsBinding.instance.addPostFrameCallback((_) => _syncChromeEffects());
+    }
     final insets = MediaQuery.viewPaddingOf(context);
     final viewport = MediaQuery.sizeOf(context);
     final safeWidth = viewport.width - insets.horizontal;
@@ -3887,7 +4075,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
         valueListenable: app.lampColorNotifier,
         builder: (_, lamp, _) => MouseRegion(
           cursor: visible ? SystemMouseCursors.basic : SystemMouseCursors.none,
-          onHover: (_) => _pokeChrome(),
+          onHover: (_) => _pokeChromeFromHover(),
           child: ColoredBox(
             color: _pictureBelow
                 ? const Color(0x00000000)
@@ -3944,26 +4132,30 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 if (_useRustPlayer && _rustPlayer != null)
                   IgnorePointer(
                     // The cue notifier, not the whole state: the state changes on every
-                    // 120 ms poll and would repaint the full-screen overlay each time.
-                    child: ValueListenableBuilder<RustSubtitleCue>(
-                      valueListenable: _rustPlayer!.subtitleCue,
-                      builder: (_, cue, _) => SubtitleTextView(
-                        text: cue.text,
-                        color: _subColor,
-                        scale: _subScale,
-                        position: _subPos,
-                        background: _subBg,
-                        styled: cue.styled,
-                        regions: cue.regions,
+                    // poll and would repaint the full-screen overlay each time.
+                    child: RepaintBoundary(
+                      child: ValueListenableBuilder<RustSubtitleCue>(
+                        valueListenable: _rustPlayer!.subtitleCue,
+                        builder: (_, cue, _) => SubtitleTextView(
+                          text: cue.text,
+                          color: _subColor,
+                          scale: _subScale,
+                          position: _subPos,
+                          background: _subBg,
+                          styled: cue.styled,
+                          regions: cue.regions,
+                        ),
                       ),
                     ),
                   ),
                 if (_useRustPlayer && _rustPlayer != null)
                   IgnorePointer(
-                    child: ValueListenableBuilder<RustSubtitleBitmap?>(
-                      valueListenable: _rustPlayer!.subtitleBitmap,
-                      builder: (_, bitmap, _) =>
-                          PgsSubtitleOverlay(bitmap: bitmap, fit: _fit),
+                    child: RepaintBoundary(
+                      child: ValueListenableBuilder<RustSubtitleBitmap?>(
+                        valueListenable: _rustPlayer!.subtitleBitmap,
+                        builder: (_, bitmap, _) =>
+                            PgsSubtitleOverlay(bitmap: bitmap, fit: _fit),
+                      ),
                     ),
                   ),
 
@@ -4035,6 +4227,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                               valueListenable: _rustPlayer!.state,
                               builder: (_, state, _) => RustStatsHud(
                                 state: state,
+                                blur: glassBlur,
                                 diagnosticsListenable: _rustPlayer!.diagnostics,
                                 historyListenable: _rustPlayer!.diagHistory,
                                 expanded: _statsHudExpanded,
@@ -4133,6 +4326,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
                               child: GlassBox(
                                 borderRadius: 24,
                                 strong: true,
+                                blur: glassBlur,
+                                backgroundOverride: glassFill,
                                 padding: const EdgeInsets.all(28),
                                 child: Column(
                                   mainAxisSize: MainAxisSize.min,
@@ -4189,196 +4384,211 @@ class _PlayerScreenState extends State<PlayerScreen> {
                           left: insets.left,
                           right: insets.right,
                           child: IgnorePointer(
-                            child: Center(
-                              child: AnimatedSwitcher(
-                                duration: const Duration(milliseconds: 170),
-                                reverseDuration: const Duration(
-                                  milliseconds: 130,
-                                ),
-                                switchInCurve: VeyloCurves.out,
-                                switchOutCurve: Curves.easeIn,
-                                transitionBuilder: (child, anim) =>
-                                    FadeTransition(
-                                      opacity: anim,
-                                      child: ScaleTransition(
-                                        scale: Tween<double>(
-                                          begin: 0.94,
-                                          end: 1.0,
-                                        ).animate(anim),
-                                        child: child,
-                                      ),
+                            child: RepaintBoundary(
+                              child: ValueListenableBuilder<String?>(
+                                valueListenable: _osdN,
+                                builder: (_, osd, _) => Center(
+                                  child: AnimatedSwitcher(
+                                    duration: const Duration(milliseconds: 170),
+                                    reverseDuration: const Duration(
+                                      milliseconds: 130,
                                     ),
-                                child: _osdText != null
-                                    ? GlassBox(
-                                        key: ValueKey(_osdText),
-                                        borderRadius: 18,
-                                        strong: true,
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 16,
-                                          vertical: 8,
+                                    switchInCurve: VeyloCurves.out,
+                                    switchOutCurve: Curves.easeIn,
+                                    transitionBuilder: (child, anim) =>
+                                        FadeTransition(
+                                          opacity: anim,
+                                          child: ScaleTransition(
+                                            scale: Tween<double>(
+                                              begin: 0.94,
+                                              end: 1.0,
+                                            ).animate(anim),
+                                            child: child,
+                                          ),
                                         ),
-                                        child: Text(
-                                          _osdText!,
-                                          style: VeyloText.bodyStrong,
-                                        ),
-                                      )
-                                    : const SizedBox.shrink(),
+                                    child: osd != null
+                                        ? GlassBox(
+                                            key: ValueKey(osd),
+                                            borderRadius: 18,
+                                            strong: true,
+                                            blur: glassBlur,
+                                            backgroundOverride: glassFill,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 16,
+                                              vertical: 8,
+                                            ),
+                                            child: Text(
+                                              osd,
+                                              style: VeyloText.bodyStrong,
+                                            ),
+                                          )
+                                        : const SizedBox.shrink(),
+                                  ),
+                                ),
                               ),
                             ),
                           ),
                         ),
 
-                        // Skip Intro / Recap pill + Floating Up Next countdown card (isolated to timeline updates)
-                        ListenableBuilder(
-                          listenable: _timelineListenable,
-                          builder: (_, _) {
-                            final durSec = _duration.inMilliseconds / 1000.0;
-                            final posSec =
-                                _scrubValue ??
-                                (_position.inMilliseconds / 1000.0);
-                            final seg = _activeSkip(credits: false);
-                            final undo = _sheet == null ? _undoSegment : null;
-                            final showUpNext =
-                                !_upNextDismissed &&
-                                _sheet == null &&
-                                s.nextEpisode != null &&
-                                s.media != null &&
-                                durSec > 60 &&
-                                ((durSec - posSec) <= 25 &&
-                                        (durSec - posSec) > 0 ||
-                                    _activeSkip(credits: true) != null);
-                            if (seg == null && undo == null && !showUpNext) {
-                              return const SizedBox.shrink();
-                            }
-                            return Stack(
-                              fit: StackFit.expand,
-                              children: [
-                                if (undo != null || seg != null)
-                                  Positioned(
-                                    right: 24 + insets.right,
-                                    bottom:
-                                        insets.bottom +
-                                        (visible ? 86 + bottomRowOffset : 32),
-                                    child: VeyloPill(
-                                      label: undo != null
-                                          ? 'Undo'
-                                          : seg!['kind'] == 'recap'
-                                          ? 'Skip recap'
-                                          : 'Skip intro',
-                                      icon: undo != null ? 'Undo' : 'Next',
-                                      onTap: undo != null
-                                          ? _undoSkip
-                                          : () => _seekTo(
-                                              _segmentBoundary(seg!, 'end'),
+                        // Skip Intro / Recap pill + Floating Up Next countdown card. Driven by
+                        // the derived banner, not the clock: nothing redraws while neither shows.
+                        RepaintBoundary(
+                          child: ValueListenableBuilder<_SkipBanner>(
+                            valueListenable: _skipBannerN,
+                            builder: (_, banner, _) {
+                              final seg = banner.segment;
+                              final undo = banner.undo;
+                              final showUpNext = banner.upNext;
+                              if (seg == null && undo == null && !showUpNext) {
+                                return const SizedBox.shrink();
+                              }
+                              return Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  if (undo != null || seg != null)
+                                    Positioned(
+                                      right: 24 + insets.right,
+                                      bottom:
+                                          insets.bottom +
+                                          (visible ? 86 + bottomRowOffset : 32),
+                                      child: VeyloPill(
+                                        label: undo != null
+                                            ? 'Undo'
+                                            : seg!['kind'] == 'recap'
+                                            ? 'Skip recap'
+                                            : 'Skip intro',
+                                        icon: undo != null ? 'Undo' : 'Next',
+                                        onTap: undo != null
+                                            ? _undoSkip
+                                            : () => _seekTo(
+                                                _segmentBoundary(seg!, 'end'),
+                                              ),
+                                      ),
+                                    ),
+                                  if (showUpNext)
+                                    Positioned(
+                                      right: 24 + insets.right,
+                                      bottom:
+                                          insets.bottom +
+                                          (visible
+                                              ? 88 + bottomRowOffset
+                                              : 32) +
+                                          (seg != null || undo != null
+                                              ? 58.0
+                                              : 0.0),
+                                      child: LiftIn(
+                                        offsetY: 12,
+                                        duration: const Duration(
+                                          milliseconds: 220,
+                                        ),
+                                        child: SizedBox(
+                                          width: (safeWidth - 48).clamp(
+                                            0.0,
+                                            336.0,
+                                          ),
+                                          child: GlassBox(
+                                            borderRadius: 20,
+                                            strong: true,
+                                            blur: glassBlur,
+                                            backgroundOverride: glassFill,
+                                            padding: const EdgeInsets.fromLTRB(
+                                              16,
+                                              14,
+                                              16,
+                                              14,
                                             ),
-                                    ),
-                                  ),
-                                if (showUpNext)
-                                  Positioned(
-                                    right: 24 + insets.right,
-                                    bottom:
-                                        insets.bottom +
-                                        (visible ? 88 + bottomRowOffset : 32) +
-                                        (seg != null || undo != null
-                                            ? 58.0
-                                            : 0.0),
-                                    child: LiftIn(
-                                      offsetY: 12,
-                                      duration: const Duration(
-                                        milliseconds: 220,
-                                      ),
-                                      child: SizedBox(
-                                        width: (safeWidth - 48).clamp(
-                                          0.0,
-                                          336.0,
-                                        ),
-                                        child: GlassBox(
-                                          borderRadius: 20,
-                                          strong: true,
-                                          padding: const EdgeInsets.fromLTRB(
-                                            16,
-                                            14,
-                                            16,
-                                            14,
-                                          ),
-                                          child: Column(
-                                            mainAxisSize: MainAxisSize.min,
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.start,
-                                            children: [
-                                              Text(
-                                                _autoNext
-                                                    ? 'UP NEXT · ${((durSec - posSec).ceil().clamp(1, 99))}S'
-                                                    : 'UP NEXT',
-                                                style: VeyloText.ui(
-                                                  12,
-                                                  weight: 700,
-                                                  color: lamp,
-                                                  letterSpacing: 0.7,
-                                                  tabular: true,
+                                            child: Column(
+                                              mainAxisSize: MainAxisSize.min,
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              children: [
+                                                Text(
+                                                  _autoNext
+                                                      ? 'UP NEXT · ${banner.countdown}S'
+                                                      : 'UP NEXT',
+                                                  style: VeyloText.ui(
+                                                    12,
+                                                    weight: 700,
+                                                    color: lamp,
+                                                    letterSpacing: 0.7,
+                                                    tabular: true,
+                                                  ),
                                                 ),
-                                              ),
-                                              const SizedBox(height: 5),
-                                              Text(
-                                                '${s.nextEpisode!.label}${s.nextEpisode!.title.isNotEmpty ? ' · ${s.nextEpisode!.title}' : ''}',
-                                                maxLines: 2,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: VeyloText.ui(
-                                                  16,
-                                                  weight: 700,
-                                                  height: 1.25,
+                                                const SizedBox(height: 5),
+                                                Text(
+                                                  '${s.nextEpisode!.label}${s.nextEpisode!.title.isNotEmpty ? ' · ${s.nextEpisode!.title}' : ''}',
+                                                  maxLines: 2,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: VeyloText.ui(
+                                                    16,
+                                                    weight: 700,
+                                                    height: 1.25,
+                                                  ),
                                                 ),
-                                              ),
-                                              const SizedBox(height: 10),
-                                              Wrap(
-                                                spacing: 8,
-                                                runSpacing: 8,
-                                                children: [
-                                                  LampCountdownBorder(
-                                                    progress: _autoNext
-                                                        ? ((durSec - posSec) /
-                                                                  25.0)
-                                                              .clamp(0.0, 1.0)
-                                                        : 0.0,
-                                                    lamp: lamp,
-                                                    child: VeyloPill(
-                                                      label: 'Play now',
-                                                      icon: 'Play',
-                                                      accent: true,
-                                                      small: true,
-                                                      onTap: () =>
-                                                          app.autoplayMedia(
-                                                            s.media!,
-                                                            videoId: s
-                                                                .nextEpisode!
-                                                                .id,
-                                                            episodeLabel: s
-                                                                .nextEpisode!
-                                                                .label,
-                                                            seasonEpisodes:
-                                                                s.episodes,
+                                                const SizedBox(height: 10),
+                                                Wrap(
+                                                  spacing: 8,
+                                                  runSpacing: 8,
+                                                  children: [
+                                                    // Only the ring follows the clock, and only
+                                                    // while the card shows.
+                                                    ListenableBuilder(
+                                                      listenable: _autoNext
+                                                          ? _seekBarListenable
+                                                          : _timelineIdle,
+                                                      builder: (_, child) =>
+                                                          LampCountdownBorder(
+                                                            progress: _autoNext
+                                                                ? (_upNextRemainingSecs() /
+                                                                          25.0)
+                                                                      .clamp(
+                                                                        0.0,
+                                                                        1.0,
+                                                                      )
+                                                                : 0.0,
+                                                            lamp: lamp,
+                                                            child: child!,
                                                           ),
+                                                      child: VeyloPill(
+                                                        label: 'Play now',
+                                                        icon: 'Play',
+                                                        accent: true,
+                                                        small: true,
+                                                        onTap: () =>
+                                                            app.autoplayMedia(
+                                                              s.media!,
+                                                              videoId: s
+                                                                  .nextEpisode!
+                                                                  .id,
+                                                              episodeLabel: s
+                                                                  .nextEpisode!
+                                                                  .label,
+                                                              seasonEpisodes:
+                                                                  s.episodes,
+                                                            ),
+                                                      ),
                                                     ),
-                                                  ),
-                                                  VeyloPill(
-                                                    label: 'Dismiss',
-                                                    small: true,
-                                                    onTap: () => setState(
-                                                      () => _upNextDismissed =
-                                                          true,
+                                                    VeyloPill(
+                                                      label: 'Dismiss',
+                                                      small: true,
+                                                      onTap: () => setState(
+                                                        () => _upNextDismissed =
+                                                            true,
+                                                      ),
                                                     ),
-                                                  ),
-                                                ],
-                                              ),
-                                            ],
+                                                  ],
+                                                ),
+                                              ],
+                                            ),
                                           ),
                                         ),
                                       ),
                                     ),
-                                  ),
-                              ],
-                            );
-                          },
+                                ],
+                              );
+                            },
+                          ),
                         ),
 
                         // Top Chrome (.player-top: edge-slides -12px when hiding)
@@ -4490,7 +4700,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                         ),
                                       ),
                                       ...topActions([
-                                        if (sleepBadge != null) ...[
+                                        if (sleepBadgeShown) ...[
                                           MouseRegion(
                                             cursor: SystemMouseCursors.click,
                                             child: GestureDetector(
@@ -4503,6 +4713,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                               child: GlassBox(
                                                 borderRadius: 999,
                                                 lamp: lamp,
+                                                blur: glassBlur,
+                                                backgroundOverride: glassFill,
                                                 padding:
                                                     const EdgeInsets.symmetric(
                                                       horizontal: 12,
@@ -4512,19 +4724,32 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                                   mainAxisSize:
                                                       MainAxisSize.min,
                                                   children: [
-                                                    BreathingMoonIcon(
-                                                      lamp: lamp,
-                                                      size: 16,
+                                                    // Faded-out chrome keeps no animation
+                                                    // ticking (and drawing frames).
+                                                    TickerMode(
+                                                      enabled: visible,
+                                                      child: BreathingMoonIcon(
+                                                        lamp: lamp,
+                                                        size: 16,
+                                                      ),
                                                     ),
                                                     const SizedBox(width: 6),
-                                                    Text(
-                                                      sleepBadge,
-                                                      style: VeyloText.ui(
-                                                        13,
-                                                        weight: 650,
-                                                        color: VeyloColors.bone,
-                                                        tabular: true,
-                                                      ),
+                                                    ValueListenableBuilder<
+                                                      String?
+                                                    >(
+                                                      valueListenable:
+                                                          _sleepLabelN,
+                                                      builder: (_, label, _) =>
+                                                          Text(
+                                                            label ?? '',
+                                                            style: VeyloText.ui(
+                                                              13,
+                                                              weight: 650,
+                                                              color: VeyloColors
+                                                                  .bone,
+                                                              tabular: true,
+                                                            ),
+                                                          ),
                                                     ),
                                                   ],
                                                 ),
@@ -4618,7 +4843,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                           glass: false,
                                           active:
                                               _sheet == _PlayerSheet.sleep ||
-                                              sleepBadge != null,
+                                              sleepBadgeShown,
                                           tooltip: 'Sleep timer (T)',
                                           onTap: () => setState(
                                             () => _sheet =
@@ -4751,215 +4976,229 @@ class _PlayerScreenState extends State<PlayerScreen> {
                             ignoring: !visible,
                             child: ExcludeFocus(
                               excluding: !controlsFocusable,
-                              child: AnimatedSlide(
-                                offset: visible
-                                    ? Offset.zero
-                                    : const Offset(0, 0.35),
-                                duration: const Duration(milliseconds: 260),
-                                curve: VeyloCurves.out,
-                                child: AnimatedOpacity(
-                                  opacity: visible ? 1.0 : 0.0,
-                                  duration: const Duration(milliseconds: 240),
-                                  child: bottomControls(
-                                    ListenableBuilder(
-                                      // Hidden chrome stops following the clock: a faded-out
-                                      // seek bar would still repaint on every poll. Showing the
-                                      // chrome rebuilds this with the current position.
-                                      listenable: visible
-                                          ? _timelineListenable
-                                          : _timelineIdle,
-                                      builder: (_, _) {
-                                        final durSec =
-                                            _duration.inMilliseconds / 1000.0;
-                                        final posSec =
-                                            _scrubValue ??
-                                            (_position.inMilliseconds / 1000.0);
-                                        final playedPct = durSec > 0
-                                            ? (posSec / durSec).clamp(0.0, 1.0)
-                                            : 0.0;
-                                        final bufPct = durSec > 0
-                                            ? (_buffered.inMilliseconds /
-                                                      1000.0 /
-                                                      durSec)
-                                                  .clamp(0.0, 1.0)
-                                            : 0.0;
-                                        return Row(
-                                          children: [
-                                            SizedBox(
-                                              width: 58,
-                                              child: Text(
-                                                _clock(
-                                                  Duration(
-                                                    milliseconds:
-                                                        (posSec * 1000).round(),
-                                                  ),
-                                                ),
-                                                textAlign: TextAlign.center,
-                                                style: VeyloText.ui(
-                                                  13,
-                                                  weight: 600,
-                                                  color: VeyloColors.bone,
-                                                  tabular: true,
-                                                ),
-                                              ),
-                                            ),
-                                            const SizedBox(width: 8),
-                                            Expanded(
-                                              child: _ScrubberBar(
-                                                played: playedPct,
-                                                buffered: bufPct,
-                                                durationSec: durSec,
-                                                segments: _segments,
-                                                chapters: _chapters,
-                                                lamp: lamp,
-                                                formatClock: (sec) => _clock(
-                                                  Duration(
-                                                    seconds: sec.round(),
-                                                  ),
-                                                ),
-                                                onScrub: (pct) {
-                                                  setState(
-                                                    () => _scrubValue =
-                                                        pct * durSec,
-                                                  );
-                                                  _pokeChrome();
-                                                },
-                                                onCommit: (pct) {
-                                                  final targetMs =
-                                                      (pct * durSec * 1000)
-                                                          .round();
-                                                  setState(
-                                                    () => _scrubValue = null,
-                                                  );
-                                                  _seekTo(
+                              child: RepaintBoundary(
+                                child: AnimatedSlide(
+                                  offset: visible
+                                      ? Offset.zero
+                                      : const Offset(0, 0.35),
+                                  duration: const Duration(milliseconds: 260),
+                                  curve: VeyloCurves.out,
+                                  child: AnimatedOpacity(
+                                    opacity: visible ? 1.0 : 0.0,
+                                    duration: const Duration(milliseconds: 240),
+                                    child: bottomControls(
+                                      ListenableBuilder(
+                                        // Hidden chrome stops following the clock: a faded-out
+                                        // seek bar would still repaint on every poll. Showing the
+                                        // chrome rebuilds this with the current position.
+                                        listenable: visible
+                                            ? _seekBarListenable
+                                            : _timelineIdle,
+                                        builder: (_, _) {
+                                          final durSec =
+                                              _duration.inMilliseconds / 1000.0;
+                                          final posSec =
+                                              _scrubValue ??
+                                              (_position.inMilliseconds /
+                                                  1000.0);
+                                          final playedPct = durSec > 0
+                                              ? (posSec / durSec).clamp(
+                                                  0.0,
+                                                  1.0,
+                                                )
+                                              : 0.0;
+                                          final bufPct = durSec > 0
+                                              ? (_buffered.inMilliseconds /
+                                                        1000.0 /
+                                                        durSec)
+                                                    .clamp(0.0, 1.0)
+                                              : 0.0;
+                                          return Row(
+                                            children: [
+                                              SizedBox(
+                                                width: 58,
+                                                child: Text(
+                                                  _clock(
                                                     Duration(
-                                                      milliseconds: targetMs,
+                                                      milliseconds:
+                                                          (posSec * 1000)
+                                                              .round(),
                                                     ),
-                                                  );
-                                                  _pokeChrome();
-                                                },
-                                              ),
-                                            ),
-                                            const SizedBox(width: 8),
-                                            SizedBox(
-                                              width: 62,
-                                              child: Text(
-                                                durSec > 0
-                                                    ? '-${_clock(Duration(milliseconds: ((durSec - posSec) * 1000).round()))}'
-                                                    : '',
-                                                textAlign: TextAlign.center,
-                                                style: VeyloText.ui(
-                                                  13,
-                                                  weight: 600,
-                                                  color: VeyloColors.dust,
-                                                  tabular: true,
+                                                  ),
+                                                  textAlign: TextAlign.center,
+                                                  style: VeyloText.ui(
+                                                    13,
+                                                    weight: 600,
+                                                    color: VeyloColors.bone,
+                                                    tabular: true,
+                                                  ),
                                                 ),
                                               ),
+                                              const SizedBox(width: 8),
+                                              Expanded(
+                                                child: _ScrubberBar(
+                                                  played: playedPct,
+                                                  buffered: bufPct,
+                                                  durationSec: durSec,
+                                                  segments: _segments,
+                                                  chapters: _chapters,
+                                                  lamp: lamp,
+                                                  formatClock: (sec) => _clock(
+                                                    Duration(
+                                                      seconds: sec.round(),
+                                                    ),
+                                                  ),
+                                                  onScrub: (pct) {
+                                                    // Only the start of a drag rebuilds the
+                                                    // screen (the chrome stays while scrubbing).
+                                                    final starting =
+                                                        _scrubValue == null;
+                                                    _scrubN.value =
+                                                        pct * durSec;
+                                                    if (starting) {
+                                                      setState(() {});
+                                                      _pokeChrome();
+                                                    }
+                                                  },
+                                                  onCommit: (pct) {
+                                                    final targetMs =
+                                                        (pct * durSec * 1000)
+                                                            .round();
+                                                    _scrubN.value = null;
+                                                    setState(() {});
+                                                    _seekTo(
+                                                      Duration(
+                                                        milliseconds: targetMs,
+                                                      ),
+                                                    );
+                                                    _pokeChrome();
+                                                  },
+                                                ),
+                                              ),
+                                              const SizedBox(width: 8),
+                                              SizedBox(
+                                                width: 62,
+                                                child: Text(
+                                                  durSec > 0
+                                                      ? '-${_clock(Duration(milliseconds: ((durSec - posSec) * 1000).round()))}'
+                                                      : '',
+                                                  textAlign: TextAlign.center,
+                                                  style: VeyloText.ui(
+                                                    13,
+                                                    weight: 600,
+                                                    color: VeyloColors.dust,
+                                                    tabular: true,
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                          );
+                                        },
+                                      ),
+                                      [
+                                        const SizedBox(width: 6),
+                                        VeyloOrb(
+                                          icon: 'Headphones',
+                                          glass: false,
+                                          size: 42,
+                                          active: _sheet == _PlayerSheet.audio,
+                                          tooltip: 'Audio tracks',
+                                          onTap: () => setState(
+                                            () => _sheet =
+                                                _sheet == _PlayerSheet.audio
+                                                ? null
+                                                : _PlayerSheet.audio,
+                                          ),
+                                        ),
+                                        VeyloOrb(
+                                          icon: 'Subtitles',
+                                          glass: false,
+                                          size: 42,
+                                          active:
+                                              _sheet == _PlayerSheet.subtitles,
+                                          tooltip: 'Subtitles',
+                                          onTap: () {
+                                            final next =
+                                                _sheet == _PlayerSheet.subtitles
+                                                ? null
+                                                : _PlayerSheet.subtitles;
+                                            setState(() => _sheet = next);
+                                            if (next ==
+                                                _PlayerSheet.subtitles) {
+                                              unawaited(_fetchOnlineSubs());
+                                            }
+                                          },
+                                        ),
+                                        VeyloOrb(
+                                          icon: 'Resize',
+                                          glass: false,
+                                          size: 42,
+                                          tooltip: 'Fit / Fill (Z)',
+                                          onTap: _toggleFit,
+                                        ),
+                                        VeyloOrb(
+                                          icon: 'Expand',
+                                          glass: false,
+                                          size: 42,
+                                          active: _fullscreen,
+                                          tooltip: _fullscreen
+                                              ? 'Exit fullscreen (F)'
+                                              : 'Fullscreen (F)',
+                                          onTap: () => unawaited(
+                                            _setFullscreen(!_fullscreen),
+                                          ),
+                                        ),
+                                        VeyloOrb(
+                                          icon: _muted || _volume <= 0
+                                              ? 'Muted'
+                                              : 'Audio',
+                                          glass: false,
+                                          size: 42,
+                                          tooltip: 'Mute (M)',
+                                          onTap: _toggleMute,
+                                        ),
+                                        _VolumeSlider(
+                                          value: _muted ? 0 : _volume,
+                                          lamp: lamp,
+                                          onChanged: (v) {
+                                            _muted = v <= 0;
+                                            _setVolume(v);
+                                            _pokeChrome();
+                                          },
+                                        ),
+                                        if (s.nextEpisode != null &&
+                                            s.media != null) ...[
+                                          const SizedBox(width: 8),
+                                          VeyloPill(
+                                            label: 'Next',
+                                            icon: 'Next',
+                                            small: true,
+                                            onTap: () => app.autoplayMedia(
+                                              s.media!,
+                                              videoId: s.nextEpisode!.id,
+                                              episodeLabel:
+                                                  s.nextEpisode!.label,
+                                              seasonEpisodes: s.episodes,
                                             ),
-                                          ],
-                                        );
-                                      },
-                                    ),
-                                    [
-                                      const SizedBox(width: 6),
-                                      VeyloOrb(
-                                        icon: 'Headphones',
-                                        glass: false,
-                                        size: 42,
-                                        active: _sheet == _PlayerSheet.audio,
-                                        tooltip: 'Audio tracks',
-                                        onTap: () => setState(
-                                          () => _sheet =
-                                              _sheet == _PlayerSheet.audio
-                                              ? null
-                                              : _PlayerSheet.audio,
-                                        ),
-                                      ),
-                                      VeyloOrb(
-                                        icon: 'Subtitles',
-                                        glass: false,
-                                        size: 42,
-                                        active:
-                                            _sheet == _PlayerSheet.subtitles,
-                                        tooltip: 'Subtitles',
-                                        onTap: () {
-                                          final next =
-                                              _sheet == _PlayerSheet.subtitles
-                                              ? null
-                                              : _PlayerSheet.subtitles;
-                                          setState(() => _sheet = next);
-                                          if (next == _PlayerSheet.subtitles) {
-                                            unawaited(_fetchOnlineSubs());
-                                          }
-                                        },
-                                      ),
-                                      VeyloOrb(
-                                        icon: 'Resize',
-                                        glass: false,
-                                        size: 42,
-                                        tooltip: 'Fit / Fill (Z)',
-                                        onTap: _toggleFit,
-                                      ),
-                                      VeyloOrb(
-                                        icon: 'Expand',
-                                        glass: false,
-                                        size: 42,
-                                        active: _fullscreen,
-                                        tooltip: _fullscreen
-                                            ? 'Exit fullscreen (F)'
-                                            : 'Fullscreen (F)',
-                                        onTap: () => unawaited(
-                                          _setFullscreen(!_fullscreen),
-                                        ),
-                                      ),
-                                      VeyloOrb(
-                                        icon: _muted || _volume <= 0
-                                            ? 'Muted'
-                                            : 'Audio',
-                                        glass: false,
-                                        size: 42,
-                                        tooltip: 'Mute (M)',
-                                        onTap: _toggleMute,
-                                      ),
-                                      _VolumeSlider(
-                                        value: _muted ? 0 : _volume,
-                                        lamp: lamp,
-                                        onChanged: (v) {
-                                          _muted = v <= 0;
-                                          _setVolume(v);
-                                          _pokeChrome();
-                                        },
-                                      ),
-                                      if (s.nextEpisode != null &&
-                                          s.media != null) ...[
-                                        const SizedBox(width: 8),
-                                        VeyloPill(
-                                          label: 'Next',
-                                          icon: 'Next',
-                                          small: true,
-                                          onTap: () => app.autoplayMedia(
-                                            s.media!,
-                                            videoId: s.nextEpisode!.id,
-                                            episodeLabel: s.nextEpisode!.label,
-                                            seasonEpisodes: s.episodes,
                                           ),
-                                        ),
-                                      ] else if (s.clips.length > 1 &&
-                                          s.clipIndex + 1 < s.clips.length) ...[
-                                        const SizedBox(width: 8),
-                                        VeyloPill(
-                                          label: 'Next clip',
-                                          icon: 'Next',
-                                          small: true,
-                                          onTap: () => app.playTrailer(
-                                            title:
-                                                s.clipContextTitle ?? s.title,
-                                            clips: s.clips,
-                                            startIndex: s.clipIndex + 1,
+                                        ] else if (s.clips.length > 1 &&
+                                            s.clipIndex + 1 <
+                                                s.clips.length) ...[
+                                          const SizedBox(width: 8),
+                                          VeyloPill(
+                                            label: 'Next clip',
+                                            icon: 'Next',
+                                            small: true,
+                                            onTap: () => app.playTrailer(
+                                              title:
+                                                  s.clipContextTitle ?? s.title,
+                                              clips: s.clips,
+                                              startIndex: s.clipIndex + 1,
+                                            ),
                                           ),
-                                        ),
+                                        ],
                                       ],
-                                    ],
+                                    ),
                                   ),
                                 ),
                               ),
@@ -5020,6 +5259,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                       child: GlassBox(
                                         borderRadius: 24,
                                         strong: true,
+                                        blur: glassBlur,
+                                        backgroundOverride: glassFill,
                                         child: Column(
                                           mainAxisSize: MainAxisSize.min,
                                           children: [
@@ -5559,33 +5800,29 @@ class _PlayerScreenState extends State<PlayerScreen> {
             ),
         ],
       ),
-      _PlayerSheet.chapters => ValueListenableBuilder<Duration>(
-        valueListenable: _posN,
-        builder: (_, position, _) {
-          final current = _chapterIndexAt(
-            _chapters,
-            position.inMilliseconds / 1000.0,
-          );
-          return Column(
-            children: [
-              for (final (index, chapter) in _chapters.indexed)
-                _PlayerOptionRow(
-                  label: chapter.title,
-                  about: _clock(
-                    Duration(milliseconds: (chapter.start * 1000).round()),
-                  ),
-                  selected: index == current,
-                  onTap: () {
-                    _seekTo(
-                      Duration(milliseconds: (chapter.start * 1000).round()),
-                    );
-                    setState(() => _sheet = null);
-                    _pokeChrome();
-                  },
+      // The highlight follows the derived chapter index: rows rebuild when the chapter
+      // changes, not on every clock tick.
+      _PlayerSheet.chapters => ValueListenableBuilder<int>(
+        valueListenable: _chapterIndexN,
+        builder: (_, current, _) => Column(
+          children: [
+            for (final (index, chapter) in _chapters.indexed)
+              _PlayerOptionRow(
+                label: chapter.title,
+                about: _clock(
+                  Duration(milliseconds: (chapter.start * 1000).round()),
                 ),
-            ],
-          );
-        },
+                selected: index == current,
+                onTap: () {
+                  _seekTo(
+                    Duration(milliseconds: (chapter.start * 1000).round()),
+                  );
+                  setState(() => _sheet = null);
+                  _pokeChrome();
+                },
+              ),
+          ],
+        ),
       ),
       _PlayerSheet.info => Padding(
         padding: const EdgeInsets.all(12),
@@ -5887,18 +6124,89 @@ class _VolumeSlider extends StatefulWidget {
 }
 
 class _VolumeSliderState extends State<_VolumeSlider> {
+  /// Commands go out at most this often while dragging (about 30 a second).
+  static const _sendEvery = Duration(milliseconds: 33);
+
+  /// After the last change the slider keeps its own value this long, so a poll that
+  /// still carries the old volume does not snap the knob back.
+  static const _holdFor = Duration(milliseconds: 600);
+
   bool _hovered = false;
+
+  /// What the slider shows: the user's value while they drag, the player's otherwise.
+  late final ValueNotifier<double> _local = ValueNotifier(widget.value);
+  final Stopwatch _clock = Stopwatch()..start();
+  int _lastSentAt = -1 << 30;
+  double? _lastSent;
+  double? _pending;
+  Timer? _sendTimer;
+  Timer? _holdTimer;
+
+  bool get _holding => _holdTimer?.isActive ?? false;
+
+  @override
+  void didUpdateWidget(_VolumeSlider old) {
+    super.didUpdateWidget(old);
+    if (!_holding && _pending == null) _local.value = widget.value;
+  }
+
+  @override
+  void dispose() {
+    _sendTimer?.cancel();
+    _holdTimer?.cancel();
+    _local.dispose();
+    super.dispose();
+  }
 
   void _updateFromLocal(BuildContext ctx, Offset local) {
     final box = ctx.findRenderObject() as RenderBox?;
     if (box == null || box.size.width <= 0) return;
     final pct = (local.dx / box.size.width).clamp(0.0, 1.0);
-    widget.onChanged((pct * 130.0).roundToDouble());
+    final v = (pct * 130.0).roundToDouble();
+    _local.value = v;
+    _hold();
+    _queue(v);
+  }
+
+  /// Keeps the local value for [_holdFor], then follows the player again.
+  void _hold() {
+    _holdTimer?.cancel();
+    _holdTimer = Timer(_holdFor, () {
+      if (mounted && _pending == null) _local.value = widget.value;
+    });
+  }
+
+  /// Sends [v] now, or once [_sendEvery] has passed since the last send; repeats are dropped.
+  void _queue(double v) {
+    if (v == _lastSent && _pending == null) return;
+    final since = _clock.elapsedMilliseconds - _lastSentAt;
+    if (since >= _sendEvery.inMilliseconds) {
+      _send(v);
+      return;
+    }
+    _pending = v;
+    _sendTimer ??= Timer(
+      Duration(milliseconds: _sendEvery.inMilliseconds - since),
+      _flush,
+    );
+  }
+
+  void _flush() {
+    _sendTimer?.cancel();
+    _sendTimer = null;
+    final v = _pending;
+    _pending = null;
+    if (v != null && mounted && v != _lastSent) _send(v);
+  }
+
+  void _send(double v) {
+    _lastSent = v;
+    _lastSentAt = _clock.elapsedMilliseconds;
+    widget.onChanged(v);
   }
 
   @override
   Widget build(BuildContext context) {
-    final frac = (widget.value / 130.0).clamp(0.0, 1.0);
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
@@ -5908,52 +6216,60 @@ class _VolumeSliderState extends State<_VolumeSlider> {
         onTapDown: (e) => _updateFromLocal(context, e.localPosition),
         onHorizontalDragUpdate: (e) =>
             _updateFromLocal(context, e.localPosition),
+        onHorizontalDragEnd: (_) => _flush(),
+        onTapUp: (_) => _flush(),
         child: SizedBox(
           width: 78,
           height: 36,
           child: Center(
-            child: Stack(
-              clipBehavior: Clip.none,
-              alignment: Alignment.centerLeft,
-              children: [
-                Container(
-                  width: 78,
-                  height: _hovered ? 4.5 : 3.0,
-                  decoration: BoxDecoration(
-                    color: const Color.fromRGBO(255, 255, 255, 0.22),
-                    borderRadius: BorderRadius.circular(3),
-                  ),
-                ),
-                Container(
-                  width: 78 * frac,
-                  height: _hovered ? 4.5 : 3.0,
-                  decoration: BoxDecoration(
-                    color: widget.value > 100 ? VeyloColors.amber : widget.lamp,
-                    borderRadius: BorderRadius.circular(3),
-                  ),
-                ),
-                Positioned(
-                  left: (78 * frac - 5.5).clamp(0.0, 67.0),
-                  child: AnimatedScale(
-                    scale: _hovered ? 1.2 : 1.0,
-                    duration: const Duration(milliseconds: 120),
-                    child: Container(
-                      width: 11,
-                      height: 11,
-                      decoration: const BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: VeyloColors.bone,
-                        boxShadow: [
-                          BoxShadow(
-                            color: Color.fromRGBO(0, 0, 0, 0.55),
-                            blurRadius: 4,
-                          ),
-                        ],
+            child: ValueListenableBuilder<double>(
+              valueListenable: _local,
+              builder: (_, value, _) {
+                final frac = (value / 130.0).clamp(0.0, 1.0);
+                return Stack(
+                  clipBehavior: Clip.none,
+                  alignment: Alignment.centerLeft,
+                  children: [
+                    Container(
+                      width: 78,
+                      height: _hovered ? 4.5 : 3.0,
+                      decoration: BoxDecoration(
+                        color: const Color.fromRGBO(255, 255, 255, 0.22),
+                        borderRadius: BorderRadius.circular(3),
                       ),
                     ),
-                  ),
-                ),
-              ],
+                    Container(
+                      width: 78 * frac,
+                      height: _hovered ? 4.5 : 3.0,
+                      decoration: BoxDecoration(
+                        color: value > 100 ? VeyloColors.amber : widget.lamp,
+                        borderRadius: BorderRadius.circular(3),
+                      ),
+                    ),
+                    Positioned(
+                      left: (78 * frac - 5.5).clamp(0.0, 67.0),
+                      child: AnimatedScale(
+                        scale: _hovered ? 1.2 : 1.0,
+                        duration: const Duration(milliseconds: 120),
+                        child: Container(
+                          width: 11,
+                          height: 11,
+                          decoration: const BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: VeyloColors.bone,
+                            boxShadow: [
+                              BoxShadow(
+                                color: Color.fromRGBO(0, 0, 0, 0.55),
+                                blurRadius: 4,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                );
+              },
             ),
           ),
         ),

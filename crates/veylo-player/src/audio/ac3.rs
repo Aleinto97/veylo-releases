@@ -147,19 +147,31 @@ impl<'a> Bits<'a> {
 // CRC-16 (x^16 + x^15 + x^2 + 1), as used by crc1 / crc2.
 // ---------------------------------------------------------------------------
 
-fn crc16(data: &[u8]) -> u16 {
-    let mut crc: u16 = 0;
-    for &b in data {
-        crc ^= u16::from(b) << 8;
-        for _ in 0..8 {
+/// Byte-at-a-time table for [`crc16`] (MSB first, polynomial 0x8005).
+const CRC16_TABLE: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = (i as u16) << 8;
+        let mut bit = 0;
+        while bit < 8 {
             crc = if crc & 0x8000 != 0 {
                 (crc << 1) ^ 0x8005
             } else {
                 crc << 1
             };
+            bit += 1;
         }
+        table[i] = crc;
+        i += 1;
     }
-    crc
+    table
+};
+
+fn crc16(data: &[u8]) -> u16 {
+    data.iter().fold(0u16, |crc, &b| {
+        (crc << 8) ^ CRC16_TABLE[usize::from((crc >> 8) as u8 ^ b)]
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2301,6 +2313,28 @@ fn window_overlap(out: &mut [f32], delay: &[f32; 128], cur: &[f32], win: &[f32; 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_crc16_matches_the_bitwise_definition() {
+        fn bitwise(data: &[u8]) -> u16 {
+            let mut crc: u16 = 0;
+            for &b in data {
+                crc ^= u16::from(b) << 8;
+                for _ in 0..8 {
+                    crc = if crc & 0x8000 != 0 {
+                        (crc << 1) ^ 0x8005
+                    } else {
+                        crc << 1
+                    };
+                }
+            }
+            crc
+        }
+        let data: Vec<u8> = (0..1500u32).map(|i| (i * 31 + i / 7) as u8).collect();
+        for n in [0, 1, 2, 17, 255, 1500] {
+            assert_eq!(crc16(&data[..n]), bitwise(&data[..n]), "len {n}");
+        }
+    }
     use std::path::{Path, PathBuf};
     use std::process::Command;
 

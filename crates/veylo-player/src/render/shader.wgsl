@@ -249,6 +249,22 @@ fn bilinear_u16(t: texture_2d<u32>, uv: vec2<f32>) -> vec2<f32> {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
+// `bilinear_u16` of the first channel only (the R16Uint luma plane).
+fn bilinear_u16_r(t: texture_2d<u32>, uv: vec2<f32>) -> f32 {
+    let size_u = textureDimensions(t);
+    let p = uv * vec2<f32>(size_u) - vec2<f32>(0.5);
+    let base = floor(p);
+    let f = p - base;
+    let hi = vec2<i32>(size_u) - vec2<i32>(1);
+    let i0 = clamp(vec2<i32>(base), vec2<i32>(0), hi);
+    let i1 = clamp(vec2<i32>(base) + vec2<i32>(1), vec2<i32>(0), hi);
+    let a = f32(textureLoad(t, vec2<i32>(i0.x, i0.y), 0).r);
+    let b = f32(textureLoad(t, vec2<i32>(i1.x, i0.y), 0).r);
+    let c = f32(textureLoad(t, vec2<i32>(i0.x, i1.y), 0).r);
+    let d = f32(textureLoad(t, vec2<i32>(i1.x, i1.y), 0).r);
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
 // ---------------------------------------------------------------------------
 // Catmull-Rom bicubic (high-quality scaling)
 // ---------------------------------------------------------------------------
@@ -329,9 +345,13 @@ fn sample_luma(uv: vec2<f32>) -> f32 {
 // sample v (0..=65535) holds the code v / 64. R16Unorm returns v / 65535.
 fn sample_p010_codes(uv: vec2<f32>) -> vec3<f32> {
     if (params.sample_mode == 1u) {
-        var y = bilinear_u16(y_u16, uv).x;
+        // One filter per sample: bicubic replaces the bilinear taps
+        // instead of running after them.
+        var y: f32;
         if (params.high_quality == 1u) {
             y = catmull_rom_u16(y_u16, uv);
+        } else {
+            y = bilinear_u16_r(y_u16, uv);
         }
         let c = bilinear_u16(uv_u16, uv);
         return vec3<f32>(y, c.x, c.y) / 64.0;

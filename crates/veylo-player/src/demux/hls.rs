@@ -692,13 +692,22 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|c| c.load(Ordering::Acquire))
 }
 
+/// Most bytes `read_limited` reserves up front on a server's say-so.
+const PREALLOC_CAP: u64 = 64 << 20;
+
 /// Reads at most `limit` bytes of a body, in chunks so a cancel stops it.
 fn read_limited(
     resp: Response,
     limit: u64,
     cancel: Option<&AtomicBool>,
 ) -> std::result::Result<Vec<u8>, Failure> {
-    let mut body = Vec::new();
+    // The announced length sizes the buffer once instead of growing it by
+    // doubling (and copying) through a multi-megabyte segment. It is only a
+    // hint from the server, so the reservation is capped.
+    let hint = resp
+        .content_length()
+        .map_or(0, |n| n.min(limit).min(PREALLOC_CAP));
+    let mut body = Vec::with_capacity(usize::try_from(hint).unwrap_or(0));
     let mut reader = resp.take(limit + 1);
     let mut chunk = vec![0u8; 64 << 10];
     loop {
@@ -1482,7 +1491,9 @@ impl Stream {
         self.relength = None;
         if let Some(init) = &seg.init {
             let init = self.init_section(sh, init)?;
-            let mut mp4 = Mp4Demuxer::open_segment(&init, &bytes).map_err(in_segment)?;
+            // The segment moves into the demuxer: no copy of it, and none of
+            // `init` + segment joined.
+            let mut mp4 = Mp4Demuxer::open_segment_owned(&init, bytes).map_err(in_segment)?;
             let offset = match sh.run_offsets.get(&seg.discontinuity) {
                 Some(&o) => o,
                 None => {
@@ -2473,6 +2484,14 @@ impl Demuxer for HlsDemuxer {
     }
 
     fn seek(&mut self, time_secs: f64) -> Result<()> {
+        if let Some(a) = self.audio.as_mut() {
+            // Download the rendition's segment while the video's is loaded
+            // and scanned for its keyframe. The rendition seeks to that
+            // keyframe's time or earlier, nearly always inside the same
+            // segment; a different one just discards this download.
+            let i = a.playlist.segment_at(time_secs);
+            a.prefetch(&self.sh, i);
+        }
         self.main.seek(&mut self.sh, time_secs)?;
         self.main_peek = None;
         self.audio_peek = None;

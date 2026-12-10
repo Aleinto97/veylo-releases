@@ -25,6 +25,7 @@
 //! (standalone tools, tests) the platform picks through
 //! `AMediaCodec_createDecoderByType`.
 
+use std::borrow::Cow;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -1149,13 +1150,18 @@ fn pack_frame(buf: &[u8], p: &Planes) -> Result<Packed> {
         }
     };
 
+    // Both planes come from the frame pool (handed back when the
+    // `VideoFrame` drops) and every byte is written below. Contiguous rows
+    // are copied, or shifted by the vector packers for 16-bit samples.
     let y_stride = vw * bps;
-    let mut y_plane = vec![0u8; y_stride * vh];
+    let mut y_plane = crate::pool::take_plane_writable(y_stride * vh);
     for (r, out) in y_plane.chunks_exact_mut(y_stride).enumerate() {
         let start = y_origin + r * p.y.row_inc;
         let row = span(buf, start, row_span(vw, p.y.col_inc, bps))?;
         if p.y.col_inc == bps && shift == 0 {
             out.copy_from_slice(&row[..y_stride]);
+        } else if p.y.col_inc == bps && bps == 2 {
+            crate::swdec::shift_row_16(out, &row[..y_stride], shift);
         } else {
             for (c, o) in out.chunks_exact_mut(bps).enumerate() {
                 put(o, &row[c * p.y.col_inc..]);
@@ -1164,15 +1170,19 @@ fn pack_frame(buf: &[u8], p: &Planes) -> Result<Packed> {
     }
 
     let uv_stride = cw * 2 * bps;
-    let mut uv_plane = vec![0u8; uv_stride * ch];
+    let mut uv_plane = crate::pool::take_plane_writable(uv_stride * ch);
     let interleaved = p.u.col_inc == 2 * bps
         && p.v.col_inc == p.u.col_inc
         && p.v.row_inc == p.u.row_inc
         && p.v.offset == p.u.offset + bps;
     for (r, out) in uv_plane.chunks_exact_mut(uv_stride).enumerate() {
-        if interleaved && shift == 0 {
+        if interleaved && (shift == 0 || bps == 2) {
             let row = span(buf, u_origin + r * p.u.row_inc, uv_stride)?;
-            out.copy_from_slice(row);
+            if shift == 0 {
+                out.copy_from_slice(row);
+            } else {
+                crate::swdec::shift_row_16(out, row, shift);
+            }
             continue;
         }
         let u_row = span(
@@ -1185,6 +1195,14 @@ fn pack_frame(buf: &[u8], p: &Planes) -> Result<Packed> {
             v_origin + r * p.v.row_inc,
             row_span(cw, p.v.col_inc, bps),
         )?;
+        if bps == 2 && p.u.col_inc == 2 && p.v.col_inc == 2 {
+            crate::swdec::interleave_row_16(out, u_row, v_row, shift);
+            continue;
+        }
+        if bps == 1 && p.u.col_inc == 1 && p.v.col_inc == 1 {
+            crate::swdec::interleave_row_8(out, u_row, v_row);
+            continue;
+        }
         for (c, o) in out.chunks_exact_mut(2 * bps).enumerate() {
             let (ou, ov) = o.split_at_mut(bps);
             put(ou, &u_row[c * p.u.col_inc..]);
@@ -1262,12 +1280,14 @@ fn guess_color_space(height: u32) -> ColorSpace {
     }
 }
 
-/// `max-input-size` for a `w` x `h` stream: a whole 4:2:0 picture, at
-/// least 256 KiB, so large IDR frames always fit.
+/// `max-input-size` for a `w` x `h` stream: half an uncompressed 4:2:0
+/// picture (6 MiB at 4K, 1.5 MiB at 1080p, far above real IDR frames),
+/// at least 256 KiB. Codecs allocate every input buffer at this size, so
+/// a whole picture per buffer cost 25-50 MB at 4K for nothing.
 fn max_input_size(w: u32, h: u32) -> i32 {
     let w = if w == 0 { 1920 } else { w } as u64;
     let h = if h == 0 { 1080 } else { h } as u64;
-    (w * h * 3 / 2).clamp(256 * 1024, i32::MAX as u64) as i32
+    (w * h * 3 / 4).clamp(256 * 1024, i32::MAX as u64) as i32
 }
 
 fn pts_to_us(pts_secs: f64) -> i64 {
@@ -1389,6 +1409,8 @@ struct MediaCodecDecoder {
     keyframe_wait: u32,
     keyframes_without_ps: u32,
     resend_csd: bool,
+    /// Annex B staging buffer of [`Self::prepare`], reused per packet.
+    stage: Vec<u8>,
     eos_sent: bool,
     layout: Option<OutLayout>,
     planes: Option<Planes>,
@@ -1430,6 +1452,7 @@ impl MediaCodecDecoder {
             keyframe_wait: 0,
             keyframes_without_ps: 0,
             resend_csd: false,
+            stage: Vec::new(),
             eos_sent: false,
             layout: None,
             planes: None,
@@ -1590,8 +1613,10 @@ impl MediaCodecDecoder {
 
     /// Input bytes for one packet (Annex B for H.264 / HEVC, parameter
     /// sets re-sent ahead of the first keyframe after a flush), or `None`
-    /// to skip it while waiting for a keyframe / parameter sets.
-    fn prepare(&mut self, packet: &Packet) -> Result<Option<Vec<u8>>> {
+    /// to skip it while waiting for a keyframe / parameter sets. VP9 /
+    /// AV1 packets are borrowed as they are; the Annex B rewrite reuses
+    /// [`Self::stage`] (handed back with [`Self::restage`]).
+    fn prepare<'a>(&mut self, packet: &'a Packet) -> Result<Option<Cow<'a, [u8]>>> {
         if !self.kind.uses_nals() {
             if self.need_keyframe && !packet.is_keyframe {
                 self.keyframe_wait += 1;
@@ -1604,7 +1629,7 @@ impl MediaCodecDecoder {
             }
             self.need_keyframe = false;
             self.keyframe_wait = 0;
-            return Ok(Some(packet.data.clone()));
+            return Ok(Some(Cow::Borrowed(&packet.data)));
         }
         let nals = packet_nals(&packet.data, self.nal_length_size)?;
         let keyframe = packet.is_keyframe || has_random_access(self.kind, &nals);
@@ -1644,7 +1669,9 @@ impl MediaCodecDecoder {
             self.open_codec()?;
         }
         let in_band = has_parameter_sets(self.kind, &nals);
-        let mut out = Vec::with_capacity(packet.data.len() + nals.len() * 4 + 256);
+        let mut out = std::mem::take(&mut self.stage);
+        out.clear();
+        out.reserve(packet.data.len() + nals.len() * 4 + 256);
         if keyframe && self.resend_csd && !in_band {
             if let Some(csd) = &self.csd {
                 out.extend_from_slice(&csd.prefix);
@@ -1659,7 +1686,17 @@ impl MediaCodecDecoder {
         }
         self.need_keyframe = false;
         self.keyframe_wait = 0;
-        Ok(Some(out))
+        Ok(Some(Cow::Owned(out)))
+    }
+
+    /// Keep an Annex B buffer from [`Self::prepare`] for the next packet
+    /// (unless it grew far beyond a normal access unit).
+    fn restage(&mut self, data: Cow<'_, [u8]>) {
+        if let Cow::Owned(buf) = data {
+            if buf.capacity() <= 8 << 20 {
+                self.stage = buf;
+            }
+        }
     }
 
     fn codec_ptr(&self) -> Result<*mut AMediaCodec> {
@@ -1913,7 +1950,9 @@ impl VideoDecoder for MediaCodecDecoder {
             return Ok(Vec::new());
         };
         let mut frames = Vec::new();
-        self.queue(&data, pts_to_us(packet.pts_secs), 0, &mut frames)?;
+        let queued = self.queue(&data, pts_to_us(packet.pts_secs), 0, &mut frames);
+        self.restage(data);
+        queued?;
         self.drain(&mut frames, 0)?;
         Ok(frames)
     }
@@ -2488,9 +2527,9 @@ mod tests {
 
     #[test]
     fn input_size_and_timestamps() {
-        assert_eq!(max_input_size(3840, 2160), 3840 * 2160 * 3 / 2);
+        assert_eq!(max_input_size(3840, 2160), 3840 * 2160 * 3 / 4);
         assert_eq!(max_input_size(320, 240), 256 * 1024);
-        assert_eq!(max_input_size(0, 0), 1920 * 1080 * 3 / 2);
+        assert_eq!(max_input_size(0, 0), 1920 * 1080 * 3 / 4);
         assert_eq!(pts_to_us(1.5), 1_500_000);
         assert_eq!(pts_to_us(f64::NAN), 0);
         // Negative timestamps survive the u64 round trip through the codec.

@@ -173,6 +173,15 @@ impl MasterClock {
         self.lock().paused
     }
 
+    /// `(current_time, speed, paused)` read under one lock, so the three
+    /// never come from different moments (a pause or speed change racing
+    /// the read cannot tear them) and a reader pays one lock, not three.
+    pub fn snapshot(&self) -> (f64, f64, bool) {
+        let now = Instant::now();
+        let st = self.lock();
+        (st.now_media(now), st.speed, st.paused)
+    }
+
     /// Set the playback speed, clamped to `0.25..=4.0`. Non-finite values are
     /// ignored. The current time is preserved across the change.
     pub fn set_speed(&self, speed: f64) {
@@ -316,9 +325,7 @@ impl AvSync {
     /// media seconds (negative when late; 0 for a non-finite timestamp).
     /// `-ahead * 1000.0` is the frame's lateness in ms.
     pub fn evaluate_with_lateness(&self, frame_pts: f64) -> (SyncAction, f64) {
-        let now = self.clock.current_time();
-        let speed = self.clock.speed();
-        let paused = self.clock.is_paused();
+        let (now, speed, paused) = self.clock.snapshot();
         let ahead = if frame_pts.is_finite() && now.is_finite() {
             frame_pts - now
         } else {
@@ -696,6 +703,22 @@ mod tests {
         assert_eq!(sync.evaluate(10.05), SyncAction::PresentNow);
         sleep(Duration::from_millis(100));
         assert_eq!(sync.evaluate(10.05), SyncAction::Drop);
+    }
+
+    #[test]
+    fn snapshot_matches_the_single_getters() {
+        let c = MasterClock::new();
+        c.set_paused(true);
+        c.set_time(12.5);
+        c.set_speed(2.0);
+        assert_eq!(c.snapshot(), (12.5, 2.0, true));
+        c.set_paused(false);
+        let (t, speed, paused) = c.snapshot();
+        assert!((12.5..12.6).contains(&t), "t = {t}");
+        assert_eq!(speed, 2.0);
+        assert!(!paused);
+        let later = c.current_time();
+        assert!(later >= t);
     }
 
     #[test]

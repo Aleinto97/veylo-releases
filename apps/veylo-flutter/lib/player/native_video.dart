@@ -959,8 +959,16 @@ class PgsSubtitleOverlay extends StatefulWidget {
 }
 
 class _PgsSubtitleOverlayState extends State<PgsSubtitleOverlay> {
+  static final _noPixels = Uint8List(0);
+
   ui.Image? _image;
+
+  /// The placement of [_image] only: once the pixels are uploaded the raw RGBA (megabytes
+  /// for a full-frame sign) is not kept next to the GPU image.
   RustSubtitleBitmap? _shown;
+
+  /// The id of the bitmap [_image] shows (0 = none).
+  int _shownId = 0;
   int _decoding = 0;
 
   @override
@@ -977,6 +985,8 @@ class _PgsSubtitleOverlayState extends State<PgsSubtitleOverlay> {
 
   void _decode(RustSubtitleBitmap? bitmap) {
     final token = ++_decoding;
+    // Already on screen (the same cue handed back): nothing to upload again.
+    if (bitmap != null && bitmap.id == _shownId && _image != null) return;
     if (bitmap == null ||
         bitmap.width <= 0 ||
         bitmap.height <= 0 ||
@@ -994,13 +1004,26 @@ class _PgsSubtitleOverlayState extends State<PgsSubtitleOverlay> {
           image.dispose();
           return;
         }
-        _replace(image, bitmap);
+        _replace(image, _geometryOf(bitmap));
       },
     );
   }
 
+  static RustSubtitleBitmap _geometryOf(RustSubtitleBitmap b) =>
+      RustSubtitleBitmap(
+        id: b.id,
+        width: b.width,
+        height: b.height,
+        x: b.x,
+        y: b.y,
+        videoWidth: b.videoWidth,
+        videoHeight: b.videoHeight,
+        rgba: _noPixels,
+      );
+
   void _replace(ui.Image? image, RustSubtitleBitmap? bitmap) {
     final old = _image;
+    _shownId = bitmap?.id ?? 0;
     if (old == null && image == null) {
       _shown = null;
       return;

@@ -769,35 +769,62 @@ impl NightMode {
             return;
         }
         let step = if self.enabled { self.step } else { -self.step };
-        for frame in buf.chunks_exact_mut(channels) {
-            let mut peak = 0.0f32;
-            for s in frame.iter_mut() {
-                if !s.is_finite() {
-                    *s = 0.0;
-                }
-                peak = peak.max(s.abs());
-            }
-            let coef = if peak > self.env {
-                self.attack
-            } else {
-                self.release
-            };
-            self.env = peak + (self.env - peak) * coef;
-            if !self.env.is_finite() {
-                self.env = 0.0;
-            }
-            self.mix = (self.mix + step).clamp(0.0, 1.0);
-            let g = 1.0 + self.mix * (self.gain() - 1.0);
-            frame.iter_mut().for_each(|s| *s *= g);
-            if self.mix == 0.0 && !self.enabled {
+        // The envelope follows every frame, but the dB curve (`log10` and
+        // `powf`) is evaluated once per control block and the linear gain
+        // is interpolated across it: the envelope moves by a few percent
+        // per 16 frames at most, so the gain is the same to well under
+        // 0.01 dB, with ~94% fewer transcendentals in the audio callback.
+        let mut prev_gain = self.gain();
+        'blocks: for block in buf.chunks_mut(channels * NIGHT_CONTROL_FRAMES) {
+            let frames = block.len() / channels;
+            if frames == 0 {
                 break;
             }
+            // Pass 1: advance the envelope and the on/off crossfade over the
+            // whole block, remembering the crossfade per frame.
+            let mut mixes = [0.0f32; NIGHT_CONTROL_FRAMES];
+            for (frame, m) in block.chunks_exact_mut(channels).zip(mixes.iter_mut()) {
+                let mut peak = 0.0f32;
+                for s in frame.iter_mut() {
+                    if !s.is_finite() {
+                        *s = 0.0;
+                    }
+                    peak = peak.max(s.abs());
+                }
+                let coef = if peak > self.env {
+                    self.attack
+                } else {
+                    self.release
+                };
+                self.env = peak + (self.env - peak) * coef;
+                if !self.env.is_finite() {
+                    self.env = 0.0;
+                }
+                self.mix = (self.mix + step).clamp(0.0, 1.0);
+                *m = self.mix;
+            }
+            let end_gain = self.gain();
+            // Pass 2: apply the interpolated gain.
+            let inv = 1.0 / frames as f32;
+            for (i, (frame, m)) in block.chunks_exact_mut(channels).zip(mixes).enumerate() {
+                let gain = prev_gain + (end_gain - prev_gain) * ((i + 1) as f32 * inv);
+                let g = 1.0 + m * (gain - 1.0);
+                frame.iter_mut().for_each(|s| *s *= g);
+                if m == 0.0 && !self.enabled {
+                    // Faded out: the rest passes through untouched.
+                    break 'blocks;
+                }
+            }
+            prev_gain = end_gain;
         }
         if self.mix == 0.0 && !self.enabled {
             self.env = 0.0;
         }
     }
 }
+
+/// Frames per Smart Night Mode control block.
+const NIGHT_CONTROL_FRAMES: usize = 16;
 
 #[cfg(test)]
 mod tests {

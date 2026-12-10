@@ -658,7 +658,22 @@ class RustHttpStats {
   final int throughputBps;
   final int httpRequests;
 
-  List<int> get _props => [
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is RustHttpStats &&
+          other.ramCachedBytes == ramCachedBytes &&
+          other.ramCapacityBytes == ramCapacityBytes &&
+          other.prefetchAheadBytes == prefetchAheadBytes &&
+          other.diskCachedBytes == diskCachedBytes &&
+          other.diskCapacityBytes == diskCapacityBytes &&
+          other.diskHits == diskHits &&
+          other.totalDownloadedBytes == totalDownloadedBytes &&
+          other.throughputBps == throughputBps &&
+          other.httpRequests == httpRequests;
+
+  @override
+  int get hashCode => Object.hash(
     ramCachedBytes,
     ramCapacityBytes,
     prefetchAheadBytes,
@@ -668,14 +683,7 @@ class RustHttpStats {
     totalDownloadedBytes,
     throughputBps,
     httpRequests,
-  ];
-
-  @override
-  bool operator ==(Object other) =>
-      other is RustHttpStats && listEquals(other._props, _props);
-
-  @override
-  int get hashCode => Object.hashAll(_props);
+  );
 }
 
 /// One snapshot of the native engine (`EngineState`), polled by [RustPlayerController].
@@ -729,17 +737,40 @@ class RustPlayerState {
   /// The state carried by a bridge answer: `{"active": true, "state": {...}}` from
   /// `rust_player_state`, `{"ok": true, "state": {...}}` from a command, or the bare state.
   /// Null when the answer has none (no session).
-  static RustPlayerState? fromResponse(Map<String, dynamic> resp) {
+  ///
+  /// [previous] lends its list instances when the new ones are equal, so equality checks
+  /// stay cheap; with [reuseMeta] it also lends its track and chapter lists to an answer
+  /// that leaves them out (a revision-aware bridge omits them while its metadata revision
+  /// is unchanged).
+  static RustPlayerState? fromResponse(
+    Map<String, dynamic> resp, {
+    RustPlayerState? previous,
+    bool reuseMeta = false,
+  }) {
     final inner = resp['state'];
-    if (inner is Map<String, dynamic>) return RustPlayerState.fromJson(inner);
-    if (resp.containsKey('loaded')) return RustPlayerState.fromJson(resp);
-    return null;
+    final json = inner is Map<String, dynamic>
+        ? inner
+        : (resp.containsKey('loaded') ? resp : null);
+    if (json == null) return null;
+    return RustPlayerState.fromJson(
+      json,
+      previous: previous,
+      reuseMeta: reuseMeta,
+    );
   }
+
+  /// [fresh] unless it equals [old], in which case [old] (one shared instance).
+  static List<T> _reuse<T>(List<T> fresh, List<T>? old) =>
+      old != null && listEquals(fresh, old) ? old : fresh;
 
   /// The engine's volume ceiling (150%).
   static const maxVolumePercent = 150.0;
 
-  factory RustPlayerState.fromJson(Map<String, dynamic> json) {
+  factory RustPlayerState.fromJson(
+    Map<String, dynamic> json, {
+    RustPlayerState? previous,
+    bool reuseMeta = false,
+  }) {
     // `volume` is linear (1.0 = 100%); a bridge may also send the percentage itself.
     final percent = json.containsKey('volume_percent')
         ? _double(json['volume_percent'], 100)
@@ -749,6 +780,10 @@ class RustPlayerState {
     final error = json['error'];
     final audioError = json['audio_error'];
     final peak = _double(json['detected_peak_nits']);
+    final audioJson = json['audio_tracks'];
+    final subtitleJson = json['subtitle_tracks'];
+    final chapterJson = json['chapters'];
+    final keep = reuseMeta ? previous : null;
     return RustPlayerState(
       loaded: json['loaded'] == true,
       position: _secs(
@@ -768,15 +803,19 @@ class RustPlayerState {
       height: _int(json['height']),
       pixelFormat: _string(json['pixel_format']).toLowerCase(),
       transfer: RustTransfer.parse(json['transfer']),
-      audioTracks: [
-        for (final t in json['audio_tracks'] as List? ?? const [])
-          if (t is Map<String, dynamic>) RustAudioTrack.fromJson(t),
-      ],
+      audioTracks: audioJson is! List && keep != null
+          ? keep.audioTracks
+          : _reuse([
+              for (final t in audioJson as List? ?? const [])
+                if (t is Map<String, dynamic>) RustAudioTrack.fromJson(t),
+            ], previous?.audioTracks),
       selectedAudioId: _intOrNull(json['selected_audio_id']),
-      subtitleTracks: [
-        for (final t in json['subtitle_tracks'] as List? ?? const [])
-          if (t is Map<String, dynamic>) RustSubtitleTrack.fromJson(t),
-      ],
+      subtitleTracks: subtitleJson is! List && keep != null
+          ? keep.subtitleTracks
+          : _reuse([
+              for (final t in subtitleJson as List? ?? const [])
+                if (t is Map<String, dynamic>) RustSubtitleTrack.fromJson(t),
+            ], previous?.subtitleTracks),
       selectedSubtitleId: _intOrNull(json['selected_subtitle_id']),
       hasExternalSubtitle: json['has_external_subtitle'] == true,
       usingExternalSubtitle: json['using_external_subtitle'] == true,
@@ -798,10 +837,12 @@ class RustPlayerState {
       audioSyncOffsetMs: _double(json['audio_sync_offset_ms']),
       fps: _double(json['fps']),
       httpStats: RustHttpStats.fromJson(json['http_stats']),
-      chapters: [
-        for (final c in json['chapters'] as List? ?? const [])
-          if (c is Map<String, dynamic>) RustChapter.fromJson(c),
-      ],
+      chapters: chapterJson is! List && keep != null
+          ? keep.chapters
+          : _reuse([
+              for (final c in chapterJson as List? ?? const [])
+                if (c is Map<String, dynamic>) RustChapter.fromJson(c),
+            ], previous?.chapters),
       buffering: json['buffering'] == true,
       bufferedAheadSecs: _double(json['buffered_ahead_secs']).clamp(0, 1e9),
       audioError: audioError is String && audioError.isNotEmpty
@@ -935,58 +976,95 @@ class RustPlayerState {
     },
   ].join(' · ');
 
-  List<Object?> get _props => [
-    loaded,
-    position,
-    duration,
-    paused,
-    ended,
-    speed,
-    volumePercent,
-    muted,
-    codec,
-    hwdec,
-    width,
-    height,
-    pixelFormat,
-    transfer,
-    selectedAudioId,
-    selectedSubtitleId,
-    hasExternalSubtitle,
-    usingExternalSubtitle,
-    subtitleEnabled,
-    subtitleDelaySecs,
-    subtitleText,
-    decodedFrames,
-    droppedFrames,
-    zeroCopyActive,
-    error,
-    subtitleStyled,
-    Object.hashAll(subtitleRegions),
-    subtitleBitmapId,
-    audioDelaySecs,
-    audioDsp,
-    audioSyncOffsetMs,
-    fps,
-    httpStats,
-    buffering,
-    bufferedAheadSecs,
-    audioError,
-    detectedPeakNits,
-  ];
-
   @override
   bool operator ==(Object other) =>
+      identical(this, other) ||
       other is RustPlayerState &&
-      listEquals(other._props, _props) &&
-      listEquals(other.audioTracks, audioTracks) &&
-      listEquals(other.subtitleTracks, subtitleTracks) &&
-      listEquals(other.subtitleRegions, subtitleRegions) &&
-      listEquals(other.chapters, chapters);
+          // The fields that change on every poll first, so most misses end early.
+          other.position == position &&
+          other.decodedFrames == decodedFrames &&
+          other.droppedFrames == droppedFrames &&
+          other.fps == fps &&
+          other.bufferedAheadSecs == bufferedAheadSecs &&
+          other.audioSyncOffsetMs == audioSyncOffsetMs &&
+          other.httpStats == httpStats &&
+          other.loaded == loaded &&
+          other.duration == duration &&
+          other.paused == paused &&
+          other.ended == ended &&
+          other.speed == speed &&
+          other.volumePercent == volumePercent &&
+          other.muted == muted &&
+          other.codec == codec &&
+          other.hwdec == hwdec &&
+          other.width == width &&
+          other.height == height &&
+          other.pixelFormat == pixelFormat &&
+          other.transfer == transfer &&
+          other.selectedAudioId == selectedAudioId &&
+          other.selectedSubtitleId == selectedSubtitleId &&
+          other.hasExternalSubtitle == hasExternalSubtitle &&
+          other.usingExternalSubtitle == usingExternalSubtitle &&
+          other.subtitleEnabled == subtitleEnabled &&
+          other.subtitleDelaySecs == subtitleDelaySecs &&
+          other.subtitleText == subtitleText &&
+          other.zeroCopyActive == zeroCopyActive &&
+          other.error == error &&
+          other.subtitleStyled == subtitleStyled &&
+          other.subtitleBitmapId == subtitleBitmapId &&
+          other.audioDelaySecs == audioDelaySecs &&
+          other.audioDsp == audioDsp &&
+          other.buffering == buffering &&
+          other.audioError == audioError &&
+          other.detectedPeakNits == detectedPeakNits &&
+          listEquals(other.subtitleRegions, subtitleRegions) &&
+          listEquals(other.audioTracks, audioTracks) &&
+          listEquals(other.subtitleTracks, subtitleTracks) &&
+          listEquals(other.chapters, chapters);
 
   @override
   int get hashCode => Object.hash(
-    Object.hashAll(_props),
+    Object.hash(
+      loaded,
+      position,
+      duration,
+      paused,
+      ended,
+      speed,
+      volumePercent,
+      muted,
+      codec,
+      hwdec,
+      width,
+      height,
+      pixelFormat,
+      transfer,
+      selectedAudioId,
+      selectedSubtitleId,
+      hasExternalSubtitle,
+      usingExternalSubtitle,
+      subtitleEnabled,
+    ),
+    Object.hash(
+      subtitleDelaySecs,
+      subtitleText,
+      decodedFrames,
+      droppedFrames,
+      zeroCopyActive,
+      error,
+      subtitleStyled,
+      subtitleBitmapId,
+      audioDelaySecs,
+      audioDsp,
+      audioSyncOffsetMs,
+      fps,
+      httpStats,
+      buffering,
+      bufferedAheadSecs,
+      audioError,
+      detectedPeakNits,
+    ),
+    Object.hashAll(subtitleRegions),
     Object.hashAll(audioTracks),
     Object.hashAll(subtitleTracks),
     Object.hashAll(chapters),
@@ -1245,7 +1323,21 @@ abstract class RustPlayerBackend {
   Future<void> close();
 }
 
-class _BridgeBackend implements RustPlayerBackend {
+/// A backend that can ask for the engine's state relative to the revisions it last saw.
+///
+/// [since] is the last state revision (`rev`) the controller applied; a bridge that knows it
+/// may answer `{"unchanged": true}`. [metaRev] is the last metadata revision (`meta_rev`); a
+/// bridge may then leave the track and chapter lists out, or say `"meta_unchanged": true`.
+/// A bridge that does not know these fields ignores them and answers in full.
+abstract interface class RustPlayerRevisionBackend {
+  Future<Map<String, dynamic>> stateSince({
+    bool diag = false,
+    int? since,
+    int? metaRev,
+  });
+}
+
+class _BridgeBackend implements RustPlayerBackend, RustPlayerRevisionBackend {
   const _BridgeBackend();
 
   @override
@@ -1291,6 +1383,20 @@ class _BridgeBackend implements RustPlayerBackend {
   @override
   Future<Map<String, dynamic>> state({bool diag = false}) =>
       VeyloBridge.instance.rustPlayerState(diag: diag);
+
+  @override
+  Future<Map<String, dynamic>> stateSince({
+    bool diag = false,
+    int? since,
+    int? metaRev,
+  }) {
+    if (since == null && metaRev == null) return state(diag: diag);
+    return VeyloBridge.instance.call('rust_player_state', {
+      if (diag) 'diag': true,
+      'since': ?since,
+      'meta_rev': ?metaRev,
+    });
+  }
 
   @override
   Future<Map<String, dynamic>> subtitleBitmap() =>
@@ -1366,13 +1472,96 @@ bool rustErrorIsHwDecodeCrash(String? reason) {
 /// hdr_target_nits, hdr_tone_map, output_gamut, dynamic_peak, contrast_recovery,
 /// perceptual_gamut].
 class RustPlayerController {
-  RustPlayerController({
-    RustPlayerBackend? backend,
-    this.pollInterval = const Duration(milliseconds: 120),
-  }) : _backend = backend ?? const _BridgeBackend();
+  /// Without [pollInterval] the controller polls adaptively (see [setPollProfile]); with one
+  /// it polls at exactly that interval.
+  RustPlayerController({RustPlayerBackend? backend, Duration? pollInterval})
+    : _backend = backend ?? const _BridgeBackend(),
+      _fixedPollInterval = pollInterval;
 
   final RustPlayerBackend _backend;
-  final Duration pollInterval;
+  final Duration? _fixedPollInterval;
+
+  /// Playing with the controls or the stats HUD on screen (the engine's own state cadence).
+  static const pollVisible = Duration(milliseconds: 200);
+
+  /// Playing with nothing but the picture (and subtitles) on screen.
+  static const pollHidden = Duration(milliseconds: 450);
+
+  /// Paused or ended: commands answer with the new state at once, so a slow poll is enough.
+  static const pollPaused = Duration(milliseconds: 1000);
+
+  bool _controlsVisible = true;
+  bool _hudVisible = false;
+  bool _scrubbing = false;
+
+  /// The interval the poll timer runs at now.
+  Duration get pollInterval => _fixedPollInterval ?? _adaptiveInterval();
+
+  Duration _adaptiveInterval() {
+    final s = state.value;
+    // Starting, buffering or seeking: keep the fast cadence so the first frame,
+    // the end of a stall and a seek's landing show without delay.
+    if (!s.loaded || s.buffering) return pollVisible;
+    if ((s.paused || s.ended) && !_scrubbing) return pollPaused;
+    if (_controlsVisible || _hudVisible || _scrubbing) return pollVisible;
+    // Subtitle cues ride on the state poll: keep them on time while a track is on.
+    final subtitlesOn =
+        s.subtitleEnabled &&
+        (s.selectedSubtitleId != null || s.usingExternalSubtitle);
+    return subtitlesOn ? pollVisible : pollHidden;
+  }
+
+  /// Tells the controller what the screen shows, so it polls only as often as that needs.
+  /// Ignored when the controller was given a fixed [pollInterval].
+  void setPollProfile({
+    required bool controlsVisible,
+    required bool hudVisible,
+    bool scrubbing = false,
+  }) {
+    if (controlsVisible == _controlsVisible &&
+        hudVisible == _hudVisible &&
+        scrubbing == _scrubbing) {
+      return;
+    }
+    final wasSlow = _pollEvery != null && _pollEvery! > pollVisible;
+    _controlsVisible = controlsVisible;
+    _hudVisible = hudVisible;
+    _scrubbing = scrubbing;
+    _rearmPoll();
+    // Coming back from a slow cadence (controls shown): show fresh numbers now.
+    if (wasSlow && _pollEvery != null && _pollEvery! <= pollVisible) {
+      unawaited(refresh());
+    }
+  }
+
+  /// The interval the running timer was armed with (null when not polling).
+  Duration? _pollEvery;
+
+  /// (Re)arms the poll timer when the wanted cadence differs from the running one.
+  void _rearmPoll() {
+    if (!_active || _disposed) return;
+    final every = pollInterval;
+    if (_poll != null && _pollEvery == every) return;
+    _poll?.cancel();
+    _pollEvery = every;
+    _poll = Timer.periodic(every, (_) => unawaited(refresh()));
+  }
+
+  void _stopPoll() {
+    _poll?.cancel();
+    _poll = null;
+    _pollEvery = null;
+  }
+
+  /// The last state revision (`rev`) and metadata revision (`meta_rev`) the bridge sent;
+  /// null until a revision-aware bridge sends them, and reset with every session.
+  int? _lastRev;
+  int? _lastMetaRev;
+
+  void _resetRevisions() {
+    _lastRev = null;
+    _lastMetaRev = null;
+  }
 
   /// The latest engine state; listeners hear every change.
   final ValueNotifier<RustPlayerState> state = ValueNotifier(
@@ -1475,7 +1664,8 @@ class RustPlayerController {
     final owner = _isBridge ? ++_globalOwnerSeq : 0;
     _ownerToken = owner;
     _opening = true;
-    bool stale() => _disposed || generation != _generation || !_ownsGlobal(owner);
+    bool stale() =>
+        _disposed || generation != _generation || !_ownsGlobal(owner);
 
     try {
       // The runner's presenter: an address on Linux, macOS and Windows, `0` on Android (its
@@ -1514,7 +1704,9 @@ class RustPlayerController {
           preferHwdec: preferHwdec,
           preferDmaBuf: preferDmaBuf,
           diskCacheBytes: diskCacheBytes < 0 ? 0 : diskCacheBytes,
-          parallelConnections: parallelConnections < 1 ? 1 : parallelConnections,
+          parallelConnections: parallelConnections < 1
+              ? 1
+              : parallelConnections,
         );
       } catch (e) {
         resp = {'opened': false, 'reason': 'open failed: $e'};
@@ -1535,9 +1727,11 @@ class RustPlayerController {
 
       _active = true;
       _resetDiagnostics();
+      _resetRevisions();
       _setState(RustPlayerState.fromResponse(resp) ?? RustPlayerState.empty);
       _syncBitmap(state.value.subtitleBitmapId);
-      _poll = Timer.periodic(pollInterval, (_) => unawaited(refresh()));
+      _stopPoll();
+      _rearmPoll();
       unawaited(refresh());
       return (active: true, fallbackReason: null);
     } finally {
@@ -1552,8 +1746,18 @@ class RustPlayerController {
     final generation = _generation;
     final diag = _wantDiagnostics;
     try {
-      final resp = await _backend.state(diag: diag);
+      final resp = switch (_backend) {
+        final RustPlayerRevisionBackend revisions => await revisions.stateSince(
+          diag: diag,
+          // Diagnostics need a full answer every time.
+          since: diag ? null : _lastRev,
+          metaRev: _lastMetaRev,
+        ),
+        final backend => await backend.state(diag: diag),
+      };
       if (_active && !_disposed && generation == _generation) {
+        // Nothing moved since the revision we hold: no parsing, no notification.
+        if (resp['unchanged'] == true && !diag) return;
         _apply(resp);
         if (diag && _wantDiagnostics) _recordDiagnostics(resp);
       }
@@ -1580,13 +1784,36 @@ class RustPlayerController {
     diagHistory.touch();
   }
 
+  static int? _revOf(Map<String, dynamic> resp, String key) {
+    final top = resp[key];
+    if (top is num) return top.toInt();
+    final inner = resp['state'];
+    if (inner is Map<String, dynamic>) {
+      final v = inner[key];
+      if (v is num) return v.toInt();
+    }
+    return null;
+  }
+
   void _apply(Map<String, dynamic> resp) {
-    final next = RustPlayerState.fromResponse(resp);
+    final rev = _revOf(resp, 'rev');
+    final metaRev = _revOf(resp, 'meta_rev');
+    final reuseMeta =
+        resp['meta_unchanged'] == true ||
+        (metaRev != null && metaRev == _lastMetaRev);
+    final next = RustPlayerState.fromResponse(
+      resp,
+      previous: state.value,
+      reuseMeta: reuseMeta,
+    );
     if (next != null) {
+      _lastRev = rev;
+      if (metaRev != null) _lastMetaRev = metaRev;
       _setState(next);
       _syncBitmap(next.subtitleBitmapId);
     } else if (resp['active'] == false) {
       // The session ended underneath us (closed elsewhere, or the engine stopped).
+      _resetRevisions();
       _setState(const RustPlayerState(error: 'The native player stopped.'));
       _syncBitmap(0);
     }
@@ -1594,7 +1821,20 @@ class RustPlayerController {
 
   /// Publishes [next] and its text cue; [subtitleCue] notifies only on a new cue.
   void _setState(RustPlayerState next) {
+    final prev = state.value;
     state.value = next;
+    // Playing, pausing, loading and buffering change the cadence the poll needs.
+    if (_poll != null &&
+        _fixedPollInterval == null &&
+        (prev.paused != next.paused ||
+            prev.ended != next.ended ||
+            prev.loaded != next.loaded ||
+            prev.buffering != next.buffering ||
+            prev.subtitleEnabled != next.subtitleEnabled ||
+            prev.selectedSubtitleId != next.selectedSubtitleId ||
+            prev.usingExternalSubtitle != next.usingExternalSubtitle)) {
+      _rearmPoll();
+    }
     subtitleCue.value = RustSubtitleCue(
       text: next.subtitleText ?? '',
       styled: next.subtitleStyled,
@@ -1766,8 +2006,8 @@ class RustPlayerController {
   /// Stops polling, closes the engine and releases the native video surface.
   Future<void> close() async {
     _generation++;
-    _poll?.cancel();
-    _poll = null;
+    _stopPoll();
+    _resetRevisions();
     final wasActive = _active;
     final wasAttached = _attached;
     final wasOpening = _opening;
@@ -1791,8 +2031,7 @@ class RustPlayerController {
   /// Releases the state notifier; call after [close].
   void dispose() {
     _disposed = true;
-    _poll?.cancel();
-    _poll = null;
+    _stopPoll();
     state.dispose();
     subtitleBitmap.dispose();
     subtitleCue.dispose();

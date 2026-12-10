@@ -16,6 +16,7 @@
 //! Only COM interfaces (vtable calls) and `d3d11.dll` / `dxgi.dll` / ole32
 //! imports are used directly.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -432,6 +433,10 @@ pub struct MfVideoDecoder {
     headers: Vec<u8>,
     send_headers: bool,
     discontinuity: bool,
+    /// Output buffer handed to a software MFT (it does not allocate its
+    /// own), reused for every picture of one output size: a fresh 4K
+    /// buffer per frame was 12-25 MB of allocation and page faults.
+    out_buffer: Option<(u32, IMFMediaBuffer)>,
     out: Option<OutputFormat>,
     seek_floor: Option<f64>,
     frame_duration: f64,
@@ -502,6 +507,7 @@ impl MfVideoDecoder {
                 },
                 headers: Vec::new(),
                 send_headers: true,
+                out_buffer: None,
                 discontinuity: true,
                 out: None,
                 seek_floor: None,
@@ -720,27 +726,58 @@ impl MfVideoDecoder {
         }
     }
 
-    /// One packet as the MFT wants it.
-    fn input_bytes(&mut self, packet: &Packet) -> Result<Vec<u8>> {
+    /// One packet as the MFT wants it: borrowed when it already is (VP9,
+    /// AV1, Annex B without pending headers), so only the copy into the
+    /// MF buffer remains.
+    fn input_bytes<'a>(&mut self, packet: &'a Packet) -> Result<Cow<'a, [u8]>> {
         match self.codec {
             VideoCodec::H264 | VideoCodec::Hevc => {
                 let body = if bitstream::looks_like_annexb(&packet.data) {
-                    packet.data.clone()
+                    Cow::Borrowed(packet.data.as_slice())
                 } else {
-                    bitstream::avcc_to_annexb(&packet.data, self.nal_length_size)?
+                    Cow::Owned(bitstream::avcc_to_annexb(
+                        &packet.data,
+                        self.nal_length_size,
+                    )?)
                 };
                 if self.send_headers && !self.headers.is_empty() {
                     self.send_headers = false;
                     let mut out = Vec::with_capacity(self.headers.len() + body.len());
                     out.extend_from_slice(&self.headers);
                     out.extend_from_slice(&body);
-                    Ok(out)
+                    Ok(Cow::Owned(out))
                 } else {
                     self.send_headers = false;
                     Ok(body)
                 }
             }
-            _ => Ok(packet.data.clone()),
+            _ => Ok(Cow::Borrowed(packet.data.as_slice())),
+        }
+    }
+
+    /// The reusable output buffer for a software MFT, `size` bytes. A
+    /// fresh sample wraps it every time, so no sample time or flag of an
+    /// earlier picture can leak into the next.
+    fn output_sample(&mut self, size: u32) -> Result<IMFSample> {
+        let buffer = match &self.out_buffer {
+            Some((len, buffer)) if *len == size => buffer.clone(),
+            _ => {
+                let buffer = self.api.memory_buffer(size)?;
+                self.out_buffer = Some((size, buffer.clone()));
+                buffer
+            }
+        };
+        // SAFETY: COM calls on a buffer only this decoder references
+        // between pictures, and a fresh sample.
+        unsafe {
+            buffer
+                .SetCurrentLength(0)
+                .map_err(|e| hwdec_err("IMFMediaBuffer::SetCurrentLength", e))?;
+            let sample = self.api.sample()?;
+            sample
+                .AddBuffer(&buffer)
+                .map_err(|e| hwdec_err("IMFSample::AddBuffer", e))?;
+            Ok(sample)
         }
     }
 
@@ -785,14 +822,7 @@ impl MfVideoDecoder {
         let start = frames.len();
         while frames.len() - start < MAX_OUTPUTS_PER_PULL {
             let provided = match self.out {
-                Some(out) if !out.provides_samples => {
-                    let sample = self.api.sample()?;
-                    let buffer = self.api.memory_buffer(out.sample_size)?;
-                    // SAFETY: COM call on a fresh sample.
-                    unsafe { sample.AddBuffer(&buffer) }
-                        .map_err(|e| hwdec_err("IMFSample::AddBuffer", e))?;
-                    Some(sample)
-                }
+                Some(out) if !out.provides_samples => Some(self.output_sample(out.sample_size)?),
                 _ => None,
             };
             let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
@@ -880,38 +910,50 @@ impl MfVideoDecoder {
             src.get(offset..offset + len)
                 .ok_or_else(|| PlayerError::HwDec("decoded picture smaller than its type".into()))
         };
+        // Planes come from the frame pool (the `VideoFrame` hands them
+        // back on drop); unpadded rows are one bulk copy.
         let y_stride = w * bpp;
-        let mut y_plane = Vec::with_capacity(y_stride * h);
-        for r in 0..h {
-            y_plane.extend_from_slice(row((ay + r) * pitch + ax * bpp, y_stride)?);
+        let mut y_plane = crate::pool::take_plane_empty(y_stride * h);
+        if pitch == y_stride && ax == 0 {
+            y_plane.extend_from_slice(row(ay * pitch, y_stride * h)?);
+        } else {
+            for r in 0..h {
+                y_plane.extend_from_slice(row((ay + r) * pitch + ax * bpp, y_stride)?);
+            }
         }
         let uv_stride = cw * 2 * bpp;
-        let mut uv_plane = Vec::with_capacity(uv_stride * ch);
-        match out.layout {
+        let uv_plane = match out.layout {
             OutLayout::Nv12 | OutLayout::P010 => {
                 let base = rows * pitch;
-                for r in 0..ch {
-                    uv_plane.extend_from_slice(row(
-                        base + (ay / 2 + r) * pitch + (ax / 2) * 2 * bpp,
-                        uv_stride,
-                    )?);
+                let mut uv_plane = crate::pool::take_plane_empty(uv_stride * ch);
+                if pitch == uv_stride && ax == 0 {
+                    uv_plane.extend_from_slice(row(base + (ay / 2) * pitch, uv_stride * ch)?);
+                } else {
+                    for r in 0..ch {
+                        uv_plane.extend_from_slice(row(
+                            base + (ay / 2 + r) * pitch + (ax / 2) * 2 * bpp,
+                            uv_stride,
+                        )?);
+                    }
                 }
+                uv_plane
             }
             OutLayout::I420 => {
                 let chroma_pitch = pitch / 2;
                 let u_base = rows * pitch;
                 let v_base = u_base + rows.div_ceil(2) * chroma_pitch;
-                for r in 0..ch {
-                    let off = (ay / 2 + r) * chroma_pitch + ax / 2;
-                    let u = row(u_base + off, cw)?;
-                    let v = row(v_base + off, cw)?;
-                    for (a, b) in u.iter().zip(v) {
-                        uv_plane.push(*a);
-                        uv_plane.push(*b);
+                let mut uv_plane = crate::pool::take_plane_writable(uv_stride * ch);
+                if uv_stride > 0 {
+                    for (r, out_row) in uv_plane.chunks_exact_mut(uv_stride).enumerate() {
+                        let off = (ay / 2 + r) * chroma_pitch + ax / 2;
+                        let u = row(u_base + off, cw)?;
+                        let v = row(v_base + off, cw)?;
+                        crate::swdec::interleave_row_8(out_row, u, v);
                     }
                 }
+                uv_plane
             }
-        }
+        };
         drop(locked);
         Ok(Some(VideoFrame {
             width: w as u32,

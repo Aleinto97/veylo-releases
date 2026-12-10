@@ -45,6 +45,7 @@ class RustStatsHud extends StatefulWidget {
     this.focusNode,
     this.appVersion = 'dev',
     this.clock,
+    this.blur = true,
   });
 
   final RustPlayerState state;
@@ -77,6 +78,11 @@ class RustStatsHud extends StatefulWidget {
 
   /// The time the quality badge is judged at (tests); defaults to now.
   final DateTime Function()? clock;
+
+  /// Frosts what lies under the HUD. Off when the video is not part of Flutter's picture
+  /// (a native surface below the window) or on TV: the blur would only cost GPU time there,
+  /// so the card uses a denser fill instead.
+  final bool blur;
 
   static const _mib = 1024 * 1024;
 
@@ -437,17 +443,20 @@ class _RustStatsHudState extends State<RustStatsHud> {
 
   @override
   Widget build(BuildContext context) {
-    if (_classic) return _buildClassic();
-    return Focus(
-      focusNode: _focusNode,
-      onKeyEvent: _onKey,
-      onFocusChange: (focused) => setState(() => _focused = focused),
-      child: ListenableBuilder(
-        listenable: Listenable.merge([
-          ?widget.diagnosticsListenable,
-          ?widget.historyListenable,
-        ]),
-        builder: (context, _) => _buildHud(context),
+    // Its own layer: the HUD redraws on every poll without dirtying the player's controls.
+    if (_classic) return RepaintBoundary(child: _buildClassic());
+    return RepaintBoundary(
+      child: Focus(
+        focusNode: _focusNode,
+        onKeyEvent: _onKey,
+        onFocusChange: (focused) => setState(() => _focused = focused),
+        child: ListenableBuilder(
+          listenable: Listenable.merge([
+            ?widget.diagnosticsListenable,
+            ?widget.historyListenable,
+          ]),
+          builder: (context, _) => _buildHud(context),
+        ),
       ),
     );
   }
@@ -468,6 +477,7 @@ class _RustStatsHudState extends State<RustStatsHud> {
         maxWidth: expanded ? math.max(widget.maxWidth, 440) : widget.maxWidth,
       ),
       child: _Glass(
+        blur: widget.blur,
         focused: _focused,
         child: Padding(
           padding: EdgeInsets.fromLTRB(10, 8, 8, expanded ? 10 : 8),
@@ -1327,6 +1337,7 @@ class _RustStatsHudState extends State<RustStatsHud> {
     final panel = ConstrainedBox(
       constraints: BoxConstraints(maxWidth: widget.maxWidth),
       child: _Glass(
+        blur: widget.blur,
         child: Padding(
           padding: const EdgeInsets.fromLTRB(14, 10, 10, 12),
           child: Column(
@@ -1528,31 +1539,41 @@ Widget _badge(String text, {bool warn = false}) => DecoratedBox(
 
 /// The HUD's frosted glass card; an amber edge shows it has the focus.
 class _Glass extends StatelessWidget {
-  const _Glass({required this.child, this.focused = false});
+  const _Glass({required this.child, this.focused = false, this.blur = true});
 
   final Widget child;
   final bool focused;
 
+  /// Without the blur the fill is a touch denser, so text keeps its contrast on bright video.
+  final bool blur;
+
+  static const _flatFill = Color.fromRGBO(16, 17, 21, 0.88);
+
   @override
-  Widget build(BuildContext context) => ClipRRect(
-    borderRadius: BorderRadius.circular(14),
-    child: BackdropFilter(
-      filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: VeyloColors.glassStrong,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(
-            color: focused
-                ? VeyloColors.amber.withValues(alpha: 0.75)
-                : VeyloColors.edge,
-            width: focused ? 1.5 : 1,
-          ),
+  Widget build(BuildContext context) {
+    final card = DecoratedBox(
+      decoration: BoxDecoration(
+        color: blur ? VeyloColors.glassStrong : _flatFill,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: focused
+              ? VeyloColors.amber.withValues(alpha: 0.75)
+              : VeyloColors.edge,
+          width: focused ? 1.5 : 1,
         ),
-        child: child,
       ),
-    ),
-  );
+      child: child,
+    );
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(14),
+      child: blur
+          ? BackdropFilter(
+              filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+              child: card,
+            )
+          : card,
+    );
+  }
 }
 
 class _QualityBadge extends StatelessWidget {

@@ -30,13 +30,13 @@
 //! (`DCompositionCreateDevice`) are loaded at run time from System32;
 //! only `d3d11.dll` / `dxgi.dll` are imported statically.
 
-use std::ffi::c_void;
+use std::ffi::{c_void, CStr};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use libloading::os::windows::{Library, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::core::{Interface, BOOL, GUID, HRESULT, PCSTR};
-use windows::Win32::Foundation::{HANDLE, HMODULE, HWND, LUID, RECT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND, LUID, RECT};
 use windows::Win32::Graphics::Direct3D::{
     ID3DBlob, D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
     D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
@@ -68,17 +68,21 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory2, IDXGIFactory4,
     IDXGIOutput, IDXGIOutput5_Vtbl, IDXGIOutput6, IDXGIResource, IDXGISwapChain1,
-    IDXGISwapChain3, IDXGISwapChain4, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_HDR_METADATA_HDR10,
+    IDXGISwapChain2, IDXGISwapChain3, IDXGISwapChain4, DXGI_ADAPTER_FLAG_SOFTWARE,
+    DXGI_HDR_METADATA_HDR10,
     DXGI_HDR_METADATA_TYPE_HDR10, DXGI_MWA_NO_ALT_ENTER, DXGI_MWA_NO_WINDOW_CHANGES,
     DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+    DXGI_SWAP_EFFECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
 
 use super::{
-    effective_transfer, source_peak_nits, DrawInfo, DrawPath, HdrToneMapMode, OutputGamut,
-    RenderParams, VideoRenderSettings, PQ_DEFAULT_PEAK_NITS, SDR_REFERENCE_WHITE_NITS,
+    effective_transfer, picture_scissor, source_peak_nits, DrawInfo, DrawPath, HdrToneMapMode,
+    OutputGamut, RenderParams, UploadIdentity, VideoRenderSettings, PQ_DEFAULT_PEAK_NITS,
+    SDR_REFERENCE_WHITE_NITS,
 };
 use crate::{FitMode, PixelFormat, PlayerError, Result, TransferFunction, VideoFrame};
 
@@ -89,6 +93,19 @@ fn render_err(what: &str, e: windows::core::Error) -> PlayerError {
 /// How long [`D3d11Renderer::present`] waits for the GPU before handing a
 /// shared texture to Flutter.
 const SHARED_SYNC_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Busy polls (with `yield_now`) of the shared-texture event query before
+/// [`present`](D3d11Renderer::present) starts sleeping between polls.
+const SHARED_SYNC_SPINS: u32 = 8;
+
+/// Sleep between later polls: the copy usually finishes within a few
+/// hundred microseconds, and a sleeping raster thread leaves its CPU core
+/// alone instead of spinning on it.
+const SHARED_SYNC_SLEEP: Duration = Duration::from_micros(250);
+
+/// Longest wait on the swap chain's frame-latency object before drawing a
+/// window frame anyway (a stalled compositor must not stall playback).
+const LATENCY_WAIT_MS: u32 = 100;
 
 // ---------------------------------------------------------------------------
 // Run-time loaded d3dcompiler_47.dll and dcomp.dll
@@ -130,19 +147,102 @@ fn load_system<T: Copy>(dll: &str, symbol: &[u8]) -> std::result::Result<Loaded<
 static COMPILER: OnceLock<std::result::Result<Loaded<D3dCompileFn>, String>> = OnceLock::new();
 static DCOMP: OnceLock<std::result::Result<Loaded<DCompositionCreateDeviceFn>, String>> =
     OnceLock::new();
-/// Compiled shader bytecode per target profile (`vs_5_0`, `ps_4_0`, ...).
-static BYTECODE: Mutex<Vec<(&'static str, Vec<u8>)>> = Mutex::new(Vec::new());
+/// Compiled shader bytecode per target profile (`vs_5_0`, `ps_4_0`, ...)
+/// and pixel-shader specialisation ([`PsFeatures`]).
+static BYTECODE: Mutex<Vec<(BytecodeKey, Vec<u8>)>> = Mutex::new(Vec::new());
+
+/// Shader profile and pixel-shader stages of a compiled bytecode.
+type BytecodeKey = (&'static str, PsFeatures);
 
 /// `D3DCOMPILE_OPTIMIZATION_LEVEL3`.
 const D3DCOMPILE_OPTIMIZATION_LEVEL3: u32 = 1 << 15;
 
-/// Compiles `entry` of the embedded HLSL for `target`, once per process.
-fn compile(entry: &str, target: &'static str) -> Result<Vec<u8>> {
+/// Optional stages of the pixel shader, as a bit set: a variant built
+/// without a stage has it compiled out (`VEYLO_HDR 0`, ...), so SDR
+/// playback runs a lean, low-register shader instead of the uber-shader.
+/// Mirrors `dmabuf_egl`'s `ShaderFeatures`. A stage is only compiled out
+/// where its constants would skip it anyway, so every variant draws
+/// exactly what the full shader does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+struct PsFeatures(u8);
+
+impl PsFeatures {
+    /// PQ / HLG / Dolby Vision decoding, tone mapping and HDR10 output.
+    const HDR: Self = Self(1);
+    /// Catmull-Rom bicubic scaling.
+    const BICUBIC: Self = Self(2);
+    /// Debanding and CAS sharpening.
+    const POST: Self = Self(4);
+    /// Oklab perceptual gamut mapping.
+    const OKLAB: Self = Self(8);
+    const NONE: Self = Self(0);
+    const ALL: Self = Self(15);
+
+    const MACROS: [(Self, &'static CStr); 4] = [
+        (Self::HDR, c"VEYLO_HDR"),
+        (Self::BICUBIC, c"VEYLO_BICUBIC"),
+        (Self::POST, c"VEYLO_POST"),
+        (Self::OKLAB, c"VEYLO_OKLAB"),
+    ];
+
+    fn has(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    fn with(self, other: Self, on: bool) -> Self {
+        if on {
+            Self(self.0 | other.0)
+        } else {
+            self
+        }
+    }
+
+    /// The stages a draw with these constants reaches in the full shader.
+    fn for_draw(shader: &ShaderParams) -> Self {
+        let [format, color_space, transfer, _] = shader.mode0;
+        let [_, perceptual, _, _] = shader.mode1;
+        let [bicubic, output_pq, _, _] = shader.mode2;
+        let output_pq = output_pq == 1;
+        let post = shader.enh[0] > 0.001 || shader.enh[1] > 0.001;
+        let bicubic = bicubic == 1 && shader.tex[0] >= 4.0 && shader.tex[1] >= 4.0;
+        let base = Self::NONE.with(Self::BICUBIC, bicubic).with(Self::POST, post);
+        if format == FORMAT_RGBA {
+            // RGBA leaves before the colour pipeline; HDR10 output encodes
+            // it to PQ.
+            return base.with(Self::HDR, output_pq);
+        }
+        let hdr_content = transfer != 0 || color_space == CS_DV_IPT;
+        // map_gamut runs on the SDR-output paths for HDR and BT.2020.
+        let oklab =
+            perceptual == 1 && !output_pq && (hdr_content || color_space == CS_BT2020);
+        base.with(Self::HDR, hdr_content || output_pq)
+            .with(Self::OKLAB, oklab)
+    }
+
+    /// `VEYLO_*` macros, 1 for the stages kept and 0 for the rest.
+    fn macros(self) -> Vec<(&'static CStr, &'static CStr)> {
+        Self::MACROS
+            .iter()
+            .map(|&(f, name)| (name, if self.has(f) { c"1" } else { c"0" }))
+            .collect()
+    }
+}
+
+/// `u_format` / `u_color_space` codes the specialisation looks at (the
+/// HLSL's `FORMAT_RGBA`, `CS_BT2020`, `CS_DV_IPT`).
+const FORMAT_RGBA: i32 = 1;
+const CS_BT2020: i32 = 2;
+const CS_DV_IPT: i32 = 3;
+
+/// Compiles `entry` of the embedded HLSL for `target` with the stages of
+/// `features` (pixel shaders; vertex shaders pass [`PsFeatures::ALL`]),
+/// once per process.
+fn compile(entry: &str, target: &'static str, features: PsFeatures) -> Result<Vec<u8>> {
     if let Some((_, code)) = BYTECODE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .find(|(t, _)| *t == target)
+        .find(|(k, _)| *k == (target, features))
     {
         return Ok(code.clone());
     }
@@ -152,6 +252,19 @@ fn compile(entry: &str, target: &'static str) -> Result<Vec<u8>> {
         .map_err(|e| PlayerError::Render(format!("HLSL compiler unavailable: {e}")))?;
     let entry_c = format!("{entry}\0");
     let target_c = format!("{target}\0");
+    let macros = features.macros();
+    let mut defines: Vec<D3D_SHADER_MACRO> = macros
+        .iter()
+        .map(|(name, value)| D3D_SHADER_MACRO {
+            Name: PCSTR(name.as_ptr().cast()),
+            Definition: PCSTR(value.as_ptr().cast()),
+        })
+        .collect();
+    // NULL-terminated.
+    defines.push(D3D_SHADER_MACRO {
+        Name: PCSTR::null(),
+        Definition: PCSTR::null(),
+    });
     let mut code = std::ptr::null_mut();
     let mut errors = std::ptr::null_mut();
     // SAFETY: D3DCompile reads the source and NUL-terminated names and
@@ -161,7 +274,7 @@ fn compile(entry: &str, target: &'static str) -> Result<Vec<u8>> {
             HLSL.as_ptr().cast(),
             HLSL.len(),
             PCSTR(c"veylo_video.hlsl".as_ptr().cast()),
-            std::ptr::null(),
+            defines.as_ptr(),
             std::ptr::null_mut(),
             PCSTR(entry_c.as_ptr()),
             PCSTR(target_c.as_ptr()),
@@ -191,7 +304,7 @@ fn compile(entry: &str, target: &'static str) -> Result<Vec<u8>> {
             BYTECODE
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push((target, bytes.clone()));
+                .push(((target, features), bytes.clone()));
             Ok(bytes)
         }
         _ => {
@@ -199,7 +312,7 @@ fn compile(entry: &str, target: &'static str) -> Result<Vec<u8>> {
                 .map(|e| String::from_utf8_lossy(&blob_bytes(&e)).trim_end_matches('\0').to_string())
                 .unwrap_or_default();
             Err(PlayerError::Render(format!(
-                "HLSL {entry} ({target}) failed to compile: {} {log}",
+                "HLSL {entry} ({target}, {features:?}) failed to compile: {} {log}",
                 windows::core::Error::from(hr)
             )))
         }
@@ -486,6 +599,10 @@ struct Planes {
     height: u32,
     y: (ID3D11Texture2D, ID3D11ShaderResourceView),
     uv: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
+    /// `D3D11_USAGE_DYNAMIC` textures, written through
+    /// `Map(WRITE_DISCARD)`; `false` (the driver refused dynamic planes):
+    /// `DEFAULT` textures written with `UpdateSubresource`.
+    dynamic: bool,
 }
 
 struct WindowTarget {
@@ -497,6 +614,27 @@ struct WindowTarget {
     format: DXGI_FORMAT,
     /// Last HDR10 metadata handed to DXGI.
     hdr_metadata: Option<DXGI_HDR_METADATA_HDR10>,
+    /// `DXGI_SWAP_CHAIN_FLAG`s the swap chain was created with
+    /// (`ResizeBuffers` must pass the same).
+    flags: u32,
+    /// Frame-latency waitable object (`SetMaximumFrameLatency(1)`):
+    /// signalled when the swap chain can take a new frame, so the draw
+    /// starts one frame from scan-out instead of queuing behind others.
+    latency: Option<HANDLE>,
+    /// The latency object was waited on since the last present.
+    latency_waited: bool,
+}
+
+impl Drop for WindowTarget {
+    fn drop(&mut self) {
+        if let Some(handle) = self.latency.take() {
+            // SAFETY: the handle came from GetFrameLatencyWaitableObject and
+            // is closed exactly once.
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
 }
 
 struct SharedTarget {
@@ -520,10 +658,18 @@ pub struct D3d11Renderer {
     adapter_name: String,
     warp: bool,
     vs: ID3D11VertexShader,
+    /// The full pixel shader (every stage), built at creation.
     ps: ID3D11PixelShader,
+    /// Pixel shader profile (`ps_5_0` / `ps_4_0`) for the variants.
+    ps_target: &'static str,
+    /// Specialised pixel shaders built on first use (`None`: refused, the
+    /// full shader draws instead).
+    ps_variants: Vec<(PsFeatures, Option<ID3D11PixelShader>)>,
     params: ID3D11Buffer,
     sampler: ID3D11SamplerState,
     rasterizer: ID3D11RasterizerState,
+    /// `rasterizer` with the scissor test on (letterboxed pictures).
+    rasterizer_scissor: ID3D11RasterizerState,
     target: Target,
     /// Render target: the back buffer (window) or the internal texture.
     rtv: Option<ID3D11RenderTargetView>,
@@ -531,6 +677,8 @@ pub struct D3d11Renderer {
     width: u32,
     height: u32,
     planes: Option<Planes>,
+    /// The CPU frame `planes` hold: redrawing it skips the upload.
+    last_upload: Option<UploadIdentity>,
     settings: VideoRenderSettings,
     forced_peak: Option<f32>,
     output_pq: bool,
@@ -633,11 +781,11 @@ impl D3d11Renderer {
         } else {
             ("vs_4_0", "ps_4_0")
         };
-        let vs_code = compile("vs_main", vs_target)?;
-        let ps_code = compile("ps_main", ps_target)?;
+        let vs_code = compile("vs_main", vs_target, PsFeatures::ALL)?;
+        let ps_code = compile("ps_main", ps_target, PsFeatures::ALL)?;
         let device = &bundle.device;
         // SAFETY: resource creation on a live device; out values owned.
-        let (vs, ps, params, sampler, rasterizer) = unsafe {
+        let (vs, ps, params, sampler, rasterizer, rasterizer_scissor) = unsafe {
             let mut vs = None;
             device
                 .CreateVertexShader(&vs_code, None, Some(&mut vs))
@@ -679,25 +827,27 @@ impl D3d11Renderer {
                     Some(&mut sampler),
                 )
                 .map_err(|e| render_err("CreateSamplerState", e))?;
+            let rasterizer_desc = |scissor: bool| D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                // The full-screen triangle winds counter-clockwise.
+                CullMode: D3D11_CULL_NONE,
+                FrontCounterClockwise: false.into(),
+                DepthBias: 0,
+                DepthBiasClamp: 0.0,
+                SlopeScaledDepthBias: 0.0,
+                DepthClipEnable: true.into(),
+                ScissorEnable: scissor.into(),
+                MultisampleEnable: false.into(),
+                AntialiasedLineEnable: false.into(),
+            };
             let mut rasterizer = None;
             device
-                .CreateRasterizerState(
-                    &D3D11_RASTERIZER_DESC {
-                        FillMode: D3D11_FILL_SOLID,
-                        // The full-screen triangle winds counter-clockwise.
-                        CullMode: D3D11_CULL_NONE,
-                        FrontCounterClockwise: false.into(),
-                        DepthBias: 0,
-                        DepthBiasClamp: 0.0,
-                        SlopeScaledDepthBias: 0.0,
-                        DepthClipEnable: true.into(),
-                        ScissorEnable: false.into(),
-                        MultisampleEnable: false.into(),
-                        AntialiasedLineEnable: false.into(),
-                    },
-                    Some(&mut rasterizer),
-                )
+                .CreateRasterizerState(&rasterizer_desc(false), Some(&mut rasterizer))
                 .map_err(|e| render_err("CreateRasterizerState", e))?;
+            let mut rasterizer_scissor = None;
+            device
+                .CreateRasterizerState(&rasterizer_desc(true), Some(&mut rasterizer_scissor))
+                .map_err(|e| render_err("CreateRasterizerState (scissor)", e))?;
             let missing = || PlayerError::Render("D3D11: resource creation returned nothing".into());
             (
                 vs.ok_or_else(missing)?,
@@ -705,6 +855,7 @@ impl D3d11Renderer {
                 params.ok_or_else(missing)?,
                 sampler.ok_or_else(missing)?,
                 rasterizer.ok_or_else(missing)?,
+                rasterizer_scissor.ok_or_else(missing)?,
             )
         };
         if bundle.warp {
@@ -723,15 +874,19 @@ impl D3d11Renderer {
             warp: bundle.warp,
             vs,
             ps,
+            ps_target,
+            ps_variants: Vec::new(),
             params,
             sampler,
             rasterizer,
+            rasterizer_scissor,
             target,
             rtv: None,
             internal: None,
             width: 0,
             height: 0,
             planes: None,
+            last_upload: None,
             settings,
             forced_peak: None,
             output_pq: false,
@@ -755,10 +910,11 @@ impl D3d11Renderer {
         } else {
             self.composition_swapchain(hwnd, width, height, format)
         };
-        let (swapchain, composition) = match composed {
+        let ((swapchain, flags), composition) = match composed {
             Some((swapchain, tree)) => (swapchain, Some(tree)),
             None => (self.hwnd_swapchain(hwnd, width, height, format)?, None),
         };
+        let latency = Self::latency_object(&swapchain, flags);
         // SAFETY: DXGI calls on live objects.
         unsafe {
             // DXGI must never touch the window (no Alt+Enter, no message
@@ -777,6 +933,9 @@ impl D3d11Renderer {
             hdr_allowed,
             format,
             hdr_metadata: None,
+            flags,
+            latency,
+            latency_waited: false,
         });
         self.width = width;
         self.height = height;
@@ -784,7 +943,35 @@ impl D3d11Renderer {
         self.create_back_buffer_view()
     }
 
-    fn swapchain_desc(width: u32, height: u32, format: DXGI_FORMAT, effect: DXGI_SWAP_EFFECT, composition: bool) -> DXGI_SWAP_CHAIN_DESC1 {
+    /// Swap chain flags to try, best first: a frame-latency waitable object,
+    /// else none (adapters / systems that refuse it).
+    const SWAP_FLAGS: [u32; 2] = [DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32, 0];
+
+    /// Limits the queue to one frame and returns the swap chain's latency
+    /// waitable object, when it was created with one.
+    fn latency_object(swapchain: &IDXGISwapChain1, flags: u32) -> Option<HANDLE> {
+        if flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32 == 0 {
+            return None;
+        }
+        let sc2 = swapchain.cast::<IDXGISwapChain2>().ok()?;
+        // SAFETY: plain calls on a swap chain made with the waitable flag.
+        unsafe {
+            if sc2.SetMaximumFrameLatency(1).is_err() {
+                return None;
+            }
+            let handle = sc2.GetFrameLatencyWaitableObject();
+            (!handle.is_invalid()).then_some(handle)
+        }
+    }
+
+    fn swapchain_desc(
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        effect: DXGI_SWAP_EFFECT,
+        composition: bool,
+        flags: u32,
+    ) -> DXGI_SWAP_CHAIN_DESC1 {
         DXGI_SWAP_CHAIN_DESC1 {
             Width: width,
             Height: height,
@@ -800,7 +987,7 @@ impl D3d11Renderer {
             } else {
                 DXGI_ALPHA_MODE_UNSPECIFIED
             },
-            Flags: 0,
+            Flags: flags,
         }
     }
 
@@ -811,7 +998,10 @@ impl D3d11Renderer {
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
-    ) -> Option<(IDXGISwapChain1, (IDCompositionDevice, IDCompositionTarget, IDCompositionVisual))> {
+    ) -> Option<(
+        (IDXGISwapChain1, u32),
+        (IDCompositionDevice, IDCompositionTarget, IDCompositionVisual),
+    )> {
         let create = DCOMP
             .get_or_init(|| {
                 load_system::<DCompositionCreateDeviceFn>("dcomp.dll", b"DCompositionCreateDevice\0")
@@ -832,35 +1022,52 @@ impl D3d11Renderer {
             let target = dcomp.CreateTargetForHwnd(hwnd, true).ok()?;
             let visual = dcomp.CreateVisual().ok()?;
             let mut swapchain = None;
-            for effect in [DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL] {
-                let desc = Self::swapchain_desc(width, height, format, effect, true);
-                if let Ok(sc) = self
-                    .factory
-                    .CreateSwapChainForComposition(&self.device, &desc, None::<&IDXGIOutput>)
-                {
-                    swapchain = Some(sc);
-                    break;
+            'create: for effect in [DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL] {
+                for flags in Self::SWAP_FLAGS {
+                    let desc = Self::swapchain_desc(width, height, format, effect, true, flags);
+                    if let Ok(sc) = self.factory.CreateSwapChainForComposition(
+                        &self.device,
+                        &desc,
+                        None::<&IDXGIOutput>,
+                    ) {
+                        swapchain = Some((sc, flags));
+                        break 'create;
+                    }
                 }
             }
-            let swapchain = swapchain?;
+            let (swapchain, flags) = swapchain?;
             visual.SetContent(&swapchain).ok()?;
             target.SetRoot(&visual).ok()?;
             dcomp.Commit().ok()?;
-            Some((swapchain, (dcomp, target, visual)))
+            Some(((swapchain, flags), (dcomp, target, visual)))
         }
     }
 
-    fn hwnd_swapchain(&self, hwnd: HWND, width: u32, height: u32, format: DXGI_FORMAT) -> Result<IDXGISwapChain1> {
+    /// A flip-model swap chain for `hwnd` and the flags it was made with.
+    fn hwnd_swapchain(
+        &self,
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> Result<(IDXGISwapChain1, u32)> {
         let mut last = None;
         for effect in [DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL] {
-            let desc = Self::swapchain_desc(width, height, format, effect, false);
-            // SAFETY: swap chain creation for a window of this process.
-            match unsafe {
-                self.factory
-                    .CreateSwapChainForHwnd(&self.device, hwnd, &desc, None, None::<&IDXGIOutput>)
-            } {
-                Ok(sc) => return Ok(sc),
-                Err(e) => last = Some(e),
+            for flags in Self::SWAP_FLAGS {
+                let desc = Self::swapchain_desc(width, height, format, effect, false, flags);
+                // SAFETY: swap chain creation for a window of this process.
+                match unsafe {
+                    self.factory.CreateSwapChainForHwnd(
+                        &self.device,
+                        hwnd,
+                        &desc,
+                        None,
+                        None::<&IDXGIOutput>,
+                    )
+                } {
+                    Ok(sc) => return Ok((sc, flags)),
+                    Err(e) => last = Some(e),
+                }
             }
         }
         Err(render_err(
@@ -898,12 +1105,13 @@ impl D3d11Renderer {
         match &self.target {
             Target::Window(window) => {
                 let format = window.format;
+                let flags = DXGI_SWAP_CHAIN_FLAG(window.flags as i32);
                 let swapchain = window.swapchain.clone();
                 self.release_back_buffer();
                 // SAFETY: no view of the back buffers is alive any more.
                 unsafe {
                     swapchain
-                        .ResizeBuffers(0, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                        .ResizeBuffers(0, width, height, format, flags)
                         .map_err(|e| render_err("IDXGISwapChain::ResizeBuffers", e))?;
                 }
                 self.width = width;
@@ -1093,10 +1301,11 @@ impl D3d11Renderer {
         };
         let mut active = want_pq;
         if format != window.format {
+            let flags = DXGI_SWAP_CHAIN_FLAG(window.flags as i32);
             self.release_back_buffer();
             // SAFETY: no view of the back buffers is alive any more.
             let resized = unsafe {
-                swapchain.ResizeBuffers(0, self.width.max(1), self.height.max(1), format, DXGI_SWAP_CHAIN_FLAG(0))
+                swapchain.ResizeBuffers(0, self.width.max(1), self.height.max(1), format, flags)
             };
             if let Target::Window(window) = &mut self.target {
                 if resized.is_ok() {
@@ -1184,83 +1393,155 @@ impl D3d11Renderer {
     }
 
     /// Uploads `frame`'s planes, (re)creating textures on a format or size
-    /// change.
+    /// change. Skipped when the textures already hold this very picture
+    /// (a resize or a settings change while paused redraws it).
     fn upload(&mut self, frame: &VideoFrame) -> Result<()> {
         let (w, h) = (frame.width, frame.height);
         if w == 0 || h == 0 {
             return Err(PlayerError::Render("D3D11: empty picture".into()));
         }
+        let identity = UploadIdentity::of(frame);
+        let reuse = self
+            .planes
+            .as_ref()
+            .is_some_and(|p| p.format == frame.format && p.width == w && p.height == h);
+        if reuse && self.last_upload == Some(identity) {
+            return Ok(());
+        }
+        self.last_upload = None;
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
         let (y_format, uv_format, y_bpp, uv_bpp) = match frame.format {
             PixelFormat::Nv12 => (DXGI_FORMAT_R8_UNORM, Some(DXGI_FORMAT_R8G8_UNORM), 1, 2),
             PixelFormat::P010 => (DXGI_FORMAT_R16_UNORM, Some(DXGI_FORMAT_R16G16_UNORM), 2, 4),
             PixelFormat::Rgba8 => (DXGI_FORMAT_R8G8B8A8_UNORM, None, 4, 0),
         };
-        let reuse = self
-            .planes
-            .as_ref()
-            .is_some_and(|p| p.format == frame.format && p.width == w && p.height == h);
+        // Check both planes before touching any texture.
+        let row_bytes = (w * y_bpp) as usize;
+        let y_stride = if frame.y_stride == 0 { row_bytes } else { frame.y_stride as usize };
+        check_plane(&frame.y_plane, y_stride, row_bytes, h as usize, "luma")?;
+        let uv_layout = if uv_format.is_some() {
+            let row_bytes = (cw * uv_bpp) as usize;
+            let uv_stride = if frame.uv_stride == 0 { row_bytes } else { frame.uv_stride as usize };
+            check_plane(&frame.uv_plane, uv_stride, row_bytes, ch as usize, "chroma")?;
+            Some((uv_stride, row_bytes))
+        } else {
+            None
+        };
         if !reuse {
             self.planes = None;
-            let y = self.plane_texture(w, h, y_format)?;
-            let uv = match uv_format {
-                Some(f) => Some(self.plane_texture(cw, ch, f)?),
-                None => None,
+            // Dynamic textures take a CPU write straight into GPU-visible
+            // memory (Map WRITE_DISCARD, renamed per frame by the driver)
+            // instead of UpdateSubresource's extra staging copy.
+            let made = self.make_planes(frame.format, (w, h), y_format, uv_format, true);
+            let planes = match made {
+                Ok(planes) => planes,
+                Err(e) => {
+                    log::debug!("d3d11: dynamic plane textures refused ({e}); using default ones");
+                    self.make_planes(frame.format, (w, h), y_format, uv_format, false)?
+                }
             };
-            self.planes = Some(Planes {
-                format: frame.format,
-                width: w,
-                height: h,
-                y,
-                uv,
-            });
+            self.planes = Some(planes);
         }
         let Some(planes) = &self.planes else {
             return Err(PlayerError::Render("D3D11: no planes".into()));
         };
-        let row_bytes = (w * y_bpp) as usize;
-        let y_stride = if frame.y_stride == 0 { row_bytes } else { frame.y_stride as usize };
-        check_plane(&frame.y_plane, y_stride, row_bytes, h as usize, "luma")?;
-        // SAFETY: the source covers `rows` rows of `stride` bytes (checked).
-        unsafe {
-            self.context.UpdateSubresource(
-                &planes.y.0,
-                0,
-                None,
-                frame.y_plane.as_ptr().cast(),
-                y_stride as u32,
-                0,
-            );
+        self.write_plane(&planes.y.0, planes.dynamic, &frame.y_plane, y_stride, row_bytes, h as usize)?;
+        if let (Some((texture, _)), Some((uv_stride, uv_row))) = (&planes.uv, uv_layout) {
+            self.write_plane(texture, planes.dynamic, &frame.uv_plane, uv_stride, uv_row, ch as usize)?;
         }
-        if let Some((texture, _)) = &planes.uv {
-            let row_bytes = (cw * uv_bpp) as usize;
-            let uv_stride = if frame.uv_stride == 0 { row_bytes } else { frame.uv_stride as usize };
-            check_plane(&frame.uv_plane, uv_stride, row_bytes, ch as usize, "chroma")?;
-            // SAFETY: as above.
+        self.last_upload = Some(identity);
+        Ok(())
+    }
+
+    fn make_planes(
+        &self,
+        format: PixelFormat,
+        (w, h): (u32, u32),
+        y_format: DXGI_FORMAT,
+        uv_format: Option<DXGI_FORMAT>,
+        dynamic: bool,
+    ) -> Result<Planes> {
+        let y = self.plane_texture(w, h, y_format, dynamic)?;
+        let uv = match uv_format {
+            Some(f) => Some(self.plane_texture(w.div_ceil(2), h.div_ceil(2), f, dynamic)?),
+            None => None,
+        };
+        Ok(Planes {
+            format,
+            width: w,
+            height: h,
+            y,
+            uv,
+            dynamic,
+        })
+    }
+
+    /// Writes `rows` rows of `row_bytes` bytes, `stride` apart in `data`
+    /// (checked by [`check_plane`]), into a plane texture.
+    fn write_plane(
+        &self,
+        texture: &ID3D11Texture2D,
+        dynamic: bool,
+        data: &[u8],
+        stride: usize,
+        row_bytes: usize,
+        rows: usize,
+    ) -> Result<()> {
+        if !dynamic {
+            // SAFETY: the source covers `rows` rows of `stride` bytes.
             unsafe {
-                self.context.UpdateSubresource(
-                    texture,
-                    0,
-                    None,
-                    frame.uv_plane.as_ptr().cast(),
-                    uv_stride as u32,
-                    0,
-                );
+                self.context
+                    .UpdateSubresource(texture, 0, None, data.as_ptr().cast(), stride as u32, 0);
             }
+            return Ok(());
+        }
+        // SAFETY: WRITE_DISCARD maps the whole subresource: `rows` rows of
+        // `RowPitch` (>= row_bytes) bytes; the source holds `rows` rows of
+        // `stride` bytes (checked), the last one at least `row_bytes`.
+        unsafe {
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(texture, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                .map_err(|e| render_err("Map (plane)", e))?;
+            let dst = mapped.pData.cast::<u8>();
+            let pitch = mapped.RowPitch as usize;
+            if pitch == stride {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    dst,
+                    stride * (rows - 1) + row_bytes,
+                );
+            } else {
+                for row in 0..rows {
+                    std::ptr::copy_nonoverlapping(
+                        data.as_ptr().add(row * stride),
+                        dst.add(row * pitch),
+                        row_bytes,
+                    );
+                }
+            }
+            self.context.Unmap(texture, 0);
         }
         Ok(())
     }
 
-    fn plane_texture(&self, w: u32, h: u32, format: DXGI_FORMAT) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView)> {
+    fn plane_texture(
+        &self,
+        w: u32,
+        h: u32,
+        format: DXGI_FORMAT,
+        dynamic: bool,
+    ) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView)> {
+        let mut desc = texture_desc(w, h, format, D3D11_BIND_SHADER_RESOURCE.0 as u32, 0);
+        if dynamic {
+            desc.Usage = D3D11_USAGE_DYNAMIC;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE.0 as u32;
+        }
         // SAFETY: resource creation on a live device.
         unsafe {
             let mut texture = None;
             self.device
-                .CreateTexture2D(
-                    &texture_desc(w, h, format, D3D11_BIND_SHADER_RESOURCE.0 as u32, 0),
-                    None,
-                    Some(&mut texture),
-                )
+                .CreateTexture2D(&desc, None, Some(&mut texture))
                 .map_err(|e| render_err("CreateTexture2D (plane)", e))?;
             let texture: ID3D11Texture2D =
                 texture.ok_or_else(|| PlayerError::Render("D3D11: no plane texture".into()))?;
@@ -1288,6 +1569,7 @@ impl D3d11Renderer {
     /// and the view settings. Call [`present`](Self::present) to show it.
     pub fn render_frame(&mut self, frame: &VideoFrame, width: u32, height: u32, fit: FitMode) -> Result<()> {
         self.ensure_target(width, height)?;
+        self.wait_for_swap_chain();
         let started = Instant::now();
         self.upload(frame)?;
         let upload_ms = started.elapsed().as_secs_f32() * 1000.0;
@@ -1350,10 +1632,67 @@ impl D3d11Renderer {
         Ok(())
     }
 
+    /// Waits (bounded) until the window's swap chain can take a frame, once
+    /// per presented frame, so the picture is drawn as late as possible
+    /// and shown on the next refresh instead of queuing behind others.
+    fn wait_for_swap_chain(&mut self) {
+        let Target::Window(window) = &mut self.target else {
+            return;
+        };
+        let Some(handle) = window.latency else {
+            return;
+        };
+        if window.latency_waited {
+            return;
+        }
+        window.latency_waited = true;
+        // SAFETY: a live waitable handle owned by the window target.
+        let _ = unsafe { WaitForSingleObjectEx(handle, LATENCY_WAIT_MS, false) };
+    }
+
+    /// The pixel shader for `shader`'s constants: the specialised variant
+    /// (built on first use), else the full shader, which draws the same.
+    fn pixel_shader(&mut self, shader: &ShaderParams) -> ID3D11PixelShader {
+        let features = PsFeatures::for_draw(shader);
+        if features == PsFeatures::ALL {
+            return self.ps.clone();
+        }
+        if let Some((_, ps)) = self.ps_variants.iter().find(|(f, _)| *f == features) {
+            return ps.clone().unwrap_or_else(|| self.ps.clone());
+        }
+        let started = Instant::now();
+        let built = compile("ps_main", self.ps_target, features).and_then(|code| {
+            let mut ps = None;
+            // SAFETY: shader creation on a live device from fresh bytecode.
+            unsafe { self.device.CreatePixelShader(&code, None, Some(&mut ps)) }
+                .map_err(|e| render_err("CreatePixelShader (variant)", e))?;
+            ps.ok_or_else(|| PlayerError::Render("D3D11: no pixel shader".into()))
+        });
+        let ps = match built {
+            Ok(ps) => {
+                log::debug!(
+                    "d3d11: built pixel shader {features:?} in {:.1} ms",
+                    started.elapsed().as_secs_f32() * 1000.0
+                );
+                Some(ps)
+            }
+            Err(e) => {
+                log::warn!("d3d11: pixel shader {features:?} unavailable ({e}); using the full one");
+                None
+            }
+        };
+        self.ps_variants.push((features, ps.clone()));
+        ps.unwrap_or_else(|| self.ps.clone())
+    }
+
     fn draw(&mut self, shader: &ShaderParams) -> Result<()> {
         let Some(rtv) = self.rtv.clone() else {
             return Err(PlayerError::Render("D3D11: no render target".into()));
         };
+        if self.planes.is_none() {
+            return Err(PlayerError::Render("D3D11: no picture uploaded".into()));
+        }
+        let ps = self.pixel_shader(shader);
         let Some(planes) = &self.planes else {
             return Err(PlayerError::Render("D3D11: no picture uploaded".into()));
         };
@@ -1361,6 +1700,9 @@ impl D3d11Renderer {
             Some(planes.y.1.clone()),
             planes.uv.as_ref().map(|(_, v)| v.clone()),
         ];
+        // Letterboxed: the bars are cleared and the shader runs only over
+        // the picture's own rectangle (plus a pixel of margin).
+        let scissor = picture_scissor(shader.transform, self.width, self.height);
         // SAFETY: immediate-context calls on live resources; the constant
         // buffer is mapped for exactly one `ShaderParams`.
         unsafe {
@@ -1372,6 +1714,9 @@ impl D3d11Renderer {
             self.context.Unmap(&self.params, 0);
 
             let ctx = &self.context;
+            if scissor.is_some() {
+                ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+            }
             ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None::<&ID3D11DepthStencilView>);
             ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 TopLeftX: 0.0,
@@ -1381,12 +1726,23 @@ impl D3d11Renderer {
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             }]));
-            ctx.RSSetState(&self.rasterizer);
+            match scissor {
+                Some([x, y, w, h]) => {
+                    ctx.RSSetState(&self.rasterizer_scissor);
+                    ctx.RSSetScissorRects(Some(&[RECT {
+                        left: x as i32,
+                        top: y as i32,
+                        right: (x + w) as i32,
+                        bottom: (y + h) as i32,
+                    }]));
+                }
+                None => ctx.RSSetState(&self.rasterizer),
+            }
             ctx.OMSetBlendState(None, None, u32::MAX);
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.IASetInputLayout(None::<&ID3D11InputLayout>);
             ctx.VSSetShader(&self.vs, None);
-            ctx.PSSetShader(&self.ps, None);
+            ctx.PSSetShader(&ps, None);
             let buffers = [Some(self.params.clone())];
             ctx.VSSetConstantBuffers(0, Some(&buffers));
             ctx.PSSetConstantBuffers(0, Some(&buffers));
@@ -1415,6 +1771,7 @@ impl D3d11Renderer {
     pub fn present(&mut self) -> Result<()> {
         match &mut self.target {
             Target::Window(window) => {
+                window.latency_waited = false;
                 // SAFETY: plain present of a live swap chain.
                 let hr = unsafe { window.swapchain.Present(1, DXGI_PRESENT(0)) };
                 if hr.is_err() {
@@ -1432,6 +1789,7 @@ impl D3d11Renderer {
                     self.context.End(&shared.query);
                     self.context.Flush();
                     let deadline = Instant::now() + SHARED_SYNC_TIMEOUT;
+                    let mut polls = 0u32;
                     loop {
                         let mut done = BOOL(0);
                         let polled = self.context.GetData(
@@ -1443,7 +1801,15 @@ impl D3d11Renderer {
                         if polled.is_err() || done.as_bool() || Instant::now() >= deadline {
                             break;
                         }
-                        std::thread::yield_now();
+                        // A few quick polls catch an almost finished copy;
+                        // then sleep, so the raster thread never spins a
+                        // core at 100% while the GPU works.
+                        polls += 1;
+                        if polls <= SHARED_SYNC_SPINS {
+                            std::thread::yield_now();
+                        } else {
+                            std::thread::sleep(SHARED_SYNC_SLEEP);
+                        }
                     }
                 }
                 shared.ready = true;
@@ -1490,6 +1856,21 @@ fn check_plane(data: &[u8], stride: usize, row_bytes: usize, rows: usize, what: 
 const HLSL: &str = r#"
 // Veylo D3D11 video presenter: HLSL port of the GLES colour pipeline
 // (render/dmabuf_egl.rs FRAGMENT_BODY, itself a port of shader.wgsl).
+
+// Specialisation (PsFeatures): a stage defined to 0 is compiled out where
+// its constants would skip it anyway. Undefined = the full uber-shader.
+#ifndef VEYLO_HDR
+#define VEYLO_HDR 1
+#endif
+#ifndef VEYLO_BICUBIC
+#define VEYLO_BICUBIC 1
+#endif
+#ifndef VEYLO_POST
+#define VEYLO_POST 1
+#endif
+#ifndef VEYLO_OKLAB
+#define VEYLO_OKLAB 1
+#endif
 
 cbuffer Params : register(b0) {
     float4 u_transform;      // picture_uv = surface_uv * xy + zw
@@ -1856,9 +2237,11 @@ float3 gamut_clip(float3 rgb, float y_in) {
 }
 
 float3 map_gamut(float3 rgb) {
+#if VEYLO_OKLAB
     if (u_perceptual_gamut == 1) {
         return gamut_map_oklab(rgb);
     }
+#endif
     return gamut_clip(rgb, dot(target_luma(), rgb));
 }
 
@@ -1976,6 +2359,7 @@ float3 to_hdr10(float3 rgb) {
 }
 
 float3 to_display(float3 rgb) {
+#if VEYLO_HDR
     if (u_output_pq == 1) {
         return to_hdr10(rgb);
     }
@@ -1990,6 +2374,7 @@ float3 to_display(float3 rgb) {
         float3 lin = tone_map(nits, luma_weights(u_color_space));
         return srgb_oetf(map_gamut(to_target_primaries(lin, u_color_space)));
     }
+#endif
     if (u_color_space == CS_BT2020) {
         float3 lin = to_target_primaries(pow(max(rgb, TINY), 2.4), CS_BT2020);
         return pow(max(map_gamut(lin), TINY), 1.0 / 2.4);
@@ -2120,20 +2505,36 @@ float4 ps_main(VsOut input) : SV_Target {
     // The planes hold exactly the visible picture (no coded padding).
     float2 tex_uv = uv;
     float2 luma_size = u_tex.xy;
-    bool bicubic = u_hq == 1 && all(luma_size >= 4.0);
+#if VEYLO_POST
     bool enhance = u_sharpness > 0.001 || u_deband > 0.001;
+#else
+    bool enhance = false;
+#endif
     float3 rgb;
+    float4 base;
+#if VEYLO_BICUBIC
+    // HLSL's ?: evaluates both sides: a real branch keeps the 9 bicubic
+    // taps off bilinear pixels.
+    [branch]
+    if (u_hq == 1 && all(luma_size >= 4.0)) {
+        base = catmull_rom9(tex_uv, luma_size);
+    } else {
+        base = y_tex.SampleLevel(samp, clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw), 0.0);
+    }
+#else
+    base = y_tex.SampleLevel(samp, clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw), 0.0);
+#endif
     if (u_format == FORMAT_RGBA) {
-        rgb = bicubic
-            ? catmull_rom9(tex_uv, luma_size).rgb
-            : y_tex.SampleLevel(samp, clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw), 0.0).rgb;
+        rgb = base.rgb;
         if (enhance) {
             rgb = saturate(rgb + luma_delta(dot(rgb, LUMA_709), tex_uv, frag));
         }
+#if VEYLO_HDR
         if (u_output_pq == 1) {
             float3 nits = max(bt709_to_bt2020(srgb_eotf(rgb) * u_sdr_white), 0.0);
             return float4(picture_adjust(nits_to_pq(nits)), 1.0);
         }
+#endif
         if (u_output_gamut == GAMUT_P3) {
             rgb = srgb_oetf(saturate(bt709_to_display_p3(srgb_eotf(rgb))));
         }
@@ -2142,9 +2543,7 @@ float4 ps_main(VsOut input) : SV_Target {
         }
         return float4(rgb, 1.0);
     }
-    float y = bicubic
-        ? catmull_rom9(tex_uv, luma_size).r
-        : y_tex.SampleLevel(samp, clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw), 0.0).r;
+    float y = base.r;
     if (enhance) {
         y = saturate(y + luma_delta(y, tex_uv, frag));
     }

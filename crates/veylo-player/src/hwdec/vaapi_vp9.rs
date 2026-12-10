@@ -12,7 +12,7 @@
 use std::ffi::{c_int, c_uint, c_void};
 
 use super::ffi::{self, *};
-use super::vaapi::{hw_err, Display, Readback};
+use super::vaapi::{copy_plane, hw_err, Display, Readback};
 use super::zerocopy::{self, Decoded, ExportInfo, ExportSupport, ZeroCopy, OUTPUT_HOLD};
 use crate::bitstream::vp9::{
     split_vp9_superframe, Vp9FrameHeader, Vp9Parser, Vp9RefPool, Vp9RefSlot, MAX_SEGMENTS,
@@ -385,22 +385,9 @@ impl VaapiVp9Decoder {
         &self,
         context: VAContextID,
         ty: VABufferType,
-        data: &mut [T],
+        data: &[T],
     ) -> Result<VABufferID> {
-        let mut id = VA_INVALID_ID;
-        let status = unsafe {
-            (self.api().vaCreateBuffer)(
-                self.dpy(),
-                context,
-                ty,
-                std::mem::size_of_val(data) as c_uint,
-                1,
-                data.as_mut_ptr() as *mut c_void,
-                &mut id,
-            )
-        };
-        self.display.check(status, "vaCreateBuffer")?;
-        Ok(id)
+        self.display.create_buffer(context, ty, data)
     }
 
     fn submit(&self, frame: &[u8], hdr: &Vp9FrameHeader, surface: VASurfaceID) -> Result<()> {
@@ -413,12 +400,11 @@ impl VaapiVp9Decoder {
         let result = (|| -> Result<()> {
             let api = self.api();
             let dpy = self.dpy();
-            let mut pp = [self.build_picture_params(hdr)];
-            let mut sp = [Self::build_slice_params(hdr, frame.len())];
-            let mut data = frame.to_vec();
-            buffers.push(self.create_buffer(context, VAPictureParameterBufferType, &mut pp)?);
-            buffers.push(self.create_buffer(context, VASliceParameterBufferType, &mut sp)?);
-            buffers.push(self.create_buffer(context, VASliceDataBufferType, &mut data[..])?);
+            let pp = [self.build_picture_params(hdr)];
+            let sp = [Self::build_slice_params(hdr, frame.len())];
+            buffers.push(self.create_buffer(context, VAPictureParameterBufferType, &pp)?);
+            buffers.push(self.create_buffer(context, VASliceParameterBufferType, &sp)?);
+            buffers.push(self.create_buffer(context, VASliceDataBufferType, frame)?);
             unsafe {
                 self.display.check(
                     (api.vaBeginPicture)(dpy, context, surface),
@@ -677,16 +663,8 @@ impl VaapiVp9Decoder {
         // SAFETY: the driver mapped `data_size` bytes at `ptr` until unmap;
         // every row read below was bounds-checked against data_size.
         let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) };
-        let mut y_plane = Vec::with_capacity(y_row * h);
-        for row in 0..h {
-            let start = yo + row * yp;
-            y_plane.extend_from_slice(&data[start..start + y_row]);
-        }
-        let mut uv_plane = Vec::with_capacity(uv_row * uv_h);
-        for row in 0..uv_h {
-            let start = uvo + row * uvp;
-            uv_plane.extend_from_slice(&data[start..start + uv_row]);
-        }
+        let y_plane = copy_plane(&data[yo..], yp, h, y_row);
+        let uv_plane = copy_plane(&data[uvo..], uvp, uv_h, uv_row);
         unsafe {
             (api.vaUnmapBuffer)(dpy, image.buf);
         }

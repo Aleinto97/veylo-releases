@@ -1054,11 +1054,9 @@ class RustDiagHistory {
 
   void _addSpark(RustSparkSlice spark) {
     final last = _sparkSeq;
-    final available = [
-      spark.intervalMs.length,
-      spark.decodeMs.length,
-      spark.renderMs.length,
-    ].reduce((a, b) => a > b ? a : b);
+    var available = spark.intervalMs.length;
+    if (spark.decodeMs.length > available) available = spark.decodeMs.length;
+    if (spark.renderMs.length > available) available = spark.renderMs.length;
     if (available == 0) {
       _sparkSeq = spark.seq;
       return;

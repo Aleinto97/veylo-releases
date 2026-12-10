@@ -18,10 +18,12 @@ impl PcmFormat {
         }
     }
 
-    /// One sample (`b.len() == bytes_per_sample()`) as f32 in `-1.0..=1.0`.
-    /// Integers map full scale onto `[-1, 1)`; floats are clamped and NaN
-    /// becomes silence.
-    fn sample(self, b: &[u8]) -> f32 {
+    /// Convert whole samples of `bytes` (a trailing partial sample is
+    /// ignored) to f32 in `-1.0..=1.0`. Integers map full scale onto
+    /// `[-1, 1)`; floats are clamped and NaN becomes silence. The format is
+    /// matched once, outside the loop, so each arm is a tight monomorphic
+    /// loop the compiler can vectorise.
+    fn convert(self, bytes: &[u8]) -> Vec<f32> {
         fn float(x: f64) -> f32 {
             if x.is_nan() {
                 0.0
@@ -33,27 +35,44 @@ impl PcmFormat {
             // Sign-extend the 24-bit value from bit 23.
             (((v << 8) as i32) >> 8) as f32 / 8_388_608.0
         }
+        macro_rules! each {
+            ($n:literal, |$b:ident| $e:expr) => {
+                bytes
+                    .chunks_exact($n)
+                    .map(|c| {
+                        let $b: &[u8; $n] = c.try_into().expect("chunk of N bytes");
+                        $e
+                    })
+                    .collect()
+            };
+        }
         match self {
-            Self::U8 => (f32::from(b[0]) - 128.0) / 128.0,
-            Self::S8 => f32::from(b[0] as i8) / 128.0,
-            Self::S16Le => f32::from(i16::from_le_bytes([b[0], b[1]])) / 32_768.0,
-            Self::S16Be => f32::from(i16::from_be_bytes([b[0], b[1]])) / 32_768.0,
-            Self::S24Le => s24(u32::from(b[0]) | u32::from(b[1]) << 8 | u32::from(b[2]) << 16),
-            Self::S24Be => s24(u32::from(b[2]) | u32::from(b[1]) << 8 | u32::from(b[0]) << 16),
+            Self::U8 => each!(1, |b| (f32::from(b[0]) - 128.0) / 128.0),
+            Self::S8 => each!(1, |b| f32::from(b[0] as i8) / 128.0),
+            Self::S16Le => each!(2, |b| f32::from(i16::from_le_bytes(*b)) / 32_768.0),
+            Self::S16Be => each!(2, |b| f32::from(i16::from_be_bytes(*b)) / 32_768.0),
+            Self::S24Le => {
+                each!(3, |b| s24(u32::from(b[0])
+                    | u32::from(b[1]) << 8
+                    | u32::from(b[2]) << 16))
+            }
+            Self::S24Be => {
+                each!(3, |b| s24(u32::from(b[2])
+                    | u32::from(b[1]) << 8
+                    | u32::from(b[0]) << 16))
+            }
             Self::S32Le => {
-                (f64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]])) / 2_147_483_648.0) as f32
+                each!(4, |b| (f64::from(i32::from_le_bytes(*b)) / 2_147_483_648.0)
+                    as f32)
             }
             Self::S32Be => {
-                (f64::from(i32::from_be_bytes([b[0], b[1], b[2], b[3]])) / 2_147_483_648.0) as f32
+                each!(4, |b| (f64::from(i32::from_be_bytes(*b)) / 2_147_483_648.0)
+                    as f32)
             }
-            Self::F32Le => float(f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))),
-            Self::F32Be => float(f64::from(f32::from_be_bytes([b[0], b[1], b[2], b[3]]))),
-            Self::F64Le => float(f64::from_le_bytes([
-                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-            ])),
-            Self::F64Be => float(f64::from_be_bytes([
-                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-            ])),
+            Self::F32Le => each!(4, |b| float(f64::from(f32::from_le_bytes(*b)))),
+            Self::F32Be => each!(4, |b| float(f64::from(f32::from_be_bytes(*b)))),
+            Self::F64Le => each!(8, |b| float(f64::from_le_bytes(*b))),
+            Self::F64Be => each!(8, |b| float(f64::from_be_bytes(*b))),
         }
     }
 }
@@ -89,7 +108,6 @@ impl PcmDecoder {
     /// Convert `data` to interleaved f32 frames of at most
     /// [`PCM_MAX_FRAMES`]; a trailing partial frame is dropped.
     pub fn decode(&self, data: &[u8], pts: f64) -> Vec<AudioFrame> {
-        let bps = self.format.bytes_per_sample();
         let frame_bytes = self.frame_bytes();
         let whole = data.len() / frame_bytes * frame_bytes;
         if whole != data.len() {
@@ -106,10 +124,7 @@ impl PcmDecoder {
                 pts_secs: pts + (i * PCM_MAX_FRAMES) as f64 / rate,
                 sample_rate: self.sample_rate,
                 channels: self.channels,
-                samples: chunk
-                    .chunks_exact(bps)
-                    .map(|b| self.format.sample(b))
-                    .collect(),
+                samples: self.format.convert(chunk),
             })
             .collect()
     }

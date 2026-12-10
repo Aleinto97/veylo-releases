@@ -9,9 +9,10 @@
 
 use std::collections::HashMap;
 use std::ffi::{c_int, c_uint, c_void};
+use std::sync::Arc;
 
 use super::ffi::{self, *};
-use super::vaapi::{hw_err, Display, Readback, SeekFloor};
+use super::vaapi::{copy_plane, hw_err, Display, Readback, SeekFloor, SLICE_HEADER_PREFIX};
 use super::zerocopy::{self, Decoded, ExportInfo, ExportSupport, ZeroCopy, OUTPUT_HOLD};
 use crate::bitstream::hevc::{
     is_slice, is_sub_layer_non_ref, sei_hdr_metadata, HevcNalHeader, HvccConfig, ParsedNal, Pps,
@@ -157,8 +158,8 @@ struct PendingSlice {
 }
 
 struct PendingPicture {
-    sps: Sps,
-    pps: Pps,
+    sps: Arc<Sps>,
+    pps: Arc<Pps>,
     /// `None` while skipping (waiting for an IRAP, or an undecodable RASL).
     cur: Option<CurrentPicture>,
     pts_secs: f64,
@@ -177,9 +178,11 @@ pub struct VaapiHevcDecoder {
     /// 0 = Annex B input, otherwise the `hvcC` length-prefix size.
     nal_length_size: u8,
     vps: HashMap<u8, Vps>,
-    sps: HashMap<u32, Sps>,
+    sps: HashMap<u32, Arc<Sps>>,
     pps_raw: HashMap<u32, Vec<u8>>,
-    pps_cache: HashMap<u32, Pps>,
+    /// Parsed PPS, shared with the pictures that use it (no deep copy
+    /// per slice or picture).
+    pps_cache: HashMap<u32, Arc<Pps>>,
     dpb: HevcDpb,
     current: Option<PendingPicture>,
     /// Skip pictures until an IRAP picture (start / after a seek).
@@ -330,7 +333,7 @@ impl VaapiHevcDecoder {
             }
             NAL_SPS => {
                 let sps = Sps::parse(&nal.rbsp)?;
-                self.sps.insert(sps.sps_seq_parameter_set_id, sps);
+                self.sps.insert(sps.sps_seq_parameter_set_id, Arc::new(sps));
                 self.pps_cache.clear();
             }
             NAL_PPS => {
@@ -348,10 +351,10 @@ impl VaapiHevcDecoder {
         Ok(())
     }
 
-    fn lookup_pps(&mut self, pps_id: u32) -> Result<(Sps, Pps)> {
+    fn lookup_pps(&mut self, pps_id: u32) -> Result<(Arc<Sps>, Arc<Pps>)> {
         if let Some(pps) = self.pps_cache.get(&pps_id) {
             if let Some(sps) = self.sps.get(&pps.pps_seq_parameter_set_id) {
-                return Ok((sps.clone(), pps.clone()));
+                return Ok((Arc::clone(sps), Arc::clone(pps)));
             }
         }
         let raw = self.pps_raw.get(&pps_id).ok_or_else(|| {
@@ -365,8 +368,8 @@ impl VaapiHevcDecoder {
                 PlayerError::Bitstream(format!("PPS {pps_id} references unknown SPS {sps_id}"))
             })?
             .clone();
-        let pps = Pps::parse(raw, &sps)?;
-        self.pps_cache.insert(pps_id, pps.clone());
+        let pps = Arc::new(Pps::parse(raw, &sps)?);
+        self.pps_cache.insert(pps_id, Arc::clone(&pps));
         Ok((sps, pps))
     }
 
@@ -539,7 +542,9 @@ impl VaapiHevcDecoder {
     }
 
     fn handle_slice(&mut self, raw: &[u8], pts_secs: f64, frames: &mut Vec<Decoded>) -> Result<()> {
-        let nal = ParsedNal::new(raw)?;
+        // Only the slice segment header is parsed: unescape a prefix, and
+        // the whole unit only when the header runs past it.
+        let mut nal = ParsedNal::new_prefix(raw, SLICE_HEADER_PREFIX)?;
         let t = nal.header.nal_unit_type;
         let (first, pps_id) = SliceSegmentHeader::peek_pps_id(&nal.rbsp, t)?;
         let (sps, pps) = match self.lookup_pps(pps_id) {
@@ -556,7 +561,13 @@ impl VaapiHevcDecoder {
                 .as_ref()
                 .and_then(|p| p.last_independent.as_ref())
         };
-        let sh = SliceSegmentHeader::parse(&nal.rbsp, &nal.header, &sps, &pps, prev)?;
+        let sh = match SliceSegmentHeader::parse(&nal.rbsp, &nal.header, &sps, &pps, prev) {
+            Err(_) if nal.is_prefix() => {
+                nal = ParsedNal::new(raw)?;
+                SliceSegmentHeader::parse(&nal.rbsp, &nal.header, &sps, &pps, prev)?
+            }
+            r => r?,
+        };
 
         if first || self.current.is_none() {
             self.finish_picture(frames)?;
@@ -592,15 +603,15 @@ impl VaapiHevcDecoder {
 
     fn start_picture(
         &mut self,
-        sps: &Sps,
-        pps: &Pps,
+        sps: &Arc<Sps>,
+        pps: &Arc<Pps>,
         sh: &SliceSegmentHeader,
         pts_secs: f64,
         frames: &mut Vec<Decoded>,
     ) -> Result<()> {
         let skipped = |cur| PendingPicture {
-            sps: sps.clone(),
-            pps: pps.clone(),
+            sps: Arc::clone(sps),
+            pps: Arc::clone(pps),
             cur,
             pts_secs,
             slices: Vec::new(),
@@ -633,8 +644,8 @@ impl VaapiHevcDecoder {
             return Ok(());
         }
         self.current = Some(PendingPicture {
-            sps: sps.clone(),
-            pps: pps.clone(),
+            sps: Arc::clone(sps),
+            pps: Arc::clone(pps),
             cur: Some(cur),
             pts_secs,
             slices: Vec::new(),
@@ -965,22 +976,9 @@ impl VaapiHevcDecoder {
         &self,
         context: VAContextID,
         ty: VABufferType,
-        data: &mut [T],
+        data: &[T],
     ) -> Result<VABufferID> {
-        let mut id = VA_INVALID_ID;
-        let status = unsafe {
-            (self.api().vaCreateBuffer)(
-                self.dpy(),
-                context,
-                ty,
-                std::mem::size_of_val(data) as c_uint,
-                1,
-                data.as_mut_ptr() as *mut c_void,
-                &mut id,
-            )
-        };
-        self.display.check(status, "vaCreateBuffer")?;
-        Ok(id)
+        self.display.create_buffer(context, ty, data)
     }
 
     fn submit(
@@ -999,26 +997,25 @@ impl VaapiHevcDecoder {
         let result = (|| -> Result<()> {
             let api = self.api();
             let dpy = self.dpy();
-            let mut pp = [Self::build_picture_params(
+            let pp = [Self::build_picture_params(
                 pic,
                 cur,
                 surface,
                 reference_frames,
             )];
-            buffers.push(self.create_buffer(context, VAPictureParameterBufferType, &mut pp)?);
+            buffers.push(self.create_buffer(context, VAPictureParameterBufferType, &pp)?);
             if pic.sps.scaling_list_enabled_flag {
-                let mut iq = [Self::build_iq_matrix(&pic.pps)];
-                buffers.push(self.create_buffer(context, VAIQMatrixBufferType, &mut iq)?);
+                let iq = [Self::build_iq_matrix(&pic.pps)];
+                buffers.push(self.create_buffer(context, VAIQMatrixBufferType, &iq)?);
             }
             let head = buffers.len();
             let mut slice_bufs = Vec::with_capacity(pic.slices.len());
             for (i, slice) in pic.slices.iter().enumerate() {
                 let last = i + 1 == pic.slices.len();
-                let mut sp = [Self::build_slice_params(slice, &reference_frames, last)];
-                let p = self.create_buffer(context, VASliceParameterBufferType, &mut sp)?;
+                let sp = [Self::build_slice_params(slice, &reference_frames, last)];
+                let p = self.create_buffer(context, VASliceParameterBufferType, &sp)?;
                 buffers.push(p);
-                let mut data = slice.data.clone();
-                let d = self.create_buffer(context, VASliceDataBufferType, &mut data[..])?;
+                let d = self.create_buffer(context, VASliceDataBufferType, &slice.data[..])?;
                 buffers.push(d);
                 slice_bufs.push([p, d]);
             }
@@ -1199,16 +1196,8 @@ impl VaapiHevcDecoder {
         // SAFETY: the driver mapped `data_size` bytes at `ptr` until unmap;
         // every row read below was bounds-checked against data_size.
         let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) };
-        let mut y_plane = Vec::with_capacity(y_row * h);
-        for row in 0..h {
-            let start = yo + (ct + row) * yp + cl;
-            y_plane.extend_from_slice(&data[start..start + y_row]);
-        }
-        let mut uv_plane = Vec::with_capacity(uv_row * uv_h);
-        for row in 0..uv_h {
-            let start = uvo + (ct / 2 + row) * uvp + cl;
-            uv_plane.extend_from_slice(&data[start..start + uv_row]);
-        }
+        let y_plane = copy_plane(&data[yo + ct * yp + cl..], yp, h, y_row);
+        let uv_plane = copy_plane(&data[uvo + ct / 2 * uvp + cl..], uvp, uv_h, uv_row);
         unsafe {
             (api.vaUnmapBuffer)(dpy, image.buf);
         }
