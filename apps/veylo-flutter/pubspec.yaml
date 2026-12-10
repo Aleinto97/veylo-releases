@@ -1,7 +1,7 @@
 name: veylo_flutter
 description: "Veylo — fast, quiet media client in Flutter over the Rust core."
 publish_to: 'none'
-version: 0.14.12+1
+version: 0.14.13+1
 
 environment:
   sdk: ^3.14.0
