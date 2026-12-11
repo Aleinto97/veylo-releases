@@ -34,9 +34,19 @@
 //! `libEGL.so.1` (and `libGLESv2.so.2` as a fallback symbol source) are
 //! opened at run time, so nothing links against GL at build time.
 //!
-//! DMA-BUF import is optional: on drivers without
-//! `EGL_EXT_image_dma_buf_import` (and on Android, where no decoder
-//! exports DMA-BUFs) the renderer still draws CPU frames. On macOS,
+//! On Android the zero-copy pictures are MediaCodec's `AHardwareBuffer`s
+//! (`EGL_NATIVE_BUFFER_ANDROID` images on one external texture):
+//! [`DmaBufImportPath::HardwareBufferYuv`] samples their raw Y'CbCr through
+//! `GL_EXT_YUV_target`, so the shader converts, tone-maps and scales them
+//! exactly as CPU frames; without that extension
+//! [`DmaBufImportPath::HardwareBufferExternal`] takes the driver's
+//! conversion (never for Dolby Vision). Each draw hands the buffer an
+//! `EGL_ANDROID_native_fence_sync` release fence (else waits in
+//! `glFinish`), since Android has no implicit sync.
+//!
+//! Zero-copy import is optional: on drivers without
+//! `EGL_EXT_image_dma_buf_import` (or the Android extensions above) the
+//! renderer still draws CPU frames. On macOS,
 //! [`EglDmaBufRenderer::new_in_current_cgl_context`] attaches to the
 //! current CGL (desktop OpenGL) context instead of an EGL one.
 
@@ -81,6 +91,8 @@ type EglSurface = *mut c_void;
 type EglImage = *mut c_void;
 type EglDevice = *mut c_void;
 type EglClientBuffer = *mut c_void;
+#[cfg(target_os = "android")]
+type EglSync = *mut c_void;
 type EglInt = i32;
 type EglEnum = u32;
 type EglBoolean = u32;
@@ -146,6 +158,22 @@ const EGL_NO_CONTEXT: EglContext = std::ptr::null_mut();
 const EGL_NO_DISPLAY: EglDisplay = std::ptr::null_mut();
 const EGL_NO_SURFACE: EglSurface = std::ptr::null_mut();
 const EGL_NO_CONFIG_KHR: EglConfig = std::ptr::null_mut();
+/// `EGL_ANDROID_image_native_buffer`: an `AHardwareBuffer` image target.
+#[cfg(target_os = "android")]
+const EGL_NATIVE_BUFFER_ANDROID: EglEnum = 0x3140;
+#[cfg(target_os = "android")]
+const EGL_IMAGE_PRESERVED_KHR: EglInt = 0x30D2;
+#[cfg(target_os = "android")]
+const EGL_TRUE: EglInt = 1;
+/// `EGL_ANDROID_native_fence_sync`.
+#[cfg(target_os = "android")]
+const EGL_SYNC_NATIVE_FENCE_ANDROID: EglEnum = 0x3144;
+#[cfg(target_os = "android")]
+const EGL_SYNC_NATIVE_FENCE_FD_ANDROID: EglInt = 0x3145;
+#[cfg(target_os = "android")]
+const EGL_NO_NATIVE_FENCE_FD_ANDROID: EglInt = -1;
+#[cfg(target_os = "android")]
+const EGL_NO_SYNC_KHR: EglSync = std::ptr::null_mut();
 
 /// `DRM_FORMAT_MOD_INVALID` (drm_fourcc.h): "no explicit modifier".
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
@@ -341,6 +369,15 @@ type PfnCreateImageKhr = unsafe extern "C" fn(
     *const EglInt,
 ) -> EglImage;
 type PfnDestroyImageKhr = unsafe extern "C" fn(EglDisplay, EglImage) -> EglBoolean;
+/// `eglGetNativeClientBufferANDROID(const AHardwareBuffer *)`.
+#[cfg(target_os = "android")]
+type PfnGetNativeClientBufferAndroid = unsafe extern "C" fn(*const c_void) -> EglClientBuffer;
+#[cfg(target_os = "android")]
+type PfnCreateSyncKhr = unsafe extern "C" fn(EglDisplay, EglEnum, *const EglInt) -> EglSync;
+#[cfg(target_os = "android")]
+type PfnDestroySyncKhr = unsafe extern "C" fn(EglDisplay, EglSync) -> EglBoolean;
+#[cfg(target_os = "android")]
+type PfnDupNativeFenceFdAndroid = unsafe extern "C" fn(EglDisplay, EglSync) -> EglInt;
 type PfnImageTargetTexture2dOes = unsafe extern "C" fn(GLenum, *mut c_void);
 type PfnGetStringi = unsafe extern "C" fn(GLenum, GLuint) -> *const GLubyte;
 type PfnTexStorage2d = unsafe extern "C" fn(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
@@ -372,6 +409,16 @@ struct EglApi {
     get_current_surface: unsafe extern "C" fn(EglInt) -> EglSurface,
     create_image_khr: Option<PfnCreateImageKhr>,
     destroy_image_khr: Option<PfnDestroyImageKhr>,
+    /// `EGL_ANDROID_get_native_client_buffer`.
+    #[cfg(target_os = "android")]
+    get_native_client_buffer: Option<PfnGetNativeClientBufferAndroid>,
+    /// `EGL_KHR_fence_sync` + `EGL_ANDROID_native_fence_sync`.
+    #[cfg(target_os = "android")]
+    create_sync_khr: Option<PfnCreateSyncKhr>,
+    #[cfg(target_os = "android")]
+    destroy_sync_khr: Option<PfnDestroySyncKhr>,
+    #[cfg(target_os = "android")]
+    dup_native_fence_fd: Option<PfnDupNativeFenceFdAndroid>,
 }
 
 impl EglApi {
@@ -416,6 +463,14 @@ impl EglApi {
                 get_current_surface: core!("eglGetCurrentSurface"),
                 create_image_khr: fn_from_ptr(ext("eglCreateImageKHR")),
                 destroy_image_khr: fn_from_ptr(ext("eglDestroyImageKHR")),
+                #[cfg(target_os = "android")]
+                get_native_client_buffer: fn_from_ptr(ext("eglGetNativeClientBufferANDROID")),
+                #[cfg(target_os = "android")]
+                create_sync_khr: fn_from_ptr(ext("eglCreateSyncKHR")),
+                #[cfg(target_os = "android")]
+                destroy_sync_khr: fn_from_ptr(ext("eglDestroySyncKHR")),
+                #[cfg(target_os = "android")]
+                dup_native_fence_fd: fn_from_ptr(ext("eglDupNativeFenceFDANDROID")),
                 get_proc_address,
                 _lib: lib,
             })
@@ -1162,6 +1217,18 @@ struct GlFlavor {
     /// shaders compile on driver threads and `GL_COMPLETION_STATUS_KHR`
     /// says, without waiting, when a program has linked.
     parallel_compile: bool,
+    /// `GL_EXT_YUV_target` with `samplerExternalOES` (ESSL 3): external
+    /// images can be sampled as raw Y'CbCr (`__samplerExternal2DY2YEXT`).
+    yuv_target: bool,
+    /// `EGL_ANDROID_get_native_client_buffer` and
+    /// `EGL_ANDROID_image_native_buffer`: `AHardwareBuffer`s import as
+    /// EGL images.
+    #[cfg(target_os = "android")]
+    native_buffer: bool,
+    /// `EGL_KHR_fence_sync` and `EGL_ANDROID_native_fence_sync`: a draw
+    /// can hand out a sync fd that signals once the GPU is done with it.
+    #[cfg(target_os = "android")]
+    native_fence: bool,
 }
 
 /// Queries the display and the current GL context.
@@ -1236,6 +1303,13 @@ fn collect_probe(
             parallel_compile: gl.max_shader_compiler_threads.is_some()
                 && (has_gl("GL_KHR_parallel_shader_compile")
                     || has_gl("GL_ARB_parallel_shader_compile")),
+            yuv_target: external_essl3 && has_gl("GL_EXT_YUV_target"),
+            #[cfg(target_os = "android")]
+            native_buffer: has_word(&egl_exts, "EGL_ANDROID_get_native_client_buffer")
+                && has_word(&egl_exts, "EGL_ANDROID_image_native_buffer"),
+            #[cfg(target_os = "android")]
+            native_fence: has_word(&egl_exts, "EGL_KHR_fence_sync")
+                && has_word(&egl_exts, "EGL_ANDROID_native_fence_sync"),
         },
     )
 }
@@ -1454,8 +1528,39 @@ uniform int u_hq;            // 1 = Catmull-Rom bicubic luma / RGBA
 #ifdef VEYLO_EXTERNAL
 uniform highp samplerExternalOES ext_tex;
 #else
+#ifdef VEYLO_YUV_TARGET
+// One external image sampled as raw Y'CbCr (GL_EXT_YUV_target): .r = Y',
+// .g = Cb, .b = Cr, normalised to the buffer's own bit depth, with no
+// driver conversion. Its coded size comes as a uniform (textureSize is not
+// promised for this sampler type).
+uniform highp __samplerExternal2DY2YEXT yuv_tex;
+uniform vec2 u_yuv_size;
+#else
 uniform highp sampler2D y_tex;
 uniform highp sampler2D uv_tex;
+#endif
+#endif
+
+// Plane taps of the Y'CbCr paths: LUMA_TAP returns the luma (or RGBA)
+// texel in .r (.rgba), CHROMA_TAP the Cb / Cr texel in .rg (.rgba for
+// byte-split P010), P010_SCALE turns a P010 sample into its 10-bit code.
+// (Unused by the driver-converted VEYLO_EXTERNAL path.)
+#ifdef VEYLO_YUV_TARGET
+#define LUMA_TAP(p) texture(yuv_tex, p)
+#define CHROMA_TAP(p) texture(yuv_tex, p).gbgb
+#define LUMA_SIZE u_yuv_size
+// Each plane is filtered at its own resolution (as with two planes), so
+// the chroma siting shift below applies alike.
+#define CHROMA_WIDTH ceil(0.5 * u_yuv_size.x)
+// 10-bit samples come back as code / 1023.
+#define P010_SCALE 1023.0
+#else
+#define LUMA_TAP(p) textureLod(y_tex, p, 0.0)
+#define CHROMA_TAP(p) textureLod(uv_tex, p, 0.0)
+#define LUMA_SIZE vec2(textureSize(y_tex, 0))
+#define CHROMA_WIDTH float(textureSize(uv_tex, 0).x)
+// R16 unorm returns v / 65535; P010 keeps the 10-bit code in bits 6..15.
+#define P010_SCALE (65535.0 / 64.0)
 #endif
 
 const int FORMAT_RGBA = 1;
@@ -2078,7 +2183,7 @@ float luma_at(vec2 p) {
 #ifdef VEYLO_EXTERNAL
     return dot(texture(ext_tex, clamp(p, u_chroma_bounds.xy, u_chroma_bounds.zw)).rgb, LUMA_709);
 #else
-    vec4 t = textureLod(y_tex, clamp(p, u_luma_bounds.xy, u_luma_bounds.zw), 0.0);
+    vec4 t = LUMA_TAP(clamp(p, u_luma_bounds.xy, u_luma_bounds.zw));
     return u_format == FORMAT_RGBA ? dot(t.rgb, LUMA_709) : plane_luma(t);
 #endif
 }
@@ -2127,7 +2232,7 @@ float luma_delta(float y, vec2 p) {
 #endif
 
 #if !defined(VEYLO_EXTERNAL) && !defined(VEYLO_NO_HQ)
-// Catmull-Rom bicubic of y_tex (luma, or the RGBA picture) from 9 bilinear
+// Catmull-Rom bicubic of the luma plane (or the RGBA picture) from 9 bilinear
 // taps: on each axis the two middle taps of the 4-tap kernel share one
 // bilinear fetch placed at w2 / (w1 + w2), so the 16-texel footprint costs
 // 9 fetches with exactly the 16-tap result. Every tap is clamped to the
@@ -2152,15 +2257,15 @@ vec4 catmull_rom9(vec2 uv, vec2 size) {
     vec2 t3 = clamp((tex_pos1 + 2.0) * inv, lo, hi);
     vec2 t12 = clamp((tex_pos1 + w2 / w12) * inv, lo, hi);
     vec4 sum =
-        (textureLod(y_tex, vec2(t0.x, t0.y), 0.0) * w0.x
-            + textureLod(y_tex, vec2(t12.x, t0.y), 0.0) * w12.x
-            + textureLod(y_tex, vec2(t3.x, t0.y), 0.0) * w3.x) * w0.y
-        + (textureLod(y_tex, vec2(t0.x, t12.y), 0.0) * w0.x
-            + textureLod(y_tex, vec2(t12.x, t12.y), 0.0) * w12.x
-            + textureLod(y_tex, vec2(t3.x, t12.y), 0.0) * w3.x) * w12.y
-        + (textureLod(y_tex, vec2(t0.x, t3.y), 0.0) * w0.x
-            + textureLod(y_tex, vec2(t12.x, t3.y), 0.0) * w12.x
-            + textureLod(y_tex, vec2(t3.x, t3.y), 0.0) * w3.x) * w3.y;
+        (LUMA_TAP(vec2(t0.x, t0.y)) * w0.x
+            + LUMA_TAP(vec2(t12.x, t0.y)) * w12.x
+            + LUMA_TAP(vec2(t3.x, t0.y)) * w3.x) * w0.y
+        + (LUMA_TAP(vec2(t0.x, t12.y)) * w0.x
+            + LUMA_TAP(vec2(t12.x, t12.y)) * w12.x
+            + LUMA_TAP(vec2(t3.x, t12.y)) * w3.x) * w12.y
+        + (LUMA_TAP(vec2(t0.x, t3.y)) * w0.x
+            + LUMA_TAP(vec2(t12.x, t3.y)) * w12.x
+            + LUMA_TAP(vec2(t3.x, t3.y)) * w3.x) * w3.y;
     return sum;
 }
 #endif
@@ -2186,10 +2291,10 @@ vec3 analysis_rgb(vec2 tex_uv) {
 #ifdef VEYLO_EXTERNAL
     return texture(ext_tex, clamp(tex_uv, u_chroma_bounds.xy, u_chroma_bounds.zw)).rgb;
 #else
-    float y = plane_luma(textureLod(y_tex, clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw), 0.0));
-    vec2 c = plane_chroma(textureLod(uv_tex, clamp(tex_uv, u_chroma_bounds.xy, u_chroma_bounds.zw), 0.0));
+    float y = plane_luma(LUMA_TAP(clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw)));
+    vec2 c = plane_chroma(CHROMA_TAP(clamp(tex_uv, u_chroma_bounds.xy, u_chroma_bounds.zw)));
     if (u_format == FORMAT_P010 || u_format == FORMAT_P010_RG8) {
-        return p010_to_rgb(vec3(y, c) * (65535.0 / 64.0), u_color_space);
+        return p010_to_rgb(vec3(y, c) * P010_SCALE, u_color_space);
     }
     return ycbcr8_to_rgb(vec3(y, c), u_color_space);
 #endif
@@ -2234,7 +2339,7 @@ void main() {
     // texel centres), and so does downscaling: Catmull-Rom is an
     // interpolator, sharper than bilinear only between source texels, and
     // its 9 fetches over a 4K surface cost bandwidth for no gain there.
-    vec2 luma_size = vec2(textureSize(y_tex, 0));
+    vec2 luma_size = LUMA_SIZE;
     vec2 footprint = fwidth(tex_uv) * luma_size;
     bool upscaling = any(lessThan(footprint, vec2(0.99)));
     bool bicubic = u_hq == 1 && upscaling && all(greaterThanEqual(luma_size, vec2(4.0)));
@@ -2252,11 +2357,11 @@ void main() {
 #else
     // Luma, or the RGBA picture: bicubic or bilinear.
 #ifdef VEYLO_NO_HQ
-    vec4 base = textureLod(y_tex, clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw), 0.0);
+    vec4 base = LUMA_TAP(clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw));
 #else
     vec4 base = bicubic
         ? catmull_rom9(tex_uv, luma_size)
-        : textureLod(y_tex, clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw), 0.0);
+        : LUMA_TAP(clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw));
 #endif
     vec3 rgb;
     if (u_format == FORMAT_RGBA) {
@@ -2278,12 +2383,11 @@ void main() {
         // 4:2:0 chroma is co-sited with the left luma column (MPEG-2,
         // H.264, HEVC default) and centred vertically: a quarter chroma
         // texel to the right of the centred position.
-        float chroma_w = float(textureSize(uv_tex, 0).x);
+        float chroma_w = CHROMA_WIDTH;
         vec2 chroma_uv = tex_uv + vec2(0.25 / chroma_w, 0.0);
-        vec2 c = plane_chroma(textureLod(uv_tex, clamp(chroma_uv, u_chroma_bounds.xy, u_chroma_bounds.zw), 0.0));
+        vec2 c = plane_chroma(CHROMA_TAP(clamp(chroma_uv, u_chroma_bounds.xy, u_chroma_bounds.zw)));
         if (u_format == FORMAT_P010 || u_format == FORMAT_P010_RG8) {
-            // R16 unorm returns v / 65535; P010 keeps the 10-bit code in bits 6..15.
-            rgb = p010_to_rgb(vec3(y, c) * (65535.0 / 64.0), u_color_space);
+            rgb = p010_to_rgb(vec3(y, c) * P010_SCALE, u_color_space);
         } else {
             rgb = ycbcr8_to_rgb(vec3(y, c), u_color_space);
         }
@@ -2311,20 +2415,61 @@ void main() {
 #endif
 "#;
 
+/// How a program samples the picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Sampler {
+    /// Luma and chroma planes as `sampler2D`s (two-plane DMA-BUFs, CPU
+    /// frames); the shader converts Y'CbCr -> R'G'B'.
+    Planes,
+    /// One `samplerExternalOES` image the driver converts to R'G'B'
+    /// (`VEYLO_EXTERNAL`).
+    External,
+    /// One external image sampled as raw Y'CbCr through
+    /// `__samplerExternal2DY2YEXT` (`GL_EXT_YUV_target`,
+    /// `VEYLO_YUV_TARGET`); the shader converts, as for planes.
+    Yuv,
+}
+
+impl From<bool> for Sampler {
+    /// `true`: the driver-converted external image.
+    fn from(external: bool) -> Self {
+        if external {
+            Self::External
+        } else {
+            Self::Planes
+        }
+    }
+}
+
+impl Sampler {
+    /// An external image (`GL_TEXTURE_EXTERNAL_OES`, GLES only).
+    fn external_image(self) -> bool {
+        self != Self::Planes
+    }
+}
+
 /// GLSL preamble for the context flavour (GLES 3.00 or desktop 3.30 core).
-fn shader_header(gles: bool, external: bool) -> String {
+/// `yuv_extension`: enable `GL_EXT_YUV_target` (the fragment shader of a
+/// [`Sampler::Yuv`] program; never its vertex shader, which needs nothing
+/// from it).
+fn shader_header(gles: bool, sampler: Sampler, yuv_extension: bool) -> String {
     let mut header = String::new();
     if gles {
         header.push_str("#version 300 es\n");
-        if external {
+        if sampler.external_image() {
             header.push_str("#extension GL_OES_EGL_image_external_essl3 : require\n");
+        }
+        if sampler == Sampler::Yuv && yuv_extension {
+            header.push_str("#extension GL_EXT_YUV_target : require\n");
         }
         header.push_str("precision highp float;\nprecision highp int;\n");
     } else {
         header.push_str("#version 330 core\n");
     }
-    if external {
-        header.push_str("#define VEYLO_EXTERNAL 1\n");
+    match sampler {
+        Sampler::Planes => {}
+        Sampler::External => header.push_str("#define VEYLO_EXTERNAL 1\n"),
+        Sampler::Yuv => header.push_str("#define VEYLO_YUV_TARGET 1\n"),
     }
     header
 }
@@ -2356,6 +2501,8 @@ struct Program {
     contrast_recovery: GLint,
     analysis_size: GLint,
     dither_lsb: GLint,
+    /// `u_yuv_size` ([`Sampler::Yuv`] programs; -1 elsewhere).
+    yuv_size: GLint,
 }
 
 /// Texture unit of the luminance grid (`u_luma_low`).
@@ -2426,11 +2573,14 @@ impl ShaderFeatures {
     fn for_draw(
         spec: &DrawSpec,
         settings: &VideoRenderSettings,
-        external: bool,
+        sampler: impl Into<Sampler>,
         contrast_recovery: f32,
     ) -> Self {
+        let sampler = sampler.into();
+        let external = sampler == Sampler::External;
         let enhance = settings.sharpness > 0.001 || settings.deband > 0.001;
-        // The external path never scales bicubically.
+        // The driver-converted external path never scales bicubically
+        // (raw Y'CbCr samples, like planes, do: on luma).
         let hq = settings.high_quality_scaling && !external;
         if !external && spec.format == FORMAT_RGBA {
             // RGBA returns before the colour pipeline.
@@ -2509,21 +2659,21 @@ impl SpecConsts {
     }
 }
 
-/// A shader variant: display or luminance-analysis program, two-plane /
-/// CPU or external OES, its stages and (display programs) optionally the
-/// stream's modes as constants.
+/// A shader variant: display or luminance-analysis program, its
+/// [`Sampler`] (two-plane / CPU, external OES or raw Y'CbCr), its stages
+/// and (display programs) optionally the stream's modes as constants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ShaderKey {
-    external: bool,
+    sampler: Sampler,
     analysis: bool,
     features: ShaderFeatures,
     spec: Option<SpecConsts>,
 }
 
 impl ShaderKey {
-    fn display(external: bool, features: ShaderFeatures) -> Self {
+    fn display(sampler: impl Into<Sampler>, features: ShaderFeatures) -> Self {
         Self {
-            external,
+            sampler: sampler.into(),
             analysis: false,
             features,
             spec: None,
@@ -2531,9 +2681,9 @@ impl ShaderKey {
     }
 
     /// The analysis pass decodes HDR and nothing else.
-    fn analysis(external: bool) -> Self {
+    fn analysis(sampler: impl Into<Sampler>) -> Self {
         Self {
-            external,
+            sampler: sampler.into(),
             analysis: true,
             features: ShaderFeatures::HDR,
             spec: None,
@@ -2554,7 +2704,17 @@ impl ShaderKey {
     }
 
     fn header(self, gles: bool) -> String {
-        let mut header = shader_header(gles, self.external);
+        self.header_with(gles, true)
+    }
+
+    /// The vertex shader's preamble: the fragment one without
+    /// `GL_EXT_YUV_target` (identical for every other sampler).
+    fn vertex_header(self, gles: bool) -> String {
+        self.header_with(gles, false)
+    }
+
+    fn header_with(self, gles: bool, yuv_extension: bool) -> String {
+        let mut header = shader_header(gles, self.sampler, yuv_extension);
         if self.analysis {
             header.push_str("#define VEYLO_ANALYSIS 1\n");
         }
@@ -2575,7 +2735,7 @@ struct PendingProgram {
     id: GLuint,
     vs: GLuint,
     fs: GLuint,
-    external: bool,
+    sampler: Sampler,
 }
 
 impl PendingProgram {
@@ -2610,7 +2770,7 @@ fn start_shader(gl: &GlApi, kind: GLenum, source: &str) -> Result<GLuint> {
 /// without reading any status back, so several builds (or the frames
 /// drawn meanwhile) overlap the driver's compile threads.
 fn start_program(gl: &GlApi, gles: bool, key: ShaderKey) -> Result<PendingProgram> {
-    let header = key.header(gles);
+    let header = key.vertex_header(gles);
     let vs = start_shader(gl, GL_VERTEX_SHADER, &format!("{header}{VERTEX_BODY}"))?;
     let fs = match start_shader(gl, GL_FRAGMENT_SHADER, &key.fragment_source(gles)) {
         Ok(fs) => fs,
@@ -2633,7 +2793,7 @@ fn start_program(gl: &GlApi, gles: bool, key: ShaderKey) -> Result<PendingProgra
             id,
             vs,
             fs,
-            external: key.external,
+            sampler: key.sampler,
         })
     }
 }
@@ -2653,7 +2813,7 @@ fn finish_program(gl: &GlApi, pending: PendingProgram) -> Result<Program> {
         id,
         vs,
         fs,
-        external,
+        sampler,
     } = pending;
     unsafe {
         let mut linked = GL_FALSE;
@@ -2712,13 +2872,20 @@ fn finish_program(gl: &GlApi, pending: PendingProgram) -> Result<Program> {
             contrast_recovery: loc("u_contrast_recovery"),
             analysis_size: loc("u_analysis_size"),
             dither_lsb: loc("u_dither_lsb"),
+            yuv_size: if sampler == Sampler::Yuv {
+                loc("u_yuv_size")
+            } else {
+                -1
+            },
         };
         (gl.use_program)(id);
-        if external {
-            (gl.uniform1i)(loc("ext_tex"), 0);
-        } else {
-            (gl.uniform1i)(loc("y_tex"), 0);
-            (gl.uniform1i)(loc("uv_tex"), 1);
+        match sampler {
+            Sampler::External => (gl.uniform1i)(loc("ext_tex"), 0),
+            Sampler::Yuv => (gl.uniform1i)(loc("yuv_tex"), 0),
+            Sampler::Planes => {
+                (gl.uniform1i)(loc("y_tex"), 0);
+                (gl.uniform1i)(loc("uv_tex"), 1);
+            }
         }
         (gl.uniform1i)(loc("u_luma_low"), LUMA_UNIT);
         gl.check("shader program setup").inspect_err(|_| {
@@ -2901,6 +3068,38 @@ fn import_order(
     order
 }
 
+/// The program an import path's images are drawn with.
+fn path_sampler(path: DmaBufImportPath) -> Sampler {
+    match path {
+        DmaBufImportPath::TwoPlaneTexture2D => Sampler::Planes,
+        DmaBufImportPath::ExternalOes | DmaBufImportPath::HardwareBufferExternal => {
+            Sampler::External
+        }
+        DmaBufImportPath::HardwareBufferYuv => Sampler::Yuv,
+    }
+}
+
+/// How an Android `AHardwareBuffer` picture is sampled: raw Y'CbCr
+/// (`GL_EXT_YUV_target`) whenever that program exists, so the shader does
+/// the exact conversion, HDR and scaling as for CPU frames; else the
+/// driver's `samplerExternalOES` conversion, never for Dolby Vision
+/// IPT-PQ-c2 (its matrix is unknown to the driver: purple / green). `None`:
+/// the picture cannot be drawn zero-copy.
+#[cfg(any(target_os = "android", test))]
+fn hardware_buffer_path(
+    has_yuv: bool,
+    has_external: bool,
+    color_space: ColorSpace,
+) -> Option<DmaBufImportPath> {
+    if has_yuv {
+        Some(DmaBufImportPath::HardwareBufferYuv)
+    } else if has_external && color_space != ColorSpace::DolbyVisionIpt {
+        Some(DmaBufImportPath::HardwareBufferExternal)
+    } else {
+        None
+    }
+}
+
 /// The DMA-BUF layout facts the import needs.
 #[derive(Debug, Clone, Copy)]
 struct FrameLayout {
@@ -2925,6 +3124,18 @@ impl FrameLayout {
         };
         if buf.width == 0 || buf.height == 0 {
             return Err(render_err("empty DMA-BUF"));
+        }
+        // An AHardwareBuffer is one image of `width` x `height`; its plane
+        // layout is the driver's business.
+        #[cfg(target_os = "android")]
+        if buf.hardware_buffer.is_some() {
+            let none = DmaBufPlane { offset: 0, pitch: 0 };
+            return Ok(Self {
+                format,
+                width: buf.width,
+                height: buf.height,
+                planes: [none, none],
+            });
         }
         let [y, uv] = match buf.planes.as_slice() {
             [y, uv, ..] => [*y, *uv],
@@ -3597,6 +3808,8 @@ struct DrawSpec {
     hdr_metadata: HdrMetadata,
     /// This frame's luminance analysis, when it ran.
     analysis: Option<HdrAnalysis>,
+    /// `u_yuv_size`: the coded size of a [`Sampler::Yuv`] image.
+    yuv_size: Option<[GLfloat; 2]>,
 }
 
 /// What the luminance analysis of an HDR frame hands to the draw.
@@ -3684,6 +3897,9 @@ pub struct EglDmaBufRenderer {
     flavor: GlFlavor,
     program: Program,
     external_program: Option<Program>,
+    /// The plain [`Sampler::Yuv`] program (Android with
+    /// `GL_EXT_YUV_target`; `None` elsewhere or when the driver refused it).
+    yuv_program: Option<Program>,
     vao: GLuint,
     y_tex: GLuint,
     uv_tex: GLuint,
@@ -3729,6 +3945,8 @@ pub struct EglDmaBufRenderer {
     /// Draw with the full uber-shader whatever the frame needs (the tests
     /// compare every variant with it).
     full_shader_only: bool,
+    /// Settings / transfer pairs [`Self::warm_up`] built the programs of.
+    warmed: Vec<(VideoRenderSettings, TransferFunction)>,
     /// Programs being compiled on the driver's threads
     /// (`GL_KHR_parallel_shader_compile`), oldest first: specialised
     /// display programs, and variants started ahead of the draw that
@@ -3775,7 +3993,8 @@ pub struct EglDmaBufRenderer {
     /// GPU timing of draws; `None` without timer queries.
     gpu_timer: Option<GpuTimer>,
     /// DMA-BUFs can be imported (`EGL_EXT_image_dma_buf_import`,
-    /// `eglCreateImageKHR`, `glEGLImageTargetTexture2DOES`, Linux). CPU
+    /// `eglCreateImageKHR`, `glEGLImageTargetTexture2DOES`, Linux), or on
+    /// Android `AHardwareBuffer`s (see [`Self::dmabuf_import_gap`]). CPU
     /// frames draw either way.
     dmabuf_import: bool,
     /// A software / paravirtual GL (SwiftShader, Apple Software Renderer,
@@ -3895,6 +4114,7 @@ impl EglDmaBufRenderer {
             flavor,
             program: Program::default(),
             external_program: None,
+            yuv_program: None,
             vao: 0,
             y_tex: 0,
             uv_tex: 0,
@@ -3915,6 +4135,7 @@ impl EglDmaBufRenderer {
             luma: LumaGrid::default(),
             luma_tried: false,
             full_shader_only: false,
+            warmed: Vec::new(),
             pending: Vec::new(),
             specialize: flavor.parallel_compile && !reduced_quality,
             specialize_sync: false,
@@ -3940,7 +4161,39 @@ impl EglDmaBufRenderer {
         Ok(renderer)
     }
 
+    /// Why zero-copy pictures cannot be imported here, if they cannot. On
+    /// Android they are `AHardwareBuffer`s instead of DMA-BUFs: they need
+    /// `EGL_ANDROID_get_native_client_buffer`,
+    /// `EGL_ANDROID_image_native_buffer`, `eglCreateImageKHR`,
+    /// `glEGLImageTargetTexture2DOES` and `samplerExternalOES` in ESSL 3
+    /// (and, checked at init, a program that samples them).
+    #[cfg(target_os = "android")]
+    fn dmabuf_import_gap(&self) -> Option<&'static str> {
+        if !self.flavor.native_buffer {
+            return Some(
+                "EGL lacks EGL_ANDROID_get_native_client_buffer / EGL_ANDROID_image_native_buffer",
+            );
+        }
+        let Some(egl) = self.egl else {
+            return Some("no EGL");
+        };
+        if egl.get_native_client_buffer.is_none() {
+            return Some("EGL lacks eglGetNativeClientBufferANDROID");
+        }
+        if egl.create_image_khr.is_none() || egl.destroy_image_khr.is_none() {
+            return Some("EGL lacks eglCreateImageKHR / eglDestroyImageKHR");
+        }
+        if self.gl.egl_image_target_texture_2d_oes.is_none() {
+            return Some("GL lacks glEGLImageTargetTexture2DOES");
+        }
+        if !self.flavor.external_essl3 {
+            return Some("GL lacks GL_OES_EGL_image_external_essl3");
+        }
+        None
+    }
+
     /// Why DMA-BUFs cannot be imported here, if they cannot.
+    #[cfg(not(target_os = "android"))]
     fn dmabuf_import_gap(&self) -> Option<&'static str> {
         if !cfg!(target_os = "linux") {
             return Some("DMA-BUF import is Linux-only");
@@ -3991,10 +4244,23 @@ impl EglDmaBufRenderer {
                 .flavor
                 .external_essl3
                 .then(|| start_program(gl, true, ShaderKey::display(true, ShaderFeatures::NONE)));
+            // Raw Y'CbCr sampling serves the Android hardware buffers only.
+            let yuv = (cfg!(target_os = "android") && self.dmabuf_import && self.flavor.yuv_target)
+                .then(|| {
+                    start_program(gl, true, ShaderKey::display(Sampler::Yuv, ShaderFeatures::NONE))
+                });
             let plain = plain.and_then(|p| finish_program(gl, p));
             match external.map(|e| e.and_then(|e| finish_program(gl, e))) {
                 Some(Ok(p)) => self.external_program = Some(p),
                 Some(Err(e)) => log::debug!("dmabuf_egl: external OES program unavailable: {e}"),
+                None => {}
+            }
+            match yuv.map(|e| e.and_then(|e| finish_program(gl, e))) {
+                Some(Ok(p)) => self.yuv_program = Some(p),
+                Some(Err(e)) => {
+                    log::warn!("dmabuf_egl: GL_EXT_YUV_target program unavailable: {e}");
+                    gl.drain_errors();
+                }
                 None => {}
             }
             self.program = plain?;
@@ -4009,7 +4275,7 @@ impl EglDmaBufRenderer {
                     (self.uv_tex, GL_TEXTURE_2D),
                     (self.ext_tex, GL_TEXTURE_EXTERNAL_OES),
                 ] {
-                    if target == GL_TEXTURE_EXTERNAL_OES && self.external_program.is_none() {
+                    if target == GL_TEXTURE_EXTERNAL_OES && !self.has_external_program() {
                         continue;
                     }
                     (gl.active_texture)(GL_TEXTURE0);
@@ -4023,6 +4289,12 @@ impl EglDmaBufRenderer {
             gl.check("texture setup")
         })();
         saved.restore(gl);
+        // Android: the hardware buffers need a program that samples them.
+        #[cfg(target_os = "android")]
+        if self.dmabuf_import && !self.has_external_program() {
+            log::info!("dmabuf_egl: no external image program; drawing CPU frames only");
+            self.dmabuf_import = false;
+        }
         if result.is_ok() {
             log::debug!(
                 "dmabuf_egl: {} on {} ({}), external OES program: {}",
@@ -4031,8 +4303,30 @@ impl EglDmaBufRenderer {
                 self.info.egl_platform,
                 self.external_program.is_some()
             );
+            #[cfg(target_os = "android")]
+            log::info!(
+                "dmabuf_egl: AHardwareBuffer import {}, GL_EXT_YUV_target program {}, native fences {}",
+                self.dmabuf_import,
+                self.yuv_program.is_some(),
+                self.flavor.native_fence
+            );
         }
         result
+    }
+
+    /// A program samples `GL_TEXTURE_EXTERNAL_OES` images (driver-converted
+    /// or raw Y'CbCr).
+    fn has_external_program(&self) -> bool {
+        self.external_program.is_some() || self.yuv_program.is_some()
+    }
+
+    /// The plain program of `sampler`, if it was built.
+    fn base_program(&self, sampler: Sampler) -> Option<Program> {
+        match sampler {
+            Sampler::Planes => Some(self.program),
+            Sampler::External => self.external_program,
+            Sampler::Yuv => self.yuv_program,
+        }
     }
 
     /// What EGL and GL offer in this renderer's context.
@@ -4302,7 +4596,7 @@ impl EglDmaBufRenderer {
         let _current = self.bind_owned()?;
         let gl = self.gl;
         gl.drain_errors();
-        let saved = self.save_state(self.external_program.is_some(), true);
+        let saved = self.save_state(self.has_external_program(), true);
         let result = self
             .ensure_target(out_width, out_height)
             .and_then(|()| {
@@ -4351,7 +4645,7 @@ impl EglDmaBufRenderer {
         let _current = self.bind_owned()?;
         let gl = self.gl;
         gl.drain_errors();
-        let saved = self.save_state(self.external_program.is_some(), false);
+        let saved = self.save_state(self.has_external_program(), false);
         self.begin_current_fb_draw();
         let result = self.draw_frame(frame, vp_width, vp_height, fit, flip_y);
         restore_state(gl, saved);
@@ -4435,6 +4729,100 @@ impl EglDmaBufRenderer {
             .and_then(|()| self.read_target(out_width, out_height));
         restore_state(gl, saved);
         result
+    }
+
+    /// Builds, ahead of a stream's first picture, the programs that picture
+    /// will draw with under the current settings, so the first frame does
+    /// not wait for the shader compiler (seconds on a slow GPU / CPU). The
+    /// plane programs (CPU frames, two-plane DMA-BUFs) are warmed by
+    /// drawing a tiny `transfer` picture (8-bit BT.709 for SDR, 10-bit
+    /// BT.2020 for PQ / HLG) into a 1x1 offscreen target and reading it
+    /// back, so drivers that finish compiling at the first draw do so now;
+    /// on Android the program of the hardware-buffer path is linked as well
+    /// (there is no buffer to draw from yet). Each settings / transfer pair
+    /// warms once. Nothing on screen changes, and the draw diagnostics and
+    /// the dynamic-peak state are left as they were; the programs built
+    /// are the ones a picture builds, so what it draws is unchanged.
+    pub fn warm_up(&mut self, transfer: TransferFunction) -> Result<()> {
+        let key = (self.settings, transfer);
+        if self.warmed.contains(&key) {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let hdr = transfer != TransferFunction::Sdr;
+        let frame = warm_up_frame(transfer);
+        let info = self.draw_info.get();
+        let uploads = self.cpu_uploads;
+        // Drawn as on a shared context, so the GL state of the window draws
+        // (framebuffer binding, viewport, ...) is put back afterwards even
+        // where the renderer owns the context.
+        let exclusive = std::mem::replace(&mut self.exclusive_context, false);
+        let drawn = self.render_cpu_to_fbo(&frame, 1, 1, FitMode::Fit).map(drop);
+        #[cfg(target_os = "android")]
+        let drawn = drawn.and_then(|()| self.warm_up_hardware_buffer(&frame));
+        self.exclusive_context = exclusive;
+        // The warm-up picture is nobody's: no trace of it stays behind.
+        self.draw_info.set(info);
+        self.cpu_uploads = uploads;
+        self.last_upload = None;
+        self.reset_dynamic_peak();
+        drawn?;
+        if self.warmed.len() >= MAX_WARMED {
+            self.warmed.remove(0);
+        }
+        self.warmed.push(key);
+        log::debug!(
+            "dmabuf_egl: warmed the {} programs up in {:.1} ms",
+            if hdr { "HDR" } else { "SDR" },
+            started.elapsed().as_secs_f32() * 1000.0
+        );
+        Ok(())
+    }
+
+    /// Links the display (and luminance analysis) program a hardware-buffer
+    /// picture like `frame` would draw with.
+    #[cfg(target_os = "android")]
+    fn warm_up_hardware_buffer(&mut self, frame: &VideoFrame) -> Result<()> {
+        if !self.dmabuf_import {
+            return Ok(());
+        }
+        let Some(path) = hardware_buffer_path(
+            self.yuv_program.is_some(),
+            self.external_program.is_some(),
+            frame.color_space,
+        ) else {
+            return Ok(());
+        };
+        let sampler = path_sampler(path);
+        let spec = DrawSpec {
+            geo: dmabuf_geometry((frame.width, frame.height), (0, 0), (1, 1), FitMode::Fit),
+            format: if frame.format == PixelFormat::P010 {
+                FORMAT_P010
+            } else {
+                FORMAT_YUV8
+            },
+            color_space: frame.color_space,
+            transfer: effective_transfer(frame.color_space, frame.transfer),
+            color_range: frame.color_range,
+            hdr_metadata: frame.hdr_metadata,
+            analysis: None,
+            yuv_size: None,
+        };
+        let _current = self.bind_owned()?;
+        let gl = self.gl;
+        gl.drain_errors();
+        let program = gl.integer(GL_CURRENT_PROGRAM);
+        let contrast = analysis_contrast(&spec, &self.settings);
+        let features = ShaderFeatures::for_draw(&spec, &self.settings, sampler, contrast.unwrap_or(0.0));
+        let built = self.variant(ShaderKey::display(sampler, features)).and_then(|_| {
+            if contrast.is_some() {
+                self.variant(ShaderKey::analysis(sampler))?;
+            }
+            Ok(())
+        });
+        // Program setup binds each new program.
+        unsafe { (gl.use_program)(program as GLuint) };
+        built
     }
 
     /// Draws an engine frame, zero-copy or CPU, into the framebuffer bound
@@ -4599,6 +4987,7 @@ impl EglDmaBufRenderer {
             color_range: frame.color_range,
             hdr_metadata: frame.hdr_metadata,
             analysis: None,
+            yuv_size: None,
         };
         unsafe {
             (gl.active_texture)(GL_TEXTURE0);
@@ -4606,10 +4995,10 @@ impl EglDmaBufRenderer {
             (gl.active_texture)(GL_TEXTURE1);
             (gl.bind_texture)(GL_TEXTURE_2D, self.cpu_uv.id);
         }
-        self.prefetch_programs(false, &spec)?;
+        self.prefetch_programs(Sampler::Planes, &spec)?;
         let timed = self.gpu_begin();
-        spec.analysis = self.analyze(false, &spec, (frame.width, frame.height));
-        let result = self.display_program(false, &spec).and_then(|program| {
+        spec.analysis = self.analyze(Sampler::Planes, &spec, (frame.width, frame.height));
+        let result = self.display_program(Sampler::Planes, &spec).and_then(|program| {
             self.draw_with(&program, &spec, width, height, flip_y, "CPU frame draw")
         });
         self.gpu_end(timed);
@@ -4808,8 +5197,27 @@ impl EglDmaBufRenderer {
         Ok(pixels)
     }
 
-    /// Import, draw, release: the shared body of both render calls.
+    /// Import, draw, release: the shared body of both render calls. On
+    /// Android a hardware-buffer picture that fails to import or draw
+    /// switches the decoders back to system-memory output.
     fn draw_frame(
+        &mut self,
+        frame: &ZeroCopyFrame,
+        width: u32,
+        height: u32,
+        fit: FitMode,
+        flip_y: f32,
+    ) -> Result<()> {
+        let result = self.draw_frame_once(frame, width, height, fit, flip_y);
+        #[cfg(target_os = "android")]
+        if let (Err(e), Some(_)) = (&result, &frame.dmabuf.hardware_buffer) {
+            log::warn!("dmabuf_egl: AHardwareBuffer draw failed: {e}");
+            crate::hwdec::android_image::note_gpu_import_failed();
+        }
+        result
+    }
+
+    fn draw_frame_once(
         &mut self,
         frame: &ZeroCopyFrame,
         width: u32,
@@ -4827,11 +5235,17 @@ impl EglDmaBufRenderer {
         let timed = self.gpu_begin();
         let result = self.draw_imported(frame, &layout, path, width, height, fit, flip_y);
         self.gpu_end(timed);
+        // Android has no implicit sync: a hardware buffer gets a release
+        // fence that signals once the GPU is done sampling it.
+        #[cfg(target_os = "android")]
+        let release_sync = self.release_sync_begin(frame);
         // Submit the draw now: the kernel attaches its read fence to the
         // DMA-BUF at submission, so the caller may drop the frame (and the
         // decoder reuse its surface) as soon as this returns; the decoder
         // waits on that fence before writing the surface again.
         unsafe { (self.gl.flush)() };
+        #[cfg(target_os = "android")]
+        self.release_sync_end(frame, release_sync);
         for image in images {
             self.destroy_image(image);
         }
@@ -4849,9 +5263,12 @@ impl EglDmaBufRenderer {
         fit: FitMode,
         flip_y: f32,
     ) -> Result<()> {
-        let external = path == DmaBufImportPath::ExternalOes;
-        if external && self.external_program.is_none() {
-            return Err(render_err("no external OES program"));
+        let sampler = path_sampler(path);
+        if self.base_program(sampler).is_none() {
+            return Err(render_err(match sampler {
+                Sampler::Yuv => "no GL_EXT_YUV_target program",
+                _ => "no external OES program",
+            }));
         }
         let geo = dmabuf_geometry_view(
             (layout.width, layout.height),
@@ -4876,14 +5293,16 @@ impl EglDmaBufRenderer {
             color_range: frame.color_range,
             hdr_metadata: frame.hdr_metadata,
             analysis: None,
+            yuv_size: (sampler == Sampler::Yuv)
+                .then_some([layout.width as GLfloat, layout.height as GLfloat]),
         };
-        self.prefetch_programs(external, &spec)?;
+        self.prefetch_programs(sampler, &spec)?;
         spec.analysis = self.analyze(
-            external,
+            sampler,
             &spec,
             (frame.display_width, frame.display_height),
         );
-        let program = self.display_program(external, &spec)?;
+        let program = self.display_program(sampler, &spec)?;
         self.draw_with(&program, &spec, width, height, flip_y, "DMA-BUF draw")
     }
 
@@ -4894,15 +5313,11 @@ impl EglDmaBufRenderer {
     /// GL errors were pending before the build (the draw in progress
     /// failed).
     fn variant(&mut self, key: ShaderKey) -> Result<Option<Program>> {
-        if key.external && self.external_program.is_none() {
+        let Some(base) = self.base_program(key.sampler) else {
             return Ok(None);
-        }
+        };
         if !key.analysis && key.features == ShaderFeatures::NONE && key.spec.is_none() {
-            return Ok(if key.external {
-                self.external_program
-            } else {
-                Some(self.program)
-            });
+            return Ok(Some(base));
         }
         if let Some(&(_, program)) = self.variants.iter().find(|(k, _)| *k == key) {
             return Ok(program);
@@ -4914,7 +5329,7 @@ impl EglDmaBufRenderer {
         let built = match self.pending.iter().position(|(k, _)| *k == key) {
             Some(i) => finish_program(gl, self.pending.remove(i).1),
             // External OES programs exist on GLES only (as at init).
-            None => build_program(gl, self.flavor.gles || key.external, key),
+            None => build_program(gl, self.flavor.gles || key.sampler.external_image(), key),
         };
         let program = match built {
             Ok(program) => {
@@ -4958,7 +5373,7 @@ impl EglDmaBufRenderer {
     /// means GL errors were pending (the draw in progress failed).
     fn start_pending(&mut self, key: ShaderKey) -> Result<()> {
         if !self.flavor.parallel_compile
-            || (key.external && self.external_program.is_none())
+            || self.base_program(key.sampler).is_none()
             || (!key.analysis && key.features == ShaderFeatures::NONE && key.spec.is_none())
             || self.variants.iter().any(|(k, _)| *k == key)
             || self.pending.iter().any(|(k, _)| *k == key)
@@ -4970,7 +5385,7 @@ impl EglDmaBufRenderer {
         if self.pending.len() >= MAX_PENDING {
             self.pending.remove(0).1.discard(gl);
         }
-        match start_program(gl, self.flavor.gles || key.external, key) {
+        match start_program(gl, self.flavor.gles || key.sampler.external_image(), key) {
             Ok(pending) => self.pending.push((key, pending)),
             Err(e) => {
                 log::debug!("dmabuf_egl: background build of {key:?} not started: {e}");
@@ -4984,21 +5399,17 @@ impl EglDmaBufRenderer {
     /// for (its display variant, and the luminance analysis for HDR) on
     /// the driver's threads, so on the first frame of a stream they compile
     /// side by side instead of one after the other.
-    fn prefetch_programs(&mut self, external: bool, spec: &DrawSpec) -> Result<()> {
+    fn prefetch_programs(&mut self, sampler: Sampler, spec: &DrawSpec) -> Result<()> {
         if !self.flavor.parallel_compile || self.full_shader_only {
             return Ok(());
         }
         let settings = self.settings;
-        let hdr = matches!(spec.transfer, TransferFunction::Pq | TransferFunction::Hlg);
-        let analysed = hdr
-            && settings.hdr_tone_map != HdrToneMapMode::Passthrough
-            && spec.format != FORMAT_RGBA
-            && (settings.dynamic_peak || settings.contrast_recovery > 0.0);
-        let contrast = if analysed { settings.contrast_recovery } else { 0.0 };
-        let features = ShaderFeatures::for_draw(spec, &settings, external, contrast);
-        self.start_pending(ShaderKey::display(external, features))?;
-        if analysed {
-            self.start_pending(ShaderKey::analysis(external))?;
+        let analysed = analysis_contrast(spec, &settings);
+        let features =
+            ShaderFeatures::for_draw(spec, &settings, sampler, analysed.unwrap_or(0.0));
+        self.start_pending(ShaderKey::display(sampler, features))?;
+        if analysed.is_some() {
+            self.start_pending(ShaderKey::analysis(sampler))?;
         }
         Ok(())
     }
@@ -5007,14 +5418,14 @@ impl EglDmaBufRenderer {
     /// stream's modes once it is built, else the variant with just the
     /// stages the draw reaches, else (the driver refused it) the full
     /// shader. All of them draw the same picture.
-    fn display_program(&mut self, external: bool, spec: &DrawSpec) -> Result<Program> {
+    fn display_program(&mut self, sampler: Sampler, spec: &DrawSpec) -> Result<Program> {
         let contrast = spec.analysis.map_or(0.0, |a| a.contrast_recovery);
         let features = if self.full_shader_only {
             ShaderFeatures::ALL
         } else {
-            ShaderFeatures::for_draw(spec, &self.settings, external, contrast)
+            ShaderFeatures::for_draw(spec, &self.settings, sampler, contrast)
         };
-        let key = ShaderKey::display(external, features);
+        let key = ShaderKey::display(sampler, features);
         if self.specialize && !self.full_shader_only {
             let special = key.specialised(SpecConsts::of(spec, &self.settings));
             if let Some(program) = self.specialised_program(special)? {
@@ -5024,12 +5435,12 @@ impl EglDmaBufRenderer {
         if let Some(program) = self.variant(key)? {
             return Ok(program);
         }
-        self.variant(ShaderKey::display(external, ShaderFeatures::ALL))?
+        self.variant(ShaderKey::display(sampler, ShaderFeatures::ALL))?
             .ok_or_else(|| {
-                render_err(if external {
-                    "no external OES program"
-                } else {
-                    "no display program"
+                render_err(match sampler {
+                    Sampler::External => "no external OES program",
+                    Sampler::Yuv => "no GL_EXT_YUV_target program",
+                    Sampler::Planes => "no display program",
                 })
             })
     }
@@ -5088,7 +5499,7 @@ impl EglDmaBufRenderer {
     /// passthrough, both features off, or when the driver cannot run it.
     fn analyze(
         &mut self,
-        external: bool,
+        sampler: Sampler,
         spec: &DrawSpec,
         stream_size: (u32, u32),
     ) -> Option<HdrAnalysis> {
@@ -5109,7 +5520,7 @@ impl EglDmaBufRenderer {
         // Dynamic peak and contrast recovery are optional: without the
         // analysis program or the grid, HDR is tone-mapped to the static
         // peak.
-        let program = match self.variant(ShaderKey::analysis(external)) {
+        let program = match self.variant(ShaderKey::analysis(sampler)) {
             Ok(program) => program,
             Err(e) => {
                 log::debug!("dmabuf_egl: luminance analysis skipped: {e}");
@@ -5543,6 +5954,9 @@ impl EglDmaBufRenderer {
             (gl.uniform4f)(program.luma_bounds, a, b, c, d);
             let [a, b, c, d] = geo.chroma_bounds;
             (gl.uniform4f)(program.chroma_bounds, a, b, c, d);
+            if let (Some([w, h]), true) = (spec.yuv_size, program.yuv_size >= 0) {
+                (gl.uniform2f)(program.yuv_size, w, h);
+            }
             (gl.bind_vertex_array)(self.vao);
             for cap in DRAW_CAPS {
                 (gl.disable)(cap);
@@ -5572,7 +5986,8 @@ impl EglDmaBufRenderer {
         gl.check_routine(what)
     }
 
-    /// Imports the frame through the cached path, falling back to the other.
+    /// Imports the frame through the cached path, falling back to the other
+    /// (Android: its `AHardwareBuffer`).
     fn import(
         &mut self,
         frame: &ZeroCopyFrame,
@@ -5580,6 +5995,15 @@ impl EglDmaBufRenderer {
     ) -> Result<(Vec<EglImage>, DmaBufImportPath)> {
         if let Some(why) = self.dmabuf_import_gap() {
             return Err(render_err(why));
+        }
+        #[cfg(target_os = "android")]
+        if let Some(buffer) = frame.dmabuf.hardware_buffer.as_ref() {
+            return self.import_hardware_buffer(frame, layout, buffer);
+        }
+        // Android has no DMA-BUFs (`DmaBufExport` carries no fd there).
+        #[cfg(target_os = "android")]
+        if frame.dmabuf.hardware_buffer.is_none() {
+            return Err(render_err("Android zero-copy frames need an AHardwareBuffer"));
         }
         let cached = self.import_path(layout.format);
         let two_plane_ok = layout.format == PixelFormat::Nv12 || self.info.has_r16_norm;
@@ -5599,6 +6023,11 @@ impl EglDmaBufRenderer {
             let attempt = match path {
                 DmaBufImportPath::TwoPlaneTexture2D => self.import_two_plane(frame, layout),
                 DmaBufImportPath::ExternalOes => self.import_external(frame, layout),
+                // Android only (`import_order` never lists them).
+                DmaBufImportPath::HardwareBufferYuv
+                | DmaBufImportPath::HardwareBufferExternal => {
+                    Err(render_err("not an AHardwareBuffer"))
+                }
             };
             match attempt {
                 Ok(images) => {
@@ -5624,6 +6053,164 @@ impl EglDmaBufRenderer {
             layout.height,
             errors.join("; ")
         )))
+    }
+
+    /// Imports an `AHardwareBuffer` as one external image
+    /// (`EGL_NATIVE_BUFFER_ANDROID`) on unit 0, sampled through the path
+    /// [`hardware_buffer_path`] picks.
+    #[cfg(target_os = "android")]
+    fn import_hardware_buffer(
+        &mut self,
+        frame: &ZeroCopyFrame,
+        layout: &FrameLayout,
+        buffer: &crate::hwdec::android_image::HardwareBufferImage,
+    ) -> Result<(Vec<EglImage>, DmaBufImportPath)> {
+        let path = hardware_buffer_path(
+            self.yuv_program.is_some(),
+            self.external_program.is_some(),
+            frame.color_space,
+        )
+        .ok_or_else(|| {
+            render_err(if frame.color_space == ColorSpace::DolbyVisionIpt {
+                "Dolby Vision IPT-PQ-c2 needs GL_EXT_YUV_target (the driver's conversion would paint it purple and green)"
+            } else {
+                "no program samples external images"
+            })
+        })?;
+        let image = self.create_native_buffer_image(buffer)?;
+        if let Err(e) = self.attach_image(GL_TEXTURE0, GL_TEXTURE_EXTERNAL_OES, self.ext_tex, image)
+        {
+            self.destroy_image(image);
+            return Err(e);
+        }
+        if self.import_path(layout.format) != Some(path) {
+            log::info!(
+                "dmabuf_egl: {:?} AHardwareBuffer (format {:#x}, {}x{}) draws via {path:?}",
+                layout.format,
+                buffer.format(),
+                layout.width,
+                layout.height
+            );
+        }
+        match layout.format {
+            PixelFormat::P010 => self.p010_path = Some(path),
+            _ => self.nv12_path = Some(path),
+        }
+        Ok((vec![image], path))
+    }
+
+    /// `eglCreateImageKHR(EGL_NATIVE_BUFFER_ANDROID)` of an
+    /// `AHardwareBuffer` (EGL keeps its own reference to the buffer).
+    #[cfg(target_os = "android")]
+    fn create_native_buffer_image(
+        &mut self,
+        buffer: &crate::hwdec::android_image::HardwareBufferImage,
+    ) -> Result<EglImage> {
+        let egl = self.egl.ok_or_else(|| render_err("no EGL"))?;
+        let (Some(client_buffer_of), Some(create)) =
+            (egl.get_native_client_buffer, egl.create_image_khr)
+        else {
+            return Err(render_err(
+                "no eglGetNativeClientBufferANDROID / eglCreateImageKHR",
+            ));
+        };
+        let ahb = buffer.hardware_buffer();
+        if ahb.is_null() {
+            return Err(render_err("null AHardwareBuffer"));
+        }
+        // SAFETY: a live AHardwareBuffer (valid while `buffer` lives, which
+        // outlasts the image's use in this draw).
+        let client = unsafe { client_buffer_of(ahb.cast_const()) };
+        if client.is_null() {
+            return Err(egl.error("eglGetNativeClientBufferANDROID"));
+        }
+        let attribs = [EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE];
+        // SAFETY: valid display, client buffer and NONE-terminated list.
+        let image = unsafe {
+            create(
+                self.display,
+                EGL_NO_CONTEXT,
+                EGL_NATIVE_BUFFER_ANDROID,
+                client,
+                attribs.as_ptr(),
+            )
+        };
+        if image.is_null() {
+            let (w, h) = buffer.size();
+            return Err(egl.error(&format!(
+                "eglCreateImageKHR(AHardwareBuffer {w}x{h}, format {:#x})",
+                buffer.format()
+            )));
+        }
+        self.live_images += 1;
+        Ok(image)
+    }
+
+    /// Starts the release fence of a hardware-buffer draw: an
+    /// `EGL_SYNC_NATIVE_FENCE_ANDROID` sync after the draw's commands (the
+    /// flush that follows submits it). `None` for other frames, without
+    /// native fences, or when EGL refused one.
+    #[cfg(target_os = "android")]
+    fn release_sync_begin(&self, frame: &ZeroCopyFrame) -> Option<EglSync> {
+        frame.dmabuf.hardware_buffer.as_ref()?;
+        if !self.flavor.native_fence {
+            return None;
+        }
+        let egl = self.egl?;
+        let create = egl.create_sync_khr?;
+        egl.dup_native_fence_fd?;
+        egl.destroy_sync_khr?;
+        let attribs = [
+            EGL_SYNC_NATIVE_FENCE_FD_ANDROID,
+            EGL_NO_NATIVE_FENCE_FD_ANDROID,
+            EGL_NONE,
+        ];
+        // SAFETY: valid display, NONE-terminated list; the context is current.
+        let sync = unsafe { create(self.display, EGL_SYNC_NATIVE_FENCE_ANDROID, attribs.as_ptr()) };
+        if sync == EGL_NO_SYNC_KHR {
+            log::debug!("{}", egl.error("eglCreateSyncKHR(EGL_SYNC_NATIVE_FENCE_ANDROID)"));
+            return None;
+        }
+        Some(sync)
+    }
+
+    /// Hands the hardware buffer its release fence after the flush (the
+    /// decoder reuses the buffer once it signals), or, without one, waits
+    /// for the GPU to finish so the buffer is free when the frame drops.
+    #[cfg(target_os = "android")]
+    fn release_sync_end(&self, frame: &ZeroCopyFrame, sync: Option<EglSync>) {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let Some(buffer) = frame.dmabuf.hardware_buffer.as_ref() else {
+            return;
+        };
+        let fd = match (sync, self.egl) {
+            (Some(sync), Some(egl)) => {
+                // SAFETY: a native fence sync of this display, flushed.
+                let fd = egl
+                    .dup_native_fence_fd
+                    .map_or(EGL_NO_NATIVE_FENCE_FD_ANDROID, |dup| unsafe {
+                        dup(self.display, sync)
+                    });
+                if let Some(destroy) = egl.destroy_sync_khr {
+                    // SAFETY: created above, destroyed once (the fd stays valid).
+                    unsafe { destroy(self.display, sync) };
+                }
+                fd
+            }
+            _ => EGL_NO_NATIVE_FENCE_FD_ANDROID,
+        };
+        if fd >= 0 {
+            // SAFETY: eglDupNativeFenceFDANDROID returns a new fd we own.
+            buffer.set_release_fence(unsafe { OwnedFd::from_raw_fd(fd) });
+        } else {
+            // No fence: the buffer must not go back to the decoder while
+            // the GPU may still sample it.
+            // SAFETY: glFinish's exact type; the context is current.
+            match unsafe { self.gl.lookup_fn::<unsafe extern "C" fn()>("glFinish") } {
+                Some(finish) => unsafe { finish() },
+                None => log::warn!("dmabuf_egl: no release fence and no glFinish"),
+            }
+        }
     }
 
     fn import_two_plane(
@@ -5850,7 +6437,11 @@ impl Drop for EglDmaBufRenderer {
         }
         unsafe {
             let variants = self.variants.iter().filter_map(|(_, p)| p.as_ref());
-            for program in [Some(&self.program), self.external_program.as_ref()]
+            for program in [
+                Some(&self.program),
+                self.external_program.as_ref(),
+                self.yuv_program.as_ref(),
+            ]
                 .into_iter()
                 .flatten()
                 .chain(variants)
@@ -5896,6 +6487,56 @@ impl Drop for EglDmaBufRenderer {
         gl.drain_errors();
         // `_current` restores the previous binding, then `owned` (if any)
         // destroys the context and releases the display.
+    }
+}
+
+/// The luminance analysis a draw of `spec` runs (HDR, tone-mapped, with
+/// dynamic peak or contrast recovery on): `Some(u_contrast_recovery)`,
+/// `None` when it runs none.
+fn analysis_contrast(spec: &DrawSpec, settings: &VideoRenderSettings) -> Option<f32> {
+    let hdr = matches!(spec.transfer, TransferFunction::Pq | TransferFunction::Hlg);
+    (hdr
+        && settings.hdr_tone_map != HdrToneMapMode::Passthrough
+        && spec.format != FORMAT_RGBA
+        && (settings.dynamic_peak || settings.contrast_recovery > 0.0))
+        .then_some(settings.contrast_recovery)
+}
+
+/// Settings / transfer pairs [`EglDmaBufRenderer::warm_up`] remembers.
+const MAX_WARMED: usize = 8;
+
+/// The tiny picture [`EglDmaBufRenderer::warm_up`] draws for `transfer`:
+/// 4x4 mid grey, 8-bit BT.709 for SDR, 10-bit BT.2020 for PQ / HLG (the
+/// formats such streams come in), big enough for every shader branch.
+fn warm_up_frame(transfer: TransferFunction) -> VideoFrame {
+    let (w, h) = (4u32, 4u32);
+    let hdr = transfer != TransferFunction::Sdr;
+    let (format, color_space, bytes, [y, c]) = if hdr {
+        // P010: the 10-bit code in the top bits of little-endian u16s.
+        (PixelFormat::P010, ColorSpace::Bt2020, 2, [502u16 << 6, 512 << 6])
+    } else {
+        (PixelFormat::Nv12, ColorSpace::Bt709, 1, [126, 128])
+    };
+    let sample = |v: u16, n: usize| -> Vec<u8> {
+        let one: Vec<u8> = if bytes == 2 { v.to_le_bytes().to_vec() } else { vec![v as u8] };
+        one.iter().copied().cycle().take(n * bytes).collect()
+    };
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    VideoFrame {
+        width: w,
+        height: h,
+        pts_secs: 0.0,
+        format,
+        color_space,
+        transfer,
+        color_range: ColorRange::Limited,
+        hdr_metadata: HdrMetadata::default(),
+        sar: (1, 1),
+        rotation_deg: 0,
+        y_plane: sample(y, (w * h) as usize),
+        y_stride: w * bytes as u32,
+        uv_plane: sample(c, (cw * 2 * ch) as usize),
+        uv_stride: cw * 2 * bytes as u32,
     }
 }
 
@@ -5958,6 +6599,7 @@ mod portable_tests {
             color_range: ColorRange::Limited,
             hdr_metadata: HdrMetadata::default(),
             analysis: None,
+            yuv_size: None,
         }
     }
 
@@ -6075,6 +6717,146 @@ mod portable_tests {
         assert!(kept.lines().count() * 2 < full_kept.lines().count());
     }
 
+    #[test]
+    fn hardware_buffers_prefer_raw_yuv_and_keep_dolby_vision_off_the_driver() {
+        use DmaBufImportPath::{HardwareBufferExternal, HardwareBufferYuv};
+        for cs in [
+            ColorSpace::Bt709,
+            ColorSpace::Bt601,
+            ColorSpace::Bt2020,
+            ColorSpace::DolbyVisionIpt,
+        ] {
+            // Raw Y'CbCr whenever its program exists, Dolby Vision included.
+            assert_eq!(hardware_buffer_path(true, true, cs), Some(HardwareBufferYuv), "{cs:?}");
+            assert_eq!(hardware_buffer_path(true, false, cs), Some(HardwareBufferYuv), "{cs:?}");
+            assert_eq!(hardware_buffer_path(false, false, cs), None, "{cs:?}");
+        }
+        for cs in [ColorSpace::Bt709, ColorSpace::Bt601, ColorSpace::Bt2020] {
+            assert_eq!(
+                hardware_buffer_path(false, true, cs),
+                Some(HardwareBufferExternal),
+                "{cs:?}"
+            );
+        }
+        // The driver's conversion would paint IPT-PQ-c2 purple and green.
+        assert_eq!(hardware_buffer_path(false, true, ColorSpace::DolbyVisionIpt), None);
+        assert_eq!(path_sampler(HardwareBufferYuv), Sampler::Yuv);
+        assert_eq!(path_sampler(HardwareBufferExternal), Sampler::External);
+        assert_eq!(path_sampler(DmaBufImportPath::ExternalOes), Sampler::External);
+        assert_eq!(path_sampler(DmaBufImportPath::TwoPlaneTexture2D), Sampler::Planes);
+    }
+
+    #[test]
+    fn raw_yuv_variant_keeps_the_shader_colour_pipeline() {
+        use ShaderFeatures as F;
+        let app = VideoRenderSettings {
+            high_quality_scaling: true,
+            ..VideoRenderSettings::default()
+        };
+        let sdr = spec(FORMAT_YUV8, ColorSpace::Bt709, TransferFunction::Sdr);
+        // Unlike the driver-converted image, raw samples scale bicubically.
+        assert_eq!(F::for_draw(&sdr, &app, Sampler::Yuv, 0.0), F::HQ);
+        assert_eq!(F::for_draw(&sdr, &app, Sampler::External, 0.0), F::NONE);
+        let pq = spec(FORMAT_P010, ColorSpace::Bt2020, TransferFunction::Pq);
+        assert_eq!(
+            F::for_draw(&pq, &app, Sampler::Yuv, 0.3),
+            F::for_draw(&pq, &app, Sampler::Planes, 0.3)
+        );
+
+        let source = ShaderKey::display(Sampler::Yuv, F::ALL).fragment_source(true);
+        assert!(source.contains("#extension GL_EXT_YUV_target : require\n"));
+        assert!(source.contains("#define VEYLO_YUV_TARGET 1\n"));
+        let kept = expand(&source);
+        for want in [
+            "uniform highp __samplerExternal2DY2YEXT yuv_tex;",
+            "uniform vec2 u_yuv_size;",
+            "#define LUMA_TAP(p) texture(yuv_tex, p)",
+            "#define CHROMA_TAP(p) texture(yuv_tex, p).gbgb",
+            "#define P010_SCALE 1023.0",
+            "#define LUMA_SIZE u_yuv_size",
+            // The same conversion, HDR, scaling and enhancement stages.
+            "p010_to_rgb(vec3(y, c) * P010_SCALE, u_color_space)",
+            "ycbcr8_to_rgb(vec3(y, c), u_color_space)",
+            "catmull_rom9(tex_uv, luma_size)",
+            "luma_delta(y, tex_uv)",
+            "tone_map(nits, luma_weights(u_color_space))",
+            "gamut_map_oklab",
+        ] {
+            assert!(kept.contains(want), "{want} missing from the raw Y'CbCr program");
+        }
+        for gone in [
+            "sampler2D y_tex",
+            "sampler2D uv_tex",
+            "samplerExternalOES ext_tex",
+            "textureLod(y_tex",
+            "65535.0 / 64.0",
+        ] {
+            assert!(!kept.contains(gone), "{gone} left in the raw Y'CbCr program");
+        }
+        // The planes program keeps its own taps and 16-bit P010 scale.
+        let planes = ShaderKey::display(Sampler::Planes, F::ALL);
+        assert!(!planes.header(true).contains("GL_EXT_YUV_target"));
+        let planes = planes.fragment_source(true);
+        let planes = expand(&planes);
+        assert!(planes.contains("uniform highp sampler2D y_tex;"));
+        assert!(!planes.contains("yuv_tex;"));
+        assert!(planes.contains("#define P010_SCALE (65535.0 / 64.0)"));
+        assert!(planes.contains("#define LUMA_TAP(p) textureLod(y_tex, p, 0.0)"));
+        // Luminance analysis samples raw Y'CbCr too.
+        let analysis = expand(&ShaderKey::analysis(Sampler::Yuv).fragment_source(true));
+        assert!(analysis.contains("p010_to_rgb(vec3(y, c) * P010_SCALE, u_color_space)"));
+        assert!(analysis.contains("yuv_tex;"));
+    }
+
+    /// Every raw Y'CbCr variant (no GPU here has `GL_EXT_YUV_target`)
+    /// passes the Khronos reference compiler, when it is installed; the
+    /// other samplers' plain programs too, as a check of the check.
+    #[test]
+    fn raw_yuv_variants_pass_glslang() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let run = |source: &str, stage: &str| -> Option<(bool, String)> {
+            let mut child = Command::new("glslangValidator")
+                .args(["--stdin", "-S", stage])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .ok()?;
+            child.stdin.take()?.write_all(source.as_bytes()).ok()?;
+            let out = child.wait_with_output().ok()?;
+            let log = String::from_utf8_lossy(&out.stdout).into_owned();
+            Some((out.status.success(), log))
+        };
+        if run("#version 300 es\nvoid main() {}\n", "vert").is_none() {
+            eprintln!("skipping: no glslangValidator");
+            return;
+        }
+        let mut keys = vec![
+            ShaderKey::display(Sampler::Planes, ShaderFeatures::ALL),
+            ShaderKey::display(Sampler::External, ShaderFeatures::ALL),
+            ShaderKey::analysis(Sampler::Yuv),
+        ];
+        keys.extend((0..=ShaderFeatures::ALL.0).map(|bits| {
+            ShaderKey::display(Sampler::Yuv, ShaderFeatures(bits))
+        }));
+        keys.push(ShaderKey::display(Sampler::Yuv, ShaderFeatures::ALL).specialised(SpecConsts {
+            format: FORMAT_P010,
+            color_space: 2,
+            transfer: 1,
+            hdr_mode: 4,
+            output_gamut: 1,
+            range: 0,
+        }));
+        for key in keys {
+            let (ok, log) = run(&key.fragment_source(true), "frag").expect("glslangValidator ran");
+            assert!(ok, "{key:?} fragment shader:\n{log}");
+            let vertex = format!("{}{VERTEX_BODY}", key.vertex_header(true));
+            let (ok, log) = run(&vertex, "vert").expect("glslangValidator ran");
+            assert!(ok, "{key:?} vertex shader:\n{log}");
+        }
+    }
+
     /// The lines a GLSL preprocessor keeps from `src`, for its `#define X 1`
     /// / `#ifdef` / `#ifndef` / `#if !defined(A) && !defined(B)` / `#else`
     /// / `#endif` subset.
@@ -6105,11 +6887,14 @@ mod portable_tests {
                 stack.pop().expect("#endif without #if");
             } else if live(&stack) {
                 if let Some(rest) = t.strip_prefix("#define ") {
-                    defined.insert(rest.split_whitespace().next().unwrap_or("").to_string());
-                } else {
-                    out.push_str(line);
-                    out.push('\n');
+                    // Macro names end at whitespace or their parameter list.
+                    let name = rest.split(|c: char| c.is_whitespace() || c == '(').next();
+                    defined.insert(name.unwrap_or("").to_string());
                 }
+                // Live definitions stay in the output (the tests look for
+                // the sampling macros a variant ends up with).
+                out.push_str(line);
+                out.push('\n');
             }
         }
         assert!(stack.is_empty(), "unbalanced #if");
@@ -6311,11 +7096,30 @@ mod tests {
 
     #[test]
     fn shader_headers_match_context_flavour() {
-        assert!(shader_header(true, false).starts_with("#version 300 es\n"));
-        let ext = shader_header(true, true);
+        assert!(shader_header(true, Sampler::Planes, true).starts_with("#version 300 es\n"));
+        let ext = shader_header(true, Sampler::External, true);
         assert!(ext.contains("GL_OES_EGL_image_external_essl3"));
         assert!(ext.contains("#define VEYLO_EXTERNAL"));
-        assert!(shader_header(false, false).starts_with("#version 330 core\n"));
+        assert!(!ext.contains("GL_EXT_YUV_target") && !ext.contains("VEYLO_YUV_TARGET"));
+        assert!(shader_header(false, Sampler::Planes, true).starts_with("#version 330 core\n"));
+        // Raw Y'CbCr: both extensions before the first declaration, the
+        // YUV one in the fragment shader only.
+        let yuv = shader_header(true, Sampler::Yuv, true);
+        assert_eq!(
+            yuv,
+            "#version 300 es\n\
+             #extension GL_OES_EGL_image_external_essl3 : require\n\
+             #extension GL_EXT_YUV_target : require\n\
+             precision highp float;\nprecision highp int;\n\
+             #define VEYLO_YUV_TARGET 1\n"
+        );
+        let yuv_vs = shader_header(true, Sampler::Yuv, false);
+        assert!(!yuv_vs.contains("GL_EXT_YUV_target") && yuv_vs.contains("VEYLO_YUV_TARGET"));
+        // Every other sampler's vertex preamble is its fragment one.
+        for sampler in [Sampler::Planes, Sampler::External] {
+            let key = ShaderKey::display(sampler, ShaderFeatures::ALL);
+            assert_eq!(key.vertex_header(true), key.header(true));
+        }
     }
 
     // -- live EGL / GPU -----------------------------------------------------
@@ -8078,6 +8882,46 @@ mod tests {
         assert!(renderer.gl.check("variant builds").is_ok());
     }
 
+    /// The raw Y'CbCr (`GL_EXT_YUV_target`) programs of Android's hardware
+    /// buffers, built on a GL that has the extension: every variant,
+    /// analysis and specialisation compiles and links.
+    #[test]
+    fn raw_yuv_variants_compile_where_the_gl_has_yuv_target() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        if !renderer.flavor.yuv_target {
+            return skip("no GL_EXT_YUV_target");
+        }
+        let _current = renderer.bind_owned().expect("current");
+        let gl = renderer.gl;
+        let base = build_program(gl, true, ShaderKey::display(Sampler::Yuv, ShaderFeatures::NONE))
+            .expect("raw Y'CbCr program");
+        assert!(base.yuv_size >= 0, "u_yuv_size is live");
+        renderer.yuv_program = Some(base);
+        for bits in 0..=ShaderFeatures::ALL.0 {
+            let key = ShaderKey::display(Sampler::Yuv, ShaderFeatures(bits));
+            let built = renderer.variant(key).expect("no pending GL error");
+            assert!(built.is_some(), "{key:?} did not build");
+        }
+        let analysis = renderer.variant(ShaderKey::analysis(Sampler::Yuv));
+        assert!(matches!(analysis, Ok(Some(_))), "raw Y'CbCr analysis");
+        for (format, color_space, transfer) in [(0, 0, 0), (2, 2, 1), (2, 2, 2), (2, 3, 1)] {
+            let spec = SpecConsts {
+                format,
+                color_space,
+                transfer,
+                hdr_mode: 0,
+                output_gamut: 0,
+                range: 0,
+            };
+            let key = ShaderKey::display(Sampler::Yuv, ShaderFeatures::ALL).specialised(spec);
+            let built = renderer.variant(key).expect("no pending GL error");
+            assert!(built.is_some(), "{key:?} did not build");
+        }
+        assert!(renderer.gl.check("raw Y'CbCr builds").is_ok());
+    }
+
     #[test]
     fn plain_sdr_builds_no_extra_shader() {
         let Some(mut renderer) = headless() else {
@@ -8786,6 +9630,62 @@ mod tests {
     }
 
     // -- high-quality scaling, zoom / pan / aspect, screenshots --------------
+
+    /// `warm_up` builds every program a stream's first picture needs (that
+    /// picture then builds none), leaves no trace in the diagnostics, and
+    /// the picture draws exactly as without it.
+    #[test]
+    fn warm_up_builds_the_first_pictures_programs() {
+        let settings = VideoRenderSettings {
+            high_quality_scaling: true,
+            deband: 0.3,
+            dynamic_peak: true,
+            contrast_recovery: 0.3,
+            ..VideoRenderSettings::default()
+        };
+        let frames = [
+            ("SDR", TransferFunction::Sdr, grey((64, 36), 120)),
+            (
+                "PQ",
+                TransferFunction::Pq,
+                cpu_p010((64, 36), (128, 128), |x, _| [100 + x as u16 * 10, 480, 560]),
+            ),
+        ];
+        for (what, transfer, frame) in frames {
+            let (Some(mut warm), Some(mut cold)) = (headless(), headless()) else {
+                return;
+            };
+            for r in [&mut warm, &mut cold] {
+                // A deterministic program choice: no background specialisation.
+                r.specialize = false;
+                r.set_settings(settings);
+            }
+            let before = warm.draw_info();
+            assert!(warm.exclusive_context, "{what}: the owned context is exclusive");
+            warm.warm_up(transfer).expect("warm-up");
+            assert!(warm.exclusive_context);
+            assert_eq!(warm.draw_info(), before, "{what}: diagnostics untouched");
+            {
+                // The window's framebuffer stays bound for the next draw.
+                let _current = warm.bind_owned().expect("current");
+                assert_eq!(warm.gl.integer(GL_DRAW_FRAMEBUFFER_BINDING), 0, "{what}");
+                assert_eq!(warm.gl.integer(GL_READ_FRAMEBUFFER_BINDING), 0, "{what}");
+            }
+            assert_eq!(warm.cpu_uploads, 0, "{what}: the warm-up upload is not counted");
+            let built = |r: &EglDmaBufRenderer| r.variants.len();
+            let warmed = built(&warm);
+            assert!(warmed > 0, "{what}: warm-up built the stream's variants");
+            // Warming the same pair again does nothing.
+            warm.warm_up(transfer).expect("second warm-up");
+            assert_eq!(built(&warm), warmed);
+            let (w, h) = (128, 72);
+            let a = warm.render_cpu_to_fbo(&frame, w, h, FitMode::Fit).expect("warm draw");
+            assert_eq!(built(&warm), warmed, "{what}: the first picture built a program");
+            let b = cold.render_cpu_to_fbo(&frame, w, h, FitMode::Fit).expect("cold draw");
+            assert!(built(&cold) > 0);
+            assert!(a == b, "{what}: the warm-up changed the picture");
+        }
+    }
 
     fn hq() -> VideoRenderSettings {
         VideoRenderSettings {

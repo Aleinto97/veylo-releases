@@ -9,21 +9,34 @@
 //!
 //! Same shape as the PulseAudio output: one `veylo-aaudio` thread renders
 //! a fixed chunk and hands it to the blocking `AAudioStream_write`, which
-//! paces the loop. Latency for lip-sync comes from `AAudioStream_getTimestamp`
-//! (the frame being presented right now, on `CLOCK_MONOTONIC`) against the
-//! frames written so far; while no fresh timestamp exists (start, seek,
-//! resume) it is what the buffer holds plus the output latency the last
-//! timestamp measured past it. Pause only pauses the stream: what it holds
-//! plays on resume, so the clock carries on without a jump. A seek flushes
-//! it, and a disconnected stream (headphones unplugged, a Bluetooth or HDMI
-//! route change) is closed and reopened with a bounded backoff, on the
-//! default device once a chosen one stays gone.
+//! paces the loop. The stream uses the normal mixer (performance mode NONE,
+//! like ExoPlayer's `AudioTrack`) with about [`BUFFER_MS`] of buffer: the
+//! power-saving mode routes media to deep-buffer or PCM-offload outputs on
+//! many phones and tablets, which wake the writer every 40-80 ms, hold over
+//! half a second, and report coarse timestamps.
+//!
+//! Latency for lip-sync comes from `AAudioStream_getTimestamp` (the frame
+//! presented at a `CLOCK_MONOTONIC` time) against the frames written so far.
+//! Raw timestamps jitter by up to a mixer period, so they are folded into a
+//! smoothed [`super::playhead::Playhead`] line first and the latency is read
+//! off that line (also between timestamp updates, or when a query fails), so
+//! it no longer swings past the master clock's jitter window and snaps it.
+//! While no fresh timestamp exists (start, seek, resume) it is what the
+//! buffer holds plus the (smoothed) output latency measured past it.
+//!
+//! Pause only pauses the stream: what it holds plays on resume, so the clock
+//! carries on without a jump. A seek flushes it, and a disconnected stream
+//! (headphones unplugged, a Bluetooth or HDMI route change) is closed and
+//! reopened with a bounded backoff, on the default device once a chosen one
+//! stays gone. A Bluetooth route's latency arrives in the timestamps like
+//! any other: the first agreeing ones after the reopen move the clock once.
 
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use super::playhead::LatencyTracker;
 use super::AudioDeviceInfo;
 use crate::{PlayerError, Result};
 
@@ -33,9 +46,11 @@ const AAUDIO_DIRECTION_OUTPUT: i32 = 0;
 const AAUDIO_FORMAT_PCM_I16: i32 = 1;
 const AAUDIO_FORMAT_PCM_FLOAT: i32 = 2;
 const AAUDIO_SHARING_MODE_SHARED: i32 = 1;
-/// Power-saving path: the largest buffers and the fewest wakeups, the right
-/// trade for media playback (latency is reported for lip-sync anyway).
-const AAUDIO_PERFORMANCE_MODE_POWER_SAVING: i32 = 11;
+/// The normal mixer. Not POWER_SAVING: that selects deep-buffer or PCM
+/// offload outputs (measured on an Honor tablet: 596 ms latency, a write
+/// every 80 ms, coarse timestamps, 16 clock snaps a minute). Not
+/// LOW_LATENCY: the fast mixer's tiny bursts buy nothing for a video.
+const AAUDIO_PERFORMANCE_MODE_NONE: i32 = 10;
 const AAUDIO_USAGE_MEDIA: i32 = 1;
 const AAUDIO_CONTENT_TYPE_MOVIE: i32 = 3;
 const AAUDIO_STREAM_STATE_PAUSING: i32 = 5;
@@ -47,22 +62,19 @@ const MIN_SDK: i32 = 27;
 /// 48 kHz): half the wakeups of 512 and more slack on low-end devices.
 const DEFAULT_CHUNK_FRAMES: usize = 1024;
 /// Stream buffer asked for, in milliseconds (the device may grant less), when
-/// the stream opened with less: a deeper buffer is never shrunk.
-const BUFFER_MS: u32 = 48;
+/// the stream opened with less: a deeper buffer is never shrunk. Enough for
+/// a slow TV's scheduling hiccups; the latency is measured and compensated.
+const BUFFER_MS: u32 = 100;
+/// Buffer capacity asked for at open, in milliseconds, so the device can
+/// grant [`BUFFER_MS`] (a normal-mixer stream opens with as little as two
+/// mixer periods of capacity otherwise).
+const CAPACITY_MS: u32 = 2 * BUFFER_MS;
 /// Nice value of the writer thread (the audio priority class).
 const WRITER_NICE: i32 = -16;
 /// Longest one blocking write may wait before control is re-checked.
 const WRITE_TIMEOUT_NS: i64 = 100_000_000;
 /// Longest wait for a requested pause to take effect.
 const STATE_TIMEOUT_NS: i64 = 100_000_000;
-/// Latency above this is treated as bogus and clamped.
-const MAX_LATENCY_SECS: f64 = 2.0;
-/// Output pipeline latency assumed past the AAudio buffer before the stream
-/// reported its first timestamp.
-const FALLBACK_DEVICE_LATENCY_SECS: f64 = 0.020;
-/// The most output latency past the buffer that a timestamp may teach the
-/// fallback (HDMI and Bluetooth routes sit well inside it).
-const MAX_FALLBACK_EXTRA_SECS: f64 = 0.5;
 /// First pause between reopen attempts, doubled per failure up to
 /// [`REOPEN_MAX_DELAY`].
 const REOPEN_DELAY: Duration = Duration::from_millis(100);
@@ -102,6 +114,9 @@ struct Api {
     set_sharing_mode: BuilderSetFn,
     set_performance_mode: BuilderSetFn,
     set_device_id: BuilderSetFn,
+    /// `setBufferCapacityInFrames` (optional, so a missing one only loses
+    /// the headroom).
+    set_buffer_capacity: Option<BuilderSetFn>,
     /// API 28+.
     set_usage: Option<BuilderSetFn>,
     /// API 28+.
@@ -119,6 +134,8 @@ struct Api {
     get_format: StreamResultFn,
     get_frames_per_burst: StreamResultFn,
     get_buffer_size: StreamResultFn,
+    get_buffer_capacity: Option<StreamResultFn>,
+    get_performance_mode: Option<StreamResultFn>,
     set_buffer_size: Option<SetBufferSizeFn>,
     get_frames_written: StreamI64Fn,
     get_frames_read: StreamI64Fn,
@@ -157,6 +174,7 @@ impl Api {
                 set_sharing_mode: sym!("AAudioStreamBuilder_setSharingMode"),
                 set_performance_mode: sym!("AAudioStreamBuilder_setPerformanceMode"),
                 set_device_id: sym!("AAudioStreamBuilder_setDeviceId"),
+                set_buffer_capacity: opt!("AAudioStreamBuilder_setBufferCapacityInFrames"),
                 set_usage: opt!("AAudioStreamBuilder_setUsage"),
                 set_content_type: opt!("AAudioStreamBuilder_setContentType"),
                 open_stream: sym!("AAudioStreamBuilder_openStream"),
@@ -172,6 +190,8 @@ impl Api {
                 get_format: sym!("AAudioStream_getFormat"),
                 get_frames_per_burst: sym!("AAudioStream_getFramesPerBurst"),
                 get_buffer_size: sym!("AAudioStream_getBufferSizeInFrames"),
+                get_buffer_capacity: opt!("AAudioStream_getBufferCapacityInFrames"),
+                get_performance_mode: opt!("AAudioStream_getPerformanceMode"),
                 set_buffer_size: opt!("AAudioStream_setBufferSizeInFrames"),
                 get_frames_written: sym!("AAudioStream_getFramesWritten"),
                 get_frames_read: sym!("AAudioStream_getFramesRead"),
@@ -242,68 +262,22 @@ fn monotonic_ns() -> i64 {
     i64::from(ts.tv_sec) * 1_000_000_000 + i64::from(ts.tv_nsec)
 }
 
-/// Seconds until a frame written now is heard: frames written but not yet
-/// presented, from a presentation timestamp (`frame` was presented at
-/// `time_ns`) extrapolated to `now_ns`.
-fn timestamp_latency(written: i64, frame: i64, time_ns: i64, now_ns: i64, rate: u32) -> f64 {
-    let rate = f64::from(rate.max(1));
-    let elapsed = (now_ns - time_ns).max(0) as f64 * 1e-9;
-    let presented = frame as f64 + elapsed * rate;
-    ((written as f64 - presented) / rate).clamp(0.0, MAX_LATENCY_SECS)
-}
-
-/// What [`Stream::latency_secs`] is built from besides the stream's counters.
-#[derive(Debug, Default, Clone, Copy)]
-struct LatencyTracker {
-    /// Output latency past the stream's buffer that the last valid timestamp
-    /// measured: the fallback whenever no fresh timestamp exists (after a
-    /// start, seek or resume), so the reported latency does not step by the
-    /// difference to a fixed guess and snap the clock.
-    hw_extra: Option<f64>,
-    /// `CLOCK_MONOTONIC` time of the last (re)start: a timestamp older than
-    /// it describes frames played before a pause or flush.
-    started_ns: i64,
-}
-
-impl LatencyTracker {
-    fn restarted(&mut self, now_ns: i64) {
-        self.started_ns = now_ns;
-    }
-
-    /// Seconds until a frame written now is heard: `written` and `read` are
-    /// the stream's frame counters, `timestamp` the presented frame and its
-    /// time when `getTimestamp` answered.
-    fn latency(
-        &mut self,
-        written: i64,
-        read: i64,
-        timestamp: Option<(i64, i64)>,
-        now_ns: i64,
-        rate: u32,
-    ) -> f64 {
-        let queued =
-            ((written - read).max(0) as f64 / f64::from(rate.max(1))).min(MAX_LATENCY_SECS);
-        let fresh = timestamp.filter(|&(_, time)| time > 0 && time >= self.started_ns);
-        if let Some((frame, time)) = fresh {
-            // Frames still in the buffer cannot have been heard yet.
-            let latency = timestamp_latency(written, frame, time, now_ns, rate).max(queued);
-            self.hw_extra = Some((latency - queued).clamp(0.0, MAX_FALLBACK_EXTRA_SECS));
-            return latency;
-        }
-        let extra = self.hw_extra.unwrap_or(FALLBACK_DEVICE_LATENCY_SECS);
-        (queued + extra).clamp(0.0, MAX_LATENCY_SECS)
-    }
-}
-
 /// The buffer size to ask a stream holding `current` frames for: about
-/// [`BUFFER_MS`] and at least two write chunks, but never less than it has.
-/// Power-saving streams open with 100-200 ms deep buffers, and shrinking one
-/// to 48 ms underruns (and snaps the clock) on TVs and slow phones. `None`
-/// when the stream holds enough already.
-fn buffer_request(rate: u32, chunk: usize, current: i32) -> Option<i32> {
-    let want = (u64::from(rate) * u64::from(BUFFER_MS) / 1000) as usize;
-    let want = i32::try_from(want.max(2 * chunk)).unwrap_or(i32::MAX);
-    (want > current).then_some(want)
+/// [`BUFFER_MS`] and at least two write chunks, but never less than the
+/// device chose (shrinking a deep buffer underruns, and snaps the clock, on
+/// TVs and slow phones). `asked_capacity`: the stream was opened asking for
+/// [`CAPACITY_MS`] of capacity. `None` when the stream holds enough already.
+fn buffer_request(rate: u32, chunk: usize, current: i32, asked_capacity: bool) -> Option<i32> {
+    let want = frames_for_ms(rate, BUFFER_MS).max(i32::try_from(2 * chunk).unwrap_or(i32::MAX));
+    // A buffer as deep as the capacity asked for is that request's
+    // headroom, not the device's choice: it is brought down to `want`.
+    let own = asked_capacity && current >= frames_for_ms(rate, CAPACITY_MS);
+    (want > current || (own && want < current)).then_some(want)
+}
+
+/// `ms` milliseconds of frames at `rate`.
+fn frames_for_ms(rate: u32, ms: u32) -> i32 {
+    i32::try_from(u64::from(rate) * u64::from(ms) / 1000).unwrap_or(i32::MAX)
 }
 
 /// Frames per write: a whole number of bursts near 1024 frames.
@@ -366,7 +340,10 @@ impl Stream {
             (api.set_channel_count)(builder, i32::from(params.channels));
             (api.set_format)(builder, AAUDIO_FORMAT_PCM_FLOAT);
             (api.set_sharing_mode)(builder, AAUDIO_SHARING_MODE_SHARED);
-            (api.set_performance_mode)(builder, AAUDIO_PERFORMANCE_MODE_POWER_SAVING);
+            (api.set_performance_mode)(builder, AAUDIO_PERFORMANCE_MODE_NONE);
+            if let Some(f) = api.set_buffer_capacity {
+                f(builder, frames_for_ms(params.rate, CAPACITY_MS));
+            }
             if let (true, Some(id)) = (use_device, params.device) {
                 (api.set_device_id)(builder, id);
             }
@@ -404,7 +381,7 @@ impl Stream {
             channels: channels.max(0) as usize,
             float: format == AAUDIO_FORMAT_PCM_FLOAT,
             burst,
-            latency: LatencyTracker::default(),
+            latency: LatencyTracker::new(rate.max(0) as u32),
             xruns: 0,
         };
         // The player renders at exactly this rate and layout.
@@ -520,7 +497,7 @@ impl Stream {
         };
         let timestamp = (r == AAUDIO_OK).then_some((frame, time));
         self.latency
-            .latency(written, read, timestamp, monotonic_ns(), self.rate)
+            .latency(written, read, timestamp, monotonic_ns())
     }
 
     /// Write interleaved frames (blocking up to [`WRITE_TIMEOUT_NS`]):
@@ -559,8 +536,13 @@ impl Stream {
         let Some(set) = self.api.set_buffer_size else {
             return;
         };
-        let Some(want) = buffer_request(self.rate, self.chunk_frames(), self.buffer_frames())
-        else {
+        let asked_capacity = self.api.set_buffer_capacity.is_some();
+        let Some(want) = buffer_request(
+            self.rate,
+            self.chunk_frames(),
+            self.buffer_frames(),
+            asked_capacity,
+        ) else {
             return;
         };
         // SAFETY: live stream; the result is the size now in effect.
@@ -573,6 +555,23 @@ impl Stream {
     fn buffer_frames(&self) -> i32 {
         // SAFETY: live stream.
         unsafe { (self.api.get_buffer_size)(self.ptr) }
+    }
+
+    /// Buffer capacity in frames (-1 when unknown).
+    fn capacity_frames(&self) -> i32 {
+        // SAFETY: live stream.
+        self.api
+            .get_buffer_capacity
+            .map_or(-1, |f| unsafe { f(self.ptr) })
+    }
+
+    /// The performance mode the stream got (10 none, 11 power saving, 12 low
+    /// latency; -1 when unknown).
+    fn performance_mode(&self) -> i32 {
+        // SAFETY: live stream.
+        self.api
+            .get_performance_mode
+            .map_or(-1, |f| unsafe { f(self.ptr) })
     }
 }
 
@@ -646,10 +645,12 @@ impl AAudioStream {
         };
         let stream = Stream::open(api, &params, true)?;
         log::info!(
-            "aaudio: {rate} Hz {channels} ch {} burst {} buffer {} frames",
+            "aaudio: {rate} Hz {channels} ch {} burst {} buffer {}/{} frames, performance mode {}",
             if stream.float { "f32" } else { "s16" },
             stream.burst,
-            stream.buffer_frames()
+            stream.buffer_frames(),
+            stream.capacity_frames(),
+            stream.performance_mode()
         );
         let control: Shared = Arc::new((Mutex::new(Control::default()), Condvar::new()));
         let thread_control = Arc::clone(&control);
@@ -857,20 +858,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn latency_from_timestamps() {
-        // 48 kHz: 4800 frames written, frame 2400 presented 10 ms ago.
-        let l = timestamp_latency(4800, 2400, 1_000_000_000, 1_010_000_000, 48_000);
-        assert!((l - 0.040).abs() < 1e-9, "{l}");
-        // Presentation ahead of what was written (stale counters): zero.
-        assert_eq!(timestamp_latency(100, 2400, 0, 0, 48_000), 0.0);
-        // Bogus values are clamped.
-        assert_eq!(
-            timestamp_latency(i64::MAX / 2, 0, 0, 0, 48_000),
-            MAX_LATENCY_SECS
-        );
-    }
-
-    #[test]
     fn chunks_are_whole_bursts() {
         assert_eq!(chunk_frames(192), 960);
         assert_eq!(chunk_frames(240), 960);
@@ -881,47 +868,18 @@ mod tests {
 
     #[test]
     fn buffer_is_never_shrunk() {
-        // 48 kHz, 1024-frame chunks: 48 ms is 2304 frames.
-        assert_eq!(buffer_request(48_000, 1024, 1024), Some(2304));
-        // Two chunks win over 48 ms when they are larger.
-        assert_eq!(buffer_request(48_000, 2048, 1024), Some(4096));
-        // A power-saving stream opened with a deep 160 ms buffer keeps it.
-        assert_eq!(buffer_request(48_000, 1024, 7680), None);
-        assert_eq!(buffer_request(48_000, 1024, 2304), None);
-    }
-
-    #[test]
-    fn latency_fallback_remembers_the_measured_device_latency() {
-        const RATE: u32 = 48_000;
-        let mut t = LatencyTracker::default();
-        t.restarted(1_000_000_000);
-        // Before any timestamp: the buffer (4800 queued = 100 ms) plus 20 ms.
-        let l = t.latency(9600, 4800, None, 1_000_000_000, RATE);
-        assert!((l - 0.120).abs() < 1e-9, "{l}");
-        // A timestamp: 9600 written, frame 3360 presented right now = 130 ms,
-        // of which 100 ms are still queued: 30 ms past the buffer.
-        let l = t.latency(9600, 4800, Some((3360, 1_100_000_000)), 1_100_000_000, RATE);
-        assert!((l - 0.130).abs() < 1e-9, "{l}");
-        // After a seek (restart) the stale timestamp is ignored and the
-        // fallback uses the measured 30 ms, not the 20 ms guess.
-        t.restarted(2_000_000_000);
-        let l = t.latency(2400, 0, Some((3360, 1_100_000_000)), 2_000_000_000, RATE);
-        assert!((l - (0.050 + 0.030)).abs() < 1e-9, "{l}");
-        let l = t.latency(2400, 0, None, 2_000_000_000, RATE);
-        assert!((l - 0.080).abs() < 1e-9, "{l}");
-    }
-
-    #[test]
-    fn latency_never_reads_below_what_the_buffer_holds() {
-        let mut t = LatencyTracker::default();
-        // The timestamp says 10 ms, but 50 ms are still queued.
-        let l = t.latency(4800, 2400, Some((4320, 5)), 5, 48_000);
-        assert!((l - 0.050).abs() < 1e-9, "{l}");
-        // A bogus learned extra is bounded.
-        let l = t.latency(4800, 2400, Some((-1_000_000, 5)), 5, 48_000);
-        assert!(l <= MAX_LATENCY_SECS, "{l}");
-        let l = t.latency(4800, 2400, None, 10, 48_000);
-        assert!((l - (0.050 + MAX_FALLBACK_EXTRA_SECS)).abs() < 1e-9, "{l}");
+        // 48 kHz, 1024-frame chunks: 100 ms is 4800 frames.
+        assert_eq!(buffer_request(48_000, 1024, 1024, true), Some(4800));
+        // Two chunks win over 100 ms when they are larger.
+        assert_eq!(buffer_request(48_000, 4096, 1024, true), Some(8192));
+        // A stream the device opened with a deep 160 ms buffer keeps it.
+        assert_eq!(buffer_request(48_000, 1024, 7680, true), None);
+        assert_eq!(buffer_request(48_000, 1024, 4800, true), None);
+        // The 200 ms capacity asked for at open is headroom, not latency.
+        assert_eq!(frames_for_ms(48_000, CAPACITY_MS), 9600);
+        assert_eq!(buffer_request(48_000, 1024, 9600, true), Some(4800));
+        assert_eq!(buffer_request(48_000, 1024, 9600, false), None);
+        assert_eq!(frames_for_ms(44_100, BUFFER_MS), 4410);
     }
 
     #[test]

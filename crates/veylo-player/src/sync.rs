@@ -131,6 +131,8 @@ const MAX_SLEW_WINDOW_SECS: f64 = 0.1;
 #[derive(Debug)]
 pub struct MasterClock {
     state: Mutex<ClockState>,
+    /// [`MasterClock::present_lead`] as `f64` bits (wall seconds).
+    present_lead_bits: std::sync::atomic::AtomicU64,
 }
 
 impl Default for MasterClock {
@@ -155,7 +157,35 @@ impl MasterClock {
                 fresh: true,
                 snaps: 0,
             }),
+            present_lead_bits: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// How long before its time a picture is handed to the presenter (wall
+    /// seconds, 0 by default). A presenter that queues pictures with their
+    /// display time (Android's `eglPresentationTimeANDROID`) sets about
+    /// its compositor's latency, so each picture reaches the screen on the
+    /// refresh it belongs to instead of a couple of refreshes late; the
+    /// due time of a picture is [`MasterClock::due_in`].
+    pub fn set_present_lead(&self, secs: f64) {
+        let secs = if secs.is_finite() { secs.clamp(0.0, MAX_PRESENT_LEAD_SECS) } else { 0.0 };
+        self.present_lead_bits
+            .store(secs.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// See [`MasterClock::set_present_lead`].
+    pub fn present_lead(&self) -> f64 {
+        f64::from_bits(self.present_lead_bits.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Wall seconds until the picture at `pts` is due (0 when due or late,
+    /// paused, or for a non-finite `pts`).
+    pub fn due_in(&self, pts: f64) -> f64 {
+        let (now, speed, paused) = self.snapshot();
+        if paused || !pts.is_finite() || !now.is_finite() {
+            return 0.0;
+        }
+        ((pts - now) / speed.max(MIN_SPEED)).max(0.0)
     }
 
     fn lock(&self) -> MutexGuard<'_, ClockState> {
@@ -322,6 +352,8 @@ pub const EARLY_THRESHOLD_SECS: f64 = 0.002;
 pub const LATE_THRESHOLD_SECS: f64 = 0.080;
 /// Longest single wait, so pause/seek/speed changes stay responsive.
 pub const MAX_WAIT: Duration = Duration::from_millis(100);
+/// Longest [`MasterClock::set_present_lead`].
+pub const MAX_PRESENT_LEAD_SECS: f64 = 0.060;
 
 /// Decides when video frames are shown relative to the [`MasterClock`].
 #[derive(Debug, Clone)]
@@ -353,15 +385,19 @@ impl AvSync {
         } else {
             0.0
         };
-        (decide(frame_pts, now, speed, paused), ahead)
+        let lead = self.clock.present_lead();
+        (decide(frame_pts, now, speed, paused, lead), ahead)
     }
 }
 
-fn decide(frame_pts: f64, now: f64, speed: f64, paused: bool) -> SyncAction {
+/// `lead`: wall seconds before its time a picture is handed over (see
+/// [`MasterClock::set_present_lead`]); never while paused.
+fn decide(frame_pts: f64, now: f64, speed: f64, paused: bool, lead: f64) -> SyncAction {
     if !frame_pts.is_finite() {
         return SyncAction::PresentNow;
     }
-    let ahead = frame_pts - now;
+    let lead_media = if paused { 0.0 } else { lead * speed.max(MIN_SPEED) };
+    let ahead = frame_pts - now - lead_media;
     if ahead > EARLY_THRESHOLD_SECS {
         if paused {
             // The clock will not move until resumed: poll at the cap.
@@ -371,7 +407,7 @@ fn decide(frame_pts: f64, now: f64, speed: f64, paused: bool) -> SyncAction {
         let wall = ahead / speed.max(MIN_SPEED);
         let wait = Duration::try_from_secs_f64(wall).unwrap_or(MAX_WAIT);
         SyncAction::Wait(wait.min(MAX_WAIT))
-    } else if -ahead > late_threshold(speed) {
+    } else if now - frame_pts > late_threshold(speed) {
         SyncAction::Drop
     } else {
         SyncAction::PresentNow
@@ -688,37 +724,75 @@ mod tests {
     }
 
     #[test]
+    fn present_lead_hands_pictures_over_early_but_never_moves_lateness() {
+        // 30 ms lead: a picture 25 ms ahead is handed over now, one 40 ms
+        // ahead waits the 10 ms beyond the lead.
+        assert_eq!(decide(1.025, 1.0, 1.0, false, 0.030), SyncAction::PresentNow);
+        match decide(1.040, 1.0, 1.0, false, 0.030) {
+            SyncAction::Wait(d) => assert!((d.as_secs_f64() - 0.010).abs() < 1e-6, "{d:?}"),
+            other => panic!("{other:?}"),
+        }
+        // At 2x the lead covers twice the media time.
+        assert_eq!(decide(1.055, 1.0, 2.0, false, 0.030), SyncAction::PresentNow);
+        // Lateness is measured against the clock alone.
+        assert_eq!(decide(0.95, 1.0, 1.0, false, 0.030), SyncAction::PresentNow);
+        assert_eq!(decide(0.9, 1.0, 1.0, false, 0.030), SyncAction::Drop);
+        // Paused: no lead (the clock does not move).
+        assert_eq!(decide(1.025, 1.0, 1.0, true, 0.030), SyncAction::Wait(MAX_WAIT));
+    }
+
+    #[test]
+    fn present_lead_is_clamped_and_due_in_follows_the_clock() {
+        let c = MasterClock::new();
+        assert_eq!(c.present_lead(), 0.0);
+        c.set_present_lead(0.025);
+        assert_eq!(c.present_lead(), 0.025);
+        c.set_present_lead(5.0);
+        assert_eq!(c.present_lead(), MAX_PRESENT_LEAD_SECS);
+        c.set_present_lead(f64::NAN);
+        assert_eq!(c.present_lead(), 0.0);
+        c.set_time(10.0);
+        c.set_paused(true);
+        assert_eq!(c.due_in(10.5), 0.0);
+        c.set_paused(false);
+        let due = c.due_in(10.5);
+        assert!(due > 0.45 && due <= 0.5, "{due}");
+        assert_eq!(c.due_in(9.0), 0.0);
+        assert_eq!(c.due_in(f64::NAN), 0.0);
+    }
+
+    #[test]
     fn decide_present_wait_drop() {
-        assert_eq!(decide(1.0, 1.0, 1.0, false), SyncAction::PresentNow);
-        assert_eq!(decide(1.0015, 1.0, 1.0, false), SyncAction::PresentNow);
-        match decide(1.004, 1.0, 1.0, false) {
+        assert_eq!(decide(1.0, 1.0, 1.0, false, 0.0), SyncAction::PresentNow);
+        assert_eq!(decide(1.0015, 1.0, 1.0, false, 0.0), SyncAction::PresentNow);
+        match decide(1.004, 1.0, 1.0, false, 0.0) {
             SyncAction::Wait(d) => assert!((d.as_secs_f64() - 0.004).abs() < 1e-6),
             other => panic!("expected Wait, got {other:?}"),
         }
-        assert_eq!(decide(0.95, 1.0, 1.0, false), SyncAction::PresentNow);
-        assert_eq!(decide(0.9, 1.0, 1.0, false), SyncAction::Drop);
-        match decide(1.02, 1.0, 1.0, false) {
+        assert_eq!(decide(0.95, 1.0, 1.0, false, 0.0), SyncAction::PresentNow);
+        assert_eq!(decide(0.9, 1.0, 1.0, false, 0.0), SyncAction::Drop);
+        match decide(1.02, 1.0, 1.0, false, 0.0) {
             SyncAction::Wait(d) => assert!((d.as_secs_f64() - 0.02).abs() < 1e-6),
             other => panic!("expected Wait, got {other:?}"),
         }
         // Waits are capped.
-        assert_eq!(decide(5.0, 1.0, 1.0, false), SyncAction::Wait(MAX_WAIT));
+        assert_eq!(decide(5.0, 1.0, 1.0, false, 0.0), SyncAction::Wait(MAX_WAIT));
         // At 2x, 40 ms of media is 20 ms of wall time.
-        match decide(1.04, 1.0, 2.0, false) {
+        match decide(1.04, 1.0, 2.0, false, 0.0) {
             SyncAction::Wait(d) => assert!((d.as_secs_f64() - 0.02).abs() < 1e-6),
             other => panic!("expected Wait, got {other:?}"),
         }
         // At 2x the late budget is 80 ms of wall time = 160 ms of media.
-        assert_eq!(decide(0.88, 1.0, 2.0, false), SyncAction::PresentNow);
-        assert_eq!(decide(0.83, 1.0, 2.0, false), SyncAction::Drop);
+        assert_eq!(decide(0.88, 1.0, 2.0, false, 0.0), SyncAction::PresentNow);
+        assert_eq!(decide(0.83, 1.0, 2.0, false, 0.0), SyncAction::Drop);
         // Below 1x the 1x threshold stays.
-        assert_eq!(decide(0.95, 1.0, 0.5, false), SyncAction::PresentNow);
-        assert_eq!(decide(0.9, 1.0, 0.5, false), SyncAction::Drop);
+        assert_eq!(decide(0.95, 1.0, 0.5, false, 0.0), SyncAction::PresentNow);
+        assert_eq!(decide(0.9, 1.0, 0.5, false, 0.0), SyncAction::Drop);
         assert_eq!(late_threshold(4.0), LATE_THRESHOLD_SECS * 4.0);
         assert_eq!(late_threshold(f64::NAN), LATE_THRESHOLD_SECS);
         // Paused and early: poll at the cap.
-        assert_eq!(decide(1.02, 1.0, 1.0, true), SyncAction::Wait(MAX_WAIT));
-        assert_eq!(decide(f64::NAN, 1.0, 1.0, false), SyncAction::PresentNow);
+        assert_eq!(decide(1.02, 1.0, 1.0, true, 0.0), SyncAction::Wait(MAX_WAIT));
+        assert_eq!(decide(f64::NAN, 1.0, 1.0, false, 0.0), SyncAction::PresentNow);
     }
 
     #[test]
@@ -838,5 +912,107 @@ mod tests {
         st.anchor(st.now_media(past), past);
         assert_eq!(st.slew_window, 0.0);
         assert_eq!(st.slew, 0.0);
+    }
+
+    /// Drives a clock from a simulated Android output the way
+    /// `audio::Inner::render` does (latency `chunk + device latency`, then
+    /// advance by the chunk), with the device latency from `latency`.
+    /// Returns the snaps after the first (fresh) advance and the largest
+    /// distance between the clock and the media really heard.
+    fn drive_android_clock(
+        mut sim: crate::audio::playhead::tests::SimOutput,
+        writes: usize,
+        mut latency: impl FnMut(&crate::audio::playhead::tests::SimWrite) -> f64,
+    ) -> (u64, f64) {
+        let t0 = Instant::now();
+        let at = |ns: i64| t0 + Duration::from_nanos(ns as u64);
+        let rate = f64::from(sim.rate);
+        let chunk = sim.chunk as f64 / rate;
+        let media = |frame: f64| 10.0 + frame / rate;
+        let first = sim.next();
+        let mut st = running_state(media(first.presented), at(first.now_ns));
+        st.audio_pos = media(first.written as f64);
+        st.fresh = true;
+        let mut w = first;
+        let mut worst = 0.0f64;
+        let mut snaps_after_first = 0;
+        for i in 0..writes {
+            if i > 0 {
+                w = sim.next();
+            }
+            let now = at(w.now_ns);
+            st.output_latency = chunk + latency(&w);
+            let before = st.snaps;
+            st.advance_audio(chunk, now);
+            if i > 0 {
+                snaps_after_first += st.snaps - before;
+            }
+            if i > 50 {
+                worst = worst.max((st.now_media(now) - media(w.presented)).abs());
+            }
+        }
+        (snaps_after_first, worst)
+    }
+
+    #[test]
+    fn android_timestamp_jitter_never_snaps_the_clock() {
+        use crate::audio::playhead::tests::{raw_latency, SimOutput};
+        use crate::audio::playhead::LatencyTracker;
+
+        // 60 s of 20 ms writes into a 100 ms buffer, timestamps updated
+        // every 40 ms and stamped ±3 ms off, the writer waking up to 6 ms
+        // late; then a deep buffer like power-saving mode's (600 ms, 80 ms
+        // writes, timestamps updated every 60 ms).
+        let normal = |seed| SimOutput::new(seed);
+        let deep = |seed| {
+            let mut sim = SimOutput::new(seed);
+            sim.chunk = 3_840;
+            sim.buffer = 28_800;
+            sim.ts_period_ns = 60_000_000;
+            sim
+        };
+        for (seed, make) in [
+            (1, &normal as &dyn Fn(u64) -> SimOutput),
+            (2, &normal),
+            (3, &deep),
+            (4, &deep),
+        ] {
+            let sim = make(seed);
+            let rate = sim.rate;
+            let bias = sim.ts_period_ns as f64 * 1e-9 / 2.0 + 0.010;
+            let mut tracker = LatencyTracker::new(rate);
+            tracker.restarted(SimOutput::START_NS);
+            let (snaps, worst) = drive_android_clock(sim, 3_000, |w| {
+                tracker.latency(w.written, w.read, Some(w.timestamp), w.now_ns)
+            });
+            assert_eq!(snaps, 0, "seed {seed}");
+            // A near-constant bias: half the timestamp period, on average.
+            assert!(worst < bias, "seed {seed}: {worst}");
+
+            // The raw per-timestamp latency the output reported before
+            // swings past the jitter window and snaps the clock.
+            let (raw_snaps, _) = drive_android_clock(make(seed), 3_000, |w| raw_latency(w, rate));
+            assert!(raw_snaps > 5, "seed {seed}: {raw_snaps}");
+        }
+    }
+
+    #[test]
+    fn a_real_android_latency_step_is_one_adjustment() {
+        use crate::audio::playhead::tests::SimOutput;
+        use crate::audio::playhead::LatencyTracker;
+
+        // The device stalls 150 ms after 10 s (an underrun, a route change):
+        // the clock steps back once, then follows smoothly again.
+        let mut sim = SimOutput::new(9);
+        sim.stall_at_ns = Some(SimOutput::START_NS + 10_000_000_000);
+        sim.stall_ns = 150_000_000;
+        let mut tracker = LatencyTracker::new(sim.rate);
+        tracker.restarted(SimOutput::START_NS);
+        let (snaps, worst) = drive_android_clock(sim, 1_500, |w| {
+            tracker.latency(w.written, w.read, Some(w.timestamp), w.now_ns)
+        });
+        assert_eq!(snaps, 1);
+        // Ahead by the stall only until the write that ends it.
+        assert!(worst < 0.2, "{worst}");
     }
 }

@@ -26,6 +26,8 @@ mod vaapi_vp9;
 mod zerocopy;
 
 #[cfg(target_os = "android")]
+pub mod android_image;
+#[cfg(target_os = "android")]
 pub mod mediacodec;
 #[cfg(windows)]
 pub mod mf;

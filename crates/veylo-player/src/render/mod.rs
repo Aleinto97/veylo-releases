@@ -93,7 +93,8 @@ pub struct DrawInfo {
     pub ten_bit_upload: bool,
 }
 
-/// How a DMA-BUF picture reaches the shader (Linux EGL import).
+/// How a zero-copy picture reaches the shader (a Linux DMA-BUF, or an
+/// Android `AHardwareBuffer`, imported through EGL).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DmaBufImportPath {
     /// One `GL_TEXTURE_2D` per plane (`R8`/`GR88` or `R16`/`GR1616`);
@@ -102,6 +103,13 @@ pub enum DmaBufImportPath {
     /// One `NV12`/`P010` image sampled as `GL_TEXTURE_EXTERNAL_OES`; the
     /// driver converts to R'G'B'.
     ExternalOes,
+    /// Android: an `AHardwareBuffer` sampled as raw Y'CbCr
+    /// (`GL_EXT_YUV_target`); Y'CbCr -> R'G'B' runs in the shader, as for
+    /// two planes.
+    HardwareBufferYuv,
+    /// Android: an `AHardwareBuffer` sampled through `samplerExternalOES`;
+    /// the driver converts to R'G'B' (without `GL_EXT_YUV_target`).
+    HardwareBufferExternal,
 }
 
 /// What a CPU frame's texture upload depends on, so a redraw of the same

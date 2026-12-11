@@ -15,6 +15,9 @@ pub mod mlp;
 mod opensles;
 pub mod opus;
 pub mod pcm;
+/// Smoothed device playhead and output latency (AAudio; tested everywhere).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) mod playhead;
 #[cfg(target_os = "linux")]
 mod pulse;
 pub mod stretch;

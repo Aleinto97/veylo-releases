@@ -738,6 +738,13 @@ impl PlayerHandle {
         EngineState::clone(&self.state_arc())
     }
 
+    /// The playback clock the worker presents against: hosts read due
+    /// times from it ([`MasterClock::due_in`]) and set a present lead
+    /// ([`MasterClock::set_present_lead`]).
+    pub fn clock(&self) -> Arc<MasterClock> {
+        Arc::clone(&self.clock)
+    }
+
     /// The latest published state without copying it: the engine publishes
     /// an immutable snapshot, so this is one lock and a reference count.
     pub fn state_arc(&self) -> Arc<EngineState> {
@@ -1296,7 +1303,11 @@ fn build_worker_with(
         fatal: false,
         last_zc_format: None,
         zc_allocation_tight: false,
-        video_track: info.video.clone(),
+        video_track: info.video.clone().map(|mut t| {
+            crate::framerate::complete_track(&mut t);
+            t
+        }),
+        fps_estimator: crate::framerate::PtsEstimator::default(),
         rebuffering: false,
         last_delivered_pts: None,
         last_video_read_pts: None,
@@ -2043,6 +2054,8 @@ struct Worker {
     /// Container-level video metadata, the fallback for what a decoded
     /// picture leaves at its default (SAR, rotation, HDR metadata, ...).
     video_track: Option<VideoTrackInfo>,
+    /// Stream rate from timestamps, while the container and VUI gave none.
+    fps_estimator: crate::framerate::PtsEstimator,
     /// `buffering` was entered mid-stream (not by a start or seek).
     rebuffering: bool,
     /// Timestamp of the newest picture handed to the host since the last seek.
@@ -2323,7 +2336,7 @@ impl Worker {
             st.codec = codec_label(&video.codec);
             st.width = video.width;
             st.height = video.height;
-            st.video_fps = nominal_fps(video.fps);
+            st.video_fps = nominal_fps(self.video_track.as_ref().map_or(video.fps, |t| t.fps));
         }
         if let Some(dec) = &self.video_dec {
             st.hwdec = dec.name().to_string();
@@ -3458,6 +3471,14 @@ impl Worker {
                         Some(self.last_video_read_pts.map_or(t, |p| p.max(t)));
                 }
                 self.diag.frame_ms.push((packet.duration_secs * 1000.0) as f32);
+                if self.video_track.as_ref().is_some_and(|t| t.fps <= 0.0) {
+                    if let Some(fps) = self.fps_estimator.push(pts) {
+                        if let Some(t) = self.video_track.as_mut() {
+                            t.fps = fps;
+                        }
+                        self.state.video_fps = nominal_fps(fps);
+                    }
+                }
             }
             TrackKind::Audio => {
                 if let Some(t) = finite(pts) {
@@ -3906,7 +3927,9 @@ impl Worker {
                 let (action, ahead) = self.sync.evaluate_with_lateness(front.pts_secs());
                 (action, Some(ahead))
             };
-            let late_ms = ahead.map_or(0.0, |a| (-a * 1000.0) as f32);
+            // A picture handed over ahead of its time (a present lead) is
+            // not late.
+            let late_ms = ahead.map_or(0.0, |a| (-a * 1000.0).max(0.0) as f32);
             match action {
                 SyncAction::PresentNow => {
                     if ahead.is_some() {
@@ -4384,13 +4407,16 @@ impl Worker {
             .state
             .http_stats
             .map_or(0.0, |s| self.http_ahead_secs(s.prefetch_ahead_bytes)) as f32;
-        let budget = match self.diag.frame_ms.median() {
-            ms if ms > 0.0 => ms,
-            _ => self
-                .video_track
-                .as_ref()
-                .filter(|t| t.fps.is_finite() && t.fps > 0.0)
-                .map_or(0.0, |t| (1000.0 / t.fps) as f32),
+        // The stream's rate first: packet durations are rounded to the
+        // container's timescale (41/42 ms at 1 ms), so their median is not
+        // the content rate; they only stand in while the rate is unknown.
+        let budget = match self
+            .video_track
+            .as_ref()
+            .filter(|t| t.fps.is_finite() && t.fps > 0.0)
+        {
+            Some(t) => (1000.0 / t.fps) as f32,
+            None => self.diag.frame_ms.median().max(0.0),
         };
         let queues = crate::diag::QueueDiag {
             video: self.queue.len().min(usize::from(u8::MAX)) as u8,
@@ -4551,6 +4577,8 @@ mod tests {
                 modifier: 0,
                 #[cfg(target_os = "linux")]
                 fd,
+                #[cfg(target_os = "android")]
+                hardware_buffer: None,
                 planes: vec![
                     DmaBufPlane {
                         offset: 0,

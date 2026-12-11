@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 use veylo_player::hwdec::mediacodec::{register_device_codecs, AndroidCodecDescriptor};
 
 use crate::rust_player::{
-    android_init_gl, android_render_gl, android_report_present, android_report_surface, android_set_display_refresh,
+    android_drawn_due_ns, android_init_gl, android_render_gl, android_report_present, android_report_surface, android_set_display_refresh,
     android_set_wakeup, android_shutdown_gl, PresentPacer, VeyloPresentSample, VeyloSurfaceInfo,
     SURFACE_PATH_ANDROID_SURFACE,
 };
@@ -426,8 +426,10 @@ impl GlOutput {
     /// `CLOCK_MONOTONIC` (the clock `host_clock_ns` reads), belongs to: the [`PresentPacer`]
     /// stamp on the display's refresh grid ([`REFRESH_HZ_BITS`]), so its frame-rate detection
     /// and frame timeline see the content's cadence in whole refreshes rather than the render
-    /// thread's wake-up jitter, and a superseded buffer is dropped. Never ahead of now (a
-    /// buffer held back would stall the queue). A no-op without the extension, for an unknown
+    /// thread's wake-up jitter, and a superseded buffer is dropped. A picture handed over ahead
+    /// of its time (the engine's present lead) is stamped ahead, at most
+    /// `PresentPacer::MAX_AHEAD_NS`, so SurfaceFlinger holds it for its refresh. A no-op without
+    /// the extension, for an unknown
     /// time (`due_ns <= 0`) and when no stamp past the last one is left.
     fn stamp_presentation(&mut self, due_ns: i64) {
         let Some(set_time) = self.presentation_time else { return };
@@ -651,7 +653,8 @@ fn render_loop(gl: &mut GlOutput) {
         let color = (c.color_seq != c.color_done).then_some((c.color_seq, c.hdr, c.transfer));
         c.dirty = false;
         // Taken with the dirty flag: a wakeup after this marks the next picture.
-        let due = DUE_NS.swap(0, Ordering::AcqRel);
+        // The wake-up time: the due time of a picture handed over without a present lead.
+        let woke = DUE_NS.swap(0, Ordering::AcqRel);
         drop(c);
 
         if let Some((seq, hdr, transfer)) = color {
@@ -668,7 +671,13 @@ fn render_loop(gl: &mut GlOutput) {
         let mut rc = android_render_gl(width, height, fit);
         let end = veylo_player::time::host_clock_ns();
         if rc == 1 {
-            // A new picture (redraws after a resize or a colour change have no due time).
+            // A new picture (redraws after a resize or a colour change have no due time): its
+            // own due time when the engine handed it over a present lead ahead of it, else the
+            // wake-up time.
+            let due = match android_drawn_due_ns() {
+                d if d > 0 => d,
+                _ => woke,
+            };
             gl.stamp_presentation(due);
         }
         if rc >= 0 && !gl.swap() {

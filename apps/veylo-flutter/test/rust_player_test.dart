@@ -2452,6 +2452,24 @@ void main() {
         'Buffering · buf 0.0s',
       );
     });
+
+    test('renderPathLabel names the import paths', () {
+      expect(
+        RustStatsHud.renderPathLabel('dmabuf_two_plane'),
+        'DMA-BUF two plane',
+      );
+      expect(
+        RustStatsHud.renderPathLabel('dmabuf_ahb_yuv'),
+        'Zero-copy (AHardwareBuffer, YUV)',
+      );
+      expect(
+        RustStatsHud.renderPathLabel('dmabuf_ahb_driver'),
+        'Zero-copy (AHardwareBuffer, driver YUV)',
+      );
+      expect(RustRenderDiag.parsePath('dmabuf_ahb_yuv'), 'dmabuf_ahb_yuv');
+      expect(RustRenderDiag.parsePath('dmabuf_ahb_driver'), 'dmabuf_ahb_driver');
+      expect(RustStatsHud.renderPathLabel('cpu_upload'), 'CPU upload');
+    });
   });
 
   group('RustPlayerProbe.fromJson', () {

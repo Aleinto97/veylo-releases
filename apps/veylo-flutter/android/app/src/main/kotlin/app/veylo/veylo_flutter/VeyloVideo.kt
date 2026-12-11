@@ -424,6 +424,8 @@ internal class VeyloVideo(
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         if (holder !== view?.holder) return
+        // A resized or re-created buffer queue (PiP, the background, theatre mode) keeps the vote.
+        applyFrameRate()
         if (surfaceAttached && rustMode) {
             onMpv { if (rustNative) rustCall(Unit) { nativeRustResize(width, height) } }
         } else if (surfaceAttached) {
@@ -773,7 +775,9 @@ internal class VeyloVideo(
      * The video's frame rate for the display (Android 11+), so 24p content can get a 24 Hz mode.
      * TVs (Android 12+) switch even when the switch is not seamless (a brief blank on HDMI), the
      * way dedicated players match frame rates; the user's "match content frame rate" setting
-     * still decides. Phones and tablets only take seamless switches.
+     * still decides. Phones and tablets only take seamless switches. Applied whenever the Surface
+     * appears or changes (surfaceCreated, surfaceChanged) and whenever the rate does; VeyloMedia
+     * also asks the window for a matching display mode, for vendors that drop Surface votes.
      */
     private fun applyFrameRate() {
         val surface = view?.holder?.surface ?: return

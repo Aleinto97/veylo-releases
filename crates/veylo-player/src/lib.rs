@@ -17,6 +17,7 @@ pub mod bitstream;
 pub mod demux;
 pub mod diag;
 pub mod engine;
+pub mod framerate;
 pub mod hwdec;
 pub mod io;
 pub mod pool;
@@ -465,6 +466,12 @@ pub struct DmaBufExport {
     #[cfg(target_os = "linux")]
     pub fd: std::os::fd::OwnedFd,
     pub planes: Vec<DmaBufPlane>,
+    /// Android: the picture is this `AHardwareBuffer` (MediaCodec rendering
+    /// into an `AImageReader`) instead of a DMA-BUF; `planes` is empty and
+    /// `width` x `height` is the buffer's (coded) size. Dropping it hands
+    /// the buffer back to the decoder.
+    #[cfg(target_os = "android")]
+    pub hardware_buffer: Option<crate::hwdec::android_image::HardwareBufferImage>,
 }
 
 /// A decoded hardware picture exported as a Linux DMA-BUF without copying

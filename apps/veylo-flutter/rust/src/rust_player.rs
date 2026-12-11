@@ -117,10 +117,12 @@ pub const SURFACE_PATH_WINDOWS_TEXTURE: u8 = 5;
 /// Presentation times for `eglPresentationTimeANDROID` (android_rust_video.rs), on the display's
 /// refresh grid.
 ///
-/// The `veylo-gl` thread draws each picture when it comes due and swaps without waiting
-/// (`eglSwapInterval(0)`), so a stamp never lies ahead of now: SurfaceFlinger would hold a
-/// buffer stamped in the future and stall the queue. Within that, the stamp says which refresh
-/// the picture belongs to. With the refresh period known, due times are put on a grid of whole
+/// The engine hands each picture over a present lead ahead of its time (about the compositor's
+/// latency, see `MasterClock::set_present_lead`) and the `veylo-gl` thread draws it at once and
+/// swaps without waiting (`eglSwapInterval(0)`), stamped with the time it is due: SurfaceFlinger
+/// holds the buffer until the refresh it belongs to, instead of showing it a couple of refreshes
+/// late with the render thread's wake-up jitter. A stamp lies at most [`Self::MAX_AHEAD_NS`]
+/// ahead of now, so a bad due time can never stall the queue. With the refresh period known, due times are put on a grid of whole
 /// periods anchored a quarter period after the first picture (so cadences of whole and half
 /// periods, 3:2 pulldown included, round the same way under up to a quarter period of wake-up
 /// jitter) and stamped half a period ahead of their grid line, the way ExoPlayer releases ahead
@@ -145,6 +147,8 @@ pub(crate) struct PresentPacer {
 impl PresentPacer {
     /// A gap between two due times past which the grid starts over.
     const REANCHOR_NS: i64 = 250_000_000;
+    /// Farthest a stamp lies ahead of the draw.
+    pub(crate) const MAX_AHEAD_NS: i64 = 100_000_000;
 
     /// Follows the display's refresh rate in Hz (outside 10 to 500 Hz: unknown).
     pub(crate) fn set_refresh_hz(&mut self, hz: f32) {
@@ -160,13 +164,15 @@ impl PresentPacer {
     }
 
     /// The stamp for a picture due at `due_ns` and drawn at `now_ns` (both on
-    /// `CLOCK_MONOTONIC`), never after `now_ns`; `None` for an unknown due time or when no time
-    /// is left after the last stamp. [`Self::stamped`] records a stamp EGL took.
+    /// `CLOCK_MONOTONIC`), at most [`Self::MAX_AHEAD_NS`] after `now_ns`; `None` for an unknown
+    /// due time or when no time is left after the last stamp. [`Self::stamped`] records a stamp
+    /// EGL took.
     pub(crate) fn stamp(&mut self, due_ns: i64, now_ns: i64) -> Option<i64> {
         if due_ns <= 0 || now_ns <= 0 {
             return None;
         }
-        let due = due_ns.min(now_ns);
+        let latest = now_ns.saturating_add(Self::MAX_AHEAD_NS);
+        let due = due_ns.min(latest);
         let gap = due - self.last_due_ns;
         self.last_due_ns = due;
         let p = self.period_ns;
@@ -179,7 +185,7 @@ impl PresentPacer {
             let k = (due - self.grid_ns + p / 2).div_euclid(p);
             stamp = self.grid_ns + k * p - p / 2;
         }
-        let stamp = stamp.max(self.last_ns + 1).min(now_ns);
+        let stamp = stamp.max(self.last_ns + 1).min(latest);
         (stamp > self.last_ns).then_some(stamp)
     }
 
@@ -187,6 +193,18 @@ impl PresentPacer {
     pub(crate) fn stamped(&mut self, stamp_ns: i64) {
         self.last_ns = self.last_ns.max(stamp_ns);
     }
+}
+
+/// Android's present lead (wall seconds) for a display refreshing every `refresh_ms` and content
+/// whose pictures are `interval` seconds apart: 1.5 refreshes + 8 ms (SurfaceFlinger's latch
+/// ahead of the refresh, plus the draw), at most three quarters of the frame interval and 45 ms;
+/// 0 while either is unknown.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+fn present_lead_secs(refresh_ms: f64, interval: f64) -> f64 {
+    if !(refresh_ms.is_finite() && refresh_ms > 1.0 && interval.is_finite() && interval > 0.0) {
+        return 0.0;
+    }
+    (refresh_ms * 1.5e-3 + 0.008).min(interval * 0.75).min(0.045)
 }
 
 /// The frame rate the state JSON reports for display matching: the container's nominal rate,
@@ -261,7 +279,7 @@ pub extern "C" fn veylo_rust_player_render_hooks() -> *const VeyloRustRenderHook
 // What android_rust_video.rs drives on its `veylo-gl` thread.
 #[cfg(target_os = "android")]
 pub(crate) use imp::{
-    android_init_gl, android_render_gl, android_report_present, android_report_surface, android_set_display_refresh,
+    android_drawn_due_ns, android_init_gl, android_render_gl, android_report_present, android_report_surface, android_set_display_refresh,
     android_set_wakeup, android_shutdown_gl,
 };
 
@@ -304,7 +322,7 @@ mod imp {
     use std::ffi::c_void;
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
@@ -440,6 +458,12 @@ mod imp {
     static LIFECYCLE: Mutex<()> = Mutex::new(());
     /// The newest picture from the engine, not drawn yet, and when the pump stored it.
     static PENDING: Mutex<Option<(EngineFrame, Instant)>> = Mutex::new(None);
+    /// Android: when the picture in [`PENDING`] is due (`CLOCK_MONOTONIC` ns, 0: unknown);
+    /// written and read under the `PENDING` lock.
+    static PENDING_DUE_NS: AtomicI64 = AtomicI64::new(0);
+    /// Android: when the picture render_gl drew last is due (0: a redraw, or unknown), for its
+    /// presentation stamp.
+    static DRAWN_DUE_NS: AtomicI64 = AtomicI64::new(0);
     /// Bumped by every [`clear_frames`] (and renderer shutdown): a picture render_gl took out of
     /// [`LATEST_FRAME`] to draw goes back only if no clear happened meanwhile.
     static FRAME_GEN: AtomicU64 = AtomicU64::new(0);
@@ -1270,8 +1294,11 @@ mod imp {
     fn take_frame_to_draw() -> (Option<EngineFrame>, Option<Duration>, u64) {
         let mut latest = lock(&LATEST_FRAME);
         let generation = FRAME_GEN.load(Ordering::Acquire);
-        match lock(&PENDING).take() {
+        let mut pending = lock(&PENDING);
+        DRAWN_DUE_NS.store(0, Ordering::Relaxed);
+        match pending.take() {
             Some((frame, at)) => {
+                DRAWN_DUE_NS.store(PENDING_DUE_NS.swap(0, Ordering::Relaxed), Ordering::Relaxed);
                 // The newer picture replaces the one kept for redraws.
                 latest.take();
                 (Some(frame), Some(at.elapsed()), generation)
@@ -1330,6 +1357,10 @@ mod imp {
                     // Before the first picture, or resized between two pictures (the drawn
                     // hardware picture is already released): present black at the new size
                     // now, and the next picture replaces it within a frame.
+                    #[cfg(target_os = "android")]
+                    if !HAS_DRAWN.load(Ordering::Acquire) {
+                        warm_up_before_first_picture(renderer);
+                    }
                     renderer.clear_current_fb(w, h);
                     set_last_surface_size((w, h));
                     return 0;
@@ -1361,6 +1392,31 @@ mod imp {
                 rc
             })
         })).unwrap_or(-1)
+    }
+
+    /// Android: builds the shader programs the session's first picture will need while the GL
+    /// thread waits for it, so that picture does not wait for the compiler (seconds on a slow
+    /// TV GPU). SDR always; HDR too unless the codec cannot carry it (H.264) or a picture is
+    /// already waiting. Each settings / transfer pair is built once
+    /// (`EglDmaBufRenderer::warm_up`).
+    #[cfg(target_os = "android")]
+    fn warm_up_before_first_picture(renderer: &mut EglDmaBufRenderer) {
+        let started = Instant::now();
+        if let Err(e) = renderer.warm_up(TransferFunction::Sdr) {
+            presenter_log(&format!("render warm-up (SDR) skipped: {e}"));
+            return;
+        }
+        let picture_waiting = || lock(&PENDING).is_some() || lock(&LATEST_FRAME).is_some();
+        let may_be_hdr = lock(&SESSION).as_ref().is_none_or(|s| s.handle.state_arc().codec != "h264");
+        if may_be_hdr && !picture_waiting() {
+            if let Err(e) = renderer.warm_up(TransferFunction::Pq) {
+                presenter_log(&format!("render warm-up (HDR) skipped: {e}"));
+            }
+        }
+        let ms = started.elapsed().as_millis();
+        if ms >= 1 {
+            presenter_log(&format!("render warm-up: {ms} ms before the first picture"));
+        }
     }
 
     #[cfg(not(windows))]
@@ -1398,10 +1454,66 @@ mod imp {
             // The `veylo-gl` thread owns its EGL context and does no GL of its own between
             // draws: skip saving and restoring the GL state (~25 glGet* calls) every frame.
             with_renderer(|slot| {
-                if let Some(renderer) = slot.as_mut() { renderer.set_exclusive_context(true); }
+                if let Some(renderer) = slot.as_mut() {
+                    renderer.set_exclusive_context(true);
+                    // MediaCodec renders into an AImageReader only while this renderer can
+                    // sample its AHardwareBuffers (a later draw failure turns it off for good).
+                    veylo_player::hwdec::android_image::set_gpu_import_supported(
+                        renderer.supports_dmabuf_import(),
+                    );
+                }
             });
         }
         rc
+    }
+
+    /// android_rust_video.rs: when the picture the last `android_render_gl` drew is due
+    /// (`CLOCK_MONOTONIC` ns), for `eglPresentationTimeANDROID`; 0 for a redraw.
+    #[cfg(target_os = "android")]
+    pub(crate) fn android_drawn_due_ns() -> i64 {
+        DRAWN_DUE_NS.load(Ordering::Relaxed)
+    }
+
+    /// The frame pump's side of Android's timed presentation: the present lead it asks the
+    /// engine for and each picture's due time.
+    ///
+    /// The lead is about SurfaceFlinger's latency (it latches a buffer roughly one refresh
+    /// before showing it, after the GPU drew it): 1.5 refreshes plus 8 ms. It stays under
+    /// three quarters of the content's frame interval so the engine never hands over two
+    /// pictures at once (the pump keeps only the newest), and is 0 while the display's refresh
+    /// rate is unknown.
+    #[cfg(target_os = "android")]
+    struct PumpPacing {
+        clock: Arc<veylo_player::sync::MasterClock>,
+        last_pts: f64,
+        /// Smoothed content frame interval (s; 0: unknown).
+        interval: f64,
+        lead: f64,
+    }
+
+    #[cfg(target_os = "android")]
+    impl PumpPacing {
+        fn new(clock: Arc<veylo_player::sync::MasterClock>) -> Self {
+            Self { clock, last_pts: f64::NAN, interval: 0.0, lead: 0.0 }
+        }
+
+        /// `pts`'s due time on `CLOCK_MONOTONIC` (ns), after updating the lead.
+        fn due_ns(&mut self, pts: f64) -> i64 {
+            let step = pts - self.last_pts;
+            // Steps outside 2..250 ms (a seek, a gap, a reordered picture) leave it as it is.
+            if step.is_finite() && step > 0.002 && step < 0.25 {
+                self.interval = if self.interval > 0.0 { self.interval * 0.9 + step * 0.1 } else { step };
+            }
+            self.last_pts = pts;
+            let refresh_ms = f32::from_bits(HOST_REFRESH_MS_BITS.load(Ordering::Relaxed));
+            let lead = super::present_lead_secs(f64::from(refresh_ms), self.interval);
+            if (lead - self.lead).abs() > 0.0005 {
+                self.lead = lead;
+                self.clock.set_present_lead(lead);
+            }
+            let due_in = self.clock.due_in(pts);
+            veylo_player::time::host_clock_ns().saturating_add((due_in * 1e9) as i64)
+        }
     }
 
     /// android_rust_video.rs: draws into the current EGL window surface (see `render_gl`).
@@ -2190,6 +2302,8 @@ mod imp {
         // states into it once nobody reads), Dart reads `handle.state_arc()` snapshots and the
         // pump follows the published state through a `StateWatch`.
         let mut still = StillWatch::new(handle.state_watch());
+        #[cfg(target_os = "android")]
+        let mut pace = PumpPacing::new(handle.clock());
         let pump = std::thread::Builder::new()
             .name("veylo-frame-pump".into())
             .spawn(move || {
@@ -2205,7 +2319,13 @@ mod imp {
                         frame = newer;
                         SUPERSEDED.fetch_add(1, Ordering::Relaxed);
                     }
-                    let undrawn = lock(&PENDING).replace((frame, Instant::now()));
+                    #[cfg(target_os = "android")]
+                    let due_ns = pace.due_ns(frame.pts_secs());
+                    let mut slot = lock(&PENDING);
+                    #[cfg(target_os = "android")]
+                    PENDING_DUE_NS.store(due_ns, Ordering::Relaxed);
+                    let undrawn = slot.replace((frame, Instant::now()));
+                    drop(slot);
                     if undrawn.is_some() { SUPERSEDED.fetch_add(1, Ordering::Relaxed); }
                     // Released outside the lock.
                     drop(undrawn);
@@ -2566,6 +2686,8 @@ mod imp {
             DrawPath::CpuUpload => "cpu_upload",
             DrawPath::DmaBuf(DmaBufImportPath::TwoPlaneTexture2D) => "dmabuf_two_plane",
             DrawPath::DmaBuf(DmaBufImportPath::ExternalOes) => "dmabuf_external_oes",
+            DrawPath::DmaBuf(DmaBufImportPath::HardwareBufferYuv) => "dmabuf_ahb_yuv",
+            DrawPath::DmaBuf(DmaBufImportPath::HardwareBufferExternal) => "dmabuf_ahb_driver",
         }
     }
 
@@ -3796,6 +3918,23 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn present_lead_follows_the_refresh_and_stays_under_the_frame_interval() {
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        // 24p at 120 Hz: 1.5 x 8.33 ms + 8 ms.
+        assert!(close(present_lead_secs(1000.0 / 120.0, 1.001 / 24.0), 0.0205));
+        // 24p at 60 Hz: 33 ms, under 3/4 of 41.7 ms (31.3 ms).
+        assert!(close(present_lead_secs(1000.0 / 60.0, 1.001 / 24.0), 0.75 * 1.001 / 24.0));
+        // 60p at 60 Hz: 3/4 of a frame.
+        assert!(close(present_lead_secs(1000.0 / 60.0, 1.0 / 60.0), 0.75 / 60.0));
+        // 24 Hz panel: capped at 45 ms... and by the frame interval.
+        assert!(close(present_lead_secs(1000.0 / 24.0, 1.0 / 24.0), 0.75 / 24.0));
+        // Unknown refresh or content rate: none.
+        assert_eq!(present_lead_secs(0.0, 1.0 / 24.0), 0.0);
+        assert_eq!(present_lead_secs(f64::NAN, 1.0 / 24.0), 0.0);
+        assert_eq!(present_lead_secs(1000.0 / 60.0, 0.0), 0.0);
+    }
+
     /// The pacer's stamps for `due`, each drawn a little after it comes due.
     fn stamps(pacer: &mut PresentPacer, due: &[i64]) -> Vec<i64> {
         due.iter()
@@ -3852,12 +3991,26 @@ mod tests {
         pacer.set_refresh_hz(0.0);
         let due = due_times(t0, 24.0, 4, 1.0);
         assert_eq!(stamps(&mut pacer, &due), due);
-        // A due time in the future is stamped now, never later; unknown ones are skipped.
-        assert_eq!(pacer.stamp(t0 + 10_000 * MS, t0 + 9_000 * MS), Some(t0 + 9_000 * MS));
+        // A due time in the future is stamped as due, at most MAX_AHEAD_NS ahead of now;
+        // unknown ones are skipped.
+        assert_eq!(pacer.stamp(t0 + 9_030 * MS, t0 + 9_000 * MS), Some(t0 + 9_030 * MS));
+        assert_eq!(
+            pacer.stamp(t0 + 10_000 * MS, t0 + 9_000 * MS),
+            Some(t0 + 9_000 * MS + PresentPacer::MAX_AHEAD_NS)
+        );
         assert_eq!(pacer.stamp(0, t0), None);
         // Stamps only move forward: nothing left before an earlier `now`.
         pacer.stamped(t0 + 9_000 * MS);
         assert_eq!(pacer.stamp(t0 + 100 * MS, t0 + 100 * MS), None);
+        // Handed over ahead of time: the grid line it is due on, not the draw time.
+        let mut pacer = PresentPacer::default();
+        pacer.set_refresh_hz(60.0);
+        let period = (1e9f64 / 60.0).round() as i64;
+        let first = pacer.stamp(t0, t0 - 30 * MS).expect("a stamp");
+        assert_eq!(first, t0 + period / 4 - period / 2);
+        pacer.stamped(first);
+        let next = pacer.stamp(t0 + 41_708_333, t0 + 41_708_333 - 30 * MS).expect("a stamp");
+        assert_eq!((next - first) % period, 0, "whole refreshes after the first");
 
         // A pause: the grid starts over at the first picture after it.
         let mut pacer = PresentPacer::default();
@@ -4058,6 +4211,24 @@ mod tests {
         assert!(sp["seq"].is_u64());
         for k in ["interval_ms", "decode_ms", "render_ms"] { assert_numbers(&sp[k]); }
         assert!(!d.to_string().contains("NaN"));
+    }
+
+    #[test]
+    fn android_hardware_buffer_paths_have_their_own_diag_names() {
+        use veylo_player::render::dmabuf_egl::{DmaBufImportPath, DrawInfo, DrawPath};
+        for (path, name) in [
+            (DmaBufImportPath::HardwareBufferYuv, "dmabuf_ahb_yuv"),
+            (DmaBufImportPath::HardwareBufferExternal, "dmabuf_ahb_driver"),
+        ] {
+            let inputs = imp::DiagInputs {
+                draw: Some(DrawInfo { path: DrawPath::DmaBuf(path), ..Default::default() }),
+                ..Default::default()
+            };
+            let d = imp::diag_json(&inputs);
+            // The Dart parser's `dmabuf(_[a-z0-9]{1,16}){0,3}` shape included.
+            assert_diag_schema(&d);
+            assert_eq!(d["render"]["path"], name);
+        }
     }
 
     #[test]
