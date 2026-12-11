@@ -738,6 +738,13 @@ impl PlayerHandle {
         EngineState::clone(&self.state_arc())
     }
 
+    /// The playback clock the worker presents against: hosts read due
+    /// times from it ([`MasterClock::due_in`]) and set a present lead
+    /// ([`MasterClock::set_present_lead`]).
+    pub fn clock(&self) -> Arc<MasterClock> {
+        Arc::clone(&self.clock)
+    }
+
     /// The latest published state without copying it: the engine publishes
     /// an immutable snapshot, so this is one lock and a reference count.
     pub fn state_arc(&self) -> Arc<EngineState> {
@@ -986,6 +993,25 @@ fn open_video(track: &VideoTrackInfo, prefer_hwdec: bool) -> Result<(Box<dyn Vid
             }
         }
     }
+}
+
+/// Whether software decoding of `track` could never keep up on `android`:
+/// 4K-class pictures, or 10-bit HEVC above 1080p, run at about 1 fps on
+/// phone and TV CPUs. MediaCodec already moves from zero-copy to
+/// system-memory output by itself, so hardware errors that still reach
+/// the engine there end playback (the host may hand the title to another
+/// player) instead of starting a software decoder.
+fn software_decode_hopeless(android: bool, track: &VideoTrackInfo) -> bool {
+    if !android {
+        return false;
+    }
+    let pixels = u64::from(track.width) * u64::from(track.height);
+    let ten_bit = track.dolby_vision_profile.is_some()
+        || matches!(
+            track.transfer,
+            Some(TransferFunction::Pq | TransferFunction::Hlg)
+        );
+    pixels > 2560 * 1440 || (track.codec == VideoCodec::Hevc && ten_bit && pixels > 1920 * 1088)
 }
 
 /// Opens a software decoder for a hardware-to-software switch mid-stream.
@@ -1296,7 +1322,11 @@ fn build_worker_with(
         fatal: false,
         last_zc_format: None,
         zc_allocation_tight: false,
-        video_track: info.video.clone(),
+        video_track: info.video.clone().map(|mut t| {
+            crate::framerate::complete_track(&mut t);
+            t
+        }),
+        fps_estimator: crate::framerate::PtsEstimator::default(),
         rebuffering: false,
         last_delivered_pts: None,
         last_video_read_pts: None,
@@ -1497,8 +1527,9 @@ const AVD_BITSTREAM_LIMIT: &str = "avd-bitstream-limit";
 /// once an allocation failed (`allocation_tight`). Otherwise as many as fit
 /// in [`ZERO_COPY_QUEUE_BUDGET_BYTES`], estimating each surface at 1.5x its
 /// raw size for hardware alignment and tiling, within
-/// [`MIN_ZERO_COPY_QUEUE`]..=[`MAX_QUEUED_VIDEO_FRAMES`].
-fn zero_copy_queue_limit(
+/// [`MIN_ZERO_COPY_QUEUE`]..=[`MAX_QUEUED_VIDEO_FRAMES`]. Android's
+/// MediaCodec sizes its image reader from it.
+pub(crate) fn zero_copy_queue_limit(
     width: u32,
     height: u32,
     format: PixelFormat,
@@ -2043,6 +2074,8 @@ struct Worker {
     /// Container-level video metadata, the fallback for what a decoded
     /// picture leaves at its default (SAR, rotation, HDR metadata, ...).
     video_track: Option<VideoTrackInfo>,
+    /// Stream rate from timestamps, while the container and VUI gave none.
+    fps_estimator: crate::framerate::PtsEstimator,
     /// `buffering` was entered mid-stream (not by a start or seek).
     rebuffering: bool,
     /// Timestamp of the newest picture handed to the host since the last seek.
@@ -2323,7 +2356,7 @@ impl Worker {
             st.codec = codec_label(&video.codec);
             st.width = video.width;
             st.height = video.height;
-            st.video_fps = nominal_fps(video.fps);
+            st.video_fps = nominal_fps(self.video_track.as_ref().map_or(video.fps, |t| t.fps));
         }
         if let Some(dec) = &self.video_dec {
             st.hwdec = dec.name().to_string();
@@ -3375,6 +3408,24 @@ impl Worker {
                 return true;
             }
         }
+        if self.eos
+            && may_decode
+            && self.queue.len() < self.max_video_queue()
+            && self.video_dec.as_ref().is_some_and(|d| d.has_pending_output())
+        {
+            // The end-of-stream flush handed out a batch (zero-copy output
+            // with every surface held): the next one.
+            if let Some(dec) = self.video_dec.as_mut() {
+                match flush_frames(dec.as_mut(), self.prefer_dmabuf) {
+                    Ok(frames) => {
+                        let any = !frames.is_empty();
+                        self.enqueue(frames);
+                        return any;
+                    }
+                    Err(e) => self.record_error(format!("flushing video decoder: {e}")),
+                }
+            }
+        }
         if self.demux_eos && !self.eos && self.pending_video.is_empty() {
             self.on_eos();
             return true;
@@ -3458,6 +3509,14 @@ impl Worker {
                         Some(self.last_video_read_pts.map_or(t, |p| p.max(t)));
                 }
                 self.diag.frame_ms.push((packet.duration_secs * 1000.0) as f32);
+                if self.video_track.as_ref().is_some_and(|t| t.fps <= 0.0) {
+                    if let Some(fps) = self.fps_estimator.push(pts) {
+                        if let Some(t) = self.video_track.as_mut() {
+                            t.fps = fps;
+                        }
+                        self.state.video_fps = nominal_fps(fps);
+                    }
+                }
             }
             TrackKind::Audio => {
                 if let Some(t) = finite(pts) {
@@ -3672,6 +3731,14 @@ impl Worker {
         let Some(track) = self.video_track.clone() else {
             return false;
         };
+        if software_decode_hopeless(cfg!(target_os = "android"), &track) {
+            log::warn!(
+                "not switching {}x{} video to software decoding (far too slow on this CPU)",
+                track.width,
+                track.height
+            );
+            return false;
+        }
         let sw_dec = match (self.sw_open)(&track) {
             Ok(dec) => dec,
             Err(e) => {
@@ -3906,7 +3973,9 @@ impl Worker {
                 let (action, ahead) = self.sync.evaluate_with_lateness(front.pts_secs());
                 (action, Some(ahead))
             };
-            let late_ms = ahead.map_or(0.0, |a| (-a * 1000.0) as f32);
+            // A picture handed over ahead of its time (a present lead) is
+            // not late.
+            let late_ms = ahead.map_or(0.0, |a| (-a * 1000.0).max(0.0) as f32);
             match action {
                 SyncAction::PresentNow => {
                     if ahead.is_some() {
@@ -4080,6 +4149,10 @@ impl Worker {
 
     fn check_ended(&mut self) {
         if self.ended || !self.eos || !self.queue.is_empty() {
+            return;
+        }
+        if self.video_dec.as_ref().is_some_and(|d| d.has_pending_output()) {
+            // The decoder's last pictures come in another flush batch.
             return;
         }
         if let (Some(out), Some(_)) = (&self.audio_out, &self.audio_dec) {
@@ -4384,13 +4457,16 @@ impl Worker {
             .state
             .http_stats
             .map_or(0.0, |s| self.http_ahead_secs(s.prefetch_ahead_bytes)) as f32;
-        let budget = match self.diag.frame_ms.median() {
-            ms if ms > 0.0 => ms,
-            _ => self
-                .video_track
-                .as_ref()
-                .filter(|t| t.fps.is_finite() && t.fps > 0.0)
-                .map_or(0.0, |t| (1000.0 / t.fps) as f32),
+        // The stream's rate first: packet durations are rounded to the
+        // container's timescale (41/42 ms at 1 ms), so their median is not
+        // the content rate; they only stand in while the rate is unknown.
+        let budget = match self
+            .video_track
+            .as_ref()
+            .filter(|t| t.fps.is_finite() && t.fps > 0.0)
+        {
+            Some(t) => (1000.0 / t.fps) as f32,
+            None => self.diag.frame_ms.median().max(0.0),
         };
         let queues = crate::diag::QueueDiag {
             video: self.queue.len().min(usize::from(u8::MAX)) as u8,
@@ -4551,6 +4627,10 @@ mod tests {
                 modifier: 0,
                 #[cfg(target_os = "linux")]
                 fd,
+                #[cfg(target_os = "android")]
+                hardware_buffer: None,
+                #[cfg(target_os = "android")]
+                direct: None,
                 planes: vec![
                     DmaBufPlane {
                         offset: 0,
@@ -7321,6 +7401,27 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         pump_until(w, "a software picture", |w| !w.queue.is_empty());
         assert!(matches!(w.queue[0], EngineFrame::Cpu(_)));
         assert!(w.state.loaded);
+    }
+
+    #[test]
+    fn android_never_decodes_4k_or_10_bit_hevc_above_1080p_in_software() {
+        let mut t = track(VideoCodec::Hevc);
+        (t.width, t.height) = (3840, 2160);
+        assert!(software_decode_hopeless(true, &t));
+        assert!(!software_decode_hopeless(false, &t), "desktops still fall back");
+        (t.width, t.height) = (3840, 1600);
+        assert!(software_decode_hopeless(true, &t));
+        // 8-bit HEVC at 1440p is still worth a software decoder.
+        (t.width, t.height) = (2560, 1440);
+        assert!(!software_decode_hopeless(true, &t));
+        t.transfer = Some(TransferFunction::Pq);
+        assert!(software_decode_hopeless(true, &t));
+        (t.width, t.height) = (1920, 1080);
+        assert!(!software_decode_hopeless(true, &t));
+        // 10-bit H.264 above 1080p is rare and not HEVC: left alone.
+        let mut h = track(VideoCodec::H264);
+        (h.width, h.height, h.transfer) = (2560, 1440, Some(TransferFunction::Hlg));
+        assert!(!software_decode_hopeless(true, &h));
     }
 
     #[test]

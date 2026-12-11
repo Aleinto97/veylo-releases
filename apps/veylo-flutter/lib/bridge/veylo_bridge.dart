@@ -434,6 +434,11 @@ class VeyloBridge {
 
   Future<Map<String, dynamic>> screenSummary() => call('screen_summary');
 
+  /// Probes what the native player decodes here (hardware and software, 10-bit, sizes), so
+  /// Play's choice ranks sources this device can decode first. Answers `known` and, per codec
+  /// (`h264`, `hevc`, `av1`), whether hardware / software decoders take 8- and 10-bit pictures.
+  Future<Map<String, dynamic>> probeDecoders() => call('decoders_probe');
+
   // Native Rust player: the engine decodes; each runner presents its picture (a Wayland
   // subsurface or GL texture on Linux, a Core Animation layer on macOS, a Direct3D 11 window
   // or texture on Windows, a SurfaceView on Android).

@@ -73,6 +73,8 @@ internal class VeyloVideo(
     @Volatile private var rustNative = false
     /** The Rust picture's fit (0 contain, 1 cover, 2 fill), applied after every attach. */
     @Volatile private var rustFit = 0
+    /** Rust runs it (on any thread) when MediaCodec starts or stops rendering into the Surface. */
+    private val rustDirectListener = Runnable { mainHandler.post { applyRustDirect() } }
     /** The last `setRustColor` (hdr, transfer, gamut), reapplied after every attach. */
     @Volatile private var rustColor: Triple<Boolean, String, String>? = null
     /** Theatre mode's video rectangle (x, y, w, h in logical pixels), or null for the whole window. */
@@ -127,6 +129,8 @@ internal class VeyloVideo(
                 "setFit" -> {
                     rustFit = ((call.arguments as? Number)?.toInt() ?: 0).coerceIn(0, 2)
                     if (rustMode) onMpv { if (rustNative) rustCall(Unit) { nativeRustSetFit(rustFit) } }
+                    // Direct-to-display output: the SurfaceView itself carries the fit.
+                    if (rustMode) applyRustDirect()
                     result.success(true)
                 }
                 "setRustColor" -> setRustColor(
@@ -424,6 +428,8 @@ internal class VeyloVideo(
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         if (holder !== view?.holder) return
+        // A resized or re-created buffer queue (PiP, the background, theatre mode) keeps the vote.
+        applyFrameRate()
         if (surfaceAttached && rustMode) {
             onMpv { if (rustNative) rustCall(Unit) { nativeRustResize(width, height) } }
         } else if (surfaceAttached) {
@@ -479,6 +485,7 @@ internal class VeyloVideo(
         val surface = holder.surface
         val hdr = hdrOutput
         val refreshHz = displayRefreshRate()
+        val panel = screen()
         onMpv {
             val ok = rustCall(false) { nativeRustAttach(surface, width, height, hdr) }
             rustNative = ok
@@ -487,6 +494,9 @@ internal class VeyloVideo(
                 rustCall(Unit) { nativeRustSetFit(rustFit) }
                 rustColor?.let { (h, t, g) -> rustCall(null) { nativeRustSetColor(h, t, g) } }
                 rustCall(Unit) { nativeRustSetRefreshRate(refreshHz) }
+                // For the choice of direct-to-display output, and its layout updates.
+                rustCall(Unit) { nativeRustSetDisplayHdr(panel.hdr10, panel.hlg) }
+                rustCall(Unit) { nativeRustSetDirectListener(rustDirectListener) }
             }
             Log.i(TAG, "rust surface ${width}x$height attached=$ok (hdrOutput=$hdr)")
             mainHandler.post {
@@ -511,6 +521,27 @@ internal class VeyloVideo(
                 changed()
             }
         }
+    }
+
+    /**
+     * Direct-to-display output (MediaCodec renders into the Surface, nothing is drawn): MediaCodec
+     * scales its pictures to the whole Surface, so the SurfaceView takes the picture's aspect and
+     * the fit, as for mpv's direct output; the whole box again once the GPU draws. Main thread.
+     */
+    private fun applyRustDirect() {
+        if (!rustMode) return
+        val status = rustCall<LongArray?>(null) { nativeRustStatus() }
+        val on = (status?.getOrNull(4) ?: 0L) != 0L
+        val width = status?.getOrNull(5) ?: 0L
+        val height = status?.getOrNull(6) ?: 0L
+        direct = on
+        aspect = if (on && width > 0L && height > 0L) width.toDouble() / height.toDouble() else 0.0
+        fit = when (rustFit) {
+            1 -> "cover"
+            2 -> "fill"
+            else -> "contain"
+        }
+        relayout()
     }
 
     /** Releases the Surface from the Rust player (bounded on the Rust side); safe to repeat. */
@@ -763,17 +794,26 @@ internal class VeyloVideo(
     private external fun nativeRustSetFit(fit: Int)
     /** JSON `{"hdrActive","p3Active","wideGamut","transfer"}`, or null. */
     private external fun nativeRustSetColor(hdr: Boolean, transfer: String, gamut: String): String?
-    /** `[hdr (0/1), transfer (0 sdr, 1 pq, 2 hlg), peakNits, framesPresented]`: an atomic read. */
+    /**
+     * `[hdr (0/1), transfer (0 sdr, 1 pq, 2 hlg), peakNits, framesPresented, direct (0/1),
+     * pictureWidth, pictureHeight]`: an atomic read (an older bridge sends only the first four).
+     */
     private external fun nativeRustStatus(): LongArray?
     private external fun nativeRustDetach()
     /** The display's refresh rate in Hz (0 = unknown) for presentation stamps and diagnostics. */
     private external fun nativeRustSetRefreshRate(hz: Float)
+    /** The display's HDR formats, for the Rust player's choice of video output. */
+    private external fun nativeRustSetDisplayHdr(hdr10: Boolean, hlg: Boolean)
+    /** [listener] runs (on any thread) when MediaCodec takes or gives back the Surface; null clears. */
+    private external fun nativeRustSetDirectListener(listener: Runnable?)
 
     /**
      * The video's frame rate for the display (Android 11+), so 24p content can get a 24 Hz mode.
      * TVs (Android 12+) switch even when the switch is not seamless (a brief blank on HDMI), the
      * way dedicated players match frame rates; the user's "match content frame rate" setting
-     * still decides. Phones and tablets only take seamless switches.
+     * still decides. Phones and tablets only take seamless switches. Applied whenever the Surface
+     * appears or changes (surfaceCreated, surfaceChanged) and whenever the rate does; VeyloMedia
+     * also asks the window for a matching display mode, for vendors that drop Surface votes.
      */
     private fun applyFrameRate() {
         val surface = view?.holder?.surface ?: return

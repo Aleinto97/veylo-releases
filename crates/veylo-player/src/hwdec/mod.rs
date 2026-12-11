@@ -26,6 +26,11 @@ mod vaapi_vp9;
 mod zerocopy;
 
 #[cfg(target_os = "android")]
+pub mod android_image;
+/// Direct-to-display output (MediaCodec into the display's window): policy
+/// and bookkeeping, no FFI (tested on every host).
+pub mod direct_output;
+#[cfg(target_os = "android")]
 pub mod mediacodec;
 #[cfg(windows)]
 pub mod mf;

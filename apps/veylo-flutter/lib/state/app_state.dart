@@ -266,6 +266,8 @@ class AppState extends ChangeNotifier {
       if (_disposed) return;
       // What this screen can show (HDR types, peak): Play's choice ranks Dolby Vision by it.
       unawaited(NativeVideo.screen().then(bridge.setScreen).catchError((_) {}));
+      // What the native player decodes here: Play's choice ranks sources it can decode first.
+      unawaited(bridge.probeDecoders().catchError((_) => <String, dynamic>{}));
       version = info['version'] as String? ?? '';
       demoStream = info['demo_stream'] as String? ?? '';
       aiFailed = info['ai_failed'] as bool? ?? false;

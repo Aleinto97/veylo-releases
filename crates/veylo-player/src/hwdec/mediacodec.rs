@@ -7,6 +7,23 @@
 //! plain string literals rather than the exported `AMEDIAFORMAT_KEY_*`
 //! data symbols, many of which only exist from API 28.
 //!
+//! Zero-copy (the default where the renderer can import hardware buffers,
+//! see [`android_image`]): the codec renders every picture into an
+//! `AImageReader` Surface and the engine gets [`ZeroCopyFrame`]s holding
+//! the `AHardwareBuffer` ([`VideoDecoder::decode_dmabuf`]); the GPU
+//! samples it directly. Output buffers are rendered one at a time, each
+//! acquired from the reader before the next is rendered, and only while
+//! the reader can hand out one more image; the others stay dequeued in
+//! [`MediaCodecDecoder::held`] (backpressure: a reader whose BufferQueue
+//! drops un-acquired pictures loses none). The codec opens on the first
+//! decode, in the mode the engine asks for. When zero-copy output fails
+//! (e.g. a TV whose decoder cannot get enough 4K GPU buffers), the same
+//! hardware decoder carries on in system memory, decoding the packets
+//! since the last keyframe again, and keeps doing so for that picture
+//! size for the rest of the process. Otherwise, or when the engine
+//! asks for CPU frames ([`VideoDecoder::decode`]), the codec is (re)opened
+//! without a Surface:
+//!
 //! Decoding is synchronous and CPU-side: compressed access units go in as
 //! Annex B (H.264 / HEVC) or raw (VP9 / AV1) input buffers, decoded
 //! pictures come back in `ByteBuffer` output buffers described by the
@@ -34,18 +51,25 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use super::android_image::{self, Acquired, HardwareBufferImage, ImageReader};
 use super::HwProbe;
+use surface_out::{BufferFormat, RateLimited, Refusals, Rendered, Replay};
+
+/// Zero-copy output bookkeeping (no FFI; tested on every host).
+pub(crate) mod surface_out;
+/// Direct-to-display output (the codec renders into the display's window).
+pub mod direct;
 use crate::bitstream::av1::Av1Config;
 use crate::bitstream::hevc::HvccConfig;
 use crate::bitstream::{self, AuScan, AvccConfig, ColorSignal, NalCodec, PreRollGate};
 use crate::{
-    ColorRange, ColorSpace, HdrMetadata, Packet, PixelFormat, PlayerError, Result,
-    TransferFunction, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo,
+    ColorRange, ColorSpace, DmaBufExport, HdrMetadata, Packet, PixelFormat, PlayerError, Result,
+    TransferFunction, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo, ZeroCopyFrame,
 };
 
 // ---------------------------------------------------------------------------
@@ -189,6 +213,16 @@ pub fn register_device_codecs(codecs: Vec<AndroidCodecDescriptor>, is_emulator: 
         codecs,
         emulator: is_emulator,
     });
+}
+
+/// The decoder catalog the app registered ([`register_device_codecs`]) and
+/// whether it is an emulator's; None until it is registered.
+pub fn registered_codecs() -> Option<(Vec<AndroidCodecDescriptor>, bool)> {
+    CATALOG
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|c| (c.codecs.clone(), c.emulator))
 }
 
 /// Whether this is an Android emulator: as registered with
@@ -422,6 +456,8 @@ const COLOR_FORMAT_YUV420_PACKED_SEMIPLANAR: i32 = 39;
 const COLOR_FORMAT_YUVP010: i32 = 54;
 const COLOR_FORMAT_TI_YUV420_PACKED_SEMIPLANAR: i32 = 0x7F00_0100;
 const COLOR_FORMAT_YUV420_FLEXIBLE: i32 = 0x7F42_0888;
+/// `COLOR_FormatSurface`: output rendered into the configured Surface.
+const COLOR_FORMAT_SURFACE: i32 = 0x7F00_0789;
 /// `QOMX_COLOR_FormatYVU420SemiPlanar` (NV21).
 const COLOR_FORMAT_QCOM_YVU420_SEMIPLANAR: i32 = 0x7FA3_0C00;
 /// `QOMX_COLOR_FORMATYUV420PackedSemiPlanar32m`: linear NV12 with a
@@ -636,6 +672,9 @@ struct Codec {
     api: &'static Api,
     ptr: *mut AMediaCodec,
     name: String,
+    /// Direct-to-display output: the leases' state and the display window
+    /// (closed before the codec goes, handed back after).
+    direct: Option<direct::Binding>,
 }
 
 // SAFETY: an AMediaCodec may be used from any thread, one call at a time;
@@ -644,6 +683,10 @@ unsafe impl Send for Codec {}
 
 impl Drop for Codec {
     fn drop(&mut self) {
+        // No lease may touch the codec from here on.
+        if let Some(direct) = &self.direct {
+            direct.shared.closed();
+        }
         // SAFETY: the codec is live and deleted exactly once; stop on a
         // codec that is not running just returns an error.
         unsafe {
@@ -1512,6 +1555,99 @@ const KEYFRAMES_WITHOUT_PS: u32 = 3;
 /// Packets dropped while waiting for a keyframe after which the decoder
 /// stops waiting (a demuxer that never flags keyframes).
 const MAX_KEYFRAME_WAIT: u32 = 600;
+/// CPU pictures unpacked per drain (system-memory output). A hardware
+/// decoder that ran ahead can hold a burst of finished pictures; unpacking
+/// a dozen 4K P010 ones (~18 MB each, often from uncached memory) in one
+/// call held the engine for ~160 ms. The rest stay in the codec, finished,
+/// and come out on the next calls.
+const MAX_CPU_OUTPUTS_PER_DRAIN: usize = 2;
+/// Zero-copy: longest wait for a rendered picture to reach the image
+/// reader, from its release (spread over calls: later ones only look).
+const PICTURE_WAIT: Duration = Duration::from_millis(6);
+/// Zero-copy: a rendered picture whose image did not arrive in this long
+/// was dropped by the codec; the output stops waiting for it.
+const PICTURE_LOST_AFTER: Duration = Duration::from_millis(250);
+/// Least gap between two warnings about the same zero-copy hiccup.
+const HICCUP_LOG_EVERY: Duration = Duration::from_secs(10);
+/// `MediaFormat.KEY_ALLOW_FRAME_DROP` exists from this API level.
+const API_ALLOW_FRAME_DROP: u32 = 31;
+
+/// The device's API level (`ro.build.version.sdk`; 0 when unknown).
+fn device_api_level() -> u32 {
+    static LEVEL: OnceLock<u32> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        system_property("ro.build.version.sdk")
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// Codecs (by name, or MIME type for the platform's choice) whose
+/// zero-copy output failed for a picture-size class (too few 4K GPU
+/// buffers, an error before the first picture, RGB buffers): they decode
+/// to system memory there for the rest of the process, so later titles do
+/// not pay for the failed attempt again.
+static SURFACE_REFUSALS: Mutex<Refusals> = Mutex::new(Refusals::new());
+
+fn surface_refused_for(codec: &str, uhd: bool) -> bool {
+    SURFACE_REFUSALS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .refused(codec, uhd)
+}
+
+fn refuse_surface(codec: &str, uhd: bool) {
+    let mut refusals = SURFACE_REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
+    if refusals.refuse(codec, uhd) {
+        log::info!(
+            "mediacodec: {codec} decodes {} pictures to system memory from now on",
+            if uhd { "4K-class" } else { "sub-4K" }
+        );
+    }
+}
+
+/// Zero-copy start-up: packets kept for decoding again in system memory
+/// if zero-copy output fails before its first picture.
+const REPLAY_MAX_PACKETS: usize = 96;
+const REPLAY_MAX_BYTES: usize = 24 << 20;
+/// Pictures of such a replay that are shown (the latest ones); the
+/// earlier ones only rebuild references, like a seek pre-roll.
+const REPLAY_SHOWN: usize = 3;
+
+/// Blocking input on this thread while it lives (restores the previous
+/// [`set_nonblocking_input`] setting).
+struct BlockingInput(bool);
+
+impl BlockingInput {
+    fn new() -> Self {
+        let was = nonblocking_input();
+        set_nonblocking_input(false);
+        Self(was)
+    }
+}
+
+impl Drop for BlockingInput {
+    fn drop(&mut self) {
+        set_nonblocking_input(self.0);
+    }
+}
+
+/// `maxImages` of the zero-copy image reader for `track`: the engine's
+/// zero-copy queue depth for its picture size plus the display side's
+/// own holders ([`surface_out::reader_max_images`]); 4K sized when the
+/// size is unknown.
+fn reader_max_images(track: &VideoTrackInfo, ten_bit: bool) -> i32 {
+    let (w, h) = match (track.width, track.height) {
+        (0, _) | (_, 0) => (3840, 2160),
+        (w, h) => (w, h),
+    };
+    let format = if ten_bit {
+        PixelFormat::P010
+    } else {
+        PixelFormat::Nv12
+    };
+    surface_out::reader_max_images(crate::engine::zero_copy_queue_limit(w, h, format, false))
+}
 
 thread_local! {
     /// Whether MediaCodec decoders called on this thread turn a packet away
@@ -1582,6 +1718,41 @@ enum Input<'a> {
     Len4(&'a [u8]),
 }
 
+/// One decoded picture: unpacked into system memory, or still in the
+/// codec's hardware buffer (zero-copy).
+#[derive(Debug)]
+enum Out {
+    Cpu(VideoFrame),
+    Gpu(ZeroCopyFrame),
+}
+
+fn cpu_frames(out: Vec<Out>) -> Vec<VideoFrame> {
+    out.into_iter()
+        .filter_map(|o| match o {
+            Out::Cpu(f) => Some(f),
+            Out::Gpu(_) => None,
+        })
+        .collect()
+}
+
+fn gpu_frames(out: Vec<Out>) -> Vec<ZeroCopyFrame> {
+    out.into_iter()
+        .filter_map(|o| match o {
+            Out::Gpu(f) => Some(f),
+            Out::Cpu(_) => None,
+        })
+        .collect()
+}
+
+/// A picture dequeued from the codec in zero-copy mode and not rendered
+/// yet: it waits for room in the image reader.
+#[derive(Debug, Clone, Copy)]
+struct HeldOutput {
+    idx: usize,
+    ts_ns: i64,
+    pts: f64,
+}
+
 struct MediaCodecDecoder {
     api: &'static Api,
     kind: Kind,
@@ -1620,8 +1791,60 @@ struct MediaCodecDecoder {
     free_input: Option<usize>,
     /// Pictures drained while a packet was turned away for want of an
     /// input buffer, handed out first by the next decode or flush.
-    ready: Vec<VideoFrame>,
+    ready: Vec<Out>,
     input_stall: InputStall,
+    /// The codec renders into [`Self::reader`] (zero-copy) instead of
+    /// handing out ByteBuffers.
+    surface_mode: bool,
+    /// The first decode chose the output mode (the codec opens then).
+    mode_chosen: bool,
+    /// Zero-copy output failed for this stream (no reader, no codec took
+    /// the Surface, or its buffers are not YUV): system memory from now.
+    surface_refused: bool,
+    /// Input was queued since the codec opened (a mode switch then waits
+    /// for the next keyframe).
+    queued_any: bool,
+    /// The zero-copy output's image reader. Declared after `codec`, so a
+    /// dropped decoder deletes the codec before the reader (images still
+    /// on screen keep the reader itself alive).
+    reader: Option<ImageReader>,
+    /// Zero-copy: output buffers dequeued and waiting for room in the
+    /// reader, oldest first. Their indices are invalid after a flush or
+    /// once the codec is gone, so both clear it.
+    held: VecDeque<HeldOutput>,
+    /// Pictures rendered into the reader and not acquired yet, oldest
+    /// first (at most [`surface_out::MAX_IN_FLIGHT`]).
+    rendered: VecDeque<Rendered>,
+    /// The end-of-stream output buffer came out (after [`Self::eos_sent`]).
+    eos_out: bool,
+    /// Zero-copy end of stream: when the last picture came out (the
+    /// drain gives up after [`EOS_DRAIN`] without one).
+    eos_progress: Option<Instant>,
+    /// Acquires refused with `MAX_IMAGES_ACQUIRED`.
+    reader_full: RateLimited,
+    /// Rendered pictures whose image never arrived.
+    lost_pictures: RateLimited,
+    /// Logged the first zero-copy picture's buffer format.
+    logged_buffer: bool,
+    /// The stream's pictures are in the 4K class ([`surface_out::uhd_class`]).
+    uhd: bool,
+    /// Zero-copy output showed a picture in this stream: from then on a
+    /// zero-copy error is no longer taken as zero-copy not working.
+    pictures_shown: bool,
+    /// Zero-copy decode errors in a row.
+    surface_errors: u32,
+    /// Packets since the last keyframe before the first zero-copy picture.
+    replay: Replay<Packet>,
+    /// Pictures before this time (s) of a replay are not shown.
+    replay_floor: Option<f64>,
+    /// Direct-to-display output of this stream ([`direct`]).
+    direct: direct::DirectState,
+    /// Zero-copy start-up watchdog: packets fed to this codec and when the
+    /// first was, while it gave out no output buffer at all.
+    silent_inputs: u32,
+    silent_since: Option<Instant>,
+    /// This codec gave out an output buffer.
+    outputs_seen: bool,
 }
 
 impl MediaCodecDecoder {
@@ -1672,12 +1895,34 @@ impl MediaCodecDecoder {
             free_input: None,
             ready: Vec::new(),
             input_stall: InputStall::default(),
+            surface_mode: false,
+            mode_chosen: false,
+            surface_refused: false,
+            queued_any: false,
+            reader: None,
+            held: VecDeque::new(),
+            rendered: VecDeque::new(),
+            eos_out: false,
+            eos_progress: None,
+            reader_full: RateLimited::default(),
+            lost_pictures: RateLimited::default(),
+            logged_buffer: false,
+            uhd: surface_out::uhd_class(track.width, track.height),
+            pictures_shown: false,
+            surface_errors: 0,
+            replay: Replay::new(REPLAY_MAX_PACKETS, REPLAY_MAX_BYTES),
+            replay_floor: None,
+            direct: direct::DirectState::default(),
+            silent_inputs: 0,
+            silent_since: None,
+            outputs_seen: false,
         };
         dec.note_csd();
-        if dec.csd.is_some() {
-            // Open now so a refusal falls back to software before playback.
-            dec.open_codec()?;
-        }
+        // The codec opens on the first decode, in the output mode that
+        // asks for (zero-copy or system memory): opening it here would
+        // guess the mode and open twice when the guess is wrong. A refusal
+        // then fails the first decodes, which the engine answers with the
+        // software decoder.
         Ok(dec)
     }
 
@@ -1695,6 +1940,12 @@ impl MediaCodecDecoder {
         f.set_i32(c"color-format", color_format);
         // Realtime.
         f.set_i32(c"priority", 0);
+        if color_format == COLOR_FORMAT_SURFACE && device_api_level() >= API_ALLOW_FRAME_DROP {
+            // The reader's BufferQueue would otherwise replace a picture
+            // not acquired yet with the next; the output only renders a
+            // picture the reader has room for (see `held`).
+            f.set_i32(c"allow-frame-drop", 0);
+        }
         if self.use_operating_rate {
             if let Some(rate) = operating_rate(w, h, self.track.fps) {
                 f.set_i32(c"operating-rate", rate);
@@ -1745,15 +1996,25 @@ impl MediaCodecDecoder {
             api,
             ptr,
             name: name.unwrap_or(self.kind.mime()).to_owned(),
+            direct: None,
         };
         let format = self.input_format(color_format)?;
-        // SAFETY: live codec and format; no surface (ByteBuffer output), no
-        // crypto, decoder flags.
+        let window = if color_format == COLOR_FORMAT_SURFACE {
+            self.reader
+                .as_ref()
+                .map(ImageReader::window)
+                .ok_or_else(|| hwdec("no image reader for Surface output"))?
+        } else {
+            std::ptr::null_mut()
+        };
+        // SAFETY: live codec and format; the reader's window (zero-copy) or
+        // no surface (ByteBuffer output), no crypto, decoder flags. The
+        // reader outlives the codec (see `MediaCodecDecoder::reader`).
         let status = unsafe {
             (api.configure)(
                 codec.ptr,
                 format.ptr,
-                std::ptr::null_mut(),
+                window,
                 std::ptr::null_mut(),
                 0,
             )
@@ -1796,14 +2057,31 @@ impl MediaCodecDecoder {
                 )
             })
         };
+        let names: Vec<Option<String>> = match names {
+            Some(names) => names.into_iter().map(Some).collect(),
+            None => vec![None],
+        };
+        if self.surface_mode && self.wants_direct() {
+            match self.open_direct_codec(&names) {
+                Ok(()) => return Ok(()),
+                Err(e) => self.direct_refused(&e),
+            }
+        }
+        if self.surface_mode {
+            match self.open_surface_codec(&names) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    log::warn!("mediacodec: zero-copy refused: {e}; using system-memory output");
+                    self.surface_mode = false;
+                    self.surface_refused = true;
+                    self.reader = None;
+                }
+            }
+        }
         let color_formats: &[i32] = if self.ten_bit {
             &[COLOR_FORMAT_YUVP010, COLOR_FORMAT_YUV420_FLEXIBLE]
         } else {
             &[COLOR_FORMAT_YUV420_FLEXIBLE]
-        };
-        let names: Vec<Option<String>> = match names {
-            Some(names) => names.into_iter().map(Some).collect(),
-            None => vec![None],
         };
         let mime = self.kind.mime();
         let remembered = remembered_choice(mime, self.ten_bit);
@@ -1846,12 +2124,7 @@ impl MediaCodecDecoder {
                     );
                     self.name = format!("mediacodec ({})", codec.name);
                     self.codec = Some(codec);
-                    self.free_input = None;
-                    self.input_stall.clear();
-                    self.layout = None;
-                    self.planes = None;
-                    self.eos_sent = false;
-                    self.need_keyframe = true;
+                    self.opened();
                     return Ok(());
                 }
                 Err(e) => {
@@ -1861,6 +2134,129 @@ impl MediaCodecDecoder {
             }
         }
         Err(last)
+    }
+
+    /// State reset for a freshly opened codec.
+    fn opened(&mut self) {
+        self.free_input = None;
+        self.input_stall.clear();
+        self.layout = None;
+        self.planes = None;
+        self.eos_sent = false;
+        self.need_keyframe = true;
+        self.queued_any = false;
+        self.outputs_seen = false;
+        self.silent_inputs = 0;
+        self.silent_since = None;
+        self.clear_surface_output();
+    }
+
+    /// Forgets the zero-copy output state of a codec that was flushed or
+    /// closed (its output indices are invalid now).
+    fn clear_surface_output(&mut self) {
+        self.held.clear();
+        self.rendered.clear();
+        self.eos_out = false;
+        self.eos_progress = None;
+    }
+
+    /// Opens the first of `names` that renders into an image reader
+    /// (zero-copy output).
+    fn open_surface_codec(&mut self, names: &[Option<String>]) -> Result<()> {
+        android_image::zero_copy_available().map_err(hwdec)?;
+        let mime = self.kind.mime();
+        let names: Vec<&Option<String>> = names
+            .iter()
+            .filter(|n| !surface_refused_for(n.as_deref().unwrap_or(mime), self.uhd))
+            .collect();
+        if names.is_empty() {
+            return Err(hwdec(format!(
+                "it failed before on this decoder at this picture size ({}x{})",
+                self.track.width, self.track.height
+            )));
+        }
+        if self.reader.is_none() {
+            let max_images = reader_max_images(&self.track, self.ten_bit);
+            let reader = ImageReader::new(self.track.width, self.track.height, max_images)
+                .map_err(hwdec)?;
+            log::debug!("mediacodec: image reader holds {max_images} pictures");
+            self.reader = Some(reader);
+        }
+        let mut last = hwdec(format!("no MediaCodec decoder for {}", self.kind.mime()));
+        for name in names {
+            let name = name.as_deref();
+            self.use_operating_rate = true;
+            let mut opened = self.try_open(name, COLOR_FORMAT_SURFACE);
+            if opened.as_ref().is_err_and(OperatingRateRefused::is) {
+                self.use_operating_rate = false;
+                opened = self.try_open(name, COLOR_FORMAT_SURFACE);
+            }
+            match opened {
+                Ok(codec) => {
+                    log::info!(
+                        "mediacodec: {} decoding {} {}x{}{} into hardware buffers",
+                        codec.name,
+                        self.kind.label(),
+                        self.track.width,
+                        self.track.height,
+                        if self.ten_bit { " (10-bit)" } else { "" }
+                    );
+                    self.name = format!("mediacodec ({}, zero-copy)", codec.name);
+                    self.codec = Some(codec);
+                    self.opened();
+                    if let Some(reader) = &self.reader {
+                        reader.discard_waiting();
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    log::debug!("mediacodec: {e}");
+                    refuse_surface(name.unwrap_or(mime), self.uhd);
+                    last = e;
+                }
+            }
+        }
+        Err(last)
+    }
+
+    /// Switches between zero-copy and system-memory output. The first
+    /// call only picks the mode (the codec opens with the first input);
+    /// later switches reopen the codec (now, when its configuration is
+    /// known), and after queued input the next picture waits for a
+    /// keyframe.
+    fn set_surface_mode(&mut self, surface: bool) -> Result<()> {
+        if !self.mode_chosen && self.codec.is_none() {
+            self.mode_chosen = true;
+            self.surface_mode = surface;
+            if !surface {
+                self.reader = None;
+            }
+            return Ok(());
+        }
+        self.mode_chosen = true;
+        if self.surface_mode == surface {
+            return Ok(());
+        }
+        log::info!(
+            "mediacodec: switching to {} output",
+            if surface { "zero-copy" } else { "system-memory" }
+        );
+        // The codec goes before the reader it renders into.
+        self.codec = None;
+        self.surface_mode = surface;
+        if !surface {
+            self.reader = None;
+        }
+        self.ready.clear();
+        self.clear_surface_output();
+        self.free_input = None;
+        self.input_stall.clear();
+        self.need_keyframe = true;
+        self.resend_csd = true;
+        if self.csd.is_some() {
+            self.open_codec()?;
+        }
+        Ok(())
     }
 
     /// Feed the parameter sets of the configuration record to the
@@ -2007,7 +2403,7 @@ impl MediaCodecDecoder {
         len4_in_place: bool,
         pts_us: i64,
         flags: u32,
-        frames: &mut Vec<VideoFrame>,
+        frames: &mut Vec<Out>,
     ) -> Result<()> {
         let api = self.api;
         let start = Instant::now();
@@ -2055,6 +2451,7 @@ impl MediaCodecDecoder {
                         "AMediaCodec_queueInputBuffer: status {status}"
                     )));
                 }
+                self.queued_any = true;
                 return Ok(());
             }
             if idx != INFO_TRY_AGAIN_LATER {
@@ -2073,7 +2470,7 @@ impl MediaCodecDecoder {
     /// A free input buffer without waiting: ready output is drained once
     /// in between when the codec has none. `None` while it still has none
     /// (an error once that went on for [`INPUT_STALL`]).
-    fn try_dequeue_input(&mut self, frames: &mut Vec<VideoFrame>) -> Result<Option<usize>> {
+    fn try_dequeue_input(&mut self, frames: &mut Vec<Out>) -> Result<Option<usize>> {
         let api = self.api;
         for attempt in 0..2 {
             let codec = self.codec_ptr()?;
@@ -2091,6 +2488,14 @@ impl MediaCodecDecoder {
                 self.drain(frames, 0)?;
             }
         }
+        if (!self.held.is_empty() && !self.reader_has_room()) || self.direct_full(false) {
+            // Zero-copy backpressure, not a stall: the display side holds
+            // every image the reader allows (or every buffer direct output
+            // may lend) and the codec's finished pictures wait for one to
+            // come back.
+            self.input_stall.clear();
+            return Ok(None);
+        }
         if self.input_stall.blocked(Instant::now()) {
             return Err(hwdec("MediaCodec stopped accepting input"));
         }
@@ -2100,7 +2505,7 @@ impl MediaCodecDecoder {
     /// Decode `packet` into `frames`; see [`set_nonblocking_input`] for
     /// the would-block case (checked before the packet is looked at, so a
     /// packet turned away leaves no trace).
-    fn decode_into(&mut self, packet: &Packet, frames: &mut Vec<VideoFrame>) -> Result<()> {
+    fn decode_into(&mut self, packet: &Packet, frames: &mut Vec<Out>) -> Result<()> {
         if nonblocking_input() && self.codec.is_some() && self.free_input.is_none() {
             let idx = self.try_dequeue_input(frames)?.ok_or_else(would_block)?;
             self.free_input = Some(idx);
@@ -2124,10 +2529,28 @@ impl MediaCodecDecoder {
 
     /// Take every ready output buffer (waiting up to `timeout_us` for the
     /// first). `true` once the end-of-stream buffer came out.
-    fn drain(&mut self, frames: &mut Vec<VideoFrame>, timeout_us: i64) -> Result<bool> {
+    ///
+    /// System-memory output unpacks at most [`MAX_CPU_OUTPUTS_PER_DRAIN`]
+    /// pictures per call; zero-copy output dequeues every ready buffer
+    /// into [`Self::held`] and renders as many into the image reader as it
+    /// has room for ([`Self::pump_surface`]).
+    fn drain(&mut self, frames: &mut Vec<Out>, timeout_us: i64) -> Result<bool> {
         let api = self.api;
+        if self.surface_mode {
+            // Rendering held pictures first hands buffers back to the codec.
+            self.pump_surface(frames)?;
+        }
         let mut timeout = timeout_us;
-        loop {
+        let mut unpacked = 0usize;
+        let result = loop {
+            if !self.surface_mode && unpacked >= MAX_CPU_OUTPUTS_PER_DRAIN {
+                break Ok(false);
+            }
+            if self.direct_full(timeout_us > 0) {
+                // Direct output lent out all it may: the rest stay in the
+                // codec until a lease comes back.
+                break Ok(false);
+            }
             let codec = self.codec_ptr()?;
             let mut info = AMediaCodecBufferInfo::default();
             // SAFETY: live codec, valid info pointer.
@@ -2136,20 +2559,220 @@ impl MediaCodecDecoder {
             match idx {
                 i if i >= 0 => {
                     let idx = i as usize;
-                    let res = self.take_output(codec, idx, &info, frames);
-                    // SAFETY: `idx` was dequeued above and is released once.
-                    unsafe { (api.release_output)(codec, idx, false) };
-                    res?;
-                    if info.flags & BUFFER_FLAG_END_OF_STREAM != 0 {
-                        return Ok(true);
+                    let eos = info.flags & BUFFER_FLAG_END_OF_STREAM != 0;
+                    self.outputs_seen = true;
+                    if self.direct_active() {
+                        frames.extend(self.direct_output(codec, idx, &info));
+                    } else if self.surface_mode {
+                        self.hold_output(codec, idx, &info);
+                    } else {
+                        let before = frames.len();
+                        let res = self.take_output(codec, idx, &info, frames);
+                        // SAFETY: `idx` was dequeued above and is released once.
+                        unsafe { (api.release_output)(codec, idx, false) };
+                        res?;
+                        unpacked += frames.len() - before;
+                    }
+                    if eos {
+                        break Ok(true);
                     }
                 }
-                INFO_TRY_AGAIN_LATER => return Ok(false),
+                INFO_TRY_AGAIN_LATER => break Ok(false),
                 INFO_OUTPUT_FORMAT_CHANGED => self.read_output_format()?,
                 INFO_OUTPUT_BUFFERS_CHANGED => {}
                 other => return Err(hwdec(format!("AMediaCodec_dequeueOutputBuffer: {other}"))),
             }
+        };
+        if self.surface_mode {
+            self.pump_surface(frames)?;
         }
+        result
+    }
+
+    /// Zero-copy: keeps the output buffer `idx` described by `info` in
+    /// [`Self::held`] when it is a picture to show, else releases it
+    /// unrendered (codec config, empty end of stream, before the seek
+    /// floor).
+    fn hold_output(&mut self, codec: *mut AMediaCodec, idx: usize, info: &AMediaCodecBufferInfo) {
+        let pts = info.presentation_time_us as f64 / 1_000_000.0;
+        let picture = info.flags & BUFFER_FLAG_CODEC_CONFIG == 0
+            && !(info.size <= 0 && info.flags & BUFFER_FLAG_END_OF_STREAM != 0)
+            && !self.seek_floor.is_some_and(|f| pts < f - 0.001);
+        if !picture {
+            // SAFETY: `idx` was just dequeued and is released once.
+            unsafe { (self.api.release_output)(codec, idx, false) };
+            return;
+        }
+        self.held.push_back(HeldOutput {
+            idx,
+            // MediaCodec stamps a rendered picture with its presentation
+            // time in ns.
+            ts_ns: info.presentation_time_us.saturating_mul(1000),
+            pts,
+        });
+    }
+
+    /// Zero-copy: the reader can hand out the image of one more rendered
+    /// picture ([`surface_out::may_render`]).
+    fn reader_has_room(&self) -> bool {
+        self.reader.as_ref().is_some_and(|r| {
+            surface_out::may_render(r.alive(), self.rendered.len(), r.max_images())
+        })
+    }
+
+    /// Zero-copy: collects the image of the picture in flight (waiting for
+    /// it up to [`PICTURE_WAIT`] after its release), then renders the next
+    /// held picture while the reader has room, one at a time, each
+    /// acquired before the next is rendered.
+    fn pump_surface(&mut self, frames: &mut Vec<Out>) -> Result<()> {
+        loop {
+            if let Some(front) = self.rendered.front() {
+                let deadline = front.at + PICTURE_WAIT;
+                if self.collect_rendered(frames, deadline)? {
+                    continue;
+                }
+                let lost =
+                    surface_out::expire_lost(&mut self.rendered, Instant::now(), PICTURE_LOST_AFTER);
+                if lost == 0 {
+                    // Still on its way: collected by a later call.
+                    return Ok(());
+                }
+                if !self.pictures_shown {
+                    // The reader never got a buffer (e.g. none could be
+                    // allocated): zero-copy output does not work here.
+                    return Err(hwdec("the first rendered picture never reached the image reader"));
+                }
+                if let Some(n) = self.lost_pictures.note(Instant::now(), HICCUP_LOG_EVERY) {
+                    log::warn!("mediacodec: rendered picture never reached the image reader ({n} so far)");
+                }
+                continue;
+            }
+            if self.held.is_empty() || !self.reader_has_room() {
+                return Ok(());
+            }
+            let Some(next) = self.held.pop_front() else { return Ok(()) };
+            let codec = self.codec_ptr()?;
+            // SAFETY: `next.idx` was dequeued from this codec (held entries
+            // are cleared on flush and reopen) and is released once.
+            let status = unsafe { (self.api.release_output)(codec, next.idx, true) };
+            if status != AMEDIA_OK {
+                log::debug!("mediacodec: rendering an output buffer failed (status {status})");
+                continue;
+            }
+            self.rendered.push_back(Rendered {
+                ts_ns: next.ts_ns,
+                pts: next.pts,
+                at: Instant::now(),
+            });
+        }
+    }
+
+    /// Zero-copy: acquires reader images (waiting until `deadline`) until
+    /// one is a picture in [`Self::rendered`], dropping stale ones
+    /// (rendered before a flush, or forgotten as lost). `true` when one was
+    /// collected into `frames` (or turned away as not YUV).
+    fn collect_rendered(&mut self, frames: &mut Vec<Out>, deadline: Instant) -> Result<bool> {
+        loop {
+            let Some(reader) = self.reader.as_ref() else { return Ok(false) };
+            let image = match reader.acquire_until(deadline).map_err(hwdec)? {
+                Acquired::Image(image) => image,
+                Acquired::Empty => return Ok(false),
+                Acquired::Full => {
+                    if !self.pictures_shown {
+                        return Err(hwdec("the image reader refused its first picture"));
+                    }
+                    if let Some(n) = self.reader_full.note(Instant::now(), HICCUP_LOG_EVERY) {
+                        log::warn!(
+                            "mediacodec: image reader full ({} images held, {n} times so far)",
+                            reader.alive()
+                        );
+                    }
+                    return Ok(false);
+                }
+            };
+            let Some(pts) = surface_out::take_rendered(&mut self.rendered, image.timestamp_ns())
+            else {
+                // Rendered before a flush or seek: not ours any more.
+                continue;
+            };
+            if let Some(frame) = self.zero_copy_frame(image, pts) {
+                self.pictures_shown = true;
+                frames.push(Out::Gpu(frame));
+            }
+            return Ok(true);
+        }
+    }
+
+    /// The engine's frame for a reader image: the buffer's coded size in
+    /// `dmabuf.width` x `height`, the crop's size in `display_width` x
+    /// `display_height` (its offset is the image's
+    /// [`HardwareBufferImage::crop`]). `None` for a buffer that is not YUV:
+    /// the stream then switches to system-memory output.
+    fn zero_copy_frame(&mut self, image: HardwareBufferImage, pts: f64) -> Option<ZeroCopyFrame> {
+        let (width, height) = image.size();
+        let (left, top, right, bottom) = image.crop();
+        let (vis_w, vis_h) = (right - left, bottom - top);
+        if surface_out::classify_ahb_format(image.format()) == BufferFormat::NotYuv {
+            if self.surface_refused {
+                return None;
+            }
+            let key = self.codec_key().to_owned();
+            log::warn!(
+                "mediacodec: zero-copy refused: {key} renders buffer format {:#x}, not YUV; using system-memory output",
+                image.format()
+            );
+            // Whatever the picture size.
+            refuse_surface(&key, true);
+            refuse_surface(&key, false);
+            self.surface_refused = true;
+            return None;
+        }
+        let ten_bit = surface_out::ahb_is_ten_bit(image.format(), self.ten_bit);
+        if !self.logged_buffer {
+            self.logged_buffer = true;
+            log::info!(
+                "mediacodec: zero-copy pictures {width}x{height} (visible {vis_w}x{vis_h} at {left},{top}), buffer format {:#x}, {}-bit",
+                image.format(),
+                if ten_bit { 10 } else { 8 }
+            );
+        }
+        let mut color = self
+            .signal
+            .or(&self.track_signal)
+            .resolve(guess_color_space(vis_h));
+        color.hdr_metadata = self.sei_hdr.merge_fallback(&self.track.hdr_metadata);
+        if self.track.dolby_vision_profile == Some(5) {
+            color.color_space = ColorSpace::DolbyVisionIpt;
+            color.transfer = TransferFunction::Pq;
+            color.color_range = ColorRange::Full;
+        }
+        let (format, fourcc) = if ten_bit {
+            (PixelFormat::P010, super::DRM_FORMAT_P010)
+        } else {
+            (PixelFormat::Nv12, super::DRM_FORMAT_NV12)
+        };
+        Some(ZeroCopyFrame {
+            dmabuf: DmaBufExport {
+                width,
+                height,
+                fourcc,
+                modifier: 0,
+                planes: Vec::new(),
+                hardware_buffer: Some(image),
+                direct: None,
+            },
+            display_width: vis_w,
+            display_height: vis_h,
+            pts_secs: pts,
+            format,
+            color_space: color.color_space,
+            transfer: color.transfer,
+            color_range: color.color_range,
+            hdr_metadata: color.hdr_metadata,
+            sar: color.sar,
+            rotation_deg: color.rotation_deg,
+            surface_lease: None,
+        })
     }
 
     fn read_output_format(&mut self) -> Result<()> {
@@ -2184,6 +2807,16 @@ impl MediaCodecDecoder {
             get(c"color-range"),
         );
         drop(f);
+        if self.surface_mode {
+            // Rendered into the reader: only the colour matters here.
+            log::info!(
+                "mediacodec: output {}x{} into hardware buffers",
+                layout.width,
+                layout.height
+            );
+            self.layout = Some(layout);
+            return Ok(());
+        }
         let software = self
             .codec
             .as_ref()
@@ -2218,7 +2851,7 @@ impl MediaCodecDecoder {
         codec: *mut AMediaCodec,
         idx: usize,
         info: &AMediaCodecBufferInfo,
-        frames: &mut Vec<VideoFrame>,
+        frames: &mut Vec<Out>,
     ) -> Result<()> {
         if info.size <= 0 || info.flags & BUFFER_FLAG_CODEC_CONFIG != 0 {
             return Ok(());
@@ -2226,6 +2859,12 @@ impl MediaCodecDecoder {
         let pts = info.presentation_time_us as f64 / 1_000_000.0;
         if self.seek_floor.is_some_and(|f| pts < f - 0.001) {
             return Ok(());
+        }
+        if let Some(floor) = self.replay_floor {
+            if pts < floor - 0.001 {
+                return Ok(());
+            }
+            self.replay_floor = None;
         }
         if self.planes.is_none() {
             self.read_output_format()?;
@@ -2258,7 +2897,7 @@ impl MediaCodecDecoder {
             color.transfer = TransferFunction::Pq;
             color.color_range = ColorRange::Full;
         }
-        frames.push(VideoFrame {
+        frames.push(Out::Cpu(VideoFrame {
             width: planes.visible.width as u32,
             height,
             pts_secs: pts,
@@ -2273,7 +2912,7 @@ impl MediaCodecDecoder {
             y_stride,
             uv_plane,
             uv_stride,
-        });
+        }));
         Ok(())
     }
 
@@ -2281,6 +2920,14 @@ impl MediaCodecDecoder {
     /// at the next keyframe.
     fn flush_codec(&mut self) {
         if let Some(codec) = &self.codec {
+            for held in self.held.drain(..) {
+                // SAFETY: dequeued from this codec and not released yet.
+                unsafe { (self.api.release_output)(codec.ptr, held.idx, false) };
+            }
+            // Lent buffers become the codec's again: stale leases keep off.
+            if let Some(direct) = &codec.direct {
+                direct.shared.flushed();
+            }
             // SAFETY: live codec.
             let status = unsafe { (self.api.flush)(codec.ptr) };
             if status != AMEDIA_OK {
@@ -2295,15 +2942,22 @@ impl MediaCodecDecoder {
         self.free_input = None;
         self.ready.clear();
         self.input_stall.clear();
+        self.clear_surface_output();
+        self.replay.clear();
+        self.replay_floor = None;
+        self.surface_errors = 0;
+        self.silent_inputs = 0;
+        self.silent_since = None;
+        // Pictures rendered before the flush belong to the old position.
+        // Any the display side's full reader keeps from being discarded
+        // here match nothing in `rendered` and are dropped when acquired.
+        if let Some(reader) = &self.reader {
+            reader.discard_waiting();
+        }
     }
-}
 
-impl VideoDecoder for MediaCodecDecoder {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>> {
+    /// Decode in the current output mode.
+    fn decode_out(&mut self, packet: &Packet) -> Result<Vec<Out>> {
         if self.eos_sent {
             self.flush_codec();
         }
@@ -2318,21 +2972,288 @@ impl VideoDecoder for MediaCodecDecoder {
         }
     }
 
-    fn flush(&mut self) -> Result<Vec<VideoFrame>> {
+    /// End of stream in the current output mode. Zero-copy output hands
+    /// out what the image reader has room for and keeps the rest held
+    /// ([`VideoDecoder::has_pending_output`]): the engine calls again once
+    /// it took those.
+    fn flush_out(&mut self) -> Result<Vec<Out>> {
         let mut frames = std::mem::take(&mut self.ready);
-        if self.codec.is_none() || self.eos_sent {
+        if self.codec.is_none() {
             return Ok(frames);
         }
-        self.queue(&[], false, 0, BUFFER_FLAG_END_OF_STREAM, &mut frames)?;
-        self.eos_sent = true;
-        let start = Instant::now();
-        while start.elapsed() < EOS_DRAIN {
-            if self.drain(&mut frames, POLL_US)? {
+        if self.eos_sent {
+            if !self.surface_pending() {
                 return Ok(frames);
             }
+            // A later batch: each call may wait EOS_DRAIN without a picture
+            // (the time in between, e.g. paused, does not count).
+            self.eos_progress = Some(Instant::now());
+        } else {
+            self.queue(&[], false, 0, BUFFER_FLAG_END_OF_STREAM, &mut frames)?;
+            self.eos_sent = true;
+            self.eos_out = false;
+            self.eos_progress = Some(Instant::now());
         }
-        log::warn!("mediacodec: no end-of-stream buffer after {EOS_DRAIN:?}");
-        Ok(frames)
+        loop {
+            let before = frames.len();
+            if !self.eos_out {
+                self.eos_out = self.drain(&mut frames, POLL_US)?;
+            } else if self.surface_mode {
+                // Held pictures, and the one on its way into the reader.
+                self.pump_surface(&mut frames)?;
+            }
+            let now = Instant::now();
+            if frames.len() > before || self.eos_progress.is_none() {
+                self.eos_progress = Some(now);
+            }
+            if self.eos_out && !self.surface_pending() {
+                return Ok(frames);
+            }
+            if (self.surface_mode && !self.held.is_empty() && !self.reader_has_room())
+                || self.direct_full(false)
+            {
+                // The display side holds every image the reader allows (or
+                // every buffer direct output may lend): this batch now, the
+                // rest once the engine took it.
+                return Ok(frames);
+            }
+            if self
+                .eos_progress
+                .is_some_and(|at| now.saturating_duration_since(at) > EOS_DRAIN)
+            {
+                log::warn!(
+                    "mediacodec: {} after {EOS_DRAIN:?} without a picture; ending the stream",
+                    if self.eos_out {
+                        "pictures still held"
+                    } else {
+                        "no end-of-stream buffer"
+                    }
+                );
+                self.abandon_surface_output();
+                return Ok(frames);
+            }
+            if self.eos_out && self.held.is_empty() {
+                // Only a rendered picture still to arrive.
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// Zero-copy end of stream: pictures not handed out yet (the end of
+    /// stream to come out, held or rendered ones).
+    fn surface_pending(&self) -> bool {
+        self.surface_mode
+            && self.codec.is_some()
+            && self.eos_sent
+            && (!self.eos_out || !self.held.is_empty() || !self.rendered.is_empty())
+    }
+
+    /// Gives up on the zero-copy output still pending at end of stream:
+    /// held buffers go back unrendered, pictures in flight are forgotten.
+    fn abandon_surface_output(&mut self) {
+        if let Some(codec) = &self.codec {
+            for held in self.held.drain(..) {
+                // SAFETY: dequeued from this codec and not released yet.
+                unsafe { (self.api.release_output)(codec.ptr, held.idx, false) };
+            }
+        }
+        self.held.clear();
+        self.rendered.clear();
+        self.eos_out = true;
+    }
+
+    /// The codec's name (the MIME type for the platform's choice), for
+    /// [`SURFACE_REFUSALS`].
+    fn codec_key(&self) -> &str {
+        self.codec.as_ref().map_or(self.kind.mime(), |c| c.name.as_str())
+    }
+
+    /// Zero-copy output failed (`reason`): the stream goes on in system
+    /// memory with a new codec (same track, parameter sets re-sent). Before
+    /// the first zero-copy picture the packets since the last keyframe are
+    /// decoded again ([`Self::replay`]), so nothing waits for the next
+    /// keyframe, and the codec keeps system-memory output for this picture
+    /// size for the rest of the process. Returns zero-copy pictures still
+    /// waiting to go out; the system-memory ones come out of the next
+    /// [`VideoDecoder::decode`].
+    fn fall_back_to_system_memory(&mut self, reason: &str) -> Result<Vec<ZeroCopyFrame>> {
+        let before_first = !self.pictures_shown;
+        let direct_failed = self.note_direct_failure();
+        log::warn!(
+            "mediacodec: {} refused: {reason}; using system-memory output",
+            if direct_failed { "direct-to-display output" } else { "zero-copy" }
+        );
+        if before_first && !direct_failed {
+            let key = self.codec_key().to_owned();
+            refuse_surface(&key, self.uhd);
+        }
+        self.surface_refused = true;
+        let mut replay = if before_first {
+            self.replay.take()
+        } else {
+            self.replay.clear();
+            Vec::new()
+        };
+        let gpu = gpu_frames(std::mem::take(&mut self.ready));
+        if before_first && !direct_failed {
+            // At 4K a CPU copy is far too slow on the devices whose
+            // zero-copy fails: the display's own window, if the stream may.
+            let mut frames = Vec::new();
+            match self.rescue_into_direct(&mut replay, &mut frames) {
+                Ok(true) => {
+                    self.ready = frames;
+                    return Ok(gpu);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    self.ready = frames;
+                    return Err(e);
+                }
+            }
+        }
+        // Closes the zero-copy codec and its reader; the new codec waits
+        // for a keyframe and gets the parameter sets again.
+        self.set_surface_mode(false)?;
+        let mut frames = Vec::new();
+        if !replay.is_empty() {
+            let pts: Vec<f64> = replay.iter().map(|p| p.pts_secs).collect();
+            self.replay_floor = surface_out::replay_floor(&pts, REPLAY_SHOWN);
+            log::info!(
+                "mediacodec: decoding {} packets again in system memory",
+                replay.len()
+            );
+            let _blocking = BlockingInput::new();
+            for packet in &replay {
+                if let Err(e) = self.decode_into(packet, &mut frames) {
+                    self.ready = frames;
+                    return Err(e);
+                }
+            }
+        }
+        self.ready = frames;
+        Ok(gpu)
+    }
+
+    /// Zero-copy start-up bookkeeping after `packet` was decoded: keeps it
+    /// for a replay, and says when the codec stayed silent too long
+    /// ([`surface_out::surface_silent`]).
+    fn note_surface_packet(&mut self, packet: &Packet) -> bool {
+        if self.pictures_shown {
+            if self.replay.len() > 0 {
+                self.replay.clear();
+            }
+            return false;
+        }
+        self.replay
+            .push(packet.clone(), packet.data.len(), packet.is_keyframe);
+        if self.codec.is_none() || self.outputs_seen || !self.queued_any {
+            return false;
+        }
+        let since = *self.silent_since.get_or_insert_with(Instant::now);
+        self.silent_inputs = self.silent_inputs.saturating_add(1);
+        surface_out::surface_silent(self.silent_inputs, since.elapsed(), self.outputs_seen)
+    }
+
+    /// Whether zero-copy output is wanted and still possible: the renderer
+    /// imports hardware buffers (and samples them as raw Y'CbCr, for Dolby
+    /// Vision Profile 5), zero-copy did not fail for this stream, and a
+    /// switch would not cut into a stream already being decoded to system
+    /// memory.
+    fn wants_surface(&self) -> bool {
+        android_image::gpu_import_allowed()
+            && !self.surface_refused
+            && (self.track.dolby_vision_profile != Some(5) || android_image::yuv_target_supported())
+            && (self.surface_mode || !self.queued_any)
+    }
+}
+
+impl VideoDecoder for MediaCodecDecoder {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>> {
+        self.set_surface_mode(false)?;
+        self.decode_out(packet).map(cpu_frames)
+    }
+
+    fn flush(&mut self) -> Result<Vec<VideoFrame>> {
+        self.set_surface_mode(false)?;
+        self.flush_out().map(cpu_frames)
+    }
+
+    fn decode_dmabuf(&mut self, packet: &Packet) -> Result<Option<Vec<ZeroCopyFrame>>> {
+        if self.direct_window_gone() {
+            // Direct output without a display window: nothing to show.
+            return Ok(Some(Vec::new()));
+        }
+        let surface = self.wants_surface() || self.wants_direct();
+        self.set_surface_mode(surface)?;
+        if self.surface_mode && self.codec.is_none() && self.csd.is_some() {
+            // Open before the packet so a refusal of zero-copy output
+            // hands this packet to the system-memory decode.
+            self.open_codec()?;
+        }
+        if !self.surface_mode {
+            return Ok(None);
+        }
+        let out = match self.decode_out(packet) {
+            Ok(out) => out,
+            // Bitstream errors are no zero-copy failure.
+            Err(e) if !matches!(e, PlayerError::HwDec(_)) => return Err(e),
+            Err(e) => {
+                // Any zero-copy failure before the first picture (and
+                // repeated ones after it) continues in system memory with
+                // the same hardware decoder, never in software.
+                self.surface_errors += 1;
+                if !surface_out::surface_error_is_fatal(self.pictures_shown, self.surface_errors) {
+                    return Err(e);
+                }
+                if !self.pictures_shown {
+                    self.replay
+                        .push(packet.clone(), packet.data.len(), packet.is_keyframe);
+                }
+                return self.fall_back_to_system_memory(&e.to_string()).map(Some);
+            }
+        };
+        if !self.surface_mode {
+            // Zero-copy failed while opening on this packet: its pictures
+            // come out of the next (system-memory) decode.
+            self.ready = out;
+            return Ok(Some(Vec::new()));
+        }
+        self.surface_errors = 0;
+        if self.note_surface_packet(packet) {
+            self.ready = out;
+            let reason = format!(
+                "no output after {} packets in {:?}",
+                self.silent_inputs,
+                self.silent_since.map(|t| t.elapsed()).unwrap_or_default()
+            );
+            return self.fall_back_to_system_memory(&reason).map(Some);
+        }
+        Ok(Some(gpu_frames(out)))
+    }
+
+    fn flush_dmabuf(&mut self) -> Result<Option<Vec<ZeroCopyFrame>>> {
+        if self.direct_window_gone() {
+            return Ok(Some(Vec::new()));
+        }
+        if !self.surface_mode {
+            return Ok(None);
+        }
+        match self.flush_out() {
+            Ok(out) => Ok(Some(gpu_frames(out))),
+            Err(e) => {
+                // No further batches after an error.
+                self.abandon_surface_output();
+                Err(e)
+            }
+        }
+    }
+
+    fn has_pending_output(&self) -> bool {
+        self.surface_pending()
     }
 
     fn reset(&mut self) -> Result<()> {
@@ -3012,6 +3933,21 @@ mod tests {
             signal_from_format(Some(0), None, Some(9)),
             ColorSignal::default()
         );
+    }
+
+    #[test]
+    fn reader_images_follow_the_engine_zero_copy_queue() {
+        let mut t = track(VideoCodec::Hevc);
+        // 4K: the engine queues two pictures, the reader holds six.
+        (t.width, t.height) = (3840, 2160);
+        assert_eq!(reader_max_images(&t, true), 6);
+        assert_eq!(reader_max_images(&t, false), 6);
+        // 1080p: four queued, eight in the reader.
+        (t.width, t.height) = (1920, 1080);
+        assert_eq!(reader_max_images(&t, false), 8);
+        // Unknown size: sized for 4K.
+        (t.width, t.height) = (0, 0);
+        assert_eq!(reader_max_images(&t, true), 6);
     }
 
     #[test]

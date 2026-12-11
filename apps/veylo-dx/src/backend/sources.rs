@@ -477,7 +477,7 @@ pub(super) fn lang_tier(lang: Option<&crate::addons::Language>, audio: AudioVerd
     }
 }
 
-pub(super) type OrderKey = (bool, u8, u8, bool, bool, bool, std::cmp::Reverse<(bool, u8, u64, i16, u8, u8)>);
+pub(super) type OrderKey = (bool, u8, bool, u8, bool, bool, bool, std::cmp::Reverse<(bool, u8, bool, u64, i16, u8, u8)>);
 
 /// Connection bitrate ceiling for autoplay: None means unlimited.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -585,6 +585,132 @@ fn screen_supports_dv() -> bool {
     { crate::display::screen().is_some_and(|s| s.dolby_vision) }
 }
 
+/// The largest picture a decoder takes, either way round (0: no known limit).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaxPicture { pub width: u32, pub height: u32 }
+
+// The Flutter bridge (decoders.rs) sets and builds these; the Dioxus shell has no native player.
+#[allow(dead_code)]
+impl MaxPicture {
+    pub const ANY: Self = Self { width: 0, height: 0 };
+
+    pub fn new(width: u32, height: u32) -> Self { Self { width, height } }
+
+    /// Whether a `w` x `h` picture fits (an unknown size on either side fits).
+    pub fn fits(self, w: u32, h: u32) -> bool {
+        if self.width == 0 || self.height == 0 || w == 0 || h == 0 { return true; }
+        (w <= self.width && h <= self.height) || (w <= self.height && h <= self.width)
+    }
+
+    /// The larger of two limits (no limit beats any).
+    pub fn larger(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(a), Some(b)) if a == Self::ANY || b == Self::ANY => Some(Self::ANY),
+            (Some(a), Some(b)) => Some(if u64::from(b.width) * u64::from(b.height) > u64::from(a.width) * u64::from(a.height) { b } else { a }),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+/// How this device's native player decodes one video codec: through a hardware decoder or a
+/// software one, for 8-bit and 10-bit pictures, up to which size. None: it can't. A 10-bit
+/// decoder decodes 8-bit pictures too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CodecDecode {
+    pub hardware: Option<MaxPicture>,
+    pub hardware_10bit: Option<MaxPicture>,
+    pub software: Option<MaxPicture>,
+    pub software_10bit: Option<MaxPicture>,
+}
+
+#[allow(dead_code)]
+impl CodecDecode {
+    /// A hardware decoder for every picture.
+    pub const HARDWARE: Self = Self { hardware: Some(MaxPicture::ANY), hardware_10bit: Some(MaxPicture::ANY), software: None, software_10bit: None };
+
+    fn takes(limit_8bit: Option<MaxPicture>, limit_10bit: Option<MaxPicture>, ten_bit: bool, w: u32, h: u32) -> bool {
+        limit_10bit.is_some_and(|l| l.fits(w, h)) || (!ten_bit && limit_8bit.is_some_and(|l| l.fits(w, h)))
+    }
+}
+
+/// What this device's native player decodes (the Flutter bridge sets it from its decoder probe;
+/// VP9 and other codecs are not ranked by it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodeCaps { pub h264: CodecDecode, pub hevc: CodecDecode, pub av1: CodecDecode }
+
+#[allow(dead_code)]
+impl DecodeCaps {
+    /// Every codec in hardware: ranks exactly like unknown capabilities.
+    pub const ALL_HARDWARE: Self = Self { h264: CodecDecode::HARDWARE, hevc: CodecDecode::HARDWARE, av1: CodecDecode::HARDWARE };
+
+    /// The same decoders with hardware decoding switched off (the player's hwdec setting).
+    pub fn software_only(self) -> Self {
+        let sw = |c: CodecDecode| CodecDecode { hardware: None, hardware_10bit: None, ..c };
+        Self { h264: sw(self.h264), hevc: sw(self.hevc), av1: sw(self.av1) }
+    }
+}
+
+/// How a source's video would be decoded here; Play ranks hardware before software and
+/// anything the native player can't decode after every source it can.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DecodePath { Hardware, Software, Unsupported }
+
+#[allow(dead_code)]
+static DECODE_CAPS: std::sync::RwLock<Option<DecodeCaps>> = std::sync::RwLock::new(None);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DECODE_CAPS: std::cell::Cell<Option<DecodeCaps>> = const { std::cell::Cell::new(None) };
+}
+
+/// What the native player decodes on this device; None (unknown, or no native player) keeps
+/// Play's order as if every codec decoded in hardware.
+#[allow(dead_code)] // the Flutter bridge's
+pub fn set_decode_caps(caps: Option<DecodeCaps>) {
+    *DECODE_CAPS.write().unwrap_or_else(|e| e.into_inner()) = caps;
+}
+
+/// The decode capabilities Play ranks by (tests: this thread's own, so they never race).
+pub fn decode_caps() -> Option<DecodeCaps> {
+    #[cfg(test)]
+    { TEST_DECODE_CAPS.with(std::cell::Cell::get) }
+    #[cfg(not(test))]
+    { *DECODE_CAPS.read().unwrap_or_else(|e| e.into_inner()) }
+}
+
+static_re!(ten_bit_tag, r"(?i)(?:\b|_)(?:10[ ._-]?BITS?|HI10P?|MAIN[ ._-]?10)(?:\b|_)");
+
+/// Whether a source's video is 10-bit: any HDR or Dolby Vision picture is, and so is a release
+/// tagged 10bit / Hi10P. Untagged SDR counts as 8-bit.
+pub(super) fn is_ten_bit(s: &Source) -> bool {
+    verified_hdr_tier(s) >= 1 || dolby_vision().is_match(&s.label) || ten_bit_tag().is_match(&s.label)
+}
+
+/// A source's picture size: its header's, else its label's resolution (0 x 0: unknown).
+fn picture_size(s: &Source) -> (u32, u32) {
+    if let Some(p) = s.picture.filter(|p| p.width > 0 && p.height > 0) { return (p.width, p.height); }
+    match s.quality {
+        Some("4K") => (3840, 2160),
+        Some("1440p") => (2560, 1440),
+        Some("1080p") => (1920, 1080),
+        Some("720p") => (1280, 720),
+        Some("SD") => (720, 576),
+        _ => (0, 0),
+    }
+}
+
+/// How `caps` would decode a source's video: an unknown codec or unknown capabilities count as
+/// hardware, so they never move a source.
+pub fn decode_path(s: &Source, caps: Option<&DecodeCaps>) -> DecodePath {
+    let Some(caps) = caps else { return DecodePath::Hardware };
+    let codec = match effective_codec_tier(s) { 3 => caps.av1, 2 => caps.hevc, 1 => caps.h264, _ => return DecodePath::Hardware };
+    let ten_bit = is_ten_bit(s);
+    let (w, h) = picture_size(s);
+    if CodecDecode::takes(codec.hardware, codec.hardware_10bit, ten_bit, w, h) { DecodePath::Hardware }
+    else if CodecDecode::takes(codec.software, codec.software_10bit, ten_bit, w, h) { DecodePath::Software }
+    else { DecodePath::Unsupported }
+}
+
 /// The Play-order sort key of one source whose file is `size` bytes: smaller plays first.
 #[cfg_attr(target_os = "android", allow(dead_code))]
 pub(super) fn order_key(s: &Source, size: u64, lang: Option<&crate::addons::Language>) -> OrderKey {
@@ -600,9 +726,12 @@ pub(super) fn order_key_for(s: &Source, size: u64, lang: Option<&crate::addons::
     let dv_penalty = hdr == 1 && !dolby_vision_screen;
     let is_hdr = hdr >= 2 || (hdr == 1 && dolby_vision_screen);
     let hdr_rank = match hdr { 1 if dolby_vision_screen => 2, 1 => 0, 0 => 1, t => t };
+    // A file the native player can't decode goes after every one it can; within one picture
+    // class a hardware-decoded file beats a software-decoded one.
+    let decode = decode_path(s, decode_caps().as_ref());
     // An upscale or regrade goes after every native file: its 4K and HDR are made up, its size padding.
-    (s.off_title, tier, provider, dv_penalty, upscaled().is_match(&s.label), s.quality.is_none(), std::cmp::Reverse((is_hdr,
-        picture_class(s, size), effective_size(s, size), source_tier(&s.label).map_or(-1, i16::from), hdr_rank, effective_codec_tier(s))))
+    (s.off_title, tier, decode == DecodePath::Unsupported, provider, dv_penalty, upscaled().is_match(&s.label), s.quality.is_none(), std::cmp::Reverse((is_hdr,
+        picture_class(s, size), decode == DecodePath::Hardware, effective_size(s, size), source_tier(&s.label).map_or(-1, i16::from), hdr_rank, effective_codec_tier(s))))
 }
 
 /// Unified quality tie-breaker: sources that fit the connection rank highest-quality first;
@@ -610,17 +739,20 @@ pub(super) fn order_key_for(s: &Source, size: u64, lang: Option<&crate::addons::
 /// bands so a 1 Mbps difference never beats primary-language audio) so playback won't stall.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum QualityOrder {
-    Fit(std::cmp::Reverse<(bool, u8, u64)>, bool, bool, std::cmp::Reverse<(u64, i16, u8, u8)>),
-    OverBudget(u64, bool, u64, std::cmp::Reverse<u8>),
+    /// (HDR, picture class, hardware-decoded, size group), not primary remux, unverified, finer quality.
+    Fit(std::cmp::Reverse<(bool, u8, bool, u64)>, bool, bool, std::cmp::Reverse<(u64, i16, u8, u8)>),
+    /// Bitrate band, software-decoded, not primary remux, size, codec.
+    OverBudget(u64, bool, bool, u64, std::cmp::Reverse<u8>),
 }
 
 /// One unified total order used for pre-probe optimism, wave early-stop, and final post-probe
 /// selection. `off_title` and connection fit can never be overridden by size.
-/// (off_title, language tier, over budget, trial, DV-only, upscaled, unlabelled, quality). The
-/// language tier comes before the budget: an estimate of burst bitrate (VBR peaks, an assumed
-/// runtime) must never put a wrong-language file ahead of one in your language; within one
-/// language tier a file that fits the connection still beats one that doesn't.
-pub(super) type UnifiedKey = (bool, u8, bool, u8, bool, bool, bool, QualityOrder);
+/// (off_title, language tier, undecodable, over budget, trial, DV-only, upscaled, unlabelled,
+/// quality). The language tier comes before the budget: an estimate of burst bitrate (VBR peaks,
+/// an assumed runtime) must never put a wrong-language file ahead of one in your language; within
+/// one language tier a file the native player can decode beats one it can't, and a file that fits
+/// the connection still beats one that doesn't.
+pub(super) type UnifiedKey = (bool, u8, bool, bool, u8, bool, bool, bool, QualityOrder);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn unified_key(
@@ -642,10 +774,11 @@ pub(super) fn unified_key(
     let is_hdr = hdr >= 2 || (hdr == 1 && dolby_vision_screen);
     let hdr_rank = match hdr { 1 if dolby_vision_screen => 2, 1 => 0, 0 => 1, t => t };
     let eff = effective_size(s, size);
+    let decode = decode_path(s, decode_caps().as_ref());
     let quality = if over {
         let mbps_bucket = estimated_avg_mbps(s, size, expected_seconds).map_or(u64::MAX, |m| (m / 5.0).floor() as u64);
         let not_primary_remux = remux_group_size.is_some() && !matches!(audio, Some((true, true)));
-        QualityOrder::OverBudget(mbps_bucket, not_primary_remux, size, std::cmp::Reverse(effective_codec_tier(s)))
+        QualityOrder::OverBudget(mbps_bucket, decode == DecodePath::Software, not_primary_remux, size, std::cmp::Reverse(effective_codec_tier(s)))
     } else {
         // Group near-identical encodes (within 50 MB) so a container-verified file (audio + picture read)
         // wins cleanly over an unverified twin of virtually identical size.
@@ -653,13 +786,13 @@ pub(super) fn unified_key(
         let not_primary_remux = remux_group_size.is_some() && !matches!(audio, Some((true, true)));
         let unverified = s.picture.is_none() && audio.is_none();
         QualityOrder::Fit(
-            std::cmp::Reverse((is_hdr, picture_class(s, size), group_size)),
+            std::cmp::Reverse((is_hdr, picture_class(s, size), decode == DecodePath::Hardware, group_size)),
             not_primary_remux,
             unverified,
             std::cmp::Reverse((eff, source_tier(&s.label).map_or(-1, i16::from), hdr_rank, effective_codec_tier(s))),
         )
     };
-    (s.off_title, lang_tier, over, provider, dv_penalty, upscaled().is_match(&s.label), s.quality.is_none(), quality)
+    (s.off_title, lang_tier, decode == DecodePath::Unsupported, over, provider, dv_penalty, upscaled().is_match(&s.label), s.quality.is_none(), quality)
 }
 
 /// Optimistic lower-bound key for an unprobed source (assuming its audio turns out to match your
@@ -1768,13 +1901,13 @@ pub(super) async fn probe_wave(
                 let opt = optimistic_key(rep, sz, lang, expected_seconds, budget, dv_screen);
                 if opt < best_key || (wanted.is_some() && remux_class(rep) == wanted) {
                     any_can_beat = true;
-                    // Strictly higher tier (better budget fit, better language, or better HDR/resolution class).
-                    let higher_quality = match (opt.7, best_key.7) {
+                    // Strictly higher tier (better language, decodable, better budget fit, or better HDR/resolution class).
+                    let higher_quality = match (opt.8, best_key.8) {
                         (QualityOrder::Fit(a, _, _, _), QualityOrder::Fit(b, _, _, _)) => (a.0 .0, a.0 .1) > (b.0 .0, b.0 .1),
                         (QualityOrder::Fit(..), QualityOrder::OverBudget(..)) => true,
                         _ => false,
                     };
-                    if (opt.0, opt.1, opt.2) < (best_key.0, best_key.1, best_key.2) || higher_quality {
+                    if (opt.0, opt.1, opt.2, opt.3) < (best_key.0, best_key.1, best_key.2, best_key.3) || higher_quality {
                         better_tier_pending = true;
                     }
                 }
@@ -1818,6 +1951,138 @@ pub fn no_source_message(debrid: Option<&str>) -> &'static str {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    /// Runs `f` with this thread's Play ranking seeing `caps` as the device's decoders.
+    fn with_decode_caps<T>(caps: Option<DecodeCaps>, f: impl FnOnce() -> T) -> T {
+        TEST_DECODE_CAPS.with(|c| c.set(caps));
+        let out = f();
+        TEST_DECODE_CAPS.with(|c| c.set(None));
+        out
+    }
+
+    fn named(title: &str) -> Source { source_of("A", &json!({"title": title, "url": format!("https://x.invalid/{}", title.len())})) }
+
+    fn verified_order(list: &[Source]) -> Vec<Source> {
+        let items = list.iter().cloned().map(|source| VerifiedSource { source, audio: None, has_original_lang: false }).collect();
+        rank_verified(items, None, None, Some(7200.0), BandwidthBudget::unlimited(), false).into_iter().map(|w| w.source).collect()
+    }
+
+    /// AV1 with no decoder, H.264 and HEVC in hardware.
+    fn no_av1() -> DecodeCaps { DecodeCaps { av1: CodecDecode::default(), ..DecodeCaps::ALL_HARDWARE } }
+
+    #[test]
+    fn undecodable_av1_gives_way_to_hevc_of_the_same_quality() {
+        let av1 = named("Film 2025 2160p WEB-DL HDR10 AV1 💾 20 GB");
+        let hevc = named("Film 2025 2160p WEB-DL HDR10 HEVC 💾 20 GB");
+        let list = vec![hevc.clone(), av1.clone()];
+        // Unknown decoders: AV1 first, as before.
+        assert_eq!(play_order_for(&list, None, None)[0], av1);
+        assert_eq!(verified_order(&list)[0], av1);
+        with_decode_caps(Some(no_av1()), || {
+            assert_eq!(decode_path(&av1, decode_caps().as_ref()), DecodePath::Unsupported);
+            let order = play_order_for(&list, None, None);
+            assert_eq!(order, vec![hevc.clone(), av1.clone()], "demoted, not hidden");
+            assert_eq!(verified_order(&list), vec![hevc.clone(), av1.clone()]);
+            // Undecodable goes after every decodable file, even a lower class.
+            let sdr_1080 = named("Film 2025 1080p WEB-DL x264 💾 8 GB");
+            let order = play_order_for(&[av1.clone(), sdr_1080.clone()], None, None);
+            assert_eq!(order, vec![sdr_1080.clone(), av1.clone()]);
+            assert_eq!(verified_order(&[av1.clone(), sdr_1080.clone()]), vec![sdr_1080, av1.clone()]);
+        });
+        // AV1 only in software (dav1d): hardware HEVC wins within the class, even when smaller...
+        let sw_av1 = DecodeCaps { av1: CodecDecode { software: Some(MaxPicture::ANY), software_10bit: Some(MaxPicture::ANY), ..CodecDecode::default() }, ..DecodeCaps::ALL_HARDWARE };
+        let big_av1 = named("Film 2025 2160p WEB-DL HDR10 AV1 💾 24 GB");
+        with_decode_caps(Some(sw_av1), || {
+            assert_eq!(decode_path(&big_av1, decode_caps().as_ref()), DecodePath::Software);
+            assert_eq!(play_order_for(&[big_av1.clone(), hevc.clone()], None, None)[0], hevc);
+            assert_eq!(verified_order(&[big_av1.clone(), hevc.clone()])[0], hevc);
+            // ...but a software 4K HDR file still beats a hardware 1080p SDR one.
+            let sdr_1080 = named("Film 2025 1080p WEB-DL HEVC 💾 8 GB");
+            assert_eq!(play_order_for(&[sdr_1080.clone(), big_av1.clone()], None, None)[0], big_av1);
+            assert_eq!(verified_order(&[sdr_1080, big_av1.clone()])[0], big_av1);
+        });
+    }
+
+    #[test]
+    fn decodable_everywhere_keeps_the_order() {
+        let list: Vec<Source> = [
+            "Film 2025 2160p WEB-DL HDR10 AV1 💾 20 GB",
+            "Film 2025 2160p WEB-DL HDR10 HEVC 💾 20 GB",
+            "Film 2025 2160p BluRay REMUX HDR10 HEVC 💾 60 GB",
+            "Film 2025 2160p WEB-DL DV HEVC 💾 18 GB",
+            "Film 2025 2160p WEB-DL HDR10+ HEVC 💾 16 GB",
+            "Film 2025 2160p WEB x265 10bit 💾 9 GB",
+            "Film 2025 1080p WEB-DL x264 💾 8 GB",
+            "Film 2025 1080p WEB-DL Hi10P x264 💾 6 GB",
+            "Film 2025 1080p BluRay x265 💾 12 GB",
+            "Film 2025 1080p WEBRip AV1 💾 3 GB",
+            "Film 2025 2160p AI Upscaled HEVC 💾 30 GB",
+            "Film 2025 WEB-DL HEVC 💾 5 GB",
+        ].iter().map(|t| named(t)).collect();
+        let before = (play_order_for(&list, None, None), verified_order(&list));
+        let sized = CodecDecode { hardware: Some(MaxPicture::new(4096, 2304)), hardware_10bit: Some(MaxPicture::new(4096, 2304)), ..CodecDecode::default() };
+        for caps in [DecodeCaps::ALL_HARDWARE, DecodeCaps { h264: sized, hevc: sized, av1: sized }] {
+            let after = with_decode_caps(Some(caps), || (play_order_for(&list, None, None), verified_order(&list)));
+            assert_eq!(after, before, "{caps:?}");
+        }
+        // Everything in software (no hardware decoder at all) is one tier too: same order.
+        let soft = with_decode_caps(Some(DecodeCaps::ALL_HARDWARE.software_only()), || {
+            assert_eq!(decode_path(&list[0], decode_caps().as_ref()), DecodePath::Unsupported);
+            (play_order_for(&list, None, None), verified_order(&list))
+        });
+        assert_eq!(soft, before);
+        let every_sw = CodecDecode { software: Some(MaxPicture::ANY), software_10bit: Some(MaxPicture::ANY), ..CodecDecode::default() };
+        let sw = DecodeCaps { h264: every_sw, hevc: every_sw, av1: every_sw };
+        assert_eq!(with_decode_caps(Some(sw), || (play_order_for(&list, None, None), verified_order(&list))), before);
+    }
+
+    #[test]
+    fn ten_bit_and_size_limits_decide_what_decodes() {
+        let hdr = named("Film 2025 2160p WEB-DL HDR10 HEVC 💾 20 GB");
+        let sdr = named("Film 2025 2160p WEB-DL HEVC 💾 18 GB");
+        let tagged = named("Film 2025 2160p WEB x265 10bit 💾 18 GB");
+        let dv = named("Film 2025 2160p WEB-DL DV HEVC 💾 18 GB");
+        assert!(is_ten_bit(&hdr) && is_ten_bit(&tagged) && is_ten_bit(&dv) && !is_ten_bit(&sdr));
+        // An 8-bit-only HEVC decoder (no Main10): HDR, DV and 10bit files can't play.
+        let eight_bit = DecodeCaps { hevc: CodecDecode { hardware: Some(MaxPicture::ANY), ..CodecDecode::default() }, ..DecodeCaps::ALL_HARDWARE };
+        with_decode_caps(Some(eight_bit), || {
+            let caps = decode_caps();
+            assert_eq!(decode_path(&hdr, caps.as_ref()), DecodePath::Unsupported);
+            assert_eq!(decode_path(&tagged, caps.as_ref()), DecodePath::Unsupported);
+            assert_eq!(decode_path(&dv, caps.as_ref()), DecodePath::Unsupported);
+            assert_eq!(decode_path(&sdr, caps.as_ref()), DecodePath::Hardware);
+            // HDR normally first: here the 8-bit SDR file plays first.
+            assert_eq!(play_order_for(&[hdr.clone(), sdr.clone()], None, None)[0], sdr);
+            assert_eq!(verified_order(&[hdr.clone(), sdr.clone()])[0], sdr);
+        });
+        assert_eq!(play_order_for(&[sdr.clone(), hdr.clone()], None, None)[0], hdr);
+        // A Main10 decoder up to 1080p (a phone's): 4K HDR can't play, 1080p HDR can.
+        let small = DecodeCaps { hevc: CodecDecode { hardware: Some(MaxPicture::new(1920, 1088)), hardware_10bit: Some(MaxPicture::new(1920, 1088)), ..CodecDecode::default() }, ..DecodeCaps::ALL_HARDWARE };
+        let hdr_1080 = named("Film 2025 1080p WEB-DL HDR10 HEVC 💾 6 GB");
+        with_decode_caps(Some(small), || {
+            let caps = decode_caps();
+            assert_eq!(decode_path(&hdr, caps.as_ref()), DecodePath::Unsupported);
+            assert_eq!(decode_path(&hdr_1080, caps.as_ref()), DecodePath::Hardware);
+            assert_eq!(play_order_for(&[hdr.clone(), hdr_1080.clone()], None, None)[0], hdr_1080);
+            // The header's picture size counts over the label's.
+            let mut big = hdr_1080.clone();
+            big.picture = Some(crate::tracks::Picture { width: 3840, height: 2160, transfer: crate::tracks::Transfer::Pq, ..Default::default() });
+            assert_eq!(decode_path(&big, caps.as_ref()), DecodePath::Unsupported);
+        });
+        // Hi10P H.264: no hardware decoder takes it; a 10-bit software one (libavcodec) does.
+        let hi10 = named("Film 2025 1080p WEB-DL Hi10P x264 💾 6 GB");
+        let avc = named("Film 2025 1080p WEB-DL x264 💾 6 GB");
+        let h264 = CodecDecode { hardware: Some(MaxPicture::ANY), software: Some(MaxPicture::ANY), software_10bit: Some(MaxPicture::ANY), ..CodecDecode::default() };
+        let caps = DecodeCaps { h264, ..DecodeCaps::ALL_HARDWARE };
+        assert_eq!(decode_path(&hi10, Some(&caps)), DecodePath::Software);
+        assert_eq!(decode_path(&avc, Some(&caps)), DecodePath::Hardware);
+        // Unknown capabilities never move a source.
+        assert_eq!(decode_path(&hi10, None), DecodePath::Hardware);
+        assert_eq!(MaxPicture::larger(Some(MaxPicture::new(1920, 1080)), Some(MaxPicture::new(3840, 2160))), Some(MaxPicture::new(3840, 2160)));
+        assert_eq!(MaxPicture::larger(Some(MaxPicture::ANY), Some(MaxPicture::new(3840, 2160))), Some(MaxPicture::ANY));
+        assert_eq!(MaxPicture::larger(None, None), None);
+        assert!(MaxPicture::new(4096, 2160).fits(3840, 1608) && !MaxPicture::new(1920, 1080).fits(2560, 1440));
+    }
 
     #[test]
     fn playable_rejects_non_video_extensions_and_tiny_samples() {

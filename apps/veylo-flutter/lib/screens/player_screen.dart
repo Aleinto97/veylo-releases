@@ -5493,16 +5493,20 @@ class _PlayerScreenState extends State<PlayerScreen> {
   );
 
   /// `HEVC · 3840×2160 · HDR10 · 23.976 fps` for the Details sheet.
-  static String _rustVideoInfo(RustPlayerState s) => [
-    if (s.codec.isNotEmpty) s.codec.toUpperCase(),
-    '${s.width}×${s.height}',
-    switch (s.transfer) {
-      RustTransfer.pq => 'HDR10 (PQ)',
-      RustTransfer.hlg => 'HLG',
-      RustTransfer.sdr => 'SDR',
-    },
-    if (s.fps > 0) '${s.fps.toStringAsFixed(s.fps % 1 == 0 ? 0 : 3)} fps',
-  ].join(' · ');
+  static String _rustVideoInfo(RustPlayerState s) {
+    // The stream's own rate, never the measured one (which dips while paused or seeking).
+    final fps = s.videoFps > 0 ? snapVideoFrameRate(s.videoFps) : 0.0;
+    return [
+      if (s.codec.isNotEmpty) s.codec.toUpperCase(),
+      '${s.width}×${s.height}',
+      switch (s.transfer) {
+        RustTransfer.pq => 'HDR10 (PQ)',
+        RustTransfer.hlg => 'HLG',
+        RustTransfer.sdr => 'SDR',
+      },
+      if (fps > 0) '${fps.toStringAsFixed(fps % 1 == 0 ? 0 : 3)} fps',
+    ].join(' · ');
+  }
 
   String _sheetTitle(_PlayerSheet s) => switch (s) {
     _PlayerSheet.audio => 'Audio',

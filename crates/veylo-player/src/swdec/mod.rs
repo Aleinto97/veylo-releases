@@ -85,6 +85,17 @@ pub fn probe_software() -> Vec<&'static str> {
     codecs
 }
 
+/// The [`probe_software`] codecs that decode 10-bit pictures here too:
+/// H.264 High 10 needs libavcodec (OpenH264 is 8-bit only); libde265,
+/// libvpx, dav1d and libavcodec take 10-bit HEVC, VP9 and AV1.
+pub fn probe_software_10bit() -> Vec<&'static str> {
+    let mut codecs = probe_software();
+    if !libavcodec::supports(&VideoCodec::H264) {
+        codecs.retain(|c| *c != "h264");
+    }
+    codecs
+}
+
 type Opener = fn(&VideoTrackInfo) -> Result<Box<dyn VideoDecoder>>;
 
 fn open_libavcodec(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {

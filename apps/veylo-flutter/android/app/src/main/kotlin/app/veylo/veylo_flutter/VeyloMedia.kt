@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.hardware.display.DisplayManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -12,6 +13,8 @@ import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
+import android.util.Log
+import android.view.Display
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -22,6 +25,7 @@ import io.flutter.embedding.android.FlutterTextureView
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -37,6 +41,14 @@ internal class VeyloMedia private constructor(
             channel.setMethodCallHandler(media::onCall)
             return media
         }
+
+        private const val TAG = "VeyloMedia"
+        /** A display mode within 0.2 % of a whole multiple of the video's rate (120 Hz for 23.976). */
+        private const val CADENCE_TOLERANCE = 0.002f
+        /** Within 0.1 %: an exact multiple (119.88 Hz for 23.976). */
+        private const val CADENCE_EXACT = 0.001f
+        /** Phones and tablets prefer a mode at least this fast, so the UI over the video stays smooth. */
+        private const val SMOOTH_REFRESH_HZ = 89.5f
     }
 
     private val context = activity.applicationContext
@@ -56,7 +68,9 @@ internal class VeyloMedia private constructor(
 
     private var fps = 0f
     private var surfaceView: SurfaceView? = null
+    /** The window's own preferredDisplayModeId and preferredRefreshRate while a mode is requested. */
     private var originalDisplayMode: Int? = null
+    private var originalRefreshRate = 0f
 
     private val surfaceCallback = object : SurfaceHolder.Callback {
         override fun surfaceCreated(holder: SurfaceHolder) = applySurfaceRate(holder.surface, fps)
@@ -295,7 +309,12 @@ internal class VeyloMedia private constructor(
         }
         if (rate <= 0f) {
             restoreDisplayMode()
-        } else if (Build.VERSION.SDK_INT < 31 && isTv()) {
+        } else if (!isTv()) {
+            view?.let { applySurfaceRate(it.holder.surface, rate) }
+            // Some vendors drop Surface votes (Honor's refresh-rate service rejects them and the
+            // display stays at 60 Hz, so 24p shows with 3:2 judder): the window asks too.
+            preferSeamlessDisplayMode(rate)
+        } else if (Build.VERSION.SDK_INT < 31) {
             // Before Android 12 a Surface's vote only ever switches seamlessly, which a TV's
             // HDMI modes rarely are: pick the display mode outright, whatever Flutter renders in.
             preferDisplayMode(rate)
@@ -303,7 +322,7 @@ internal class VeyloMedia private constructor(
         } else if (view != null) {
             restoreDisplayMode()
             applySurfaceRate(view.holder.surface, rate)
-        } else if (renderView is FlutterTextureView && isTv()) {
+        } else if (renderView is FlutterTextureView) {
             preferDisplayMode(rate)
         } else {
             restoreDisplayMode()
@@ -311,7 +330,7 @@ internal class VeyloMedia private constructor(
     }
 
     /**
-     * Asks the window for the display mode at the current resolution whose refresh rate is a
+     * TVs: asks the window for the display mode at the current resolution whose refresh rate is a
      * whole multiple of [rate] (the one closest to the current refresh rate), or restores the
      * original mode when none fits.
      */
@@ -328,15 +347,102 @@ internal class VeyloMedia private constructor(
             }
             .minByOrNull { abs(it.refreshRate - current.refreshRate) }
         if (mode != null) {
-            val attributes = activity.window.attributes
-            if (originalDisplayMode == null) originalDisplayMode = attributes.preferredDisplayModeId
-            if (attributes.preferredDisplayModeId != mode.modeId) {
-                attributes.preferredDisplayModeId = mode.modeId
-                activity.window.attributes = attributes
-            }
+            requestDisplayMode(mode, rate, withRefreshRate = false)
         } else {
             restoreDisplayMode()
         }
+    }
+
+    /**
+     * Phones and tablets: asks the window for the display mode that shows [rate] without pulldown
+     * (every frame on screen for the same number of refreshes: 120 Hz for 23.976 or 24 fps,
+     * 90 Hz for 30, 120 Hz for 60), among the modes Android can switch to seamlessly (same
+     * resolution and, on Android 12+, a refresh rate the current mode lists as an alternative).
+     * Prefers 90 Hz or faster, then an exact multiple, then the slowest. Leaves the display alone
+     * when no mode fits or the user turned "match content frame rate" off.
+     */
+    @Suppress("DEPRECATION")
+    private fun preferSeamlessDisplayMode(rate: Float) {
+        if (Build.VERSION.SDK_INT >= 31) {
+            val preference = activity.getSystemService(DisplayManager::class.java)
+                ?.matchContentFrameRateUserPreference
+            if (preference == DisplayManager.MATCH_CONTENT_FRAMERATE_NEVER) {
+                restoreDisplayMode()
+                return
+            }
+        }
+        val display = activity.windowManager.defaultDisplay
+        val current = display.mode
+        val mode = display.supportedModes
+            .filter { isSeamlessSwitch(current, it) }
+            .mapNotNull { candidate -> cadenceError(candidate.refreshRate, rate)?.let { candidate to it } }
+            .minWithOrNull(
+                compareBy<Pair<Display.Mode, Float>>(
+                    { it.first.refreshRate < SMOOTH_REFRESH_HZ },
+                    { it.second > CADENCE_EXACT },
+                    { it.first.refreshRate },
+                )
+            )
+            ?.first
+        if (mode != null) {
+            requestDisplayMode(mode, rate, withRefreshRate = Build.VERSION.SDK_INT >= 30)
+        } else {
+            restoreDisplayMode()
+        }
+    }
+
+    /** [mode] has [current]'s resolution and (Android 12+) is in its seamless group. */
+    private fun isSeamlessSwitch(current: Display.Mode, mode: Display.Mode): Boolean {
+        if (mode.physicalWidth != current.physicalWidth || mode.physicalHeight != current.physicalHeight) {
+            return false
+        }
+        if (mode.modeId == current.modeId) return true
+        if (Build.VERSION.SDK_INT >= 31) {
+            return current.alternativeRefreshRates.any { abs(it - mode.refreshRate) < 0.01f }
+        }
+        return true
+    }
+
+    /**
+     * How far [refresh] is (relative) from a whole multiple of [rate], or null when it is more
+     * than [CADENCE_TOLERANCE] off: 120 Hz fits 23.976 (0.1 % off) as well as 24.
+     */
+    private fun cadenceError(refresh: Float, rate: Float): Float? {
+        if (!refresh.isFinite() || refresh <= 0f) return null
+        val multiple = (refresh / rate).roundToInt()
+        if (multiple < 1) return null
+        val error = abs(refresh / multiple - rate) / rate
+        return error.takeIf { it <= CADENCE_TOLERANCE }
+    }
+
+    /**
+     * Sets the window's preferredDisplayModeId (and, with [withRefreshRate], preferredRefreshRate)
+     * to [mode], remembering the window's own values for [restoreDisplayMode].
+     */
+    private fun requestDisplayMode(mode: Display.Mode, rate: Float, withRefreshRate: Boolean) {
+        val attributes = activity.window.attributes
+        if (originalDisplayMode == null) {
+            originalDisplayMode = attributes.preferredDisplayModeId
+            originalRefreshRate = attributes.preferredRefreshRate
+        }
+        val refreshRate = if (withRefreshRate) mode.refreshRate else attributes.preferredRefreshRate
+        if (attributes.preferredDisplayModeId == mode.modeId && attributes.preferredRefreshRate == refreshRate) {
+            return
+        }
+        attributes.preferredDisplayModeId = mode.modeId
+        attributes.preferredRefreshRate = refreshRate
+        activity.window.attributes = attributes
+        // Log.e: some vendors (Honor) hide lower levels.
+        Log.e(
+            TAG,
+            String.format(
+                Locale.ROOT,
+                "frame rate: content %.3f fps -> mode %.2f Hz (id %d)",
+                rate,
+                mode.refreshRate,
+                mode.modeId,
+            ),
+        )
     }
 
     private fun restoreDisplayMode() {
@@ -344,6 +450,7 @@ internal class VeyloMedia private constructor(
         originalDisplayMode = null
         val attributes = activity.window.attributes
         attributes.preferredDisplayModeId = original
+        attributes.preferredRefreshRate = originalRefreshRate
         activity.window.attributes = attributes
     }
 

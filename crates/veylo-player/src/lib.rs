@@ -17,6 +17,7 @@ pub mod bitstream;
 pub mod demux;
 pub mod diag;
 pub mod engine;
+pub mod framerate;
 pub mod hwdec;
 pub mod io;
 pub mod pool;
@@ -465,6 +466,20 @@ pub struct DmaBufExport {
     #[cfg(target_os = "linux")]
     pub fd: std::os::fd::OwnedFd,
     pub planes: Vec<DmaBufPlane>,
+    /// Android: the picture is this `AHardwareBuffer` (MediaCodec rendering
+    /// into an `AImageReader`) instead of a DMA-BUF; `planes` is empty and
+    /// `width` x `height` is the buffer's (coded) size. Dropping it hands
+    /// the buffer back to the decoder.
+    #[cfg(target_os = "android")]
+    pub hardware_buffer: Option<crate::hwdec::android_image::HardwareBufferImage>,
+    /// Android direct-to-display output: the picture is still in this
+    /// MediaCodec output buffer, which renders into the display's own
+    /// window. The host presents it with
+    /// [`crate::hwdec::mediacodec::direct::DirectLease::present_at`] instead
+    /// of drawing it (`planes` is empty, no `hardware_buffer`); dropping it
+    /// releases the buffer unrendered.
+    #[cfg(target_os = "android")]
+    pub direct: Option<crate::hwdec::mediacodec::direct::DirectLease>,
 }
 
 /// A decoded hardware picture exported as a Linux DMA-BUF without copying
@@ -591,6 +606,13 @@ pub trait VideoDecoder: Send {
     /// fall back to [`VideoDecoder::flush`]).
     fn flush_dmabuf(&mut self) -> Result<Option<Vec<ZeroCopyFrame>>> {
         Ok(None)
+    }
+    /// After an end-of-stream flush: whether the decoder still holds
+    /// pictures it could not hand out yet (Android zero-copy output, whose
+    /// image reader was full). The caller flushes again once its queue has
+    /// room, and the stream has not ended before this turns `false`.
+    fn has_pending_output(&self) -> bool {
+        false
     }
     /// Hint that frames well before `floor_secs` only rebuild references
     /// for a seek and will not be displayed. Backends may skip non-reference

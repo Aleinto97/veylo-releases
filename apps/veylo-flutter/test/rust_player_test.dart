@@ -2452,6 +2452,33 @@ void main() {
         'Buffering · buf 0.0s',
       );
     });
+
+    test('renderPathLabel names the import paths', () {
+      expect(
+        RustStatsHud.renderPathLabel('dmabuf_two_plane'),
+        'DMA-BUF two plane',
+      );
+      expect(
+        RustStatsHud.renderPathLabel('dmabuf_ahb_yuv'),
+        'Zero-copy (AHardwareBuffer, YUV)',
+      );
+      expect(
+        RustStatsHud.renderPathLabel('dmabuf_ahb_driver'),
+        'Zero-copy (AHardwareBuffer, driver YUV)',
+      );
+      expect(RustRenderDiag.parsePath('dmabuf_ahb_yuv'), 'dmabuf_ahb_yuv');
+      expect(RustRenderDiag.parsePath('dmabuf_ahb_driver'), 'dmabuf_ahb_driver');
+      expect(RustStatsHud.renderPathLabel('cpu_upload'), 'CPU upload');
+      // Android's direct-to-display output: nothing is drawn, MediaCodec renders.
+      expect(
+        RustRenderDiag.parsePath('mediacodec_surface'),
+        'mediacodec_surface',
+      );
+      expect(
+        RustStatsHud.renderPathLabel('mediacodec_surface'),
+        'Direct to display (MediaCodec surface)',
+      );
+    });
   });
 
   group('RustPlayerProbe.fromJson', () {

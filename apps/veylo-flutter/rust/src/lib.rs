@@ -21,6 +21,7 @@ mod android_video;
 #[cfg(target_os = "android")]
 mod android_rust_video;
 mod crash;
+mod decoders;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod media_controls;
 mod rust_player;
@@ -1220,6 +1221,13 @@ async fn handle_request(req: Value) -> Result<Value> {
             screen::set(&req);
             Ok(json!({}))
         }
+        // What the native player decodes here, for Play's choice (as set_screen is for HDR).
+        "decoders_probe" => {
+            // Its own thread: Media Foundation sets up COM, VA-API opens the render node.
+            decoders::set_hwdec_mode(&backend::load_settings().hwdec_mode);
+            let _ = tokio::task::spawn_blocking(|| std::thread::spawn(decoders::refresh).join()).await;
+            Ok(decoders::summary())
+        }
         "screen_summary" => {
             let (title, about) = screen::summary(backend::load_settings().hdr_output);
             Ok(json!({"title": title, "about": about}))
@@ -1285,6 +1293,7 @@ async fn handle_request(req: Value) -> Result<Value> {
                     s.max_bitrate_mbps = patch["max_bitrate_mbps"].as_u64().map(|n| n as u32);
                 }
             });
+            if patch.get("hwdec_mode").is_some() { decoders::set_hwdec_mode(&s.hwdec_mode); }
             Ok(json!({ "settings": settings_to_json(&s) }))
         }
         "addons_overview" => {

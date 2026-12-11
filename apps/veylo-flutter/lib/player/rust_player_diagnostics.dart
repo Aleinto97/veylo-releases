@@ -463,10 +463,15 @@ class RustRenderDiag {
 
   static const toneMaps = ['spline', 'bt2390', 'hable', 'reinhard', 'none'];
 
-  /// `dmabuf_*`, `cpu_upload` or `none`; anything else is `other`.
+  /// `dmabuf_*`, `cpu_upload`, `mediacodec_surface` (Android's direct-to-display output:
+  /// MediaCodec renders into the display's window, nothing is drawn) or `none`; anything else
+  /// is `other`.
   static String parsePath(Object? value) {
     final v = _enumName(value).toLowerCase();
-    if (v == 'cpu_upload' || v == 'none' || v.isEmpty) {
+    if (v == 'cpu_upload' ||
+        v == 'mediacodec_surface' ||
+        v == 'none' ||
+        v.isEmpty) {
       return v.isEmpty ? 'none' : v;
     }
     return RegExp(r'^dmabuf(_[a-z0-9]{1,16}){0,3}$').hasMatch(v) ? v : 'other';
@@ -510,7 +515,8 @@ class RustRenderDiag {
   final bool tenBitUpload;
   final int errors;
 
-  bool get zeroCopy => path.startsWith('dmabuf');
+  bool get zeroCopy =>
+      path.startsWith('dmabuf') || path == 'mediacodec_surface';
 
   Map<String, dynamic> toJson() => {
     'ms': ms.toJson(),

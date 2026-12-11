@@ -34,9 +34,19 @@
 //! `libEGL.so.1` (and `libGLESv2.so.2` as a fallback symbol source) are
 //! opened at run time, so nothing links against GL at build time.
 //!
-//! DMA-BUF import is optional: on drivers without
-//! `EGL_EXT_image_dma_buf_import` (and on Android, where no decoder
-//! exports DMA-BUFs) the renderer still draws CPU frames. On macOS,
+//! On Android the zero-copy pictures are MediaCodec's `AHardwareBuffer`s
+//! (`EGL_NATIVE_BUFFER_ANDROID` images on one external texture):
+//! [`DmaBufImportPath::HardwareBufferYuv`] samples their raw Y'CbCr through
+//! `GL_EXT_YUV_target`, so the shader converts, tone-maps and scales them
+//! exactly as CPU frames; without that extension
+//! [`DmaBufImportPath::HardwareBufferExternal`] takes the driver's
+//! conversion (never for Dolby Vision). Each draw hands the buffer an
+//! `EGL_ANDROID_native_fence_sync` release fence (else waits in
+//! `glFinish`), since Android has no implicit sync.
+//!
+//! Zero-copy import is optional: on drivers without
+//! `EGL_EXT_image_dma_buf_import` (or the Android extensions above) the
+//! renderer still draws CPU frames. On macOS,
 //! [`EglDmaBufRenderer::new_in_current_cgl_context`] attaches to the
 //! current CGL (desktop OpenGL) context instead of an EGL one.
 
@@ -81,6 +91,8 @@ type EglSurface = *mut c_void;
 type EglImage = *mut c_void;
 type EglDevice = *mut c_void;
 type EglClientBuffer = *mut c_void;
+#[cfg(target_os = "android")]
+type EglSync = *mut c_void;
 type EglInt = i32;
 type EglEnum = u32;
 type EglBoolean = u32;
@@ -146,6 +158,22 @@ const EGL_NO_CONTEXT: EglContext = std::ptr::null_mut();
 const EGL_NO_DISPLAY: EglDisplay = std::ptr::null_mut();
 const EGL_NO_SURFACE: EglSurface = std::ptr::null_mut();
 const EGL_NO_CONFIG_KHR: EglConfig = std::ptr::null_mut();
+/// `EGL_ANDROID_image_native_buffer`: an `AHardwareBuffer` image target.
+#[cfg(target_os = "android")]
+const EGL_NATIVE_BUFFER_ANDROID: EglEnum = 0x3140;
+#[cfg(target_os = "android")]
+const EGL_IMAGE_PRESERVED_KHR: EglInt = 0x30D2;
+#[cfg(target_os = "android")]
+const EGL_TRUE: EglInt = 1;
+/// `EGL_ANDROID_native_fence_sync`.
+#[cfg(target_os = "android")]
+const EGL_SYNC_NATIVE_FENCE_ANDROID: EglEnum = 0x3144;
+#[cfg(target_os = "android")]
+const EGL_SYNC_NATIVE_FENCE_FD_ANDROID: EglInt = 0x3145;
+#[cfg(target_os = "android")]
+const EGL_NO_NATIVE_FENCE_FD_ANDROID: EglInt = -1;
+#[cfg(target_os = "android")]
+const EGL_NO_SYNC_KHR: EglSync = std::ptr::null_mut();
 
 /// `DRM_FORMAT_MOD_INVALID` (drm_fourcc.h): "no explicit modifier".
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
@@ -177,6 +205,7 @@ const GL_EXTENSIONS: GLenum = 0x1F03;
 const GL_NUM_EXTENSIONS: GLenum = 0x821D;
 const GL_MAJOR_VERSION: GLenum = 0x821B;
 const GL_MINOR_VERSION: GLenum = 0x821C;
+const GL_NEAREST: GLint = 0x2600;
 const GL_LINEAR: GLint = 0x2601;
 const GL_TEXTURE_MAG_FILTER: GLenum = 0x2800;
 const GL_TEXTURE_MIN_FILTER: GLenum = 0x2801;
@@ -341,6 +370,15 @@ type PfnCreateImageKhr = unsafe extern "C" fn(
     *const EglInt,
 ) -> EglImage;
 type PfnDestroyImageKhr = unsafe extern "C" fn(EglDisplay, EglImage) -> EglBoolean;
+/// `eglGetNativeClientBufferANDROID(const AHardwareBuffer *)`.
+#[cfg(target_os = "android")]
+type PfnGetNativeClientBufferAndroid = unsafe extern "C" fn(*const c_void) -> EglClientBuffer;
+#[cfg(target_os = "android")]
+type PfnCreateSyncKhr = unsafe extern "C" fn(EglDisplay, EglEnum, *const EglInt) -> EglSync;
+#[cfg(target_os = "android")]
+type PfnDestroySyncKhr = unsafe extern "C" fn(EglDisplay, EglSync) -> EglBoolean;
+#[cfg(target_os = "android")]
+type PfnDupNativeFenceFdAndroid = unsafe extern "C" fn(EglDisplay, EglSync) -> EglInt;
 type PfnImageTargetTexture2dOes = unsafe extern "C" fn(GLenum, *mut c_void);
 type PfnGetStringi = unsafe extern "C" fn(GLenum, GLuint) -> *const GLubyte;
 type PfnTexStorage2d = unsafe extern "C" fn(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
@@ -372,6 +410,16 @@ struct EglApi {
     get_current_surface: unsafe extern "C" fn(EglInt) -> EglSurface,
     create_image_khr: Option<PfnCreateImageKhr>,
     destroy_image_khr: Option<PfnDestroyImageKhr>,
+    /// `EGL_ANDROID_get_native_client_buffer`.
+    #[cfg(target_os = "android")]
+    get_native_client_buffer: Option<PfnGetNativeClientBufferAndroid>,
+    /// `EGL_KHR_fence_sync` + `EGL_ANDROID_native_fence_sync`.
+    #[cfg(target_os = "android")]
+    create_sync_khr: Option<PfnCreateSyncKhr>,
+    #[cfg(target_os = "android")]
+    destroy_sync_khr: Option<PfnDestroySyncKhr>,
+    #[cfg(target_os = "android")]
+    dup_native_fence_fd: Option<PfnDupNativeFenceFdAndroid>,
 }
 
 impl EglApi {
@@ -416,6 +464,14 @@ impl EglApi {
                 get_current_surface: core!("eglGetCurrentSurface"),
                 create_image_khr: fn_from_ptr(ext("eglCreateImageKHR")),
                 destroy_image_khr: fn_from_ptr(ext("eglDestroyImageKHR")),
+                #[cfg(target_os = "android")]
+                get_native_client_buffer: fn_from_ptr(ext("eglGetNativeClientBufferANDROID")),
+                #[cfg(target_os = "android")]
+                create_sync_khr: fn_from_ptr(ext("eglCreateSyncKHR")),
+                #[cfg(target_os = "android")]
+                destroy_sync_khr: fn_from_ptr(ext("eglDestroySyncKHR")),
+                #[cfg(target_os = "android")]
+                dup_native_fence_fd: fn_from_ptr(ext("eglDupNativeFenceFDANDROID")),
                 get_proc_address,
                 _lib: lib,
             })
@@ -1162,6 +1218,18 @@ struct GlFlavor {
     /// shaders compile on driver threads and `GL_COMPLETION_STATUS_KHR`
     /// says, without waiting, when a program has linked.
     parallel_compile: bool,
+    /// `GL_EXT_YUV_target` with `samplerExternalOES` (ESSL 3): external
+    /// images can be sampled as raw Y'CbCr (`__samplerExternal2DY2YEXT`).
+    yuv_target: bool,
+    /// `EGL_ANDROID_get_native_client_buffer` and
+    /// `EGL_ANDROID_image_native_buffer`: `AHardwareBuffer`s import as
+    /// EGL images.
+    #[cfg(target_os = "android")]
+    native_buffer: bool,
+    /// `EGL_KHR_fence_sync` and `EGL_ANDROID_native_fence_sync`: a draw
+    /// can hand out a sync fd that signals once the GPU is done with it.
+    #[cfg(target_os = "android")]
+    native_fence: bool,
 }
 
 /// Queries the display and the current GL context.
@@ -1236,6 +1304,13 @@ fn collect_probe(
             parallel_compile: gl.max_shader_compiler_threads.is_some()
                 && (has_gl("GL_KHR_parallel_shader_compile")
                     || has_gl("GL_ARB_parallel_shader_compile")),
+            yuv_target: external_essl3 && has_gl("GL_EXT_YUV_target"),
+            #[cfg(target_os = "android")]
+            native_buffer: has_word(&egl_exts, "EGL_ANDROID_get_native_client_buffer")
+                && has_word(&egl_exts, "EGL_ANDROID_image_native_buffer"),
+            #[cfg(target_os = "android")]
+            native_fence: has_word(&egl_exts, "EGL_KHR_fence_sync")
+                && has_word(&egl_exts, "EGL_ANDROID_native_fence_sync"),
         },
     )
 }
@@ -1263,8 +1338,12 @@ pub struct DmaBufGeometry {
     /// letterbox.
     pub transform: [f32; 4],
     /// Visible share of the coded surface, `display / coded` per axis:
-    /// `texture_uv = picture_uv * crop`.
+    /// `texture_uv = picture_uv * crop + crop_offset`.
     pub crop: [f32; 2],
+    /// Top-left corner of the visible rectangle in coded-surface UVs
+    /// (`[left / coded_w, top / coded_h]`); zero for pictures whose
+    /// visible part starts at the surface origin (every DMA-BUF).
+    pub crop_offset: [f32; 2],
     /// Luma texture-coordinate clamp `[min_u, min_v, max_u, max_v]`: the
     /// first and last visible texel centres.
     pub luma_bounds: [f32; 4],
@@ -1324,20 +1403,57 @@ pub fn dmabuf_geometry_view(
     fit: FitMode,
     settings: &VideoRenderSettings,
 ) -> DmaBufGeometry {
+    dmabuf_geometry_rect(
+        coded,
+        (0, 0, display.0, display.1),
+        sar,
+        rotation_deg,
+        target,
+        fit,
+        settings,
+    )
+}
+
+/// [`dmabuf_geometry_view`] for a visible rectangle `(left, top, width,
+/// height)` anywhere in the `coded` surface (Android: an
+/// `AHardwareBuffer`'s crop rectangle, which may start past the origin).
+/// A zero width / height means "to the surface's edge"; the rectangle is
+/// clamped to the surface. Texel clamps keep both planes inside the
+/// rectangle (4:2:0 chroma: from the chroma texel holding `left / 2` to the
+/// one holding the last visible column), so neither the padding nor the
+/// rows / columns cropped off the top-left bleed into the filter.
+pub fn dmabuf_geometry_rect(
+    coded: (u32, u32),
+    visible: (u32, u32, u32, u32),
+    sar: (u32, u32),
+    rotation_deg: u16,
+    target: (u32, u32),
+    fit: FitMode,
+    settings: &VideoRenderSettings,
+) -> DmaBufGeometry {
     let coded_w = coded.0.max(1);
     let coded_h = coded.1.max(1);
-    let visible = |d: u32, c: u32| if d == 0 { c } else { d.min(c) };
-    let display_w = visible(display.0, coded_w);
-    let display_h = visible(display.1, coded_h);
+    let left = visible.0.min(coded_w - 1);
+    let top = visible.1.min(coded_h - 1);
+    let extent = |d: u32, room: u32| if d == 0 { room } else { d.min(room) };
+    let display_w = extent(visible.2, coded_w - left);
+    let display_h = extent(visible.3, coded_h - top);
     let (chroma_w, chroma_h) = (coded_w.div_ceil(2), coded_h.div_ceil(2));
-    let (vis_chroma_w, vis_chroma_h) = (display_w.div_ceil(2), display_h.div_ceil(2));
-    let bounds = |vis_w: u32, vis_h: u32, w: u32, h: u32| {
+    // First and one-past-last texel of each plane inside the rectangle.
+    let luma = (left, top, left + display_w, top + display_h);
+    let chroma = (
+        left / 2,
+        top / 2,
+        (left + display_w).div_ceil(2),
+        (top + display_h).div_ceil(2),
+    );
+    let bounds = |(x0, y0, x1, y1): (u32, u32, u32, u32), w: u32, h: u32| {
         let (w, h) = (w as f32, h as f32);
         [
-            0.5 / w,
-            0.5 / h,
-            (vis_w as f32 - 0.5) / w,
-            (vis_h as f32 - 0.5) / h,
+            (x0 as f32 + 0.5) / w,
+            (y0 as f32 + 0.5) / h,
+            (x1 as f32 - 0.5) / w,
+            (y1 as f32 - 0.5) / h,
         ]
     };
     DmaBufGeometry {
@@ -1355,8 +1471,9 @@ pub fn dmabuf_geometry_view(
             display_w as f32 / coded_w as f32,
             display_h as f32 / coded_h as f32,
         ],
-        luma_bounds: bounds(display_w, display_h, coded_w, coded_h),
-        chroma_bounds: bounds(vis_chroma_w, vis_chroma_h, chroma_w, chroma_h),
+        crop_offset: [left as f32 / coded_w as f32, top as f32 / coded_h as f32],
+        luma_bounds: bounds(luma, coded_w, coded_h),
+        chroma_bounds: bounds(chroma, chroma_w, chroma_h),
         rotation: rotation_mode(rotation_deg),
     }
 }
@@ -1402,7 +1519,12 @@ out vec4 frag_color;
 #ifdef VEYLO_FORMAT
 const int u_format = VEYLO_FORMAT;
 #else
+#ifdef VEYLO_BYTE_SPLIT
+// A byte-split program draws nothing but byte-split P010.
+const int u_format = 3;
+#else
 uniform int u_format;        // 0 = NV12 (8-bit), 1 = RGBA8, 2 = P010 (16-bit unorm), 3 = P010 as bytes (RG8 / RGBA8)
+#endif
 #endif
 #ifdef VEYLO_COLOR_SPACE
 const int u_color_space = VEYLO_COLOR_SPACE;
@@ -1438,6 +1560,7 @@ uniform float u_peak;        // brightest source nits
 // computed once on the CPU instead of in every fragment.
 uniform vec2 u_tone_pq;
 uniform vec2 u_crop;         // visible share of the coded surface
+uniform vec2 u_crop_offset;  // its top-left corner (coded-surface UV)
 uniform vec4 u_luma_bounds;  // min.xy, max.xy texel centres
 uniform vec4 u_chroma_bounds;
 uniform int u_perceptual_gamut; // 1 = Oklab soft gamut mapping, 0 = desaturating clip
@@ -1454,8 +1577,48 @@ uniform int u_hq;            // 1 = Catmull-Rom bicubic luma / RGBA
 #ifdef VEYLO_EXTERNAL
 uniform highp samplerExternalOES ext_tex;
 #else
+#ifdef VEYLO_YUV_TARGET
+// One external image sampled as raw Y'CbCr (GL_EXT_YUV_target): .r = Y',
+// .g = Cb, .b = Cr, normalised to the buffer's own bit depth, with no
+// driver conversion. Its coded size comes as a uniform (textureSize is not
+// promised for this sampler type).
+uniform highp __samplerExternal2DY2YEXT yuv_tex;
+uniform vec2 u_yuv_size;
+#else
 uniform highp sampler2D y_tex;
 uniform highp sampler2D uv_tex;
+#endif
+#endif
+
+// Plane taps of the Y'CbCr paths: LUMA_TAP returns the luma (or RGBA)
+// texel in .r (.rgba), CHROMA_TAP the Cb / Cr texel in .rg (byte-split
+// P010: the joined 16-bit values, VEYLO_BYTE_SPLIT; the raw bytes in
+// .rg / .rgba in any other program), P010_SCALE turns a P010 sample into
+// its 10-bit code.
+// (Unused by the driver-converted VEYLO_EXTERNAL path.)
+#ifdef VEYLO_YUV_TARGET
+#define LUMA_TAP(p) texture(yuv_tex, p)
+#define CHROMA_TAP(p) texture(yuv_tex, p).gbgb
+#define LUMA_SIZE u_yuv_size
+// Each plane is filtered at its own resolution (as with two planes), so
+// the chroma siting shift below applies alike.
+#define CHROMA_WIDTH max(ceil(0.5 * u_yuv_size.x), 1.0)
+// 10-bit samples come back as code / 1023.
+#define P010_SCALE 1023.0
+#else
+#ifdef VEYLO_BYTE_SPLIT
+// Byte-split P010: bilinear in the shader on joined 16-bit texels (see
+// luma_bilinear), returned as an R16 / RG16 tap would return them.
+#define LUMA_TAP(p) vec4(luma_bilinear(p), 0.0, 0.0, 1.0)
+#define CHROMA_TAP(p) vec4(chroma_bilinear(p), 0.0, 1.0)
+#else
+#define LUMA_TAP(p) textureLod(y_tex, p, 0.0)
+#define CHROMA_TAP(p) textureLod(uv_tex, p, 0.0)
+#endif
+#define LUMA_SIZE vec2(textureSize(y_tex, 0))
+#define CHROMA_WIDTH float(textureSize(uv_tex, 0).x)
+// R16 unorm returns v / 65535; P010 keeps the 10-bit code in bits 6..15.
+#define P010_SCALE (65535.0 / 64.0)
 #endif
 
 const int FORMAT_RGBA = 1;
@@ -1513,6 +1676,48 @@ const float TINY = 1e-20;
 const float DEBAND_THRESHOLD = 0.035;
 // Hable filmic curve exposure bias.
 const float HABLE_EXPOSURE = 2.0;
+
+// VEYLO_SAFE_MATH_BEGIN
+// Domain-safe pow / sqrt / tanh: every one the shader takes goes through
+// these (a test checks the source). GLSL leaves pow(x, y) undefined for
+// x < 0 and for x = 0 with y <= 0, and lets drivers build it as
+// exp2(y * log2(x)) (log2(0) = -inf, log2(x < 0) = NaN), sqrt as
+// x * inversesqrt(x) (NaN at 0) and tanh as (e^2x - 1) / (e^2x + 1) (NaN
+// once e^2x overflows); Mesa and Adreno guard these themselves, PowerVR
+// need not. A NaN that reaches a fixed-point surface lands as an arbitrary
+// code, e.g. a full-scale red or green dot. For in-domain arguments each
+// helper returns exactly what the bare builtin does.
+float spow(float x, float e) {
+    return pow(max(x, TINY), e);
+}
+
+vec3 spow(vec3 x, vec3 e) {
+    return pow(max(x, vec3(TINY)), e);
+}
+
+// spow that keeps zero (and anything below) at exactly 0, for e > 0.
+vec3 spow0(vec3 x, vec3 e) {
+    return mix(vec3(0.0), spow(x, e), greaterThan(x, vec3(0.0)));
+}
+
+float ssqrt(float x) {
+    return x > 0.0 ? sqrt(x) : 0.0;
+}
+
+// tanh(+-10) is +-1 in single precision already.
+float stanh(float x) {
+    return tanh(clamp(x, -10.0, 10.0));
+}
+
+// Final colour: NaN to 0, then [0, 1]. The NaN test works on the bits (a
+// NaN in any channel makes the channel sum NaN), so no fast-math compiler
+// can fold it away, and clamp() never sees a NaN (what it returns for one
+// is up to the GPU). Exact for every finite colour already in [0, 1].
+vec3 finite01(vec3 c) {
+    bool bad = (floatBitsToUint(c.r + c.g + c.b) & 0x7fffffffu) > 0x7f800000u;
+    return clamp(bad ? vec3(0.0) : c, 0.0, 1.0);
+}
+// VEYLO_SAFE_MATH_END
 
 #ifndef VEYLO_NO_HDR
 // Dolby Vision IPT-PQ-c2 -> PQ-coded L'M'S' (libplacebo pl_ipt_ipt2lms,
@@ -1599,15 +1804,15 @@ vec3 luma_weights(int cs) {
 
 #ifndef VEYLO_NO_HDR
 float pq_eotf(float e) {
-    float p = pow(max(clamp(e, 0.0, 1.0), TINY), 1.0 / PQ_M2);
+    float p = spow(clamp(e, 0.0, 1.0), 1.0 / PQ_M2);
     float num = max(p - PQ_C1, 0.0);
     float den = PQ_C2 - PQ_C3 * p;
-    return pow(max(num / den, TINY), 1.0 / PQ_M1);
+    return spow(num / den, 1.0 / PQ_M1);
 }
 
 float pq_inverse_eotf(float l) {
-    float p = pow(max(clamp(l, 0.0, 1.0), TINY), PQ_M1);
-    return pow((PQ_C1 + PQ_C2 * p) / (1.0 + PQ_C3 * p), PQ_M2);
+    float p = spow(clamp(l, 0.0, 1.0), PQ_M1);
+    return spow((PQ_C1 + PQ_C2 * p) / (1.0 + PQ_C3 * p), PQ_M2);
 }
 
 vec3 pq_to_nits(vec3 rgb) {
@@ -1624,8 +1829,8 @@ float hlg_inverse_oetf(float e) {
 
 vec3 hlg_to_nits(vec3 rgb, int cs) {
     vec3 scene = vec3(hlg_inverse_oetf(rgb.r), hlg_inverse_oetf(rgb.g), hlg_inverse_oetf(rgb.b));
-    float ys = max(dot(luma_weights(cs), scene), TINY);
-    return HLG_NOMINAL_PEAK_NITS * pow(ys, HLG_GAMMA - 1.0) * scene;
+    float ys = dot(luma_weights(cs), scene);
+    return HLG_NOMINAL_PEAK_NITS * spow(ys, HLG_GAMMA - 1.0) * scene;
 }
 
 // HDR signal (PQ / HLG R'G'B', or Dolby Vision PQ L'M'S') -> linear
@@ -1704,7 +1909,7 @@ vec3 lms_to_target(vec3 c) {
 
 // Sign-keeping cube root (out-of-gamut colour has negative LMS).
 vec3 cbrt3(vec3 v) {
-    return sign(v) * pow(max(abs(v), vec3(TINY)), vec3(1.0 / 3.0));
+    return sign(v) * spow(abs(v), vec3(1.0 / 3.0));
 }
 
 // Oklab of the cube-root LMS `q`: L, a, b. The inverse matrix's first
@@ -1761,7 +1966,8 @@ vec3 gamut_map_oklab(vec3 rgb) {
     if (l <= 0.0) {
         return vec3(0.0);
     }
-    float c = length(vec2(dot(OKLAB_A, q), dot(OKLAB_B, q)));
+    vec2 ab = vec2(dot(OKLAB_A, q), dot(OKLAB_B, q));
+    float c = ssqrt(dot(ab, ab));
     if (c < 1e-6) {
         return clamp(rgb, 0.0, 1.0);
     }
@@ -1800,7 +2006,7 @@ vec3 gamut_map_oklab(vec3 rgb) {
     float s_max = max(lo + (hi - lo) * t, 1e-6 / c);
     float d = 1.0 / s_max;
     if (d > GAMUT_KNEE) {
-        d = GAMUT_KNEE + (1.0 - GAMUT_KNEE) * tanh((d - GAMUT_KNEE) / (1.0 - GAMUT_KNEE));
+        d = GAMUT_KNEE + (1.0 - GAMUT_KNEE) * stanh((d - GAMUT_KNEE) / (1.0 - GAMUT_KNEE));
     }
     return clamp(chroma_scaled(l, dq, d * s_max), 0.0, 1.0);
 }
@@ -1884,7 +2090,9 @@ float hable(float x) {
 // signal to PQ signal, for the source peak and white in u_tone_pq: at most
 // the white's PQ, the cap tone_curve applies in linear light.
 float tone_pq(float x) {
-    float src_pq = u_tone_pq.x;
+    // Never 0 (the CPU sends the PQ of at least 1 nit): guarded anyway,
+    // as 0 / 0 would be NaN.
+    float src_pq = max(u_tone_pq.x, 1e-6);
     float dst_pq = u_tone_pq.y;
     if (u_hdr_mode == HDR_SPLINE) {
         return min(spline_pq(min(x, src_pq), src_pq, dst_pq), dst_pq);
@@ -1983,13 +2191,13 @@ vec3 tone_map(vec3 nits, vec3 weights) {
 
 vec3 srgb_oetf(vec3 c) {
     vec3 lo = c * 12.92;
-    vec3 hi = 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;
+    vec3 hi = 1.055 * spow(max(c, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;
     return mix(hi, lo, vec3(lessThanEqual(c, vec3(0.0031308))));
 }
 
 vec3 srgb_eotf(vec3 c) {
     vec3 lo = c / 12.92;
-    vec3 hi = pow((max(c, vec3(0.04045)) + 0.055) / 1.055, vec3(2.4));
+    vec3 hi = spow((max(c, vec3(0.04045)) + 0.055) / 1.055, vec3(2.4));
     return mix(hi, lo, vec3(lessThanEqual(c, vec3(0.04045))));
 }
 
@@ -2012,14 +2220,14 @@ vec3 to_display(vec3 rgb) {
     }
 #endif
     if (u_color_space == CS_BT2020) {
-        vec3 lin = to_target_primaries(pow(max(rgb, vec3(TINY)), vec3(2.4)), CS_BT2020);
-        return pow(max(map_gamut(lin), vec3(TINY)), vec3(1.0 / 2.4));
+        vec3 lin = to_target_primaries(spow(rgb, vec3(2.4)), CS_BT2020);
+        return spow(map_gamut(lin), vec3(1.0 / 2.4));
     }
     if (u_output_gamut == GAMUT_P3) {
         // SDR BT.709 / BT.601 on a P3 surface: re-express in P3 so it is
         // not stretched to the wider primaries (BT.709 fits inside P3).
-        vec3 lin = bt709_to_display_p3(pow(max(rgb, vec3(TINY)), vec3(2.4)));
-        return pow(clamp(lin, TINY, 1.0), vec3(1.0 / 2.4));
+        vec3 lin = bt709_to_display_p3(spow(rgb, vec3(2.4)));
+        return spow(min(lin, 1.0), vec3(1.0 / 2.4));
     }
     return rgb;
 }
@@ -2048,26 +2256,99 @@ vec3 picture_adjust(vec3 rgb) {
     }
     vec3 c = (rgb - 0.5) * u_bcsg.y + 0.5 + u_bcsg.x;
     c = mix(vec3(dot(c, LUMA_709)), c, u_bcsg.z);
-    c = pow(max(c, vec3(0.0)), vec3(1.0 / max(u_bcsg.w, 1e-3)));
+    c = spow0(c, vec3(1.0 / max(u_bcsg.w, 1e-3)));
     return clamp(c, 0.0, 1.0);
 }
 
 #ifndef VEYLO_EXTERNAL
 // A 16-bit sample uploaded as two unorm bytes (low, high), as R16 unorm
-// would return it (v / 65535). Linear, so it holds for filtered taps too.
+// would return it (v / 65535). Exact for unfiltered texels only: see
+// VEYLO_BYTE_SPLIT below, which byte-split P010 always draws with.
 float u16_of_bytes(vec2 lo_hi) {
     return dot(lo_hi, vec2(255.0, 65280.0)) / 65535.0;
 }
 
+#ifdef VEYLO_BYTE_SPLIT
+// Byte-split P010 (FORMAT_P010_RG8: no 16-bit textures, e.g. PowerVR)
+// never lets the hardware filter its byte planes. Joining (low, high)
+// after filtering is linear only if both bytes are filtered with the same
+// exact weights; GPUs that filter UNORM8 with low-precision weights or
+// round the filtered result to 8 bits err on the high byte, and the join
+// multiplies that error by 256: saturated red / green / white runs along
+// every edge where the high byte changes. So the planes are GL_NEAREST
+// and read with texelFetch only; each texel is joined to its exact 16-bit
+// value first, and every filter (the bilinear taps here, which also feed
+// chroma siting, deband / sharpen and the luminance analysis, and
+// catmull_rom16) runs on joined values in highp. The taps return what an
+// R16 / RG16 tap returns (v / 65535 in .r / .rg).
+
+// The 16-bit value of a texel's (low, high) unorm bytes, each rounded back
+// to its integer first, so no conversion error in the fetch is amplified.
+float joined16(vec2 lo_hi) {
+    vec2 b = floor(lo_hi * 255.0 + 0.5);
+    return (b.x + 256.0 * b.y) / 65535.0;
+}
+
+float luma_texel(ivec2 p) {
+    return joined16(texelFetch(y_tex, p, 0).rg);
+}
+
+vec2 chroma_texel(ivec2 p) {
+    vec4 t = texelFetch(uv_tex, p, 0);
+    return vec2(joined16(t.rg), joined16(t.ba));
+}
+
+// GL_LINEAR + GL_CLAMP_TO_EDGE done in the shader: 4 texelFetch, weighted
+// in full precision. `last` is the plane's last texel; `pos` the tap in
+// texel units minus 0.5, so floor(pos) is the top-left texel.
+void bilinear_cell(vec2 p, ivec2 last, out ivec2 a, out ivec2 b, out vec2 f) {
+    vec2 pos = p * vec2(last + 1) - 0.5;
+    vec2 base = floor(pos);
+    f = pos - base;
+    a = clamp(ivec2(base), ivec2(0), last);
+    b = clamp(ivec2(base) + 1, ivec2(0), last);
+}
+
+float luma_bilinear(vec2 p) {
+    ivec2 a;
+    ivec2 b;
+    vec2 f;
+    bilinear_cell(p, textureSize(y_tex, 0) - 1, a, b, f);
+    return mix(
+        mix(luma_texel(a), luma_texel(ivec2(b.x, a.y)), f.x),
+        mix(luma_texel(ivec2(a.x, b.y)), luma_texel(b), f.x),
+        f.y);
+}
+
+vec2 chroma_bilinear(vec2 p) {
+    ivec2 a;
+    ivec2 b;
+    vec2 f;
+    bilinear_cell(p, textureSize(uv_tex, 0) - 1, a, b, f);
+    return mix(
+        mix(chroma_texel(a), chroma_texel(ivec2(b.x, a.y)), f.x),
+        mix(chroma_texel(ivec2(a.x, b.y)), chroma_texel(b), f.x),
+        f.y);
+}
+#endif
+
 // Luma of a luma-plane texel (or bilinear / bicubic tap), whatever the
 // plane format.
 float plane_luma(vec4 t) {
+#ifdef VEYLO_BYTE_SPLIT
+    return t.r;
+#else
     return u_format == FORMAT_P010_RG8 ? u16_of_bytes(t.rg) : t.r;
+#endif
 }
 
 // Cb / Cr of a chroma-plane texel, whatever the plane format.
 vec2 plane_chroma(vec4 t) {
+#ifdef VEYLO_BYTE_SPLIT
+    return t.rg;
+#else
     return u_format == FORMAT_P010_RG8 ? vec2(u16_of_bytes(t.rg), u16_of_bytes(t.ba)) : t.rg;
+#endif
 }
 #endif
 
@@ -2078,7 +2359,7 @@ float luma_at(vec2 p) {
 #ifdef VEYLO_EXTERNAL
     return dot(texture(ext_tex, clamp(p, u_chroma_bounds.xy, u_chroma_bounds.zw)).rgb, LUMA_709);
 #else
-    vec4 t = textureLod(y_tex, clamp(p, u_luma_bounds.xy, u_luma_bounds.zw), 0.0);
+    vec4 t = LUMA_TAP(clamp(p, u_luma_bounds.xy, u_luma_bounds.zw));
     return u_format == FORMAT_RGBA ? dot(t.rgb, LUMA_709) : plane_luma(t);
 #endif
 }
@@ -2117,7 +2398,7 @@ float luma_delta(float y, vec2 p) {
         // AMD FidelityFX CAS: the amount follows the headroom left before
         // black / white relative to the local maximum, so hard edges and
         // near-clipped areas get little sharpening (no halos).
-        float amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 1e-4), 0.0, 1.0));
+        float amp = ssqrt(clamp(min(mn, 1.0 - mx) / max(mx, 1e-4), 0.0, 1.0));
         float weight = -amp / mix(8.0, 5.0, u_sharpness);
         float sharp = (y + weight * (n + s + e + w)) / (1.0 + 4.0 * weight);
         delta += sharp - y;
@@ -2127,14 +2408,53 @@ float luma_delta(float y, vec2 p) {
 #endif
 
 #if !defined(VEYLO_EXTERNAL) && !defined(VEYLO_NO_HQ)
-// Catmull-Rom bicubic of y_tex (luma, or the RGBA picture) from 9 bilinear
+#ifdef VEYLO_BYTE_SPLIT
+// One row of catmull_rom16: four joined luma texels on row `y` (column
+// indices `xs`) weighted by `wx`.
+float catmull_row(ivec4 xs, int y, vec4 wx) {
+    return dot(
+        vec4(
+            luma_texel(ivec2(xs.x, y)),
+            luma_texel(ivec2(xs.y, y)),
+            luma_texel(ivec2(xs.z, y)),
+            luma_texel(ivec2(xs.w, y))),
+        wx);
+}
+
+// Catmull-Rom bicubic of byte-split luma: the plain 16-tap kernel on
+// joined texels (texelFetch; catmull_rom9's shared middle taps would need
+// hardware filtering, and in the shader each costs 4 fetches anyway). The
+// taps are clamped to the visible texels (u_luma_bounds holds their
+// centres), as catmull_rom9's are. Same weights, same result.
+vec4 catmull_rom16(vec2 uv, vec2 size) {
+    vec2 sample_pos = uv * size;
+    vec2 base = floor(sample_pos - 0.5);
+    vec2 f = sample_pos - (base + 0.5);
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    ivec2 lo = ivec2(floor(u_luma_bounds.xy * size));
+    ivec2 hi = ivec2(floor(u_luma_bounds.zw * size));
+    ivec2 i1 = ivec2(base);
+    ivec4 xs = clamp(ivec4(i1.x - 1, i1.x, i1.x + 1, i1.x + 2), ivec4(lo.x), ivec4(hi.x));
+    ivec4 ys = clamp(ivec4(i1.y - 1, i1.y, i1.y + 1, i1.y + 2), ivec4(lo.y), ivec4(hi.y));
+    vec4 wx = vec4(w0.x, w1.x, w2.x, w3.x);
+    float sum = catmull_row(xs, ys.x, wx) * w0.y
+        + catmull_row(xs, ys.y, wx) * w1.y
+        + catmull_row(xs, ys.z, wx) * w2.y
+        + catmull_row(xs, ys.w, wx) * w3.y;
+    return vec4(sum, 0.0, 0.0, 1.0);
+}
+#else
+// Catmull-Rom bicubic of the luma plane (or the RGBA picture) from 9 bilinear
 // taps: on each axis the two middle taps of the 4-tap kernel share one
 // bilinear fetch placed at w2 / (w1 + w2), so the 16-texel footprint costs
 // 9 fetches with exactly the 16-tap result. Every tap is clamped to the
 // visible texel centres (u_luma_bounds), so coded padding rows (1920x1088)
 // and the texture edge never ring or bleed into the picture: a clamped
 // bilinear tap reads the edge texel, as a clamp-to-edge 16-tap filter would.
-// Unclamped: byte-split P010 joins its channels first (see main).
+// Unclamped: the caller clamps the result (after plane_luma).
 vec4 catmull_rom9(vec2 uv, vec2 size) {
     vec2 sample_pos = uv * size;
     vec2 tex_pos1 = floor(sample_pos - 0.5) + 0.5;
@@ -2152,17 +2472,18 @@ vec4 catmull_rom9(vec2 uv, vec2 size) {
     vec2 t3 = clamp((tex_pos1 + 2.0) * inv, lo, hi);
     vec2 t12 = clamp((tex_pos1 + w2 / w12) * inv, lo, hi);
     vec4 sum =
-        (textureLod(y_tex, vec2(t0.x, t0.y), 0.0) * w0.x
-            + textureLod(y_tex, vec2(t12.x, t0.y), 0.0) * w12.x
-            + textureLod(y_tex, vec2(t3.x, t0.y), 0.0) * w3.x) * w0.y
-        + (textureLod(y_tex, vec2(t0.x, t12.y), 0.0) * w0.x
-            + textureLod(y_tex, vec2(t12.x, t12.y), 0.0) * w12.x
-            + textureLod(y_tex, vec2(t3.x, t12.y), 0.0) * w3.x) * w12.y
-        + (textureLod(y_tex, vec2(t0.x, t3.y), 0.0) * w0.x
-            + textureLod(y_tex, vec2(t12.x, t3.y), 0.0) * w12.x
-            + textureLod(y_tex, vec2(t3.x, t3.y), 0.0) * w3.x) * w3.y;
+        (LUMA_TAP(vec2(t0.x, t0.y)) * w0.x
+            + LUMA_TAP(vec2(t12.x, t0.y)) * w12.x
+            + LUMA_TAP(vec2(t3.x, t0.y)) * w3.x) * w0.y
+        + (LUMA_TAP(vec2(t0.x, t12.y)) * w0.x
+            + LUMA_TAP(vec2(t12.x, t12.y)) * w12.x
+            + LUMA_TAP(vec2(t3.x, t12.y)) * w3.x) * w12.y
+        + (LUMA_TAP(vec2(t0.x, t3.y)) * w0.x
+            + LUMA_TAP(vec2(t12.x, t3.y)) * w12.x
+            + LUMA_TAP(vec2(t3.x, t3.y)) * w3.x) * w3.y;
     return sum;
 }
+#endif
 #endif
 
 // Display UV -> coded picture UV for a clockwise rotation of `rot` quarter
@@ -2186,10 +2507,10 @@ vec3 analysis_rgb(vec2 tex_uv) {
 #ifdef VEYLO_EXTERNAL
     return texture(ext_tex, clamp(tex_uv, u_chroma_bounds.xy, u_chroma_bounds.zw)).rgb;
 #else
-    float y = plane_luma(textureLod(y_tex, clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw), 0.0));
-    vec2 c = plane_chroma(textureLod(uv_tex, clamp(tex_uv, u_chroma_bounds.xy, u_chroma_bounds.zw), 0.0));
+    float y = plane_luma(LUMA_TAP(clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw)));
+    vec2 c = plane_chroma(CHROMA_TAP(clamp(tex_uv, u_chroma_bounds.xy, u_chroma_bounds.zw)));
     if (u_format == FORMAT_P010 || u_format == FORMAT_P010_RG8) {
-        return p010_to_rgb(vec3(y, c) * (65535.0 / 64.0), u_color_space);
+        return p010_to_rgb(vec3(y, c) * P010_SCALE, u_color_space);
     }
     return ycbcr8_to_rgb(vec3(y, c), u_color_space);
 #endif
@@ -2206,7 +2527,7 @@ void main() {
     for (int j = 0; j < 4; j++) {
         for (int i = 0; i < 4; i++) {
             vec2 p = v_uv + (vec2(float(i), float(j)) - 1.5) * 0.25 * cell;
-            vec3 rgb = analysis_rgb(p * u_crop);
+            vec3 rgb = analysis_rgb(p * u_crop + u_crop_offset);
             vec3 nits = signal_to_nits(rgb, u_color_space);
             float pq = pq_inverse_eotf(max(dot(weights, nits), 0.0) / PQ_MAX_NITS);
             sum += pq;
@@ -2215,7 +2536,7 @@ void main() {
     }
     float avg = sum / 16.0;
     float hi = floor(avg * 255.0) / 255.0;
-    frag_color = vec4(hi, ceil(mx * 255.0 - 0.01) / 255.0, (avg - hi) * 255.0, 1.0);
+    frag_color = vec4(finite01(vec3(hi, ceil(mx * 255.0 - 0.01) / 255.0, (avg - hi) * 255.0)), 1.0);
 }
 #else
 void main() {
@@ -2225,7 +2546,7 @@ void main() {
     g_pic_uv = uv;
     // Crop the coded surface to the visible picture; clamping to the last
     // visible texel centres keeps padding rows out of the bilinear filter.
-    vec2 tex_uv = uv * u_crop;
+    vec2 tex_uv = uv * u_crop + u_crop_offset;
 #if !defined(VEYLO_EXTERNAL) && !defined(VEYLO_NO_HQ)
     // Source texels per output pixel, taken before any branch so the
     // derivatives are well defined. Bicubic only when high-quality scaling
@@ -2234,7 +2555,7 @@ void main() {
     // texel centres), and so does downscaling: Catmull-Rom is an
     // interpolator, sharper than bilinear only between source texels, and
     // its 9 fetches over a 4K surface cost bandwidth for no gain there.
-    vec2 luma_size = vec2(textureSize(y_tex, 0));
+    vec2 luma_size = LUMA_SIZE;
     vec2 footprint = fwidth(tex_uv) * luma_size;
     bool upscaling = any(lessThan(footprint, vec2(0.99)));
     bool bicubic = u_hq == 1 && upscaling && all(greaterThanEqual(luma_size, vec2(4.0)));
@@ -2252,11 +2573,15 @@ void main() {
 #else
     // Luma, or the RGBA picture: bicubic or bilinear.
 #ifdef VEYLO_NO_HQ
-    vec4 base = textureLod(y_tex, clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw), 0.0);
+    vec4 base = LUMA_TAP(clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw));
 #else
     vec4 base = bicubic
+#ifdef VEYLO_BYTE_SPLIT
+        ? catmull_rom16(tex_uv, luma_size)
+#else
         ? catmull_rom9(tex_uv, luma_size)
-        : textureLod(y_tex, clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw), 0.0);
+#endif
+        : LUMA_TAP(clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw));
 #endif
     vec3 rgb;
     if (u_format == FORMAT_RGBA) {
@@ -2278,12 +2603,11 @@ void main() {
         // 4:2:0 chroma is co-sited with the left luma column (MPEG-2,
         // H.264, HEVC default) and centred vertically: a quarter chroma
         // texel to the right of the centred position.
-        float chroma_w = float(textureSize(uv_tex, 0).x);
+        float chroma_w = CHROMA_WIDTH;
         vec2 chroma_uv = tex_uv + vec2(0.25 / chroma_w, 0.0);
-        vec2 c = plane_chroma(textureLod(uv_tex, clamp(chroma_uv, u_chroma_bounds.xy, u_chroma_bounds.zw), 0.0));
+        vec2 c = plane_chroma(CHROMA_TAP(clamp(chroma_uv, u_chroma_bounds.xy, u_chroma_bounds.zw)));
         if (u_format == FORMAT_P010 || u_format == FORMAT_P010_RG8) {
-            // R16 unorm returns v / 65535; P010 keeps the 10-bit code in bits 6..15.
-            rgb = p010_to_rgb(vec3(y, c) * (65535.0 / 64.0), u_color_space);
+            rgb = p010_to_rgb(vec3(y, c) * P010_SCALE, u_color_space);
         } else {
             rgb = ycbcr8_to_rgb(vec3(y, c), u_color_space);
         }
@@ -2300,31 +2624,73 @@ void main() {
             rgb = srgb_oetf(clamp(bt709_to_display_p3(srgb_eotf(rgb)), 0.0, 1.0));
         }
         if (u_bcsg != vec4(0.0, 1.0, 1.0, 1.0)) {
-            rgb = dither(picture_adjust(rgb));
+            rgb = dither(finite01(picture_adjust(rgb)));
         }
-        frag_color = vec4(rgb, 1.0);
+        frag_color = vec4(finite01(rgb), 1.0);
         return;
     }
 #endif
-    frag_color = vec4(dither(picture_adjust(to_display(rgb))), 1.0);
+    // NaN scrubbed before the dither (its clamp would pass a NaN on).
+    frag_color = vec4(dither(finite01(picture_adjust(to_display(rgb)))), 1.0);
 }
 #endif
 "#;
 
+/// How a program samples the picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Sampler {
+    /// Luma and chroma planes as `sampler2D`s (two-plane DMA-BUFs, CPU
+    /// frames); the shader converts Y'CbCr -> R'G'B'.
+    Planes,
+    /// One `samplerExternalOES` image the driver converts to R'G'B'
+    /// (`VEYLO_EXTERNAL`).
+    External,
+    /// One external image sampled as raw Y'CbCr through
+    /// `__samplerExternal2DY2YEXT` (`GL_EXT_YUV_target`,
+    /// `VEYLO_YUV_TARGET`); the shader converts, as for planes.
+    Yuv,
+}
+
+impl From<bool> for Sampler {
+    /// `true`: the driver-converted external image.
+    fn from(external: bool) -> Self {
+        if external {
+            Self::External
+        } else {
+            Self::Planes
+        }
+    }
+}
+
+impl Sampler {
+    /// An external image (`GL_TEXTURE_EXTERNAL_OES`, GLES only).
+    fn external_image(self) -> bool {
+        self != Self::Planes
+    }
+}
+
 /// GLSL preamble for the context flavour (GLES 3.00 or desktop 3.30 core).
-fn shader_header(gles: bool, external: bool) -> String {
+/// `yuv_extension`: enable `GL_EXT_YUV_target` (the fragment shader of a
+/// [`Sampler::Yuv`] program; never its vertex shader, which needs nothing
+/// from it).
+fn shader_header(gles: bool, sampler: Sampler, yuv_extension: bool) -> String {
     let mut header = String::new();
     if gles {
         header.push_str("#version 300 es\n");
-        if external {
+        if sampler.external_image() {
             header.push_str("#extension GL_OES_EGL_image_external_essl3 : require\n");
+        }
+        if sampler == Sampler::Yuv && yuv_extension {
+            header.push_str("#extension GL_EXT_YUV_target : require\n");
         }
         header.push_str("precision highp float;\nprecision highp int;\n");
     } else {
         header.push_str("#version 330 core\n");
     }
-    if external {
-        header.push_str("#define VEYLO_EXTERNAL 1\n");
+    match sampler {
+        Sampler::Planes => {}
+        Sampler::External => header.push_str("#define VEYLO_EXTERNAL 1\n"),
+        Sampler::Yuv => header.push_str("#define VEYLO_YUV_TARGET 1\n"),
     }
     header
 }
@@ -2342,6 +2708,7 @@ struct Program {
     peak: GLint,
     tone_pq: GLint,
     crop: GLint,
+    crop_offset: GLint,
     luma_bounds: GLint,
     chroma_bounds: GLint,
     hdr_mode: GLint,
@@ -2356,6 +2723,8 @@ struct Program {
     contrast_recovery: GLint,
     analysis_size: GLint,
     dither_lsb: GLint,
+    /// `u_yuv_size` ([`Sampler::Yuv`] programs; -1 elsewhere).
+    yuv_size: GLint,
 }
 
 /// Texture unit of the luminance grid (`u_luma_low`).
@@ -2426,11 +2795,14 @@ impl ShaderFeatures {
     fn for_draw(
         spec: &DrawSpec,
         settings: &VideoRenderSettings,
-        external: bool,
+        sampler: impl Into<Sampler>,
         contrast_recovery: f32,
     ) -> Self {
+        let sampler = sampler.into();
+        let external = sampler == Sampler::External;
         let enhance = settings.sharpness > 0.001 || settings.deband > 0.001;
-        // The external path never scales bicubically.
+        // The driver-converted external path never scales bicubically
+        // (raw Y'CbCr samples, like planes, do: on luma).
         let hq = settings.high_quality_scaling && !external;
         if !external && spec.format == FORMAT_RGBA {
             // RGBA returns before the colour pipeline.
@@ -2509,35 +2881,68 @@ impl SpecConsts {
     }
 }
 
-/// A shader variant: display or luminance-analysis program, two-plane /
-/// CPU or external OES, its stages and (display programs) optionally the
-/// stream's modes as constants.
+#[cfg(test)]
+thread_local! {
+    /// Tests: GLSL put between a fragment shader's header and
+    /// [`FRAGMENT_BODY`] for programs built on this thread (e.g. macros that
+    /// swap builtins for the naive forms some GPUs use).
+    static TEST_FRAGMENT_PRELUDE: std::cell::RefCell<String> =
+        const { std::cell::RefCell::new(String::new()) };
+}
+
+/// A shader variant: display or luminance-analysis program, its
+/// [`Sampler`] (two-plane / CPU, external OES or raw Y'CbCr), its stages
+/// and (display programs) optionally the stream's modes as constants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ShaderKey {
-    external: bool,
+    sampler: Sampler,
     analysis: bool,
     features: ShaderFeatures,
     spec: Option<SpecConsts>,
+    /// Byte-split P010 planes ([`FORMAT_P010_RG8`], [`Sampler::Planes`]
+    /// only): `VEYLO_BYTE_SPLIT`, which reads them with `texelFetch` and
+    /// filters the joined 16-bit texels in the shader.
+    byte_split: bool,
 }
 
 impl ShaderKey {
-    fn display(external: bool, features: ShaderFeatures) -> Self {
+    fn display(sampler: impl Into<Sampler>, features: ShaderFeatures) -> Self {
         Self {
-            external,
+            sampler: sampler.into(),
             analysis: false,
             features,
             spec: None,
+            byte_split: false,
         }
     }
 
     /// The analysis pass decodes HDR and nothing else.
-    fn analysis(external: bool) -> Self {
+    fn analysis(sampler: impl Into<Sampler>) -> Self {
         Self {
-            external,
+            sampler: sampler.into(),
             analysis: true,
             features: ShaderFeatures::HDR,
             spec: None,
+            byte_split: false,
         }
+    }
+
+    /// This variant for drawing planes of shader `u_format` `format`: the
+    /// byte-split program for byte-split P010 planes, unchanged otherwise.
+    fn for_format(self, format: GLint) -> Self {
+        Self {
+            byte_split: self.sampler == Sampler::Planes && format == FORMAT_P010_RG8,
+            ..self
+        }
+    }
+
+    /// The plain program of its sampler, built at init (which
+    /// [`EglDmaBufRenderer::variant`] hands out as it is).
+    fn is_base(self) -> bool {
+        !self.analysis
+            && self.features == ShaderFeatures::NONE
+            && self.spec.is_none()
+            && !self.byte_split
     }
 
     /// This display variant with the stream's modes compiled in.
@@ -2550,13 +2955,30 @@ impl ShaderKey {
 
     /// Full GLSL source of the fragment shader for a context flavour.
     fn fragment_source(self, gles: bool) -> String {
-        format!("{}{FRAGMENT_BODY}", self.header(gles))
+        #[cfg(test)]
+        let prelude = TEST_FRAGMENT_PRELUDE.with(|p| p.borrow().clone());
+        #[cfg(not(test))]
+        let prelude = "";
+        format!("{}{prelude}{FRAGMENT_BODY}", self.header(gles))
     }
 
     fn header(self, gles: bool) -> String {
-        let mut header = shader_header(gles, self.external);
+        self.header_with(gles, true)
+    }
+
+    /// The vertex shader's preamble: the fragment one without
+    /// `GL_EXT_YUV_target` (identical for every other sampler).
+    fn vertex_header(self, gles: bool) -> String {
+        self.header_with(gles, false)
+    }
+
+    fn header_with(self, gles: bool, yuv_extension: bool) -> String {
+        let mut header = shader_header(gles, self.sampler, yuv_extension);
         if self.analysis {
             header.push_str("#define VEYLO_ANALYSIS 1\n");
+        }
+        if self.byte_split {
+            header.push_str("#define VEYLO_BYTE_SPLIT 1\n");
         }
         header.push_str(&self.features.defines());
         if let Some(spec) = self.spec {
@@ -2575,7 +2997,7 @@ struct PendingProgram {
     id: GLuint,
     vs: GLuint,
     fs: GLuint,
-    external: bool,
+    sampler: Sampler,
 }
 
 impl PendingProgram {
@@ -2610,7 +3032,7 @@ fn start_shader(gl: &GlApi, kind: GLenum, source: &str) -> Result<GLuint> {
 /// without reading any status back, so several builds (or the frames
 /// drawn meanwhile) overlap the driver's compile threads.
 fn start_program(gl: &GlApi, gles: bool, key: ShaderKey) -> Result<PendingProgram> {
-    let header = key.header(gles);
+    let header = key.vertex_header(gles);
     let vs = start_shader(gl, GL_VERTEX_SHADER, &format!("{header}{VERTEX_BODY}"))?;
     let fs = match start_shader(gl, GL_FRAGMENT_SHADER, &key.fragment_source(gles)) {
         Ok(fs) => fs,
@@ -2633,7 +3055,7 @@ fn start_program(gl: &GlApi, gles: bool, key: ShaderKey) -> Result<PendingProgra
             id,
             vs,
             fs,
-            external: key.external,
+            sampler: key.sampler,
         })
     }
 }
@@ -2653,7 +3075,7 @@ fn finish_program(gl: &GlApi, pending: PendingProgram) -> Result<Program> {
         id,
         vs,
         fs,
-        external,
+        sampler,
     } = pending;
     unsafe {
         let mut linked = GL_FALSE;
@@ -2698,6 +3120,7 @@ fn finish_program(gl: &GlApi, pending: PendingProgram) -> Result<Program> {
             peak: loc("u_peak"),
             tone_pq: loc("u_tone_pq"),
             crop: loc("u_crop"),
+            crop_offset: loc("u_crop_offset"),
             luma_bounds: loc("u_luma_bounds"),
             chroma_bounds: loc("u_chroma_bounds"),
             hdr_mode: loc("u_hdr_mode"),
@@ -2712,13 +3135,20 @@ fn finish_program(gl: &GlApi, pending: PendingProgram) -> Result<Program> {
             contrast_recovery: loc("u_contrast_recovery"),
             analysis_size: loc("u_analysis_size"),
             dither_lsb: loc("u_dither_lsb"),
+            yuv_size: if sampler == Sampler::Yuv {
+                loc("u_yuv_size")
+            } else {
+                -1
+            },
         };
         (gl.use_program)(id);
-        if external {
-            (gl.uniform1i)(loc("ext_tex"), 0);
-        } else {
-            (gl.uniform1i)(loc("y_tex"), 0);
-            (gl.uniform1i)(loc("uv_tex"), 1);
+        match sampler {
+            Sampler::External => (gl.uniform1i)(loc("ext_tex"), 0),
+            Sampler::Yuv => (gl.uniform1i)(loc("yuv_tex"), 0),
+            Sampler::Planes => {
+                (gl.uniform1i)(loc("y_tex"), 0);
+                (gl.uniform1i)(loc("uv_tex"), 1);
+            }
         }
         (gl.uniform1i)(loc("u_luma_low"), LUMA_UNIT);
         gl.check("shader program setup").inspect_err(|_| {
@@ -2901,6 +3331,382 @@ fn import_order(
     order
 }
 
+/// The program an import path's images are drawn with.
+fn path_sampler(path: DmaBufImportPath) -> Sampler {
+    match path {
+        DmaBufImportPath::TwoPlaneTexture2D => Sampler::Planes,
+        DmaBufImportPath::ExternalOes | DmaBufImportPath::HardwareBufferExternal => {
+            Sampler::External
+        }
+        DmaBufImportPath::HardwareBufferYuv => Sampler::Yuv,
+    }
+}
+
+/// What an `AHardwareBuffer`'s format holds, as far as sampling goes.
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BufferContent {
+    /// Y'CbCr: the public `Y8Cb8Cr8_420` / `YCbCr_P010` / `YCbCr_P210`,
+    /// the HAL's YUV formats, and vendor (decoder-private) formats. A
+    /// decoder's output is Y'CbCr, so an unknown format (0 when
+    /// `AHardwareBuffer_describe` was unavailable) counts as such.
+    Yuv,
+    /// R'G'B'(A): only the driver's `samplerExternalOES` reads it right.
+    Rgb,
+    /// Not a picture (blob, depth / stencil, single-channel, raw sensor).
+    Unsupported,
+}
+
+/// [`BufferContent`] of `AHardwareBuffer_Desc::format` (`AHARDWAREBUFFER_FORMAT_*`,
+/// `HAL_PIXEL_FORMAT_*`).
+#[cfg(any(target_os = "android", test))]
+fn ahb_format_content(format: u32) -> BufferContent {
+    match format {
+        // R8G8B8A8, R8G8B8X8, R8G8B8, R5G6B5, (HAL) BGRA_8888,
+        // R16G16B16A16_FLOAT, (HAL) FLEX_RGB_888 / FLEX_RGBA_8888,
+        // R10G10B10A2, R10G10B10A10.
+        0x01..=0x05 | 0x16 | 0x29 | 0x2a | 0x2b | 0x3b => BufferContent::Rgb,
+        // (HAL) RAW16, BLOB, (HAL) RAW_OPAQUE / RAW10 / RAW12, D16, D24,
+        // D24S8, D32F, D32FS8, S8, R8, R16_UINT, R16G16_UINT.
+        0x20 | 0x21 | 0x24..=0x26 | 0x30..=0x35 | 0x38..=0x3a => BufferContent::Unsupported,
+        _ => BufferContent::Yuv,
+    }
+}
+
+/// Why an `AHardwareBuffer` picture cannot be drawn zero-copy.
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathRefusal {
+    /// No program samples external images (a renderer-wide condition).
+    NoProgram,
+    /// Dolby Vision IPT-PQ-c2 needs the raw Y'CbCr program: the driver's
+    /// conversion would paint it purple and green. A per-stream condition
+    /// (see [`EglDmaBufRenderer::supports_yuv_target`]): it never counts
+    /// towards turning zero-copy off.
+    DolbyVision,
+    /// The buffer's format is not a picture.
+    Format,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl PathRefusal {
+    fn message(self, format: u32) -> String {
+        match self {
+            Self::NoProgram => "no program samples external images".into(),
+            Self::DolbyVision => "Dolby Vision IPT-PQ-c2 needs GL_EXT_YUV_target (the driver's conversion would paint it purple and green)".into(),
+            Self::Format => format!("AHardwareBuffer format {format:#x} is not a picture"),
+        }
+    }
+}
+
+/// How an Android `AHardwareBuffer` picture is sampled: a Y'CbCr buffer as
+/// raw Y'CbCr (`GL_EXT_YUV_target`) whenever that program exists, so the
+/// shader does the exact conversion, HDR and scaling as for CPU frames;
+/// else the driver's `samplerExternalOES` conversion, never for Dolby
+/// Vision IPT-PQ-c2 (its matrix is unknown to the driver: purple / green).
+/// An R'G'B' buffer always takes `samplerExternalOES` (the raw Y'CbCr
+/// program would read its R, G, B as Y', Cb, Cr).
+#[cfg(any(target_os = "android", test))]
+fn hardware_buffer_path(
+    has_yuv: bool,
+    has_external: bool,
+    color_space: ColorSpace,
+    content: BufferContent,
+) -> std::result::Result<DmaBufImportPath, PathRefusal> {
+    let dolby_vision = color_space == ColorSpace::DolbyVisionIpt;
+    match content {
+        BufferContent::Unsupported => Err(PathRefusal::Format),
+        BufferContent::Yuv if has_yuv => Ok(DmaBufImportPath::HardwareBufferYuv),
+        _ if !has_external => Err(PathRefusal::NoProgram),
+        _ if dolby_vision => Err(PathRefusal::DolbyVision),
+        _ => Ok(DmaBufImportPath::HardwareBufferExternal),
+    }
+}
+
+/// Consecutive failed hardware-buffer draws: zero-copy output is turned off
+/// for the process ([`crate::hwdec::android_image::note_gpu_import_failed`])
+/// only after [`Self::DISABLE_AFTER`] in a row, so a one-off failure
+/// (`eglCreateImageKHR` out of memory, a buffer the driver refused once)
+/// costs a frame, not the rest of the session. The warning is
+/// rate-limited.
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, Default)]
+struct DrawFailures {
+    consecutive: u32,
+    last_log: Option<Instant>,
+    /// Failures not logged since `last_log`.
+    suppressed: u32,
+}
+
+/// What a failed draw should do ([`DrawFailures::failure`]).
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FailureVerdict {
+    /// Log it, mentioning this many failures left unlogged since the last
+    /// report; `None`: stay quiet.
+    log: Option<u32>,
+    /// Turn zero-copy output off now.
+    disable: bool,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl DrawFailures {
+    const DISABLE_AFTER: u32 = 3;
+    const LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn success(&mut self) {
+        self.consecutive = 0;
+    }
+
+    /// A failed draw at `now`; `counts`: it may be the renderer's fault
+    /// (not a per-stream refusal), so it counts towards turning zero-copy
+    /// off.
+    fn failure(&mut self, now: Instant, counts: bool) -> FailureVerdict {
+        if counts {
+            self.consecutive = self.consecutive.saturating_add(1);
+        }
+        let disable = counts && self.consecutive == Self::DISABLE_AFTER;
+        let quiet = self
+            .last_log
+            .is_some_and(|at| now.saturating_duration_since(at) < Self::LOG_EVERY);
+        let log = if quiet && !disable {
+            self.suppressed = self.suppressed.saturating_add(1);
+            None
+        } else {
+            self.last_log = Some(now);
+            Some(std::mem::take(&mut self.suppressed))
+        };
+        FailureVerdict { log, disable }
+    }
+}
+
+/// The renderer's EGLImages of `AHardwareBuffer`s, keyed by buffer pointer
+/// and least recently used first out. A decoder renders into a small pool
+/// of buffers that it cycles through, so after the first lap every picture
+/// (and every redraw of a still one) finds its image here instead of
+/// creating and destroying one per draw.
+///
+/// The key is only safe because each entry keeps its buffer acquired
+/// (`AHardwareBuffer_acquire`, see `AcquiredBuffer`): a pointer could
+/// otherwise be reused for a different buffer once the old one is freed.
+/// `AHardwareBuffer_getId` (API 31) would also tell buffers apart, but
+/// holding the reference works from API 26 and cannot be fooled.
+///
+/// Holding a pool buffer costs no memory while its stream plays; once the
+/// pool goes away (stream end, new size) the references are dropped: on a
+/// change of buffer size / format, after [`Self::MAX_IDLE`] unused, when the
+/// renderer clears to black (stop) and when it is dropped (context loss).
+/// The image is re-bound to the texture on every draw
+/// (`glEGLImageTargetTexture2DOES`, as Android's own `GLConsumer` does), so
+/// the decoder's newest content is what gets sampled.
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug)]
+struct ImageCache<T> {
+    entries: Vec<CacheEntry<T>>,
+    /// Buffer width, height and format the entries belong to.
+    shape: Option<(u32, u32, u32)>,
+    tick: u64,
+}
+
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug)]
+struct CacheEntry<T> {
+    key: usize,
+    value: T,
+    /// `tick` of the last use (LRU order).
+    used: u64,
+    at: Instant,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl<T> Default for ImageCache<T> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            shape: None,
+            tick: 0,
+        }
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+impl<T> ImageCache<T> {
+    /// Entries kept: the reader's 10 images plus the few the codec holds
+    /// dequeued. A pool cycled in order through more buffers than an LRU
+    /// holds would miss every time, so this errs on the large side (the
+    /// images themselves are small; the buffers are the pool's own).
+    const CAPACITY: usize = 16;
+    /// An entry unused this long is dropped at the next lookup.
+    const MAX_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Readies the cache for a buffer of `shape` at `now`: returns the
+    /// entries to destroy (all of them when the shape changed, else the
+    /// idle ones).
+    fn prepare(&mut self, shape: (u32, u32, u32), now: Instant) -> Vec<T> {
+        if self.shape != Some(shape) {
+            self.shape = Some(shape);
+            return self.clear();
+        }
+        let mut stale = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            if now.saturating_duration_since(self.entries[i].at) >= Self::MAX_IDLE {
+                stale.push(self.entries.swap_remove(i).value);
+            } else {
+                i += 1;
+            }
+        }
+        stale
+    }
+
+    /// The entry of `key`, marked used at `now`.
+    fn get(&mut self, key: usize, now: Instant) -> Option<&T> {
+        self.tick += 1;
+        let tick = self.tick;
+        let entry = self.entries.iter_mut().find(|e| e.key == key)?;
+        entry.used = tick;
+        entry.at = now;
+        Some(&entry.value)
+    }
+
+    /// Adds `value` for `key` (not cached yet); returns the least recently
+    /// used entry it pushed out, if the cache was full.
+    fn insert(&mut self, key: usize, value: T, now: Instant) -> Option<T> {
+        debug_assert!(self.entries.iter().all(|e| e.key != key));
+        let evicted = if self.entries.len() >= Self::CAPACITY {
+            let oldest = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.used)
+                .map(|(i, _)| i);
+            oldest.map(|i| self.entries.swap_remove(i).value)
+        } else {
+            None
+        };
+        self.tick += 1;
+        self.entries.push(CacheEntry {
+            key,
+            value,
+            used: self.tick,
+            at: now,
+        });
+        evicted
+    }
+
+    /// Takes the entry of `key` out.
+    fn remove(&mut self, key: usize) -> Option<T> {
+        let i = self.entries.iter().position(|e| e.key == key)?;
+        Some(self.entries.swap_remove(i).value)
+    }
+
+    /// Takes every entry out.
+    fn clear(&mut self) -> Vec<T> {
+        self.entries.drain(..).map(|e| e.value).collect()
+    }
+}
+
+/// `AHardwareBuffer_acquire` / `AHardwareBuffer_release` (NDK
+/// `libnativewindow.so`, API 26), opened at run time.
+#[cfg(target_os = "android")]
+struct BufferRefApi {
+    acquire: unsafe extern "C" fn(*mut c_void),
+    release: unsafe extern "C" fn(*mut c_void),
+    _lib: Library,
+}
+
+#[cfg(target_os = "android")]
+fn buffer_ref_api() -> Option<&'static BufferRefApi> {
+    static API: OnceLock<Option<BufferRefApi>> = OnceLock::new();
+    API.get_or_init(|| {
+        let loaded = ["libnativewindow.so", "libandroid.so"].into_iter().find_map(|name| {
+            // SAFETY: system libraries; each symbol is cast to its exact
+            // `<android/hardware_buffer.h>` signature.
+            unsafe {
+                let lib = Library::new(name).ok()?;
+                let acquire = *lib
+                    .get::<unsafe extern "C" fn(*mut c_void)>(b"AHardwareBuffer_acquire\0")
+                    .ok()?;
+                let release = *lib
+                    .get::<unsafe extern "C" fn(*mut c_void)>(b"AHardwareBuffer_release\0")
+                    .ok()?;
+                Some(BufferRefApi {
+                    acquire,
+                    release,
+                    _lib: lib,
+                })
+            }
+        });
+        if loaded.is_none() {
+            log::info!("dmabuf_egl: no AHardwareBuffer_acquire; hardware-buffer images are not cached");
+        }
+        loaded
+    })
+    .as_ref()
+}
+
+/// A reference to an `AHardwareBuffer` held by the renderer (released on
+/// drop), so its pointer cannot name another buffer while cached.
+#[cfg(target_os = "android")]
+struct AcquiredBuffer {
+    api: &'static BufferRefApi,
+    ptr: *mut c_void,
+}
+
+#[cfg(target_os = "android")]
+impl AcquiredBuffer {
+    /// SAFETY: `ptr` is a live `AHardwareBuffer`.
+    unsafe fn acquire(ptr: *mut c_void) -> Option<Self> {
+        let api = buffer_ref_api()?;
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: a live buffer (caller); released once, on drop.
+        unsafe { (api.acquire)(ptr) };
+        Some(Self { api, ptr })
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Drop for AcquiredBuffer {
+    fn drop(&mut self) {
+        // SAFETY: acquired in `acquire`, released once.
+        unsafe { (self.api.release)(self.ptr) };
+    }
+}
+
+/// A cached `EGL_NATIVE_BUFFER_ANDROID` image and the buffer reference
+/// that keeps its key valid (destroy the image, then drop the reference).
+#[cfg(target_os = "android")]
+struct NativeImage {
+    image: EglImage,
+    _buffer: AcquiredBuffer,
+}
+
+/// The visible rectangle `(left, top, width, height)` of a zero-copy
+/// picture in its coded surface ([`DmaBufExport`]'s `width` x `height`).
+/// DMA-BUF pictures start at the surface origin and are `display_width` x
+/// `display_height`; an Android `AHardwareBuffer` carries its crop
+/// rectangle (`HardwareBufferImage::crop`, the same size), whose top-left
+/// corner may lie inside the buffer. [`dmabuf_geometry_rect`] clamps it to
+/// the surface.
+fn visible_rect(frame: &ZeroCopyFrame) -> (u32, u32, u32, u32) {
+    #[cfg(target_os = "android")]
+    if let Some(buffer) = frame.dmabuf.hardware_buffer.as_ref() {
+        // Never empty; its size is the frame's display size.
+        let (left, top, right, bottom) = buffer.crop();
+        if right > left && bottom > top {
+            return (left, top, right - left, bottom - top);
+        }
+    }
+    (0, 0, frame.display_width, frame.display_height)
+}
+
 /// The DMA-BUF layout facts the import needs.
 #[derive(Debug, Clone, Copy)]
 struct FrameLayout {
@@ -2925,6 +3731,18 @@ impl FrameLayout {
         };
         if buf.width == 0 || buf.height == 0 {
             return Err(render_err("empty DMA-BUF"));
+        }
+        // An AHardwareBuffer is one image of `width` x `height`; its plane
+        // layout is the driver's business.
+        #[cfg(target_os = "android")]
+        if buf.hardware_buffer.is_some() {
+            let none = DmaBufPlane { offset: 0, pitch: 0 };
+            return Ok(Self {
+                format,
+                width: buf.width,
+                height: buf.height,
+                planes: [none, none],
+            });
         }
         let [y, uv] = match buf.planes.as_slice() {
             [y, uv, ..] => [*y, *uv],
@@ -3129,6 +3947,8 @@ struct CpuTexture {
     /// Allocated with `glTexStorage2D` (immutable): a new size or format
     /// takes a new texture.
     immutable: bool,
+    /// The texture's min / mag filter (0: not set yet).
+    filter: GLint,
 }
 
 /// One plane ready for `glTexImage2D`.
@@ -3142,6 +3962,19 @@ struct PlaneUpload<'a> {
     internal: GLint,
     format: GLenum,
     ty: GLenum,
+    /// `GL_TEXTURE_MIN_FILTER` / `MAG_FILTER`: `GL_NEAREST` for byte-split
+    /// P010, which the shader filters itself (`VEYLO_BYTE_SPLIT`).
+    filter: GLint,
+}
+
+impl PlaneUpload<'_> {
+    /// This plane with hardware filtering off (`GL_NEAREST`).
+    fn unfiltered(self) -> Self {
+        Self {
+            filter: GL_NEAREST,
+            ..self
+        }
+    }
 }
 
 /// GL texture formats of one plane: (internal, format, type, bytes/texel).
@@ -3156,8 +3989,12 @@ const RGBA_PLANE: PlaneFormat = (GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4);
 /// little-endian samples upload untouched, each 16-bit sample as two bytes
 /// (luma `RG8` = low, high; chroma `RGBA8` = Cb low, Cb high, Cr low, Cr
 /// high) and the shader joins them again (`u_format` 3), so the full
-/// 10 bits survive without any CPU pass over the samples. Joining is
-/// linear, so it commutes with bilinear filtering.
+/// 10 bits survive without any CPU pass over the samples. The planes are
+/// `GL_NEAREST` and only ever read with `texelFetch`: each texel is joined
+/// first and filtered in the shader (`VEYLO_BYTE_SPLIT`). Joining after
+/// hardware filtering is linear only in exact arithmetic; GPUs that filter
+/// UNORM8 with low precision (PowerVR) put the high byte's error, times
+/// 256, on every edge.
 const P010_RG8_LUMA: PlaneFormat = (GL_RG8, GL_RG, GL_UNSIGNED_BYTE, 2);
 const P010_RG8_CHROMA: PlaneFormat = (GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4);
 
@@ -3223,11 +4060,13 @@ fn plane_upload<'a>(
         internal,
         format,
         ty,
+        filter: GL_LINEAR,
     })
 }
 
 /// The planes of a CPU `frame` in the given texture formats (chroma
-/// `None`: one RGBA plane).
+/// `None`: one RGBA plane). Byte-split P010 planes ([`P010_RG8_LUMA`])
+/// are never filtered by the hardware (`GL_NEAREST`).
 fn frame_planes(
     frame: &VideoFrame,
     main: PlaneFormat,
@@ -3250,6 +4089,9 @@ fn frame_planes(
         )?),
         None => None,
     };
+    if frame.format == PixelFormat::P010 && main == P010_RG8_LUMA {
+        return Ok((y.unfiltered(), uv.map(PlaneUpload::unfiltered)));
+    }
     Ok((y, uv))
 }
 
@@ -3499,12 +4341,16 @@ fn upload_plane(
         if tex.id == 0 {
             (gl.gen_textures)(1, &mut tex.id);
             (gl.bind_texture)(GL_TEXTURE_2D, tex.id);
-            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            tex.filter = 0;
         } else {
             (gl.bind_texture)(GL_TEXTURE_2D, tex.id);
+        }
+        if tex.filter != plane.filter {
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, plane.filter);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, plane.filter);
+            tex.filter = plane.filter;
         }
         (gl.pixel_storei)(GL_UNPACK_ROW_LENGTH, plane.row_length);
         let (w, h) = (plane.width as GLsizei, plane.height as GLsizei);
@@ -3552,11 +4398,13 @@ fn upload_plane(
             width: plane.width,
             height: plane.height,
             immutable,
+            filter: tex.filter,
         },
         // Unknown storage after a failed upload: reallocate next time.
         Err(_) => CpuTexture {
             id: tex.id,
             immutable,
+            filter: tex.filter,
             ..CpuTexture::default()
         },
     };
@@ -3597,6 +4445,8 @@ struct DrawSpec {
     hdr_metadata: HdrMetadata,
     /// This frame's luminance analysis, when it ran.
     analysis: Option<HdrAnalysis>,
+    /// `u_yuv_size`: the coded size of a [`Sampler::Yuv`] image.
+    yuv_size: Option<[GLfloat; 2]>,
 }
 
 /// What the luminance analysis of an HDR frame hands to the draw.
@@ -3684,6 +4534,9 @@ pub struct EglDmaBufRenderer {
     flavor: GlFlavor,
     program: Program,
     external_program: Option<Program>,
+    /// The plain [`Sampler::Yuv`] program (Android with
+    /// `GL_EXT_YUV_target`; `None` elsewhere or when the driver refused it).
+    yuv_program: Option<Program>,
     vao: GLuint,
     y_tex: GLuint,
     uv_tex: GLuint,
@@ -3729,6 +4582,8 @@ pub struct EglDmaBufRenderer {
     /// Draw with the full uber-shader whatever the frame needs (the tests
     /// compare every variant with it).
     full_shader_only: bool,
+    /// Settings / transfer pairs [`Self::warm_up`] built the programs of.
+    warmed: Vec<(VideoRenderSettings, TransferFunction)>,
     /// Programs being compiled on the driver's threads
     /// (`GL_KHR_parallel_shader_compile`), oldest first: specialised
     /// display programs, and variants started ahead of the draw that
@@ -3775,13 +4630,21 @@ pub struct EglDmaBufRenderer {
     /// GPU timing of draws; `None` without timer queries.
     gpu_timer: Option<GpuTimer>,
     /// DMA-BUFs can be imported (`EGL_EXT_image_dma_buf_import`,
-    /// `eglCreateImageKHR`, `glEGLImageTargetTexture2DOES`, Linux). CPU
+    /// `eglCreateImageKHR`, `glEGLImageTargetTexture2DOES`, Linux), or on
+    /// Android `AHardwareBuffer`s (see [`Self::dmabuf_import_gap`]). CPU
     /// frames draw either way.
     dmabuf_import: bool,
     /// A software / paravirtual GL (SwiftShader, Apple Software Renderer,
     /// ...; see [`is_software_gl`]): the heavy passes stay off
     /// ([`reduced_settings`]).
     reduced_quality: bool,
+    /// Android: EGLImages of the decoder's `AHardwareBuffer`s, reused
+    /// across draws (see [`ImageCache`]).
+    #[cfg(target_os = "android")]
+    native_images: ImageCache<NativeImage>,
+    /// Android: consecutive failed hardware-buffer draws.
+    #[cfg(target_os = "android")]
+    hardware_buffer_failures: DrawFailures,
     /// Dropped last: GL objects are deleted in `Drop::drop` first.
     owned: Option<OwnedContext>,
 }
@@ -3895,6 +4758,7 @@ impl EglDmaBufRenderer {
             flavor,
             program: Program::default(),
             external_program: None,
+            yuv_program: None,
             vao: 0,
             y_tex: 0,
             uv_tex: 0,
@@ -3915,6 +4779,7 @@ impl EglDmaBufRenderer {
             luma: LumaGrid::default(),
             luma_tried: false,
             full_shader_only: false,
+            warmed: Vec::new(),
             pending: Vec::new(),
             specialize: flavor.parallel_compile && !reduced_quality,
             specialize_sync: false,
@@ -3933,6 +4798,10 @@ impl EglDmaBufRenderer {
             gpu_timer: None,
             dmabuf_import: false,
             reduced_quality,
+            #[cfg(target_os = "android")]
+            native_images: ImageCache::default(),
+            #[cfg(target_os = "android")]
+            hardware_buffer_failures: DrawFailures::default(),
             owned,
         };
         // On error `renderer` drops and deletes what was created so far.
@@ -3940,7 +4809,39 @@ impl EglDmaBufRenderer {
         Ok(renderer)
     }
 
+    /// Why zero-copy pictures cannot be imported here, if they cannot. On
+    /// Android they are `AHardwareBuffer`s instead of DMA-BUFs: they need
+    /// `EGL_ANDROID_get_native_client_buffer`,
+    /// `EGL_ANDROID_image_native_buffer`, `eglCreateImageKHR`,
+    /// `glEGLImageTargetTexture2DOES` and `samplerExternalOES` in ESSL 3
+    /// (and, checked at init, a program that samples them).
+    #[cfg(target_os = "android")]
+    fn dmabuf_import_gap(&self) -> Option<&'static str> {
+        if !self.flavor.native_buffer {
+            return Some(
+                "EGL lacks EGL_ANDROID_get_native_client_buffer / EGL_ANDROID_image_native_buffer",
+            );
+        }
+        let Some(egl) = self.egl else {
+            return Some("no EGL");
+        };
+        if egl.get_native_client_buffer.is_none() {
+            return Some("EGL lacks eglGetNativeClientBufferANDROID");
+        }
+        if egl.create_image_khr.is_none() || egl.destroy_image_khr.is_none() {
+            return Some("EGL lacks eglCreateImageKHR / eglDestroyImageKHR");
+        }
+        if self.gl.egl_image_target_texture_2d_oes.is_none() {
+            return Some("GL lacks glEGLImageTargetTexture2DOES");
+        }
+        if !self.flavor.external_essl3 {
+            return Some("GL lacks GL_OES_EGL_image_external_essl3");
+        }
+        None
+    }
+
     /// Why DMA-BUFs cannot be imported here, if they cannot.
+    #[cfg(not(target_os = "android"))]
     fn dmabuf_import_gap(&self) -> Option<&'static str> {
         if !cfg!(target_os = "linux") {
             return Some("DMA-BUF import is Linux-only");
@@ -3991,10 +4892,23 @@ impl EglDmaBufRenderer {
                 .flavor
                 .external_essl3
                 .then(|| start_program(gl, true, ShaderKey::display(true, ShaderFeatures::NONE)));
+            // Raw Y'CbCr sampling serves the Android hardware buffers only.
+            let yuv = (cfg!(target_os = "android") && self.dmabuf_import && self.flavor.yuv_target)
+                .then(|| {
+                    start_program(gl, true, ShaderKey::display(Sampler::Yuv, ShaderFeatures::NONE))
+                });
             let plain = plain.and_then(|p| finish_program(gl, p));
             match external.map(|e| e.and_then(|e| finish_program(gl, e))) {
                 Some(Ok(p)) => self.external_program = Some(p),
                 Some(Err(e)) => log::debug!("dmabuf_egl: external OES program unavailable: {e}"),
+                None => {}
+            }
+            match yuv.map(|e| e.and_then(|e| finish_program(gl, e))) {
+                Some(Ok(p)) => self.yuv_program = Some(p),
+                Some(Err(e)) => {
+                    log::warn!("dmabuf_egl: GL_EXT_YUV_target program unavailable: {e}");
+                    gl.drain_errors();
+                }
                 None => {}
             }
             self.program = plain?;
@@ -4009,7 +4923,7 @@ impl EglDmaBufRenderer {
                     (self.uv_tex, GL_TEXTURE_2D),
                     (self.ext_tex, GL_TEXTURE_EXTERNAL_OES),
                 ] {
-                    if target == GL_TEXTURE_EXTERNAL_OES && self.external_program.is_none() {
+                    if target == GL_TEXTURE_EXTERNAL_OES && !self.has_external_program() {
                         continue;
                     }
                     (gl.active_texture)(GL_TEXTURE0);
@@ -4023,6 +4937,12 @@ impl EglDmaBufRenderer {
             gl.check("texture setup")
         })();
         saved.restore(gl);
+        // Android: the hardware buffers need a program that samples them.
+        #[cfg(target_os = "android")]
+        if self.dmabuf_import && !self.has_external_program() {
+            log::info!("dmabuf_egl: no external image program; drawing CPU frames only");
+            self.dmabuf_import = false;
+        }
         if result.is_ok() {
             log::debug!(
                 "dmabuf_egl: {} on {} ({}), external OES program: {}",
@@ -4031,8 +4951,44 @@ impl EglDmaBufRenderer {
                 self.info.egl_platform,
                 self.external_program.is_some()
             );
+            #[cfg(target_os = "android")]
+            log::info!(
+                "dmabuf_egl: AHardwareBuffer import {}, GL_EXT_YUV_target program {}, native fences {}",
+                self.dmabuf_import,
+                self.yuv_program.is_some(),
+                self.flavor.native_fence
+            );
+            // Dolby Vision Profile 5 draws zero-copy only through the raw
+            // Y'CbCr program: without it the decoder routes those streams
+            // (and only those) through system memory.
+            #[cfg(target_os = "android")]
+            crate::hwdec::android_image::set_yuv_target_supported(self.supports_yuv_target());
         }
         result
+    }
+
+    /// A program samples `GL_TEXTURE_EXTERNAL_OES` images (driver-converted
+    /// or raw Y'CbCr).
+    fn has_external_program(&self) -> bool {
+        self.external_program.is_some() || self.yuv_program.is_some()
+    }
+
+    /// The plain program of `sampler`, if it was built.
+    fn base_program(&self, sampler: Sampler) -> Option<Program> {
+        match sampler {
+            Sampler::Planes => Some(self.program),
+            Sampler::External => self.external_program,
+            Sampler::Yuv => self.yuv_program,
+        }
+    }
+
+    /// Whether hardware-buffer pictures can be sampled as raw Y'CbCr
+    /// (Android with `GL_EXT_YUV_target` and its program built; always
+    /// false elsewhere). Without it the driver converts Y'CbCr to R'G'B',
+    /// which cannot draw Dolby Vision IPT-PQ-c2 (profile 5): a decoder
+    /// should send such streams through system memory instead.
+    pub fn supports_yuv_target(&self) -> bool {
+        self.dmabuf_import && self.yuv_program.is_some()
     }
 
     /// What EGL and GL offer in this renderer's context.
@@ -4302,7 +5258,7 @@ impl EglDmaBufRenderer {
         let _current = self.bind_owned()?;
         let gl = self.gl;
         gl.drain_errors();
-        let saved = self.save_state(self.external_program.is_some(), true);
+        let saved = self.save_state(self.has_external_program(), true);
         let result = self
             .ensure_target(out_width, out_height)
             .and_then(|()| {
@@ -4351,7 +5307,7 @@ impl EglDmaBufRenderer {
         let _current = self.bind_owned()?;
         let gl = self.gl;
         gl.drain_errors();
-        let saved = self.save_state(self.external_program.is_some(), false);
+        let saved = self.save_state(self.has_external_program(), false);
         self.begin_current_fb_draw();
         let result = self.draw_frame(frame, vp_width, vp_height, fit, flip_y);
         restore_state(gl, saved);
@@ -4437,6 +5393,104 @@ impl EglDmaBufRenderer {
         result
     }
 
+    /// Builds, ahead of a stream's first picture, the programs that picture
+    /// will draw with under the current settings, so the first frame does
+    /// not wait for the shader compiler (seconds on a slow GPU / CPU). The
+    /// plane programs (CPU frames, two-plane DMA-BUFs) are warmed by
+    /// drawing a tiny `transfer` picture (8-bit BT.709 for SDR, 10-bit
+    /// BT.2020 for PQ / HLG) into a 1x1 offscreen target and reading it
+    /// back, so drivers that finish compiling at the first draw do so now;
+    /// on Android the program of the hardware-buffer path is linked as well
+    /// (there is no buffer to draw from yet). Each settings / transfer pair
+    /// warms once. Nothing on screen changes, and the draw diagnostics and
+    /// the dynamic-peak state are left as they were; the programs built
+    /// are the ones a picture builds, so what it draws is unchanged.
+    pub fn warm_up(&mut self, transfer: TransferFunction) -> Result<()> {
+        let key = (self.settings, transfer);
+        if self.warmed.contains(&key) {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let hdr = transfer != TransferFunction::Sdr;
+        let frame = warm_up_frame(transfer);
+        let info = self.draw_info.get();
+        let uploads = self.cpu_uploads;
+        // Drawn as on a shared context, so the GL state of the window draws
+        // (framebuffer binding, viewport, ...) is put back afterwards even
+        // where the renderer owns the context.
+        let exclusive = std::mem::replace(&mut self.exclusive_context, false);
+        let drawn = self.render_cpu_to_fbo(&frame, 1, 1, FitMode::Fit).map(drop);
+        #[cfg(target_os = "android")]
+        let drawn = drawn.and_then(|()| self.warm_up_hardware_buffer(&frame));
+        self.exclusive_context = exclusive;
+        // The warm-up picture is nobody's: no trace of it stays behind.
+        self.draw_info.set(info);
+        self.cpu_uploads = uploads;
+        self.last_upload = None;
+        self.reset_dynamic_peak();
+        // A failed warm-up is recorded too: it is not retried on every
+        // redraw before the first picture (that picture builds what it
+        // needs anyway).
+        if self.warmed.len() >= MAX_WARMED {
+            self.warmed.remove(0);
+        }
+        self.warmed.push(key);
+        drawn?;
+        log::debug!(
+            "dmabuf_egl: warmed the {} programs up in {:.1} ms",
+            if hdr { "HDR" } else { "SDR" },
+            started.elapsed().as_secs_f32() * 1000.0
+        );
+        Ok(())
+    }
+
+    /// Links the display (and luminance analysis) program a hardware-buffer
+    /// picture like `frame` would draw with.
+    #[cfg(target_os = "android")]
+    fn warm_up_hardware_buffer(&mut self, frame: &VideoFrame) -> Result<()> {
+        if !self.dmabuf_import {
+            return Ok(());
+        }
+        let Ok(path) = hardware_buffer_path(
+            self.yuv_program.is_some(),
+            self.external_program.is_some(),
+            frame.color_space,
+            BufferContent::Yuv,
+        ) else {
+            return Ok(());
+        };
+        let sampler = path_sampler(path);
+        let spec = DrawSpec {
+            geo: dmabuf_geometry((frame.width, frame.height), (0, 0), (1, 1), FitMode::Fit),
+            format: if frame.format == PixelFormat::P010 {
+                FORMAT_P010
+            } else {
+                FORMAT_YUV8
+            },
+            color_space: frame.color_space,
+            transfer: effective_transfer(frame.color_space, frame.transfer),
+            color_range: frame.color_range,
+            hdr_metadata: frame.hdr_metadata,
+            analysis: None,
+            yuv_size: None,
+        };
+        let _current = self.bind_owned()?;
+        let gl = self.gl;
+        gl.drain_errors();
+        let program = gl.integer(GL_CURRENT_PROGRAM);
+        let contrast = analysis_contrast(&spec, &self.settings);
+        let features = ShaderFeatures::for_draw(&spec, &self.settings, sampler, contrast.unwrap_or(0.0));
+        let built = self.variant(ShaderKey::display(sampler, features)).and_then(|_| {
+            if contrast.is_some() {
+                self.variant(ShaderKey::analysis(sampler))?;
+            }
+            Ok(())
+        });
+        // Program setup binds each new program.
+        unsafe { (gl.use_program)(program as GLuint) };
+        built
+    }
+
     /// Draws an engine frame, zero-copy or CPU, into the framebuffer bound
     /// now; see [`render_dmabuf_to_current_fb`](Self::render_dmabuf_to_current_fb)
     /// and [`render_cpu_to_current_fb`](Self::render_cpu_to_current_fb).
@@ -4517,6 +5571,9 @@ impl EglDmaBufRenderer {
     pub fn clear_current_fb(&mut self, vp_width: u32, vp_height: u32) {
         // Nothing playing: the next stream starts its peak history afresh.
         self.reset_dynamic_peak();
+        // ...and the decoder's buffers of the last one are let go.
+        #[cfg(target_os = "android")]
+        self.release_native_images();
         if vp_width == 0 || vp_height == 0 {
             return;
         }
@@ -4599,6 +5656,7 @@ impl EglDmaBufRenderer {
             color_range: frame.color_range,
             hdr_metadata: frame.hdr_metadata,
             analysis: None,
+            yuv_size: None,
         };
         unsafe {
             (gl.active_texture)(GL_TEXTURE0);
@@ -4606,10 +5664,10 @@ impl EglDmaBufRenderer {
             (gl.active_texture)(GL_TEXTURE1);
             (gl.bind_texture)(GL_TEXTURE_2D, self.cpu_uv.id);
         }
-        self.prefetch_programs(false, &spec)?;
+        self.prefetch_programs(Sampler::Planes, &spec)?;
         let timed = self.gpu_begin();
-        spec.analysis = self.analyze(false, &spec, (frame.width, frame.height));
-        let result = self.display_program(false, &spec).and_then(|program| {
+        spec.analysis = self.analyze(Sampler::Planes, &spec, (frame.width, frame.height));
+        let result = self.display_program(Sampler::Planes, &spec).and_then(|program| {
             self.draw_with(&program, &spec, width, height, flip_y, "CPU frame draw")
         });
         self.gpu_end(timed);
@@ -4808,8 +5866,79 @@ impl EglDmaBufRenderer {
         Ok(pixels)
     }
 
-    /// Import, draw, release: the shared body of both render calls.
+    /// Import, draw, release: the shared body of both render calls. On
+    /// Android a hardware-buffer picture that fails to import or draw
+    /// switches the decoders back to system-memory output.
     fn draw_frame(
+        &mut self,
+        frame: &ZeroCopyFrame,
+        width: u32,
+        height: u32,
+        fit: FitMode,
+        flip_y: f32,
+    ) -> Result<()> {
+        let result = self.draw_frame_once(frame, width, height, fit, flip_y);
+        #[cfg(target_os = "android")]
+        if frame.dmabuf.hardware_buffer.is_some() {
+            self.note_hardware_buffer_draw(frame, result.as_ref().err());
+        }
+        result
+    }
+
+    /// Counts a hardware-buffer draw: [`DrawFailures::DISABLE_AFTER`]
+    /// failures in a row switch the decoders back to system-memory output;
+    /// a per-stream refusal (Dolby Vision without `GL_EXT_YUV_target`) never
+    /// does.
+    #[cfg(target_os = "android")]
+    fn note_hardware_buffer_draw(&mut self, frame: &ZeroCopyFrame, error: Option<&PlayerError>) {
+        let Some(error) = error else {
+            self.hardware_buffer_failures.success();
+            return;
+        };
+        let per_stream = frame
+            .dmabuf
+            .hardware_buffer
+            .as_ref()
+            .is_some_and(|buffer| {
+                self.hardware_buffer_choice(frame, buffer) == Err(PathRefusal::DolbyVision)
+            });
+        let verdict = self.hardware_buffer_failures.failure(Instant::now(), !per_stream);
+        if let Some(unlogged) = verdict.log {
+            let more = if unlogged > 0 {
+                format!(" ({unlogged} more since the last report)")
+            } else {
+                String::new()
+            };
+            if per_stream {
+                log::warn!("dmabuf_egl: this stream cannot draw zero-copy: {error}{more}");
+            } else {
+                log::warn!(
+                    "dmabuf_egl: AHardwareBuffer draw failed ({} in a row): {error}{more}",
+                    self.hardware_buffer_failures.consecutive
+                );
+            }
+        }
+        if verdict.disable {
+            crate::hwdec::android_image::note_gpu_import_failed();
+        }
+    }
+
+    /// The sampling path of a hardware-buffer picture, or why it has none.
+    #[cfg(target_os = "android")]
+    fn hardware_buffer_choice(
+        &self,
+        frame: &ZeroCopyFrame,
+        buffer: &crate::hwdec::android_image::HardwareBufferImage,
+    ) -> std::result::Result<DmaBufImportPath, PathRefusal> {
+        hardware_buffer_path(
+            self.yuv_program.is_some(),
+            self.external_program.is_some(),
+            frame.color_space,
+            ahb_format_content(buffer.format()),
+        )
+    }
+
+    fn draw_frame_once(
         &mut self,
         frame: &ZeroCopyFrame,
         width: u32,
@@ -4827,11 +5956,17 @@ impl EglDmaBufRenderer {
         let timed = self.gpu_begin();
         let result = self.draw_imported(frame, &layout, path, width, height, fit, flip_y);
         self.gpu_end(timed);
+        // Android has no implicit sync: a hardware buffer gets a release
+        // fence that signals once the GPU is done sampling it.
+        #[cfg(target_os = "android")]
+        let release_sync = self.release_sync_begin(frame);
         // Submit the draw now: the kernel attaches its read fence to the
         // DMA-BUF at submission, so the caller may drop the frame (and the
         // decoder reuse its surface) as soon as this returns; the decoder
         // waits on that fence before writing the surface again.
         unsafe { (self.gl.flush)() };
+        #[cfg(target_os = "android")]
+        self.release_sync_end(frame, release_sync);
         for image in images {
             self.destroy_image(image);
         }
@@ -4849,13 +5984,19 @@ impl EglDmaBufRenderer {
         fit: FitMode,
         flip_y: f32,
     ) -> Result<()> {
-        let external = path == DmaBufImportPath::ExternalOes;
-        if external && self.external_program.is_none() {
-            return Err(render_err("no external OES program"));
+        let sampler = path_sampler(path);
+        if self.base_program(sampler).is_none() {
+            return Err(render_err(match sampler {
+                Sampler::Yuv => "no GL_EXT_YUV_target program",
+                _ => "no external OES program",
+            }));
         }
-        let geo = dmabuf_geometry_view(
+        // The coded size is the whole surface (Android: the buffer's own
+        // size, padding included), which `u_yuv_size` and the texel math
+        // use too; the visible rectangle may start past its origin.
+        let geo = dmabuf_geometry_rect(
             (layout.width, layout.height),
-            (frame.display_width, frame.display_height),
+            visible_rect(frame),
             frame.sar,
             frame.rotation_deg,
             (width, height),
@@ -4876,14 +6017,16 @@ impl EglDmaBufRenderer {
             color_range: frame.color_range,
             hdr_metadata: frame.hdr_metadata,
             analysis: None,
+            yuv_size: (sampler == Sampler::Yuv)
+                .then_some([layout.width as GLfloat, layout.height as GLfloat]),
         };
-        self.prefetch_programs(external, &spec)?;
+        self.prefetch_programs(sampler, &spec)?;
         spec.analysis = self.analyze(
-            external,
+            sampler,
             &spec,
             (frame.display_width, frame.display_height),
         );
-        let program = self.display_program(external, &spec)?;
+        let program = self.display_program(sampler, &spec)?;
         self.draw_with(&program, &spec, width, height, flip_y, "DMA-BUF draw")
     }
 
@@ -4894,15 +6037,11 @@ impl EglDmaBufRenderer {
     /// GL errors were pending before the build (the draw in progress
     /// failed).
     fn variant(&mut self, key: ShaderKey) -> Result<Option<Program>> {
-        if key.external && self.external_program.is_none() {
+        let Some(base) = self.base_program(key.sampler) else {
             return Ok(None);
-        }
-        if !key.analysis && key.features == ShaderFeatures::NONE && key.spec.is_none() {
-            return Ok(if key.external {
-                self.external_program
-            } else {
-                Some(self.program)
-            });
+        };
+        if key.is_base() {
+            return Ok(Some(base));
         }
         if let Some(&(_, program)) = self.variants.iter().find(|(k, _)| *k == key) {
             return Ok(program);
@@ -4914,7 +6053,7 @@ impl EglDmaBufRenderer {
         let built = match self.pending.iter().position(|(k, _)| *k == key) {
             Some(i) => finish_program(gl, self.pending.remove(i).1),
             // External OES programs exist on GLES only (as at init).
-            None => build_program(gl, self.flavor.gles || key.external, key),
+            None => build_program(gl, self.flavor.gles || key.sampler.external_image(), key),
         };
         let program = match built {
             Ok(program) => {
@@ -4958,8 +6097,8 @@ impl EglDmaBufRenderer {
     /// means GL errors were pending (the draw in progress failed).
     fn start_pending(&mut self, key: ShaderKey) -> Result<()> {
         if !self.flavor.parallel_compile
-            || (key.external && self.external_program.is_none())
-            || (!key.analysis && key.features == ShaderFeatures::NONE && key.spec.is_none())
+            || self.base_program(key.sampler).is_none()
+            || key.is_base()
             || self.variants.iter().any(|(k, _)| *k == key)
             || self.pending.iter().any(|(k, _)| *k == key)
         {
@@ -4970,7 +6109,7 @@ impl EglDmaBufRenderer {
         if self.pending.len() >= MAX_PENDING {
             self.pending.remove(0).1.discard(gl);
         }
-        match start_program(gl, self.flavor.gles || key.external, key) {
+        match start_program(gl, self.flavor.gles || key.sampler.external_image(), key) {
             Ok(pending) => self.pending.push((key, pending)),
             Err(e) => {
                 log::debug!("dmabuf_egl: background build of {key:?} not started: {e}");
@@ -4984,21 +6123,17 @@ impl EglDmaBufRenderer {
     /// for (its display variant, and the luminance analysis for HDR) on
     /// the driver's threads, so on the first frame of a stream they compile
     /// side by side instead of one after the other.
-    fn prefetch_programs(&mut self, external: bool, spec: &DrawSpec) -> Result<()> {
+    fn prefetch_programs(&mut self, sampler: Sampler, spec: &DrawSpec) -> Result<()> {
         if !self.flavor.parallel_compile || self.full_shader_only {
             return Ok(());
         }
         let settings = self.settings;
-        let hdr = matches!(spec.transfer, TransferFunction::Pq | TransferFunction::Hlg);
-        let analysed = hdr
-            && settings.hdr_tone_map != HdrToneMapMode::Passthrough
-            && spec.format != FORMAT_RGBA
-            && (settings.dynamic_peak || settings.contrast_recovery > 0.0);
-        let contrast = if analysed { settings.contrast_recovery } else { 0.0 };
-        let features = ShaderFeatures::for_draw(spec, &settings, external, contrast);
-        self.start_pending(ShaderKey::display(external, features))?;
-        if analysed {
-            self.start_pending(ShaderKey::analysis(external))?;
+        let analysed = analysis_contrast(spec, &settings);
+        let features =
+            ShaderFeatures::for_draw(spec, &settings, sampler, analysed.unwrap_or(0.0));
+        self.start_pending(ShaderKey::display(sampler, features).for_format(spec.format))?;
+        if analysed.is_some() {
+            self.start_pending(ShaderKey::analysis(sampler).for_format(spec.format))?;
         }
         Ok(())
     }
@@ -5007,14 +6142,14 @@ impl EglDmaBufRenderer {
     /// stream's modes once it is built, else the variant with just the
     /// stages the draw reaches, else (the driver refused it) the full
     /// shader. All of them draw the same picture.
-    fn display_program(&mut self, external: bool, spec: &DrawSpec) -> Result<Program> {
+    fn display_program(&mut self, sampler: Sampler, spec: &DrawSpec) -> Result<Program> {
         let contrast = spec.analysis.map_or(0.0, |a| a.contrast_recovery);
         let features = if self.full_shader_only {
             ShaderFeatures::ALL
         } else {
-            ShaderFeatures::for_draw(spec, &self.settings, external, contrast)
+            ShaderFeatures::for_draw(spec, &self.settings, sampler, contrast)
         };
-        let key = ShaderKey::display(external, features);
+        let key = ShaderKey::display(sampler, features).for_format(spec.format);
         if self.specialize && !self.full_shader_only {
             let special = key.specialised(SpecConsts::of(spec, &self.settings));
             if let Some(program) = self.specialised_program(special)? {
@@ -5024,12 +6159,12 @@ impl EglDmaBufRenderer {
         if let Some(program) = self.variant(key)? {
             return Ok(program);
         }
-        self.variant(ShaderKey::display(external, ShaderFeatures::ALL))?
+        self.variant(ShaderKey::display(sampler, ShaderFeatures::ALL).for_format(spec.format))?
             .ok_or_else(|| {
-                render_err(if external {
-                    "no external OES program"
-                } else {
-                    "no display program"
+                render_err(match sampler {
+                    Sampler::External => "no external OES program",
+                    Sampler::Yuv => "no GL_EXT_YUV_target program",
+                    Sampler::Planes => "no display program",
                 })
             })
     }
@@ -5088,7 +6223,7 @@ impl EglDmaBufRenderer {
     /// passthrough, both features off, or when the driver cannot run it.
     fn analyze(
         &mut self,
-        external: bool,
+        sampler: Sampler,
         spec: &DrawSpec,
         stream_size: (u32, u32),
     ) -> Option<HdrAnalysis> {
@@ -5109,7 +6244,7 @@ impl EglDmaBufRenderer {
         // Dynamic peak and contrast recovery are optional: without the
         // analysis program or the grid, HDR is tone-mapped to the static
         // peak.
-        let program = match self.variant(ShaderKey::analysis(external)) {
+        let program = match self.variant(ShaderKey::analysis(sampler).for_format(spec.format)) {
             Ok(program) => program,
             Err(e) => {
                 log::debug!("dmabuf_egl: luminance analysis skipped: {e}");
@@ -5242,6 +6377,7 @@ impl EglDmaBufRenderer {
             (gl.uniform1i)(program.transfer, transfer_mode(spec.transfer) as GLint);
             (gl.uniform1i)(program.range, color_range_mode(spec.color_range) as GLint);
             (gl.uniform2f)(program.crop, geo.crop[0], geo.crop[1]);
+            (gl.uniform2f)(program.crop_offset, geo.crop_offset[0], geo.crop_offset[1]);
             let [a, b, c, d] = geo.luma_bounds;
             (gl.uniform4f)(program.luma_bounds, a, b, c, d);
             let [a, b, c, d] = geo.chroma_bounds;
@@ -5539,10 +6675,14 @@ impl EglDmaBufRenderer {
                 (gl.active_texture)(GL_TEXTURE0);
             }
             (gl.uniform2f)(program.crop, geo.crop[0], geo.crop[1]);
+            (gl.uniform2f)(program.crop_offset, geo.crop_offset[0], geo.crop_offset[1]);
             let [a, b, c, d] = geo.luma_bounds;
             (gl.uniform4f)(program.luma_bounds, a, b, c, d);
             let [a, b, c, d] = geo.chroma_bounds;
             (gl.uniform4f)(program.chroma_bounds, a, b, c, d);
+            if let (Some([w, h]), true) = (spec.yuv_size, program.yuv_size >= 0) {
+                (gl.uniform2f)(program.yuv_size, w, h);
+            }
             (gl.bind_vertex_array)(self.vao);
             for cap in DRAW_CAPS {
                 (gl.disable)(cap);
@@ -5572,7 +6712,8 @@ impl EglDmaBufRenderer {
         gl.check_routine(what)
     }
 
-    /// Imports the frame through the cached path, falling back to the other.
+    /// Imports the frame through the cached path, falling back to the other
+    /// (Android: its `AHardwareBuffer`).
     fn import(
         &mut self,
         frame: &ZeroCopyFrame,
@@ -5580,6 +6721,15 @@ impl EglDmaBufRenderer {
     ) -> Result<(Vec<EglImage>, DmaBufImportPath)> {
         if let Some(why) = self.dmabuf_import_gap() {
             return Err(render_err(why));
+        }
+        #[cfg(target_os = "android")]
+        if let Some(buffer) = frame.dmabuf.hardware_buffer.as_ref() {
+            return self.import_hardware_buffer(frame, layout, buffer);
+        }
+        // Android has no DMA-BUFs (`DmaBufExport` carries no fd there).
+        #[cfg(target_os = "android")]
+        if frame.dmabuf.hardware_buffer.is_none() {
+            return Err(render_err("Android zero-copy frames need an AHardwareBuffer"));
         }
         let cached = self.import_path(layout.format);
         let two_plane_ok = layout.format == PixelFormat::Nv12 || self.info.has_r16_norm;
@@ -5599,6 +6749,11 @@ impl EglDmaBufRenderer {
             let attempt = match path {
                 DmaBufImportPath::TwoPlaneTexture2D => self.import_two_plane(frame, layout),
                 DmaBufImportPath::ExternalOes => self.import_external(frame, layout),
+                // Android only (`import_order` never lists them).
+                DmaBufImportPath::HardwareBufferYuv
+                | DmaBufImportPath::HardwareBufferExternal => {
+                    Err(render_err("not an AHardwareBuffer"))
+                }
             };
             match attempt {
                 Ok(images) => {
@@ -5624,6 +6779,227 @@ impl EglDmaBufRenderer {
             layout.height,
             errors.join("; ")
         )))
+    }
+
+    /// Imports an `AHardwareBuffer` as one external image
+    /// (`EGL_NATIVE_BUFFER_ANDROID`) on unit 0, sampled through the path
+    /// [`hardware_buffer_path`] picks.
+    #[cfg(target_os = "android")]
+    fn import_hardware_buffer(
+        &mut self,
+        frame: &ZeroCopyFrame,
+        layout: &FrameLayout,
+        buffer: &crate::hwdec::android_image::HardwareBufferImage,
+    ) -> Result<(Vec<EglImage>, DmaBufImportPath)> {
+        let path = self
+            .hardware_buffer_choice(frame, buffer)
+            .map_err(|refusal| render_err(refusal.message(buffer.format())))?;
+        let (image, cached) = self.native_buffer_image(buffer, layout)?;
+        if let Err(e) = self.attach_image(GL_TEXTURE0, GL_TEXTURE_EXTERNAL_OES, self.ext_tex, image)
+        {
+            // An image that will not bind is not kept.
+            if cached {
+                if let Some(entry) = self.native_images.remove(buffer.hardware_buffer() as usize) {
+                    self.destroy_native_images(vec![entry]);
+                }
+            } else {
+                self.destroy_image(image);
+            }
+            return Err(e);
+        }
+        if self.import_path(layout.format) != Some(path) {
+            log::info!(
+                "dmabuf_egl: {:?} AHardwareBuffer (format {:#x}, {}x{}) draws via {path:?}",
+                layout.format,
+                buffer.format(),
+                layout.width,
+                layout.height
+            );
+        }
+        match layout.format {
+            PixelFormat::P010 => self.p010_path = Some(path),
+            _ => self.nv12_path = Some(path),
+        }
+        // A cached image stays for the next draws; an uncached one goes
+        // after this draw.
+        Ok((if cached { Vec::new() } else { vec![image] }, path))
+    }
+
+    /// The EGLImage of `buffer`: the cached one, or a new one that is
+    /// cached when the buffer can be held (`AHardwareBuffer_acquire`).
+    /// `(image, cached)`; an uncached image is the caller's to destroy.
+    #[cfg(target_os = "android")]
+    fn native_buffer_image(
+        &mut self,
+        buffer: &crate::hwdec::android_image::HardwareBufferImage,
+        layout: &FrameLayout,
+    ) -> Result<(EglImage, bool)> {
+        let now = Instant::now();
+        let stale = self
+            .native_images
+            .prepare((layout.width, layout.height, buffer.format()), now);
+        self.destroy_native_images(stale);
+        let key = buffer.hardware_buffer() as usize;
+        if let Some(entry) = self.native_images.get(key, now) {
+            return Ok((entry.image, true));
+        }
+        let image = self.create_native_buffer_image(buffer)?;
+        // SAFETY: a live buffer (the frame holds its AImage).
+        let Some(held) = (unsafe { AcquiredBuffer::acquire(buffer.hardware_buffer()) }) else {
+            return Ok((image, false));
+        };
+        let entry = NativeImage {
+            image,
+            _buffer: held,
+        };
+        if let Some(evicted) = self.native_images.insert(key, entry, now) {
+            self.destroy_native_images(vec![evicted]);
+        }
+        Ok((image, true))
+    }
+
+    /// Destroys cached images, then lets go of their buffers. EGLImages
+    /// belong to the display, so no context needs to be current.
+    #[cfg(target_os = "android")]
+    fn destroy_native_images(&mut self, images: Vec<NativeImage>) {
+        for entry in images {
+            self.destroy_image(entry.image);
+        }
+    }
+
+    /// Drops every cached hardware-buffer image (and buffer reference).
+    #[cfg(target_os = "android")]
+    fn release_native_images(&mut self) {
+        let images = self.native_images.clear();
+        self.destroy_native_images(images);
+    }
+
+    /// `eglCreateImageKHR(EGL_NATIVE_BUFFER_ANDROID)` of an
+    /// `AHardwareBuffer` (EGL keeps its own reference to the buffer).
+    ///
+    /// No colour hints: `EGL_YUV_COLOR_SPACE_HINT_EXT`,
+    /// `EGL_SAMPLE_RANGE_HINT_EXT` and the chroma-siting hints belong to
+    /// `EGL_EXT_image_dma_buf_import` and are only defined for the
+    /// `EGL_LINUX_DMA_BUF_EXT` target; `EGL_ANDROID_image_native_buffer`
+    /// takes none (drivers answer `EGL_BAD_PARAMETER`). For
+    /// [`DmaBufImportPath::HardwareBufferExternal`] the driver picks the
+    /// Y'CbCr matrix and range from the buffer's own metadata (the
+    /// dataspace MediaCodec attaches to each output buffer). Its
+    /// `samplerExternalOES` result is R'G'B', which the `VEYLO_EXTERNAL`
+    /// shader takes as is: no Y'CbCr matrix or range expansion runs a
+    /// second time (`portable_tests::external_sampling_converts_once`);
+    /// only the transfer / primaries stages (HDR, BT.2020 -> output gamut)
+    /// apply, as for every R'G'B' picture.
+    #[cfg(target_os = "android")]
+    fn create_native_buffer_image(
+        &mut self,
+        buffer: &crate::hwdec::android_image::HardwareBufferImage,
+    ) -> Result<EglImage> {
+        let egl = self.egl.ok_or_else(|| render_err("no EGL"))?;
+        let (Some(client_buffer_of), Some(create)) =
+            (egl.get_native_client_buffer, egl.create_image_khr)
+        else {
+            return Err(render_err(
+                "no eglGetNativeClientBufferANDROID / eglCreateImageKHR",
+            ));
+        };
+        let ahb = buffer.hardware_buffer();
+        if ahb.is_null() {
+            return Err(render_err("null AHardwareBuffer"));
+        }
+        // SAFETY: a live AHardwareBuffer (valid while `buffer` lives, which
+        // outlasts the image's use in this draw).
+        let client = unsafe { client_buffer_of(ahb.cast_const()) };
+        if client.is_null() {
+            return Err(egl.error("eglGetNativeClientBufferANDROID"));
+        }
+        let attribs = [EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE];
+        // SAFETY: valid display, client buffer and NONE-terminated list.
+        let image = unsafe {
+            create(
+                self.display,
+                EGL_NO_CONTEXT,
+                EGL_NATIVE_BUFFER_ANDROID,
+                client,
+                attribs.as_ptr(),
+            )
+        };
+        if image.is_null() {
+            let (w, h) = buffer.size();
+            return Err(egl.error(&format!(
+                "eglCreateImageKHR(AHardwareBuffer {w}x{h}, format {:#x})",
+                buffer.format()
+            )));
+        }
+        self.live_images += 1;
+        Ok(image)
+    }
+
+    /// Starts the release fence of a hardware-buffer draw: an
+    /// `EGL_SYNC_NATIVE_FENCE_ANDROID` sync after the draw's commands (the
+    /// flush that follows submits it). `None` for other frames, without
+    /// native fences, or when EGL refused one.
+    #[cfg(target_os = "android")]
+    fn release_sync_begin(&self, frame: &ZeroCopyFrame) -> Option<EglSync> {
+        frame.dmabuf.hardware_buffer.as_ref()?;
+        if !self.flavor.native_fence {
+            return None;
+        }
+        let egl = self.egl?;
+        let create = egl.create_sync_khr?;
+        egl.dup_native_fence_fd?;
+        egl.destroy_sync_khr?;
+        let attribs = [
+            EGL_SYNC_NATIVE_FENCE_FD_ANDROID,
+            EGL_NO_NATIVE_FENCE_FD_ANDROID,
+            EGL_NONE,
+        ];
+        // SAFETY: valid display, NONE-terminated list; the context is current.
+        let sync = unsafe { create(self.display, EGL_SYNC_NATIVE_FENCE_ANDROID, attribs.as_ptr()) };
+        if sync == EGL_NO_SYNC_KHR {
+            log::debug!("{}", egl.error("eglCreateSyncKHR(EGL_SYNC_NATIVE_FENCE_ANDROID)"));
+            return None;
+        }
+        Some(sync)
+    }
+
+    /// Hands the hardware buffer its release fence after the flush (the
+    /// decoder reuses the buffer once it signals), or, without one, waits
+    /// for the GPU to finish so the buffer is free when the frame drops.
+    #[cfg(target_os = "android")]
+    fn release_sync_end(&self, frame: &ZeroCopyFrame, sync: Option<EglSync>) {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let Some(buffer) = frame.dmabuf.hardware_buffer.as_ref() else {
+            return;
+        };
+        let fd = match (sync, self.egl) {
+            (Some(sync), Some(egl)) => {
+                // SAFETY: a native fence sync of this display, flushed.
+                let fd = egl
+                    .dup_native_fence_fd
+                    .map_or(EGL_NO_NATIVE_FENCE_FD_ANDROID, |dup| unsafe {
+                        dup(self.display, sync)
+                    });
+                if let Some(destroy) = egl.destroy_sync_khr {
+                    // SAFETY: created above, destroyed once (the fd stays valid).
+                    unsafe { destroy(self.display, sync) };
+                }
+                fd
+            }
+            _ => EGL_NO_NATIVE_FENCE_FD_ANDROID,
+        };
+        if fd >= 0 {
+            // SAFETY: eglDupNativeFenceFDANDROID returns a new fd we own.
+            buffer.set_release_fence(unsafe { OwnedFd::from_raw_fd(fd) });
+        } else {
+            // No fence: the buffer must not go back to the decoder while
+            // the GPU may still sample it.
+            // SAFETY: glFinish's exact type; the context is current.
+            match unsafe { self.gl.lookup_fn::<unsafe extern "C" fn()>("glFinish") } {
+                Some(finish) => unsafe { finish() },
+                None => log::warn!("dmabuf_egl: no release fence and no glFinish"),
+            }
+        }
     }
 
     fn import_two_plane(
@@ -5838,6 +7214,11 @@ impl EglDmaBufRenderer {
 
 impl Drop for EglDmaBufRenderer {
     fn drop(&mut self) {
+        // The cached hardware-buffer images go whether or not a context
+        // can be made current (they are the display's, and the buffer
+        // references must not leak).
+        #[cfg(target_os = "android")]
+        self.release_native_images();
         // Owned: make our context current. Attached: the caller's context
         // must be current (see `new_in_current_gl_context`); without any
         // current context the objects are left to the context's teardown.
@@ -5850,7 +7231,11 @@ impl Drop for EglDmaBufRenderer {
         }
         unsafe {
             let variants = self.variants.iter().filter_map(|(_, p)| p.as_ref());
-            for program in [Some(&self.program), self.external_program.as_ref()]
+            for program in [
+                Some(&self.program),
+                self.external_program.as_ref(),
+                self.yuv_program.as_ref(),
+            ]
                 .into_iter()
                 .flatten()
                 .chain(variants)
@@ -5896,6 +7281,56 @@ impl Drop for EglDmaBufRenderer {
         gl.drain_errors();
         // `_current` restores the previous binding, then `owned` (if any)
         // destroys the context and releases the display.
+    }
+}
+
+/// The luminance analysis a draw of `spec` runs (HDR, tone-mapped, with
+/// dynamic peak or contrast recovery on): `Some(u_contrast_recovery)`,
+/// `None` when it runs none.
+fn analysis_contrast(spec: &DrawSpec, settings: &VideoRenderSettings) -> Option<f32> {
+    let hdr = matches!(spec.transfer, TransferFunction::Pq | TransferFunction::Hlg);
+    (hdr
+        && settings.hdr_tone_map != HdrToneMapMode::Passthrough
+        && spec.format != FORMAT_RGBA
+        && (settings.dynamic_peak || settings.contrast_recovery > 0.0))
+        .then_some(settings.contrast_recovery)
+}
+
+/// Settings / transfer pairs [`EglDmaBufRenderer::warm_up`] remembers.
+const MAX_WARMED: usize = 8;
+
+/// The tiny picture [`EglDmaBufRenderer::warm_up`] draws for `transfer`:
+/// 4x4 mid grey, 8-bit BT.709 for SDR, 10-bit BT.2020 for PQ / HLG (the
+/// formats such streams come in), big enough for every shader branch.
+fn warm_up_frame(transfer: TransferFunction) -> VideoFrame {
+    let (w, h) = (4u32, 4u32);
+    let hdr = transfer != TransferFunction::Sdr;
+    let (format, color_space, bytes, [y, c]) = if hdr {
+        // P010: the 10-bit code in the top bits of little-endian u16s.
+        (PixelFormat::P010, ColorSpace::Bt2020, 2, [502u16 << 6, 512 << 6])
+    } else {
+        (PixelFormat::Nv12, ColorSpace::Bt709, 1, [126, 128])
+    };
+    let sample = |v: u16, n: usize| -> Vec<u8> {
+        let one: Vec<u8> = if bytes == 2 { v.to_le_bytes().to_vec() } else { vec![v as u8] };
+        one.iter().copied().cycle().take(n * bytes).collect()
+    };
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    VideoFrame {
+        width: w,
+        height: h,
+        pts_secs: 0.0,
+        format,
+        color_space,
+        transfer,
+        color_range: ColorRange::Limited,
+        hdr_metadata: HdrMetadata::default(),
+        sar: (1, 1),
+        rotation_deg: 0,
+        y_plane: sample(y, (w * h) as usize),
+        y_stride: w * bytes as u32,
+        uv_plane: sample(c, (cw * 2 * ch) as usize),
+        uv_stride: cw * 2 * bytes as u32,
     }
 }
 
@@ -5949,6 +7384,107 @@ fn reduced_settings(settings: VideoRenderSettings) -> VideoRenderSettings {
 mod portable_tests {
     use super::*;
 
+    /// Calls of builtin `name` in GLSL `code` (not `spow(` for `pow`, nor
+    /// a `pow` inside a longer name).
+    fn builtin_calls(code: &str, name: &str) -> usize {
+        code.match_indices(name)
+            .filter(|&(at, _)| {
+                let before = code[..at].chars().next_back();
+                let after = code[at + name.len()..].trim_start();
+                !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && after.starts_with('(')
+            })
+            .count()
+    }
+
+    /// GLSL without its `//` comments.
+    fn strip_comments(src: &str) -> String {
+        src.lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Every pow / sqrt / tanh (and kin) of the fragment shader goes through
+    /// the domain-safe helpers of the VEYLO_SAFE_MATH block, whose guards
+    /// keep each argument inside the builtin's domain; and every colour
+    /// written goes through `finite01` (NaN scrub + [0, 1]). Mesa and
+    /// Adreno forgive pow of a negative or zero base, sqrt(0) as
+    /// x * inversesqrt(x) or an overflowing tanh, so a render test there
+    /// cannot see a slip: this check does, on the source.
+    #[test]
+    fn fragment_math_goes_through_the_domain_safe_helpers() {
+        let (head, rest) = FRAGMENT_BODY
+            .split_once("// VEYLO_SAFE_MATH_BEGIN\n")
+            .expect("safe math block");
+        let (helpers, tail) = rest
+            .split_once("// VEYLO_SAFE_MATH_END\n")
+            .expect("safe math block end");
+        let helpers = strip_comments(helpers);
+        let code = strip_comments(&format!("{head}{tail}"));
+        // Undefined or NaN-prone outside their domain: only in the helpers.
+        for f in [
+            "pow",
+            "sqrt",
+            "inversesqrt",
+            "log",
+            "log2",
+            "tanh",
+            "sinh",
+            "cosh",
+            "atan",
+            "asin",
+            "acos",
+            "length",
+            "distance",
+            "normalize",
+            "mod",
+        ] {
+            assert_eq!(builtin_calls(&code, f), 0, "bare {f}( outside the safe helpers");
+        }
+        // The helpers guard their arguments.
+        for guard in [
+            "pow(max(x, TINY), e)",
+            "pow(max(x, vec3(TINY)), e)",
+            "x > 0.0 ? sqrt(x) : 0.0",
+            "tanh(clamp(x, -10.0, 10.0))",
+            "mix(vec3(0.0), spow(x, e), greaterThan(x, vec3(0.0)))",
+            "floatBitsToUint(c.r + c.g + c.b) & 0x7fffffffu) > 0x7f800000u",
+        ] {
+            assert!(helpers.contains(guard), "safe helper lost its guard: {guard}");
+        }
+        assert_eq!(builtin_calls(&helpers, "pow"), 2);
+        assert_eq!(builtin_calls(&helpers, "sqrt"), 1);
+        assert_eq!(builtin_calls(&helpers, "tanh"), 1);
+        // exp overflows to inf (inf * 0 = NaN): its one use, HLG's inverse
+        // OETF, takes x <= 1, so at most e^((1 - HLG_C) / HLG_A) ~ 11.7.
+        assert_eq!(builtin_calls(&code, "exp"), 1);
+        assert!(code.contains("exp((x - HLG_C) / HLG_A)") && code.contains("float x = clamp(e, 0.0, 1.0);"));
+        // Every computed colour leaves through finite01 (the letterbox's
+        // constant black aside), before the dither.
+        let writes: Vec<&str> = code.lines().filter(|l| l.contains("frag_color =")).collect();
+        assert_eq!(writes.len(), 4, "{writes:#?}");
+        for w in writes {
+            assert!(
+                w.contains("finite01(") || w.contains("vec4(0.0, 0.0, 0.0, 1.0)"),
+                "colour written without the NaN scrub: {w}"
+            );
+        }
+        assert!(code.contains("dither(finite01(picture_adjust(to_display(rgb))))"));
+        // Every variant keeps it all: the helpers sit outside any #if.
+        for key in [
+            ShaderKey::display(Sampler::Planes, ShaderFeatures::NONE),
+            ShaderKey::display(Sampler::Planes, ShaderFeatures::ALL),
+            ShaderKey::display(Sampler::External, ShaderFeatures::ALL),
+            ShaderKey::display(Sampler::Yuv, ShaderFeatures::ALL),
+            ShaderKey::analysis(Sampler::Planes),
+        ] {
+            let kept = expand(&key.fragment_source(true));
+            assert!(kept.contains("vec3 finite01(vec3 c)"), "{key:?}");
+            assert!(kept.contains("float spow(float x, float e)"), "{key:?}");
+        }
+    }
+
     fn spec(format: GLint, color_space: ColorSpace, transfer: TransferFunction) -> DrawSpec {
         DrawSpec {
             geo: dmabuf_geometry((64, 64), (64, 64), (64, 64), FitMode::Fit),
@@ -5958,6 +7494,7 @@ mod portable_tests {
             color_range: ColorRange::Limited,
             hdr_metadata: HdrMetadata::default(),
             analysis: None,
+            yuv_size: None,
         }
     }
 
@@ -6075,6 +7612,471 @@ mod portable_tests {
         assert!(kept.lines().count() * 2 < full_kept.lines().count());
     }
 
+    #[test]
+    fn hardware_buffers_prefer_raw_yuv_and_keep_dolby_vision_off_the_driver() {
+        use BufferContent::{Rgb, Unsupported, Yuv};
+        use DmaBufImportPath::{HardwareBufferExternal, HardwareBufferYuv};
+        for cs in [
+            ColorSpace::Bt709,
+            ColorSpace::Bt601,
+            ColorSpace::Bt2020,
+            ColorSpace::DolbyVisionIpt,
+        ] {
+            // Raw Y'CbCr whenever its program exists, Dolby Vision included.
+            assert_eq!(hardware_buffer_path(true, true, cs, Yuv), Ok(HardwareBufferYuv), "{cs:?}");
+            assert_eq!(hardware_buffer_path(true, false, cs, Yuv), Ok(HardwareBufferYuv), "{cs:?}");
+            assert_eq!(
+                hardware_buffer_path(false, false, cs, Yuv),
+                Err(PathRefusal::NoProgram),
+                "{cs:?}"
+            );
+            // Not a picture, whatever the programs.
+            assert_eq!(
+                hardware_buffer_path(true, true, cs, Unsupported),
+                Err(PathRefusal::Format),
+                "{cs:?}"
+            );
+        }
+        for cs in [ColorSpace::Bt709, ColorSpace::Bt601, ColorSpace::Bt2020] {
+            assert_eq!(
+                hardware_buffer_path(false, true, cs, Yuv),
+                Ok(HardwareBufferExternal),
+                "{cs:?}"
+            );
+            // R'G'B' buffers never take the raw Y'CbCr program.
+            assert_eq!(hardware_buffer_path(true, true, cs, Rgb), Ok(HardwareBufferExternal));
+            assert_eq!(hardware_buffer_path(true, false, cs, Rgb), Err(PathRefusal::NoProgram));
+        }
+        // The driver's conversion would paint IPT-PQ-c2 purple and green:
+        // a per-stream refusal.
+        for content in [Yuv, Rgb] {
+            assert_eq!(
+                hardware_buffer_path(false, true, ColorSpace::DolbyVisionIpt, content),
+                Err(PathRefusal::DolbyVision)
+            );
+        }
+        assert_eq!(
+            hardware_buffer_path(true, true, ColorSpace::DolbyVisionIpt, Rgb),
+            Err(PathRefusal::DolbyVision)
+        );
+        assert!(PathRefusal::Format.message(0x21).contains("0x21"));
+        assert!(PathRefusal::DolbyVision.message(0).contains("GL_EXT_YUV_target"));
+        assert_eq!(path_sampler(HardwareBufferYuv), Sampler::Yuv);
+        assert_eq!(path_sampler(HardwareBufferExternal), Sampler::External);
+        assert_eq!(path_sampler(DmaBufImportPath::ExternalOes), Sampler::External);
+        assert_eq!(path_sampler(DmaBufImportPath::TwoPlaneTexture2D), Sampler::Planes);
+    }
+
+    #[test]
+    fn hardware_buffer_formats_sort_into_yuv_rgb_and_other() {
+        use BufferContent::{Rgb, Unsupported, Yuv};
+        // Public Y'CbCr, HAL Y'CbCr (NV21, IMPLEMENTATION_DEFINED,
+        // YCbCr_420_888, YV12), vendor decoder formats, unknown.
+        for format in [0x23, 0x36, 0x3c, 0x11, 0x22, 0x3231_5659, 0x7fa3_0c06, 0x109, 0] {
+            assert_eq!(ahb_format_content(format), Yuv, "{format:#x}");
+        }
+        for format in [0x01, 0x02, 0x03, 0x04, 0x05, 0x16, 0x2b, 0x3b] {
+            assert_eq!(ahb_format_content(format), Rgb, "{format:#x}");
+        }
+        for format in [0x21, 0x30, 0x32, 0x35, 0x38, 0x3a] {
+            assert_eq!(ahb_format_content(format), Unsupported, "{format:#x}");
+        }
+    }
+
+    #[test]
+    fn hardware_buffer_draw_failures_disable_only_in_a_row() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let mut f = DrawFailures::default();
+        // Failure, success, failure: never three in a row.
+        let v = f.failure(at(0), true);
+        assert_eq!(v, FailureVerdict { log: Some(0), disable: false });
+        f.success();
+        assert!(!f.failure(at(10), true).disable);
+        assert!(!f.failure(at(20), true).disable);
+        f.success();
+        // Three in a row turn it off, once; the third is logged even
+        // inside the quiet period, with the count it held back.
+        assert_eq!(f.failure(at(30), true), FailureVerdict { log: None, disable: false });
+        assert_eq!(f.failure(at(40), true), FailureVerdict { log: None, disable: false });
+        assert_eq!(f.failure(at(50), true), FailureVerdict { log: Some(4), disable: true });
+        assert_eq!(f.failure(at(60), true), FailureVerdict { log: None, disable: false });
+        // Per-stream refusals never count, and stay rate-limited.
+        let mut g = DrawFailures::default();
+        for i in 0..10 {
+            let v = g.failure(at(i * 100), false);
+            assert!(!v.disable);
+            assert_eq!(v.log.is_some(), i == 0, "{i}");
+        }
+        assert_eq!(g.consecutive, 0);
+        // After the quiet period the next failure logs what it held back.
+        assert_eq!(g.failure(at(10_000), false).log, Some(9));
+    }
+
+    #[test]
+    fn image_cache_keeps_a_pool_and_lets_go_of_stale_buffers() {
+        let t0 = Instant::now();
+        let shape = (1920, 1088, 0x23);
+        let mut cache: ImageCache<u32> = ImageCache::default();
+        assert!(cache.prepare(shape, t0).is_empty());
+        // A pool of CAPACITY buffers cycled twice: one miss each, then hits.
+        let n = ImageCache::<u32>::CAPACITY;
+        for lap in 0..2 {
+            for key in 0..n {
+                assert!(cache.prepare(shape, t0).is_empty());
+                if lap == 0 {
+                    assert!(cache.get(key, t0).is_none());
+                    assert_eq!(cache.insert(key, key as u32, t0), None);
+                } else {
+                    assert_eq!(cache.get(key, t0), Some(&(key as u32)));
+                }
+            }
+        }
+        assert_eq!(cache.len(), n);
+        // Full: the least recently used goes (key 0 was just used again,
+        // so key 1 is the oldest).
+        assert!(cache.get(0, t0).is_some());
+        assert_eq!(cache.insert(100, 100, t0), Some(1));
+        assert_eq!(cache.len(), n);
+        // A failed bind takes its entry out.
+        assert_eq!(cache.remove(100), Some(100));
+        assert_eq!(cache.remove(100), None);
+        // Idle entries go; recently used ones stay.
+        let later = t0 + ImageCache::<u32>::MAX_IDLE;
+        assert!(cache.get(2, later).is_some());
+        let mut stale = cache.prepare(shape, later);
+        stale.sort_unstable();
+        assert_eq!(stale.len(), n - 2, "{stale:?}");
+        assert_eq!(cache.len(), 1);
+        // A new buffer size or format (a new pool) flushes everything.
+        assert_eq!(cache.prepare((3840, 2160, 0x36), later), vec![2]);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.insert(7, 7, later), None);
+        assert_eq!(cache.clear(), vec![7]);
+    }
+
+    #[test]
+    fn external_sampling_converts_once() {
+        // The driver's samplerExternalOES hands back R'G'B': the external
+        // programs (display and analysis) never run the Y'CbCr matrix or
+        // the range expansion on it again.
+        for key in [
+            ShaderKey::display(Sampler::External, ShaderFeatures::ALL),
+            ShaderKey::display(Sampler::External, ShaderFeatures::NONE),
+            ShaderKey::analysis(Sampler::External),
+        ] {
+            let kept = expand(&key.fragment_source(true));
+            assert!(kept.contains("texture(ext_tex,"), "{key:?}");
+            for gone in [
+                "ycbcr8_to_rgb(vec3(y, c)",
+                "p010_to_rgb(vec3(y, c)",
+                "plane_chroma(",
+                "LUMA_TAP(",
+            ] {
+                // Only the (unused) function definitions may remain.
+                let calls = kept
+                    .lines()
+                    .filter(|l| l.contains(gone) && !l.trim_start().starts_with("vec"))
+                    .filter(|l| !l.trim_start().starts_with("#define"))
+                    .count();
+                assert_eq!(calls, 0, "{key:?} still calls {gone}");
+            }
+        }
+    }
+
+    // -- crop geometry (Android hardware buffers) ---------------------------
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    #[test]
+    fn hardware_buffer_crop_hides_the_padding_rows() {
+        // An H.264 1080p picture in a 1920x1088 buffer: the coded size is
+        // the buffer's (u_yuv_size), the 1080 visible rows are the picture.
+        let s = VideoRenderSettings::default();
+        let g = dmabuf_geometry_rect(
+            (1920, 1088),
+            (0, 0, 1920, 1080),
+            (1, 1),
+            0,
+            (1920, 1080),
+            FitMode::Fit,
+            &s,
+        );
+        assert_eq!(g.transform, [1.0, 1.0, 0.0, 0.0], "1080p into 1080p is 1:1");
+        assert_eq!(g.crop_offset, [0.0, 0.0]);
+        assert!(near(g.crop[0], 1.0) && near(g.crop[1], 1080.0 / 1088.0), "{g:?}");
+        // Sampling never reaches row 1080 (the first padding row).
+        assert!(near(g.luma_bounds[3], 1079.5 / 1088.0));
+        assert!(near(g.chroma_bounds[3], 539.5 / 544.0));
+        assert!(g.luma_bounds[3] < 1080.0 / 1088.0 && g.chroma_bounds[3] < 540.0 / 544.0);
+        // Picture UV 1 lands on the bottom edge of the visible rows.
+        assert!(near(g.crop[1] + g.crop_offset[1], 1080.0 / 1088.0));
+        // The top-left origin case is exactly the DMA-BUF geometry.
+        let view = dmabuf_geometry_view(
+            (1920, 1088),
+            (1920, 1080),
+            (1, 1),
+            0,
+            (1920, 1080),
+            FitMode::Fit,
+            &s,
+        );
+        assert_eq!(g, view);
+    }
+
+    #[test]
+    fn hardware_buffer_crop_with_left_and_top_offsets() {
+        // A 1280x720 picture at (16, 8) in a 1344x768 buffer.
+        let s = VideoRenderSettings::default();
+        let (cw, ch) = (1344.0, 768.0);
+        let g = dmabuf_geometry_rect(
+            (1344, 768),
+            (16, 8, 1280, 720),
+            (1, 1),
+            0,
+            (1280, 720),
+            FitMode::Fit,
+            &s,
+        );
+        // The aspect (and so the transform) is the visible picture's.
+        assert_eq!(g.transform, [1.0, 1.0, 0.0, 0.0]);
+        // texture_uv = picture_uv * crop + crop_offset maps [0, 1] onto
+        // luma texels 16..1296 x 8..728.
+        assert!(near(g.crop_offset[0], 16.0 / cw) && near(g.crop_offset[1], 8.0 / ch));
+        assert!(near(g.crop[0], 1280.0 / cw) && near(g.crop[1], 720.0 / ch));
+        assert!(near(g.crop_offset[0] + g.crop[0], 1296.0 / cw));
+        assert!(near(g.crop_offset[1] + g.crop[1], 728.0 / ch));
+        // Luma clamps: first / last visible texel centres.
+        let want = [16.5 / cw, 8.5 / ch, 1295.5 / cw, 727.5 / ch];
+        assert!(g.luma_bounds.iter().zip(want).all(|(a, b)| near(*a, b)), "{g:?}");
+        // Chroma (672x384 texels): 8..648 x 4..364.
+        let want = [8.5 / 672.0, 4.5 / 384.0, 647.5 / 672.0, 363.5 / 384.0];
+        assert!(g.chroma_bounds.iter().zip(want).all(|(a, b)| near(*a, b)), "{g:?}");
+        // Odd offsets: the chroma texel holding the first visible column
+        // and the one holding the last.
+        let g = dmabuf_geometry_rect(
+            (1344, 768),
+            (3, 5, 1279, 719),
+            (1, 1),
+            0,
+            (1280, 720),
+            FitMode::Fit,
+            &s,
+        );
+        let want = [1.5 / 672.0, 2.5 / 384.0, 640.5 / 672.0, 361.5 / 384.0];
+        assert!(g.chroma_bounds.iter().zip(want).all(|(a, b)| near(*a, b)), "{g:?}");
+        let want = [3.5 / cw, 5.5 / ch, 1281.5 / cw, 723.5 / ch];
+        assert!(g.luma_bounds.iter().zip(want).all(|(a, b)| near(*a, b)), "{g:?}");
+        // A rectangle reaching past the buffer is clamped to it; a zero size
+        // runs to the buffer's edge.
+        let g = dmabuf_geometry_rect(
+            (1344, 768),
+            (64, 32, 4000, 0),
+            (1, 1),
+            0,
+            (1280, 720),
+            FitMode::Stretch,
+            &s,
+        );
+        assert!(near(g.crop[0], 1280.0 / cw) && near(g.crop[1], 736.0 / ch), "{g:?}");
+        assert!(near(g.luma_bounds[2], 1343.5 / cw) && near(g.luma_bounds[3], 767.5 / ch));
+    }
+
+    #[test]
+    fn raw_yuv_variant_keeps_the_shader_colour_pipeline() {
+        use ShaderFeatures as F;
+        let app = VideoRenderSettings {
+            high_quality_scaling: true,
+            ..VideoRenderSettings::default()
+        };
+        let sdr = spec(FORMAT_YUV8, ColorSpace::Bt709, TransferFunction::Sdr);
+        // Unlike the driver-converted image, raw samples scale bicubically.
+        assert_eq!(F::for_draw(&sdr, &app, Sampler::Yuv, 0.0), F::HQ);
+        assert_eq!(F::for_draw(&sdr, &app, Sampler::External, 0.0), F::NONE);
+        let pq = spec(FORMAT_P010, ColorSpace::Bt2020, TransferFunction::Pq);
+        assert_eq!(
+            F::for_draw(&pq, &app, Sampler::Yuv, 0.3),
+            F::for_draw(&pq, &app, Sampler::Planes, 0.3)
+        );
+
+        let source = ShaderKey::display(Sampler::Yuv, F::ALL).fragment_source(true);
+        assert!(source.contains("#extension GL_EXT_YUV_target : require\n"));
+        assert!(source.contains("#define VEYLO_YUV_TARGET 1\n"));
+        let kept = expand(&source);
+        for want in [
+            "uniform highp __samplerExternal2DY2YEXT yuv_tex;",
+            "uniform vec2 u_yuv_size;",
+            "#define LUMA_TAP(p) texture(yuv_tex, p)",
+            "#define CHROMA_TAP(p) texture(yuv_tex, p).gbgb",
+            "#define P010_SCALE 1023.0",
+            "#define LUMA_SIZE u_yuv_size",
+            // The same conversion, HDR, scaling and enhancement stages.
+            "p010_to_rgb(vec3(y, c) * P010_SCALE, u_color_space)",
+            "ycbcr8_to_rgb(vec3(y, c), u_color_space)",
+            "catmull_rom9(tex_uv, luma_size)",
+            "luma_delta(y, tex_uv)",
+            "tone_map(nits, luma_weights(u_color_space))",
+            "gamut_map_oklab",
+        ] {
+            assert!(kept.contains(want), "{want} missing from the raw Y'CbCr program");
+        }
+        for gone in [
+            "sampler2D y_tex",
+            "sampler2D uv_tex",
+            "samplerExternalOES ext_tex",
+            "textureLod(y_tex",
+            "65535.0 / 64.0",
+        ] {
+            assert!(!kept.contains(gone), "{gone} left in the raw Y'CbCr program");
+        }
+        // The planes program keeps its own taps and 16-bit P010 scale.
+        let planes = ShaderKey::display(Sampler::Planes, F::ALL);
+        assert!(!planes.header(true).contains("GL_EXT_YUV_target"));
+        let planes = planes.fragment_source(true);
+        let planes = expand(&planes);
+        assert!(planes.contains("uniform highp sampler2D y_tex;"));
+        assert!(!planes.contains("yuv_tex;"));
+        assert!(planes.contains("#define P010_SCALE (65535.0 / 64.0)"));
+        assert!(planes.contains("#define LUMA_TAP(p) textureLod(y_tex, p, 0.0)"));
+        // Luminance analysis samples raw Y'CbCr too.
+        let analysis = expand(&ShaderKey::analysis(Sampler::Yuv).fragment_source(true));
+        assert!(analysis.contains("p010_to_rgb(vec3(y, c) * P010_SCALE, u_color_space)"));
+        assert!(analysis.contains("yuv_tex;"));
+    }
+
+    /// Every raw Y'CbCr variant (no GPU here has `GL_EXT_YUV_target`)
+    /// passes the Khronos reference compiler, when it is installed; the
+    /// other samplers' plain programs and the byte-split P010 programs too
+    /// (strict GLES compilers such as PowerVR's run those).
+    #[test]
+    fn raw_yuv_variants_pass_glslang() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let run = |source: &str, stage: &str| -> Option<(bool, String)> {
+            let mut child = Command::new("glslangValidator")
+                .args(["--stdin", "-S", stage])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .ok()?;
+            child.stdin.take()?.write_all(source.as_bytes()).ok()?;
+            let out = child.wait_with_output().ok()?;
+            let log = String::from_utf8_lossy(&out.stdout).into_owned();
+            Some((out.status.success(), log))
+        };
+        if run("#version 300 es\nvoid main() {}\n", "vert").is_none() {
+            eprintln!("skipping: no glslangValidator");
+            return;
+        }
+        let mut keys = vec![
+            ShaderKey::display(Sampler::Planes, ShaderFeatures::ALL),
+            ShaderKey::display(Sampler::External, ShaderFeatures::ALL),
+            ShaderKey::analysis(Sampler::Yuv),
+        ];
+        keys.extend((0..=ShaderFeatures::ALL.0).map(|bits| {
+            ShaderKey::display(Sampler::Yuv, ShaderFeatures(bits))
+        }));
+        // Byte-split P010 programs (texelFetch, joined in highp).
+        keys.extend(
+            [
+                ShaderKey::display(Sampler::Planes, ShaderFeatures::NONE),
+                ShaderKey::display(Sampler::Planes, ShaderFeatures::ALL),
+                ShaderKey::analysis(Sampler::Planes),
+            ]
+            .map(|key| key.for_format(FORMAT_P010_RG8)),
+        );
+        keys.push(ShaderKey::display(Sampler::Yuv, ShaderFeatures::ALL).specialised(SpecConsts {
+            format: FORMAT_P010,
+            color_space: 2,
+            transfer: 1,
+            hdr_mode: 4,
+            output_gamut: 1,
+            range: 0,
+        }));
+        for key in keys {
+            let (ok, log) = run(&key.fragment_source(true), "frag").expect("glslangValidator ran");
+            assert!(ok, "{key:?} fragment shader:\n{log}");
+            let vertex = format!("{}{VERTEX_BODY}", key.vertex_header(true));
+            let (ok, log) = run(&vertex, "vert").expect("glslangValidator ran");
+            assert!(ok, "{key:?} vertex shader:\n{log}");
+        }
+    }
+
+    /// Byte-split P010 programs (`VEYLO_BYTE_SPLIT`) read their planes
+    /// with `texelFetch` only and filter the joined texels in the shader:
+    /// no hardware-filtered tap of a byte plane survives the preprocessor
+    /// in any of them (display, bicubic, specialised, analysis). Every other
+    /// program is left as it was, with no byte-split code.
+    #[test]
+    fn byte_split_programs_fetch_texels_only() {
+        use ShaderFeatures as F;
+        let spec = SpecConsts {
+            format: FORMAT_P010_RG8,
+            color_space: 2,
+            transfer: 1,
+            hdr_mode: 4,
+            output_gamut: 0,
+            range: 0,
+        };
+        let split = [
+            ShaderKey::display(Sampler::Planes, F::NONE),
+            ShaderKey::display(Sampler::Planes, F::ALL),
+            ShaderKey::display(Sampler::Planes, F::ALL).specialised(spec),
+            ShaderKey::analysis(Sampler::Planes),
+        ]
+        .map(|key| key.for_format(FORMAT_P010_RG8));
+        for key in split {
+            assert!(key.byte_split && !key.is_base(), "{key:?}");
+            let source = key.fragment_source(true);
+            assert!(source.contains("#define VEYLO_BYTE_SPLIT 1\n"), "{key:?}");
+            let kept = expand(&source);
+            for want in [
+                "texelFetch(y_tex, p, 0)",
+                "texelFetch(uv_tex, p, 0)",
+                "#define LUMA_TAP(p) vec4(luma_bilinear(p), 0.0, 0.0, 1.0)",
+                "#define CHROMA_TAP(p) vec4(chroma_bilinear(p), 0.0, 1.0)",
+            ] {
+                assert!(kept.contains(want), "{key:?}: {want} missing");
+            }
+            for gone in [
+                "texture(y_tex",
+                "texture(uv_tex",
+                "textureLod(y_tex",
+                "textureLod(uv_tex",
+                "u16_of_bytes(t.",
+                "catmull_rom9(",
+                "uniform int u_format;",
+            ] {
+                assert!(!kept.contains(gone), "{key:?}: {gone} left in");
+            }
+        }
+        let full = expand(&split[1].fragment_source(true));
+        assert!(full.contains("? catmull_rom16(tex_uv, luma_size)"));
+        assert!(full.contains("const int u_format = 3;"));
+        // Only CPU planes of byte-split P010 take it.
+        for (sampler, format) in [
+            (Sampler::Planes, FORMAT_YUV8),
+            (Sampler::Planes, FORMAT_RGBA),
+            (Sampler::Planes, FORMAT_P010),
+            (Sampler::External, FORMAT_P010_RG8),
+            (Sampler::Yuv, FORMAT_P010_RG8),
+        ] {
+            for key in [ShaderKey::display(sampler, F::ALL), ShaderKey::display(sampler, F::NONE), ShaderKey::analysis(sampler)] {
+                let key = key.for_format(format);
+                assert!(!key.byte_split, "{key:?}");
+                let source = key.fragment_source(true);
+                assert!(!source.contains("VEYLO_BYTE_SPLIT 1"), "{key:?}");
+                let kept = expand(&source);
+                assert!(!kept.contains("texelFetch("), "{key:?}");
+                assert!(!kept.contains("catmull_rom16"), "{key:?}");
+            }
+        }
+        assert!(ShaderKey::display(Sampler::Planes, F::NONE).is_base());
+    }
+
     /// The lines a GLSL preprocessor keeps from `src`, for its `#define X 1`
     /// / `#ifdef` / `#ifndef` / `#if !defined(A) && !defined(B)` / `#else`
     /// / `#endif` subset.
@@ -6105,11 +8107,14 @@ mod portable_tests {
                 stack.pop().expect("#endif without #if");
             } else if live(&stack) {
                 if let Some(rest) = t.strip_prefix("#define ") {
-                    defined.insert(rest.split_whitespace().next().unwrap_or("").to_string());
-                } else {
-                    out.push_str(line);
-                    out.push('\n');
+                    // Macro names end at whitespace or their parameter list.
+                    let name = rest.split(|c: char| c.is_whitespace() || c == '(').next();
+                    defined.insert(name.unwrap_or("").to_string());
                 }
+                // Live definitions stay in the output (the tests look for
+                // the sampling macros a variant ends up with).
+                out.push_str(line);
+                out.push('\n');
             }
         }
         assert!(stack.is_empty(), "unbalanced #if");
@@ -6311,11 +8316,30 @@ mod tests {
 
     #[test]
     fn shader_headers_match_context_flavour() {
-        assert!(shader_header(true, false).starts_with("#version 300 es\n"));
-        let ext = shader_header(true, true);
+        assert!(shader_header(true, Sampler::Planes, true).starts_with("#version 300 es\n"));
+        let ext = shader_header(true, Sampler::External, true);
         assert!(ext.contains("GL_OES_EGL_image_external_essl3"));
         assert!(ext.contains("#define VEYLO_EXTERNAL"));
-        assert!(shader_header(false, false).starts_with("#version 330 core\n"));
+        assert!(!ext.contains("GL_EXT_YUV_target") && !ext.contains("VEYLO_YUV_TARGET"));
+        assert!(shader_header(false, Sampler::Planes, true).starts_with("#version 330 core\n"));
+        // Raw Y'CbCr: both extensions before the first declaration, the
+        // YUV one in the fragment shader only.
+        let yuv = shader_header(true, Sampler::Yuv, true);
+        assert_eq!(
+            yuv,
+            "#version 300 es\n\
+             #extension GL_OES_EGL_image_external_essl3 : require\n\
+             #extension GL_EXT_YUV_target : require\n\
+             precision highp float;\nprecision highp int;\n\
+             #define VEYLO_YUV_TARGET 1\n"
+        );
+        let yuv_vs = shader_header(true, Sampler::Yuv, false);
+        assert!(!yuv_vs.contains("GL_EXT_YUV_target") && yuv_vs.contains("VEYLO_YUV_TARGET"));
+        // Every other sampler's vertex preamble is its fragment one.
+        for sampler in [Sampler::Planes, Sampler::External] {
+            let key = ShaderKey::display(sampler, ShaderFeatures::ALL);
+            assert_eq!(key.vertex_header(true), key.header(true));
+        }
     }
 
     // -- live EGL / GPU -----------------------------------------------------
@@ -7443,8 +9467,12 @@ mod tests {
         let hdr = super::super::generate_test_p010_hdr10_frame(320, 180, 0);
         for settings in [VideoRenderSettings::default(), hq()] {
             renderer.set_settings(settings);
-            // Enlarged, so high-quality scaling runs bicubic.
-            let (w, h) = (480, 270);
+            // Enlarged, so high-quality scaling runs bicubic; 2x, so every
+            // bilinear weight is one the hardware filters R16 with exactly
+            // (at odd ratios it rounds them to its subtexel grid, and the
+            // shader-filtered byte-split planes are the exact ones: see
+            // byte_split_matches_norm16_on_worst_case_pictures).
+            let (w, h) = (640, 360);
             let mut out = Vec::new();
             for norm16 in [true, false] {
                 renderer.cpu_p010_norm16 = norm16;
@@ -7467,9 +9495,8 @@ mod tests {
                 settings.high_quality_scaling,
                 diffs.len()
             );
-            // Texture filtering of 8-bit and 16-bit texels rounds a little
-            // differently: a stray level near black (steep sRGB slope), never
-            // a lost bit.
+            // Hardware and shader filtering round a little differently: a
+            // stray level near black (steep sRGB slope), never a lost bit.
             assert!(worst <= 2, "byte-split P010 matches R16: {worst}");
             assert!(off * 10_000 <= diffs.len(), "{off} channels off by 2");
         }
@@ -8076,6 +10103,46 @@ mod tests {
             }
         }
         assert!(renderer.gl.check("variant builds").is_ok());
+    }
+
+    /// The raw Y'CbCr (`GL_EXT_YUV_target`) programs of Android's hardware
+    /// buffers, built on a GL that has the extension: every variant,
+    /// analysis and specialisation compiles and links.
+    #[test]
+    fn raw_yuv_variants_compile_where_the_gl_has_yuv_target() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        if !renderer.flavor.yuv_target {
+            return skip("no GL_EXT_YUV_target");
+        }
+        let _current = renderer.bind_owned().expect("current");
+        let gl = renderer.gl;
+        let base = build_program(gl, true, ShaderKey::display(Sampler::Yuv, ShaderFeatures::NONE))
+            .expect("raw Y'CbCr program");
+        assert!(base.yuv_size >= 0, "u_yuv_size is live");
+        renderer.yuv_program = Some(base);
+        for bits in 0..=ShaderFeatures::ALL.0 {
+            let key = ShaderKey::display(Sampler::Yuv, ShaderFeatures(bits));
+            let built = renderer.variant(key).expect("no pending GL error");
+            assert!(built.is_some(), "{key:?} did not build");
+        }
+        let analysis = renderer.variant(ShaderKey::analysis(Sampler::Yuv));
+        assert!(matches!(analysis, Ok(Some(_))), "raw Y'CbCr analysis");
+        for (format, color_space, transfer) in [(0, 0, 0), (2, 2, 1), (2, 2, 2), (2, 3, 1)] {
+            let spec = SpecConsts {
+                format,
+                color_space,
+                transfer,
+                hdr_mode: 0,
+                output_gamut: 0,
+                range: 0,
+            };
+            let key = ShaderKey::display(Sampler::Yuv, ShaderFeatures::ALL).specialised(spec);
+            let built = renderer.variant(key).expect("no pending GL error");
+            assert!(built.is_some(), "{key:?} did not build");
+        }
+        assert!(renderer.gl.check("raw Y'CbCr builds").is_ok());
     }
 
     #[test]
@@ -8786,6 +10853,62 @@ mod tests {
     }
 
     // -- high-quality scaling, zoom / pan / aspect, screenshots --------------
+
+    /// `warm_up` builds every program a stream's first picture needs (that
+    /// picture then builds none), leaves no trace in the diagnostics, and
+    /// the picture draws exactly as without it.
+    #[test]
+    fn warm_up_builds_the_first_pictures_programs() {
+        let settings = VideoRenderSettings {
+            high_quality_scaling: true,
+            deband: 0.3,
+            dynamic_peak: true,
+            contrast_recovery: 0.3,
+            ..VideoRenderSettings::default()
+        };
+        let frames = [
+            ("SDR", TransferFunction::Sdr, grey((64, 36), 120)),
+            (
+                "PQ",
+                TransferFunction::Pq,
+                cpu_p010((64, 36), (128, 128), |x, _| [100 + x as u16 * 10, 480, 560]),
+            ),
+        ];
+        for (what, transfer, frame) in frames {
+            let (Some(mut warm), Some(mut cold)) = (headless(), headless()) else {
+                return;
+            };
+            for r in [&mut warm, &mut cold] {
+                // A deterministic program choice: no background specialisation.
+                r.specialize = false;
+                r.set_settings(settings);
+            }
+            let before = warm.draw_info();
+            assert!(warm.exclusive_context, "{what}: the owned context is exclusive");
+            warm.warm_up(transfer).expect("warm-up");
+            assert!(warm.exclusive_context);
+            assert_eq!(warm.draw_info(), before, "{what}: diagnostics untouched");
+            {
+                // The window's framebuffer stays bound for the next draw.
+                let _current = warm.bind_owned().expect("current");
+                assert_eq!(warm.gl.integer(GL_DRAW_FRAMEBUFFER_BINDING), 0, "{what}");
+                assert_eq!(warm.gl.integer(GL_READ_FRAMEBUFFER_BINDING), 0, "{what}");
+            }
+            assert_eq!(warm.cpu_uploads, 0, "{what}: the warm-up upload is not counted");
+            let built = |r: &EglDmaBufRenderer| r.variants.len();
+            let warmed = built(&warm);
+            assert!(warmed > 0, "{what}: warm-up built the stream's variants");
+            // Warming the same pair again does nothing.
+            warm.warm_up(transfer).expect("second warm-up");
+            assert_eq!(built(&warm), warmed);
+            let (w, h) = (128, 72);
+            let a = warm.render_cpu_to_fbo(&frame, w, h, FitMode::Fit).expect("warm draw");
+            assert_eq!(built(&warm), warmed, "{what}: the first picture built a program");
+            let b = cold.render_cpu_to_fbo(&frame, w, h, FitMode::Fit).expect("cold draw");
+            assert!(built(&cold) > 0);
+            assert!(a == b, "{what}: the warm-up changed the picture");
+        }
+    }
 
     fn hq() -> VideoRenderSettings {
         VideoRenderSettings {
@@ -10103,6 +12226,877 @@ mod tests {
             eprintln!("DV zero-copy I = 0.5 grey: {p:?}");
             assert!(p[1] > 40.0, "{p:?}");
             assert!((p[0] - p[1]).abs() <= 1.0 && (p[1] - p[2]).abs() <= 1.0, "{p:?}");
+        }
+    }
+
+    // Out-of-domain shader math: on the PowerVR TV, 4K HDR10 showed
+    // full-scale red / green / white dots along hard edges and highlights.
+
+    /// Integer hash for the worst-case pictures' noise.
+    fn hash3(x: u32, y: u32, salt: u32) -> u32 {
+        let mut h = x.wrapping_mul(0x9E37_79B1)
+            ^ y.wrapping_mul(0x85EB_CA77)
+            ^ salt.wrapping_mul(0xC2B2_AE3D);
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x2C1B_3C6D);
+        h ^= h >> 12;
+        h = h.wrapping_mul(0x297A_2D39);
+        h ^ (h >> 15)
+    }
+
+    /// Worst-case HDR10 picture of `size` as 10-bit [Y', Cb, Cr] codes, in
+    /// four vertical bands: (0) random codes over all of 0..=1023 between
+    /// flat full-scale blocks; (1) hard 0 / 1023 luma edges 1 to 8 pixels
+    /// apart, under neutral chroma (top half: a coloured dot there is an
+    /// outlier) and opposite full-scale chroma (bottom half); (2) 24-pixel
+    /// blocks of the codes limited range leaves out (below 64, above
+    /// 940 / 960) next to legal ones; (3) 10000-nit text on black above
+    /// saturated BT.2020 colour up to 4000 nits.
+    fn worst_case_codes(size: (u32, u32)) -> impl Fn(u32, u32) -> [u16; 3] {
+        const Y: [u16; 9] = [0, 8, 63, 64, 512, 940, 941, 1000, 1023];
+        const C: [u16; 9] = [0, 32, 63, 64, 512, 960, 961, 1000, 1023];
+        let (w, h) = size;
+        let white = pq_grey(10000.0);
+        let black = [64, 512, 512];
+        move |x, y| {
+            let pick = |list: &[u16; 9], salt: u32| list[(hash3(x / 24, y / 24, salt) % 9) as usize];
+            match x * 4 / w {
+                0 if (x / 64 + y / 64) % 3 == 0 => {
+                    let i = (x / 64 + 3 * (y / 64)) as usize;
+                    [[0, 1023][i % 2], [0, 512, 1023][i % 3], [1023, 0, 512][(i / 2) % 3]]
+                }
+                0 => [0, 1, 2].map(|salt| (hash3(x, y, salt) % 1024) as u16),
+                1 => {
+                    let run = 1 + (y / 32) % 8;
+                    let on = if (y / 16) % 2 == 0 {
+                        (x / run) % 2 == 0
+                    } else {
+                        (y / run) % 2 == 0
+                    };
+                    let luma = if on { 1023 } else { 0 };
+                    if y < h / 2 {
+                        [luma, 512, 512]
+                    } else {
+                        [luma, [0, 1023][(x / 8 % 2) as usize], [1023, 0][(y / 8 % 2) as usize]]
+                    }
+                }
+                2 => [pick(&Y, 3), pick(&C, 4), pick(&C, 5)],
+                _ if y < h / 2 => {
+                    let glyph = (x / 3) % 5 < 3 && (y / 4) % 6 < 4 && (y / 48) % 2 == 0;
+                    if glyph {
+                        white
+                    } else {
+                        black
+                    }
+                }
+                _ => {
+                    // 4x4 blocks (pq_codes is slow in debug builds).
+                    let (x, y) = (x & !3, y & !3);
+                    let t = f64::from(x % (w / 4)) / f64::from(w / 4);
+                    let nits = 4000.0 * f64::from(y.saturating_sub(h / 2)) / f64::from(h / 2);
+                    let primary = (x / 16) % 3;
+                    let mut rgb = [nits * 0.002; 3];
+                    rgb[primary as usize] = nits * (0.5 + 0.5 * t);
+                    pq_codes(rgb)
+                }
+            }
+        }
+    }
+
+    /// A `size` colour texture of `internal` format bound as the draw
+    /// framebuffer: (fbo, texture), or None when GL cannot render to it.
+    fn color_target(
+        renderer: &EglDmaBufRenderer,
+        (w, h): (u32, u32),
+        internal: GLint,
+        ty: GLenum,
+    ) -> Option<(GLuint, GLuint)> {
+        let gl = renderer.gl;
+        let (mut fbo, mut tex) = (0, 0);
+        unsafe {
+            (gl.gen_textures)(1, &mut tex);
+            (gl.active_texture)(GL_TEXTURE0);
+            (gl.bind_texture)(GL_TEXTURE_2D, tex);
+            (gl.tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                internal,
+                w as GLsizei,
+                h as GLsizei,
+                0,
+                GL_RGBA,
+                ty,
+                std::ptr::null(),
+            );
+            (gl.gen_framebuffers)(1, &mut fbo);
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
+            (gl.framebuffer_texture_2d)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+            let complete = (gl.check_framebuffer_status)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+            if gl.check("colour target").is_err() || !complete {
+                (gl.delete_framebuffers)(1, &fbo);
+                (gl.delete_textures)(1, &tex);
+                return None;
+            }
+        }
+        Some((fbo, tex))
+    }
+
+    /// Reads `fbo` back as `n` values of `T` (`format` / `ty` as for
+    /// glReadPixels; row 0 = picture bottom).
+    fn read_back<T: Copy + Default>(
+        renderer: &EglDmaBufRenderer,
+        fbo: GLuint,
+        (w, h): (u32, u32),
+        n: usize,
+        ty: GLenum,
+    ) -> Vec<T> {
+        let gl = renderer.gl;
+        let mut out = vec![T::default(); n];
+        unsafe {
+            (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
+            (gl.pixel_storei)(GL_PACK_ALIGNMENT, 4);
+            (gl.read_pixels)(0, 0, w as GLsizei, h as GLsizei, GL_RGBA, ty, out.as_mut_ptr().cast());
+        }
+        gl.check("readback").expect("readback");
+        out
+    }
+
+    const GL_RGBA32F: GLint = 0x8814;
+    const GL_RGB10_A2: GLint = 0x8059;
+    const GL_UNSIGNED_INT_2_10_10_10_REV: GLenum = 0x8368;
+
+    /// GLSL that swaps pow, sqrt and tanh for the naive forms GLSL allows
+    /// a driver to use (exp2(y * log2(x)), x * inversesqrt(x), the
+    /// exponential formula with no overflow guard), as on PowerVR: Mesa's
+    /// own builtins forgive what these do not.
+    const NAIVE_BUILTINS: &str = "#define pow(x, y) exp2((y) * log2(x))\n\
+        #define sqrt(x) ((x) * inversesqrt(x))\n\
+        #define tanh(x) ((exp(2.0 * (x)) - 1.0) / (exp(2.0 * (x)) + 1.0))\n";
+
+    /// Programs this thread builds while `f` runs get `prelude` between
+    /// their header and the shader body.
+    fn with_prelude<R>(prelude: &str, f: impl FnOnce() -> R) -> R {
+        TEST_FRAGMENT_PRELUDE.with(|p| *p.borrow_mut() = prelude.to_owned());
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        TEST_FRAGMENT_PRELUDE.with(|p| p.borrow_mut().clear());
+        out.unwrap_or_else(|e| std::panic::resume_unwind(e))
+    }
+
+    /// The worst-case picture as every kind of frame the shader decodes.
+    fn worst_case_frames(size: (u32, u32)) -> Vec<(&'static str, VideoFrame)> {
+        let (w, h) = size;
+        let codes = worst_case_codes(size);
+        let pq = cpu_p010(size, (w * 2, w * 2), &codes);
+        let mut full_pq = pq.clone();
+        full_pq.color_range = crate::ColorRange::Full;
+        let mut hlg = pq.clone();
+        hlg.transfer = TransferFunction::Hlg;
+        let mut sdr2020 = pq.clone();
+        sdr2020.transfer = TransferFunction::Sdr;
+        let mut sdr709 = sdr2020.clone();
+        sdr709.color_space = ColorSpace::Bt709;
+        let dv = dv_ipt_frame(size, |x, y| {
+            let [i, p, t] = codes(x, y).map(f64::from);
+            [i / 1023.0, (p - 512.0) / 1023.0, (t - 512.0) / 1023.0]
+        });
+        let nv12 = cpu_nv12(size, (w, w), |x, y| codes(x, y).map(|c| c >> 2));
+        let mut nv12_full = nv12.clone();
+        nv12_full.color_range = crate::ColorRange::Full;
+        let mut rgba_plane = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let [a, b, c] = codes(x, y).map(|v| (v >> 2) as u8);
+                rgba_plane.extend_from_slice(&[a, b, c, 255]);
+            }
+        }
+        let rgba = VideoFrame {
+            format: PixelFormat::Rgba8,
+            y_plane: rgba_plane,
+            y_stride: w * 4,
+            uv_plane: Vec::new(),
+            uv_stride: 0,
+            ..nv12.clone()
+        };
+        vec![
+            ("PQ", pq),
+            ("PQ full range", full_pq),
+            ("HLG", hlg),
+            ("SDR BT.2020", sdr2020),
+            ("SDR BT.709 10-bit", sdr709),
+            ("DV IPT", dv),
+            ("NV12", nv12),
+            ("NV12 full range", nv12_full),
+            ("RGBA", rgba),
+        ]
+    }
+
+    /// Settings that reach every stage: each tone curve, both gamut
+    /// mappings and targets, contrast recovery, bicubic, sharpening and
+    /// debanding at full strength, extreme picture controls. Static peak:
+    /// the dynamic one steps in 1 / 255 PQ, too coarse for comparing
+    /// builtin implementations.
+    fn worst_case_settings() -> Vec<(&'static str, VideoRenderSettings)> {
+        let base = VideoRenderSettings {
+            sharpness: 1.0,
+            deband: 1.0,
+            high_quality_scaling: true,
+            dynamic_peak: false,
+            contrast_recovery: 0.0,
+            ..VideoRenderSettings::default()
+        };
+        vec![
+            (
+                "passthrough",
+                VideoRenderSettings {
+                    hdr_tone_map: HdrToneMapMode::Passthrough,
+                    ..base
+                },
+            ),
+            (
+                "spline oklab",
+                VideoRenderSettings {
+                    hdr_tone_map: HdrToneMapMode::Spline,
+                    perceptual_gamut: true,
+                    contrast_recovery: 1.0,
+                    ..base
+                },
+            ),
+            (
+                "bt2390 p3",
+                VideoRenderSettings {
+                    hdr_tone_map: HdrToneMapMode::Bt2390,
+                    output_gamut: OutputGamut::DisplayP3,
+                    hdr_target_nits: 80.0,
+                    ..base
+                },
+            ),
+            (
+                "hable clip",
+                VideoRenderSettings {
+                    hdr_tone_map: HdrToneMapMode::Hable,
+                    perceptual_gamut: false,
+                    contrast_recovery: 1.0,
+                    ..base
+                },
+            ),
+            (
+                "reinhard, controls up",
+                VideoRenderSettings {
+                    hdr_tone_map: HdrToneMapMode::Reinhard,
+                    brightness: 0.5,
+                    contrast: 2.0,
+                    saturation: 2.0,
+                    gamma: 0.5,
+                    ..base
+                },
+            ),
+            (
+                "controls down",
+                VideoRenderSettings {
+                    brightness: -0.5,
+                    contrast: 0.2,
+                    saturation: 0.0,
+                    gamma: 2.0,
+                    output_gamut: OutputGamut::DisplayP3,
+                    ..base
+                },
+            ),
+        ]
+    }
+
+    /// Draws each worst-case frame with each setting, upscaled (bicubic)
+    /// and downscaled, into an RGBA32F target with no dither: the values
+    /// the shader wrote, unquantised. Returns them per draw, or None
+    /// without float render targets.
+    fn worst_case_float_draws(src: (u32, u32), sizes: &[(u32, u32)]) -> Option<Vec<(String, Vec<f32>)>> {
+        let mut renderer = headless()?;
+        renderer.set_output_depth(16);
+        let gl = renderer.gl;
+        let _current = renderer.bind_owned().expect("current");
+        let mut draws = Vec::new();
+        for &size in sizes {
+            let Some((fbo, tex)) = color_target(&renderer, size, GL_RGBA32F, GL_FLOAT) else {
+                skip("no RGBA32F render target");
+                return None;
+            };
+            for (frame_name, frame) in worst_case_frames(src) {
+                for (settings_name, s) in worst_case_settings() {
+                    renderer.set_settings(s);
+                    renderer.reset_dynamic_peak();
+                    unsafe { (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo) };
+                    renderer
+                        .render_cpu_to_current_fb(&frame, size.0, size.1, FitMode::Stretch)
+                        .expect("float target draw");
+                    let n = (size.0 * size.1 * 4) as usize;
+                    let what = format!("{frame_name} / {settings_name} at {}x{}", size.0, size.1);
+                    draws.push((what, read_back::<f32>(&renderer, fbo, size, n, GL_FLOAT)));
+                }
+            }
+            unsafe {
+                (gl.delete_framebuffers)(1, &fbo);
+                (gl.delete_textures)(1, &tex);
+            }
+        }
+        Some(draws)
+    }
+
+    #[track_caller]
+    fn assert_finite_unit(what: &str, values: &[f32]) {
+        for (i, px) in values.chunks_exact(4).enumerate() {
+            assert!(
+                px[..3].iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)) && px[3] == 1.0,
+                "{what}: pixel {i} is {px:?}"
+            );
+        }
+    }
+
+    /// The worst-case picture through every frame kind, shader stage and
+    /// scaling direction writes only finite colour in [0, 1] (a float
+    /// target keeps what the shader wrote), with the GL's own builtins
+    /// and with the naive ones some GPUs use, which also draw the same
+    /// picture: the guards hold where the driver does not forgive.
+    #[test]
+    fn worst_case_pictures_stay_finite_with_any_builtins() {
+        let src = (480, 270);
+        let sizes = [(640, 360), (240, 136)];
+        let Some(own) = worst_case_float_draws(src, &sizes) else {
+            return;
+        };
+        let naive = with_prelude(NAIVE_BUILTINS, || worst_case_float_draws(src, &sizes))
+            .expect("the naive-builtin programs build");
+        assert_eq!(own.len(), naive.len());
+        let mut worst_seen = 0.0f32;
+        for ((what, a), (_, b)) in own.iter().zip(&naive) {
+            assert_finite_unit(what, a);
+            assert_finite_unit(&format!("{what} (naive builtins)"), b);
+            let (worst, at) = a
+                .iter()
+                .zip(b)
+                .enumerate()
+                .map(|(i, (x, y))| ((x - y).abs(), i))
+                .fold((0.0f32, 0), |m, d| if d.0 > m.0 { d } else { m });
+            assert!(
+                worst <= 0.02,
+                "{what}: naive builtins move value {at} ({} vs {}) by {worst}",
+                a[at],
+                b[at]
+            );
+            worst_seen = worst_seen.max(worst);
+        }
+        eprintln!("{} draws finite; naive builtins differ by at most {worst_seen}", own.len());
+    }
+
+    /// A NaN anywhere in the colour pipeline reaches the surface as black,
+    /// never as whatever the GPU makes of a NaN (every pow returns NaN
+    /// here): the scrub is not folded away by the compiler.
+    #[test]
+    fn nan_in_the_pipeline_is_scrubbed_to_black() {
+        let src = (480, 270);
+        let sizes = [(320, 180)];
+        let Some(draws) = with_prelude(
+            "#define pow(x, y) ((x) * uintBitsToFloat(0x7fc00000u))\n",
+            || worst_case_float_draws(src, &sizes),
+        ) else {
+            return;
+        };
+        for (what, values) in &draws {
+            assert_finite_unit(what, values);
+            // PQ and HLG tone mapping take pow on every pixel.
+            if (what.starts_with("PQ /") || what.starts_with("HLG /")) && !what.contains("passthrough") {
+                let lit = values.chunks_exact(4).filter(|p| p[..3].iter().any(|&v| v > 0.0)).count();
+                assert_eq!(lit, 0, "{what}: {lit} pixels kept colour from NaN");
+            }
+        }
+    }
+
+    /// Min / max of `plane` (`pw` x `ph`, row-major) over the texels a
+    /// bilinear tap of each pixel of a `w` x `h` stretched draw can reach
+    /// (one spare texel each way), rows from the picture top. `shift_x`:
+    /// the tap's offset in texels (4:2:0 chroma siting).
+    fn footprint_bounds(plane: &[u16], (pw, ph): (u32, u32), (w, h): (u32, u32), shift_x: f64) -> Vec<(u16, u16)> {
+        let span = |o: u32, n: u32, size: u32, shift: f64| {
+            let p = (f64::from(o) + 0.5) / f64::from(n) * f64::from(size) + shift - 0.5;
+            let f = p.floor() as i64;
+            let last = i64::from(size) - 1;
+            ((f - 1).clamp(0, last) as usize, (f + 2).clamp(0, last) as usize)
+        };
+        let (pw_, w_) = (pw as usize, w as usize);
+        let cols: Vec<(usize, usize)> = (0..w).map(|ox| span(ox, w, pw, shift_x)).collect();
+        let mut rows = vec![(u16::MAX, 0u16); ph as usize * w_];
+        for r in 0..ph as usize {
+            let row = &plane[r * pw_..(r + 1) * pw_];
+            for (ox, &(a, b)) in cols.iter().enumerate() {
+                let (mut lo, mut hi) = (u16::MAX, 0);
+                for &v in &row[a..=b] {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+                rows[r * w_ + ox] = (lo, hi);
+            }
+        }
+        let mut out = vec![(u16::MAX, 0u16); w_ * h as usize];
+        for oy in 0..h {
+            let (a, b) = span(oy, h, ph, 0.0);
+            let dst = &mut out[oy as usize * w_..(oy as usize + 1) * w_];
+            for r in a..=b {
+                for (d, &(l, u)) in dst.iter_mut().zip(&rows[r * w_..(r + 1) * w_]) {
+                    *d = (d.0.min(l), d.1.max(u));
+                }
+            }
+        }
+        out
+    }
+
+    /// Per output pixel of a stretched draw of a limited-range BT.2020
+    /// picture: the Y', Cb and Cr code bounds of its bilinear footprints.
+    struct FootprintBounds {
+        out: (u32, u32),
+        y: Vec<(u16, u16)>,
+        cb: Vec<(u16, u16)>,
+        cr: Vec<(u16, u16)>,
+    }
+
+    impl FootprintBounds {
+        /// `codes`: the picture's [Y', Cb, Cr], `src` wide and high, row-major.
+        fn new(codes: &[[u16; 3]], src: (u32, u32), out: (u32, u32)) -> Self {
+            let (sw, sh) = src;
+            let (cw, ch) = (sw / 2, sh / 2);
+            let luma: Vec<u16> = codes.iter().map(|c| c[0]).collect();
+            let chroma = |i: usize| -> Vec<u16> {
+                (0..ch)
+                    .flat_map(|y| (0..cw).map(move |x| (y * 2 * sw + x * 2) as usize))
+                    .map(|at| codes[at][i])
+                    .collect()
+            };
+            Self {
+                out,
+                y: footprint_bounds(&luma, src, out, 0.0),
+                cb: footprint_bounds(&chroma(1), (cw, ch), out, 0.25),
+                cr: footprint_bounds(&chroma(2), (cw, ch), out, 0.25),
+            }
+        }
+    }
+
+    /// Worst excess (in 10-bit codes) of a passthrough render (10-bit
+    /// R'G'B' per pixel, row 0 = picture bottom) over the clamped interval
+    /// reference: per pixel, the Y', Cb and Cr bounds of its bilinear
+    /// footprints give each channel's interval, clamped to [0, 1], and the
+    /// intervals of R' - G' and B' - G' (zero over neutral chroma, so a
+    /// coloured dot on a grey edge stands out); the output must lie
+    /// inside. Checks output `rows` (from the picture top); returns (worst
+    /// excess, values over `tol`, where).
+    fn passthrough_outliers(
+        rendered: &[[i32; 3]],
+        bounds: &FootprintBounds,
+        rows: std::ops::Range<u32>,
+        tol: f64,
+    ) -> (f64, usize, String) {
+        let (yb, cbb, crb) = (&bounds.y, &bounds.cb, &bounds.cr);
+        let (w, h) = bounds.out;
+        let (mut worst, mut count, mut at) = (0.0f64, 0usize, String::new());
+        for oy in rows {
+            for ox in 0..w {
+                let i = (oy * w + ox) as usize;
+                let y = ((f64::from(yb[i].0) - 64.0) / 876.0, (f64::from(yb[i].1) - 64.0) / 876.0);
+                let cb = ((f64::from(cbb[i].0) - 512.0) / 896.0, (f64::from(cbb[i].1) - 512.0) / 896.0);
+                let cr = ((f64::from(crb[i].0) - 512.0) / 896.0, (f64::from(crb[i].1) - 512.0) / 896.0);
+                let r = (y.0 + 1.4746 * cr.0, y.1 + 1.4746 * cr.1);
+                let g = (
+                    y.0 - 0.164553 * cb.1 - 0.571353 * cr.1,
+                    y.1 - 0.164553 * cb.0 - 0.571353 * cr.0,
+                );
+                let b = (y.0 + 1.8814 * cb.0, y.1 + 1.8814 * cb.1);
+                let rg = (0.164553 * cb.0 + 2.045953 * cr.0, 0.164553 * cb.1 + 2.045953 * cr.1);
+                let bg = (2.045953 * cb.0 + 0.571353 * cr.0, 2.045953 * cb.1 + 0.571353 * cr.1);
+                let unit = |(lo, hi): (f64, f64)| (lo.clamp(0.0, 1.0) * 1023.0, hi.clamp(0.0, 1.0) * 1023.0);
+                let diff = |(lo, hi): (f64, f64)| (lo.min(0.0) * 1023.0, hi.max(0.0) * 1023.0);
+                let px = rendered[((h - 1 - oy) * w + ox) as usize].map(f64::from);
+                let checks = [
+                    ("R", px[0], unit(r)),
+                    ("G", px[1], unit(g)),
+                    ("B", px[2], unit(b)),
+                    ("R-G", px[0] - px[1], diff(rg)),
+                    ("B-G", px[2] - px[1], diff(bg)),
+                ];
+                for (name, v, (lo, hi)) in checks {
+                    let excess = (lo - v).max(v - hi);
+                    if excess > tol {
+                        count += 1;
+                    }
+                    if excess > worst {
+                        worst = excess;
+                        at = format!("{name} {v} outside [{lo:.1}, {hi:.1}] at ({ox}, {oy}), output {px:?}");
+                    }
+                }
+            }
+        }
+        (worst, count, at)
+    }
+
+    /// The owner's TV case: a 4K worst-case HDR10 picture drawn into a
+    /// 1080p RGB10_A2 target in PQ passthrough (HDR output) with bicubic
+    /// scaling on, through every path this GL has (CPU R16 and byte-split
+    /// planes, zero-copy two-plane DMA-BUF): no pixel leaves the clamped
+    /// interval reference of its footprint, so no speckle at any edge.
+    #[test]
+    fn pq_passthrough_4k_has_no_outliers() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let src = (3840u32, 2160u32);
+        let out = (1920u32, 1080u32);
+        let table: Vec<[u16; 3]> = {
+            let codes = worst_case_codes(src);
+            (0..src.1).flat_map(|y| (0..src.0).map(move |x| (x, y))).map(|(x, y)| codes(x, y)).collect()
+        };
+        let codes = |x: u32, y: u32| table[(y * src.0 + x) as usize];
+        let frame = cpu_p010(src, (src.0 * 2, src.0 * 2), codes);
+        let bounds = FootprintBounds::new(&table, src, out);
+        renderer.set_settings(VideoRenderSettings {
+            hdr_tone_map: HdrToneMapMode::Passthrough,
+            high_quality_scaling: true,
+            ..VideoRenderSettings::default()
+        });
+        let gl = renderer.gl;
+        let _current = renderer.bind_owned().expect("current");
+        let Some((fbo, tex)) = color_target(&renderer, out, GL_RGB10_A2, GL_UNSIGNED_INT_2_10_10_10_REV) else {
+            return skip("no RGB10_A2 render target");
+        };
+        let n = (out.0 * out.1) as usize;
+        let read = |r: &EglDmaBufRenderer| -> Vec<[i32; 3]> {
+            read_back::<u32>(r, fbo, out, n, GL_UNSIGNED_INT_2_10_10_10_REV)
+                .iter()
+                .map(|v| [0, 10, 20].map(|shift| ((v >> shift) & 0x3ff) as i32))
+                .collect()
+        };
+        let has_norm16 = renderer.cpu_p010_is_16bit();
+        // Byte-split planes are filtered in the shader on joined 16-bit
+        // texels (VEYLO_BYTE_SPLIT): no more slack than R16.
+        let mut paths = vec![(false, 3.0)];
+        if has_norm16 {
+            paths.insert(0, (true, 3.0));
+        }
+        for (norm16, tol) in paths {
+            renderer.cpu_p010_norm16 = norm16;
+            renderer.last_upload = None;
+            unsafe { (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo) };
+            renderer
+                .render_cpu_to_current_fb(&frame, out.0, out.1, FitMode::Stretch)
+                .expect("10-bit draw");
+            assert_eq!(renderer.output_depth(), 10);
+            let rendered = read(&renderer);
+            let (worst, count, at) = passthrough_outliers(&rendered, &bounds, 0..out.1, tol);
+            let what = if norm16 { "R16 planes" } else { "byte-split planes" };
+            // The check sees a speckle: a red dot on a grey edge (band 1,
+            // top half), as the TV showed.
+            let mut speckled = rendered;
+            speckled[((out.1 - 1 - 100) * out.0 + out.0 * 3 / 8) as usize] = [1023, 0, 0];
+            assert!(passthrough_outliers(&speckled, &bounds, 100..101, tol).1 > 0, "{what}: planted speckle missed");
+            eprintln!("{what}: worst excess {worst:.2} codes");
+            assert_eq!(count, 0, "{what}: {count} outliers, worst {worst:.1} codes: {at}");
+        }
+        renderer.cpu_p010_norm16 = has_norm16;
+        if let Some((export, _gbm)) = gbm_p010_export(src.0, src.1) {
+            let painted = Mapping::new(&export)
+                .map(|mut map| paint(&mut map, &export, 2, codes))
+                .unwrap_or(false);
+            if painted {
+                let zero_copy = zero_copy_frame(export, src, PixelFormat::P010, ColorSpace::Bt2020, TransferFunction::Pq);
+                unsafe { (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo) };
+                match renderer.render_dmabuf_to_current_fb(&zero_copy, out.0, out.1, FitMode::Stretch) {
+                    Ok(()) if renderer.import_path(PixelFormat::P010) != Some(DmaBufImportPath::ExternalOes) => {
+                        let (worst, count, at) = passthrough_outliers(&read(&renderer), &bounds, 0..out.1, 3.0);
+                        eprintln!("zero-copy planes: worst excess {worst:.2} codes");
+                        assert_eq!(count, 0, "zero-copy: {count} outliers, worst {worst:.1} codes: {at}");
+                    }
+                    Ok(()) => eprintln!("zero-copy drew through the driver's conversion: not checked"),
+                    Err(e) => eprintln!("zero-copy P010 import failed: {e}"),
+                }
+            }
+        }
+        unsafe {
+            (gl.delete_framebuffers)(1, &fbo);
+            (gl.delete_textures)(1, &tex);
+        }
+    }
+
+    /// Exact PQ-passthrough output (10-bit R'G'B' codes, rows from the
+    /// picture top) of a stretched `out` draw of a limited-range BT.2020
+    /// P010 picture (`table`: [Y', Cb, Cr] codes, `src` row-major), sampled
+    /// as the planes path does in f64: bilinear (Catmull-Rom luma when
+    /// `bicubic`), clamp to edge, chroma a quarter chroma texel right.
+    fn passthrough_reference(table: &[[u16; 3]], src: (u32, u32), out: (u32, u32), bicubic: bool) -> Vec<[f64; 3]> {
+        let (sw, sh) = (src.0 as usize, src.1 as usize);
+        let (cw, ch) = (sw.div_ceil(2), sh.div_ceil(2));
+        let luma = |x: i64, y: i64| {
+            let (x, y) = (x.clamp(0, sw as i64 - 1) as usize, y.clamp(0, sh as i64 - 1) as usize);
+            f64::from(table[y * sw + x][0])
+        };
+        let chroma = |x: i64, y: i64, i: usize| {
+            let (x, y) = (x.clamp(0, cw as i64 - 1) as usize, y.clamp(0, ch as i64 - 1) as usize);
+            f64::from(table[2 * y * sw + 2 * x][i])
+        };
+        // Texel index and fraction of a tap at `uv` on a `size` axis.
+        let cell = |uv: f64, size: usize| {
+            let pos = uv * size as f64 - 0.5;
+            (pos.floor() as i64, pos - pos.floor())
+        };
+        let cubic = |f: f64| {
+            [
+                f * (-0.5 + f * (1.0 - 0.5 * f)),
+                1.0 + f * f * (-2.5 + 1.5 * f),
+                f * (0.5 + f * (2.0 - 1.5 * f)),
+                f * f * (-0.5 + 0.5 * f),
+            ]
+        };
+        let mut rgb = Vec::with_capacity((out.0 * out.1) as usize);
+        for oy in 0..out.1 {
+            let v = (f64::from(oy) + 0.5) / f64::from(out.1);
+            for ox in 0..out.0 {
+                let u = (f64::from(ox) + 0.5) / f64::from(out.0);
+                let ((lx, fx), (ly, fy)) = (cell(u, sw), cell(v, sh));
+                let y = if bicubic {
+                    let (wx, wy) = (cubic(fx), cubic(fy));
+                    let mut sum = 0.0;
+                    for (j, wj) in wy.iter().enumerate() {
+                        for (i, wi) in wx.iter().enumerate() {
+                            sum += wi * wj * luma(lx - 1 + i as i64, ly - 1 + j as i64);
+                        }
+                    }
+                    sum
+                } else {
+                    let row = |y| luma(lx, y) * (1.0 - fx) + luma(lx + 1, y) * fx;
+                    row(ly) * (1.0 - fy) + row(ly + 1) * fy
+                };
+                let cu = (u + 0.25 / cw as f64).clamp(0.5 / cw as f64, 1.0 - 0.5 / cw as f64);
+                let ((cx, gx), (cy, gy)) = (cell(cu, cw), cell(v, ch));
+                let c = |i| {
+                    let row = |y| chroma(cx, y, i) * (1.0 - gx) + chroma(cx + 1, y, i) * gx;
+                    (row(cy) * (1.0 - gy) + row(cy + 1) * gy - 512.0) / 896.0
+                };
+                let (cb, cr) = (c(1), c(2));
+                let y = (y.clamp(0.0, 65535.0 / 64.0) - 64.0) / 876.0;
+                let unit = |v: f64| v.clamp(0.0, 1.0) * 1023.0;
+                rgb.push([
+                    unit(y + 1.4746 * cr),
+                    unit(y - 0.164553 * cb - 0.571353 * cr),
+                    unit(y + 1.8814 * cb),
+                ]);
+            }
+        }
+        rgb
+    }
+
+    /// Byte-split P010 (no `GL_EXT_texture_norm16`, e.g. PowerVR) filters
+    /// in the shader on joined 16-bit texels, so the hardware's filtering
+    /// precision no longer matters: the worst-case picture (hard
+    /// 0 <-> 1023 edges, random codes, saturated chroma) in PQ passthrough
+    /// into a float target, 4K -> 1080p, 1:1, enlarged and shrunk by odd
+    /// ratios, bilinear and bicubic, stays within one 10-bit code of the
+    /// exact result, and of the R16 / RG16 draw wherever the hardware
+    /// filters R16 exactly.
+    #[test]
+    fn byte_split_matches_norm16_on_worst_case_pictures() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        if !renderer.cpu_p010_is_16bit() {
+            return skip("no 16-bit textures to compare the byte-split P010 with");
+        }
+        renderer.set_output_depth(16);
+        let gl = renderer.gl;
+        let _current = renderer.bind_owned().expect("current");
+        let cases = [
+            ((3840, 2160), (1920, 1080)),
+            ((480, 270), (480, 270)),
+            ((480, 270), (1280, 720)),
+            ((480, 270), (1111, 625)),
+            ((480, 270), (331, 187)),
+        ];
+        for (src, out) in cases {
+            // Every bilinear weight of these is a multiple of 1/16, which
+            // the hardware filters R16 with exactly (odd ratios and the
+            // 9-tap bicubic's shared taps it rounds to its subtexel grid:
+            // several codes at a 0 <-> 1023 edge).
+            let dyadic = matches!((src, out), ((3840, 2160), _) | (_, (480, 270)) | (_, (1280, 720)));
+            let table: Vec<[u16; 3]> = {
+                let codes = worst_case_codes(src);
+                (0..src.1).flat_map(|y| (0..src.0).map(move |x| (x, y))).map(|(x, y)| codes(x, y)).collect()
+            };
+            let frame = cpu_p010(src, (src.0 * 2, src.0 * 2), |x, y| table[(y * src.0 + x) as usize]);
+            let Some((fbo, tex)) = color_target(&renderer, out, GL_RGBA32F, GL_FLOAT) else {
+                return skip("no RGBA32F render target");
+            };
+            let n = (out.0 * out.1 * 4) as usize;
+            let enlarged = out.0 > src.0 || out.1 > src.1;
+            for hq in [false, true] {
+                renderer.set_settings(VideoRenderSettings {
+                    hdr_tone_map: HdrToneMapMode::Passthrough,
+                    high_quality_scaling: hq,
+                    ..VideoRenderSettings::default()
+                });
+                let exact = passthrough_reference(&table, src, out, hq && enlarged);
+                let mut draws = Vec::new();
+                for norm16 in [true, false] {
+                    renderer.cpu_p010_norm16 = norm16;
+                    unsafe { (gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo) };
+                    renderer
+                        .render_cpu_to_current_fb(&frame, out.0, out.1, FitMode::Stretch)
+                        .expect("P010 draw");
+                    assert_eq!(renderer.cpu_p010_is_16bit(), norm16, "no fallback");
+                    let values = read_back::<f32>(&renderer, fbo, out, n, GL_FLOAT);
+                    // Rows from the picture top, as the reference.
+                    let rows: Vec<[f64; 3]> = (0..out.1)
+                        .flat_map(|oy| (0..out.0).map(move |ox| ((out.1 - 1 - oy) * out.0 + ox) as usize))
+                        .map(|i| [0, 1, 2].map(|c| f64::from(values[i * 4 + c]) * 1023.0))
+                        .collect();
+                    draws.push(rows);
+                }
+                // Worst channel difference (codes), where, and how many over 1.
+                let compare = |a: &[[f64; 3]], b: &[[f64; 3]]| {
+                    let (mut worst, mut at, mut over) = (0.0f64, 0usize, 0usize);
+                    for (i, (p, q)) in a.iter().zip(b).enumerate() {
+                        for c in 0..3 {
+                            let d = (p[c] - q[c]).abs();
+                            over += usize::from(d > 1.0);
+                            if d > worst {
+                                (worst, at) = (d, i);
+                            }
+                        }
+                    }
+                    (worst, (at as u32 % out.0, at as u32 / out.0), over)
+                };
+                let what = format!("{}x{} -> {}x{}, high quality {hq}", src.0, src.1, out.0, out.1);
+                let r16 = compare(&draws[0], &exact);
+                let split = compare(&draws[1], &exact);
+                let between = compare(&draws[0], &draws[1]);
+                eprintln!(
+                    "{what}: vs exact R16 {:.3} ({} over 1), byte-split {:.3} ({} over 1); byte-split vs R16 {:.3} ({} over 1)",
+                    r16.0, r16.2, split.0, split.2, between.0, between.2
+                );
+                assert!(split.0 <= 1.0, "{what}: byte-split off the exact result by {:.3} codes at {:?}", split.0, split.1);
+                if dyadic && !(hq && enlarged) {
+                    assert!(between.0 <= 1.0, "{what}: byte-split off R16 by {:.3} codes at {:?}", between.0, between.1);
+                }
+            }
+            unsafe {
+                (gl.delete_framebuffers)(1, &fbo);
+                (gl.delete_textures)(1, &tex);
+            }
+        }
+        renderer.cpu_p010_norm16 = true;
+    }
+
+    /// Byte-split P010 never reaches the hardware filter (PowerVR filters
+    /// UNORM8 with too little precision for the joined bytes: saturated
+    /// speckles at every edge): its planes are `GL_NEAREST`, the draw goes
+    /// through a byte-split program, and forcing `GL_LINEAR` on the planes
+    /// changes no output bit, bilinear, bicubic, tone-mapped with the
+    /// luminance analysis, sharpening and debanding alike, at an odd ratio.
+    /// The other plane layouts keep `GL_LINEAR`.
+    #[test]
+    fn byte_split_draws_ignore_the_hardware_filter() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        type PfnGetTexParameteriv = unsafe extern "C" fn(GLenum, GLenum, *mut GLint);
+        let get_tex_parameteriv: PfnGetTexParameteriv =
+            unsafe { renderer.gl.lookup_fn("glGetTexParameteriv") }.expect("glGetTexParameteriv");
+        let filters = |r: &EglDmaBufRenderer| -> Vec<GLint> {
+            let gl = r.gl;
+            let _current = r.bind_owned().expect("current");
+            let mut out = Vec::new();
+            for id in [r.cpu_y.id, r.cpu_uv.id] {
+                unsafe {
+                    (gl.active_texture)(GL_TEXTURE0);
+                    (gl.bind_texture)(GL_TEXTURE_2D, id);
+                    for pname in [GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER] {
+                        let mut v = 0;
+                        get_tex_parameteriv(GL_TEXTURE_2D, pname, &mut v);
+                        out.push(v);
+                    }
+                }
+            }
+            out
+        };
+        let force_linear = |r: &EglDmaBufRenderer| {
+            let gl = r.gl;
+            let _current = r.bind_owned().expect("current");
+            for id in [r.cpu_y.id, r.cpu_uv.id] {
+                unsafe {
+                    (gl.active_texture)(GL_TEXTURE0);
+                    (gl.bind_texture)(GL_TEXTURE_2D, id);
+                    (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                    (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                }
+            }
+        };
+        let src = (480, 270);
+        let codes = worst_case_codes(src);
+        let frame = cpu_p010(src, (src.0 * 2, src.0 * 2), &codes);
+        let passthrough = VideoRenderSettings {
+            hdr_tone_map: HdrToneMapMode::Passthrough,
+            ..VideoRenderSettings::default()
+        };
+        let all_stages = VideoRenderSettings {
+            sharpness: 0.7,
+            deband: 0.7,
+            high_quality_scaling: true,
+            perceptual_gamut: true,
+            dynamic_peak: false,
+            contrast_recovery: 1.0,
+            ..VideoRenderSettings::default()
+        };
+        let bicubic = VideoRenderSettings {
+            high_quality_scaling: true,
+            ..passthrough
+        };
+        let draws = [
+            ((1111, 625), passthrough),
+            ((331, 187), passthrough),
+            ((1111, 625), bicubic),
+            ((1111, 625), all_stages),
+            ((331, 187), all_stages),
+        ];
+        for (out, settings) in draws {
+            renderer.set_settings(settings);
+            renderer.reset_dynamic_peak();
+            renderer.cpu_p010_norm16 = false;
+            // A fresh upload, which sets the planes' filter.
+            renderer.last_upload = None;
+            renderer.cpu_y.filter = 0;
+            renderer.cpu_uv.filter = 0;
+            let nearest = renderer
+                .render_cpu_to_fbo(&frame, out.0, out.1, FitMode::Stretch)
+                .expect("byte-split draw");
+            assert!(!renderer.cpu_p010_is_16bit());
+            assert_eq!(filters(&renderer), [GL_NEAREST; 4], "byte-split planes are GL_NEAREST");
+            assert!(
+                renderer.variants.iter().any(|(k, p)| k.byte_split && p.is_some()),
+                "drawn with a byte-split program"
+            );
+            let uploads = renderer.cpu_uploads;
+            force_linear(&renderer);
+            let linear = renderer
+                .render_cpu_to_fbo(&frame, out.0, out.1, FitMode::Stretch)
+                .expect("byte-split redraw");
+            assert_eq!(renderer.cpu_uploads, uploads, "redrawn from the same planes");
+            assert_eq!(filters(&renderer), [GL_LINEAR; 4]);
+            let differ = nearest.iter().zip(&linear).filter(|(a, b)| a != b).count();
+            assert_eq!(differ, 0, "{out:?} {settings:?}: the hardware filter moved {differ} values");
+        }
+        // 16-bit P010 and NV12 planes are filtered by the hardware.
+        renderer.set_settings(VideoRenderSettings::default());
+        let mut paths = vec![cpu_nv12(src, (src.0, src.0), |x, y| codes(x, y).map(|c| c >> 2))];
+        if renderer.info.has_r16_norm {
+            renderer.cpu_p010_norm16 = true;
+            paths.push(frame.clone());
+        }
+        for other in paths {
+            renderer
+                .render_cpu_to_fbo(&other, 331, 187, FitMode::Stretch)
+                .expect("filtered draw");
+            assert_eq!(filters(&renderer), [GL_LINEAR; 4], "{:?}", other.format);
         }
     }
 }

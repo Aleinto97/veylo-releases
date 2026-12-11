@@ -1,139 +1,79 @@
-//! Opus decoding through the system libopus (`libopus.so.0`,
-//! `libopus.0.dylib`, `opus.dll`), opened at runtime with the codec
-//! loader shared with `swdec` ([`crate::swdec::set_library_dir`] first).
-//!
-//! No build-time C library or headers: the handful of entry points are
-//! resolved with `libloading` (the same pattern as `pulse.rs`), so a host
-//! without libopus reports the codec as unsupported instead of failing to
-//! link. Opus always decodes at 48 kHz.
+//! Pure-Rust Opus decoder (RFC 6716 with the RFC 8251 errata; Ogg/Matroska
+//! mapping per RFC 7845). No system library: SILK (`silk.rs`), CELT
+//! (`celt.rs`, `celt_bands.rs`, `mdct.rs`), the range decoder (`range.rs`),
+//! packet framing (`packet.rs`) and the per-stream mode glue (`stream.rs`)
+//! are all here. Opus always decodes at 48 kHz.
 //!
 //! The `OpusHead` (Ogg/Matroska `CodecPrivate`, MP4 `dOps` converted by the
-//! demuxer) selects the decoder: channel mapping family 0 (mono/stereo) uses
-//! the plain decoder, family 1 (Vorbis surround order, 1..=8 channels) and
-//! any other family the multistream decoder. Family 1 output is reordered to
+//! demuxer) sets up one elementary decoder per stream. Channel mapping
+//! family 0 is one mono or stereo stream; family 1 (Vorbis surround order,
+//! 1..=8 channels) and any other family split each packet into
+//! self-delimited streams (RFC 6716 appendix B). Family 1 output is put in
 //! the SMPTE/WAVE order [`super::mix::Remixer`] expects (FL FR FC LFE BL BR
-//! SL SR) for free, by permuting the multistream mapping table. Pre-skip is
-//! dropped after creation and every reset, and the header's output gain is
-//! applied to the samples.
+//! SL SR) by permuting the mapping table. Pre-skip is dropped after
+//! creation and every reset, and the header's output gain is applied once,
+//! to the final samples. A packet that fails to decode is concealed (the
+//! decoders' loss concealment) for its duration, keeping the timeline.
+//!
+//! The SILK and CELT code follows the reference implementation (libopus),
+//! from which it is derived; its licence:
+//!
+//! ```text
+//! Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic,
+//!                     Jean-Marc Valin, Timothy B. Terriberry,
+//!                     CSIRO, Gregory Maxwell, Mark Borgerding,
+//!                     Erik de Castro Lopo, Mozilla, Amazon
+//!
+//! Redistribution and use in source and binary forms, with or without
+//! modification, are permitted provided that the following conditions
+//! are met:
+//!
+//! - Redistributions of source code must retain the above copyright
+//! notice, this list of conditions and the following disclaimer.
+//!
+//! - Redistributions in binary form must reproduce the above copyright
+//! notice, this list of conditions and the following disclaimer in the
+//! documentation and/or other materials provided with the distribution.
+//!
+//! - Neither the name of Internet Society, IETF or IETF Trust, nor the
+//! names of specific contributors, may be used to endorse or promote
+//! products derived from this software without specific prior written
+//! permission.
+//!
+//! THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+//! ``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+//! LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+//! A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER
+//! OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+//! EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+//! PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+//! PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+//! LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+//! NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+//! SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//! ```
 
-use std::ffi::{c_char, c_int, c_uchar, CStr};
-use std::sync::OnceLock;
+mod celt;
+mod celt_bands;
+mod celt_tables;
+mod mdct;
+#[cfg(test)]
+mod oracle_tests;
+mod packet;
+pub(crate) mod range;
+mod silk;
+mod stream;
 
 use crate::{AudioFrame, PlayerError, Result};
+use stream::{StreamDecoder, MAX_PACKET_SAMPLES};
 
 /// Opus decodes at this rate (every rate it supports divides it).
 pub const OPUS_RATE: u32 = 48_000;
-/// Longest Opus packet: 120 ms at 48 kHz, per channel.
-const MAX_FRAME_SAMPLES: usize = 5_760;
-/// `OPUS_OK`.
-const OPUS_OK: c_int = 0;
-/// `OPUS_RESET_STATE` (`<opus/opus_defines.h>`).
-const OPUS_RESET_STATE: c_int = 4028;
 
-/// Opaque `OpusDecoder` / `OpusMSDecoder`.
-#[repr(C)]
-struct OpaqueDecoder {
-    _private: [u8; 0],
-}
-
-type CreateFn = unsafe extern "C" fn(i32, c_int, *mut c_int) -> *mut OpaqueDecoder;
-type MsCreateFn = unsafe extern "C" fn(
-    i32,
-    c_int,
-    c_int,
-    c_int,
-    *const c_uchar,
-    *mut c_int,
-) -> *mut OpaqueDecoder;
-type DecodeFloatFn =
-    unsafe extern "C" fn(*mut OpaqueDecoder, *const c_uchar, i32, *mut f32, c_int, c_int) -> c_int;
-type CtlFn = unsafe extern "C" fn(*mut OpaqueDecoder, c_int, ...) -> c_int;
-type DestroyFn = unsafe extern "C" fn(*mut OpaqueDecoder);
-type StrErrorFn = unsafe extern "C" fn(c_int) -> *const c_char;
-
-/// The resolved entry points; the library stays loaded for the process.
-struct Api {
-    create: CreateFn,
-    decode_float: DecodeFloatFn,
-    ctl: CtlFn,
-    destroy: DestroyFn,
-    ms_create: MsCreateFn,
-    ms_decode_float: DecodeFloatFn,
-    ms_ctl: CtlFn,
-    ms_destroy: DestroyFn,
-    strerror: StrErrorFn,
-    _lib: libloading::Library,
-}
-
-/// Library file names to try, best first.
-#[cfg(not(any(target_os = "macos", windows)))]
-const LIBRARIES: &[&str] = &["libopus.so.0", "libopus.so"];
-#[cfg(target_os = "macos")]
-const LIBRARIES: &[&str] = &["libopus.0.dylib", "libopus.dylib"];
-#[cfg(windows)]
-const LIBRARIES: &[&str] = &["opus.dll", "libopus-0.dll"];
-
-/// The name the "not found" error shows.
-const LIBRARY_NAME: &str = LIBRARIES[0];
-
-impl Api {
-    fn load() -> std::result::Result<Self, String> {
-        let lib = crate::swdec::load_shared_library(LIBRARIES)?;
-        Self::resolve(lib).map_err(|e| e.to_string())
-    }
-
-    fn resolve(lib: libloading::Library) -> std::result::Result<Self, libloading::Error> {
-        // SAFETY: every symbol is cast to its exact `<opus/opus.h>` /
-        // `<opus/opus_multistream.h>` signature.
-        unsafe {
-            Ok(Self {
-                create: *lib.get::<CreateFn>(b"opus_decoder_create\0")?,
-                decode_float: *lib.get::<DecodeFloatFn>(b"opus_decode_float\0")?,
-                ctl: *lib.get::<CtlFn>(b"opus_decoder_ctl\0")?,
-                destroy: *lib.get::<DestroyFn>(b"opus_decoder_destroy\0")?,
-                ms_create: *lib.get::<MsCreateFn>(b"opus_multistream_decoder_create\0")?,
-                ms_decode_float: *lib.get::<DecodeFloatFn>(b"opus_multistream_decode_float\0")?,
-                ms_ctl: *lib.get::<CtlFn>(b"opus_multistream_decoder_ctl\0")?,
-                ms_destroy: *lib.get::<DestroyFn>(b"opus_multistream_decoder_destroy\0")?,
-                strerror: *lib.get::<StrErrorFn>(b"opus_strerror\0")?,
-                _lib: lib,
-            })
-        }
-    }
-
-    fn error_text(&self, code: c_int) -> String {
-        // SAFETY: `opus_strerror` returns a static NUL-terminated string.
-        let p = unsafe { (self.strerror)(code) };
-        if p.is_null() {
-            return format!("error {code}");
-        }
-        // SAFETY: non-null, static, NUL-terminated (see above).
-        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
-    }
-}
-
-/// libopus, loaded on first use; `None` when the host has none.
-fn api() -> Option<&'static Api> {
-    static API: OnceLock<Option<Api>> = OnceLock::new();
-    API.get_or_init(|| match Api::load() {
-        Ok(api) => Some(api),
-        Err(e) => {
-            log::info!("audio: libopus unavailable: {e}");
-            None
-        }
-    })
-    .as_ref()
-}
-
-/// Whether libopus (`libopus.so.0` on Linux) could be loaded on this host.
+/// Always `true`: the decoder is built in. (Kept for callers that used to
+/// probe for a system libopus.)
 pub fn available() -> bool {
-    api().is_some()
-}
-
-fn unavailable() -> PlayerError {
-    PlayerError::UnsupportedCodec(format!(
-        "Opus decoder unavailable ({LIBRARY_NAME} not found)"
-    ))
+    true
 }
 
 fn invalid(what: impl std::fmt::Display) -> PlayerError {
@@ -257,36 +197,35 @@ pub(crate) fn vorbis_to_wave(channels: usize) -> Option<&'static [usize]> {
     })
 }
 
+/// Where one output channel comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Single,
-    Multistream,
+enum Source {
+    Silence,
+    /// Stream index and channel within that stream.
+    Stream(usize, usize),
 }
 
-/// One Opus stream decoded through libopus.
+/// One Opus track: its elementary streams, the channel routing and the
+/// pre-skip / gain bookkeeping.
 pub struct OpusDecoder {
-    api: &'static Api,
-    state: *mut OpaqueDecoder,
-    kind: Kind,
     head: OpusHead,
+    streams: Vec<StreamDecoder>,
+    /// Per output channel (WAVE order).
+    routes: Vec<Source>,
     gain: f32,
     /// Samples (per channel) still to drop before output starts.
     skip: usize,
+    /// Duration of the last good packet (concealment length for a bad one).
+    last_duration: usize,
+    /// One stream's decoded samples (at most stereo).
+    buf: Vec<f32>,
     pcm: Vec<f32>,
 }
-
-// SAFETY: the libopus decoder state is plain heap memory owned exclusively
-// by this value; libopus has no thread affinity, and `&mut self` serialises
-// every call into it.
-unsafe impl Send for OpusDecoder {}
-// SAFETY: every call into libopus takes `&mut self`; `&self` only reads
-// plain Rust fields.
-unsafe impl Sync for OpusDecoder {}
 
 impl std::fmt::Debug for OpusDecoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OpusDecoder")
-            .field("kind", &self.kind)
+            .field("streams", &self.streams.len())
             .field("head", &self.head)
             .finish()
     }
@@ -296,59 +235,41 @@ impl OpusDecoder {
     /// Create a decoder from the track's `OpusHead` (`extra`); without one a
     /// plain mono (`channels == 1`) or stereo stream is assumed.
     pub fn new(extra: &[u8], channels: u16) -> Result<Self> {
-        let api = api().ok_or_else(unavailable)?;
         let head = if extra.is_empty() {
             OpusHead::simple(channels)
         } else {
             OpusHead::parse(extra)?
         };
-        let mut err: c_int = OPUS_OK;
-        let (state, kind) = if head.mapping_family == 0 {
-            // SAFETY: valid rate and channel count; `err` outlives the call.
-            let st =
-                unsafe { (api.create)(OPUS_RATE as i32, c_int::from(head.channels), &mut err) };
-            (st, Kind::Single)
-        } else {
-            let mapping: Vec<u8> = match (head.mapping_family, vorbis_to_wave(head.mapping.len())) {
-                (1, Some(order)) => order.iter().map(|&i| head.mapping[i]).collect(),
-                _ => head.mapping.clone(),
-            };
-            // SAFETY: `mapping` holds `channels` entries validated against
-            // the stream counts; `err` outlives the call.
-            let st = unsafe {
-                (api.ms_create)(
-                    OPUS_RATE as i32,
-                    c_int::from(head.channels),
-                    c_int::from(head.stream_count),
-                    c_int::from(head.coupled_count),
-                    mapping.as_ptr(),
-                    &mut err,
-                )
-            };
-            (st, Kind::Multistream)
+        let mapping: Vec<u8> = match (head.mapping_family, vorbis_to_wave(head.mapping.len())) {
+            (1, Some(order)) => order.iter().map(|&i| head.mapping[i]).collect(),
+            _ => head.mapping.clone(),
         };
-        if state.is_null() || err != OPUS_OK {
-            if !state.is_null() {
-                let destroy = match kind {
-                    Kind::Single => api.destroy,
-                    Kind::Multistream => api.ms_destroy,
-                };
-                // SAFETY: a decoder libopus just created, destroyed once.
-                unsafe { destroy(state) };
-            }
-            return Err(invalid(format!(
-                "creating decoder: {}",
-                api.error_text(err)
-            )));
-        }
+        let coupled = usize::from(head.coupled_count);
+        let streams: Vec<StreamDecoder> = (0..usize::from(head.stream_count))
+            .map(|s| StreamDecoder::new(if s < coupled { 2 } else { 1 }))
+            .collect();
+        let routes = mapping
+            .iter()
+            .map(|&m| {
+                let m = usize::from(m);
+                if m == 255 {
+                    Source::Silence
+                } else if m < 2 * coupled {
+                    Source::Stream(m / 2, m % 2)
+                } else {
+                    Source::Stream(m - coupled, 0)
+                }
+            })
+            .collect();
         let channels = usize::from(head.channels);
         Ok(Self {
-            api,
-            state,
-            kind,
+            streams,
+            routes,
             gain: head.gain(),
             skip: usize::from(head.pre_skip),
-            pcm: vec![0.0; MAX_FRAME_SAMPLES * channels],
+            last_duration: 960,
+            buf: vec![0.0; 2 * MAX_PACKET_SAMPLES],
+            pcm: vec![0.0; channels * MAX_PACKET_SAMPLES],
             head,
         })
     }
@@ -362,43 +283,116 @@ impl OpusDecoder {
     }
 
     /// Decode one packet into an interleaved 48 kHz frame (SMPTE/WAVE order).
-    /// Undecodable packets are logged and skipped (empty result).
+    /// An undecodable packet is logged and concealed for its duration.
     pub fn decode(&mut self, data: &[u8], pts: f64) -> Result<Vec<AudioFrame>> {
         if data.is_empty() {
             return Ok(Vec::new());
         }
-        let Ok(len) = i32::try_from(data.len()) else {
-            log::warn!("audio: skipping oversized Opus packet at {pts:.3}s");
-            return Ok(Vec::new());
+        let frames = match self.decode_packet(data) {
+            Some(n) => {
+                self.last_duration = n;
+                n
+            }
+            None => {
+                let n = self.duration_of(data).unwrap_or(self.last_duration);
+                log::warn!("audio: concealing undecodable Opus packet at {pts:.3}s");
+                self.conceal(n)
+            }
         };
-        let decode = match self.kind {
-            Kind::Single => self.api.decode_float,
-            Kind::Multistream => self.api.ms_decode_float,
-        };
-        // SAFETY: `pcm` holds MAX_FRAME_SAMPLES frames of `channels`
-        // samples, the most libopus writes for `frame_size`.
-        let n = unsafe {
-            decode(
-                self.state,
-                data.as_ptr(),
-                len,
-                self.pcm.as_mut_ptr(),
-                MAX_FRAME_SAMPLES as c_int,
-                0,
-            )
-        };
-        if n < 0 {
-            log::warn!(
-                "audio: skipping undecodable Opus packet at {pts:.3}s: {}",
-                self.api.error_text(n)
-            );
-            return Ok(Vec::new());
+        Ok(self.emit(frames, pts).into_iter().collect())
+    }
+
+    /// The duration a packet claims (its first stream's TOC).
+    fn duration_of(&self, data: &[u8]) -> Option<usize> {
+        let p = packet::parse(data, self.streams.len() > 1)?;
+        Some(p.samples()).filter(|&n| n > 0 && n <= MAX_PACKET_SAMPLES)
+    }
+
+    /// `opus_multistream_decode_native`: decode every stream and route its
+    /// channels into `pcm`. `None` for an invalid or undecodable packet.
+    fn decode_packet(&mut self, data: &[u8]) -> Option<usize> {
+        let nb = self.streams.len();
+        if data.len() < 2 * nb - 1 {
+            return None;
         }
-        let frames = (n as usize).min(MAX_FRAME_SAMPLES);
+        // Validate the framing first: every stream must be present and
+        // equally long.
+        let mut rest = data;
+        let mut samples = None;
+        for s in 0..nb {
+            let p = packet::parse(rest, s + 1 != nb)?;
+            if *samples.get_or_insert(p.samples()) != p.samples() {
+                return None;
+            }
+            rest = &rest[p.packet_len..];
+        }
+        let mut rest = data;
+        let mut frames = 0;
+        for s in 0..nb {
+            let (n, used) = self.streams[s]
+                .decode(rest, s + 1 != nb, &mut self.buf)
+                .ok()?;
+            rest = &rest[used..];
+            frames = n;
+            self.route(s, n);
+        }
+        self.silence_unmapped(frames);
+        Some(frames)
+    }
+
+    /// Conceal `frames` samples per channel on every stream.
+    fn conceal(&mut self, frames: usize) -> usize {
+        for s in 0..self.streams.len() {
+            let n = self.streams[s]
+                .decode_lost(&mut self.buf, frames)
+                .unwrap_or(0);
+            if n < frames {
+                let ch = self.streams[s].channels();
+                self.buf[n * ch..frames * ch].fill(0.0);
+            }
+            self.route(s, frames);
+        }
+        self.silence_unmapped(frames);
+        frames
+    }
+
+    /// Copy stream `s` (in `buf`) to the output channels it feeds.
+    fn route(&mut self, s: usize, frames: usize) {
+        let out_ch = self.routes.len();
+        let in_ch = self.streams[s].channels();
+        for (c, &src) in self.routes.iter().enumerate() {
+            if let Source::Stream(stream, k) = src {
+                if stream == s {
+                    for (o, i) in self.pcm[c..frames * out_ch]
+                        .iter_mut()
+                        .step_by(out_ch)
+                        .zip(self.buf[k..frames * in_ch].iter().step_by(in_ch))
+                    {
+                        *o = *i;
+                    }
+                }
+            }
+        }
+    }
+
+    fn silence_unmapped(&mut self, frames: usize) {
+        let out_ch = self.routes.len();
+        for (c, &src) in self.routes.iter().enumerate() {
+            if src == Source::Silence {
+                for o in self.pcm[c..frames * out_ch].iter_mut().step_by(out_ch) {
+                    *o = 0.0;
+                }
+            }
+        }
+    }
+
+    /// Drop the pre-skip, apply the gain and wrap the samples.
+    fn emit(&mut self, frames: usize, pts: f64) -> Option<AudioFrame> {
+        let frames = frames.min(MAX_PACKET_SAMPLES);
         let skip = self.skip.min(frames);
         self.skip -= skip;
         if skip == frames {
-            return Ok(Vec::new());
+            return None;
         }
         let ch = usize::from(self.head.channels);
         let src = &self.pcm[skip * ch..frames * ch];
@@ -409,34 +403,20 @@ impl OpusDecoder {
         } else {
             src.to_vec()
         };
-        Ok(vec![AudioFrame {
+        Some(AudioFrame {
             pts_secs: pts,
             sample_rate: OPUS_RATE,
             channels: u16::from(self.head.channels),
             samples,
-        }])
+        })
     }
 
     /// Drop decoder history (seek); pre-skip applies again.
     pub fn reset(&mut self) {
-        let ctl = match self.kind {
-            Kind::Single => self.api.ctl,
-            Kind::Multistream => self.api.ms_ctl,
-        };
-        // SAFETY: a live decoder; OPUS_RESET_STATE takes no argument.
-        unsafe { ctl(self.state, OPUS_RESET_STATE) };
+        for s in &mut self.streams {
+            s.reset();
+        }
         self.skip = usize::from(self.head.pre_skip);
-    }
-}
-
-impl Drop for OpusDecoder {
-    fn drop(&mut self) {
-        let destroy = match self.kind {
-            Kind::Single => self.api.destroy,
-            Kind::Multistream => self.api.ms_destroy,
-        };
-        // SAFETY: created by the matching constructor, destroyed once.
-        unsafe { destroy(self.state) };
     }
 }
 
@@ -536,21 +516,15 @@ mod tests {
     }
 
     #[test]
-    fn missing_library_or_header_is_unsupported() {
-        if !available() {
-            let err = OpusDecoder::new(&[], 2).unwrap_err();
-            assert!(err.to_string().contains(LIBRARY_NAME), "{err}");
-            #[cfg(target_os = "linux")]
-            assert!(err.to_string().contains("libopus.so.0"), "{err}");
-            return;
-        }
+    fn bad_header_is_unsupported_and_garbage_is_concealed() {
+        assert!(available());
         assert!(matches!(
             OpusDecoder::new(b"NotOpus.....", 2),
             Err(PlayerError::UnsupportedCodec(_))
         ));
         let mut dec = OpusDecoder::new(&[], 1).unwrap();
         assert_eq!(dec.channels(), 1);
-        // Garbage is skipped, not fatal; reset works on a live decoder.
+        // Garbage is concealed or skipped, never fatal; reset works.
         assert!(dec.decode(&[0xff; 3], 0.0).is_ok());
         assert!(dec.decode(&[], 0.0).unwrap().is_empty());
         dec.reset();

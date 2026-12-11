@@ -287,13 +287,21 @@ class RustStatsHud extends StatefulWidget {
     _ => 'None',
   };
 
-  /// `DMA-BUF nv12`, `CPU upload`, `None`.
+  /// `DMA-BUF nv12`, `CPU upload`, `None`; Android's AHardwareBuffer paths
+  /// by name.
   static String renderPathLabel(String path) {
+    switch (path) {
+      case 'dmabuf_ahb_yuv':
+        return 'Zero-copy (AHardwareBuffer, YUV)';
+      case 'dmabuf_ahb_driver':
+        return 'Zero-copy (AHardwareBuffer, driver YUV)';
+    }
     if (path.startsWith('dmabuf')) {
       final rest = path.substring(6).replaceAll('_', ' ').trim();
       return rest.isEmpty ? 'DMA-BUF' : 'DMA-BUF $rest';
     }
     return switch (path) {
+      'mediacodec_surface' => 'Direct to display (MediaCodec surface)',
       'cpu_upload' => 'CPU upload',
       'none' => 'None',
       _ => 'Other',
