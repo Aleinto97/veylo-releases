@@ -1,11 +1,14 @@
 //! VideoToolbox hardware decoding (macOS).
 //!
 //! A `VTDecompressionSession` decodes H.264, HEVC (Main / Main10, and the
-//! Dolby Vision Profile 5 base layer), VP9 and AV1 into `CVPixelBuffer`s
-//! (`420v` / `420f` NV12, `x420` / `xf20` P010), which are copied into
-//! [`VideoFrame`]s for the CGL renderer. Everything goes through hand-written
-//! `extern "C"` declarations for the VideoToolbox, CoreMedia, CoreVideo and
-//! CoreFoundation frameworks (no extra crates, no bindgen).
+//! Dolby Vision Profile 5 base layer), VP9 and AV1 into IOSurface-backed
+//! `CVPixelBuffer`s (`420v` / `420f` NV12, `x420` / `xf20` P010). They leave
+//! as they are, retained, in [`crate::ZeroCopyFrame`]s
+//! ([`crate::VideoDecoder::decode_dmabuf`], for a system video layer: see
+//! `hwdec/pixel_buffer_macos.rs`), or copied into [`VideoFrame`]s for the
+//! GPU renderers ([`crate::VideoDecoder::decode`]). Everything goes through
+//! hand-written `extern "C"` declarations for the VideoToolbox, CoreMedia,
+//! CoreVideo and CoreFoundation frameworks (no extra crates, no bindgen).
 //!
 //! * Format descriptions come from the container's `avcC` / `hvcC` / `vpcC`
 //!   / `av1C` record. Annex B streams (TS / HLS) without one build theirs
@@ -993,7 +996,7 @@ pub(crate) fn plane_geometry(
 
 #[cfg(target_os = "macos")]
 #[allow(non_upper_case_globals, non_snake_case, dead_code)]
-mod ffi {
+pub(super) mod ffi {
     use std::ffi::{c_char, c_int, c_void};
 
     use super::CMTime;
@@ -1171,6 +1174,7 @@ mod ffi {
     extern "C" {
         pub static kCVPixelBufferPixelFormatTypeKey: CFStringRef;
         pub static kCVPixelBufferIOSurfacePropertiesKey: CFStringRef;
+        pub static kCVPixelBufferMetalCompatibilityKey: CFStringRef;
 
         pub fn CVPixelBufferLockBaseAddress(pixel_buffer: CVImageBufferRef, lock_flags: u64)
             -> i32;
@@ -1237,7 +1241,7 @@ mod ffi {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "macos")]
-mod imp {
+pub(super) mod imp {
     use std::collections::HashMap;
     use std::ffi::{c_void, CStr};
     use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -1246,8 +1250,12 @@ mod imp {
 
     use super::ffi::*;
     use super::*;
-    use crate::hwdec::HwProbe;
-    use crate::{Packet, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame};
+    use crate::hwdec::pixel_buffer_macos::{CopiedPicture, PixelBufferImage};
+    use crate::hwdec::{HwProbe, DRM_FORMAT_NV12, DRM_FORMAT_P010};
+    use crate::{
+        DmaBufExport, Packet, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame,
+        ZeroCopyFrame,
+    };
 
     /// Consecutive packets VideoToolbox may reject before the decoder gives
     /// up (and the engine switches to software decoding).
@@ -1261,12 +1269,16 @@ mod imp {
         m.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The supplemental VP9 decoder (macOS 11+) registers once per process.
+    /// The supplemental VP9 and AV1 decoders (macOS 11+; AV1 where the Mac
+    /// has one) register once per process.
     fn register_supplemental_decoders() {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
-            // SAFETY: plain call; a no-op where no supplemental decoder exists.
-            unsafe { VTRegisterSupplementalVideoDecoderIfAvailable(FOURCC_VP09) };
+            // SAFETY: plain calls; no-ops where no supplemental decoder exists.
+            unsafe {
+                VTRegisterSupplementalVideoDecoderIfAvailable(FOURCC_VP09);
+                VTRegisterSupplementalVideoDecoderIfAvailable(FOURCC_AV01);
+            }
         });
     }
 
@@ -1306,7 +1318,8 @@ mod imp {
             vendor: "Apple".into(),
             profiles,
             codecs,
-            zero_copy: false,
+            // Decoded pixel buffers leave as they are (`decode_dmabuf`).
+            zero_copy: true,
         })
     }
 
@@ -1319,7 +1332,7 @@ mod imp {
     // -- CoreFoundation ownership ------------------------------------------
 
     /// An owned CoreFoundation reference, released on drop.
-    struct Cf(CFTypeRef);
+    pub(in crate::hwdec) struct Cf(pub(in crate::hwdec) CFTypeRef);
 
     // SAFETY: the CF objects held here (dictionaries, numbers, data,
     // strings, format descriptions, block and sample buffers) are
@@ -1344,7 +1357,7 @@ mod imp {
         }
     }
 
-    fn cf_dictionary() -> Result<Cf> {
+    pub(in crate::hwdec) fn cf_dictionary() -> Result<Cf> {
         // SAFETY: the type callbacks are CoreFoundation's statics.
         let raw = unsafe {
             CFDictionaryCreateMutable(
@@ -1357,13 +1370,13 @@ mod imp {
         Cf::new(raw as CFTypeRef, "a dictionary")
     }
 
-    fn cf_set(dict: &Cf, key: CFStringRef, value: CFTypeRef) {
+    pub(in crate::hwdec) fn cf_set(dict: &Cf, key: CFStringRef, value: CFTypeRef) {
         // SAFETY: `dict` is a mutable dictionary we created; the dictionary
         // retains key and value.
         unsafe { CFDictionarySetValue(dict.0 as CFMutableDictionaryRef, key, value) };
     }
 
-    fn cf_i32(v: i32) -> Result<Cf> {
+    pub(in crate::hwdec) fn cf_i32(v: i32) -> Result<Cf> {
         // SAFETY: `v` outlives the call, which copies it.
         let raw = unsafe {
             CFNumberCreate(
@@ -1375,7 +1388,7 @@ mod imp {
         Cf::new(raw, "a number")
     }
 
-    fn cf_data(bytes: &[u8]) -> Result<Cf> {
+    pub(in crate::hwdec) fn cf_data(bytes: &[u8]) -> Result<Cf> {
         // SAFETY: CFDataCreate copies the bytes.
         let raw = unsafe { CFDataCreate(ptr::null(), bytes.as_ptr(), bytes.len() as CFIndex) };
         Cf::new(raw, "a data object")
@@ -1465,95 +1478,8 @@ mod imp {
 
     // -- Decoded pictures --------------------------------------------------
 
-    /// A retained `CVPixelBuffer`.
-    struct PixelBuffer(CVImageBufferRef);
-
-    // SAFETY: CVPixelBuffers are reference counted thread-safely, and the
-    // decoder only reads them (under a read-only base address lock).
-    unsafe impl Send for PixelBuffer {}
-
-    impl PixelBuffer {
-        /// # Safety
-        /// `raw` must be a valid CVImageBuffer.
-        unsafe fn retain(raw: CVImageBufferRef) -> PixelBuffer {
-            CFRetain(raw as CFTypeRef);
-            PixelBuffer(raw)
-        }
-    }
-
-    impl Drop for PixelBuffer {
-        fn drop(&mut self) {
-            // SAFETY: we own one reference.
-            unsafe { CFRelease(self.0 as CFTypeRef) };
-        }
-    }
-
-    /// Unlocks a pixel buffer's base address on drop.
-    struct BaseAddressLock(CVImageBufferRef);
-
-    impl Drop for BaseAddressLock {
-        fn drop(&mut self) {
-            // SAFETY: locked read-only by `copy_frame`.
-            unsafe { CVPixelBufferUnlockBaseAddress(self.0, PIXEL_BUFFER_LOCK_READ_ONLY) };
-        }
-    }
-
-    /// A decoded picture's pixels, tightly packed.
-    struct CopiedPicture {
-        format: PixelFormat,
-        range: ColorRange,
-        width: u32,
-        height: u32,
-        y_plane: Vec<u8>,
-        uv_plane: Vec<u8>,
-    }
-
-    /// Copy the visible pixels of `buf`.
-    fn copy_frame(buf: &PixelBuffer) -> Result<CopiedPicture> {
-        let pb = buf.0;
-        // SAFETY: `pb` is retained by `buf`; the plane addresses are read
-        // between lock and unlock, and every slice stays within
-        // `stride * plane_rows` bytes of its plane.
-        unsafe {
-            let code = CVPixelBufferGetPixelFormatType(pb);
-            let (format, range) = describe_pixel_format(code).ok_or_else(|| {
-                hw_err(format!(
-                    "VideoToolbox returned an unexpected pixel format '{}'",
-                    fourcc_name(code)
-                ))
-            })?;
-            if CVPixelBufferIsPlanar(pb) == 0 || CVPixelBufferGetPlaneCount(pb) < 2 {
-                return Err(hw_err("VideoToolbox returned a non-planar picture"));
-            }
-            if CVPixelBufferLockBaseAddress(pb, PIXEL_BUFFER_LOCK_READ_ONLY) != 0 {
-                return Err(hw_err("could not lock a decoded picture"));
-            }
-            let _unlock = BaseAddressLock(pb);
-            let width = CVPixelBufferGetWidth(pb);
-            let height = CVPixelBufferGetHeight(pb);
-            let bps = if format == PixelFormat::P010 { 2 } else { 1 };
-            let (y_row, uv_row, uv_rows) = plane_geometry(width, height, bps);
-            let plane = |index: usize, row: usize, rows: usize| -> Result<Vec<u8>> {
-                let base = CVPixelBufferGetBaseAddressOfPlane(pb, index) as *const u8;
-                let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, index);
-                let rows = rows.min(CVPixelBufferGetHeightOfPlane(pb, index));
-                if base.is_null() || rows == 0 || row > stride {
-                    return Err(hw_err("a decoded picture plane is not readable"));
-                }
-                let src = std::slice::from_raw_parts(base, stride * (rows - 1) + row);
-                pack_rows(src, stride, row, rows)
-                    .ok_or_else(|| hw_err("a decoded picture plane is too small"))
-            };
-            Ok(CopiedPicture {
-                format,
-                range,
-                width: width as u32,
-                height: height as u32,
-                y_plane: plane(0, y_row, height)?,
-                uv_plane: plane(1, uv_row, uv_rows)?,
-            })
-        }
-    }
+    /// A retained `CVPixelBuffer` (`hwdec/pixel_buffer_macos.rs`).
+    type PixelBuffer = PixelBufferImage;
 
     // -- Shared state and the output callback ------------------------------
 
@@ -1663,6 +1589,12 @@ mod imp {
                     kCVPixelBufferIOSurfacePropertiesKey,
                     iosurface.0,
                 );
+                // What a system video layer (and Metal) shows without a copy.
+                cf_set(
+                    &attributes,
+                    kCVPixelBufferMetalCompatibilityKey,
+                    kCFBooleanTrue,
+                );
             }
             let callback = VTDecompressionOutputCallbackRecord {
                 decompression_output_callback: Some(output_callback),
@@ -1742,7 +1674,8 @@ mod imp {
         disposable: bool,
     }
 
-    /// VideoToolbox decoding into system-memory NV12 / P010 frames.
+    /// VideoToolbox decoding into NV12 / P010 pixel buffers, handed on as
+    /// they are or copied into system-memory frames.
     pub struct VideoToolboxDecoder {
         // Field order matters: the session goes (waited for, invalidated,
         // released) before `shared`, the callback's refcon. `Drop` makes
@@ -2303,7 +2236,7 @@ mod imp {
                 height,
                 y_plane,
                 uv_plane,
-            } = copy_frame(buf)?;
+            } = buf.copy_out()?;
             let bps = if format == PixelFormat::P010 { 2 } else { 1 };
             let (y_row, uv_row, _) = plane_geometry(width as usize, height as usize, bps);
             let color = self.picture_color(height, range);
@@ -2325,9 +2258,49 @@ mod imp {
             })
         }
 
-        /// Pictures ready in presentation order (all of them with `drain`).
-        fn collect(&mut self, drain: bool) -> Result<Vec<VideoFrame>> {
-            let ready = {
+        /// The picture still in its pixel buffer: nothing is locked or
+        /// copied, the buffer is kept alive by the frame.
+        fn to_zero_copy(&self, pts_secs: f64, buf: PixelBuffer) -> Result<ZeroCopyFrame> {
+            let code = buf.pixel_format();
+            let (format, range) = buf.layout().ok_or_else(|| {
+                hw_err(format!(
+                    "VideoToolbox returned an unexpected pixel format '{}'",
+                    fourcc_name(code)
+                ))
+            })?;
+            let (width, height) = buf.size();
+            let color = self.picture_color(height, range);
+            Ok(ZeroCopyFrame {
+                dmabuf: DmaBufExport {
+                    width,
+                    height,
+                    fourcc: if format == PixelFormat::P010 {
+                        DRM_FORMAT_P010
+                    } else {
+                        DRM_FORMAT_NV12
+                    },
+                    modifier: 0,
+                    planes: Vec::new(),
+                    pixel_buffer: Some(buf),
+                },
+                display_width: width,
+                display_height: height,
+                pts_secs,
+                format,
+                color_space: color.color_space,
+                transfer: color.transfer,
+                color_range: color.color_range,
+                hdr_metadata: color.hdr_metadata,
+                sar: color.sar,
+                rotation_deg: color.rotation_deg,
+                surface_lease: None,
+            })
+        }
+
+        /// Pictures ready in presentation order (all of them with `drain`),
+        /// still in their pixel buffers.
+        fn collect(&mut self, drain: bool) -> Vec<(f64, PixelBuffer)> {
+            let mut ready = {
                 let mut s = lock(&self.shared);
                 if drain {
                     s.queue.drain()
@@ -2335,17 +2308,104 @@ mod imp {
                     s.queue.pop_ready(self.reorder_depth)
                 }
             };
-            let mut frames = Vec::with_capacity(ready.len());
-            for (pts_secs, buf) in ready {
-                if below_seek_floor(self.seek_floor, pts_secs) {
-                    continue;
-                }
-                frames.push(self.to_frame(pts_secs, &buf)?);
-            }
-            if !frames.is_empty() {
+            ready.retain(|(pts_secs, _)| !below_seek_floor(self.seek_floor, *pts_secs));
+            if !ready.is_empty() {
                 self.recovering = false;
                 self.consecutive_errors = 0;
             }
+            ready
+        }
+
+        /// [`Self::collect`] copied into system memory.
+        fn frames(&self, ready: Vec<(f64, PixelBuffer)>) -> Result<Vec<VideoFrame>> {
+            ready
+                .iter()
+                .map(|(pts_secs, buf)| self.to_frame(*pts_secs, buf))
+                .collect()
+        }
+
+        /// [`Self::collect`] handed on as it is.
+        fn zero_copy_frames(&self, ready: Vec<(f64, PixelBuffer)>) -> Result<Vec<ZeroCopyFrame>> {
+            ready
+                .into_iter()
+                .map(|(pts_secs, buf)| self.to_zero_copy(pts_secs, buf))
+                .collect()
+        }
+
+        /// Decode one packet; the pictures that are ready, in their pixel
+        /// buffers.
+        fn decode_buffers(&mut self, packet: &Packet) -> Result<Vec<(f64, PixelBuffer)>> {
+            self.check_session_lost()?;
+            if packet.data.is_empty() {
+                return Ok(self.collect(false));
+            }
+            let prepared = match self.nal_codec {
+                Some(codec) => match self.prepare_nal(codec, packet) {
+                    Some(p) => p,
+                    None => return Ok(self.collect(false)),
+                },
+                None if self.track.codec == VideoCodec::Vp9 => self.prepare_vp9(packet),
+                None => self.prepare_av1(packet),
+            };
+            if prepared.sample.is_empty() || self.spec.is_none() {
+                return Ok(self.collect(false));
+            }
+            if self.need_keyframe {
+                if !prepared.keyframe {
+                    return Ok(self.collect(false));
+                }
+                self.skip_rasl = prepared.open_gop;
+            } else if prepared.keyframe {
+                // Decoding runs on: RASL pictures of a later CRA decode.
+                self.skip_rasl = false;
+            }
+            if self.skip_rasl && prepared.rasl {
+                // Their references precede the CRA the decode started at.
+                return Ok(self.collect(false));
+            }
+            if !prepared.keyframe
+                && prepared.disposable
+                && bitstream::seek_skips_decode(self.seek_floor, packet.pts_secs)
+            {
+                // Seek pre-roll: hidden anyway, and no later picture
+                // references it.
+                self.skipped_decodes += 1;
+                return Ok(self.collect(false));
+            }
+            self.ensure_session()?;
+            let hide = below_seek_floor(self.seek_floor, packet.pts_secs);
+            let mut status = self.submit(&prepared.sample, packet, hide)?;
+            if matches!(status, VT_INVALID_SESSION | VT_MALFUNCTION) {
+                self.recover(status)?;
+                if prepared.keyframe {
+                    status = self.submit(&prepared.sample, packet, hide)?;
+                    if matches!(status, VT_INVALID_SESSION | VT_MALFUNCTION) {
+                        return Err(hw_err(format!(
+                            "the VideoToolbox session failed again after a restart (OSStatus {status})"
+                        )));
+                    }
+                } else {
+                    return Ok(self.collect(false));
+                }
+            }
+            if status == NO_ERR {
+                self.need_keyframe = false;
+            } else {
+                self.note_error(status)?;
+            }
+            let frames = self.collect(false);
+            self.check_session_lost()?;
+            Ok(frames)
+        }
+
+        /// Drain the session; every picture left, in its pixel buffer.
+        fn flush_buffers(&mut self) -> Result<Vec<(f64, PixelBuffer)>> {
+            if let Some(session) = &self.session {
+                session.finish_delayed();
+                session.wait();
+            }
+            let frames = self.collect(true);
+            self.check_session_lost()?;
             Ok(frames)
         }
 
@@ -2371,77 +2431,23 @@ mod imp {
         }
 
         fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>> {
-            self.check_session_lost()?;
-            if packet.data.is_empty() {
-                return self.collect(false);
-            }
-            let prepared = match self.nal_codec {
-                Some(codec) => match self.prepare_nal(codec, packet) {
-                    Some(p) => p,
-                    None => return self.collect(false),
-                },
-                None if self.track.codec == VideoCodec::Vp9 => self.prepare_vp9(packet),
-                None => self.prepare_av1(packet),
-            };
-            if prepared.sample.is_empty() || self.spec.is_none() {
-                return self.collect(false);
-            }
-            if self.need_keyframe {
-                if !prepared.keyframe {
-                    return self.collect(false);
-                }
-                self.skip_rasl = prepared.open_gop;
-            } else if prepared.keyframe {
-                // Decoding runs on: RASL pictures of a later CRA decode.
-                self.skip_rasl = false;
-            }
-            if self.skip_rasl && prepared.rasl {
-                // Their references precede the CRA the decode started at.
-                return self.collect(false);
-            }
-            if !prepared.keyframe
-                && prepared.disposable
-                && bitstream::seek_skips_decode(self.seek_floor, packet.pts_secs)
-            {
-                // Seek pre-roll: hidden anyway, and no later picture
-                // references it.
-                self.skipped_decodes += 1;
-                return self.collect(false);
-            }
-            self.ensure_session()?;
-            let hide = below_seek_floor(self.seek_floor, packet.pts_secs);
-            let mut status = self.submit(&prepared.sample, packet, hide)?;
-            if matches!(status, VT_INVALID_SESSION | VT_MALFUNCTION) {
-                self.recover(status)?;
-                if prepared.keyframe {
-                    status = self.submit(&prepared.sample, packet, hide)?;
-                    if matches!(status, VT_INVALID_SESSION | VT_MALFUNCTION) {
-                        return Err(hw_err(format!(
-                            "the VideoToolbox session failed again after a restart (OSStatus {status})"
-                        )));
-                    }
-                } else {
-                    return self.collect(false);
-                }
-            }
-            if status == NO_ERR {
-                self.need_keyframe = false;
-            } else {
-                self.note_error(status)?;
-            }
-            let frames = self.collect(false)?;
-            self.check_session_lost()?;
-            Ok(frames)
+            let ready = self.decode_buffers(packet)?;
+            self.frames(ready)
         }
 
         fn flush(&mut self) -> Result<Vec<VideoFrame>> {
-            if let Some(session) = &self.session {
-                session.finish_delayed();
-                session.wait();
-            }
-            let frames = self.collect(true)?;
-            self.check_session_lost()?;
-            Ok(frames)
+            let ready = self.flush_buffers()?;
+            self.frames(ready)
+        }
+
+        fn decode_dmabuf(&mut self, packet: &Packet) -> Result<Option<Vec<ZeroCopyFrame>>> {
+            let ready = self.decode_buffers(packet)?;
+            self.zero_copy_frames(ready).map(Some)
+        }
+
+        fn flush_dmabuf(&mut self) -> Result<Option<Vec<ZeroCopyFrame>>> {
+            let ready = self.flush_buffers()?;
+            self.zero_copy_frames(ready).map(Some)
         }
 
         fn reset(&mut self) -> Result<()> {

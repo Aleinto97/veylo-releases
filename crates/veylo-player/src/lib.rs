@@ -487,6 +487,13 @@ pub struct DmaBufExport {
     /// the decoder.
     #[cfg(windows)]
     pub d3d11: Option<crate::hwdec::d3d11_windows::D3d11Picture>,
+    /// macOS: the picture is this retained `CVPixelBuffer` (VideoToolbox's
+    /// IOSurface) instead of a DMA-BUF; `planes` is empty. The host hands
+    /// it to a system video layer, or copies it out
+    /// ([`crate::hwdec::pixel_buffer_macos::copy_to_cpu`]) for a GPU
+    /// renderer. Dropping it releases the buffer.
+    #[cfg(target_os = "macos")]
+    pub pixel_buffer: Option<crate::hwdec::pixel_buffer_macos::PixelBufferImage>,
 }
 
 /// A decoded hardware picture exported as a Linux DMA-BUF without copying

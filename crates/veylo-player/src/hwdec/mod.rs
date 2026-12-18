@@ -40,6 +40,12 @@ pub mod mf;
 /// no OS types, tested on every host.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod texture_hold;
+/// Decoded `CVPixelBuffer`s handed on without a copy (macOS).
+#[cfg(target_os = "macos")]
+pub mod pixel_buffer_macos;
+/// macOS output through a system video layer: policy, HDR metadata and
+/// buffer bookkeeping, no FFI (tested on every host).
+pub mod video_output_macos;
 #[cfg(target_os = "macos")]
 pub mod videotoolbox;
 

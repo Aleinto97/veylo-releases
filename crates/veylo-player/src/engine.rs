@@ -5187,6 +5187,8 @@ mod tests {
                 direct: None,
                 #[cfg(windows)]
                 d3d11: None,
+                #[cfg(target_os = "macos")]
+                pixel_buffer: None,
                 planes: vec![
                     DmaBufPlane {
                         offset: 0,
