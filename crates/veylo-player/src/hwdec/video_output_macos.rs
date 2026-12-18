@@ -342,10 +342,6 @@ pub fn describe(
 pub enum PrimariesTag {
     /// `ITU_R_709_2`.
     Bt709,
-    /// `SMPTE_C` (525-line BT.601).
-    SmpteC,
-    /// `EBU_3213` (625-line BT.601).
-    Ebu3213,
     /// `ITU_R_2020`.
     Bt2020,
 }
@@ -381,16 +377,15 @@ pub struct ColorTags {
 }
 
 /// The attachments that say what a picture's samples mean, so the system
-/// converts them for the screen (it guesses for untagged buffers). `height`
-/// tells 525-line from 625-line BT.601. `None` for Dolby Vision Profile 5,
-/// whose IPT-PQ-c2 samples no attachment describes.
-pub fn color_tags(space: ColorSpace, transfer: TransferFunction, height: u32) -> Option<ColorTags> {
+/// converts them for the screen (it guesses for untagged buffers). BT.601
+/// is its matrix with BT.709 primaries: that is how the GPU renderers draw
+/// standard definition (and what browsers do), and the player often only
+/// guesses BT.601 from the picture's size. `None` for Dolby Vision Profile
+/// 5, whose IPT-PQ-c2 samples no attachment describes.
+pub fn color_tags(space: ColorSpace, transfer: TransferFunction) -> Option<ColorTags> {
     let (primaries, matrix) = match space {
         ColorSpace::Bt709 => (PrimariesTag::Bt709, MatrixTag::Bt709),
-        ColorSpace::Bt601 if height > 480 && height <= 576 => {
-            (PrimariesTag::Ebu3213, MatrixTag::Bt601)
-        }
-        ColorSpace::Bt601 => (PrimariesTag::SmpteC, MatrixTag::Bt601),
+        ColorSpace::Bt601 => (PrimariesTag::Bt709, MatrixTag::Bt601),
         ColorSpace::Bt2020 => (PrimariesTag::Bt2020, MatrixTag::Bt2020),
         ColorSpace::DolbyVisionIpt => return None,
     };
@@ -941,9 +936,9 @@ mod tests {
 
     #[test]
     fn colour_tags_follow_the_stream() {
-        let tags = |s, t, h| color_tags(s, t, h).unwrap();
+        let tags = |s, t| color_tags(s, t).unwrap();
         assert_eq!(
-            tags(ColorSpace::Bt709, TransferFunction::Sdr, 1080),
+            tags(ColorSpace::Bt709, TransferFunction::Sdr),
             ColorTags {
                 primaries: PrimariesTag::Bt709,
                 transfer: TransferTag::Bt709,
@@ -951,7 +946,7 @@ mod tests {
             }
         );
         assert_eq!(
-            tags(ColorSpace::Bt2020, TransferFunction::Pq, 2160),
+            tags(ColorSpace::Bt2020, TransferFunction::Pq),
             ColorTags {
                 primaries: PrimariesTag::Bt2020,
                 transfer: TransferTag::Pq,
@@ -959,30 +954,22 @@ mod tests {
             }
         );
         assert_eq!(
-            tags(ColorSpace::Bt2020, TransferFunction::Hlg, 2160).transfer,
+            tags(ColorSpace::Bt2020, TransferFunction::Hlg).transfer,
             TransferTag::Hlg
         );
         // SDR BT.2020 keeps the BT.709 curve.
         assert_eq!(
-            tags(ColorSpace::Bt2020, TransferFunction::Sdr, 2160).transfer,
+            tags(ColorSpace::Bt2020, TransferFunction::Sdr).transfer,
             TransferTag::Bt709
         );
-        // BT.601: 525-line and 625-line primaries by height.
-        let ntsc = tags(ColorSpace::Bt601, TransferFunction::Sdr, 480);
+        // BT.601 is a matrix here, as in the GPU renderers.
+        let sd = tags(ColorSpace::Bt601, TransferFunction::Sdr);
         assert_eq!(
-            (ntsc.primaries, ntsc.matrix),
-            (PrimariesTag::SmpteC, MatrixTag::Bt601)
+            (sd.primaries, sd.matrix),
+            (PrimariesTag::Bt709, MatrixTag::Bt601)
         );
         assert_eq!(
-            tags(ColorSpace::Bt601, TransferFunction::Sdr, 576).primaries,
-            PrimariesTag::Ebu3213
-        );
-        assert_eq!(
-            tags(ColorSpace::Bt601, TransferFunction::Sdr, 216).primaries,
-            PrimariesTag::SmpteC
-        );
-        assert_eq!(
-            color_tags(ColorSpace::DolbyVisionIpt, TransferFunction::Pq, 2160),
+            color_tags(ColorSpace::DolbyVisionIpt, TransferFunction::Pq),
             None
         );
     }

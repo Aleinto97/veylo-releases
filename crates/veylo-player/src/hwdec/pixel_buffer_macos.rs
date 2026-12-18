@@ -62,8 +62,6 @@ mod ffi {
 
         pub static kCVImageBufferColorPrimariesKey: CFStringRef;
         pub static kCVImageBufferColorPrimaries_ITU_R_709_2: CFStringRef;
-        pub static kCVImageBufferColorPrimaries_EBU_3213: CFStringRef;
-        pub static kCVImageBufferColorPrimaries_SMPTE_C: CFStringRef;
         pub static kCVImageBufferColorPrimaries_ITU_R_2020: CFStringRef;
         pub static kCVImageBufferTransferFunctionKey: CFStringRef;
         pub static kCVImageBufferTransferFunction_ITU_R_709_2: CFStringRef;
@@ -265,8 +263,6 @@ impl PixelBufferImage {
         unsafe {
             let primaries = match tags.primaries {
                 PrimariesTag::Bt709 => ffi::kCVImageBufferColorPrimaries_ITU_R_709_2,
-                PrimariesTag::SmpteC => ffi::kCVImageBufferColorPrimaries_SMPTE_C,
-                PrimariesTag::Ebu3213 => ffi::kCVImageBufferColorPrimaries_EBU_3213,
                 PrimariesTag::Bt2020 => ffi::kCVImageBufferColorPrimaries_ITU_R_2020,
             };
             let function = match tags.transfer {

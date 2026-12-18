@@ -58,6 +58,9 @@ pub mod deinterlace;
 #[cfg(not(windows))]
 pub mod dmabuf_egl;
 pub mod hdr_policy;
+/// The system video layer under the UI (`AVSampleBufferDisplayLayer`).
+#[cfg(target_os = "macos")]
+pub mod video_layer_macos;
 
 /// How the last picture reached the GPU.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -69,6 +72,11 @@ pub enum DrawPath {
     CpuUpload,
     /// A DMA-BUF imported zero-copy through this path.
     DmaBuf(DmaBufImportPath),
+    /// macOS: a pixel buffer shown by the system video layer under the UI
+    /// (the window server converts and composites it; nothing is drawn by
+    /// the app). `zero_copy`: it is the decoder's own buffer, not a CPU
+    /// picture copied into one.
+    SystemLayer { zero_copy: bool },
 }
 
 /// Diagnostics of the last draw (`EglDmaBufRenderer::draw_info` on

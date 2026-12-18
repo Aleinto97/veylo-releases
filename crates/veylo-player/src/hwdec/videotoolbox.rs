@@ -996,7 +996,7 @@ pub(crate) fn plane_geometry(
 
 #[cfg(target_os = "macos")]
 #[allow(non_upper_case_globals, non_snake_case, dead_code)]
-pub(super) mod ffi {
+pub(crate) mod ffi {
     use std::ffi::{c_char, c_int, c_void};
 
     use super::CMTime;
