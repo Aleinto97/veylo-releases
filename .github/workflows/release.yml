@@ -1,35 +1,41 @@
-# Builds the Veylo app (the Flutter app, apps/veylo-flutter, over the shared Rust backend) for
-# Android (arm64 phones/tablets + armv7 32-bit TVs), Windows, macOS and Linux (x64 + arm64) IN
-# PARALLEL and publishes them as a release whenever a push to main raises `version` in
-# apps/veylo-flutter/pubspec.yaml. The files keep the DX app's names, so installed copies of
-# either app see the release at launch and offer Update. Nothing publishes unless the bridge's
-# backend smoke (flutter-backend.yml) and every platform's install-and-launch check pass.
+# Builds the Veylo app (apps/veylo: native Rust, egui) for Android (arm64 phones/tablets + armv7
+# 32-bit TVs), Windows x64, macOS arm64 and Linux (x64 + arm64) IN PARALLEL and publishes them as a
+# release whenever a push to main raises [package] version in apps/veylo/Cargo.toml
+# (tools/bump-version.sh). The files keep the names every installed copy (this app, Flutter 0.14.x,
+# the older Dioxus app) looks for, so they all see the release at launch and offer Update.
+# Nothing publishes unless the CI gate (ci.yml, every test, package and launch check) passes, every
+# package was installed with the real installer and started from its installed place, the signed
+# APKs install over the published ones (same package and key, higher versionCode), and the privacy
+# check finds no key, secret or local path in any file.
 # Run manually from Actions with "publish" off to only build (saved as an artifact).
 # Secrets: ANDROID_KEYSTORE_B64 (the release keystore, base64) and ANDROID_KEYSTORE_PASSWORD, seen
-# only by the signing job; for accounts, the Firebase project and Google clients
-# (apps/veylo-dx/firebase/README.md), seen by the build steps; for crash reports VEYLO_SENTRY_DSN,
-# and SENTRY_AUTH_TOKEN, seen only by the debug-symbol upload steps (and the privacy check, which
-# makes sure it is in no release file). A build without the Firebase ones has no Account section.
+# only by the signing job; for accounts VEYLO_FIREBASE_API_KEY, VEYLO_FIREBASE_PROJECT and
+# VEYLO_GOOGLE_WEB_CLIENT (apps/veylo/firebase), seen only by the build steps, which compile them in
+# (apps/veylo/build.rs reads them; nothing prints them); VEYLO_SENTRY_DSN likewise; SENTRY_AUTH_TOKEN
+# only by the debug-symbol upload steps (and the privacy check, which makes sure it is in no release
+# file). A build without the Firebase ones has no Account section.
 # Third-party actions are pinned to full commit SHAs (the tag they were taken from in a comment).
 name: release
 on:
   push:
     branches: [main]
     paths:
-      - "apps/veylo-flutter/**"
-      - "apps/veylo-dx/src/**"
-      - "apps/veylo-dx/assets/fonts/OFL.txt"
+      - "apps/veylo/**"
       - "crates/**"
+      - "branding/**"
+      - "licenses/**"
       - "tools/release.sh"
+      - "tools/native/**"
       - "tools/picks-ai/**"
       - "tools/licenses/**"
+      - "tools/ci/**"
       - "LICENSE"
       - "PRIVACY.md"
       - "THIRD_PARTY_LICENSES.md"
       - "install.sh"
       - "install.ps1"
       - ".github/workflows/release.yml"
-      - ".github/workflows/flutter-backend.yml"
+      - ".github/workflows/ci.yml"
   workflow_dispatch:
     inputs:
       publish:
@@ -42,15 +48,16 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 env:
-  FLUTTER_VERSION: 3.50.1
   NDK_VERSION: 28.2.13676358
   BUILD_TOOLS_VERSION: 36.0.0
+  ANDROID_PLATFORM: android-36
   SENTRY_CLI_VERSION: 0.51.0
   # Whether the token exists; the token itself reaches only the upload steps.
   HAS_SENTRY_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN != '' }}
   SENTRY_ORG: veylo-sza
   SENTRY_PROJECT: veylo-flutter
   VEYLO_PUBLISH: "0"
+  CARGO_TERM_COLOR: never
 jobs:
   plan:
     runs-on: ubuntu-24.04
@@ -71,24 +78,21 @@ jobs:
           # Only main publishes; a manual run elsewhere just builds.
           PUBLISH: ${{ (github.event_name == 'push' || inputs.publish) && github.ref == 'refs/heads/main' }}
         run: |
-          version=$(sed -n 's/^version:[[:space:]]*\([0-9][^+[:space:]]*\).*/\1/p' apps/veylo-flutter/pubspec.yaml | head -1)
-          bridge=$(sed -n 's/^version = "\(.*\)"/\1/p' apps/veylo-flutter/rust/Cargo.toml | head -1)
-          if [ -z "$version" ] || [ "$version" != "$bridge" ]; then
-            echo "::error::apps/veylo-flutter/pubspec.yaml ($version) and apps/veylo-flutter/rust/Cargo.toml ($bridge) must carry the same version."
-            exit 1
-          fi
+          # The same parse tools/release.sh uses; it also refuses a Cargo.lock that disagrees.
+          version=$(bash -c '. tools/native/common.sh && printf %s "$version"')
+          [ -n "$version" ] || { echo "::error::Couldn't read the version from apps/veylo/Cargo.toml"; exit 1; }
           build=true
           if [ "$PUBLISH" = true ]; then
             existing_draft=$(gh release view "v$version" --repo "$GITHUB_REPOSITORY" --json isDraft -q .isDraft 2>/dev/null || true)
             if [ "$existing_draft" = "false" ]; then
-              echo "::notice::v$version is already released; raise version in apps/veylo-flutter/pubspec.yaml to release."
+              echo "::notice::v$version is already released; raise [package] version in apps/veylo/Cargo.toml (tools/bump-version.sh) to release."
               build=false
             fi
           fi
           # Release notes come from the commit that raised the version, even if a follow-up
           # build/CI tweak landed on top before the release succeeded.
           ver_re=$(printf '%s' "$version" | sed 's/\./\\./g')
-          notes_sha=$(git log -n 1 --format=%H -G "^version:[[:space:]]*${ver_re}(\\+|$)" -- apps/veylo-flutter/pubspec.yaml || true)
+          notes_sha=$(git log -n 1 --format=%H -G "^version = \"${ver_re}\"$" -- apps/veylo/Cargo.toml || true)
           [ -n "$notes_sha" ] || notes_sha=$(git rev-parse HEAD)
           {
             echo "version=$version"
@@ -97,89 +101,59 @@ jobs:
             echo "notes_sha=$notes_sha"
           } >> "$GITHUB_OUTPUT"
 
-  # 0. The app's self-test: the bridge's unit tests and the backend smoke (real search, title,
-  #    sources and diagnostics ops against a throwaway store) on Linux and Windows; macOS runs the
-  #    same tests inside its own build job below so a release only needs one macOS arm64 runner.
-  smoke:
+  # 0. The CI gate: lint, unit and integration tests on every OS, every package built, installed and
+  #    launched, the Android emulator run (.github/workflows/ci.yml with release: true). It runs
+  #    beside the release builds below; publish waits for both.
+  gate:
     needs: plan
     if: needs.plan.outputs.build == 'true'
-    uses: ./.github/workflows/flutter-backend.yml
+    uses: ./.github/workflows/ci.yml
     with:
-      oses: '["ubuntu-24.04","windows-2022"]'
+      release: true
 
-  # 1. Android arm64 (phones/tablets) and armv7 (32-bit Android TVs) in one Gradle run, unsigned;
-  #    the signing job below signs them.
+  # 1. Android arm64 (phones/tablets) and armv7 (32-bit Android TVs), one job each, unsigned
+  #    (tools/native/apk.sh checks each APK's identity and contents); the signing job below signs them.
   android:
     needs: plan
     if: needs.plan.outputs.build == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64
+            rust_target: aarch64-linux-android
+          - abi: armv7
+            rust_target: armv7-linux-androideabi
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: "17"
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
-        with:
-          flutter-version: "${{ env.FLUTTER_VERSION }}"
-          channel: stable
-          cache: true
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
           toolchain: stable
-          targets: aarch64-linux-android,armv7-linux-androideabi
+          targets: ${{ matrix.rust_target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: apps/veylo-flutter/rust -> target
-          shared-key: release-android
+          workspaces: apps/veylo -> target
+          shared-key: native-android-${{ matrix.abi }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: apps/veylo-dx/picks-ai/downloads
+          path: apps/veylo/picks-ai/downloads
           key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-flutter-${{ env.FLUTTER_VERSION }}-${{ hashFiles('apps/veylo-flutter/android/**/*.kts', 'apps/veylo-flutter/pubspec.lock') }}
-          restore-keys: gradle-flutter-${{ env.FLUTTER_VERSION }}-
-      - name: Prefer Google Maven Central mirror in Gradle
-        run: |
-          mkdir -p "$HOME/.gradle/init.d"
-          cat > "$HOME/.gradle/init.d/maven-mirror.gradle" <<'EOF'
-          def gcsMirror = URI.create("https://maven-central.storage-download.googleapis.com/maven2/")
-          gradle.beforeSettings { settings ->
-              settings.pluginManagement.repositories {
-                  maven { url = gcsMirror }
-                  google()
-                  gradlePluginPortal()
-              }
-              settings.dependencyResolutionManagement.repositories {
-                  maven { url = gcsMirror }
-              }
-          }
-          gradle.allprojects {
-              buildscript.repositories.all { repo ->
-                  if (repo instanceof org.gradle.api.artifacts.repositories.MavenArtifactRepository) {
-                      def u = repo.url?.toString() ?: ""
-                      if (u.startsWith("https://repo.maven.apache.org/maven2") || u.startsWith("https://repo1.maven.org/maven2")) {
-                          repo.url = gcsMirror
-                      }
-                  }
-              }
-          }
-          EOF
       - name: Tools
         run: |
           bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" libarchive-tools
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" "platforms;android-36" "build-tools;$BUILD_TOOLS_VERSION" >/dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" "platforms;$ANDROID_PLATFORM" "build-tools;$BUILD_TOOLS_VERSION" >/dev/null
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-      - name: Build the APKs (unsigned)
+      - name: Build the APK (unsigned)
         env:
-          VEYLO_TARGET: android
+          VEYLO_TARGET: android-${{ matrix.abi }}
           VEYLO_SIGN: "0"
           VEYLO_SYMBOLS_DIR: ${{ runner.temp }}/symbols
           VEYLO_FIREBASE_API_KEY: ${{ secrets.VEYLO_FIREBASE_API_KEY }}
@@ -196,10 +170,9 @@ jobs:
           sentry debug-files upload "$RUNNER_TEMP/symbols" || echo "::warning::debug symbol upload failed"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: android-unsigned
-          path: |
-            dist/unsigned-veylo-android-arm64.apk
-            dist/unsigned-veylo-android-armv7.apk
+          name: android-unsigned-${{ matrix.abi }}
+          path: dist/unsigned-veylo-android-${{ matrix.abi }}.apk
+          if-no-files-found: error
           retention-days: 3
 
   # 1b. Signing: only the unsigned APKs come in (no checkout, no project code runs here), signed by
@@ -212,7 +185,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: android-unsigned
+          pattern: android-unsigned-*
+          merge-multiple: true
           path: dist
       - name: Install apksigner
         run: |
@@ -246,11 +220,61 @@ jobs:
             signed/veylo-android-arm64.apk
             signed/veylo-android-armv7.apk
 
-  # 2. Linux x64 and ARM64 bundles, installed with install.sh and launched before they ship.
+  # 1c. The signed APKs must install as an UPDATE of what users have: the published APK of the same
+  #     ABI (the latest release) has the same package and signing certificate, a lower versionCode
+  #     and no higher minSdk, and the new one verifies with APK Signature Scheme v2/v3.
+  android-update-check:
+    needs: [plan, sign-android]
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-android
+          path: signed
+      - name: Build tools
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;$BUILD_TOOLS_VERSION" >/dev/null
+          echo "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION" >> "$GITHUB_PATH"
+      - name: The new APKs install over the published ones
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p published
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern 'veylo-android-*.apk' --dir published
+          badging() { aapt2 dump badging "$1"; }
+          field() { sed -n "1s/.* $2='\([^']*\)'.*/\1/p" <<< "$1"; }
+          minsdk() { sed -n "s/^\(minSdkVersion\|sdkVersion\):'\([0-9]*\)'.*/\2/p" <<< "$1" | sed -n 1p; }
+          cert() { apksigner verify --print-certs "$1" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p'; }
+          for asset in veylo-android-arm64.apk veylo-android-armv7.apk; do
+            old="published/$asset" new="signed/$asset"
+            [ -s "$old" ] || { echo "::error::The latest release has no $asset to compare with"; exit 1; }
+            ob=$(badging "$old"); nb=$(badging "$new")
+            [ "$(field "$nb" name)" = "$(field "$ob" name)" ] || { echo "::error::$asset: package $(field "$nb" name), published $(field "$ob" name)"; exit 1; }
+            [ "$(field "$nb" versionCode)" -gt "$(field "$ob" versionCode)" ] \
+              || { echo "::error::$asset: versionCode $(field "$nb" versionCode) is not above the published $(field "$ob" versionCode)"; exit 1; }
+            [ "$(minsdk "$nb")" -le "$(minsdk "$ob")" ] || { echo "::error::$asset: minSdk rose from $(minsdk "$ob") to $(minsdk "$nb")"; exit 1; }
+            oc=$(cert "$old"); nc=$(cert "$new")
+            [ -n "$nc" ] && [ "$nc" = "$oc" ] || { echo "::error::$asset is signed with a different key than the published one: installed copies would refuse it"; exit 1; }
+            apksigner verify -v "$new" | grep -Eq '^Verified using v(2|3) scheme .*: true' || { echo "::error::$asset: no v2/v3 signature"; exit 1; }
+            echo "$asset: $(field "$ob" versionName) ($(field "$ob" versionCode)) -> $(field "$nb" versionName) ($(field "$nb" versionCode)), same package and key"
+          done
+          # The CI agent's fuller comparison, when present.
+          if [ -x tools/ci/apk-update-check.sh ]; then
+            for asset in veylo-android-arm64.apk veylo-android-armv7.apk; do
+              tools/ci/apk-update-check.sh "published/$asset" "signed/$asset"
+            done
+          fi
+
+  # 2. Linux x64 and ARM64 packages, installed with install.sh and launched from the installed place.
   linux:
     needs: plan
     if: needs.plan.outputs.build == 'true'
-    timeout-minutes: 60
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -264,45 +288,28 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Linux build dependencies
+      - name: Linux build and launch dependencies
+        # Build: ALSA headers. Launch under Xvfb: Mesa's software GL/EGL and Vulkan (lavapipe), and the
+        # X libraries winit and glutin open at run time.
         run: |
-          bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" clang cmake ninja-build pkg-config libgtk-3-dev libmpv-dev libasound2-dev \
-            libwayland-dev libwayland-bin libegl-dev libarchive-tools xvfb libgl1-mesa-dri
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
-        if: matrix.arch == 'x64'
-        with:
-          flutter-version: "${{ env.FLUTTER_VERSION }}"
-          channel: stable
-          cache: true
-      # Flutter publishes SDK archives for x64 Linux only; on ARM64 the SDK runs from its git tag.
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        if: matrix.arch == 'arm64'
-        with:
-          path: ${{ runner.temp }}/flutter
-          key: flutter-sdk-linux-arm64-${{ env.FLUTTER_VERSION }}
-      - name: Flutter (ARM64 Linux)
-        if: matrix.arch == 'arm64'
-        run: |
-          if [ ! -x "$RUNNER_TEMP/flutter/bin/flutter" ]; then
-            git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
-          fi
-          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/flutter/bin/flutter" --version
+          bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config libasound2-dev libarchive-tools \
+            xvfb libgl1-mesa-dri libegl1 libgles2 mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 \
+            libxcursor1 libxrandr2 libxi6 libx11-xcb1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: apps/veylo-flutter/rust -> target
-          shared-key: release-linux-${{ matrix.arch }}
+          workspaces: apps/veylo -> target
+          shared-key: native-linux-${{ matrix.arch }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: apps/veylo-dx/picks-ai/downloads
+          path: apps/veylo/picks-ai/downloads
           key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
-      - name: Build the Linux bundle
+      - name: Build the Linux package
         env:
-          VEYLO_TARGET: linux
+          VEYLO_TARGET: linux-${{ matrix.arch }}
           VEYLO_SYMBOLS_DIR: ${{ runner.temp }}/symbols
           VEYLO_FIREBASE_API_KEY: ${{ secrets.VEYLO_FIREBASE_API_KEY }}
           VEYLO_FIREBASE_PROJECT: ${{ secrets.VEYLO_FIREBASE_PROJECT }}
@@ -310,19 +317,33 @@ jobs:
           VEYLO_SENTRY_DSN: ${{ secrets.VEYLO_SENTRY_DSN }}
         run: tools/release.sh
       - name: Install with install.sh and launch the installed copy
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
+          set -euo pipefail
           VEYLO_TARBALL="dist/${{ matrix.asset }}" VEYLO_NO_LAUNCH=1 sh install.sh
+          lib="$HOME/.local/lib/veylo"
           grep -q 'x-scheme-handler/stremio;x-scheme-handler/veylo;' ~/.local/share/applications/veylo.desktop
-          test -s "$HOME/.local/lib/veylo/licenses/NATIVE-LIBRARIES.txt"
+          grep -qx "Exec=$HOME/.local/bin/veylo %u" ~/.local/share/applications/veylo.desktop
+          test "$(readlink -f "$HOME/.local/bin/veylo")" = "$lib/veylo"
+          test "$(cat "$lib/.veylo-bundle")" = "$VERSION"
+          test -s ~/.local/share/icons/hicolor/512x512/apps/veylo.png
+          test -s "$lib/licenses/THIRD_PARTY_LICENSES.md"
+          test -s "$lib/picks-ai/model.onnx" && test -s "$lib/picks-ai/runtime/libonnxruntime.so"
+          "$HOME/.local/bin/veylo" --version | grep -qwF "$VERSION"
           log="$RUNNER_TEMP/launch.log"
           status=0
-          VEYLO_DX_DATA="$RUNNER_TEMP/veylo-data" timeout 30 xvfb-run -a -s "-screen 0 1280x720x24" \
+          # VEYLO_PROFILE=1: the log names the GPU/GL adapter the app got.
+          VEYLO_PROFILE=1 VEYLO_DX_DATA="$RUNNER_TEMP/veylo-data" timeout 30 xvfb-run -a -s "-screen 0 1280x720x24" \
             "$HOME/.local/bin/veylo" >"$log" 2>&1 || status=$?
           tail -40 "$log"
           # 124: still running when the time was up, as it should be.
           [ "$status" = 124 ] || { echo "::error::Veylo exited ($status) before 30 s"; exit 1; }
-          if grep -Eq "Could not load|Failed to start Veylo backend|panicked" "$log"; then
+          if grep -Eq "panicked|Could not create the native GPU window|Could not open the Veylo store" "$log"; then
             echo "::error::Veylo started with errors"; exit 1
+          fi
+          if [ -e "$RUNNER_TEMP/veylo-data/last-panic.txt" ]; then
+            echo "::error::Veylo panicked"; exit 1
           fi
       - name: Upload debug symbols to Sentry
         if: env.HAS_SENTRY_TOKEN == 'true'
@@ -335,8 +356,9 @@ jobs:
         with:
           name: release-linux-${{ matrix.arch }}
           path: dist/${{ matrix.asset }}
+          if-no-files-found: error
 
-  # 3. Windows x64 (Flutter builds Windows only on Windows), installed with install.ps1 and launched.
+  # 3. Windows x64, installed with install.ps1 and launched from the installed place.
   windows:
     needs: plan
     if: needs.plan.outputs.build == 'true'
@@ -347,26 +369,21 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
-        with:
-          flutter-version: "${{ env.FLUTTER_VERSION }}"
-          channel: stable
-          cache: true
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: apps/veylo-flutter/rust -> target
-          shared-key: release-windows
+          workspaces: apps/veylo -> target
+          shared-key: native-windows-x64
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: apps/veylo-dx/picks-ai/downloads
+          path: apps/veylo/picks-ai/downloads
           key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
       - name: Build the Windows zip
         env:
-          VEYLO_TARGET: windows
+          VEYLO_TARGET: windows-x64
           VEYLO_SYMBOLS_DIR: ${{ runner.temp }}/symbols
           VEYLO_FIREBASE_API_KEY: ${{ secrets.VEYLO_FIREBASE_API_KEY }}
           VEYLO_FIREBASE_PROJECT: ${{ secrets.VEYLO_FIREBASE_PROJECT }}
@@ -375,24 +392,46 @@ jobs:
         run: tools/release.sh
       - name: Install with install.ps1 and launch the installed copy
         shell: pwsh
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           $env:VEYLO_ZIP = (Resolve-Path dist/veylo-windows-x64.zip).Path
           $env:VEYLO_NO_LAUNCH = '1'
           ./install.ps1
-          $exe = Join-Path $env:LOCALAPPDATA 'Programs\Veylo\veylo-dx.exe'
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\Veylo'
+          $exe = Join-Path $dir 'veylo-dx.exe'
           foreach ($scheme in @('stremio', 'veylo')) {
             $cmd = (Get-ItemProperty "HKCU:\Software\Classes\$scheme\shell\open\command").'(default)'
-            if ($cmd -notlike "*veylo-dx.exe*") { throw "The ${scheme}:// handler isn't Veylo: $cmd" }
+            if ($cmd -ne "`"$exe`" `"%1`"") { throw "The ${scheme}:// handler isn't Veylo: $cmd" }
           }
-          if (-not (Test-Path (Join-Path ([Environment]::GetFolderPath('Programs')) 'Veylo.lnk'))) { throw 'No Start menu shortcut' }
-          foreach ($f in @('licenses\NATIVE-LIBRARIES.txt', 'licenses\Microsoft-VC-Redist-License.rtf', 'msvcp140.dll')) {
-            if (-not (Test-Path (Join-Path $env:LOCALAPPDATA "Programs\Veylo\$f"))) { throw "The install lacks $f" }
+          foreach ($folder in @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop'))) {
+            if (-not (Test-Path (Join-Path $folder 'Veylo.lnk'))) { throw "No Veylo.lnk in $folder" }
           }
+          foreach ($f in @('.veylo-bundle', 'licenses\THIRD_PARTY_LICENSES.md', 'picks-ai\model.onnx', 'picks-ai\runtime\onnxruntime.dll')) {
+            if (-not (Test-Path (Join-Path $dir $f))) { throw "The install lacks $f" }
+          }
+          # The C runtime is linked into veylo-dx.exe: no MSVC DLLs at the root.
+          foreach ($f in @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
+            if (Test-Path (Join-Path $dir $f)) { throw "The install has $f at its root" }
+          }
+          if ((Get-Content (Join-Path $dir '.veylo-bundle') -Raw).Trim() -ne $env:VERSION) { throw '.veylo-bundle is not this version' }
+          $printed = (& $exe --version | Out-String).Trim()
+          if ($printed -notmatch "(^|\s)$([regex]::Escape($env:VERSION))(\s|$)") { throw "veylo-dx.exe --version printed '$printed'" }
           $env:VEYLO_DX_DATA = Join-Path $env:RUNNER_TEMP 'veylo-data'
-          $p = Start-Process -FilePath $exe -PassThru
+          $env:VEYLO_PROFILE = '1'  # the log names the GPU/GL adapter the app got
+          $env:VEYLO_NO_DIALOG = '1'  # a start failure exits instead of waiting behind a message box
+          $out = Join-Path $env:RUNNER_TEMP 'launch-out.log'
+          $err = Join-Path $env:RUNNER_TEMP 'launch-err.log'
+          $p = Start-Process -FilePath $exe -WorkingDirectory (Join-Path $env:LOCALAPPDATA 'veylo-dx') -PassThru `
+            -RedirectStandardOutput $out -RedirectStandardError $err
           Start-Sleep -Seconds 30
-          if ($p.HasExited) { throw "Veylo exited ($($p.ExitCode)) before 30 s" }
-          Stop-Process -Id $p.Id -Force
+          $alive = -not $p.HasExited
+          if ($alive) { Stop-Process -Id $p.Id -Force; Start-Sleep -Seconds 2 }
+          Get-Content $out, $err -ErrorAction SilentlyContinue | Select-Object -Last 40
+          if (-not $alive) { throw "Veylo exited ($($p.ExitCode)) before 30 s" }
+          $log = (Get-Content $out, $err -Raw -ErrorAction SilentlyContinue) -join "`n"
+          if ($log -match 'panicked|Could not create the native GPU window|Could not open the Veylo store') { throw 'Veylo started with errors' }
+          if (Test-Path (Join-Path $env:VEYLO_DX_DATA 'last-panic.txt')) { throw 'Veylo panicked' }
       - name: Upload debug symbols to Sentry
         if: env.HAS_SENTRY_TOKEN == 'true'
         env:
@@ -404,43 +443,31 @@ jobs:
         with:
           name: release-windows
           path: dist/veylo-windows-x64.zip
+          if-no-files-found: error
 
-  # 4. macOS Apple Silicon, installed with install.sh and launched.
+  # 4. macOS Apple Silicon, installed with install.sh and launched from /Applications.
   macos:
     needs: plan
     if: needs.plan.outputs.build == 'true'
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
-        with:
-          flutter-version: "${{ env.FLUTTER_VERSION }}"
-          channel: stable
-          cache: true
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: apps/veylo-flutter/rust -> target
-          shared-key: release-macos
+          workspaces: apps/veylo -> target
+          shared-key: native-macos-arm64
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: apps/veylo-dx/picks-ai/downloads
+          path: apps/veylo/picks-ai/downloads
           key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
-      - name: macOS build dependencies
-        # The newest mpv (libplacebo, Dolby Vision reshaping): no stale bottle from the runner image.
-        run: brew update && brew install mpv dylibbundler && brew upgrade mpv
-      - name: Bridge unit tests & backend smoke (macOS)
-        working-directory: apps/veylo-flutter/rust
-        run: |
-          cargo test --release --locked --features ci-reports -- --skip picks_ai::tests::bundled_model --skip picks_ai::tests::long_synopses
-          cargo test --release --locked --features ci-reports -- --ignored smoke --nocapture
       - name: Build Veylo.app
         env:
-          VEYLO_TARGET: macos
+          VEYLO_TARGET: macos-arm64
           VEYLO_SYMBOLS_DIR: ${{ runner.temp }}/symbols
           VEYLO_FIREBASE_API_KEY: ${{ secrets.VEYLO_FIREBASE_API_KEY }}
           VEYLO_FIREBASE_PROJECT: ${{ secrets.VEYLO_FIREBASE_PROJECT }}
@@ -448,19 +475,32 @@ jobs:
           VEYLO_SENTRY_DSN: ${{ secrets.VEYLO_SENTRY_DSN }}
         run: tools/release.sh
       - name: Install with install.sh and launch the installed copy
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
+          set -euo pipefail
           VEYLO_ZIP=dist/veylo-macos-arm64.zip VEYLO_NO_LAUNCH=1 sh install.sh
-          test -s /Applications/Veylo.app/Contents/Resources/licenses/NATIVE-LIBRARIES.txt
-          exe=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" /Applications/Veylo.app/Contents/Info.plist)
+          app=/Applications/Veylo.app
+          plist="$app/Contents/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = dev.veylo.dx
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" = "$VERSION"
+          codesign --verify --deep --strict "$app"
+          test -s "$app/Contents/Resources/licenses/THIRD_PARTY_LICENSES.md"
+          test -s "$app/Contents/Resources/picks-ai/runtime/libonnxruntime.dylib"
+          exe=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$plist")
+          "$app/Contents/MacOS/$exe" --version | grep -qwF "$VERSION"
           log="$RUNNER_TEMP/launch.log"
-          VEYLO_DX_DATA="$RUNNER_TEMP/veylo-data" "/Applications/Veylo.app/Contents/MacOS/$exe" >"$log" 2>&1 &
+          VEYLO_PROFILE=1 VEYLO_DX_DATA="$RUNNER_TEMP/veylo-data" "$app/Contents/MacOS/$exe" >"$log" 2>&1 &
           pid=$!
           sleep 30
           tail -40 "$log"
           kill -0 "$pid" 2>/dev/null || { echo "::error::Veylo exited before 30 s"; exit 1; }
           kill "$pid"
-          if grep -Eq "Could not load|Failed to start Veylo backend|panicked" "$log"; then
+          if grep -Eq "panicked|Could not create the native GPU window|Could not open the Veylo store" "$log"; then
             echo "::error::Veylo started with errors"; exit 1
+          fi
+          if [ -e "$RUNNER_TEMP/veylo-data/last-panic.txt" ]; then
+            echo "::error::Veylo panicked"; exit 1
           fi
       - name: Upload debug symbols to Sentry
         if: env.HAS_SENTRY_TOKEN == 'true'
@@ -473,31 +513,12 @@ jobs:
         with:
           name: release-macos
           path: dist/veylo-macos-arm64.zip
+          if-no-files-found: error
 
-  # 5. The LGPL libraries' corresponding source (libmpv, FFmpeg and the build scripts),
-  #    downloaded and checked against tools/licenses/third-party-sources.txt.
-  sources:
-    needs: plan
-    if: needs.plan.outputs.build == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Tools
-        run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" libarchive-tools
-      - name: Pack the third-party sources
-        env:
-          VEYLO_TARGET: sources
-        run: tools/release.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: release-sources
-          path: dist/veylo-${{ needs.plan.outputs.version }}-third-party-sources.tar.gz
-
-  # 6. Privacy check across every file, SHA256SUMS.txt, and the release itself: created as a
+  # 5. Privacy check across every file, SHA256SUMS.txt, and the release itself: created as a
   #    draft, checked to hold every file, then published. Only main publishes.
   publish:
-    needs: [plan, smoke, sign-android, linux, windows, macos, sources]
+    needs: [plan, gate, sign-android, android-update-check, linux, windows, macos]
     if: needs.plan.outputs.build == 'true' && github.ref == 'refs/heads/main'
     permissions:
       contents: write
@@ -506,7 +527,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 20
+          fetch-depth: 50
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: release-*
@@ -515,11 +536,9 @@ jobs:
       - name: Tools
         run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" libarchive-tools
       - name: Verify all release assets are present
-        env:
-          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           for asset in veylo-windows-x64.zip veylo-macos-arm64.zip veylo-linux-x64.tar.gz veylo-linux-arm64.tar.gz \
-              veylo-android-arm64.apk veylo-android-armv7.apk "veylo-$VERSION-third-party-sources.tar.gz"; do
+              veylo-android-arm64.apk veylo-android-armv7.apk; do
             [ -s "$RUNNER_TEMP/extra/$asset" ] || { echo "::error::Missing release asset: $asset"; exit 1; }
           done
           ls -lh "$RUNNER_TEMP/extra"

@@ -1,125 +1,171 @@
+# CI for the native Rust app (apps/veylo, egui; playback through crates/veylo-player) and the core
+# (crates/core, crates/media-proxy). Two goals: a FAST first signal, and CATCHING BUGS before a
+# release. Every job starts as soon as `changes` has decided what a commit needs; nothing waits on
+# another platform. release.yml calls this file (`release: true`) and publishes only if it passes.
+#
+#   changes          which parts changed (tools/ci/changes.sh: base..head trees, not HEAD~1)
+#   lint             no compiler: privacy gate, rustfmt, script syntax, pinned actions, licence set
+#   test-root        crates/core + crates/media-proxy: clippy -D warnings, unit tests
+#   test-player      crates/veylo-player: clippy (both feature sets), unit tests
+#   test-app         apps/veylo on Linux: clippy -D warnings, unit + integration tests (font
+#                    coverage, the committed seed store)
+#   check-desktop    the same player + app checks on Windows and macOS
+#   check-android    clippy -D warnings for aarch64-linux-android and armv7-linux-androideabi
+#   package-linux    tools/release.sh -> install.sh -> the INSTALLED copy: --version, --self-test,
+#                    launch under Xvfb (both renderers) and headless Weston, the colour-bar
+#                    picture test, the renderer colour test (wgpu, OpenGL, the CPU fallback), the
+#                    scripted UI walk, the updater end to end against a local fake release
+#   package-windows  tools/release.sh -> install.ps1 -> imports, --version, --self-test, launch
+#                    (reports the renderer it got), picture test, renderer colour test (must be
+#                    Direct3D 12 on the GPU path)
+#   package-macos    tools/release.sh -> install.sh -> codesign, --version, --self-test, launch,
+#                    picture test, renderer colour test (OpenGL and Metal), updater end to end
+#   android-apk      APKs through tools/release.sh; arm64/armv7 checked against the published ones
+#                    (can the new APK replace the installed app?); the x86_64 test APK for:
+#   android-emulator phone (LAUNCHER) and Android TV (LEANBACK_LAUNCHER): launch, resumed, no
+#                    crash, no last-panic.txt, screenshot; phone also updates the previous CI APK
+#   licences         the Rust licence notices still match apps/veylo/Cargo.lock (weekly, or when
+#                    the lock file or the licence tools change)
+#   ci-ok            one status for branch protection and release.yml
+#
+# Tests use the dev profile with debug info off: measured on the app, a cold build is 104 s
+# against 316 s for release, a rebuild after an edit 20 s against 96 s, and debug assertions catch
+# bugs release misses. Only the package jobs build release (they test what ships).
+# Screenshots and logs: Artifacts -> screenshots-<job>. Third-party actions are pinned to full
+# commit SHAs (the tag they were taken from in a comment).
 name: build-and-test
 on:
   push:
+    branches: [main]
+    paths:
+      - "**"
+      - "!**/*.md"
+      - "THIRD_PARTY_LICENSES.md"
+      - "PRIVACY.md"
+      - "licenses/**"
+      - "!docs/**"
   pull_request:
+    # The same list as push (kept in step by hand: GitHub's YAML has no anchors everywhere).
+    paths:
+      - "**"
+      - "!**/*.md"
+      - "THIRD_PARTY_LICENSES.md"
+      - "PRIVACY.md"
+      - "licenses/**"
+      - "!docs/**"
   workflow_dispatch:
   schedule:
-    # Weekly full check including legacy DX Windows/macOS runners.
-    - cron: '0 4 * * 0'
+    # Weekly: everything, including Linux arm64, the licence notices and the caches' upkeep.
+    - cron: "17 3 * * 1"
+  workflow_call:
+    inputs:
+      release:
+        description: "Called by release.yml: run every check (release.yml builds and checks the signed APKs itself)"
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
-  group: build-and-test-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push cancels the older run; a release gate (workflow_call) is never cancelled.
+  group: build-and-test-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !inputs.release }}
 env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUST_BACKTRACE: "1"
   NDK_VERSION: 28.2.13676358
-# Every desktop OS runs the same suite on its own machine, and Android cross-checks run in parallel:
-#   1. clippy and the unit tests (cargo test), natively (plus Android arm64 clippy + armv7 check);
-#   2. `veylo-dx --self-test --online`: the shipped files, the store, off-thread display & autoplay,
-#      the Picks model, libmpv/FFmpeg playing a real H.264/AAC clip, TLS and the update channel;
-#   3. Windows and macOS: package the app as a release would, install it with the real installer
-#      (install.ps1, install.sh) and self-test the installed copy;
-#   4. a launch check: the app runs for a while without exiting or panicking (failing fast on crash),
-#      and a screenshot of it is kept with the run (Artifacts: screenshots-<os>);
-#   5. the picture test: six colour bars play, and the screenshot must show them in order (what the
-#      OS really composes, not just "the window drew something"; crates/picture-check). Required
-#      on Windows and macOS; on Linux it only reports (software GL leaves the GL area black there).
-# `--workspace` also covers the app's own crates: crates/video-surface and crates/picture-check.
-# veylo-player (standalone crate, the Flutter bridge's player on every OS) runs in its own jobs:
-# Linux (both feature sets), Windows and macOS (library + unit tests, as the bridge builds it)
-# and Android arm64 / Android TV armv7 (clippy). The Flutter app's Dart unit tests run in their
-# own Linux job.
+  BUILD_TOOLS_VERSION: 36.0.0
+  ANDROID_PLATFORM: android-36
+  VEYLO_SIGN: "0"
+  VEYLO_PUBLISH: "0"
+  # The app's switch to its other GPU backend, as NAME=value. On Linux X11 the default is wgpu
+  # (Vulkan), so the second launch check runs OpenGL.
+  ALT_BACKEND: VEYLO_RENDERER=gl
 jobs:
-  # Determine which stacks changed so Flutter/player/workflow pushes don't burn legacy DX
-  # Windows/macOS runners and starve release macOS capacity.
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      player: ${{ steps.filter.outputs.player }}
-      dx: ${{ steps.filter.outputs.dx }}
-      dx_desktop: ${{ steps.filter.outputs.dx_desktop }}
-      flutter: ${{ steps.filter.outputs.flutter }}
+      root: ${{ steps.plan.outputs.root }}
+      player: ${{ steps.plan.outputs.player }}
+      app: ${{ steps.plan.outputs.app }}
+      package: ${{ steps.plan.outputs.package }}
+      licences: ${{ steps.plan.outputs.licences }}
+      full: ${{ steps.plan.outputs.full }}
+      linux: ${{ steps.plan.outputs.linux }}
+      android: ${{ steps.plan.outputs.android }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 2
-      - id: filter
+      - id: plan
+        env:
+          FULL: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || inputs.release == true }}
+          RELEASE: ${{ inputs.release == true }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "${{ github.event_name }}" = "schedule" ]; then
-            printf 'player=true\ndx=true\ndx_desktop=true\nflutter=true\n' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          base="${{ github.event.pull_request.base.sha || github.event.before }}"
-          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
-            if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-              base="HEAD~1"
-            else
-              printf 'player=true\ndx=true\ndx_desktop=true\nflutter=true\n' >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
-          files=$(git diff --name-only "$base" HEAD)
-          echo "Changed files:"
-          echo "$files"
-          match() { echo "$files" | grep -Eq "$1" && echo true || echo false; }
-          player=$(match '^(crates/veylo-player/|\.github/workflows/ci\.yml$)')
-          dx=$(match '^(apps/veylo-dx/|crates/(core|media-proxy|video-surface|picture-check)/|\.github/workflows/ci\.yml$)')
-          dx_desktop=$(match '^(apps/veylo-dx/(src/main\.rs|src/(home|picks|title|library|player|player_ui|settings|theatre|video|display|engine|components)\.rs|windows/|build\.rs|Cargo\.(toml|lock))|crates/(video-surface|picture-check)/|tools/build-(linux|macos)\.sh$)')
-          flutter=$(match '^(apps/veylo-flutter/|apps/veylo-dx/src/backend/|crates/|\.github/workflows/ci\.yml$)')
-          {
-            echo "player=$player"
-            echo "dx=$dx"
-            echo "dx_desktop=$dx_desktop"
-            echo "flutter=$flutter"
-          } >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ "$FULL" = true ]; then CI_ALL=1 tools/ci/changes.sh | tee -a "$GITHUB_OUTPUT"
+          else tools/ci/changes.sh "$BASE" HEAD | tee -a "$GITHUB_OUTPUT"; fi
+          echo "full=$FULL" >> "$GITHUB_OUTPUT"
+          x64='{"arch":"x64","runner":"ubuntu-24.04","walk":true}'
+          arm64='{"arch":"arm64","runner":"ubuntu-24.04-arm","walk":false}'
+          if [ "$FULL" = true ]; then echo "linux=[$x64,$arm64]"; else echo "linux=[$x64]"; fi | tee -a "$GITHUB_OUTPUT"
+          test_apk='{"abi":"x86_64-test","rust_target":"x86_64-linux-android","asset":"veylo-android-x86_64-test.apk"}'
+          arm64_apk='{"abi":"arm64","rust_target":"aarch64-linux-android","asset":"unsigned-veylo-android-arm64.apk","published":"veylo-android-arm64.apk"}'
+          armv7_apk='{"abi":"armv7","rust_target":"armv7-linux-androideabi","asset":"unsigned-veylo-android-armv7.apk","published":"veylo-android-armv7.apk"}'
+          # A release builds, signs and update-checks arm64/armv7 itself; here only the emulator APK.
+          if [ "$RELEASE" = true ]; then echo "android=[$test_apk]"; else echo "android=[$test_apk,$arm64_apk,$armv7_apk]"; fi | tee -a "$GITHUB_OUTPUT"
 
-  core:
+  # No compiler: about a minute, and the cheapest place to fail.
+  lint:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
           toolchain: stable
-          components: rustfmt, clippy
+          components: rustfmt
+      - name: rustfmt
+        if: "!cancelled()"
+        run: |
+          status=0
+          cargo fmt --all --check || status=1
+          cargo fmt --manifest-path crates/veylo-player/Cargo.toml --all --check || status=1
+          cargo fmt --manifest-path apps/veylo/Cargo.toml --all --check || status=1
+          cargo fmt --manifest-path crates/picture-check/Cargo.toml --all --check || status=1
+          exit $status
+      - name: Privacy gate, script syntax, pinned actions, licence set, tools' own tests
+        if: "!cancelled()"
+        run: |
+          python3 -m pip install --quiet --disable-pip-version-check pyyaml 2>/dev/null || true
+          tools/ci/static-checks.sh
+      - name: Release tool tests (tools/native)
+        if: "!cancelled()"
+        run: python3 -m unittest discover -s tools/native -p 'test_*.py'
+
+  test-root:
+    needs: changes
+    if: needs.changes.outputs.root == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          shared-key: ci-root
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo fmt --all --check
-      - run: cargo test --workspace --locked -- --test-threads=2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Verify app and bridge versions match
-        run: |
-          ver=$(sed -n 's/^version:[[:space:]]*\([0-9][^+[:space:]]*\).*/\1/p' apps/veylo-flutter/pubspec.yaml | head -1)
-          bridge=$(sed -n 's/^version = "\(.*\)"/\1/p' apps/veylo-flutter/rust/Cargo.toml | head -1)
-          if [ -z "$ver" ] || [ "$ver" != "$bridge" ]; then
-            echo "::error::apps/veylo-flutter/pubspec.yaml ($ver) != apps/veylo-flutter/rust/Cargo.toml ($bridge)"
-            exit 1
-          fi
-      - name: Verify release and CI tooling scripts
-        run: |
-          sh -n install.sh
-          bash -n tools/release.sh tools/build-linux.sh tools/build-macos.sh tools/ci/launch-check.sh apps/veylo-dx/android/fetch-mpv.sh install.sh .github/scripts/apt-install.sh
-          python3 -m unittest discover -s tools/picks-ai -p 'test_*.py' -v
-      - name: Licence files every release carries are complete and current
-        run: |
-          bash -n tools/licenses/rust-notices.sh
-          for f in LICENSE PRIVACY.md THIRD_PARTY_LICENSES.md; do
-            cmp "$f" "apps/veylo-flutter/assets/licenses/$f" || { echo "::error::apps/veylo-flutter/assets/licenses/$f differs from $f: copy it over"; exit 1; }
-          done
-          while IFS= read -r f; do
-            [ -z "$f" ] || [ -s "apps/veylo-flutter/assets/licenses/$f" ] || { echo "::error::assets/licenses/INDEX.txt names a missing $f"; exit 1; }
-          done < apps/veylo-flutter/assets/licenses/INDEX.txt
+      - run: cargo test --workspace --locked
 
-  # crates/veylo-player is its own workspace (not in `core` above). Both feature sets: the default
-  # wgpu/winit window + veylo-play binary, and --no-default-features as the Flutter bridge builds it.
-  # winit/wgpu dlopen X11/Wayland/Vulkan at runtime, so only ALSA (cpal -> alsa-sys) is needed.
-  veylo-player:
+  test-player:
     needs: changes
     if: needs.changes.outputs.player == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       MANIFEST: crates/veylo-player/Cargo.toml
     steps:
@@ -132,31 +178,73 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: crates/veylo-player -> target
+          shared-key: ci-player
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The app builds the player without default features; the wgpu window + veylo-play binary
+      # are the default ones. Both must stay warning-free.
+      - name: Clippy (no default features, as the app builds it)
+        run: cargo clippy --manifest-path "$MANIFEST" --locked --no-default-features --lib --tests -- -D warnings
       - name: Clippy (default features, all targets)
         run: cargo clippy --manifest-path "$MANIFEST" --locked --all-targets -- -D warnings
-      - name: Clippy (no default features, as the Flutter bridge builds it)
-        run: cargo clippy --manifest-path "$MANIFEST" --locked --no-default-features --lib -- -D warnings
-      - name: Unit tests (default features)
-        run: cargo test --manifest-path "$MANIFEST" --locked --lib
+      - name: Clippy (the wgpu colour pipeline alone, as the desktop app builds it)
+        run: cargo clippy --manifest-path "$MANIFEST" --locked --no-default-features --features wgpu-render --lib --tests -- -D warnings
       - name: Unit tests (no default features)
         run: cargo test --manifest-path "$MANIFEST" --locked --no-default-features --lib
+      - name: Colour-bar finder (crates/picture-check, used by the app's picture test)
+        run: |
+          cargo clippy --manifest-path crates/picture-check/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path crates/picture-check/Cargo.toml --locked
 
-  # The same crate as the Flutter bridge builds it on Windows (Media Foundation + Direct3D 11,
-  # WASAPI through cpal) and macOS (VideoToolbox + Core Animation, Core Audio through cpal).
-  # Library only: the veylo-play binary and the wgpu window are Linux-only, so no --all-targets.
-  # MSVC's Windows SDK and Xcode's macOS SDK (with libclang for coreaudio-sys) are on the runners.
-  veylo-player-desktop:
+  test-app:
     needs: changes
-    if: needs.changes.outputs.player == 'true'
+    if: needs.changes.outputs.app == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      MANIFEST: apps/veylo/Cargo.toml
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          components: clippy
+      - run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config libasound2-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: apps/veylo -> target
+          shared-key: ci-app-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: apps/veylo/picks-ai/downloads
+          key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
+      - name: Picks assets (the model tests run against the real model)
+        run: python3 tools/picks-ai/fetch.py linux-x64 >/dev/null
+      - name: Clippy (all targets)
+        run: cargo clippy --manifest-path "$MANIFEST" --locked --all-targets -- -D warnings
+      # Unit tests plus tests/: font_coverage (every character the UI draws has a glyph in the
+      # bundled fonts) and review_store (the committed seed store the UI walk uses still opens).
+      - name: Tests
+        run: cargo test --manifest-path "$MANIFEST" --locked
+
+  check-desktop:
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, macos-15]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
-    env:
-      MANIFEST: crates/veylo-player/Cargo.toml
+        include:
+          - os: windows
+            runner: windows-2022
+            picks: windows-x64
+          - os: macos
+            runner: macos-15
+            picks: macos-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
@@ -165,333 +253,581 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: crates/veylo-player -> target
+          workspaces: |
+            apps/veylo -> target
+            crates/veylo-player -> target
+          shared-key: ci-check-${{ matrix.os }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Clippy (library, no default features)
-        shell: bash
-        run: cargo clippy --manifest-path "$MANIFEST" --locked --no-default-features --lib -- -D warnings
-      - name: Clippy (library unit tests, no default features)
-        shell: bash
-        run: cargo clippy --manifest-path "$MANIFEST" --locked --no-default-features --lib --tests -- -D warnings
-      - name: Unit tests (no default features)
-        shell: bash
-        run: cargo test --manifest-path "$MANIFEST" --locked --no-default-features --lib
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: apps/veylo/picks-ai/downloads
+          key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
+      - name: Picks assets
+        run: '"$(command -v python3 || command -v python)" tools/picks-ai/fetch.py ${{ matrix.picks }} >/dev/null'
+      - name: Player clippy + unit tests (as the app builds it)
+        run: |
+          cargo clippy --manifest-path crates/veylo-player/Cargo.toml --locked --no-default-features --lib --tests -- -D warnings
+          cargo test --manifest-path crates/veylo-player/Cargo.toml --locked --no-default-features --lib
+      - name: App clippy (all targets)
+        run: cargo clippy --manifest-path apps/veylo/Cargo.toml --locked --all-targets -- -D warnings
+      - name: App tests
+        run: cargo test --manifest-path apps/veylo/Cargo.toml --locked
 
-  # Android phones (arm64) and Android TV (armv7, e.g. the TCL TV): MediaCodec + AAudio /
-  # OpenSL ES, all loaded at run time. Check-only, but ring (rustls) compiles C for the target,
-  # so the NDK's clang is the C compiler.
-  veylo-player-android:
+  check-android:
     needs: changes
-    if: needs.changes.outputs.player == 'true'
+    if: needs.changes.outputs.app == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64
+            rust_target: aarch64-linux-android
+            clang: aarch64-linux-android26-clang
+            env_target: aarch64_linux_android
+          - abi: armv7
+            rust_target: armv7-linux-androideabi
+            clang: armv7a-linux-androideabi26-clang
+            env_target: armv7_linux_androideabi
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    env:
-      MANIFEST: crates/veylo-player/Cargo.toml
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
           toolchain: stable
           components: clippy
-          targets: aarch64-linux-android,armv7-linux-androideabi
+          targets: ${{ matrix.rust_target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: crates/veylo-player -> target
-          shared-key: veylo-player-android
+          workspaces: |
+            apps/veylo -> target
+            crates/veylo-player -> target
+          shared-key: ci-check-android-${{ matrix.abi }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Android NDK
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: apps/veylo/picks-ai/downloads
+          key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
+      - name: NDK and Picks assets (android.rs embeds them)
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" >/dev/null
           bin="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
           {
+            echo "CC_${{ matrix.env_target }}=$bin/${{ matrix.clang }}"
+            echo "AR_${{ matrix.env_target }}=$bin/llvm-ar"
             echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION"
-            echo "CC_aarch64_linux_android=$bin/aarch64-linux-android24-clang"
-            echo "AR_aarch64_linux_android=$bin/llvm-ar"
-            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android24-clang"
-            echo "CC_armv7_linux_androideabi=$bin/armv7a-linux-androideabi24-clang"
-            echo "AR_armv7_linux_androideabi=$bin/llvm-ar"
-            echo "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=$bin/armv7a-linux-androideabi24-clang"
           } >> "$GITHUB_ENV"
-      - name: Clippy (Android arm64)
-        run: cargo clippy --manifest-path "$MANIFEST" --locked --no-default-features --lib --target aarch64-linux-android -- -D warnings
-      - name: Clippy (Android TV armv7)
-        run: cargo clippy --manifest-path "$MANIFEST" --locked --no-default-features --lib --target armv7-linux-androideabi -- -D warnings
+          python3 tools/picks-ai/fetch.py android-arm64 android-armv7 android-x86_64 >/dev/null
+      - name: Player clippy (no default features, as the app builds it)
+        run: cargo clippy --manifest-path crates/veylo-player/Cargo.toml --locked --no-default-features --lib --target ${{ matrix.rust_target }} -- -D warnings
+      - name: App clippy
+        run: cargo clippy --manifest-path apps/veylo/Cargo.toml --locked --lib --target ${{ matrix.rust_target }} -- -D warnings
 
-  # The Flutter app's Dart unit and widget tests (apps/veylo-flutter/test): no bridge library,
-  # no device. app-runtime.yml runs the whole app; this is the quick check on every push.
-  flutter-unit:
+  package-linux:
     needs: changes
-    if: needs.changes.outputs.flutter == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    if: needs.changes.outputs.package == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.changes.outputs.linux) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
     env:
-      FLUTTER_VERSION: 3.50.1
-    defaults:
-      run:
-        working-directory: apps/veylo-flutter
+      ASSET: veylo-linux-${{ matrix.arch }}.tar.gz
+      OUT: ${{ github.workspace }}/ci-out
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
-        with:
-          flutter-version: "${{ env.FLUTTER_VERSION }}"
-          channel: stable
-          cache: true
-      - run: flutter pub get
-      - run: flutter analyze --no-fatal-infos
-      - run: flutter test
-
-  android:
-    needs: changes
-    if: needs.changes.outputs.dx == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: apps/veylo-dx
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Build, launch and UI-walk dependencies
+        # Build: ALSA headers. Run: Mesa's software GL/EGL and Vulkan, the X and Wayland client
+        # libraries winit/glutin open at run time, Xvfb, headless Weston, xdotool and ImageMagick.
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config libasound2-dev libarchive-tools \
+            xvfb x11-utils xdotool imagemagick weston libgl1-mesa-dri libegl1 libegl-mesa0 libgles2 \
+            mesa-vulkan-drivers libvulkan1 libxkbcommon0 libxkbcommon-x11-0 libxcursor1 libxrandr2 libxi6 \
+            libx11-xcb1 libwayland-client0 libwayland-egl1 libwayland-cursor0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
           toolchain: stable
-          components: clippy
-          targets: aarch64-linux-android,armv7-linux-androideabi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: apps/veylo-dx -> target
-          shared-key: ci-android
+          workspaces: apps/veylo -> target
+          # release.yml's key: the release build reuses these compiled dependencies and vice versa.
+          shared-key: native-linux-${{ matrix.arch }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: apps/veylo-dx/picks-ai/downloads
+          path: apps/veylo/picks-ai/downloads
           key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: apps/veylo-dx/android/mpv
-          key: android-mpv-${{ hashFiles('apps/veylo-dx/android/fetch-mpv.sh') }}
-      - name: Android NDK and assets
+      - name: Package (tools/release.sh, unsigned, not published)
+        env:
+          VEYLO_TARGET: linux-${{ matrix.arch }}
+        run: tools/release.sh
+      - name: Install with install.sh
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" >/dev/null
-          bin="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          {
-            echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION"
-            echo "CC_aarch64_linux_android=$bin/aarch64-linux-android24-clang"
-            echo "AR_aarch64_linux_android=$bin/llvm-ar"
-            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android24-clang"
-            echo "CC_armv7_linux_androideabi=$bin/armv7a-linux-androideabi24-clang"
-            echo "AR_armv7_linux_androideabi=$bin/llvm-ar"
-            echo "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=$bin/armv7a-linux-androideabi24-clang"
-          } >> "$GITHUB_ENV"
-          ./android/fetch-mpv.sh
-          python3 ../../tools/picks-ai/fetch.py android-arm64 android-armv7
-      - name: Clippy (Android arm64)
-        run: cargo clippy --locked --target aarch64-linux-android -- -D warnings
-      - name: Check (Android TV armv7)
-        run: cargo check --locked --target armv7-linux-androideabi
-
-  linux:
-    needs: changes
-    if: needs.changes.outputs.dx == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    defaults:
-      run:
-        working-directory: apps/veylo-dx
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
-        with:
-          toolchain: stable
-          components: clippy
-      - run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev libayatana-appindicator3-dev libmpv-dev xvfb x11-utils imagemagick
-        working-directory: .
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: apps/veylo-dx -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Inference assets are pinned in pins.json; fetch.py verifies their SHA-256 checksums.
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: apps/veylo-dx/picks-ai/downloads
-          key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
-      - run: python3 ../../tools/picks-ai/fetch.py linux-x64
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
-      - run: cargo build --locked
-      - name: Self-test
-        run: ./target/debug/veylo-dx --self-test --online
-      - name: Package and install Linux bundle (as release.yml does)
-        working-directory: .
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' apps/veylo/Cargo.toml | head -1)
+          VEYLO_TARBALL="dist/$ASSET" VEYLO_NO_LAUNCH=1 sh install.sh
+          lib="$HOME/.local/lib/veylo"
+          test "$(readlink -f "$HOME/.local/bin/veylo")" = "$lib/veylo"
+          test "$(cat "$lib/.veylo-bundle")" = "$version"
+          grep -q 'x-scheme-handler/veylo;' ~/.local/share/applications/veylo.desktop
+          test -s ~/.local/share/icons/hicolor/512x512/apps/veylo.png
+          test -s "$lib/licenses/THIRD_PARTY_LICENSES.md"
+          test -s "$lib/picks-ai/model.onnx" && test -s "$lib/picks-ai/runtime/libonnxruntime.so"
+          mkdir -p "$OUT"
+      - name: --version and --self-test (installed copy, no display)
         run: |
-          tools/build-linux.sh
-          VEYLO_TARBALL=dist/veylo-linux-x64.tar.gz VEYLO_NO_LAUNCH=1 sh install.sh
-      - name: Self-test the installed copy
-        run: ~/.local/bin/veylo --self-test --online
-      # The runner has no desktop portal: GTK waits 25 s for it before the window opens.
-      - name: Launch check
-        run: xvfb-run -a -s "-screen 0 1440x900x24" ../../tools/ci/launch-check.sh target/debug/veylo-dx ../../screenshots/linux-home.png 60
-      # Report only: on the runner's software GL the GL area leaves the whole window black.
-      - name: Picture test, colour bars on screen
-        continue-on-error: true
-        run: xvfb-run -a -s "-screen 0 1440x900x24" ../../tools/ci/launch-check.sh target/debug/veylo-dx ../../screenshots/linux-bars.png 60 --bars
+          set -euo pipefail
+          exe="$HOME/.local/bin/veylo"
+          tools/ci/version-check.sh "$exe"
+          data=$(mktemp -d)
+          env -u DISPLAY -u WAYLAND_DISPLAY VEYLO_DX_DATA="$data" timeout 300 "$exe" --self-test
+          [ ! -e "$data/last-panic.txt" ] || { cat "$data/last-panic.txt"; exit 1; }
+      - name: Launch under Xvfb (X11)
+        run: xvfb-run -a -s "-screen 0 1280x800x24" tools/ci/launch-check.sh "$HOME/.local/bin/veylo" "$OUT/linux-${{ matrix.arch }}-x11.png" 30
+      - name: Picture test under Xvfb (colour bars reach the screen)
+        run: |
+          VEYLO_REQUIRE_VIDEO=1 xvfb-run -a -s "-screen 0 1280x800x24" \
+            tools/ci/launch-check.sh "$HOME/.local/bin/veylo" "$OUT/linux-${{ matrix.arch }}-bars.png" 20 -- \
+            "$GITHUB_WORKSPACE/apps/veylo/assets/colour-bars.mp4"
+      # The renderer reads back its own frame and measures the six bars (tools/ci/picture-test.sh):
+      # wgpu on Vulkan (lavapipe), OpenGL through GLX (no EGL there: the CPU fallback draws the
+      # picture), and OpenGL through EGL (Xvfb without GLX: the real GLES presenter).
+      - name: Renderer colour test (wgpu, OpenGL + CPU fallback, OpenGL on EGL)
+        run: |
+          set -euo pipefail
+          exe="$HOME/.local/bin/veylo"
+          xvfb-run -a -s "-screen 0 1920x1080x24" tools/ci/picture-test.sh "$exe" "$OUT/linux-${{ matrix.arch }}-colour-default.png" auto 0
+          xvfb-run -a -s "-screen 0 1920x1080x24" tools/ci/picture-test.sh "$exe" "$OUT/linux-${{ matrix.arch }}-colour-wgpu.png" wgpu 0
+          xvfb-run -a -s "-screen 0 1920x1080x24" tools/ci/picture-test.sh "$exe" "$OUT/linux-${{ matrix.arch }}-colour-gl-cpu.png" gl 1
+          xvfb-run -a -s "-screen 0 1920x1080x24 -extension GLX" tools/ci/picture-test.sh "$exe" "$OUT/linux-${{ matrix.arch }}-colour-gl-egl.png" gl 0
+      - name: Launch under headless Weston (Wayland)
+        run: |
+          set -euo pipefail
+          eval "$(tools/ci/weston-headless.sh)"
+          tools/ci/launch-check.sh "$HOME/.local/bin/veylo" "$OUT/linux-${{ matrix.arch }}-wayland.png" 30
+      - name: Launch with the other GPU backend
+        run: |
+          if [ -z "$ALT_BACKEND" ]; then echo "::notice::No second GPU backend to try yet."; exit 0; fi
+          env "$ALT_BACKEND" xvfb-run -a -s "-screen 0 1280x800x24" \
+            tools/ci/launch-check.sh "$HOME/.local/bin/veylo" "$OUT/linux-${{ matrix.arch }}-alt-backend.png" 30
+      - name: UI walk (every tab, a title, Search, Settings, the player; xdotool on Xvfb)
+        if: matrix.walk
+        run: |
+          tools/ci/ui-walk.sh "$HOME/.local/bin/veylo" "$OUT/walk" \
+            apps/veylo/tests/fixtures/review-store apps/veylo/assets/selftest.mp4
+      # Last: it replaces the installed copy.
+      - name: Updater end to end (local fake release, one patch version up)
+        run: tools/ci/update-e2e.sh "$HOME/.local/bin/veylo" "dist/$ASSET"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: screenshots-linux
-          path: screenshots/
+          name: screenshots-linux-${{ matrix.arch }}
+          path: ci-out/
           if-no-files-found: ignore
+          retention-days: 14
 
-  windows:
+  package-windows:
     needs: changes
-    if: needs.changes.outputs.dx_desktop == 'true'
+    if: needs.changes.outputs.package == 'true'
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 60
     defaults:
       run:
-        shell: pwsh
-        working-directory: apps/veylo-dx
+        shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
           toolchain: stable
-          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: apps/veylo-dx -> target
+          workspaces: apps/veylo -> target
+          shared-key: native-windows-x64
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: apps/veylo-dx/picks-ai/downloads
+          path: apps/veylo/picks-ai/downloads
           key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: apps/veylo-dx/windows/mpv
-          key: windows-mpv-${{ hashFiles('apps/veylo-dx/windows/fetch-mpv.ps1') }}
-      - name: Fetch libmpv and the Picks assets
-        run: |
-          powershell -ExecutionPolicy Bypass -File windows/fetch-mpv.ps1
-          python ../../tools/picks-ai/fetch.py windows-x64
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      # crates/video-surface's tests (path order, fallback memory) run on Linux: on its own it doesn't
-      # link this OS's libmpv, which only the app's build script finds. Clippy still checks it here.
-      - run: cargo test --locked --workspace --exclude veylo-video-surface
-      - run: cargo build --locked --release
-      - name: Package (as tools/release.sh does)
-        run: |
-          $out = 'target/release'
-          New-Item -ItemType Directory -Force ../../dist | Out-Null
-          Compress-Archive -Force -Path "$out/veylo-dx.exe", "$out/libmpv-2.dll", "$out/picks-ai" -DestinationPath ../../dist/veylo-windows-x64.zip
-          Get-Item ../../dist/veylo-windows-x64.zip | Select-Object Name, Length
+      - name: Package (tools/release.sh, not published)
+        env:
+          VEYLO_TARGET: windows-x64
+        run: tools/release.sh
       - name: Install with install.ps1
-        working-directory: .
+        shell: pwsh
         run: |
+          $version = (Select-String -Path apps/veylo/Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           $env:VEYLO_ZIP = (Resolve-Path dist/veylo-windows-x64.zip).Path
           $env:VEYLO_NO_LAUNCH = '1'
           ./install.ps1
-      - name: Self-test the installed copy
-        working-directory: .
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\Veylo'
+          $exe = Join-Path $dir 'veylo-dx.exe'
+          foreach ($f in @('veylo-dx.exe', '.veylo-bundle', 'licenses\THIRD_PARTY_LICENSES.md', 'picks-ai\model.onnx', 'picks-ai\runtime\onnxruntime.dll')) {
+            if (-not (Test-Path (Join-Path $dir $f))) { throw "The install lacks $f" }
+          }
+          if ((Get-Content (Join-Path $dir '.veylo-bundle') -Raw).Trim() -ne $version) { throw '.veylo-bundle is not this version' }
+          $cmd = (Get-ItemProperty 'HKCU:\Software\Classes\veylo\shell\open\command').'(default)'
+          if ($cmd -ne "`"$exe`" `"%1`"") { throw "The veylo:// handler isn't the installed Veylo: $cmd" }
+          "VEYLO_EXE=$exe" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "VEYLO_VERSION=$version" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      # Every DLL the exe imports must be a Windows system DLL, and the optional ones (Media
+      # Foundation is missing on Windows N; ANGLE is not part of Windows) must be loaded at run
+      # time, never imported: a static import would stop the app from starting. d3dcompiler_47.dll
+      # is imported by the Direct3D 12 renderer (wgpu) and is part of every Windows 10 and 11.
+      - name: The installed exe imports only system DLLs
+        shell: pwsh
         run: |
-          $exe = Join-Path $env:LOCALAPPDATA 'Programs\Veylo\veylo-dx.exe'
-          $report = Join-Path $env:RUNNER_TEMP 'self-test.txt'
-          $p = Start-Process -FilePath $exe -ArgumentList '--self-test', '--online', '--report', $report -Wait -PassThru -NoNewWindow
-          Get-Content $report
-          if ($p.ExitCode -ne 0) { throw "Self-test failed (exit $($p.ExitCode))" }
-      - name: Launch check
-        working-directory: .
-        run: ./tools/ci/launch-check.ps1 -Exe (Join-Path $env:LOCALAPPDATA 'Programs\Veylo\veylo-dx.exe') -Shot screenshots/windows-home.png
-      - name: Picture test, colour bars on screen
-        working-directory: .
-        run: ./tools/ci/launch-check.ps1 -Exe (Join-Path $env:LOCALAPPDATA 'Programs\Veylo\veylo-dx.exe') -Shot screenshots/windows-bars.png -Seconds 30 -Bars
-      # Plays a stream from the web on a runner without a GPU (Direct3D 11 on WARP): informative only.
-      - name: Launch check, playing the test stream
-        continue-on-error: true
-        working-directory: .
-        run: ./tools/ci/launch-check.ps1 -Exe (Join-Path $env:LOCALAPPDATA 'Programs\Veylo\veylo-dx.exe') -Shot screenshots/windows-player.png -Seconds 30 -Demo
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find "VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          if (-not $dumpbin) { throw 'dumpbin.exe not found' }
+          $deps = & $dumpbin /nologo /dependents $env:VEYLO_EXE |
+            ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[A-Za-z0-9_.-]+\.dll$' }
+          $deps | ForEach-Object { Write-Host "  imports $_" }
+          $missing = $deps | Where-Object { $_ -notmatch '^(api|ext)-ms-' -and -not (Test-Path (Join-Path "$env:SystemRoot\System32" $_)) }
+          if ($missing) { throw "veylo-dx.exe imports non-system DLLs: $($missing -join ', ')" }
+          $forbidden = @('mfplat.dll', 'mf.dll', 'mfuuid.dll', 'mfreadwrite.dll', 'libegl.dll', 'libglesv2.dll')
+          $bad = $deps | Where-Object { $forbidden -contains $_.ToLowerInvariant() }
+          if ($bad) { throw "veylo-dx.exe statically imports run-time-only DLLs: $($bad -join ', ')" }
+      - name: --version and --self-test (installed copy)
+        shell: pwsh
+        run: |
+          $data = Join-Path $env:RUNNER_TEMP 'selftest-data'
+          New-Item -ItemType Directory -Force $data | Out-Null
+          $env:VEYLO_DX_DATA = $data
+          foreach ($run in @(@{ Name = 'version'; Args = @('--version'); Wait = 30 }, @{ Name = 'self-test'; Args = @('--self-test'); Wait = 300 })) {
+            $out = Join-Path $env:RUNNER_TEMP "$($run.Name).out"; $err = Join-Path $env:RUNNER_TEMP "$($run.Name).err"
+            $p = Start-Process -FilePath $env:VEYLO_EXE -ArgumentList $run.Args -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err
+            if (-not $p.WaitForExit($run.Wait * 1000)) { Stop-Process -Id $p.Id -Force; throw "$($run.Name) still running after $($run.Wait) s" }
+            Get-Content $out, $err -ErrorAction SilentlyContinue
+            if ($p.ExitCode -ne 0) { throw "$($run.Name) exited $($p.ExitCode)" }
+            if ($run.Name -eq 'version' -and ((Get-Content $out -Raw) -notmatch "(^|\s)$([regex]::Escape($env:VEYLO_VERSION))(\s|$)")) { throw "--version did not print $env:VEYLO_VERSION" }
+          }
+          if (Test-Path (Join-Path $data 'last-panic.txt')) { Get-Content (Join-Path $data 'last-panic.txt'); throw 'The self-test panicked' }
+      # Runs the default backend as users get it (Direct3D 12 through wgpu; WARP on a runner
+      # without a GPU) and prints the adapter the app reported. Only if no renderer at all could
+      # start (exit 2) is test-only Mesa llvmpipe put beside the INSTALLED exe and the check
+      # repeated, and the job summary says so: that run proves the app works when OpenGL exists,
+      # not that this runner's driver works.
+      - name: Launch the installed copy (+ picture test)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $out = Join-Path $env:GITHUB_WORKSPACE 'ci-out'
+          $clip = Join-Path $env:GITHUB_WORKSPACE 'apps\veylo\assets\colour-bars.mp4'
+          pwsh tools/ci/launch-check.ps1 -Exe $env:VEYLO_EXE -Shot "$out\windows.png" -Seconds 30
+          $code = $LASTEXITCODE
+          $how = 'the runner''s own graphics driver'
+          if ($code -eq 2) {
+            pwsh tools/ci/windows-mesa.ps1 -Dest (Split-Path $env:VEYLO_EXE)
+            if ($LASTEXITCODE -ne 0) { throw 'Could not set up test-only Mesa' }
+            $env:GALLIUM_DRIVER = 'llvmpipe'
+            $how = "test-only Mesa llvmpipe $env:MESA_TAG (software OpenGL; the runner had no usable OpenGL)"
+            Write-Host "::warning::Windows launch check: the runner has no usable OpenGL; retrying with $how"
+            pwsh tools/ci/launch-check.ps1 -Exe $env:VEYLO_EXE -Shot "$out\windows-mesa.png" -Seconds 30
+            $code = $LASTEXITCODE
+          }
+          "### Windows launch check`n`nGraphics: $how.`n" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          if ($code -ne 0) { throw "Windows launch check failed ($code) with $how" }
+          pwsh tools/ci/launch-check.ps1 -Exe $env:VEYLO_EXE -Shot "$out\windows-bars.png" -Seconds 20 -RequireVideo -AppArgs $clip
+          if ($LASTEXITCODE -ne 0) { throw "Picture test failed ($LASTEXITCODE) with $how" }
+      # The renderer reads back its own frame and measures the six bars: the default renderer must
+      # be Direct3D 12 and must draw the picture on the GPU path (fallback=0), in the right colours.
+      - name: Renderer colour test (Direct3D 12)
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:GITHUB_WORKSPACE 'ci-out'
+          $clip = Join-Path $env:GITHUB_WORKSPACE 'apps\veylo\assets\colour-bars.mp4'
+          $shot = Join-Path $out 'windows-colour-default.png'
+          $env:VEYLO_DX_DATA = Join-Path $env:RUNNER_TEMP 'colour-data'
+          New-Item -ItemType Directory -Force $env:VEYLO_DX_DATA, $out | Out-Null
+          $env:VEYLO_NO_DIALOG = '1'; $env:VEYLO_PROFILE = '1'; $env:VEYLO_PICTURE_TEST = $shot
+          $p = Start-Process -FilePath $env:VEYLO_EXE -ArgumentList "`"$clip`"" -PassThru `
+            -RedirectStandardOutput "$out\windows-colour.log" -RedirectStandardError "$out\windows-colour.err.log"
+          if (-not $p.WaitForExit(120000)) { Stop-Process -Id $p.Id -Force; throw 'The colour test was still running after 120 s' }
+          Get-Content "$out\windows-colour.err.log" -ErrorAction SilentlyContinue | Select-Object -Last 30
+          $line = if (Test-Path "$shot.txt") { (Get-Content "$shot.txt" -Raw).Trim() } else { '(no result line)' }
+          Write-Host $line
+          if ($p.ExitCode -ne 0) { throw "The colour test exited $($p.ExitCode)" }
+          if ($line -notmatch '^Veylo picture pass ') { throw 'No pass line' }
+          if ($line -notmatch ' renderer=wgpu "wgpu \S+ Direct3D 12') { throw 'The default renderer is not Direct3D 12' }
+          if ($line -notmatch ' fallback=0 ') { throw 'The picture came from the CPU fallback' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: screenshots-windows
-          path: screenshots/
+          path: ci-out/
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: veylo-windows-x64
-          path: dist/veylo-windows-x64.zip
+          retention-days: 14
 
-  macos:
+  package-macos:
     needs: changes
-    if: needs.changes.outputs.dx_desktop == 'true'
+    if: needs.changes.outputs.package == 'true'
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-      HOMEBREW_NO_INSTALL_CLEANUP: "1"
-      HOMEBREW_NO_ENV_HINTS: "1"
-    defaults:
-      run:
-        working-directory: apps/veylo-dx
+      OUT: ${{ github.workspace }}/ci-out
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
           toolchain: stable
-          components: clippy
-      - run: brew install mpv dylibbundler
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: apps/veylo-dx -> target
+          workspaces: apps/veylo -> target
+          shared-key: native-macos-arm64
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: apps/veylo-dx/picks-ai/downloads
+          path: apps/veylo/picks-ai/downloads
           key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
-      - run: python3 ../../tools/picks-ai/fetch.py macos-arm64
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      # crates/video-surface's tests (path order, fallback memory) run on Linux: on its own it doesn't
-      # link this OS's libmpv, which only the app's build script finds. Clippy still checks it here.
-      - run: cargo test --locked --workspace --exclude veylo-video-surface
-      - name: Build Veylo.app (fails if it still needs Homebrew)
-        run: ../../tools/build-macos.sh
-      - name: Install with install.sh
-        working-directory: .
-        run: VEYLO_ZIP=dist/veylo-macos-arm64.zip VEYLO_NO_LAUNCH=1 sh install.sh
-      - name: Self-test the installed copy
-        run: /Applications/Veylo.app/Contents/MacOS/veylo-dx --self-test --online
-      - name: Launch check
-        working-directory: .
-        run: tools/ci/launch-check.sh /Applications/Veylo.app/Contents/MacOS/veylo-dx screenshots/macos-home.png
-      - name: Picture test, colour bars on screen
-        working-directory: .
-        run: tools/ci/launch-check.sh /Applications/Veylo.app/Contents/MacOS/veylo-dx screenshots/macos-bars.png 30 --bars
-      # Plays a stream from the web on a VM without a real GPU (basic OpenGL): informative only.
-      - name: Launch check, playing the test stream
-        continue-on-error: true
-        working-directory: .
-        run: tools/ci/launch-check.sh /Applications/Veylo.app/Contents/MacOS/veylo-dx screenshots/macos-player.png 30 --demo
-      # HDR through the window: the HDR10 clip on a pretend EDR screen (VEYLO_DX_EDR; the runner's
-      # display is SDR): the layer must switch to PQ and keep drawing.
-      - name: Launch check, HDR10 through the video layer
-        working-directory: .
+      - name: Package (tools/release.sh, not published)
         env:
-          VEYLO_DX_PLAY_DEMO: hdr
-          VEYLO_DX_EDR: "4"
-          VEYLO_EXPECT_LOG: "HDR output on: PQ bt.2020"
-        run: tools/ci/launch-check.sh /Applications/Veylo.app/Contents/MacOS/veylo-dx screenshots/macos-hdr.png 20
-      - name: Crash reports
-        if: always()
-        working-directory: .
+          VEYLO_TARGET: macos-arm64
+        run: tools/release.sh
+      - name: Install with install.sh
         run: |
-          mkdir -p screenshots
-          for f in ~/Library/Logs/DiagnosticReports/veylo*; do [ -f "$f" ] && cp "$f" screenshots/ && head -c 12000 "$f"; done || true
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' apps/veylo/Cargo.toml | head -1)
+          VEYLO_ZIP=dist/veylo-macos-arm64.zip VEYLO_NO_LAUNCH=1 sh install.sh
+          app=/Applications/Veylo.app
+          plist="$app/Contents/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = dev.veylo.dx
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" = "$version"
+          codesign --verify --deep --strict "$app"
+          test -s "$app/Contents/Resources/licenses/THIRD_PARTY_LICENSES.md"
+          test -s "$app/Contents/Resources/picks-ai/runtime/libonnxruntime.dylib"
+          echo "VEYLO_EXE=$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")" >> "$GITHUB_ENV"
+          mkdir -p "$OUT"
+      - name: --version and --self-test (installed copy)
+        run: |
+          set -euo pipefail
+          tools/ci/version-check.sh "$VEYLO_EXE"
+          data=$(mktemp -d)
+          VEYLO_DX_DATA="$data" "$VEYLO_EXE" --self-test
+          [ ! -e "$data/last-panic.txt" ] || { cat "$data/last-panic.txt"; exit 1; }
+      - name: Launch the installed copy
+        run: tools/ci/launch-check.sh "$VEYLO_EXE" "$OUT/macos.png" 30
+      - name: Picture test (colour bars reach the screen)
+        run: VEYLO_REQUIRE_VIDEO=1 tools/ci/launch-check.sh "$VEYLO_EXE" "$OUT/macos-bars.png" 20 -- "$GITHUB_WORKSPACE/apps/veylo/assets/colour-bars.mp4"
+      # The renderer reads back its own frame and measures the six bars: the default (OpenGL)
+      # and Metal through wgpu, both on the GPU path.
+      - name: Renderer colour test (default, Metal)
+        run: |
+          set -euo pipefail
+          tools/ci/picture-test.sh "$VEYLO_EXE" "$OUT/macos-colour-default.png" auto 0
+          tools/ci/picture-test.sh "$VEYLO_EXE" "$OUT/macos-colour-wgpu.png" wgpu 0
+      - name: Updater end to end (local fake release, one patch version up)
+        run: tools/ci/update-e2e.sh "$VEYLO_EXE" dist/veylo-macos-arm64.zip
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: screenshots-macos
-          path: screenshots/
+          path: ci-out/
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+          retention-days: 14
+
+  android-apk:
+    needs: changes
+    if: needs.changes.outputs.package == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.changes.outputs.android) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
-          name: veylo-macos-arm64
-          path: dist/veylo-macos-arm64.zip
+          distribution: temurin
+          java-version: "17"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          targets: ${{ matrix.rust_target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: apps/veylo -> target
+          # arm64/armv7: release.yml's keys; the test APK has its own.
+          shared-key: ${{ matrix.abi == 'x86_64-test' && 'ci-android-x86_64' || format('native-android-{0}', matrix.abi) }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: apps/veylo/picks-ai/downloads
+          key: picks-ai-downloads-${{ hashFiles('tools/picks-ai/pins.json') }}
+      - name: Android SDK pieces
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" libarchive-tools
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" "platforms;$ANDROID_PLATFORM" "build-tools;$BUILD_TOOLS_VERSION" >/dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION" >> "$GITHUB_PATH"
+      - name: Build the APK (tools/release.sh; it checks identity, manifest and contents)
+        env:
+          VEYLO_TARGET: android-${{ matrix.abi }}
+        run: tools/release.sh
+      - name: The launcher alias and the activity class are in the APK
+        run: |
+          set -euo pipefail
+          apk="dist/${{ matrix.asset }}"
+          aapt2 dump xmltree --file AndroidManifest.xml "$apk" | grep -q 'dev.dioxus.main.MainActivity' \
+            || { echo "::error::No dev.dioxus.main.MainActivity alias: home-screen shortcuts of the installed app would break"; exit 1; }
+          [ "$(unzip -p "$apk" 'classes*.dex' | grep -caF 'Ldev/veylo/nativeapp/VeyloActivity;')" -ge 1 ] \
+            || { echo "::error::classes.dex lacks dev.veylo.nativeapp.VeyloActivity"; exit 1; }
+      # Can this APK replace the app users have? Package, versionCode above the published one,
+      # minSdk not higher, same ABI, the launcher alias, 16 KB alignment, and a v2/v3 signature
+      # (the new APK is unsigned here: a throwaway-signed copy proves it signs and verifies).
+      - name: Replaces the published APK (tools/ci/apk-update-check.sh)
+        if: matrix.published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p published
+          if ! gh release download --repo "$GITHUB_REPOSITORY" --pattern "${{ matrix.published }}" --dir published; then
+            echo "::warning::Could not download the published ${{ matrix.published }}: update check skipped"; exit 0
+          fi
+          tools/ci/apk-update-check.sh "published/${{ matrix.published }}" "dist/${{ matrix.asset }}"
+      # The emulator's update test installs one CI build over the previous one, so both are signed
+      # with the same throwaway CI key (cached; a test key, never a release key).
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: matrix.abi == 'x86_64-test'
+        with:
+          path: ~/.veylo-ci-test-key
+          key: android-ci-test-key-v1
+      - name: Sign the test APK with the CI test key
+        if: matrix.abi == 'x86_64-test'
+        run: |
+          set -euo pipefail
+          ks="$HOME/.veylo-ci-test-key/ci-test.jks"
+          if [ ! -s "$ks" ]; then
+            mkdir -p "$(dirname "$ks")"
+            keytool -genkeypair -keystore "$ks" -storepass android -keypass android -alias ci-test \
+              -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Veylo CI test" >/dev/null
+          fi
+          mkdir -p apk-out
+          apksigner sign --ks "$ks" --ks-pass pass:android --key-pass pass:android --ks-key-alias ci-test \
+            --out apk-out/veylo-ci-test.apk "dist/${{ matrix.asset }}"
+          apksigner verify --print-certs apk-out/veylo-ci-test.apk | sed -n 's/.*SHA-256 digest: //p' | head -1 > apk-out/signer.txt
+          test -s apk-out/signer.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: matrix.abi == 'x86_64-test'
+        with:
+          name: android-x86_64-test
+          path: apk-out/
+          if-no-files-found: error
+          retention-days: 14
+
+  android-emulator:
+    needs: [changes, android-apk]
+    if: needs.changes.outputs.package == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: phone
+            api: 34
+            target: google_apis
+            device: pixel_6
+          - profile: tv
+            api: 36
+            target: android-tv
+            device: tv_1080p
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: android-x86_64-test
+          path: new
+      # The last test APK main built (same CI key), for the update test. Restored by prefix.
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: matrix.profile == 'phone'
+        with:
+          path: previous
+          key: android-test-apk-none
+          restore-keys: android-test-apk-
+      - name: Previous test APK
+        run: |
+          if [ -s previous/veylo-ci-test.apk ] && cmp -s previous/signer.txt new/signer.txt; then
+            echo "PREVIOUS=$GITHUB_WORKSPACE/previous/veylo-ci-test.apk" >> "$GITHUB_ENV"
+          elif [ "${{ matrix.profile }}" = phone ]; then
+            echo "::warning::No previous CI test APK with the same CI key: the update test is skipped this time."
+          fi
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        with:
+          api-level: ${{ matrix.api }}
+          target: ${{ matrix.target }}
+          arch: x86_64
+          profile: ${{ matrix.device }}
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
+          disable-animations: true
+          script: tools/ci/android-emulator.sh ${{ matrix.profile }} new/veylo-ci-test.apk ci-out/android-${{ matrix.profile }} $PREVIOUS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: screenshots-android-${{ matrix.profile }}
+          path: ci-out/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Keep this test APK for the next update test
+        if: matrix.profile == 'phone' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: mkdir -p previous && cp new/veylo-ci-test.apk new/signer.txt previous/
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: matrix.profile == 'phone' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          path: previous
+          key: android-test-apk-${{ github.run_id }}-${{ github.run_attempt }}
+
+  licences:
+    needs: changes
+    if: needs.changes.outputs.licences == 'true' || needs.changes.outputs.full == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ci-cargo-about
+          cache-bin: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: command -v cargo-about >/dev/null || cargo install cargo-about --locked --features cli
+      - name: licenses/THIRD_PARTY_RUST.html matches apps/veylo/Cargo.lock
+        run: |
+          tools/licenses/rust-notices.sh
+          if ! git diff --exit-code --stat -- licenses/THIRD_PARTY_RUST.html; then
+            echo "::error::licenses/THIRD_PARTY_RUST.html is out of date: run tools/licenses/rust-notices.sh and commit it"
+            exit 1
+          fi
+
+  ci-ok:
+    needs: [changes, lint, test-root, test-player, test-app, check-desktop, check-android, package-linux, package-windows, package-macos, android-apk, android-emulator, licences]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job that ran passed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | python3 -c '
+          import json, sys
+          needs = json.load(sys.stdin)
+          bad = {name: job["result"] for name, job in needs.items() if job["result"] not in ("success", "skipped")}
+          for name, job in sorted(needs.items()):
+              print(name + ": " + job["result"])
+          if bad or needs["changes"]["result"] != "success":
+              print("::error::Failed or cancelled: " + ", ".join(sorted(bad)))
+              sys.exit(1)
+          '

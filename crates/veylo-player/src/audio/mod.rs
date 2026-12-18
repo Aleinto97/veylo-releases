@@ -15,6 +15,9 @@ pub mod mlp;
 mod opensles;
 pub mod opus;
 pub mod pcm;
+/// Smoothed device playhead and output latency (AAudio; tested everywhere).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) mod playhead;
 #[cfg(target_os = "linux")]
 mod pulse;
 pub mod stretch;
@@ -1238,11 +1241,12 @@ impl Inner {
         sh.stretch.reset();
         sh.stretched.clear();
         // At 1x nothing stretched is coming: give it all back.
-        sh.stretched.shrink_to(if stretch::is_unity(self.clock.speed()) {
-            0
-        } else {
-            keep
-        });
+        sh.stretched
+            .shrink_to(if stretch::is_unity(self.clock.speed()) {
+                0
+            } else {
+                keep
+            });
         sh.stretched_media = 0.0;
         sh.consumed = 0;
         sh.empty_timeline = true;
@@ -1750,9 +1754,14 @@ fn reopen_stream(inner: &Arc<Inner>, device_name: Option<&str>) -> Result<cpal::
         .supported_output_configs()
         .map_err(|e| audio_err("querying output configs", e))?
         .collect();
-    let default_rate = device.default_output_config().ok().map(|c| c.sample_rate().0);
+    let default_rate = device
+        .default_output_config()
+        .ok()
+        .map(|c| c.sample_rate().0);
     let rate = reopen_rate(&ranges, channels, current, default_rate).ok_or_else(|| {
-        PlayerError::Audio(format!("device cannot play {channels} ch (was {current} Hz)"))
+        PlayerError::Audio(format!(
+            "device cannot play {channels} ch (was {current} Hz)"
+        ))
     })?;
     let fits = |r: &&cpal::SupportedStreamConfigRange| {
         r.channels() == channels && r.min_sample_rate().0 <= rate && rate <= r.max_sample_rate().0
@@ -1772,7 +1781,9 @@ fn reopen_stream(inner: &Arc<Inner>, device_name: Option<&str>) -> Result<cpal::
         buffer_size: device_buffer_size(range.buffer_size()),
     };
     if rate != current {
-        log::info!("audio output: the device plays {rate} Hz now (was {current} Hz); resampling to it");
+        log::info!(
+            "audio output: the device plays {rate} Hz now (was {current} Hz); resampling to it"
+        );
     }
     // Before the new stream's first callback: it renders at `rate`.
     inner.set_device_rate(rate);
@@ -3678,17 +3689,26 @@ mod tests {
             )
         };
         // The same device back: nothing changes.
-        assert_eq!(reopen_rate(&[range(2, F32)], 2, 48_000, Some(44_100)), Some(48_000));
+        assert_eq!(
+            reopen_rate(&[range(2, F32)], 2, 48_000, Some(44_100)),
+            Some(48_000)
+        );
         // A 44.1 kHz-only Bluetooth headset is the default now: its rate,
         // where the old code refused the stream on every retry.
-        assert_eq!(reopen_rate(&[fixed(2, 44_100)], 2, 48_000, Some(44_100)), Some(44_100));
+        assert_eq!(
+            reopen_rate(&[fixed(2, 44_100)], 2, 48_000, Some(44_100)),
+            Some(44_100)
+        );
         // No default config: the supported rate nearest the old one.
         let two = [fixed(2, 32_000), fixed(2, 96_000), fixed(2, 44_100)];
         assert_eq!(reopen_rate(&two, 2, 48_000, None), Some(44_100));
         // A default the device cannot play in this layout is skipped.
         assert_eq!(reopen_rate(&two, 2, 48_000, Some(22_050)), Some(44_100));
         // The queue's channel layout cannot change under a running stream.
-        assert_eq!(reopen_rate(&[fixed(6, 48_000)], 2, 48_000, Some(48_000)), None);
+        assert_eq!(
+            reopen_rate(&[fixed(6, 48_000)], 2, 48_000, Some(48_000)),
+            None
+        );
         assert_eq!(reopen_rate(&[], 2, 48_000, Some(48_000)), None);
     }
 
@@ -3704,7 +3724,11 @@ mod tests {
         inner.push(&frame(0.0, 48_000, 2, 48_000, 0.25)).unwrap();
         let mut out = vec![0.0f32; 4_800 * 2];
         inner.render(&mut out, 0.0);
-        assert!((inner.buffered_secs() - 0.9).abs() < 0.001, "{}", inner.buffered_secs());
+        assert!(
+            (inner.buffered_secs() - 0.9).abs() < 0.001,
+            "{}",
+            inner.buffered_secs()
+        );
 
         // The stream reopened on a 44.1 kHz device: 0.1 s of device time is
         // 4410 frames now and still eats 0.1 s of the (48 kHz) queue.
@@ -3712,13 +3736,24 @@ mod tests {
         assert_eq!(inner.device_rate(), 44_100);
         assert_eq!(inner.diag_counters().device_rate, 44_100);
         assert_eq!(inner.lock().night.sample_rate(), 44_100);
-        assert!(inner.lock().needs_sync, "the clock re-anchors on the new device");
+        assert!(
+            inner.lock().needs_sync,
+            "the clock re-anchors on the new device"
+        );
         let mut out = vec![0.0f32; 4_410 * 2];
         inner.render(&mut out, 0.0);
-        assert!((inner.buffered_secs() - 0.8).abs() < 0.001, "{}", inner.buffered_secs());
+        assert!(
+            (inner.buffered_secs() - 0.8).abs() < 0.001,
+            "{}",
+            inner.buffered_secs()
+        );
         assert!(!inner.lock().needs_sync);
         // The picture's clock follows the audible sample, not a stale rate.
-        assert!((clock.current_time() - 0.1).abs() < 0.01, "{}", clock.current_time());
+        assert!(
+            (clock.current_time() - 0.1).abs() < 0.01,
+            "{}",
+            clock.current_time()
+        );
         // Unchanged rate: nothing is reset.
         inner.set_device_rate(44_100);
         assert!(!inner.lock().needs_sync);

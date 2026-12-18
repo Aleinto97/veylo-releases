@@ -768,7 +768,18 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        let steps = [1.0, 0.5, 1.25, 1.5, 2.0, 3.7, 0.9999, 44100.0 / 48000.0, 48000.0 / 44100.0, 5.5];
+        let steps = [
+            1.0,
+            0.5,
+            1.25,
+            1.5,
+            2.0,
+            3.7,
+            0.9999,
+            44100.0 / 48000.0,
+            48000.0 / 44100.0,
+            5.5,
+        ];
         for ch in [1usize, 2, 3, 6, 8] {
             for &step in &steps {
                 let mut fast = Resampler::new(ch);
@@ -832,7 +843,15 @@ mod tests {
         );
         assert_eq!(
             layout(7),
-            &[FrontLeft, FrontRight, FrontCentre, Lfe, RearCentre, SideLeft, SideRight]
+            &[
+                FrontLeft,
+                FrontRight,
+                FrontCentre,
+                Lfe,
+                RearCentre,
+                SideLeft,
+                SideRight
+            ]
         );
         assert_eq!(layout(8).len(), 8);
         // 0 keeps meaning the 8-channel layout; wider counts add alternating

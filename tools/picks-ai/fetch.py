@@ -23,7 +23,9 @@ VC_REDIST = (PINS['vc_redist_x64']['urls'], PINS['vc_redist_x64']['sha256'])
 RUNTIMES = PINS['runtimes']
 ASSETS = {name: (spec['remote'], spec['sha256']) for name, spec in PINS['assets'].items()}
 ROOT = HERE.parents[1]
-DEST = ROOT / 'apps/veylo-dx/picks-ai'
+# The native app reads them from here: build.rs copies desktop files next to the binary, Android
+# embeds them (apps/veylo/src/android.rs), and tools/release.sh packs them into every release.
+DEST = ROOT / 'apps/veylo/picks-ai'
 MAX_RETRY_WAIT = 120
 USER_AGENT = 'veylo-fetch/1.0'
 

@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>A fast, quiet media client for Android, Android TV, Windows, macOS, and Linux.</strong><br>
-  A Flutter app over an all-Rust backend, with native <code>libmpv</code> HDR playback, on-device AI recommendations, offline downloads, and end-to-end encrypted sync.
+  One native Rust app: its own interface, its own player, no web view and no bundled media framework.
 </p>
 
 <p align="center">
@@ -39,10 +39,7 @@ curl -fsSL https://raw.githubusercontent.com/Aleinto97/veylo-releases/main/insta
 ```
 
 * **What it installs:** self-contained bundle in `~/.local/lib/veylo` (including the Picks AI model and ONNX Runtime), CLI symlink at `~/.local/bin/veylo`, desktop launcher entry + icons, and `stremio://` / `veylo://` protocol handlers.
-* **Runtime libraries:** requires the system's `libmpv` and GTK 3 (the installer checks `ldd` and tells you if anything is missing):
-  * **Arch / Omarchy / CachyOS:** `sudo pacman -S mpv gtk3`
-  * **Ubuntu / Debian:** `sudo apt install libmpv2 libgtk-3-0`
-  * **Fedora:** `sudo dnf install mpv-libs gtk3`
+* **Runtime libraries:** only what a desktop already has: ALSA (`libasound2`) and a graphics driver (the installer tells you if one is missing). Video is decoded by your GPU through VA-API; a format the GPU cannot decode plays only if the system's own codec library for it is installed (for example `libavcodec`). Veylo ships no codec libraries.
 * **Update / Uninstall:** use the in-app **Update** button or re-run the command above. To uninstall: `rm -rf ~/.local/lib/veylo ~/.local/bin/veylo ~/.local/share/applications/veylo.desktop` (your library & settings stay in `~/.local/share/veylo-dx`).
 
 ### macOS (Apple Silicon — M1 or later)
@@ -78,7 +75,7 @@ Open the APK on your device and allow installation when prompted.
 
 ### Coming from an earlier Veylo
 
-Veylo 0.14 is the Flutter app. It replaces the earlier Dioxus app under the same file names, the same Android package (`dev.veylo.dx`) and the same signing key, so the in-app **Update** installs it over your current copy. Your library, history, settings, add-ons and account sign-in carry over: both apps keep them in the same data folder (`veylo-dx`, or the app's private storage on Android). Update rather than uninstall: uninstalling an Android app deletes its data.
+Veylo 0.15 is the native Rust app. It replaces the earlier Flutter app (0.14) and Dioxus app under the same file names, the same Android package (`dev.veylo.dx`) and the same signing key, so the in-app **Update** installs it over your current copy. Your library, history, settings, add-ons and account sign-in carry over: every Veylo keeps them in the same data folder (`veylo-dx`, or the app's private storage on Android). Update rather than uninstall: uninstalling an Android app deletes its data.
 
 ### In-App Updates
 
@@ -90,13 +87,13 @@ Veylo checks the latest GitHub release at launch, verifies downloads against `SH
 
 | Area | What Veylo does |
 | --- | --- |
-| **Native `libmpv` HDR Player** | One mpv player on every platform, drawn by the platform itself under Veylo's controls, so HDR10, HLG and HDR10+ reach an HDR screen as HDR and are tone-mapped on an SDR one. **Android / TV:** a `SurfaceView` that MediaCodec decodes straight into (zero-copy, hardware overlay), switching to mpv's renderer for image subtitles or picture adjustments, and to software decoding for Dolby Vision Profile 5 on screens without Dolby Vision. **Windows:** mpv's Direct3D 11 renderer with the screen's colour space. **macOS:** a Core Animation EDR layer. **Linux:** a 10-bit Wayland subsurface with colour management (`wp_color_management_v1`), or a GL texture on X11. Includes HTTP reconnect resilience, audio and subtitle delay, subtitle styling and online subtitle search, chapters, intro/recap/credits skipping (chapters, IntroDB and AniSkip), an **Up Next** countdown, and per-series audio/subtitle memory. |
-| **Smart Autoplay** | Queries add-ons in parallel, inspects container headers (real resolution, HDR/Dolby Vision tier, codec, duration, and main vs. commentary/audio-description tracks), rejects broken, sample and non-video links, respects your screen's HDR capabilities and connection bandwidth, and fails over to the next source when one won't play or holds only part of a film. |
-| **Android, Tablet & TV** | Android TV D-pad/remote navigation and Leanback banner (`arm64` + 32-bit `armv7` APKs), audio focus, pause on headphone/Bluetooth disconnect, system media controls, display refresh-rate matching, touch gestures (double-tap `±10s`, brightness/volume swipes), and Picture-in-Picture. |
-| **Local AI Picks** | Endless two-card taste duel powered by an on-device INT8 `bge-small-en-v1.5` embedding model (ONNX Runtime, no cloud inference) and online Bayesian preference learning with moods, match reasons, and a live shortlist. |
-| **Library & Offline Downloads** | Chronological history, filter tabs (*All, Movies, Series, In progress, Watched, Saved, Downloads*), in-library search, offline downloads with automatic offline playback, and Trakt / IMDb / Veylo JSON watch-history import & export. |
-| **End-to-End Encrypted Sync** | Optional account (email, Google, or QR-code pairing between devices) that encrypts watch progress, library, likes, preferences, TMDB key and add-ons on the device with AES-256-GCM under a 256-bit Sync Key that only you hold. |
-| **Neutral Add-ons & Privacy** | Ships with no streaming add-ons. Supports one-tap `stremio://` and `veylo://` links, `configurable` manifests, portable add-on bundles, and one-time Stremio collection import. Credentials are masked and never logged; browsing prefetch, diagnostics and crash reports are opt-in. See [PRIVACY.md](PRIVACY.md). |
+| **Its own player** | `crates/veylo-player`: demuxing (MKV, MP4, MPEG-TS, HLS), audio decoding and A/V sync in Rust, video decoded by the device's own hardware decoder (VA-API, Media Foundation, VideoToolbox, MediaCodec) and drawn by the GPU inside the app's window, with HDR10 / HLG tone mapping. Audio and subtitle tracks, online subtitle search, audio and subtitle delay, subtitle styling, chapters, playback speed, a sleep timer, intro / recap skipping (chapters, IntroDB and AniSkip), an **Up Next** countdown, and per-series audio / subtitle memory. |
+| **Smart Autoplay** | Queries add-ons in parallel, inspects container headers (real resolution, HDR tier, codec, duration, main vs. commentary tracks), rejects broken, sample and non-video links, respects what your screen and decoder can show, and fails over to the next source when one won't play. |
+| **Android, Tablet & TV** | One APK layout for phones, tablets and Android TV (`arm64` + 32-bit `armv7`): remote-first D-pad navigation with a visible focus ring and a Leanback banner, touch gestures in the player (double-tap seek, brightness and volume swipes), and Picture-in-Picture. |
+| **Local AI Picks** | An endless two-card taste duel powered by an on-device INT8 `bge-small-en-v1.5` embedding model (ONNX Runtime, no cloud inference) and online Bayesian preference learning with moods, match reasons, and a live shortlist. Search has a **Vibe** mode that ranks catalog descriptions by meaning. |
+| **Library & Offline Downloads** | History, saved titles, in-progress and watched filters, per-episode watched state, offline downloads, and watch-history import / export (Veylo JSON, Trakt JSON, Letterboxd CSV). |
+| **End-to-End Encrypted Sync** | Optional account (email, Google, or QR-code pairing between devices) that encrypts watch progress, library, likes, preferences and add-ons on the device with AES-256-GCM under a 256-bit Sync Key that only you hold. |
+| **Neutral Add-ons & Privacy** | Ships with no streaming add-ons. Supports one-tap `stremio://` and `veylo://` links, portable add-on bundles, and one-time Stremio collection import. Credentials are masked and never logged. See [PRIVACY.md](PRIVACY.md). |
 
 ---
 
@@ -104,35 +101,37 @@ Veylo checks the latest GitHub release at launch, verifies downloads against `SH
 
 | Path | What |
 | --- | --- |
-| `apps/veylo-flutter/` | The app: Flutter UI (`lib/`), the Rust bridge over the shared backend (`rust/`), and each platform's native video path (`android/`, `windows/runner/`, `macos/Runner/`, `linux/runner/`) |
-| `apps/veylo-dx/` | The earlier Dioxus app; its `src/backend/` is the shared Rust backend the Flutter bridge compiles (add-ons, sources, metadata, store, accounts, subtitles) |
-| `crates/core/` | Stremio add-on protocol, SQLite library/history/sync store, recommendations, subtitle parser & cache |
+| `apps/veylo/` | The app: the egui interface (`src/app/`), the player screen (`src/player.rs`, `src/player/`), playback orchestration (`src/playback/`), the data backend (`src/backend/`: add-ons, sources, metadata, store, accounts, subtitles), Picks (`src/brain.rs`, `src/picks_*.rs`), the self-updater, and the Android manifest, resources and Java glue (`android/`) |
+| `crates/veylo-player/` | The player: demuxers, bitstream parsers, hardware decoders, audio decoders and outputs, subtitle rendering, and the GPU renderers |
+| `crates/core/` | Stremio add-on protocol, SQLite library / history / sync store, recommendations, subtitle parser & cache |
 | `crates/media-proxy/` | Token-scoped loopback media relay and header-safe stream prober |
-| `crates/video-surface/`, `crates/picture-check/` | The Dioxus app's desktop video surfaces and CI's colour-bar picture test |
-| `tools/` | `release.sh` (release builds), `picks-ai/fetch.py`, `licenses/`, and CI launch checks (`tools/ci/`) |
+| `crates/picture-check/` | The colour-bar picture test CI runs against a screenshot of the playing app |
+| `tools/` | `release.sh` and `native/` (packages for every platform), `picks-ai/fetch.py`, `licenses/`, `ci/` (launch checks, UI walk, privacy gate) |
+| `licenses/` | The licence texts every package carries |
 | `branding/` | App icon and Android TV banner sources |
 
 ---
 
 ## Building from Source
 
-Requires Flutter 3.50, Rust, and Python 3. The app loads its Rust backend (`libveylo_bridge`) from `apps/veylo-flutter/rust/target/release/`, so build that first.
+Requires a recent stable Rust toolchain and Python 3.
 
 ### Desktop (Linux, Windows, macOS)
 
 ```sh
 python3 tools/picks-ai/fetch.py linux-x64        # or linux-aarch64, windows-x64, macos-arm64
-cd apps/veylo-flutter/rust && cargo build --release && cd ..
-flutter run -d linux --release                   # or -d windows, -d macos
+cd apps/veylo && cargo run --release --locked
 ```
 
-* **Linux:** GTK 3 and libmpv development packages (Ubuntu/Debian: `libgtk-3-dev libmpv-dev`), plus `wayland-scanner` for the Wayland video path.
-* **macOS:** `brew install mpv dylibbundler`; the build bundles Homebrew's libmpv into `Veylo.app`.
-* **Windows:** the Rust MSVC toolchain and Visual Studio's C++ workload; the build fetches mpv's official LGPL libmpv.
+* **Linux:** `pkg-config` and the ALSA development headers (Ubuntu/Debian: `libasound2-dev`).
+* **Windows:** the Rust MSVC toolchain and Visual Studio's C++ build tools.
+* **macOS:** Xcode's command line tools.
+
+`cargo run --release --locked -- assets/colour-bars.mp4` opens the player on a test picture; `VEYLO_DX_DATA=<folder>` runs against a separate, empty library.
 
 ### Android (`arm64-v8a` / `armeabi-v7a`)
 
-Requires the Android SDK (platform 36, build-tools 36), NDK 28 and JDK 17. `tools/release.sh` builds the Rust bridge for each ABI and the APKs:
+Requires the Android SDK (platform 36, build-tools 36), NDK 28 and JDK 17. There is no Gradle project: `tools/native/apk.sh` compiles the Rust library, the three Java classes and the resources, and assembles the APK.
 
 ```sh
 VEYLO_PUBLISH=0 VEYLO_SIGN=0 VEYLO_TARGET=android-arm64 tools/release.sh   # unsigned APK into dist/
@@ -145,29 +144,30 @@ VEYLO_PUBLISH=0 VEYLO_SIGN=0 VEYLO_TARGET=android-arm64 tools/release.sh   # uns
 ## Testing & Verification
 
 ```sh
-cd apps/veylo-flutter && flutter analyze && flutter test
-cd rust && cargo test && cargo clippy --all-targets -- -D warnings
+cd apps/veylo && cargo test --locked && cargo clippy --all-targets --locked -- -D warnings
+cd crates/veylo-player && cargo test --locked && cargo clippy --all-targets --locked -- -D warnings
 cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings   # repository root
 ```
 
-On every push, GitHub Actions runs:
+GitHub Actions (`.github/workflows/ci.yml`) runs on every pull request and every push to `main`, only for what a change touches:
 
-* **`build-and-test`** and **`flutter-backend-smoke`**: builds on every platform, the bridge's unit tests, and a backend smoke test (real search, title, sources and diagnostics against a throwaway store).
-* **`app-runtime`**: the app itself on Linux (X11 and headless Wayland), Windows, macOS, an Android phone emulator and an Android TV emulator. It plays a matrix of test clips (H.264, HEVC, HDR10, HLG, VP9, AV1, MPEG-2, surround audio codecs) through each platform's native video path and reports which path played, time to first frame, and dropped frames.
-* **`ci.yml`**: the Dioxus app's tests, self-tests, and packaged install-and-launch checks.
+* **First signal in minutes:** formatting, a privacy gate (no local paths, private addresses or keys in tracked files), clippy with warnings denied and the unit tests of every crate, plus a font coverage test (every character the interface can draw exists in the bundled fonts).
+* **Every platform compiles and tests itself:** Windows and macOS run the app's clippy and tests natively; Android `arm64` and 32-bit `armv7` are checked with clippy.
+* **The package is the product:** each platform's package is built by `tools/release.sh`, installed with the real installer, and the *installed* copy is started; it must stay up, log no panic, play colour bars that a screenshot check recognises, and pass a scripted walk through every screen that fails on a black, frozen or endlessly repainting screen.
+* **Android:** the APK is started on a phone emulator and an Android TV emulator through its launcher entries, and must install over the previous build with its data intact; the release APKs must be able to replace the published ones (same package, same signer, higher version code).
 
 ---
 
 ## Releases
 
-Releases ship the Flutter app (`apps/veylo-flutter`, over the same Rust backend). Every push to `main` that raises `version` in `apps/veylo-flutter/pubspec.yaml` (kept equal to `apps/veylo-flutter/rust/Cargo.toml`) triggers `.github/workflows/release.yml`, building signed Android (`arm64` + `armv7`), Windows (`x64`), macOS (`arm64`), and Linux (`x64` + `arm64`) packages plus `SHA256SUMS.txt`; it publishes them only after the backend smoke (`flutter-backend.yml`) and an install-and-launch check on every desktop pass. The files keep the DX app's names, Android id (`dev.veylo.dx`) and signing key, so installed DX copies take the Flutter app as their next in-app update and keep their library. `tools/release.sh` runs the same build locally (`VEYLO_PUBLISH=0` builds into `dist/` without publishing; `VEYLO_TARGET=android-armv7` etc. builds one platform) and runs a privacy check ensuring no local paths or API keys appear in release artifacts.
+Every push to `main` that raises `version` in `apps/veylo/Cargo.toml` (`tools/bump-version.sh <version>`) triggers `.github/workflows/release.yml`: signed Android (`arm64` + `armv7`), Windows (`x64`), macOS (`arm64`) and Linux (`x64` + `arm64`) packages plus `SHA256SUMS.txt`, built in parallel. It publishes only after the CI above and an install-and-launch check of every package pass. The files keep the names, the Android id (`dev.veylo.dx`) and the signing key of every earlier Veylo, so installed copies take a new release as their next in-app update and keep their library. `tools/release.sh` runs the same build locally and checks each package before it is written: its exact file list, the libraries it links, and that no local path or key is inside it.
 
 <details>
 <summary><strong>How on-device Picks AI works</strong></summary>
 
 * **Local inference**: Runs entirely on the CPU in Rust via ONNX Runtime 1.22.0 with the pinned INT8 `bge-small-en-v1.5` model (MIT, ~34 MB bundled in releases — no Python or runtime downloads).
 * **Enrichment & caching**: Synopses are enriched in the background with TMDB keywords (when configured) or Wikidata/TVmaze metadata, cached in bounded local files (`picks-metadata-v1.json`, `picks-embeddings-v1.json`, max 1,024 entries; zero API keys or URLs written).
-* **Bayesian taste model (`apps/veylo-dx/src/brain.rs`, shared by the app)**: Projects 384-dim embeddings onto catalog PCA directions combined with genre, type, style, decade, and rating. Online Bayesian logistic regression tracks both lasting taste (likes, finishes, saves, plays) and tonight's session mood, using Thompson sampling so duels balance likely favorites with unexplored directions.
+* **Bayesian taste model (`apps/veylo/src/brain.rs`)**: Projects 384-dim embeddings onto catalog PCA directions combined with genre, type, style, decade, and rating. Online Bayesian logistic regression tracks both lasting taste (likes, finishes, saves, plays) and tonight's session mood, using Thompson sampling so duels balance likely favorites with unexplored directions.
 * **Controls**: `←` / `→` keep a card, `S` skips a pair, `N` resets tonight's direction, `?` opens page-specific shortcuts, and **Settings → Learned taste → Start over** resets learned preferences while keeping the model cache.
 
 </details>
@@ -176,11 +176,6 @@ Releases ship the Flutter app (`apps/veylo-flutter`, over the same Rust backend)
 
 ## Licence
 
-Veylo's source code is licensed under the [MIT License](LICENSE). Releases play video with `libmpv` and FFmpeg, shipped as separate shared libraries you may replace with your own build:
+Veylo's source code is licensed under the [MIT License](LICENSE). Releases contain no libmpv, FFmpeg or other GPL / LGPL code: video is decoded by the operating system's own decoders and everything else is Veylo's Rust code and its crates.
 
-* **Windows:** mpv's official LGPL `libmpv` (mpv built without GPL parts, FFmpeg LGPL-3.0-or-later).
-* **Android:** mpv-android's `libmpv` and FFmpeg. These are GPL builds (FFmpeg GPL-3.0-or-later), so the Android app as distributed with them is under the GPL version 3, which Veylo's MIT licence permits.
-* **macOS:** Homebrew's `mpv` and its libraries (GPL builds), with each formula's licence and recipe in `Veylo.app/Contents/Resources/licenses/homebrew`.
-* **Linux:** no libmpv is shipped; the app uses your system's.
-
-Every release carries all licence texts (`licenses/`, or `assets/licenses/` in the APK, and the in-app licence page) and a `veylo-<version>-third-party-sources.tar.gz` with the exact source of the libraries it ships. Per-platform components, versions and sources: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and [NATIVE-LIBRARIES.txt](apps/veylo-flutter/assets/licenses/NATIVE-LIBRARIES.txt). The **Outfit** and **Inter** fonts are under the [SIL Open Font License 1.1](apps/veylo-dx/assets/fonts/OFL.txt), the icons are **Lucide** (ISC), and the Rust crates' notices are in `apps/veylo-flutter/assets/licenses/THIRD_PARTY_RUST.html` (`tools/licenses/rust-notices.sh`). Metadata comes from keyless public sources (Cinemeta, Kitsu, BetterPosters, ElfHosted, TVmaze, Wikidata, Wikipedia, AniList); trailers open on YouTube itself. See [PRIVACY.md](PRIVACY.md) for what is sent where.
+Every release carries all licence texts (`licenses/`, or `assets/licenses/` in the APK, and the in-app licence page). Components, versions and sources: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). The on-device Picks model and ONNX Runtime are MIT licensed, the **Outfit** and **Inter** fonts are under the [SIL Open Font License 1.1](licenses/Inter-OFL.txt), the icons are **Lucide** (ISC), and the Rust crates' notices are in `licenses/THIRD_PARTY_RUST.html` (`tools/licenses/rust-notices.sh`). Metadata comes from keyless public sources (Cinemeta, Kitsu, BetterPosters, ElfHosted, TVmaze, Wikidata, Wikipedia, AniList). See [PRIVACY.md](PRIVACY.md) for what is sent where.

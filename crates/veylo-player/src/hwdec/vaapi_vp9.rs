@@ -20,8 +20,8 @@ use crate::bitstream::vp9::{
 };
 use crate::bitstream::{ColorSignal, PictureColor};
 use crate::{
-    Packet, PixelFormat, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame,
-    VideoTrackInfo, ZeroCopyFrame,
+    Packet, PixelFormat, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo,
+    ZeroCopyFrame,
 };
 
 /// VA objects for one profile / bit depth / frame size.

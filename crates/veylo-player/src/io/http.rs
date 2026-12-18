@@ -1180,10 +1180,7 @@ impl Shared {
     }
 
     fn disk(&self) -> Option<Arc<DiskCache>> {
-        self.disk
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.disk.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Releases the disk tier (the reader is gone).
@@ -1864,6 +1861,19 @@ impl HttpStatsHandle {
     pub fn stats(&self) -> HttpStats {
         self.shared.stats()
     }
+
+    /// Length of the resource in bytes.
+    pub fn content_length(&self) -> u64 {
+        self.shared.len
+    }
+
+    /// The most bytes the background stream keeps ahead of the reader (RAM
+    /// look-ahead plus disk look-ahead); 0 when no stream runs.
+    pub fn stream_lead_capacity_bytes(&self) -> u64 {
+        self.shared
+            .stream_ahead
+            .saturating_mul(self.shared.block_size)
+    }
 }
 
 impl std::fmt::Debug for HttpStatsHandle {
@@ -2292,7 +2302,12 @@ impl HttpRangeReader {
             let spilled = st.take_spill();
             drop(st);
             self.shared.spill(spilled);
-            (cached, in_window.then_some(upcoming), stream_next, streaming)
+            (
+                cached,
+                in_window.then_some(upcoming),
+                stream_next,
+                streaming,
+            )
         };
         let block = match cached {
             Some(b) => {
@@ -2457,9 +2472,7 @@ impl HttpRangeReader {
             // push the playback window out of the cache.
             end_block = count.saturating_sub(1);
         }
-        end_block = end_block
-            .min(first + cap - 1)
-            .min(count.saturating_sub(1));
+        end_block = end_block.min(first + cap - 1).min(count.saturating_sub(1));
         // Stop the run at the first block we already have.
         {
             let st = shared.lock();
@@ -3179,8 +3192,7 @@ mod tests {
         // keeps copies of blocks since promoted into RAM).
         // (A write another thread has in flight lands a moment later.)
         assert!(
-            eventually(|| handle.stats().disk_cached_bytes
-                >= 40 * 4096 - s.ram_cached_bytes + 4096),
+            eventually(|| handle.stats().disk_cached_bytes >= 40 * 4096 - s.ram_cached_bytes + 4096),
             "{:?}",
             handle.stats()
         );

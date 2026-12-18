@@ -22,7 +22,7 @@
 //! window pulls in neither wgpu nor winit. [`DrawInfo`] / [`DrawPath`]
 //! describe the last draw of either presenter.
 
-#[cfg(feature = "wgpu-window")]
+#[cfg(feature = "wgpu-render")]
 use std::borrow::Cow;
 #[cfg(feature = "wgpu-window")]
 use std::sync::Arc;
@@ -47,7 +47,7 @@ use winit::window::{Window, WindowId};
 use crate::{
     ColorRange, ColorSpace, FitMode, HdrMetadata, PixelFormat, TransferFunction, VideoFrame,
 };
-#[cfg(feature = "wgpu-window")]
+#[cfg(feature = "wgpu-render")]
 use crate::{PlayerError, Result};
 
 #[cfg(windows)]
@@ -93,7 +93,8 @@ pub struct DrawInfo {
     pub ten_bit_upload: bool,
 }
 
-/// How a DMA-BUF picture reaches the shader (Linux EGL import).
+/// How a zero-copy picture reaches the shader (a Linux DMA-BUF, or an
+/// Android `AHardwareBuffer`, imported through EGL).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DmaBufImportPath {
     /// One `GL_TEXTURE_2D` per plane (`R8`/`GR88` or `R16`/`GR1616`);
@@ -102,6 +103,14 @@ pub enum DmaBufImportPath {
     /// One `NV12`/`P010` image sampled as `GL_TEXTURE_EXTERNAL_OES`; the
     /// driver converts to R'G'B'.
     ExternalOes,
+    /// Android: an `AHardwareBuffer` sampled as raw Y'CbCr
+    /// (`GL_EXT_YUV_target`); Y'CbCr -> R'G'B' runs in the shader, as for
+    /// two planes.
+    HardwareBufferYuv,
+    /// Android: an `AHardwareBuffer` sampled through `samplerExternalOES`;
+    /// the driver converts to R'G'B' (Y'CbCr buffers without
+    /// `GL_EXT_YUV_target`, and R'G'B' buffers always).
+    HardwareBufferExternal,
 }
 
 /// What a CPU frame's texture upload depends on, so a redraw of the same
@@ -735,7 +744,7 @@ impl P010Path {
 /// ([`dmabuf_egl`]); the wgpu presenters tone-map to the static peak.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "wgpu-window", derive(bytemuck::Pod, bytemuck::Zeroable))]
+#[cfg_attr(feature = "wgpu-render", derive(bytemuck::Pod, bytemuck::Zeroable))]
 pub struct RenderParams {
     pub scale_x: f32,
     pub scale_y: f32,
@@ -1225,7 +1234,7 @@ pub fn frame_planes(
 }
 
 /// `row_bytes` rounded up to `wgpu::COPY_BYTES_PER_ROW_ALIGNMENT` (256).
-#[cfg(feature = "wgpu-window")]
+#[cfg(feature = "wgpu-render")]
 pub fn padded_bytes_per_row(row_bytes: u32) -> u32 {
     row_bytes.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
 }
@@ -1234,7 +1243,7 @@ pub fn padded_bytes_per_row(row_bytes: u32) -> u32 {
 /// `data`, for a texture upload. Returns the bytes and their `bytes_per_row`,
 /// always a multiple of 256: data whose stride is already aligned is borrowed,
 /// anything else is repacked with padded rows.
-#[cfg(feature = "wgpu-window")]
+#[cfg(feature = "wgpu-render")]
 pub fn pack_plane(
     data: &[u8],
     stride: u32,
@@ -1277,7 +1286,7 @@ pub fn pack_plane(
 /// texels: `rows` rows of `row_bytes` visible bytes, `stride` bytes apart,
 /// of `texel_bytes`-byte texels. A stride of whole texels is borrowed as
 /// is (no copy); only a stride that splits a texel is repacked, tightly.
-#[cfg(feature = "wgpu-window")]
+#[cfg(feature = "wgpu-render")]
 pub fn pack_plane_texels(
     data: &[u8],
     stride: u32,
@@ -1575,7 +1584,7 @@ pub fn generate_test_p010_hdr10_frame(width: u32, height: u32, frame_idx: u32) -
 
 /// The P010 path `adapter` can run: [`P010Path::Unorm16`] when it offers
 /// `TEXTURE_FORMAT_16BIT_NORM` and can sample and filter both formats.
-#[cfg(feature = "wgpu-window")]
+#[cfg(feature = "wgpu-render")]
 pub fn p010_path_for_adapter(adapter: &wgpu::Adapter) -> P010Path {
     if !adapter
         .features()
@@ -1593,6 +1602,20 @@ pub fn p010_path_for_adapter(adapter: &wgpu::Adapter) -> P010Path {
                 .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
     };
     if usable(wgpu::TextureFormat::R16Unorm) && usable(wgpu::TextureFormat::Rg16Unorm) {
+        P010Path::Unorm16
+    } else {
+        P010Path::Uint16
+    }
+}
+
+/// The P010 path a device opened elsewhere can run: [`P010Path::Unorm16`]
+/// only when `TEXTURE_FORMAT_16BIT_NORM` was enabled on it, else
+/// [`P010Path::Uint16`]. The caller enables that feature only where
+/// [`p010_path_for_adapter`] picks `Unorm16`, since wgpu cannot report a
+/// device's adapter-specific filtering.
+#[cfg(feature = "wgpu-render")]
+fn p010_path_for_device_features(features: wgpu::Features) -> P010Path {
+    if features.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
         P010Path::Unorm16
     } else {
         P010Path::Uint16
@@ -1644,7 +1667,7 @@ async fn request_device(
 
 /// Textures for the current frame geometry; unused planes are 1x1 dummies so
 /// the bind group layout stays fixed.
-#[cfg(feature = "wgpu-window")]
+#[cfg(feature = "wgpu-render")]
 struct FrameTextures {
     format: PixelFormat,
     width: u32,
@@ -1663,7 +1686,7 @@ struct FrameTextures {
 
 /// Device, pipeline and frame textures; draws into any view of
 /// `target_format`.
-#[cfg(feature = "wgpu-window")]
+#[cfg(feature = "wgpu-render")]
 struct RenderCore {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -1685,7 +1708,115 @@ struct RenderCore {
     settings: VideoRenderSettings,
 }
 
-#[cfg(feature = "wgpu-window")]
+#[cfg(feature = "wgpu-render")]
+/// Draw video in an existing wgpu render pass. The host owns the swap chain,
+/// viewport and overlay controls. Plane textures persist across frame uploads.
+///
+/// Two ways to draw: [`draw`](Self::draw) writes the uniforms and draws in
+/// one call; [`prepare`](Self::prepare) (before the pass, e.g. an
+/// `egui_wgpu` callback's `prepare`) plus [`paint`](Self::paint) (inside it)
+/// writes the uniforms only when they changed, so redrawing a held picture
+/// costs one draw call and no buffer write. Use one way or the other.
+pub struct EmbeddedRenderer(RenderCore, Option<RenderParams>);
+
+#[cfg(feature = "wgpu-render")]
+impl EmbeddedRenderer {
+    /// A renderer drawing into `format` views on the host's `device`. P010
+    /// takes [`P010Path::Unorm16`] (hardware-filtered `R16Unorm`/`Rg16Unorm`)
+    /// when the device was opened with `TEXTURE_FORMAT_16BIT_NORM`, which the
+    /// host must request only where [`p010_path_for_adapter`] returns
+    /// `Unorm16`; every other device keeps the [`P010Path::Uint16`] path.
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        let p010_path = p010_path_for_device_features(device.features());
+        Self(
+            RenderCore::new(device.clone(), queue.clone(), format, p010_path),
+            None,
+        )
+    }
+
+    /// Writes the uniforms for a `size` (width, height) target and `fit`,
+    /// only when they differ from the ones written last. Returns whether a
+    /// picture has been uploaded (else [`paint`](Self::paint) draws nothing).
+    pub fn prepare(&mut self, size: (u32, u32), fit: FitMode) -> bool {
+        if self.0.textures.is_none() || size.0 == 0 || size.1 == 0 {
+            return false;
+        }
+        let params = self.0.params(size, fit);
+        if self.1 != Some(params) {
+            self.0
+                .queue
+                .write_buffer(&self.0.params_buffer, 0, bytemuck::bytes_of(&params));
+            self.1 = Some(params);
+        }
+        true
+    }
+
+    /// Draws the uploaded picture over the pass's viewport (letterbox bars
+    /// black) with the uniforms [`prepare`](Self::prepare) wrote.
+    pub fn paint(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if let (Some(textures), Some(_)) = (&self.0.textures, self.1) {
+            pass.set_pipeline(&self.0.pipeline);
+            pass.set_bind_group(0, &textures.bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+
+    /// Whether a picture has been uploaded (and not [`clear`](Self::clear)ed).
+    pub fn has_picture(&self) -> bool {
+        self.0.textures.is_some()
+    }
+
+    /// Drops the plane textures (their GPU memory) until the next upload.
+    pub fn clear(&mut self) {
+        self.0.textures = None;
+        self.1 = None;
+    }
+
+    /// Source peak luminance for tone mapping HDR pictures (a measured
+    /// scene peak); `None` uses the metadata / [`default_peak_nits`].
+    pub fn set_hdr_peak_nits(&mut self, nits: Option<f32>) {
+        self.0.hdr_peak_nits = nits;
+    }
+
+    /// The transfer function of the uploaded picture, as drawn.
+    pub fn transfer(&self) -> TransferFunction {
+        self.0.transfer
+    }
+
+    /// The source peak the tone curve uses for the uploaded picture, in
+    /// nits; `None` for SDR.
+    pub fn source_peak_nits(&self) -> Option<f32> {
+        (self.0.transfer != TransferFunction::Sdr)
+            .then(|| source_peak_nits(self.0.transfer, &self.0.hdr_metadata, self.0.hdr_peak_nits))
+    }
+
+    /// How this renderer uploads P010 frames.
+    pub fn p010_path(&self) -> P010Path {
+        self.0.p010_path
+    }
+
+    pub fn upload(&mut self, frame: &VideoFrame) -> Result<()> {
+        self.0.upload_frame(frame)
+    }
+
+    /// See [`WgpuRenderer::set_settings`]. Takes effect on the next
+    /// [`draw`](Self::draw), including a redraw of a paused frame, without
+    /// re-uploading it.
+    pub fn set_settings(&mut self, settings: VideoRenderSettings) {
+        self.0.settings = settings.clamped();
+    }
+
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, size: (u32, u32), fit: FitMode) {
+        if let Some(textures) = &self.0.textures {
+            self.0.write_params(size, fit);
+            pass.set_pipeline(&self.0.pipeline);
+            pass.set_bind_group(0, &textures.bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+}
+
+#[cfg(feature = "wgpu-render")]
 impl RenderCore {
     fn new(
         device: wgpu::Device,
@@ -1902,6 +2033,7 @@ impl RenderCore {
     }
 
     /// Records a pass that clears `view` to black and draws the frame.
+    #[cfg(feature = "wgpu-window")]
     fn encode_pass(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("veylo-player present"),
@@ -2013,7 +2145,7 @@ impl RenderCore {
     }
 }
 
-#[cfg(feature = "wgpu-window")]
+#[cfg(feature = "wgpu-render")]
 fn write_plane(
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
@@ -3531,7 +3663,11 @@ mod hdr_math_tests {
         // libplacebo's Dolby rgb2lms (BT.2020): 0.4120 0.5239 0.0641 ...
         assert!((rgb2lms[0][0] - 0.4120).abs() < 1e-4 && (rgb2lms[2][2] - 0.9004).abs() < 1e-4);
         // And the IPT matrix is the inverse of Ebner & Fairchild's.
-        let lms2ipt = [[0.4, 0.4, 0.2], [4.455, -4.851, 0.396], [0.8056, 0.3572, -1.1628]];
+        let lms2ipt = [
+            [0.4, 0.4, 0.2],
+            [4.455, -4.851, 0.396],
+            [0.8056, 0.3572, -1.1628],
+        ];
         let id = r::multiply(&lms2ipt, &gamut::DV_IPT_TO_LMS);
         for (i, row) in id.iter().enumerate() {
             for (j, v) in row.iter().enumerate() {
@@ -3549,7 +3685,10 @@ mod hdr_math_tests {
             let rgb = r::dv_ipt_to_bt2020_nits([i, 0.0, 0.0]);
             let want = r::pq_to_nits(i);
             for c in rgb {
-                assert!((c - want).abs() <= want * 1e-9, "I = {i}: {rgb:?} vs {want}");
+                assert!(
+                    (c - want).abs() <= want * 1e-9,
+                    "I = {i}: {rgb:?} vs {want}"
+                );
             }
         }
         // Chroma: +P is red (L over M), -P green-cyan, +T yellow (S down),
@@ -3562,11 +3701,20 @@ mod hdr_math_tests {
         let (red, h_red) = hue(0.1, 0.0);
         assert!(red[0] > red[1] && red[0] > red[2], "+P is red: {red:?}");
         let (cyan, h_cyan) = hue(-0.1, 0.0);
-        assert!(cyan[0] < cyan[1] && cyan[0] < cyan[2], "-P has no red: {cyan:?}");
+        assert!(
+            cyan[0] < cyan[1] && cyan[0] < cyan[2],
+            "-P has no red: {cyan:?}"
+        );
         let (yellow, h_yellow) = hue(0.0, 0.1);
-        assert!(yellow[2] < yellow[0] && yellow[2] < yellow[1], "+T is yellow: {yellow:?}");
+        assert!(
+            yellow[2] < yellow[0] && yellow[2] < yellow[1],
+            "+T is yellow: {yellow:?}"
+        );
         let (blue, h_blue) = hue(0.0, -0.1);
-        assert!(blue[2] > blue[0] && blue[2] > blue[1], "-T is blue: {blue:?}");
+        assert!(
+            blue[2] > blue[0] && blue[2] > blue[1],
+            "-T is blue: {blue:?}"
+        );
         eprintln!("DV hues: +P {h_red:.0}, -P {h_cyan:.0}, +T {h_yellow:.0}, -T {h_blue:.0}");
         // Opposite chroma lands on (roughly) opposite hues, not on a
         // purple / green axis.
@@ -4114,8 +4262,7 @@ mod tests {
         assert_eq!(y.len(), (frame.y_stride * 360 + luma.row_bytes) as usize);
         let chroma = chroma.unwrap();
         let (uv, bpr) =
-            pack_plane_texels(&frame.uv_plane, frame.uv_stride, chroma.row_bytes, 181, 4)
-                .unwrap();
+            pack_plane_texels(&frame.uv_plane, frame.uv_stride, chroma.row_bytes, 181, 4).unwrap();
         assert!(matches!(uv, Cow::Borrowed(_)));
         assert_eq!(bpr, frame.uv_stride);
         // A stride that splits a texel is repacked tightly.
@@ -4144,7 +4291,10 @@ mod tests {
         assert!((941..=944).contains(&(y + h)), "bottom {}", y + h);
         // Pillarbox, mirrored scale (rotation keeps the unit square).
         let [x, _, w, _] = picture_scissor([-2.0, 1.0, 1.5, 0.0], 1000, 500).unwrap();
-        assert!((249..=250).contains(&x) && (750..=751).contains(&(x + w)), "{x} {w}");
+        assert!(
+            (249..=250).contains(&x) && (750..=751).contains(&(x + w)),
+            "{x} {w}"
+        );
         // Degenerate transforms draw everything.
         assert_eq!(picture_scissor([0.0, 1.0, 0.0, 0.0], 10, 10), None);
         assert_eq!(picture_scissor([f32::NAN, 1.0, 0.0, 0.0], 10, 10), None);
@@ -4917,6 +5067,63 @@ mod tests {
         let b = uint.render(&frame, FitMode::Fit).expect("uint16 render");
         let worst = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
         assert!(worst <= 2, "Unorm16 and Uint16 differ by {worst}");
+    }
+
+    #[test]
+    fn embedded_p010_path_follows_device_features() {
+        let norm16 = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+        assert_eq!(p010_path_for_device_features(norm16), P010Path::Unorm16);
+        assert_eq!(
+            p010_path_for_device_features(norm16 | wgpu::Features::DEPTH_CLIP_CONTROL),
+            P010Path::Unorm16
+        );
+        assert_eq!(
+            p010_path_for_device_features(wgpu::Features::empty()),
+            P010Path::Uint16
+        );
+        assert_eq!(
+            p010_path_for_device_features(wgpu::Features::DEPTH_CLIP_CONTROL),
+            P010Path::Uint16
+        );
+    }
+
+    /// An [`EmbeddedRenderer`] on each P010 path's device picks that path
+    /// and uploads and draws a P010 frame without validation errors.
+    #[test]
+    fn gpu_embedded_renderer_uses_device_p010_path() {
+        let Some(auto) = offscreen(64, 48, None) else {
+            return;
+        };
+        let uint = offscreen(64, 48, Some(P010Path::Uint16)).expect("uint16 path");
+        let frame = generate_test_p010_hdr10_frame(37, 23, 4);
+        for host in [&auto, &uint] {
+            let (device, queue) = (&host.core.device, &host.core.queue);
+            let mut embedded = EmbeddedRenderer::new(device, queue, OFFSCREEN_FORMAT);
+            assert_eq!(embedded.p010_path(), host.p010_path());
+            device.push_error_scope(wgpu::ErrorFilter::Validation);
+            embedded.upload(&frame).expect("embedded upload");
+            let view = host
+                .target
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("embedded test"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations::default(),
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                embedded.draw(&mut pass, (64, 48), FitMode::Fit);
+            }
+            queue.submit(Some(encoder.finish()));
+            let error = pollster::block_on(device.pop_error_scope());
+            assert!(error.is_none(), "{:?}: {error:?}", host.p010_path());
+        }
     }
 
     #[test]
@@ -5726,7 +5933,11 @@ mod tests {
     /// Full-range 10-bit codes of normalised Dolby Vision (I, P, T).
     fn dv_ipt_codes([i, p, t]: [f64; 3]) -> [u16; 3] {
         let chroma = |v: f64| (512.0 + (v * 1023.0).round()).clamp(0.0, 1023.0) as u16;
-        [(i * 1023.0).round().clamp(0.0, 1023.0) as u16, chroma(p), chroma(t)]
+        [
+            (i * 1023.0).round().clamp(0.0, 1023.0) as u16,
+            chroma(p),
+            chroma(t),
+        ]
     }
 
     fn dv_ipt_bars_frame(width: u32, height: u32, bars: &[[f64; 3]]) -> VideoFrame {
@@ -5766,7 +5977,9 @@ mod tests {
             let got = renderer.render(&dv, FitMode::Stretch).expect("DV render");
             let params = renderer.params(FitMode::Stretch);
             assert_eq!((params.color_space, params.transfer), (3, 1));
-            let want = renderer.render(&hdr10, FitMode::Stretch).expect("HDR10 render");
+            let want = renderer
+                .render(&hdr10, FitMode::Stretch)
+                .expect("HDR10 render");
             let mut last = -1.0;
             for (k, g) in greys.iter().enumerate() {
                 let x = 10 + 20 * k as u32;
@@ -5794,7 +6007,9 @@ mod tests {
             return;
         };
         let frame = dv_ipt_bars_frame(cw, ch, &chroma);
-        let pixels = renderer.render(&frame, FitMode::Stretch).expect("DV chroma render");
+        let pixels = renderer
+            .render(&frame, FitMode::Stretch)
+            .expect("DV chroma render");
         for (k, ipt) in chroma.iter().enumerate() {
             let p = rgb_at(&pixels, cw, 10 + 20 * k as u32, 4);
             let lin = gamut::apply(&gamut::BT2020_TO_BT709, hr::dv_ipt_to_bt2020_nits(*ipt));
@@ -5809,7 +6024,10 @@ mod tests {
                 2 => assert_eq!(min(p), 2, "+T is yellow: {p:?}"),
                 _ => assert_eq!(max(p), 2, "-T is blue: {p:?}"),
             }
-            assert!(hr::hue_diff(got, want) < 12.0, "{ipt:?}: hue {got} vs {want}");
+            assert!(
+                hr::hue_diff(got, want) < 12.0,
+                "{ipt:?}: hue {got} vs {want}"
+            );
         }
     }
 }

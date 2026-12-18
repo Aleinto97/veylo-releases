@@ -3,33 +3,44 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 // Explainable local content ranking, never cross-namespace inference.
-fn terms(meta: &Value, fields: &[&str]) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
+fn raw_terms(meta: &Value, fields: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
     for field in fields {
         match &meta[*field] {
-            Value::String(s) => {
-                for s in s.split(',') {
-                    let s = s.trim().to_lowercase();
-                    if !s.is_empty() {
-                        out.insert(s);
-                    }
-                }
-            }
-            Value::Array(a) => {
-                for s in a {
-                    if let Some(s) = s.as_str().or_else(|| s["name"].as_str()) {
-                        let s = s.trim().to_lowercase();
-                        if !s.is_empty() {
-                            out.insert(s);
-                        }
-                    }
-                }
-            }
+            Value::String(s) => out.extend(s.split(',').map(|s| s.trim().to_string())),
+            Value::Array(a) => out.extend(
+                a.iter()
+                    .filter_map(|s| s.as_str().or_else(|| s["name"].as_str()))
+                    .map(|s| s.trim().to_string()),
+            ),
             _ => {}
         }
     }
+    out.retain(|s| !s.is_empty());
     out
 }
+/// Match keys: lowercase, so "Denis Villeneuve" and "denis villeneuve" are one person.
+fn terms(meta: &Value, fields: &[&str]) -> BTreeSet<String> {
+    raw_terms(meta, fields)
+        .into_iter()
+        .map(|s| s.to_lowercase())
+        .collect()
+}
+/// The matched keys as the title's own metadata writes them, for the reason a person reads.
+fn as_written(meta: &Value, fields: &[&str], keys: Vec<String>) -> Vec<String> {
+    let raw = raw_terms(meta, fields);
+    keys.into_iter()
+        .map(|key| {
+            raw.iter()
+                .find(|name| name.to_lowercase() == key)
+                .cloned()
+                .unwrap_or(key)
+        })
+        .collect()
+}
+const GENRE_FIELDS: &[&str] = &["genres", "genre", "tags"];
+const DIRECTOR_FIELDS: &[&str] = &["director", "directors"];
+const CAST_FIELDS: &[&str] = &["cast"];
 struct Features {
     genres: BTreeSet<String>,
     directors: BTreeSet<String>,
@@ -38,9 +49,9 @@ struct Features {
 impl Features {
     fn of(media: &Media) -> Self {
         Self {
-            genres: terms(&media.meta, &["genres", "genre", "tags"]),
-            directors: terms(&media.meta, &["director", "directors"]),
-            cast: terms(&media.meta, &["cast"]),
+            genres: terms(&media.meta, GENRE_FIELDS),
+            directors: terms(&media.meta, DIRECTOR_FIELDS),
+            cast: terms(&media.meta, CAST_FIELDS),
         }
     }
 }
@@ -71,6 +82,7 @@ fn reason(candidate: &Media, a: &Features, seed: &Media, b: &Features, similar: 
         }
     });
     let directors: Vec<_> = a.directors.intersection(&b.directors).cloned().collect();
+    let directors = as_written(&candidate.meta, DIRECTOR_FIELDS, directors);
     if !directors.is_empty() {
         return match basis {
             Some(basis) => format!("{basis}: same director, {}", directors.join(", ")),
@@ -78,10 +90,12 @@ fn reason(candidate: &Media, a: &Features, seed: &Media, b: &Features, similar: 
         };
     }
     let genres: Vec<_> = a.genres.intersection(&b.genres).take(3).cloned().collect();
+    let genres = as_written(&candidate.meta, GENRE_FIELDS, genres);
     if !genres.is_empty() {
         return basis.unwrap_or_else(|| format!("Shared genres/tags: {}", genres.join(", ")));
     }
     let cast: Vec<_> = a.cast.intersection(&b.cast).take(2).cloned().collect();
+    let cast = as_written(&candidate.meta, CAST_FIELDS, cast);
     if !cast.is_empty() {
         return match basis {
             Some(basis) => format!("{basis}: shares {} in the cast", cast.join(", ")),
@@ -312,6 +326,28 @@ mod tests {
         assert_eq!(metas.len(), 2);
         assert_eq!(metas[0]["id"], "cand1");
         assert!(metas.iter().all(|m| m["id"] != "liked1"));
+    }
+
+    #[test]
+    fn reasons_name_people_as_the_metadata_writes_them() {
+        let mut seed = mk("seed", "Arrival", &["Sci-Fi"], 1);
+        let mut cand = mk("cand", "Dune", &["Adventure"], 0);
+        seed.meta["director"] = json!("denis villeneuve");
+        cand.meta["director"] = json!(["Denis Villeneuve"]);
+        let (a, b) = (Features::of(&cand), Features::of(&seed));
+        assert_eq!(
+            reason(&cand, &a, &seed, &b, false),
+            "Because you liked Arrival: same director, Denis Villeneuve"
+        );
+        seed.meta["director"] = json!(null);
+        cand.meta["director"] = json!(null);
+        seed.meta["cast"] = json!(["AMY ADAMS", "Jeremy Renner"]);
+        cand.meta["cast"] = json!("Amy Adams, Zendaya");
+        let (a, b) = (Features::of(&cand), Features::of(&seed));
+        assert_eq!(
+            reason(&cand, &a, &seed, &b, true),
+            "Similar to Arrival: shares Amy Adams in the cast"
+        );
     }
 
     #[test]

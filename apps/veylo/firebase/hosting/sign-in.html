@@ -1,0 +1,388 @@
+<!doctype html>
+<!-- Veylo browser sign-in (apps/veylo/src/account.rs and apps/veylo/src/backend/account.rs).
+     Two modes:
+     1. Relay mode (#link=<id>&key=<base64url-32B>): works on every platform (desktop, Android,
+        and TV via QR scan) without a local loopback server. The ephemeral AES-256-GCM key stays
+        in the URL fragment (never sent over HTTP), is cleared from the address bar on load, and
+        seals the Firebase session into Firestore /links/<id> over HTTPS. Supports Google and
+        Email/Password sign-in with the browser's native keyboard and password manager.
+     2. Legacy loopback mode (?port=<port>&state=<state>): kept for older desktop clients that
+        wait on 127.0.0.1:<port> for a Google ID token POST.
+     Published with Firebase Hosting; __WEB_CLIENT_ID__, __FIREBASE_API_KEY__ and
+     __FIREBASE_PROJECT__ are filled in at publish time (firebase/README.md). -->
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Sign in to Veylo</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0e0e10; color: #f2efea;
+         font: 16px/1.5 system-ui, -apple-system, sans-serif; padding: 20px; }
+  main { width: 100%; max-width: 400px; background: #17171b; border: 1px solid rgba(255,255,255,.10);
+         border-radius: 20px; padding: 28px 24px; text-align: center; box-shadow: 0 20px 60px rgba(0,0,0,.45); }
+  h1 { font-size: 26px; margin: 0 0 8px; letter-spacing: -0.02em; }
+  p { color: #b9b4ac; margin: 0 0 20px; font-size: 14.5px; }
+  #badge { display: none; margin: 0 auto 18px; padding: 6px 12px; border-radius: 999px;
+           background: rgba(134,239,172,.12); color: #86efac; font-size: 13px; font-weight: 600;
+           letter-spacing: 0.04em; width: fit-content; }
+  #button { display: inline-flex; justify-content: center; min-height: 44px; margin-bottom: 4px; }
+  .divider { display: flex; align-items: center; gap: 12px; margin: 18px 0; color: #7c7872; font-size: 13px; }
+  .divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: rgba(255,255,255,.10); }
+  form { display: flex; flex-direction: column; gap: 10px; text-align: left; }
+  input { width: 100%; height: 44px; padding: 0 14px; border-radius: 12px; border: 1px solid rgba(255,255,255,.14);
+          background: rgba(0,0,0,.35); color: #f2efea; font: inherit; outline: none; }
+  input:focus { border-color: rgba(242,239,234,.6); }
+  .actions { display: flex; gap: 8px; margin-top: 4px; }
+  button { flex: 1; height: 42px; border-radius: 999px; border: 1px solid rgba(255,255,255,.14);
+           background: rgba(255,255,255,.08); color: #f2efea; font: 600 14px/1 system-ui, sans-serif;
+           cursor: pointer; }
+  button.primary { background: #f2efea; color: #0e0e10; border-color: #f2efea; }
+  button:disabled { opacity: 0.5; cursor: default; }
+  .link-btn { background: none; border: none; color: #b9b4ac; font-size: 13.5px; font-weight: 500;
+              margin-top: 6px; height: auto; padding: 6px; align-self: center; flex: none; }
+  .link-btn:hover { color: #f2efea; }
+  #note { display: none; margin-top: 16px; padding: 12px 14px; border-radius: 12px; font-size: 14px; text-align: left; }
+  #note.err { display: block; background: rgba(239,68,68,.14); color: #ffd2c8; }
+  #note.ok { display: block; background: rgba(134,239,172,.14); color: #d8fbe3; }
+  .hidden { display: none !important; }
+</style>
+<main>
+  <h1>Sign in to Veylo</h1>
+  <div id="badge"></div>
+  <p id="say">Loading sign-in…</p>
+  <div id="auth-box" class="hidden">
+    <div id="google-wrap">
+      <div id="button"></div>
+    </div>
+    <div id="email-wrap" class="hidden">
+      <div class="divider">or continue with email</div>
+      <form id="email-form" novalidate>
+        <input id="email" type="email" autocomplete="email" placeholder="Email" required>
+        <input id="password" type="password" autocomplete="current-password" placeholder="Password" required>
+        <div class="actions">
+          <button id="btn-signin" type="submit" class="primary">Sign in</button>
+          <button id="btn-signup" type="button">Create account</button>
+        </div>
+        <button id="btn-reset" type="button" class="link-btn">Forgot password?</button>
+      </form>
+    </div>
+  </div>
+  <div id="note" role="status"></div>
+</main>
+<script>
+  const WEB_CLIENT_ID = '__WEB_CLIENT_ID__';
+  const API_KEY = '__FIREBASE_API_KEY__';
+  const CONFIG_PROJECT = '__FIREBASE_PROJECT__';
+
+  const query = new URLSearchParams(location.search);
+  const hash = new URLSearchParams(location.hash.replace(/^#/, ''));
+  const port = query.get('port'), state = query.get('state');
+  const relayLink = hash.get('link') || '';
+  const relayKeyB64 = hash.get('key') || '';
+
+  // Remove the ephemeral encryption key from the address bar and history immediately.
+  if (location.hash) {
+    try { history.replaceState(null, '', location.pathname + location.search); } catch (_) {}
+  }
+
+  const sayEl = document.getElementById('say');
+  const badgeEl = document.getElementById('badge');
+  const authBox = document.getElementById('auth-box');
+  const googleWrap = document.getElementById('google-wrap');
+  const emailWrap = document.getElementById('email-wrap');
+  const noteEl = document.getElementById('note');
+  const emailInput = document.getElementById('email');
+  const passInput = document.getElementById('password');
+  const btnSignIn = document.getElementById('btn-signin');
+  const btnSignUp = document.getElementById('btn-signup');
+  const btnReset = document.getElementById('btn-reset');
+
+  const say = text => { sayEl.textContent = text; };
+  const showNote = (text, ok) => {
+    noteEl.textContent = text;
+    noteEl.className = ok ? 'ok' : 'err';
+  };
+  const clearNote = () => { noteEl.textContent = ''; noteEl.className = ''; };
+
+  function configured(v) { return typeof v === 'string' && v.length > 0 && !v.startsWith('__'); }
+  function projectId() {
+    if (configured(CONFIG_PROJECT)) return CONFIG_PROJECT.trim();
+    const m = location.hostname.match(/^([a-z0-9-]+)\.(firebaseapp\.com|web\.app)$/i);
+    return m ? m[1] : '';
+  }
+
+  function decodeBase64Url(str) {
+    if (!/^[A-Za-z0-9_-]+$/.test(str)) return null;
+    const pad = str.length % 4 === 0 ? '' : '='.repeat(4 - (str.length % 4));
+    const bin = atob(str.replace(/-/g, '+').replace(/_/g, '/') + pad);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function encodeBase64(bytes) {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(bin);
+  }
+
+  async function verificationCode(link, keyBytes) {
+    const enc = new TextEncoder();
+    const prefix = enc.encode('veylo-link-sas-v1\0' + link + '\0');
+    const input = new Uint8Array(prefix.length + keyBytes.length);
+    input.set(prefix, 0);
+    input.set(keyBytes, prefix.length);
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', input));
+    const n = ((((digest[0] << 24) >>> 0) | (digest[1] << 16) | (digest[2] << 8) | digest[3]) >>> 0) % 1000000;
+    return String(Math.floor(n / 1000)).padStart(3, '0') + '-' + String(n % 1000).padStart(3, '0');
+  }
+
+  async function sealJson(keyBytes, obj) {
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const key = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt']);
+    const plain = new TextEncoder().encode(JSON.stringify(obj));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, key, plain));
+    const out = new Uint8Array(12 + ct.length);
+    out.set(nonce, 0);
+    out.set(ct, 12);
+    return encodeBase64(out);
+  }
+
+  function authError(code) {
+    const c = (code || '').split(/[ :]/)[0];
+    const map = {
+      EMAIL_EXISTS: 'An account with this email already exists. Sign in instead.',
+      INVALID_LOGIN_CREDENTIALS: 'Wrong email or password.',
+      INVALID_PASSWORD: 'Wrong email or password.',
+      EMAIL_NOT_FOUND: 'Wrong email or password.',
+      INVALID_EMAIL: "That email address doesn't look right.",
+      WEAK_PASSWORD: 'Choose a password of at least 6 characters.',
+      MISSING_PASSWORD: 'Type a password.',
+      USER_DISABLED: 'This account has been disabled.',
+      TOO_MANY_ATTEMPTS_TRY_LATER: 'Too many attempts. Try again in a few minutes.',
+      OPERATION_NOT_ALLOWED: "This sign-in method isn't turned on for Veylo's accounts yet.",
+      CONFIGURATION_NOT_FOUND: "This sign-in method isn't turned on for Veylo's accounts yet.",
+    };
+    return map[c] || "Couldn't reach Veylo's accounts. Check your connection and try again.";
+  }
+
+  async function identity(method, body) {
+    const res = await fetch('https://identitytoolkit.googleapis.com/v1/accounts:' + method + '?key=' + encodeURIComponent(API_KEY), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(authError(data?.error?.message));
+    return data;
+  }
+
+  let relayKey = null;
+  let busy = false;
+  let mode = 'invalid';
+  let googleReady = false;
+
+  function setBusy(on) {
+    busy = on;
+    btnSignIn.disabled = on;
+    btnSignUp.disabled = on;
+    btnReset.disabled = on;
+    emailInput.disabled = on;
+    passInput.disabled = on;
+  }
+
+  async function finishRelay(authData, provider) {
+    const project = projectId();
+    if (!authData?.refreshToken || !authData?.localId || !authData?.idToken) {
+      throw new Error("Couldn't complete sign-in. Try again.");
+    }
+    const sealed = await sealJson(relayKey, {
+      uid: authData.localId,
+      email: authData.email || '',
+      name: authData.displayName || '',
+      provider,
+      refresh: authData.refreshToken,
+    });
+    const base = 'projects/' + project + '/databases/(default)/documents';
+    const res = await fetch('https://firestore.googleapis.com/v1/' + base + ':commit', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + authData.idToken,
+      },
+      body: JSON.stringify({
+        writes: [{
+          update: {
+            name: base + '/links/' + relayLink,
+            fields: { sealed: { stringValue: sealed } },
+          },
+          updateMask: { fieldPaths: ['sealed'] },
+          currentDocument: { exists: true },
+        }],
+      }),
+    });
+    if (!res.ok) {
+      throw new Error('This sign-in request has expired or was already used. Start sign-in again in Veylo.');
+    }
+    relayKey.fill(0);
+    passInput.value = '';
+    authBox.classList.add('hidden');
+    say('You can close this tab and go back to Veylo.');
+    showNote("You're signed in. Veylo will pick it up automatically.", true);
+  }
+
+  async function handleGoogleCredential(credential) {
+    if (typeof credential !== 'string' || !credential.length) {
+      showNote('Google sign-in did not return a credential. Try again.', false);
+      return;
+    }
+    if (mode === 'loopback') {
+      say('Signed in. Going back to Veylo…');
+      const form = document.createElement('form');
+      form.method = 'POST';
+      form.action = 'http://127.0.0.1:' + Number(port) + '/';
+      for (const [name, value] of [['state', state], ['id_token', credential]]) {
+        const input = document.createElement('input');
+        input.type = 'hidden';
+        input.name = name;
+        input.value = value;
+        form.appendChild(input);
+      }
+      document.body.appendChild(form);
+      form.submit();
+      return;
+    }
+    if (mode !== 'relay' || busy) return;
+    clearNote();
+    setBusy(true);
+    say('Finishing sign-in…');
+    try {
+      const postBody = new URLSearchParams({ id_token: credential, providerId: 'google.com' }).toString();
+      const data = await identity('signInWithIdp', {
+        postBody,
+        requestUri: location.origin,
+        returnIdpCredential: true,
+        returnSecureToken: true,
+      });
+      await finishRelay(data, 'google');
+    } catch (err) {
+      say('Sign in with Google or your email to continue in Veylo.');
+      showNote(err.message || 'Sign-in failed. Try again.', false);
+      setBusy(false);
+    }
+  }
+
+  async function handleEmail(create) {
+    if (mode !== 'relay' || busy) return;
+    const email = emailInput.value.trim();
+    const password = passInput.value;
+    if (!email || !password) {
+      showNote('Enter both your email and password.', false);
+      return;
+    }
+    clearNote();
+    setBusy(true);
+    say(create ? 'Creating account…' : 'Signing in…');
+    try {
+      const method = create ? 'signUp' : 'signInWithPassword';
+      const data = await identity(method, { email, password, returnSecureToken: true });
+      await finishRelay(data, 'password');
+    } catch (err) {
+      say('Sign in with Google or your email to continue in Veylo.');
+      showNote(err.message || 'Sign-in failed. Try again.', false);
+      setBusy(false);
+    }
+  }
+
+  async function handleReset() {
+    if (mode !== 'relay' || busy) return;
+    const email = emailInput.value.trim();
+    if (!email) {
+      showNote('Type your email first.', false);
+      return;
+    }
+    clearNote();
+    setBusy(true);
+    try {
+      await identity('sendOobCode', { requestType: 'PASSWORD_RESET', email });
+      showNote('Check your email for a link to choose a new password.', true);
+    } catch (err) {
+      showNote(err.message || "Couldn't send reset email. Try again.", false);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  document.getElementById('email-form').addEventListener('submit', e => { e.preventDefault(); handleEmail(false); });
+  btnSignUp.addEventListener('click', () => handleEmail(true));
+  btnReset.addEventListener('click', handleReset);
+
+  function initGoogle() {
+    if (googleReady || !configured(WEB_CLIENT_ID) || typeof google === 'undefined' || !google?.accounts?.id) return;
+    if (mode === 'invalid') return;
+    googleReady = true;
+    google.accounts.id.initialize({
+      client_id: WEB_CLIENT_ID,
+      auto_select: false,
+      use_fedcm_for_prompt: true,
+      itp_support: true,
+      cancel_on_tap_outside: false,
+      callback: answer => handleGoogleCredential(answer?.credential),
+    });
+    google.accounts.id.renderButton(document.getElementById('button'), {
+      theme: 'filled_black',
+      size: 'large',
+      text: 'continue_with',
+      shape: 'pill',
+    });
+    google.accounts.id.prompt();
+  }
+
+  async function boot() {
+    if (window.top !== window.self) {
+      say('Open this page directly from Veylo, not inside another page.');
+      return;
+    }
+    if (relayLink || relayKeyB64) {
+      const decoded = decodeBase64Url(relayKeyB64);
+      if (!/^[A-Za-z0-9]{1,64}$/.test(relayLink) || !decoded || decoded.length !== 32) {
+        say('Open this page from Veylo: Settings → Account & Sync → Sign in.');
+        return;
+      }
+      if (!configured(API_KEY) || !projectId()) {
+        say('This sign-in page is missing its Firebase configuration.');
+        return;
+      }
+      if (!crypto?.subtle) {
+        say('Secure browser crypto is unavailable on this page.');
+        return;
+      }
+      relayKey = decoded;
+      mode = 'relay';
+      const code = await verificationCode(relayLink, relayKey);
+      badgeEl.textContent = 'Verification code: ' + code;
+      badgeEl.style.display = 'inline-block';
+      say('Confirm the code matches Veylo, then sign in with Google or your email.');
+      authBox.classList.remove('hidden');
+      emailWrap.classList.remove('hidden');
+      if (!configured(WEB_CLIENT_ID)) googleWrap.classList.add('hidden');
+      initGoogle();
+      return;
+    }
+    const portNum = /^[1-9]\d{3,4}$/.test(port || '') ? Number(port) : 0;
+    if (portNum >= 1024 && portNum <= 65535 && /^[\w-]{8,64}$/.test(state || '')) {
+      mode = 'loopback';
+      say("Choose your Google account in the box Google shows here. You'll go straight back to Veylo.");
+      authBox.classList.remove('hidden');
+      initGoogle();
+      return;
+    }
+    say('Open this page from Veylo: Settings → Account & Sync → Sign in.');
+  }
+
+  boot();
+</script>
+<script src="https://accounts.google.com/gsi/client" async onload="initGoogle()" onerror="if (mode === 'loopback') say('Could not load Google sign-in. Check your connection and try again.')"></script>
+</html>

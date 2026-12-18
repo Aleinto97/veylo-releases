@@ -35,9 +35,7 @@ use std::collections::BinaryHeap;
 use std::ffi::CStr;
 
 use crate::bitstream::{self, av1, h264, hevc, vp9, ColorSignal, PictureColor};
-use crate::{
-    ColorRange, ColorSpace, HdrMetadata, PixelFormat, TransferFunction, VideoTrackInfo,
-};
+use crate::{ColorRange, ColorSpace, HdrMetadata, PixelFormat, TransferFunction, VideoTrackInfo};
 
 #[cfg(target_os = "macos")]
 pub use imp::{create_video_decoder, probe, VideoToolboxDecoder};
@@ -69,7 +67,13 @@ pub(crate) const PIXEL_XF20: u32 = fourcc(b"xf20");
 pub(crate) fn fourcc_name(code: u32) -> String {
     code.to_be_bytes()
         .iter()
-        .map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '?' })
+        .map(|&b| {
+            if b.is_ascii_graphic() || b == b' ' {
+                b as char
+            } else {
+                '?'
+            }
+        })
         .collect()
 }
 
@@ -145,7 +149,12 @@ pub(crate) const CMTIME_VALID: u32 = 1;
 
 impl CMTime {
     /// `kCMTimeInvalid`.
-    pub const INVALID: CMTime = CMTime { value: 0, timescale: 0, flags: 0, epoch: 0 };
+    pub const INVALID: CMTime = CMTime {
+        value: 0,
+        timescale: 0,
+        flags: 0,
+        epoch: 0,
+    };
 
     /// `secs` on the microsecond timescale; invalid when not finite.
     pub fn from_secs(secs: f64) -> CMTime {
@@ -543,7 +552,9 @@ pub(crate) fn vpcc_from_track(track: &VideoTrackInfo) -> Option<Vec<u8>> {
     Some(
         build_vpcc(
             profile,
-            private.level.unwrap_or_else(|| vp9_level_for(track.width, track.height)),
+            private
+                .level
+                .unwrap_or_else(|| vp9_level_for(track.width, track.height)),
             bit_depth,
             private.chroma_subsampling.unwrap_or(0),
             track.color_range == Some(ColorRange::Full),
@@ -744,7 +755,11 @@ impl FormatSpec {
                 Some((s.cropped_width(), s.cropped_height())),
                 Some(s.bit_depth_luma_minus8 + 8),
                 // Baseline has no B pictures: output order is decode order.
-                if s.profile_idc == 66 { 0 } else { s.max_reorder_frames() },
+                if s.profile_idc == 66 {
+                    0
+                } else {
+                    s.max_reorder_frames()
+                },
                 s.color_signal(),
             ),
             None => Self::finish(
@@ -882,7 +897,9 @@ pub(crate) struct ReorderQueue<T> {
 
 impl<T> Default for ReorderQueue<T> {
     fn default() -> Self {
-        Self { heap: BinaryHeap::new() }
+        Self {
+            heap: BinaryHeap::new(),
+        }
     }
 }
 
@@ -930,7 +947,12 @@ impl<T> ReorderQueue<T> {
 /// `rows` rows of `row_bytes` from `src` (rows `stride` bytes apart),
 /// tightly packed. `None` when `src` is too short or a row is wider than
 /// the stride.
-pub(crate) fn pack_rows(src: &[u8], stride: usize, row_bytes: usize, rows: usize) -> Option<Vec<u8>> {
+pub(crate) fn pack_rows(
+    src: &[u8],
+    stride: usize,
+    row_bytes: usize,
+    rows: usize,
+) -> Option<Vec<u8>> {
     if rows == 0 || row_bytes == 0 {
         return Some(Vec::new());
     }
@@ -952,7 +974,11 @@ pub(crate) fn pack_rows(src: &[u8], stride: usize, row_bytes: usize, rows: usize
 /// Bytes the visible picture needs per plane: `(luma row, chroma row,
 /// chroma rows)` for a 4:2:0 semi-planar picture of `width` x `height`
 /// with `bytes_per_sample` (1 for NV12, 2 for P010).
-pub(crate) fn plane_geometry(width: usize, height: usize, bytes_per_sample: usize) -> (usize, usize, usize) {
+pub(crate) fn plane_geometry(
+    width: usize,
+    height: usize,
+    bytes_per_sample: usize,
+) -> (usize, usize, usize) {
     let chroma_w = width.div_ceil(2);
     (
         width * bytes_per_sample,
@@ -1070,7 +1096,11 @@ mod ffi {
             the_type: CFIndex,
             value_ptr: *const c_void,
         ) -> CFNumberRef;
-        pub fn CFDataCreate(allocator: CFAllocatorRef, bytes: *const u8, length: CFIndex) -> CFDataRef;
+        pub fn CFDataCreate(
+            allocator: CFAllocatorRef,
+            bytes: *const u8,
+            length: CFIndex,
+        ) -> CFDataRef;
         pub fn CFStringCreateWithCString(
             allocator: CFAllocatorRef,
             c_str: *const c_char,
@@ -1142,8 +1172,12 @@ mod ffi {
         pub static kCVPixelBufferPixelFormatTypeKey: CFStringRef;
         pub static kCVPixelBufferIOSurfacePropertiesKey: CFStringRef;
 
-        pub fn CVPixelBufferLockBaseAddress(pixel_buffer: CVImageBufferRef, lock_flags: u64) -> i32;
-        pub fn CVPixelBufferUnlockBaseAddress(pixel_buffer: CVImageBufferRef, unlock_flags: u64) -> i32;
+        pub fn CVPixelBufferLockBaseAddress(pixel_buffer: CVImageBufferRef, lock_flags: u64)
+            -> i32;
+        pub fn CVPixelBufferUnlockBaseAddress(
+            pixel_buffer: CVImageBufferRef,
+            unlock_flags: u64,
+        ) -> i32;
         pub fn CVPixelBufferGetPixelFormatType(pixel_buffer: CVImageBufferRef) -> u32;
         pub fn CVPixelBufferGetWidth(pixel_buffer: CVImageBufferRef) -> usize;
         pub fn CVPixelBufferGetHeight(pixel_buffer: CVImageBufferRef) -> usize;
@@ -1157,7 +1191,10 @@ mod ffi {
             pixel_buffer: CVImageBufferRef,
             plane_index: usize,
         ) -> usize;
-        pub fn CVPixelBufferGetHeightOfPlane(pixel_buffer: CVImageBufferRef, plane_index: usize) -> usize;
+        pub fn CVPixelBufferGetHeightOfPlane(
+            pixel_buffer: CVImageBufferRef,
+            plane_index: usize,
+        ) -> usize;
     }
 
     #[link(name = "VideoToolbox", kind = "framework")]
@@ -1179,7 +1216,9 @@ mod ffi {
             source_frame_ref_con: *mut c_void,
             info_flags_out: *mut u32,
         ) -> OSStatus;
-        pub fn VTDecompressionSessionFinishDelayedFrames(session: VTDecompressionSessionRef) -> OSStatus;
+        pub fn VTDecompressionSessionFinishDelayedFrames(
+            session: VTDecompressionSessionRef,
+        ) -> OSStatus;
         pub fn VTDecompressionSessionWaitForAsynchronousFrames(
             session: VTDecompressionSessionRef,
         ) -> OSStatus;
@@ -1327,7 +1366,11 @@ mod imp {
     fn cf_i32(v: i32) -> Result<Cf> {
         // SAFETY: `v` outlives the call, which copies it.
         let raw = unsafe {
-            CFNumberCreate(ptr::null(), CF_NUMBER_SINT32, &v as *const i32 as *const c_void)
+            CFNumberCreate(
+                ptr::null(),
+                CF_NUMBER_SINT32,
+                &v as *const i32 as *const c_void,
+            )
         };
         Cf::new(raw, "a number")
     }
@@ -1340,7 +1383,8 @@ mod imp {
 
     fn cf_string(s: &CStr) -> Result<Cf> {
         // SAFETY: NUL-terminated input, copied.
-        let raw = unsafe { CFStringCreateWithCString(ptr::null(), s.as_ptr(), CF_STRING_ENCODING_UTF8) };
+        let raw =
+            unsafe { CFStringCreateWithCString(ptr::null(), s.as_ptr(), CF_STRING_ENCODING_UTF8) };
         Cf::new(raw, "a string")
     }
 
@@ -1348,7 +1392,11 @@ mod imp {
     fn format_description(spec: &FormatSpec) -> Result<Cf> {
         let mut out: CMFormatDescriptionRef = ptr::null();
         let status = match &spec.source {
-            ConfigSource::Atom { codec_type, key, atom } => {
+            ConfigSource::Atom {
+                codec_type,
+                key,
+                atom,
+            } => {
                 let atoms = cf_dictionary()?;
                 let key = cf_string(key)?;
                 let data = cf_data(atom)?;
@@ -1585,7 +1633,11 @@ mod imp {
             Self::with_format(spec, format, refcon)
         }
 
-        fn with_format(spec: &FormatSpec, format: Cf, refcon: *const Mutex<Shared>) -> Result<Session> {
+        fn with_format(
+            spec: &FormatSpec,
+            format: Cf,
+            refcon: *const Mutex<Shared>,
+        ) -> Result<Session> {
             let pixel_format = spec.pixel_format();
             let decoder_spec = cf_dictionary()?;
             // SAFETY: VideoToolbox / CoreFoundation constants.
@@ -1601,8 +1653,16 @@ mod imp {
             let iosurface = cf_dictionary()?;
             // SAFETY: CoreVideo constants.
             unsafe {
-                cf_set(&attributes, kCVPixelBufferPixelFormatTypeKey, pixel_format_number.0);
-                cf_set(&attributes, kCVPixelBufferIOSurfacePropertiesKey, iosurface.0);
+                cf_set(
+                    &attributes,
+                    kCVPixelBufferPixelFormatTypeKey,
+                    pixel_format_number.0,
+                );
+                cf_set(
+                    &attributes,
+                    kCVPixelBufferIOSurfacePropertiesKey,
+                    iosurface.0,
+                );
             }
             let callback = VTDecompressionOutputCallbackRecord {
                 decompression_output_callback: Some(output_callback),
@@ -1633,7 +1693,11 @@ mod imp {
                 fourcc_name(pixel_format),
                 spec.reorder_depth
             );
-            Ok(Session { raw, format, pixel_format })
+            Ok(Session {
+                raw,
+                format,
+                pixel_format,
+            })
         }
 
         /// Emit the frames VideoToolbox holds back.
@@ -1789,14 +1853,22 @@ mod imp {
                 VideoCodec::H264 => {
                     let cfg = bitstream::AvccConfig::parse(extra)?;
                     self.nal_length_size = valid_nal_length_size(cfg.nal_length_size);
-                    self.params = ParamSets { vps: Vec::new(), sps: cfg.sps, pps: cfg.pps };
+                    self.params = ParamSets {
+                        vps: Vec::new(),
+                        sps: cfg.sps,
+                        pps: cfg.pps,
+                    };
                     if !self.params.complete(NalCodec::H264) {
                         // `avc3`-style: parameter sets arrive in band.
                         return Ok(None);
                     }
                     let atom = avcc_with_four_byte_lengths(extra)
                         .ok_or_else(|| hw_err("invalid avcC record"))?;
-                    let source = ConfigSource::Atom { codec_type: FOURCC_AVC1, key: c"avcC", atom };
+                    let source = ConfigSource::Atom {
+                        codec_type: FOURCC_AVC1,
+                        key: c"avcC",
+                        atom,
+                    };
                     Ok(Some(FormatSpec::h264(&track, source, &self.params.sps)))
                 }
                 VideoCodec::Hevc if self.annexb_track => {
@@ -1806,7 +1878,11 @@ mod imp {
                 VideoCodec::Hevc => {
                     let cfg = hevc::HvccConfig::parse(extra)?;
                     self.nal_length_size = valid_nal_length_size(cfg.nal_length_size);
-                    self.params = ParamSets { vps: cfg.vps(), sps: cfg.sps(), pps: cfg.pps() };
+                    self.params = ParamSets {
+                        vps: cfg.vps(),
+                        sps: cfg.sps(),
+                        pps: cfg.pps(),
+                    };
                     for array in &cfg.arrays {
                         for nal in &array.nalus {
                             self.take_sei(NalCodec::Hevc, nal);
@@ -1820,11 +1896,22 @@ mod imp {
                     // handing out its IPT-PQ-c2 base layer as P010.
                     let atom = hvcc_with_four_byte_lengths(extra)
                         .ok_or_else(|| hw_err("invalid hvcC record"))?;
-                    let source = ConfigSource::Atom { codec_type: FOURCC_HVC1, key: c"hvcC", atom };
+                    let source = ConfigSource::Atom {
+                        codec_type: FOURCC_HVC1,
+                        key: c"hvcC",
+                        atom,
+                    };
                     let bit_depth = Some(u32::from(cfg.bit_depth_luma_minus8) + 8);
-                    Ok(Some(FormatSpec::hevc(&track, source, &self.params.sps, bit_depth)))
+                    Ok(Some(FormatSpec::hevc(
+                        &track,
+                        source,
+                        &self.params.sps,
+                        bit_depth,
+                    )))
                 }
-                VideoCodec::Vp9 => Ok(vpcc_from_track(&track).map(|vpcc| FormatSpec::vp9(&track, vpcc, None))),
+                VideoCodec::Vp9 => {
+                    Ok(vpcc_from_track(&track).map(|vpcc| FormatSpec::vp9(&track, vpcc, None)))
+                }
                 VideoCodec::Av1 => {
                     let Ok(record) = av1::Av1Config::parse(extra) else {
                         return Ok(None);
@@ -1835,7 +1922,11 @@ mod imp {
                         return Ok(None);
                     };
                     let header = av1::Av1SequenceHeader::parse(seq).ok();
-                    Ok(Some(FormatSpec::av1(&track, extra.clone(), header.as_ref())))
+                    Ok(Some(FormatSpec::av1(
+                        &track,
+                        extra.clone(),
+                        header.as_ref(),
+                    )))
                 }
                 _ => Ok(None),
             }
@@ -1862,9 +1953,11 @@ mod imp {
                 return None;
             }
             Some(match codec {
-                NalCodec::H264 => {
-                    FormatSpec::h264(&self.track, ConfigSource::H264(self.params.clone()), &self.params.sps)
-                }
+                NalCodec::H264 => FormatSpec::h264(
+                    &self.track,
+                    ConfigSource::H264(self.params.clone()),
+                    &self.params.sps,
+                ),
                 NalCodec::Hevc => FormatSpec::hevc(
                     &self.track,
                     ConfigSource::Hevc(self.params.clone()),
@@ -1884,13 +1977,14 @@ mod imp {
         // -- Packet preparation -------------------------------------------
 
         fn prepare_nal<'a>(&mut self, codec: NalCodec, packet: &'a Packet) -> Option<Prepared<'a>> {
-            let nals = match split_packet_nals(&packet.data, self.nal_length_size, self.annexb_track) {
-                Ok(nals) => nals,
-                Err(e) => {
-                    log::warn!("{}: skipping a malformed packet ({e})", self.name);
-                    return None;
-                }
-            };
+            let nals =
+                match split_packet_nals(&packet.data, self.nal_length_size, self.annexb_track) {
+                    Ok(nals) => nals,
+                    Err(e) => {
+                        log::warn!("{}: skipping a malformed packet ({e})", self.name);
+                        return None;
+                    }
+                };
             let found = ParamSets::from_nals(codec, &nals);
             if !found.is_empty() {
                 let merged = found.merged_over(&self.params);
@@ -1912,7 +2006,9 @@ mod imp {
             let mut slices = 0;
             let mut rasl_slices = 0;
             for nal in &nals {
-                let Some(t) = codec.nal_type(nal) else { continue };
+                let Some(t) = codec.nal_type(nal) else {
+                    continue;
+                };
                 if codec.is_sei(t) {
                     self.take_sei(codec, nal);
                 }
@@ -1948,7 +2044,9 @@ mod imp {
             let header = frames
                 .first()
                 .and_then(|f| vp9::Vp9FrameHeader::parse(f).ok());
-            let keyframe = header.as_ref().map_or(packet.is_keyframe, |h| h.is_keyframe());
+            let keyframe = header
+                .as_ref()
+                .map_or(packet.is_keyframe, |h| h.is_keyframe());
             if self.spec.is_none() {
                 if let Some(h) = header.as_ref().filter(|h| h.is_keyframe()) {
                     let vpcc = vpcc_from_keyframe(h, &self.track);
@@ -2019,7 +2117,10 @@ mod imp {
                     "the VideoToolbox session failed again after a restart (OSStatus {status})"
                 )));
             }
-            log::warn!("{}: session lost (OSStatus {status}); recreating it", self.name);
+            log::warn!(
+                "{}: session lost (OSStatus {status}); recreating it",
+                self.name
+            );
             self.session = None;
             {
                 let mut s = lock(&self.shared);
@@ -2102,7 +2203,9 @@ mod imp {
                 )
             };
             if status != NO_ERR || block.is_null() {
-                return Err(hw_err(format!("could not allocate a sample buffer (OSStatus {status})")));
+                return Err(hw_err(format!(
+                    "could not allocate a sample buffer (OSStatus {status})"
+                )));
             }
             let block = Cf(block as CFTypeRef);
             // SAFETY: `block` holds `sample.len()` bytes.
@@ -2115,7 +2218,9 @@ mod imp {
                 )
             };
             if status != NO_ERR {
-                return Err(hw_err(format!("could not fill a sample buffer (OSStatus {status})")));
+                return Err(hw_err(format!(
+                    "could not fill a sample buffer (OSStatus {status})"
+                )));
             }
             let timing = CMSampleTimingInfo {
                 duration: if packet.duration_secs > 0.0 {
@@ -2144,7 +2249,9 @@ mod imp {
                 )
             };
             if status != NO_ERR || sample_buffer.is_null() {
-                return Err(hw_err(format!("could not create a sample (OSStatus {status})")));
+                return Err(hw_err(format!(
+                    "could not create a sample (OSStatus {status})"
+                )));
             }
             let sample_buffer = Cf(sample_buffer as CFTypeRef);
             let seq = self.next_seq;
@@ -2173,9 +2280,12 @@ mod imp {
 
         fn picture_color(&self, height: u32, range: ColorRange) -> PictureColor {
             let signal = self.spec.as_ref().map(|s| s.signal).unwrap_or_default();
-            let mut color = ColorSignal { hdr_metadata: self.sei_hdr, ..signal }
-                .or(&self.track_signal)
-                .resolve(guess_color_space(height));
+            let mut color = ColorSignal {
+                hdr_metadata: self.sei_hdr,
+                ..signal
+            }
+            .or(&self.track_signal)
+            .resolve(guess_color_space(height));
             // The buffer's pixel format says which range its samples use.
             color.color_range = range;
             if self.dolby_vision_ipt {
@@ -2186,7 +2296,14 @@ mod imp {
         }
 
         fn to_frame(&self, pts_secs: f64, buf: &PixelBuffer) -> Result<VideoFrame> {
-            let CopiedPicture { format, range, width, height, y_plane, uv_plane } = copy_frame(buf)?;
+            let CopiedPicture {
+                format,
+                range,
+                width,
+                height,
+                y_plane,
+                uv_plane,
+            } = copy_frame(buf)?;
             let bps = if format == PixelFormat::P010 { 2 } else { 1 };
             let (y_row, uv_row, _) = plane_geometry(width as usize, height as usize, bps);
             let color = self.picture_color(height, range);
@@ -2234,7 +2351,10 @@ mod imp {
 
         fn note_error(&mut self, status: OSStatus) -> Result<()> {
             self.consecutive_errors += 1;
-            log::debug!("{}: VideoToolbox rejected a packet (OSStatus {status})", self.name);
+            log::debug!(
+                "{}: VideoToolbox rejected a packet (OSStatus {status})",
+                self.name
+            );
             if self.consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
                 return Err(hw_err(format!(
                     "VideoToolbox rejected {} packets in a row (OSStatus {status})",
@@ -2440,8 +2560,22 @@ mod tests {
             for full in [false, true] {
                 let code = output_pixel_format(ten, full);
                 let (format, range) = describe_pixel_format(code).unwrap();
-                assert_eq!(format, if ten { PixelFormat::P010 } else { PixelFormat::Nv12 });
-                assert_eq!(range, if full { ColorRange::Full } else { ColorRange::Limited });
+                assert_eq!(
+                    format,
+                    if ten {
+                        PixelFormat::P010
+                    } else {
+                        PixelFormat::Nv12
+                    }
+                );
+                assert_eq!(
+                    range,
+                    if full {
+                        ColorRange::Full
+                    } else {
+                        ColorRange::Limited
+                    }
+                );
             }
         }
         assert_eq!(describe_pixel_format(fourcc(b"BGRA")), None);
@@ -2450,7 +2584,11 @@ mod tests {
     #[test]
     fn ten_bit_detection() {
         assert!(!wants_ten_bit(None, None, None));
-        assert!(!wants_ten_bit(Some(8), Some(TransferFunction::Sdr), Some(8)));
+        assert!(!wants_ten_bit(
+            Some(8),
+            Some(TransferFunction::Sdr),
+            Some(8)
+        ));
         assert!(wants_ten_bit(Some(10), None, None));
         assert!(wants_ten_bit(Some(8), Some(TransferFunction::Pq), None));
         assert!(wants_ten_bit(None, Some(TransferFunction::Hlg), None));
@@ -2463,7 +2601,10 @@ mod tests {
         assert_eq!(secs_to_micros(0.0000004), 0);
         assert_eq!(secs_to_micros(f64::NAN), i64::MIN);
         let t = CMTime::from_secs(2.25);
-        assert_eq!((t.value, t.timescale, t.flags), (2_250_000, TIMESCALE, CMTIME_VALID));
+        assert_eq!(
+            (t.value, t.timescale, t.flags),
+            (2_250_000, TIMESCALE, CMTIME_VALID)
+        );
         assert_eq!(t.secs(), Some(2.25));
         assert_eq!(CMTime::from_secs(f64::INFINITY), CMTime::INVALID);
         assert_eq!(CMTime::INVALID.secs(), None);
@@ -2515,8 +2656,12 @@ mod tests {
         assert!(is_length_prefixed_sample(NalCodec::H264, &sample, &again));
         let mut with_sps = vec![0, 0, 0, 4, 0x67, 0x64, 0x00, 0x1f];
         with_sps.extend_from_slice(&sample);
-        let nals = split_packet_nals(&with_sps, 4, false).unwrap();
-        assert!(!is_length_prefixed_sample(NalCodec::H264, &with_sps, &nals));
+        let with_sps_nals = split_packet_nals(&with_sps, 4, false).unwrap();
+        assert!(!is_length_prefixed_sample(
+            NalCodec::H264,
+            &with_sps,
+            &with_sps_nals
+        ));
         // The trailing zero of the IDR is `trailing_zero_8bits`, dropped by the splitter.
         assert_eq!(
             sample,
@@ -2547,7 +2692,10 @@ mod tests {
         assert_eq!(nals[0].len(), 0x1a0);
         // An Annex B packet in an avcC track still splits by start codes.
         let annexb = [0, 0, 0, 1, 0x65, 0x01, 0x02];
-        assert_eq!(split_packet_nals(&annexb, 4, false).unwrap(), vec![&[0x65, 1, 2][..]]);
+        assert_eq!(
+            split_packet_nals(&annexb, 4, false).unwrap(),
+            vec![&[0x65, 1, 2][..]]
+        );
         // Length size 3 is not valid: Annex B.
         assert_eq!(valid_nal_length_size(3), 0);
         assert_eq!(split_packet_nals(&annexb, 3, false).unwrap().len(), 1);
@@ -2569,7 +2717,10 @@ mod tests {
             length_prefixed_sample(NalCodec::Hevc, &nals),
             [0, 0, 0, 3, 0x26, 0x01, 0xaf]
         );
-        let only_pps = ParamSets { pps: vec![vec![0x44, 0x01, 0xc2]], ..Default::default() };
+        let only_pps = ParamSets {
+            pps: vec![vec![0x44, 0x01, 0xc2]],
+            ..Default::default()
+        };
         let merged = only_pps.merged_over(&sets);
         assert_eq!(merged.vps, sets.vps);
         assert_eq!(merged.sps, sets.sps);
@@ -2634,7 +2785,10 @@ mod tests {
         assert_eq!(iso_primaries_matrix(Some(ColorSpace::Bt2020)), (9, 9));
         assert_eq!(iso_primaries_matrix(None), (2, 2));
         assert_eq!(iso_transfer(Some(TransferFunction::Hlg), None), 18);
-        assert_eq!(iso_transfer(Some(TransferFunction::Sdr), Some(ColorSpace::Bt601)), 6);
+        assert_eq!(
+            iso_transfer(Some(TransferFunction::Sdr), Some(ColorSpace::Bt601)),
+            6
+        );
         assert_eq!(iso_transfer(None, Some(ColorSpace::Bt709)), 2);
     }
 
@@ -2646,7 +2800,10 @@ mod tests {
 
     impl Bits {
         fn new() -> Self {
-            Self { out: Vec::new(), n: 0 }
+            Self {
+                out: Vec::new(),
+                n: 0,
+            }
         }
 
         fn put(&mut self, value: u64, bits: usize) -> &mut Self {
@@ -2719,7 +2876,10 @@ mod tests {
         assert_eq!(record.seq_level_idx_0, 8);
         assert!(record.high_bitdepth && !record.twelve_bit && !record.monochrome);
         assert!(record.chroma_subsampling_x && record.chroma_subsampling_y);
-        assert_eq!(find_av1_sequence_header(&record.config_obus), Some(seq.as_slice()));
+        assert_eq!(
+            find_av1_sequence_header(&record.config_obus),
+            Some(seq.as_slice())
+        );
 
         let t = track(crate::VideoCodec::Av1);
         let spec = FormatSpec::av1(&t, av1c, Some(&header));
@@ -2746,7 +2906,11 @@ mod tests {
     fn dolby_vision_profile_5_is_full_range_ten_bit_ipt() {
         let mut t = track(crate::VideoCodec::Hevc);
         t.dolby_vision_profile = Some(5);
-        let source = ConfigSource::Atom { codec_type: FOURCC_HVC1, key: c"hvcC", atom: vec![] };
+        let source = ConfigSource::Atom {
+            codec_type: FOURCC_HVC1,
+            key: c"hvcC",
+            atom: vec![],
+        };
         let spec = FormatSpec::hevc(&t, source, &[], Some(8));
         assert!(spec.ten_bit && spec.full_range);
         assert_eq!(spec.pixel_format(), PIXEL_XF20);
@@ -2765,7 +2929,10 @@ mod tests {
         let spec = FormatSpec::h264(&t, source.clone(), &[]);
         assert_eq!(spec.pixel_format(), PIXEL_420V);
         t.color_range = Some(ColorRange::Full);
-        assert_eq!(FormatSpec::h264(&t, source.clone(), &[]).pixel_format(), PIXEL_420F);
+        assert_eq!(
+            FormatSpec::h264(&t, source.clone(), &[]).pixel_format(),
+            PIXEL_420F
+        );
         t.transfer = Some(TransferFunction::Hlg);
         assert_eq!(FormatSpec::h264(&t, source, &[]).pixel_format(), PIXEL_XF20);
         assert_eq!(guess_color_space(576), ColorSpace::Bt601);

@@ -6,7 +6,10 @@
 #   veylo:// deep links (stremio:// too unless another app already opens them), and launches Veylo.
 #   No root rights needed.
 # Later versions arrive through the Update button inside Veylo.
-# Testing: VEYLO_TARBALL / VEYLO_ZIP=<local archive> installs that file; VEYLO_NO_LAUNCH=1 doesn't open the app.
+# From a file you already have (a release download, or tools/release.sh's dist/):
+#   sh install.sh ./veylo-linux-x64.tar.gz          (or VEYLO_TARBALL=<file> / VEYLO_ZIP=<file>)
+# A SHA256SUMS.txt beside that file is checked too. VEYLO_NO_LAUNCH=1 doesn't open the app;
+# VEYLO_INSTALL_DIR / VEYLO_BIN_DIR (Linux) choose other folders.
 set -eu
 repo=Aleinto97/veylo-releases
 
@@ -49,9 +52,17 @@ esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-local_archive=${VEYLO_TARBALL:-${VEYLO_ZIP:-}}
+local_archive=${1:-${VEYLO_TARBALL:-${VEYLO_ZIP:-}}}
 if [ -n "$local_archive" ]; then
+    [ -f "$local_archive" ] || fail "No such file: $local_archive"
     cp "$local_archive" "$work/$asset"
+    sums="$(dirname "$local_archive")/SHA256SUMS.txt"
+    if [ -f "$sums" ]; then
+        expected=$(awk -v f="$(basename "$local_archive")" '{gsub(/^\*/, "", $2); if ($2 == f) print tolower($1)}' "$sums" | head -1)
+        if [ -n "$expected" ]; then
+            [ "$(sha256_of "$work/$asset")" = "$expected" ] || fail "Refusing to install: SHA-256 verification failed for $local_archive."
+        fi
+    fi
 else
     echo "Downloading Veylo..."
     # Resolve the latest release tag once so both the archive and SHA256SUMS.txt come from the
@@ -104,18 +115,40 @@ else
 
     if command -v ldd >/dev/null 2>&1; then
         # Verify system shared libraries BEFORE touching an existing installation so a missing
-        # dependency never leaves the user without their working copy.
+        # dependency never leaves the user without their working copy. (Veylo itself links only
+        # glibc and ALSA; a bundle with a lib/ folder brings its own libraries.)
         staged="$work/unpacked/veylo"
         missing=$(for f in "$staged/veylo" "$staged"/lib/*.so*; do [ -f "$f" ] && ldd "$f" 2>/dev/null; done \
             | awk '/=> not found/{print $1}' | sort -u | while read -r lib; do [ -e "$staged/lib/$lib" ] || echo "$lib"; done)
         if [ -n "$missing" ]; then
             echo "Missing runtime system libraries for Veylo:" >&2
             printf '  %s\n' "$missing" >&2
-            echo "Install the required system libraries first:" >&2
-            echo "  Arch / Omarchy: sudo pacman -S mpv gtk3 alsa-lib" >&2
-            echo "  Debian / Ubuntu: sudo apt install libmpv2 libgtk-3-0 libasound2t64" >&2
-            echo "  Fedora:          sudo dnf install mpv-libs gtk3 alsa-lib" >&2
+            arch_pkgs="" deb_pkgs="" fedora_pkgs=""
+            for lib in $missing; do
+                case "$lib" in
+                    libasound*) arch_pkgs="$arch_pkgs alsa-lib"; deb_pkgs="$deb_pkgs libasound2t64"; fedora_pkgs="$fedora_pkgs alsa-lib" ;;
+                    libmpv*) arch_pkgs="$arch_pkgs mpv"; deb_pkgs="$deb_pkgs libmpv2"; fedora_pkgs="$fedora_pkgs mpv-libs" ;;
+                    libgtk-3*|libgdk-3*) arch_pkgs="$arch_pkgs gtk3"; deb_pkgs="$deb_pkgs libgtk-3-0t64"; fedora_pkgs="$fedora_pkgs gtk3" ;;
+                esac
+            done
+            if [ -n "$arch_pkgs" ]; then
+                echo "Install them first:" >&2
+                echo "  Arch / Omarchy:  sudo pacman -S$arch_pkgs" >&2
+                echo "  Debian / Ubuntu: sudo apt install$deb_pkgs" >&2
+                echo "  Fedora:          sudo dnf install$fedora_pkgs" >&2
+            else
+                echo "Install the packages that provide them with your distribution's package manager." >&2
+            fi
             exit 1
+        fi
+    fi
+    # Veylo draws with OpenGL (EGL or GLX) and reads the keyboard through xkbcommon; both are opened
+    # at run time, so ldd can't see them. Warn (don't stop): most desktops have them.
+    if command -v ldconfig >/dev/null 2>&1; then
+        libs=$(ldconfig -p 2>/dev/null || true)
+        if [ -n "$libs" ]; then
+            case "$libs" in *libEGL.so.1*|*libGL.so.1*) ;; *) echo "Note: no OpenGL driver found (libEGL.so.1 / libGL.so.1): install Mesa (Debian/Ubuntu: libegl1 libgl1-mesa-dri; Arch: mesa)." >&2 ;; esac
+            case "$libs" in *libxkbcommon.so.0*) ;; *) echo "Note: libxkbcommon.so.0 not found: install libxkbcommon (Debian/Ubuntu: libxkbcommon0)." >&2 ;; esac
         fi
     fi
 

@@ -1,0 +1,9 @@
+/target/
+# Picks model and ONNX Runtime, fetched by tools/picks-ai/fetch.py (pinned in tools/picks-ai/pins.json).
+/picks-ai/
+# Private working notes; never published.
+/HANDOFF.md
+/VERIFICATION.md
+# SQLite side files of the committed seed store (made again whenever it is opened).
+/tests/fixtures/**/*.sqlite3-shm
+/tests/fixtures/**/*.sqlite3-wal

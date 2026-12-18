@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Veylo's Android manifest. tools/native/apk.sh replaces @VERSION_CODE@ (major*10000 + minor*100 +
+  patch), @VERSION_NAME@ (the Cargo version) and @DEBUGGABLE@ (nothing, or android:debuggable="true"
+  for the CI emulator build), then links it with aapt2.
+
+  The identity must never change: installed copies (the Flutter and Dioxus apps) update in place
+  only for the same package, the same signing key and a higher versionCode, and keep their data
+  (getFilesDir()) and Google sign-in (the OAuth client is registered for this package and key).
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.veylo.dx"
+    android:versionCode="@VERSION_CODE@"
+    android:versionName="@VERSION_NAME@">
+
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
+
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- In-app updates: the downloaded, verified release APK goes to PackageInstaller (VeyloUpdate.java). -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+
+    <!-- egui draws with OpenGL ES 3 (the video presenter imports decoder buffers into it). -->
+    <uses-feature android:glEsVersion="0x00030000" android:required="true"/>
+    <!-- Android TV: no touchscreen required; the Leanback launcher entry is on the alias below. -->
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
+    <uses-feature android:name="android.software.leanback" android:required="false"/>
+
+    <!-- VeyloUpdate checks that the "Update this app?" screen PackageInstaller hands back belongs
+         to the system installer; with package visibility (Android 11+) it must be resolvable. -->
+    <queries>
+        <intent>
+            <action android:name="android.content.pm.action.CONFIRM_INSTALL"/>
+        </intent>
+    </queries>
+
+    <!-- allowBackup off: the store holds add-on addresses and account keys. Cleartext: add-ons and
+         media servers on the local network are often plain http. extractNativeLibs off: the 16 KB
+         aligned libveylo.so is stored uncompressed and mapped straight from the APK. -->
+    <application
+        android:label="Veylo"
+        android:icon="@mipmap/ic_launcher"
+        android:banner="@drawable/tv_banner"
+        android:theme="@style/VeyloTheme"
+        android:allowBackup="false"
+        android:usesCleartextTraffic="true"
+        android:extractNativeLibs="false"
+        @DEBUGGABLE@>
+
+        <!-- NativeActivity with two additions (VeyloActivity.java): it keeps the stremio:// or
+             veylo:// link it was opened with, and takes links that arrive while it runs
+             (onNewIntent). singleTask: there is never a second NativeActivity in the process,
+             which the Rust activity glue does not support; a link reaches the running one. -->
+        <activity
+            android:name="dev.veylo.nativeapp.VeyloActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:supportsPictureInPicture="true"
+            android:resizeableActivity="true"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|density|screenSize|smallestScreenSize|layoutDirection|colorMode">
+            <!-- NativeActivity loads lib<lib_name>.so: libveylo.so. -->
+            <meta-data android:name="android.app.lib_name" android:value="veylo"/>
+            <!-- Add-on install links: stremio://... and veylo://install?url=... -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="stremio"/>
+                <data android:scheme="veylo"/>
+            </intent-filter>
+        </activity>
+
+        <!-- The launcher entry keeps the Dioxus app's component name, so home-screen and TV-row
+             shortcuts made for the DX and Flutter installs keep working after the update.
+             The lib_name meta-data is repeated here on purpose: NativeActivity reads it from the
+             ActivityInfo of getIntent().getComponent(), which is this alias when the app is
+             started from a launcher, and an alias does not inherit its target's meta-data.
+             Without it NativeActivity looks for libmain.so and the app dies at start. -->
+        <activity-alias
+            android:name="dev.dioxus.main.MainActivity"
+            android:targetActivity="dev.veylo.nativeapp.VeyloActivity"
+            android:exported="true">
+            <meta-data android:name="android.app.lib_name" android:value="veylo"/>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+    </application>
+</manifest>

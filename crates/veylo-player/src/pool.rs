@@ -50,7 +50,11 @@ fn fits(cap: usize, need: usize) -> bool {
 pub fn take_plane_empty(capacity: usize) -> Vec<u8> {
     if capacity >= MIN_POOLED_BYTES {
         if let Ok(mut pool) = PLANE_POOL.lock() {
-            if let Some(idx) = pool.buffers.iter().position(|b| fits(b.capacity(), capacity)) {
+            if let Some(idx) = pool
+                .buffers
+                .iter()
+                .position(|b| fits(b.capacity(), capacity))
+            {
                 let mut buf = pool.buffers.swap_remove(idx);
                 pool.total_cap = pool.total_cap.saturating_sub(buf.capacity());
                 buf.clear();

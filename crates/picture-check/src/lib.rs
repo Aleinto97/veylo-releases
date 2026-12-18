@@ -9,10 +9,24 @@
 
 /// The bars, left to right: three primaries then three secondaries. Every pair of neighbours differs
 /// in at least two channels, so a blurred edge between them never reads as a bar of its own.
-pub const BARS: [Bar; 6] = [Bar::Red, Bar::Green, Bar::Blue, Bar::Yellow, Bar::Magenta, Bar::Cyan];
+pub const BARS: [Bar; 6] = [
+    Bar::Red,
+    Bar::Green,
+    Bar::Blue,
+    Bar::Yellow,
+    Bar::Magenta,
+    Bar::Cyan,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Bar { Red, Green, Blue, Yellow, Magenta, Cyan }
+pub enum Bar {
+    Red,
+    Green,
+    Blue,
+    Yellow,
+    Magenta,
+    Cyan,
+}
 
 impl Bar {
     /// Full-intensity RGB.
@@ -52,7 +66,9 @@ pub fn y4m(seconds: usize) -> Vec<u8> {
     frame.extend_from_slice(b"FRAME\n");
     let bar_at = |x: usize| BARS[x * BARS.len() / w];
     for _ in 0..h {
-        for x in 0..w { frame.push(ycbcr(bar_at(x).rgb()).0); }
+        for x in 0..w {
+            frame.push(ycbcr(bar_at(x).rgb()).0);
+        }
     }
     for plane in [1, 2] {
         for _ in 0..ch {
@@ -65,7 +81,9 @@ pub fn y4m(seconds: usize) -> Vec<u8> {
     let header = format!("YUV4MPEG2 W{w} H{h} F1:1 Ip A1:1 C420jpeg XYSCSS=420JPEG\n");
     let mut out = Vec::with_capacity(header.len() + frame.len() * seconds);
     out.extend_from_slice(header.as_bytes());
-    for _ in 0..seconds { out.extend_from_slice(&frame); }
+    for _ in 0..seconds {
+        out.extend_from_slice(&frame);
+    }
     out
 }
 
@@ -82,7 +100,11 @@ fn ycbcr([r, g, b]: [u8; 3]) -> (u8, u8, u8) {
 /// Which bar a screen pixel shows, if any: each channel must be clearly on or clearly off. Generous
 /// on purpose, because colour management, a BT.601/709 mix-up or a dim screen shift the values.
 pub fn classify([r, g, b]: [u8; 3]) -> Option<Bar> {
-    let level = |c: u8| match c { 0..=100 => Some(false), 150..=255 => Some(true), _ => None };
+    let level = |c: u8| match c {
+        0..=100 => Some(false),
+        150..=255 => Some(true),
+        _ => None,
+    };
     match (level(r)?, level(g)?, level(b)?) {
         (true, false, false) => Some(Bar::Red),
         (false, true, false) => Some(Bar::Green),
@@ -107,8 +129,14 @@ pub struct Found {
 
 impl Found {
     pub fn summary(&self) -> String {
-        format!("the six colour bars are on screen: {}x{} px at ({}, {}), on {} rows",
-            self.right - self.left, self.bottom - self.top + 1, self.left, self.top, self.rows)
+        format!(
+            "the six colour bars are on screen: {}x{} px at ({}, {}), on {} rows",
+            self.right - self.left,
+            self.bottom - self.top + 1,
+            self.left,
+            self.top,
+            self.rows
+        )
     }
 }
 
@@ -120,14 +148,25 @@ const MIN_BAR: usize = 6;
 /// Look for the six bars, in order and about equally wide, on an RGB (3 bytes per pixel) or RGBA
 /// (4 bytes) screenshot. The player's controls may cover the top and bottom of the picture: a band of
 /// rows in the middle is enough.
-pub fn find_bars(pixels: &[u8], width: usize, height: usize, channels: usize) -> Result<Found, String> {
+pub fn find_bars(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+) -> Result<Found, String> {
     let stride = width.checked_mul(channels);
     let total = stride.and_then(|s| s.checked_mul(height));
     let (Some(stride), Some(total)) = (stride, total) else {
-        return Err(format!("not a {width}x{height} image with {channels} channels ({} bytes)", pixels.len()));
+        return Err(format!(
+            "not a {width}x{height} image with {channels} channels ({} bytes)",
+            pixels.len()
+        ));
     };
     if width == 0 || height == 0 || !(3..=4).contains(&channels) || pixels.len() < total {
-        return Err(format!("not a {width}x{height} image with {channels} channels ({} bytes)", pixels.len()));
+        return Err(format!(
+            "not a {width}x{height} image with {channels} channels ({} bytes)",
+            pixels.len()
+        ));
     }
     let mut hits: Vec<(usize, usize, usize)> = Vec::new(); // (row, left, right)
     let mut best = 0;
@@ -140,13 +179,22 @@ pub fn find_bars(pixels: &[u8], width: usize, height: usize, channels: usize) ->
     }
     // The rows must agree on where the picture is (a few stray rows elsewhere don't count).
     let Some(&(_, l0, r0)) = median_by(&hits, |h| h.1) else {
-        return Err(format!("no row shows the six colour bars (the best row had {best} of {} in order); {}",
-            BARS.len(), dominant(pixels, width, height, channels)));
+        return Err(format!(
+            "no row shows the six colour bars (the best row had {best} of {} in order); {}",
+            BARS.len(),
+            dominant(pixels, width, height, channels)
+        ));
     };
     let tolerance = ((r0 - l0) / 50).max(4);
-    let rows: Vec<_> = hits.iter().filter(|h| h.1.abs_diff(l0) <= tolerance && h.2.abs_diff(r0) <= tolerance).collect();
+    let rows: Vec<_> = hits
+        .iter()
+        .filter(|h| h.1.abs_diff(l0) <= tolerance && h.2.abs_diff(r0) <= tolerance)
+        .collect();
     if rows.len() < MIN_ROWS {
-        return Err(format!("only {} row(s) show the six colour bars (need {MIN_ROWS})", rows.len()));
+        return Err(format!(
+            "only {} row(s) show the six colour bars (need {MIN_ROWS})",
+            rows.len()
+        ));
     }
     Ok(Found {
         rows: rows.len(),
@@ -172,7 +220,9 @@ fn runs(row: &[u8], width: usize, channels: usize) -> Vec<(Bar, usize, usize)> {
     let mut out: Vec<(Bar, usize, usize)> = Vec::new();
     for (bar, start, end) in raw {
         let Some(bar) = bar else { continue };
-        if end - start < MIN_BAR { continue; }
+        if end - start < MIN_BAR {
+            continue;
+        }
         match out.last_mut() {
             // The same colour on both sides of a short gap (an edge, a cursor): one run.
             Some(last) if last.0 == bar && start - last.2 <= MIN_BAR => last.2 = end,
@@ -188,18 +238,30 @@ fn bars_in(runs: &[(Bar, usize, usize)]) -> Result<(usize, usize), usize> {
     let mut best = 0;
     for start in 0..runs.len() {
         let mut matched = 0;
-        while matched < BARS.len() && start + matched < runs.len() && runs[start + matched].0 == BARS[matched] {
+        while matched < BARS.len()
+            && start + matched < runs.len()
+            && runs[start + matched].0 == BARS[matched]
+        {
             matched += 1;
         }
         best = best.max(matched);
-        if matched < BARS.len() { continue; }
+        if matched < BARS.len() {
+            continue;
+        }
         let six = &runs[start..start + BARS.len()];
         let mut widths: Vec<usize> = six.iter().map(|r| r.2 - r.1).collect();
         widths.sort_unstable();
         let median = widths[widths.len() / 2];
-        let even = six.iter().all(|r| { let w = r.2 - r.1; w * 10 >= median * 6 && w * 10 <= median * 16 });
-        let touching = six.windows(2).all(|p| p[1].1 - p[0].2 <= (median / 4).max(MIN_BAR));
-        if even && touching { return Ok((six[0].1, six[5].2)); }
+        let even = six.iter().all(|r| {
+            let w = r.2 - r.1;
+            w * 10 >= median * 6 && w * 10 <= median * 16
+        });
+        let touching = six
+            .windows(2)
+            .all(|p| p[1].1 - p[0].2 <= (median / 4).max(MIN_BAR));
+        if even && touching {
+            return Ok((six[0].1, six[5].2));
+        }
     }
     Err(best)
 }
@@ -217,12 +279,20 @@ fn dominant(pixels: &[u8], width: usize, height: usize, channels: usize) -> Stri
         for x in (0..width).step_by(4) {
             let p = &pixels[(y * width + x) * channels..][..3];
             total += 1;
-            if p.iter().all(|c| *c < 24) { dark += 1; }
-            if classify([p[0], p[1], p[2]]).is_some() { bars += 1; }
+            if p.iter().all(|c| *c < 24) {
+                dark += 1;
+            }
+            if classify([p[0], p[1], p[2]]).is_some() {
+                bars += 1;
+            }
         }
     }
     let pct = |n: usize| n * 100 / total.max(1);
-    format!("{}% of the screen is near black, {}% has a bar colour", pct(dark), pct(bars))
+    format!(
+        "{}% of the screen is near black, {}% has a bar colour",
+        pct(dark),
+        pct(bars)
+    )
 }
 
 #[cfg(test)]
@@ -249,7 +319,9 @@ mod tests {
             }
         }
         for y in bottom - (bottom - top) / 5..bottom {
-            for x in left..right { img[(y * w + x) * 3..][..3].copy_from_slice(&[30, 30, 34]); }
+            for x in left..right {
+                img[(y * w + x) * 3..][..3].copy_from_slice(&[30, 30, 34]);
+            }
         }
         img
     }
@@ -258,7 +330,10 @@ mod tests {
     fn finds_the_bars_under_the_controls() {
         let (w, h) = (1440, 900);
         let found = find_bars(&screenshot(w, h, &BARS), w, h, 3).unwrap();
-        assert!(found.left.abs_diff(w / 8) <= 2 && found.right.abs_diff(w * 7 / 8) <= 2, "{found:?}");
+        assert!(
+            found.left.abs_diff(w / 8) <= 2 && found.right.abs_diff(w * 7 / 8) <= 2,
+            "{found:?}"
+        );
         assert!(found.rows > 300, "{found:?}");
     }
 
@@ -266,7 +341,10 @@ mod tests {
     fn reads_rgba_too() {
         let (w, h) = (640, 360);
         let rgb = screenshot(w, h, &BARS);
-        let rgba: Vec<u8> = rgb.chunks(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+        let rgba: Vec<u8> = rgb
+            .chunks(3)
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect();
         assert!(find_bars(&rgba, w, h, 4).is_ok());
     }
 
@@ -274,13 +352,24 @@ mod tests {
     fn a_black_video_area_fails() {
         let (w, h) = (800, 600);
         let err = find_bars(&vec![0u8; w * h * 3], w, h, 3).unwrap_err();
-        assert!(err.contains("no row shows the six colour bars") && err.contains("100% of the screen is near black"), "{err}");
+        assert!(
+            err.contains("no row shows the six colour bars")
+                && err.contains("100% of the screen is near black"),
+            "{err}"
+        );
     }
 
     #[test]
     fn bars_in_another_order_fail() {
         let (w, h) = (800, 600);
-        let shuffled = [Bar::Green, Bar::Red, Bar::Blue, Bar::Yellow, Bar::Magenta, Bar::Cyan];
+        let shuffled = [
+            Bar::Green,
+            Bar::Red,
+            Bar::Blue,
+            Bar::Yellow,
+            Bar::Magenta,
+            Bar::Cyan,
+        ];
         assert!(find_bars(&screenshot(w, h, &shuffled), w, h, 3).is_err());
     }
 
@@ -296,8 +385,13 @@ mod tests {
         let mut img = vec![18u8; w * h * 3];
         let full = screenshot(w, h, &BARS);
         let y = h / 2;
-        for row in y..y + 3 { img[row * w * 3..(row + 1) * w * 3].copy_from_slice(&full[row * w * 3..(row + 1) * w * 3]); }
-        assert!(find_bars(&img, w, h, 3).unwrap_err().contains("only 3 row(s)"));
+        for row in y..y + 3 {
+            img[row * w * 3..(row + 1) * w * 3]
+                .copy_from_slice(&full[row * w * 3..(row + 1) * w * 3]);
+        }
+        assert!(find_bars(&img, w, h, 3)
+            .unwrap_err()
+            .contains("only 3 row(s)"));
     }
 
     #[test]
@@ -323,7 +417,11 @@ mod tests {
             let cb = data[luma + (HEIGHT / 4) * (WIDTH / 2) + x / 2] as f64 - 128.0;
             let cr = data[luma + chroma + (HEIGHT / 4) * (WIDTH / 2) + x / 2] as f64 - 128.0;
             let q = |v: f64| v.round().clamp(0.0, 255.0) as u8;
-            let rgb = [q(1.164 * y + 1.596 * cr), q(1.164 * y - 0.392 * cb - 0.813 * cr), q(1.164 * y + 2.017 * cb)];
+            let rgb = [
+                q(1.164 * y + 1.596 * cr),
+                q(1.164 * y - 0.392 * cb - 0.813 * cr),
+                q(1.164 * y + 2.017 * cb),
+            ];
             assert_eq!(classify(rgb), Some(*bar), "bar {i} decodes to {rgb:?}");
         }
     }

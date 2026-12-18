@@ -36,47 +36,48 @@ use std::time::{Duration, Instant};
 
 use libloading::os::windows::{Library, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::core::{Interface, BOOL, GUID, HRESULT, PCSTR};
-use windows::Win32::Foundation::{CloseHandle, DXGI_STATUS_OCCLUDED, HANDLE, HMODULE, HWND, LUID, RECT};
+use windows::Win32::Foundation::{
+    CloseHandle, DXGI_STATUS_OCCLUDED, HANDLE, HMODULE, HWND, LUID, RECT,
+};
 use windows::Win32::Graphics::Direct3D::{
     ID3DBlob, D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
-    D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
-    D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SHADER_MACRO,
+    D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SHADER_MACRO,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11DepthStencilView,
-    ID3D11InputLayout, ID3D11Multithread, ID3D11PixelShader, ID3D11Query,
-    ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
-    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
-    D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CULL_NONE, D3D11_FEATURE_D3D11_OPTIONS2, D3D11_FEATURE_DATA_D3D11_OPTIONS2,
-    D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_MAP_WRITE_DISCARD, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RASTERIZER_DESC,
-    D3D11_RESOURCE_MISC_SHARED, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
+    D3D11CreateDevice, ID3D11Buffer, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext,
+    ID3D11InputLayout, ID3D11Multithread, ID3D11PixelShader, ID3D11Query, ID3D11RasterizerState,
+    ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+    ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE, D3D11_FEATURE_D3D11_OPTIONS2,
+    D3D11_FEATURE_DATA_D3D11_OPTIONS2, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
+    D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_SHARED, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
+    D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::DirectComposition::{
     IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
-    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT,
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16_UNORM,
-    DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8_UNORM,
-    DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_UNSPECIFIED,
+    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+    DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory2, IDXGIFactory4,
-    IDXGIOutput, IDXGIOutput5_Vtbl, IDXGIOutput6, IDXGIResource, IDXGISwapChain1,
-    IDXGISwapChain2, IDXGISwapChain3, IDXGISwapChain4, DXGI_ADAPTER_FLAG_SOFTWARE,
-    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
-    DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_HDR_METADATA_HDR10,
-    DXGI_HDR_METADATA_TYPE_HDR10, DXGI_MWA_NO_ALT_ENTER, DXGI_MWA_NO_WINDOW_CHANGES,
-    DXGI_PRESENT, DXGI_PRESENT_TEST, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
-    DXGI_SWAP_EFFECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIOutput, IDXGIOutput5_Vtbl, IDXGIOutput6, IDXGIResource, IDXGISwapChain1, IDXGISwapChain2,
+    IDXGISwapChain3, IDXGISwapChain4, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_DEVICE_HUNG,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+    DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10, DXGI_MWA_NO_ALT_ENTER,
+    DXGI_MWA_NO_WINDOW_CHANGES, DXGI_PRESENT, DXGI_PRESENT_TEST, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
@@ -221,7 +222,9 @@ impl PsFeatures {
         let output_pq = output_pq == 1;
         let post = shader.enh[0] > 0.001 || shader.enh[1] > 0.001;
         let bicubic = bicubic == 1 && shader.tex[0] >= 4.0 && shader.tex[1] >= 4.0;
-        let base = Self::NONE.with(Self::BICUBIC, bicubic).with(Self::POST, post);
+        let base = Self::NONE
+            .with(Self::BICUBIC, bicubic)
+            .with(Self::POST, post);
         if format == FORMAT_RGBA {
             // RGBA leaves before the colour pipeline; HDR10 output encodes
             // it to PQ.
@@ -229,8 +232,7 @@ impl PsFeatures {
         }
         let hdr_content = transfer != 0 || color_space == CS_DV_IPT;
         // map_gamut runs on the SDR-output paths for HDR and BT.2020.
-        let oklab =
-            perceptual == 1 && !output_pq && (hdr_content || color_space == CS_BT2020);
+        let oklab = perceptual == 1 && !output_pq && (hdr_content || color_space == CS_BT2020);
         base.with(Self::HDR, hdr_content || output_pq)
             .with(Self::OKLAB, oklab)
     }
@@ -325,7 +327,11 @@ fn compile(entry: &str, target: &'static str, features: PsFeatures) -> Result<Ve
         }
         _ => {
             let log = errors
-                .map(|e| String::from_utf8_lossy(&blob_bytes(&e)).trim_end_matches('\0').to_string())
+                .map(|e| {
+                    String::from_utf8_lossy(&blob_bytes(&e))
+                        .trim_end_matches('\0')
+                        .to_string()
+                })
                 .unwrap_or_default();
             Err(PlayerError::Render(format!(
                 "HLSL {entry} ({target}, {features:?}) failed to compile: {} {log}",
@@ -410,7 +416,11 @@ fn display_for_window(factory: &IDXGIFactory1, hwnd: HWND) -> Option<DisplayInfo
                 let hdr = desc.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
                 let info = DisplayInfo {
                     hdr,
-                    peak_nits: if desc.max_luminance.is_finite() { desc.max_luminance } else { 0.0 },
+                    peak_nits: if desc.max_luminance.is_finite() {
+                        desc.max_luminance
+                    } else {
+                        0.0
+                    },
                     // BT.709 red sits at x = 0.64, Display P3 at 0.68.
                     wide_gamut: hdr || desc.red[0] > 0.66,
                     bits: desc.bits_per_color,
@@ -522,8 +532,8 @@ fn create_device_on(
 fn create_device(adapter_luid: Option<u64>) -> Result<DeviceBundle> {
     // SAFETY: DXGI / D3D11 creation and queries with owned results.
     unsafe {
-        let factory: IDXGIFactory1 =
-            windows::Win32::Graphics::Dxgi::CreateDXGIFactory1().map_err(|e| render_err("CreateDXGIFactory1", e))?;
+        let factory: IDXGIFactory1 = windows::Win32::Graphics::Dxgi::CreateDXGIFactory1()
+            .map_err(|e| render_err("CreateDXGIFactory1", e))?;
         let adapter = adapter_luid
             .filter(|&l| l != 0)
             .and_then(|l| find_adapter(&factory, l))
@@ -532,7 +542,8 @@ fn create_device(adapter_luid: Option<u64>) -> Result<DeviceBundle> {
         let mut made = None;
         if !force_warp {
             if let Some(adapter) = &adapter {
-                let base: IDXGIAdapter = adapter.cast().map_err(|e| render_err("IDXGIAdapter", e))?;
+                let base: IDXGIAdapter =
+                    adapter.cast().map_err(|e| render_err("IDXGIAdapter", e))?;
                 made = create_device_on(Some(&base), D3D_DRIVER_TYPE_UNKNOWN);
             }
         }
@@ -657,7 +668,11 @@ struct WindowTarget {
     hwnd: HWND,
     swapchain: IDXGISwapChain1,
     /// Keeps the DirectComposition tree alive (when used).
-    _composition: Option<(IDCompositionDevice, IDCompositionTarget, IDCompositionVisual)>,
+    _composition: Option<(
+        IDCompositionDevice,
+        IDCompositionTarget,
+        IDCompositionVisual,
+    )>,
     hdr_allowed: bool,
     format: DXGI_FORMAT,
     /// Last HDR10 metadata handed to DXGI.
@@ -790,14 +805,23 @@ fn reduced_settings(settings: VideoRenderSettings) -> VideoRenderSettings {
     }
 }
 
-fn texture_desc(width: u32, height: u32, format: DXGI_FORMAT, bind: u32, misc: u32) -> D3D11_TEXTURE2D_DESC {
+fn texture_desc(
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    bind: u32,
+    misc: u32,
+) -> D3D11_TEXTURE2D_DESC {
     D3D11_TEXTURE2D_DESC {
         Width: width.max(1),
         Height: height.max(1),
         MipLevels: 1,
         ArraySize: 1,
         Format: format,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: bind,
         CPUAccessFlags: 0,
@@ -932,12 +956,12 @@ fn create_pipeline(bundle: &DeviceBundle) -> Result<Pipeline> {
         )
     };
     Ok(Pipeline {
-    vs,
-    ps_target,
-    params,
-    sampler,
-    rasterizer,
-    rasterizer_scissor,
+        vs,
+        ps_target,
+        params,
+        sampler,
+        rasterizer,
+        rasterizer_scissor,
     })
 }
 
@@ -963,7 +987,11 @@ impl D3d11Renderer {
     /// the adapter with `adapter_luid` (`HighPart << 32 | LowPart`; WARP
     /// when no GPU works). `hdr_allowed` lets
     /// [`set_hdr_output`](Self::set_hdr_output) switch to HDR10.
-    pub fn new_for_hwnd(hwnd: *mut c_void, adapter_luid: Option<u64>, hdr_allowed: bool) -> Result<Self> {
+    pub fn new_for_hwnd(
+        hwnd: *mut c_void,
+        adapter_luid: Option<u64>,
+        hdr_allowed: bool,
+    ) -> Result<Self> {
         if hwnd.is_null() {
             return Err(PlayerError::Render("D3D11: no window".into()));
         }
@@ -1085,7 +1113,10 @@ impl D3d11Renderer {
 
     /// Swap chain flags to try, best first: a frame-latency waitable object,
     /// else none (adapters / systems that refuse it).
-    const SWAP_FLAGS: [u32; 2] = [DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32, 0];
+    const SWAP_FLAGS: [u32; 2] = [
+        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
+        0,
+    ];
 
     /// Limits the queue to one frame and returns the swap chain's latency
     /// waitable object, when it was created with one.
@@ -1117,7 +1148,10 @@ impl D3d11Renderer {
             Height: height,
             Format: format,
             Stereo: false.into(),
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: 2,
             Scaling: DXGI_SCALING_STRETCH,
@@ -1140,11 +1174,18 @@ impl D3d11Renderer {
         format: DXGI_FORMAT,
     ) -> Option<(
         (IDXGISwapChain1, u32),
-        (IDCompositionDevice, IDCompositionTarget, IDCompositionVisual),
+        (
+            IDCompositionDevice,
+            IDCompositionTarget,
+            IDCompositionVisual,
+        ),
     )> {
         let create = DCOMP
             .get_or_init(|| {
-                load_system::<DCompositionCreateDeviceFn>("dcomp.dll", b"DCompositionCreateDevice\0")
+                load_system::<DCompositionCreateDeviceFn>(
+                    "dcomp.dll",
+                    b"DCompositionCreateDevice\0",
+                )
             })
             .as_ref()
             .ok()?;
@@ -1162,7 +1203,10 @@ impl D3d11Renderer {
             let target = dcomp.CreateTargetForHwnd(hwnd, true).ok()?;
             let visual = dcomp.CreateVisual().ok()?;
             let mut swapchain = None;
-            'create: for effect in [DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL] {
+            'create: for effect in [
+                DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            ] {
                 for flags in Self::SWAP_FLAGS {
                     let desc = Self::swapchain_desc(width, height, format, effect, true, flags);
                     if let Ok(sc) = self.factory.CreateSwapChainForComposition(
@@ -1192,7 +1236,10 @@ impl D3d11Renderer {
         format: DXGI_FORMAT,
     ) -> Result<(IDXGISwapChain1, u32)> {
         let mut last = None;
-        for effect in [DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL] {
+        for effect in [
+            DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        ] {
             for flags in Self::SWAP_FLAGS {
                 let desc = Self::swapchain_desc(width, height, format, effect, false, flags);
                 // SAFETY: swap chain creation for a window of this process.
@@ -1328,8 +1375,8 @@ impl D3d11Renderer {
                         Some(&mut texture),
                     )
                     .map_err(|e| render_err("CreateTexture2D (shared)", e))?;
-                let texture: ID3D11Texture2D =
-                    texture.ok_or_else(|| PlayerError::Render("D3D11: no shared texture".into()))?;
+                let texture: ID3D11Texture2D = texture
+                    .ok_or_else(|| PlayerError::Render("D3D11: no shared texture".into()))?;
                 let handle = texture
                     .cast::<IDXGIResource>()
                     .and_then(|r| r.GetSharedHandle())
@@ -1344,7 +1391,8 @@ impl D3d11Renderer {
                         Some(&mut query),
                     )
                     .map_err(|e| render_err("CreateQuery", e))?;
-                let query = query.ok_or_else(|| PlayerError::Render("D3D11: no event query".into()))?;
+                let query =
+                    query.ok_or_else(|| PlayerError::Render("D3D11: no event query".into()))?;
                 *shared = Some(SharedTarget {
                     texture,
                     handle,
@@ -1412,7 +1460,8 @@ impl D3d11Renderer {
                 let factory = if unsafe { own.IsCurrent() }.as_bool() {
                     own
                 } else {
-                    unsafe { windows::Win32::Graphics::Dxgi::CreateDXGIFactory1::<IDXGIFactory1>() }.ok()?
+                    unsafe { windows::Win32::Graphics::Dxgi::CreateDXGIFactory1::<IDXGIFactory1>() }
+                        .ok()?
                 };
                 display_for_window(&factory, w.hwnd)
             }
@@ -1565,11 +1614,19 @@ impl D3d11Renderer {
         };
         // Check both planes before touching any texture.
         let row_bytes = (w * y_bpp) as usize;
-        let y_stride = if frame.y_stride == 0 { row_bytes } else { frame.y_stride as usize };
+        let y_stride = if frame.y_stride == 0 {
+            row_bytes
+        } else {
+            frame.y_stride as usize
+        };
         check_plane(&frame.y_plane, y_stride, row_bytes, h as usize, "luma")?;
         let uv_layout = if uv_format.is_some() {
             let row_bytes = (cw * uv_bpp) as usize;
-            let uv_stride = if frame.uv_stride == 0 { row_bytes } else { frame.uv_stride as usize };
+            let uv_stride = if frame.uv_stride == 0 {
+                row_bytes
+            } else {
+                frame.uv_stride as usize
+            };
             check_plane(&frame.uv_plane, uv_stride, row_bytes, ch as usize, "chroma")?;
             Some((uv_stride, row_bytes))
         } else {
@@ -1585,7 +1642,9 @@ impl D3d11Renderer {
                 match self.make_planes(frame.format, (w, h), y_format, uv_format, true) {
                     Ok(planes) => planes,
                     Err(e) => {
-                        log::debug!("d3d11: dynamic plane textures refused ({e}); using default ones");
+                        log::debug!(
+                            "d3d11: dynamic plane textures refused ({e}); using default ones"
+                        );
                         self.make_planes(frame.format, (w, h), y_format, uv_format, false)?
                     }
                 }
@@ -1597,9 +1656,23 @@ impl D3d11Renderer {
         let Some(planes) = &self.planes else {
             return Err(PlayerError::Render("D3D11: no planes".into()));
         };
-        self.write_plane(&planes.y.0, planes.dynamic, &frame.y_plane, y_stride, row_bytes, h as usize)?;
+        self.write_plane(
+            &planes.y.0,
+            planes.dynamic,
+            &frame.y_plane,
+            y_stride,
+            row_bytes,
+            h as usize,
+        )?;
         if let (Some((texture, _)), Some((uv_stride, uv_row))) = (&planes.uv, uv_layout) {
-            self.write_plane(texture, planes.dynamic, &frame.uv_plane, uv_stride, uv_row, ch as usize)?;
+            self.write_plane(
+                texture,
+                planes.dynamic,
+                &frame.uv_plane,
+                uv_stride,
+                uv_row,
+                ch as usize,
+            )?;
         }
         self.last_upload = Some(identity);
         Ok(())
@@ -1642,8 +1715,14 @@ impl D3d11Renderer {
         if !dynamic {
             // SAFETY: the source covers `rows` rows of `stride` bytes.
             unsafe {
-                self.context
-                    .UpdateSubresource(texture, 0, None, data.as_ptr().cast(), stride as u32, 0);
+                self.context.UpdateSubresource(
+                    texture,
+                    0,
+                    None,
+                    data.as_ptr().cast(),
+                    stride as u32,
+                    0,
+                );
             }
             return Ok(());
         }
@@ -1658,11 +1737,7 @@ impl D3d11Renderer {
             let dst = mapped.pData.cast::<u8>();
             let pitch = mapped.RowPitch as usize;
             if pitch == stride {
-                std::ptr::copy_nonoverlapping(
-                    data.as_ptr(),
-                    dst,
-                    stride * (rows - 1) + row_bytes,
-                );
+                std::ptr::copy_nonoverlapping(data.as_ptr(), dst, stride * (rows - 1) + row_bytes);
             } else {
                 for row in 0..rows {
                     std::ptr::copy_nonoverlapping(
@@ -1719,7 +1794,13 @@ impl D3d11Renderer {
 
     /// Draws `frame` into a `width` x `height` target, scaled per `fit`
     /// and the view settings. Call [`present`](Self::present) to show it.
-    pub fn render_frame(&mut self, frame: &VideoFrame, width: u32, height: u32, fit: FitMode) -> Result<()> {
+    pub fn render_frame(
+        &mut self,
+        frame: &VideoFrame,
+        width: u32,
+        height: u32,
+        fit: FitMode,
+    ) -> Result<()> {
         self.ensure_device()?;
         self.ensure_target(width, height)?;
         if self.skip_occluded() {
@@ -1740,21 +1821,57 @@ impl D3d11Renderer {
             .with_transfer(transfer)
             .with_peak_nits(peak)
             .with_color_range(frame.color_range)
-            .with_view(picture, frame.sar, frame.rotation_deg, surface, fit, &settings)
+            .with_view(
+                picture,
+                frame.sar,
+                frame.rotation_deg,
+                surface,
+                fit,
+                &settings,
+            )
             .with_settings(&settings)
             .bicubic_only_when_enlarging(picture, surface);
         let ref_white = params.ref_white_nits.max(1.0);
         let peak_nits = params.peak_nits.max(ref_white);
         let (cw, ch) = (frame.width.div_ceil(2), frame.height.div_ceil(2));
-        let dither_lsb = if self.output_pq { 1.0 / 1023.0 } else { 1.0 / 255.0 };
+        let dither_lsb = if self.output_pq {
+            1.0 / 1023.0
+        } else {
+            1.0 / 255.0
+        };
         let shader = ShaderParams {
-            transform: [params.scale_x, params.scale_y, params.offset_x, params.offset_y],
+            transform: [
+                params.scale_x,
+                params.scale_y,
+                params.offset_x,
+                params.offset_y,
+            ],
             luma_bounds: texel_bounds(frame.width, frame.height),
             chroma_bounds: texel_bounds(cw, ch),
-            bcsg: [params.brightness, params.contrast, params.saturation, params.gamma],
-            tone: [ref_white, peak_nits, nits_to_pq(peak_nits), nits_to_pq(ref_white)],
-            tex: [frame.width as f32, frame.height as f32, cw as f32, ch as f32],
-            enh: [settings.sharpness, settings.deband, dither_lsb, SDR_REFERENCE_WHITE_NITS],
+            bcsg: [
+                params.brightness,
+                params.contrast,
+                params.saturation,
+                params.gamma,
+            ],
+            tone: [
+                ref_white,
+                peak_nits,
+                nits_to_pq(peak_nits),
+                nits_to_pq(ref_white),
+            ],
+            tex: [
+                frame.width as f32,
+                frame.height as f32,
+                cw as f32,
+                ch as f32,
+            ],
+            enh: [
+                settings.sharpness,
+                settings.deband,
+                dither_lsb,
+                SDR_REFERENCE_WHITE_NITS,
+            ],
             mode0: [
                 params.format_mode as i32,
                 params.color_space as i32,
@@ -1779,9 +1896,17 @@ impl D3d11Renderer {
             tone_map: settings.hdr_tone_map,
             passthrough: hdr_picture
                 && (self.output_pq || settings.hdr_tone_map == HdrToneMapMode::Passthrough),
-            target_nits: if self.output_pq { PQ_DEFAULT_PEAK_NITS.min(peak) } else { ref_white },
+            target_nits: if self.output_pq {
+                PQ_DEFAULT_PEAK_NITS.min(peak)
+            } else {
+                ref_white
+            },
             source_peak_nits: if hdr_picture { peak_nits } else { ref_white },
-            output_gamut: if self.output_pq { OutputGamut::Bt709 } else { settings.output_gamut },
+            output_gamut: if self.output_pq {
+                OutputGamut::Bt709
+            } else {
+                settings.output_gamut
+            },
             perceptual_gamut: settings.perceptual_gamut,
             ten_bit_upload: frame.format == PixelFormat::P010,
         };
@@ -1994,7 +2119,9 @@ impl D3d11Renderer {
                 Some(ps)
             }
             Err(e) => {
-                log::warn!("d3d11: pixel shader {features:?} unavailable ({e}); using the full one");
+                log::warn!(
+                    "d3d11: pixel shader {features:?} unavailable ({e}); using the full one"
+                );
                 None
             }
         };
@@ -2028,7 +2155,13 @@ impl D3d11Renderer {
         unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
-                .Map(&self.params, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                .Map(
+                    &self.params,
+                    0,
+                    D3D11_MAP_WRITE_DISCARD,
+                    0,
+                    Some(&mut mapped),
+                )
                 .map_err(|e| render_err("Map (constants)", e))?;
             std::ptr::copy_nonoverlapping(shader as *const ShaderParams, mapped.pData.cast(), 1);
             self.context.Unmap(&self.params, 0);
@@ -2089,7 +2222,10 @@ impl D3d11Renderer {
             return Err(PlayerError::Render("D3D11: no render target".into()));
         };
         // SAFETY: plain clear of a live view.
-        unsafe { self.context.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]) };
+        unsafe {
+            self.context
+                .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0])
+        };
         Ok(())
     }
 
@@ -2206,8 +2342,16 @@ impl D3d11Renderer {
 
 /// Checks that a plane of `rows` rows, `stride` bytes apart, holds
 /// `row_bytes` visible bytes each.
-fn check_plane(data: &[u8], stride: usize, row_bytes: usize, rows: usize, what: &str) -> Result<()> {
-    let needed = stride.saturating_mul(rows.saturating_sub(1)).saturating_add(row_bytes);
+fn check_plane(
+    data: &[u8],
+    stride: usize,
+    row_bytes: usize,
+    rows: usize,
+    what: &str,
+) -> Result<()> {
+    let needed = stride
+        .saturating_mul(rows.saturating_sub(1))
+        .saturating_add(row_bytes);
     if stride < row_bytes || data.len() < needed {
         return Err(PlayerError::Render(format!(
             "D3D11: {what} plane too small ({} bytes, stride {stride}, need {needed})",
@@ -2960,7 +3104,10 @@ mod tests {
         let md = hdr10_metadata(&HdrMetadata::default(), 4000.4);
         assert_eq!(md.MaxMasteringLuminance, 4000);
         assert_eq!(md.MinMasteringLuminance, 50);
-        assert_eq!((md.MaxContentLightLevel, md.MaxFrameAverageLightLevel), (0, 0));
+        assert_eq!(
+            (md.MaxContentLightLevel, md.MaxFrameAverageLightLevel),
+            (0, 0)
+        );
 
         // Out of range and garbage clamp.
         let m = HdrMetadata {

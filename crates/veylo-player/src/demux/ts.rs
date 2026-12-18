@@ -494,8 +494,22 @@ fn unsupported_video(s: &PmtStream, bdav: bool) -> bool {
         // MPEG-1, MPEG-2, MPEG-4 Part 2, H.264 SVC/MVC sub-bitstreams,
         // JPEG 2000, HEVC temporal/layered sub-bitstreams, VVC, AVS
         // family, Dirac, VC-1.
-        0x01 | 0x02 | 0x10 | 0x1E | 0x1F | 0x20 | 0x21 | 0x25 | 0x26 | 0x28..=0x2B
-        | 0x32..=0x35 | 0x42 | 0xD1 | 0xD2 | 0xD4 | 0xEA => true,
+        0x01
+        | 0x02
+        | 0x10
+        | 0x1E
+        | 0x1F
+        | 0x20
+        | 0x21
+        | 0x25
+        | 0x26
+        | 0x28..=0x2B
+        | 0x32..=0x35
+        | 0x42
+        | 0xD1
+        | 0xD2
+        | 0xD4
+        | 0xEA => true,
         // Private data registered as video (AV1, VC-1, AVS).
         0x06 => matches!(reg, Some(b"AV01" | b"VC-1" | b"AVSV")),
         _ => false,
@@ -1379,7 +1393,11 @@ impl TsDemuxer {
             }
         }
         d.frame_secs = if fps > 0.0 { 1.0 / fps } else { 0.0 };
-        let duration = if with_duration { d.scan_duration()? } else { 0.0 };
+        let duration = if with_duration {
+            d.scan_duration()?
+        } else {
+            0.0
+        };
         d.reader.seek(d.data_start)?;
 
         d.info.duration_secs = duration;
@@ -1934,7 +1952,11 @@ impl TsDemuxer {
                 let frac = ((time_secs - t_lo) / (t_hi - t_lo)).clamp(0.0, 1.0);
                 let estimate = lo as f64 + frac * (hi - lo) as f64;
                 let side = (SEEK_WINDOW / 4) as f64;
-                let probe = if last_left { estimate + side } else { estimate - side };
+                let probe = if last_left {
+                    estimate + side
+                } else {
+                    estimate - side
+                };
                 let probe = probe.clamp(lo as f64 + 1.0, hi as f64 - 1.0) as u64;
                 let aligned = self.align(probe);
                 if aligned > lo && aligned < hi {
@@ -1942,7 +1964,11 @@ impl TsDemuxer {
                 }
                 interpolated += 1;
             }
-            let mid = if mid > lo && mid < hi { mid } else { self.align(lo + (hi - lo) / 2) };
+            let mid = if mid > lo && mid < hi {
+                mid
+            } else {
+                self.align(lo + (hi - lo) / 2)
+            };
             if mid <= lo || mid >= hi {
                 break;
             }
@@ -2865,7 +2891,10 @@ mod tests {
         let (_, done) = out.pop().unwrap();
         assert!(done.header.is_none());
         let (h, payload) = done.into_parts().unwrap();
-        assert_eq!((h.pts, payload.as_slice()), (Some(500), &b"hello world"[..]));
+        assert_eq!(
+            (h.pts, payload.as_slice()),
+            (Some(500), &b"hello world"[..])
+        );
         // A continuation without a start is ignored.
         asm.feed(0x102, false, b"stray", &mut out);
         assert!(out.is_empty() && asm.pending(0x102).is_none());
@@ -2898,8 +2927,14 @@ mod tests {
             &au(&[&[0x06, 0x06, 1, 0x80], &[0x41, 1]])
         ));
         // HEVC: IDR_W_RADL (19) is a keyframe, TRAIL_R (1) is not.
-        assert!(is_keyframe(&VideoCodec::Hevc, &au(&[&[0x40, 1], &[19 << 1, 1, 0xAA]])));
-        assert!(!is_keyframe(&VideoCodec::Hevc, &au(&[&[0x40, 1], &[1 << 1, 1, 0xAA]])));
+        assert!(is_keyframe(
+            &VideoCodec::Hevc,
+            &au(&[&[0x40, 1], &[19 << 1, 1, 0xAA]])
+        ));
+        assert!(!is_keyframe(
+            &VideoCodec::Hevc,
+            &au(&[&[0x40, 1], &[1 << 1, 1, 0xAA]])
+        ));
         assert!(!is_keyframe(&VideoCodec::H264, &[]));
         // Three-byte start codes and trailing zeros.
         assert!(is_keyframe(&VideoCodec::H264, &[0, 0, 1, 0x65, 9, 0, 0, 0]));
@@ -3312,10 +3347,7 @@ mod tests {
             m.data(0x101, &pes(0xBD, Some(T0), None, &[0u8; 100], true));
             let e = TsDemuxer::open_reader(Box::new(Cursor::new(m.out))).unwrap_err();
             assert!(matches!(e, PlayerError::UnsupportedCodec(_)), "{e}");
-            assert!(
-                e.to_string().contains(&format!("{video_type:#04x}")),
-                "{e}"
-            );
+            assert!(e.to_string().contains(&format!("{video_type:#04x}")), "{e}");
         }
 
         // Supported video beside an unsupported one still plays.
@@ -3325,7 +3357,11 @@ mod tests {
             0x1000,
             &pmt(
                 0x100,
-                &[(0x02, 0x200, vec![]), (0x1B, 0x100, vec![]), (0x81, 0x101, vec![])],
+                &[
+                    (0x02, 0x200, vec![]),
+                    (0x1B, 0x100, vec![]),
+                    (0x81, 0x101, vec![]),
+                ],
             ),
         );
         m.data(

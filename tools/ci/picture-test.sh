@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Colour check of the INSTALLED native app's own renderer (Linux, macOS): play the colour-bar clip
+# with VEYLO_PICTURE_TEST, which has the renderer read back the frame it drew, find the six bars
+# and compare each with its ideal colour. Catches a black or tinted picture, a BT.601/BT.709 or
+# range mix-up, and a renderer that cannot start. No desktop screenshot tool is involved.
+#
+#   tools/ci/picture-test.sh <veylo executable> <out.png> [renderer] [fallback]
+#
+# renderer: wgpu, gl or auto (default auto = what users get on this platform).
+# fallback: 0 or 1 = what the result line must say about the CPU fallback (default: not checked).
+#           0 proves the picture went through the GPU renderer.
+# Linux: run under xvfb-run (DISPLAY set). The result line is kept in <out.png>.txt, the app's
+# output in <out>.log.
+set -euo pipefail
+exe=$1 shot=$2 renderer=${3:-auto} fallback=${4:-}
+here=$(cd "$(dirname "$0")" && pwd)
+clip="$here/../../apps/veylo/assets/colour-bars.mp4"
+data=$(mktemp -d)
+trap 'rm -rf "$data"' EXIT
+mkdir -p "$(dirname "$shot")"
+log="${shot%.png}.log"
+rm -f "$shot" "$shot.txt"
+if [ "$(uname -s)" != Darwin ] && [ -n "${DISPLAY:-}" ]; then unset WAYLAND_DISPLAY; fi
+code=0
+VEYLO_DX_DATA="$data" VEYLO_PROFILE=1 RUST_BACKTRACE=1 VEYLO_RENDERER="$renderer" VEYLO_PICTURE_TEST="$shot" \
+    timeout 120 "$exe" "$clip" >"$log" 2>&1 || code=$?
+grep -m1 '^veylo: drawing with' "$log" || true
+grep -E 'CPU fallback|could not start|reopening on' "$log" || true
+line=$(cat "$shot.txt" 2>/dev/null || true)
+echo "${line:-"(no result line)"}"
+fail() { echo "::error::Picture test ($renderer): $*"; echo "--- app output ($log)"; tail -60 "$log" || true; exit 1; }
+[ "$code" = 0 ] || fail "exit code $code"
+case "$line" in "Veylo picture pass "*) ;; *) fail "no pass line" ;; esac
+[ -f "$data/last-panic.txt" ] && fail "the app panicked"
+if [ "$renderer" != auto ]; then
+    case "$line" in *" renderer=$renderer "*) ;; *) fail "another renderer drew the picture" ;; esac
+fi
+if [ -n "$fallback" ]; then
+    case "$line" in *" fallback=$fallback "*) ;; *) fail "expected fallback=$fallback" ;; esac
+fi

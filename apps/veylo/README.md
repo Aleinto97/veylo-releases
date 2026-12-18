@@ -1,0 +1,76 @@
+# Veylo native
+
+The app uses Rust for the interface, input handling, recommendations, playback orchestration and GPU rendering. The interface (egui) and the video share one native window and one GPU renderer. There is no browser engine or external player process. This is the Veylo that is released for Android, Android TV, Windows, macOS and Linux; it replaced the earlier Flutter and Dioxus clients and keeps their data format and installed identity, so installed copies update in place.
+
+## Run
+
+From this directory, with a recent stable Rust toolchain, run
+
+```sh
+cargo run --release --locked
+```
+
+Open a local film by dropping it onto the window, entering a path in Settings, or supplying its path as the first argument. For a reproducible picture test, run
+
+```sh
+cargo run --release --locked -- assets/colour-bars.mp4
+```
+
+On Linux the build needs the ALSA development headers, pkg-config, and a working X11 or Wayland session. The renderer needs a graphics driver with Vulkan, Direct3D 12, Metal or OpenGL 3 (see Rendering). On Linux, VA-API and an accessible render node enable hardware decoding. Install compatible codec libraries such as libavcodec for software fallback. The build fetches the pinned Picks model and ONNX Runtime with `tools/picks-ai/fetch.py`. Keep the generated picks-ai directory beside the binary. The application keeps the earlier clients' data format and location (the `veylo-dx` folders). Set VEYLO_DX_DATA to a new directory before launch for a separate library.
+
+## Find a film
+
+The [programme design notes](PROGRAMME.md) describe the look (it follows the Flutter client), the controls and the preview settings.
+
+
+- Home opens on tonight's four films: pick one from the tray of posters beside the picture, and pick it again to see its page. Continue watching and every catalog follow as shelves.
+- Picks learns from likes, dislikes and watch history. Use More like to explore genres shared with a liked film. Filter with the pills under the picture: known runtimes under two hours, films before 2000, or picks outside the top ten of each catalog.
+- Search accepts a title or a description in Vibe mode. Mood cards run an on-device semantic search against catalog descriptions. Free text ranks by meaning. The runtime control in Picks applies a strict filter.
+- A film page shows the film's own title logo, cast portraits with character names, crew, critics' scores (IMDb, Tomatometer, Metascore), certificate, trailers and its collection. This comes from keyless public sources (BetterPosters, TVmaze, ElfHosted's TMDB mirror, Wikidata, Metahub); no API key or sign-in is needed.
+- Save, like, dismiss or mark titles watched. Revisit those decisions in Library. Trailers are offered for direct HTTPS video files supported by the native player. A title's Sources menu lists matching direct streams from installed providers. No streaming credentials are bundled. Add a provider in Settings to use online playback or downloads.
+
+## Playback
+
+Hardware decoding is enabled by default. The player requests VA-API on Linux, Media Foundation on Windows, VideoToolbox on macOS and MediaCodec on Android. Codec and profile support depend on the device. When supported by installed libraries, software decoding handles incompatible streams. The shader handles scaling, color conversion and HDR tone mapping to SDR. Native HDR output is not enabled in this client.
+
+## Rendering
+
+The interface and the picture are drawn by the GPU on every platform, by one of two renderers (`src/gpu.rs`):
+
+| Platform | Default | Picture path |
+| --- | --- | --- |
+| Windows | wgpu on Direct3D 12 | decoded planes uploaded to GPU textures |
+| Linux, X11 | wgpu on Vulkan | decoded planes uploaded to GPU textures |
+| Linux, Wayland | OpenGL (EGL) | VA-API pictures imported in place (DMA-BUF, no copy) |
+| macOS | OpenGL | decoded planes uploaded to GPU textures; wgpu on Metal as the fallback |
+| Android, Android TV | OpenGL ES (EGL) | MediaCodec pictures imported in place (hardware buffers, no copy) |
+
+If the default renderer cannot start, the other one opens in the same process. Only when the GPU refuses the video pipeline are pictures converted on the CPU (at most 1920 pixels wide); the app says so on stderr. `VEYLO_RENDERER=wgpu|gl|auto` forces a renderer, and wgpu's own `WGPU_BACKEND`, `WGPU_ADAPTER_NAME` and `WGPU_POWER_PREF` work as documented by wgpu. `VEYLO_PROFILE=1` prints the adapter in use and how many times the interface was redrawn (an idle window is not redrawn).
+
+`VEYLO_PICTURE_TEST=<out.png>` with the colour-bar clip has the renderer read back its own frame, measures the six bars and exits 0 when the colours are right; CI runs it on every desktop platform (`tools/ci/picture-test.sh`).
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl/Cmd + K or / | Search |
+| Left / right | Browse the spotlight or seek ten seconds |
+| Space | Pause or resume |
+| M / C | Mute or cycle subtitles |
+| F | Toggle full screen |
+| I | Show decoder and frame counts |
+| Escape | Close the current view or cancel a source lookup |
+| Down (nothing focused) | Give focus to Play; arrows then move between controls |
+| Tab | Navigation first, then the page; the focused control scrolls into view |
+| Page Up / Page Down | Turn the page |
+| Arrows on a television (`VEYLO_TV=1`) | Move between controls and section names; the page follows; Escape returns to where a film was opened |
+
+## Verify
+
+```sh
+cargo test --locked
+cargo clippy --locked --all-targets
+cargo run --release --locked -- --self-test --require-hardware
+```
+
+The hardware check requires the SDR H.264 sample to decode on hardware. The separate High 10 sample verifies PQ and BT.2020 metadata and may use software. Both run from temporary files without opening the library. The color bars fixture was made by encoding 180 seconds from the repository's picture-check Y4M generator using libx264 baseline, a ten-frame keyframe interval, and MP4 fast start.
+
+For Android the native library exports android_main for NativeActivity; `tools/native/apk.sh` (through `tools/release.sh`) packs it with the manifest, resources and Java classes in `android/` into the APK without Gradle. Check the Rust side with the Android NDK using cargo clippy --locked --lib --target aarch64-linux-android. A target check does not exercise a physical device.

@@ -792,8 +792,8 @@ impl Fetcher {
             return Ok(c.clone());
         }
         let headers = build_headers(&self.headers)?;
-        let (client, _) = crate::io::http::shared_client(is_loopback(url), self.timeout)
-            .map_err(|e| {
+        let (client, _) =
+            crate::io::http::shared_client(is_loopback(url), self.timeout).map_err(|e| {
                 let (Failure::Transient(m) | Failure::Fatal(m)) = describe(e);
                 PlayerError::Network(format!("HTTP client setup: {m}"))
             })?;
@@ -1521,11 +1521,7 @@ impl Stream {
             )
         };
         let what = format!("segment {sequence}");
-        let prefetched = match self
-            .prefetcher
-            .as_ref()
-            .and_then(|p| p.take(i, sequence))
-        {
+        let prefetched = match self.prefetcher.as_ref().and_then(|p| p.take(i, sequence)) {
             Some(Ok(f)) => Some(f),
             Some(Err(e)) => {
                 log::debug!(

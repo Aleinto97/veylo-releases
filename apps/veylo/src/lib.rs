@@ -1,0 +1,233 @@
+//! Native Veylo: the egui shell, the data modules and the bridge to `veylo-player`.
+#[allow(dead_code)]
+mod addons;
+#[allow(dead_code)]
+mod backend;
+#[allow(dead_code)]
+mod brain;
+mod engine;
+/// The shared look: tokens, glass controls, focus and motion (also for the player).
+pub(crate) mod glass;
+// The open path uses the core of it; prewarming, audio outputs, subtitle fetches and source
+// fallback are wired in by the screens that need them.
+/// Which renderer (gl or wgpu) draws the window and the video; `VEYLO_RENDERER`.
+mod gpu;
+#[allow(dead_code)]
+mod picks_ai;
+#[allow(dead_code)]
+mod picks_metadata;
+#[allow(dead_code)]
+mod picks_rules;
+/// `VEYLO_PICTURE_TEST`: the CI colour-bar check of what the renderer drew.
+mod picture_test;
+#[allow(dead_code, unused_imports)]
+mod playback;
+mod player;
+mod presenter;
+#[allow(dead_code)]
+mod tracks;
+mod updater;
+#[allow(dead_code)]
+mod display {
+    pub struct Screen {
+        pub dolby_vision: bool,
+    }
+    pub fn screen() -> Option<Screen> {
+        None
+    }
+    pub fn summary(_: Option<Screen>, _: bool) -> (String, String) {
+        ("SDR".into(), "HDR is tone-mapped for this surface.".into())
+    }
+}
+/// Open an https page in the system browser (Android: an ACTION_VIEW intent).
+fn open_external(url: &str) {
+    if !url.starts_with("https://") {
+        return;
+    }
+    #[cfg(target_os = "android")]
+    let _ = android::open_url(url);
+    #[cfg(not(target_os = "android"))]
+    let _ = open::that_detached(url);
+}
+/// The add-on manifest a `stremio://` or `veylo://` link opened Veylo with, once: from the
+/// command line on desktop (the installers register `veylo-dx.exe "%1"` and `veylo %u`), from the
+/// activity's intent on Android (also while running). Only https manifests (`addons::parse_deep_link`).
+fn take_launch_link() -> Option<String> {
+    #[cfg(target_os = "android")]
+    return android::launch_link().and_then(|raw| addons::parse_deep_link(&raw));
+    #[cfg(not(target_os = "android"))]
+    return LAUNCH_LINK.lock().ok().and_then(|mut l| l.take());
+}
+#[cfg(not(target_os = "android"))]
+static LAUNCH_LINK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+// Wave 1A: Google sign-in and account sync.
+mod account;
+#[cfg(target_os = "android")]
+mod android;
+mod app;
+mod art;
+mod icons;
+mod insets;
+mod light;
+mod probe;
+mod touch;
+mod wheel;
+/// In-app trailers: YouTube clips resolved to streams the native player opens.
+mod youtube;
+pub fn run() {
+    let args: Vec<_> = std::env::args().collect();
+    // A Windows release build has no console of its own: the command-line flags print to the
+    // terminal that started them (a redirected or piped output works without this).
+    #[cfg(windows)]
+    if args.iter().skip(1).any(|a| a.starts_with("--")) {
+        attach_parent_console();
+    }
+    if args.iter().skip(1).any(|a| a == "--version") {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    // Frame-timing profile of one stream. The source arrives on stdin so it
+    // never shows up in the process list; errors stay generic because they can
+    // carry the source or its credentials.
+    if args.iter().skip(1).any(|a| a == "--profile-stream") {
+        if probe::profile_stream().is_err() {
+            eprintln!("Stream profile failed");
+            std::process::exit(1)
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--self-test") {
+        if let Err(e) = probe::run(args.iter().any(|a| a == "--require-hardware")) {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+        return;
+    }
+    // CI's end-to-end update check against a local fake release (see `updater::update_now`).
+    #[cfg(not(target_os = "android"))]
+    if args.iter().skip(1).any(|a| a == "--update-now") {
+        if backend::init().is_err() {
+            println!("update: failed Could not open the Veylo store");
+            std::process::exit(1);
+        }
+        std::process::exit(updater::update_now());
+    }
+    #[cfg(not(target_os = "android"))]
+    if let Some(url) = args.iter().skip(1).find_map(|a| addons::parse_deep_link(a)) {
+        if let Ok(mut slot) = LAUNCH_LINK.lock() {
+            *slot = Some(url);
+        }
+    }
+    launch(Default::default());
+}
+#[cfg(windows)]
+fn attach_parent_console() {
+    use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    // SAFETY: plain Win32 call; failing (no parent console) leaves output where it was.
+    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+/// Whether to lay the app out for a television and its remote (`VEYLO_TV` forces it anywhere).
+fn is_tv() -> bool {
+    static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let forced = *FORCED.get_or_init(|| std::env::var_os("VEYLO_TV").is_some());
+    // Android asks the activity once and keeps the answer (android.rs).
+    #[cfg(target_os = "android")]
+    return forced || android::is_tv();
+    #[cfg(not(target_os = "android"))]
+    forced
+}
+fn launch(mut opts: eframe::NativeOptions) {
+    if backend::init().is_err() {
+        eprintln!("Could not open the Veylo store");
+        start_failed("Veylo could not open its data folder.", None);
+        return;
+    }
+    opts.viewport = egui::ViewportBuilder::default()
+        .with_title("Veylo")
+        // The Wayland app id and X11 class: install.sh's desktop file says StartupWMClass=veylo.
+        .with_app_id("veylo")
+        .with_inner_size([1280., 820.])
+        .with_min_inner_size([320., 400.]);
+    if let Ok(icon) =
+        eframe::icon_data::from_png_bytes(include_bytes!("../../../branding/veylo-icon.png"))
+    {
+        opts.viewport = opts.viewport.with_icon(icon);
+    }
+    // The starting point only: gpu::run_native picks the renderer for this platform
+    // (VEYLO_RENDERER overrides it) and falls back to the other one when the first cannot start.
+    opts.renderer = eframe::Renderer::Glow;
+    if let Err(e) = gpu::run_native(
+        "Veylo",
+        opts,
+        Box::new(|cc| Ok(picture_test::wrap(app::App::new(cc)))),
+    ) {
+        eprintln!("Could not create the native GPU window");
+        start_failed(
+            "Veylo could not open its window: this computer's graphics driver could not start \
+             the graphics Veylo draws with. Installing the latest graphics driver from the maker \
+             of the graphics card (Intel, AMD or NVIDIA) usually fixes this.",
+            Some(&e.to_string()),
+        );
+    }
+}
+/// Veylo cannot start: say why on stderr (and logcat) and, on Windows, where nobody sees stderr,
+/// in a message box, then exit with status 2. `VEYLO_NO_DIALOG` skips the box (CI checks).
+fn start_failed(why: &str, detail: Option<&str>) {
+    // The detail is the toolkit's error, redacted all the same.
+    let detail = detail.map(backend::redact_diagnostic);
+    eprintln!("{why}");
+    if let Some(d) = &detail {
+        eprintln!("Details: {d}");
+    }
+    #[cfg(target_os = "android")]
+    android::log(&format!("{why} {}", detail.as_deref().unwrap_or_default()));
+    #[cfg(windows)]
+    if std::env::var_os("VEYLO_NO_DIALOG").is_none() {
+        let text = match &detail {
+            Some(d) => format!("{why}\n\nDetails: {d}"),
+            None => why.to_owned(),
+        };
+        message_box(&text);
+    }
+    #[cfg(not(target_os = "android"))]
+    std::process::exit(2);
+}
+#[cfg(windows)]
+fn message_box(text: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let wide = |s: &str| {
+        s.encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
+    let (text, title) = (wide(text), wide("Veylo"));
+    // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call; no owner window.
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn init_test_backend() -> std::path::PathBuf {
+    static INIT: std::sync::OnceLock<(Option<tempfile::TempDir>, std::path::PathBuf)> =
+        std::sync::OnceLock::new();
+    INIT.get_or_init(|| {
+        let temp = if std::env::var_os("VEYLO_DX_DATA").is_none() {
+            let dir = tempfile::tempdir().expect("tempdir for isolated test store");
+            std::env::set_var("VEYLO_DX_DATA", dir.path());
+            Some(dir)
+        } else {
+            None
+        };
+        let _ = backend::init();
+        (temp, backend::backend_data_dir())
+    })
+    .1
+    .clone()
+}

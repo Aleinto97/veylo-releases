@@ -417,7 +417,10 @@ impl Rewind {
     /// Move the next replayed samples (whole frames) into `buf`; returns
     /// how many, 0 when nothing waits.
     fn take_replay(&mut self, buf: &mut [f32]) -> usize {
-        let n = self.replay.len().min(buf.len() / self.channels * self.channels);
+        let n = self
+            .replay
+            .len()
+            .min(buf.len() / self.channels * self.channels);
         for (dst, src) in buf.iter_mut().zip(self.replay.drain(..n)) {
             *dst = src;
         }
@@ -978,7 +981,10 @@ mod tests {
         assert_eq!(r.history.len(), 140);
         assert_eq!(drain_replay(&mut r, 16), frames(70..100));
         // Written again, they are history again, in place.
-        assert_eq!(r.history.iter().copied().collect::<Vec<_>>(), frames(0..100));
+        assert_eq!(
+            r.history.iter().copied().collect::<Vec<_>>(),
+            frames(0..100)
+        );
         // Nothing left: new audio renders next.
         assert_eq!(r.take_replay(&mut [0.0; 8]), 0);
     }

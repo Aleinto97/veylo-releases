@@ -7,7 +7,7 @@ license = "MIT"
 description = "Cross-platform media player core: pure-Rust demux/audio, OS hardware decode (VA-API, VideoToolbox, Media Foundation, MediaCodec), wgpu, EGL/GL or D3D11 presentation (no libmpv)."
 publish = false
 
-# Standalone: isolated from the root workspace and apps/veylo-dx.
+# Standalone: isolated from the root workspace and apps/veylo.
 [workspace]
 
 [lib]
@@ -20,16 +20,20 @@ required-features = ["wgpu-window"]
 
 [features]
 default = ["wgpu-window"]
+# The wgpu colour pipeline alone (`render::EmbeddedRenderer`): it draws into a
+# render pass of the host's own wgpu device (eframe's wgpu renderer), with no
+# window, event loop or binary-only crates. Embedders that present through
+# `render::dmabuf_egl` in their own window (GTK, Flutter) build with
+# `default-features = false` and leave this off too.
+wgpu-render = ["dep:wgpu", "dep:bytemuck"]
 # The wgpu / winit window and offscreen presenters (`render::WgpuRenderer`,
 # `render::OffscreenRenderer`, `render::run_window`) and the `veylo-play`
-# binary. Embedders that present through `render::dmabuf_egl` in their own
-# window (GTK, Flutter) build with `default-features = false`. `anyhow` and
-# `env_logger` are only used by the binary, so they come along with it.
+# binary. `anyhow` and `env_logger` are only used by the binary, so they come
+# along with it.
 wgpu-window = [
-    "dep:wgpu",
+    "wgpu-render",
     "dep:winit",
     "dep:pollster",
-    "dep:bytemuck",
     "dep:anyhow",
     "dep:env_logger",
 ]

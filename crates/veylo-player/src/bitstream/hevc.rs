@@ -1505,9 +1505,9 @@ impl Sps {
 
     /// Sample aspect ratio from the VUI `aspect_ratio_info`.
     pub fn sar(&self) -> Option<(u32, u32)> {
-        self.vui
-            .as_ref()
-            .and_then(|v| super::sar_from_aspect_ratio_idc(v.aspect_ratio_idc, v.sar_width, v.sar_height))
+        self.vui.as_ref().and_then(|v| {
+            super::sar_from_aspect_ratio_idc(v.aspect_ratio_idc, v.sar_width, v.sar_height)
+        })
     }
 
     /// Everything the SPS signals about the picture's colour and shape.
@@ -2687,7 +2687,13 @@ pub(crate) mod tests {
             }
             w.f(false);
             w.f(true).u(3, 5).f(true).f(false); // full range, no colour description
-            w.f(false).f(false).f(false).f(false).f(false).f(false).f(false);
+            w.f(false)
+                .f(false)
+                .f(false)
+                .f(false)
+                .f(false)
+                .f(false)
+                .f(false);
             w.f(false); // sps_extension_present_flag
             w.trailing()
         };

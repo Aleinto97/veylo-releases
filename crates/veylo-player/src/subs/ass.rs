@@ -25,6 +25,9 @@ pub struct AssStyle {
     /// their own default text colour.
     pub color_rgba: Option<u32>,
     pub align: SubtitleAlign,
+    /// Style selects a symbol or subsetted/obfuscated embedded font that
+    /// remaps ASCII codepoints to arbitrary glyphs (unreadable without libass).
+    pub obfuscated_font: bool,
 }
 
 impl AssStyle {
@@ -46,6 +49,9 @@ pub struct AssStyles {
     /// defaults when only `PlayResX` or neither is given). `None` without a
     /// `[Script Info]` section.
     play_res_y: Option<u32>,
+    /// True when the ASS header carries font-subsetting markers (`assfonts`,
+    /// `AssFontSubset`, `[Fonts]`, or an obfuscated subset style font name).
+    subsetted_fonts: bool,
 }
 
 impl AssStyles {
@@ -85,6 +91,17 @@ impl AssStyles {
     pub fn play_res_y(&self) -> Option<u32> {
         self.play_res_y
     }
+
+    /// Whether the ASS header advertises font subsetting / obfuscated fonts.
+    pub fn uses_subsetted_fonts(&self) -> bool {
+        self.subsetted_fonts
+    }
+}
+
+/// Whether an ASS script header (e.g. Matroska `CodecPrivate`) indicates
+/// subsetted/obfuscated embedded fonts that cannot be rendered as plain text.
+pub fn header_uses_subsetted_fonts(input: &str) -> bool {
+    parse_ass_styles(input).uses_subsetted_fonts()
 }
 
 /// Parses the `[V4+ Styles]` (ASS) or `[V4 Styles]` (SSA) section of a
@@ -104,6 +121,9 @@ fn parse_ass_styles_normalized(text: &str) -> AssStyles {
     for line in text.split('\n') {
         let line = line.trim();
         if line.starts_with('[') {
+            if line.eq_ignore_ascii_case("[fonts]") {
+                out.subsetted_fonts = true;
+            }
             in_info = line.eq_ignore_ascii_case("[script info]");
             saw_info |= in_info;
             section_legacy = if line.eq_ignore_ascii_case("[v4+ styles]") {
@@ -116,12 +136,18 @@ fn parse_ass_styles_normalized(text: &str) -> AssStyles {
             format = None;
             continue;
         }
+        if line.starts_with(';') && is_subset_comment(line) {
+            out.subsetted_fonts = true;
+            continue;
+        }
         if in_info {
             let positive = |v: &str| v.trim().parse::<u32>().ok().filter(|&n| n > 0);
             if let Some(v) = strip_prefix_ci(line, "PlayResY:") {
                 res_y = positive(v);
             } else if let Some(v) = strip_prefix_ci(line, "PlayResX:") {
                 res_x = positive(v);
+            } else if is_subset_comment(line) {
+                out.subsetted_fonts = true;
             }
             continue;
         }
@@ -140,6 +166,11 @@ fn parse_ass_styles_normalized(text: &str) -> AssStyles {
             let Some(name) = f.name.and_then(|i| parts.get(i)) else {
                 continue;
             };
+            let fontname = f.fontname.and_then(|i| parts.get(i)).copied().unwrap_or("");
+            let obfuscated_font = is_obfuscated_font_name(fontname);
+            if obfuscated_font {
+                out.subsetted_fonts = true;
+            }
             let flag = |i: Option<usize>| {
                 i.and_then(|i| parts.get(i))
                     .and_then(|v| v.parse::<i32>().ok())
@@ -170,6 +201,7 @@ fn parse_ass_styles_normalized(text: &str) -> AssStyles {
                     underline: flag(f.underline),
                     color_rgba,
                     align,
+                    obfuscated_font,
                 },
             );
         }
@@ -188,6 +220,7 @@ fn parse_ass_styles_normalized(text: &str) -> AssStyles {
 #[derive(Debug, Clone, Copy)]
 struct StyleFormat {
     name: Option<usize>,
+    fontname: Option<usize>,
     primary: Option<usize>,
     bold: Option<usize>,
     italic: Option<usize>,
@@ -201,6 +234,7 @@ impl StyleFormat {
     /// Alignment (18), ...`
     const ASS_DEFAULT: Self = Self {
         name: Some(0),
+        fontname: Some(1),
         primary: Some(3),
         bold: Some(7),
         italic: Some(8),
@@ -212,6 +246,7 @@ impl StyleFormat {
     /// Shadow, Alignment (12), ...`
     const SSA_DEFAULT: Self = Self {
         name: Some(0),
+        fontname: Some(1),
         primary: Some(3),
         bold: Some(7),
         italic: Some(8),
@@ -227,6 +262,7 @@ impl StyleFormat {
         let pos = |name: &str| names.iter().position(|f| f == name);
         Self {
             name: pos("name"),
+            fontname: pos("fontname"),
             primary: pos("primarycolour").or(pos("primarycolor")),
             bold: pos("bold"),
             italic: pos("italic"),
@@ -276,7 +312,10 @@ pub fn parse_ass_file_styled(input: &str) -> Result<Vec<StyledCue>> {
                 // One scan of the event gives both the styled runs and the
                 // plain text.
                 let (styled, text) = styled_ass_event(raw, &styles, styles.get(style));
-                if !text.is_empty() {
+                let positioned = raw.contains("\\pos(") || raw.contains("\\move(");
+                if !text.is_empty()
+                    && !is_unreadable_ass_cue(&text, styles.subsetted_fonts || positioned)
+                {
                     cues.push(styled.into_cue(start, end, text));
                 }
             }
@@ -407,8 +446,10 @@ fn scan_ass_event(raw: &str, styles: &AssStyles, base: AssStyle) -> (StyledText,
     let mut align_set = false;
     let mut pos_y: Option<f64> = None;
     let mut drawing = false;
+    let mut obfuscated_font = base.obfuscated_font;
     let mut rest = raw;
     while let Some(c) = rest.chars().next() {
+        let hidden = drawing || obfuscated_font;
         match c {
             '{' => {
                 if let Some(close) = rest.find('}') {
@@ -418,6 +459,7 @@ fn scan_ass_event(raw: &str, styles: &AssStyles, base: AssStyle) -> (StyledText,
                         align_set: &mut align_set,
                         pos_y: &mut pos_y,
                         drawing: &mut drawing,
+                        obfuscated_font: &mut obfuscated_font,
                         styles,
                         base,
                     };
@@ -429,31 +471,33 @@ fn scan_ass_event(raw: &str, styles: &AssStyles, base: AssStyle) -> (StyledText,
                     rest = &rest[close + 1..];
                     continue;
                 }
-                if !drawing {
+                if !hidden {
                     b.push('{');
                 }
             }
             '\\' => match rest[1..].chars().next() {
                 Some('N' | 'n') => {
-                    b.push('\n');
+                    if !obfuscated_font {
+                        b.push('\n');
+                    }
                     rest = &rest[2..];
                     continue;
                 }
                 Some('h') => {
-                    if !drawing {
+                    if !hidden {
                         b.push(HARD_SPACE);
                     }
                     rest = &rest[2..];
                     continue;
                 }
                 _ => {
-                    if !drawing {
+                    if !hidden {
                         b.push('\\');
                     }
                 }
             },
             _ => {
-                if !drawing {
+                if !hidden {
                     b.push(c);
                 }
             }
@@ -494,6 +538,7 @@ struct OverrideCtx<'a> {
     /// `y` of the first `\pos` / `\move` of the line.
     pos_y: &'a mut Option<f64>,
     drawing: &'a mut bool,
+    obfuscated_font: &'a mut bool,
     styles: &'a AssStyles,
     base: AssStyle,
 }
@@ -590,6 +635,13 @@ fn apply_tag(tag: &str, ctx: &mut OverrideCtx<'_>) {
                 ctx.style.color_rgba = Some((c & 0xFFFF_FF00) | alpha);
             }
         }
+    } else if let Some(name) = tag.strip_prefix("fn") {
+        let name = name.trim();
+        *ctx.obfuscated_font = if name.is_empty() {
+            ctx.base.obfuscated_font
+        } else {
+            is_obfuscated_font_name(name)
+        };
     } else if let Some(name) = tag.strip_prefix('r') {
         let style = if name.trim().is_empty() {
             ctx.base
@@ -597,6 +649,7 @@ fn apply_tag(tag: &str, ctx: &mut OverrideCtx<'_>) {
             ctx.styles.get(name)
         };
         *ctx.style = style.span_style();
+        *ctx.obfuscated_font = style.obfuscated_font;
     }
 }
 
@@ -682,8 +735,184 @@ pub fn parse_mkv_ass_packet_styled(
     let empty = AssStyles::default();
     let styles = styles.unwrap_or(&empty);
     let (styled, text) = styled_ass_event(raw, styles, styles.get(style));
+    let positioned = raw.contains("\\pos(") || raw.contains("\\move(");
+    if is_unreadable_ass_cue(&text, styles.subsetted_fonts || positioned) {
+        return None;
+    }
     let cue = packet_cue(pts_secs, duration_secs, text)?;
     Some(styled.into_cue(cue.start_secs, cue.end_secs, cue.text))
+}
+
+/// Comment or info line added by ASS font-subsetting tools (`assfonts`,
+/// `AssFontSubset`, `subfont`).
+fn is_subset_comment(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("assfonts")
+        || lower.contains("assfontsubset")
+        || lower.contains("font subset")
+        || lower.contains("fontsubset")
+        || lower.contains("subsetted by")
+}
+
+/// Whether an ASS font name identifies a symbol font or a subsetted/obfuscated
+/// embedded font (e.g. `Fnt_7X9aBcDe`, `8K2m9P1q`, `Wingdings`).
+fn is_obfuscated_font_name(name: &str) -> bool {
+    let n = name.trim().trim_start_matches('@');
+    if n.is_empty() {
+        return false;
+    }
+    let lower = n.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "wingdings"
+            | "wingdings 2"
+            | "wingdings 3"
+            | "webdings"
+            | "symbol"
+            | "marlett"
+            | "zapfdingbats"
+            | "mt extra"
+    ) {
+        return true;
+    }
+    if lower.starts_with("fnt_") || lower.ends_with("_subset") || lower.contains("subset") {
+        return true;
+    }
+    // Random 6..=12-char alphanumeric subset IDs (e.g. `8K2m9P1q`, `A3F9B2C1`).
+    if (6..=12).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        let digits = n.bytes().filter(|b| b.is_ascii_digit()).count();
+        let uppers = n.bytes().filter(|b| b.is_ascii_uppercase()).count();
+        let lowers = n.bytes().filter(|b| b.is_ascii_lowercase()).count();
+        let hex_only = n.bytes().all(|b| b.is_ascii_hexdigit());
+        if n.len() == 8 && hex_only && digits >= 2 && (uppers + lowers) >= 2 {
+            return true;
+        }
+        if digits >= 2 && uppers >= 2 && lowers >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Drops ASS cues whose text is font-remapped ASCII gibberish (produced by
+/// `AssFontSubset` / `assfonts` when rendered without `libass` and MKV font
+/// attachments).
+fn is_unreadable_ass_cue(text: &str, subsetted_header: bool) -> bool {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return true;
+    }
+    if lines.iter().all(|l| is_obfuscated_glyph_line(l)) {
+        return true;
+    }
+    // Subsetted tracks also emit lone single-letter positioned glyph fragments
+    // (`q`, `h`, `u`); keep normal dialogue words like `I` or `a`.
+    if subsetted_header && lines.len() == 1 {
+        let b = lines[0].as_bytes();
+        if b.len() == 1 && b[0].is_ascii_lowercase() && b[0] != b'a' {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects one spaceless pure-ASCII line of font-subsetted glyph remapping
+/// (e.g. `v:CgCr2:d3T0D!`, `.'XPgDKtGwP.:!`, `NsNr32kkIvNNBo`).
+fn is_obfuscated_glyph_line(line: &str) -> bool {
+    if line.len() < 8 || !line.is_ascii() {
+        return false;
+    }
+    if line.contains(' ') || line.contains('\t') {
+        return false;
+    }
+    let lower = line.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.") {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    let mut has_upper = false;
+    let mut has_lower = false;
+    let mut has_digit = false;
+    let mut weird_punct = 0usize;
+    let mut case_flips = 0usize;
+    let mut lower_to_upper = 0usize;
+    let mut digit_letter_flips = 0usize;
+    let mut prev_letter: Option<bool> = None; // Some(true)=upper, Some(false)=lower
+    let mut prev_digit: Option<bool> = None;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        let is_u = b.is_ascii_uppercase();
+        let is_l = b.is_ascii_lowercase();
+        let is_d = b.is_ascii_digit();
+        has_upper |= is_u;
+        has_lower |= is_l;
+        has_digit |= is_d;
+
+        if is_u || is_l {
+            if let Some(was_u) = prev_letter {
+                if was_u != is_u {
+                    // Ignore initial Capital -> lowercase at word start (`Hello`).
+                    if !(i == 1 && was_u && is_l) {
+                        case_flips += 1;
+                    }
+                    if !was_u && is_u {
+                        lower_to_upper += 1;
+                    }
+                }
+            }
+            prev_letter = Some(is_u);
+            if prev_digit == Some(true) {
+                digit_letter_flips += 1;
+            }
+            prev_digit = Some(false);
+        } else if is_d {
+            if prev_digit == Some(false) {
+                digit_letter_flips += 1;
+            }
+            prev_digit = Some(true);
+            prev_letter = None;
+        } else {
+            prev_letter = None;
+            prev_digit = None;
+            // Internal punctuation (not normal contractions/hyphens or numeric `12:30` / `3.14`).
+            let is_mid = i > 0 && i + 1 < bytes.len();
+            let between_digits =
+                is_mid && bytes[i - 1].is_ascii_digit() && bytes[i + 1].is_ascii_digit();
+            let weird_apos = is_mid
+                && b == b'\''
+                && (bytes[i - 1].is_ascii_digit() || bytes[i + 1].is_ascii_digit());
+            if (is_mid
+                && matches!(b, b'!' | b'?' | b';' | b':' | b'"' | b',' | b'.')
+                && !between_digits)
+                || weird_apos
+            {
+                weird_punct += 1;
+            }
+        }
+    }
+
+    let classes = usize::from(has_upper) + usize::from(has_lower) + usize::from(has_digit);
+    // 2+ internal weird punctuation marks mixed with upper+lower case, no spaces.
+    if weird_punct >= 2 && has_upper && has_lower {
+        return true;
+    }
+    // 1+ internal weird punctuation mark mixed with upper+lower+digit and >= 4 flips.
+    if weird_punct >= 1 && classes == 3 && (case_flips + digit_letter_flips) >= 4 {
+        return true;
+    }
+    // Pure alphanumeric obfuscation: length >= 10, upper+lower+digit, and chaotic flips.
+    if line.len() >= 10
+        && classes == 3
+        && (case_flips + digit_letter_flips) >= 5
+        && (lower_to_upper >= 3 || digit_letter_flips >= 3)
+    {
+        return true;
+    }
+    false
 }
 
 /// Field positions of `Dialogue:` lines, from the `[Events]` `Format:` line.
@@ -1151,15 +1380,43 @@ Dialogue: 0,1:02:03.04,1:02:04.00,Default,,0,0,0,,Hard\\hspace\r\n";
     fn one_scan_gives_the_plain_text_of_clean_ass_text() {
         // Fragments covering overrides, drawings, escapes and odd braces.
         let frags = [
-            "Hello", " ", "world", "{\\i1}", "{\\i0}", "{\\b1}", "{\\an8}", "{\\pos(1,2)}",
-            "{\\p1}", "{\\p0}", "{\\p}", "{\\p2\\p0}", "{\\fs20\\p1}", "m 0 0 l 1 1", "\\N",
-            "\\n", "\\h", "\\x", "{", "}", "{unclosed", "{comment}", "é", "  ", "\\",
-            "{\\c&H0000FF&}", "{\\r}", "{\\pbo-10}", "{\\t(\\p1)}", "{\\p99999999999}",
+            "Hello",
+            " ",
+            "world",
+            "{\\i1}",
+            "{\\i0}",
+            "{\\b1}",
+            "{\\an8}",
+            "{\\pos(1,2)}",
+            "{\\p1}",
+            "{\\p0}",
+            "{\\p}",
+            "{\\p2\\p0}",
+            "{\\fs20\\p1}",
+            "m 0 0 l 1 1",
+            "\\N",
+            "\\n",
+            "\\h",
+            "\\x",
+            "{",
+            "}",
+            "{unclosed",
+            "{comment}",
+            "é",
+            "  ",
+            "\\",
+            "{\\c&H0000FF&}",
+            "{\\r}",
+            "{\\pbo-10}",
+            "{\\t(\\p1)}",
+            "{\\p99999999999}",
         ];
         let styles = AssStyles::default();
         let mut state = 0x5eedu64;
         let mut next = |n: usize| {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((state >> 33) as usize) % n
         };
         let mut diverged = 0;
@@ -1188,5 +1445,94 @@ Dialogue: 0,1:02:03.04,1:02:04.00,Default,,0,0,0,,Hard\\hspace\r\n";
         assert!(!styles.get(&"x".repeat(200)).bold);
         assert!(!styles.get("").bold);
         assert!(!styles.get("Lo\u{fc}d").bold);
+    }
+
+    #[test]
+    fn drops_font_subsetted_obfuscated_ass_cues_and_keeps_normal_text() {
+        // Real font-subsetted glyph lines from anime ASS forced tracks.
+        for bad in [
+            "v:CgCr2:d3T0D!",
+            ".'XPgDKtGwP.:!",
+            "c;j!M?OAGHUTP!",
+            "iCxnpvB,9'NBK!",
+            "wWJ1.FaP,J72f!",
+            "wV\"rBWME0kxO4!",
+            "i'FdYSK.347ZnV",
+            "'0k74hTgL3W",
+            "EdsIMTJK7pj.2C",
+            "NsNr32kkIvNNBo",
+            "qpFZzjXjmFBu3k",
+            "9pu7Ufwi6H,pBW",
+            "dJ!q4769Y11S8!",
+            "I0qEju,8!IY'1!",
+            "TFFMf4W2Hc0E3!",
+            "ix'BItv\"agu\"T!",
+            "RgVq03ul1IQZk!",
+        ] {
+            assert!(is_obfuscated_glyph_line(bad), "should drop {bad:?}");
+            let pkt = format!("0,0,Default,,0,0,0,,{bad}");
+            assert!(
+                parse_mkv_ass_packet_styled(pkt.as_bytes(), 1.0, 2.0, None).is_none(),
+                "packet should be dropped for {bad:?}"
+            );
+        }
+
+        // Normal dialogue, brand names, URLs, acronyms and numbers stay intact.
+        for ok in [
+            "Hello, world!",
+            "It's 10:30 p.m.!",
+            "McDonald's",
+            "S.H.I.E.L.D.",
+            "U.S.A.",
+            "C-3PO",
+            "R2-D2",
+            "iPhone15ProMax",
+            "10:30:45",
+            "1,000,000",
+            "https://example.com/aB3dE5fG",
+            "Later, the Gojo and Kamo clans proposed removing the Zen'in clan.",
+        ] {
+            assert!(!is_obfuscated_glyph_line(ok), "should keep {ok:?}");
+        }
+
+        // Header & style subsetting detection.
+        let subset_hdr = "\
+[Script Info]
+; Font Subset by AssFontSubset
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Sign,8K2m9P1q,40,&H00FFFFFF,0,0,0,0,0,0,0,100,100,0,0,1,2,1,2,10,10,10,1
+Style: Default,Arial,40,&H00FFFFFF,0,0,0,0,0,0,0,100,100,0,0,1,2,1,2,10,10,10,1
+";
+        assert!(header_uses_subsetted_fonts(subset_hdr));
+        let styles = parse_ass_styles(subset_hdr);
+        assert!(styles.get("Sign").obfuscated_font);
+        assert!(!styles.get("Default").obfuscated_font);
+        // Cues on an obfuscated style (including single-char fragments `q`, `h`, `u`) are dropped.
+        assert!(
+            parse_mkv_ass_packet_styled(b"0,0,Sign,,0,0,0,,q", 1.0, 2.0, Some(&styles)).is_none()
+        );
+        // Inline `{\fnFnt_7X9aBcDe}` spans are dropped while normal text survives.
+        let mixed = parse_mkv_ass_packet_styled(
+            b"0,0,Default,,0,0,0,,{\\fnFnt_7X9aBcDe}v:CgCr2{\\fnArial}Clean text",
+            1.0,
+            2.0,
+            Some(&styles),
+        )
+        .expect("normal span survives");
+        assert_eq!(mixed.cue.text, "Clean text");
+
+        // Standard ASS header is not flagged as subsetted.
+        let normal_hdr = "\
+[Script Info]
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,FOT-NewRodin Pro DB,40,&H00FFFFFF,0,0,0,0,0,0,0,100,100,0,0,1,2,1,2,10,10,10,1
+";
+        assert!(!header_uses_subsetted_fonts(normal_hdr));
     }
 }

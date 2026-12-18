@@ -1264,8 +1264,7 @@ impl Track {
     }
     /// First sample still showing at `secs` (end time after it).
     fn first_ending_after(&self, secs: f64) -> usize {
-        self.samples
-            .partition_point(|s| self.secs(s.end()) <= secs)
+        self.samples.partition_point(|s| self.secs(s.end()) <= secs)
     }
     fn audio_info(&self) -> AudioTrackInfo {
         let a = self.audio.clone().unwrap_or_else(|| AudioEntry {
@@ -2321,16 +2320,17 @@ impl Mp4Demuxer {
             return Ok(());
         };
         let t = &self.tracks[slot];
-        let first_key = t.samples.iter().find(|s| s.keyframe()).map(|s| t.pts_secs(s));
+        let first_key = t
+            .samples
+            .iter()
+            .find(|s| s.keyframe())
+            .map(|s| t.pts_secs(s));
         let last_dts = t.samples.last().map(|s| t.dts_secs(s));
         // The index is sorted by time: the last entry at or before the target.
         let at_or_before = f.index.partition_point(|e| e.0 <= target + 1e-6);
-        let entry = f
-            .index
-            .get(at_or_before.saturating_sub(1))
-            .map(|e| e.1);
-        let before = (f.loaded_from != f.first || f.trimmed)
-            && first_key.is_none_or(|k| k > target + 1e-6);
+        let entry = f.index.get(at_or_before.saturating_sub(1)).map(|e| e.1);
+        let before =
+            (f.loaded_from != f.first || f.trimmed) && first_key.is_none_or(|k| k > target + 1e-6);
         // Jump when the target lies past what is loaded and the index
         // reaches further than the next unread fragment.
         let far =

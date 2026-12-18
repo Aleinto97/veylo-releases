@@ -402,7 +402,6 @@ impl Reader {
         Ok(buf)
     }
 
-
     fn read_u8(&mut self) -> Result<u8> {
         let mut b = [0u8; 1];
         self.read_exact(&mut b)?;
@@ -630,7 +629,11 @@ impl Inflater {
 
 /// Undoes the content encodings of one frame; `None` on corrupt data. A
 /// frame without encodings (nearly all) is passed through as it is.
-fn decode_frame(inflater: &mut Inflater, encodings: &[Encoding], frame: Vec<u8>) -> Option<Vec<u8>> {
+fn decode_frame(
+    inflater: &mut Inflater,
+    encodings: &[Encoding],
+    frame: Vec<u8>,
+) -> Option<Vec<u8>> {
     let mut data = frame;
     for e in encodings {
         match e {
@@ -1445,7 +1448,8 @@ impl MkvDemuxer {
         };
         for (i, frame) in frames.into_iter().enumerate() {
             let pts = start + i as f64 * frame_secs;
-            let Some(data) = decode_frame(&mut self.inflater, &sel.encodings, frame.to_vec()) else {
+            let Some(data) = decode_frame(&mut self.inflater, &sel.encodings, frame.to_vec())
+            else {
                 drop_frame(sel);
                 continue;
             };
@@ -1772,7 +1776,11 @@ impl MkvDemuxer {
                 let frac = ((target as f64 - t_lo) / (t_hi - t_lo)).clamp(0.0, 1.0);
                 let estimate = lo as f64 + frac * (hi - lo) as f64;
                 let side = (BISECT_WINDOW / 4) as f64;
-                let probe = if last_left { estimate + side } else { estimate - side };
+                let probe = if last_left {
+                    estimate + side
+                } else {
+                    estimate - side
+                };
                 let probe = probe.clamp(lo as f64 + 1.0, hi as f64 - 1.0) as u64;
                 if probe > lo && probe < hi {
                     mid = probe;
@@ -2397,6 +2405,53 @@ mod tests {
             seg.extend((0..len).map(|i| (i % 7) as u8));
         }
         seg
+    }
+
+    #[test]
+    fn video_without_default_duration_at_1ms_scale_yields_exact_rate() {
+        // 23.976 fps content at a 1 ms timestamp scale and no DefaultDuration:
+        // the demuxer reports no rate rather than a guess, and the packet
+        // timestamps (rounded to whole ms, deltas of 41 or 42) give the exact
+        // rate through the estimator.
+        let video = el(
+            TRACK_ENTRY,
+            &cat(&[
+                uint(TRACK_NUMBER, 1),
+                uint(TRACK_TYPE, TRACK_TYPE_VIDEO),
+                text(CODEC_ID, "V_MPEG4/ISO/AVC"),
+            ]),
+        );
+        let blocks: Vec<Vec<u8>> = (0..100)
+            .map(|i| {
+                let ms = (f64::from(i) * 1001.0 / 24.0).round() as i16;
+                simple_block(1, ms, &[1, 2, 3])
+            })
+            .collect();
+        let mut demux = open_bytes(mkv_file(&[video], &blocks));
+        assert_eq!(demux.info().video.as_ref().unwrap().fps, 0.0);
+        let mut est = crate::framerate::PtsEstimator::default();
+        let mut rate = None;
+        while let Some(p) = demux.next_packet().unwrap() {
+            rate = rate.or(est.push(p.pts_secs));
+        }
+        assert_eq!(rate, Some(24000.0 / 1001.0));
+    }
+
+    #[test]
+    fn default_duration_of_23_976_content_snaps_to_the_exact_rate() {
+        let video = el(
+            TRACK_ENTRY,
+            &cat(&[
+                uint(TRACK_NUMBER, 1),
+                uint(TRACK_TYPE, TRACK_TYPE_VIDEO),
+                text(CODEC_ID, "V_MPEG4/ISO/AVC"),
+                uint(DEFAULT_DURATION, 41_708_333),
+            ]),
+        );
+        let demux = open_bytes(mkv_file(&[video], &[simple_block(1, 0, &[1])]));
+        let mut t = demux.info().video.clone().unwrap();
+        crate::framerate::complete_track(&mut t);
+        assert_eq!(t.fps, 24000.0 / 1001.0);
     }
 
     #[test]

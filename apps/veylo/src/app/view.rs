@@ -1,0 +1,806 @@
+pub(super) mod addon_link;
+mod chrome;
+mod collection;
+mod details;
+pub(super) mod discovery;
+mod search;
+mod stage;
+pub(crate) mod tvnav;
+/// Entry for `App::raw_input_hook` (see `tvnav::swallow`).
+pub(super) fn swallow_vertical(ctx: &Context, raw: &mut RawInput) {
+    tvnav::swallow(ctx, raw);
+}
+use super::*;
+pub(super) use crate::glass::BLACK;
+use crate::glass::*;
+use crate::icons;
+use egui::{emath::GuiRounding as _, Color32 as C};
+pub(super) fn setup(ctx: &Context) {
+    let mut defs = FontDefinitions::default();
+    // Static weights cut from the two variable fonts the Flutter client ships
+    // (Outfit 800 and 700, Inter 600 and 500): egui cannot set a variable font's weight.
+    for (name, data) in [
+        (
+            "Outfit ExtraBold",
+            include_bytes!("../../assets/Outfit-ExtraBold.ttf").as_slice(),
+        ),
+        (
+            "Outfit Bold",
+            include_bytes!("../../assets/Outfit-Bold.ttf").as_slice(),
+        ),
+        (
+            "Inter Semibold",
+            include_bytes!("../../assets/Inter-SemiBold.ttf").as_slice(),
+        ),
+        (
+            "Inter",
+            include_bytes!("../../assets/Inter-Medium.ttf").as_slice(),
+        ),
+    ] {
+        defs.font_data
+            .insert(name.into(), Arc::new(FontData::from_static(data)));
+    }
+    defs.families
+        .get_mut(&FontFamily::Proportional)
+        .unwrap()
+        .insert(0, "Inter".into());
+    for (family, face) in [
+        ("Display", "Outfit ExtraBold"),
+        ("Head", "Outfit Bold"),
+        ("Strong", "Inter Semibold"),
+    ] {
+        let mut faces = defs.families[&FontFamily::Proportional].clone();
+        faces.insert(0, face.into());
+        defs.families.insert(FontFamily::Name(family.into()), faces);
+    }
+    ctx.set_fonts(defs);
+    ctx.style_mut(|s| {
+        s.visuals = Visuals::dark();
+        s.visuals.panel_fill = BLACK;
+        s.animation_time = 0.155;
+        s.visuals.text_cursor.stroke = Stroke::new(1.7_f32, MIST);
+        s.visuals.faint_bg_color = C::from_rgb(18, 23, 29);
+        s.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, C::from_white_alpha(30));
+        s.visuals.window_corner_radius = 6.into();
+        s.visuals.window_stroke = Stroke::new(1.0_f32, C::from_white_alpha(34));
+        s.visuals.extreme_bg_color = C::from_rgb(14, 18, 22);
+        s.visuals.hyperlink_color = MIST;
+        s.visuals.selection.stroke = Stroke::new(1.50_f32, MIST);
+        s.visuals.widgets.hovered.bg_stroke = Stroke::new(1.50_f32, MIST);
+        s.visuals.widgets.active.bg_stroke = Stroke::new(2.0_f32, MIST);
+        s.visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+        s.visuals.widgets.inactive.weak_bg_fill = C::from_rgb(32, 38, 44);
+        s.visuals.widgets.hovered.weak_bg_fill = C::from_rgb(53, 61, 67);
+        s.visuals.window_fill = C::from_rgb(16, 21, 26);
+        s.visuals.selection.bg_fill = C::from_rgb(21, 78, 70);
+        s.visuals.override_text_color = Some(WHITE);
+
+        // Scroll bars are overlays that appear while scrolling, not furniture.
+        let mut bars = egui::style::ScrollStyle::floating();
+        bars.bar_width = 5.;
+        bars.floating_width = 2.;
+        bars.floating_allocated_width = 0.;
+        bars.dormant_handle_opacity = 0.;
+        bars.dormant_background_opacity = 0.;
+        bars.active_background_opacity = 0.;
+        bars.interact_background_opacity = 0.;
+        s.spacing.scroll = bars;
+        s.spacing.item_spacing = vec2(10., 10.);
+        s.spacing.interact_size.y = 34.;
+        s.spacing.button_padding = vec2(12., 7.);
+        s.text_styles
+            .insert(TextStyle::Body, FontId::proportional(15.));
+        s.text_styles.insert(TextStyle::Button, strong(14.));
+        // Every tooltip wears the shared glass (see `glass::tip_style`).
+        tip_style(s);
+    });
+    if super::super::is_tv() {
+        // The floor of a television's zoom; `App::update` raises it to the screen's height
+        // (see `tv_zoom`).
+        ctx.set_zoom_factor(1.25);
+    }
+    // A tap survives the same wander a touch scroll needs to start (Android's slop).
+    if cfg!(target_os = "android") {
+        ctx.options_mut(|o| o.input_options.max_click_dist = crate::touch::SLOP);
+    }
+}
+/// Keyboard and remote focus on a control that draws itself: the same pearl ring the
+/// shared pills and orbs wear. A wide shape is a card; a low one is a pill.
+fn focus(p: &Painter, r: Rect, _lamp: C) {
+    ring(p, r, (r.height() / 2.).min(14.));
+}
+/// On a television the remote can only travel between focus stops, so a section with
+/// nothing to press gets one on its name: landing there brings the section into view.
+fn landing(ui: &mut Ui, name: &Response, key: &str) {
+    if !crate::is_tv() {
+        return;
+    }
+    let r = name.rect;
+    // Keyed by where it sits in the page, not by widget count, which changes as rows scroll out.
+    let stop = ui.interact(
+        r,
+        Id::new(("landing", key)),
+        Sense::focusable_noninteractive(),
+    );
+    tvnav::note(&stop);
+    if !stop.has_focus() {
+        return;
+    }
+    let bar = Rect::from_min_max(
+        pos2(r.left() - 14., r.top() + 2.),
+        pos2(r.left() - 11., r.bottom() - 2.),
+    );
+    ui.painter().rect_filled(bar, 1, WHITE);
+    let id = Id::new(MOVED);
+    if ui.data(|d| d.get_temp::<Id>(id)) == Some(stop.id) {
+        let room = safe(ui.ctx()).height() * 0.7;
+        let section = Rect::from_min_size(r.min - vec2(0., 36.), vec2(r.width(), room));
+        ui.scroll_to_rect(section, Some(Align::Center));
+        ui.data_mut(|d| d.remove::<Id>(id));
+    }
+}
+const SEED: &str = "seed-focus";
+fn btn(ui: &mut Ui, label: &str, on: bool) -> bool {
+    action(ui, label, on, MIST, false)
+}
+/// The icon a familiar action carries, so the same word looks the same everywhere.
+fn emblem(label: &str) -> Option<&'static icons::Icon> {
+    Some(match label {
+        "Details" => &icons::INFO,
+        "Sources" => &icons::LAYERS,
+        "Download" | "Downloaded" => &icons::DOWNLOAD,
+        "Trailer" => &icons::CLAPPER,
+        "Mark watched" | "Watched" | "Already watched" => &icons::EYE_OFF,
+        "Retry" | "Try again" => &icons::REFRESH,
+        "Search" => &icons::SEARCH,
+        "Back" => &icons::ARROW_LEFT,
+        "Close" => &icons::CLOSE,
+        _ => return None,
+    })
+}
+/// A pill action. `play` is the screen's one primary action, filled with the film's lamp.
+fn action(ui: &mut Ui, label: &str, on: bool, lamp: C, play: bool) -> bool {
+    let compact = ui.ctx().screen_rect().width() < 700.;
+    let mut it = Pill::new(label).on(on);
+    if play {
+        it = it.look(Look::Accent).icon(&icons::PLAY);
+        if !compact {
+            it = it.size(Size::Big);
+        }
+    } else if let Some(icon) = emblem(label) {
+        it = it.icon(icon);
+    }
+    let resp = pill(ui, lamp, it);
+    if play
+        && ui
+            .ctx()
+            .data_mut(|d| d.remove_temp::<bool>(Id::new(SEED)))
+            .unwrap_or(false)
+    {
+        resp.request_focus();
+    }
+    activate(resp)
+}
+/// A filter or tab: a small pill, filled pearl when it is the chosen one.
+fn tab(ui: &mut Ui, label: &str, on: bool) -> bool {
+    let it = Pill::new(label)
+        .size(Size::Small)
+        .look(if on { Look::Solid } else { Look::Glass });
+    activate(pill(ui, MIST, it))
+}
+fn feedback(ui: &mut Ui, action: Change, on: bool, lamp: C) -> bool {
+    let (icon, name) = match action {
+        Change::Saved => (
+            &icons::BOOKMARK,
+            if on { "Remove from saved" } else { "Save" },
+        ),
+        Change::Like => (&icons::THUMB_UP, if on { "Remove like" } else { "Like" }),
+        _ => (
+            &icons::THUMB_DOWN,
+            if on { "Undo dismissal" } else { "Not for me" },
+        ),
+    };
+    let look = if on { Look::Solid } else { Look::Glass };
+    activate(orb(
+        ui,
+        lamp,
+        icon,
+        name,
+        Orb {
+            look,
+            ..Default::default()
+        },
+    ))
+}
+fn line(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).size(14.).color(GREY));
+}
+fn title(ui: &mut Ui, text: &str) {
+    ui.label(heading(text, display(32.), WHITE));
+}
+/// The page margin, by width.
+fn gutter(ui: &Ui) -> f32 {
+    let w = ui.available_width();
+    if w <= 760. {
+        20.
+    } else if w <= 899. {
+        40.
+    } else {
+        48.
+    }
+}
+fn inset(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
+    let m = gutter(ui) as i8;
+    Frame::NONE
+        .inner_margin(Margin::symmetric(m, 0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            f(ui);
+        });
+}
+fn clip(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        return s.to_string();
+    }
+    let head = s.chars().take(n).collect::<String>();
+    format!(
+        "{}…",
+        head.rsplit_once(' ').map_or(head.as_str(), |(a, _)| a)
+    )
+}
+fn text(p: &Painter, at: Pos2, s: &str, size: f32, c: C) {
+    p.text(at, Align2::LEFT_CENTER, s, FontId::proportional(size), c);
+}
+/// A poster's width on this screen: the one width every shelf, grid and strip uses.
+/// Flutter's two steps (140 up to 999 points wide, else 156) and a larger card for the
+/// ten-foot screen.
+fn poster_width(ui: &Ui) -> f32 {
+    poster_width_for(ui.ctx().screen_rect().width(), crate::is_tv())
+}
+fn poster_width_for(screen: f32, tv: bool) -> f32 {
+    if tv {
+        176.
+    } else if screen <= 999. {
+        140.
+    } else {
+        156.
+    }
+}
+const POSTER_RADIUS: f32 = 12.;
+/// What a poster takes beneath its artwork for one line of facts.
+const CAPTION: f32 = 28.;
+/// The height of the artwork.
+fn poster_height(width: f32) -> f32 {
+    (width * 1.5).round()
+}
+/// The height a whole card takes: room for the lift above and below the artwork, then
+/// the line of facts.
+fn card_height(width: f32) -> f32 {
+    poster_height(width) + 8. + CAPTION
+}
+/// Space between two rows of cards in a grid.
+const GRID_LEAD: f32 = 10.;
+/// Whether a poster is a BetterPosters picture: those are stamped with the genre, the
+/// rating and badges ("In Theaters", "#3 Today", "Oscar Nominee") inside the image. The
+/// catalogs name them by URL (`btttr.cc/poster/...`, `poster-q`, `poster-n`).
+pub(super) fn tagged_poster(url: &str) -> bool {
+    url.strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .is_some_and(|rest| rest.starts_with("btttr.cc/poster"))
+}
+/// The facts under a card: the year, and the listed score unless the picture already
+/// shows one.
+fn caption_facts(m: &Media) -> (&str, Option<&str>) {
+    let score = if tagged_poster(&m.poster) {
+        None
+    } else {
+        search::score_of(m)
+    };
+    (m.year.as_str(), score)
+}
+/// A dark-glass orb over card artwork (Info, Trash, Close), readable on bright frames.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn card_orb(
+    ui: &mut Ui,
+    centre: Pos2,
+    id: Id,
+    icon: &'static icons::Icon,
+    tip: &str,
+    size: f32,
+    glyph: f32,
+) -> Response {
+    let resp = ui
+        .interact(
+            Rect::from_center_size(centre, Vec2::splat(size.max(36.))),
+            id,
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), tip));
+    let r = Rect::from_center_size(centre, Vec2::splat(size));
+    if ui.is_rect_visible(r.expand(8.)) {
+        let hot = warm(ui, id.with("hot"), resp.hovered() || resp.has_focus());
+        let p = ui.painter();
+        let bg = C::from_rgba_unmultiplied(10, 11, 15, (186. + 36. * hot) as u8);
+        p.rect_filled(r, size * 0.5, bg);
+        p.rect_stroke(
+            r,
+            size * 0.5,
+            Stroke::new(1.0_f32, edge().lerp_to_gamma(sheen(), hot)),
+            StrokeKind::Inside,
+        );
+        icons::paint(
+            p,
+            Rect::from_center_size(centre, Vec2::splat(glyph)),
+            icon,
+            WHITE,
+            false,
+        );
+        if resp.has_focus() {
+            ring(p, r, size * 0.5);
+        }
+    }
+    orb_tip(ui, &resp, r, tip);
+    resp
+}
+
+/// A compact red confirmation pill (`Remove` / `Unsave`) placed directly over card artwork.
+pub(super) fn card_danger_pill(
+    ui: &mut Ui,
+    right_top: Pos2,
+    id: Id,
+    label: &str,
+) -> (Response, f32) {
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), strong(12.5), C::WHITE);
+    let h = 34.;
+    let inner = 14. + 6. + text.size().x;
+    let w = 12. + inner + 12.;
+    let r = Rect::from_min_size(pos2(right_top.x - w, right_top.y), vec2(w, h));
+    let resp = ui
+        .interact(r, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, format!("Confirm: {label}")));
+    if ui.is_rect_visible(r.expand(8.)) {
+        let hot = warm(ui, id.with("hot"), resp.hovered() || resp.has_focus());
+        let p = ui.painter();
+        p.rect_filled(
+            r,
+            h * 0.5,
+            DANGER.lerp_to_gamma(C::from_rgb(222, 66, 66), hot),
+        );
+        let x = r.center().x - inner * 0.5;
+        icons::paint(
+            p,
+            Rect::from_center_size(pos2(x + 7., r.center().y), Vec2::splat(14.)),
+            &icons::TRASH,
+            C::WHITE,
+            false,
+        );
+        p.galley_with_override_text_color(
+            pos2(x + 20., r.center().y - text.size().y * 0.5),
+            text,
+            C::WHITE,
+        );
+        if resp.has_focus() {
+            ring(p, r, h * 0.5);
+        }
+    }
+    (resp, w)
+}
+
+/// Fewest films a shelf keeps once the ones an earlier shelf showed are taken out.
+const SHELF_MIN: usize = 4;
+/// The shelves in order with each film shown once: the first shelf to list a film keeps it,
+/// and a shelf left with fewer than `min` films is dropped (its films stay free for the
+/// shelves after it).
+fn one_of_each(shelves: Vec<(String, Films)>, min: usize) -> Vec<(String, Films)> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(shelves.len());
+    for (name, films) in shelves {
+        let mut here: HashSet<String> = HashSet::new();
+        let fresh: Films = films
+            .into_iter()
+            .filter(|m| !seen.contains(&m.key()) && here.insert(m.key()))
+            .collect();
+        if fresh.len() >= min {
+            seen.extend(here);
+            out.push((name, fresh));
+        }
+    }
+    out
+}
+/// The first catalog row that has anything left once the titles `hidden` (already on the
+/// page, or already kept) are taken out.
+fn consider_for_tonight<'a>(
+    rows: impl Iterator<Item = &'a Films>,
+    hidden: &HashSet<String>,
+) -> Option<Films> {
+    rows.map(|r| {
+        r.iter()
+            .filter(|m| !hidden.contains(&m.key()))
+            .cloned()
+            .collect::<Films>()
+    })
+    .find(|r| !r.is_empty())
+}
+/// The two-step Remove/Unsave control a Library card can carry.
+pub(super) struct Removal<'a> {
+    pub card_id: &'a str,
+    pub label: &'a str,
+    pub armed: &'a mut Option<String>,
+}
+impl App {
+    fn shelf(&mut self, ui: &mut Ui, name: &str, items: &[Film]) {
+        if items.is_empty() {
+            return;
+        }
+        ui.add_space(26.);
+        ui.label(heading(name, head(20.), WHITE));
+        ui.add_space(4.);
+        let width = poster_width(ui);
+        ui.scope(|ui| {
+            // Let the clip out a little so a lifted poster or its focus ring is not cut.
+            ui.visuals_mut().clip_rect_margin = 8.;
+            shelf_scroll(ui, (name, items[0].id.as_str()), |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.;
+                    for f in items {
+                        self.poster(ui, f, width);
+                    }
+                });
+            });
+        });
+    }
+    /// The poster card every page uses: the artwork with rounded corners and a thin rim,
+    /// and one line of facts beneath it (never over the picture).
+    fn poster(&mut self, ui: &mut Ui, f: &Film, width: f32) {
+        self.poster_card(ui, f, width, None);
+    }
+    /// A poster card with an optional corner two-step Remove/Unsave control (Library grids).
+    /// Returns `true` when the user confirmed the destructive action on this card.
+    pub(super) fn poster_with_remove(
+        &mut self,
+        ui: &mut Ui,
+        f: &Film,
+        width: f32,
+        card_id: &str,
+        action_label: &str,
+        armed: &mut Option<String>,
+    ) -> bool {
+        self.poster_card(
+            ui,
+            f,
+            width,
+            Some(Removal {
+                card_id,
+                label: action_label,
+                armed,
+            }),
+        )
+    }
+    fn poster_card(
+        &mut self,
+        ui: &mut Ui,
+        f: &Film,
+        width: f32,
+        mut remove: Option<Removal>,
+    ) -> bool {
+        let (outer, resp) = ui.allocate_exact_size(vec2(width, card_height(width)), Sense::click());
+        if !ui.is_rect_visible(outer.expand(24.)) {
+            reveal(&resp);
+            return false;
+        }
+        resp.widget_info(|| {
+            WidgetInfo::labeled(
+                WidgetType::Button,
+                true,
+                format!("{}, {}", f.name, f.meta_line(true)),
+            )
+        });
+        let is_armed = remove
+            .as_ref()
+            .is_some_and(|r| r.armed.as_deref() == Some(r.card_id));
+        let pointer_in = remove.is_some() && ui.is_enabled() && ui.rect_contains_pointer(outer);
+        let raised = resp.hovered() || resp.has_focus() || pointer_in || is_armed;
+        let hot =
+            ui.ctx()
+                .animate_bool_with_time(resp.id.with("hot"), raised, ui.style().animation_time);
+        // The card stands up under the hand or the remote and sinks a little when pressed
+        // (still under Reduce motion and on software GL).
+        let scale = lift(ui.ctx(), resp.id, raised, resp.is_pointer_button_down_on());
+        let seat = Rect::from_min_size(outer.min + vec2(0., 4.), vec2(width, poster_height(width)));
+        let r = Rect::from_center_size(seat.center(), seat.size() * scale);
+        let p = ui.painter();
+        shadow(
+            p,
+            r,
+            POSTER_RADIUS,
+            C::from_black_alpha((70. + 70. * hot) as u8),
+            22,
+            10,
+        );
+        p.rect_filled(r, POSTER_RADIUS, SEAT);
+        if let Some((tex, _)) = self.art.get(
+            ui.ctx(),
+            &f.poster,
+            art::poster_size(ui.ctx().pixels_per_point()),
+        ) {
+            art::cover(p, r, &tex, POSTER_RADIUS as u8);
+        } else {
+            // No picture: the film's name, centred, in the display face at 60 % white.
+            let mut job = heading(&f.name, head(18.), white(0.6));
+            job.wrap.max_width = (width - 24.).max(24.);
+            job.wrap.max_rows = 4;
+            job.halign = Align::Center;
+            let name = p.layout_job(job);
+            p.galley(
+                pos2(r.center().x, r.center().y - name.size().y * 0.5),
+                name,
+                white(0.6),
+            );
+        }
+        let status = self.known(f);
+        if backend::in_progress(&status) {
+            let track = Rect::from_min_max(
+                r.left_bottom() + vec2(10., -12.),
+                r.right_bottom() + vec2(-10., -8.),
+            );
+            p.rect_filled(track, 2, white(0.22));
+            let mut lit = track;
+            lit.set_width(track.width() * backend::progress_fraction(&status) as f32);
+            p.rect_filled(lit, 2, self.accent);
+        }
+        p.rect_stroke(
+            r,
+            POSTER_RADIUS,
+            Stroke::new(1.0_f32, edge().lerp_to_gamma(white(0.42), hot)),
+            StrokeKind::Inside,
+        );
+        if resp.has_focus() {
+            ring(p, r, POSTER_RADIUS);
+        }
+        // One line under the card, the same height for every card in a row.
+        let (year, score) = caption_facts(f);
+        facts(
+            p,
+            pos2(outer.left() + 1., outer.bottom() - 10.),
+            year,
+            score,
+            13.,
+            width - 2.,
+        );
+
+        let mut confirmed = false;
+        let mut corner_clicked = false;
+        if let Some(remove) = remove.as_mut() {
+            let show_corner = is_armed
+                || pointer_in
+                || resp.has_focus()
+                || cfg!(target_os = "android")
+                || ui.input(|i| i.any_touches());
+            if show_corner {
+                let cid = resp.id.with("corner");
+                if is_armed {
+                    let keep = card_orb(
+                        ui,
+                        pos2(r.right() - 24., r.top() + 24.),
+                        cid.with("keep"),
+                        &icons::CLOSE,
+                        "Keep",
+                        34.,
+                        15.,
+                    );
+                    let (yes, _) = card_danger_pill(
+                        ui,
+                        pos2(r.right() - 46., r.top() + 7.),
+                        cid.with("yes"),
+                        remove.label,
+                    );
+                    if activate(yes) {
+                        confirmed = true;
+                        corner_clicked = true;
+                        *remove.armed = None;
+                    } else if activate(keep) {
+                        corner_clicked = true;
+                        *remove.armed = None;
+                    }
+                } else {
+                    let trash = card_orb(
+                        ui,
+                        pos2(r.right() - 24., r.top() + 24.),
+                        cid.with("arm"),
+                        &icons::TRASH,
+                        remove.label,
+                        34.,
+                        15.,
+                    );
+                    if activate(trash) {
+                        corner_clicked = true;
+                        *remove.armed = Some(remove.card_id.to_owned());
+                    }
+                }
+            }
+        }
+        if !corner_clicked && activate(resp) {
+            if is_armed {
+                if let Some(remove) = remove.as_mut() {
+                    *remove.armed = None;
+                }
+            } else {
+                self.open(f.clone());
+            }
+        }
+        confirmed
+    }
+    fn grid(&mut self, ui: &mut Ui, items: &[Film]) {
+        let w = ui.available_width();
+        let gap = 16.;
+        let width = poster_width(ui);
+        let n = (((w + gap) / (width + gap)).floor() as usize).max(2);
+        let row_height = card_height(width) + GRID_LEAD;
+        for (i, row) in items.chunks(n).enumerate() {
+            let outer = Rect::from_min_size(ui.next_widget_position(), vec2(w, row_height));
+            if !ui.is_rect_visible(outer.expand(row_height)) {
+                ui.allocate_space(outer.size());
+                continue;
+            }
+            ui.push_id(i, |ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(w, row_height),
+                    Layout::left_to_right(Align::Min),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for f in row {
+                            self.poster(ui, f, width);
+                        }
+                    },
+                )
+            });
+        }
+    }
+}
+#[cfg(test)]
+mod poster_tests {
+    use super::*;
+    fn media(v: serde_json::Value) -> Media {
+        Media::from_json(&v, "https://example.invalid").unwrap()
+    }
+    #[test]
+    fn one_width_per_breakpoint() {
+        assert_eq!(poster_width_for(390., false), 140.);
+        assert_eq!(poster_width_for(999., false), 140.);
+        assert_eq!(poster_width_for(1440., false), 156.);
+        assert_eq!(poster_width_for(1920., true), 176.);
+        assert_eq!(poster_height(156.), 234.);
+        assert_eq!(card_height(156.), 234. + 8. + CAPTION);
+    }
+    #[test]
+    fn tagged_posters_are_the_betterposters_pictures() {
+        assert!(tagged_poster(
+            "https://btttr.cc/poster/movie/tt1/auto~gr.png?r=3"
+        ));
+        assert!(tagged_poster(
+            "https://btttr.cc/poster-q/imdb/poster-default/tt1.jpg"
+        ));
+        assert!(tagged_poster(
+            "http://btttr.cc/poster-n/imdb/poster-default/tt1.jpg"
+        ));
+        assert!(!tagged_poster(
+            "https://images.metahub.space/poster/medium/tt1/img"
+        ));
+        assert!(!tagged_poster("https://btttr.cc.example/poster/x"));
+        assert!(!tagged_poster("https://btttr.cc/meta/movie/tt1.json"));
+        assert!(!tagged_poster(""));
+    }
+    fn film(id: &str) -> Film {
+        Arc::new(media(
+            serde_json::json!({"id": id, "type": "movie", "name": id}),
+        ))
+    }
+    fn row(ids: &[&str]) -> Films {
+        ids.iter().map(|i| film(i)).collect()
+    }
+    fn ids(shelves: &[(String, Films)]) -> Vec<(String, Vec<String>)> {
+        shelves
+            .iter()
+            .map(|(n, f)| (n.clone(), f.iter().map(|m| m.id.clone()).collect()))
+            .collect()
+    }
+    #[test]
+    fn each_film_is_shown_on_one_shelf_the_first() {
+        let shelves = vec![
+            ("New".to_string(), row(&["a", "b", "c", "d", "e"])),
+            (
+                "Trending".to_string(),
+                row(&["a", "b", "c", "d", "f", "g", "h", "i", "j"]),
+            ),
+            ("Archive".to_string(), row(&["k", "l", "m", "n"])),
+        ];
+        let out = one_of_each(shelves, 4);
+        assert_eq!(
+            ids(&out),
+            [
+                (
+                    "New".to_string(),
+                    ["a", "b", "c", "d", "e"].map(String::from).to_vec()
+                ),
+                (
+                    "Trending".to_string(),
+                    ["f", "g", "h", "i", "j"].map(String::from).to_vec()
+                ),
+                (
+                    "Archive".to_string(),
+                    ["k", "l", "m", "n"].map(String::from).to_vec()
+                ),
+            ]
+        );
+    }
+    #[test]
+    fn a_shelf_left_with_fewer_than_four_is_dropped_and_frees_its_films() {
+        let shelves = vec![
+            ("One".to_string(), row(&["a", "b", "c", "d"])),
+            ("Two".to_string(), row(&["a", "b", "c", "x"])),
+            ("Three".to_string(), row(&["x", "y", "z", "w", "a"])),
+        ];
+        let out = one_of_each(shelves, 4);
+        // "Two" keeps only x (dropped); x is still free for "Three"; a stays on "One".
+        assert_eq!(
+            ids(&out),
+            [
+                (
+                    "One".to_string(),
+                    ["a", "b", "c", "d"].map(String::from).to_vec()
+                ),
+                (
+                    "Three".to_string(),
+                    ["x", "y", "z", "w"].map(String::from).to_vec()
+                ),
+            ]
+        );
+        // The same film twice inside one shelf shows once; no shelves is no shelves.
+        let twice = one_of_each(
+            vec![("Dup".to_string(), row(&["a", "a", "b", "c", "d"]))],
+            4,
+        );
+        assert_eq!(twice[0].1.len(), 4);
+        assert!(one_of_each(Vec::new(), 4).is_empty());
+    }
+    #[test]
+    fn consider_for_tonight_leaves_out_what_the_page_already_shows() {
+        let rows = [row(&["a", "b"]), row(&["b", "c", "d"]), row(&["e"])];
+        let hidden: HashSet<String> = ["a", "b", "c"].iter().map(|i| film(i).key()).collect();
+        let pick = consider_for_tonight(rows.iter(), &hidden).unwrap();
+        assert_eq!(
+            pick.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["d"]
+        );
+        let all: HashSet<String> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|i| film(i).key())
+            .collect();
+        assert!(consider_for_tonight(rows.iter(), &all).is_none());
+        assert_eq!(
+            consider_for_tonight(rows.iter(), &HashSet::new())
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+    #[test]
+    fn a_tagged_poster_shows_the_year_only() {
+        let tagged = media(
+            serde_json::json!({"id": "tt1", "name": "A", "releaseInfo": "1957", "imdbRating": "8.6",
+            "poster": "https://btttr.cc/poster/movie/tt1/auto~gr.png"}),
+        );
+        assert_eq!(caption_facts(&tagged), ("1957", None));
+        let plain = media(
+            serde_json::json!({"id": "tt2", "name": "B", "releaseInfo": "2016", "imdbRating": "7.9",
+            "poster": "https://images.metahub.space/poster/medium/tt2/img"}),
+        );
+        assert_eq!(caption_facts(&plain), ("2016", Some("7.9")));
+        let unrated = media(serde_json::json!({"id": "tt3", "name": "C", "releaseInfo": "2001"}));
+        assert_eq!(caption_facts(&unrated), ("2001", None));
+    }
+}

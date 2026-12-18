@@ -229,6 +229,9 @@ pub enum FallbackReason {
     InitialFailures,
     /// The hardware decoder failed and no software decoder opened.
     NoSoftwareDecoder,
+    /// Hardware decoding with CPU copy-out kept missing its frame time
+    /// during normal playback (slow decodes and late drops in a row).
+    HwReadbackTooSlow,
 }
 
 impl FallbackReason {
@@ -238,6 +241,7 @@ impl FallbackReason {
             Self::SessionDead => "session_dead",
             Self::InitialFailures => "initial_failures",
             Self::NoSoftwareDecoder => "no_software_decoder",
+            Self::HwReadbackTooSlow => "hw_readback_too_slow",
         }
     }
 }
@@ -925,6 +929,10 @@ mod tests {
             "no_software_decoder"
         );
         assert_eq!(FallbackReason::SessionDead.as_str(), "session_dead");
+        assert_eq!(
+            FallbackReason::HwReadbackTooSlow.as_str(),
+            "hw_readback_too_slow"
+        );
     }
 
     const SECRET_URL: &str = "https://user:secret_tok@secret.example.com/v?token=abc";

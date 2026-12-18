@@ -851,7 +851,8 @@ impl VobSubFile {
         let mut disp = decode_spu(&spu, &self.header)?;
         if let Some(b) = &mut disp.bitmap {
             // Stable per file and subtitle, distinct from streamed ids.
-            Arc::make_mut(b).id = FILE_ID_TAG | ((self.serial & 0x1FFF_FFFF) << 32) | (i as u64 + 1);
+            Arc::make_mut(b).id =
+                FILE_ID_TAG | ((self.serial & 0x1FFF_FFFF) << 32) | (i as u64 + 1);
         }
         Some(disp)
     }
@@ -1211,7 +1212,9 @@ pub(crate) mod tests {
     fn run_level_bbox_and_lut_match_the_per_pixel_original() {
         let mut state = 0xC0FFEEu64;
         let mut next = |n: u64| {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (state >> 33) % n
         };
         let mut header = VobSubHeader::default();
@@ -1233,7 +1236,10 @@ pub(crate) mod tests {
             let visible = alpha.map(|a| a != 0);
             let mut pixels = vec![0u8; w * h];
             let mut bbox = Bbox::EMPTY;
-            let (top, bottom) = (next(data.len() as u64 + 1) as usize, next(data.len() as u64 + 1) as usize);
+            let (top, bottom) = (
+                next(data.len() as u64 + 1) as usize,
+                next(data.len() as u64 + 1) as usize,
+            );
             decode_field(&data, top, w, h, 0, &mut pixels, &visible, &mut bbox);
             decode_field(&data, bottom, w, h, 1, &mut pixels, &visible, &mut bbox);
             let got = to_bitmap(&pixels, w, bbox, 7, 9, &colours, &alpha, &header);

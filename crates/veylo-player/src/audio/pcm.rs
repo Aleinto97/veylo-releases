@@ -208,7 +208,17 @@ mod tests {
 
     #[test]
     fn s32_scaling_matches_the_f64_divide_bit_for_bit() {
-        let mut vals = vec![i32::MIN, i32::MAX, 0, 1, -1, 255, -255, 1 << 7, (1 << 24) + 1];
+        let mut vals = vec![
+            i32::MIN,
+            i32::MAX,
+            0,
+            1,
+            -1,
+            255,
+            -255,
+            1 << 7,
+            (1 << 24) + 1,
+        ];
         let mut x = 0x2545_f491_4f6c_dd1du64;
         for _ in 0..200_000 {
             x ^= x << 13;

@@ -25,6 +25,16 @@ class FetchTests(unittest.TestCase):
             int(pins[key]['sha256'], 16)
         self.assertGreaterEqual(len(pins['ort_android']['urls']), 2, 'android runtime needs a mirror')
 
+    def test_assets_go_to_the_native_app(self):
+        # apps/veylo's build.rs, android.rs and tools/release.sh all read apps/veylo/picks-ai/.
+        self.assertEqual(fetch.DEST, fetch.ROOT / 'apps' / 'veylo' / 'picks-ai')
+        self.assertTrue((fetch.ROOT / 'apps' / 'veylo' / 'Cargo.toml').is_file())
+        pins = json.loads((Path(fetch.__file__).parent / 'pins.json').read_text(encoding='utf-8'))
+        # Every target tools/release.sh packages has a runtime pin.
+        for target in ('linux-x64', 'linux-aarch64', 'windows-x64', 'macos-arm64',
+                       'android-arm64', 'android-armv7', 'android-x86_64'):
+            self.assertIn(target, pins['runtimes'])
+
     def test_mirror_failover_on_429_and_retry_after_cap(self):
         payload = b'valid-onnx-archive-bytes'
         digest = hashlib.sha256(payload).hexdigest()

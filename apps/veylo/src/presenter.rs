@@ -1,0 +1,914 @@
+//! Zero-copy video presenter for the egui (glow) window.
+//!
+//! The picture is drawn by [`EglDmaBufRenderer`], the same renderer the
+//! Flutter app presents through: VA-API / V4L2 DMA-BUFs (and Android
+//! hardware buffers) are imported as EGL images and sampled in place, CPU
+//! frames are uploaded into textures. It attaches to eframe's own GL
+//! context as a *shared* context, so egui's GL state survives each draw.
+//!
+//! On eframe's wgpu renderer (Direct3D 12, Vulkan, Metal; see `gpu.rs`) the
+//! picture goes through the player's wgpu colour pipeline instead
+//! (`presenter_wgpu.rs`): CPU pictures uploaded, the same colour handling.
+//!
+//! Where neither can draw (GLX without the wgpu renderer, no GPU pipeline at
+//! all) the presenter still takes frames and hands CPU pictures out as RGBA8
+//! ([`VideoPresenter::take_fallback_rgba`]) for an egui texture, tone-mapped
+//! on the CPU, with one log line saying so and why.
+//!
+//! # One slot: mailbox and on-screen picture
+//!
+//! egui clears the whole framebuffer every frame, so the picture has to be
+//! drawn again on every UI repaint (a HUD mouse move between two video
+//! frames) or it flashes black. The presenter therefore keeps exactly one
+//! frame: the newest one. A new frame replaces it at once, dropping the old
+//! one (and with it its decoder surface lease) on the spot; every repaint
+//! draws whatever the slot holds. So at most one decoder surface is ever
+//! held by the presenter, out of the `OUTPUT_HOLD` (6) spares the VA-API
+//! decoders allocate for exported frames, and the picture never goes black
+//! between frames, paused or not.
+
+use egui_glow::glow::{self, HasContext};
+use std::sync::{Arc, Mutex, MutexGuard};
+use veylo_player::{
+    engine::EngineFrame,
+    render::{DrawInfo, VideoRenderSettings},
+    FitMode, TransferFunction, VideoFrame,
+};
+
+#[cfg(not(windows))]
+use veylo_player::render::dmabuf_egl::EglDmaBufRenderer;
+
+#[cfg(not(target_os = "android"))]
+#[path = "presenter_wgpu.rs"]
+mod wgpu_path;
+
+#[path = "presenter_cpu.rs"]
+mod cpu_path;
+
+/// Frame accounting, so playback logs and the stats HUD can tell decoded,
+/// uploaded and drawn pictures apart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PresenterCounters {
+    /// Distinct pictures uploaded (CPU) or imported (DMA-BUF) and drawn.
+    /// A redraw of the same picture does not count.
+    pub uploaded: u64,
+    /// Draws, redraws of the same picture included.
+    pub drawn: u64,
+    /// Draws of a DMA-BUF / hardware-buffer picture.
+    pub dmabuf_draws: u64,
+    /// Draws of a CPU picture (the RGBA fallback counts here too).
+    pub cpu_draws: u64,
+    /// Draws the renderer refused (the picture is dropped).
+    pub import_failures: u64,
+    /// The part of `import_failures` that were zero-copy (DMA-BUF / hardware-buffer)
+    /// pictures: when every refused picture was one, CPU pictures may still draw.
+    pub dmabuf_failures: u64,
+    /// Pictures replaced by a newer one before any draw showed them.
+    pub coalesced: u64,
+    /// Zero-copy pictures dropped because nothing here can draw them (no
+    /// EGL renderer: the session should not ask for DMA-BUFs).
+    pub unsupported: u64,
+}
+
+/// A CPU picture converted for an egui texture (no EGL renderer).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FallbackPicture {
+    /// Increases with every picture handed out.
+    pub seq: u64,
+    pub width: usize,
+    pub height: usize,
+    /// Tightly packed RGBA8 rows, top to bottom, opaque.
+    pub rgba: Vec<u8>,
+    /// Display aspect ratio (sample aspect ratio and rotation applied), to
+    /// size the texture's rectangle.
+    pub display_aspect: f32,
+}
+
+impl FallbackPicture {
+    pub fn color_image(&self) -> egui::ColorImage {
+        egui::ColorImage::from_rgba_unmultiplied([self.width, self.height], &self.rgba)
+    }
+}
+
+/// Width the RGBA fallback converts to at most (every n-th sample beyond).
+pub const FALLBACK_MAX_WIDTH: u32 = 1920;
+
+/// Whether a `GL_RENDERER` string names a software rasteriser.
+pub fn is_software_renderer_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [
+        "llvmpipe",
+        "softpipe",
+        "swrast",
+        "swiftshader",
+        "software rasterizer",
+        "apple software renderer",
+        "microsoft basic render",
+    ]
+    .iter()
+    .any(|s| name.contains(s))
+}
+
+// ---------------------------------------------------------------------------
+// The GL renderer, pinned to the thread (and context) it was made on.
+
+#[cfg(not(windows))]
+type Renderer = EglDmaBufRenderer;
+
+/// No EGL renderer on Windows: an empty type keeps the code paths uniform.
+#[cfg(windows)]
+enum Renderer {}
+
+#[cfg(windows)]
+#[allow(clippy::unused_self)]
+impl Renderer {
+    fn render_engine_frame_to_current_fb(
+        &mut self,
+        _: &EngineFrame,
+        _: u32,
+        _: u32,
+        _: FitMode,
+    ) -> Result<(), String> {
+        match *self {}
+    }
+    fn clear_current_fb(&mut self, _: u32, _: u32) {
+        match *self {}
+    }
+    fn draw_info(&self) -> DrawInfo {
+        match *self {}
+    }
+    fn set_settings(&mut self, _: VideoRenderSettings) {
+        match *self {}
+    }
+    fn dynamic_peak_nits(&self) -> Option<f32> {
+        match *self {}
+    }
+    fn dynamic_peak_pending(&self) -> bool {
+        match *self {}
+    }
+    fn reset_dynamic_peak(&mut self) {
+        match *self {}
+    }
+    fn warm_up(&mut self, _: TransferFunction) -> Result<(), String> {
+        match *self {}
+    }
+}
+
+/// The renderer and the thread its GL context is current on.
+///
+/// `EglDmaBufRenderer` is not `Send` only because its GL calls need that
+/// context. Every GL-touching call goes through [`Pinned::on_gl_thread`],
+/// which refuses other threads; the remaining calls (settings, diagnostics,
+/// dynamic-peak bookkeeping) only touch plain fields and run under the
+/// presenter's mutex. The renderer is never dropped implicitly (that would
+/// delete GL objects, maybe without the context): [`VideoPresenter::destroy_gl`]
+/// drops it on the GL thread, otherwise it is leaked with the process.
+struct Pinned {
+    renderer: std::mem::ManuallyDrop<Renderer>,
+    thread: std::thread::ThreadId,
+}
+
+// SAFETY: see the type's documentation; GL calls are confined to `thread`.
+unsafe impl Send for Pinned {}
+
+impl Pinned {
+    fn on_gl_thread(&mut self) -> Option<&mut Renderer> {
+        (std::thread::current().id() == self.thread).then_some(&mut *self.renderer)
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+struct Inner {
+    renderer: Option<Pinned>,
+    /// The wgpu picture path (eframe's wgpu renderer).
+    #[cfg(not(target_os = "android"))]
+    wgpu: Option<wgpu_path::WgpuVideo>,
+    /// Why the CPU fallback draws (logged with the first fallback picture).
+    fallback_reason: Option<String>,
+    /// The fallback picture size last logged.
+    fallback_logged: Option<(u32, u32, usize, usize)>,
+    /// The newest picture: waiting to be drawn, or on screen.
+    frame: Option<EngineFrame>,
+    /// `frame` has not been drawn (or handed out as RGBA) yet.
+    fresh: bool,
+    counters: PresenterCounters,
+    settings: VideoRenderSettings,
+    /// Programs to build on the GL thread before the next draw.
+    warm_up: Option<TransferFunction>,
+    /// The last draw was a paused picture tone-mapped before its dynamic
+    /// peak came back: one more draw picks it up.
+    redraw_wanted: bool,
+    fallback_seq: u64,
+}
+
+impl Inner {
+    /// Draws the slot's picture over the whole current framebuffer
+    /// (`vp_w` x `vp_h` at the origin), or paints it black without one.
+    fn paint(&mut self, vp_w: u32, vp_h: u32, fit: FitMode, paused: bool) {
+        let Some(renderer) = self.renderer.as_mut().and_then(Pinned::on_gl_thread) else {
+            return;
+        };
+        if vp_w == 0 || vp_h == 0 {
+            return;
+        }
+        if let Some(transfer) = self.warm_up.take() {
+            if let Err(e) = renderer.warm_up(transfer) {
+                eprintln!("veylo: video warm-up failed: {e}");
+            }
+        }
+        let Some(frame) = self.frame.as_ref() else {
+            // Also lets Android's cached hardware-buffer images go.
+            renderer.clear_current_fb(vp_w, vp_h);
+            self.redraw_wanted = false;
+            return;
+        };
+        let zero_copy = matches!(frame, EngineFrame::ZeroCopy(_));
+        match renderer.render_engine_frame_to_current_fb(frame, vp_w, vp_h, fit) {
+            Ok(()) => {
+                let c = &mut self.counters;
+                c.drawn += 1;
+                if zero_copy {
+                    c.dmabuf_draws += 1;
+                } else {
+                    c.cpu_draws += 1;
+                }
+                if std::mem::take(&mut self.fresh) {
+                    c.uploaded += 1;
+                }
+                self.redraw_wanted = paused && renderer.dynamic_peak_pending();
+            }
+            Err(e) => {
+                if self.counters.import_failures == 0 {
+                    eprintln!("veylo: video draw failed: {e}");
+                }
+                self.counters.import_failures += 1;
+                if zero_copy {
+                    self.counters.dmabuf_failures += 1;
+                }
+                // Not retried on every repaint; a zero-copy frame's surface
+                // goes back to the decoder now.
+                self.frame = None;
+                self.fresh = false;
+                self.redraw_wanted = false;
+                renderer.clear_current_fb(vp_w, vp_h);
+            }
+        }
+    }
+}
+
+/// Shared handle to the presenter (`Clone + Send + Sync`): the app, the
+/// session's frame thread and egui's paint callbacks each hold one.
+#[derive(Clone)]
+pub struct VideoPresenter {
+    inner: Arc<Mutex<Inner>>,
+    /// The next open asks for CPU pictures: zero-copy ones could not be drawn.
+    dmabuf_skip: Arc<std::sync::atomic::AtomicBool>,
+    software_gl: bool,
+    dmabuf: bool,
+    has_renderer: bool,
+    /// The renderer and adapter, for the stats HUD (`"OpenGL · Mali-G52"`).
+    label: Arc<str>,
+    /// The `VEYLO_PROFILE` start line.
+    profile: Arc<str>,
+}
+
+/// The presenter of the open window, for the picture test (`picture_test.rs`).
+static CURRENT: Mutex<Option<VideoPresenter>> = Mutex::new(None);
+
+impl std::fmt::Debug for VideoPresenter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VideoPresenter")
+            .field("software_gl", &self.software_gl)
+            .field("dmabuf", &self.dmabuf)
+            .field("has_renderer", &self.has_renderer)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VideoPresenter {
+    fn with_renderer(renderer: Option<Renderer>, software_gl: bool) -> Self {
+        Self::build(renderer, software_gl, None)
+    }
+
+    #[cfg(target_os = "android")]
+    fn build(renderer: Option<Renderer>, software_gl: bool, _wgpu: Option<()>) -> Self {
+        Self::build_inner(renderer, software_gl, false)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn build(
+        renderer: Option<Renderer>,
+        software_gl: bool,
+        wgpu: Option<wgpu_path::WgpuVideo>,
+    ) -> Self {
+        let has_wgpu = wgpu.is_some();
+        let p = Self::build_inner(renderer, software_gl, has_wgpu);
+        p.lock().wgpu = wgpu;
+        p
+    }
+
+    fn build_inner(renderer: Option<Renderer>, software_gl: bool, has_wgpu: bool) -> Self {
+        #[cfg(not(windows))]
+        let dmabuf = renderer
+            .as_ref()
+            .is_some_and(Renderer::supports_dmabuf_import);
+        #[cfg(windows)]
+        let dmabuf = false;
+        let has_renderer = renderer.is_some() || has_wgpu;
+        let renderer = renderer.map(|r| Pinned {
+            renderer: std::mem::ManuallyDrop::new(r),
+            thread: std::thread::current().id(),
+        });
+        Self {
+            dmabuf_skip: Arc::default(),
+            inner: Arc::new(Mutex::new(Inner {
+                renderer,
+                #[cfg(not(target_os = "android"))]
+                wgpu: None,
+                fallback_reason: None,
+                fallback_logged: None,
+                frame: None,
+                fresh: false,
+                counters: PresenterCounters::default(),
+                settings: VideoRenderSettings::default(),
+                warm_up: None,
+                redraw_wanted: false,
+                fallback_seq: 0,
+            })),
+            software_gl,
+            dmabuf,
+            has_renderer,
+            label: Arc::from(""),
+            profile: Arc::from(""),
+        }
+    }
+
+    /// The presenter for the window eframe just made: on its wgpu device, or attached to its
+    /// GL context (then call from `App::new`, on the main thread, while that context is
+    /// current), or the RGBA fallback alone. Prints one line naming the renderer.
+    pub fn init(cc: &eframe::CreationContext<'_>) -> Self {
+        #[cfg(not(target_os = "android"))]
+        if let Some(rs) = cc.wgpu_render_state.as_ref() {
+            let video = wgpu_path::WgpuVideo::new(rs);
+            let software = video.is_software();
+            let label = video.label();
+            let profile = video.profile_line();
+            let mut p = Self::build(None, software, Some(video));
+            p.label = Arc::from(label.as_str());
+            p.profile = Arc::from(profile.as_str());
+            eprintln!("veylo: drawing with {label}");
+            return p.registered();
+        }
+        let Some(gl) = cc.gl.as_ref() else {
+            let p = Self::new_unavailable();
+            p.lock().fallback_reason = Some("the window has no GPU renderer".into());
+            return p.registered();
+        };
+        let p = Self::init_in_current_gl(gl);
+        if !p.has_renderer {
+            let reason = p.lock().fallback_reason.clone().unwrap_or_default();
+            if crate::gpu::gl_presenter_unavailable(&cc.egui_ctx) {
+                // The window closes before its first frame and opens again on wgpu.
+                return p.registered();
+            }
+            eprintln!(
+                "veylo: video uses the CPU fallback ({reason}): pictures are converted on the \
+                 CPU, at most {FALLBACK_MAX_WIDTH} pixels wide, HDR tone-mapped"
+            );
+        }
+        eprintln!("veylo: drawing with {}", p.label);
+        p.registered()
+    }
+
+    fn registered(self) -> Self {
+        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.clone());
+        self
+    }
+
+    /// The presenter of the open window, if any.
+    pub fn current() -> Option<Self> {
+        CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The renderer and adapter (`"wgpu · Direct3D 12 · Intel(R) UHD Graphics"`).
+    pub fn backend_label(&self) -> &str {
+        &self.label
+    }
+
+    /// The `VEYLO_PROFILE` start line: `Veylo profile GL <vendor> <renderer> ...` on OpenGL,
+    /// `Veylo profile WGPU <API> <adapter> ...` on wgpu.
+    pub fn profile_line(&self) -> &str {
+        &self.profile
+    }
+
+    /// Attaches to eframe's GL context. Call from `App::new` with
+    /// `cc.gl`, on the main thread, while that context is current; all
+    /// later draws must happen on this thread (egui_glow paint callbacks
+    /// do). Without EGL (GLX, Windows) the presenter falls back to RGBA.
+    pub fn init_in_current_gl(gl: &glow::Context) -> Self {
+        // SAFETY: plain glGetString calls on the current context.
+        let (vendor, name) = unsafe {
+            (
+                gl.get_parameter_string(glow::VENDOR),
+                gl.get_parameter_string(glow::RENDERER),
+            )
+        };
+        let software_gl = is_software_renderer_name(&name);
+        let (renderer, reason) = match attach_current() {
+            Ok(r) => (Some(r), None),
+            Err(e) => (None, Some(e)),
+        };
+        let mut p = Self::with_renderer(renderer, software_gl);
+        p.lock().fallback_reason = reason;
+        p.label = Arc::from(format!("OpenGL · {}", name.trim()).as_str());
+        p.profile = Arc::from(
+            format!(
+                "Veylo profile GL {vendor} {name} egl_renderer={} dmabuf={} software={}",
+                u8::from(p.has_renderer),
+                u8::from(p.dmabuf),
+                u8::from(p.software_gl),
+            )
+            .as_str(),
+        );
+        p
+    }
+
+    /// No GL at all (headless, tests): only the RGBA fallback works.
+    pub fn new_unavailable() -> Self {
+        Self::with_renderer(None, false)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a GPU renderer draws the picture: the EGL / CGL renderer on GL, the wgpu
+    /// pipeline on wgpu (else the RGBA fallback does).
+    pub fn has_gl_renderer(&self) -> bool {
+        self.has_renderer && !self.wgpu_failed()
+    }
+
+    /// The wgpu pipeline was refused at its first use (the RGBA fallback draws instead).
+    fn wgpu_failed(&self) -> bool {
+        #[cfg(not(target_os = "android"))]
+        return self.lock().wgpu.as_ref().is_some_and(|w| w.failed);
+        #[cfg(target_os = "android")]
+        false
+    }
+
+    /// Whether zero-copy frames can be drawn: `EngineConfig::prefer_dmabuf`.
+    pub fn supports_dmabuf_import(&self) -> bool {
+        self.dmabuf
+    }
+
+    /// Zero-copy pictures of this source could not be drawn: the next open (a retry) asks the
+    /// engine for CPU pictures instead, once.
+    pub fn skip_dmabuf_once(&self) {
+        self.dmabuf_skip
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether this open should leave zero-copy out ([`Self::skip_dmabuf_once`]); clears it.
+    pub fn take_dmabuf_skip(&self) -> bool {
+        self.dmabuf_skip
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether eframe's GL is a software rasteriser (llvmpipe, ...).
+    pub fn is_software_gl(&self) -> bool {
+        self.software_gl
+    }
+
+    /// How the last picture was drawn (default before any draw, or without
+    /// the EGL renderer).
+    pub fn draw_info(&self) -> DrawInfo {
+        let inner = self.lock();
+        #[cfg(not(target_os = "android"))]
+        if let Some(w) = inner.wgpu.as_ref() {
+            return w.draw_info(&inner.settings);
+        }
+        inner
+            .renderer
+            .as_ref()
+            .map(|p| p.renderer.draw_info())
+            .unwrap_or_default()
+    }
+
+    /// The measured scene peak of the last HDR picture (dynamic peak on).
+    pub fn dynamic_peak_nits(&self) -> Option<f32> {
+        let inner = self.lock();
+        inner
+            .renderer
+            .as_ref()
+            .and_then(|p| p.renderer.dynamic_peak_nits())
+    }
+
+    /// Picture controls for the next draws (any thread; no GL is touched).
+    pub fn set_settings(&self, settings: VideoRenderSettings) {
+        let mut inner = self.lock();
+        inner.settings = settings;
+        if let Some(p) = inner.renderer.as_mut() {
+            p.renderer.set_settings(settings);
+        }
+        #[cfg(not(target_os = "android"))]
+        if let Some(w) = inner.wgpu.as_mut() {
+            w.set_settings(settings);
+        }
+    }
+
+    pub fn settings(&self) -> VideoRenderSettings {
+        self.lock().settings
+    }
+
+    /// Builds the shader programs a `transfer` stream will draw with before
+    /// its first picture (on the next paint, on the GL thread).
+    pub fn warm_up(&self, transfer: TransferFunction) {
+        let mut inner = self.lock();
+        if inner.renderer.is_some() {
+            inner.warm_up = Some(transfer);
+        }
+        // One pipeline serves every transfer: build it before the first picture.
+        #[cfg(not(target_os = "android"))]
+        if let Some(w) = inner.wgpu.as_mut() {
+            w.want_build();
+        }
+    }
+
+    /// Drops the held picture (its decoder surface returns at once), forgets
+    /// the dynamic peak history and zeroes the counters.
+    pub fn reset_for_new_session(&self) {
+        let old = {
+            let mut inner = self.lock();
+            inner.fresh = false;
+            inner.redraw_wanted = false;
+            inner.counters = PresenterCounters::default();
+            if let Some(p) = inner.renderer.as_mut() {
+                p.renderer.reset_dynamic_peak();
+            }
+            #[cfg(not(target_os = "android"))]
+            if let Some(w) = inner.wgpu.as_mut() {
+                w.clear();
+            }
+            inner.frame.take()
+        };
+        drop(old);
+    }
+
+    pub fn counters(&self) -> PresenterCounters {
+        self.lock().counters
+    }
+
+    /// Whether a picture is held (drawn on every repaint).
+    pub fn has_frame(&self) -> bool {
+        let inner = self.lock();
+        #[cfg(not(target_os = "android"))]
+        if inner
+            .wgpu
+            .as_ref()
+            .is_some_and(wgpu_path::WgpuVideo::has_picture)
+        {
+            return true;
+        }
+        inner.frame.is_some()
+    }
+
+    /// A paused picture was drawn before its dynamic peak was measured:
+    /// request one more repaint to show it tone-mapped to that peak.
+    pub fn wants_repaint(&self) -> bool {
+        self.lock().redraw_wanted
+    }
+
+    /// Hands the newest decoded picture over (any thread: the session's
+    /// frame thread). The picture held so far is dropped now, so a
+    /// zero-copy one gives its surface back to the decoder at once. Returns
+    /// whether the slot was empty or held an already drawn picture (i.e.
+    /// a repaint should be requested).
+    pub fn submit_frame(&self, frame: EngineFrame) -> bool {
+        let (old, wake) = {
+            let mut inner = self.lock();
+            if !self.has_renderer && matches!(frame, EngineFrame::ZeroCopy(_)) {
+                inner.counters.unsupported += 1;
+                (Some(frame), false)
+            } else {
+                let was_fresh = std::mem::replace(&mut inner.fresh, true);
+                if was_fresh && inner.frame.is_some() {
+                    inner.counters.coalesced += 1;
+                }
+                (inner.frame.replace(frame), !was_fresh)
+            }
+        };
+        // Outside the lock: plane recycling / lease release may take a while.
+        drop(old);
+        wake
+    }
+
+    /// The paint callback that draws the held picture. egui_glow runs it
+    /// on the GL thread; the renderer draws over the **whole framebuffer**
+    /// (it sets its own viewport at the origin and paints letterbox bars
+    /// black), so `rect` should be the full screen rect and the callback
+    /// the first thing painted, with the HUD on top. `None` without the EGL
+    /// renderer: use [`Self::take_fallback_rgba`] then.
+    pub fn paint_callback(
+        &self,
+        rect: egui::Rect,
+        fit: FitMode,
+        paused: bool,
+    ) -> Option<egui::PaintCallback> {
+        if !self.has_renderer || self.wgpu_failed() {
+            return None;
+        }
+        #[cfg(not(target_os = "android"))]
+        if self.lock().wgpu.is_some() {
+            return Some(wgpu_path::paint_callback(self.inner.clone(), rect, fit));
+        }
+        let inner = self.inner.clone();
+        let callback = egui_glow::CallbackFn::new(move |info, _painter| {
+            let [w, h] = info.screen_size_px;
+            inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .paint(w, h, fit, paused);
+        });
+        Some(egui::PaintCallback {
+            rect,
+            callback: Arc::new(callback),
+        })
+    }
+
+    /// Without the EGL renderer: the newest CPU picture as RGBA8, once
+    /// (`None` when nothing new arrived since the last call). Wider
+    /// pictures are subsampled to at most `max_width` columns. The CPU
+    /// frame is released after conversion.
+    pub fn take_fallback_rgba(&self, max_width: u32) -> Option<FallbackPicture> {
+        let frame = {
+            let mut inner = self.lock();
+            #[cfg(not(target_os = "android"))]
+            let wgpu_draws = inner.wgpu.as_ref().is_some_and(|w| !w.failed);
+            #[cfg(target_os = "android")]
+            let wgpu_draws = false;
+            if inner.renderer.is_some() || wgpu_draws || !inner.fresh {
+                return None;
+            }
+            inner.fresh = false;
+            let settings = inner.settings;
+            (inner.frame.take()?, settings)
+        };
+        let (frame, settings) = frame;
+        let EngineFrame::Cpu(frame) = frame else {
+            return None;
+        };
+        let aspect = display_aspect(&frame);
+        let converted = cpu_path::frame_to_rgba(&frame, max_width, &settings);
+        let source = (frame.width, frame.height);
+        drop(frame);
+        let mut inner = self.lock();
+        let Some((width, height, rgba)) = converted else {
+            inner.counters.import_failures += 1;
+            return None;
+        };
+        // Say so once per picture size: which path, why, and any subsampling.
+        let shape = (source.0, source.1, width, height);
+        if inner.fallback_logged != Some(shape) {
+            inner.fallback_logged = Some(shape);
+            let reason = inner
+                .fallback_reason
+                .as_deref()
+                .unwrap_or("no GPU video pipeline");
+            let scaled = if (width, height) == (source.0 as usize, source.1 as usize) {
+                String::new()
+            } else {
+                format!(", shown at {width}x{height}")
+            };
+            eprintln!(
+                "veylo: CPU fallback picture ({reason}): {}x{} converted on the CPU{scaled}",
+                source.0, source.1
+            );
+        }
+        inner.fallback_seq += 1;
+        let c = &mut inner.counters;
+        c.uploaded += 1;
+        c.drawn += 1;
+        c.cpu_draws += 1;
+        Some(FallbackPicture {
+            seq: inner.fallback_seq,
+            width,
+            height,
+            rgba,
+            display_aspect: aspect,
+        })
+    }
+
+    /// [`Self::take_fallback_rgba`] at [`FALLBACK_MAX_WIDTH`], as
+    /// `(width, height, rgba)`.
+    // No caller: the player takes `FallbackPicture`s directly. Kept as the plain-tuple form.
+    #[allow(dead_code)]
+    pub fn fallback_cpu_rgba(&self) -> Option<(usize, usize, Vec<u8>)> {
+        self.take_fallback_rgba(FALLBACK_MAX_WIDTH)
+            .map(|p| (p.width, p.height, p.rgba))
+    }
+
+    /// Drops the GL renderer on the GL thread while its context is current
+    /// (eframe's `App::on_exit`). Elsewhere, or never called, the renderer
+    /// is leaked rather than freed without its context.
+    pub fn destroy_gl(&self) {
+        let mut inner = self.lock();
+        inner.frame = None;
+        #[cfg(not(target_os = "android"))]
+        if let Some(w) = inner.wgpu.as_mut() {
+            w.destroy();
+        }
+        let on_thread = inner
+            .renderer
+            .as_ref()
+            .is_some_and(|p| p.thread == std::thread::current().id());
+        if on_thread {
+            if let Some(mut p) = inner.renderer.take() {
+                // SAFETY: on the context's thread; `p` is not used again.
+                unsafe { std::mem::ManuallyDrop::drop(&mut p.renderer) };
+            }
+        }
+    }
+}
+
+/// Attaches the EGL renderer to the GL context current on this thread, or says why not.
+#[cfg(not(windows))]
+fn attach_current() -> Result<Renderer, String> {
+    // SAFETY: eframe's context is current on this thread now; every later
+    // GL call is confined to this thread (`Pinned`), and the renderer is
+    // only dropped here with the context current (`destroy_gl`) or leaked.
+    let attached = unsafe { EglDmaBufRenderer::new_in_current_gl_context(std::ptr::null_mut()) };
+    #[cfg(target_os = "macos")]
+    let attached = attached.or_else(|_| unsafe { EglDmaBufRenderer::new_in_current_cgl_context() });
+    match attached {
+        Ok(mut renderer) => {
+            // Shared: egui_glow's own GL state is saved and restored around
+            // every draw.
+            renderer.set_exclusive_context(false);
+            Ok(renderer)
+        }
+        Err(e) => Err(format!("the GL video presenter cannot attach: {e}")),
+    }
+}
+
+#[cfg(windows)]
+fn attach_current() -> Result<Renderer, String> {
+    Err("OpenGL on Windows has no EGL for the GL video presenter".into())
+}
+
+/// Width / height of the picture as shown: sample aspect ratio and a
+/// quarter-turn rotation applied.
+fn display_aspect(frame: &VideoFrame) -> f32 {
+    let (num, den) = frame.sar;
+    let sar = if num == 0 || den == 0 {
+        1.0
+    } else {
+        num as f32 / den as f32
+    };
+    let aspect = frame.width.max(1) as f32 * sar / frame.height.max(1) as f32;
+    if frame.rotation_deg % 180 == 90 {
+        1.0 / aspect
+    } else {
+        aspect
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use veylo_player::{ColorRange, ColorSpace, HdrMetadata, PixelFormat};
+
+    fn nv12(w: u32, h: u32, y: u8, cb: u8, cr: u8) -> VideoFrame {
+        let (cw, ch) = (w.div_ceil(2) as usize, h.div_ceil(2) as usize);
+        VideoFrame {
+            width: w,
+            height: h,
+            pts_secs: 0.0,
+            format: PixelFormat::Nv12,
+            color_space: ColorSpace::Bt709,
+            transfer: TransferFunction::Sdr,
+            color_range: ColorRange::Limited,
+            hdr_metadata: HdrMetadata::default(),
+            sar: (1, 1),
+            rotation_deg: 0,
+            y_plane: vec![y; (w * h) as usize],
+            y_stride: w,
+            uv_plane: [cb, cr].repeat(cw * ch),
+            uv_stride: (cw * 2) as u32,
+        }
+    }
+
+    #[test]
+    fn software_renderer_names() {
+        assert!(is_software_renderer_name(
+            "llvmpipe (LLVM 19.1.7, 256 bits)"
+        ));
+        assert!(is_software_renderer_name("Mesa softpipe"));
+        assert!(is_software_renderer_name("Software Rasterizer (swrast)"));
+        assert!(is_software_renderer_name("Google SwiftShader"));
+        assert!(is_software_renderer_name("LLVMPIPE"));
+        assert!(!is_software_renderer_name("Apple M2 Pro (G14S B1)"));
+        assert!(!is_software_renderer_name(
+            "AMD Radeon Graphics (radeonsi, renoir)"
+        ));
+        assert!(!is_software_renderer_name("Mali-G52"));
+        assert!(!is_software_renderer_name(""));
+    }
+
+    #[test]
+    fn unavailable_presenter_reports_no_gpu_paths() {
+        let p = VideoPresenter::new_unavailable();
+        assert!(!p.has_gl_renderer());
+        assert!(!p.supports_dmabuf_import());
+        assert!(!p.is_software_gl());
+        assert_eq!(p.draw_info(), DrawInfo::default());
+        assert_eq!(p.dynamic_peak_nits(), None);
+        assert!(p
+            .paint_callback(egui::Rect::EVERYTHING, FitMode::Fit, false)
+            .is_none());
+        assert!(p.take_fallback_rgba(64).is_none());
+    }
+
+    #[test]
+    fn fallback_counts_uploads_and_coalescing() {
+        let p = VideoPresenter::new_unavailable();
+        assert!(p.submit_frame(EngineFrame::Cpu(nv12(4, 4, 16, 128, 128))));
+        // A second picture before the UI took the first: coalesced, no wake.
+        assert!(!p.submit_frame(EngineFrame::Cpu(nv12(4, 4, 235, 128, 128))));
+        assert_eq!(p.counters().coalesced, 1);
+        let pic = p.take_fallback_rgba(64).expect("new picture");
+        assert_eq!((pic.width, pic.height), (4, 4));
+        assert_eq!(pic.seq, 1);
+        assert_eq!(&pic.rgba[..4], &[255, 255, 255, 255], "newest frame wins");
+        // Nothing new: no second hand-out, counters unchanged.
+        assert!(p.take_fallback_rgba(64).is_none());
+        let c = p.counters();
+        assert_eq!(
+            (c.uploaded, c.drawn, c.cpu_draws, c.dmabuf_draws),
+            (1, 1, 1, 0)
+        );
+        // The slot was drained: the next picture wakes the UI again.
+        assert!(p.submit_frame(EngineFrame::Cpu(nv12(4, 4, 16, 128, 128))));
+        let pic = p.take_fallback_rgba(64).unwrap();
+        assert_eq!(pic.seq, 2);
+        assert_eq!(&pic.rgba[..4], &[0, 0, 0, 255]);
+        p.reset_for_new_session();
+        assert_eq!(p.counters(), PresenterCounters::default());
+        assert!(!p.has_frame());
+    }
+
+    #[test]
+    fn fallback_subsamples_and_keeps_aspect() {
+        let p = VideoPresenter::new_unavailable();
+        let mut f = nv12(8, 4, 126, 128, 128);
+        f.sar = (2, 1);
+        p.submit_frame(EngineFrame::Cpu(f));
+        let pic = p.take_fallback_rgba(4).unwrap();
+        assert_eq!((pic.width, pic.height), (4, 2));
+        assert_eq!(pic.rgba.len(), 4 * 2 * 4);
+        assert!((pic.display_aspect - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rgba_frames_pass_through() {
+        let mut f = nv12(2, 1, 0, 0, 0);
+        f.format = PixelFormat::Rgba8;
+        f.y_plane = vec![10, 20, 30, 0, 40, 50, 60, 7];
+        f.y_stride = 8;
+        f.uv_plane.clear();
+        let (w, h, rgba) =
+            cpu_path::frame_to_rgba(&f, 16, &VideoRenderSettings::default()).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgba, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+    }
+
+    #[test]
+    fn short_planes_are_refused() {
+        let mut f = nv12(4, 4, 16, 128, 128);
+        f.y_plane.truncate(3);
+        assert!(cpu_path::frame_to_rgba(&f, 16, &VideoRenderSettings::default()).is_none());
+        let p = VideoPresenter::new_unavailable();
+        p.submit_frame(EngineFrame::Cpu(f));
+        assert!(p.take_fallback_rgba(16).is_none());
+        assert_eq!(p.counters().import_failures, 1);
+    }
+
+    #[test]
+    fn limited_range_colours() {
+        let f = nv12(2, 2, 0, 0, 0);
+        let m = cpu_path::Converter::new(&f, 8, &VideoRenderSettings::default());
+        assert_eq!(m.pixel(16, 128, 128), [0, 0, 0]);
+        assert_eq!(m.pixel(235, 128, 128), [255, 255, 255]);
+        let red = m.pixel(63, 102, 240);
+        assert!(red[0] > 240 && red[1] < 10 && red[2] < 10, "{red:?}");
+    }
+
+    #[test]
+    fn a_dmabuf_skip_is_taken_once_and_shared_by_clones() {
+        let p = VideoPresenter::new_unavailable();
+        assert!(!p.take_dmabuf_skip());
+        p.clone().skip_dmabuf_once();
+        assert!(p.take_dmabuf_skip());
+        assert!(!p.take_dmabuf_skip());
+    }
+}

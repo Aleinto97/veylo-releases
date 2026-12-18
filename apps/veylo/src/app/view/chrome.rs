@@ -1,0 +1,1599 @@
+//! The navigation is laid out in window space. Only the picture scrolls behind it.
+use super::*;
+
+/// The sections, in the order the bar shows them. Search is an orb of its own.
+const LINKS: [(Page, &str, &icons::Icon); 4] = [
+    (Page::Home, "Home", &icons::HOUSE),
+    (Page::Picks, "Picks", &icons::SPARKLES),
+    (Page::Library, "Library", &icons::STACK),
+    (Page::Settings, "Settings", &icons::SLIDERS),
+];
+/// The phone's bottom bar (`< 600 px`): all five sections (hidden on Title Details & keyboard up).
+const DOCK: [(Page, &str, &icons::Icon); 5] = [
+    (Page::Home, "Home", &icons::HOUSE),
+    (Page::Picks, "Picks", &icons::SPARKLES),
+    (Page::Search, "Search", &icons::SEARCH),
+    (Page::Library, "Library", &icons::STACK),
+    (Page::Settings, "Settings", &icons::SLIDERS),
+];
+/// Amber notification dot with a thin dark halo so it stays crisp over glass or solid fills.
+fn paint_badge_dot(p: &Painter, at: Pos2) {
+    p.circle_filled(at, 4.8, BLACK);
+    p.circle_filled(at, 3.4, AMBER);
+}
+/// A keycap chip inside the Shortcuts modal.
+fn paint_keycap(ui: &mut Ui, label: &str) {
+    let p = ui.painter();
+    let font = strong(12.5);
+    let galley = p.layout_no_wrap(label.to_owned(), font, WHITE);
+    let size = vec2((galley.size().x + 14.).max(26.), 26.);
+    let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(r, 7., white(0.09));
+    p.rect_stroke(r, 7., Stroke::new(1.0_f32, white(0.18)), StrokeKind::Inside);
+    p.galley(r.center() - galley.size() * 0.5, galley, WHITE);
+}
+/// The phone dock's own height, above any gesture bar.
+const DOCK_H: f32 = 64.;
+/// How long the navigation's lit capsule takes to slide to a new section.
+const TAB_SLIDE: f32 = 0.28;
+/// The name the bar gives a page, which is also its focus id.
+pub(super) fn link(page: Page) -> &'static str {
+    match page {
+        Page::Home => "Home",
+        Page::Picks => "Picks",
+        Page::Library => "Library",
+        Page::Search => "Search",
+        Page::Settings => "Settings",
+    }
+}
+fn hit(ui: &Ui, r: Rect, name: &str, selected: bool) -> Response {
+    let resp = ui.interact(r, Id::new(("navigation", name)), Sense::click());
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, name));
+    resp
+}
+/// The official Veylo closed-eye mark (`branding/veylo-symbol.svg`): one lower semicircle lid
+/// and five lashes fanning from its centre, all at uniform weight with square butt ends.
+fn brand_mark(p: &Painter, rect: Rect, ink: C) {
+    let s = rect.width().min(rect.height()) / 1024.0 * 1.15;
+    let origin = rect.center() + vec2(0.0, -165.0 * s);
+    let pt = |x: f32, y: f32| origin + vec2(x * s, y * s);
+    // Semicircle lid: M -220 0 A 220 220 0 0 0 220 0, stroke-width 48, butt caps.
+    const STEPS: usize = 24;
+    let (r_in, r_out) = (220.0 - 24.0, 220.0 + 24.0);
+    let mut mesh = egui::Mesh::default();
+    mesh.reserve_vertices((STEPS + 1) * 2);
+    mesh.reserve_triangles(STEPS * 2);
+    for i in 0..=STEPS {
+        let a = std::f32::consts::PI * (i as f32 / STEPS as f32);
+        let (ca, sa) = (a.cos(), a.sin());
+        mesh.colored_vertex(pt(r_in * ca, r_in * sa), ink);
+        mesh.colored_vertex(pt(r_out * ca, r_out * sa), ink);
+    }
+    for i in 0..STEPS as u32 {
+        let b = i * 2;
+        mesh.add_triangle(b, b + 1, b + 3);
+        mesh.add_triangle(b, b + 3, b + 2);
+    }
+    p.add(egui::Shape::mesh(mesh));
+    // Five lashes fanning from the centre, stroke-width 48, butt caps.
+    const LASHES: [((f32, f32), (f32, f32)); 5] = [
+        ((206.1, 119.0), (277.1, 160.0)),
+        ((119.0, 206.1), (170.0, 294.4)),
+        ((0.0, 238.0), (0.0, 354.0)),
+        ((-119.0, 206.1), (-170.0, 294.4)),
+        ((-206.1, 119.0), (-277.1, 160.0)),
+    ];
+    let hw = 24.0 * s;
+    for ((x0, y0), (x1, y1)) in LASHES {
+        let a = pt(x0, y0);
+        let b = pt(x1, y1);
+        let d = (b - a).normalized();
+        let n = vec2(-d.y, d.x) * hw;
+        p.add(egui::Shape::convex_polygon(
+            vec![a - n, b - n, b + n, a + n],
+            ink,
+            Stroke::NONE,
+        ));
+    }
+}
+/// A circular progress ring with a centred Play glyph (Flutter's `_RingPainter`),
+/// drawn inside the left end of the top-bar last-played pill.
+fn paint_play_ring(p: &Painter, center: Pos2, frac: f32, lamp: C) {
+    let radius = 16.5;
+    p.circle_stroke(center, radius, Stroke::new(2.0_f32, white(0.12)));
+    let frac = frac.clamp(0., 1.);
+    if frac > 0.001 {
+        // Keep the ring legible on dark glass even for a dim lamp.
+        let hi = lamp.r().max(lamp.g()).max(lamp.b());
+        let arc_color = if hi >= 165 {
+            lamp
+        } else {
+            let k = 220. / f32::from(hi.max(1));
+            C::from_rgb(
+                (f32::from(lamp.r()) * k).min(255.) as u8,
+                (f32::from(lamp.g()) * k).min(255.) as u8,
+                (f32::from(lamp.b()) * k).min(255.) as u8,
+            )
+        };
+        let steps = ((frac * 40.).ceil() as usize).clamp(4, 48);
+        let start = -std::f32::consts::FRAC_PI_2;
+        let sweep = std::f32::consts::TAU * frac;
+        let pts: Vec<Pos2> = (0..=steps)
+            .map(|i| {
+                let a = start + sweep * (i as f32 / steps as f32);
+                center + vec2(a.cos() * radius, a.sin() * radius)
+            })
+            .collect();
+        if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+            p.add(Shape::line(pts, Stroke::new(2.0_f32, arc_color)));
+            // Round end-caps.
+            p.circle_filled(first, 1.0, arc_color);
+            p.circle_filled(last, 1.0, arc_color);
+        }
+    }
+    icons::paint(
+        p,
+        Rect::from_center_size(center + vec2(1., 0.), Vec2::splat(15.)),
+        &icons::PLAY,
+        WHITE,
+        true,
+    );
+}
+
+/// The secondary line under the title in the top-bar last-played pill (matching Flutter).
+fn last_played_line(m: &Media) -> String {
+    if backend::in_progress(m) {
+        let ep = (m.kind != "movie")
+            .then(|| m.last_video_id.as_deref().and_then(backend::episode_label))
+            .flatten();
+        let left = remaining_minutes_label(m);
+        let parts: Vec<String> = [ep, left].into_iter().flatten().collect();
+        if !parts.is_empty() {
+            return parts.join(", ");
+        }
+        let ctx = backend::resume_context(m);
+        if !ctx.is_empty() && ctx != "In progress" {
+            return ctx;
+        }
+        return "Resume".to_owned();
+    }
+    if m.kind == "movie" {
+        "Watch again".to_owned()
+    } else if m.video_watched {
+        "Next episode".to_owned()
+    } else {
+        "Resume".to_owned()
+    }
+}
+
+fn remaining_minutes_label(m: &Media) -> Option<String> {
+    let left = m.duration_ms - m.position_ms;
+    if m.duration_ms <= 0 || left <= 0 {
+        return None;
+    }
+    let minutes = (left + 30_000) / 60_000;
+    Some(if minutes >= 60 {
+        format!("{} h {} min left", minutes / 60, minutes % 60)
+    } else {
+        format!("{minutes} min left")
+    })
+}
+
+/// Flutter's `_LastPlayedPill`: glass capsule right beside the Search orb showing the
+/// circular progress ring, Play icon, title and resume line; collapses cleanly to a
+/// 48 px ring orb when horizontal room is tight.
+fn last_played_pill(
+    ui: &Ui,
+    lamp: C,
+    m: &Media,
+    right_edge: f32,
+    left_limit: f32,
+    y: f32,
+) -> Option<Response> {
+    let avail = right_edge - left_limit;
+    if avail < 48. {
+        return None;
+    }
+    let p = ui.painter();
+    let resumes = backend::in_progress(m);
+    let frac = if resumes {
+        backend::progress_fraction(m).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let line = last_played_line(m);
+    let title_font = strong(14.5);
+    let line_font = FontId::proportional(12.5);
+    let tw = p
+        .layout_no_wrap(m.name.clone(), title_font.clone(), WHITE)
+        .size()
+        .x
+        .max(
+            p.layout_no_wrap(line.clone(), line_font.clone(), GREY)
+                .size()
+                .x,
+        );
+    let full_w = (48. + 4. + tw + 18.).min(280.);
+    let show_text = avail >= full_w.min(180.);
+    let w = if show_text { avail.min(full_w) } else { 48. };
+    let r = Rect::from_min_max(pos2(right_edge - w, y - 24.), pos2(right_edge, y + 24.));
+    let spoken = format!("{line}: {}", m.name);
+    let resp = ui
+        .interact(r, Id::new(("navigation", "last-played")), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, spoken.clone()));
+    let hot = ui.ctx().animate_bool_with_time(
+        resp.id.with("hot"),
+        resp.hovered() || resp.has_focus(),
+        ui.style().animation_time,
+    );
+    p.rect_filled(r, 24., glass(lamp, hot));
+    p.rect_stroke(
+        r,
+        24.,
+        Stroke::new(1.0_f32, edge().lerp_to_gamma(sheen(), hot)),
+        StrokeKind::Inside,
+    );
+    paint_play_ring(p, pos2(r.left() + 24., y), frac, lamp);
+    if show_text {
+        let tx = r.left() + 48. + 4.;
+        let max_tw = (r.right() - 16. - tx).max(16.);
+        let g_title = one(p, &m.name, title_font, WHITE, max_tw);
+        let g_line = one(p, &line, line_font, GREY, max_tw);
+        let gap = 1.5;
+        let total_h = g_title.size().y + gap + g_line.size().y;
+        let top = y - total_h * 0.5;
+        let th = g_title.size().y;
+        p.galley(pos2(tx, top), g_title, WHITE);
+        p.galley(pos2(tx, top + th + gap), g_line, GREY);
+    }
+    if resp.has_focus() {
+        ring(p, r, 24.);
+    }
+    Some(resp.tip(spoken))
+}
+
+/// A round glass button of the bar, drawn at a fixed place.
+fn bar_orb(
+    ui: &Ui,
+    lamp: C,
+    at: Pos2,
+    icon: &'static icons::Icon,
+    name: &str,
+    on: bool,
+) -> Response {
+    let r = Rect::from_center_size(at, Vec2::splat(48.));
+    let resp = hit(ui, r, name, on);
+    let hot = ui.ctx().animate_bool_with_time(
+        resp.id.with("hot"),
+        resp.hovered() || resp.has_focus(),
+        ui.style().animation_time,
+    );
+    let p = ui.painter();
+    let ink = if on {
+        p.rect_filled(r, 24., WHITE);
+        C::BLACK
+    } else {
+        p.rect_filled(r, 24., glass(lamp, hot));
+        p.rect_stroke(
+            r,
+            24.,
+            Stroke::new(1.0_f32, edge().lerp_to_gamma(sheen(), hot)),
+            StrokeKind::Inside,
+        );
+        WHITE
+    };
+    icons::paint(
+        p,
+        Rect::from_center_size(at, Vec2::splat(22.)),
+        icon,
+        ink,
+        on,
+    );
+    if resp.has_focus() {
+        ring(p, r, 24.);
+    }
+    resp
+}
+/// What the room behind the pages is drawn from.
+#[derive(Clone, PartialEq)]
+struct Room {
+    screen: Rect,
+    lamp: C,
+    wash: Option<([[u8; 3]; 24], f32)>,
+}
+/// The room's columns and rows of vertices.
+const ROOM_GRID: (usize, usize) = (24, 16);
+/// The artwork's 6 x 4 wash at `(x, y)` (0..1), blended between the cells' centres:
+/// straight RGB, 0..255.
+fn wash_at(cells: &[[u8; 3]; 24], x: f32, y: f32) -> [f32; 3] {
+    // Each cell's colour sits at its centre and holds flat out to the edge.
+    let axis = |t: f32, n: usize| {
+        let u = (t * n as f32 - 0.5).clamp(0., (n - 1) as f32);
+        let i = (u.floor() as usize).min(n - 2);
+        (i, u - i as f32)
+    };
+    let ((cx, fx), (cy, fy)) = (axis(x, 6), axis(y, 4));
+    let at = |c: usize, r: usize| cells[r * 6 + c];
+    let mut out = [0.; 3];
+    for (k, v) in out.iter_mut().enumerate() {
+        let top = at(cx, cy)[k] as f32 * (1. - fx) + at(cx + 1, cy)[k] as f32 * fx;
+        let bottom = at(cx, cy + 1)[k] as f32 * (1. - fx) + at(cx + 1, cy + 1)[k] as f32 * fx;
+        *v = top * (1. - fy) + bottom * fy;
+    }
+    out
+}
+/// The three layers of the room composited over black at each vertex, the way egui
+/// would blend them (premultiplied, in gamma space): the lamp's glow, the wash, the vignette.
+fn room(room: &Room) -> egui::Mesh {
+    let screen = room.screen;
+    let side = screen.width().min(screen.height());
+    let at = |x: f32, y: f32| screen.min + vec2(screen.width() * x, screen.height() * y);
+    let (source, centre) = (at(0.3, 0.15), at(0.3, 0.2));
+    let fall = [(0., 0.), (0.7, 0.56), (1., 1.)];
+    let (cols, rows) = ROOM_GRID;
+    let xs: Vec<f32> = (0..=cols).map(|i| i as f32 / cols as f32).collect();
+    let ys: Vec<f32> = (0..=rows).map(|i| i as f32 / rows as f32).collect();
+    let mut mesh = egui::Mesh::default();
+    mesh.reserve_vertices(xs.len() * ys.len());
+    mesh.reserve_triangles(cols * rows * 2);
+    for &y in &ys {
+        for &x in &xs {
+            let p = at(x, y);
+            let glow = room
+                .lamp
+                .gamma_multiply(0.25 * (1. - p.distance(source) / (1.15 * side)).max(0.));
+            let mut c = [glow.r() as f32, glow.g() as f32, glow.b() as f32];
+            if let Some((cells, shown)) = &room.wash {
+                let a = (0.44 * shown).clamp(0., 1.);
+                let w = wash_at(cells, x, y);
+                for k in 0..3 {
+                    c[k] = w[k] * a + c[k] * (1. - a);
+                }
+            }
+            let shade = 1. - art::ramp(&fall, p.distance(centre) / (1.25 * side));
+            let ch = |v: f32| (v * shade).round().clamp(0., 255.) as u8;
+            mesh.colored_vertex(p, C::from_rgb(ch(c[0]), ch(c[1]), ch(c[2])));
+        }
+    }
+    let n = xs.len() as u32;
+    for j in 0..rows as u32 {
+        for i in 0..cols as u32 {
+            let a = j * n + i;
+            mesh.add_triangle(a, a + 1, a + n + 1);
+            mesh.add_triangle(a, a + n + 1, a + n);
+        }
+    }
+    mesh
+}
+impl App {
+    /// The room behind every page: a glow of the lamp from the upper left, the artwork's
+    /// colours washed over it, and a vignette that returns the far corners to black.
+    /// The three layers are composited once into one opaque mesh, which is kept until the
+    /// window, the lamp or the wash changes: a repaint for a hover costs one shape.
+    fn ambient(&self, ui: &Ui, screen: Rect) {
+        if self.software_ui {
+            return;
+        }
+        let key = Room {
+            screen,
+            lamp: self.accent,
+            wash: self.wash,
+        };
+        let id = Id::new("ambient-room");
+        let ctx = ui.ctx();
+        let mesh = match ctx.data(|d| d.get_temp::<(Room, Arc<egui::Mesh>)>(id)) {
+            Some((was, mesh)) if was == key => mesh,
+            _ => {
+                let mesh = Arc::new(room(&key));
+                ctx.data_mut(|d| d.insert_temp(id, (key, mesh.clone())));
+                mesh
+            }
+        };
+        ui.painter().add(Shape::Mesh(mesh));
+    }
+    /// `nav` is the bar's own row and `dock` the phone's bottom bar down to the screen's
+    /// edge; `screen` is the whole window, system bars included.
+    fn header(
+        &mut self,
+        ui: &mut Ui,
+        screen: Rect,
+        nav: Rect,
+        phone: bool,
+        dock: Option<Rect>,
+        scrolled: bool,
+    ) {
+        let p = ui.painter();
+        let lamp = self.accent;
+        let small = phone;
+        let settings_dot = self.has_settings_dot();
+        let y = nav.center().y;
+        let g = if nav.width() <= 760. {
+            20.
+        } else if nav.width() <= 899. {
+            40.
+        } else {
+            48.
+        };
+        // At rest the bar only shades the top of the page. Once the page moves under it,
+        // smoke gathers behind the controls and thins out below them.
+        let smoke = ui
+            .ctx()
+            .animate_bool_with_time(Id::new("header-smoke"), scrolled, 0.18);
+        // Edge to edge, the status bar sits over the window's top: the bar's shade runs up
+        // under it at the strength it has at its own top edge.
+        let lead = Rect::from_min_max(screen.min, pos2(screen.max.x, nav.top()));
+        if lead.height() > 0. {
+            let a = 0.55 * (1. - smoke) + 0.99 * smoke;
+            p.rect_filled(lead, 0, C::from_black_alpha((a * 255.).round() as u8));
+        }
+        if scrolled {
+            // Prevent controls under the bar accepting clicks when scrolled.
+            ui.interact(
+                nav.union(lead),
+                Id::new("header-background"),
+                Sense::click().difference(Sense::focusable_noninteractive()),
+            );
+        }
+        // Scrolled, nothing may read through behind the controls: there is no backdrop blur
+        // here (Flutter blurs), so the smoke stays dense over the bar's whole height and only
+        // fades out in a short band below it.
+        let reach = Rect::from_min_max(nav.min, nav.max + vec2(0., 32.));
+        let bottom = nav.height() / reach.height();
+        let rest = [(0., 0.55), (bottom, 0.), (1., 0.)];
+        let gathered = [(0., 0.99), (0.58, 0.99), (bottom, 0.98), (1., 0.)];
+        art::sheet(
+            p,
+            reach,
+            &[0., 1.],
+            &[0., 0.58, bottom, 1.],
+            None,
+            |_, y| {
+                let a = art::ramp(&rest, y) * (1. - smoke) + art::ramp(&gathered, y) * smoke;
+                C::from_black_alpha((a * 255.).round() as u8)
+            },
+        );
+        let detail = self.detail.is_some();
+        let mut x = nav.left() + g;
+        let mut left_end;
+        if detail {
+            let at = pos2(x + 24., y);
+            if press(bar_orb(ui, lamp, at, &icons::ARROW_LEFT, "Back", false).tip("Back")) {
+                self.cancel_open();
+                self.sources = None;
+                self.detail = None;
+            }
+            left_end = x + 48.;
+        } else {
+            let size = if small { 42. } else { 46. };
+            let mark = Rect::from_min_size(pos2(x, y - size * 0.5), Vec2::splat(size));
+            brand_mark(p, mark, WHITE);
+            x += size + 16.;
+            left_end = x - 16.;
+        }
+        if let Some(bar) = dock {
+            // Black down to the screen's edge, under the gesture bar too; the sections
+            // keep to the dock's own row inside any side bars.
+            p.rect_filled(bar, 0, BLACK);
+            p.hline(bar.x_range(), bar.top(), Stroke::new(1.0_f32, divider()));
+            let row = Rect::from_min_max(
+                pos2(nav.left(), bar.top()),
+                pos2(nav.right(), bar.top() + DOCK_H),
+            );
+            for (i, (page, name, icon)) in DOCK.into_iter().enumerate() {
+                let w = row.width() / DOCK.len() as f32;
+                let r =
+                    Rect::from_min_size(row.min + vec2(i as f32 * w, 0.), vec2(w, row.height()));
+                // On a film page the section it was opened from stays lit.
+                let selected = self.page == page;
+                let resp = hit(ui, r, name, selected);
+                let ink = if selected || resp.hovered() || resp.has_focus() {
+                    WHITE
+                } else {
+                    GREY
+                };
+                let c = r.center_top();
+                icons::paint(
+                    p,
+                    Rect::from_center_size(c + vec2(0., 22.), Vec2::splat(22.)),
+                    icon,
+                    ink,
+                    selected,
+                );
+                if page == Page::Settings && settings_dot {
+                    paint_badge_dot(p, c + vec2(11., 13.));
+                }
+                p.text(
+                    c + vec2(0., 46.),
+                    Align2::CENTER_CENTER,
+                    name,
+                    strong(11.5),
+                    ink,
+                );
+                if resp.has_focus() {
+                    focus(p, r.shrink(5.), lamp);
+                }
+                if press(resp) {
+                    self.nav(page);
+                }
+            }
+        }
+        if !small && !detail {
+            // One glass pill holds the sections. The current one opens into its name.
+            let label = strong(15.5);
+            // The chosen section opens into its name and the lit capsule slides across to
+            // it; both glide (and settle) unless motion is still.
+            let ctx = ui.ctx();
+            let targets: [f32; LINKS.len()] = std::array::from_fn(|i| {
+                let (page, name, _) = LINKS[i];
+                if self.page == page {
+                    16. + 20.
+                        + 9.
+                        + p.layout_no_wrap(name.to_owned(), label.clone(), WHITE)
+                            .size()
+                            .x
+                        + 18.
+                } else {
+                    52.
+                }
+            });
+            let widths: [f32; LINKS.len()] = std::array::from_fn(|i| {
+                glide(
+                    ctx,
+                    Id::new(("navigation-width", LINKS[i].1)),
+                    targets[i],
+                    TAB_SLIDE,
+                )
+            });
+            let chosen = LINKS.iter().position(|(page, _, _)| *page == self.page);
+            let tray = Rect::from_min_size(
+                pos2(x, y - 28.),
+                vec2(widths.iter().sum::<f32>() + 10., 56.),
+            );
+            left_end = tray.right();
+            shadow(p, tray, 28., C::from_black_alpha(61), 20, 8);
+            p.rect_filled(tray, 28., glass(lamp, 0.));
+            rim(p, tray, 28., edge(), sheen(), 1.);
+            // Where the lit capsule is heading, and where it is now.
+            let indicator = chosen.map(|i| {
+                let from = targets[..i].iter().sum::<f32>();
+                let at = glide(ctx, Id::new("navigation-indicator"), from, TAB_SLIDE);
+                Rect::from_min_size(pos2(tray.left() + 5. + at, y - 23.), vec2(widths[i], 46.))
+            });
+            let mut left = tray.left() + 5.;
+            for ((page, name, icon), w) in LINKS.into_iter().zip(widths) {
+                let selected = self.page == page;
+                let r = Rect::from_min_size(pos2(left, y - 23.), vec2(w, 46.));
+                left += w;
+                let resp = hit(ui, r, name, selected);
+                let hot = ui.ctx().animate_bool_with_time(
+                    resp.id.with("hot"),
+                    resp.hovered() || resp.has_focus(),
+                    ui.style().animation_time,
+                );
+                if selected {
+                    let lit = indicator.unwrap_or(r);
+                    p.rect_filled(lit, 23., white(0.11 + 0.04 * hot));
+                    // The name is revealed as the capsule opens.
+                    let p = p.with_clip_rect(r.intersect(p.clip_rect()));
+                    let at = pos2(r.left() + 16. + 10., y);
+                    icons::paint(
+                        &p,
+                        Rect::from_center_size(at, Vec2::splat(20.)),
+                        icon,
+                        WHITE,
+                        false,
+                    );
+                    p.text(
+                        pos2(r.left() + 16. + 20. + 9., y),
+                        Align2::LEFT_CENTER,
+                        name,
+                        label.clone(),
+                        WHITE,
+                    );
+                } else {
+                    p.rect_filled(r.shrink2(vec2(3., 0.)), 23., white(0.08 * hot));
+                    icons::paint(
+                        p,
+                        Rect::from_center_size(r.center(), Vec2::splat(21.)),
+                        icon,
+                        WHITE.gamma_multiply(0.82 + 0.18 * hot),
+                        false,
+                    );
+                }
+                if page == Page::Settings && settings_dot {
+                    let dot_at = if selected {
+                        pos2(r.right() - 10., r.top() + 10.)
+                    } else {
+                        r.center() + vec2(10., -9.)
+                    };
+                    paint_badge_dot(p, dot_at);
+                }
+                if resp.has_focus() {
+                    ring(p, r, 23.);
+                }
+                let resp = if selected { resp } else { resp.tip(name) };
+                if press(resp) {
+                    self.nav(page);
+                }
+            }
+        }
+        // The right-hand controls: Search, with Flutter's last-played quick-resume pill right
+        // beside it. On phones, Settings and Search live in the 5-tab bottom bar. There is no
+        // Keyboard orb (the owner's choice): `?` and the Settings row open the shortcuts.
+        let mut at = pos2(nav.right() - g - 24., y);
+        if !small {
+            let on = !detail && self.page == Page::Search;
+            if press(bar_orb(ui, lamp, at, &icons::SEARCH, "Search", on).tip("Search   /")) {
+                self.nav(Page::Search);
+            }
+            at.x -= 60.;
+        }
+        if let Some(last) = self.last_played.clone() {
+            let current = self.known(&last);
+            let right_edge = at.x + 24.;
+            if let Some(resp) = last_played_pill(ui, lamp, &current, right_edge, left_end + 16., y)
+            {
+                if press(resp) {
+                    self.play(&current, None, false);
+                }
+            }
+        }
+    }
+    pub(in crate::app) fn view(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        // Every shared motion helper reads this: nothing moves under Reduce motion or on software GL.
+        set_still(&ctx, self.reduce_motion || self.software_ui);
+        let screen = ui.max_rect();
+        // The status bar, cutout and gesture bar over an edge-to-edge window (zero on desktop).
+        let bars = system_insets(&ctx);
+        let menu = ctx.memory(|m| m.any_popup_open());
+        // An add-on link's dialog answers Escape itself (see `addon_link`).
+        let link_open = self.addon_link.is_some();
+        if !menu && !link_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            if self.shortcuts_open {
+                self.shortcuts_open = false;
+            } else if self.opening {
+                self.cancel_open();
+            } else if self.theatre.is_some() {
+                self.close_theatre();
+            } else if self.sources.take().is_none() && self.detail.take().is_none() {
+                if self.page == Page::Search && !self.query.is_empty() {
+                    self.clear_search();
+                } else if self.page == Page::Library && !self.library_query.is_empty() {
+                    self.library_query.clear();
+                } else {
+                    self.nav(Page::Home)
+                }
+            }
+        }
+        let typing = ctx.wants_keyboard_input()
+            && self.detail.is_none()
+            && matches!(
+                self.page,
+                Page::Library | Page::Settings | Page::Search | Page::Picks
+            );
+        // `?` toggles the Shortcuts modal.
+        if !menu
+            && !typing
+            && !link_open
+            && self.sources.is_none()
+            && self.theatre.is_none()
+            && ctx.input_mut(|i| {
+                let hit = i.consume_key(Modifiers::SHIFT, Key::Questionmark)
+                    || i.consume_key(Modifiers::NONE, Key::Questionmark)
+                    || i.events
+                        .iter()
+                        .any(|e| matches!(e, Event::Text(t) if t == "?"));
+                if hit {
+                    i.events
+                        .retain(|e| !matches!(e, Event::Text(t) if t == "?"));
+                }
+                hit
+            })
+        {
+            self.shortcuts_open = !self.shortcuts_open;
+        }
+        if !menu && !self.shortcuts_open && self.sources.is_none() && self.theatre.is_none() {
+            // Ctrl+1..4 switch top-level tabs directly.
+            let tab_jump = ctx.input_mut(|i| {
+                if i.consume_key(Modifiers::COMMAND, Key::Num1) {
+                    Some(Page::Home)
+                } else if i.consume_key(Modifiers::COMMAND, Key::Num2) {
+                    Some(Page::Picks)
+                } else if i.consume_key(Modifiers::COMMAND, Key::Num3) {
+                    Some(Page::Library)
+                } else if i.consume_key(Modifiers::COMMAND, Key::Num4) {
+                    Some(Page::Settings)
+                } else {
+                    None
+                }
+            });
+            if let Some(page) = tab_jump {
+                self.nav(page);
+            }
+        }
+        if !menu
+            && !self.shortcuts_open
+            && self.sources.is_none()
+            && self.theatre.is_none()
+            && ctx.input_mut(|i| {
+                i.consume_key(Modifiers::COMMAND, Key::K)
+                    || (!typing && i.consume_key(Modifiers::NONE, Key::Slash))
+            })
+        {
+            // The field now takes focus in this very frame (see `tvnav::claim_focus`), so the
+            // "/" that opened Search must not also be typed into it.
+            ctx.input_mut(|i| {
+                i.events
+                    .retain(|e| !matches!(e, Event::Text(t) if t == "/"))
+            });
+            self.nav(Page::Search);
+        }
+        // Title Details single-letter shortcuts: P (Play/Resume), L (Like), D (Dislike),
+        // S (Save), W (Watched), O (Choose source).
+        if let Some(m) = self.detail.clone() {
+            if !menu
+                && !typing
+                && !self.shortcuts_open
+                && self.sources.is_none()
+                && self.theatre.is_none()
+                && !self.opening
+            {
+                let key = ctx.input_mut(|i| {
+                    [Key::P, Key::L, Key::D, Key::S, Key::W, Key::O]
+                        .into_iter()
+                        .find(|&k| i.consume_key(Modifiers::NONE, k))
+                });
+                if let Some(k) = key {
+                    let f = self.known(&m);
+                    let meta = self.meta.clone();
+                    match k {
+                        Key::P => {
+                            let (_, target_ep) = stage::series_primary_cta(&m, &f, meta.as_deref());
+                            self.play(&f, target_ep, false);
+                        }
+                        Key::L => self.change(&f, Change::Like),
+                        Key::D => self.change(&f, Change::Dislike),
+                        Key::S => self.change(&f, Change::Saved),
+                        Key::W => {
+                            if is_episodic(&f.kind) {
+                                let regular: Vec<String> = meta
+                                    .as_ref()
+                                    .map(|t| {
+                                        t.episodes
+                                            .iter()
+                                            .filter(|e| e.season > 0)
+                                            .map(|e| e.id.clone())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if !regular.is_empty() {
+                                    let all = self
+                                        .seen
+                                        .of(&f.key())
+                                        .is_some_and(|s| regular.iter().all(|id| s.contains(id)));
+                                    self.mark_episodes(&f, regular, !all);
+                                } else {
+                                    self.change(&f, Change::Watched);
+                                }
+                            } else {
+                                self.change(&f, Change::Watched);
+                            }
+                        }
+                        Key::O => {
+                            let (_, target_ep) = stage::series_primary_cta(&m, &f, meta.as_deref());
+                            let video = target_ep.unwrap_or_else(|| f.id.clone());
+                            self.choose_source(f, video);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let phone = screen.width() < 600. && !crate::is_tv();
+        let keyboard_up = cfg!(target_os = "android") && ctx.wants_keyboard_input();
+        let narrow = phone;
+        let nav = Rect::from_min_size(
+            screen.min + vec2(bars.left, bars.top),
+            vec2(
+                screen.width() - bars.left - bars.right,
+                if phone { 60. } else { 84. },
+            ),
+        );
+        let dock = (phone && self.detail.is_none() && !keyboard_up).then(|| {
+            Rect::from_min_max(
+                screen.left_bottom() - vec2(0., DOCK_H + bars.bottom),
+                screen.max,
+            )
+        });
+        // The pages run under the status bar (a picture reaches the top edge) but keep
+        // clear of side bars, and end above the dock or the gesture bar.
+        let mut body = screen;
+        body.min.x += bars.left;
+        body.max.x -= bars.right;
+        if let Some(bar) = dock {
+            body.set_bottom(bar.top());
+        }
+        // What the last page row keeps clear of under the gesture bar when there is no dock.
+        let foot = if dock.is_some() { 0. } else { bars.bottom };
+        // Pages with a picture start under the bar; the others start below it. Either way
+        // the page scrolls beneath the bar, which floats over the room.
+        let picture = self.detail.is_some() || matches!(self.page, Page::Home | Page::Picks);
+        if !picture {
+            self.accent = MIST;
+            // The Library takes its colours from the newest thing kept in it.
+            self.wash = None;
+            if self.page == Page::Library {
+                if let Some(poster) = self
+                    .library
+                    .first()
+                    .map(|m| m.poster.as_str())
+                    .filter(|p| !p.is_empty())
+                {
+                    if let Some((tex, _)) =
+                        self.art
+                            .get(&ctx, poster, art::poster_size(ctx.pixels_per_point()))
+                    {
+                        self.wash = Some((self.art.scene(&tex).wash, 1.));
+                    }
+                }
+            }
+        }
+        self.ambient(ui, screen);
+        ui.spacing_mut().button_padding.x = if narrow { 5. } else { 14. };
+        if self.reduce_motion {
+            ui.style_mut().animation_time = 0.;
+        }
+        // Whatever the viewer last touched decides what the page offers (see `Hand`).
+        let synthetic = self.touch.synthetic();
+        let (seen, travel, turn) =
+            ctx.input(|i| {
+                let mut seen = None;
+                let mut travel = false;
+                for e in &i.events {
+                    match e {
+                        Event::Touch { .. } => seen = Some(Hand::Touch),
+                        Event::Key {
+                            key:
+                                Key::Tab
+                                | Key::ArrowDown
+                                | Key::ArrowUp
+                                | Key::ArrowLeft
+                                | Key::ArrowRight,
+                            pressed: true,
+                            ..
+                        } => {
+                            travel = true;
+                            if seen != Some(Hand::Touch) {
+                                seen = Some(Hand::Keys);
+                            }
+                        }
+                        // The touch scroller's own wheel and pointer are not a mouse.
+                        Event::PointerMoved(_)
+                        | Event::PointerButton { .. }
+                        | Event::MouseWheel { .. }
+                            if seen.is_none() && !i.any_touches() && !synthetic =>
+                        {
+                            seen = Some(Hand::Mouse)
+                        }
+                        _ => (),
+                    }
+                }
+                let turn = if i.key_pressed(Key::PageDown) {
+                    -1.
+                } else if i.key_pressed(Key::PageUp) {
+                    1.
+                } else {
+                    0.
+                };
+                (seen, travel, turn)
+            });
+        if let Some(h) = seen {
+            ctx.data_mut(|d| d.insert_temp(Id::new(HAND), h));
+        }
+        // Tooltips fit the window and keep away from fingers.
+        tip_fit(&ctx);
+        let keys = hand(&ctx) == Hand::Keys;
+        // Follow the focus ourselves: arrow travel is settled after the frame, so egui's
+        // `gained_focus` never fires for it. The frame after a key shows where it went.
+        if travel {
+            ctx.request_repaint();
+        }
+        // A television's Up/Down were taken from egui in `raw_input_hook` (see `tvnav`):
+        // move to the section above or below, and from the top-most row on to the bar.
+        let bar = Id::new((
+            "navigation",
+            if narrow && self.page == Page::Settings {
+                "Settings"
+            } else {
+                link(self.page)
+            },
+        ));
+        if !menu && self.sources.is_none() {
+            tvnav::step(&ctx, bar);
+        }
+        let focused = ctx.memory(|m| m.focused());
+        let last = ctx
+            .data(|d| d.get_temp::<Option<Id>>(Id::new("focus-last")))
+            .flatten();
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::new("focus-last"), focused);
+            match focused.filter(|_| keys && focused != last) {
+                Some(id) => d.insert_temp(Id::new(MOVED), id),
+                None => {
+                    d.remove::<Id>(Id::new(MOVED));
+                }
+            }
+        });
+        // Opening a film by key lands on Play; coming back returns to where it was opened.
+        let view = (
+            Id::new((self.page, self.detail.as_ref().map(|m| (&m.kind, &m.id)))),
+            self.detail.is_some(),
+        );
+        let was = ctx.data_mut(|d| {
+            let was = d.get_temp::<(Id, bool)>(Id::new("view-last"));
+            d.insert_temp(Id::new("view-last"), view);
+            was
+        });
+        if let Some(was) = was.filter(|w| *w != view && keys) {
+            let back = Id::new("view-return");
+            match (was.1, view.1) {
+                (false, true) => {
+                    ctx.data_mut(|d| {
+                        match focused {
+                            Some(id) => d.insert_temp(back, id),
+                            None => {
+                                d.remove::<Id>(back);
+                            }
+                        }
+                        d.insert_temp(Id::new(SEED), true);
+                    });
+                }
+                (true, true) => ctx.data_mut(|d| d.insert_temp(Id::new(SEED), true)),
+                (true, false) => {
+                    let id = ctx.data_mut(|d| {
+                        let id = d.get_temp::<Id>(back);
+                        d.remove::<Id>(back);
+                        id
+                    });
+                    if let Some(id) = id {
+                        ctx.memory_mut(|m| m.request_focus(id));
+                    }
+                }
+                _ => (),
+            }
+            ctx.request_repaint();
+        }
+        // First arrow press with nothing focused: give the remote (or keyboard) a
+        // starting point. On a film stage that is Play; elsewhere the first control.
+        let arrows = ctx.input(|i| {
+            let down = i.key_pressed(Key::ArrowDown);
+            let any = down
+                || i.key_pressed(Key::ArrowUp)
+                || i.key_pressed(Key::ArrowLeft)
+                || i.key_pressed(Key::ArrowRight);
+            if crate::is_tv() {
+                any
+            } else {
+                down
+            }
+        });
+        // The press that wakes focus must not also travel: egui has already read this
+        // arrow as a direction for the current pass, so the focus is given on the next.
+        let wake = Id::new("wake-focus");
+        if arrows && !menu && self.sources.is_none() && ctx.memory(|m| m.focused().is_none()) {
+            ctx.data_mut(|d| d.insert_temp(wake, true));
+            ctx.request_repaint();
+        } else if ctx
+            .data_mut(|d| d.remove_temp::<bool>(wake))
+            .unwrap_or(false)
+            && ctx.memory(|m| m.focused().is_none())
+        {
+            if picture {
+                ctx.data_mut(|d| d.insert_temp(Id::new(SEED), true));
+            } else {
+                let here = if narrow && self.page == Page::Settings {
+                    "Settings"
+                } else {
+                    link(self.page)
+                };
+                ctx.memory_mut(|m| m.request_focus(Id::new(("navigation", here))));
+            }
+        }
+        // The navigation lives on its own layer above the page: it is laid out first,
+        // so Tab reaches it first, and painted last, so the picture scrolls under it.
+        let offset_id = Id::new(("page-offset", self.page, self.detail.is_some()));
+        let scrolled = ctx.data(|d| d.get_temp::<f32>(offset_id)).unwrap_or(0.);
+        egui::Area::new(Id::new("chrome"))
+            .order(Order::Middle)
+            .fixed_pos(screen.min)
+            .constrain(false)
+            .show(&ctx, |top| {
+                top.set_clip_rect(screen);
+                self.header(top, screen, nav, phone, dock, scrolled >= 6.);
+            });
+        let mut child = ui.new_child(UiBuilder::new().max_rect(body));
+        child.set_clip_rect(body);
+        let scroll = scroller(&child, ScrollArea::vertical())
+            .id_salt((self.page, self.detail.as_ref().map(|m| (&m.kind, &m.id))))
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                ui.set_width(ui.available_width());
+                tvnav::page_layer(&ctx, ui.layer_id());
+                if turn != 0. && !menu && self.sources.is_none() {
+                    ui.scroll_with_delta(vec2(0., turn * body.height() * 0.85));
+                }
+                if !picture {
+                    ui.add_space(nav.bottom() - screen.top());
+                }
+                if let Some(m) = self.detail.clone() {
+                    self.details(ui, &m)
+                } else {
+                    match self.page {
+                        Page::Home | Page::Picks => self.discovery(ui),
+                        Page::Search => self.search_view(ui),
+                        Page::Library => self.library_view(ui),
+                        Page::Settings => self.settings(ui),
+                    }
+                }
+                ui.add_space(52. + foot);
+                // Whatever took focus without bringing itself into view is brought here.
+                let moved = Id::new(MOVED);
+                if let Some(r) = ui
+                    .data(|d| d.get_temp::<Id>(moved))
+                    .and_then(|id| ctx.read_response(id))
+                {
+                    if r.layer_id == ui.layer_id() && !safe(&ctx).contains_rect(r.rect) {
+                        ui.scroll_to_rect(r.rect, Some(Align::Center));
+                    }
+                }
+            });
+        tvnav::close_frame(&ctx);
+        if self.detail.is_none() {
+            // The last film page's sections hold its title page; they go with the page.
+            details::forget_sections(&ctx);
+        }
+        ctx.data_mut(|d| {
+            d.insert_temp(offset_id, scroll.state.offset.y);
+            d.remove_temp::<bool>(Id::new(SEED));
+        });
+        self.show_sources(&ctx);
+        // The trailer theatre says what it is doing on its own card.
+        let theatre = self.theatre.as_ref().is_some_and(Theatre::overlay);
+        self.theatre_cards(&ctx, screen);
+        self.shortcuts_modal(&ctx, screen);
+        self.addon_link_modal(&ctx, screen);
+        let toast = if theatre {
+            None
+        } else if self.opening {
+            Some("Opening source…      Cancel")
+        } else {
+            self.toast
+                .as_ref()
+                .filter(|(at, _)| at.elapsed() < Duration::from_secs(4))
+                .map(|(_, m)| m.as_str())
+        };
+        if let Some(msg) = toast {
+            let p = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("notice")));
+            let galley = p.layout(msg.into(), strong(14.), WHITE, screen.width() - 76.);
+            let r =
+                Rect::from_center_size(body.center_bottom() - vec2(0., 49. + foot), galley.size());
+            let bg = r.expand2(vec2(22., 14.));
+            let radius = (bg.height() / 2.).min(24.);
+            shadow(&p, bg, radius, C::from_black_alpha(120), 28, 10);
+            p.rect_filled(bg, radius, C::from_rgba_unmultiplied(18, 19, 23, 244));
+            rim(&p, bg, radius, edge(), sheen(), 1.);
+            p.galley(r.min, galley, WHITE);
+            if self.opening {
+                let cancel = hit(ui, bg, "Cancel opening", false);
+                if activate(cancel) {
+                    self.cancel_open();
+                }
+            } else if let Some((at, _)) = &self.toast {
+                ctx.request_repaint_after(Duration::from_secs(4).saturating_sub(at.elapsed()));
+            }
+        } else if !theatre
+            && !self.shortcuts_open
+            && self.sources.is_none()
+            && self.addon_link.is_none()
+        {
+            self.update_notice(&ctx, body, foot);
+        }
+    }
+}
+
+/// What was pressed on the trailer theatre's cards.
+#[derive(Clone, Copy, PartialEq)]
+enum TheatreAct {
+    Retry,
+    Browser,
+    Close,
+}
+impl App {
+    /// The in-app trailer theatre over the page (Flutter's `TheatreScreen` before the picture):
+    /// the clip's own frame, "Loading trailer…" while its stream is resolved, and an error card
+    /// with Retry and Open in browser when it could not be. It draws only while a trailer is
+    /// loading or has failed, so an idle page asks for no frames.
+    fn theatre_cards(&mut self, ctx: &Context, screen: Rect) {
+        let Some(t) = self.theatre.as_ref().filter(|t| t.overlay()) else {
+            return;
+        };
+        let clip = t.clip().clone();
+        let film = t.title.clone();
+        let (index, count) = (t.index + 1, t.clips.len());
+        let failed = match &t.phase {
+            TheatrePhase::Failed(e) => Some(e.clone()),
+            _ => None,
+        };
+        let lamp = self.accent;
+        let keys = hand(ctx) == Hand::Keys;
+        let still = still(ctx);
+        let mut act = None;
+        egui::Area::new(Id::new("theatre"))
+            .order(Order::Foreground)
+            .fixed_pos(screen.min)
+            .constrain(false)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(screen);
+                // The page beneath takes no pointer while the theatre is up.
+                let _ = ui.interact(screen, Id::new("theatre-scrim"), Sense::click());
+                let bars = system_insets(ctx);
+                let room = Rect::from_min_max(
+                    screen.min + vec2(bars.left + 16., bars.top + 16.),
+                    screen.max - vec2(bars.right + 16., bars.bottom + 16.),
+                );
+                ui.painter()
+                    .rect_filled(screen, 0., C::from_black_alpha(232));
+                let w = room.width().min(640.);
+                // The frame keeps 16:9 unless the window is too short for it and the text.
+                let text_h = 176.;
+                let pic_h = (w * 9. / 16.).min((room.height() - text_h).max(90.));
+                let card = Rect::from_center_size(room.center(), vec2(w, pic_h + text_h));
+                let pic = Rect::from_min_size(card.min, vec2(w, pic_h));
+                let p = ui.painter().clone();
+                shadow(&p, pic, 18., C::from_black_alpha(150), 28, 10);
+                p.rect_filled(pic, 18., SEAT);
+                if let Some((tex, _)) = self.art.get(ctx, &clip.thumbnail(), 480) {
+                    picture(&p, pic, &tex, 18, 0.5);
+                }
+                let scrim = veil(
+                    ctx,
+                    "theatre",
+                    &[
+                        (0., C::from_black_alpha(90)),
+                        (1., C::from_black_alpha(190)),
+                    ],
+                );
+                veiled(&p, pic, 18, &scrim);
+                p.rect_stroke(pic, 18., Stroke::new(1.0_f32, edge()), StrokeKind::Inside);
+                let kind = if clip.kind.is_empty() {
+                    "Trailer"
+                } else {
+                    clip.kind.as_str()
+                };
+                plate(&p, pic.min + vec2(12., 12.), false, kind, 11., 8., 20.);
+                if count > 1 {
+                    let n = format!("{index} of {count}");
+                    plate(
+                        &p,
+                        pic.right_top() + vec2(-12., 12.),
+                        true,
+                        &n,
+                        11.,
+                        8.,
+                        20.,
+                    );
+                }
+                let mid = Rect::from_center_size(pic.center(), Vec2::splat(52.));
+                match &failed {
+                    Some(_) => icons::paint(&p, mid.shrink(8.), &icons::ALERT, WHITE, false),
+                    None if still => {
+                        icons::paint(&p, mid.shrink(8.), &icons::CLAPPER, WHITE, false)
+                    }
+                    None => {
+                        ui.put(mid, egui::Spinner::new().size(40.).color(WHITE));
+                    }
+                }
+                let name = if clip.name.is_empty() {
+                    kind
+                } else {
+                    clip.name.as_str()
+                };
+                let mut y = pic.bottom() + 16.;
+                let g = one(&p, name, head(22.), WHITE, w);
+                let h = g.size().y;
+                p.galley(pos2(card.left(), y), g, WHITE);
+                y += h + 2.;
+                if !film.is_empty() {
+                    let g = one(&p, &film, strong(14.), GREY, w);
+                    let h = g.size().y;
+                    p.galley(pos2(card.left(), y), g, GREY);
+                    y += h;
+                }
+                y += 10.;
+                let status = failed.as_deref().unwrap_or("Loading trailer…");
+                let colour = if failed.is_some() { SYNOPSIS } else { GREY };
+                let g = limited(&p, status, strong(14.), colour, w, 2);
+                let h = g.size().y;
+                p.galley(pos2(card.left(), y), g, colour);
+                y += h + 14.;
+                let row = Rect::from_min_max(pos2(card.left(), y), pos2(card.right(), y + 48.));
+                let mut ui = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(row)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                ui.spacing_mut().item_spacing.x = 10.;
+                let mut ours = vec![];
+                if failed.is_some() {
+                    let retry = pill(
+                        &mut ui,
+                        lamp,
+                        Pill::new("Retry").icon(&icons::REFRESH).look(Look::Accent),
+                    );
+                    ours.push(retry.id);
+                    if press(retry) {
+                        act = Some(TheatreAct::Retry);
+                    }
+                    let open = pill(
+                        &mut ui,
+                        lamp,
+                        Pill::new("Open in browser").icon(&icons::GLOBE),
+                    );
+                    ours.push(open.id);
+                    if press(open.tip("Opens YouTube in your browser")) {
+                        act = Some(TheatreAct::Browser);
+                    }
+                    let close = pill(&mut ui, lamp, Pill::new("Close").icon(&icons::CLOSE));
+                    ours.push(close.id);
+                    if press(close) {
+                        act = Some(TheatreAct::Close);
+                    }
+                } else {
+                    let cancel = pill(&mut ui, lamp, Pill::new("Cancel").icon(&icons::CLOSE));
+                    ours.push(cancel.id);
+                    if press(cancel) {
+                        act = Some(TheatreAct::Close);
+                    }
+                }
+                // A remote or keyboard always has a button of the card in hand.
+                if keys && !ctx.memory(|m| m.focused().is_some_and(|f| ours.contains(&f))) {
+                    ctx.memory_mut(|m| m.request_focus(ours[0]));
+                }
+            });
+        match act {
+            Some(TheatreAct::Retry) => self.retry_trailer(),
+            Some(TheatreAct::Browser) => self.trailer_in_browser(),
+            Some(TheatreAct::Close) => self.close_theatre(),
+            None => (),
+        }
+    }
+
+    /// Context-aware keyboard shortcuts modal (`?` or top-bar Keyboard orb), matching Flutter.
+    fn shortcuts_modal(&mut self, ctx: &Context, screen: Rect) {
+        if !self.shortcuts_open {
+            return;
+        }
+        let mut rows: Vec<(&[&str], &str)> = Vec::new();
+        let heading_ctx = if self.opening {
+            rows.push((&["Esc"], "Cancel opening"));
+            "Opening"
+        } else if self.page == Page::Search && self.detail.is_none() {
+            rows.push((&["Enter"], "Open best match or search"));
+            rows.push((&["Esc"], "Clear or close search"));
+            "Search"
+        } else if self.detail.is_some() {
+            rows.push((&["P"], "Play or resume"));
+            rows.push((&["L"], "Like"));
+            rows.push((&["D"], "Not for me"));
+            rows.push((&["S"], "Save"));
+            rows.push((&["W"], "Watched"));
+            rows.push((&["O"], "Choose source"));
+            rows.push((&["Esc"], "Back"));
+            "Title"
+        } else {
+            if self.page == Page::Picks {
+                rows.push((&["Left", "Right"], "Keep the left or right card"));
+                rows.push((&["S"], "Skip: two other titles, nothing learned"));
+                rows.push((&["N"], "Neither: steer away from both"));
+            }
+            link(self.page)
+        };
+        if !self.opening {
+            rows.push((&["Ctrl", "K"], "Search"));
+            rows.push((&["Ctrl", "1–4"], "Home / Picks / Library / Settings"));
+            if self.page != Page::Search || self.detail.is_some() {
+                rows.push((&["/"], "Search"));
+            }
+        }
+        rows.push((&["?"], "Show or hide shortcuts"));
+
+        let lamp = self.accent;
+        let mut close = false;
+        egui::Area::new(Id::new("shortcuts-modal"))
+            .order(Order::Foreground)
+            .fixed_pos(screen.min)
+            .constrain(false)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(screen);
+                let scrim = ui.interact(screen, Id::new("shortcuts-scrim"), Sense::click());
+                ui.painter()
+                    .rect_filled(screen, 0., C::from_black_alpha(158));
+                let w = (screen.width() - 48.).min(580.);
+                let h =
+                    (screen.height() - 48.).min((82. + rows.len() as f32 * 42. + 22.).min(540.));
+                let card = Rect::from_center_size(screen.center(), vec2(w, h));
+                if scrim.clicked()
+                    && ui.input(|i| i.pointer.interact_pos().is_some_and(|p| !card.contains(p)))
+                {
+                    close = true;
+                }
+                let _ = ui.interact(card, Id::new("shortcuts-card-hit"), Sense::click());
+                let p = ui.painter();
+                shadow(p, card, 28., C::from_black_alpha(140), 32, 12);
+                p.rect_filled(card, 28., C::from_rgba_unmultiplied(18, 19, 24, 246));
+                rim(p, card, 28., edge(), sheen(), 1.);
+
+                let header = Rect::from_min_size(card.min, vec2(w, 64.));
+                let badge_c = pos2(header.left() + 37., header.center().y);
+                p.circle_filled(badge_c, 17., white(0.08));
+                icons::paint(
+                    p,
+                    Rect::from_center_size(badge_c, Vec2::splat(18.)),
+                    &icons::KEYBOARD,
+                    WHITE,
+                    false,
+                );
+                p.text(
+                    pos2(badge_c.x + 29., header.center().y),
+                    Align2::LEFT_CENTER,
+                    format!("{heading_ctx} shortcuts"),
+                    head(18.),
+                    WHITE,
+                );
+                let close_r = Rect::from_center_size(
+                    pos2(header.right() - 36., header.center().y),
+                    Vec2::splat(40.),
+                );
+                if activate(orb_at(
+                    ui,
+                    close_r,
+                    Id::new("shortcuts-close"),
+                    &icons::CLOSE,
+                    "Close shortcuts",
+                    false,
+                )) {
+                    close = true;
+                }
+                p.hline(
+                    card.x_range(),
+                    header.bottom(),
+                    Stroke::new(1.0_f32, divider()),
+                );
+
+                let body = Rect::from_min_max(
+                    pos2(card.left() + 22., header.bottom() + 8.),
+                    pos2(card.right() - 22., card.bottom() - 14.),
+                );
+                let mut child = ui.new_child(UiBuilder::new().max_rect(body));
+                ScrollArea::vertical()
+                    .id_salt("shortcuts-rows")
+                    .auto_shrink([false, false])
+                    .show(&mut child, |ui| {
+                        for (keys, what) in &rows {
+                            ui.allocate_ui_with_layout(
+                                vec2(ui.available_width(), 40.),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.allocate_ui_with_layout(
+                                        vec2(128., 40.),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.;
+                                            for k in *keys {
+                                                paint_keycap(ui, k);
+                                            }
+                                        },
+                                    );
+                                    ui.add(
+                                        Label::new(RichText::new(*what).size(14.5).color(SYNOPSIS))
+                                            .wrap(),
+                                    );
+                                },
+                            );
+                        }
+                    });
+                let _ = lamp;
+            });
+        if close {
+            self.shortcuts_open = false;
+        }
+    }
+
+    /// Bottom-centred glass app update pill (Flutter's `UpdateNotice`): the offer, the download's
+    /// progress, Android's permission step and a failure with Try again; Later puts it away for
+    /// this session (Settings keeps an Update row).
+    fn update_notice(&mut self, ctx: &Context, body: Rect, foot: f32) {
+        use crate::updater::Step;
+        let Some(release) = self
+            .update
+            .clone()
+            .filter(|_| self.update_step != Step::Later)
+        else {
+            return;
+        };
+        let working = self.update_step == Step::Working;
+        let progress = crate::updater::progress();
+        let (line, action) =
+            crate::updater::pill_copy(&self.update_step, &release.version, progress);
+        let warn = matches!(self.update_step, Step::Failed(_));
+        if working {
+            // The download moves the line and the bar on its own.
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        let lamp = self.accent;
+        let mut update = false;
+        let mut later = false;
+        egui::Area::new(Id::new("update-notice"))
+            .order(Order::Foreground)
+            .fixed_pos(body.min)
+            .constrain(false)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(body);
+                let p = ui.painter();
+                let font = strong(14.5);
+                let btn_w = pill_width(ui, action, false, Size::Small);
+                // Icon, text, button and Later; a phone's width wraps the text onto two lines.
+                let chrome_w =
+                    18. + 19. + 10. + 12. + btn_w + if working { 10. } else { 6. + 36. + 10. };
+                let max_w = (body.width() - 24.).max(200.);
+                let text_room = (max_w - chrome_w).max(90.);
+                let galley = p.layout(line.clone(), font.clone(), WHITE, text_room);
+                let text_w = galley.size().x.min(text_room);
+                let rows = galley.rows.len().max(1) as f32;
+                let card_w = (chrome_w + text_w).min(max_w);
+                let card_h = if rows > 1. { 28. + rows * 19. } else { 50. };
+                let center = pos2(body.center().x, body.bottom() - foot - 16. - card_h * 0.5);
+                let card = Rect::from_center_size(center, vec2(card_w, card_h));
+                let radius = 25.;
+                let _ = ui.interact(card, Id::new("update-notice-hit"), Sense::click());
+                shadow(p, card, radius, C::from_black_alpha(120), 28, 10);
+                p.rect_filled(card, radius, C::from_rgba_unmultiplied(18, 19, 24, 244));
+                rim(p, card, radius, edge(), sheen(), 1.);
+                if working {
+                    // A thin bar along the bottom edge: how much of the file is here.
+                    if let (got, Some(total)) = progress {
+                        let f = (got as f32 / total.max(1) as f32).clamp(0., 1.);
+                        let track = Rect::from_min_max(
+                            pos2(card.left() + radius, card.bottom() - 5.),
+                            pos2(card.right() - radius, card.bottom() - 3.),
+                        );
+                        p.rect_filled(track, 1., white(0.10));
+                        let mut done = track;
+                        done.set_width(track.width() * f);
+                        p.rect_filled(done, 1., lamp);
+                    }
+                }
+
+                let mut row = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(card.shrink2(vec2(14., 4.)))
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                row.spacing_mut().item_spacing.x = 10.;
+                let (ir, _) = row.allocate_exact_size(Vec2::splat(18.), Sense::hover());
+                let (icon, ink) = if warn {
+                    (&icons::ALERT, AMBER)
+                } else {
+                    (&icons::REFRESH, lamp)
+                };
+                icons::paint(row.painter(), ir, icon, ink, false);
+                // Left-aligned in its own column (add_sized would justify a wrapped line).
+                row.allocate_ui_with_layout(
+                    vec2(text_w, card_h - 8.),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_width(text_w);
+                        ui.add(Label::new(RichText::new(&line).font(font).color(WHITE)).wrap());
+                    },
+                );
+                let upd = Pill::new(action).size(Size::Small).look(Look::Accent);
+                let resp = row.add_enabled_ui(!working, |ui| pill(ui, lamp, upd)).inner;
+                if activate(resp) {
+                    update = true;
+                }
+                if !working {
+                    let close_orb = Orb {
+                        size: 34.,
+                        bare: true,
+                        ..Default::default()
+                    };
+                    if activate(orb(&mut row, lamp, &icons::CLOSE, "Later", close_orb)) {
+                        later = true;
+                    }
+                }
+            });
+        if update {
+            self.start_update();
+        } else if later {
+            self.update_step = Step::Later;
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(wash: Option<([[u8; 3]; 24], f32)>) -> Room {
+        Room {
+            screen: Rect::from_min_size(Pos2::ZERO, vec2(1600., 900.)),
+            lamp: C::from_rgb(200, 150, 90),
+            wash,
+        }
+    }
+
+    #[test]
+    fn the_room_is_one_opaque_mesh() {
+        let mesh = room(&key(None));
+        let (cols, rows) = ROOM_GRID;
+        assert_eq!(mesh.vertices.len(), (cols + 1) * (rows + 1));
+        assert_eq!(mesh.indices.len(), cols * rows * 6);
+        assert!(mesh.vertices.iter().all(|v| v.color.a() == 255));
+        // The glow sits up and to the left; the far corner returns to black.
+        let lit = mesh
+            .vertices
+            .iter()
+            .map(|v| v.color.r() as u32)
+            .max()
+            .unwrap();
+        let corner = mesh.vertices.last().unwrap().color;
+        assert!(lit > 20, "{lit}");
+        assert_eq!((corner.r(), corner.g(), corner.b()), (0, 0, 0));
+    }
+
+    #[test]
+    fn the_wash_shows_its_cells_and_fades_with_shown() {
+        let mut cells = [[240u8, 0, 0]; 24];
+        cells[1] = [0, 0, 0];
+        // At a cell's centre the wash is that cell's colour, and between two it blends.
+        let w = wash_at(&cells, 1. / 12., 1. / 8.);
+        assert!((w[0] - 240.).abs() < 0.01 && w[1] == 0., "{w:?}");
+        assert_eq!(wash_at(&cells, 3. / 12., 1. / 8.)[0], 0.);
+        assert!((wash_at(&cells, 2. / 12., 1. / 8.)[0] - 120.).abs() < 0.01);
+        // And it holds out to the edge.
+        assert_eq!(wash_at(&cells, 0., 0.), [240., 0., 0.]);
+        let red = |m: &egui::Mesh| m.vertices.iter().map(|v| v.color.r() as u32).sum::<u32>();
+        let none = red(&room(&key(None)));
+        let half = red(&room(&key(Some((cells, 0.5)))));
+        let full = red(&room(&key(Some((cells, 1.)))));
+        assert!(none < half && half < full, "{none} {half} {full}");
+    }
+
+    #[test]
+    fn last_played_line_matches_flutter_copy() {
+        let mut movie = Media::from_json(
+            &serde_json::json!({"id": "tt0113277", "type": "movie", "name": "Heat"}),
+            "test",
+        )
+        .unwrap();
+        movie.position_ms = 60 * 60_000;
+        movie.duration_ms = 120 * 60_000;
+        assert_eq!(last_played_line(&movie), "1 h 0 min left");
+        movie.watched = true;
+        assert_eq!(last_played_line(&movie), "Watch again");
+
+        let mut series = Media::from_json(
+            &serde_json::json!({"id": "tt0903747", "type": "series", "name": "Breaking Bad"}),
+            "test",
+        )
+        .unwrap();
+        series.last_video_id = Some("tt0903747:2:5".into());
+        series.position_ms = 20 * 60_000;
+        series.duration_ms = 43 * 60_000;
+        assert_eq!(last_played_line(&series), "S2 E5, 23 min left");
+        series.video_watched = true;
+        assert_eq!(last_played_line(&series), "Next episode");
+    }
+}

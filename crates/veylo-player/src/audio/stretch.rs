@@ -663,7 +663,14 @@ mod tests {
         }
     }
 
-    fn reference_best(mono: &[f32], prev: usize, hop: usize, lo: usize, hi: usize, centre: usize) -> (usize, f32) {
+    fn reference_best(
+        mono: &[f32],
+        prev: usize,
+        hop: usize,
+        lo: usize,
+        hi: usize,
+        centre: usize,
+    ) -> (usize, f32) {
         let mut best = centre;
         let mut best_score = reference_score(mono, prev, centre, hop, 2);
         let mut p = lo;
@@ -693,7 +700,9 @@ mod tests {
     fn search_picks_the_segment_the_scalar_search_did() {
         let mut state = 0x1234_5678u64;
         let mut noise = move || {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((state >> 40) as f32 / (1u64 << 24) as f32) - 0.5
         };
         // Speech-like: a pitch with harmonics, an envelope and noise.

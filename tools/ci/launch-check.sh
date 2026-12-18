@@ -1,60 +1,72 @@
 #!/usr/bin/env bash
-# Launch check for the desktop app on macOS and Linux (CI): start Veylo with a fresh, temporary
-# library, let it run, fail if it exits or panics, and save a screenshot of the screen.
+# Launch check for the INSTALLED native app (Linux under Xvfb or headless Weston, macOS): start it
+# on a fresh temporary store, require it alive after <seconds> with no panic and none of the start
+# errors, then keep a screenshot that must show a picture (not black, not one flat colour).
 #
-#   tools/ci/launch-check.sh <veylo-dx executable> <screenshot.png> [seconds] [--demo | --bars]
+#   tools/ci/launch-check.sh <veylo executable> <screenshot.png> [seconds] [-- app args...]
 #
-# --demo also plays the test stream at launch (VEYLO_DX_PLAY_DEMO). --bars is the picture test: it
-# plays six colour bars, and the screenshot (what the OS really shows) must show them, in order
-# (`veylo-dx --check-picture`, crates/picture-check). VEYLO_EXPECT_LOG=<text> also requires that
-# line in the app's output. Linux needs an X display:
-# run it under `xvfb-run -a -s "-screen 0 1440x900x24"`.
+# Linux X11: run under `xvfb-run -a -s "-screen 0 1280x800x24"` (DISPLAY set).
+# Linux Wayland: WAYLAND_DISPLAY set (tools/ci/weston-headless.sh); screenshot by weston-screenshooter.
+# macOS: screencapture. The app's stderr is kept next to the screenshot (<shot>.log).
+# VEYLO_EXPECT_LOG=<text> also requires that line in the app's output.
+# VEYLO_REQUIRE_VIDEO=1 (with a colour-bar clip as the app argument): the screenshot must show the
+# bars' saturated colours, i.e. the video really reached the screen (the picture test).
 set -euo pipefail
-exe=$1 shot=$2 seconds=${3:-25}
+exe=$1 shot=$2 seconds=${3:-30}
+shift $(( $# >= 3 ? 3 : $# ))
+[ "${1:-}" = -- ] && shift
+here=$(cd "$(dirname "$0")" && pwd)
 data=$(mktemp -d)
-log="$data/veylo.log"
-pid=
-trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null; rm -rf "$data"' EXIT
-export VEYLO_DX_DATA="$data"
-[ "${4:-}" = --demo ] && export VEYLO_DX_PLAY_DEMO=1
-[ "${4:-}" = --bars ] && export VEYLO_DX_PLAY_DEMO=bars
 mkdir -p "$(dirname "$shot")"
+log="${shot%.png}.log"
+pid=
+cleanup() { [ -n "$pid" ] && kill "$pid" 2>/dev/null; rm -rf "$data"; }
+trap cleanup EXIT
+fail() { echo "::error::$*"; echo "--- app output ($log)"; tail -80 "$log" || true
+         [ -f "$data/last-panic.txt" ] && { echo "--- last-panic.txt"; cat "$data/last-panic.txt"; }; exit 1; }
 
-"$exe" >"$log" 2>&1 &
+export VEYLO_DX_DATA="$data" VEYLO_PROFILE=1 RUST_BACKTRACE=1 VEYLO_NO_DIALOG=1
+# X11 mode (DISPLAY set): keep the app off any Wayland session too, or it opens there instead
+# and the X screenshot shows nothing (only matters outside CI).
+if [ "$(uname -s)" != Darwin ] && [ -n "${DISPLAY:-}" ]; then unset WAYLAND_DISPLAY; fi
+"$exe" "$@" >"$log" 2>&1 &
 pid=$!
-elapsed=0
-while [ "$elapsed" -lt "$seconds" ]; do
+for ((t = 1; t <= seconds; t++)); do
     sleep 1
-    elapsed=$((elapsed + 1))
-    if ! kill -0 "$pid" 2>/dev/null; then
-        wait "$pid" && code=0 || code=$?
-        echo "Veylo exited (code $code) after ${elapsed}s. Its output:" >&2
-        cat "$log" >&2
-        [ -f "$data/last-panic.txt" ] && cat "$data/last-panic.txt" >&2
-        exit 1
-    fi
-    if [ -f "$data/last-panic.txt" ]; then
-        echo "Veylo panicked after ${elapsed}s:" >&2; cat "$data/last-panic.txt" >&2; exit 1
-    fi
+    kill -0 "$pid" 2>/dev/null || { wait "$pid" && code=0 || code=$?; pid=; fail "Veylo exited (code $code) after ${t}s"; }
+    [ -f "$data/last-panic.txt" ] && fail "Veylo panicked after ${t}s"
 done
-if [ -n "${VEYLO_EXPECT_LOG:-}" ] && ! grep -q -F "$VEYLO_EXPECT_LOG" "$log"; then
-    echo "Veylo never logged \"$VEYLO_EXPECT_LOG\". Its output:" >&2; cat "$log" >&2; exit 1
+for bad in 'panicked' 'Could not create the native GPU window' 'Could not open the Veylo store'; do
+    grep -qF "$bad" "$log" && fail "Veylo logged \"$bad\""
+done
+if [ -n "${VEYLO_EXPECT_LOG:-}" ] && ! grep -qF "$VEYLO_EXPECT_LOG" "$log"; then
+    fail "Veylo never logged \"$VEYLO_EXPECT_LOG\""
 fi
+grep -m1 '^veylo: drawing with' "$log" || echo "(the app did not say which renderer it draws with)"
+grep -m1 -E 'Veylo profile (GL|WGPU)' "$log" || echo "(no renderer line: VEYLO_PROFILE printed nothing)"
+grep -E 'CPU fallback \(|could not start|reopening on' "$log" || true
 
 case "$(uname -s)" in
     Darwin) screencapture -x "$shot" ;;
-    *) import -window root "$shot"; xwininfo -root -tree 2>/dev/null | grep -i -E 'veylo|tao|child' | head -20 || true ;;
+    *)
+        if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -z "${DISPLAY:-}" ]; then
+            # weston-screenshooter writes wayland-screenshot-<time>.png into the working folder.
+            (cd "$data" && timeout 20 weston-screenshooter) || fail "weston-screenshooter failed (is weston started with --debug?)"
+            mv "$(ls -t "$data"/wayland-screenshot-*.png | head -1)" "$shot"
+        else
+            import -window root "$shot"
+        fi ;;
 esac
-echo "Veylo ran for $seconds s; screenshot: $shot"
-[ -s "$log" ] && { echo "Its output:"; cat "$log"; }
-# A screen of one or two colours means nothing was drawn (where ImageMagick can count them).
-if command -v identify >/dev/null; then
-    colours=$(identify -format %k "$shot")
-    if [ "$colours" -le 2 ]; then echo "The screenshot is blank ($colours colours): the window drew nothing." >&2; exit 1; fi
-    echo "Screenshot has $colours colours."
+echo "Veylo ran for ${seconds}s; screenshot: $shot"
+# Judge a smaller copy: the stats script is plain Python and a Retina capture is large.
+small="$data/small.png"
+if command -v sips >/dev/null; then sips -Z 960 "$shot" --out "$small" >/dev/null
+elif command -v magick >/dev/null; then magick "$shot" -resize 960x960 PNG24:"$small"
+elif command -v convert >/dev/null; then convert "$shot" -resize 960x960 PNG24:"$small"
+else cp "$shot" "$small"; fi
+python3 "$here/image-stats.py" "$small" --require-picture || fail "The screenshot shows no picture"
+if [ "${VEYLO_REQUIRE_VIDEO:-0}" = 1 ]; then
+    # The window need not fill the screen: 5 % of it strongly coloured (the player without video
+    # is near 0 %; a 1280x800 window of bars on a 4K screen measured 11 %).
+    python3 "$here/image-stats.py" "$small" --require-video --min-saturated 0.05 || fail "The screenshot shows no video picture (colour bars)"
 fi
-if [ "${4:-}" = --bars ]; then
-    grep -F "picture path" "$log" || echo "Veylo logged no picture path." >&2
-    "$exe" --check-picture "$shot" || exit 1
-fi
-exit 0

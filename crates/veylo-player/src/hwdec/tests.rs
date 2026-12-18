@@ -1309,7 +1309,10 @@ fn dolby_vision_profile_5_opens_on_hevc_only() {
         assert!(super::vaapi_hevc::check_dolby_vision(&t).is_ok());
         match VaapiHevcDecoder::new(&t) {
             Ok(dec) => assert!(!dec.is_dolby_vision_ipt()),
-            Err(e) => assert!(!e.to_string().contains("Dolby Vision"), "profile {profile}: {e}"),
+            Err(e) => assert!(
+                !e.to_string().contains("Dolby Vision"),
+                "profile {profile}: {e}"
+            ),
         }
     }
 }
@@ -1337,7 +1340,10 @@ fn dolby_vision_ipt_colour_overrides_the_vui() {
         )
     );
     // Everything else is kept.
-    assert_eq!((dv.hdr_metadata, dv.sar, dv.rotation_deg), (vui.hdr_metadata, (4, 3), 90));
+    assert_eq!(
+        (dv.hdr_metadata, dv.sar, dv.rotation_deg),
+        (vui.hdr_metadata, (4, 3), 90)
+    );
 }
 
 /// A 10-bit HEVC stream flagged Dolby Vision Profile 5 decodes bit-exactly
@@ -1400,7 +1406,11 @@ fn hevc_dolby_vision_profile_5_tags_ipt_pq_full() {
             }
         }
     }
-    zc.extend(dec.flush_dmabuf().expect("flush_dmabuf").unwrap_or_default());
+    zc.extend(
+        dec.flush_dmabuf()
+            .expect("flush_dmabuf")
+            .unwrap_or_default(),
+    );
     assert_eq!(zc.len(), want.len());
     for f in &zc {
         assert_eq!((f.color_space, f.transfer, f.color_range), dv);
@@ -1410,7 +1420,14 @@ fn hevc_dolby_vision_profile_5_tags_ipt_pq_full() {
 /// Colour fields every H.264 picture must carry, copy or zero-copy.
 fn assert_h264_picture_meta(
     label: &str,
-    meta: (ColorSpace, TransferFunction, crate::ColorRange, crate::HdrMetadata, (u32, u32), u16),
+    meta: (
+        ColorSpace,
+        TransferFunction,
+        crate::ColorRange,
+        crate::HdrMetadata,
+        (u32, u32),
+        u16,
+    ),
 ) {
     let (space, transfer, range, hdr, sar, rotation) = meta;
     assert_eq!(space, ColorSpace::Bt709, "{label}: VUI matrix");
@@ -1434,7 +1451,14 @@ fn h264_vui_and_track_metadata_reach_frames() {
         w,
         h,
         0.5,
-        &["-vf", "setsar=12/11", "-color_range", "pc", "-colorspace", "bt709"],
+        &[
+            "-vf",
+            "setsar=12/11",
+            "-color_range",
+            "pc",
+            "-colorspace",
+            "bt709",
+        ],
         &mut files,
     );
     let packets: Vec<Packet> = access_units(&stream)
@@ -1457,7 +1481,14 @@ fn h264_vui_and_track_metadata_reach_frames() {
     for f in &got {
         assert_h264_picture_meta(
             "h264 copy",
-            (f.color_space, f.transfer, f.color_range, f.hdr_metadata, f.sar, f.rotation_deg),
+            (
+                f.color_space,
+                f.transfer,
+                f.color_range,
+                f.hdr_metadata,
+                f.sar,
+                f.rotation_deg,
+            ),
         );
     }
     dec.reset().unwrap();
@@ -1471,15 +1502,33 @@ fn h264_vui_and_track_metadata_reach_frames() {
             exported += 1;
             assert_h264_picture_meta(
                 "h264 dmabuf",
-                (f.color_space, f.transfer, f.color_range, f.hdr_metadata, f.sar, f.rotation_deg),
+                (
+                    f.color_space,
+                    f.transfer,
+                    f.color_range,
+                    f.hdr_metadata,
+                    f.sar,
+                    f.rotation_deg,
+                ),
             );
         }
     }
-    for f in dec.flush_dmabuf().expect("flush_dmabuf").unwrap_or_default() {
+    for f in dec
+        .flush_dmabuf()
+        .expect("flush_dmabuf")
+        .unwrap_or_default()
+    {
         exported += 1;
         assert_h264_picture_meta(
             "h264 dmabuf",
-            (f.color_space, f.transfer, f.color_range, f.hdr_metadata, f.sar, f.rotation_deg),
+            (
+                f.color_space,
+                f.transfer,
+                f.color_range,
+                f.hdr_metadata,
+                f.sar,
+                f.rotation_deg,
+            ),
         );
     }
     assert_eq!(exported, packets.len());
@@ -2683,23 +2732,56 @@ fn make_av1_clip(
     files.0.push(obu.clone());
     files.0.push(raw.clone());
     let mut enc = Command::new("ffmpeg");
-    enc.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
-        .arg(format!("testsrc2=size={w}x{h}:rate=30"))
-        .args(["-t", &secs.to_string(), "-c:v", "libaom-av1"])
-        .args(["-pix_fmt", if ten_bit { "yuv420p10le" } else { "yuv420p" }])
-        .args(if ten_bit {
-            [
-                "-colorspace", "bt2020nc", "-color_primaries", "bt2020", "-color_trc",
-                "smpte2084",
-            ]
-        } else {
-            ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
-        })
-        .args([
-            "-b:v", "300k", "-cpu-used", "8", "-g", "20", "-lag-in-frames", "16",
-            "-auto-alt-ref", "1", "-tile-columns", "1", "-row-mt", "0", "-f", "obu",
-        ])
-        .arg(&obu);
+    enc.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+    ])
+    .arg(format!("testsrc2=size={w}x{h}:rate=30"))
+    .args(["-t", &secs.to_string(), "-c:v", "libaom-av1"])
+    .args(["-pix_fmt", if ten_bit { "yuv420p10le" } else { "yuv420p" }])
+    .args(if ten_bit {
+        [
+            "-colorspace",
+            "bt2020nc",
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "smpte2084",
+        ]
+    } else {
+        [
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+        ]
+    })
+    .args([
+        "-b:v",
+        "300k",
+        "-cpu-used",
+        "8",
+        "-g",
+        "20",
+        "-lag-in-frames",
+        "16",
+        "-auto-alt-ref",
+        "1",
+        "-tile-columns",
+        "1",
+        "-row-mt",
+        "0",
+        "-f",
+        "obu",
+    ])
+    .arg(&obu);
     run(&mut enc);
     let mut dec = Command::new("ffmpeg");
     dec.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
@@ -2733,7 +2815,10 @@ fn av1_temporal_units(stream: &[u8]) -> Vec<Vec<u8>> {
         if obu.obu_type == av1::OBU_TEMPORAL_DELIMITER || units.is_empty() {
             units.push(Vec::new());
         }
-        units.last_mut().unwrap().extend_from_slice(&stream[pos..pos + len]);
+        units
+            .last_mut()
+            .unwrap()
+            .extend_from_slice(&stream[pos..pos + len]);
         pos += len;
     }
     units
@@ -2804,7 +2889,10 @@ fn check_av1(label: &str, w: u32, h: u32, ten_bit: bool) {
     // The stream exercises hidden frames and a second key frame, and the
     // parser sees exactly the frames FFmpeg shows (one per temporal unit).
     let (shown, hidden, existing, keys) = av1_stream_stats(&units);
-    eprintln!("{label}: {} TUs, {shown} shown, {hidden} hidden, {existing} shown existing, {keys} key", units.len());
+    eprintln!(
+        "{label}: {} TUs, {shown} shown, {hidden} hidden, {existing} shown existing, {keys} key",
+        units.len()
+    );
     assert_eq!(shown, want.len(), "{label}: shown frames");
     assert_eq!(units.len(), want.len(), "{label}: one shown frame per TU");
     assert!(hidden > 0 && existing > 0, "{label}: no alt-ref frames");
@@ -2817,14 +2905,21 @@ fn check_av1(label: &str, w: u32, h: u32, ten_bit: bool) {
     track.sar = (4, 3);
     track.rotation_deg = 90;
     track.hdr_metadata.max_cll = Some(650);
-    let format = if ten_bit { PixelFormat::P010 } else { PixelFormat::Nv12 };
+    let format = if ten_bit {
+        PixelFormat::P010
+    } else {
+        PixelFormat::Nv12
+    };
     let mut dec = match VaapiAv1Decoder::new(&track) {
         Ok(d) => d,
         Err(e) => return skip(&format!("cannot create AV1 decoder: {e}")),
     };
     eprintln!("{label}: via {}", dec.name());
     let got = decode_all(&mut dec, &packets);
-    assert_eq!(dec.active_profile().as_deref(), Some("VAProfileAV1Profile0"));
+    assert_eq!(
+        dec.active_profile().as_deref(),
+        Some("VAProfileAV1Profile0")
+    );
     assert_eq!(dec.output_format(), Some(format));
     assert_hevc_frames_match(label, &got, &want, w, h, format);
     let (space, transfer) = if ten_bit {
@@ -2860,7 +2955,14 @@ fn check_av1(label: &str, w: u32, h: u32, ten_bit: bool) {
         resumed.extend(dec.decode(p).unwrap());
     }
     assert!(!dec.uses_derive_image());
-    assert_hevc_frames_match(&format!("{label} after reset"), &resumed, &want[key..], w, h, format);
+    assert_hevc_frames_match(
+        &format!("{label} after reset"),
+        &resumed,
+        &want[key..],
+        w,
+        h,
+        format,
+    );
 
     // Seek floor: everything before it is decoded but not output.
     dec.reset().unwrap();
@@ -2869,10 +2971,21 @@ fn check_av1(label: &str, w: u32, h: u32, ten_bit: bool) {
     let floor = packets[key + 5].pts_secs;
     assert!(!floored.is_empty(), "{label}: nothing after the seek floor");
     assert!(floored.iter().all(|f| f.pts_secs + 0.15 >= floor));
-    assert!(floored.len() < want.len() - key, "{label}: seek floor ignored");
+    assert!(
+        floored.len() < want.len() - key,
+        "{label}: seek floor ignored"
+    );
 
     let mut fresh = VaapiAv1Decoder::new(&track).expect("second AV1 decoder");
-    check_dmabuf_decode(&format!("{label} dmabuf"), &mut fresh, &packets, &want, w, h, format);
+    check_dmabuf_decode(
+        &format!("{label} dmabuf"),
+        &mut fresh,
+        &packets,
+        &want,
+        w,
+        h,
+        format,
+    );
 }
 
 #[test]

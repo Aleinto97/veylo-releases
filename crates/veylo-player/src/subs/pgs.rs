@@ -1776,7 +1776,11 @@ pub(crate) mod tests {
             ],
             (1920, 1080),
         );
-        assert_eq!(rasterize(bmp), reference, "picture differs from the reference");
+        assert_eq!(
+            rasterize(bmp),
+            reference,
+            "picture differs from the reference"
+        );
         // Cropped to the visible box: every edge row and column has a pixel.
         let px = |x: u32, y: u32| bmp.rgba[((y * bmp.width + x) * 4 + 3) as usize];
         assert!((0..bmp.width).any(|x| px(x, 0) != 0));

@@ -1,5 +1,5 @@
 # cargo-about settings for the Rust crate notices every release carries
-# (tools/licenses/rust-notices.sh -> apps/veylo-flutter/assets/licenses/THIRD_PARTY_RUST.html).
+# (tools/licenses/rust-notices.sh -> licenses/THIRD_PARTY_RUST.html, from apps/veylo/Cargo.lock).
 accepted = [
     "MIT",
     "MIT-0",
@@ -18,8 +18,11 @@ accepted = [
     "Unlicense",
     "OpenSSL",
     "CDLA-Permissive-2.0",
+    # egui's built-in fallback fonts (epaint_default_fonts): Noto Emoji and Ubuntu-Light.
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
 ]
-# Every platform a release ships the bridge for.
+# Every platform a release ships the app for.
 targets = [
     "aarch64-linux-android",
     "armv7-linux-androideabi",

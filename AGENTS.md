@@ -1,14 +1,13 @@
 # Working on Veylo
 
-Veylo is an all-Rust Dioxus app (`apps/veylo-dx`) for Android and Linux desktop on top of the `crates/core` data/network core. Start with [README.md](README.md).
+Veylo is one all-Rust app (`apps/veylo`: egui + eframe, a single window, no web view) for Android, Android TV, Windows, macOS and Linux, on top of `crates/veylo-player` (the player), `crates/core` (data/network core) and `crates/media-proxy`. Start with [README.md](README.md).
 
 ## Where to work
 
-- `apps/veylo-dx/src/`: screens (`home.rs`, `picks.rs`, `title.rs`, `library.rs`, ...), `backend/` for core access (`sources.rs` Play's choice, `metadata.rs` TMDB/BetterPosters/TVmaze, `store.rs` settings and saved state, `subtitles.rs`), `components.rs` for shared UI pieces, `picks_rules.rs` for Picks filtering, `styles/*.css`.
-- `apps/veylo-dx/android/`: Kotlin player, Media3 FFmpeg glue, `jniLibs`, launcher `res`; `build.rs` copies them into the project dx generates.
-- `crates/core/`: addon protocol, SQLite/history, recommendations, subtitles. `crates/media-proxy/`: loopback relay.
-- `crates/video-surface/`: the desktop picture paths (Wayland, GL area, Windows, macOS). `crates/picture-check/`: CI's colour-bar picture test. Both belong to the `apps/veylo-dx` workspace, not the root one.
-- `branding/`: logo sources. `tools/media3-ffmpeg/`: pinned audio-extension build.
+- `apps/veylo/src/`: `lib.rs` (entry, flags), `app.rs` and `app/view/` for the screens (`chrome.rs` navigation and update pill, `stage.rs` hero, `discovery.rs` Home and Picks, `details.rs` title page, `collection.rs` Library and Settings, `search.rs`, `tvnav.rs` remote focus), `glass.rs` shared controls, `player.rs` and `player/` for the player screen, `playback/` for playback orchestration, `presenter.rs` for the picture, `backend/` for core access (`sources.rs` Play's choice, `metadata.rs` TMDB/BetterPosters/TVmaze, `store.rs` settings and saved state, `subtitles.rs`, `account.rs`), `picks_rules.rs` and `brain.rs` for Picks, `updater.rs`, `android.rs`.
+- `apps/veylo/android/`: manifest template, resources and the Java classes (sign-in, in-app update, activity); `tools/native/apk.sh` builds the APK without Gradle. `apps/veylo/FLUTTER-SPEC.md` and `PROGRAMME.md` define the look.
+- `crates/veylo-player/`: demuxers, hardware and audio decoders, subtitles, renderers (its own workspace). `crates/core/`: addon protocol, SQLite/history, recommendations, subtitles. `crates/media-proxy/`: loopback relay. `crates/picture-check/`: CI's colour-bar picture test.
+- `tools/`: `release.sh` and `native/` (packaging and package checks), `ci/` (launch checks, UI walk, privacy gate), `picks-ai/`, `licenses/`. `licenses/`: the licence set every package carries. `branding/`: logo sources.
 
 ## Change rules
 
@@ -16,10 +15,11 @@ Veylo is an all-Rust Dioxus app (`apps/veylo-dx`) for Android and Linux desktop 
 2. Never log or commit a configured addon URL, API key (TMDB key lives only in settings.json), token or full authenticated request.
 3. UI copy is English; provider strings stay verbatim. Credentials are masked by default.
 4. Delete files only after tracing their references. Preserve licences and reproducible build inputs.
+5. The installed identity never changes: release file names, Android package `dev.veylo.dx` with its launcher alias and signing key, `veylo-dx.exe`, the `veylo-dx` data folders. Installed copies update in place only while these stay the same.
 
 ## Verify
 
-`cargo test` and `cargo clippy` in the root and in `apps/veylo-dx`. For device work, select a serial through `VEYLO_ADB_SERIAL`; do not hardcode a wireless-debugging address.
+`cargo test` and `cargo clippy` in the root, in `crates/veylo-player` and in `apps/veylo`. Look at real pixels before calling UI work done: `. apps/veylo/tools/review-env.sh` (private display, isolated store). For device work, select a serial through `VEYLO_ADB_SERIAL`; do not hardcode a wireless-debugging address.
 
 ## Host filesystem caveat
 

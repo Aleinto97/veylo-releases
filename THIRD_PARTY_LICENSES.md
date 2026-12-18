@@ -1,73 +1,47 @@
 # Third-Party Licences & Notices
 
 Veylo's own source code is licensed under the MIT License (`LICENSE`). This file lists what the
-Veylo 0.14.0 releases (the Flutter app, `apps/veylo-flutter`) ship besides it, per platform.
-Every release file carries the full licence texts in a `licenses/` folder (on Android:
-`assets/licenses/` inside the APK); they are also shown in the app's licence page. The source is
-`apps/veylo-flutter/assets/licenses/` (its `INDEX.txt` lists the files).
+Veylo releases (the native Rust app, `apps/veylo`) ship besides it, per platform. Every release
+file carries the full licence texts in a `licenses/` folder (macOS:
+`Veylo.app/Contents/Resources/licenses/`; Android: `assets/licenses/` inside the APK), and this file
+and `LICENSE` are also shown on the app's licence page. The source of that folder is `licenses/` in
+the repository (its `INDEX.txt` lists the files).
 
-## Video playback: libmpv and FFmpeg
+Veylo plays video and audio with its own Rust player (`crates/veylo-player`) and the operating
+system's hardware decoders (Media Foundation, VideoToolbox, VA-API, MediaCodec). No libmpv, FFmpeg,
+GPL or LGPL library is part of any release.
 
-Veylo plays video through [media_kit](https://github.com/media-kit/media-kit) with libmpv and
-FFmpeg. Each platform ships the newest upstream build, as separate shared libraries:
-
-| Platform | Component | Version | Licence | Source |
-|---|---|---|---|---|
-| Android (arm64, armv7) | libmpv, FFmpeg (`libav*.so`, `libsw*.so`) and the libraries built into them (`lib/<abi>/` in the APK) | mpv-android release **2026-09-17**: mpv `0b7ed670f7`, FFmpeg `094a2f8a2a`, libplacebo `3330a515d6` | **GPL**: mpv GPL-2.0-or-later, FFmpeg `--enable-gpl --enable-version3` (GPL-3.0-or-later) | https://github.com/mpv-android/mpv-android |
-| Android | media_kit `libmediakitandroidhelper.so` | libmpv-android-video-build v1.1.7 | MIT | https://github.com/media-kit/libmpv-android-video-build/tree/v1.1.7 |
-| Windows x64 | libmpv + FFmpeg (`libmpv-2.dll`) | mpv **v0.42.0** official release (`libmpv-v0.42.0-x86_64-w64-mingw32-lgpl.zip`): FFmpeg `baa68e68b3`, libplacebo v7.387.0, built in BtbN/FFmpeg-Builds' win64-lgpl image | LGPL: mpv `-Dgpl=false` (LGPL-2.1-or-later), FFmpeg LGPL-3.0-or-later | https://github.com/mpv-player/mpv/releases/tag/v0.42.0 |
-| Windows x64 | ANGLE (`libEGL.dll`, `libGLESv2.dll`), SwiftShader (`vk_swiftshader.dll`), Vulkan loader (`vulkan-1.dll`), zlib (`zlib.dll`), `d3dcompiler_47.dll` | flutter-windows-ANGLE-OpenGL-ES **v1.0.1** (media_kit_libs_windows_video 1.0.11) | BSD-3-Clause (ANGLE), Apache-2.0 (SwiftShader, Vulkan loader), zlib, Microsoft redistributable (d3dcompiler) | https://github.com/alexmercerind/flutter-windows-ANGLE-OpenGL-ES/releases/tag/v1.0.1 |
-| macOS arm64 | libmpv, FFmpeg and every library they load (`Veylo.app/Contents/Frameworks`) | Homebrew's `mpv` bottle, as current on the build machine | **GPL** builds, as each formula states; each formula's licence files and recipe (`.rb`, with its source URL and SHA-256) are in `Veylo.app/Contents/Resources/licenses/homebrew` | https://formulae.brew.sh/formula/mpv |
-| Linux | none: the system's libmpv (`libmpv2` / `mpv-libs`) | your distribution's | — | — |
-
-Veylo's own code is MIT. Combined with the GPL builds, the Android and macOS releases are
-distributed under the GPL version 3, whose terms Veylo's MIT licence permits; the Windows release
-stays MIT with LGPL libraries beside it. `licenses/NATIVE-LIBRARIES.txt` lists every library built
-into each of these, with its licence text; the full texts are `COPYING.GPLv3`, `COPYING.LGPLv3`
-(which builds on `COPYING.GPLv3`) and `COPYING.LGPLv2.1`.
-
-**Replacing the libraries.** You may replace libmpv/FFmpeg with your own build of the same or
-modified source and Veylo will use it: they are separate shared libraries (`lib/<abi>/libmpv.so`
-and the FFmpeg libraries in the APK, which you then re-sign; `libmpv-2.dll` next to
-`veylo-dx.exe`; `libmpv.2.dylib` and its libraries in `Veylo.app/Contents/Frameworks`). Veylo
-places no technical or licence restriction on doing so.
-
-**Corresponding source.** Every release has a `veylo-<version>-third-party-sources.tar.gz` asset
-with the exact source of mpv, FFmpeg, libplacebo and the libraries built into them, plus the build
-scripts that produced them (mpv-android's, BtbN/FFmpeg-Builds'), each checked against the SHA-256
-in `tools/licenses/third-party-sources.txt` (see `tools/licenses/SOURCES.md`); for macOS, the
-Homebrew recipes name each source and its SHA-256. We will also provide the same
-source on request, for at least three years after the release that shipped it: open an issue at
-https://github.com/Aleinto97/veylo-releases/issues.
-
-## Native components on every platform
+## In every release
 
 | Component | Version | Licence | Where | Source |
 |---|---|---|---|---|
-| Flutter engine and framework, every Dart package | Flutter 3.50.1; packages in `pubspec.lock` | BSD-3-Clause and others | the app | Flutter writes all their notices to `flutter_assets/NOTICES.Z`, shown in the in-app licence page |
-| media_kit, media_kit_video (vendored with Veylo's changes, `apps/veylo-flutter/third_party/media_kit_video/VEYLO-CHANGES.md`) | 1.2.6 / 2.0.1 | MIT | the app | https://github.com/media-kit/media-kit |
-| Veylo's Rust backend dependencies (`libveylo_bridge`) | `apps/veylo-flutter/rust/Cargo.lock` | MIT, Apache-2.0, ISC, BSD-3-Clause, Unicode-3.0, CDLA-Permissive-2.0 | the app | `licenses/THIRD_PARTY_RUST.html` (generated by `tools/licenses/rust-notices.sh` with cargo-about) |
-| ONNX Runtime | 1.22.0 | MIT (its `ThirdPartyNotices.txt` travels beside it) | `picks-ai/runtime/` | https://github.com/microsoft/onnxruntime |
-| bge-small-en-v1.5 (INT8 ONNX export) | revision `ea104dacec62c0de699686887e3f920caeb4f3e3` | MIT (BAAI) | `picks-ai/` | https://huggingface.co/Xenova/bge-small-en-v1.5 |
-| Mozilla CA certificate bundle (`assets/tls/cacert.pem`, curl's extract) | certificate data of 2026-08-13 | MPL-2.0 (`licenses/MPL-2.0.txt`) | the app | https://curl.se/docs/caextract.html |
-| Outfit, Inter (fonts) | Outfit 2021, Inter 2020 | SIL Open Font License 1.1 (`licenses/OFL.txt`) | the app | https://github.com/Outfitio/Outfit-Fonts, https://github.com/rsms/inter |
-| Lucide icons (generated into `lib/widgets/veylo_icons.g.dart` from `apps/veylo-dx/src/icons.rs`) | — | ISC; icons from Feather MIT (`licenses/LUCIDE-ISC.txt`) | the app | https://lucide.dev |
+| Rust crates the app is built from (egui and eframe, winit, glutin, rustls, ring, tokio, reqwest, tokenizers, ort, SQLite through rusqlite, symphonia and the rest) | as pinned in `apps/veylo/Cargo.lock` | MIT, Apache-2.0, ISC, BSD-2-Clause, BSD-3-Clause, Unicode-3.0, MPL-2.0, BSL-1.0, CDLA-Permissive-2.0 (webpki-roots' Mozilla CA data), OFL-1.1 and Ubuntu Font Licence (egui's fonts) | compiled into the app | `licenses/THIRD_PARTY_RUST.html`: every crate with its licence text (generated by `tools/licenses/rust-notices.sh` with cargo-about for all six release targets) |
+| Opus decoder of the player (`crates/veylo-player/src/audio/opus/`: Veylo's Rust port of the libopus reference decoder, RFC 6716) | libopus 1.6.1 | BSD-3-Clause; © 2001-2023 Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon | compiled into the app | https://opus-codec.org; full text in `licenses/OPUS-BSD.txt` |
+| ONNX Runtime (Picks, on-device recommendations) | 1.22.0 | MIT; its own `ThirdPartyNotices.txt` travels with it | `picks-ai/runtime/` on desktop; compiled into `libveylo.so` on Android (`assets/licenses/ONNXRUNTIME-*.txt`) | https://github.com/microsoft/onnxruntime |
+| bge-small-en-v1.5 (INT8 ONNX export) and its tokenizer | revision `ea104dacec62c0de699686887e3f920caeb4f3e3` | MIT (BAAI) | `picks-ai/` on desktop; compiled into `libveylo.so` on Android | https://huggingface.co/Xenova/bge-small-en-v1.5; `licenses/PICKS-AI.txt` |
+| Inter (UI font) | Inter 2020 | SIL Open Font License 1.1 | compiled into the app | https://github.com/rsms/inter; `licenses/Inter-OFL.txt` |
+| Outfit (title font) | Outfit 2021 | SIL Open Font License 1.1 | compiled into the app | https://github.com/Outfitio/Outfit-Fonts; `licenses/Outfit-OFL.txt` |
+| egui's fallback fonts: Ubuntu-Light, Hack, Noto Emoji, emoji-icon-font (`epaint_default_fonts`) | 0.31.1 | Ubuntu Font Licence 1.0; MIT with the Bitstream Vera and DejaVu notices; SIL OFL 1.1; MIT | compiled into the app | https://github.com/emilk/egui; `licenses/EGUI-FONTS.txt` |
+| Lucide icons (`apps/veylo/src/icons_data.rs`) | — | ISC; icons from Feather under MIT | compiled into the app | https://lucide.dev; `licenses/LUCIDE-ISC.txt` |
 
 ## Windows only
 
 | Component | Licence | Notice |
 |---|---|---|
-| Microsoft Visual C++ runtime (`msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`), copied from the redistributable folder of the Visual Studio that built the release (`VCToolsRedistDir`) | Microsoft Software License Terms (distributable code) | `licenses/Microsoft-VC-Redist-License.rtf`; © Microsoft Corporation |
-| ONNX Runtime's own copy of the VC++ runtime (`picks-ai/runtime/`), from Microsoft's VC++ 2022 redistributable | same | `picks-ai/runtime/Microsoft-VC-Redist-License.rtf` |
+| ONNX Runtime's own copy of the Microsoft Visual C++ runtime (`picks-ai/runtime/msvcp140.dll`, `msvcp140_1.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`), from Microsoft's VC++ 2022 redistributable (`tools/picks-ai/pins.json`) | Microsoft Software License Terms (distributable code) | `picks-ai/runtime/Microsoft-VC-Redist-License.rtf`; © Microsoft Corporation |
+
+`veylo-dx.exe` itself links the C runtime statically; no other Microsoft DLL is shipped.
 
 ## Android only
 
-- AndroidX Credentials, Google Identity (Google ID) and Google Play services code scanner
-  libraries: Apache-2.0 (`licenses/APACHE-2.0.txt`) and the Android SDK licence terms; Flutter's
-  Android embedding: BSD-3-Clause (in `NOTICES.Z`).
+- The app's Java glue (`apps/veylo/android/java/`) uses only the Android platform APIs; no
+  AndroidX, Google Play services or Kotlin libraries are included.
 
-The Flutter APK does not contain the Media3 FFmpeg audio extension (`tools/media3-ffmpeg/`); that
-was the DX app's.
+## Trademarks
+
+- **IMDb**, **Rotten Tomatoes** and **Metacritic** logos (`apps/veylo/assets/ratings/`) are shown
+  next to each source's own score, only to credit it. Rendered from Wikimedia Commons files marked
+  public domain (below the threshold of originality); they remain trademarks of their owners.
 
 ## Metadata & artwork attributions
 
@@ -79,4 +53,4 @@ was the DX app's.
 - **TMDB**: images from TMDB's image server via the keyless ElfHosted TMDB add-on. This product
   uses the TMDB API but is not endorsed or certified by TMDB.
 - **TheTVDB, AniList, Kitsu, Metahub, BetterPosters**: artwork and ids from their public endpoints.
-- **YouTube**: trailer thumbnails; trailers open on YouTube itself.
+- **YouTube**: trailer thumbnails and streams, played in the app.

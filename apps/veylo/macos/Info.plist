@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Veylo.app's Info.plist. tools/release.sh replaces @VERSION@ and @MIN_MACOS@ and checks the result.
+     The bundle id, name and URL schemes must never change: installed copies and the in-app updater
+     find Veylo.app by them. -->
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>Veylo</string>
+    <key>CFBundleDisplayName</key><string>Veylo</string>
+    <key>CFBundleIdentifier</key><string>dev.veylo.dx</string>
+    <key>CFBundleExecutable</key><string>veylo</string>
+    <key>CFBundleIconFile</key><string>veylo</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleShortVersionString</key><string>@VERSION@</string>
+    <key>CFBundleVersion</key><string>@VERSION@</string>
+    <key>LSMinimumSystemVersion</key><string>@MIN_MACOS@</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.entertainment</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key><string>dev.veylo.dx.addon</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>stremio</string>
+                <string>veylo</string>
+            </array>
+        </dict>
+    </array>
+    <!-- Loopback (the media proxy) and local network servers over plain HTTP; HTTPS elsewhere. -->
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key><true/>
+    </dict>
+</dict>
+</plist>

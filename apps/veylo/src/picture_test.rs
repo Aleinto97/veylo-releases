@@ -1,0 +1,295 @@
+//! `VEYLO_PICTURE_TEST=<out.png>`: did the renderer put the video on screen, in the right
+//! colours? For CI on every desktop runner, without a human or an outside screenshot tool:
+//!
+//! ```text
+//! VEYLO_PICTURE_TEST=bars.png veylo assets/colour-bars.mp4
+//! ```
+//!
+//! The app opens the clip in the player as usual. Once the renderer has drawn pictures for
+//! [`SETTLE`] (the controls have faded), it asks the renderer for a screenshot of the window
+//! (egui's `ViewportCommand::Screenshot`: the glow or wgpu painter reads back the frame it just
+//! drew, video included), writes it to the PNG, finds the six colour bars of
+//! `crates/picture-check` on it and measures each bar's colour. It prints one line, writes the
+//! same line to `<out.png>.txt` and exits:
+//!
+//! ```text
+//! Veylo picture pass renderer=wgpu "wgpu · Vulkan · llvmpipe (...)" 1280x820 drawn=36 uploaded=6 fallback=0 first_picture_ms=900 bars=[...] max_error=1 at 1280x720+0+50
+//! ```
+//!
+//! exit 0 when the bars are found and every bar is within `VEYLO_PICTURE_TEST_TOLERANCE`
+//! (default 12) of its ideal colour on every channel (a BT.601 / BT.709 mix-up is off by 24 or
+//! more, a full / limited range mix-up by 17 or more), 1 otherwise (`Veylo picture fail ...`
+//! with the reason), also when no picture was drawn within `VEYLO_PICTURE_TEST_TIMEOUT` seconds
+//! (default 60).
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
+
+/// How long pictures are drawn before the screenshot: the HUD hides after 3 s idle.
+const SETTLE: Duration = Duration::from_millis(4500);
+
+/// The exit status of a finished test (-1: none ran).
+static RESULT: AtomicI32 = AtomicI32::new(-1);
+
+/// The app, wrapped when `VEYLO_PICTURE_TEST` is set.
+pub fn wrap(app: crate::app::App) -> Box<dyn eframe::App> {
+    match std::env::var_os("VEYLO_PICTURE_TEST") {
+        Some(path) if !path.is_empty() => Box::new(PictureTest {
+            app,
+            path: PathBuf::from(path),
+            started: Instant::now(),
+            first_picture: None,
+            requested: false,
+            timeout: Duration::from_secs(env_u64("VEYLO_PICTURE_TEST_TIMEOUT", 60)),
+            tolerance: env_u64("VEYLO_PICTURE_TEST_TOLERANCE", 12).min(255) as u8,
+        }),
+        _ => Box::new(app),
+    }
+}
+
+fn env_u64(key: &str, default: u64) -> u64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+/// After the window closed: leave with the test's status, if one ran.
+pub fn exit_if_done() {
+    let code = RESULT.load(Ordering::Relaxed);
+    if code >= 0 {
+        std::process::exit(code);
+    }
+}
+
+struct PictureTest {
+    app: crate::app::App,
+    path: PathBuf,
+    started: Instant,
+    first_picture: Option<Instant>,
+    requested: bool,
+    timeout: Duration,
+    tolerance: u8,
+}
+
+impl eframe::App for PictureTest {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.app.raw_input_hook(ctx, raw_input);
+    }
+
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.app.update(ctx, frame);
+        let shot = ctx.input(|i| {
+            i.raw.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(image) = shot {
+            let code = self.finish(&image);
+            RESULT.store(code, Ordering::Relaxed);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if self.requested {
+            ctx.request_repaint();
+            return;
+        }
+        let presenter = crate::presenter::VideoPresenter::current();
+        let drawn = presenter.as_ref().map_or(0, |p| p.counters().drawn);
+        let now = Instant::now();
+        if drawn > 0 && self.first_picture.is_none() {
+            self.first_picture = Some(now);
+        }
+        let due = match self.first_picture {
+            Some(t) => now.saturating_duration_since(t) >= SETTLE,
+            None => now.saturating_duration_since(self.started) >= self.timeout,
+        };
+        if due {
+            self.requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    fn on_exit(&mut self, gl: Option<&egui_glow::glow::Context>) {
+        self.app.on_exit(gl);
+    }
+}
+
+impl PictureTest {
+    /// Saves and checks the screenshot; prints the result line; returns the exit status.
+    fn finish(&self, image: &egui::ColorImage) -> i32 {
+        let [w, h] = image.size;
+        let rgba: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_array()).collect();
+        let presenter = crate::presenter::VideoPresenter::current();
+        let counters = presenter.as_ref().map(|p| p.counters()).unwrap_or_default();
+        let label = presenter
+            .as_ref()
+            .map_or_else(String::new, |p| p.backend_label().to_owned());
+        let renderer = crate::gpu::running().map_or("none", crate::gpu::Backend::name);
+        // From the renderer's start (window, GPU, decoder) to the first video picture drawn.
+        let first_ms = self.first_picture.map_or(-1, |t| {
+            t.saturating_duration_since(crate::gpu::started())
+                .as_millis() as i64
+        });
+        let head = format!(
+            "renderer={renderer} \"{label}\" {w}x{h} drawn={} uploaded={} fallback={} first_picture_ms={first_ms}",
+            counters.drawn,
+            counters.uploaded,
+            u8::from(!presenter.as_ref().is_some_and(|p| p.has_gl_renderer())),
+        );
+        let (code, line) = if let Err(e) = image::save_buffer(
+            &self.path,
+            &rgba,
+            w as u32,
+            h as u32,
+            image::ExtendedColorType::Rgba8,
+        ) {
+            (
+                1,
+                format!("Veylo picture fail {head} could not write the screenshot: {e}"),
+            )
+        } else if counters.drawn == 0 {
+            (
+                1,
+                format!("Veylo picture fail {head} no video picture was drawn"),
+            )
+        } else {
+            match check(&rgba, w, h, self.tolerance) {
+                Ok(m) => (0, format!("Veylo picture pass {head} {m}")),
+                Err(m) => (1, format!("Veylo picture fail {head} {m}")),
+            }
+        };
+        println!("{line}");
+        // Also beside the PNG: a GUI-subsystem build on Windows has no console for stdout.
+        let mut txt = self.path.clone().into_os_string();
+        txt.push(".txt");
+        if let Err(e) = std::fs::write(&txt, format!("{line}\n")) {
+            println!(
+                "Veylo picture fail {head} could not write {}: {e}",
+                PathBuf::from(txt).display()
+            );
+            return 1;
+        }
+        code
+    }
+}
+
+/// Finds the bars and measures them: the line's tail, or why it fails.
+fn check(rgba: &[u8], w: usize, h: usize, tolerance: u8) -> Result<String, String> {
+    use veylo_picture_check::{classify, find_bars, BARS};
+    let found = find_bars(rgba, w, h, 4)?;
+    let bar_w = (found.right - found.left) as f32 / BARS.len() as f32;
+    let mut parts = Vec::with_capacity(BARS.len());
+    let mut worst = 0u8;
+    for (i, bar) in BARS.iter().enumerate() {
+        // The middle half of the bar, on the rows that showed all six: the median of the pixels
+        // that read as this bar (a control drawn over a few of them does not count).
+        let x0 = found.left + (bar_w * (i as f32 + 0.25)) as usize;
+        let x1 = found.left + (bar_w * (i as f32 + 0.75)) as usize;
+        let mut ch: [Vec<u8>; 3] = Default::default();
+        for y in found.top..=found.bottom {
+            for x in x0..x1.max(x0 + 1) {
+                let p = &rgba[(y * w + x) * 4..][..3];
+                if classify([p[0], p[1], p[2]]) == Some(*bar) {
+                    for k in 0..3 {
+                        ch[k].push(p[k]);
+                    }
+                }
+            }
+        }
+        if ch[0].is_empty() {
+            return Err(format!(
+                "the {} bar has no pixels of its colour",
+                bar.name()
+            ));
+        }
+        let median = ch.map(|mut v| {
+            v.sort_unstable();
+            v[v.len() / 2]
+        });
+        let ideal = bar.rgb();
+        let err = (0..3)
+            .map(|k| median[k].abs_diff(ideal[k]))
+            .max()
+            .unwrap_or(0);
+        worst = worst.max(err);
+        parts.push(format!(
+            "{}=({},{},{})",
+            bar.name(),
+            median[0],
+            median[1],
+            median[2]
+        ));
+    }
+    let tail = format!(
+        "bars=[{}] max_error={worst} at {}x{}+{}+{}",
+        parts.join(" "),
+        found.right - found.left,
+        found.bottom - found.top + 1,
+        found.left,
+        found.top
+    );
+    if worst > tolerance {
+        Err(format!(
+            "{tail}: a bar is more than {tolerance} off its colour"
+        ))
+    } else {
+        Ok(tail)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use veylo_picture_check::BARS;
+
+    /// A window: dark, the bars in the middle third, a control strip over their bottom.
+    fn shot(w: usize, h: usize, shift: i16) -> Vec<u8> {
+        let mut img = vec![12u8; w * h * 4];
+        let (l, r, t, b) = (w / 6, w * 5 / 6, h / 3, h * 2 / 3);
+        for y in t..b {
+            for x in l..r {
+                let i = ((x - l) * BARS.len() / (r - l)).min(BARS.len() - 1);
+                let c = BARS[i].rgb().map(|v| {
+                    (i16::from(v) + if v > 0 { -shift } else { shift }).clamp(0, 255) as u8
+                });
+                img[(y * w + x) * 4..][..4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+        }
+        for y in b - 10..b {
+            for x in l..r {
+                img[(y * w + x) * 4..][..4].copy_from_slice(&[30, 30, 34, 255]);
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn exact_bars_pass() {
+        let (w, h) = (640, 360);
+        let m = check(&shot(w, h, 0), w, h, 12).unwrap();
+        assert!(
+            m.contains("max_error=0") && m.contains("red=(255,0,0)"),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn colours_off_by_more_than_the_tolerance_fail() {
+        let (w, h) = (640, 360);
+        assert!(check(&shot(w, h, 10), w, h, 12).is_ok());
+        let e = check(&shot(w, h, 20), w, h, 12).unwrap_err();
+        assert!(e.contains("max_error=20"), "{e}");
+    }
+
+    #[test]
+    fn no_bars_fail() {
+        let (w, h) = (320, 200);
+        assert!(check(&vec![0u8; w * h * 4], w, h, 12).is_err());
+    }
+}

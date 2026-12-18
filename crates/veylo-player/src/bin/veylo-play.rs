@@ -1169,6 +1169,8 @@ fn import_path_label(path: Option<DmaBufImportPath>) -> &'static str {
     match path {
         Some(DmaBufImportPath::TwoPlaneTexture2D) => "TwoPlane",
         Some(DmaBufImportPath::ExternalOes) => "ExternalOes",
+        Some(DmaBufImportPath::HardwareBufferYuv) => "AHardwareBuffer YUV",
+        Some(DmaBufImportPath::HardwareBufferExternal) => "AHardwareBuffer driver YUV",
         None => "none",
     }
 }
@@ -1965,7 +1967,11 @@ impl BenchReport {
         out.push_str(&format!(
             "Decoder   : {} ({}), fallback {}\n",
             self.decoder,
-            if self.hw_active { "hardware" } else { "software" },
+            if self.hw_active {
+                "hardware"
+            } else {
+                "software"
+            },
             self.fallback
         ));
         out.push_str(&format!(

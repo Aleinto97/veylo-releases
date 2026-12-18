@@ -1,0 +1,2088 @@
+use crate::{
+    addons, art,
+    backend::{self, Media, TitleMeta},
+    brain,
+    picks_rules::Style,
+    player::{
+        appearance::Appearance,
+        choices::{ClipChoices, EpisodeChoices, SourceChoices},
+        Lineup, PlayerAction, Session,
+    },
+};
+use crossbeam_channel::{Receiver, Sender};
+use egui::*;
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+type Film = Arc<Media>;
+type Films = Vec<Film>;
+pub(crate) mod view;
+mod watched;
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+enum Page {
+    #[default]
+    Home,
+    Picks,
+    Search,
+    Library,
+    Settings,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Change {
+    Saved,
+    Like,
+    Dislike,
+    Watched,
+}
+enum Msg {
+    Row(u64, usize, String, Films),
+    Library(Films, Vec<backend::Seen>, Option<Film>),
+    Picks(u64, Films, Box<brain::Brain>),
+    MoodApplied(String, Option<Vec<f32>>),
+    Results(u64, Result<(Films, Vec<String>), ()>),
+    Update(Option<crate::updater::Release>),
+    /// Install answered (the desktop app quits instead when the helper took over).
+    UpdateDone(Result<crate::updater::Outcome, String>),
+    /// A `stremio://` or `veylo://` add-on link's manifest, read for the confirmation dialog.
+    LinkPreview(String, Result<addons::ManifestPreview, String>),
+    /// The add-on from a link was installed (`Ok`) or why not.
+    LinkInstalled(String, Result<(), String>),
+    Detail(String, Box<TitleMeta>),
+    Extra(String, Box<Option<backend::Artwork>>),
+    Depth(String, Box<Depth>),
+    Similar(String, Films),
+    Sources(u64, Vec<backend::Source>),
+    Playing(u64, Result<(Box<Session>, Launch), String>),
+    Changed(Film, bool),
+    Forgotten(bool),
+    Providers(u64, Vec<addons::Row>),
+    ProvidersChecked(u64, Vec<addons::Row>, String),
+    Installed(bool),
+    BundleExported(Result<(usize, String), String>),
+    BundleImported(Result<(usize, usize), String>),
+    DirectoryLoaded(Result<Vec<addons::DirectoryEntry>, String>),
+    HistoryExported(Result<String, String>),
+    HistoryImported(Result<usize, String>),
+    /// A provider was removed (`true`) or updated, whether it worked, and the list afterwards.
+    ProviderChanged(bool, bool, u64, Vec<addons::Row>),
+    // --- per-episode watched state (see `watched.rs`) ---
+    /// The series key, the store's watched episodes, and the ticket `Seen::begin` gave.
+    Seen(String, HashSet<String>, watched::Ticket),
+    /// Per-episode playback positions `(position_ms, duration_ms, watched)` for the open series.
+    EpisodeProgress(String, std::collections::HashMap<String, (i64, i64, bool)>),
+    /// Episodes marked in the store: the series key, which, watched or not, whether it
+    /// worked, and the write number `Seen::set` gave.
+    Marked(String, Vec<String>, bool, bool, u64),
+}
+/// How the playing session was opened: enough to open it again (Retry) or to open another
+/// source of the same video. Kept in memory only; never logged or shown.
+#[derive(Clone)]
+struct Launch {
+    url: String,
+    headers: Vec<(String, String)>,
+    title: String,
+    source: Option<(Film, String)>,
+}
+/// One YouTube trailer or clip of a title, as the film page lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TrailerClip {
+    /// A well-formed 11-character YouTube video id.
+    pub id: String,
+    pub name: String,
+    /// "Trailer", "Teaser", "Clip", "Featurette"…
+    pub kind: String,
+}
+impl TrailerClip {
+    /// The card's picture: YouTube's own frame of the clip.
+    pub(crate) fn thumbnail(&self) -> String {
+        format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", self.id)
+    }
+}
+/// Where the in-app trailer theatre is: fetching the clip's stream, failed, or playing in the
+/// native player (whose Trailers & Clips sheet then switches between the title's clips).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TheatrePhase {
+    Loading,
+    Failed(String),
+    Playing,
+}
+/// The in-app Trailers / Theatre experience (Flutter's `TheatreScreen`): a title's YouTube
+/// trailers and clips, resolved in Rust and played in Veylo's own player.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Theatre {
+    /// The film or series the clips belong to.
+    pub title: String,
+    pub clips: Arc<[TrailerClip]>,
+    /// The clip being opened or played.
+    pub index: usize,
+    pub phase: TheatrePhase,
+}
+impl Theatre {
+    /// `None` without clips; an index past the end opens the first clip.
+    pub(crate) fn new(title: String, clips: Vec<TrailerClip>, index: usize) -> Option<Self> {
+        let clips: Vec<TrailerClip> = clips
+            .into_iter()
+            .filter(|c| crate::youtube::clip_link(&c.id).is_some())
+            .collect();
+        if clips.is_empty() {
+            return None;
+        }
+        let index = if index < clips.len() { index } else { 0 };
+        Some(Self {
+            title,
+            clips: clips.into(),
+            index,
+            phase: TheatrePhase::Loading,
+        })
+    }
+    pub(crate) fn clip(&self) -> &TrailerClip {
+        &self.clips[self.index]
+    }
+    /// "Dune · Official Trailer": what the player's title line says.
+    pub(crate) fn clip_title(&self) -> String {
+        let c = self.clip();
+        let name = if c.name.trim().is_empty() {
+            c.kind.trim()
+        } else {
+            c.name.trim()
+        };
+        let name = if name.is_empty() { "Trailer" } else { name };
+        if self.title.trim().is_empty() {
+            name.to_owned()
+        } else {
+            format!("{} · {name}", self.title.trim())
+        }
+    }
+    /// The player's Trailers & Clips list: every clip, the current one marked.
+    pub(crate) fn lineup_clips(&self) -> ClipChoices {
+        let list: Vec<backend::Trailer> = self
+            .clips
+            .iter()
+            .map(|c| backend::Trailer {
+                youtube: Some(c.id.clone()),
+                url: crate::youtube::clip_link(&c.id),
+            })
+            .collect();
+        let current = crate::youtube::clip_link(&self.clip().id);
+        ClipChoices::new(&list, current.as_deref())
+    }
+    /// Which clip a link from the player's clip list stands for.
+    pub(crate) fn index_of_link(&self, link: &str) -> Option<usize> {
+        let id = crate::youtube::clip_id(link)?;
+        self.clips.iter().position(|c| c.id == id)
+    }
+    /// The loading card and the error card show while the player is not up.
+    pub(crate) fn overlay(&self) -> bool {
+        self.phase != TheatrePhase::Playing
+    }
+}
+/// What the theatre says when a clip could not be resolved (YouTube's reason stays verbatim).
+fn trailer_error(e: &anyhow::Error) -> String {
+    let reason = backend::redact_diagnostic(&e.to_string());
+    format!("This trailer could not be loaded. {reason}")
+}
+/// Slower, details-only facts from the keyless sources (Wikidata and friends).
+#[derive(Default, Clone)]
+pub(crate) struct Depth {
+    pub scores: backend::Scores,
+    /// Position in today's popularity chart, when the title is on it.
+    pub rank: Option<u64>,
+    /// Production companies with a logo picture.
+    pub studios: Vec<backend::Studio>,
+    /// The franchise or collection the film belongs to, in release order.
+    pub collection: Option<(String, Films)>,
+    /// Series broadcast status ("Ended", "Running", ...), from TVmaze.
+    pub series_status: Option<String>,
+    /// Wikidata's credits (music, cinematography, studios, certificate, language),
+    /// folded into the film's artwork when they arrive.
+    wiki: Option<backend::Artwork>,
+}
+/// Everything the free sources know about one film beyond its catalog entry.
+#[derive(Default)]
+pub(crate) struct Extra {
+    /// Logo, tagline, cast portraits, crew, certificate, trailers, stills. `None` until it
+    /// arrives; `Some(None)` when no source knows the title.
+    /// Shared, so a frame that draws the film page borrows it instead of copying it.
+    pub art: Option<Option<Arc<backend::Artwork>>>,
+    pub depth: Option<Arc<Depth>>,
+    deep: bool,
+}
+/// What a full artwork cache keeps: the film on the page, and answers still on their way
+/// (dropping those would only ask for the same thing again next frame).
+fn extra_kept(key: &str, e: &Extra, page: Option<&str>) -> bool {
+    Some(key) == page || e.art.is_none()
+}
+/// [`Media::key`] written into `buf`: the same text, without a new allocation for each
+/// lookup (the stage and the film page look films up on every frame they draw).
+fn film_key<'a>(buf: &'a mut String, m: &Media) -> &'a str {
+    use std::fmt::Write;
+    buf.clear();
+    let _ = write!(buf, "{}|{}|{}", m.kind, m.id, m.addon_url);
+    buf
+}
+fn films(items: Vec<Media>) -> Films {
+    items.into_iter().map(Arc::new).collect()
+}
+fn is_episodic(kind: &str) -> bool {
+    kind == "series" || kind == "anime"
+}
+
+fn same(a: &Media, b: &Media) -> bool {
+    a.id == b.id && a.kind == b.kind
+}
+#[derive(Clone)]
+struct Jobs(Sender<Msg>, Context);
+impl Jobs {
+    fn post(&self, msg: Msg) {
+        let _ = self.0.send(msg);
+        self.1.request_repaint();
+    }
+    fn run(&self, f: impl std::future::Future<Output = Msg> + Send + 'static) {
+        let j = self.clone();
+        backend::runtime()
+            .unwrap()
+            .spawn(async move { j.post(f.await) });
+    }
+}
+pub struct App {
+    /// Draws the video into eframe's GL context (zero-copy through EGL where it can).
+    presenter: crate::presenter::VideoPresenter,
+    software_ui: bool,
+    auto_zoom: f32,
+    profile: Option<Vec<u64>>,
+    jobs: Jobs,
+    rx: Receiver<Msg>,
+    art: art::Cache,
+    page: Page,
+    rows: BTreeMap<usize, (String, Films)>,
+    library: Films,
+    /// Full viewing history with timestamps (newest first) for Library's "This week" & months.
+    viewing_history: Vec<backend::Seen>,
+    /// The most recently watched/started title for the top-bar quick-resume pill.
+    last_played: Option<Film>,
+    /// Narrow Picks to the viewer's Saved titles (from Library's "Pick from Saved" or Picks filter).
+    picks_saved_only: bool,
+    library_query: String,
+    library_order: usize,
+    search_films: bool,
+    search_short: bool,
+    catalog_id: u64,
+    programme: Option<Arc<view::discovery::Programme>>,
+    accent: Color32,
+    /// The artwork wash behind the page (see `art::Scene::wash`) and how far it has come up.
+    wash: Option<([[u8; 3]; 24], f32)>,
+    picks: Films,
+    /// Tonight's two-card Picks duel: votes, shortlist, filters, moods and what was passed over.
+    duel: view::discovery::Duel,
+    /// Learned Picks taste model (kept in sync with votes, moods, and New night).
+    brain: Option<brain::Brain>,
+    picks_session: u64,
+    results: Films,
+    /// Shared with the film page's frame (see `view::details`), never copied per frame.
+    similar: Arc<Films>,
+    detail: Option<Film>,
+    jump_episodes: bool,
+    meta: Option<Arc<TitleMeta>>,
+    /// Scratch for [`film_key`].
+    key_buf: String,
+    extras: std::collections::HashMap<String, Extra>,
+    /// The film whose title slot is on stage, and since when (logo hold).
+    titled: Option<(String, Instant)>,
+    feature: usize,
+    focus: bool,
+    query: String,
+    vibe: bool,
+    searching: bool,
+    search_id: u64,
+    submitted: String,
+    search_job: Option<tokio::task::JoinHandle<()>>,
+    /// Live search-as-you-type debounce timer `(typed_at, trimmed_query)`.
+    search_debounce: Option<(Instant, String)>,
+    /// Add-ons that timed out or failed on the latest search, for the retry banner.
+    search_failed_addons: Vec<String>,
+    /// Keyboard shortcuts overlay (`?` or top-bar Keyboard orb).
+    shortcuts_open: bool,
+    /// Available app update from GitHub public releases, and where its pill is.
+    update: Option<crate::updater::Release>,
+    update_step: crate::updater::Step,
+    /// An add-on link Veylo was opened with, waiting for the viewer to confirm.
+    addon_link: Option<view::addon_link::AddonLink>,
+    rank_id: u64,
+    toast: Option<(Instant, String)>,
+    player: Option<Box<Session>>,
+    /// How the session on screen was opened.
+    launch: Option<Launch>,
+    /// Picture levels and caption style, kept from one session to the next.
+    look: Appearance,
+    /// The in-app trailer theatre, while a title's trailers are loading, failed or playing.
+    theatre: Option<Theatre>,
+    opening: bool,
+    play_job: Option<tokio::task::JoinHandle<()>>,
+    source_id: u64,
+    sources: Option<(String, Option<Vec<backend::Source>>)>,
+    play_id: u64,
+    hardware: bool,
+    link: String,
+    providers: Vec<addons::Row>,
+    directory_entries: Vec<addons::DirectoryEntry>,
+    path: String,
+    history: backend::History,
+    ranking: Option<tokio::task::JoinHandle<()>>,
+    pending: HashSet<String>,
+    filter: usize,
+    channel: Option<usize>,
+    reduce_motion: bool,
+    revealed: Option<(TextureId, Instant)>,
+    lookup: std::collections::HashMap<String, std::collections::HashMap<String, Film>>,
+    rank_at: Option<Instant>,
+    loading_since: Instant,
+    selection: Option<Film>,
+    anchor: Option<Film>,
+    /// Watched episodes of the series on the page.
+    seen: watched::Seen,
+    /// Per-episode playback map `(position_ms, duration_ms, watched)` for the open series.
+    episode_progress: (String, std::collections::HashMap<String, (i64, i64, bool)>),
+    /// Account & Sync state (Google Sign-In, QR phone-link, E2EE recovery key).
+    account: crate::account::AccountState,
+    /// Touch scrolling on the pages (see `touch`).
+    touch: crate::touch::TouchScroller,
+    /// Mouse wheel and trackpad scrolling on the pages (see `wheel`).
+    wheel: crate::wheel::WheelScroller,
+}
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        view::setup(&cc.egui_ctx);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let jobs = Jobs(tx, cc.egui_ctx.clone());
+        // On eframe's GL context or its wgpu device, whichever renderer runs (`gpu.rs`).
+        let presenter = crate::presenter::VideoPresenter::init(cc);
+        let mut a = Self {
+            // Review captures on a software rasterizer still want the full lighting.
+            software_ui: presenter.is_software_gl() && std::env::var_os("VEYLO_EFFECTS").is_none(),
+            auto_zoom: 1.,
+            profile: std::env::var_os("VEYLO_PROFILE").map(|_| {
+                eprintln!("{}", presenter.profile_line());
+                Vec::with_capacity(60)
+            }),
+            presenter,
+            jobs,
+            rx,
+            art: Default::default(),
+            page: Page::Home,
+            rows: Default::default(),
+            library: vec![],
+            viewing_history: vec![],
+            last_played: None,
+            picks_saved_only: false,
+            library_query: String::new(),
+            library_order: 0,
+            search_films: false,
+            search_short: false,
+            catalog_id: 0,
+            programme: None,
+            accent: crate::light::LAMP,
+            wash: None,
+            picks: vec![],
+            duel: view::discovery::Duel::with_hide_watched(
+                backend::load_settings().picks_hide_watched,
+            ),
+            brain: None,
+            picks_session: 0,
+            results: vec![],
+            similar: Default::default(),
+            detail: None,
+            jump_episodes: false,
+            meta: None,
+            key_buf: String::new(),
+            extras: Default::default(),
+            titled: None,
+            feature: 0,
+            focus: false,
+            query: String::new(),
+            vibe: false,
+            searching: false,
+            search_id: 0,
+            submitted: String::new(),
+            search_job: None,
+            search_debounce: None,
+            search_failed_addons: vec![],
+            shortcuts_open: false,
+            update: None,
+            update_step: crate::updater::Step::Offer,
+            addon_link: crate::take_launch_link().map(view::addon_link::AddonLink::new),
+            rank_id: 0,
+            toast: None,
+            player: None,
+            launch: None,
+            look: Appearance::default(),
+            theatre: None,
+            opening: false,
+            play_job: None,
+            source_id: 0,
+            sources: None,
+            play_id: 0,
+            hardware: backend::load_settings().hwdec_mode != "no",
+            link: String::new(),
+            providers: vec![],
+            directory_entries: vec![],
+            path: String::new(),
+            history: backend::load_history(),
+            ranking: None,
+            pending: Default::default(),
+            filter: 0,
+            channel: None,
+            reduce_motion: std::env::var_os("VEYLO_REDUCE_MOTION").is_some()
+                || std::fs::read(backend::backend_data_dir().join("reduce-motion"))
+                    .is_ok_and(|v| v == b"1"),
+            revealed: None,
+            lookup: Default::default(),
+            rank_at: None,
+            loading_since: Instant::now(),
+            selection: None,
+            anchor: None,
+            seen: Default::default(),
+            episode_progress: (String::new(), Default::default()),
+            account: crate::account::AccountState::new(&cc.egui_ctx),
+            touch: Default::default(),
+            wheel: Default::default(),
+        };
+        if let Some(path) = std::env::args()
+            .nth(1)
+            .filter(|s| std::path::Path::new(s).is_file())
+        {
+            a.local(path);
+        }
+        a.refresh();
+        // Only a release build installed the way releases install looks for updates: a build run
+        // from its build folder never offers to replace itself (`updater::enabled`). A development build can show the pill's
+        // states for a look (`VEYLO_UPDATE_PREVIEW=offer|working|permission|failed`); that
+        // release has no file or checksum, so Update fails closed without fetching anything.
+        let preview = std::env::var("VEYLO_UPDATE_PREVIEW")
+            .ok()
+            .and_then(|s| crate::updater::Step::preview(&s))
+            .filter(|_| !crate::updater::enabled());
+        if let Some(step) = preview {
+            a.update = Some(crate::updater::Release::preview("9.9.9"));
+            a.update_step = step;
+        } else if crate::updater::enabled() {
+            a.jobs
+                .run(async { Msg::Update(crate::updater::check().await) });
+        }
+        a
+    }
+    fn refresh(&mut self) {
+        self.loading_since = Instant::now();
+        self.catalog_id += 1;
+        let generation = self.catalog_id;
+        self.rows.clear();
+        self.channel = None;
+        self.programme = None;
+        self.selection = None;
+        self.picks.clear();
+        self.duel.reset();
+        self.feature = 0;
+        self.rank_id += 1;
+        if let Some(task) = self.ranking.take() {
+            task.abort();
+        }
+        self.rank_at = None;
+        self.reload_library();
+        self.jobs
+            .run(async move { Msg::Providers(generation, addons::overview().await.addons) });
+        let jobs = self.jobs.clone();
+        backend::runtime().unwrap().spawn(async move {
+            let rows = backend::home_rows().await.unwrap_or_default();
+            let cap = Arc::new(tokio::sync::Semaphore::new(4));
+            for (i, row) in rows.into_iter().take(16).enumerate() {
+                let j = jobs.clone();
+                let guard = cap.clone();
+                tokio::spawn(async move {
+                    let Ok(_permit) = guard.acquire().await else {
+                        return;
+                    };
+                    let name = row.title.clone();
+                    if let Ok(mut items) = backend::catalog(row).await {
+                        items.truncate(50);
+                        if !items.is_empty() {
+                            j.post(Msg::Row(generation, i, name, films(items)));
+                        }
+                    }
+                });
+            }
+        });
+        self.jobs.run(async move {
+            let mut list = backend::discover_candidates(
+                vec![],
+                Some("movie".into()),
+                Style::Both,
+                Some(1940),
+                Some(1999),
+                vec![1, 2],
+            )
+            .await;
+            list.retain(|m| m.first_year().is_some_and(|y| y < 2000));
+            list.truncate(48);
+            Msg::Row(generation, 90, "From the archive".into(), films(list))
+        });
+    }
+    fn reload_library(&self) {
+        self.jobs.run(async {
+            backend::flush_progress().await;
+            let (library, history) = tokio::join!(backend::library(), backend::viewing_history(),);
+            let history = history.unwrap_or_default();
+            let last_played = history.first().map(|s| Arc::new(s.media.clone()));
+            Msg::Library(films(library.unwrap_or_default()), history, last_played)
+        });
+    }
+    fn reload_providers(&self) {
+        let generation = self.catalog_id;
+        self.jobs
+            .run(async move { Msg::Providers(generation, addons::overview().await.addons) });
+    }
+    fn rank(&mut self) {
+        self.rank_id += 1;
+        let id = self.rank_id;
+        let library = self.library.clone();
+        let pool: Films = self
+            .rows
+            .values()
+            .flat_map(|(_, list)| list.iter().take(32).cloned())
+            .collect();
+        if let Some(old) = self.ranking.take() {
+            old.abort();
+        }
+        let session = self.picks_session;
+        let jobs = self.jobs.clone();
+        self.ranking = Some(backend::runtime().unwrap().spawn(async move {
+            let rec = backend::picks().await.map(|p| p.items).unwrap_or_default();
+            // Warm a bounded portion of the recommendation pool. Reuse cached
+            // vectors, and never run model inference on the event loop.
+            if library.iter().any(|m| m.liked != 0 || m.watched) {
+                for m in library
+                    .iter()
+                    .filter(|m| m.liked != 0 || m.watched)
+                    .take(16)
+                    .chain(pool.iter().take(32))
+                {
+                    if crate::picks_ai::failed() {
+                        break;
+                    }
+                    let _ = crate::picks_ai::embed(m).await;
+                }
+            }
+            let anchors = if crate::picks_ai::failed() {
+                Vec::new()
+            } else {
+                brain::anchors().await
+            };
+            let Ok(mut taste) = tokio::task::spawn_blocking(move || brain::load(session)).await
+            else {
+                return;
+            };
+            if !anchors.is_empty() {
+                taste.set_anchors(anchors);
+            }
+            if let Some(space) =
+                brain::refresh_space(taste.space.clone(), taste.item_embeddings()).await
+            {
+                taste.set_space(Some(space));
+            }
+            let (ranked, taste) = tokio::task::spawn_blocking(move || {
+                let lib: Vec<_> = library.iter().map(|m| (**m).clone()).collect();
+                taste.set_facts(brain::facts(&lib));
+                let mut seen: HashSet<_> = lib
+                    .iter()
+                    .filter(|m| m.liked != 0 || m.watched)
+                    .map(|m| (m.kind.clone(), m.id.clone()))
+                    .collect();
+                let candidates: Vec<_> = rec
+                    .into_iter()
+                    .chain(pool.iter().map(|m| (**m).clone()))
+                    .filter(|m| m.liked >= 0 && seen.insert((m.kind.clone(), m.id.clone())))
+                    .collect();
+                let mut ranked = taste.ranked(&candidates);
+                ranked.truncate(90);
+                for m in &mut ranked {
+                    if let Some(reason) = taste.home_reason(m) {
+                        m.reason = reason;
+                    }
+                }
+                (films(ranked), taste)
+            })
+            .await
+            .unwrap_or_else(|_| (Vec::new(), brain::Brain::default()));
+            jobs.post(Msg::Picks(id, ranked, Box::new(taste)))
+        }));
+    }
+    fn notify(&mut self, text: impl Into<String>) {
+        self.toast = Some((Instant::now(), text.into()));
+    }
+    fn has_addon_updates(&self) -> bool {
+        self.providers.iter().any(|r| r.update.is_some())
+    }
+    fn has_account_attention(&self) -> bool {
+        self.account.snap.key_needed
+    }
+    fn has_app_update(&self) -> bool {
+        self.update.is_some()
+    }
+    /// Android hands two things over through the activity: an add-on link that reaches the
+    /// running app, and an installer that refused an update after the hand-off. Asked when the
+    /// window regains focus (back from the installer or a browser) and every few seconds of frames.
+    #[cfg(target_os = "android")]
+    fn poll_android(&mut self, ctx: &Context) {
+        static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        let focused = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, Event::WindowFocused(true)))
+        });
+        let Ok(mut last) = LAST.lock() else { return };
+        if !focused && last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            return;
+        }
+        *last = Some(Instant::now());
+        drop(last);
+        if self.addon_link.is_none() {
+            if let Some(url) = crate::take_launch_link() {
+                self.addon_link = Some(view::addon_link::AddonLink::new(url));
+            }
+        }
+        use crate::updater::Step;
+        if self.update.is_some() && matches!(self.update_step, Step::Working | Step::Later) {
+            if let Some(error) = crate::android::update_error() {
+                self.update_step = Step::Failed(error);
+            }
+        }
+    }
+    /// Update pressed (the pill, or Settings): download, verify and install the offered release.
+    fn start_update(&mut self) {
+        let Some(release) = self.update.clone() else {
+            return;
+        };
+        if self.update_step == crate::updater::Step::Working {
+            return;
+        }
+        self.update_step = crate::updater::Step::Working;
+        self.jobs.run(async move {
+            Msg::UpdateDone(
+                crate::updater::install(release)
+                    .await
+                    .map_err(|e| backend::redact_diagnostic(&e.to_string())),
+            )
+        });
+    }
+    fn has_settings_dot(&self) -> bool {
+        self.has_addon_updates() || self.has_account_attention() || self.has_app_update()
+    }
+    fn search(&mut self) {
+        self.search_inner(true);
+    }
+    fn search_inner(&mut self, record_history: bool) {
+        self.search_debounce = None;
+        if let Some(old) = self.search_job.take() {
+            old.abort();
+        }
+        self.search_id += 1;
+        let id = self.search_id;
+        let query = self.query.trim().to_owned();
+        if query.is_empty() {
+            self.submitted.clear();
+            self.results.clear();
+            self.search_failed_addons.clear();
+            self.searching = false;
+            return;
+        }
+        // Keep stale results visible (dimmed) while refining a live query; only replace
+        // them when the new answer lands.
+        self.searching = true;
+        if record_history {
+            backend::remember_query(&mut self.history, &query);
+        }
+        let vibe = self.vibe;
+        let jobs = self.jobs.clone();
+        self.search_job = Some(backend::runtime().unwrap().spawn(async move {
+            let result = if vibe {
+                backend::semantic_search(query)
+                    .await
+                    .map(|list| (films(list), Vec::new()))
+            } else {
+                backend::search(query.clone()).await.map(|r| {
+                    let failed = r.failed;
+                    let ranked: Vec<Media> = backend::rank_search_results(&query, r.results)
+                        .into_iter()
+                        .map(|(_, m)| m)
+                        .collect();
+                    (films(ranked), failed)
+                })
+            };
+            jobs.post(Msg::Results(id, result.map_err(|_| ())));
+        }));
+    }
+    fn open(&mut self, m: Film) {
+        self.wheel.reset();
+        if self.page == Page::Search {
+            backend::remember_item(&mut self.history, &m);
+        }
+        self.sources = None;
+        self.meta = None;
+        self.episode_progress = (String::new(), Default::default());
+        self.similar = Default::default();
+        self.detail = Some(m.clone());
+        self.jump_episodes = false;
+        self.load_seen();
+        let n = m.clone();
+        self.jobs.run(async move {
+            Msg::Detail(
+                n.key(),
+                Box::new(backend::title_meta(&n).await.unwrap_or_default()),
+            )
+        });
+        self.jobs
+            .run(async move { Msg::Similar(m.key(), films(backend::similar_titles(&m).await)) });
+    }
+    /// Free keyless artwork and credits for a film (BetterPosters, TVmaze, ElfHosted's TMDB
+    /// mirror), fetched once and shared by the feature stage and the film page. Returns
+    /// `None` while the first answer is on its way.
+    fn extra(&mut self, m: &Film) -> Option<&backend::Artwork> {
+        self.extra_shared(m);
+        self.extras
+            .get(film_key(&mut self.key_buf, m))?
+            .art
+            .as_ref()?
+            .as_deref()
+    }
+    /// [`App::extra`], as a handle the caller can keep while it draws with `&mut self`.
+    fn extra_shared(&mut self, m: &Film) -> Option<Arc<backend::Artwork>> {
+        if let Some(e) = self.extras.get(film_key(&mut self.key_buf, m)) {
+            return e.art.clone().flatten();
+        }
+        // A long browsing session should not grow without bound.
+        if self.extras.len() > 240 {
+            let keep = self.detail.as_ref().map(|d| d.key());
+            self.extras.retain(|k, e| extra_kept(k, e, keep.as_deref()));
+        }
+        let key = m.key();
+        self.extras.insert(key.clone(), Extra::default());
+        let n = m.clone();
+        self.jobs
+            .run(async move { Msg::Extra(key, Box::new(backend::title_artwork_fast(&n).await)) });
+        None
+    }
+    /// True once the artwork sources have answered for this film, found or not.
+    fn extra_settled(&mut self, m: &Film) -> bool {
+        self.extras
+            .get(film_key(&mut self.key_buf, m))
+            .is_some_and(|e| e.art.is_some())
+    }
+    /// Critics' scores, chart rank, studio logos and the collection: details page only.
+    fn depth(&mut self, m: &Film) -> Option<&Depth> {
+        self.depth_shared(m);
+        self.extras
+            .get(film_key(&mut self.key_buf, m))?
+            .depth
+            .as_deref()
+    }
+    /// [`App::depth`], as a handle the caller can keep while it draws with `&mut self`.
+    fn depth_shared(&mut self, m: &Film) -> Option<Arc<Depth>> {
+        self.extra_shared(m);
+        // `extra_shared` made the entry, so a frame finds it without building a key.
+        let entry = self.extras.get_mut(film_key(&mut self.key_buf, m))?;
+        if !entry.deep {
+            // Studios come with the artwork, so wait for it before asking for their logos.
+            if let Some(art) = &entry.art {
+                entry.deep = true;
+                let key = m.key();
+                let mut studios = art.as_ref().map(|a| a.studios.clone()).unwrap_or_default();
+                let n = m.clone();
+                self.jobs.run(async move {
+                    let (scores, rank, wiki, collection, series, series_status) = tokio::join!(
+                        backend::review_scores(&n),
+                        backend::today_rank(&n),
+                        backend::open_wikidata(&n),
+                        backend::collection_parts(&n),
+                        // TVmaze's frames, season posters and cast for a series: the fast
+                        // sources have none of them, and nothing else asked for them.
+                        backend::open_series_free(&n),
+                        async {
+                            if is_episodic(&n.kind) {
+                                backend::series_status(&n).await
+                            } else {
+                                None
+                            }
+                        },
+                    );
+                    let wiki = match (series, wiki) {
+                        (Some(s), Some(w)) => Some(backend::with_extras(s, w)),
+                        (s, w) => s.or(w),
+                    };
+                    for st in wiki.iter().flat_map(|w| &w.studios) {
+                        if studios.len() < 4
+                            && !studios
+                                .iter()
+                                .any(|x| x.name.eq_ignore_ascii_case(&st.name))
+                        {
+                            studios.push(st.clone());
+                        }
+                    }
+                    let studios = backend::idents(studios).await;
+                    Msg::Depth(
+                        key,
+                        Box::new(Depth {
+                            scores,
+                            rank,
+                            studios,
+                            collection: collection.map(|c| (c.name, films(c.parts))),
+                            series_status,
+                            wiki,
+                        }),
+                    )
+                });
+            }
+        }
+        entry.depth.clone()
+    }
+    fn known(&self, m: &Film) -> Film {
+        self.lookup
+            .get(&m.kind)
+            .and_then(|kind| kind.get(&m.id))
+            .unwrap_or(m)
+            .clone()
+    }
+    fn change(&mut self, m: &Film, action: Change) {
+        let mut item = (*self.known(m)).clone();
+        if !self.pending.insert(item.key()) {
+            return;
+        }
+        self.jobs.run(async move {
+            let res = match action {
+                Change::Like | Change::Dislike => {
+                    let v = if action == Change::Like { 1 } else { -1 };
+                    item.liked = if item.liked == v { 0 } else { v };
+                    backend::feedback(&item, item.liked).await
+                }
+                Change::Saved => {
+                    item.saved = !item.saved;
+                    backend::set_saved(&item, item.saved).await
+                }
+                Change::Watched => {
+                    item.watched = !item.watched;
+                    backend::set_watched(&item, item.watched).await
+                }
+            };
+            Msg::Changed(Arc::new(item), res.is_ok())
+        });
+    }
+    /// Remove `m` from Continue Watching and viewing history (keeps saved/liked intact if any,
+    /// then reloads from the core store).
+    fn forget_title(&mut self, m: &Film) {
+        let item = (*self.known(m)).clone();
+        // Optimistically drop from local viewing history and clear in-progress state right away.
+        self.viewing_history.retain(|s| !same(&s.media, &item));
+        if self.last_played.as_ref().is_some_and(|l| same(l, &item)) {
+            self.last_played = self
+                .viewing_history
+                .first()
+                .map(|s| Arc::new(s.media.clone()));
+        }
+        let mut updated = Vec::with_capacity(self.library.len());
+        for f in &self.library {
+            if same(f, &item) {
+                if f.saved || f.liked != 0 {
+                    let mut copy = (**f).clone();
+                    copy.watched = false;
+                    copy.video_watched = false;
+                    copy.position_ms = 0;
+                    copy.duration_ms = 0;
+                    copy.last_video_id = None;
+                    let arc = Arc::new(copy);
+                    self.lookup
+                        .entry(arc.kind.clone())
+                        .or_default()
+                        .insert(arc.id.clone(), arc.clone());
+                    updated.push(arc);
+                } else if let Some(by_kind) = self.lookup.get_mut(&f.kind) {
+                    by_kind.remove(&f.id);
+                }
+            } else {
+                updated.push(f.clone());
+            }
+        }
+        self.library = updated;
+        self.programme = None;
+        self.jobs.run(async move {
+            backend::flush_progress().await;
+            let ok = backend::forget(&item).await.is_ok();
+            Msg::Forgotten(ok)
+        });
+    }
+    fn cancel_open(&mut self) {
+        if let Some(job) = self.play_job.take() {
+            job.abort();
+        }
+        self.play_id += 1;
+        self.opening = false;
+        // A trailer still loading (or its error card) goes with it; a playing one keeps its clips.
+        if self.player.is_none() {
+            self.theatre = None;
+        }
+    }
+    /// Opens the in-app trailer theatre on clip `index` of `clips` (the film page's Trailer
+    /// button and its Trailers & Clips cards).
+    pub(crate) fn play_trailer(&mut self, title: String, clips: Vec<TrailerClip>, index: usize) {
+        match Theatre::new(title, clips, index) {
+            Some(t) => {
+                let index = t.index;
+                self.theatre = Some(t);
+                self.open_theatre_clip(index);
+            }
+            None => self.notify("No playable trailer for this title."),
+        }
+    }
+    /// The theatre's error card: try the same clip again.
+    pub(crate) fn retry_trailer(&mut self) {
+        if let Some(index) = self.theatre.as_ref().map(|t| t.index) {
+            self.open_theatre_clip(index);
+        }
+    }
+    /// The theatre's error card: the clip's YouTube page in the browser, and the card closes.
+    pub(crate) fn trailer_in_browser(&mut self) {
+        if let Some(Ok(url)) = self
+            .theatre
+            .as_ref()
+            .map(|t| crate::youtube::watch_url(&t.clip().id))
+        {
+            crate::open_external(&url);
+        }
+        self.close_theatre();
+    }
+    /// Back, Escape or Close on the theatre's cards.
+    pub(crate) fn close_theatre(&mut self) {
+        if self.opening {
+            self.cancel_open();
+        }
+        self.theatre = None;
+    }
+    /// Resolves clip `index` of the theatre with [`crate::youtube::resolve`] and opens its best
+    /// stream in the native player (the next stream if one will not open), off the UI thread.
+    /// From inside the player the new clip replaces the one playing; a failure says so there.
+    fn open_theatre_clip(&mut self, index: usize) {
+        let Some(mut t) = self.theatre.take() else {
+            return;
+        };
+        if index >= t.clips.len() {
+            self.theatre = Some(t);
+            return;
+        }
+        t.index = index;
+        let clip = t.clip().clone();
+        let title = t.clip_title();
+        let mut lineup = match self.player.as_ref() {
+            Some(p) => Lineup {
+                resumed_from: None,
+                ..p.lineup().clone()
+            },
+            None => Lineup {
+                clips: t.lineup_clips(),
+                ..Lineup::default()
+            },
+        };
+        if let Some(link) = crate::youtube::clip_link(&clip.id) {
+            lineup.clips.mark_current(&link);
+        }
+        self.cancel_open();
+        t.phase = if self.player.is_some() {
+            TheatrePhase::Playing
+        } else {
+            TheatrePhase::Loading
+        };
+        self.theatre = Some(t);
+        let id = self.play_id;
+        self.opening = true;
+        let hardware = self.hardware;
+        let ctx_ui = self.jobs.1.clone();
+        let presenter = self.presenter.clone();
+        self.begin_open(async move {
+            let resolved = match crate::youtube::resolve(&clip.id).await {
+                Ok(r) => r,
+                Err(e) => return Msg::Playing(id, Err(trailer_error(&e))),
+            };
+            // Best first; a stream that will not open hands over to the next one.
+            for stream in resolved
+                .streams
+                .into_iter()
+                .filter(|s| s.audio_url.is_none())
+            {
+                let launch = Launch {
+                    url: stream.url,
+                    headers: stream.headers,
+                    title: title.clone(),
+                    source: None,
+                };
+                let l = launch.clone();
+                let (presenter, ctx_ui) = (presenter.clone(), ctx_ui.clone());
+                let session = tokio::task::spawn_blocking(move || {
+                    Session::open(
+                        l.url, l.headers, l.title, None, 0., hardware, &presenter, ctx_ui,
+                    )
+                })
+                .await
+                .ok()
+                .and_then(Result::ok);
+                if let Some(mut p) = session {
+                    p.set_lineup(lineup);
+                    return Msg::Playing(id, Ok((Box::new(p), launch)));
+                }
+            }
+            Msg::Playing(id, Err("This trailer could not be played.".into()))
+        });
+    }
+    fn begin_open(&mut self, job: impl std::future::Future<Output = Msg> + Send + 'static) {
+        let jobs = self.jobs.clone();
+        self.play_job = Some(backend::runtime().unwrap().spawn(async move {
+            jobs.post(job.await);
+        }));
+    }
+    fn choose_source(&mut self, media: Film, video: String) {
+        self.source_id += 1;
+        let id = self.source_id;
+        self.sources = Some((video.clone(), None));
+        self.jobs.run(async move {
+            let (mut list, _) = backend::sources(&media.kind, &video)
+                .await
+                .unwrap_or_default();
+            backend::classify_manual_sources(&mut list, &media, &video);
+            list.retain(|s| {
+                s.kind == backend::SourceKind::Direct
+                    && !s.off_title
+                    && (s.url.starts_with("https://") || s.url.starts_with("http://"))
+            });
+            Msg::Sources(id, list)
+        });
+    }
+    fn local(&mut self, path: String) {
+        if !std::path::Path::new(&path).is_file() {
+            self.notify("Choose an existing video file.");
+            return;
+        }
+        let title = std::path::Path::new(&path)
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        self.open_video(path, title);
+    }
+    fn open_video(&mut self, path: String, title: String) {
+        // A trailer of the film on the page brings its other clips along.
+        let mut clips = self
+            .meta
+            .as_ref()
+            .map(|t| ClipChoices::new(&t.trailers, Some(&path)))
+            .unwrap_or_default();
+        if clips.current().is_none() {
+            clips = ClipChoices::default();
+        }
+        let launch = Launch {
+            url: path,
+            headers: vec![],
+            title,
+            source: None,
+        };
+        self.start_session(
+            launch,
+            0.,
+            Lineup {
+                clips,
+                ..Lineup::default()
+            },
+            "Unable to play this file.",
+        );
+    }
+    /// Opens `launch` at `start` with its lineup, off the UI thread. The new session replaces
+    /// the one on screen when it is ready; a failure leaves that one and says so.
+    fn start_session(&mut self, launch: Launch, start: f64, lineup: Lineup, failed: &'static str) {
+        self.cancel_open();
+        let id = self.play_id;
+        self.opening = true;
+        let hardware = self.hardware;
+        let ctx_ui = self.jobs.1.clone();
+        let presenter = self.presenter.clone();
+        self.begin_open(async move {
+            let l = launch.clone();
+            let session = tokio::task::spawn_blocking(move || {
+                Session::open(
+                    l.url, l.headers, l.title, l.source, start, hardware, &presenter, ctx_ui,
+                )
+            })
+            .await
+            .ok()
+            .and_then(Result::ok);
+            Msg::Playing(
+                id,
+                session
+                    .map(|mut p| {
+                        p.set_lineup(lineup);
+                        (Box::new(p), launch)
+                    })
+                    .ok_or(failed.into()),
+            )
+        });
+    }
+    fn play(&mut self, m: &Film, episode: Option<String>, download: bool) {
+        self.play_source(m, episode, download, None);
+    }
+    fn play_source(
+        &mut self,
+        m: &Film,
+        episode: Option<String>,
+        download: bool,
+        selected: Option<backend::Source>,
+    ) {
+        self.play_with(m, episode, download, selected, None);
+    }
+    /// Play's choice (or `selected`) for `m`'s video, with the title's other sources and, for
+    /// a series, its episodes in the player. `episodes`: the list the player already has.
+    fn play_with(
+        &mut self,
+        m: &Film,
+        episode: Option<String>,
+        download: bool,
+        selected: Option<backend::Source>,
+        episodes: Option<EpisodeChoices>,
+    ) {
+        let m = self.known(m);
+        let episodic = is_episodic(&m.kind);
+        let advance_next = episodic && episode.is_none() && m.video_watched;
+        if episodic && episode.is_none() && m.last_video_id.is_none() {
+            self.open(m);
+            return;
+        }
+        let video = episode
+            .or_else(|| m.last_video_id.clone())
+            .unwrap_or_else(|| m.id.clone());
+        // The manual chooser's list, when the source came from it.
+        let manual = selected.as_ref().and_then(|_| {
+            self.sources
+                .as_ref()
+                .filter(|(v, _)| *v == video)
+                .and_then(|(_, list)| list.clone())
+        });
+        // The page's episode list, when the series is the one on the page.
+        let known_episodes = episodes.or_else(|| {
+            let meta = self.meta.as_ref()?;
+            let on_page = self.detail.as_ref().is_some_and(|d| same(d, &m));
+            (on_page && !meta.episodes.is_empty())
+                .then(|| EpisodeChoices::new(&meta.episodes, &video))
+        });
+        let hardware = self.hardware;
+        let ctx_ui = self.jobs.1.clone();
+        let presenter = self.presenter.clone();
+        self.cancel_open();
+        let id = self.play_id;
+        self.opening = true;
+        self.begin_open(async move {
+            let mut episodes = match known_episodes {
+                Some(mut e) => {
+                    e.mark_current(&video);
+                    Some(e)
+                }
+                None if advance_next => backend::title_meta(&m)
+                    .await
+                    .ok()
+                    .map(|t| EpisodeChoices::new(&t.episodes, &video)),
+                None => None,
+            };
+            let mut video = video;
+            if advance_next {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as i64);
+                if let Some(next) = episodes.as_ref().and_then(|e| e.next(now)) {
+                    video = next.video_id;
+                    if let Some(e) = episodes.as_mut() {
+                        e.mark_current(&video);
+                    }
+                }
+            }
+            let local = backend::find_download(&m.key(), &video);
+            if download && local.is_some() {
+                return Msg::Playing(id, Err("Already available in Downloads.".into()));
+            }
+            let mut sources = SourceChoices::default();
+            let (path, headers) = if let Some(d) = local.filter(|_| selected.is_none()) {
+                (d.path.to_string_lossy().to_string(), vec![])
+            } else {
+                let source = if selected.is_some() {
+                    if let Some(list) = manual {
+                        sources = SourceChoices::from_sources(list);
+                    }
+                    selected
+                } else {
+                    let ctx = backend::autoplay_context_for_media(&m, &video, None);
+                    let pick = backend::autoplay_for(&m.kind, &video, ctx).await;
+                    sources = SourceChoices::from_pick(&pick);
+                    pick.best
+                };
+                let Some(src) = source.filter(|s| s.kind == backend::SourceKind::Direct) else {
+                    return Msg::Playing(
+                        id,
+                        Err("No playable source. Add a provider in Settings.".into()),
+                    );
+                };
+                if download {
+                    let result = backend::start_download(
+                        (*m).clone(),
+                        video,
+                        m.name.clone(),
+                        m.year.clone(),
+                        src.url,
+                        src.headers,
+                        Some(src.filename),
+                    );
+                    return Msg::Playing(
+                        id,
+                        Err(if result.is_ok() {
+                            "Download started."
+                        } else {
+                            "Download unavailable."
+                        }
+                        .into()),
+                    );
+                }
+                sources.mark_current(&src.url);
+                (src.url, src.headers)
+            };
+            let (resume, duration) = if episodic {
+                let (p, d, _) = backend::single_episode_playback(&m, &video).await;
+                (p, d)
+            } else {
+                (m.position_ms, m.duration_ms)
+            };
+            let start = if m.watched && !episodic {
+                0.
+            } else {
+                resume.max(0) as f64 / 1000.
+            };
+            let episodes = match episodes {
+                Some(mut e) => {
+                    e.mark_current(&video);
+                    e
+                }
+                None if episodic => backend::title_meta(&m)
+                    .await
+                    .map(|t| EpisodeChoices::new(&t.episodes, &video))
+                    .unwrap_or_default(),
+                None => EpisodeChoices::default(),
+            };
+            let lineup = Lineup {
+                sources,
+                episodes,
+                clips: ClipChoices::default(),
+                resumed_from: crate::player::resumable(start, duration as f64 / 1000.)
+                    .then_some(start),
+            };
+            let launch = Launch {
+                url: path,
+                headers,
+                title: m.name.clone(),
+                source: Some((m, video)),
+            };
+            let l = launch.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                Session::open(
+                    l.url, l.headers, l.title, l.source, start, hardware, &presenter, ctx_ui,
+                )
+            })
+            .await
+            .ok()
+            .and_then(Result::ok);
+            Msg::Playing(
+                id,
+                result
+                    .map(|mut p| {
+                        p.set_lineup(lineup);
+                        (Box::new(p), launch)
+                    })
+                    .ok_or("This source could not be opened.".into()),
+            )
+        });
+    }
+    /// Carries out what the viewer asked for inside the player.
+    fn player_action(&mut self, action: PlayerAction) {
+        match action {
+            PlayerAction::Close => {
+                if let Some(p) = self.player.take() {
+                    self.look = p.appearance();
+                }
+                self.launch = None;
+                self.theatre = None;
+                if self.opening {
+                    self.cancel_open();
+                }
+                self.reload_library();
+                // What was played is written by now (the player flushed it): show it.
+                self.load_seen();
+            }
+            PlayerAction::Retry { at } => {
+                let (Some(launch), Some(p)) = (self.launch.clone(), self.player.as_ref()) else {
+                    return;
+                };
+                let lineup = Lineup {
+                    resumed_from: None,
+                    ..p.lineup().clone()
+                };
+                self.start_session(launch, at, lineup, "This source could not be opened.");
+            }
+            PlayerAction::SwitchSource { choice, at } => {
+                let (Some(launch), Some(p)) = (self.launch.clone(), self.player.as_ref()) else {
+                    return;
+                };
+                let mut lineup = Lineup {
+                    resumed_from: None,
+                    ..p.lineup().clone()
+                };
+                lineup.sources.mark_current(&choice.source.url);
+                let launch = Launch {
+                    url: choice.source.url,
+                    headers: choice.source.headers,
+                    ..launch
+                };
+                self.start_session(launch, at, lineup, "This source could not be opened.");
+            }
+            PlayerAction::PlayEpisode(ep) => {
+                let Some(p) = self.player.as_ref() else {
+                    return;
+                };
+                let episodes = p.lineup().episodes.clone();
+                match p.source.clone() {
+                    Some((media, _)) => {
+                        self.play_with(&media, Some(ep.video_id), false, None, Some(episodes))
+                    }
+                    None => self.in_player_failure("This episode could not be opened."),
+                }
+            }
+            PlayerAction::PlayClip(clip) if crate::youtube::clip_id(&clip.url).is_some() => {
+                // A YouTube clip of the theatre: resolved first, then opened.
+                match self
+                    .theatre
+                    .as_ref()
+                    .and_then(|t| t.index_of_link(&clip.url))
+                {
+                    Some(index) => self.open_theatre_clip(index),
+                    None => self.in_player_failure("This clip could not be opened."),
+                }
+            }
+            PlayerAction::PlayClip(clip) => {
+                let (Some(launch), Some(p)) = (self.launch.clone(), self.player.as_ref()) else {
+                    return;
+                };
+                let mut lineup = Lineup {
+                    resumed_from: None,
+                    ..p.lineup().clone()
+                };
+                lineup.clips.mark_current(&clip.url);
+                let base = launch
+                    .title
+                    .split(" · Trailer")
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                let launch = Launch {
+                    url: clip.url,
+                    headers: vec![],
+                    title: format!("{base} · {}", clip.label),
+                    source: None,
+                };
+                self.start_session(launch, 0., lineup, "This clip could not be opened.");
+            }
+        }
+    }
+    /// A failure to open something asked for inside the player: shown there, not as a toast.
+    fn in_player_failure(&mut self, message: &str) {
+        match self.player.as_mut() {
+            Some(p) => p.open_failed(message),
+            None => self.notify(message.to_owned()),
+        }
+    }
+    fn events(&mut self) {
+        self.art.collect();
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                Msg::Row(generation, i, name, items) if generation == self.catalog_id => {
+                    self.programme = None;
+                    if !items.is_empty() {
+                        self.rows.insert(i, (name, items));
+                        self.rank_at = Some(Instant::now());
+                    }
+                }
+                Msg::Library(list, history, last_played) => {
+                    self.programme = None;
+                    self.viewing_history = history;
+                    self.last_played = last_played;
+                    self.lookup.clear();
+                    for m in &list {
+                        self.lookup
+                            .entry(m.kind.clone())
+                            .or_default()
+                            .insert(m.id.clone(), m.clone());
+                    }
+                    self.library = list;
+                    self.rank_at = Some(Instant::now());
+                }
+                Msg::Forgotten(ok) => {
+                    if !ok {
+                        self.notify("Could not remove from history.");
+                    }
+                    self.reload_library();
+                }
+                Msg::EpisodeProgress(k, map)
+                    if self.detail.as_ref().is_some_and(|m| m.key() == k) =>
+                {
+                    self.episode_progress = (k, map);
+                }
+                Msg::Picks(id, list, taste) if id == self.rank_id => {
+                    if self.page == Page::Picks
+                        && self.feature == 0
+                        && self.anchor.is_none()
+                        && self.picks.is_empty()
+                    {
+                        self.selection = None;
+                    }
+                    self.brain = Some(*taste);
+                    self.programme = None;
+                    self.picks = list;
+                }
+                Msg::MoodApplied(label, emb) => {
+                    if let Some(b) = self.brain.as_mut() {
+                        let ev = b.set_mood(&label, emb);
+                        brain::persist(b, Some(&ev));
+                    }
+                    self.programme = None;
+                }
+                Msg::Results(id, result) if id == self.search_id => {
+                    self.searching = false;
+                    match result {
+                        Ok((list, failed)) => {
+                            self.submitted = self.query.trim().to_owned();
+                            self.results = list;
+                            self.search_failed_addons = failed;
+                        }
+                        Err(_) => {
+                            self.submitted.clear();
+                            self.results.clear();
+                            self.search_failed_addons.clear();
+                            self.notify(if self.vibe {
+                                "Vibe search unavailable. Try a title instead."
+                            } else {
+                                "Catalog search unavailable. Try again."
+                            });
+                        }
+                    }
+                }
+                Msg::Update(release) => {
+                    self.update = release;
+                }
+                Msg::UpdateDone(result) => {
+                    self.update_step = crate::updater::Step::after(result);
+                }
+                Msg::LinkPreview(url, preview) => {
+                    if let Some(link) = self.addon_link.as_mut().filter(|l| l.url == url) {
+                        link.previewed(preview);
+                    }
+                }
+                Msg::LinkInstalled(url, result) => {
+                    if self.addon_link.as_ref().is_some_and(|l| l.url == url) {
+                        match result {
+                            Ok(()) => {
+                                self.addon_link = None;
+                                self.notify("Provider installed.");
+                                self.refresh();
+                            }
+                            Err(e) => {
+                                if let Some(link) = self.addon_link.as_mut() {
+                                    link.failed(e);
+                                }
+                            }
+                        }
+                    }
+                }
+                Msg::Extra(k, art) => {
+                    self.extras.entry(k).or_default().art = Some(art.map(Arc::new));
+                }
+                Msg::Depth(k, mut depth) => {
+                    let entry = self.extras.entry(k).or_default();
+                    if let Some(wiki) = depth.wiki.take() {
+                        // Fills only what the fast sources lacked; the logo and backdrop stay put.
+                        let art = entry
+                            .art
+                            .take()
+                            .flatten()
+                            .map(Arc::unwrap_or_clone)
+                            .unwrap_or_default();
+                        entry.art = Some(Some(Arc::new(backend::with_extras(art, wiki))));
+                    }
+                    entry.depth = Some(Arc::new(*depth));
+                }
+                Msg::Detail(k, meta) if self.detail.as_ref().is_some_and(|m| m.key() == k) => {
+                    self.meta = Some(Arc::from(meta))
+                }
+                Msg::Similar(k, list) if self.detail.as_ref().is_some_and(|m| m.key() == k) => {
+                    self.similar = Arc::new(list)
+                }
+                Msg::Sources(id, list) if id == self.source_id => {
+                    if let Some((_, items)) = &mut self.sources {
+                        *items = Some(list);
+                    }
+                }
+                Msg::Playing(id, r) if id == self.play_id => {
+                    self.play_job = None;
+                    self.opening = false;
+                    match r {
+                        Ok((mut p, launch)) => {
+                            // The room keeps the colour of the film being watched, and the
+                            // picture and captions keep the viewer's look.
+                            if let Some(old) = self.player.take() {
+                                p.light = old.light;
+                                self.look = old.appearance();
+                            } else {
+                                p.light = self.accent;
+                            }
+                            p.set_appearance(self.look);
+                            self.launch = Some(launch);
+                            self.player = Some(p);
+                            if let Some(t) = self.theatre.as_mut() {
+                                t.phase = TheatrePhase::Playing;
+                            }
+                        }
+                        // A trailer that never reached the player: the theatre's error card.
+                        Err(e) => match self.theatre.as_mut().filter(|_| self.player.is_none()) {
+                            Some(t) => t.phase = TheatrePhase::Failed(e),
+                            None => self.in_player_failure(&e),
+                        },
+                    }
+                }
+
+                Msg::Changed(m, ok) => {
+                    self.pending.remove(&m.key());
+                    if ok {
+                        self.library.retain(|n| !same(n, &m));
+                        self.lookup
+                            .entry(m.kind.clone())
+                            .or_default()
+                            .insert(m.id.clone(), m.clone());
+                        self.programme = None;
+                        self.library.insert(0, m.clone());
+                        if m.liked < 0 && self.detail.is_none() {
+                            self.selection = None;
+                            self.feature = 0;
+                        }
+                        self.rank_at = Some(Instant::now());
+                    } else {
+                        self.notify("Could not save this change.")
+                    }
+                }
+                Msg::Providers(generation, rows) if generation == self.catalog_id => {
+                    self.providers = rows
+                }
+                Msg::ProvidersChecked(generation, rows, note) => {
+                    if generation == self.catalog_id {
+                        self.providers = rows;
+                    }
+                    self.notify(note);
+                }
+                Msg::BundleExported(res) => match res {
+                    Ok((count, text)) => {
+                        if count == 0 {
+                            self.notify("No custom add-ons to export.");
+                        } else if crate::account::copy_to_clipboard(
+                            &self.jobs.1,
+                            "Veylo add-ons bundle",
+                            &text,
+                        ) {
+                            self.notify(format!(
+                                "Exported {count} add-on{} to clipboard & veylo-addons-bundle.json.",
+                                if count == 1 { "" } else { "s" }
+                            ));
+                        } else {
+                            self.notify(format!(
+                                "Saved {count} add-on{} to veylo-addons-bundle.json.",
+                                if count == 1 { "" } else { "s" }
+                            ));
+                        }
+                    }
+                    Err(e) => self.notify(e),
+                },
+                Msg::BundleImported(res) => match res {
+                    Ok((ok, failed)) => {
+                        let msg = if ok > 0 && failed > 0 {
+                            format!("Imported {ok} add-ons ({failed} could not be installed).")
+                        } else if ok > 0 {
+                            format!("Imported {ok} add-on{}.", if ok == 1 { "" } else { "s" })
+                        } else if failed > 0 {
+                            format!("Could not install {failed} add-ons.")
+                        } else {
+                            "All add-ons in that list are already installed.".into()
+                        };
+                        self.notify(msg);
+                        if ok > 0 {
+                            self.refresh();
+                        }
+                    }
+                    Err(e) => self.notify(e),
+                },
+                Msg::DirectoryLoaded(res) => match res {
+                    Ok(entries) => {
+                        let n = entries.len();
+                        self.directory_entries = entries;
+                        self.notify(if n == 0 {
+                            "No add-ons found in that directory.".into()
+                        } else {
+                            format!(
+                                "Loaded {n} add-on{} from directory.",
+                                if n == 1 { "" } else { "s" }
+                            )
+                        });
+                    }
+                    Err(e) => self.notify(e),
+                },
+                Msg::HistoryExported(res) => match res {
+                    Ok(text) => {
+                        if crate::account::copy_to_clipboard(
+                            &self.jobs.1,
+                            "Veylo watch history",
+                            &text,
+                        ) {
+                            self.notify("Watch history copied to clipboard.");
+                        } else {
+                            self.notify("Could not copy watch history to clipboard.");
+                        }
+                    }
+                    Err(e) => self.notify(e),
+                },
+                Msg::HistoryImported(res) => match res {
+                    Ok(n) => {
+                        self.notify(if n == 0 {
+                            "No recognizable titles found to import.".into()
+                        } else {
+                            format!(
+                                "Imported {n} title{} into your history.",
+                                if n == 1 { "" } else { "s" }
+                            )
+                        });
+                        if n > 0 {
+                            self.reload_library();
+                        }
+                    }
+                    Err(e) => self.notify(e),
+                },
+                Msg::ProviderChanged(removed, ok, generation, rows) => {
+                    if generation == self.catalog_id {
+                        self.providers = rows;
+                    }
+                    self.notify(match (removed, ok) {
+                        (true, true) => "Provider removed.",
+                        (true, false) => "Could not remove this provider.",
+                        (false, true) => "Provider updated.",
+                        (false, false) => "Could not update this provider.",
+                    });
+                    if ok {
+                        self.refresh()
+                    }
+                }
+                Msg::Seen(k, ids, ticket) => {
+                    self.seen.load(&k, ticket, ids);
+                }
+                Msg::Marked(k, ids, watched, ok, write) => {
+                    // The store's answer replaces the mark that was on its way; a failure
+                    // falls back to what the store has. A write for a series no longer on
+                    // the page leaves that page alone (it reads the store when it opens).
+                    self.seen.settle(&k, write, &ids, watched, ok);
+                    if !ok {
+                        self.notify("Could not save this change.");
+                    }
+                    self.load_seen();
+                    self.reload_library();
+                }
+                Msg::Installed(ok) => {
+                    self.notify(if ok {
+                        "Provider installed."
+                    } else {
+                        "Could not install this provider."
+                    });
+                    if ok {
+                        self.refresh()
+                    }
+                }
+                _ => (),
+            }
+        }
+        if let Some((typed_at, ref pending)) = self.search_debounce {
+            let delay = Duration::from_millis(if self.vibe { 420 } else { 280 });
+            if self.page != Page::Search || pending.is_empty() {
+                self.search_debounce = None;
+            } else if typed_at.elapsed() >= delay {
+                let pending = pending.clone();
+                self.search_debounce = None;
+                if pending == self.query.trim() && pending != self.submitted {
+                    self.search_inner(false);
+                }
+            } else {
+                self.jobs
+                    .1
+                    .request_repaint_after(delay.saturating_sub(typed_at.elapsed()));
+            }
+        }
+        if let Some(at) = self.rank_at {
+            if at.elapsed() > Duration::from_millis(330) {
+                self.rank_at = None;
+                self.rank()
+            } else {
+                self.jobs
+                    .1
+                    .request_repaint_after(Duration::from_millis(350))
+            }
+        }
+    }
+    // --- per-episode watched state: the store is the truth, `seen` its picture on the page ---
+    /// (Re)read which episodes of the series on the page were watched, and their playback progress.
+    fn load_seen(&mut self) {
+        let Some(m) = self.detail.clone().filter(|m| is_episodic(&m.kind)) else {
+            return;
+        };
+        let key = m.key();
+        let ticket = self.seen.begin(&key);
+        let media = (*self.known(&m)).clone();
+        let media2 = media.clone();
+        let key2 = key.clone();
+        self.jobs.run(async move {
+            // Progress still on its way to the store counts too.
+            backend::flush_progress().await;
+            Msg::Seen(key, backend::watched_episodes(&media).await, ticket)
+        });
+        self.jobs.run(async move {
+            backend::flush_progress().await;
+            Msg::EpisodeProgress(key2, backend::episode_playback_map(&media2).await)
+        });
+    }
+    /// Mark episodes of `m` watched or not: on the page at once, in the store right behind it.
+    fn mark_episodes(&mut self, m: &Film, ids: Vec<String>, watched: bool) {
+        if ids.is_empty() {
+            return;
+        }
+        let key = m.key();
+        let write = self.seen.set(&key, &ids, watched);
+        let media = (*self.known(m)).clone();
+        self.jobs.run(async move {
+            backend::flush_progress().await;
+            let ok = backend::set_episodes_watched(&media, ids.clone(), watched)
+                .await
+                .is_ok();
+            backend::flush_progress().await;
+            Msg::Marked(key, ids, watched, ok, write)
+        });
+    }
+    /// A name on the film page (cast or crew) as a search on the Search page.
+    fn find_person(&mut self, name: &str) {
+        let Some(query) = watched::person_query(name) else {
+            return;
+        };
+        self.nav(Page::Search);
+        self.vibe = false;
+        self.search_films = false;
+        self.search_short = false;
+        self.focus = false;
+        self.query = query;
+        self.search();
+    }
+    // --- end per-episode watched state ---
+    fn nav(&mut self, page: Page) {
+        // A notch still gliding in does not scroll the new page.
+        self.wheel.reset();
+        if self.opening {
+            self.cancel_open();
+        }
+        self.programme = None;
+        self.page = page;
+        self.theatre = None;
+        self.detail = None;
+        // The film page's facts go with it (episode lists can be long).
+        self.meta = None;
+        self.episode_progress = (String::new(), Default::default());
+        self.similar = Default::default();
+        self.feature = 0;
+        self.selection = None;
+        self.focus = page == Page::Search;
+        self.anchor = None;
+        self.filter = 0;
+        self.channel = None;
+        if page != Page::Picks {
+            self.picks_saved_only = false;
+        }
+        self.sources = None;
+    }
+}
+impl eframe::App for App {
+    /// On a television the page takes Up and Down from egui (see `view::tvnav`): egui's cone
+    /// sent Up from a right-hand poster to the bar, and Down from the Search field nowhere.
+    ///
+    /// On the pages a finger scrolls the way Android lists do (see `touch`); the player
+    /// reads its own gestures from the raw touches.
+    fn raw_input_hook(&mut self, ctx: &Context, raw_input: &mut RawInput) {
+        if self.player.is_some() {
+            self.wheel.reset();
+            self.touch.reset(ctx, &mut raw_input.events);
+        } else {
+            // The wheel first, so the touch scroller's own wheel deltas are not boosted.
+            let now = raw_input.time.unwrap_or_else(|| ctx.input(|i| i.time));
+            self.wheel.hook(raw_input, now, self.reduce_motion);
+            self.touch.hook(ctx, raw_input);
+        }
+        if crate::is_tv() && self.player.is_none() {
+            view::swallow_vertical(ctx, raw_input);
+        }
+    }
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        let start = self.profile.as_ref().map(|_| Instant::now());
+        // A list still gliding after the finger lifted asks for its next frame; a settled
+        // one asks for none.
+        if self.touch.needs_frame() || self.wheel.needs_frame() {
+            ctx.request_repaint();
+        }
+        // Scale large windows in logical points. Preserve manual zoom and OS DPI.
+        let zoom = ctx.zoom_factor();
+        let size = ctx.screen_rect().size() * zoom;
+        let desired = (size.x / 1720.).min(size.y / 970.).clamp(1., 2.);
+        let desired = (desired * 8.).round() / 8.;
+        if !crate::is_tv() && zoom == self.auto_zoom && desired != zoom {
+            self.auto_zoom = desired;
+            ctx.set_zoom_factor(desired);
+        }
+        // A television is read from the sofa: its type grows with the screen's height.
+        if crate::is_tv() {
+            let native = ctx.native_pixels_per_point().unwrap_or(1.);
+            let high = ctx.screen_rect().height() * ctx.pixels_per_point();
+            if high > 0. {
+                let tv = tv_zoom(high, native);
+                if tv != zoom {
+                    ctx.set_zoom_factor(tv);
+                }
+            }
+        }
+        self.events();
+        #[cfg(target_os = "android")]
+        self.poll_android(ctx);
+        let account_update = self.account.poll();
+        if account_update.config {
+            // Synced add-ons (including RD-configured ones) or settings arrived: reload providers,
+            // catalogs, library and watched episodes right away.
+            self.refresh();
+            self.load_seen();
+        } else if account_update.library {
+            // A sync can bring watched episodes or add-ons from another device too.
+            self.reload_library();
+            self.reload_providers();
+            self.load_seen();
+        }
+        if self.player.is_none() {
+            if let Some(path) =
+                ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
+            {
+                self.local(path.to_string_lossy().to_string());
+            }
+        }
+        CentralPanel::default()
+            .frame(Frame::NONE.fill(view::BLACK))
+            .show(ctx, |ui| {
+                let action = match &mut self.player {
+                    Some(session) => session.show(ui, &self.presenter, self.reduce_motion),
+                    None => {
+                        self.view(ui);
+                        None
+                    }
+                };
+                if let Some(action) = action {
+                    self.player_action(action);
+                }
+            });
+        // A glide whose wheel no list took has reached the end of its list.
+        let unconsumed = ctx.input(|i| i.smooth_scroll_delta);
+        self.touch.after_frame(unconsumed);
+        self.wheel.after_frame(unconsumed);
+        if let (Some(t), Some(batch)) = (start, self.profile.as_mut()) {
+            batch.push(t.elapsed().as_micros() as u64);
+            if batch.len() == 60 {
+                batch.sort_unstable();
+                eprintln!(
+                    "Veylo profile 60 UI updates (us) p50={} p95={}",
+                    batch[29], batch[56]
+                );
+                batch.clear();
+            }
+        }
+    }
+    fn on_exit(&mut self, _gl: Option<&egui_glow::glow::Context>) {
+        self.player = None;
+        // The GL renderer goes while eframe's context is still current.
+        self.presenter.destroy_gl();
+        backend::runtime()
+            .unwrap()
+            .block_on(backend::flush_progress());
+        backend::flush_writes();
+    }
+}
+/// A television's zoom: one point for every 720th of the screen's height in physical pixels,
+/// over the device's own density, in eighths, never below 1.25 (so a set that already reports
+/// a high density keeps today's size) and never above 2.5.
+fn tv_zoom(height_px: f32, native_ppp: f32) -> f32 {
+    let native = if native_ppp.is_finite() && native_ppp > 0. {
+        native_ppp
+    } else {
+        1.
+    };
+    let raw = height_px / 720. / native;
+    let eighths = (raw * 8.).round() / 8.;
+    if eighths.is_finite() {
+        eighths.clamp(1.25, 2.5)
+    } else {
+        1.25
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_television_zooms_with_its_height() {
+        // 1080p at a density of 1: 1.5, where it used to stay at 1.25.
+        assert_eq!(tv_zoom(1080., 1.), 1.5);
+        // 4K: twice that.
+        assert_eq!(tv_zoom(2160., 1.), 2.5);
+        assert_eq!(tv_zoom(1440., 1.), 2.);
+        // 720p and anything smaller keep the floor.
+        assert_eq!(tv_zoom(720., 1.), 1.25);
+        assert_eq!(tv_zoom(480., 1.), 1.25);
+        // A set that already reports a high density keeps today's size.
+        assert_eq!(tv_zoom(1080., 2.), 1.25);
+        assert_eq!(tv_zoom(2160., 2.), 1.5);
+        // In eighths: 1080 / 720 / 1.1 = 1.36, so 1.375.
+        assert_eq!(tv_zoom(1080., 1.1), 1.375);
+        // Nonsense from the platform falls back to the floor or a density of 1.
+        assert_eq!(tv_zoom(1080., 0.), 1.5);
+        assert_eq!(tv_zoom(f32::NAN, 1.), 1.25);
+        assert_eq!(tv_zoom(1.0e9, 1.), 2.5);
+    }
+
+    /// Regression: a full artwork cache dropped every entry but the page's, including answers
+    /// still on their way, so each visible film was asked for again on the next frame.
+    #[test]
+    fn a_full_artwork_cache_keeps_answers_in_flight() {
+        let waiting = Extra::default();
+        let known = Extra {
+            art: Some(None),
+            ..Default::default()
+        };
+        assert!(extra_kept("a", &waiting, None));
+        assert!(!extra_kept("a", &known, None));
+        assert!(extra_kept("a", &known, Some("a")));
+        assert!(!extra_kept("a", &known, Some("b")));
+    }
+
+    fn clips() -> Vec<TrailerClip> {
+        vec![
+            TrailerClip {
+                id: "vKQi3bBA1y8".into(),
+                name: "Official Trailer".into(),
+                kind: "Trailer".into(),
+            },
+            TrailerClip {
+                id: "bad id!".into(),
+                name: "Broken".into(),
+                kind: "Clip".into(),
+            },
+            TrailerClip {
+                id: "Way9Dexny3w".into(),
+                name: String::new(),
+                kind: "Teaser".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn a_theatre_keeps_only_youtube_clips_and_starts_loading() {
+        assert!(Theatre::new("Dune".into(), vec![], 0).is_none());
+        assert!(Theatre::new("Dune".into(), vec![clips()[1].clone()], 0).is_none());
+        let t = Theatre::new("Dune".into(), clips(), 1).unwrap();
+        assert_eq!(t.clips.len(), 2, "a malformed id is left out");
+        assert_eq!((t.index, &t.phase), (1, &TheatrePhase::Loading));
+        assert!(t.overlay());
+        // The clip's name, else its kind, after the title.
+        assert_eq!(t.clip_title(), "Dune · Teaser");
+        assert_eq!(
+            Theatre::new("Dune".into(), clips(), 0)
+                .unwrap()
+                .clip_title(),
+            "Dune · Official Trailer"
+        );
+        assert_eq!(
+            Theatre::new("Dune".into(), clips(), 9).unwrap().index,
+            0,
+            "past the end opens the first"
+        );
+        assert_eq!(
+            t.clip().thumbnail(),
+            "https://i.ytimg.com/vi/Way9Dexny3w/hqdefault.jpg"
+        );
+    }
+
+    #[test]
+    fn the_players_clip_list_switches_between_theatre_clips() {
+        let mut t = Theatre::new("Dune".into(), clips(), 0).unwrap();
+        let mut list = t.lineup_clips();
+        assert!(
+            list.has_alternatives(),
+            "the player offers its Trailers & Clips sheet"
+        );
+        assert_eq!(list.current(), Some(0));
+        // The sheet's second row (or the Next clip pill) names the second clip.
+        let next = list.next().unwrap();
+        assert_eq!(t.index_of_link(&next.url), Some(1));
+        assert_eq!(list.get(0).and_then(|c| t.index_of_link(&c.url)), Some(0));
+        assert_eq!(
+            t.index_of_link("https://cdn.example.invalid/trailer.mp4"),
+            None
+        );
+        // Once the new clip plays, the list marks it.
+        t.index = 1;
+        t.phase = TheatrePhase::Playing;
+        assert!(!t.overlay());
+        assert_eq!(list.mark_current(&next.url), Some(1));
+        assert_eq!(t.lineup_clips().current(), Some(1));
+    }
+
+    #[test]
+    fn a_trailer_error_keeps_youtubes_reason() {
+        let e = anyhow::anyhow!("YouTube returned LOGIN_REQUIRED: Sign in to confirm your age");
+        assert_eq!(
+            trailer_error(&e),
+            "This trailer could not be loaded. YouTube returned LOGIN_REQUIRED: Sign in to confirm your age"
+        );
+    }
+
+    #[test]
+    fn film_key_matches_media_key_and_reuses_its_buffer() {
+        let m = Media::from_json(
+            &serde_json::json!({"id": "tt0903747", "type": "series"}),
+            "https://example.invalid/manifest.json",
+        )
+        .unwrap();
+        let mut buf = String::with_capacity(128);
+        let at = buf.as_ptr();
+        assert_eq!(film_key(&mut buf, &m), m.key());
+        let other =
+            Media::from_json(&serde_json::json!({"id": "tt1", "type": "movie"}), "test").unwrap();
+        assert_eq!(film_key(&mut buf, &other), other.key());
+        assert_eq!(buf.as_ptr(), at, "the scratch buffer is written in place");
+    }
+}

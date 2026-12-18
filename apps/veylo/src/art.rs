@@ -1,0 +1,1111 @@
+use crate::backend;
+use egui::{
+    pos2, vec2, Color32 as C, ColorImage, Context, Painter, Pos2, Rect, TextureHandle, TextureId,
+};
+use image::{DynamicImage, GenericImageView, RgbaImage};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+pub const LOGO_SIZE: u32 = 800;
+type Art = (TextureHandle, C);
+type Key = (String, u32);
+type Done = (Key, Option<(Art, Scene)>);
+struct Entry {
+    /// When the picture arrived or the fetch failed (a failure is retried after `RETRY`).
+    at: Instant,
+    /// When it was last asked for: eviction's clock. Kept apart from `at` so a failure that
+    /// is still on screen is not evicted (and fetched again at once) after `IN_USE`.
+    used: Instant,
+    art: Option<Art>,
+    pending: bool,
+}
+
+/// What the picture looks like, measured once off the UI thread when it loads. Only what
+/// the screens read is kept.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scene {
+    /// Centre of the subject, normalized to the texture (0..1 both axes).
+    pub focus: Pos2,
+    /// The lamp this artwork lends the interface: its most vivid well-lit colour, lifted
+    /// until black type reads on it (the rule every Veylo client shares). None when the
+    /// artwork is greyscale.
+    pub lamp: Option<C>,
+    /// The picture reduced to a 6 x 4 mosaic of its colours: drawn large and smoothed, it
+    /// is the artwork's wash over the room behind a page.
+    pub wash: [[u8; 3]; 24],
+    /// The picture works as a title logo on dark artwork (transparent, visible, bright
+    /// enough; plain dark logos are inverted to light). False: draw the title as text.
+    pub logo_ok: bool,
+}
+impl Default for Scene {
+    fn default() -> Self {
+        Self {
+            focus: pos2(0.5, 0.42),
+            lamp: None,
+            wash: [[0; 3]; 24],
+            logo_ok: true,
+        }
+    }
+}
+
+/// Uploaded artwork is kept to about this much RGBA (textures live on the GPU, which on
+/// the shared-memory machines Veylo runs on is the same RAM).
+pub const BUDGET: usize = 64 * 1024 * 1024;
+/// And to this many pictures, remembered failures included.
+pub const MAX_ENTRIES: usize = 160;
+/// A picture asked for this recently is on screen (or just was): it is never evicted, so
+/// a screen that needs more than the budget does not fetch its own pictures in a loop.
+pub const IN_USE: Duration = Duration::from_secs(2);
+/// A failure is remembered this long before the picture is asked for again.
+const RETRY: Duration = Duration::from_secs(120);
+
+/// The pixel box to fetch a poster at for this display: posters are drawn about 156
+/// points wide (lifted 1.048 under the hand), so 300 px is sharp at 1x and 440 at 2x.
+pub fn poster_size(pixels_per_point: f32) -> u32 {
+    if pixels_per_point > 1.35 {
+        440
+    } else {
+        300
+    }
+}
+
+/// One cached picture as eviction sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct Slot {
+    /// RGBA bytes it holds (0 for a remembered failure).
+    pub bytes: usize,
+    /// How long since it was last asked for.
+    pub idle: Duration,
+    /// Still being fetched: never evicted.
+    pub pending: bool,
+}
+/// Which slots to evict, least recently used first, until the cache is within `budget`
+/// bytes and `max` entries. Pending pictures and pictures used within `IN_USE` stay,
+/// even if that leaves the cache over its budget. Returns indices into `slots`.
+pub fn evictions(slots: &[Slot], budget: usize, max: usize) -> Vec<usize> {
+    let mut bytes: usize = slots.iter().map(|s| s.bytes).sum();
+    let mut count = slots.len();
+    let mut order: Vec<usize> = (0..slots.len())
+        .filter(|&i| !slots[i].pending && slots[i].idle >= IN_USE)
+        .collect();
+    order.sort_by(|&a, &b| slots[b].idle.cmp(&slots[a].idle));
+    let mut out = vec![];
+    for i in order {
+        if bytes <= budget && count <= max {
+            break;
+        }
+        bytes -= slots[i].bytes;
+        count -= 1;
+        out.push(i);
+    }
+    out
+}
+
+/// The sizes one address is cached at (almost always one).
+type Sizes = Vec<(u32, Entry)>;
+pub struct Cache {
+    /// By address, then size: a frame looks its pictures up by `&str`, with no key to build.
+    items: HashMap<String, Sizes>,
+    /// Entries in `items`, all sizes counted.
+    count: usize,
+    /// RGBA bytes held by `items`.
+    bytes: usize,
+    /// The last eviction left the cache over its budget (everything was in use).
+    over: bool,
+    scenes: HashMap<TextureId, Scene>,
+    tx: crossbeam_channel::Sender<Done>,
+    rx: crossbeam_channel::Receiver<Done>,
+    http: reqwest::Client,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+impl Default for Cache {
+    fn default() -> Self {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        Self {
+            items: HashMap::new(),
+            count: 0,
+            bytes: 0,
+            over: false,
+            scenes: HashMap::new(),
+            tx,
+            rx,
+            http: reqwest::Client::builder()
+                // Wikimedia Commons (studio marks, Wikidata portraits) answers 403 to a
+                // client with no User-Agent, so those pictures never loaded.
+                .user_agent(concat!(
+                    "Veylo/",
+                    env!("CARGO_PKG_VERSION"),
+                    " (+https://github.com/Aleinto97/veylo-releases)"
+                ))
+                .timeout(Duration::from_secs(12))
+                .build()
+                .unwrap(),
+            slots: Arc::new(tokio::sync::Semaphore::new(5)),
+        }
+    }
+}
+impl Cache {
+    fn entry(&self, url: &str, size: u32) -> Option<&Entry> {
+        self.items
+            .get(url)?
+            .iter()
+            .find(|(s, _)| *s == size)
+            .map(|(_, e)| e)
+    }
+    fn entry_mut(&mut self, url: &str, size: u32) -> Option<&mut Entry> {
+        self.items
+            .get_mut(url)?
+            .iter_mut()
+            .find(|(s, _)| *s == size)
+            .map(|(_, e)| e)
+    }
+    /// Puts `e` in the place of `(url, size)`, which may already hold an entry.
+    fn insert(&mut self, url: &str, size: u32, e: Entry) {
+        match self.entry_mut(url, size) {
+            Some(old) => *old = e,
+            None => {
+                self.items
+                    .entry(url.to_owned())
+                    .or_default()
+                    .push((size, e));
+                self.count += 1;
+            }
+        }
+    }
+    fn remove(&mut self, url: &str, size: u32) -> Option<Entry> {
+        let sizes = self.items.get_mut(url)?;
+        let at = sizes.iter().position(|(s, _)| *s == size)?;
+        let (_, e) = sizes.swap_remove(at);
+        if sizes.is_empty() {
+            self.items.remove(url);
+        }
+        self.count -= 1;
+        Some(e)
+    }
+    /// Entries cached, all sizes counted.
+    #[cfg(test)]
+    fn entries(&self) -> usize {
+        self.count
+    }
+    pub fn collect(&mut self) {
+        if self.rx.is_empty() && !self.over && self.count <= MAX_ENTRIES {
+            return;
+        }
+        while let Ok(((url, size), done)) = self.rx.try_recv() {
+            if let Some(e) = self.entry_mut(&url, size) {
+                let old = e.art.take();
+                e.art = done.as_ref().map(|(art, _)| art.clone());
+                e.pending = false;
+                e.at = Instant::now();
+                e.used = e.at;
+                if let Some((old, _)) = old {
+                    self.scenes.remove(&old.id());
+                    self.bytes = self.bytes.saturating_sub(old.byte_size());
+                }
+                if let Some((art, scene)) = done {
+                    self.scenes.insert(art.0.id(), scene);
+                    self.bytes += art.0.byte_size();
+                }
+            }
+        }
+        self.trim();
+    }
+    /// Evicts the least recently used pictures down to the budget (see [`evictions`]).
+    fn trim(&mut self) {
+        if self.bytes <= BUDGET && self.count <= MAX_ENTRIES {
+            self.over = false;
+            return;
+        }
+        let (keys, slots): (Vec<(&str, u32)>, Vec<Slot>) = self
+            .items
+            .iter()
+            .flat_map(|(url, sizes)| sizes.iter().map(move |(size, e)| (url.as_str(), *size, e)))
+            .map(|(url, size, e)| {
+                let slot = Slot {
+                    bytes: e.art.as_ref().map_or(0, |a| a.0.byte_size()),
+                    idle: e.used.elapsed(),
+                    pending: e.pending,
+                };
+                ((url, size), slot)
+            })
+            .unzip();
+        let gone: Vec<Key> = evictions(&slots, BUDGET, MAX_ENTRIES)
+            .into_iter()
+            .map(|i| (keys[i].0.to_owned(), keys[i].1))
+            .collect();
+        for (url, size) in gone {
+            if let Some((tex, _)) = self.remove(&url, size).and_then(|e| e.art) {
+                self.scenes.remove(&tex.id());
+                self.bytes = self.bytes.saturating_sub(tex.byte_size());
+            }
+        }
+        // Spare capacity left by a long session's addresses goes back too.
+        if self.items.capacity() > 4 * self.items.len().max(MAX_ENTRIES) {
+            self.items.shrink_to(self.items.len().max(MAX_ENTRIES));
+        }
+        self.over = self.bytes > BUDGET || self.count > MAX_ENTRIES;
+    }
+    /// RGBA bytes of artwork the cache holds.
+    #[cfg(test)]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+    pub fn get(&mut self, ctx: &Context, url: &str, size: u32) -> Option<Art> {
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return None;
+        }
+        // The common case, a picture already asked for, builds no key.
+        if let Some(e) = self.entry_mut(url, size) {
+            e.used = Instant::now();
+            if e.pending || e.art.is_some() || e.at.elapsed() < RETRY {
+                return e.art.clone();
+            }
+        }
+        if self
+            .items
+            .values()
+            .flatten()
+            .filter(|(_, e)| e.pending)
+            .count()
+            >= 28
+        {
+            return None;
+        }
+        let key = (url.to_owned(), size);
+        self.insert(
+            url,
+            size,
+            Entry {
+                at: Instant::now(),
+                used: Instant::now(),
+                art: None,
+                pending: true,
+            },
+        );
+        let (http, slots, tx, ctx) = (
+            self.http.clone(),
+            self.slots.clone(),
+            self.tx.clone(),
+            ctx.clone(),
+        );
+        // A picture wider than the GPU's texture limit would upload as a blank or broken
+        // texture (some older TVs stop at 2048), so it is scaled down to fit first.
+        let max_side = ctx.input(|i| i.max_texture_side).max(1) as u32;
+        backend::runtime().unwrap().spawn(async move {
+            let Ok(_permit) = slots.acquire().await else {
+                return;
+            };
+            let art = fetch(http, &key.0, size, max_side)
+                .await
+                .map(|(img, c, scene)| {
+                    ((ctx.load_texture("art", img, Default::default()), c), scene)
+                });
+            let _ = tx.send((key, art));
+            ctx.request_repaint();
+        });
+        None
+    }
+    pub fn unavailable(&self, url: &str, size: u32) -> bool {
+        url.is_empty()
+            || self
+                .entry(url, size)
+                .is_some_and(|e| !e.pending && e.art.is_none() && e.at.elapsed() < RETRY)
+    }
+    /// The analysis of a texture this cache handed out; neutral defaults otherwise.
+    pub fn scene(&self, tex: &TextureHandle) -> Scene {
+        self.scenes.get(&tex.id()).copied().unwrap_or_default()
+    }
+}
+/// The longest side a picture asked for at `size` may keep on a GPU whose textures stop at
+/// `max_side`.
+fn fit_side(size: u32, max_side: u32) -> u32 {
+    size.min(max_side.max(1))
+}
+async fn fetch(
+    http: reqwest::Client,
+    url: &str,
+    size: u32,
+    max_side: u32,
+) -> Option<(ColorImage, C, Scene)> {
+    let mut res = http.get(url).send().await.ok()?.error_for_status().ok()?;
+    const MAX_BODY: usize = 12 * 1024 * 1024;
+    // Sized from the answer when it says how long it is: growing by doubling would leave
+    // up to twice the picture's bytes allocated while it downloads.
+    let mut bytes = Vec::with_capacity(
+        res.content_length()
+            .map_or(0, |n| (n as usize).min(MAX_BODY)),
+    );
+    while let Some(chunk) = res.chunk().await.ok()? {
+        if bytes.len() + chunk.len() > MAX_BODY {
+            return None;
+        }
+        bytes.extend(chunk);
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?;
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(96 * 1024 * 1024);
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        reader.limits(limits);
+        let mut img = reader.decode().ok()?;
+        let decoded = img.as_bytes().len();
+        let alpha = size == LOGO_SIZE && img.color().has_alpha();
+        if alpha {
+            // Logos often ship with wide transparent margins; trim before scaling so
+            // the texture keeps its resolution and layout sizes the visible mark.
+            img = trim(img);
+        }
+        let side = fit_side(size, max_side);
+        if img.width() > side || img.height() > side {
+            img = img.thumbnail(side, side);
+        }
+        // No copy when the picture already is RGBA; the full-size decode is gone by now.
+        let mut rgba = img.into_rgba8();
+        let pixels: Vec<_> = rgba
+            .pixels()
+            .step_by((rgba.len() / 4000).max(1))
+            .map(|p| p.0)
+            .collect();
+        let lamp = backend::artwork_accent(&pixels);
+        let (r, g, b) = lamp.unwrap_or((194, 210, 239));
+        let accent = C::from_rgb(r.max(90), g.max(90), b.max(90));
+        let mut scene = Scene {
+            // Thumbnail grids use simple cover UVs. Reserve saliency analysis for features.
+            focus: if size > LOGO_SIZE {
+                focus(&rgba)
+            } else {
+                Scene::default().focus
+            },
+            lamp: lamp.map(|(r, g, b)| C::from_rgb(r, g, b)),
+            ..Scene::default()
+        };
+        if size != LOGO_SIZE {
+            scene.wash = wash(&rgba);
+        }
+        scene.logo_ok = alpha && judge_logo(&mut rgba);
+        let picture = ColorImage::from_rgba_unmultiplied(
+            [rgba.width() as usize, rgba.height() as usize],
+            &rgba,
+        );
+        drop(rgba);
+        release(decoded);
+        Some((picture, accent, scene))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+/// Hands the decoder's scratch back to the system after a large picture. glibc keeps
+/// freed blocks in the decoding thread's arena (and raises its mmap threshold after the
+/// first big free), so without this every full-size backdrop decoded stays resident.
+fn release(bytes: usize) {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if bytes >= 4 * 1024 * 1024 {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: malloc_trim only returns free memory to the system; it is thread-safe.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+    let _ = bytes;
+}
+/// Mean colour of each cell of a 6 x 4 grid over the picture, row by row.
+fn wash(img: &image::RgbaImage) -> [[u8; 3]; 24] {
+    let (w, h) = (img.width().max(1), img.height().max(1));
+    let mut sums = [[0u64; 4]; 24];
+    let step = (((w * h) as f32 / 20_000.).sqrt().ceil() as usize).max(1);
+    for y in (0..h).step_by(step) {
+        for x in (0..w).step_by(step) {
+            let cell = ((y * 4 / h).min(3) * 6 + (x * 6 / w).min(5)) as usize;
+            let px = img.get_pixel(x, y).0;
+            for c in 0..3 {
+                sums[cell][c] += px[c] as u64;
+            }
+            sums[cell][3] += 1;
+        }
+    }
+    std::array::from_fn(|i| {
+        let n = sums[i][3].max(1);
+        [
+            (sums[i][0] / n) as u8,
+            (sums[i][1] / n) as u8,
+            (sums[i][2] / n) as u8,
+        ]
+    })
+}
+pub fn cover(p: &Painter, r: Rect, tex: &TextureHandle, round: u8) {
+    let uv = cover_uv(tex.aspect_ratio(), r.aspect_ratio(), 0.5, 0.5);
+    p.add(egui::epaint::RectShape::filled(r, round, C::WHITE).with_texture(tex.id(), uv));
+}
+pub fn gradient(p: &Painter, r: Rect, a: C, b: C, vertical: bool) {
+    let mut mesh = egui::Mesh::default();
+    for (point, color) in [
+        (r.left_top(), a),
+        (r.right_top(), if vertical { a } else { b }),
+        (r.right_bottom(), b),
+        (r.left_bottom(), if vertical { b } else { a }),
+    ] {
+        mesh.colored_vertex(point, color);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    p.add(mesh);
+}
+/// A sheet of light or shade whose strength varies across `r`: `xs` and `ys` are stops
+/// (0..1) and `colour` gives the premultiplied colour at each crossing. With a texture
+/// this is how a picture dissolves into the room instead of ending at an edge.
+pub fn sheet(
+    p: &Painter,
+    r: Rect,
+    xs: &[f32],
+    ys: &[f32],
+    texture: Option<(egui::TextureId, Rect)>,
+    colour: impl Fn(f32, f32) -> C,
+) {
+    let mut mesh = egui::Mesh::default();
+    if let Some((id, _)) = texture {
+        mesh.texture_id = id;
+    }
+    let uv = texture.map_or(
+        Rect::from_min_max(egui::epaint::WHITE_UV, egui::epaint::WHITE_UV),
+        |(_, uv)| uv,
+    );
+    for &y in ys {
+        for &x in xs {
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: pos2(r.left() + r.width() * x, r.top() + r.height() * y),
+                uv: pos2(uv.left() + uv.width() * x, uv.top() + uv.height() * y),
+                color: colour(x, y),
+            });
+        }
+    }
+    let n = xs.len() as u32;
+    for j in 0..ys.len().saturating_sub(1) as u32 {
+        for i in 0..n.saturating_sub(1) {
+            let a = j * n + i;
+            mesh.add_triangle(a, a + 1, a + n + 1);
+            mesh.add_triangle(a, a + n + 1, a + n);
+        }
+    }
+    p.add(mesh);
+}
+/// The texture window that covers an area of `rect_aspect`. Across, it is centred on
+/// `subject` (0 left .. 1 right) as far as the picture allows; down, `rise` of the spare
+/// height is left above it (0 top .. 1 bottom).
+pub fn cover_uv(tex_aspect: f32, rect_aspect: f32, subject: f32, rise: f32) -> Rect {
+    let rel = tex_aspect / rect_aspect;
+    if !rel.is_finite() || rel <= 0. || !subject.is_finite() {
+        return full();
+    }
+    let size = vec2((1. / rel).min(1.), rel.min(1.));
+    let left = (subject - size.x * 0.5).clamp(0., 1. - size.x);
+    Rect::from_min_size(pos2(left, (1. - size.y) * rise), size)
+}
+/// Piecewise-linear value at `t` through `(stop, value)` pairs in rising order.
+pub fn ramp(stops: &[(f32, f32)], t: f32) -> f32 {
+    let Some(&(first, lead)) = stops.first() else {
+        return 0.;
+    };
+    if t <= first {
+        return lead;
+    }
+    for pair in stops.windows(2) {
+        let ((a, va), (b, vb)) = (pair[0], pair[1]);
+        if t <= b {
+            return if b > a {
+                va + (vb - va) * (t - a) / (b - a)
+            } else {
+                vb
+            };
+        }
+    }
+    stops[stops.len() - 1].1
+}
+pub fn full() -> Rect {
+    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.))
+}
+
+fn trim(img: DynamicImage) -> DynamicImage {
+    let (w, h) = img.dimensions();
+    let bbox = match img.as_rgba8() {
+        Some(b) => alpha_box(b.enumerate_pixels().map(|(x, y, p)| (x, y, p[3]))),
+        None => alpha_box(img.pixels().map(|(x, y, p)| (x, y, p[3]))),
+    };
+    let Some((x0, y0, x1, y1)) = bbox else {
+        return img;
+    };
+    let (x0, y0) = (x0.saturating_sub(2), y0.saturating_sub(2));
+    let (x1, y1) = ((x1 + 3).min(w), (y1 + 3).min(h));
+    if (x0, y0, x1, y1) == (0, 0, w, h) || x1 - x0 < 2 || y1 - y0 < 2 {
+        return img;
+    }
+    img.crop_imm(x0, y0, x1 - x0, y1 - y0)
+}
+/// Inclusive bounds of the pixels that are not (almost) fully transparent.
+fn alpha_box(it: impl Iterator<Item = (u32, u32, u8)>) -> Option<(u32, u32, u32, u32)> {
+    let mut b: Option<(u32, u32, u32, u32)> = None;
+    for (x, y, a) in it {
+        if a > 10 {
+            b = Some(match b {
+                None => (x, y, x, y),
+                Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+            });
+        }
+    }
+    b
+}
+
+/// Whether a transparent picture reads as a logo over dark artwork. A plain dark
+/// (near-colourless) logo is inverted in place to light so it can still be used.
+fn judge_logo(img: &mut RgbaImage) -> bool {
+    let total = img.width() as usize * img.height() as usize;
+    if total == 0 {
+        return false;
+    }
+    let step = (total / 60_000).max(1);
+    let (mut sampled, mut clear) = (0usize, 0usize);
+    let (mut lums, mut sat, mut weight) = (Vec::new(), 0f32, 0f32);
+    for p in img.pixels().step_by(step) {
+        sampled += 1;
+        if p[3] < 16 {
+            clear += 1;
+        }
+        if p[3] >= 64 {
+            let c = rgb(p.0);
+            lums.push(luma(c));
+            let (_, s, v) = hsv(c);
+            let wv = (v * 4.).min(1.);
+            sat += s * wv;
+            weight += wv;
+        }
+    }
+    let coverage = lums.len() as f32 / sampled as f32;
+    if (clear as f32) < sampled as f32 * 0.004 || coverage < 0.012 {
+        return false;
+    }
+    lums.sort_by(f32::total_cmp);
+    if lums[lums.len() * 85 / 100] >= 0.3 {
+        return true;
+    }
+    if sat / weight.max(1e-6) < 0.25 {
+        for p in img.pixels_mut() {
+            for c in &mut p.0[..3] {
+                *c = 255 - *c;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn rgb(p: [u8; 4]) -> [f32; 3] {
+    [p[0] as f32 / 255., p[1] as f32 / 255., p[2] as f32 / 255.]
+}
+fn luma(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+/// Hue (0..1), saturation, value.
+fn hsv([r, g, b]: [f32; 3]) -> (f32, f32, f32) {
+    let max = r.max(g).max(b);
+    let d = max - r.min(g).min(b);
+    let h = if d <= 1e-6 {
+        0.
+    } else if max == r {
+        ((g - b) / d).rem_euclid(6.)
+    } else if max == g {
+        (b - r) / d + 2.
+    } else {
+        (r - g) / d + 4.
+    };
+    (h / 6., if max > 0. { d / max } else { 0. }, max)
+}
+const GRID: usize = 40;
+/// The centre of the picture's subject (0..1 both axes), from a saliency map on a coarse
+/// grid: what stands out from its neighbours and from the whole, near the middle, ignoring
+/// letterbox and pillarbox bars.
+fn focus(img: &RgbaImage) -> Pos2 {
+    let fallback = Scene::default().focus;
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return fallback;
+    }
+    let side =
+        |a: u32, b: u32| ((GRID as f32 * a as f32 / b as f32).round() as usize).clamp(4, GRID);
+    let (cols, rows) = if w >= h {
+        (GRID, side(h, w))
+    } else {
+        (side(w, h), GRID)
+    };
+    let (cols, rows) = (cols.min(w as usize), rows.min(h as usize));
+    let n = cols * rows;
+    // Box-sample about 160k pixels into the grid, colour weighted by alpha.
+    let step = ((w as f32 * h as f32 / 160_000.).sqrt() as u32).max(1);
+    let mut acc = vec![[0f32; 5]; n];
+    for y in (0..h).step_by(step as usize) {
+        let row = y as usize * rows / h as usize * cols;
+        for x in (0..w).step_by(step as usize) {
+            let p = img.get_pixel(x, y).0;
+            let a = p[3] as f32 / 255.;
+            let cell = &mut acc[row + x as usize * cols / w as usize];
+            cell[0] += p[0] as f32 / 255. * a;
+            cell[1] += p[1] as f32 / 255. * a;
+            cell[2] += p[2] as f32 / 255. * a;
+            cell[3] += a;
+            cell[4] += 1.;
+        }
+    }
+    let color: Vec<[f32; 3]> = acc
+        .iter()
+        .map(|c| {
+            let a = c[3].max(1e-6);
+            [c[0] / a, c[1] / a, c[2] / a]
+        })
+        .collect();
+    let mut live: Vec<f32> = acc
+        .iter()
+        .map(|c| if c[4] > 0. { c[3] / c[4] } else { 0. })
+        .collect();
+    let l: Vec<f32> = color.iter().map(|c| luma(*c)).collect();
+    let rg: Vec<f32> = color.iter().map(|c| c[0] - c[1]).collect();
+    let yb: Vec<f32> = color.iter().map(|c| (c[0] + c[1]) * 0.5 - c[2]).collect();
+    let chroma: Vec<f32> = color
+        .iter()
+        .map(|c| {
+            let (_, s, v) = hsv(*c);
+            s * v
+        })
+        .collect();
+    // Letterbox and pillarbox bars are not part of the picture.
+    let dark = |i: usize| l[i] < 0.04 && chroma[i] < 0.03;
+    for y in 0..rows {
+        if (0..cols).all(|x| dark(y * cols + x)) {
+            (0..cols).for_each(|x| live[y * cols + x] = 0.);
+        }
+    }
+    for x in 0..cols {
+        if (0..rows).all(|y| dark(y * cols + x)) {
+            (0..rows).for_each(|y| live[y * cols + x] = 0.);
+        }
+    }
+    let wsum: f32 = live.iter().sum();
+    if wsum < 1e-3 {
+        return fallback;
+    }
+    let mean = |v: &[f32]| v.iter().zip(&live).map(|(a, w)| a * w).sum::<f32>() / wsum;
+    let (ml, mrg, myb) = (mean(&l), mean(&rg), mean(&yb));
+    let centre = |i: usize| {
+        pos2(
+            ((i % cols) as f32 + 0.5) / cols as f32,
+            ((i / cols) as f32 + 0.5) / rows as f32,
+        )
+    };
+    let neighbours = |i: usize| {
+        let (x, y) = ((i % cols) as isize, (i / cols) as isize);
+        (-1..=1isize)
+            .flat_map(move |dy| (-1..=1isize).map(move |dx| (x + dx, y + dy)))
+            .filter(move |&(nx, ny)| nx >= 0 && ny >= 0 && nx < cols as isize && ny < rows as isize)
+            .map(move |(nx, ny)| ny as usize * cols + nx as usize)
+    };
+    let mut raw = vec![0f32; n];
+    for i in 0..n {
+        if live[i] <= 0. {
+            continue;
+        }
+        let (mut nl, mut nrg, mut nyb, mut nw) = (0., 0., 0., 0.);
+        for j in neighbours(i).filter(|&j| j != i && live[j] > 0.) {
+            nl += l[j];
+            nrg += rg[j];
+            nyb += yb[j];
+            nw += 1.;
+        }
+        let local = if nw > 0. {
+            (l[i] - nl / nw).abs() + 0.5 * ((rg[i] - nrg / nw).abs() + (yb[i] - nyb / nw).abs())
+        } else {
+            0.
+        };
+        let global =
+            ((l[i] - ml).powi(2) + 0.6 * ((rg[i] - mrg).powi(2) + (yb[i] - myb).powi(2))).sqrt();
+        let c = centre(i);
+        let prior = (1. - 0.9 * ((c.x - 0.5).powi(2) + (c.y - 0.45).powi(2))).max(0.35);
+        let (x, y) = (i % cols, i / cols);
+        let edge = if x == 0 || y == 0 || x + 1 == cols || y + 1 == rows {
+            0.7
+        } else {
+            1.
+        };
+        let plain = 0.6 * global + local + 0.35 * chroma[i];
+        raw[i] = (plain + 0.12 * l[i]) * prior * edge * live[i];
+    }
+    // Blur into blobs so the focus follows subjects, not single edges.
+    let sal: Vec<f32> = (0..n)
+        .map(|i| {
+            let (s, k) = neighbours(i).fold((0., 0.), |(s, k), j| (s + raw[j], k + 1.));
+            s / k
+        })
+        .collect();
+    let mut ranked: Vec<f32> = (0..n).filter(|&i| live[i] > 0.).map(|i| sal[i]).collect();
+    ranked.sort_by(f32::total_cmp);
+    let top = ranked[ranked.len() * 3 / 4];
+    let (mut fx, mut fy, mut fw) = (0., 0., 0.);
+    for (i, &s) in sal.iter().enumerate() {
+        if s > top && live[i] > 0. {
+            let wgt = (s - top) * s;
+            let c = centre(i);
+            fx += c.x * wgt;
+            fy += c.y * wgt;
+            fw += wgt;
+        }
+    }
+    if fw > 1e-9 && (fx / fw).is_finite() && (fy / fw).is_finite() {
+        pos2((fx / fw).clamp(0.06, 0.94), (fy / fw).clamp(0.06, 0.94))
+    } else {
+        fallback
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    #[test]
+    fn finds_bright_subject_on_the_right() {
+        let img = RgbaImage::from_fn(320, 180, |x, y| {
+            if (220..280).contains(&x) && (40..100).contains(&y) {
+                Rgba([250, 150, 40, 255])
+            } else {
+                Rgba([22, 24, 28, 255])
+            }
+        });
+        let f = focus(&img);
+        assert!(f.x > 0.62 && f.x < 0.9, "{f:?}");
+        assert!(f.y > 0.15 && f.y < 0.6, "{f:?}");
+    }
+
+    #[test]
+    fn letterbox_bars_do_not_pull_focus() {
+        let img = RgbaImage::from_fn(320, 240, |x, y| match y {
+            0..=39 | 200.. => Rgba([0, 0, 0, 255]),
+            _ if (140..180).contains(&x) && (100..140).contains(&y) => Rgba([240, 240, 255, 255]),
+            _ => Rgba([90, 100, 120, 255]),
+        });
+        let f = focus(&img);
+        assert!((f.y - 0.5).abs() < 0.1, "{f:?}");
+    }
+
+    #[test]
+    fn empty_and_black_pictures_are_safe() {
+        assert_eq!(focus(&RgbaImage::new(0, 0)), Scene::default().focus);
+        let f = focus(&RgbaImage::from_pixel(64, 64, Rgba([0, 0, 0, 255])));
+        assert!(f.x.is_finite() && f.y.is_finite());
+        let (h, s, v) = hsv([1., 0., 0.]);
+        assert_eq!((h, s, v), (0., 1., 1.));
+    }
+
+    fn slot(mib: usize, idle: u64, pending: bool) -> Slot {
+        Slot {
+            bytes: mib << 20,
+            idle: Duration::from_secs(idle),
+            pending,
+        }
+    }
+
+    #[test]
+    fn eviction_drops_the_least_recently_used_down_to_the_budget() {
+        // 4 x 20 MiB against a 64 MiB budget: one has to go, and it is the oldest.
+        let slots = [
+            slot(20, 10, false),
+            slot(20, 50, false),
+            slot(20, 30, false),
+            slot(20, 5, false),
+        ];
+        assert_eq!(evictions(&slots, BUDGET, MAX_ENTRIES), vec![1]);
+        // Within budget nothing goes.
+        assert!(evictions(&slots[..3], BUDGET, MAX_ENTRIES).is_empty());
+        // Further over, the next oldest follows.
+        let slots = [
+            slot(30, 10, false),
+            slot(30, 50, false),
+            slot(30, 30, false),
+        ];
+        assert_eq!(evictions(&slots, BUDGET, MAX_ENTRIES), vec![1]);
+        assert_eq!(evictions(&slots, 30 << 20, MAX_ENTRIES), vec![1, 2]);
+    }
+
+    #[test]
+    fn eviction_keeps_what_is_on_screen_and_pending() {
+        // Everything is in use or loading: the cache stays over its budget rather than
+        // dropping (and fetching again) a picture the screen is drawing.
+        let slots = [slot(40, 0, false), slot(40, 1, false), slot(40, 60, true)];
+        assert!(evictions(&slots, BUDGET, MAX_ENTRIES).is_empty());
+        // An idle one goes before anything in use.
+        let slots = [slot(40, 0, false), slot(40, 3, false), slot(40, 1, false)];
+        assert_eq!(evictions(&slots, BUDGET, MAX_ENTRIES), vec![1]);
+    }
+
+    #[test]
+    fn eviction_caps_the_number_of_entries() {
+        // Remembered failures hold no pixels but still count.
+        let slots: Vec<Slot> = (0..MAX_ENTRIES as u64 + 3)
+            .map(|i| slot(0, 10 + i, false))
+            .collect();
+        let gone = evictions(&slots, BUDGET, MAX_ENTRIES);
+        assert_eq!(gone.len(), 3);
+        assert_eq!(gone, vec![MAX_ENTRIES + 2, MAX_ENTRIES + 1, MAX_ENTRIES]);
+    }
+
+    /// Regression: a 2400 px backdrop went to the GPU as is, past the 2048 px texture limit of
+    /// older TVs, and came out blank (and panicked egui's debug checks).
+    #[test]
+    fn pictures_shrink_to_the_gpu_texture_limit() {
+        assert_eq!(fit_side(2400, 2048), 2048);
+        assert_eq!(fit_side(600, 2048), 600);
+        assert_eq!(fit_side(2400, 16384), 2400);
+        assert_eq!(fit_side(2400, 0), 1);
+        let limit = Context::default().input(|i| i.max_texture_side) as u32;
+        assert!(fit_side(2400, limit) <= limit);
+    }
+
+    #[test]
+    fn a_full_cache_is_trimmed_when_pictures_arrive() {
+        let ctx = Context::default();
+        let mut cache = Cache::default();
+        let arrive = |cache: &mut Cache, i: usize| {
+            // A 2048 x 1536 backdrop: 12 MiB of RGBA, at the default 2048 texture limit.
+            let tex = ctx.load_texture(
+                "art",
+                ColorImage::new([2048, 1536], C::BLACK),
+                Default::default(),
+            );
+            let key = (format!("https://example.invalid/{i}"), 2400);
+            cache.insert(
+                &key.0,
+                key.1,
+                Entry {
+                    at: Instant::now(),
+                    used: Instant::now(),
+                    art: None,
+                    pending: true,
+                },
+            );
+            cache
+                .tx
+                .send((key, Some(((tex, C::BLACK), Scene::default()))))
+                .unwrap();
+        };
+        for i in 0..6 {
+            arrive(&mut cache, i);
+        }
+        cache.collect();
+        // Just arrived means just asked for: all six stay, over budget for now.
+        assert_eq!(cache.entries(), 6);
+        assert!(cache.over && cache.bytes() > BUDGET);
+        // Time passes and they scroll away; the next arrival trims the oldest.
+        let old = Instant::now() - Duration::from_secs(30);
+        for (n, (_, e)) in cache.items.values_mut().flatten().enumerate() {
+            e.used = old + Duration::from_millis(n as u64);
+        }
+        arrive(&mut cache, 6);
+        cache.collect();
+        assert!(cache.bytes() <= BUDGET, "{} MiB", cache.bytes() >> 20);
+        assert_eq!(cache.entries(), 5, "64 MiB holds five of them");
+        assert!(cache.entry("https://example.invalid/6", 2400).is_some());
+        assert!(!cache.over);
+        assert_eq!(cache.scenes.len(), cache.entries());
+    }
+
+    /// Regression: a failed picture's clock was its failure time, never refreshed while it was
+    /// asked for, so a full cache evicted on-screen failures after two seconds and the next
+    /// frame fetched them again: a loop of doomed requests for every broken poster in view.
+    #[test]
+    fn a_failure_on_screen_is_remembered_not_fetched_again() {
+        let ctx = Context::default();
+        let mut cache = Cache::default();
+        let long_ago = Instant::now() - Duration::from_secs(30);
+        // A full cache of idle failures, and one failure still on screen.
+        for i in 0..MAX_ENTRIES + 1 {
+            cache.insert(
+                &format!("https://example.invalid/{i}"),
+                300,
+                Entry {
+                    at: long_ago,
+                    used: long_ago,
+                    art: None,
+                    pending: false,
+                },
+            );
+        }
+        let shown = "https://example.invalid/0";
+        // The page asks for it: still a remembered failure (no new fetch), and in use.
+        assert!(cache.get(&ctx, shown, 300).is_none());
+        let e = cache.entry(shown, 300).unwrap();
+        assert!(!e.pending, "a failure within RETRY is not fetched again");
+        assert!(cache.unavailable(shown, 300));
+        cache.trim();
+        assert!(cache.entry(shown, 300).is_some(), "on screen: not evicted");
+        assert_eq!(cache.entries(), MAX_ENTRIES);
+    }
+
+    /// One address at two sizes is two pictures: each is found, counted and evicted alone,
+    /// and the address goes from the map with its last size.
+    #[test]
+    fn one_address_at_two_sizes_is_kept_apart() {
+        let mut cache = Cache::default();
+        let at = Instant::now();
+        let url = "https://example.invalid/a";
+        let e = |pending| Entry {
+            at,
+            used: at,
+            art: None,
+            pending,
+        };
+        cache.insert(url, 300, e(true));
+        cache.insert(url, 440, e(false));
+        assert_eq!(cache.entries(), 2);
+        assert!(cache.entry(url, 300).unwrap().pending);
+        assert!(!cache.entry(url, 440).unwrap().pending);
+        assert!(
+            cache.entry(url, 342).is_none()
+                && cache.entry("https://example.invalid/b", 300).is_none()
+        );
+        // Replacing an entry does not count it twice.
+        cache.insert(url, 300, e(false));
+        assert_eq!(cache.entries(), 2);
+        assert!(
+            cache.unavailable(url, 300) && !cache.unavailable("https://example.invalid/b", 300)
+        );
+        assert!(cache.remove(url, 300).is_some());
+        assert!(cache.remove(url, 300).is_none());
+        assert_eq!(cache.entries(), 1);
+        assert!(cache.items.contains_key(url));
+        assert!(cache.remove(url, 440).is_some());
+        assert_eq!(cache.entries(), 0);
+        assert!(
+            cache.items.is_empty(),
+            "an address with no sizes left is dropped"
+        );
+    }
+
+    /// The per-frame lookup of a picture already asked for builds no key: the address is
+    /// stored once, however often it is drawn.
+    #[test]
+    fn asking_again_for_a_known_picture_adds_nothing() {
+        let ctx = Context::default();
+        let mut cache = Cache::default();
+        let at = Instant::now();
+        let url = "https://example.invalid/known";
+        cache.insert(
+            url,
+            300,
+            Entry {
+                at,
+                used: at - Duration::from_secs(5),
+                art: None,
+                pending: true,
+            },
+        );
+        for _ in 0..100 {
+            assert!(cache.get(&ctx, url, 300).is_none());
+        }
+        assert_eq!(cache.entries(), 1);
+        assert!(
+            cache.entry(url, 300).unwrap().used > at,
+            "each ask refreshes the eviction clock"
+        );
+    }
+
+    #[test]
+    fn a_degenerate_rect_draws_the_whole_picture() {
+        assert_eq!(cover_uv(1.5, 0., 0.5, 0.5), full());
+        assert_eq!(cover_uv(1.5, f32::NAN, 0.5, 0.5), full());
+        let uv = cover_uv(2., 1., 0.5, 0.5);
+        assert!(
+            (uv.center().x - 0.5).abs() < 1e-5 && (uv.width() - 0.5).abs() < 1e-5,
+            "{uv:?}"
+        );
+    }
+
+    #[test]
+    fn poster_size_follows_the_display() {
+        assert_eq!(poster_size(1.), 300);
+        assert_eq!(poster_size(1.25), 300);
+        assert_eq!(poster_size(2.), 440);
+        // A 156-point poster lifted by 1.048 stays sharp at 1x.
+        assert!(poster_size(1.) as f32 >= 156. * 1.048);
+    }
+
+    #[test]
+    fn trims_transparent_padding() {
+        let img = RgbaImage::from_fn(100, 50, |x, y| {
+            if (60..80).contains(&x) && (10..20).contains(&y) {
+                Rgba([255, 255, 255, 255])
+            } else {
+                Rgba([0, 0, 0, 0])
+            }
+        });
+        let out = trim(DynamicImage::ImageRgba8(img));
+        assert_eq!(out.dimensions(), (24, 14));
+        let empty = trim(DynamicImage::ImageRgba8(RgbaImage::new(30, 10)));
+        assert_eq!(empty.dimensions(), (30, 10));
+    }
+
+    fn logo(color: [u8; 3]) -> RgbaImage {
+        RgbaImage::from_fn(120, 40, |x, y| {
+            if (10..110).contains(&x) && (8..32).contains(&y) && x % 12 < 8 {
+                Rgba([color[0], color[1], color[2], 255])
+            } else {
+                Rgba([0, 0, 0, 0])
+            }
+        })
+    }
+
+    #[test]
+    fn judges_logos() {
+        let mut bright = logo([240, 230, 200]);
+        assert!(judge_logo(&mut bright));
+        assert_eq!(bright.get_pixel(12, 10)[0], 240);
+        let mut black = logo([20, 20, 24]);
+        assert!(judge_logo(&mut black));
+        assert!(
+            black.get_pixel(12, 10)[0] > 200,
+            "dark plain logo is inverted"
+        );
+        let mut navy = logo([10, 20, 90]);
+        assert!(
+            !judge_logo(&mut navy),
+            "dark coloured logo falls back to text"
+        );
+        let mut opaque = RgbaImage::from_pixel(60, 20, Rgba([255, 255, 255, 255]));
+        assert!(!judge_logo(&mut opaque));
+        let mut speck = RgbaImage::from_fn(200, 200, |x, y| {
+            Rgba([255, 255, 255, if x < 3 && y < 3 { 255 } else { 0 }])
+        });
+        assert!(!judge_logo(&mut speck));
+    }
+
+    #[test]
+    fn cover_keeps_the_subject_inside_the_window() {
+        // A wide picture on a tall stage: the window follows the subject across.
+        let uv = cover_uv(16. / 9., 0.63, 0.8, 0.3);
+        assert!(uv.left() > 0.5 && uv.right() <= 1.0001, "{uv:?}");
+        assert!((uv.center().x - 0.8).abs() < 0.03, "{uv:?}");
+        // A subject at the very edge cannot drag the window off the picture.
+        let uv = cover_uv(16. / 9., 0.63, 1., 0.3);
+        assert!((uv.right() - 1.).abs() < 1e-4 && uv.left() >= 0., "{uv:?}");
+        // A wide stage crops rows only, a third of the spare height above the window.
+        let uv = cover_uv(16. / 9., 2.5, 0.5, 0.3);
+        assert!(
+            (uv.width() - 1.).abs() < 1e-4 && (uv.top() - (1. - uv.height()) * 0.3).abs() < 1e-4,
+            "{uv:?}"
+        );
+        assert_eq!(cover_uv(1., 0., 0.5, 0.5), full());
+        assert_eq!(cover_uv(1., 1., f32::NAN, 0.5), full());
+    }
+}

@@ -1,0 +1,15 @@
+# Every licence file a Veylo release carries: licenses/ in the Linux and Windows packages,
+# Veylo.app/Contents/Resources/licenses/ on macOS, assets/licenses/ in the APK (tools/release.sh,
+# tools/native/apk.sh). One file name per line; lines starting with # are comments.
+# A name that is not in this folder comes from the repository root (LICENSE, PRIVACY.md,
+# THIRD_PARTY_LICENSES.md), so those are never kept twice.
+LICENSE
+PRIVACY.md
+THIRD_PARTY_LICENSES.md
+THIRD_PARTY_RUST.html
+PICKS-AI.txt
+OPUS-BSD.txt
+Inter-OFL.txt
+Outfit-OFL.txt
+EGUI-FONTS.txt
+LUCIDE-ISC.txt

@@ -4,4 +4,4 @@ A closed eye: one semicircle for the lid and five lashes fanning from its centre
 
 - `veylo-icon.svg` / `.png`: app icon. `veylo-symbol.svg`: transparent mark. `veylo-icon-monochrome.svg`: one-colour mark for Android themed icons.
 - `veylo-tv-banner.svg`: Android TV launcher banner (mark + Archivo wordmark).
-- Flutter app icons are generated from these: Android `apps/veylo-flutter/android/app/src/main/res/` (adaptive foreground/monochrome + legacy `ic_launcher`, `drawable-xhdpi/tv_banner.png`), macOS `macos/Runner/Assets.xcassets/AppIcon.appiconset/` (Apple 824/1024 grid), Windows `windows/runner/resources/app_icon.ico`. Linux bundles copy `veylo-icon.png`/`.svg` (tools/release.sh).
+- App icons are generated from these: Android `apps/veylo/android/res/` (adaptive foreground/monochrome + legacy `ic_launcher`, `drawable-xhdpi/tv_banner.png`), Windows `apps/veylo/windows/veylo.ico`, macOS `veylo.icns` made at package time, and the window icon compiled into the app. Linux packages copy `veylo-icon.png`/`.svg` (tools/release.sh).

@@ -472,12 +472,20 @@ mod arm {
         let mut dk = [vdupq_n_u8(0); ROUNDS + 1];
         for (r, k) in dk.iter_mut().enumerate() {
             let rk = vld1q_u8(aes.round_keys[r].as_ptr());
-            *k = if r == 0 || r == ROUNDS { rk } else { vaesimcq_u8(rk) };
+            *k = if r == 0 || r == ROUNDS {
+                rk
+            } else {
+                vaesimcq_u8(rk)
+            };
         }
         let last = dk[0];
         #[target_feature(enable = "aes")]
         #[inline]
-        unsafe fn one(dk: &[uint8x16_t; ROUNDS + 1], last: uint8x16_t, c: uint8x16_t) -> uint8x16_t {
+        unsafe fn one(
+            dk: &[uint8x16_t; ROUNDS + 1],
+            last: uint8x16_t,
+            c: uint8x16_t,
+        ) -> uint8x16_t {
             let mut s = vaesdq_u8(c, dk[ROUNDS]);
             for r in (1..ROUNDS).rev() {
                 s = vaesimcq_u8(s);
@@ -543,7 +551,11 @@ mod x86 {
         let mut dk = [_mm_setzero_si128(); ROUNDS + 1];
         for (r, k) in dk.iter_mut().enumerate() {
             let rk = _mm_loadu_si128(aes.round_keys[r].as_ptr().cast());
-            *k = if r == 0 || r == ROUNDS { rk } else { _mm_aesimc_si128(rk) };
+            *k = if r == 0 || r == ROUNDS {
+                rk
+            } else {
+                _mm_aesimc_si128(rk)
+            };
         }
         let mut prev = _mm_loadu_si128(iv.as_ptr().cast());
         let mut p = data.as_mut_ptr();
@@ -783,7 +795,9 @@ mod tests {
     fn noise(len: usize, mut seed: u64) -> Vec<u8> {
         (0..len)
             .map(|_| {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 (seed >> 33) as u8
             })
             .collect()
@@ -857,7 +871,11 @@ mod tests {
                     let mut backing = vec![0xA5u8; offset + enc.len()];
                     backing[offset..].copy_from_slice(&enc);
                     cbc_decrypt_blocks_with(tier, &key, &iv, &mut backing[offset..]).unwrap();
-                    assert_eq!(&backing[offset..], &plain[..], "{tier:?} {blocks} blocks +{offset}");
+                    assert_eq!(
+                        &backing[offset..],
+                        &plain[..],
+                        "{tier:?} {blocks} blocks +{offset}"
+                    );
                     assert!(backing[..offset].iter().all(|&b| b == 0xA5), "front guard");
                 }
             }

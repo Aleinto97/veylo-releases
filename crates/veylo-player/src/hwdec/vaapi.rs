@@ -297,7 +297,9 @@ impl Display {
     /// A failed open is retried by the next call.
     pub(crate) fn open() -> Result<Self> {
         // Held across the open so concurrent first calls initialise once.
-        let mut shared = SHARED_DISPLAY.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut shared = SHARED_DISPLAY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(display) = shared.as_ref() {
             return Ok(Self::from_shared(display.clone()));
         }
@@ -537,8 +539,7 @@ impl ReadbackTrial {
             Readback::Derive => self.derive.push(took),
             Readback::GetImage => self.get_image.push(took),
         }
-        if self.derive.len() < READBACK_TRIAL_FRAMES
-            || self.get_image.len() < READBACK_TRIAL_FRAMES
+        if self.derive.len() < READBACK_TRIAL_FRAMES || self.get_image.len() < READBACK_TRIAL_FRAMES
         {
             return None;
         }
@@ -675,6 +676,14 @@ impl VaapiH264Decoder {
             for nal in cfg.sps.iter().chain(cfg.pps.iter()) {
                 if let Err(e) = dec.handle_parameter_set(nal) {
                     log::warn!("avcC parameter set ignored: {e}");
+                }
+            }
+            // Reject an unsupported stream before consuming its first keyframe.
+            // A short High 10 clip can otherwise reach EOF before runtime fallback.
+            // Mixed configurations still choose a profile per active SPS.
+            if let Some(first) = dec.sps.values().next() {
+                if !dec.sps.values().any(|sps| dec.choose_profile(sps).is_ok()) {
+                    dec.choose_profile(first)?;
                 }
             }
         } else if (1..=4).contains(&track.nal_length_size) && track.nal_length_size != 3 {
@@ -1399,7 +1408,11 @@ impl VaapiH264Decoder {
 
     /// Read back through `vaDeriveImage`, or `vaGetImage` for good if the
     /// driver cannot derive an NV12 image.
-    fn read_derived_or_copied(&mut self, surface: VASurfaceID, pts_secs: f64) -> Result<VideoFrame> {
+    fn read_derived_or_copied(
+        &mut self,
+        surface: VASurfaceID,
+        pts_secs: f64,
+    ) -> Result<VideoFrame> {
         if let Some(frame) = self.derive_frame(surface, pts_secs)? {
             return Ok(frame);
         }
@@ -2013,9 +2026,15 @@ mod readback_tests {
     #[test]
     fn mapping_stays_unless_the_copy_is_clearly_faster() {
         // 5% faster is not worth a GPU blit and an extra image.
-        assert_eq!(run(&[20, 20, 20, 20], &[19, 19, 19, 19]).1, Some(Readback::Derive));
+        assert_eq!(
+            run(&[20, 20, 20, 20], &[19, 19, 19, 19]).1,
+            Some(Readback::Derive)
+        );
         // 15% is.
-        assert_eq!(run(&[20, 20, 20, 20], &[17, 17, 17, 17]).1, Some(Readback::GetImage));
+        assert_eq!(
+            run(&[20, 20, 20, 20], &[17, 17, 17, 17]).1,
+            Some(Readback::GetImage)
+        );
         // A tie keeps the mapping.
         assert_eq!(run(&[5, 5, 5, 5], &[5, 5, 5, 5]).1, Some(Readback::Derive));
     }
@@ -2024,7 +2043,10 @@ mod readback_tests {
     fn one_slow_frame_does_not_decide() {
         // A preempted or page-faulting first frame on either side.
         assert_eq!(run(&[60, 2, 2, 2], &[3, 3, 3, 3]).1, Some(Readback::Derive));
-        assert_eq!(run(&[9, 9, 9, 9], &[40, 3, 3, 3]).1, Some(Readback::GetImage));
+        assert_eq!(
+            run(&[9, 9, 9, 9], &[40, 3, 3, 3]).1,
+            Some(Readback::GetImage)
+        );
     }
 
     #[test]
@@ -2043,6 +2065,9 @@ mod readback_tests {
         assert_eq!(typical(&mut []), Duration::ZERO);
         assert_eq!(typical(&mut [ms(7)]), ms(7));
         assert_eq!(typical(&mut [ms(9), ms(1), ms(5)]), ms(5));
-        assert_eq!(typical(&mut [ms(40), ms(2), ms(4), ms(3)]), Duration::from_micros(3500));
+        assert_eq!(
+            typical(&mut [ms(40), ms(2), ms(4), ms(3)]),
+            Duration::from_micros(3500)
+        );
     }
 }

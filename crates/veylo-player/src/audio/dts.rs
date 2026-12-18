@@ -995,9 +995,14 @@ impl DtsDecoder {
             blocks.clear();
             blocks.resize(h.npcmblocks * SUBBANDS, 0.0);
             for i in 0..SUBBANDS {
-                let band = &self.subband[ch * SUBBANDS + i][ADPCM_COEFFS..ADPCM_COEFFS + h.npcmblocks];
+                let band =
+                    &self.subband[ch * SUBBANDS + i][ADPCM_COEFFS..ADPCM_COEFFS + h.npcmblocks];
                 // Subbands 0, 3, 4, 7, 8, ... are spectrally inverted.
-                let sign = if (i as i32 - 1) & 2 != 0 { -1.0f32 } else { 1.0 };
+                let sign = if (i as i32 - 1) & 2 != 0 {
+                    -1.0f32
+                } else {
+                    1.0
+                };
                 for (j, &v) in band.iter().enumerate() {
                     blocks[j * SUBBANDS + i] = sign * v as f32;
                 }

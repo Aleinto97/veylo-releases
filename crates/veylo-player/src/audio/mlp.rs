@@ -1362,11 +1362,15 @@ impl MlpDecoder {
         let (assign, shift) = (&assign[..n], &shift[..n]);
         let wide = info.bits > 16;
         match (wide, s.lossless_check) {
-            (true, Some(c)) => s.lossless_check = Some(pack::<true, true>(rows, assign, shift, c, out)),
+            (true, Some(c)) => {
+                s.lossless_check = Some(pack::<true, true>(rows, assign, shift, c, out))
+            }
             (true, None) => {
                 pack::<true, false>(rows, assign, shift, 0, out);
             }
-            (false, Some(c)) => s.lossless_check = Some(pack::<false, true>(rows, assign, shift, c, out)),
+            (false, Some(c)) => {
+                s.lossless_check = Some(pack::<false, true>(rows, assign, shift, c, out))
+            }
             (false, None) => {
                 pack::<false, false>(rows, assign, shift, 0, out);
             }

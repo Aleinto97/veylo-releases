@@ -1,0 +1,2917 @@
+use super::*;
+mod account_view;
+
+const TABS: [&str; 7] = [
+    "All",
+    "Movies",
+    "Series",
+    "In progress",
+    "Watched",
+    "Saved",
+    "Downloads",
+];
+/// The icon a library filter wears on its section head and its empty state.
+fn emblem_of(tab: usize) -> &'static icons::Icon {
+    match tab {
+        0 => &icons::GRID,
+        1 => &icons::FILM,
+        2 => &icons::TV,
+        3 => &icons::PLAY_CIRCLE,
+        4 => &icons::CHECK,
+        5 => &icons::BOOKMARK,
+        _ => &icons::DOWNLOAD,
+    }
+}
+/// Library order first: the core lists the library by its last change, newest first.
+const ORDERS: [&str; 4] = ["Recent", "A–Z", "Newest", "Oldest"];
+const ORDER_HINTS: [&str; 4] = [
+    "Most recently changed first",
+    "By title",
+    "By release year, newest first",
+    "By release year, oldest first",
+];
+/// Settings keep to a readable lane in the middle of the room.
+const LANE: f32 = 860.;
+/// Room between the navigation bar and a page's title.
+const TOP: f32 = 6.;
+/// The sections of Settings, as the pills that choose between them. The first shows all.
+const CATEGORIES: [(&str, &icons::Icon); 6] = [
+    ("All", &icons::SLIDERS),
+    ("Account", &icons::USERS),
+    ("Playback", &icons::PLAY),
+    ("Providers", &icons::STACK),
+    ("Display", &icons::TV),
+    ("Privacy & About", &icons::LOCK),
+];
+/// The version this client shows and reports: the crate's own, kept level with the released
+/// client it replaces.
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const PRIVACY_URL: &str = "https://github.com/Aleinto97/veylo-releases/blob/main/PRIVACY.md";
+const TVMAZE_URL: &str = "https://www.tvmaze.com/";
+/// HDR tone-mapping curves the player knows (`backend::Settings::rust_hdr_tone_map`).
+const TONE_MAPS: [(&str, &str); 5] = [
+    ("spline", "Spline"),
+    ("bt2390", "BT.2390"),
+    ("hable", "Hable"),
+    ("reinhard", "Reinhard"),
+    ("passthrough", "Passthrough"),
+];
+/// SDR output gamuts (`backend::Settings::rust_output_gamut`).
+const GAMUTS: [(&str, &str); 3] = [("auto", "Auto"), ("bt709", "Rec.709"), ("p3", "P3")];
+/// Max streaming bitrate cap choices (`backend::Settings::max_bitrate_mbps`).
+const BITRATES: [(&str, &str, Option<u32>); 7] = [
+    ("auto", "Auto", None),
+    ("unlimited", "Unlimited", Some(0)),
+    ("80", "80 Mbps", Some(80)),
+    ("40", "40 Mbps", Some(40)),
+    ("20", "20 Mbps", Some(20)),
+    ("10", "10 Mbps", Some(10)),
+    ("5", "5 Mbps", Some(5)),
+];
+/// Dialogue boost steps in dB (`backend::Settings::rust_dialogue_boost_db`).
+const DIALOGUE_STEPS: [(f32, &str); 5] = [
+    (0.0, "Off"),
+    (3.0, "+3 dB"),
+    (6.0, "+6 dB"),
+    (9.0, "+9 dB"),
+    (12.0, "+12 dB"),
+];
+/// HDR target peak nits presets (`backend::Settings::rust_hdr_target_nits`).
+const HDR_NITS: [(f32, &str); 5] = [
+    (100.0, "100"),
+    (203.0, "203"),
+    (400.0, "400"),
+    (600.0, "600"),
+    (1000.0, "1000"),
+];
+/// Contrast recovery presets (`backend::Settings::rust_contrast_recovery`).
+const CONTRAST_STEPS: [(f32, &str); 4] = [(0.0, "Off"), (0.3, "30%"), (0.6, "60%"), (1.0, "100%")];
+/// 5-step percentage presets for CAS sharpness & debanding.
+const LEVEL_STEPS: [(f32, &str); 5] = [
+    (0.0, "Off"),
+    (0.25, "25%"),
+    (0.5, "50%"),
+    (0.75, "75%"),
+    (1.0, "100%"),
+];
+/// Hardware decoding 3-way choices (`backend::Settings::hwdec_mode`).
+const HWDEC_MODES: [(&str, &str); 3] = [("auto", "Auto"), ("copy", "Copy"), ("no", "Off")];
+/// Embedded open-source licences shown in Privacy & About.
+const VEYLO_LICENSE: &str = include_str!("../../../../../LICENSE");
+const THIRD_PARTY_LICENSES: &str = include_str!("../../../../../THIRD_PARTY_LICENSES.md");
+
+fn nearest_step(val: f32, steps: &[(f32, &str)]) -> usize {
+    steps
+        .iter()
+        .enumerate()
+        .min_by(|(_, (a, _)), (_, (b, _))| (val - *a).abs().total_cmp(&(val - *b).abs()))
+        .map_or(0, |(i, _)| i)
+}
+fn bitrate_key(cap: Option<u32>) -> &'static str {
+    BITRATES
+        .iter()
+        .find(|(_, _, v)| *v == cap)
+        .map_or("auto", |(k, _, _)| *k)
+}
+fn parse_bitrate_key(key: &str) -> Option<u32> {
+    BITRATES
+        .iter()
+        .find(|(k, _, _)| *k == key)
+        .and_then(|(_, _, v)| *v)
+}
+/// The file that keeps the subtitle language: Settings has no field for it, so it sits beside
+/// `reduce-motion`. Empty or missing means the audio language is used.
+const SUBTITLE_LANGUAGE_FILE: &str = "subtitle-language";
+
+/// Every language the add-ons know, as (key, name).
+fn language_choices() -> Vec<(String, String)> {
+    crate::addons::LANGUAGES
+        .iter()
+        .map(|l| (l.key.to_owned(), l.label.to_owned()))
+        .collect()
+}
+/// The preferred subtitle language (a key of `addons::LANGUAGES`), `None` for the audio language.
+pub(in crate::app) fn subtitle_language() -> Option<String> {
+    subtitle_language_in(&backend::backend_data_dir())
+}
+fn subtitle_language_in(dir: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(SUBTITLE_LANGUAGE_FILE)).ok()?;
+    let key = text.trim();
+    crate::addons::language(key).map(|l| l.key.to_owned())
+}
+fn set_subtitle_language(language: Option<&str>) -> std::io::Result<()> {
+    set_subtitle_language_in(&backend::backend_data_dir(), language)
+}
+fn set_subtitle_language_in(dir: &std::path::Path, language: Option<&str>) -> std::io::Result<()> {
+    let key = language
+        .filter(|k| crate::addons::language(k).is_some())
+        .unwrap_or("");
+    backend::write_private_file(&dir.join(SUBTITLE_LANGUAGE_FILE), key.as_bytes())
+}
+/// The name shown for a stored choice, or the first option's when it is unknown.
+fn choice_name<'a>(options: &'a [(String, String)], key: &str) -> &'a str {
+    options
+        .iter()
+        .find(|(k, _)| k == key)
+        .or(options.first())
+        .map_or("", |(_, name)| name.as_str())
+}
+/// A setting with many choices: its name and the current one on a pill; pressing the pill
+/// opens every choice in a drawer under the row. Returns the key the viewer picked.
+fn choice_row(
+    ui: &mut Ui,
+    key: &str,
+    label: &str,
+    about: &str,
+    options: &[(String, String)],
+    current: &str,
+) -> Option<String> {
+    let open_id = Id::new(("choice-open", key));
+    let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    let mut flip = false;
+    row(ui, key, label, about, |ui| {
+        let name = choice_name(options, current);
+        let it = Pill::new(name)
+            .icon(&icons::CHEVRON)
+            .size(Size::Small)
+            .on(open)
+            .trailing()
+            .min_width(180.);
+        flip = activate(pill(ui, MIST, it));
+    });
+    let mut picked = None;
+    if open {
+        drawer(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8., 8.);
+                for (k, name) in options {
+                    if tab(ui, name, k == current) {
+                        picked = Some(k.clone());
+                    }
+                }
+            });
+        });
+    }
+    if flip || picked.is_some() {
+        ui.data_mut(|d| d.insert_temp(open_id, !open));
+    }
+    picked
+}
+/// Use `glass::switch` for two-way On/Off settings. Set to `false` to revert to compact segments.
+const ON_OFF_SWITCH: bool = true;
+/// A setting row whose control is a compact On/Off switch: on desktop it uses the standard
+/// `row` layout; on phone widths the switch sits on the row's right, level with the title.
+fn toggle_row(ui: &mut Ui, key: &str, label: &str, about: &str, control: impl FnOnce(&mut Ui)) {
+    let w = ui.available_width();
+    if w >= 520. {
+        row(ui, key, label, about, control);
+        return;
+    }
+    let id = Id::new(("toggle-row", key));
+    let pad: f32 = 15.;
+    let sw_w = SWITCH_SIZE.x;
+    let gap = 16.;
+    let copy_w = (w - sw_w - gap).max(80.);
+    let copy_h: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(44.);
+    // 44 px touch target centred on the 32 px track, placed level with the title line.
+    let sw_top = (pad - 11.).max(2.);
+    let row_h = (copy_h + pad * 2.).max(sw_top + SWITCH_TOUCH_H + 4.);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, row_h), Sense::hover());
+    let left = Rect::from_min_size(pos2(rect.left(), rect.top() + pad), vec2(copy_w, copy_h));
+    let mut words = ui.new_child(
+        UiBuilder::new()
+            .max_rect(left)
+            .id_salt(id.with("copy"))
+            .layout(Layout::top_down(Align::Min)),
+    );
+    words.set_width(left.width());
+    words.label(RichText::new(label).font(strong(15.)).color(WHITE));
+    if !about.is_empty() {
+        words.add_space(4.);
+        words.label(
+            RichText::new(about)
+                .font(FontId::proportional(13.))
+                .line_height(Some(19.))
+                .color(GREY),
+        );
+    }
+    let right = Rect::from_min_size(
+        pos2(rect.right() - sw_w, rect.top() + sw_top),
+        vec2(sw_w, SWITCH_TOUCH_H),
+    );
+    let mut controls = ui.new_child(
+        UiBuilder::new()
+            .max_rect(right)
+            .id_salt(id.with("control"))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    control(&mut controls);
+    let now_h = words.min_rect().height();
+    if (now_h - copy_h).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(id, now_h));
+        ui.ctx()
+            .request_discard("a settings toggle row was measured");
+        ui.ctx().request_repaint();
+    }
+}
+/// An on/off setting; returns the new value when the viewer changed it.
+fn switch_row(
+    ui: &mut Ui,
+    key: &str,
+    label: &str,
+    about: &str,
+    now: bool,
+    words: [&str; 2],
+) -> Option<bool> {
+    if ON_OFF_SWITCH && words == ["On", "Off"] {
+        let mut changed = None;
+        toggle_row(ui, key, label, about, |ui| {
+            if activate(switch(ui, key, label, now)) {
+                changed = Some(!now);
+            }
+        });
+        return changed;
+    }
+    let mut changed = None;
+    row(ui, key, label, about, |ui| {
+        if let Some(i) = segmented(ui, key, &words, if now { 0 } else { 1 }, true) {
+            changed = Some(i == 0);
+        }
+    });
+    changed
+}
+
+/// The order of a library list, as a compact switch; each word explains itself on hover.
+fn sort(ui: &mut Ui, order: &mut usize) {
+    let salt = "library-order";
+    if let Some(i) = segmented(ui, salt, &ORDERS, *order, true) {
+        *order = i;
+    }
+    // The shared switch keeps its words to itself; they are found again by the ids it gives them.
+    let words = ui.id().with(("segmented", salt));
+    for (i, hint) in ORDER_HINTS.iter().enumerate() {
+        if let Some(word) = ui.ctx().read_response(words.with(i)) {
+            word.tip(*hint);
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum DownloadAct {
+    Play,
+    Delete,
+}
+/// What a finished download is called: its own title, else the film's.
+fn download_title(d: &backend::DownloadEntry) -> String {
+    if d.title.trim().is_empty() {
+        d.media.name.clone()
+    } else {
+        d.title.trim().to_owned()
+    }
+}
+/// The local file and the title to open for Play, while the file is still there.
+fn playable(d: &backend::DownloadEntry) -> Option<(String, String)> {
+    d.path
+        .is_file()
+        .then(|| (d.path.to_string_lossy().into_owned(), download_title(d)))
+}
+/// "1.4 GB", "812 MB", "3 MB"; nothing for an unknown size.
+fn size_label(bytes: u64) -> String {
+    const MB: f64 = 1_000_000.;
+    let mb = bytes as f64 / MB;
+    if bytes == 0 {
+        String::new()
+    } else if mb >= 1000. {
+        format!("{:.1} GB", mb / 1000.)
+    } else if mb >= 1. {
+        format!("{} MB", mb.round() as u64)
+    } else {
+        "<1 MB".into()
+    }
+}
+/// The second line of a finished download: "S2 E4 · 1.4 GB".
+fn download_line(d: &backend::DownloadEntry) -> String {
+    [d.subtitle.trim().to_owned(), size_label(d.bytes)]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ")
+}
+/// Sorts anything that wraps a title by the library's order (0 keeps the given order).
+fn sort_by_order<T>(items: &mut [T], order: usize, media: impl Fn(&T) -> &Media) {
+    match order {
+        1 => items.sort_by_cached_key(|t| media(t).name.to_lowercase()),
+        2 => items.sort_by_key(|t| year(media(t)).map_or((1, 0), |y| (0, -y))),
+        3 => items.sort_by_key(|t| year(media(t)).map_or((1, 0), |y| (0, y))),
+        _ => {}
+    }
+}
+fn year(m: &Media) -> Option<i32> {
+    m.year
+        .trim()
+        .chars()
+        .take(4)
+        .collect::<String>()
+        .parse()
+        .ok()
+}
+fn film_count(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "film" } else { "films" })
+}
+/// Counts from the viewer's own library: liked, watched, saved, and their leading genre.
+fn taste(lib: &[Film]) -> (usize, usize, usize, Option<String>) {
+    let mut genres = std::collections::HashMap::<&str, usize>::new();
+    for m in lib.iter().filter(|m| m.liked > 0 || m.watched) {
+        for g in m.genres.iter().filter(|g| !g.trim().is_empty()) {
+            *genres.entry(g.as_str()).or_default() += 1;
+        }
+    }
+    let top = genres
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(a.0)))
+        .map(|(g, _)| g.to_owned());
+    (
+        lib.iter().filter(|m| m.liked > 0).count(),
+        lib.iter().filter(|m| m.watched).count(),
+        lib.iter().filter(|m| m.saved).count(),
+        top,
+    )
+}
+fn lib_matches(m: &Media, tab: usize) -> bool {
+    match tab {
+        0 => true,
+        1 => m.kind == "movie",
+        2 => m.kind != "movie",
+        3 => backend::in_progress(m),
+        4 => m.watched,
+        5 => m.saved,
+        _ => false,
+    }
+}
+
+fn is_this_week(seen_at: i64, now: i64) -> bool {
+    seen_at > 0 && now.saturating_sub(seen_at) < 7 * 86_400
+}
+
+fn month_group_label(seen_at: i64) -> String {
+    if seen_at <= 0 {
+        return "Earlier".to_owned();
+    }
+    let (y, m, _, _) = backend::civil(seen_at);
+    format!("{} {y}", backend::month_name(m))
+}
+
+fn week_card_subtitle(seen: &backend::Seen, now: i64) -> String {
+    let mut parts = Vec::new();
+    if let Some(ep) = seen.episode.as_deref().filter(|e| !e.is_empty()) {
+        parts.push(ep.to_owned());
+    }
+    if backend::in_progress(&seen.media) {
+        let left = seen.media.duration_ms - seen.media.position_ms;
+        if seen.media.duration_ms > 0 && left > 0 {
+            let mins = (left + 30_000) / 60_000;
+            if mins >= 60 {
+                parts.push(format!("{} h {} min left", mins / 60, mins % 60));
+            } else {
+                parts.push(format!("{mins} min left"));
+            }
+        }
+    }
+    if seen.at > 0 {
+        parts.push(backend::when_label(seen.at, now));
+    }
+    parts.join(" · ")
+}
+/// Provider and settings background work + transient form text (never persisted or logged).
+#[derive(Default)]
+struct Work {
+    busy: Option<String>,
+    checking_updates: bool,
+    bundle_input: String,
+    stremio_email: String,
+    stremio_pass: String,
+    dir_url: String,
+    hist_import: String,
+}
+type Shared = Arc<std::sync::Mutex<Work>>;
+fn work(ctx: &Context) -> Shared {
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<Shared>(Id::new("veylo-provider-work"))
+            .clone()
+    })
+}
+impl App {
+    fn library_header(&mut self, ui: &mut Ui, downloads: &[backend::DownloadEntry]) {
+        ui.add_space(TOP);
+        let wm = self
+            .viewing_history
+            .iter()
+            .filter(|s| s.media.kind == "movie" && s.media.watched)
+            .count();
+        let ws = self
+            .viewing_history
+            .iter()
+            .filter(|s| s.media.kind != "movie" && s.media.watched)
+            .count();
+        let ip = self
+            .viewing_history
+            .iter()
+            .filter(|s| backend::in_progress(&s.media))
+            .count();
+        let saved = self.library.iter().filter(|m| m.saved).count();
+        let dl_bytes: u64 = downloads.iter().map(|d| d.bytes).sum();
+        let mut parts = vec![];
+        if wm > 0 {
+            parts.push(format!("{} watched", film_count(wm)));
+        }
+        if ws > 0 {
+            parts.push(format!("{ws} series finished"));
+        }
+        if ip > 0 {
+            parts.push(format!("{ip} in progress"));
+        }
+        if saved > 0 {
+            parts.push(format!("{saved} saved"));
+        }
+        if dl_bytes > 0 {
+            let sz = size_label(dl_bytes);
+            if !sz.is_empty() {
+                parts.push(format!("{sz} offline"));
+            }
+        }
+        if parts.is_empty() {
+            let (liked, watched, _, top) = taste(&self.library);
+            if liked > 0 {
+                parts.push(format!("{liked} liked"));
+            }
+            if watched > 0 {
+                parts.push(format!("{watched} watched"));
+            }
+            if let Some(genre) = top.filter(|_| !parts.is_empty()) {
+                parts.push(format!("Your taste leans {genre}"));
+            }
+        }
+        page_head(ui, "Library", &parts.join(" · "), false);
+    }
+    /// The filter pills and, at the far end of their line (under them when narrow),
+    /// the field that narrows the chosen list.
+    fn library_toolbar(&mut self, ui: &mut Ui, counts: &[usize; 7], f: usize) {
+        let w = ui.available_width();
+        let screen = ui.ctx().screen_rect().width();
+        let one_line = screen > 680. && w >= 886.;
+        let field_w = if one_line {
+            (w - 666.).clamp(220., 300.)
+        } else if screen <= 680. {
+            w
+        } else {
+            w.clamp(220., 300.)
+        };
+        let pills = |this: &mut Self, ui: &mut Ui, width: f32| {
+            pill_strip(ui, "library-tabs", width, |ui| {
+                for (i, label) in TABS.iter().enumerate() {
+                    if counted(ui, label, counts[i], f == i) {
+                        this.filter = i;
+                    }
+                }
+            });
+        };
+        let seek = |this: &mut Self, ui: &mut Ui| {
+            let long = "Filter by title, year or genre";
+            let hint = if text_width(ui, long, FontId::proportional(14.)) <= field_w - 60. {
+                long
+            } else {
+                "Filter library…"
+            };
+            field(
+                ui,
+                Id::new("library-filter"),
+                &mut this.library_query,
+                hint,
+                false,
+                field_w,
+                Some(&icons::SEARCH),
+                Some("Clear filter"),
+            );
+        };
+        if one_line {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.;
+                pills(self, ui, w - 16. - field_w);
+                seek(self, ui);
+            });
+        } else {
+            pills(self, ui, w);
+            ui.add_space(12.);
+            seek(self, ui);
+        }
+    }
+    /// A 16:9 landscape history card for Library's "This week" section, with two-step Remove.
+    fn week_card(
+        &mut self,
+        ui: &mut Ui,
+        seen: &backend::Seen,
+        size: Vec2,
+        now: i64,
+        armed: &mut Option<String>,
+    ) -> bool {
+        let f = Arc::new(seen.media.clone());
+        let card_id = format!("week-{}", f.key());
+        let (outer, resp) = ui.allocate_exact_size(size, Sense::click());
+        if !ui.is_rect_visible(outer.expand(24.)) {
+            reveal(&resp);
+            return false;
+        }
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, f.name.clone()));
+        let is_armed = armed.as_deref() == Some(card_id.as_str());
+        let pointer_in = ui.is_enabled() && ui.rect_contains_pointer(outer);
+        let hot = ui.ctx().animate_bool_with_time(
+            resp.id.with("hot"),
+            resp.hovered() || resp.has_focus() || pointer_in || is_armed,
+            ui.style().animation_time,
+        );
+        let r = outer;
+        let p = ui.painter();
+        shadow(
+            p,
+            r,
+            14.,
+            C::from_black_alpha((84. + 64. * hot) as u8),
+            20,
+            8,
+        );
+        p.rect_filled(r, 14., SEAT);
+        let pic = if f.backdrop().is_empty() {
+            &f.poster
+        } else {
+            f.backdrop()
+        };
+        if let Some((tex, _)) = self.art.get(ui.ctx(), pic, 640) {
+            art::cover(p, r, &tex, 14);
+        }
+        let veil = Rect::from_min_max(pos2(r.left(), r.top() + r.height() * 0.30), r.max);
+        art::gradient(
+            &p.with_clip_rect(r.shrink2(vec2(0., 14.)).intersect(p.clip_rect())),
+            veil,
+            C::from_black_alpha(0),
+            C::from_black_alpha(228),
+            true,
+        );
+        p.rect_filled(
+            Rect::from_min_max(pos2(r.left(), r.bottom() - 14.), r.max),
+            egui::CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 14,
+                se: 14,
+            },
+            C::from_black_alpha(228),
+        );
+        let sub = week_card_subtitle(seen, now);
+        let name = limited(p, &f.name, head(18.), WHITE, r.width() - 28., 1);
+        let bottom_pad = if backend::in_progress(&seen.media) {
+            18.
+        } else {
+            12.
+        };
+        let sub_h = if sub.is_empty() { 0. } else { 18. };
+        let name_y = r.bottom() - bottom_pad - sub_h - name.size().y;
+        p.galley(pos2(r.left() + 14., name_y), name, WHITE);
+        if !sub.is_empty() {
+            let sub_g = limited(p, &sub, strong(12.5), GREY, r.width() - 28., 1);
+            p.galley(
+                pos2(r.left() + 14., r.bottom() - bottom_pad - sub_g.size().y),
+                sub_g,
+                GREY,
+            );
+        }
+        if backend::in_progress(&seen.media) {
+            let frac = backend::progress_fraction(&seen.media) as f32;
+            if frac > 0. {
+                let track = Rect::from_min_max(
+                    pos2(r.left() + 14., r.bottom() - 9.),
+                    pos2(r.right() - 14., r.bottom() - 6.),
+                );
+                p.rect_filled(track, 1.5, white(0.18));
+                let mut lit = track;
+                lit.set_width(track.width() * frac);
+                p.rect_filled(lit, 1.5, self.accent);
+            }
+        }
+        p.rect_stroke(
+            r,
+            14.,
+            Stroke::new(1.0_f32, edge().lerp_to_gamma(white(0.26), hot)),
+            StrokeKind::Inside,
+        );
+        if resp.has_focus() {
+            ring(p, r, 14.);
+        }
+
+        let show_corner = is_armed
+            || pointer_in
+            || resp.has_focus()
+            || cfg!(target_os = "android")
+            || ui.input(|i| i.any_touches());
+        let mut removed = false;
+        let mut corner_hit = false;
+        if show_corner {
+            let cid = resp.id.with("wk-corner");
+            if is_armed {
+                let keep = card_orb(
+                    ui,
+                    pos2(r.right() - 24., r.top() + 24.),
+                    cid.with("keep"),
+                    &icons::CLOSE,
+                    "Keep",
+                    34.,
+                    15.,
+                );
+                let (yes, _) = card_danger_pill(
+                    ui,
+                    pos2(r.right() - 46., r.top() + 7.),
+                    cid.with("yes"),
+                    "Remove",
+                );
+                if activate(yes) {
+                    removed = true;
+                    corner_hit = true;
+                    *armed = None;
+                } else if activate(keep) {
+                    corner_hit = true;
+                    *armed = None;
+                }
+            } else {
+                let trash = card_orb(
+                    ui,
+                    pos2(r.right() - 24., r.top() + 24.),
+                    cid.with("arm"),
+                    &icons::TRASH,
+                    "Remove from history",
+                    34.,
+                    15.,
+                );
+                if activate(trash) {
+                    corner_hit = true;
+                    *armed = Some(card_id);
+                }
+            }
+        }
+        if !corner_hit && activate(resp) {
+            if is_armed {
+                *armed = None;
+            } else {
+                self.open(f);
+            }
+        }
+        removed
+    }
+    /// A poster grid where each card offers a corner two-step Unsave or Remove action.
+    fn removable_grid(
+        &mut self,
+        ui: &mut Ui,
+        prefix: &str,
+        items: &[Film],
+        action_label: &str,
+        armed: &mut Option<String>,
+    ) -> Option<Film> {
+        let w = ui.available_width();
+        let gap = 16.;
+        let width = poster_width(ui);
+        let n = (((w + gap) / (width + gap)).floor() as usize).max(2);
+        let row_height = card_height(width) + GRID_LEAD;
+        let mut act: Option<Film> = None;
+        for (i, row) in items.chunks(n).enumerate() {
+            let outer = Rect::from_min_size(ui.next_widget_position(), vec2(w, row_height));
+            if !ui.is_rect_visible(outer.expand(row_height)) {
+                ui.allocate_space(outer.size());
+                continue;
+            }
+            ui.push_id((prefix, i), |ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(w, row_height),
+                    Layout::left_to_right(Align::Min),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for f in row {
+                            let cid = format!("{prefix}-{}", f.key());
+                            if self.poster_with_remove(ui, f, width, &cid, action_label, armed) {
+                                act = Some(f.clone());
+                            }
+                        }
+                    },
+                )
+            });
+        }
+        act
+    }
+    pub(super) fn library_view(&mut self, ui: &mut Ui) {
+        let armed_id = Id::new("veylo-library-armed");
+        let mut armed = ui.data(|d| d.get_temp::<String>(armed_id));
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            armed = None;
+        }
+        let mut to_unsave: Option<Film> = None;
+        let mut to_forget: Option<Film> = None;
+        let mut pick_from_saved = false;
+
+        inset(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.;
+            let downloads = backend::list_downloads();
+            let active_jobs = backend::active_downloads();
+            self.library_header(ui, &downloads);
+            ui.add_space(15.);
+
+            let saved_all: Films = self.library.iter().filter(|m| m.saved).cloned().collect();
+            let history_all: Vec<backend::Seen> = self.viewing_history.clone();
+            let mut counts = [0usize; 7];
+            counts[0] = {
+                let mut keys: HashSet<String> = saved_all.iter().map(|m| m.key()).collect();
+                for s in &history_all {
+                    keys.insert(s.media.key());
+                }
+                keys.len()
+            };
+            counts[1] = {
+                let mut keys: HashSet<String> = saved_all
+                    .iter()
+                    .filter(|m| m.kind == "movie")
+                    .map(|m| m.key())
+                    .collect();
+                for s in history_all.iter().filter(|s| s.media.kind == "movie") {
+                    keys.insert(s.media.key());
+                }
+                keys.len()
+            };
+            counts[2] = {
+                let mut keys: HashSet<String> = saved_all
+                    .iter()
+                    .filter(|m| m.kind != "movie")
+                    .map(|m| m.key())
+                    .collect();
+                for s in history_all.iter().filter(|s| s.media.kind != "movie") {
+                    keys.insert(s.media.key());
+                }
+                keys.len()
+            };
+            counts[3] = history_all
+                .iter()
+                .filter(|s| backend::in_progress(&s.media))
+                .count();
+            counts[4] = history_all.iter().filter(|s| s.media.watched).count();
+            counts[5] = saved_all.len();
+            counts[6] = downloads.len();
+
+            let f = self.filter.min(TABS.len() - 1);
+            let prev_f = f;
+            self.library_toolbar(ui, &counts, f);
+            if self.filter != prev_f {
+                armed = None;
+            }
+            let f = self.filter.min(TABS.len() - 1);
+            let mut order = self.library_order.min(ORDERS.len() - 1);
+
+            let query = self.library_query.trim().to_lowercase();
+            let words: Vec<&str> = query.split_whitespace().collect();
+            let text_match = |m: &Media| {
+                if words.is_empty() {
+                    return true;
+                }
+                let hay = format!("{} {} {}", m.name, m.year, m.genres.join(" ")).to_lowercase();
+                words.iter().all(|w| hay.contains(w))
+            };
+
+            let mut dl_entries: Vec<backend::DownloadEntry> = downloads
+                .into_iter()
+                .filter(|d| {
+                    if words.is_empty() {
+                        return true;
+                    }
+                    let hay = format!(
+                        "{} {} {} {}",
+                        d.title,
+                        d.subtitle,
+                        d.media.year,
+                        d.media.genres.join(" ")
+                    )
+                    .to_lowercase();
+                    words.iter().all(|w| hay.contains(w))
+                })
+                .collect();
+            let mut filtered_saved: Films = saved_all
+                .iter()
+                .filter(|m| lib_matches(m, f) && text_match(m))
+                .cloned()
+                .collect();
+            let filtered_history: Vec<backend::Seen> = history_all
+                .iter()
+                .filter(|s| lib_matches(&s.media, f) && text_match(&s.media))
+                .cloned()
+                .collect();
+
+            let show_downloads =
+                f == 6 || (f == 0 && (!dl_entries.is_empty() || !active_jobs.is_empty()));
+            let show_saved = matches!(f, 0 | 1 | 2 | 5);
+            let show_history = !matches!(f, 5 | 6);
+
+            let mut anything_shown = false;
+
+            // Active & finished downloads section
+            if show_downloads {
+                if !active_jobs.is_empty() {
+                    anything_shown = true;
+                    ui.add_space(22.);
+                    group(
+                        ui,
+                        Some(&icons::DOWNLOAD),
+                        "Downloading",
+                        Some(active_jobs.len()),
+                    );
+                    ui.add_space(10.);
+                    for job in &active_jobs {
+                        self.download_row(ui, job);
+                        ui.add_space(8.);
+                    }
+                }
+                if !dl_entries.is_empty() {
+                    anything_shown = true;
+                    sort_by_order(&mut dl_entries, order, |d| &d.media);
+                    ui.add_space(22.);
+                    group(
+                        ui,
+                        Some(&icons::DOWNLOAD),
+                        "Downloads",
+                        Some(dl_entries.len()),
+                    );
+                    ui.add_space(10.);
+                    self.finished_downloads(ui, &dl_entries);
+                }
+            }
+
+            // Saved section with "Pick from Saved" and card-level two-step Unsave
+            if show_saved && !filtered_saved.is_empty() {
+                anything_shown = true;
+                sort_by_order(&mut filtered_saved, order, |m| m);
+                let beside = ui.available_width() >= 680.;
+                ui.add_space(22.);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(10., 8.);
+                    group(
+                        ui,
+                        Some(&icons::BOOKMARK),
+                        "Saved",
+                        Some(filtered_saved.len()),
+                    );
+                    if filtered_saved.len() >= 2 {
+                        let pick_pill = Pill::new("Pick from Saved")
+                            .icon(&icons::SPARKLES)
+                            .size(Size::Small);
+                        if activate(pill(ui, self.accent, pick_pill)) {
+                            pick_from_saved = true;
+                        }
+                    }
+                    if beside && f == 5 {
+                        let need = segmented_width(ui, &ORDERS);
+                        ui.add_space((ui.available_width() - need).max(0.));
+                        sort(ui, &mut order);
+                    }
+                });
+                ui.add_space(6.);
+                if let Some(m) =
+                    self.removable_grid(ui, "saved", &filtered_saved, "Unsave", &mut armed)
+                {
+                    to_unsave = Some(m);
+                }
+            }
+
+            // History: "This week" 16:9 landscape cards + Month-grouped poster sections
+            if show_history && !filtered_history.is_empty() {
+                anything_shown = true;
+                let now = backend::now_secs();
+                let week: Vec<&backend::Seen> = filtered_history
+                    .iter()
+                    .filter(|s| is_this_week(s.at, now))
+                    .collect();
+                let mut months: Vec<(String, Films)> = Vec::new();
+                for s in filtered_history.iter().filter(|s| !is_this_week(s.at, now)) {
+                    let label = month_group_label(s.at);
+                    let arc = Arc::new(s.media.clone());
+                    if let Some((_, list)) = months.iter_mut().find(|(l, _)| *l == label) {
+                        list.push(arc);
+                    } else {
+                        months.push((label, vec![arc]));
+                    }
+                }
+                if !week.is_empty() {
+                    ui.add_space(24.);
+                    group(ui, Some(&icons::CLOCK), "This week", Some(week.len()));
+                    ui.add_space(12.);
+                    let w = ui.available_width();
+                    let cols = ((w / 340.).floor() as usize).clamp(1, 4);
+                    let gap = 18.;
+                    let card_w = ((w - gap * (cols - 1) as f32) / cols as f32).floor();
+                    let card_h = (card_w * 9. / 16.).round();
+                    for (ri, row) in week.chunks(cols).enumerate() {
+                        if ri > 0 {
+                            ui.add_space(gap);
+                        }
+                        ui.push_id(("week-row", ri), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for s in row {
+                                    if self.week_card(ui, s, vec2(card_w, card_h), now, &mut armed)
+                                    {
+                                        to_forget = Some(Arc::new(s.media.clone()));
+                                    }
+                                }
+                            });
+                        });
+                    }
+                }
+                for (mi, (month_label, mut items)) in months.into_iter().enumerate() {
+                    if order != 0 {
+                        sort_by_order(&mut items, order, |m| m);
+                    }
+                    ui.add_space(26.);
+                    group(ui, Some(&icons::CALENDAR), &month_label, Some(items.len()));
+                    ui.add_space(6.);
+                    let prefix = format!("hist-{mi}");
+                    if let Some(m) = self.removable_grid(ui, &prefix, &items, "Remove", &mut armed)
+                    {
+                        to_forget = Some(m);
+                    }
+                }
+            }
+
+            if !anything_shown {
+                if !query.is_empty() {
+                    ui.add_space(26.);
+                    if empty_card(
+                        ui,
+                        &icons::SEARCH,
+                        &format!(
+                            "Nothing in {} fits \u{201c}{}\u{201d}",
+                            TABS[f],
+                            clip(self.library_query.trim(), 40)
+                        ),
+                        "Try a shorter word, a year or a genre.",
+                        Some(("Clear the filter", &icons::UNDO)),
+                    ) {
+                        self.library_query.clear();
+                    }
+                    ui.add_space(28.);
+                } else {
+                    self.library_empty(ui, f);
+                }
+            } else {
+                let total_shown = filtered_saved.len() + filtered_history.len();
+                let per_row = ((ui.available_width() / 162.).floor() as usize).max(2);
+                if f != 6 && query.is_empty() && total_shown < per_row {
+                    let mut shown: HashSet<String> = HashSet::new();
+                    if show_saved {
+                        shown.extend(filtered_saved.iter().map(|m| m.key()));
+                    }
+                    if show_history {
+                        shown.extend(filtered_history.iter().map(|s| s.media.key()));
+                    }
+                    if show_downloads {
+                        shown.extend(dl_entries.iter().map(|d| d.media.key()));
+                    }
+                    self.tonight(ui, &shown);
+                }
+                ui.add_space(28.);
+            }
+            self.library_order = order;
+        });
+
+        ui.data_mut(|d| match &armed {
+            Some(k) => d.insert_temp(armed_id, k.clone()),
+            None => {
+                d.remove::<String>(armed_id);
+            }
+        });
+        if let Some(m) = to_unsave {
+            self.change(&m, Change::Saved);
+        }
+        if let Some(m) = to_forget {
+            self.forget_title(&m);
+        }
+        if pick_from_saved {
+            self.nav(Page::Picks);
+            self.picks_saved_only = true;
+            self.duel.reset();
+            self.programme = None;
+        }
+    }
+    /// Finished downloads as rows: what it is, how big, Play (the local file, in the player)
+    /// and Delete (two presses: the second, in red, removes the file).
+    fn finished_downloads(&mut self, ui: &mut Ui, entries: &[backend::DownloadEntry]) {
+        let confirm_id = Id::new("veylo-download-confirm");
+        let seat_id = Id::new("veylo-download-seat");
+        let mut confirming = ui.data(|d| d.get_temp::<String>(confirm_id));
+        let mut seat = ui.data(|d| d.get_temp::<bool>(seat_id)).unwrap_or(false);
+        let mut action: Option<(DownloadAct, backend::DownloadEntry)> = None;
+        for entry in entries {
+            Frame::NONE
+                .fill(glass(MIST, 0.))
+                .stroke(Stroke::new(1.0_f32, edge()))
+                .corner_radius(16)
+                .inner_margin(Margin {
+                    left: 18,
+                    right: 14,
+                    top: 12,
+                    bottom: 12,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    split(
+                        ui,
+                        ("download-done", &entry.key),
+                        0.,
+                        |ui| {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(clip(&download_title(entry), 70))
+                                        .font(strong(15.))
+                                        .color(WHITE),
+                                )
+                                .truncate(),
+                            );
+                            let line = download_line(entry);
+                            if !line.is_empty() {
+                                ui.add_space(2.);
+                                line13(ui, &line, GREY);
+                            }
+                        },
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.;
+                            if confirming.as_deref() == Some(entry.key.as_str()) {
+                                ui.spacing_mut().item_spacing.x = 6.;
+                                let yes = confirm(ui, "Delete");
+                                if seat {
+                                    yes.request_focus();
+                                    seat = false;
+                                }
+                                let keep = Orb {
+                                    size: 36.,
+                                    ..Default::default()
+                                };
+                                let no = orb(ui, MIST, &icons::CLOSE, "Keep", keep);
+                                if activate(yes) {
+                                    action = Some((DownloadAct::Delete, entry.clone()));
+                                    confirming = None;
+                                } else if activate(no) {
+                                    confirming = None;
+                                }
+                            } else {
+                                let play = small("Play", &icons::PLAY).look(Look::Accent);
+                                if activate(pill(ui, MIST, play)) {
+                                    action = Some((DownloadAct::Play, entry.clone()));
+                                }
+                                let bin = Orb {
+                                    size: 38.,
+                                    ..Default::default()
+                                };
+                                if activate(orb(ui, MIST, &icons::TRASH, "Delete download", bin)) {
+                                    confirming = Some(entry.key.clone());
+                                    seat = true;
+                                }
+                            }
+                        },
+                    );
+                });
+            ui.add_space(8.);
+        }
+        ui.data_mut(|d| {
+            match &confirming {
+                Some(key) => d.insert_temp(confirm_id, key.clone()),
+                None => {
+                    d.remove::<String>(confirm_id);
+                }
+            }
+            d.insert_temp(seat_id, seat);
+        });
+        match action {
+            Some((DownloadAct::Play, entry)) => match playable(&entry) {
+                Some((path, title)) => self.open_video(path, title),
+                None => self.notify("That download is no longer on this device."),
+            },
+            Some((DownloadAct::Delete, entry)) => {
+                if backend::remove_download(&entry.key).is_ok() {
+                    self.notify("Download deleted.");
+                } else {
+                    self.notify("Couldn\u{2019}t delete that download.");
+                }
+            }
+            None => {}
+        }
+    }
+    fn download_row(&mut self, ui: &mut Ui, job: &backend::DownloadProgress) {
+        let part = match (&job.state, job.total.filter(|&n| n > 0)) {
+            (backend::DownloadState::Running, Some(total)) => {
+                Some((job.downloaded as f32 / total as f32).clamp(0., 1.))
+            }
+            _ => None,
+        };
+        Frame::NONE
+            .fill(glass(MIST, 0.))
+            .stroke(Stroke::new(1.0_f32, edge()))
+            .corner_radius(16)
+            .inner_margin(Margin {
+                left: 18,
+                right: 14,
+                top: 12,
+                bottom: 14,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                split(
+                    ui,
+                    ("download", &job.key),
+                    0.,
+                    |ui| {
+                        ui.add(
+                            Label::new(
+                                RichText::new(clip(&job.title, 70))
+                                    .font(strong(15.))
+                                    .color(WHITE),
+                            )
+                            .truncate(),
+                        );
+                        ui.add_space(2.);
+                        match (&job.state, job.total.filter(|&n| n > 0)) {
+                            (backend::DownloadState::Running, Some(total)) => line13(
+                                ui,
+                                &format!("{}%", job.downloaded.saturating_mul(100) / total),
+                                GREY,
+                            ),
+                            (backend::DownloadState::Running, None) => {
+                                line13(ui, "Downloading", GREY)
+                            }
+                            (backend::DownloadState::Failed(_), _) => {
+                                line13(ui, "Download failed", AMBER)
+                            }
+                        }
+                    },
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.;
+                        match &job.state {
+                            backend::DownloadState::Running => {
+                                if activate(pill(ui, MIST, small("Cancel", &icons::CLOSE))) {
+                                    backend::cancel_download(&job.key);
+                                }
+                                ui.ctx().request_repaint_after(Duration::from_secs(1));
+                            }
+                            backend::DownloadState::Failed(_) => {
+                                let retry = small("Retry", &icons::REFRESH).look(Look::Accent);
+                                if activate(pill(ui, MIST, retry))
+                                    && backend::retry_download(&job.key).is_err()
+                                {
+                                    self.notify("Retry unavailable.");
+                                }
+                                if activate(pill(ui, MIST, small("Dismiss", &icons::CLOSE))) {
+                                    backend::cancel_download(&job.key);
+                                }
+                            }
+                        }
+                    },
+                );
+                ui.add_space(10.);
+                progress(ui, part);
+            });
+    }
+    /// The first catalog row with something new for the library, as a shelf for tonight.
+    /// `shown` holds the titles the sections above already list.
+    fn tonight(&mut self, ui: &mut Ui, shown: &HashSet<String>) {
+        let mut hidden: HashSet<String> = self.library.iter().map(|m| m.key()).collect();
+        hidden.extend(shown.iter().cloned());
+        let row: Option<Films> = consider_for_tonight(self.rows.values().map(|(_, r)| r), &hidden);
+        if let Some(row) = row {
+            // The shared shelf keeps the spacing it has on every other page.
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 10.;
+                ui.add_space(8.);
+                self.shelf(ui, "Consider for tonight", &row);
+            });
+        }
+    }
+    fn library_empty(&mut self, ui: &mut Ui, f: usize) {
+        let (liked, _, saved, _) = taste(&self.library);
+        let (head, hint, go, to) = match f {
+            0 => (
+                "Nothing watched yet",
+                "Films and series you save, start or finish appear here.".into(),
+                "Find a film in Discover",
+                Page::Home,
+            ),
+            1 => (
+                "No movies in your library",
+                "Save or watch a film and it lands here.".into(),
+                "Find a film in Discover",
+                Page::Home,
+            ),
+            2 => (
+                "No series in your library",
+                "Save or start a series and it lands here.".into(),
+                "Find a series in Discover",
+                Page::Home,
+            ),
+            3 => (
+                "Nothing in progress",
+                "Start a film or series and return here to resume where you stopped.".into(),
+                "Find something to start",
+                Page::Home,
+            ),
+            4 if saved > 0 => (
+                "No finished titles yet",
+                format!(
+                    "You have {} saved. Finish one or mark it watched and it lands here.",
+                    film_count(saved)
+                ),
+                "Find a film in Discover",
+                Page::Home,
+            ),
+            4 => (
+                "No finished titles yet",
+                "Finish a film or mark it watched.".into(),
+                "Find a film in Discover",
+                Page::Home,
+            ),
+            5 if liked > 0 => (
+                "Nothing saved yet",
+                format!(
+                    "You liked {}. Save the ones you want to return to.",
+                    film_count(liked)
+                ),
+                "Open your picks",
+                Page::Picks,
+            ),
+            5 => (
+                "Nothing saved yet",
+                "Bookmark any film or series to build your watchlist.".into(),
+                "Find a film in Discover",
+                Page::Home,
+            ),
+            _ => (
+                "No offline downloads yet",
+                "Open any title\u{2019}s Sources list and tap Download to save it for offline playback."
+                    .into(),
+                "Find a film in Discover",
+                Page::Home,
+            ),
+        };
+        let icon = if to == Page::Picks {
+            &icons::SPARKLES
+        } else {
+            &icons::HOUSE
+        };
+        ui.add_space(26.);
+        if empty_card(ui, emblem_of(f), head, &hint, Some((go, icon))) {
+            self.nav(to);
+        }
+        // The empty card lists no titles of its own, so nothing is held back.
+        self.tonight(ui, &HashSet::new());
+        ui.add_space(28.);
+    }
+    pub(super) fn settings(&mut self, ui: &mut Ui) {
+        let shared = work(ui.ctx());
+        inset(ui, |ui| {
+            let w = ui.available_width().min(LANE);
+            ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                ui.allocate_ui_with_layout(vec2(w, 0.), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(w);
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    ui.add_space(TOP - 3.);
+                    page_head(ui, "Settings", &format!("v{APP_VERSION}"), true);
+                    ui.add_space(16.);
+                    let id = Id::new("veylo-settings-category");
+                    let mut chosen = ui
+                        .data(|d| d.get_temp::<usize>(id))
+                        .unwrap_or(0)
+                        .min(CATEGORIES.len() - 1);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8., 8.);
+                        let acct_dot = self.has_account_attention();
+                        let prov_dot = self.has_addon_updates();
+                        let upd_dot = self.has_app_update();
+                        for (i, (name, icon)) in CATEGORIES.iter().enumerate() {
+                            let look = if chosen == i {
+                                Look::Solid
+                            } else {
+                                Look::Glass
+                            };
+                            let it = Pill::new(name).icon(icon).size(Size::Small).look(look);
+                            let resp = pill(ui, MIST, it);
+                            let has_dot =
+                                (i == 1 && acct_dot) || (i == 3 && prov_dot) || (i == 5 && upd_dot);
+                            if has_dot {
+                                let at = pos2(resp.rect.right() - 7., resp.rect.top() + 7.);
+                                ui.painter().circle_filled(at, 4.5, BLACK);
+                                ui.painter().circle_filled(at, 3.2, AMBER);
+                            }
+                            if activate(resp) {
+                                chosen = i;
+                            }
+                        }
+                    });
+                    ui.data_mut(|d| d.insert_temp(id, chosen));
+                    if chosen == 0 || chosen == 1 {
+                        ui.add_space(19.);
+                        self.account_section(ui);
+                    }
+                    if chosen == 0 || chosen == 2 {
+                        ui.add_space(if chosen == 0 { 21. } else { 19. });
+                        group(ui, Some(&icons::PLAY), "Playback", None);
+                        ui.add_space(5.);
+                        card(ui, |ui| self.playback_body(ui));
+                    }
+                    if chosen == 0 || chosen == 3 {
+                        ui.add_space(if chosen == 0 { 21. } else { 19. });
+                        let checking = shared.lock().ok().is_some_and(|w| w.checking_updates);
+                        let mut do_check = false;
+                        ui.horizontal(|ui| {
+                            group(ui, Some(&icons::STACK), "Providers", None);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let lbl = if checking {
+                                    "Checking\u{2026}"
+                                } else {
+                                    "Check updates"
+                                };
+                                let btn = small(lbl, &icons::REFRESH);
+                                if ui
+                                    .add_enabled_ui(!checking, |ui| activate(pill(ui, MIST, btn)))
+                                    .inner
+                                {
+                                    do_check = true;
+                                }
+                            });
+                        });
+                        if do_check {
+                            if let Ok(mut w) = shared.lock() {
+                                w.checking_updates = true;
+                            }
+                            let sh = shared.clone();
+                            let generation = self.catalog_id;
+                            self.jobs.run(async move {
+                                let (_, note) = addons::check().await;
+                                let ov = addons::overview().await;
+                                if let Ok(mut w) = sh.lock() {
+                                    w.checking_updates = false;
+                                }
+                                Msg::ProvidersChecked(generation, ov.addons, note)
+                            });
+                        }
+                        ui.add_space(5.);
+                        card(ui, |ui| self.providers_body(ui, &shared));
+                    }
+                    if chosen == 0 || chosen == 4 {
+                        ui.add_space(if chosen == 0 { 21. } else { 19. });
+                        group(ui, Some(&icons::TV), "Display & Discovery", None);
+                        ui.add_space(5.);
+                        card(ui, |ui| self.display_body(ui));
+                    }
+                    if chosen == 0 || chosen == 5 {
+                        ui.add_space(if chosen == 0 { 21. } else { 19. });
+                        group(ui, Some(&icons::LOCK), "Privacy & About", None);
+                        ui.add_space(5.);
+                        card(ui, |ui| self.about_body(ui));
+                    }
+                    ui.add_space(40.);
+                });
+            });
+        });
+    }
+    fn playback_body(&mut self, ui: &mut Ui) {
+        let cfg = backend::load_settings();
+        let languages = language_choices();
+        let audio = cfg
+            .stream_language
+            .clone()
+            .unwrap_or_else(|| backend::DEFAULT_LANGUAGE.into());
+        if let Some(key) = choice_row(
+            ui,
+            "audio-language",
+            "Audio language",
+            "Smart Play prefers streams and embedded audio tracks in this language.",
+            &languages,
+            &audio,
+        ) {
+            if crate::addons::language(&key).is_some() {
+                backend::update_settings(|s| s.stream_language = Some(key));
+            }
+        }
+        rule(ui);
+        let mut subtitles = vec![(String::new(), "Same as audio".to_owned())];
+        subtitles.extend(languages);
+        let now = subtitle_language().unwrap_or_default();
+        if let Some(key) = choice_row(
+            ui,
+            "subtitle-language",
+            "Subtitle language",
+            "The language to look for first when you search for subtitles.",
+            &subtitles,
+            &now,
+        ) {
+            let choice = Some(key.as_str()).filter(|k| !k.is_empty());
+            if set_subtitle_language(choice).is_err() {
+                self.notify("Couldn\u{2019}t save the subtitle language.");
+            }
+        }
+        rule(ui);
+        let br_opts: Vec<(String, String)> = BITRATES
+            .iter()
+            .map(|(k, n, _)| ((*k).into(), (*n).into()))
+            .collect();
+        let br_about = match backend::connection_mbps() {
+            Some(mbps) if mbps > 0.5 => format!(
+                "Cap Smart Play stream bitrate. Auto matches your connection (recently ~{:.0} Mbps).",
+                mbps
+            ),
+            _ => "Cap Smart Play stream bitrate. Auto matches your connection speed.".into(),
+        };
+        if let Some(key) = choice_row(
+            ui,
+            "max-bitrate",
+            "Max streaming bitrate",
+            &br_about,
+            &br_opts,
+            bitrate_key(cfg.max_bitrate_mbps),
+        ) {
+            let cap = parse_bitrate_key(&key);
+            backend::update_settings(|s| s.max_bitrate_mbps = cap);
+        }
+        rule(ui);
+        if let Some(on) = switch_row(
+            ui,
+            "hdmi-passthrough",
+            "HDMI audio passthrough",
+            "Send AC3, EAC3, DTS and TrueHD bitstreams directly to an AVR or soundbar.",
+            cfg.audio_passthrough,
+            ["On", "Off"],
+        ) {
+            backend::update_settings(|s| s.audio_passthrough = on);
+        }
+        rule(ui);
+        if let Some(on) = switch_row(
+            ui,
+            "night-mode",
+            "Night mode",
+            "Compress loud scenes so dialogue stays clear at low speaker volume.",
+            cfg.audio_night_mode,
+            ["On", "Off"],
+        ) {
+            backend::update_settings(|s| s.audio_night_mode = on);
+        }
+        rule(ui);
+        let dlg_labels: Vec<&str> = DIALOGUE_STEPS.iter().map(|(_, n)| *n).collect();
+        let dlg_idx = nearest_step(cfg.rust_dialogue_boost_db, &DIALOGUE_STEPS);
+        row(
+            ui,
+            "dialogue-boost",
+            "Dialogue boost",
+            "Lift the centre dialogue channel on surround tracks.",
+            |ui| {
+                if let Some(i) = segmented(ui, "dialogue-boost", &dlg_labels, dlg_idx, true) {
+                    let db = DIALOGUE_STEPS[i].0;
+                    backend::update_settings(|s| s.rust_dialogue_boost_db = db);
+                }
+            },
+        );
+        rule(ui);
+        if let Some(on) = switch_row(
+            ui,
+            "spatial-audio",
+            "Spatial audio",
+            "Headphone-friendly surround downmix to stereo.",
+            cfg.rust_spatial_audio,
+            ["On", "Off"],
+        ) {
+            backend::update_settings(|s| s.rust_spatial_audio = on);
+        }
+        rule(ui);
+        if let Some(on) = switch_row(
+            ui,
+            "up-next",
+            "Up Next countdown",
+            "Show a short countdown to the next episode at credits or episode end.",
+            cfg.auto_next,
+            ["On", "Off"],
+        ) {
+            backend::update_settings(|s| s.auto_next = on);
+        }
+        rule(ui);
+        if let Some(on) = switch_row(
+            ui,
+            "skip-intros",
+            "Skip intros automatically",
+            "Skips intros and recaps the first time they play; a button lets you undo.",
+            cfg.auto_skip_intro,
+            ["On", "Off"],
+        ) {
+            backend::update_settings(|s| s.auto_skip_intro = on);
+        }
+        rule(ui);
+        let hw_labels: Vec<&str> = HWDEC_MODES.iter().map(|(_, n)| *n).collect();
+        let hw_idx = HWDEC_MODES
+            .iter()
+            .position(|(k, _)| *k == cfg.hwdec_mode)
+            .unwrap_or(0);
+        row(
+            ui,
+            "hardware",
+            "Hardware video decoding",
+            "Auto uses zero-copy GPU decoding; Copy reads frames back to memory; Off uses software decoding. Press I during playback to inspect.",
+            |ui| {
+                if let Some(i) = segmented(ui, "hardware", &hw_labels, hw_idx, true) {
+                    let mode = HWDEC_MODES[i].0;
+                    self.hardware = mode != "no";
+                    backend::update_settings(|s| s.hwdec_mode = mode.into());
+                }
+            },
+        );
+        rule(ui);
+        if let Some(on) = switch_row(
+            ui,
+            "ssd-cache",
+            "SSD ring cache",
+            "Keep stream read-ahead in an on-disk ring buffer (256 MiB) for smoother seeking.",
+            cfg.rust_ssd_cache,
+            ["On", "Off"],
+        ) {
+            backend::update_settings(|s| s.rust_ssd_cache = on);
+        }
+        rule(ui);
+        if let Some(on) = switch_row(
+            ui,
+            "parallel-http",
+            "Parallel HTTP boost",
+            "Fetch high-bitrate streams over several parallel HTTP range requests.",
+            cfg.rust_parallel_http,
+            ["On", "Off"],
+        ) {
+            backend::update_settings(|s| s.rust_parallel_http = on);
+        }
+        rule(ui);
+        if let Some(on) = switch_row(
+            ui,
+            "prefetch-sources",
+            "Prefetch sources",
+            "Query installed stream add-ons while browsing a title page (off by default for privacy).",
+            cfg.prefetch_sources,
+            ["On", "Off"],
+        ) {
+            backend::update_settings(|s| s.prefetch_sources = on);
+        }
+        rule(ui);
+        row(
+            ui,
+            "test-player",
+            "Test player",
+            "Open the Sintel open-movie test stream to check decoding, audio and picture settings.",
+            |ui| {
+                let test_btn = small("Play Sintel", &icons::PLAY).look(Look::Accent);
+                if activate(pill(ui, MIST, test_btn)) {
+                    self.open_video(
+                        backend::DEMO_STREAM.to_owned(),
+                        "Sintel \u{b7} Test stream".to_owned(),
+                    );
+                }
+            },
+        );
+        rule(ui);
+        if let Some(on) = switch_row(
+            ui,
+            "motion",
+            "Reduce motion",
+            "Turns off fades and animated transitions.",
+            self.reduce_motion,
+            ["On", "Off"],
+        ) {
+            self.reduce_motion = on;
+            if backend::write_private_file(
+                &backend::backend_data_dir().join("reduce-motion"),
+                if self.reduce_motion { b"1" } else { b"0" },
+            )
+            .is_err()
+            {
+                self.notify("Motion preference applies to this session only.");
+            }
+        }
+        rule(ui);
+        // The field takes what the row can spare, measured here so the row's own
+        // measurement of its controls stays stable.
+        let play_w = pill_width(ui, "Play", true, Size::Small);
+        let room = ui.available_width();
+        let field_w = if room < 520. {
+            room - play_w - 8.
+        } else {
+            (room * 0.64 - play_w - 8.).min(280.)
+        };
+        row(
+            ui,
+            "local",
+            "Play a file from this device",
+            "Drop a video onto the window, or enter its path.",
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.;
+                let (field, _) = field(
+                    ui,
+                    Id::new("local-path"),
+                    &mut self.path,
+                    "Path to a video file",
+                    false,
+                    field_w,
+                    None,
+                    None,
+                );
+                let ready = !self.path.trim().is_empty();
+                let play = Pill::new("Play")
+                    .icon(&icons::PLAY)
+                    .size(Size::Small)
+                    .look(Look::Accent);
+                let hit = ui
+                    .add_enabled_ui(ready, |ui| activate(pill(ui, MIST, play)))
+                    .inner;
+                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if (hit || enter) && ready {
+                    let path = self
+                        .path
+                        .trim()
+                        .trim_matches(|c| c == '"' || c == '\'')
+                        .to_owned();
+                    self.local(path);
+                }
+            },
+        );
+    }
+    /// Picture and discovery preferences, with what this screen can do with HDR said plainly.
+    fn display_body(&mut self, ui: &mut Ui) {
+        let cfg = backend::load_settings();
+        let (name, about) = crate::display::summary(crate::display::screen(), cfg.hdr_output);
+        let status = format!("{name} \u{b7} {about}");
+        ui.add_space(12.);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.;
+            let (icon_r, _) = ui.allocate_exact_size(vec2(16., 19.), Sense::hover());
+            icons::paint(
+                ui.painter(),
+                Rect::from_center_size(icon_r.center(), Vec2::splat(15.)),
+                &icons::INFO,
+                GREY,
+                false,
+            );
+            ui.add(
+                Label::new(
+                    RichText::new(status)
+                        .font(FontId::proportional(13.))
+                        .line_height(Some(19.))
+                        .color(GREY),
+                )
+                .wrap(),
+            );
+        });
+        ui.add_space(12.);
+        rule(ui);
+        if let Some(on) = switch_row(
+            ui,
+            "hdr-output",
+            "HDR output",
+            "Use HDR on compatible displays.",
+            cfg.hdr_output,
+            ["On", "Always SDR"],
+        ) {
+            backend::update_settings(|s| s.hdr_output = on);
+        }
+        rule(ui);
+        let curves: Vec<(String, String)> = TONE_MAPS
+            .iter()
+            .map(|(k, n)| ((*k).into(), (*n).into()))
+            .collect();
+        if let Some(key) = choice_row(
+            ui,
+            "tone-map",
+            "HDR tone mapping",
+            "How HDR highlights are fitted to a screen that cannot show them. Spline suits most films.",
+            &curves,
+            &cfg.rust_hdr_tone_map,
+        ) {
+            if backend::is_rust_tone_map(&key) {
+                backend::update_settings(|s| s.rust_hdr_tone_map = key);
+            }
+        }
+        rule(ui);
+        let nits_labels: Vec<&str> = HDR_NITS.iter().map(|(_, n)| *n).collect();
+        let nits_idx = nearest_step(cfg.rust_hdr_target_nits, &HDR_NITS);
+        row(
+            ui,
+            "hdr-target-nits",
+            "HDR target brightness (nits)",
+            "Reference peak brightness HDR highlights are tone-mapped to (203 nits is SDR reference white).",
+            |ui| {
+                if let Some(i) = segmented(ui, "hdr-target-nits", &nits_labels, nits_idx, true) {
+                    let nits = HDR_NITS[i].0;
+                    backend::update_settings(|s| s.rust_hdr_target_nits = nits);
+                }
+            },
+        );
+        rule(ui);
+        if let Some(on) = switch_row(
+            ui,
+            "dynamic-peak",
+            "Dynamic peak detection",
+            "Follow each scene\u{2019}s measured peak brightness instead of static HDR metadata.",
+            cfg.rust_dynamic_peak,
+            ["On", "Off"],
+        ) {
+            backend::update_settings(|s| s.rust_dynamic_peak = on);
+        }
+        rule(ui);
+        let cr_labels: Vec<&str> = CONTRAST_STEPS.iter().map(|(_, n)| *n).collect();
+        let cr_idx = nearest_step(cfg.rust_contrast_recovery, &CONTRAST_STEPS);
+        row(
+            ui,
+            "contrast-recovery",
+            "HDR contrast recovery",
+            "Preserve local highlight contrast after tone-mapping.",
+            |ui| {
+                if let Some(i) = segmented(ui, "contrast-recovery", &cr_labels, cr_idx, true) {
+                    let v = CONTRAST_STEPS[i].0;
+                    backend::update_settings(|s| s.rust_contrast_recovery = v);
+                }
+            },
+        );
+        rule(ui);
+        if let Some(on) = switch_row(
+            ui,
+            "oklab-gamut",
+            "Perceptual gamut mapping (Oklab)",
+            "Map out-of-gamut HDR colours perceptually in Oklab instead of hard clipping.",
+            cfg.rust_perceptual_gamut,
+            ["On", "Off"],
+        ) {
+            backend::update_settings(|s| s.rust_perceptual_gamut = on);
+        }
+        rule(ui);
+        let gamuts: Vec<&str> = GAMUTS.iter().map(|(_, n)| *n).collect();
+        let at = GAMUTS
+            .iter()
+            .position(|(k, _)| *k == cfg.rust_output_gamut)
+            .unwrap_or(0);
+        row(
+            ui,
+            "gamut",
+            "SDR colour gamut",
+            "Auto uses Display P3 on a wide-gamut screen.",
+            |ui| {
+                if let Some(i) = segmented(ui, "gamut", &gamuts, at, true) {
+                    let key = GAMUTS[i].0;
+                    backend::update_settings(|s| s.rust_output_gamut = key.into());
+                }
+            },
+        );
+        rule(ui);
+        let lvl_labels: Vec<&str> = LEVEL_STEPS.iter().map(|(_, n)| *n).collect();
+        let sharp_idx = nearest_step(cfg.rust_sharpness, &LEVEL_STEPS);
+        row(
+            ui,
+            "cas-sharpness",
+            "CAS sharpness",
+            "Contrast Adaptive Sharpening filter during video playback.",
+            |ui| {
+                if let Some(i) = segmented(ui, "cas-sharpness", &lvl_labels, sharp_idx, true) {
+                    let v = LEVEL_STEPS[i].0;
+                    backend::update_settings(|s| s.rust_sharpness = v);
+                }
+            },
+        );
+        rule(ui);
+        let deband_idx = nearest_step(cfg.rust_deband, &LEVEL_STEPS);
+        row(
+            ui,
+            "deband",
+            "Deband",
+            "Smooth compression colour banding in dark gradients.",
+            |ui| {
+                if let Some(i) = segmented(ui, "deband", &lvl_labels, deband_idx, true) {
+                    let v = LEVEL_STEPS[i].0;
+                    backend::update_settings(|s| s.rust_deband = v);
+                }
+            },
+        );
+        rule(ui);
+        if let Some(on) = switch_row(
+            ui,
+            "better-posters",
+            "BetterPosters & charts",
+            "Use BetterPosters (btttr.cc) for tagged posters and trending charts.",
+            cfg.better_posters,
+            ["On", "Off"],
+        ) {
+            backend::update_settings(|s| s.better_posters = on);
+            self.extras.clear();
+            self.refresh();
+        }
+        rule(ui);
+        if let Some(on) = switch_row(
+            ui,
+            "picks-hide-watched",
+            "Hide watched in Picks",
+            "Leave out films and series you already finished watching when choosing tonight\u{2019}s pairs.",
+            cfg.picks_hide_watched,
+            ["On", "Off"],
+        ) {
+            backend::update_settings(|s| s.picks_hide_watched = on);
+            self.duel.hide_watched = on;
+            self.programme = None;
+        }
+        rule(ui);
+        let arm_id = Id::new("veylo-reset-taste-arm");
+        let mut armed = ui.data(|d| d.get_temp::<bool>(arm_id)).unwrap_or(false);
+        let mut do_reset = false;
+        row(
+            ui,
+            "reset-taste",
+            "Reset learned taste",
+            "Forget every Picks duel vote and learned taste profile on this device. Your Library and watch history stay untouched.",
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.;
+                if armed {
+                    if activate(confirm(ui, "Reset taste")) {
+                        do_reset = true;
+                        armed = false;
+                    }
+                    let keep = Orb { size: 36., ..Default::default() };
+                    if activate(orb(ui, MIST, &icons::CLOSE, "Cancel", keep)) {
+                        armed = false;
+                    }
+                } else if activate(pill(
+                    ui,
+                    MIST,
+                    small("Reset taste", &icons::UNDO).look(Look::Danger),
+                )) {
+                    armed = true;
+                }
+            },
+        );
+        ui.data_mut(|d| d.insert_temp(arm_id, armed));
+        if do_reset {
+            crate::brain::reset();
+            self.brain = None;
+            self.duel.reset();
+            self.programme = None;
+            self.rank();
+            self.notify("Learned taste reset.");
+        }
+    }
+    /// Watch history portability, diagnostics, licences, policy and credits.
+    fn about_body(&mut self, ui: &mut Ui) {
+        let cfg = backend::load_settings();
+        let shared = work(ui.ctx());
+        // The update the pill offers stays here after Later.
+        if let Some(release) = self.update.clone() {
+            let step = &self.update_step;
+            let (line, action) =
+                crate::updater::pill_copy(step, &release.version, crate::updater::progress());
+            let working = *step == crate::updater::Step::Working;
+            let mut start = false;
+            row(ui, "app-update", "App update", &line, |ui| {
+                let it = small(action, &icons::DOWNLOAD).look(Look::Accent);
+                if activate(ui.add_enabled_ui(!working, |ui| pill(ui, MIST, it)).inner) {
+                    start = true;
+                }
+            });
+            if start {
+                self.start_update();
+            }
+            rule(ui);
+        }
+        if !cfg!(target_os = "android") && !crate::is_tv() {
+            row(
+                ui,
+                "keyboard-shortcuts",
+                "Keyboard shortcuts",
+                "View keyboard shortcuts for browsing, search and playback (or press ? anytime).",
+                |ui| {
+                    if activate(pill(ui, MIST, small("View", &icons::KEYBOARD))) {
+                        self.shortcuts_open = true;
+                    }
+                },
+            );
+            rule(ui);
+        }
+        let hist_open_id = Id::new("veylo-hist-import-open");
+        let mut hist_open = ui
+            .data(|d| d.get_temp::<bool>(hist_open_id))
+            .unwrap_or(false);
+        row(
+            ui,
+            "watch-history-portability",
+            "Watch history export & import",
+            "Export your history as JSON, or import from Veylo JSON, Trakt JSON or Letterboxd CSV.",
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.;
+                if activate(pill(ui, MIST, small("Export", &icons::UPLOAD))) {
+                    self.jobs.run(async {
+                        Msg::HistoryExported(
+                            backend::export_watch_history()
+                                .await
+                                .map_err(|e| backend::redact_diagnostic(&e.to_string())),
+                        )
+                    });
+                }
+                if activate(pill(
+                    ui,
+                    MIST,
+                    small("Import", &icons::DOWNLOAD).on(hist_open),
+                )) {
+                    hist_open = !hist_open;
+                }
+            },
+        );
+        if hist_open {
+            drawer(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Paste a Veylo JSON export, Trakt watched JSON, or Letterboxd watched.csv:",
+                    )
+                    .size(13.)
+                    .color(GREY),
+                );
+                ui.add_space(8.);
+                let mut text = shared
+                    .lock()
+                    .ok()
+                    .map(|w| w.hist_import.clone())
+                    .unwrap_or_default();
+                let resp = ui.add(
+                    TextEdit::multiline(&mut text)
+                        .id(Id::new("veylo-hist-import-box"))
+                        .desired_rows(4)
+                        .desired_width(ui.available_width())
+                        .hint_text("Paste JSON or CSV here…"),
+                );
+                if resp.changed() {
+                    if let Ok(mut w) = shared.lock() {
+                        w.hist_import = text.clone();
+                    }
+                }
+                ui.add_space(8.);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8., 8.);
+                    #[cfg(target_os = "android")]
+                    if activate(pill(ui, MIST, small("Paste", &icons::COPY))) {
+                        if let Some(clip_text) = crate::account::paste_from_clipboard() {
+                            if let Ok(mut w) = shared.lock() {
+                                w.hist_import = clip_text.clone();
+                            }
+                            text = clip_text;
+                        } else {
+                            self.notify("Clipboard is empty.");
+                        }
+                    }
+                    let ready = !text.trim().is_empty();
+                    if ui
+                        .add_enabled_ui(ready, |ui| {
+                            activate(pill(
+                                ui,
+                                MIST,
+                                small("Import history", &icons::CHECK).look(Look::Accent),
+                            ))
+                        })
+                        .inner
+                    {
+                        let raw = text.clone();
+                        if let Ok(mut w) = shared.lock() {
+                            w.hist_import.clear();
+                        }
+                        hist_open = false;
+                        self.jobs.run(async move {
+                            Msg::HistoryImported(
+                                backend::import_watch_history(&raw)
+                                    .await
+                                    .map_err(|e| backend::redact_diagnostic(&e.to_string())),
+                            )
+                        });
+                    }
+                    if activate(pill(ui, MIST, small("Close", &icons::CLOSE))) {
+                        hist_open = false;
+                    }
+                });
+            });
+        }
+        ui.data_mut(|d| d.insert_temp(hist_open_id, hist_open));
+        rule(ui);
+        if let Some(on) = switch_row(
+            ui,
+            "diagnostics-opt-in",
+            "Opt-in diagnostics",
+            "Share redacted crash and performance diagnostics to help improve Veylo. Add-on links, tokens and watch history are never sent.",
+            cfg.telemetry_enabled,
+            ["On", "Off"],
+        ) {
+            backend::update_settings(|s| s.telemetry_enabled = on);
+        }
+        rule(ui);
+        let diag_open_id = Id::new("veylo-diag-viewer-open");
+        let mut diag_open = ui
+            .data(|d| d.get_temp::<bool>(diag_open_id))
+            .unwrap_or(false);
+        row(
+            ui,
+            "diagnostics-report",
+            "Diagnostics report",
+            "Inspect or copy a redacted report of recent playback and app events.",
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.;
+                if activate(pill(ui, MIST, small("Copy report", &icons::COPY))) {
+                    let report = backend::diagnostic_report();
+                    if crate::account::copy_to_clipboard(ui.ctx(), "Veylo diagnostics", &report) {
+                        self.notify("Redacted diagnostics copied.");
+                    } else {
+                        self.notify("Could not copy diagnostics.");
+                    }
+                }
+                if activate(pill(
+                    ui,
+                    MIST,
+                    small(if diag_open { "Hide" } else { "View" }, &icons::INFO).on(diag_open),
+                )) {
+                    diag_open = !diag_open;
+                }
+            },
+        );
+        if diag_open {
+            drawer(ui, |ui| {
+                let report = backend::diagnostic_report();
+                ScrollArea::vertical()
+                    .id_salt("veylo-diag-scroll")
+                    .max_height(220.)
+                    .show(ui, |ui| {
+                        ui.add(
+                            Label::new(
+                                RichText::new(report)
+                                    .font(FontId::monospace(11.5))
+                                    .color(SYNOPSIS),
+                            )
+                            .wrap(),
+                        );
+                    });
+            });
+        }
+        ui.data_mut(|d| d.insert_temp(diag_open_id, diag_open));
+        rule(ui);
+        let lic_open_id = Id::new("veylo-licences-open");
+        let mut lic_open = ui
+            .data(|d| d.get_temp::<bool>(lic_open_id))
+            .unwrap_or(false);
+        row(
+            ui,
+            "open-source-licences",
+            "Open-source licences",
+            "Veylo\u{2019}s own licence and notices for third-party libraries and assets.",
+            |ui| {
+                if activate(pill(
+                    ui,
+                    MIST,
+                    small(
+                        if lic_open {
+                            "Hide licences"
+                        } else {
+                            "View licences"
+                        },
+                        &icons::LIST,
+                    )
+                    .on(lic_open),
+                )) {
+                    lic_open = !lic_open;
+                }
+            },
+        );
+        if lic_open {
+            drawer(ui, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("veylo-licences-scroll")
+                    .max_height(280.)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Veylo License")
+                                .font(strong(14.))
+                                .color(WHITE),
+                        );
+                        ui.add_space(4.);
+                        ui.add(
+                            Label::new(
+                                RichText::new(VEYLO_LICENSE)
+                                    .font(FontId::monospace(11.5))
+                                    .color(SYNOPSIS),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(12.);
+                        ui.label(
+                            RichText::new("Third-Party Notices")
+                                .font(strong(14.))
+                                .color(WHITE),
+                        );
+                        ui.add_space(4.);
+                        ui.add(
+                            Label::new(
+                                RichText::new(THIRD_PARTY_LICENSES)
+                                    .font(FontId::monospace(11.5))
+                                    .color(SYNOPSIS),
+                            )
+                            .wrap(),
+                        );
+                    });
+            });
+        }
+        ui.data_mut(|d| d.insert_temp(lic_open_id, lic_open));
+        rule(ui);
+        row(
+            ui,
+            "privacy",
+            "Privacy policy",
+            "How Veylo handles your data.",
+            |ui| {
+                if activate(pill(ui, MIST, small("Open policy", &icons::LINK))) {
+                    crate::open_external(PRIVACY_URL);
+                }
+            },
+        );
+        rule(ui);
+        row(
+            ui,
+            "credits",
+            "Metadata and ratings",
+            "This product uses the TMDB API but is not endorsed or certified by TMDB. IMDb, Rotten Tomatoes and Metacritic and their logos are trademarks of their owners, who do not endorse Veylo. TV data from TVmaze.com (CC BY-SA 4.0). Veylo is independent and not affiliated with or endorsed by Stremio.",
+            |ui| {
+                if activate(pill(ui, MIST, small("TVmaze.com", &icons::LINK))) {
+                    crate::open_external(TVMAZE_URL);
+                }
+            },
+        );
+    }
+    fn providers_body(&mut self, ui: &mut Ui, shared: &Shared) {
+        let confirm_id = Id::new("veylo-remove-confirm");
+        // The row whose Remove or Confirm pill takes the keyboard focus when it next appears,
+        // so arming and disarming with a remote does not drop the focus.
+        let seat_id = Id::new("veylo-remove-focus");
+        let mut confirming = ui.data(|d| d.get_temp::<String>(confirm_id));
+        let mut seat = ui.data(|d| d.get_temp::<String>(seat_id));
+        let busy = shared.lock().ok().and_then(|w| w.busy.clone());
+        if self.providers.is_empty() {
+            ui.add_space(15.);
+            ui.label(
+                RichText::new("No providers installed yet.")
+                    .size(13.5)
+                    .color(GREY),
+            );
+            ui.add_space(15.);
+        }
+        let mut start: Option<(addons::Row, bool)> = None;
+        for (i, row) in self.providers.iter().enumerate() {
+            if i > 0 {
+                rule(ui);
+            }
+            ui.push_id(("provider", i), |ui| {
+                split(
+                    ui,
+                    ("provider", i),
+                    14.,
+                    |ui| {
+                        // A wrapped row is as tall as a control unless told otherwise.
+                        ui.spacing_mut().interact_size.y = 20.;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8., 4.);
+                            ui.label(RichText::new(&row.name).font(strong(15.)).color(WHITE));
+                            if !row.version.is_empty() {
+                                tag(ui, &format!("v{}", row.version.trim_start_matches('v')));
+                            }
+                            if !row.removable() {
+                                tag(ui, "Built in");
+                            }
+                        });
+                        if !row.offers.is_empty() {
+                            ui.add_space(2.);
+                            ui.label(RichText::new(&row.offers).size(13.).color(GREY));
+                        }
+                    },
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.;
+                        let seated = seat.as_deref() == Some(row.name.as_str());
+                        if busy.as_deref() == Some(row.name.as_str()) {
+                            ui.add_enabled_ui(false, |ui| {
+                                pill(ui, MIST, small("Working…", &icons::REFRESH))
+                            });
+                        } else if confirming.as_deref() == Some(row.name.as_str()) {
+                            ui.spacing_mut().item_spacing.x = 6.;
+                            let yes = confirm(ui, "Remove");
+                            if seated {
+                                yes.request_focus();
+                                seat = None;
+                            }
+                            let keep = Orb {
+                                size: 36.,
+                                ..Default::default()
+                            };
+                            let no = orb(ui, MIST, &icons::CLOSE, "Keep", keep);
+                            let keyed = no.has_focus();
+                            if activate(yes) {
+                                start = Some((row.clone(), true));
+                                confirming = None;
+                            } else if activate(no) {
+                                confirming = None;
+                                seat = keyed.then(|| row.name.clone());
+                            }
+                        } else {
+                            ui.add_enabled_ui(busy.is_none(), |ui| {
+                                if row.configurable {
+                                    let cfg_btn = small("Configure", &icons::SLIDERS);
+                                    if activate(pill(ui, MIST, cfg_btn)) {
+                                        row.open_configure();
+                                    }
+                                }
+                                if let Some(update) = &row.update {
+                                    let label = format!("Update {}", clip(update, 14));
+                                    let it = small(&label, &icons::REFRESH).look(Look::Accent);
+                                    if activate(pill(ui, MIST, it)) {
+                                        start = Some((row.clone(), false));
+                                    }
+                                }
+                                if row.removable() {
+                                    let it = small("Remove", &icons::TRASH).look(Look::Danger);
+                                    let remove = pill(ui, MIST, it);
+                                    if seated {
+                                        remove.request_focus();
+                                        seat = None;
+                                    }
+                                    let keyed = remove.has_focus();
+                                    if activate(remove) {
+                                        confirming = Some(row.name.clone());
+                                        seat = keyed.then(|| row.name.clone());
+                                    }
+                                }
+                            });
+                        }
+                    },
+                );
+            });
+        }
+        ui.data_mut(|d| {
+            match &confirming {
+                Some(name) => d.insert_temp(confirm_id, name.clone()),
+                None => {
+                    d.remove::<String>(confirm_id);
+                }
+            }
+            match &seat {
+                Some(name) => d.insert_temp(seat_id, name.clone()),
+                None => {
+                    d.remove::<String>(seat_id);
+                }
+            }
+        });
+        if let Some((row, remove)) = start {
+            if let Ok(mut w) = shared.lock() {
+                w.busy = Some(row.name.clone());
+            }
+            let shared = shared.clone();
+            let generation = self.catalog_id;
+            self.jobs.run(async move {
+                let ok = if remove {
+                    addons::remove(&row).await.is_ok()
+                } else {
+                    addons::update(&row).await.is_ok()
+                };
+                if let Ok(mut w) = shared.lock() {
+                    w.busy = None;
+                }
+                Msg::ProviderChanged(remove, ok, generation, addons::overview().await.addons)
+            });
+        }
+        rule(ui);
+        drawer(ui, |ui| {
+            let tab_id = Id::new("veylo-addon-setup-tab");
+            let mut setup_tab = ui.data(|d| d.get_temp::<usize>(tab_id)).unwrap_or(0).min(3);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(10., 8.);
+                ui.label(
+                    RichText::new("Add a provider")
+                        .font(strong(15.))
+                        .color(WHITE),
+                );
+                if let Some(i) = segmented(
+                    ui,
+                    "addon-setup-tabs",
+                    &["Link", "Bundle", "Stremio", "Directory"],
+                    setup_tab,
+                    true,
+                ) {
+                    setup_tab = i;
+                }
+            });
+            ui.data_mut(|d| d.insert_temp(tab_id, setup_tab));
+            ui.add_space(8.);
+
+            match setup_tab {
+                0 => {
+                    ui.label(
+                        RichText::new("Add-ons bring catalogs and playback sources. Links are hidden while you type, and installed links are never displayed.")
+                            .font(FontId::proportional(13.))
+                            .line_height(Some(19.))
+                            .color(GREY),
+                    );
+                    ui.add_space(10.);
+                    let id = Id::new("veylo-show-link");
+                    let mut show = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+                    let room = ui.available_width();
+                    let narrow = room < 520.;
+                    ui.spacing_mut().interact_size.y = FIELD_HEIGHT;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8., 8.);
+                        let (field, _) = field(
+                            ui,
+                            Id::new("provider-link"),
+                            &mut self.link,
+                            if narrow {
+                                "Add-on link"
+                            } else {
+                                "Paste an add-on manifest link"
+                            },
+                            !show,
+                            if narrow { room } else { room.min(380.) },
+                            Some(&icons::LINK),
+                            None,
+                        );
+                        let word = if show { "Hide" } else { "Show" };
+                        if activate(pill(ui, MIST, Pill::new(word).size(Size::Small))) {
+                            show = !show;
+                        }
+                        #[cfg(target_os = "android")]
+                        if activate(pill(ui, MIST, small("Paste", &icons::COPY))) {
+                            if let Some(text) = crate::account::paste_from_clipboard() {
+                                self.link = text.trim().to_owned();
+                            } else {
+                                self.notify("Clipboard is empty.");
+                            }
+                        }
+                        let ready = !self.link.trim().is_empty();
+                        let install = Pill::new("Install")
+                            .icon(&icons::PLUS)
+                            .size(Size::Small)
+                            .look(Look::Accent);
+                        let hit = ui
+                            .add_enabled_ui(ready, |ui| activate(pill(ui, MIST, install)))
+                            .inner;
+                        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        if (hit || enter) && ready {
+                            let link = std::mem::take(&mut self.link).trim().to_owned();
+                            show = false;
+                            self.jobs.run(async move {
+                                Msg::Installed(addons::install_custom(link).await.is_ok())
+                            });
+                        }
+                    });
+                    ui.data_mut(|d| d.insert_temp(id, show));
+                }
+                1 => {
+                    ui.label(
+                        RichText::new("Export your custom add-ons as a portable JSON bundle, or paste a Veylo bundle, Stremio collection, or one manifest link per line to import.")
+                            .font(FontId::proportional(13.))
+                            .line_height(Some(19.))
+                            .color(GREY),
+                    );
+                    ui.add_space(10.);
+                    if activate(pill(ui, MIST, small("Export bundle", &icons::UPLOAD))) {
+                        self.jobs.run(async {
+                            Msg::BundleExported(
+                                addons::export_bundle()
+                                    .await
+                                    .map_err(|e| backend::redact_diagnostic(&e.to_string())),
+                            )
+                        });
+                    }
+                    ui.add_space(10.);
+                    let mut raw = shared
+                        .lock()
+                        .ok()
+                        .map(|w| w.bundle_input.clone())
+                        .unwrap_or_default();
+                    let resp = ui.add(
+                        TextEdit::multiline(&mut raw)
+                            .id(Id::new("provider-bundle-input"))
+                            .desired_rows(3)
+                            .desired_width(ui.available_width())
+                            .hint_text("Paste bundle JSON or manifest links (one per line)…"),
+                    );
+                    if resp.changed() {
+                        if let Ok(mut w) = shared.lock() {
+                            w.bundle_input = raw.clone();
+                        }
+                    }
+                    ui.add_space(8.);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8., 8.);
+                        #[cfg(target_os = "android")]
+                        if activate(pill(ui, MIST, small("Paste", &icons::COPY))) {
+                            if let Some(clip_text) = crate::account::paste_from_clipboard() {
+                                if let Ok(mut w) = shared.lock() {
+                                    w.bundle_input = clip_text.clone();
+                                }
+                                raw = clip_text;
+                            } else {
+                                self.notify("Clipboard is empty.");
+                            }
+                        }
+                        let ready = !raw.trim().is_empty();
+                        if ui
+                            .add_enabled_ui(ready, |ui| {
+                                activate(pill(
+                                    ui,
+                                    MIST,
+                                    small("Import bundle", &icons::DOWNLOAD).look(Look::Accent),
+                                ))
+                            })
+                            .inner
+                        {
+                            let payload = raw.clone();
+                            if let Ok(mut w) = shared.lock() {
+                                w.bundle_input.clear();
+                            }
+                            self.jobs.run(async move {
+                                Msg::BundleImported(
+                                    addons::import_bundle(&payload)
+                                        .await
+                                        .map_err(|e| backend::redact_diagnostic(&e.to_string())),
+                                )
+                            });
+                        }
+                    });
+                }
+                2 => {
+                    ui.label(
+                        RichText::new("One-time on-device import of your own add-ons from your Stremio account. Your credentials are used only for this call and are never stored.")
+                            .font(FontId::proportional(13.))
+                            .line_height(Some(19.))
+                            .color(GREY),
+                    );
+                    ui.add_space(10.);
+                    let (mut email, mut pass) = shared
+                        .lock()
+                        .ok()
+                        .map(|w| (w.stremio_email.clone(), w.stremio_pass.clone()))
+                        .unwrap_or_default();
+                    let room = ui.available_width();
+                    let fw = if room < 520. {
+                        room
+                    } else {
+                        (room * 0.46).min(280.)
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8., 8.);
+                        let (ef, _) = field(
+                            ui,
+                            Id::new("stremio-email"),
+                            &mut email,
+                            "Stremio email",
+                            false,
+                            fw,
+                            None,
+                            None,
+                        );
+                        let (pf, _) = field(
+                            ui,
+                            Id::new("stremio-pass"),
+                            &mut pass,
+                            "Password",
+                            true,
+                            fw,
+                            None,
+                            None,
+                        );
+                        if ef.changed() || pf.changed() {
+                            if let Ok(mut w) = shared.lock() {
+                                w.stremio_email = email.clone();
+                                w.stremio_pass = pass.clone();
+                            }
+                        }
+                        let ready = !email.trim().is_empty() && !pass.is_empty();
+                        let go = ui
+                            .add_enabled_ui(ready, |ui| {
+                                activate(pill(
+                                    ui,
+                                    MIST,
+                                    small("Import from Stremio", &icons::DOWNLOAD)
+                                        .look(Look::Accent),
+                                ))
+                            })
+                            .inner;
+                        let enter = pf.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        if (go || enter) && ready {
+                            let e = email.trim().to_owned();
+                            let p = pass.clone();
+                            if let Ok(mut w) = shared.lock() {
+                                w.stremio_pass.clear();
+                            }
+                            self.jobs.run(async move {
+                                Msg::BundleImported(
+                                    addons::import_from_stremio(e, p).await.map_err(|err| {
+                                        backend::redact_diagnostic(&err.to_string())
+                                    }),
+                                )
+                            });
+                        }
+                    });
+                }
+                _ => {
+                    ui.label(
+                        RichText::new("Browse any user-supplied Stremio add-on directory JSON URL. Veylo ships with zero pre-installed stream directories.")
+                            .font(FontId::proportional(13.))
+                            .line_height(Some(19.))
+                            .color(GREY),
+                    );
+                    ui.add_space(10.);
+                    let mut dir_url = shared
+                        .lock()
+                        .ok()
+                        .map(|w| w.dir_url.clone())
+                        .unwrap_or_default();
+                    let room = ui.available_width();
+                    let narrow = room < 520.;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8., 8.);
+                        let (df, _) = field(
+                            ui,
+                            Id::new("provider-dir-url"),
+                            &mut dir_url,
+                            "https://…/addons.json",
+                            false,
+                            if narrow { room } else { room.min(380.) },
+                            Some(&icons::GLOBE),
+                            None,
+                        );
+                        if df.changed() {
+                            if let Ok(mut w) = shared.lock() {
+                                w.dir_url = dir_url.clone();
+                            }
+                        }
+                        #[cfg(target_os = "android")]
+                        if activate(pill(ui, MIST, small("Paste", &icons::COPY))) {
+                            if let Some(clip_text) = crate::account::paste_from_clipboard() {
+                                if let Ok(mut w) = shared.lock() {
+                                    w.dir_url = clip_text.trim().to_owned();
+                                }
+                                dir_url = clip_text.trim().to_owned();
+                            } else {
+                                self.notify("Clipboard is empty.");
+                            }
+                        }
+                        let ready = !dir_url.trim().is_empty();
+                        let hit = ui
+                            .add_enabled_ui(ready, |ui| {
+                                activate(pill(
+                                    ui,
+                                    MIST,
+                                    small("Load", &icons::REFRESH).look(Look::Accent),
+                                ))
+                            })
+                            .inner;
+                        let enter = df.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        if (hit || enter) && ready {
+                            let url = dir_url.trim().to_owned();
+                            self.jobs.run(async move {
+                                Msg::DirectoryLoaded(
+                                    addons::fetch_directory(url)
+                                        .await
+                                        .map_err(|e| backend::redact_diagnostic(&e.to_string())),
+                                )
+                            });
+                        }
+                    });
+                    if !self.directory_entries.is_empty() {
+                        ui.add_space(10.);
+                        let entries = self.directory_entries.clone();
+                        let mut install_url: Option<String> = None;
+                        for (idx, entry) in entries.iter().take(24).enumerate() {
+                            if idx > 0 {
+                                rule(ui);
+                            }
+                            ui.push_id(("dir-entry", idx), |ui| {
+                                split(
+                                    ui,
+                                    ("dir-entry-split", idx),
+                                    8.,
+                                    |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(6., 4.);
+                                            ui.label(
+                                                RichText::new(&entry.name)
+                                                    .font(strong(14.))
+                                                    .color(WHITE),
+                                            );
+                                            if !entry.version.is_empty() {
+                                                tag(
+                                                    ui,
+                                                    &format!(
+                                                        "v{}",
+                                                        entry.version.trim_start_matches('v')
+                                                    ),
+                                                );
+                                            }
+                                        });
+                                        if !entry.description.is_empty() {
+                                            ui.label(
+                                                RichText::new(clip(&entry.description, 120))
+                                                    .size(12.5)
+                                                    .color(GREY),
+                                            );
+                                        }
+                                    },
+                                    |ui| {
+                                        if entry.installed {
+                                            ui.add_enabled_ui(false, |ui| {
+                                                pill(ui, MIST, small("Installed", &icons::CHECK))
+                                            });
+                                        } else if activate(pill(
+                                            ui,
+                                            MIST,
+                                            small("Install", &icons::PLUS).look(Look::Accent),
+                                        )) {
+                                            install_url = Some(entry.manifest_url.clone());
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                        if let Some(url) = install_url {
+                            self.jobs.run(async move {
+                                Msg::Installed(addons::install_custom(url).await.is_ok())
+                            });
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+/// A small pill with an icon: every action inside a row.
+fn small<'a>(label: &'a str, icon: &'static icons::Icon) -> Pill<'a> {
+    Pill::new(label).icon(icon).size(Size::Small)
+}
+/// A second line under a name: 13 px, one row.
+fn line13(ui: &mut Ui, text: &str, colour: C) {
+    ui.label(RichText::new(text).size(13.).color(colour));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// One isolated store for every test here that needs the backend: nothing touches the
+    /// owner's real data.
+    fn store() -> std::path::PathBuf {
+        crate::init_test_backend()
+    }
+    fn film(id: &str, name: &str, year: &str) -> Media {
+        Media::from_json(
+            &json!({"id": id, "type": "movie", "name": name, "releaseInfo": year, "addon_url": "https://catalog.invalid"}),
+            "",
+        )
+        .unwrap()
+    }
+    fn entry(
+        name: &str,
+        subtitle: &str,
+        bytes: u64,
+        file: &std::path::Path,
+    ) -> backend::DownloadEntry {
+        backend::DownloadEntry {
+            key: format!("k|{name}"),
+            media: film("tt1", name, "2001"),
+            video_id: "tt1".into(),
+            title: name.into(),
+            subtitle: subtitle.into(),
+            path: file.to_path_buf(),
+            bytes,
+            downloaded_at: 1,
+        }
+    }
+    #[test]
+    fn settings_round_trip_through_the_store() {
+        let dir = store();
+        backend::update_settings(|s| {
+            s.stream_language = Some("italian".into());
+            s.auto_next = false;
+            s.auto_skip_intro = false;
+            s.hdr_output = false;
+            s.rust_hdr_tone_map = "hable".into();
+            s.rust_output_gamut = "p3".into();
+        });
+        let now = backend::load_settings();
+        assert_eq!(now.stream_language.as_deref(), Some("italian"));
+        assert!(!now.auto_next && !now.auto_skip_intro && !now.hdr_output);
+        // What is on disk is what a restart reads back.
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["stream_language"], "italian");
+        assert_eq!(saved["auto_next"], false);
+        assert_eq!(saved["auto_skip_intro"], false);
+        assert_eq!(saved["hdr_output"], false);
+        assert_eq!(saved["rust_hdr_tone_map"], "hable");
+        assert_eq!(saved["rust_output_gamut"], "p3");
+    }
+    #[test]
+    fn subtitle_language_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(subtitle_language_in(dir.path()), None);
+        set_subtitle_language_in(dir.path(), Some("french")).unwrap();
+        assert_eq!(subtitle_language_in(dir.path()).as_deref(), Some("french"));
+        // An unknown key is stored as "same as audio".
+        set_subtitle_language_in(dir.path(), Some("klingon")).unwrap();
+        assert_eq!(subtitle_language_in(dir.path()), None);
+        set_subtitle_language_in(dir.path(), Some("german")).unwrap();
+        set_subtitle_language_in(dir.path(), None).unwrap();
+        assert_eq!(subtitle_language_in(dir.path()), None);
+    }
+    #[test]
+    fn language_choices_are_known_and_named() {
+        let all = language_choices();
+        assert!(all.iter().any(|(k, n)| k == "english" && n == "English"));
+        assert_eq!(choice_name(&all, "italian"), "Italian");
+        assert_eq!(choice_name(&all, "nonsense"), all[0].1);
+        assert!(TONE_MAPS.iter().all(|(k, _)| backend::is_rust_tone_map(k)));
+        assert!(GAMUTS.iter().all(|(k, _)| backend::is_rust_output_gamut(k)));
+        assert_eq!(bitrate_key(None), "auto");
+        assert_eq!(bitrate_key(Some(0)), "unlimited");
+        assert_eq!(bitrate_key(Some(40)), "40");
+        assert_eq!(parse_bitrate_key("unlimited"), Some(0));
+        assert_eq!(parse_bitrate_key("auto"), None);
+        assert_eq!(nearest_step(203.0, &HDR_NITS), 1);
+        assert_eq!(nearest_step(6.0, &DIALOGUE_STEPS), 2);
+        assert!(!VEYLO_LICENSE.is_empty() && !THIRD_PARTY_LICENSES.is_empty());
+        // The version shown is the crate's: a release bump never needs a test change.
+        assert!(
+            crate::updater::newer(APP_VERSION, "0.14.12"),
+            "{APP_VERSION}"
+        );
+    }
+    #[test]
+    fn download_rows_are_worded_and_sized() {
+        let file = std::path::Path::new("/nowhere/a.mkv");
+        assert_eq!(size_label(0), "");
+        assert_eq!(size_label(400_000), "<1 MB");
+        assert_eq!(size_label(812_400_000), "812 MB");
+        assert_eq!(size_label(1_460_000_000), "1.5 GB");
+        assert_eq!(
+            download_line(&entry("Heat", "S2 E4", 1_460_000_000, file)),
+            "S2 E4 \u{b7} 1.5 GB"
+        );
+        assert_eq!(
+            download_line(&entry("Heat", "", 812_400_000, file)),
+            "812 MB"
+        );
+        assert_eq!(download_line(&entry("Heat", " ", 0, file)), "");
+        let mut e = entry("Heat", "", 1, file);
+        assert_eq!(download_title(&e), "Heat");
+        e.title = "  ".into();
+        assert_eq!(download_title(&e), "Heat");
+        // Play needs the file to be there.
+        assert!(playable(&e).is_none());
+    }
+    #[test]
+    fn downloads_sort_by_the_library_order() {
+        let file = std::path::Path::new("/nowhere/a.mkv");
+        let mut list = vec![
+            entry("Zodiac", "", 1, file),
+            entry("Alien", "", 1, file),
+            entry("Mid", "", 1, file),
+        ];
+        list[0].media.year = "2007".into();
+        list[1].media.year = "1979".into();
+        list[2].media.year = "".into();
+        sort_by_order(&mut list, 1, |d| &d.media);
+        assert_eq!(
+            list.iter().map(|d| d.title.as_str()).collect::<Vec<_>>(),
+            ["Alien", "Mid", "Zodiac"]
+        );
+        sort_by_order(&mut list, 2, |d| &d.media);
+        assert_eq!(
+            list.iter().map(|d| d.title.as_str()).collect::<Vec<_>>(),
+            ["Zodiac", "Alien", "Mid"]
+        );
+        sort_by_order(&mut list, 3, |d| &d.media);
+        assert_eq!(
+            list.iter().map(|d| d.title.as_str()).collect::<Vec<_>>(),
+            ["Alien", "Zodiac", "Mid"]
+        );
+    }
+    #[test]
+    fn library_filters_and_week_month_grouping() {
+        let mut movie = film("tt1", "Heat", "1995");
+        movie.saved = true;
+        movie.watched = true;
+        let mut series = film("tt2", "Severance", "2022");
+        series.kind = "series".into();
+        series.position_ms = 600_000;
+        series.duration_ms = 2_400_000;
+        assert!(lib_matches(&movie, 0) && lib_matches(&series, 0));
+        assert!(lib_matches(&movie, 1) && !lib_matches(&series, 1));
+        assert!(!lib_matches(&movie, 2) && lib_matches(&series, 2));
+        assert!(!lib_matches(&movie, 3) && lib_matches(&series, 3));
+        assert!(lib_matches(&movie, 4) && !lib_matches(&series, 4));
+        assert!(lib_matches(&movie, 5) && !lib_matches(&series, 5));
+
+        let now = 1_765_000_000;
+        assert!(is_this_week(now - 3600, now));
+        assert!(!is_this_week(now - 8 * 86_400, now));
+        assert_eq!(month_group_label(0), "Earlier");
+        assert!(month_group_label(now - 40 * 86_400).contains("202"));
+    }
+
+    #[test]
+    fn a_finished_download_lists_plays_and_deletes() {
+        let dir = store();
+        let files = dir.join("downloads");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("a.mkv"), vec![7u8; 2048]).unwrap();
+        std::fs::write(files.join("b.mkv"), vec![7u8; 4096]).unwrap();
+        let item = |key: &str, name: &str, file: &str, at: i64| {
+            json!({
+                "key": key,
+                "media": {"id": key, "type": "movie", "name": name, "addon_url": "https://catalog.invalid"},
+                "video_id": key, "title": name, "subtitle": "", "path": file,
+                "bytes": 0, "downloaded_at": at,
+            })
+        };
+        std::fs::write(
+            dir.join("downloads.json"),
+            json!([
+                item("one", "First", "a.mkv", 10),
+                item("two", "Second", "b.mkv", 20)
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let list = backend::list_downloads();
+        assert_eq!(
+            list.iter().map(|d| d.title.as_str()).collect::<Vec<_>>(),
+            ["Second", "First"]
+        );
+        let first = list.iter().find(|d| d.key == "one").unwrap();
+        assert_eq!(first.bytes, 2048);
+        assert_eq!(download_line(first), "<1 MB");
+        // Play opens the local file under the download's own title.
+        let (path, title) = playable(first).unwrap();
+        assert!(path.ends_with("a.mkv"));
+        assert_eq!(title, "First");
+        // Delete removes the file and the row, and leaves the other one alone.
+        backend::remove_download("one").unwrap();
+        assert!(!files.join("a.mkv").exists());
+        let left = backend::list_downloads();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].key, "two");
+        assert!(playable(first).is_none());
+        assert!(files.join("b.mkv").exists());
+    }
+}

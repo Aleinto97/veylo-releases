@@ -185,8 +185,7 @@ pub fn parse_sei_hdr_metadata(rbsp: &[u8]) -> HdrMetadata {
         }
     };
     // A message needs at least type + size bytes before the trailing 0x80.
-    while pos + 2 <= rbsp.len() && !(rbsp[pos] == 0x80 && rbsp[pos + 1..].iter().all(|&b| b == 0))
-    {
+    while pos + 2 <= rbsp.len() && !(rbsp[pos] == 0x80 && rbsp[pos + 1..].iter().all(|&b| b == 0)) {
         let Some(payload_type) = read_ff_coded(&mut pos) else {
             break;
         };
@@ -1150,9 +1149,18 @@ pub(crate) mod tests {
         assert_eq!(sar_from_aspect_ratio_idc(17, 0, 0), None);
         assert_eq!(sar_from_aspect_ratio_idc(255, 64, 45), Some((64, 45)));
         assert_eq!(sar_from_aspect_ratio_idc(255, 0, 45), None);
-        assert_eq!(transfer_from_characteristics(16), Some(TransferFunction::Pq));
-        assert_eq!(transfer_from_characteristics(18), Some(TransferFunction::Hlg));
-        assert_eq!(transfer_from_characteristics(1), Some(TransferFunction::Sdr));
+        assert_eq!(
+            transfer_from_characteristics(16),
+            Some(TransferFunction::Pq)
+        );
+        assert_eq!(
+            transfer_from_characteristics(18),
+            Some(TransferFunction::Hlg)
+        );
+        assert_eq!(
+            transfer_from_characteristics(1),
+            Some(TransferFunction::Sdr)
+        );
         assert_eq!(transfer_from_characteristics(2), None);
         assert_eq!(color_space_from_matrix(9), Some(ColorSpace::Bt2020));
         assert_eq!(color_space_from_matrix(2), None);
@@ -1193,8 +1201,20 @@ pub(crate) mod tests {
         assert_eq!(c.hdr_metadata.mastering_max_luminance, Some(1000.0));
         let d = ColorSignal::default().resolve(ColorSpace::Bt601);
         assert_eq!(
-            (d.color_space, d.transfer, d.color_range, d.sar, d.rotation_deg),
-            (ColorSpace::Bt601, TransferFunction::Sdr, ColorRange::Limited, (1, 1), 0)
+            (
+                d.color_space,
+                d.transfer,
+                d.color_range,
+                d.sar,
+                d.rotation_deg
+            ),
+            (
+                ColorSpace::Bt601,
+                TransferFunction::Sdr,
+                ColorRange::Limited,
+                (1, 1),
+                0
+            )
         );
     }
 
@@ -1559,9 +1579,15 @@ pub(crate) mod tests {
         assert!(!au(&mut g, &[b_slice]), "no SPS seen yet");
         g.observe_config([h264_sps(true).as_slice(), &[0x68, 0xce, 0x38, 0x80]]);
         assert!(au(&mut g, &[b_slice]));
-        assert!(au(&mut g, &[&[0x09, 0xf0], b_slice, b_slice, &sei(5), &sei(1)]));
+        assert!(au(
+            &mut g,
+            &[&[0x09, 0xf0], b_slice, b_slice, &sei(5), &sei(1)]
+        ));
         assert!(!au(&mut g, &[&[0x21, 0x9a]]), "nal_ref_idc 1");
-        assert!(!au(&mut g, &[b_slice, &[0x41, 0x9a]]), "one reference slice");
+        assert!(
+            !au(&mut g, &[b_slice, &[0x41, 0x9a]]),
+            "one reference slice"
+        );
         assert!(!au(&mut g, &[&[0x65, 0x88]]), "IDR");
         assert!(!au(&mut g, &[b_slice, &sei(6)]), "recovery point SEI");
         assert!(!au(&mut g, &[b_slice, &sei(19)]), "film grain SEI");
@@ -1583,7 +1609,14 @@ pub(crate) mod tests {
         assert!(!au(&mut g, &[&trail_n(2)]), "no SPS seen yet");
         g.observe_config([&[0x40, 0x01, 0x0c][..], hevc_sps, &[0x44, 0x01, 0xc1]]);
         assert!(au(&mut g, &[&trail_n(2)]));
-        assert!(au(&mut g, &[&[0x46, 0x01, 0x50], &trail_n(2), &[0x50, 0x01, 132, 2, 1, 2, 0x80]]));
+        assert!(au(
+            &mut g,
+            &[
+                &[0x46, 0x01, 0x50],
+                &trail_n(2),
+                &[0x50, 0x01, 132, 2, 1, 2, 0x80]
+            ]
+        ));
         assert!(!au(&mut g, &[&trail_n(1)]), "lower sub-layer");
         for t in [1u8, 3, 5, 7, 9, 10, 19, 21] {
             assert!(!au(&mut g, &[&[t << 1, 0x03, 0xaf]]), "type {t}");
@@ -1591,10 +1624,22 @@ pub(crate) mod tests {
         for t in [2u8, 4, 6, 8] {
             assert!(au(&mut g, &[&[t << 1, 0x03, 0xaf]]), "type {t}");
         }
-        assert!(au(&mut g, &[&trail_n(2), &[62 << 1, 0x01, 0x10]]), "unspecified type");
-        assert!(!au(&mut g, &[&[0x00, (1 << 3) | 3, 0xaf]]), "nuh_layer_id 1");
-        assert!(!au(&mut g, &[&trail_n(2), &[0x4e, 0x01, 19, 1, 0, 0x80]]), "film grain");
-        assert!(!au(&mut g, &[&trail_n(2), &[36 << 1, 0x01]]), "end of sequence");
+        assert!(
+            au(&mut g, &[&trail_n(2), &[62 << 1, 0x01, 0x10]]),
+            "unspecified type"
+        );
+        assert!(
+            !au(&mut g, &[&[0x00, (1 << 3) | 3, 0xaf]]),
+            "nuh_layer_id 1"
+        );
+        assert!(
+            !au(&mut g, &[&trail_n(2), &[0x4e, 0x01, 19, 1, 0, 0x80]]),
+            "film grain"
+        );
+        assert!(
+            !au(&mut g, &[&trail_n(2), &[36 << 1, 0x01]]),
+            "end of sequence"
+        );
         assert!(!au(&mut g, &[&trail_n(2), hevc_sps]), "SPS");
         // A later SPS with fewer sub-layers never lowers the bar.
         g.observe_config([&[0x42, 0x01, 1][..]]);

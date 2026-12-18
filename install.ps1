@@ -5,7 +5,9 @@
 # link arrives as its first argument).
 # The bundle starts as veylo-dx.exe, the name the DX app had, so its shortcuts and updater keep working.
 # Later versions arrive through the Update button inside Veylo.
-# Testing: $env:VEYLO_ZIP = <local zip> installs that file; $env:VEYLO_NO_LAUNCH = 1 doesn't open the app.
+# From a zip you already have (a release download, or tools/release.sh's dist/):
+#   $env:VEYLO_ZIP = 'C:\path\veylo-windows-x64.zip'; ./install.ps1
+# (a SHA256SUMS.txt beside it is checked too); $env:VEYLO_NO_LAUNCH = 1 doesn't open the app.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -46,7 +48,20 @@ New-Item -ItemType Directory -Force -Path $work | Out-Null
 try {
     $zip = Join-Path $work $assetName
     if ($env:VEYLO_ZIP) {
+        if (-not (Test-Path -PathType Leaf $env:VEYLO_ZIP)) { throw "No such file: $env:VEYLO_ZIP" }
         Copy-Item -Force $env:VEYLO_ZIP $zip
+        $localSums = Join-Path (Split-Path -Parent (Resolve-Path $env:VEYLO_ZIP).Path) 'SHA256SUMS.txt'
+        if (Test-Path $localSums) {
+            $leaf = Split-Path -Leaf $env:VEYLO_ZIP
+            foreach ($line in ([IO.File]::ReadAllText($localSums) -split "`r?`n")) {
+                $parts = $line.Trim() -split '\s+'
+                if ($parts.Length -ge 2 -and $parts[1].TrimStart('*') -eq $leaf) {
+                    if ((Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant() -ne $parts[0].ToLowerInvariant()) {
+                        throw "Refusing to install: SHA-256 verification failed for $leaf."
+                    }
+                }
+            }
+        }
     } else {
         # Saved and read back as text: PowerShell hands a download served as application/octet-stream
         # (GitHub's release assets) back as bytes, where no line would ever match.
@@ -85,7 +100,9 @@ try {
     $backup = "$dest.old.$PID"
     if (Test-Path $staging) { Remove-Item -Recurse -Force $staging }
     Expand-Archive -Force -Path $zip -DestinationPath $staging
-    if (-not (Test-Path (Join-Path $staging 'veylo-dx.exe'))) {
+    # veylo-dx.exe is what every shortcut and the in-app updater start; .veylo-bundle marks an
+    # installed copy, without which Veylo would never offer an update again.
+    if (-not (Test-Path (Join-Path $staging 'veylo-dx.exe')) -or -not (Test-Path (Join-Path $staging '.veylo-bundle'))) {
         Remove-Item -Recurse -Force $staging -ErrorAction SilentlyContinue
         throw "The download isn't a valid Veylo Windows bundle."
     }
