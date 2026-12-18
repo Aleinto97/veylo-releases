@@ -64,7 +64,11 @@ if command -v sips >/dev/null; then sips -Z 960 "$shot" --out "$small" >/dev/nul
 elif command -v magick >/dev/null; then magick "$shot" -resize 960x960 PNG24:"$small"
 elif command -v convert >/dev/null; then convert "$shot" -resize 960x960 PNG24:"$small"
 else cp "$shot" "$small"; fi
-python3 "$here/image-stats.py" "$small" --require-picture || fail "The screenshot shows no picture"
+# Without network Home is a dark page with text and no artwork: that is still the app drawing.
+if ! python3 "$here/image-stats.py" "$small" --require-picture; then
+    python3 "$here/image-stats.py" "$small" --require-ui >/dev/null || fail "The screenshot shows no picture"
+    echo "::notice::The screenshot shows the interface without artwork (no network at that moment?)"
+fi
 if [ "${VEYLO_REQUIRE_VIDEO:-0}" = 1 ]; then
     # The window need not fill the screen: 5 % of it strongly coloured (the player without video
     # is near 0 %; a 1280x800 window of bars on a 4K screen measured 11 %).

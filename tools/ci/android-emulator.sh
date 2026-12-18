@@ -82,9 +82,15 @@ check_running() {
     echo "$what: running (pid $pid), resumed, no crash, no panic file"
 }
 
+# The interface must be on screen. Artwork is not required: when the emulator's network is not up
+# yet, Home says "No titles available" on a dark page, and that is the app working (it happened).
 screenshot() {
+    local stats
     adb exec-out screencap -p >"$out/$1.png"
-    python3 "$here/image-stats.py" "$out/$1.png" --require-picture || fail "$1: the screen shows no picture"
+    stats=$(python3 "$here/image-stats.py" "$out/$1.png" --require-ui) || fail "$1: the screen shows no interface"
+    echo "$stats"
+    python3 "$here/image-stats.py" "$out/$1.png" --require-picture >/dev/null 2>&1 \
+        || echo "::notice::Android $profile: $1 shows the interface without artwork (the emulator had no network yet)"
 }
 
 wait_ready

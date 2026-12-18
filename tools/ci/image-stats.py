@@ -4,13 +4,18 @@
   image-stats.py <shot.png>                      {"width", "height", "mean", "colours", "dark"}
   image-stats.py <shot.png> --compare <b.png>    also "changed": fraction of pixels that differ
   image-stats.py <shot.png> --require-picture    exit 1 if the screen is black or one flat colour
+  image-stats.py <shot.png> --require-ui         exit 1 unless an interface is drawn: light detail
+                                                 (text, buttons) away from the top and bottom
+                                                 edges, where a phone's own status bars are. For
+                                                 a dark page with no artwork (no network).
   image-stats.py <shot.png> --require-video      exit 1 unless a quarter of it is strongly coloured
                                                  (the bundled test clip is colour bars)
   ... --require-video --min-saturated 0.1        a smaller share (a whole-desktop capture, where
                                                  the window covers only part of the screen)
 
 mean: average brightness 0..1; colours: distinct colours (each channel quantised to 32 levels);
-dark: fraction of pixels darker than 4 %; saturated: fraction of strongly coloured pixels; changed: fraction of pixels whose brightness differs by
+dark: fraction of pixels darker than 4 %; saturated: fraction of strongly coloured pixels; lit:
+fraction of the middle of the screen (6 % to 94 % of its height) brighter than 50 %; changed: fraction of pixels whose brightness differs by
 more than 6 % (both images the same size). Big screenshots are read every Nth pixel (exact enough).
 """
 import json
@@ -104,7 +109,8 @@ def main():
     if not args:
         raise SystemExit(__doc__)
     w, h, px = read_png(args[0])
-    total = dark = saturated = 0
+    total = dark = saturated = lit = middle = 0
+    middle_colours = set()
     bright = 0.0
     colours = set()
     for x, y in samples(w, h):
@@ -115,8 +121,13 @@ def main():
         saturated += max(p) - min(p) > 100
         colours.add((p[0] >> 3, p[1] >> 3, p[2] >> 3))
         total += 1
+        if 0.06 * h <= y < 0.94 * h:
+            middle += 1
+            lit += lum > 0.5
+            middle_colours.add((p[0] >> 3, p[1] >> 3, p[2] >> 3))
     out = {"width": w, "height": h, "mean": round(bright / total, 4), "colours": len(colours),
-           "dark": round(dark / total, 4), "saturated": round(saturated / total, 4)}
+           "dark": round(dark / total, 4), "saturated": round(saturated / total, 4),
+           "lit": round(lit / max(middle, 1), 4)}
     if "--compare" in args:
         other = args[args.index("--compare") + 1]
         w2, h2, px2 = read_png(other)
@@ -128,6 +139,9 @@ def main():
     print(json.dumps(out))
     if "--require-picture" in args and (out["mean"] < 0.02 or out["colours"] < 8):
         print(f"{args[0]}: the screen is black or one flat colour (nothing was drawn)", file=sys.stderr)
+        return 1
+    if "--require-ui" in args and (out["lit"] < 0.001 or len(middle_colours) < 8):
+        print(f"{args[0]}: no interface on screen (no light detail between the system bars)", file=sys.stderr)
         return 1
     least = float(args[args.index("--min-saturated") + 1]) if "--min-saturated" in args else 0.25
     if "--require-video" in args and out["saturated"] < least:
