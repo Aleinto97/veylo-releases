@@ -593,8 +593,11 @@ mod tests {
         assert_eq!(c.snap_count(), snaps);
 
         // Resumed: the same calls apply again, from the frozen time.
+        let resumed = Instant::now();
         c.set_paused(false);
-        assert!(c.current_time() >= frozen && c.current_time() < frozen + 0.01);
+        let t = c.current_time();
+        // Bounded by the wall time that really passed, not by a guess at it.
+        assert!(t >= frozen && t <= frozen + resumed.elapsed().as_secs_f64() + 1e-3);
         assert!(c.sync_to_audio_pts(9.0));
         c.set_output_latency(0.5);
         assert_eq!(c.output_latency(), 0.5);
@@ -843,15 +846,58 @@ mod tests {
         assert_eq!(sync.evaluate(9.9), SyncAction::Drop);
         assert_eq!(sync.evaluate(10.5), SyncAction::Wait(MAX_WAIT));
 
+        // Running: the clock follows wall time, and a busy machine can sleep far longer than
+        // asked (a macOS CI runner overslept 60 ms by more than 70). So nothing here assumes how
+        // long a sleep took: each answer is checked against how far ahead of the clock the same
+        // reading says the frame was, and the frame must go from waiting to dropped as time passes.
         clock.set_paused(false);
-        match sync.evaluate(10.05) {
-            SyncAction::Wait(d) => assert!(d <= Duration::from_millis(50)),
-            other => panic!("expected Wait, got {other:?}"),
+        let pts = 10.05;
+        let check = || {
+            let (action, ahead) = sync.evaluate_with_lateness(pts);
+            if ahead > EARLY_THRESHOLD_SECS {
+                match action {
+                    SyncAction::Wait(d) => assert!(
+                        d <= MAX_WAIT && d.as_secs_f64() <= ahead + 1e-6,
+                        "waits {d:?} for a frame {ahead} s ahead"
+                    ),
+                    other => panic!("{ahead} s ahead: expected Wait, got {other:?}"),
+                }
+            } else if -ahead > late_threshold(1.0) {
+                assert_eq!(action, SyncAction::Drop, "{ahead} s ahead");
+            } else {
+                assert_eq!(action, SyncAction::PresentNow, "{ahead} s ahead");
+            }
+            action
+        };
+        let started = std::time::Instant::now();
+        let mut seen = vec![check()];
+        while *seen.last().unwrap() != SyncAction::Drop {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "the running clock never passed the frame: {seen:?}"
+            );
+            sleep(Duration::from_millis(4));
+            let action = check();
+            // Time only moves forward: never back to waiting, never back from dropped.
+            let rank = |a: &SyncAction| match a {
+                SyncAction::Wait(_) => 0,
+                SyncAction::PresentNow => 1,
+                SyncAction::Drop => 2,
+            };
+            assert!(
+                rank(&action) >= rank(seen.last().unwrap()),
+                "{seen:?} then {action:?}"
+            );
+            if rank(&action) > rank(seen.last().unwrap()) {
+                seen.push(action);
+            }
         }
-        sleep(Duration::from_millis(60));
-        assert_eq!(sync.evaluate(10.05), SyncAction::PresentNow);
-        sleep(Duration::from_millis(100));
-        assert_eq!(sync.evaluate(10.05), SyncAction::Drop);
+        // About 130 ms of wall time must have passed (50 ms ahead to 80 ms late), not less.
+        assert!(
+            started.elapsed() >= Duration::from_millis(120),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
@@ -861,9 +907,14 @@ mod tests {
         c.set_time(12.5);
         c.set_speed(2.0);
         assert_eq!(c.snapshot(), (12.5, 2.0, true));
+        let resumed = Instant::now();
         c.set_paused(false);
         let (t, speed, paused) = c.snapshot();
-        assert!((12.5..12.6).contains(&t), "t = {t}");
+        let wall = resumed.elapsed().as_secs_f64();
+        assert!(
+            t >= 12.5 && t <= 12.5 + 2.0 * wall + 1e-3,
+            "t = {t}, wall = {wall}"
+        );
         assert_eq!(speed, 2.0);
         assert!(!paused);
         let later = c.current_time();
