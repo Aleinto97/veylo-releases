@@ -20,21 +20,19 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use libloading::os::windows::{Library, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::core::{Interface, GUID, HRESULT, PWSTR};
-use windows::Win32::Foundation::{HMODULE, RPC_E_CHANGED_MODE};
-use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
-    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_9_3,
-};
+use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11Multithread, ID3D11Texture2D,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC,
+    ID3D11Texture2D, D3D11_BIND_DECODER, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
 };
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+};
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer, IMF2DBuffer2, IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer,
     IMFMediaType, IMFSample, IMFTransform, MF2DBuffer_LockFlags_Read, MFMediaType_Video,
@@ -46,13 +44,16 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MFT_REGISTER_TYPE_INFO, MF_E_DXGI_DEVICE_NOT_INITIALIZED, MF_E_DXGI_NEW_VIDEO_DEVICE,
+    MF_E_NOTACCEPTING, MF_E_SAMPLEALLOCATOR_EMPTY, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_E_TRANSFORM_TYPE_NOT_SET, MF_MT_DEFAULT_STRIDE,
     MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
     MF_MT_MAX_FRAME_AVERAGE_LUMINANCE_LEVEL, MF_MT_MAX_LUMINANCE_LEVEL,
     MF_MT_MAX_MASTERING_LUMINANCE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MIN_MASTERING_LUMINANCE,
     MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
-    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_SA_D3D11_BINDFLAGS,
+    MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT_PROGRESSIVE,
+    MF_TRANSFORM_ASYNC,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 
@@ -60,10 +61,13 @@ use crate::bitstream::{
     self, av1::Av1Config, hevc::HvccConfig, AuScan, AvccConfig, ColorSignal, NalCodec, PreRollGate,
 };
 use crate::{
-    ColorRange, ColorSpace, HdrMetadata, Packet, PixelFormat, PlayerError, Result,
-    TransferFunction, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo,
+    ColorRange, ColorSpace, DmaBufExport, HdrMetadata, Packet, PixelFormat, PlayerError, Result,
+    TransferFunction, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo, ZeroCopyFrame,
 };
 
+use super::d3d11_windows::{self, D3d11Picture, DecodePath, DetachPool, SharedDevice};
+use super::direct_output::{video_output_pref, VideoOutputPref};
+use super::texture_hold::{Hold, HoldBook, DISPLAY_WAIT, HOLD_BUDGET};
 use super::HwProbe;
 
 /// `MF_VERSION` (`MF_SDK_VERSION << 16 | MF_API_VERSION`).
@@ -293,8 +297,28 @@ pub fn probe() -> Result<HwProbe> {
         vendor: "Microsoft Media Foundation".into(),
         profiles,
         codecs,
-        zero_copy: false,
+        // Decoder textures reach the screen without a copy on a GPU (see
+        // `d3d11_windows`); a software adapter keeps the copy path.
+        zero_copy: primary_adapter_is_hardware(),
     })
+}
+
+/// The primary adapter has a GPU behind it (not WARP / the Basic Render
+/// Driver).
+fn primary_adapter_is_hardware() -> bool {
+    // SAFETY: plain DXGI enumeration.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return false;
+        };
+        let Ok(adapter) = factory.EnumAdapters1(0) else {
+            return false;
+        };
+        adapter.GetDesc1().is_ok_and(|d| {
+            d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
+                && !(d.VendorId == 0x1414 && d.DeviceId == 0x8c)
+        })
+    }
 }
 
 fn friendly_name(activate: &IMFActivate) -> Option<String> {
@@ -421,9 +445,36 @@ pub struct MfVideoDecoder {
     name: String,
     api: &'static MfApi,
     transform: IMFTransform,
-    /// Keeps the DXVA device alive while the MFT uses it.
-    _dxva: Option<(ID3D11Device, IMFDXGIDeviceManager)>,
+    /// The device the MFT decodes on (shared with the presenter) and the
+    /// manager it reaches it through.
+    dxva: Option<(Arc<SharedDevice>, IMFDXGIDeviceManager)>,
     hardware: bool,
+    /// Pictures may leave as textures ([`VideoDecoder::decode_dmabuf`]).
+    texture_out: bool,
+    /// Why they may not, for the stats (`""` while they may).
+    declined: String,
+    /// Decoder textures the display side holds.
+    hold: HoldBook,
+    /// Textures of ours for pictures the pool cannot spare.
+    detach_pool: Arc<DetachPool>,
+    /// `VEYLO_D3D11_COPY=1`: always copy on the GPU, never hand out the
+    /// decoder's own texture.
+    force_copy: bool,
+    /// CPU pictures made while handing out textures (an output that was
+    /// not a texture after all): returned by the next `decode`.
+    pending_cpu: Vec<VideoFrame>,
+    /// What made this decoder, to make it again after a device loss.
+    origin: Option<(IMFActivate, Box<VideoTrackInfo>, GUID)>,
+    /// A call failed because the Direct3D device is gone.
+    device_gone: bool,
+    /// Rebuilds since the last decoded picture.
+    rebuilds: u32,
+    /// After a rebuild: nothing decodes before the next key frame.
+    await_keyframe: bool,
+    /// Pictures decoded, and `VEYLO_TEST_DEVICE_LOSS=<n>`: behave once as
+    /// if the device was lost after that many (exercises the rebuild).
+    pictures: u64,
+    test_loss_after: Option<u64>,
     codec: VideoCodec,
     track_w: u32,
     track_h: u32,
@@ -500,19 +551,60 @@ impl MfVideoDecoder {
             let name = friendly_name(activate).unwrap_or_else(|| "Media Foundation".into());
 
             let mut dxva = None;
+            let mut declined = String::new();
             let d3d_aware = attributes
                 .as_ref()
                 .is_some_and(|a| a.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0);
             let dxva_allowed = std::env::var("VEYLO_MF_DXVA").map_or(true, |v| v != "0");
-            if d3d_aware && dxva_allowed {
-                if let Some(pair) = api.dxva_manager() {
-                    if transform
-                        .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, pair.1.as_raw() as usize)
-                        .is_ok()
-                    {
-                        dxva = Some(pair);
-                    } else {
-                        let _ = transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+            let forced = video_output_pref() == VideoOutputPref::Direct;
+            if !dxva_allowed {
+                declined = "VEYLO_MF_DXVA=0".into();
+            } else if !d3d_aware {
+                declined = "no hardware decoder (the decoder is not Direct3D 11 aware)".into();
+            } else {
+                match api.dxva_manager() {
+                    // A software adapter decodes on the CPU either way:
+                    // the MFT's own memory output is the shortest path
+                    // (unless asked for, to exercise the texture path).
+                    Ok((device, _)) if device.software && !forced => {
+                        declined = format!("software adapter ({})", device.adapter_name);
+                    }
+                    Ok((device, _)) if !device.video => {
+                        declined =
+                            format!("adapter without video decoding ({})", device.adapter_name);
+                    }
+                    Ok(pair) => {
+                        match transform
+                            .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, pair.1.as_raw() as usize)
+                        {
+                            Ok(()) => dxva = Some(pair),
+                            Err(e) => {
+                                let _ = transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+                                declined = format!(
+                                    "the decoder refused the Direct3D 11 device ({:#010x})",
+                                    e.code().0 as u32
+                                );
+                            }
+                        }
+                    }
+                    Err(why) => declined = format!("no hardware decoder ({why})"),
+                }
+            }
+            // Decoder textures the presenter can sample, and enough spare
+            // ones for the pictures the display side holds.
+            let mut budget = 2;
+            if dxva.is_some() {
+                let wanted = HOLD_BUDGET as u32;
+                let binds = (D3D11_BIND_DECODER.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
+                let stream = transform.GetOutputStreamAttributes(0).ok();
+                for attrs in [stream.as_ref(), attributes.as_ref()].into_iter().flatten() {
+                    let _ = attrs.SetUINT32(&MF_SA_D3D11_BINDFLAGS, binds);
+                    let asked = attrs
+                        .SetUINT32(&MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, wanted)
+                        .is_ok();
+                    let _ = attrs.SetUINT32(&MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT_PROGRESSIVE, wanted);
+                    if asked {
+                        budget = HOLD_BUDGET;
                     }
                 }
             }
@@ -523,7 +615,21 @@ impl MfVideoDecoder {
                 api,
                 transform,
                 hardware: dxva.is_some(),
-                _dxva: dxva,
+                texture_out: dxva.is_some(),
+                dxva,
+                declined,
+                hold: HoldBook::new(budget),
+                detach_pool: Arc::default(),
+                force_copy: std::env::var("VEYLO_D3D11_COPY").is_ok_and(|v| v == "1"),
+                pending_cpu: Vec::new(),
+                origin: Some((activate.clone(), Box::new(track.clone()), subtype)),
+                device_gone: false,
+                rebuilds: 0,
+                await_keyframe: false,
+                pictures: 0,
+                test_loss_after: std::env::var("VEYLO_TEST_DEVICE_LOSS")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok()),
                 codec: track.codec.clone(),
                 track_w: track.width,
                 track_h: track.height,
@@ -562,8 +668,10 @@ impl MfVideoDecoder {
                     let _ = decoder
                         .transform
                         .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
-                    decoder._dxva = None;
+                    decoder.dxva = None;
                     decoder.hardware = false;
+                    decoder.texture_out = false;
+                    decoder.declined = "no hardware decoder (the GPU refused this stream)".into();
                     decoder.set_input_type(track, subtype)?;
                 } else {
                     return Err(e);
@@ -584,7 +692,30 @@ impl MfVideoDecoder {
                 name,
                 if decoder.hardware { ", DXVA" } else { "" }
             );
+            decoder.publish_path();
             Ok(decoder)
+        }
+    }
+
+    /// Tells the stats how this decoder hands its pictures out.
+    fn publish_path(&self) {
+        if !self.declined.is_empty() {
+            log::info!("mf: {}: copied pictures ({})", self.name, self.declined);
+        }
+        d3d11_windows::set_decode_path(DecodePath {
+            decoder: self.name.clone(),
+            gpu_decode: self.hardware,
+            textures: self.texture_out,
+            declined: self.declined.clone(),
+        });
+    }
+
+    /// From now on pictures are copied, in this same session.
+    fn decline_textures(&mut self, why: &str) {
+        if self.texture_out {
+            self.texture_out = false;
+            self.declined = why.into();
+            self.publish_path();
         }
     }
 
@@ -733,6 +864,11 @@ impl MfVideoDecoder {
                 .saturating_mul(3)
                 .saturating_mul(layout.bytes_per_sample() as u32)
                 / 2;
+            // A new output type comes with a new pool of textures.
+            self.hold.new_pool();
+            if self.texture_out && !provides {
+                self.decline_textures("the decoder's output is not a texture");
+            }
             self.out = Some(OutputFormat {
                 layout,
                 coded_w,
@@ -896,10 +1032,12 @@ impl MfVideoDecoder {
     }
 
     /// Pulls every picture the MFT has ready.
-    fn pull(&mut self, frames: &mut Vec<VideoFrame>) -> Result<()> {
+    /// Takes every picture the transform has ready into `sink`; returns
+    /// how many.
+    fn pull(&mut self, sink: &mut Sink<'_>) -> Result<usize> {
         let mut renegotiations = 0;
-        let start = frames.len();
-        while frames.len() - start < MAX_OUTPUTS_PER_PULL {
+        let mut produced = 0;
+        while produced < MAX_OUTPUTS_PER_PULL {
             let provided = match self.out {
                 Some(out) if !out.provides_samples => Some(self.output_sample(out.sample_size)?),
                 _ => None,
@@ -920,12 +1058,19 @@ impl MfVideoDecoder {
                 Ok(()) => {
                     renegotiations = 0;
                     if let Some(sample) = sample {
-                        if let Some(frame) = self.frame_from(&sample)? {
-                            frames.push(frame);
+                        self.pictures += 1;
+                        self.rebuilds = 0;
+                        produced += usize::from(self.take_picture(sample, sink)?);
+                        if self.test_loss_after.is_some_and(|n| self.pictures >= n) {
+                            self.test_loss_after = None;
+                            self.device_gone = true;
+                            return Err(PlayerError::HwDec(
+                                "VEYLO_TEST_DEVICE_LOSS: acting as if the device was lost".into(),
+                            ));
                         }
                     }
                 }
-                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(produced),
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                     renegotiations += 1;
                     if renegotiations > MAX_RENEGOTIATIONS {
@@ -938,13 +1083,191 @@ impl MfVideoDecoder {
                     // No output type on offer yet: it comes with the first
                     // sequence header, so feed more input first.
                     if renegotiations > MAX_RENEGOTIATIONS || self.negotiate_output().is_err() {
-                        return Ok(());
+                        return Ok(produced);
                     }
                 }
-                Err(e) => return Err(hwdec_err("IMFTransform::ProcessOutput", e)),
+                Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => {
+                    // Every texture of the pool is out: the pictures held
+                    // come back as they are shown. From now on none keeps
+                    // the decoder's own texture.
+                    if !self.force_copy {
+                        log::warn!(
+                            "mf: the decoder ran out of output textures ({} held); \
+                             copying pictures on the GPU from now on",
+                            self.hold.outstanding()
+                        );
+                        self.force_copy = true;
+                    }
+                    return Err(PlayerError::HwDec(
+                        "the decoder is out of output textures (surface allocation)".into(),
+                    ));
+                }
+                Err(e) => {
+                    self.note_device_error(&e);
+                    return Err(hwdec_err("IMFTransform::ProcessOutput", e));
+                }
             }
         }
-        Ok(())
+        Ok(produced)
+    }
+
+    /// Notes an error that means the Direct3D device is gone.
+    fn note_device_error(&mut self, e: &windows::core::Error) {
+        let code = e.code();
+        let gone = code == MF_E_DXGI_DEVICE_NOT_INITIALIZED
+            || code == MF_E_DXGI_NEW_VIDEO_DEVICE
+            || code == DXGI_ERROR_DEVICE_REMOVED
+            || code == DXGI_ERROR_DEVICE_RESET
+            || code == DXGI_ERROR_DEVICE_HUNG
+            || code == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+        if gone || self.dxva.as_ref().is_some_and(|(d, _)| d.is_lost()) {
+            self.device_gone = true;
+        }
+    }
+
+    /// One output sample into `sink`, as a texture or copied; `false` for
+    /// a picture before the seek floor.
+    fn take_picture(&mut self, sample: IMFSample, sink: &mut Sink<'_>) -> Result<bool> {
+        match sink {
+            Sink::Cpu(frames) => Ok(match self.frame_from(&sample)? {
+                Some(frame) => {
+                    frames.push(frame);
+                    true
+                }
+                None => false,
+            }),
+            Sink::Textures(frames) => match self.texture_from(sample)? {
+                Textured::Frame(frame) => {
+                    frames.push(*frame);
+                    Ok(true)
+                }
+                Textured::BeforeFloor => Ok(false),
+                Textured::NotATexture(sample, why) => {
+                    self.decline_textures(why);
+                    if let Some(frame) = self.frame_from(&sample)? {
+                        self.pending_cpu.push(frame);
+                    }
+                    Ok(true)
+                }
+            },
+        }
+    }
+
+    /// One output sample as a picture on the shared device: the decoder's
+    /// own texture while the pool can spare it, else a GPU copy.
+    fn texture_from(&mut self, sample: IMFSample) -> Result<Textured> {
+        let out = self
+            .out
+            .ok_or_else(|| PlayerError::HwDec("output picture before an output type".into()))?;
+        // SAFETY: COM calls on the output sample.
+        let pts = unsafe { sample.GetSampleTime() }
+            .map(|t| t as f64 / HNS_PER_SEC)
+            .unwrap_or(self.last_pts + self.frame_duration);
+        self.last_pts = pts;
+        if let Some(floor) = self.seek_floor {
+            if pts < floor - 0.001 {
+                return Ok(Textured::BeforeFloor);
+            }
+        }
+        let Some((device, _)) = &self.dxva else {
+            return Ok(Textured::NotATexture(sample, "no Direct3D 11 device"));
+        };
+        let device = device.clone();
+        // SAFETY: COM calls on the output sample; out values are owned.
+        let located = unsafe {
+            match sample.GetBufferCount() {
+                Ok(1) => sample.GetBufferByIndex(0).ok(),
+                _ => None,
+            }
+            .and_then(|buffer| buffer.cast::<IMFDXGIBuffer>().ok())
+            .and_then(|dxgi| {
+                let mut raw = std::ptr::null_mut();
+                dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw).ok()?;
+                if raw.is_null() {
+                    return None;
+                }
+                let texture = ID3D11Texture2D::from_raw(raw);
+                Some((texture, dxgi.GetSubresourceIndex().ok()?))
+            })
+        };
+        let Some((texture, index)) = located else {
+            return Ok(Textured::NotATexture(
+                sample,
+                "the decoder's output is not a texture",
+            ));
+        };
+        let info = d3d11_windows::texture_info(&texture);
+        let Some(format) = d3d11_windows::pixel_format_of(info.format) else {
+            return Ok(Textured::NotATexture(
+                sample,
+                "the decoder's texture is neither NV12 nor P010",
+            ));
+        };
+        let (ax, ay, w, h) = out.aperture;
+        let fits =
+            |start: u32, len: u32, max: u32| start.checked_add(len).is_some_and(|e| e <= max);
+        if w == 0 || h == 0 || !fits(ax, w, info.width) || !fits(ay, h, info.height) {
+            return Ok(Textured::NotATexture(
+                sample,
+                "the decoder's texture is smaller than its picture",
+            ));
+        }
+        let hold = if info.shader_resource && !self.force_copy {
+            self.hold.take(DISPLAY_WAIT)
+        } else {
+            Hold::Detach
+        };
+        let (picture, surface_lease) = match hold {
+            Hold::Direct(lease) => (
+                D3d11Picture::direct(device, texture, index, info, out.aperture, sample),
+                Some(lease),
+            ),
+            Hold::Detach => {
+                let made = D3d11Picture::detached(
+                    device,
+                    &self.detach_pool,
+                    &texture,
+                    index,
+                    info,
+                    out.aperture,
+                );
+                // The decoder's texture goes back to its pool now.
+                drop(sample);
+                match made {
+                    Ok(picture) => (picture, None),
+                    Err(e) => {
+                        self.note_device_error(&e);
+                        return Err(hwdec_err("texture allocation for a decoded picture", e));
+                    }
+                }
+            }
+        };
+        let color = self.picture_color(&out);
+        Ok(Textured::Frame(Box::new(ZeroCopyFrame {
+            dmabuf: DmaBufExport {
+                width: info.width,
+                height: info.height,
+                fourcc: if format == PixelFormat::P010 {
+                    super::DRM_FORMAT_P010
+                } else {
+                    super::DRM_FORMAT_NV12
+                },
+                modifier: 0,
+                planes: Vec::new(),
+                d3d11: Some(picture),
+            },
+            display_width: w,
+            display_height: h,
+            pts_secs: pts,
+            format,
+            color_space: color.color_space,
+            transfer: color.transfer,
+            color_range: color.color_range,
+            hdr_metadata: color.hdr_metadata,
+            sar: color.sar,
+            rotation_deg: color.rotation_deg,
+            surface_lease,
+        })))
     }
 
     /// Copies one output sample into a cropped NV12 / P010 frame; `None`
@@ -1052,6 +1375,112 @@ impl MfVideoDecoder {
         }))
     }
 
+    /// Pictures leave as textures right now: the decoder can, a presenter
+    /// on the shared device is there to draw them, and no copied picture
+    /// is still waiting to go out.
+    fn textures_now(&self) -> bool {
+        self.texture_out
+            && self.pending_cpu.is_empty()
+            && d3d11_windows::texture_sink_ready()
+            && self.out.is_none_or(|out| out.provides_samples)
+    }
+
+    /// One packet in, the pictures it completes into `sink`. A lost
+    /// device rebuilds the decoder; decoding then resumes at the next key
+    /// frame.
+    fn decode_into(&mut self, packet: &Packet, sink: &mut Sink<'_>) -> Result<()> {
+        ensure_com();
+        if self.await_keyframe {
+            if !packet.is_keyframe {
+                return Ok(());
+            }
+            self.await_keyframe = false;
+        }
+        match self.decode_once(packet, sink) {
+            Err(e) if std::mem::take(&mut self.device_gone) => self.rebuild(e),
+            result => result,
+        }
+    }
+
+    fn decode_once(&mut self, packet: &Packet, sink: &mut Sink<'_>) -> Result<()> {
+        let Some((headers, body)) = self.input_bytes(packet)? else {
+            return Ok(());
+        };
+        let prefix: &[u8] = if headers { &self.headers } else { &[] };
+        if prefix.is_empty() && body.len() == 0 {
+            return Ok(());
+        }
+        let sample = self.make_sample(prefix, &body, packet)?;
+        self.keyframe_seen |= packet.is_keyframe;
+        let mut attempts = 0;
+        loop {
+            // SAFETY: COM call on the live transform.
+            match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
+                Ok(()) => break,
+                Err(e) if e.code() == MF_E_NOTACCEPTING && attempts < 3 => {
+                    attempts += 1;
+                    self.pull(sink)?;
+                }
+                Err(e) => {
+                    self.note_device_error(&e);
+                    return Err(hwdec_err("IMFTransform::ProcessInput", e));
+                }
+            }
+        }
+        self.discontinuity = false;
+        self.pull(sink)?;
+        Ok(())
+    }
+
+    /// End of stream: everything the transform still holds into `sink`.
+    fn drain_into(&mut self, sink: &mut Sink<'_>) -> Result<()> {
+        ensure_com();
+        // SAFETY: COM call on the live transform.
+        unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
+            .map_err(|e| hwdec_err("MFT_MESSAGE_COMMAND_DRAIN", e))?;
+        while self.pull(sink)? >= MAX_OUTPUTS_PER_PULL {}
+        self.discontinuity = true;
+        Ok(())
+    }
+
+    /// The Direct3D device is gone (driver update or crash, GPU removed):
+    /// a new decoder on a new shared device takes over, and decoding
+    /// resumes at the next key frame. `cause` is returned when that is
+    /// not possible (the engine then moves to software decoding).
+    fn rebuild(&mut self, cause: PlayerError) -> Result<()> {
+        const MAX_REBUILDS: u32 = 2;
+        let Some((activate, track, subtype)) = self.origin.take() else {
+            return Err(cause);
+        };
+        if self.rebuilds >= MAX_REBUILDS {
+            self.origin = Some((activate, track, subtype));
+            return Err(cause);
+        }
+        if let Some((device, _)) = &self.dxva {
+            device.mark_lost();
+        }
+        log::warn!("mf: {cause}; rebuilding the decoder on a new device");
+        // SAFETY: lets go of the transform the activation object made, so
+        // the next activation makes a new one.
+        let _ = unsafe { activate.ShutdownObject() };
+        let mut fresh = match Self::new(self.api, &activate, &track, subtype) {
+            Ok(fresh) => fresh,
+            Err(e) => {
+                log::warn!("mf: the decoder could not be rebuilt: {e}");
+                self.origin = Some((activate, track, subtype));
+                return Err(cause);
+            }
+        };
+        fresh.seek_floor = self.seek_floor;
+        fresh.rebuilds = self.rebuilds + 1;
+        fresh.pictures = self.pictures;
+        fresh.test_loss_after = None;
+        fresh.await_keyframe = true;
+        fresh.pending_cpu = std::mem::take(&mut self.pending_cpu);
+        *self = fresh;
+        Ok(())
+    }
+
     fn picture_color(&self, out: &OutputFormat) -> bitstream::PictureColor {
         let guess = if out.aperture.3 <= 576 {
             ColorSpace::Bt601
@@ -1069,62 +1498,49 @@ impl MfVideoDecoder {
 }
 
 impl MfApi {
-    /// A video-capable, multithread-protected D3D11 device on the default
-    /// adapter and a DXGI device manager around it, for DXVA decoding.
-    fn dxva_manager(&self) -> Option<(ID3D11Device, IMFDXGIDeviceManager)> {
-        let create = self.create_dxgi_device_manager?;
-        let levels: [D3D_FEATURE_LEVEL; 5] = [
-            D3D_FEATURE_LEVEL_11_1,
-            D3D_FEATURE_LEVEL_11_0,
-            D3D_FEATURE_LEVEL_10_1,
-            D3D_FEATURE_LEVEL_10_0,
-            D3D_FEATURE_LEVEL_9_3,
-        ];
-        // SAFETY: plain device creation and COM calls; out values owned.
+    /// The Direct3D 11 device shared with the presenter (video-capable
+    /// and multithread-protected where the adapter allows) and a DXGI
+    /// device manager around it, for DXVA decoding.
+    fn dxva_manager(
+        &self,
+    ) -> std::result::Result<(Arc<SharedDevice>, IMFDXGIDeviceManager), String> {
+        let create = self
+            .create_dxgi_device_manager
+            .ok_or("MFCreateDXGIDeviceManager is not available")?;
+        let device = d3d11_windows::shared_device()?;
+        // SAFETY: plain COM calls; out values owned.
         unsafe {
-            let flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-            let mut device: Option<ID3D11Device> = None;
-            let mut made = D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                flags,
-                Some(&levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                None,
-            );
-            if made.is_err() {
-                // Windows 7 without the platform update rejects 11_1.
-                made = D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_HARDWARE,
-                    HMODULE::default(),
-                    flags,
-                    Some(&levels[1..]),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    None,
-                );
-            }
-            made.ok()?;
-            let device = device?;
-            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-                let _ = mt.SetMultithreadProtected(true);
-            }
             let mut token = 0u32;
             let mut raw = std::ptr::null_mut();
-            create(&mut token, &mut raw).ok().ok()?;
+            create(&mut token, &mut raw)
+                .ok()
+                .map_err(|e| format!("MFCreateDXGIDeviceManager: {e}"))?;
             if raw.is_null() {
-                return None;
+                return Err("MFCreateDXGIDeviceManager returned nothing".into());
             }
             let manager = IMFDXGIDeviceManager::from_raw(raw);
-            manager.ResetDevice(&device, token).ok()?;
-            Some((device, manager))
+            manager
+                .ResetDevice(&device.device, token)
+                .map_err(|e| format!("IMFDXGIDeviceManager::ResetDevice: {e}"))?;
+            Ok((device, manager))
         }
     }
+}
+
+/// Where [`MfVideoDecoder::pull`] puts the pictures.
+enum Sink<'a> {
+    /// Copied to system memory.
+    Cpu(&'a mut Vec<VideoFrame>),
+    /// Left on the GPU.
+    Textures(&'a mut Vec<ZeroCopyFrame>),
+}
+
+/// What [`MfVideoDecoder::texture_from`] made of an output sample.
+enum Textured {
+    Frame(Box<ZeroCopyFrame>),
+    BeforeFloor,
+    /// The sample (to be copied instead) and why it is no texture.
+    NotATexture(IMFSample, &'static str),
 }
 
 /// A locked output buffer: the luma plane starts at offset 0 of
@@ -1353,49 +1769,33 @@ impl VideoDecoder for MfVideoDecoder {
     }
 
     fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>> {
-        ensure_com();
-        let Some((headers, body)) = self.input_bytes(packet)? else {
-            return Ok(Vec::new());
-        };
-        let prefix: &[u8] = if headers { &self.headers } else { &[] };
-        if prefix.is_empty() && body.len() == 0 {
-            return Ok(Vec::new());
-        }
-        let sample = self.make_sample(prefix, &body, packet)?;
-        self.keyframe_seen |= packet.is_keyframe;
-        let mut frames = Vec::new();
-        let mut attempts = 0;
-        loop {
-            // SAFETY: COM call on the live transform.
-            match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
-                Ok(()) => break,
-                Err(e) if e.code() == MF_E_NOTACCEPTING && attempts < 3 => {
-                    attempts += 1;
-                    self.pull(&mut frames)?;
-                }
-                Err(e) => return Err(hwdec_err("IMFTransform::ProcessInput", e)),
-            }
-        }
-        self.discontinuity = false;
-        self.pull(&mut frames)?;
+        let mut frames = std::mem::take(&mut self.pending_cpu);
+        self.decode_into(packet, &mut Sink::Cpu(&mut frames))?;
         Ok(frames)
     }
 
-    fn flush(&mut self) -> Result<Vec<VideoFrame>> {
-        ensure_com();
-        // SAFETY: COM call on the live transform.
-        unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
-            .map_err(|e| hwdec_err("MFT_MESSAGE_COMMAND_DRAIN", e))?;
-        let mut frames = Vec::new();
-        loop {
-            let before = frames.len();
-            self.pull(&mut frames)?;
-            if frames.len() - before < MAX_OUTPUTS_PER_PULL {
-                break;
-            }
+    fn decode_dmabuf(&mut self, packet: &Packet) -> Result<Option<Vec<ZeroCopyFrame>>> {
+        if !self.textures_now() {
+            return Ok(None);
         }
-        self.discontinuity = true;
+        let mut frames = Vec::new();
+        self.decode_into(packet, &mut Sink::Textures(&mut frames))?;
+        Ok(Some(frames))
+    }
+
+    fn flush(&mut self) -> Result<Vec<VideoFrame>> {
+        let mut frames = std::mem::take(&mut self.pending_cpu);
+        self.drain_into(&mut Sink::Cpu(&mut frames))?;
         Ok(frames)
+    }
+
+    fn flush_dmabuf(&mut self) -> Result<Option<Vec<ZeroCopyFrame>>> {
+        if !self.textures_now() {
+            return Ok(None);
+        }
+        let mut frames = Vec::new();
+        self.drain_into(&mut Sink::Textures(&mut frames))?;
+        Ok(Some(frames))
     }
 
     fn reset(&mut self) -> Result<()> {
@@ -1412,6 +1812,7 @@ impl VideoDecoder for MfVideoDecoder {
         self.discontinuity = true;
         self.send_headers = true;
         self.keyframe_seen = false;
+        self.pending_cpu.clear();
         Ok(())
     }
 

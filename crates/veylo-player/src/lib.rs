@@ -480,6 +480,13 @@ pub struct DmaBufExport {
     /// releases the buffer unrendered.
     #[cfg(target_os = "android")]
     pub direct: Option<crate::hwdec::mediacodec::direct::DirectLease>,
+    /// Windows: the picture is this Direct3D 11 texture of the hardware
+    /// decoder (NV12 / P010) on the device it shares with the presenter,
+    /// instead of a DMA-BUF; `planes` is empty and `width` x `height` is
+    /// the texture's (coded) size. Dropping it hands the texture back to
+    /// the decoder.
+    #[cfg(windows)]
+    pub d3d11: Option<crate::hwdec::d3d11_windows::D3d11Picture>,
 }
 
 /// A decoded hardware picture exported as a Linux DMA-BUF without copying

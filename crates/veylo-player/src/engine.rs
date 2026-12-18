@@ -5185,6 +5185,8 @@ mod tests {
                 hardware_buffer: None,
                 #[cfg(target_os = "android")]
                 direct: None,
+                #[cfg(windows)]
+                d3d11: None,
                 planes: vec![
                     DmaBufPlane {
                         offset: 0,

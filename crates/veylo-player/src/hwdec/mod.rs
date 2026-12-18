@@ -27,6 +27,8 @@ mod zerocopy;
 
 #[cfg(target_os = "android")]
 pub mod android_image;
+#[cfg(windows)]
+pub mod d3d11_windows;
 /// Direct-to-display output (MediaCodec into the display's window): policy
 /// and bookkeeping, no FFI (tested on every host).
 pub mod direct_output;
@@ -34,6 +36,10 @@ pub mod direct_output;
 pub mod mediacodec;
 #[cfg(windows)]
 pub mod mf;
+/// How many decoder textures the display may hold (Windows D3D11 decode);
+/// no OS types, tested on every host.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod texture_hold;
 #[cfg(target_os = "macos")]
 pub mod videotoolbox;
 

@@ -52,9 +52,12 @@ use crate::{PlayerError, Result};
 
 #[cfg(windows)]
 pub mod d3d11;
+#[cfg(windows)]
+pub mod dcomp_windows;
 pub mod deinterlace;
 #[cfg(not(windows))]
 pub mod dmabuf_egl;
+pub mod hdr_policy;
 
 /// How the last picture reached the GPU.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -112,6 +115,16 @@ pub enum DmaBufImportPath {
     /// the driver converts to R'G'B' (Y'CbCr buffers without
     /// `GL_EXT_YUV_target`, and R'G'B' buffers always).
     HardwareBufferExternal,
+    /// Windows: the hardware decoder's own Direct3D 11 texture (NV12 /
+    /// P010), sampled where it was decoded; Y'CbCr -> R'G'B' runs in the
+    /// shader.
+    #[cfg(windows)]
+    D3d11Texture,
+    /// Windows: the decoder's picture copied on the GPU into a texture of
+    /// the presenter's (the decoder's pool could not spare its own, or
+    /// its textures cannot be sampled); still no system-memory copy.
+    #[cfg(windows)]
+    D3d11GpuCopy,
 }
 
 /// What a CPU frame's texture upload depends on, so a redraw of the same
