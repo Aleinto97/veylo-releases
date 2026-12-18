@@ -104,7 +104,10 @@ if [ -n "$previous" ]; then
     start_app
     sleep 20
     check_running "previous build"
-    adb shell run-as "$pkg" sh -c 'echo ci-update-marker > files/ci-update-marker'
+    # One string: adb joins its arguments with spaces, so a redirection passed as separate
+    # arguments would be done by the device's own shell (in /, as "shell"), not inside run-as.
+    adb shell "run-as $pkg sh -c 'echo ci-update-marker > files/ci-update-marker'" \
+        || fail "could not write a marker into the previous build's data"
     r=$(adb shell run-as "$pkg" ls files 2>&1 | tr -d '\r' || true)
     has core.sqlite3 "$r" || fail "the previous build created no files/core.sqlite3 (files: $r)"
     adb shell am force-stop "$pkg"
