@@ -65,12 +65,17 @@ check_running() {
     has "$pkg/" "$resumed" || fail "$what: no resumed activity of $pkg (${resumed:-none})"
     crash=$(adb logcat -d -b crash || true)
     if has "$pkg" "$crash"; then fail "$what: a crash-buffer entry names $pkg"; fi
-    # Everything the app writes is logcat tag "veylo" (stdout/stderr included).
-    local all ours
-    all=$(adb logcat -d 2>/dev/null || true)
-    if grep -qE 'Unable to find native library|ClassNotFoundException|UnsatisfiedLinkError|FATAL EXCEPTION' <<<"$all"; then
-        fail "$what: the log shows a load failure or a Java crash"
+    # Load failures and Java crashes of OUR process only: the system image's own apps log
+    # ClassNotFoundException and the like all the time (Settings did, on the phone image).
+    # A crash that killed the process is caught above (not running, crash buffer).
+    local all ours bad
+    all=$(adb logcat -d --pid="$pid" 2>/dev/null || true)
+    bad=$(grep -E 'Unable to find native library|ClassNotFoundException|UnsatisfiedLinkError|FATAL EXCEPTION' <<<"$all" | head -5 || true)
+    if [ -n "$bad" ]; then
+        echo "$bad"
+        fail "$what: Veylo's own log shows a load failure or a Java crash"
     fi
+    # Everything the app writes is logcat tag "veylo" (stdout/stderr included).
     ours=$(adb logcat -d -s veylo:* 2>/dev/null || true)
     if grep -qE "${LOG_ERRORS:-panicked at|Could not}" <<<"$ours"; then fail "$what: Veylo logged a panic or a start error"; fi
     if adb shell run-as "$pkg" ls files/last-panic.txt >/dev/null 2>&1; then fail "$what: files/last-panic.txt exists (the Rust side panicked)"; fi

@@ -49,8 +49,11 @@ pub async fn fetch_subtitle(source: &str, headers: &[(String, String)]) -> Resul
         });
     }
     if lower.starts_with("file://") {
+        // Only a file on this machine: a host would be another computer's share on Windows
+        // (opening it sends this account's sign-in to that computer) and is no path elsewhere.
         let path = url::Url::parse(source)
             .ok()
+            .filter(|u| u.host_str().is_none_or(str::is_empty))
             .and_then(|u| u.to_file_path().ok())
             .ok_or_else(|| anyhow!("The subtitle path is not valid."))?;
         return Ok(LocalSubtitle { path, temp: None });
@@ -216,8 +219,14 @@ mod tests {
                 temp: None
             }
         );
-        let got = block_on(fetch_subtitle("file:///media/subs/b%20c.vtt", &[])).unwrap();
-        assert_eq!(got.path, PathBuf::from("/media/subs/b c.vtt"));
+        // A file link needs a drive letter on Windows.
+        let (link, path) = if cfg!(windows) {
+            ("file:///C:/media/subs/b%20c.vtt", r"C:\media\subs\b c.vtt")
+        } else {
+            ("file:///media/subs/b%20c.vtt", "/media/subs/b c.vtt")
+        };
+        let got = block_on(fetch_subtitle(link, &[])).unwrap();
+        assert_eq!(got.path, PathBuf::from(path));
         assert!(got.temp.is_none());
     }
 
@@ -231,6 +240,11 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(!e.contains("host-only"), "{e}");
+        // Another computer's share is not a local subtitle, on any system.
+        let e = block_on(fetch_subtitle("file://other-pc/share/a.srt", &[]))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(e, "The subtitle path is not valid.");
         let e = block_on(fetch_subtitle(
             "https://[bad-ipv6/secret.srt?token=abc",
             &[],

@@ -153,7 +153,10 @@ fn arc(
     } else if !sweep && span > 0. {
         span -= TAU;
     }
-    let steps = ((span.abs() / (PI / 10.)).ceil() as usize).max(2);
+    // One segment per 18 degrees. The small allowance keeps a half turn at ten segments where
+    // the system's atan2 rounds pi one step differently (macOS), so every platform draws the
+    // same outline and a circle's topmost point is one of its points.
+    let steps = ((span.abs() / (PI / 10.) - 1e-3).ceil() as usize).max(2);
     for i in 1..steps {
         let a = start + span * i as f32 / steps as f32;
         let (s, c) = a.sin_cos();
