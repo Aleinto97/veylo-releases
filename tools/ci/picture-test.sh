@@ -22,8 +22,16 @@ log="${shot%.png}.log"
 rm -f "$shot" "$shot.txt"
 if [ "$(uname -s)" != Darwin ] && [ -n "${DISPLAY:-}" ]; then unset WAYLAND_DISPLAY; fi
 code=0
-VEYLO_DX_DATA="$data" VEYLO_PROFILE=1 RUST_BACKTRACE=1 VEYLO_RENDERER="$renderer" VEYLO_PICTURE_TEST="$shot" \
-    timeout 120 "$exe" "$clip" >"$log" 2>&1 || code=$?
+# The app ends the test itself (VEYLO_PICTURE_TEST_TIMEOUT, 60 s); the watchdog is for a hang.
+# No `timeout` command here: macOS has none.
+VEYLO_DX_DATA="$data" VEYLO_PROFILE=1 RUST_BACKTRACE=1 VEYLO_NO_DIALOG=1 VEYLO_RENDERER="$renderer" \
+    VEYLO_PICTURE_TEST="$shot" "$exe" "$clip" >"$log" 2>&1 &
+pid=$!
+( sleep 120; kill -9 "$pid" 2>/dev/null ) >/dev/null 2>&1 &
+watchdog=$!
+wait "$pid" || code=$?
+pkill -P "$watchdog" 2>/dev/null || true
+kill "$watchdog" 2>/dev/null || true
 grep -m1 '^veylo: drawing with' "$log" || true
 grep -E 'CPU fallback|could not start|reopening on' "$log" || true
 line=$(cat "$shot.txt" 2>/dev/null || true)
