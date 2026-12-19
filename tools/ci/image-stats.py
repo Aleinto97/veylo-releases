@@ -3,6 +3,7 @@
 
   image-stats.py <shot.png>                      {"width", "height", "mean", "colours", "dark"}
   image-stats.py <shot.png> --compare <b.png>    also "changed": fraction of pixels that differ
+  ... --compare <b.png> --min-changed 0.01       exit 1 unless at least that fraction differs
   image-stats.py <shot.png> --require-picture    exit 1 if the screen is black or one flat colour
   image-stats.py <shot.png> --require-ui         exit 1 unless an interface is drawn: light detail
                                                  (text, buttons) away from the top and bottom
@@ -146,6 +147,9 @@ def main():
     least = float(args[args.index("--min-saturated") + 1]) if "--min-saturated" in args else 0.25
     if "--require-video" in args and out["saturated"] < least:
         print(f"{args[0]}: no video picture (the test clip's colour bars are not on screen)", file=sys.stderr)
+        return 1
+    if "--min-changed" in args and out.get("changed", 0.0) < float(args[args.index("--min-changed") + 1]):
+        print(f"{args[0]}: too little changed against the other screenshot", file=sys.stderr)
         return 1
     return 0
 

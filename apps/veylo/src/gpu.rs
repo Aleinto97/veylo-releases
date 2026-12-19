@@ -558,7 +558,7 @@ pub(crate) mod profile {
     /// Counts every egui pass; with `VEYLO_PROFILE` set, a thread prints the count every five
     /// seconds as `Veylo profile passes total=<n>` (printing never wakes the UI).
     pub fn install(ctx: &egui::Context) {
-        if std::env::var_os("VEYLO_PROFILE").is_none() {
+        if !crate::profile_enabled() {
             return;
         }
         ctx.on_end_pass(

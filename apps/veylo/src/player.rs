@@ -13,6 +13,10 @@ pub fn resolution_class(width: i64, height: i64) -> &'static str {
 pub mod appearance;
 pub mod choices;
 mod gestures;
+#[cfg(target_os = "android")]
+mod layer_android;
+#[cfg(target_os = "android")]
+pub use layer_android::apply_preference as apply_video_output;
 mod online;
 mod stats_hud;
 
@@ -254,9 +258,24 @@ impl RenderPrefs {
         let mut settings = backend::load_settings();
         self.write_to_settings(&mut settings);
         let _ = backend::save_settings(&settings);
-        let base = playback::config::render_settings(presenter.settings(), &settings, false, false);
+        let base = playback::config::render_settings(
+            presenter.settings(),
+            &settings,
+            hdr_surface(),
+            false,
+        );
         presenter.set_settings(appearance.apply_to(base));
     }
+}
+
+/// Whether the picture reaches an HDR surface, which Settings' passthrough curve needs: Android,
+/// while a direct codec renders HDR into the video layer. The GPU renderer draws into the
+/// interface's SDR surface everywhere.
+fn hdr_surface() -> bool {
+    #[cfg(target_os = "android")]
+    return layer_android::hdr_surface();
+    #[cfg(not(target_os = "android"))]
+    false
 }
 
 /// The Up Next card on screen: what plays next and the seconds left, counted only while playing.
@@ -275,6 +294,9 @@ pub struct Session {
     /// Keeps the present thread running; cleared when the session goes.
     present_alive: Arc<AtomicBool>,
     present_thread: Option<std::thread::JoinHandle<()>>,
+    /// Android: the video layer under the interface, kept up while this session lives.
+    #[cfg(target_os = "android")]
+    layer: layer_android::LayerLink,
     /// The RGBA fallback picture, without the GL presenter.
     fallback: Option<Fallback>,
     /// Shader programs for the stream's transfer were asked for.
@@ -417,11 +439,17 @@ impl Session {
         let settings = backend::load_settings();
         // A retry after zero-copy pictures could not be drawn asks for CPU pictures once.
         let dmabuf = presenter.supports_dmabuf_import() && !presenter.take_dmabuf_skip();
+        // Android: where the presenter cannot import the decoder's buffers, the decoder is
+        // still asked, for direct output alone (it then lends pictures only to the display).
+        #[cfg(target_os = "android")]
+        let direct_only = layer_android::direct_only(presenter);
+        #[cfg(not(target_os = "android"))]
+        let direct_only = false;
         let cfg = playback::build_engine_config(
             url,
             &playback::PlaybackConfig {
                 // Zero-copy only where the presenter can import DMA-BUFs.
-                prefer_dmabuf: dmabuf,
+                prefer_dmabuf: dmabuf || direct_only,
                 prefer_hwdec: hardware,
                 disk_cache: settings.rust_ssd_cache,
                 parallel_http: settings.rust_parallel_http,
@@ -430,11 +458,16 @@ impl Session {
                 ..Default::default()
             },
         );
+        // Android: the layer a stream may decode straight into, up before the stream chooses
+        // its output (it goes again with this value if the open fails).
+        #[cfg(target_os = "android")]
+        let layer = layer_android::LayerLink::new(presenter, &settings);
         let (handle, rx, _) = PlayerEngine::start(cfg)?;
         let id = SESSION.fetch_add(1, Relaxed) + 1;
         presenter.reset_for_new_session();
         // Settings' HDR curve and target, gamut, sharpening and debanding; the egui surface
-        // is SDR and no wide-gamut screen is known here.
+        // is SDR and no wide-gamut screen is known here (Android: the session's layer link
+        // sets `hdr_surface` while a direct codec renders HDR into the video layer).
         presenter.set_settings(playback::config::render_settings(
             presenter.settings(),
             &settings,
@@ -452,6 +485,8 @@ impl Session {
         let present_alive = Arc::new(AtomicBool::new(true));
         let alive = present_alive.clone();
         let target = presenter.clone();
+        #[cfg(target_os = "android")]
+        let mut pump = layer_android::DirectPump::new(handle.clock());
         let present_thread = std::thread::Builder::new()
             .name("veylo-present".into())
             .spawn(move || loop {
@@ -460,6 +495,16 @@ impl Session {
                         if !alive.load(Relaxed) {
                             break;
                         }
+                        // A direct picture goes to the display at its time; the interface
+                        // only hears that one did (captions and the position follow it).
+                        #[cfg(target_os = "android")]
+                        let frame = match pump.present(frame) {
+                            layer_android::Pumped::Layer(wake) => {
+                                ctx.request_repaint_after(wake.unwrap_or(Duration::from_micros(1)));
+                                continue;
+                            }
+                            layer_android::Pumped::Gpu(frame) => frame,
+                        };
                         if target.submit_frame(frame) {
                             // Not `request_repaint()`: egui runs two passes for each of
                             // those, which would draw every picture twice.
@@ -479,6 +524,8 @@ impl Session {
             id,
             present_alive,
             present_thread: Some(present_thread),
+            #[cfg(target_os = "android")]
+            layer,
             fallback: None,
             warmed: false,
             title,
@@ -488,7 +535,7 @@ impl Session {
             last_save: Instant::now(),
             previous_position: None,
             watched: 0.,
-            profile: std::env::var_os("VEYLO_PROFILE").map(|_| Profile::default()),
+            profile: crate::profile_enabled().then(Profile::default),
             seen: false,
             failed: false,
             fullscreen: cfg!(target_os = "android"),
@@ -850,7 +897,15 @@ impl Session {
         // The picture first, under everything else: the GL presenter draws
         // over the whole framebuffer (letterbox bars included) on every
         // repaint, black until the first picture arrives.
-        if let Some(cb) = presenter.paint_callback(ctx.screen_rect(), self.fit, s.paused) {
+        // Android: while the decoder renders into the layer under the window, the picture's
+        // rectangle is left transparent instead (`VideoPresenter::under_layer_active`).
+        #[cfg(target_os = "android")]
+        let under_layer = self.layer.frame(&ctx, presenter, handle, s, self.fit);
+        #[cfg(not(target_os = "android"))]
+        let under_layer = false;
+        if under_layer {
+            // Nothing to draw: the display composes the picture itself.
+        } else if let Some(cb) = presenter.paint_callback(ctx.screen_rect(), self.fit, s.paused) {
             ctx.layer_painter(egui::LayerId::background()).add(cb);
             if presenter.wants_repaint() {
                 ctx.request_repaint();
@@ -881,7 +936,11 @@ impl Session {
             presenter.warm_up(s.transfer);
         }
         let counters = presenter.counters();
-        if !self.seen && (counters.uploaded > 0 || presenter.has_frame() || self.fallback.is_some())
+        if !self.seen
+            && (counters.uploaded > 0
+                || presenter.has_frame()
+                || self.fallback.is_some()
+                || under_layer)
         {
             self.seen = true;
             if let Some(p) = self.profile.as_mut() {
@@ -2420,6 +2479,10 @@ impl Session {
                 drawn: counters.drawn,
                 coalesced: counters.coalesced,
                 dynamic_peak_nits: presenter.dynamic_peak_nits(),
+                #[cfg(target_os = "android")]
+                video_output: self.layer.output(s),
+                #[cfg(not(target_os = "android"))]
+                video_output: None,
             };
             let diag = handle.diagnostics();
             self.stats.show(
@@ -2461,7 +2524,11 @@ impl Session {
         }
         if let Some(p) = self.profile.as_mut() {
             if !(s.paused || s.ended || dead) {
-                if let Some(line) = p.tick(handle, s, presenter) {
+                #[cfg(target_os = "android")]
+                let output = self.layer.output(s);
+                #[cfg(not(target_os = "android"))]
+                let output = None;
+                if let Some(line) = p.tick(handle, s, presenter, output) {
                     eprintln!("{line}");
                 }
             }
@@ -6560,6 +6627,11 @@ struct ProfileSample {
     upload_p50_us: u32,
     upload_p95_us: u32,
     av_offset_ms: f64,
+    /// Direct output (Android): pictures released to the display and dropped as late in this
+    /// session, and whether the picture leaves as HDR.
+    direct_shown: u64,
+    direct_late: u64,
+    hdr_out: bool,
     path: &'static str,
 }
 
@@ -6607,6 +6679,7 @@ impl Profile {
         handle: &PlayerHandle,
         s: &EngineState,
         presenter: &VideoPresenter,
+        output: Option<playback::VideoOutput>,
     ) -> Option<String> {
         let (start, base) = self.start?;
         let now = Instant::now();
@@ -6628,11 +6701,19 @@ impl Profile {
             upload_p50_us: percentile(&self.upload_us, 0.50),
             upload_p95_us: percentile(&self.upload_us, 0.95),
             av_offset_ms: s.audio_sync_offset_ms,
-            path: draw_path_word(
-                presenter.draw_info().path,
-                presenter.has_gl_renderer(),
-                c.cpu_draws,
-            ),
+            direct_shown: output.map_or(0, |o| o.rendered),
+            direct_late: output.map_or(0, |o| o.late),
+            hdr_out: output.is_some_and(|o| o.hdr),
+            path: if output.is_some_and(|o| o.direct) {
+                // The decoder renders into the display's layer: nothing is drawn here.
+                "direct"
+            } else {
+                draw_path_word(
+                    presenter.draw_info().path,
+                    presenter.has_gl_renderer(),
+                    c.cpu_draws,
+                )
+            },
         };
         self.upload_us.clear();
         Some(profile_line(&sample))
@@ -6683,7 +6764,7 @@ fn profile_line(p: &ProfileSample) -> String {
          drop_late={} drop_error={} drop_host={} coalesced={} uploaded={} drawn={} \
          dmabuf_draws={} cpu_draws={} import_failures={} \
          upload_p50_us={} upload_p95_us={} rebuffers={} audio_underruns={} av_offset_ms={} \
-         path={}",
+         direct_shown={} direct_late={} hdr_out={} path={}",
         p.time_ms,
         fixed(p.pos_secs, 3),
         fixed(p.target_fps, 3),
@@ -6703,6 +6784,9 @@ fn profile_line(p: &ProfileSample) -> String {
         c.rebuffers,
         c.underruns,
         fixed(p.av_offset_ms, 1),
+        p.direct_shown,
+        p.direct_late,
+        u8::from(p.hdr_out),
         p.path,
     )
 }
@@ -8029,6 +8113,9 @@ mod tests {
             upload_p50_us: 812,
             upload_p95_us: 1450,
             av_offset_ms: f64::NAN,
+            direct_shown: 0,
+            direct_late: 0,
+            hdr_out: false,
             path: "dmabuf",
         });
         assert_eq!(
@@ -8037,7 +8124,7 @@ mod tests {
              drop_late=1 drop_error=0 drop_host=2 coalesced=3 uploaded=45 drawn=50 \
              dmabuf_draws=49 cpu_draws=1 import_failures=2 \
              upload_p50_us=812 upload_p95_us=1450 rebuffers=0 audio_underruns=4 av_offset_ms=0.0 \
-             path=dmabuf"
+             direct_shown=0 direct_late=0 hdr_out=0 path=dmabuf"
         );
         let fields = line.strip_prefix("Veylo playback ").unwrap();
         for field in fields.split(' ') {
@@ -8046,7 +8133,7 @@ mod tests {
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'));
             if key == "path" {
-                assert!(["dmabuf", "cpu", "cpu_fallback", "none"].contains(&value));
+                assert!(["dmabuf", "cpu", "cpu_fallback", "none", "direct"].contains(&value));
             } else {
                 assert!(value.parse::<f64>().is_ok_and(f64::is_finite), "{field}");
             }

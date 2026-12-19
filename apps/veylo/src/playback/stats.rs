@@ -20,6 +20,26 @@ pub struct HostCounters {
     pub coalesced: u64,
     /// Peak brightness measured in the picture (HDR), if measured.
     pub dynamic_peak_nits: Option<f32>,
+    /// Which output shows the picture, where the platform has more than one (Android).
+    pub video_output: Option<VideoOutput>,
+}
+
+/// The video output of a stream: the GPU renderer, or the decoder straight into a display layer
+/// under the interface.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VideoOutput {
+    /// The decoder renders into the display's own layer (no copy, no draw).
+    pub direct: bool,
+    /// The picture reaches the display as HDR (not tone-mapped).
+    pub hdr: bool,
+    /// What reaches the display, in words: "Dolby Vision", "HDR10", "HDR10+", "HLG", "SDR",
+    /// or "SDR tone-mapped" (HDR made SDR by the GPU renderer).
+    pub signal: &'static str,
+    /// Why this output (fixed words from the player's policy), e.g. why direct was declined.
+    pub reason: &'static str,
+    /// Direct output: pictures released to the display in this session, and dropped as late.
+    pub rendered: u64,
+    pub late: u64,
 }
 
 /// Every figure of the overlay, typed.
@@ -279,6 +299,7 @@ mod tests {
             drawn: 97,
             coalesced: 1,
             dynamic_peak_nits: Some(812.0),
+            video_output: None,
         };
         let s = PlaybackStats::collect(&diag, &state, Some(draw), host);
         assert_eq!((s.width, s.height), (3840, 2160));
@@ -306,6 +327,7 @@ mod tests {
             drawn: 8,
             coalesced: 1,
             dynamic_peak_nits: None,
+            video_output: None,
         };
         let draw = DrawInfo {
             path: DrawPath::CpuUpload,

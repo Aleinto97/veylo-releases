@@ -141,7 +141,11 @@ impl StatsHud {
         if !presenter.has_gl_renderer() && presenter.counters().cpu_draws > 0 {
             draw.path = DrawPath::CpuUpload;
         }
-        let render = presenter.settings();
+        let mut render = presenter.settings();
+        // A direct HDR picture is not tone-mapped: the stream's signal goes to the display.
+        if host.video_output.is_some_and(|o| o.hdr) {
+            render.hdr_tone_map = HdrToneMapMode::Passthrough;
+        }
         let quality = classify_quality(diag, state);
 
         let target_w = if self.expanded { 440. * u } else { 390. * u };
@@ -799,12 +803,28 @@ fn show_pipeline_tab(
     if let Some(gpu) = crate::presenter::VideoPresenter::current() {
         kv_line(ui, u, "GPU", gpu.backend_label(), PEARL);
     }
+    let direct = host.video_output.is_some_and(|o| o.direct);
+    if let Some(out) = host.video_output {
+        kv_line(
+            ui,
+            u,
+            "Output",
+            &video_output_label(out),
+            if out.direct { HW_GREEN } else { PEARL },
+        );
+        // Why this output: for the GPU, why direct output was declined.
+        kv_line(ui, u, "Reason", out.reason, PEARL);
+    }
     kv_line(
         ui,
         u,
         "Import",
-        &render_path_label(draw.path),
-        if zc { HW_GREEN } else { PEARL },
+        &if direct {
+            "Display layer (no copy)".to_owned()
+        } else {
+            render_path_label(draw.path)
+        },
+        if zc || direct { HW_GREEN } else { PEARL },
     );
     let tm = if render.hdr_tone_map == HdrToneMapMode::Passthrough {
         "Passthrough".to_owned()
@@ -1492,6 +1512,19 @@ fn gamut_label(g: OutputGamut) -> &'static str {
     }
 }
 
+/// `"Direct to display · Dolby Vision"`, `"GPU · SDR tone-mapped"`: which output shows the
+/// picture and what reaches the display, with direct output's own counters.
+fn video_output_label(out: crate::playback::VideoOutput) -> String {
+    if out.direct {
+        format!(
+            "Direct to display \u{b7} {} \u{b7} {} shown, {} late",
+            out.signal, out.rendered, out.late
+        )
+    } else {
+        format!("GPU \u{b7} {}", out.signal)
+    }
+}
+
 fn render_path_label(p: DrawPath) -> String {
     match p {
         DrawPath::None => "None".into(),
@@ -1570,6 +1603,10 @@ pub fn build_redacted_report(
             crate::presenter::VideoPresenter::current()
                 .map_or_else(|| "none".to_owned(), |p| p.backend_label().to_owned())
         ),
+        host.video_output.map_or_else(
+            || "Output: GPU".to_owned(),
+            |out| format!("Output: {} ({})", video_output_label(out), out.reason),
+        ),
         format!(
             "Timing: decode p50/p95/max = {}/{}/{} ms; late p95 = {} ms; interval p95 = {} ms",
             ms_val(diag.decode_ms.p50),
@@ -1631,6 +1668,29 @@ fn copy_to_clipboard(ctx: &egui::Context, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_output_labels_say_what_reaches_the_display() {
+        let dv = crate::playback::VideoOutput {
+            direct: true,
+            hdr: true,
+            signal: "Dolby Vision",
+            reason: "Dolby Vision on a Dolby Vision display",
+            rendered: 240,
+            late: 1,
+        };
+        assert_eq!(
+            video_output_label(dv),
+            "Direct to display \u{b7} Dolby Vision \u{b7} 240 shown, 1 late"
+        );
+        let gpu = crate::playback::VideoOutput {
+            direct: false,
+            hdr: false,
+            signal: "SDR tone-mapped",
+            ..dv
+        };
+        assert_eq!(video_output_label(gpu), "GPU \u{b7} SDR tone-mapped");
+    }
 
     #[test]
     fn quality_classifies_stalled_dropping_judder_and_smooth() {

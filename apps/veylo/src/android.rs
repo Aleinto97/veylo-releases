@@ -40,6 +40,10 @@ fn android_main(app: AndroidApp) {
 fn current_app() -> Option<AndroidApp> {
     APP.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
+/// The activity has been handed over (JNI calls through `with_activity` can work).
+pub(crate) fn activity_ready() -> bool {
+    APP.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
 pub fn files_dir() -> Result<PathBuf> {
     FILES.get().cloned().context("Activity storage unavailable")
 }
@@ -142,7 +146,7 @@ fn install_early_panic_hook(file: PathBuf) {
 }
 
 /// A system property ("ro.build.characteristics"), None when unset.
-fn property(name: &std::ffi::CStr) -> Option<String> {
+pub(crate) fn property(name: &std::ffi::CStr) -> Option<String> {
     let mut value = [0 as libc::c_char; 92]; // PROP_VALUE_MAX
                                              // SAFETY: a NUL-terminated name and a PROP_VALUE_MAX buffer, as bionic requires.
     let n = unsafe { libc::__system_property_get(name.as_ptr(), value.as_mut_ptr()) };
@@ -501,7 +505,7 @@ pub fn open_url(url: &str) -> Result<()> {
 }
 
 /// Run a JNI block with the NativeActivity's local reference, clearing any Java exception on error.
-fn with_activity<T>(
+pub(crate) fn with_activity<T>(
     f: impl FnOnce(&mut Env<'_>, &JObject<'_>) -> jni::errors::Result<T>,
 ) -> Result<T> {
     let app = current_app().context("Activity unavailable")?;
@@ -656,7 +660,7 @@ pub fn paste_text() -> Result<Option<String>> {
 }
 /// Load an app class bundled in `classes.dex` using the Activity's class loader (system
 /// `FindClass` from native threads only searches boot classes).
-fn load_app_class<'local>(
+pub(crate) fn load_app_class<'local>(
     env: &mut Env<'local>,
     activity: &JObject<'_>,
     name: &str,

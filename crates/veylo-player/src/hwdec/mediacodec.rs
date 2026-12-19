@@ -714,6 +714,9 @@ struct Csd {
     hdr: HdrMetadata,
     /// Bit depth above 8 announced by the record.
     ten_bit: bool,
+    /// The transfer the sequence parameter set signals (H.264 / HEVC VUI),
+    /// for streams whose container says nothing about it.
+    transfer: Option<TransferFunction>,
 }
 
 const H264_NAL_IDR: u8 = 5;
@@ -760,12 +763,18 @@ fn csd_from_nals(kind: Kind, nals: &[&[u8]]) -> Option<Csd> {
                 .first()
                 .and_then(|s| s.get(1))
                 .is_some_and(|&p| matches!(p, 110 | 122 | 244));
+            let transfer = sps
+                .first()
+                .and_then(|n| n.get(1..))
+                .and_then(|ebsp| bitstream::h264::Sps::parse(&bitstream::rbsp_from_ebsp(ebsp)).ok())
+                .and_then(|s| s.color_signal().transfer);
             Some(Csd {
                 csd0: Some(csd0),
                 csd1: Some(csd1),
                 prefix,
                 hdr: HdrMetadata::default(),
                 ten_bit,
+                transfer,
             })
         }
         Kind::Hevc => {
@@ -784,12 +793,19 @@ fn csd_from_nals(kind: Kind, nals: &[&[u8]]) -> Option<Csd> {
                 .iter()
                 .filter_map(|n| bitstream::hevc::sei_hdr_metadata(n))
                 .fold(HdrMetadata::default(), |acc, h| h.merge_fallback(&acc));
+            let transfer = sets
+                .iter()
+                .find(|n| hevc_type(n) == HEVC_NAL_SPS)
+                .and_then(|n| bitstream::hevc::ParsedNal::new(n).ok())
+                .and_then(|p| bitstream::hevc::Sps::parse(&p.rbsp).ok())
+                .and_then(|s| s.color_signal().transfer);
             Some(Csd {
                 prefix: csd0.clone(),
                 csd0: Some(csd0),
                 csd1: None,
                 hdr,
                 ten_bit: cfg.bit_depth_luma_minus8 > 0 || cfg.general_profile_idc == 2,
+                transfer,
             })
         }
         Kind::Vp9 | Kind::Av1 => None,
@@ -1776,6 +1792,8 @@ struct MediaCodecDecoder {
     signal: ColorSignal,
     track_signal: ColorSignal,
     sei_hdr: HdrMetadata,
+    /// The stream carries HDR10+ (ST 2094-40) SEI messages.
+    hdr10_plus: bool,
     seek_floor: Option<f64>,
     /// Which access units a seek pre-roll may leave unqueued (H.264 /
     /// HEVC).
@@ -1869,6 +1887,7 @@ impl MediaCodecDecoder {
             kind,
             ten_bit: wants_ten_bit(track, csd.as_ref()),
             sei_hdr: csd.as_ref().map(|c| c.hdr).unwrap_or_default(),
+            hdr10_plus: false,
             track: track.clone(),
             codec: None,
             name: "mediacodec".to_owned(),
@@ -2316,6 +2335,16 @@ impl MediaCodecDecoder {
             for nal in &nals {
                 if let Some(h) = bitstream::hevc::sei_hdr_metadata(nal) {
                     self.sei_hdr = h.merge_fallback(&self.sei_hdr);
+                }
+                if !self.hdr10_plus
+                    && matches!(
+                        bitstream::hevc::sei_dynamic_hdr_metadata(nal),
+                        Some(bitstream::DynamicHdrMetadata::Hdr10Plus(_))
+                    )
+                {
+                    // In-band ST 2094-40 SEI: a decoder that knows HDR10+
+                    // passes it on with its pictures (direct output).
+                    self.hdr10_plus = true;
                 }
             }
         }
@@ -3275,6 +3304,8 @@ impl VideoDecoder for MediaCodecDecoder {
     }
 
     fn reset(&mut self) -> Result<()> {
+        // Before the flush: a codec that is to go needs none.
+        self.direct_redecide();
         self.flush_codec();
         self.seek_floor = None;
         Ok(())

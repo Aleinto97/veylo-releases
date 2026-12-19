@@ -10,8 +10,12 @@ pub(super) static BETTER_POSTERS: std::sync::atomic::AtomicBool =
 pub(super) static HDR_OUTPUT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 
-/// Windows: send HDR to an HDR screen (the setting, kept in memory for the player).
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+/// "HDR output": send HDR to a display that shows it (the setting, kept in memory for the
+/// player). Android: off makes the display count as SDR (`video_layer_android.rs`).
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "android")),
+    allow(dead_code)
+)]
 pub fn hdr_output() -> bool {
     HDR_OUTPUT.load(std::sync::atomic::Ordering::Relaxed)
 }
