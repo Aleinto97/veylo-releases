@@ -7,19 +7,30 @@
 //! faults per frame, and redundant kernel page-zeroing while keeping RAM
 //! tightly bounded and immediately reclaimable via [`clear`].
 
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 /// Buffers smaller than this are left to the standard allocator (avoids pool
 /// overhead for tiny test frames).
 const MIN_POOLED_BYTES: usize = 64 * 1024;
-/// Maximum number of plane buffers kept idle in the pool at once.
-const MAX_POOLED_BUFFERS: usize = 4;
-/// Maximum total capacity (bytes) held idle across all pooled plane buffers:
-/// enough for one full 4K P010 frame (~25 MiB), two 4K NV12 frames, or four
-/// 1080p NV12 frames without bloating idle RSS.
+/// Maximum number of plane buffers kept idle in the pool at once: two
+/// frames of three planes (I420) or three of two (NV12/P010).
+const MAX_POOLED_BUFFERS: usize = 6;
+/// Total capacity (bytes) held idle across all pooled plane buffers for
+/// frames up to 4K NV12 (two frames of ~12.4 MiB) and 1080p of any format.
 const MAX_POOLED_TOTAL_BYTES: usize = 28 * 1024 * 1024;
+/// The budget follows the resolution class: this many times the largest
+/// pooled plane, so two whole 4:2:0 frames always fit (a frame is its luma
+/// plane plus half that again in chroma). For 4K P010 (16.6 MiB luma) that
+/// is ~50 MiB, two frames, where the fixed budget held one and every other
+/// frame went back to the allocator.
+const BUDGET_PER_LARGEST_PLANE: usize = 3;
 /// Largest single plane eligible for pooling (covers 4K P010 luma ~16.6 MiB).
 const MAX_SINGLE_POOLED_BYTES: usize = 20 * 1024 * 1024;
+
+/// The idle budget for a pool whose largest plane is `largest` bytes.
+fn budget_for(largest: usize) -> usize {
+    MAX_POOLED_TOTAL_BYTES.max(largest.saturating_mul(BUDGET_PER_LARGEST_PLANE))
+}
 
 struct PoolState {
     buffers: Vec<Vec<u8>>,
@@ -37,6 +48,19 @@ impl PoolState {
 
 static PLANE_POOL: Mutex<PoolState> = Mutex::new(PoolState::new());
 
+/// Locks the pool. A thread that panicked while holding it (nothing in
+/// here panics, but a poisoned lock must not disable pooling for the rest
+/// of the process) leaves buffers that are still valid: the lock is taken
+/// over and the byte count recomputed.
+fn lock_pool() -> MutexGuard<'static, PoolState> {
+    PLANE_POOL.lock().unwrap_or_else(|poisoned| {
+        PLANE_POOL.clear_poison();
+        let mut pool = poisoned.into_inner();
+        pool.total_cap = pool.buffers.iter().map(Vec::capacity).sum();
+        pool
+    })
+}
+
 /// Returns whether a buffer of capacity `cap` is a good fit for `need` bytes
 /// without wasting excessive RAM.
 #[inline]
@@ -49,17 +73,16 @@ fn fits(cap: usize, need: usize) -> bool {
 /// ready for `extend_from_slice` without zero-filling.
 pub fn take_plane_empty(capacity: usize) -> Vec<u8> {
     if capacity >= MIN_POOLED_BYTES {
-        if let Ok(mut pool) = PLANE_POOL.lock() {
-            if let Some(idx) = pool
-                .buffers
-                .iter()
-                .position(|b| fits(b.capacity(), capacity))
-            {
-                let mut buf = pool.buffers.swap_remove(idx);
-                pool.total_cap = pool.total_cap.saturating_sub(buf.capacity());
-                buf.clear();
-                return buf;
-            }
+        let mut pool = lock_pool();
+        if let Some(idx) = pool
+            .buffers
+            .iter()
+            .position(|b| fits(b.capacity(), capacity))
+        {
+            let mut buf = pool.buffers.swap_remove(idx);
+            pool.total_cap = pool.total_cap.saturating_sub(buf.capacity());
+            buf.clear();
+            return buf;
         }
     }
     Vec::with_capacity(capacity)
@@ -72,23 +95,27 @@ pub fn take_plane_empty(capacity: usize) -> Vec<u8> {
 /// same-sized plane avoids `memset(0)` entirely in safe Rust. Among the
 /// buffers that fit, one already initialized to at least `len` bytes is
 /// preferred, so only a pool holding nothing but shorter buffers pays a
-/// (tail-only) zero fill. The returned bytes are always initialized: stale
-/// contents of a previous frame, or zeros.
+/// (tail-only) zero fill.
+///
+/// The contents are unspecified: stale bytes of an earlier frame when a
+/// pooled buffer is reused, zeros when it is freshly allocated (or for a
+/// size the pool does not cover). They are always initialized, so this is
+/// sound, but a caller must write every byte it later reads; one that
+/// needs zeros (padding, a partial write) must clear the buffer itself.
 pub fn take_plane_writable(len: usize) -> Vec<u8> {
     if len >= MIN_POOLED_BYTES {
-        if let Ok(mut pool) = PLANE_POOL.lock() {
-            if let Some(idx) = pick_writable(&pool.buffers, len) {
-                let mut buf = pool.buffers.swap_remove(idx);
-                pool.total_cap = pool.total_cap.saturating_sub(buf.capacity());
-                drop(pool);
-                if buf.len() >= len {
-                    buf.truncate(len);
-                } else {
-                    // Zero only the never-initialized tail, outside the lock.
-                    buf.resize(len, 0);
-                }
-                return buf;
+        let mut pool = lock_pool();
+        if let Some(idx) = pick_writable(&pool.buffers, len) {
+            let mut buf = pool.buffers.swap_remove(idx);
+            pool.total_cap = pool.total_cap.saturating_sub(buf.capacity());
+            drop(pool);
+            if buf.len() >= len {
+                buf.truncate(len);
+            } else {
+                // Zero only the never-initialized tail, outside the lock.
+                buf.resize(len, 0);
             }
+            return buf;
         }
     }
     vec![0u8; len]
@@ -126,11 +153,20 @@ pub fn recycle_plane(buf: Vec<u8>) {
     // which must never stall decoders waiting on `PLANE_POOL`.
     let mut evicted: Vec<Vec<u8>> = Vec::new();
     let rejected = {
-        let Ok(mut pool) = PLANE_POOL.lock() else {
-            return;
-        };
+        let mut pool = lock_pool();
+        // The resolution class of what is being pooled now: the newest
+        // plane counts, so a drop from 4K to 1080p shrinks the budget
+        // again as the large planes are evicted.
+        let largest = pool
+            .buffers
+            .iter()
+            .map(Vec::capacity)
+            .chain(std::iter::once(cap))
+            .max()
+            .unwrap_or(cap);
+        let budget = budget_for(largest);
         while pool.buffers.len() >= MAX_POOLED_BUFFERS
-            || pool.total_cap.saturating_add(cap) > MAX_POOLED_TOTAL_BYTES
+            || pool.total_cap.saturating_add(cap) > budget
         {
             if pool.buffers.is_empty() {
                 break;
@@ -139,7 +175,7 @@ pub fn recycle_plane(buf: Vec<u8>) {
             pool.total_cap = pool.total_cap.saturating_sub(old.capacity());
             evicted.push(old);
         }
-        if pool.total_cap.saturating_add(cap) <= MAX_POOLED_TOTAL_BYTES {
+        if pool.total_cap.saturating_add(cap) <= budget {
             pool.total_cap += cap;
             pool.buffers.push(buf);
             None
@@ -155,22 +191,18 @@ pub fn recycle_plane(buf: Vec<u8>) {
 ///
 /// The buffers are moved out under the lock and freed after it is released.
 pub fn clear() {
-    let drained = match PLANE_POOL.lock() {
-        Ok(mut pool) => {
-            pool.total_cap = 0;
-            std::mem::take(&mut pool.buffers)
-        }
-        Err(_) => return,
+    let drained = {
+        let mut pool = lock_pool();
+        pool.total_cap = 0;
+        std::mem::take(&mut pool.buffers)
     };
     drop(drained);
 }
 
 /// Idle plane buffers and their total capacity in bytes (diagnostics/tests).
 pub fn stats() -> (usize, usize) {
-    PLANE_POOL
-        .lock()
-        .map(|p| (p.buffers.len(), p.total_cap))
-        .unwrap_or((0, 0))
+    let pool = lock_pool();
+    (pool.buffers.len(), pool.total_cap)
 }
 
 /// Hint the platform C allocator to return freed heap arenas to the OS.
@@ -305,6 +337,56 @@ mod tests {
         assert_eq!(stats(), (0, 0));
         // Trimming is always safe to call.
         trim_process_memory();
+    }
+
+    /// 4K P010: 16.6 MB luma and 8.3 MB interleaved chroma per frame.
+    const UHD_P010_LUMA: usize = 3840 * 2160 * 2;
+    const UHD_P010_CHROMA: usize = UHD_P010_LUMA / 2;
+
+    #[test]
+    fn two_4k_p010_frames_stay_pooled() {
+        let _g = serial();
+        clear();
+        for _ in 0..2 {
+            recycle_plane(vec![0u8; UHD_P010_LUMA]);
+            recycle_plane(vec![0u8; UHD_P010_CHROMA]);
+        }
+        let (n, total) = stats();
+        assert_eq!(n, 4, "both frames' planes are kept");
+        assert_eq!(total, 2 * (UHD_P010_LUMA + UHD_P010_CHROMA));
+        // A 1080p plane afterwards keeps the budget of the 4K class while
+        // 4K planes are still pooled, and it stays bounded.
+        recycle_plane(vec![0u8; 1920 * 1080]);
+        let (_, total) = stats();
+        assert!(total <= budget_for(UHD_P010_LUMA));
+        // Small frames alone keep the small fixed budget.
+        clear();
+        for _ in 0..MAX_POOLED_BUFFERS {
+            recycle_plane(vec![0u8; 1920 * 1080 * 2]);
+        }
+        let (_, total) = stats();
+        assert!(total <= MAX_POOLED_TOTAL_BYTES);
+        clear();
+    }
+
+    #[test]
+    fn a_poisoned_lock_does_not_disable_the_pool() {
+        let _g = serial();
+        clear();
+        recycle_plane(vec![0u8; 256 * 1024]);
+        let _ = std::thread::spawn(|| {
+            let _held = PLANE_POOL.lock().unwrap_or_else(|p| p.into_inner());
+            panic!("poison the pool");
+        })
+        .join();
+        assert_eq!(stats(), (1, 256 * 1024), "the pool is recovered");
+        assert!(!PLANE_POOL.is_poisoned());
+        let len = 256 * 1024;
+        let got = take_plane_writable(len);
+        assert_eq!(got.len(), len);
+        recycle_plane(got);
+        assert_eq!(stats().0, 1, "still pooling");
+        clear();
     }
 
     #[test]

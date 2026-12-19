@@ -355,6 +355,9 @@ pub struct Session {
     busy: Option<&'static str>,
     /// A short status line and when it goes.
     flash: Option<(String, Instant)>,
+    /// The engine's last recoverable problem seen (`EngineState::warning`), to
+    /// tell a new one from the same one.
+    last_warning: Option<String>,
     /// The automatic switch to the next source after a failed open was made.
     fallback_tried: bool,
     /// The error panel was up last frame (its first frame focuses Retry on a TV).
@@ -526,6 +529,7 @@ impl Session {
             resume_done: false,
             busy: None,
             flash: None,
+            last_warning: None,
             fallback_tried: false,
             notice_shown: false,
             gestures: Gestures::default(),
@@ -697,6 +701,17 @@ impl Session {
         let s = &*state;
         if let Some(msg) = self.online.poll(handle) {
             self.flash = Some((msg, Instant::now() + FLASH));
+        }
+        // A recoverable engine problem: playback goes on, so at most a short line.
+        if s.warning != self.last_warning {
+            self.last_warning.clone_from(&s.warning);
+            if let Some(msg) = s
+                .warning
+                .as_deref()
+                .and_then(|w| warning_notice(w, self.seen))
+            {
+                self.flash = Some((msg.to_owned(), Instant::now() + FLASH));
+            }
         }
         // The sleep timer pauses once, then is gone.
         match self.sleep {
@@ -6423,13 +6438,31 @@ fn press_end(
     f.is_finite().then(|| f.clamp(0., 1.))
 }
 
-/// The engine's error for an external subtitle file it could not read; it
-/// keeps playing after one, so the picture is not given up for it.
-const SUBTITLE_LOAD_ERROR: &str = "loading subtitles ";
-
-/// An engine error that stops playback (every error but a subtitle load).
+/// An engine error stops playback: the engine reports only unplayable sources in
+/// `error`; everything it plays on after (a failed seek or track switch, a decode
+/// error mid-stream, an unreadable subtitle file) is a `warning` instead.
 fn fatal_error(error: Option<&str>) -> bool {
-    error.is_some_and(|e| !e.starts_with(SUBTITLE_LOAD_ERROR))
+    error.is_some()
+}
+
+/// The fixed English line for a recoverable engine problem, if it is worth one
+/// (never the engine's own text: it can carry a file name or a link). Subtitle
+/// files are reported by the subtitle flow itself; decode hiccups only in the log.
+/// `seen`: a picture was shown (before one, a failed seek is the resume position).
+fn warning_notice(warning: &str, seen: bool) -> Option<&'static str> {
+    if warning.starts_with("seek to ") {
+        Some(if seen {
+            "Could not jump there"
+        } else {
+            "Could not resume there; playing from the start"
+        })
+    } else if warning.starts_with("selecting audio track") {
+        Some("Could not switch the audio track")
+    } else if warning.starts_with("subtitle track not available") {
+        Some("Could not switch the subtitles")
+    } else {
+        None
+    }
 }
 
 // ---- Playback profile (`VEYLO_PROFILE`) -------------------------------------
@@ -7866,12 +7899,23 @@ mod tests {
     }
 
     #[test]
-    fn a_subtitle_load_error_does_not_end_playback() {
-        use super::fatal_error;
+    fn only_the_engine_error_ends_playback_and_warnings_stay_fixed_text() {
+        use super::{fatal_error, warning_notice};
         assert!(!fatal_error(None));
-        assert!(!fatal_error(Some("loading subtitles a.srt: invalid data")));
         assert!(fatal_error(Some("opening source: connection refused")));
-        assert!(fatal_error(Some("loading subtitlesX")));
+        let seek = "seek to 12.000 s failed: https://example.invalid/x?token=1";
+        assert_eq!(warning_notice(seek, true), Some("Could not jump there"));
+        assert!(warning_notice(seek, false).is_some_and(|m| m.contains("from the start")));
+        assert!(warning_notice("selecting audio track 2: gone", true).is_some());
+        // The subtitle flow and the log speak for these.
+        assert_eq!(
+            warning_notice("loading subtitles a.srt: invalid data", true),
+            None
+        );
+        assert_eq!(
+            warning_notice("video decode at 3.000 s: corrupt slice", true),
+            None
+        );
     }
 
     #[test]
