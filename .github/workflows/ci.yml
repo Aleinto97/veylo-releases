@@ -614,8 +614,13 @@ jobs:
       - name: Picture test (colour bars reach the screen)
         run: VEYLO_REQUIRE_VIDEO=1 tools/ci/launch-check.sh "$VEYLO_EXE" "$OUT/macos-bars.png" 20 -- "$GITHUB_WORKSPACE/apps/veylo/assets/colour-bars.mp4"
       # The renderer reads back its own frame and measures the six bars: the default (OpenGL)
-      # and Metal through wgpu, both on the GPU path.
+      # and Metal through wgpu, both on the GPU path. The system video layer is off here
+      # (VEYLO_VIDEO_OUTPUT=gpu): the window server composites it, so the renderer cannot read it
+      # back, and the app's own `screencapture` (no Screen Recording grant) sees it at a third of
+      # its level. The launch check above captures the layer from outside and finds the bars.
       - name: Renderer colour test (default, Metal)
+        env:
+          VEYLO_VIDEO_OUTPUT: gpu
         run: |
           set -euo pipefail
           tools/ci/picture-test.sh "$VEYLO_EXE" "$OUT/macos-colour-default.png" auto 0
