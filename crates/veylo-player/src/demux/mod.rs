@@ -37,10 +37,11 @@ pub mod wav;
 pub use dual::DualSourceDemuxer;
 
 use std::fs::File;
-use std::io::{Read, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use crate::io::{HttpConfig, HttpRangeReader};
+use crate::io::http::{open_http_source, HttpSource};
+use crate::io::{CancelToken, HttpConfig, HttpStatsHandle};
 use crate::{ColorSpace, Demuxer, PlayerError, ReadSeek, Result, TransferFunction};
 
 /// Container formats recognised by [`open_file`].
@@ -226,48 +227,117 @@ pub fn open_reader(reader: Box<dyn ReadSeek>) -> Result<Box<dyn Demuxer>> {
 }
 
 /// Streams an `http://` / `https://` URL with Range requests, sending
-/// `headers` (e.g. `Authorization`) on every request. The URL and header
-/// values are never logged or included in errors.
+/// `headers` (e.g. `Authorization`) on every request to its origin. The URL
+/// and header values are never logged or included in errors.
 ///
 /// HLS playlists (`.m3u8`, or a body starting with `#EXTM3U`) open as
-/// [`hls::HlsDemuxer`]; playlists served without byte-range support are
-/// recognised too.
+/// [`hls::HlsDemuxer`] and DASH manifests (`.mpd`, or `<MPD`) as
+/// [`dash::DashDemuxer`]; servers without byte-range support are read front
+/// to back (see [`crate::io::http::SequentialHttpReader`]).
 pub fn open_url(url: &str, headers: &[(String, String)]) -> Result<Box<dyn Demuxer>> {
-    let hint = url::Url::parse(url)
-        .ok()
-        .and_then(|u| format_from_extension(Path::new(u.path())));
-    if hint == Some(ContainerFormat::Hls) {
-        return Ok(Box::new(hls::HlsDemuxer::open_url(url, headers)?));
-    }
-    if hint == Some(ContainerFormat::Dash) {
-        return Ok(Box::new(dash::DashDemuxer::open_url(url, headers)?));
-    }
     let config = HttpConfig {
         headers: headers.to_vec(),
         ..HttpConfig::default()
     };
-    let mut reader = match HttpRangeReader::open(url, config) {
-        Ok(r) => r,
-        Err(e @ PlayerError::Network(_)) => {
-            // Playlists are often generated per request, without byte ranges.
-            return match hls::HlsDemuxer::sniff_url(url, headers) {
-                Some(hls) => Ok(Box::new(hls?)),
-                None => Err(e),
-            };
+    open_http(url, config).map(|(d, _)| d)
+}
+
+/// Opens an HTTP(S) URL with `config` (headers, caches, cancel token), and
+/// the stats handle of its range reader when it streams through one. The
+/// URL is requested once: a server without byte ranges is read from the
+/// probe's own response, and a playlist found by its bytes is read from
+/// there too; an unreachable server fails at once, without a second open.
+pub(crate) fn open_http(
+    url: &str,
+    config: HttpConfig,
+) -> Result<(Box<dyn Demuxer>, Option<HttpStatsHandle>)> {
+    let hint = url::Url::parse(url)
+        .ok()
+        .and_then(|u| format_from_extension(Path::new(u.path())));
+    let headers = config.headers.clone();
+    let cancel = config.cancel.clone();
+    if hint == Some(ContainerFormat::Hls) {
+        let d = hls::HlsDemuxer::open_url_with(url, &headers, cancel)?;
+        return Ok((Box::new(d), None));
+    }
+    if hint == Some(ContainerFormat::Dash) {
+        let d = dash::DashDemuxer::open_url_with(url, &headers, cancel)?;
+        return Ok((Box::new(d), None));
+    }
+    match open_http_source(url, config)? {
+        HttpSource::Ranged(mut reader) => {
+            let stats = reader.stats_handle();
+            let label = reader.label().to_string();
+            let format = sniff_format(&mut reader, hint, &label)?;
+            match format {
+                ContainerFormat::Hls | ContainerFormat::Dash => {
+                    // A manifest is small: read it from the reader.
+                    let text = read_manifest(&mut reader, &label)?;
+                    drop(reader);
+                    let base = url::Url::parse(url)
+                        .map_err(|_| PlayerError::Network("invalid URL".into()))?;
+                    open_manifest(format, base, &headers, cancel, &text)
+                }
+                _ => Ok((open_format(Box::new(reader), format)?, Some(stats))),
+            }
         }
-        Err(e) => return Err(e),
+        HttpSource::Sequential(mut reader) => {
+            let label = reader.label().to_string();
+            let mut head = [0u8; HEAD_LEN];
+            let n = read_head(&mut reader, &mut head)?;
+            let format = detect_format(&head[..n]).or(hint).ok_or_else(|| {
+                PlayerError::Demux(format!("unrecognised container from {label}"))
+            })?;
+            reader.seek(SeekFrom::Start(0))?;
+            match format {
+                ContainerFormat::Hls | ContainerFormat::Dash => {
+                    let text = read_manifest(&mut reader, &label)?;
+                    // Relative URIs resolve against where the redirects led.
+                    let base = reader.final_url();
+                    drop(reader);
+                    open_manifest(format, base, &headers, cancel, &text)
+                }
+                _ => Ok((open_format(Box::new(reader), format)?, None)),
+            }
+        }
+    }
+}
+
+/// Largest manifest read through [`open_http`].
+const MAX_MANIFEST_BYTES: u64 = 16 << 20;
+
+/// The whole (bounded) manifest text from the start of `reader`.
+fn read_manifest(reader: &mut dyn ReadSeek, label: &str) -> Result<String> {
+    let mut bytes = Vec::new();
+    reader.seek(SeekFrom::Start(0))?;
+    reader
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(PlayerError::Demux(format!(
+            "manifest from {label} is too large"
+        )));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| PlayerError::Demux(format!("manifest from {label} is not UTF-8 text")))
+}
+
+/// Opens an HLS playlist or DASH manifest already downloaded from `base`.
+fn open_manifest(
+    format: ContainerFormat,
+    base: url::Url,
+    headers: &[(String, String)],
+    cancel: Option<CancelToken>,
+    text: &str,
+) -> Result<(Box<dyn Demuxer>, Option<HttpStatsHandle>)> {
+    let d: Box<dyn Demuxer> = if format == ContainerFormat::Hls {
+        Box::new(hls::HlsDemuxer::open_url_text(base, headers, cancel, text)?)
+    } else {
+        Box::new(dash::DashDemuxer::open_url_text(
+            base, headers, cancel, text,
+        )?)
     };
-    let label = reader.label().to_string();
-    let format = sniff_format(&mut reader, hint, &label)?;
-    if format == ContainerFormat::Hls {
-        drop(reader);
-        return Ok(Box::new(hls::HlsDemuxer::open_url(url, headers)?));
-    }
-    if format == ContainerFormat::Dash {
-        drop(reader);
-        return Ok(Box::new(dash::DashDemuxer::open_url(url, headers)?));
-    }
-    open_format(Box::new(reader), format)
+    Ok((d, None))
 }
 
 fn has_scheme(source: &str, scheme: &str) -> bool {
@@ -591,6 +661,7 @@ mod http_tests {
     use super::test_util::{ffmpeg_sample, remove, write_temp};
     use super::*;
     use crate::io::test_server::{ServerOptions, TestServer};
+    use crate::io::HttpRangeReader;
     use crate::{AudioCodec, Packet, SubtitleCodec, TrackKind, VideoCodec};
     use std::sync::atomic::Ordering;
 
@@ -866,5 +937,45 @@ mod http_tests {
         );
         let e = open_source(&server.url("/x.txt"), &[]).err().unwrap();
         assert!(e.to_string().contains("unrecognised container"), "{e}");
+    }
+
+    #[test]
+    fn missing_file_costs_one_request() {
+        let server = TestServer::start(vec![], ServerOptions::default());
+        let e = open_source(&server.url("/gone.mkv?t=SECRET"), &[])
+            .err()
+            .unwrap();
+        assert!(
+            e.to_string().contains("404") && !e.to_string().contains("SECRET"),
+            "{e}"
+        );
+        let requests =
+            server.state.gets.load(Ordering::SeqCst) + server.state.heads.load(Ordering::SeqCst);
+        assert_eq!(requests, 1);
+    }
+
+    #[test]
+    fn servers_without_range_support_still_play() {
+        let Some(path) = multi_track_sample("norange.mkv", "srt") else {
+            return;
+        };
+        let bytes = std::fs::read(&path).unwrap();
+        let server = TestServer::start(
+            vec![("/v/norange.mkv", bytes)],
+            ServerOptions {
+                ignore_ranges: true,
+                head_allowed: false,
+                ..ServerOptions::default()
+            },
+        );
+        let mut http = open_source(&server.url("/v/norange.mkv"), &[]).expect("sequential open");
+        let mut local = open_file(&path).unwrap();
+        assert_eq!(http.info(), local.info());
+        assert_eq!(collect(&mut *http), collect(&mut *local));
+        // Seeking back reopens the stream from the start.
+        http.seek(0.0).unwrap();
+        local.seek(0.0).unwrap();
+        assert_eq!(collect(&mut *http), collect(&mut *local));
+        remove(&path);
     }
 }

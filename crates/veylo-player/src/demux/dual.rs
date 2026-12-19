@@ -7,6 +7,9 @@
 //! their ids by [`AUDIO_TRACK_OFFSET`], so they never collide with the video
 //! source's ids, and its selected track starts as the playing one. Packets
 //! from both sources are merged in decode order (DTS, falling back to PTS).
+//!
+//! A failing audio source does not end playback: the picture goes on
+//! without it (with a warning) and the next seek tries the audio again.
 
 use crate::{AudioTrackInfo, Demuxer, MediaInfo, Packet, Result, TrackKind};
 
@@ -82,6 +85,9 @@ pub struct DualSourceDemuxer {
     /// After switching to the audio source mid-play, its packets before this
     /// time were already covered and are dropped.
     audio_skip_before: Option<f64>,
+    /// The audio source failed: playback goes on with the picture alone
+    /// until a seek brings the audio back.
+    audio_failed: bool,
 }
 
 impl DualSourceDemuxer {
@@ -124,7 +130,24 @@ impl DualSourceDemuxer {
             external,
             position: None,
             audio_skip_before: None,
+            audio_failed: false,
         }
+    }
+
+    /// Whether the separate audio source failed and playback continues
+    /// without it (until a seek manages to bring it back).
+    pub fn external_audio_failed(&self) -> bool {
+        self.audio_failed
+    }
+
+    /// Takes the audio source out after an error: the picture plays on.
+    fn drop_audio(&mut self, e: &crate::PlayerError) {
+        if !self.audio_failed {
+            log::warn!("dual: the separate audio source failed ({e}); playing on without it");
+        }
+        self.audio_failed = true;
+        self.audio.peeked = None;
+        self.audio.eof = true;
     }
 
     /// The playing audio comes from the separate audio source.
@@ -136,9 +159,9 @@ impl DualSourceDemuxer {
         let external = self.external;
         self.video
             .fill(|p| !(external && p.kind == TrackKind::Audio), |_| {})?;
-        if external {
+        if external && !self.audio_failed {
             let skip = self.audio_skip_before;
-            self.audio.fill(
+            let filled = self.audio.fill(
                 |p| {
                     p.kind == TrackKind::Audio
                         && skip.is_none_or(|t| {
@@ -147,7 +170,10 @@ impl DualSourceDemuxer {
                         })
                 },
                 |p| p.track_id = p.track_id.wrapping_add(AUDIO_TRACK_OFFSET),
-            )?;
+            );
+            if let Err(e) = filled {
+                self.drop_audio(&e);
+            }
             if self.audio.peeked.is_some() {
                 self.audio_skip_before = None;
             }
@@ -203,7 +229,16 @@ impl Demuxer for DualSourceDemuxer {
             (v, a)
         });
         v?;
-        a
+        match a {
+            Ok(()) => {
+                if self.audio_failed {
+                    log::info!("dual: the separate audio source is back after the seek");
+                }
+                self.audio_failed = false;
+            }
+            Err(e) => self.drop_audio(&e),
+        }
+        Ok(())
     }
 
     fn select_audio_track(&mut self, track_id: u32) -> Result<()> {
@@ -817,5 +852,58 @@ mod tests {
         assert!(audio.iter().all(|p| p.track_id == embedded_id));
         remove(&vp);
         remove(&ap);
+    }
+
+    /// An audio source whose network fails after `left` packets.
+    struct Flaky {
+        inner: Mock,
+        left: usize,
+    }
+
+    impl Demuxer for Flaky {
+        fn info(&self) -> &MediaInfo {
+            self.inner.info()
+        }
+        fn next_packet(&mut self) -> Result<Option<Packet>> {
+            if self.left == 0 {
+                return Err(PlayerError::Network("audio host: connection reset".into()));
+            }
+            self.left -= 1;
+            self.inner.next_packet()
+        }
+        fn seek(&mut self, time_secs: f64) -> Result<()> {
+            if self.left == 0 {
+                return Err(PlayerError::Network("audio host: connection reset".into()));
+            }
+            self.inner.seek(time_secs)
+        }
+        fn select_audio_track(&mut self, track_id: u32) -> Result<()> {
+            self.inner.select_audio_track(track_id)
+        }
+        fn select_subtitle_track(&mut self, track_id: Option<u32>) -> Result<()> {
+            self.inner.select_subtitle_track(track_id)
+        }
+    }
+
+    #[test]
+    fn failing_external_audio_leaves_the_picture_playing() {
+        let audio = Flaky {
+            inner: audio_mock(4.0),
+            left: 10,
+        };
+        let mut d = DualSourceDemuxer::new(Box::new(video_mock(4.0, false)), Box::new(audio));
+        let all = drain(&mut d);
+        assert!(d.external_audio_failed());
+        let video = all.iter().filter(|p| p.kind == TrackKind::Video).count();
+        assert_eq!(video, 40, "every video packet still arrives");
+        let audio = all.iter().filter(|p| p.kind == TrackKind::Audio).count();
+        assert!(audio <= 10, "{audio}");
+        // A seek with the audio still failing keeps the video going.
+        d.seek(1.0).unwrap();
+        let rest = drain(&mut d);
+        assert!(rest
+            .iter()
+            .any(|p| p.kind == TrackKind::Video && p.dts_secs > 3.8));
+        assert!(d.external_audio_failed());
     }
 }

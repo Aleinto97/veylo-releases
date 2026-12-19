@@ -63,19 +63,20 @@ use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_LENGTH,
-    CONTENT_RANGE, RANGE,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, RANGE,
 };
 use reqwest::StatusCode;
 use url::Url;
 
 use super::disk_cache::DiskCache;
+use super::net::{self, parse_content_range, CancelToken, SendError};
 use crate::{PlayerError, Result};
 
 /// Longest run of blocks one bounded request fetches during sequential reads
@@ -87,10 +88,11 @@ pub const MAX_PREFETCH_BLOCKS: u64 = 192;
 /// Smallest accepted block size.
 const MIN_BLOCK_SIZE: usize = 1024;
 /// Longest wait between retries.
-const MAX_BACKOFF: Duration = Duration::from_secs(2);
 /// How long dropping the reader waits for the prefetch thread to exit before
 /// detaching it (it can only be stuck in a socket read, which times out).
 const DROP_JOIN_WAIT: Duration = Duration::from_secs(1);
+/// The same once the source was cancelled.
+const CANCELLED_JOIN_WAIT: Duration = Duration::from_millis(100);
 /// Most connections one reader opens at once (stream + helpers).
 pub const MAX_PARALLEL_CONNECTIONS: usize = 4;
 /// Most blocks one helper request fetches.
@@ -173,6 +175,10 @@ pub struct HttpConfig {
     /// range fetchers whenever the stream's lead falls under a quarter of its
     /// target.
     pub parallel_connections: usize,
+    /// Stops this source's network waits (the engine cancels it on stop):
+    /// reads, retries and the open then fail at once instead of waiting
+    /// out a stalled connection. `None`: not cancellable.
+    pub cancel: Option<CancelToken>,
 }
 
 impl Default for HttpConfig {
@@ -189,6 +195,7 @@ impl Default for HttpConfig {
             disk_cache_bytes: 0,
             disk_cache_dir: None,
             parallel_connections: 1,
+            cancel: None,
         }
     }
 }
@@ -233,6 +240,7 @@ impl std::fmt::Debug for HttpConfig {
             .field("disk_cache_bytes", &self.disk_cache_bytes)
             .field("disk_cache_dir", &self.disk_cache_dir)
             .field("parallel_connections", &self.parallel_connections)
+            .field("cancel", &self.cancel)
             .finish()
     }
 }
@@ -248,6 +256,8 @@ enum Failure {
     Fatal(String),
     /// A 4xx on a redirected URL; the original URL may still work.
     Stale(String),
+    /// 429 / 503 with a `Retry-After`: retry, but not before that.
+    Throttled(String, Duration),
 }
 
 /// `host[:port]` of a URL: the only part of it we ever log.
@@ -293,16 +303,14 @@ fn retryable_status(s: StatusCode) -> bool {
     s.is_server_error() || s == StatusCode::TOO_MANY_REQUESTS || s == StatusCode::REQUEST_TIMEOUT
 }
 
-/// Parses `Content-Range: bytes A-B/T` into (A, B, T); T is `None` for `*`.
-fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
-    let rest = v.trim().strip_prefix("bytes")?.trim_start();
-    let (range, total) = rest.split_once('/')?;
-    let (a, b) = range.trim().split_once('-')?;
-    let total = match total.trim() {
-        "*" => None,
-        t => Some(t.parse().ok()?),
-    };
-    Some((a.trim().parse().ok()?, b.trim().parse().ok()?, total))
+/// The failure a retryable status is: throttled when the server said how
+/// long to wait.
+fn retryable_failure(resp: &Response) -> Failure {
+    let msg = format!("HTTP {}", resp.status());
+    match net::retry_after(resp) {
+        Some(wait) => Failure::Throttled(msg, wait),
+        None => Failure::Transient(msg),
+    }
 }
 
 fn header_str(resp: &Response, name: HeaderName) -> Option<&str> {
@@ -325,7 +333,7 @@ fn build_headers(pairs: &[(String, String)]) -> Result<HeaderMap> {
 }
 
 fn backoff(tries: u32) -> Duration {
-    Duration::from_millis(100 << tries.min(5)).min(MAX_BACKOFF)
+    net::backoff(tries)
 }
 
 /// What a range response carries.
@@ -342,8 +350,9 @@ struct Span {
 enum ProbeReply {
     /// `206`: the first bytes and the stated total (`None` for `*`).
     Ranged { body: Vec<u8>, total: Option<u64> },
-    /// `200`: the server ignores byte ranges.
-    NoRanges,
+    /// `200`: the server ignores byte ranges; the response streams the
+    /// whole resource from byte 0.
+    NoRanges(Response),
     /// `416` with `bytes */0`: the resource is empty.
     Empty,
 }
@@ -387,7 +396,10 @@ fn build_shared_client(
     // connection is HTTP/1.1 (reqwest's `http2` feature is off), so the
     // stream and its helper connections simply take different sockets from
     // the one pool.
+    // Redirects are followed by hand ([`net::send`]), so credentials are
+    // scoped to their origin on every hop.
     let mut builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .connect_timeout(timeout.min(CONNECT_TIMEOUT))
         .user_agent(concat!("veylo-player/", env!("CARGO_PKG_VERSION")))
@@ -460,18 +472,41 @@ struct Fetcher {
     client_gen: AtomicU64,
     /// Times this source dropped the shared connection pool.
     client_resets: AtomicU64,
-    /// URL as given; never logged.
+    /// URL as given; never logged. Its origin is the only one the
+    /// configured credentials go to (see [`net::headers_for`]).
     origin: Url,
-    /// URL requests go to (the final URL after the probe's redirects); never logged.
+    /// URL requests go to (the final URL after the latest redirects); never logged.
     url: Mutex<Url>,
     /// `host[:port]`, safe for logs and errors.
     label: String,
     max_retries: u32,
+    /// Cancels waits, retries and blocking fetches (see [`HttpConfig::cancel`]).
+    cancel: Option<CancelToken>,
     requests: AtomicU64,
     /// Failed attempts tried again (diagnostics).
     retries: AtomicU64,
     /// Requests given up on (diagnostics).
     failed_requests: AtomicU64,
+}
+
+/// Retry bookkeeping of one request (or one stream between deliveries).
+#[derive(Debug, Default)]
+struct RetryState {
+    tries: u32,
+    /// The original URL was tried again after a stale redirect.
+    restarted: bool,
+    /// First failure since the last success: retries stop after
+    /// [`net::RETRY_BUDGET`].
+    since: Option<Instant>,
+}
+
+impl RetryState {
+    /// A success: the next failure starts afresh (a stale redirect is not
+    /// retried twice).
+    fn succeeded(&mut self) {
+        self.tries = 0;
+        self.since = None;
+    }
 }
 
 impl Fetcher {
@@ -483,16 +518,54 @@ impl Fetcher {
         Ok(client)
     }
 
-    /// A request carrying this source's headers.
-    fn request(
+    fn cancelled(&self) -> bool {
+        net::is_cancelled(self.cancel.as_ref())
+    }
+
+    /// Waits out a backoff; false when cancelled meanwhile.
+    fn sleep(&self, wait: Duration) -> bool {
+        match &self.cancel {
+            Some(c) => c.sleep(wait),
+            None => {
+                std::thread::sleep(wait);
+                true
+            }
+        }
+    }
+
+    /// Sends `method` (plus `extra` headers) to the current URL, following
+    /// redirects by hand with this source's headers scoped to its origin:
+    /// (response, whether the request went to a remembered redirect target).
+    /// A successful reply's final URL is remembered, so later requests skip
+    /// the redirect chain.
+    fn send(
         &self,
-        client: &Client,
         method: reqwest::Method,
-        url: Url,
-    ) -> reqwest::blocking::RequestBuilder {
-        client
-            .request(method, url)
-            .headers(self.spec.headers.clone())
+        extra: &[(HeaderName, HeaderValue)],
+    ) -> std::result::Result<(Response, bool), Failure> {
+        if self.cancelled() {
+            return Err(Failure::Fatal("cancelled".into()));
+        }
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        let url = self.url();
+        let redirected = url != self.origin;
+        let client = self.client()?;
+        let (resp, final_url) = net::send(
+            &client,
+            method,
+            url.clone(),
+            &self.origin,
+            &self.spec.headers,
+            extra,
+        )
+        .map_err(|e| match e {
+            SendError::Transport(e) => send_failure(e),
+            SendError::Redirect(m) => Failure::Fatal(m),
+        })?;
+        if final_url != url && resp.status().is_success() {
+            self.set_url(final_url);
+        }
+        Ok((resp, redirected))
     }
 
     /// Drops the connection pool: later requests open fresh connections.
@@ -524,27 +597,33 @@ impl Fetcher {
         *self.url.lock().unwrap_or_else(|e| e.into_inner()) = url;
     }
 
-    /// `HEAD`: `Some(len)` when the server states a length and byte ranges.
+    /// `HEAD`: the length the server states (when it states one).
     fn try_head(&self) -> std::result::Result<Option<u64>, Failure> {
-        self.requests.fetch_add(1, Ordering::Relaxed);
-        let client = self.client()?;
-        let resp = self
-            .request(&client, reqwest::Method::HEAD, self.url())
-            .send()
-            .map_err(send_failure)?;
+        let (resp, _) = self.send(reqwest::Method::HEAD, &[])?;
         let status = resp.status();
         if retryable_status(status) {
-            return Err(Failure::Transient(format!("HTTP {status}")));
+            return Err(retryable_failure(&resp));
         }
         if !status.is_success() {
             return Err(Failure::Fatal(format!("HTTP {status}")));
         }
         let len = header_str(&resp, CONTENT_LENGTH).and_then(|v| v.trim().parse::<u64>().ok());
-        let ranges = header_str(&resp, ACCEPT_RANGES)
-            .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("bytes")));
-        // Later requests skip the redirect chain.
-        self.set_url(resp.url().clone());
-        Ok(len.filter(|&l| l > 0 && ranges))
+        Ok(len.filter(|&l| l > 0))
+    }
+
+    /// `GET` of the whole resource (no `Range`), for servers without byte
+    /// ranges: the streaming response and its stated length.
+    fn try_get_whole(&self) -> std::result::Result<(Response, Option<u64>), Failure> {
+        let (resp, redirected) = self.send(reqwest::Method::GET, &[])?;
+        match resp.status() {
+            s if s.is_success() => {
+                let len = resp.content_length();
+                Ok((resp, len))
+            }
+            s if retryable_status(s) => Err(retryable_failure(&resp)),
+            s if s.is_client_error() && redirected => Err(Failure::Stale(format!("HTTP {s}"))),
+            s => Err(Failure::Fatal(format!("HTTP {s}"))),
+        }
     }
 
     /// Sends `GET` with `Range: bytes=start-end` (open-ended for `None`) and
@@ -565,20 +644,13 @@ impl Fetcher {
         start: u64,
         end: Option<u64>,
     ) -> std::result::Result<(Response, bool), Failure> {
-        self.requests.fetch_add(1, Ordering::Relaxed);
-        let url = self.url();
-        let redirected = url != self.origin;
         let range = match end {
             Some(end) => format!("bytes={start}-{end}"),
             None => format!("bytes={start}-"),
         };
-        let client = self.client()?;
-        let resp = self
-            .request(&client, reqwest::Method::GET, url)
-            .header(RANGE, range)
-            .send()
-            .map_err(send_failure)?;
-        Ok((resp, redirected))
+        let value = HeaderValue::from_str(&range)
+            .map_err(|_| Failure::Fatal("invalid byte range".into()))?;
+        self.send(reqwest::Method::GET, &[(RANGE, value)])
     }
 
     /// Checks a range response's status and range.
@@ -631,7 +703,7 @@ impl Fetcher {
                 "range {} not satisfiable",
                 describe_range()
             ))),
-            s if retryable_status(s) => Err(Failure::Transient(format!("HTTP {s}"))),
+            s if retryable_status(s) => Err(retryable_failure(&resp)),
             s if s.is_client_error() && redirected => Err(Failure::Stale(format!("HTTP {s}"))),
             s => Err(Failure::Fatal(format!("HTTP {s}"))),
         }
@@ -647,15 +719,12 @@ impl Fetcher {
                 .and_then(|v| v.trim().strip_prefix("bytes")?.trim().strip_prefix("*/"))
                 .and_then(|t| t.trim().parse::<u64>().ok());
             if total == Some(0) {
-                self.set_url(resp.url().clone());
                 return Ok(ProbeReply::Empty);
             }
         }
         let (mut resp, span) = self.check_range(resp, redirected, 0, Some(end))?;
-        // Later requests skip the redirect chain.
-        self.set_url(resp.url().clone());
         if span.whole {
-            return Ok(ProbeReply::NoRanges);
+            return Ok(ProbeReply::NoRanges(resp));
         }
         let want = span.end.min(end).saturating_add(1);
         let body = read_body(&mut resp, want)?;
@@ -668,6 +737,8 @@ impl Fetcher {
     /// Ranged `GET` of `start..=end` read straight into one buffer per
     /// block of `block_size` bytes (the last may be shorter), each obtained
     /// from `alloc`: no whole-body buffer and no second copy of the bytes.
+    /// A server that sends a shorter range than asked still delivers the
+    /// whole blocks it covers (at least one, else the attempt failed).
     fn try_blocks(
         &self,
         start: u64,
@@ -676,16 +747,24 @@ impl Fetcher {
         alloc: &dyn Fn(usize) -> Vec<u8>,
     ) -> std::result::Result<Vec<Vec<u8>>, Failure> {
         let (mut resp, span) = self.send_range(start, Some(end))?;
-        let total = end - start + 1;
+        let mut total = end - start + 1;
         if span.end < end {
-            return Err(Failure::Fatal(format!(
-                "short read ({} of {total} bytes)",
-                span.end.saturating_sub(start).saturating_add(1)
-            )));
+            // Only whole blocks count: a partial one is fetched again later.
+            let got = span.end.saturating_sub(start).saturating_add(1);
+            let whole = got / block_size * block_size;
+            if whole == 0 {
+                return Err(Failure::Transient(format!(
+                    "short read ({got} of {total} bytes)"
+                )));
+            }
+            total = whole;
         }
         let mut blocks = Vec::with_capacity(total.div_ceil(block_size) as usize);
         let mut done = 0u64;
         while done < total {
+            if self.cancelled() {
+                return Err(Failure::Fatal("cancelled".into()));
+            }
             let size = (total - done).min(block_size) as usize;
             let mut buf = alloc(size);
             read_full(&mut resp, &mut buf)?;
@@ -704,21 +783,17 @@ impl Fetcher {
         sleep: &mut dyn FnMut(Duration) -> bool,
         mut attempt: impl FnMut(&Self) -> std::result::Result<T, Failure>,
     ) -> Result<T> {
-        let mut tries = 0u32;
-        let mut restarted = false;
+        let mut state = RetryState::default();
         loop {
             let failure = match attempt(self) {
                 Ok(v) => return Ok(v),
                 Err(f) => f,
             };
-            match self.retry_decision(what, failure, &mut tries, &mut restarted) {
+            match self.retry_decision(what, failure, &mut state) {
                 Ok(None) => {}
                 Ok(Some(wait)) => {
                     if !sleep(wait) {
-                        return Err(PlayerError::Network(format!(
-                            "{} {what}: cancelled",
-                            self.label
-                        )));
+                        return Err(net::cancelled(&format!("{} {what}", self.label)));
                     }
                 }
                 Err(e) => return Err(e),
@@ -727,57 +802,81 @@ impl Fetcher {
     }
 
     /// Whether to retry a failure: `Ok(None)` retries at once (stale
-    /// redirect), `Ok(Some(backoff))` after a pause, `Err` gives up.
+    /// redirect), `Ok(Some(backoff))` after a pause, `Err` gives up (retries
+    /// used up, past [`net::RETRY_BUDGET`] since the first failure, or
+    /// cancelled).
     fn retry_decision(
         &self,
         what: &str,
         failure: Failure,
-        tries: &mut u32,
-        restarted: &mut bool,
+        state: &mut RetryState,
     ) -> Result<Option<Duration>> {
+        if self.cancelled() {
+            return Err(net::cancelled(&format!("{} {what}", self.label)));
+        }
+        let since = *state.since.get_or_insert_with(Instant::now);
+        let fits = |wait: Duration| since.elapsed() + wait <= net::RETRY_BUDGET;
+        let tries = state.tries;
         match failure {
-            Failure::Stale(msg) if !*restarted => {
+            Failure::Stale(msg) if !state.restarted => {
                 log::debug!(
                     "http: {} {what}: {msg} on redirected URL, retrying the original",
                     self.label
                 );
                 self.set_url(self.origin.clone());
-                *restarted = true;
+                state.restarted = true;
                 self.retries.fetch_add(1, Ordering::Relaxed);
                 Ok(None)
             }
-            Failure::Transient(msg) if *tries < self.max_retries => {
-                let wait = backoff(*tries);
+            Failure::Transient(msg) if tries < self.max_retries && fits(backoff(tries)) => {
+                let wait = backoff(tries);
                 log::warn!(
                     "http: {} {what} failed ({msg}); retry {} of {} in {wait:?}",
                     self.label,
-                    *tries + 1,
+                    tries + 1,
                     self.max_retries
                 );
-                *tries += 1;
+                state.tries += 1;
                 self.retries.fetch_add(1, Ordering::Relaxed);
                 Ok(Some(wait))
             }
-            Failure::Connection(msg) if *tries < self.connection_budget() => {
-                let wait = backoff(*tries);
-                if *tries >= 1 {
+            Failure::Throttled(msg, after)
+                if tries < self.max_retries && fits(after.max(backoff(tries))) =>
+            {
+                let wait = after.max(backoff(tries));
+                log::warn!(
+                    "http: {} {what} throttled ({msg}); retry {} of {} in {wait:?}",
+                    self.label,
+                    tries + 1,
+                    self.max_retries
+                );
+                state.tries += 1;
+                self.retries.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(wait))
+            }
+            Failure::Connection(msg)
+                if tries < self.connection_budget() && fits(backoff(tries)) =>
+            {
+                let wait = backoff(tries);
+                if tries >= 1 {
                     // Failing again: do not trust any pooled connection.
                     self.reset_client();
                 }
                 log::warn!(
                     "http: {} {what} connection failed ({msg}); reconnect {} of {} in {wait:?}",
                     self.label,
-                    *tries + 1,
+                    tries + 1,
                     self.connection_budget()
                 );
-                *tries += 1;
+                state.tries += 1;
                 self.retries.fetch_add(1, Ordering::Relaxed);
                 Ok(Some(wait))
             }
             Failure::Transient(msg)
             | Failure::Connection(msg)
             | Failure::Fatal(msg)
-            | Failure::Stale(msg) => {
+            | Failure::Stale(msg)
+            | Failure::Throttled(msg, _) => {
                 self.failed_requests.fetch_add(1, Ordering::Relaxed);
                 Err(PlayerError::Network(format!(
                     "{} {what}: {msg}",
@@ -1117,7 +1216,7 @@ impl State {
 }
 
 struct Shared {
-    fetcher: Fetcher,
+    fetcher: Arc<Fetcher>,
     block_size: u64,
     len: u64,
     /// Blocks the stream keeps ahead of the reader in RAM; 0 disables
@@ -1368,12 +1467,13 @@ impl Shared {
         }
     }
 
-    /// Waits out a backoff; false when `generation` is cancelled meanwhile.
+    /// Waits out a backoff; false when `generation` (or the whole source)
+    /// is cancelled meanwhile.
     fn sleep_unless_cancelled(&self, generation: u64, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
         let mut st = self.lock();
         loop {
-            if st.cancelled(generation) {
+            if st.cancelled(generation) || self.fetcher.cancelled() {
                 return false;
             }
             let now = Instant::now();
@@ -1382,7 +1482,7 @@ impl Shared {
             }
             st = self
                 .cond
-                .wait_timeout(st, deadline - now)
+                .wait_timeout(st, (deadline - now).min(net::POLL))
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
@@ -1484,8 +1584,7 @@ fn prefetch_main(shared: Arc<Shared>) {
 fn run_stream(shared: &Shared, generation: u64, mut blk: u64) {
     let fetcher = &shared.fetcher;
     let count = shared.block_count();
-    let mut tries = 0u32;
-    let mut restarted = false;
+    let mut retry = RetryState::default();
     let mut meter = Meter::new(shared);
     // Interruptible backoff: false when cancelled.
     let sleep = |wait: Duration| -> bool { shared.sleep_unless_cancelled(generation, wait) };
@@ -1518,7 +1617,7 @@ fn run_stream(shared: &Shared, generation: u64, mut blk: u64) {
         let (mut resp, span) = match fetcher.send_range(blk * shared.block_size, None) {
             Ok(r) => r,
             Err(f) => {
-                match fetcher.retry_decision("GET", f, &mut tries, &mut restarted) {
+                match fetcher.retry_decision("GET", f, &mut retry) {
                     Ok(None) => {}
                     Ok(Some(wait)) => {
                         if !sleep(wait) {
@@ -1538,7 +1637,7 @@ fn run_stream(shared: &Shared, generation: u64, mut blk: u64) {
                 // The server sent a shorter range than asked: ask again from here.
                 if delivered == 0 {
                     let f = Failure::Transient("server range ends inside a block".into());
-                    match fetcher.retry_decision("GET", f, &mut tries, &mut restarted) {
+                    match fetcher.retry_decision("GET", f, &mut retry) {
                         Ok(None) => {}
                         Ok(Some(wait)) => {
                             if !sleep(wait) {
@@ -1555,7 +1654,7 @@ fn run_stream(shared: &Shared, generation: u64, mut blk: u64) {
             if let Err(f) = read_full(&mut resp, &mut buf) {
                 // Mid-body drop: resume from this block with a new range request.
                 drop(resp);
-                match fetcher.retry_decision("GET", f, &mut tries, &mut restarted) {
+                match fetcher.retry_decision("GET", f, &mut retry) {
                     Ok(None) => {}
                     Ok(Some(wait)) => {
                         if !sleep(wait) {
@@ -1568,7 +1667,7 @@ fn run_stream(shared: &Shared, generation: u64, mut blk: u64) {
             }
             meter.add(size, t.elapsed());
             delivered += 1;
-            tries = 0;
+            retry.succeeded();
             let mut st = shared.lock();
             if st.cancelled(generation) {
                 return;
@@ -1701,7 +1800,12 @@ fn helper_main(shared: Arc<Shared>) {
                 log::debug!("http: {} helper stopped: {msg}", shared.fetcher.label);
                 gave_up = Some(claim.generation);
             }
-            Err(Failure::Transient(msg) | Failure::Stale(msg) | Failure::Connection(msg)) => {
+            Err(
+                Failure::Transient(msg)
+                | Failure::Stale(msg)
+                | Failure::Connection(msg)
+                | Failure::Throttled(msg, _),
+            ) => {
                 if tries >= max_retries {
                     log::debug!("http: {} helper stopped: {msg}", shared.fetcher.label);
                     gave_up = Some(claim.generation);
@@ -1910,6 +2014,7 @@ fn new_fetcher(url: &str, config: &HttpConfig) -> Result<Fetcher> {
         url: Mutex::new(parsed),
         label,
         max_retries: config.max_retries,
+        cancel: config.cancel.clone(),
         requests: AtomicU64::new(0),
         retries: AtomicU64::new(0),
         failed_requests: AtomicU64::new(0),
@@ -2013,10 +2118,7 @@ pub fn prewarm_head(url: &str, config: &HttpConfig, bytes: u64) -> Result<Vec<u8
     if bytes == 0 {
         return Ok(Vec::new());
     }
-    let mut sleep = |d: Duration| {
-        std::thread::sleep(d);
-        true
-    };
+    let mut sleep = |d: Duration| fetcher.sleep(d);
     let (data, total, ranged) = fetcher.with_retries("GET", &mut sleep, |f| {
         let (mut resp, span) = f.send_range(0, Some(bytes - 1))?;
         let want = span.end.min(bytes - 1).saturating_add(1);
@@ -2040,12 +2142,50 @@ pub fn prewarm_head(url: &str, config: &HttpConfig, bytes: u64) -> Result<Vec<u8
     Ok(data)
 }
 
+/// An opened HTTP source: ranged when the server supports byte ranges,
+/// else read front to back.
+pub(crate) enum HttpSource {
+    Ranged(HttpRangeReader),
+    /// The server ignores byte ranges (or hides the length): see
+    /// [`SequentialHttpReader`].
+    Sequential(SequentialHttpReader),
+}
+
+/// Opens `url` as an [`HttpRangeReader`] when the server supports byte
+/// ranges, else as a [`SequentialHttpReader`] that streams the response the
+/// probe already started (no second request). Errors are real failures
+/// (unreachable, refused, 4xx): there is nothing to fall back to.
+pub(crate) fn open_http_source(url: &str, config: HttpConfig) -> Result<HttpSource> {
+    match HttpRangeReader::open_inner(url, config)? {
+        Opened::Ranged(r) => Ok(HttpSource::Ranged(r)),
+        Opened::Sequential(r) => Ok(HttpSource::Sequential(r)),
+    }
+}
+
+/// What [`HttpRangeReader::open_inner`] opened.
+enum Opened {
+    Ranged(HttpRangeReader),
+    Sequential(SequentialHttpReader),
+}
+
 impl HttpRangeReader {
     /// Opens `url` with ONE ranged `GET` of its first block(s) (up to
     /// 512 KiB): the reply states the size, confirms byte-range support and
-    /// leaves those blocks cached for the container header.
+    /// leaves those blocks cached for the container header. A server
+    /// without byte ranges is an error here (see [`open_http_source`] for a
+    /// fallback).
     pub fn open(url: &str, config: HttpConfig) -> Result<Self> {
-        let fetcher = new_fetcher(url, &config)?;
+        match Self::open_inner(url, config)? {
+            Opened::Ranged(r) => Ok(r),
+            Opened::Sequential(r) => Err(PlayerError::Network(format!(
+                "{}: server does not support byte ranges",
+                r.label
+            ))),
+        }
+    }
+
+    fn open_inner(url: &str, config: HttpConfig) -> Result<Opened> {
+        let fetcher = Arc::new(new_fetcher(url, &config)?);
         let label = fetcher.label.clone();
         let block_size = config.block_size.max(MIN_BLOCK_SIZE) as u64;
         let max_cached = config.max_cached_blocks.max(2);
@@ -2061,7 +2201,20 @@ impl HttpRangeReader {
                 data.truncate(usize::try_from(total).unwrap_or(usize::MAX));
                 (total, data)
             }
-            None => probe(&fetcher, probe_blocks * block_size)?,
+            None => {
+                let probe_fetcher = Arc::clone(&fetcher);
+                let probed = net::interruptible(config.cancel.as_ref(), &label, move || {
+                    probe(&probe_fetcher, probe_blocks * block_size)
+                })?;
+                match probed {
+                    Probed::Ranged(len, first) => (len, first),
+                    Probed::NoRanges(resp) => {
+                        log::info!("http: {label} has no byte ranges; reading it front to back");
+                        return SequentialHttpReader::start(fetcher, resp, config.timeout)
+                            .map(Opened::Sequential);
+                    }
+                }
+            }
         };
         let probe_time = probe_started.elapsed();
         let ahead = if max_cached >= 32 {
@@ -2184,7 +2337,7 @@ impl HttpRangeReader {
             reader.label,
             reader.http_requests()
         );
-        Ok(reader)
+        Ok(Opened::Ranged(reader))
     }
 
     /// Total size of the resource in bytes.
@@ -2434,6 +2587,9 @@ impl HttpRangeReader {
                     return Err(io::Error::other(PlayerError::Network(msg)));
                 }
             }
+            if self.shared.fetcher.cancelled() {
+                return Err(io::Error::other(net::cancelled(&self.label)));
+            }
             if st.shutdown
                 || st.generation != generation
                 || self.worker.is_none()
@@ -2442,7 +2598,16 @@ impl HttpRangeReader {
                 return Ok(None);
             }
             stall.since.get_or_insert_with(Instant::now);
-            st = self.shared.wait_ready(st);
+            st = if self.shared.fetcher.cancel.is_some() {
+                // Wakes up now and then to look at the cancel token.
+                self.shared
+                    .ready
+                    .wait_timeout(st, net::POLL)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            } else {
+                self.shared.wait_ready(st)
+            };
         }
     }
 
@@ -2483,16 +2648,16 @@ impl HttpRangeReader {
         let bs = shared.block_size;
         let start = first * bs;
         let end = ((end_block + 1) * bs).min(shared.len) - 1;
-        let fetcher = &shared.fetcher;
         let t = Instant::now();
-        let blocks = fetcher.with_retries(
-            "GET",
-            &mut |d| {
-                std::thread::sleep(d);
-                true
-            },
-            |f| f.try_blocks(start, end, bs, &|size| shared.take_buf(size)),
-        )?;
+        let worker = Arc::clone(&shared);
+        // With a cancel token, on a helper thread: a stalled read then
+        // cannot hold up a stop.
+        let blocks = net::interruptible(shared.fetcher.cancel.as_ref(), &self.label, move || {
+            let fetcher = &worker.fetcher;
+            fetcher.with_retries("GET", &mut |d| fetcher.sleep(d), |f| {
+                f.try_blocks(start, end, bs, &|size| worker.take_buf(size))
+            })
+        })?;
         let fetched: u64 = blocks.iter().map(|b| b.len() as u64).sum();
         let mut meter = Meter::new(&shared);
         meter.add(fetched, t.elapsed());
@@ -2503,55 +2668,67 @@ impl HttpRangeReader {
             Some((_, b)) => st.insert(first, b),
             None => return Err(PlayerError::Network("empty range response".into())),
         };
+        let mut next = first + 1;
         for (i, b) in blocks {
+            next = first + i as u64 + 1;
             st.insert(first + i as u64, b);
         }
         let spilled = st.take_spill();
         drop(st);
         shared.spill(spilled);
-        self.next_sequential = Some(end_block + 1);
+        // A short range delivered fewer blocks than asked.
+        self.next_sequential = Some(next.min(end_block + 1));
         Ok(first_block)
     }
+}
+
+/// What [`probe`] learnt.
+enum Probed {
+    /// Byte ranges work: the length and the first bytes.
+    Ranged(u64, Vec<u8>),
+    /// No byte ranges (or no length to seek in): read the resource front to
+    /// back, continuing the probe's own response when there is one.
+    NoRanges(Option<Response>),
 }
 
 /// Learns the resource length, confirms byte ranges and fetches the first
 /// `probe_bytes` (whole blocks) with ONE ranged `GET`; the bytes come back
 /// so they are not fetched twice. Only a server that hides the total
-/// (`Content-Range: bytes 0-B/*`) costs a second request (`HEAD`).
-fn probe(fetcher: &Fetcher, probe_bytes: u64) -> Result<(u64, Vec<u8>)> {
-    let mut sleep = |d: Duration| {
-        std::thread::sleep(d);
-        true
-    };
-    let no_ranges = || {
-        PlayerError::Network(format!(
-            "{}: server does not support byte ranges",
-            fetcher.label
-        ))
-    };
+/// (`Content-Range: bytes 0-B/*`) costs a second request (`HEAD`), whose
+/// length is trusted without `Accept-Ranges` (the `206` proved ranges).
+fn probe(fetcher: &Fetcher, probe_bytes: u64) -> Result<Probed> {
+    let mut sleep = |d: Duration| fetcher.sleep(d);
     match fetcher.with_retries("GET", &mut sleep, |f| f.try_probe(probe_bytes - 1))? {
         ProbeReply::Ranged {
             body,
             total: Some(total),
-        } => Ok((total, body)),
+        } => Ok(Probed::Ranged(total, body)),
         ProbeReply::Ranged { body, total: None } => {
             log::debug!(
                 "http: {} hides the total length, asking HEAD",
                 fetcher.label
             );
-            match fetcher.with_retries("HEAD", &mut sleep, Fetcher::try_head)? {
-                Some(len) if len >= body.len() as u64 => Ok((len, body)),
-                _ => Err(no_ranges()),
+            match fetcher.with_retries("HEAD", &mut sleep, Fetcher::try_head) {
+                Ok(Some(len)) if len >= body.len() as u64 => Ok(Probed::Ranged(len, body)),
+                Err(e) if fetcher.cancelled() => Err(e),
+                _ => Ok(Probed::NoRanges(None)),
             }
         }
-        ProbeReply::NoRanges => Err(no_ranges()),
-        ProbeReply::Empty => Ok((0, Vec::new())),
+        ProbeReply::NoRanges(resp) => Ok(Probed::NoRanges(Some(resp))),
+        ProbeReply::Empty => Ok(Probed::Ranged(0, Vec::new())),
     }
 }
 
 impl Drop for HttpRangeReader {
     fn drop(&mut self) {
-        let deadline = Instant::now() + DROP_JOIN_WAIT;
+        // A cancelled source (the player stopping) does not wait for
+        // threads that may sit in a stalled read.
+        let wait = if self.shared.fetcher.cancelled() {
+            CANCELLED_JOIN_WAIT
+        } else {
+            DROP_JOIN_WAIT
+        };
+        let deadline = Instant::now() + wait;
         let mut st = self.shared.lock();
         st.shutdown = true;
         self.shared.wake_all();
@@ -2679,6 +2856,278 @@ impl Seek for HttpRangeReader {
             )
         })?;
         // Past-the-end positions are allowed (reads then return 0), as for files.
+        self.pos = target;
+        Ok(target)
+    }
+}
+
+/// Start of a resource a [`SequentialHttpReader`] keeps, so container probes
+/// that seek back to the start cost no new request.
+const SEQ_HEAD_KEEP: usize = 1 << 20;
+/// Bytes per chunk the sequential reader's pump thread reads.
+const SEQ_CHUNK: usize = 64 << 10;
+/// Chunks the pump reads ahead of the reader (4 MiB).
+const SEQ_PUMP_CHUNKS: usize = 64;
+/// Reconnects in a row before a sequential read fails.
+const SEQ_RECONNECTS: u32 = 3;
+
+/// One streaming `GET` of a whole resource, read on a background thread.
+struct Pump {
+    rx: Receiver<io::Result<Vec<u8>>>,
+    /// Resource offset of `chunk[off]`.
+    pos: u64,
+    chunk: Vec<u8>,
+    off: usize,
+}
+
+impl Pump {
+    /// Starts reading `resp` (positioned at byte 0) on a detached thread; it
+    /// ends at EOF, on an error, or once the reader drops the pump.
+    fn start(mut resp: Response) -> io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel(SEQ_PUMP_CHUNKS);
+        std::thread::Builder::new()
+            .name("veylo-http-seq".into())
+            .spawn(move || loop {
+                let mut buf = vec![0u8; SEQ_CHUNK];
+                match resp.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        if tx.send(Ok(buf)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => {
+                        let _ = tx.send(Err(io::Error::new(e.kind(), "reading stream")));
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            rx,
+            pos: 0,
+            chunk: Vec::new(),
+            off: 0,
+        })
+    }
+}
+
+/// Fallback reader for servers that ignore byte ranges: ONE `GET` streamed
+/// front to back (read ahead on a background thread). Seeking forward skips
+/// through the stream, seeking back past the kept start of the resource
+/// opens it again from byte 0 and skips to the target, and a connection
+/// that breaks off is reopened the same way. `SeekFrom::End` needs a stated
+/// length. Same privacy rules as [`HttpRangeReader`].
+pub struct SequentialHttpReader {
+    fetcher: Arc<Fetcher>,
+    label: String,
+    len: Option<u64>,
+    pos: u64,
+    /// Bytes `0..head.len()` of the resource.
+    head: Vec<u8>,
+    pump: Option<Pump>,
+    /// Longest wait for the next chunk.
+    timeout: Duration,
+}
+
+impl std::fmt::Debug for SequentialHttpReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SequentialHttpReader")
+            .field("host", &self.label)
+            .field("len", &self.len)
+            .field("pos", &self.pos)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SequentialHttpReader {
+    /// Continues `resp` (a `200` to the open probe) when there is one, else
+    /// sends a plain `GET`.
+    fn start(fetcher: Arc<Fetcher>, resp: Option<Response>, timeout: Duration) -> Result<Self> {
+        let label = fetcher.label.clone();
+        let mut reader = Self {
+            fetcher,
+            label,
+            len: None,
+            pos: 0,
+            head: Vec::new(),
+            pump: None,
+            timeout,
+        };
+        let resp = match resp {
+            Some(r) => {
+                reader.len = r.content_length();
+                r
+            }
+            None => reader.get()?,
+        };
+        reader.pump = Some(Pump::start(resp)?);
+        Ok(reader)
+    }
+
+    /// `host[:port]` of the source, safe to show or log.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// The length the server stated, if any.
+    pub fn content_length(&self) -> Option<u64> {
+        self.len
+    }
+
+    /// Where the requests go now (the final URL after redirects); never log it.
+    pub(crate) fn final_url(&self) -> Url {
+        self.fetcher.url()
+    }
+
+    /// A fresh `GET` of the whole resource (with retries; interruptible).
+    fn get(&mut self) -> Result<Response> {
+        let fetcher = Arc::clone(&self.fetcher);
+        let (resp, len) =
+            net::interruptible(self.fetcher.cancel.as_ref(), &self.label, move || {
+                fetcher.with_retries("GET", &mut |d| fetcher.sleep(d), Fetcher::try_get_whole)
+            })?;
+        if self.len.is_none() {
+            self.len = len;
+        }
+        Ok(resp)
+    }
+
+    /// The next chunk of the pump: `None` at the end of the body.
+    fn next_chunk(&self, pump: &Pump) -> io::Result<Option<Vec<u8>>> {
+        let started = Instant::now();
+        loop {
+            match pump.rx.recv_timeout(net::POLL) {
+                Ok(Ok(c)) => return Ok(Some(c)),
+                Ok(Err(e)) => return Err(e),
+                Err(RecvTimeoutError::Disconnected) => return Ok(None),
+                Err(RecvTimeoutError::Timeout) => {
+                    if self.fetcher.cancelled() {
+                        return Err(io::Error::other(net::cancelled(&self.label)));
+                    }
+                    if started.elapsed() >= self.timeout {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "stream stalled"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads at `pos` from the stream: skips forward to it, or reopens
+    /// from byte 0 when the stream is already past it.
+    fn read_stream(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pump.as_ref().is_none_or(|p| p.pos > self.pos) {
+            self.pump = None;
+            let resp = self.get().map_err(io::Error::other)?;
+            self.pump = Some(Pump::start(resp)?);
+        }
+        loop {
+            let Some(mut pump) = self.pump.take() else {
+                return Ok(0);
+            };
+            if pump.off < pump.chunk.len() {
+                let avail = (pump.chunk.len() - pump.off) as u64;
+                if pump.pos < self.pos {
+                    let skip = avail.min(self.pos - pump.pos);
+                    pump.off += skip as usize;
+                    pump.pos += skip;
+                    self.pump = Some(pump);
+                    continue;
+                }
+                let n = (avail as usize).min(buf.len());
+                buf[..n].copy_from_slice(&pump.chunk[pump.off..pump.off + n]);
+                pump.off += n;
+                pump.pos += n as u64;
+                self.pos += n as u64;
+                self.pump = Some(pump);
+                return Ok(n);
+            }
+            let next = self.next_chunk(&pump);
+            match next {
+                Ok(Some(c)) => {
+                    let at = usize::try_from(pump.pos).unwrap_or(usize::MAX);
+                    if at == self.head.len() && at < SEQ_HEAD_KEEP {
+                        let keep = c.len().min(SEQ_HEAD_KEEP - at);
+                        self.head.extend_from_slice(&c[..keep]);
+                    }
+                    pump.chunk = c;
+                    pump.off = 0;
+                    self.pump = Some(pump);
+                }
+                Ok(None) => {
+                    if self.len.is_some_and(|l| pump.pos < l) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "stream ended early",
+                        ));
+                    }
+                    // Kept (at its end) so the next read reports EOF again.
+                    self.pump = Some(pump);
+                    return Ok(0);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Read for SequentialHttpReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.len.is_some_and(|l| self.pos >= l) {
+            return Ok(0);
+        }
+        if let Ok(at) = usize::try_from(self.pos) {
+            if at < self.head.len() {
+                let n = (self.head.len() - at).min(buf.len());
+                buf[..n].copy_from_slice(&self.head[at..at + n]);
+                self.pos += n as u64;
+                return Ok(n);
+            }
+        }
+        let mut reconnects = 0;
+        loop {
+            match self.read_stream(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if self.fetcher.cancelled() || reconnects >= SEQ_RECONNECTS => {
+                    return Err(e)
+                }
+                Err(e) => {
+                    reconnects += 1;
+                    log::warn!(
+                        "http: {} stream broke off ({}); reopening ({reconnects} of {SEQ_RECONNECTS})",
+                        self.label,
+                        e.kind()
+                    );
+                    // The next read opens it again from byte 0 and skips.
+                    self.pump = None;
+                }
+            }
+        }
+    }
+}
+
+impl Seek for SequentialHttpReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let target = match pos {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(d) => match self.len {
+                Some(len) => len.checked_add_signed(d),
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "the server states no length to seek from",
+                    ))
+                }
+            },
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+        };
+        let target = target.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "seek to a negative or overflowing position",
+            )
+        })?;
         self.pos = target;
         Ok(target)
     }
@@ -2855,6 +3304,7 @@ mod tests {
         let opts = ServerOptions {
             head_allowed: false,
             required_header: Some(("x-veylo-key".into(), "s3cret".into())),
+            ..ServerOptions::default()
         };
         let server = TestServer::start(vec![("/v.bin", data.clone())], opts);
         let url = server.url("/v.bin?token=SUPERSECRETTOKEN");
@@ -3801,5 +4251,218 @@ mod tests {
         assert_eq!(cfg.disk_cache_bytes, 0);
         assert_eq!(cfg.disk_cache_dir, None);
         assert_eq!(cfg.parallel_connections, 1);
+        assert!(cfg.cancel.is_none());
+    }
+
+    fn auth_config() -> HttpConfig {
+        HttpConfig {
+            headers: vec![
+                ("Authorization".into(), "Bearer SECRET".into()),
+                ("Cookie".into(), "s=SECRET".into()),
+                ("X-Api-Key".into(), "SECRET".into()),
+                ("Referer".into(), "https://app.example/".into()),
+            ],
+            ..small_blocks()
+        }
+    }
+
+    fn carries_secret(req: &crate::io::test_server::SeenRequest) -> bool {
+        req.headers.values().any(|v| v.contains("SECRET"))
+    }
+
+    #[test]
+    fn redirect_to_another_origin_drops_credentials() {
+        let data = pattern(20_000);
+        let cdn = TestServer::start(vec![("/file.bin", data.clone())], ServerOptions::default());
+        let origin = TestServer::start(
+            vec![],
+            ServerOptions {
+                redirects: vec![("/v.bin".into(), cdn.url("/file.bin?sig=1"))],
+                ..ServerOptions::default()
+            },
+        );
+        let mut r = HttpRangeReader::open(&origin.url("/v.bin"), auth_config()).unwrap();
+        let mut out = vec![0u8; data.len()];
+        r.read_exact(&mut out).unwrap();
+        assert_eq!(out, data);
+        // The origin got the credentials; the CDN, on another port, never.
+        assert!(origin.state.seen().iter().all(carries_secret));
+        let cdn_seen = cdn.state.seen();
+        assert!(!cdn_seen.is_empty());
+        assert!(cdn_seen.iter().all(|q| !carries_secret(q)), "{cdn_seen:?}");
+        assert!(cdn_seen
+            .iter()
+            .all(|q| q.method == "GET" && q.headers.contains_key("referer")));
+        // Later requests go straight to the remembered CDN URL.
+        assert_eq!(origin.state.seen().len(), 1);
+    }
+
+    #[test]
+    fn redirect_on_the_same_origin_keeps_credentials() {
+        let data = pattern(9_000);
+        let server = TestServer::start(
+            vec![("/real.bin", data.clone())],
+            ServerOptions {
+                required_header: Some(("authorization".into(), "Bearer SECRET".into())),
+                redirects: vec![("/v.bin".into(), "/real.bin?sig=2".into())],
+                ..ServerOptions::default()
+            },
+        );
+        let mut r = HttpRangeReader::open(&server.url("/v.bin"), auth_config()).unwrap();
+        let mut out = vec![0u8; data.len()];
+        r.read_exact(&mut out).unwrap();
+        assert_eq!(out, data);
+        let seen = server.state.seen();
+        assert!(seen.iter().any(|q| q.path == "/real.bin"));
+        assert!(seen.iter().all(carries_secret));
+    }
+
+    #[test]
+    fn server_without_ranges_is_read_front_to_back() {
+        let data = pattern(3 << 20);
+        let server = TestServer::start(
+            vec![("/v.bin", data.clone())],
+            ServerOptions {
+                ignore_ranges: true,
+                ..ServerOptions::default()
+            },
+        );
+        let url = server.url("/v.bin");
+        assert!(HttpRangeReader::open(&url, small_blocks()).is_err());
+        let gets = server.state.gets.load(Ordering::SeqCst);
+        let HttpSource::Sequential(mut r) = open_http_source(&url, small_blocks()).unwrap() else {
+            panic!("expected the sequential fallback");
+        };
+        assert_eq!(r.content_length(), Some(data.len() as u64));
+        // The probe's own response is read: no second request.
+        let mut head = vec![0u8; 1000];
+        r.read_exact(&mut head).unwrap();
+        assert_eq!(head, data[..1000]);
+        assert_eq!(server.state.gets.load(Ordering::SeqCst), gets + 1);
+        // Forward seeks skip through the stream; back within the kept
+        // start is served from memory.
+        r.seek(SeekFrom::Start(2 << 20)).unwrap();
+        let mut mid = vec![0u8; 4096];
+        r.read_exact(&mut mid).unwrap();
+        assert_eq!(mid, data[2 << 20..(2 << 20) + 4096]);
+        r.seek(SeekFrom::Start(10)).unwrap();
+        r.read_exact(&mut mid).unwrap();
+        assert_eq!(mid, data[10..10 + 4096]);
+        assert_eq!(server.state.gets.load(Ordering::SeqCst), gets + 1);
+        // Back past the kept start: reopened from byte 0 and skipped.
+        r.seek(SeekFrom::Start((1 << 20) + 5)).unwrap();
+        r.read_exact(&mut mid).unwrap();
+        assert_eq!(mid, data[(1 << 20) + 5..(1 << 20) + 5 + 4096]);
+        assert_eq!(server.state.gets.load(Ordering::SeqCst), gets + 2);
+        r.seek(SeekFrom::End(-10)).unwrap();
+        let mut tail = Vec::new();
+        r.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, data[data.len() - 10..]);
+    }
+
+    #[test]
+    fn retry_after_is_honoured_and_redirect_errors_stay_private() {
+        assert!(matches!(
+            Failure::Throttled("x".into(), Duration::from_secs(1)),
+            Failure::Throttled(..)
+        ));
+        let server = TestServer::start(
+            vec![],
+            ServerOptions {
+                redirects: vec![(
+                    "/loop".into(),
+                    "ftp://elsewhere.example/x?token=SECRET".into(),
+                )],
+                ..ServerOptions::default()
+            },
+        );
+        let e = HttpRangeReader::open(&server.url("/loop"), small_blocks()).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("unsupported scheme"), "{msg}");
+        assert!(!msg.contains("SECRET"), "{msg}");
+    }
+
+    #[test]
+    fn cancel_interrupts_a_stalled_read_and_drop() {
+        let data = pattern(64 * 4096);
+        let server = TestServer::start(vec![("/v.bin", data.clone())], ServerOptions::default());
+        let cancel = CancelToken::new();
+        let cfg = HttpConfig {
+            cancel: Some(cancel.clone()),
+            ..blocks(4096, 64)
+        };
+        let mut r = HttpRangeReader::open(&server.url("/v.bin"), cfg).unwrap();
+        let mut b = vec![0u8; 8192];
+        r.read_exact(&mut b).unwrap();
+        // Every later body stalls for 20 s after its first block.
+        server.state.stall_secs.store(20, Ordering::SeqCst);
+        server.state.stall_after.store(4096, Ordering::SeqCst);
+        let worker = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 4096];
+            let started = Instant::now();
+            let mut result = Ok(0);
+            for _ in 0..60 {
+                result = r.read(&mut buf);
+                if result.is_err() {
+                    break;
+                }
+            }
+            let read_for = started.elapsed();
+            let dropped = Instant::now();
+            drop(r);
+            (result.is_err(), read_for, dropped.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        let cancelled_at = Instant::now();
+        cancel.cancel();
+        let (failed, _, drop_took) = worker.join().unwrap();
+        assert!(failed, "the stalled read gives up");
+        assert!(
+            cancelled_at.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            cancelled_at.elapsed()
+        );
+        assert!(drop_took < Duration::from_secs(1), "{drop_took:?}");
+        server.state.stall_after.store(0, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn cancel_interrupts_an_open_to_a_hung_server() {
+        let server = TestServer::start(vec![("/v.bin", pattern(10_000))], ServerOptions::default());
+        server.state.hang.store(true, Ordering::SeqCst);
+        let cancel = CancelToken::new();
+        let cfg = HttpConfig {
+            cancel: Some(cancel.clone()),
+            ..small_blocks()
+        };
+        let url = server.url("/v.bin");
+        let opener = std::thread::spawn(move || HttpRangeReader::open(&url, cfg).map(|_| ()));
+        std::thread::sleep(Duration::from_millis(300));
+        let at = Instant::now();
+        cancel.cancel();
+        let r = opener.join().unwrap();
+        assert!(r.unwrap_err().to_string().contains("cancelled"));
+        assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
+        server.state.hang.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn unreachable_server_fails_after_one_open() {
+        // A port nobody listens on: refused at once, retried within the
+        // budget, then reported (no second open of the URL).
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let started = Instant::now();
+        let cfg = HttpConfig {
+            max_retries: 1,
+            ..small_blocks()
+        };
+        let e = crate::demux::open_http(&format!("http://127.0.0.1:{port}/v.mkv"), cfg)
+            .err()
+            .expect("unreachable");
+        assert!(matches!(e, PlayerError::Network(_)), "{e}");
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

@@ -2,13 +2,14 @@
 //!
 //! Supports `HEAD` and `GET`, `Range: bytes=A-B` / `bytes=A-` / `bytes=-N`
 //! with `206 Partial Content` + `Content-Range`, keep-alive, a required
-//! request header, injected `503` failures, bodies cut off mid-way and
-//! stalled bodies.
+//! request header, injected `503` failures, bodies cut off mid-way,
+//! stalled bodies and hung requests, redirects (`302` to any URL), servers
+//! that ignore `Range`, and a log of every request's headers.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +19,10 @@ pub(crate) struct ServerOptions {
     pub head_allowed: bool,
     /// Header (lowercase name, value) every request must carry, else 403.
     pub required_header: Option<(String, String)>,
+    /// `(path, Location)`: requests for `path` answer `302 Found` there.
+    pub redirects: Vec<(String, String)>,
+    /// Answer every `GET` with `200` and the whole body, ignoring `Range`.
+    pub ignore_ranges: bool,
 }
 
 impl Default for ServerOptions {
@@ -25,8 +30,19 @@ impl Default for ServerOptions {
         Self {
             head_allowed: true,
             required_header: None,
+            redirects: Vec::new(),
+            ignore_ranges: false,
         }
     }
+}
+
+/// One request as the server saw it.
+#[derive(Debug, Clone)]
+pub(crate) struct SeenRequest {
+    pub method: String,
+    pub path: String,
+    /// Lowercase header names and values.
+    pub headers: HashMap<String, String>,
 }
 
 #[derive(Debug, Default)]
@@ -46,11 +62,22 @@ pub(crate) struct ServerState {
     pub body_bytes: AtomicUsize,
     /// `Range` header of every `GET`, in order.
     pub ranges: Mutex<Vec<String>>,
+    /// Pause of a stalled body in seconds (0: 3 s).
+    pub stall_secs: AtomicU64,
+    /// While set, every request hangs (no answer) until it is cleared or
+    /// 30 s pass.
+    pub hang: AtomicBool,
+    /// Every request, in order.
+    pub seen: Mutex<Vec<SeenRequest>>,
 }
 
 impl ServerState {
     pub fn ranges(&self) -> Vec<String> {
         self.ranges.lock().unwrap().clone()
+    }
+
+    pub fn seen(&self) -> Vec<SeenRequest> {
+        self.seen.lock().unwrap().clone()
     }
 }
 
@@ -152,6 +179,19 @@ fn respond(
         }
         w.flush()
     };
+    let path = target.split('?').next().unwrap_or("/");
+    shared.state.seen.lock().unwrap().push(SeenRequest {
+        method: method.to_string(),
+        path: path.to_string(),
+        headers: headers.clone(),
+    });
+    let hang_until = std::time::Instant::now() + Duration::from_secs(30);
+    while shared.state.hang.load(Ordering::SeqCst) && std::time::Instant::now() < hang_until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if let Some((_, location)) = shared.opts.redirects.iter().find(|(p, _)| p == path) {
+        return send(w, "302 Found", &[format!("Location: {location}")], b"");
+    }
     match method {
         "HEAD" => {
             shared.state.heads.fetch_add(1, Ordering::SeqCst);
@@ -189,12 +229,14 @@ fn respond(
             return send(w, "403 Forbidden", &[], b"forbidden");
         }
     }
-    let path = target.split('?').next().unwrap_or("/");
     let Some(data) = shared.files.get(path) else {
         return send(w, "404 Not Found", &[], b"not found");
     };
     let len = data.len() as u64;
     let accept = "Accept-Ranges: bytes".to_string();
+    if shared.opts.ignore_ranges {
+        return send(w, "200 OK", &[], data);
+    }
     let Some(spec) = headers.get("range") else {
         if head {
             // Content-Length of the full resource, no body.
@@ -243,7 +285,11 @@ fn respond(
     w.write_all(first)?;
     w.flush()?;
     state.body_bytes.fetch_add(first.len(), Ordering::SeqCst);
-    std::thread::sleep(Duration::from_secs(3));
+    let pause = match state.stall_secs.load(Ordering::SeqCst) {
+        0 => 3,
+        n => n,
+    };
+    std::thread::sleep(Duration::from_secs(pause));
     let rest = &body[first.len()..];
     w.write_all(rest)?;
     state.body_bytes.fetch_add(rest.len(), Ordering::SeqCst);

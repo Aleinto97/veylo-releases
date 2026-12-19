@@ -44,7 +44,7 @@ use crate::diag::{
     format_diag_line, FallbackReason, Median16, PlaybackDiagnostics, RebufferCause, TraceKind,
     TraceSink,
 };
-use crate::io::{DiskCache, HttpConfig, HttpRangeReader, HttpStats, HttpStatsHandle};
+use crate::io::{CancelToken, DiskCache, HttpConfig, HttpStats, HttpStatsHandle};
 use crate::render::deinterlace::{deinterlace_frame, DeinterlaceMode, FieldOrder};
 use crate::subs::SubtitleEngine;
 use crate::sync::{AvSync, MasterClock, SyncAction};
@@ -261,6 +261,12 @@ pub struct EngineConfig {
     /// could otherwise have started, and capped at what the stream can hold
     /// ahead. `0.0`: start as soon as the first picture is ready (default).
     pub start_lead_secs: f64,
+    /// Stops the source's network waits; [`PlayerEngine::start`] gives
+    /// every playback a fresh token, which [`PlayerHandle::stop`] cancels
+    /// (it is the engine's stop flag), so a stop or drop never waits out a
+    /// stalled connection. Internal: hosts leave it at its default.
+    #[doc(hidden)]
+    pub cancel: CancelToken,
 }
 
 impl EngineConfig {
@@ -290,6 +296,7 @@ impl Default for EngineConfig {
             prefer_hwdec: true,
             cache_dir: None,
             start_lead_secs: 0.0,
+            cancel: CancelToken::new(),
         }
     }
 }
@@ -928,7 +935,10 @@ impl PlayerHandle {
         self.capture_cpu_frame()
     }
 
-    /// Ask the worker to stop. Idempotent; does not wait.
+    /// Ask the worker to stop. Idempotent; does not wait. The stop flag is
+    /// also the source's network cancel token ([`EngineConfig::cancel`]):
+    /// reads, retries and reconnects blocked on the network give up at once,
+    /// so [`Self::join`] and drop return promptly even on a stalled network.
     pub fn stop(&self) {
         if !self.stopped.swap(true, Ordering::AcqRel) {
             let _ = self.cmd_tx.send(EngineCommand::Stop);
@@ -1043,6 +1053,9 @@ impl PlayerEngine {
     /// mutes playback; a bad external subtitle file is reported in
     /// [`EngineState::error`].
     pub fn start(mut config: EngineConfig) -> Result<EngineParts> {
+        // Its own token: a config reused for another start must not come
+        // with the previous playback's (cancelled) one.
+        config.cancel = CancelToken::new();
         let (demuxer, http_stats) = open_source(&config)?;
         let (video_dec, using_hwdec) = match &demuxer.info().video {
             Some(track) => {
@@ -1161,19 +1174,9 @@ fn is_http(source: &str) -> bool {
     })
 }
 
-/// An HLS playlist by its URL path (`.m3u8` / `.m3u`).
-fn is_playlist_url(source: &str) -> bool {
-    url::Url::parse(source).is_ok_and(|u| {
-        let path = u.path().to_ascii_lowercase();
-        path.ends_with(".m3u8") || path.ends_with(".m3u")
-    })
-}
-
-/// Opens the source. Progressive HTTP(S) files are streamed through an
-/// [`HttpRangeReader`] with the configured disk cache and connections, and
-/// its [`HttpStatsHandle`] is returned; everything else (local files, HLS
-/// playlists, servers without byte ranges) goes through
-/// [`crate::demux::open_source`].
+/// Opens the source (and its separate audio source, side by side) with
+/// [`open_one`]; the video's [`HttpStatsHandle`] comes back when it streams
+/// through a range reader.
 fn open_source(config: &EngineConfig) -> Result<(Box<dyn Demuxer>, Option<HttpStatsHandle>)> {
     let Some(audio_url) = config.audio_url() else {
         return open_one(&config.source, config, false);
@@ -1207,49 +1210,40 @@ fn open_source(config: &EngineConfig) -> Result<(Box<dyn Demuxer>, Option<HttpSt
 /// second 64 MiB cache alongside the video stream.
 const DUAL_AUDIO_HTTP_BLOCKS: usize = 16;
 
-/// Opens one source for [`open_source`].
+/// Opens one source for [`open_source`]. HTTP(S) sources are requested
+/// once ([`crate::demux::open_http`]): progressive files stream through an
+/// [`crate::io::HttpRangeReader`] (with the configured disk cache and
+/// connections), servers without byte ranges are read front to back, and
+/// playlists open as HLS / DASH; an unreachable server fails at once. All
+/// of it is cancelled by the engine's stop.
 fn open_one(
     source: &str,
     config: &EngineConfig,
     audio_only: bool,
 ) -> Result<(Box<dyn Demuxer>, Option<HttpStatsHandle>)> {
-    if is_http(source) && !is_playlist_url(source) {
-        let mut http = HttpConfig {
-            headers: config.headers.clone(),
-            disk_cache_bytes: if audio_only {
-                0
-            } else {
-                config.disk_cache_bytes
-            },
-            disk_cache_dir: config.cache_dir.clone().map(DiskCache::dir_in),
-            parallel_connections: if audio_only {
-                1
-            } else {
-                config.parallel_connections.max(1)
-            },
-            ..HttpConfig::default()
-        };
-        if audio_only {
-            http.max_cached_blocks = DUAL_AUDIO_HTTP_BLOCKS;
-        }
-        match HttpRangeReader::open(source, http) {
-            Ok(reader) => {
-                let stats = reader.stats_handle();
-                match crate::demux::open_reader(Box::new(reader)) {
-                    Ok(demuxer) => return Ok((demuxer, Some(stats))),
-                    // Unrecognised bytes may be a playlist without an
-                    // `.m3u8` path: let the generic opener sniff it.
-                    Err(e) => log::debug!("progressive open failed ({e}); trying generic open"),
-                }
-            }
-            // Playlists are often served without byte ranges.
-            Err(e @ PlayerError::Network(_)) => {
-                log::debug!("range reader unavailable ({e}); trying generic open");
-            }
-            Err(e) => return Err(e),
-        }
+    if !is_http(source) {
+        return Ok((crate::demux::open_source(source, &config.headers)?, None));
     }
-    Ok((crate::demux::open_source(source, &config.headers)?, None))
+    let mut http = HttpConfig {
+        headers: config.headers.clone(),
+        disk_cache_bytes: if audio_only {
+            0
+        } else {
+            config.disk_cache_bytes
+        },
+        disk_cache_dir: config.cache_dir.clone().map(DiskCache::dir_in),
+        parallel_connections: if audio_only {
+            1
+        } else {
+            config.parallel_connections.max(1)
+        },
+        cancel: Some(config.cancel.clone()),
+        ..HttpConfig::default()
+    };
+    if audio_only {
+        http.max_cached_blocks = DUAL_AUDIO_HTTP_BLOCKS;
+    }
+    crate::demux::open_http(source, http)
 }
 
 /// Starts the worker on an opened demuxer and a non-hardware video decoder.
@@ -1392,7 +1386,8 @@ fn build_worker_with(
     let bitmap: SharedBitmap = Arc::new(Mutex::new(None));
     let state_rev = Arc::new(AtomicU64::new(0));
     let meta_rev = Arc::new(AtomicU64::new(0));
-    let stopped = Arc::new(AtomicBool::new(false));
+    // Shared with the source's network cancel token (see `EngineConfig::cancel`).
+    let stopped = config.cancel.flag();
     let trace = TraceSink::from_env(video_dec.as_ref().map_or("", |d| d.name()));
 
     let mut worker = Worker {
@@ -6711,8 +6706,6 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         assert!(is_http("HTTPS://h.test/a.mkv"));
         assert!(!is_http("file:///a.mkv"));
         assert!(!is_http("/srv/a.mkv"));
-        assert!(is_playlist_url("https://h.test/x/master.M3U8?sig=1"));
-        assert!(!is_playlist_url("https://h.test/x/movie.mkv?f=a.m3u8"));
     }
 
     #[test]
