@@ -3956,7 +3956,11 @@ mod tests {
             rs.iter()
                 .map(|r| (r.language.as_str(), r.default, r.channels))
                 .collect::<Vec<_>>(),
-            [("eng", true, Some(2)), ("ita", false, Some(2))]
+            // FFmpeg 7+ writes CHANNELS; 6.1 (Ubuntu 24.04) leaves it out.
+            {
+                let ch = master.contains("CHANNELS=").then_some(2);
+                [("eng", true, ch), ("ita", false, ch)]
+            }
         );
         assert!(vs[0].has_separate_audio());
         let audio_list = |r: &Rendition| match r.location.as_ref().unwrap() {

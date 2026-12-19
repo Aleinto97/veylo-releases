@@ -1422,13 +1422,19 @@ mod tests {
         );
         assert!(!supports(&VideoCodec::Unknown("mpeg1".into())));
         let name = |f: c_int| unsafe { CStr::from_ptr((api.pix_fmt_name)(f)) }.to_owned();
-        // Enum values from libavutil/pixfmt.h (stable across 6..9).
+        // Enum values from libavutil/pixfmt.h that are stable across 6..9.
         assert_eq!(name(0).as_c_str(), c"yuv420p");
         assert_eq!(name(12).as_c_str(), c"yuvj420p");
         assert_eq!(name(23).as_c_str(), c"nv12");
         assert_eq!(name(62).as_c_str(), c"yuv420p10le");
         assert_eq!(name(123).as_c_str(), c"yuv420p12le");
-        assert_eq!(name(158).as_c_str(), c"p010le");
+        // P010's value moved between majors (158 in FFmpeg 7+, after
+        // videotoolbox_vld in 6.x): production code matches formats by name,
+        // so only check that the name lookup finds it.
+        assert!((0..400).any(|f| {
+            let p = unsafe { (api.pix_fmt_name)(f) };
+            !p.is_null() && unsafe { CStr::from_ptr(p) } == c"p010le"
+        }));
         assert_eq!(api.error_text(AVERROR_EOF), "End of file");
     }
 }

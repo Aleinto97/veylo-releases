@@ -3052,7 +3052,9 @@ mod tests {
         demux.seek(0.5).unwrap();
         let p = demux.next_packet().unwrap().unwrap();
         assert!(
-            p.pts_secs <= 0.5 + 1e-6 && p.pts_secs > 0.4,
+            // Within one Opus frame (20 ms): FFmpeg 6.1's WebM muxer puts the
+            // cluster and cue a millisecond past the target.
+            p.pts_secs <= 0.5 + 0.021 && p.pts_secs > 0.4,
             "audio seek {}",
             p.pts_secs
         );
