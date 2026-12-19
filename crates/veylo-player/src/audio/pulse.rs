@@ -501,6 +501,23 @@ struct Control {
     paused: bool,
     flush_gen: u64,
     shutdown: bool,
+    /// The output thread has returned (or unwound).
+    exited: bool,
+}
+
+/// How long dropping a stream waits for its thread. A write blocked in a
+/// hung server (`pa_simple_write` has no timeout) must not freeze the
+/// caller: past this the thread is left to finish on its own.
+const DROP_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Marks the output thread as exited when it returns or unwinds.
+struct ExitFlag(Shared);
+
+impl Drop for ExitFlag {
+    fn drop(&mut self) {
+        lock(&self.0).exited = true;
+        self.0 .1.notify_all();
+    }
 }
 
 type Shared = Arc<(Mutex<Control>, Condvar)>;
@@ -571,6 +588,7 @@ impl PulseStream {
         let thread = std::thread::Builder::new()
             .name("veylo-pulse-out".into())
             .spawn(move || {
+                let _exit = ExitFlag(Arc::clone(&thread_control));
                 output_loop(conn, &api, &params, &thread_control, &thread_near, render);
             })?;
         Ok(Self {
@@ -618,11 +636,25 @@ impl PulseStream {
 
 impl Drop for PulseStream {
     fn drop(&mut self) {
-        lock(&self.control).shutdown = true;
+        let mut c = lock(&self.control);
+        c.shutdown = true;
         self.control.1.notify_all();
+        let (c, _) = self
+            .control
+            .1
+            .wait_timeout_while(c, DROP_JOIN_TIMEOUT, |c| !c.exited)
+            .unwrap_or_else(|p| p.into_inner());
+        let exited = c.exited;
+        drop(c);
         if let Some(t) = self.thread.take() {
-            // The thread owns the connection and frees it on the way out.
-            let _ = t.join();
+            if exited {
+                // The thread owns the connection and freed it on the way out.
+                let _ = t.join();
+            } else {
+                // Stuck in a write to a server that stopped answering: leave
+                // it (it owns everything it uses) rather than hang here.
+                log::warn!("pulse: output thread did not stop in time; detaching it");
+            }
         }
     }
 }
@@ -878,6 +910,36 @@ mod tests {
             let want: Vec<i32> = layout(usize::from(ch)).iter().copied().map(to_pa).collect();
             assert_eq!(&channel_map(ch).unwrap().map[..usize::from(ch)], &want[..]);
         }
+    }
+
+    #[test]
+    fn dropping_a_stream_never_hangs_on_a_stuck_writer() {
+        let make = |stuck: Duration| {
+            let control: Shared = Arc::new((Mutex::new(Control::default()), Condvar::new()));
+            let thread_control = Arc::clone(&control);
+            let thread = std::thread::spawn(move || {
+                let _exit = ExitFlag(Arc::clone(&thread_control));
+                // A write that ignores shutdown for `stuck`.
+                std::thread::sleep(stuck);
+            });
+            PulseStream {
+                control,
+                thread: Some(thread),
+                rate: 48_000,
+                channels: 2,
+                near_underruns: Arc::new(AtomicU64::new(0)),
+            }
+        };
+        let t = std::time::Instant::now();
+        drop(make(Duration::from_millis(50)));
+        assert!(t.elapsed() < DROP_JOIN_TIMEOUT, "a prompt thread is joined");
+        let t = std::time::Instant::now();
+        drop(make(Duration::from_secs(30)));
+        let waited = t.elapsed();
+        assert!(
+            waited >= DROP_JOIN_TIMEOUT && waited < DROP_JOIN_TIMEOUT * 2,
+            "{waited:?}"
+        );
     }
 
     #[test]

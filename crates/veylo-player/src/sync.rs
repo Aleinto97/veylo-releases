@@ -73,6 +73,15 @@ impl ClockState {
         self.slew_window = 0.0;
     }
 
+    /// Anchor the audio position at `pts` and the clock at the audible time.
+    fn sync_to_audio(&mut self, pts: f64, now: Instant) {
+        self.audio_pos = pts;
+        let media = (pts - self.output_latency).max(0.0);
+        self.snap(media, now);
+        self.fresh = true;
+        self.snaps = self.snaps.wrapping_add(1);
+    }
+
     /// The audio output handed `played_secs` more media time to the device.
     ///
     /// Audio callbacks arrive in bursts (PipeWire wakes the ALSA writer a few
@@ -317,18 +326,60 @@ impl MasterClock {
     /// callback that raced a pause must not drift the frozen clock. Returns
     /// whether the clock was re-anchored, so the caller can retry later.
     pub fn sync_to_audio_pts(&self, pts_secs: f64) -> bool {
-        let pts = sanitize(pts_secs);
         let now = Instant::now();
         let mut st = self.lock();
         if st.paused {
             return false;
         }
-        st.audio_pos = pts;
-        let media = (pts - st.output_latency).max(0.0);
-        st.snap(media, now);
-        st.fresh = true;
-        st.snaps = st.snaps.wrapping_add(1);
+        st.sync_to_audio(sanitize(pts_secs), now);
         true
+    }
+
+    /// What an audio device callback needs before it renders, read under one
+    /// lock: `(paused, speed, audio_position)`.
+    pub fn audio_view(&self) -> (bool, f64, f64) {
+        let st = self.lock();
+        (st.paused, st.speed, st.audio_pos)
+    }
+
+    /// Everything an audio device callback tells the clock, under one lock
+    /// (the callback runs on a real-time thread; the video thread contends
+    /// for the same lock): the output latency first (so a re-anchor uses
+    /// this callback's latency, not the previous one's), then
+    /// `resync_to` (an audio position to re-anchor at, as
+    /// [`MasterClock::sync_to_audio_pts`]), then `frames` more frames played
+    /// at `rate` (as [`MasterClock::advance_audio`]).
+    ///
+    /// Ignored while paused. Returns whether a requested re-anchor happened
+    /// and the clock's time after the update.
+    pub fn on_audio_callback(
+        &self,
+        resync_to: Option<f64>,
+        latency: f64,
+        frames: u64,
+        rate: u32,
+    ) -> (bool, f64) {
+        let now = Instant::now();
+        let mut st = self.lock();
+        if st.paused {
+            return (false, st.now_media(now));
+        }
+        st.output_latency = if latency.is_finite() {
+            latency.max(0.0)
+        } else {
+            0.0
+        };
+        let synced = match resync_to {
+            Some(pts) => {
+                st.sync_to_audio(sanitize(pts), now);
+                true
+            }
+            None => false,
+        };
+        if rate > 0 {
+            st.advance_audio(frames as f64 / f64::from(rate), now);
+        }
+        (synced, st.now_media(now))
     }
 }
 
@@ -602,6 +653,36 @@ mod tests {
         c.set_output_latency(0.5);
         assert_eq!(c.output_latency(), 0.5);
         assert!(approx(c.audio_position(), 9.0, EPS));
+    }
+
+    #[test]
+    fn one_audio_callback_update_uses_its_own_latency() {
+        let c = MasterClock::new();
+        c.set_time(1.0);
+        c.set_output_latency(0.5);
+        // Re-anchor at 10 s with this callback's 0.1 s latency (not the old
+        // 0.5 s), then 0.2 s played: audible = 10.2 - 0.1.
+        let (synced, now) = c.on_audio_callback(Some(10.0), 0.1, 9_600, 48_000);
+        assert!(synced);
+        assert!(approx(now, 10.1, EPS), "now = {now}");
+        assert_eq!(c.output_latency(), 0.1);
+        assert!(approx(c.audio_position(), 10.2, 1e-9));
+        let (paused, speed, pos) = c.audio_view();
+        assert!(!paused);
+        assert_eq!(speed, 1.0);
+        assert!(approx(pos, 10.2, 1e-9));
+        // No re-anchor asked: only the advance.
+        let (synced, _) = c.on_audio_callback(None, 0.1, 4_800, 48_000);
+        assert!(!synced);
+        assert!(approx(c.audio_position(), 10.3, 1e-9));
+        // Paused: nothing moves.
+        c.set_paused(true);
+        let frozen = c.current_time();
+        let (synced, now) = c.on_audio_callback(Some(50.0), 0.3, 48_000, 48_000);
+        assert!(!synced);
+        assert_eq!(now, frozen);
+        assert!(approx(c.audio_position(), 10.3, 1e-9));
+        assert_eq!(c.output_latency(), 0.1);
     }
 
     #[test]

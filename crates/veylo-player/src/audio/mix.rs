@@ -1,5 +1,6 @@
 //! Pure sample plumbing for the audio output: channel remixing and a
-//! streaming Catmull-Rom (cubic) resampler. No allocation on the real-time path.
+//! streaming Catmull-Rom (cubic) resampler with an anti-alias low-pass when
+//! it downsamples. No allocation on the real-time path.
 
 use std::collections::VecDeque;
 
@@ -103,15 +104,29 @@ pub(crate) fn centre_index(channels: usize) -> Option<usize> {
     layout(channels).iter().position(|p| *p == Pos::FrontCentre)
 }
 
-/// The divisor [`Remixer`] applies to a stereo downmix of `channels`: the
-/// larger per-side sum of speaker weights, at least 1. A full-scale signal
-/// on every input channel then lands exactly at full scale.
-pub(crate) fn stereo_downmix_norm(channels: usize) -> f32 {
+/// The larger per-side sum of stereo downmix weights of `channels`, at
+/// least 1: the worst-case (every channel coherent at full scale) peak of
+/// the un-normalised downmix.
+pub(crate) fn stereo_downmix_peak(channels: usize) -> f32 {
     let (l, r) = layout(channels)
         .iter()
         .map(|p| stereo_weights(*p))
         .fold((0.0f32, 0.0f32), |(a, b), (l, r)| (a + l, b + r));
     l.max(r).max(1.0)
+}
+
+/// The divisor [`Remixer`] applies to a stereo downmix of `channels`: the
+/// larger per-side root of the summed squared weights, at least 1 (power
+/// normalisation). Uncorrelated channels keep their loudness; 5.1 fronts
+/// land at -3 dB instead of the -7.7 dB a full-scale (peak) normalisation
+/// costs, and the rare coherent peak above full scale is rounded off by the
+/// output's soft limiter.
+pub(crate) fn stereo_downmix_norm(channels: usize) -> f32 {
+    let (l, r) = layout(channels)
+        .iter()
+        .map(|p| stereo_weights(*p))
+        .fold((0.0f32, 0.0f32), |(a, b), (l, r)| (a + l * l, b + r * r));
+    l.max(r).sqrt().max(1.0)
 }
 
 /// Gain of the front centre in the stereo downmix (before normalisation).
@@ -157,14 +172,16 @@ fn route(pos: Pos, out: &[Pos]) -> Vec<(usize, f32)> {
 /// * same count: identity;
 /// * mono -> N: the mono signal on front left/right (or the single output);
 /// * N -> mono: average of the non-LFE channels;
-/// * N -> 2: a normalised ITU-style stereo downmix (centre and surrounds at
-///   -3 dB, LFE dropped);
+/// * N -> 2: an ITU-style stereo downmix (centre and surrounds at -3 dB,
+///   LFE dropped), power-normalised (see [`stereo_downmix_norm`]);
 /// * N -> 3+ (a multichannel device such as 5.1 / 7.1): speaker-position
 ///   routing. A source speaker the device also has goes straight to it; one
 ///   it lacks folds into its nearest neighbours at -3 dB (7.1 sides into the
 ///   5.1 rears, a rear centre into the rear pair, a centre into the front
 ///   pair on a quad device; an LFE the device lacks is dropped). Rows whose
-///   weights sum above 1 are normalised so nothing can clip.
+///   weights sum above 1 are power-normalised (by the root of their
+///   summed squares): a folded pair keeps its loudness, and the soft
+///   limiter after the mix rounds off a coherent peak.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Remixer {
     in_ch: usize,
@@ -209,19 +226,17 @@ impl Remixer {
             for row in m.chunks_exact_mut(in_ch) {
                 let sum: f32 = row.iter().sum();
                 if sum > 1.0 {
-                    row.iter_mut().for_each(|w| *w /= sum);
+                    let norm = row.iter().map(|w| w * w).sum::<f32>().sqrt().max(1.0);
+                    row.iter_mut().for_each(|w| *w /= norm);
                 }
             }
         } else {
             let pos = layout(in_ch);
-            let (sum_l, sum_r) = pos
-                .iter()
-                .map(|p| stereo_weights(*p))
-                .fold((0.0, 0.0), |(a, b), (l, r)| (a + l, b + r));
+            let norm = stereo_downmix_norm(in_ch);
             for (i, p) in pos.iter().enumerate() {
                 let (l, r) = stereo_weights(*p);
-                set(0, i, l / sum_l.max(1.0));
-                set(1, i, r / sum_r.max(1.0));
+                set(0, i, l / norm);
+                set(1, i, r / norm);
             }
         }
         let mut taps = Vec::new();
@@ -261,16 +276,63 @@ impl Remixer {
             out.extend_from_slice(&input[..frames * self.in_ch]);
             return;
         }
-        out.reserve(frames * self.out_ch);
-        for frame in input.chunks_exact(self.in_ch) {
-            let mut start = 0;
-            for &end in &self.row_ends {
-                let mut acc = 0.0f32;
-                for &(i, w) in &self.taps[start..end] {
-                    acc += w * frame[i];
+        let base = out.len();
+        out.resize(base + frames * self.out_ch, 0.0);
+        self.process_to_slice(input, &mut out[base..]);
+    }
+
+    /// Mix whole input frames into `out`, which holds at least as many
+    /// output frames (the rest is left alone). Never allocates.
+    pub fn process_to_slice(&self, input: &[f32], out: &mut [f32]) {
+        let frames = (input.len() / self.in_ch).min(out.len() / self.out_ch);
+        let (input, out) = (
+            &input[..frames * self.in_ch],
+            &mut out[..frames * self.out_ch],
+        );
+        if self.identity {
+            out.copy_from_slice(input);
+            return;
+        }
+        // The common downmixes as fixed-size dense kernels the compiler
+        // unrolls and vectorises; anything else walks the sparse taps.
+        match (self.in_ch, self.out_ch) {
+            (6, 2) => self.dense::<6, 2>(input, out),
+            (8, 2) => self.dense::<8, 2>(input, out),
+            (8, 6) => self.dense::<8, 6>(input, out),
+            _ => {
+                for (frame, o) in input
+                    .chunks_exact(self.in_ch)
+                    .zip(out.chunks_exact_mut(self.out_ch))
+                {
+                    let mut start = 0;
+                    for (slot, &end) in o.iter_mut().zip(&self.row_ends) {
+                        let mut acc = 0.0f32;
+                        for &(i, w) in &self.taps[start..end] {
+                            acc += w * frame[i];
+                        }
+                        *slot = acc;
+                        start = end;
+                    }
                 }
-                out.push(acc);
-                start = end;
+            }
+        }
+    }
+
+    /// Dense `O x I` matrix kernel. Zero weights add `0 * x`, which leaves
+    /// every finite sum unchanged.
+    fn dense<const I: usize, const O: usize>(&self, input: &[f32], out: &mut [f32]) {
+        let mut w = [[0.0f32; I]; O];
+        for (row, m) in w.iter_mut().zip(self.matrix.chunks_exact(I)) {
+            row.copy_from_slice(m);
+        }
+        for (f, o) in input.chunks_exact(I).zip(out.chunks_exact_mut(O)) {
+            let f: &[f32; I] = f.try_into().expect("whole frame");
+            for (slot, row) in o.iter_mut().zip(&w) {
+                let mut acc = 0.0f32;
+                for i in 0..I {
+                    acc += row[i] * f[i];
+                }
+                *slot = acc;
             }
         }
     }
@@ -291,6 +353,163 @@ pub struct FillResult {
     pub consumed: usize,
 }
 
+/// Longest anti-alias FIR (taps, odd).
+const AA_MAX_TAPS: usize = 63;
+/// Steps up to this are treated as no downsampling: what folds back is
+/// a sliver right at the top of the band.
+const AA_MIN_STEP: f64 = 1.01;
+/// Kaiser window shape: about 60 dB of stop-band rejection.
+const AA_KAISER_BETA: f64 = 6.0;
+
+/// Low-pass FIR in front of the cubic interpolation when it downsamples
+/// (`step > 1`): the Catmull-Rom kernel alone passes everything above the
+/// new Nyquist frequency straight through as aliasing. A Kaiser-windowed
+/// sinc cut just below the output's Nyquist, with as many taps as the step
+/// needs (15 to 63); inactive (and free) otherwise. Applied to each input
+/// frame as it enters the interpolation history, so every resampler path
+/// sees the same filtered stream. Never allocates after construction.
+#[derive(Debug, Clone)]
+struct AntiAlias {
+    channels: usize,
+    /// Taps in use; 0 when inactive.
+    taps: usize,
+    /// Step the coefficients were designed for (0 when inactive).
+    step: f64,
+    coefs: [f32; AA_MAX_TAPS],
+    /// Per channel, a ring of `taps` inputs written twice (`i` and
+    /// `i + taps`) so the newest `taps` are always one contiguous slice.
+    hist: Vec<f32>,
+    pos: usize,
+    /// The history holds real input (else the first frame fills it, so the
+    /// filter starts without a fade-in from zero).
+    primed: bool,
+}
+
+/// Modified Bessel function of the first kind, order 0 (Kaiser window).
+fn bessel_i0(x: f64) -> f64 {
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    let half = x / 2.0;
+    for k in 1..32 {
+        term *= half / k as f64;
+        sum += term * term;
+        if term * term < sum * 1e-12 {
+            break;
+        }
+    }
+    sum
+}
+
+impl AntiAlias {
+    fn new(channels: usize) -> Self {
+        Self {
+            channels,
+            taps: 0,
+            step: 0.0,
+            coefs: [0.0; AA_MAX_TAPS],
+            hist: vec![0.0; channels * 2 * AA_MAX_TAPS],
+            pos: 0,
+            primed: false,
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.taps > 0
+    }
+
+    /// Input frames the filter delays the signal by (its group delay).
+    fn delay_frames(&self) -> f64 {
+        if self.active() {
+            (self.taps - 1) as f64 / 2.0
+        } else {
+            0.0
+        }
+    }
+
+    fn reset(&mut self) {
+        self.primed = false;
+        self.pos = 0;
+    }
+
+    /// Design for `step` input frames per output frame (a no-op while the
+    /// step stays within 0.2% of the current design).
+    fn configure(&mut self, step: f64) {
+        if step <= AA_MIN_STEP {
+            if self.active() {
+                self.taps = 0;
+                self.step = 0.0;
+                self.reset();
+            }
+            return;
+        }
+        if self.active() && (step - self.step).abs() <= self.step * 0.002 {
+            return;
+        }
+        let taps = (((24.0 * step).ceil() as usize) | 1).clamp(15, AA_MAX_TAPS);
+        // Cut-off (cycles per input sample) just under the new Nyquist.
+        let fc = 0.5 / step * 0.92;
+        let m = (taps - 1) as f64 / 2.0;
+        let norm = bessel_i0(AA_KAISER_BETA);
+        let mut sum = 0.0;
+        for (n, c) in self.coefs[..taps].iter_mut().enumerate() {
+            let x = n as f64 - m;
+            let sinc = if x == 0.0 {
+                2.0 * fc
+            } else {
+                (std::f64::consts::TAU * fc * x).sin() / (std::f64::consts::PI * x)
+            };
+            let r = x / m;
+            let win = bessel_i0(AA_KAISER_BETA * (1.0 - r * r).max(0.0).sqrt()) / norm;
+            let h = sinc * win;
+            *c = h as f32;
+            sum += h;
+        }
+        // Unity gain at DC.
+        for c in &mut self.coefs[..taps] {
+            *c = (f64::from(*c) / sum) as f32;
+        }
+        if taps != self.taps {
+            self.reset();
+        }
+        self.taps = taps;
+        self.step = step;
+    }
+
+    /// Filter one interleaved frame in place.
+    fn filter(&mut self, frame: &mut [f32]) {
+        let taps = self.taps;
+        let span = 2 * AA_MAX_TAPS;
+        if !self.primed {
+            for (c, &x) in frame.iter().enumerate().take(self.channels) {
+                self.hist[c * span..c * span + 2 * taps].fill(x);
+            }
+            self.primed = true;
+        }
+        let pos = self.pos;
+        let coefs = &self.coefs[..taps];
+        for (c, x) in frame.iter_mut().enumerate().take(self.channels) {
+            let ring = &mut self.hist[c * span..(c + 1) * span];
+            ring[pos] = *x;
+            ring[pos + taps] = *x;
+            let window = &ring[pos + 1..pos + 1 + taps];
+            let mut acc = [0.0f32; 4];
+            let (wc, cc) = (window.chunks_exact(4), coefs.chunks_exact(4));
+            let (wr, cr) = (wc.remainder(), cc.remainder());
+            for (w, k) in wc.zip(cc) {
+                for i in 0..4 {
+                    acc[i] += w[i] * k[i];
+                }
+            }
+            let mut tail = 0.0;
+            for (w, k) in wr.iter().zip(cr) {
+                tail += w * k;
+            }
+            *x = (acc[0] + acc[2]) + (acc[1] + acc[3]) + tail;
+        }
+        self.pos = if pos + 1 == taps { 0 } else { pos + 1 };
+    }
+}
+
 /// Streaming 4-point Catmull-Rom (cubic Hermite) resampler pulling
 /// interleaved frames from a queue. State carries across calls, so chunk
 /// boundaries are seamless; the ratio (`step` = input frames per output
@@ -300,10 +519,12 @@ pub struct FillResult {
 /// `p0..=p3`, which keeps far less high-frequency imaging and droop than
 /// linear interpolation. Linear ramps are reproduced exactly, and with
 /// `step == 1.0` on whole-frame positions the input passes through
-/// bit-identical. No allocation after construction.
+/// bit-identical. Downsampling runs the input through an anti-alias
+/// low-pass first ([`AntiAlias`]). No allocation after construction.
 #[derive(Debug, Clone)]
 pub struct Resampler {
     channels: usize,
+    aa: AntiAlias,
     p0: Vec<f32>,
     p1: Vec<f32>,
     p2: Vec<f32>,
@@ -320,6 +541,7 @@ impl Resampler {
         assert!(channels > 0, "channel count must be non-zero");
         Self {
             channels,
+            aa: AntiAlias::new(channels),
             p0: vec![0.0; channels],
             p1: vec![0.0; channels],
             p2: vec![0.0; channels],
@@ -339,13 +561,15 @@ impl Resampler {
         self.frac = 0.0;
         self.primed = false;
         self.have_next = false;
+        self.aa.reset();
     }
 
     /// Input frames between the next output frame and the queue head: the
-    /// next output sample sits this many frames *before* the first queued one.
+    /// next output sample sits this many frames *before* the first queued one
+    /// (including the anti-alias filter's delay while downsampling).
     pub fn lag_frames(&self) -> f64 {
         if self.primed {
-            2.0 + f64::from(u8::from(self.have_next)) - self.frac
+            2.0 + f64::from(u8::from(self.have_next)) - self.frac + self.aa.delay_frames()
         } else {
             0.0
         }
@@ -357,6 +581,14 @@ impl Resampler {
         }
     }
 
+    /// [`pop_frame`](Self::pop_frame) through the anti-alias filter.
+    fn take_frame(aa: &mut AntiAlias, src: &mut VecDeque<f32>, dst: &mut [f32]) {
+        Self::pop_frame(src, dst);
+        if aa.active() {
+            aa.filter(dst);
+        }
+    }
+
     /// Load the frame after `p2` into `p3`; `false` when `src` is dry.
     fn load_next(&mut self, src: &mut VecDeque<f32>, consumed: &mut usize) -> bool {
         if self.have_next {
@@ -365,7 +597,7 @@ impl Resampler {
         if src.len() < self.channels {
             return false;
         }
-        Self::pop_frame(src, &mut self.p3);
+        Self::take_frame(&mut self.aa, src, &mut self.p3);
         self.have_next = true;
         *consumed += 1;
         true
@@ -442,6 +674,8 @@ impl Resampler {
         let (a, _) = src.as_slices();
         let avail = a.len() / N;
         let load = |i: usize| -> [f32; N] { a[i * N..(i + 1) * N].try_into().unwrap() };
+        let aa = &mut self.aa;
+        let aa_on = aa.active();
         let mut h = [[0.0f32; N]; 4];
         h[0].copy_from_slice(&self.p0);
         h[1].copy_from_slice(&self.p1);
@@ -466,6 +700,9 @@ impl Resampler {
                         );
                     }
                     h[3] = load(pos);
+                    if aa_on {
+                        aa.filter(&mut h[3]);
+                    }
                     pos += 1;
                 }
                 h[0] = h[1];
@@ -485,6 +722,9 @@ impl Resampler {
                         );
                     }
                     h[3] = load(pos);
+                    if aa_on {
+                        aa.filter(&mut h[3]);
+                    }
                     pos += 1;
                     have_next = true;
                 }
@@ -542,6 +782,7 @@ impl Resampler {
         } else {
             1.0
         };
+        self.aa.configure(step);
         let mut consumed = 0;
         if !self.primed {
             if src.len() < 2 * ch || out.len() < ch {
@@ -550,8 +791,8 @@ impl Resampler {
                     consumed,
                 };
             }
-            Self::pop_frame(src, &mut self.p1);
-            Self::pop_frame(src, &mut self.p2);
+            Self::take_frame(&mut self.aa, src, &mut self.p1);
+            Self::take_frame(&mut self.aa, src, &mut self.p2);
             // Linear extrapolation before the first frame: ramps stay exact.
             for ((p0, a), b) in self.p0.iter_mut().zip(&self.p1).zip(&self.p2) {
                 *p0 = 2.0 * a - b;
@@ -696,6 +937,7 @@ mod tests {
         } else {
             1.0
         };
+        r.aa.configure(step);
         let mut consumed = 0;
         if !r.primed {
             if src.len() < 2 * ch || out.len() < ch {
@@ -704,8 +946,8 @@ mod tests {
                     consumed,
                 };
             }
-            Resampler::pop_frame(src, &mut r.p1);
-            Resampler::pop_frame(src, &mut r.p2);
+            Resampler::take_frame(&mut r.aa, src, &mut r.p1);
+            Resampler::take_frame(&mut r.aa, src, &mut r.p2);
             for ((p0, a), b) in r.p0.iter_mut().zip(&r.p1).zip(&r.p2) {
                 *p0 = 2.0 * a - b;
             }
@@ -945,7 +1187,8 @@ mod tests {
     #[test]
     fn surround_51_to_stereo_downmix() {
         let r = Remixer::new(6, 2);
-        let norm = 1.0 + 2.0 * K;
+        // Power normalisation: sqrt(1 + K^2 + K^2) = sqrt(2), fronts -3 dB.
+        let norm = 2.0f32.sqrt();
         // FL only -> left only.
         assert!(close(
             &r.process(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
@@ -966,9 +1209,12 @@ mod tests {
             &r.process(&[0.0, 0.0, 0.0, 0.0, 0.0, 1.0]),
             &[0.0, K / norm]
         ));
-        // Full-scale on every channel never clips.
+        // Full-scale on every channel (coherent: rare in real mixes) peaks
+        // at peak / norm = 1.71, which the output's soft limiter rounds off.
         let out = r.process(&[1.0; 6]);
-        assert!(out.iter().all(|s| s.abs() <= 1.0 + 1e-6), "{out:?}");
+        let bound = stereo_downmix_peak(6) / stereo_downmix_norm(6);
+        assert!(out.iter().all(|s| s.abs() <= bound + 1e-6), "{out:?}");
+        assert!((bound - (1.0 + 2.0 * K) / 2.0f32.sqrt()).abs() < 1e-6);
     }
 
     #[test]
@@ -977,10 +1223,15 @@ mod tests {
             let r = Remixer::new(n, 2);
             let out = r.process(&vec![1.0; n]);
             assert_eq!(out.len(), 2);
+            let bound = stereo_downmix_peak(n) / stereo_downmix_norm(n);
             assert!(
-                out.iter().all(|s| *s > 0.0 && *s <= 1.0 + 1e-6),
+                out.iter().all(|s| *s > 0.0 && *s <= bound + 1e-6),
                 "{n}: {out:?}"
             );
+            // Fronts keep at least -4 dB (7.1), not the -8 dB of a peak norm.
+            if n <= 8 {
+                assert!(row_of(&r, 0)[0] >= 0.63, "{n}: {:?}", row_of(&r, 0));
+            }
             assert!((out[0] - out[1]).abs() < 1e-6, "{n}: symmetric {out:?}");
         }
         // 5.1 onto a 6-channel device is passed through untouched.
@@ -1032,7 +1283,11 @@ mod tests {
         let sr = row_of(&r, 7);
         assert!(sr[5] > 0.0 && sr.iter().enumerate().all(|(i, s)| i == 5 || *s == 0.0));
         let full = r.process(&[1.0; 8]);
-        assert!(full.iter().all(|s| *s <= 1.0 + 1e-6), "{full:?}");
+        assert!(full.iter().all(|s| *s <= 1.5), "{full:?}");
+        // Power-normalised fold: rear 0.816 (-1.8 dB), side 0.577 (-4.8 dB),
+        // not 0.586 / 0.414.
+        assert!((row_of(&r, 4)[4] - 1.0 / 1.5f32.sqrt()).abs() < 1e-4);
+        assert!((sl[4] - K / 1.5f32.sqrt()).abs() < 1e-4, "{sl:?}");
         // 6.1 (rear centre) onto 5.1: the rear centre is shared by the rears.
         let r = Remixer::new(7, 6);
         let rc = row_of(&r, 4);
@@ -1056,11 +1311,36 @@ mod tests {
         assert_eq!(centre_index(6), Some(2));
         assert_eq!(centre_index(8), Some(2));
         assert_eq!(stereo_downmix_norm(2), 1.0);
-        assert!((stereo_downmix_norm(6) - (1.0 + 2.0 * K)).abs() < 1e-6);
+        assert!((stereo_downmix_norm(6) - 2.0f32.sqrt()).abs() < 1e-6);
+        assert!((stereo_downmix_peak(6) - (1.0 + 2.0 * K)).abs() < 1e-6);
         // The Remixer divides by the same norm: FL alone lands at 1/norm.
         let r = Remixer::new(6, 2);
         let out = r.process(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         assert!((out[0] - 1.0 / stereo_downmix_norm(6)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn slice_remix_matches_the_vec_form_and_never_overruns() {
+        for (i, o) in [
+            (6usize, 2usize),
+            (8, 2),
+            (8, 6),
+            (2, 6),
+            (6, 2),
+            (2, 2),
+            (3, 2),
+        ] {
+            let r = Remixer::new(i, o);
+            let input: Vec<f32> = (0..i * 7).map(|k| (k as f32 * 0.37).sin()).collect();
+            let want = r.process(&input);
+            let mut out = vec![9.0f32; o * 8];
+            r.process_to_slice(&input, &mut out);
+            assert!(close(&out[..o * 7], &want), "{i}->{o}");
+            assert!(
+                out[o * 7..].iter().all(|s| *s == 9.0),
+                "{i}->{o}: tail untouched"
+            );
+        }
     }
 
     #[test]
@@ -1183,6 +1463,47 @@ mod tests {
             .map(|(n, v)| ((w * (n + 8) as f64 * step).sin() as f32 - v).abs())
             .fold(0.0f32, f32::max);
         assert!(worst < 0.01, "worst error {worst}");
+    }
+
+    #[test]
+    fn downsampling_rejects_what_would_alias() {
+        // 96 kHz onto 48 kHz: a 30 kHz tone would fold back to 18 kHz.
+        let rms_out = |freq: f64, step: f64| {
+            let from = 96_000.0;
+            let w = std::f64::consts::TAU * freq / from;
+            let input: Vec<f32> = (0..19_200).map(|i| (w * i as f64).sin() as f32).collect();
+            let mut rs = Resampler::new(1);
+            let mut out = vec![0.0; 12_000];
+            let r = rs.fill(&mut queue(&input), &mut out, step);
+            let body = &out[200..r.written - 200];
+            (body.iter().map(|v| v * v).sum::<f32>() / body.len() as f32).sqrt()
+        };
+        let alias = rms_out(30_000.0, 2.0);
+        assert!(alias < 0.01, "30 kHz leaks as {alias} RMS (-40 dB wanted)");
+        // In band: 1 kHz and 18 kHz pass at full level (0.707 RMS).
+        for f in [1_000.0, 18_000.0] {
+            let pass = rms_out(f, 2.0);
+            assert!(
+                (pass - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.02,
+                "{f} Hz: {pass}"
+            );
+        }
+        // 48 kHz onto 44.1 kHz: 23 kHz folds to 21.1 kHz without the filter.
+        let step = 48_000.0 / 44_100.0;
+        let w = std::f64::consts::TAU * 23_000.0 / 48_000.0;
+        let input: Vec<f32> = (0..9_600).map(|i| (w * i as f64).sin() as f32).collect();
+        let mut rs = Resampler::new(1);
+        let mut out = vec![0.0; 9_000];
+        let r = rs.fill(&mut queue(&input), &mut out, step);
+        let body = &out[200..r.written - 200];
+        let rms = (body.iter().map(|v| v * v).sum::<f32>() / body.len() as f32).sqrt();
+        assert!(rms < 0.2, "23 kHz at 44.1 kHz: {rms}");
+        // The filter's delay is part of the look-ahead the clock accounts.
+        assert!(rs.lag_frames() > 10.0, "{}", rs.lag_frames());
+        // Back to upsampling: off, and the delay with it.
+        let mut out = vec![0.0; 16];
+        rs.fill(&mut queue(&[0.0; 64]), &mut out, 0.5);
+        assert!(rs.lag_frames() < 4.0, "{}", rs.lag_frames());
     }
 
     #[test]

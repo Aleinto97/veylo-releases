@@ -20,6 +20,7 @@ pub mod pcm;
 pub(crate) mod playhead;
 #[cfg(target_os = "linux")]
 mod pulse;
+mod ring;
 pub mod stretch;
 
 use std::collections::VecDeque;
@@ -46,6 +47,7 @@ use crate::sync::MasterClock;
 use crate::{AudioCodec, AudioFrame, AudioTrackInfo, Packet, PlayerError, Result};
 use dsp::{NightMode, SourceDsp};
 use mix::{RateConverter, Remixer, Resampler};
+use ring::SampleRing;
 use stretch::TimeStretch;
 
 pub use dsp::AudioDspSettings;
@@ -399,16 +401,24 @@ impl AudioDecoder {
             return Ok(None);
         };
 
+        // A packet that cannot be decoded plays as silence for its
+        // duration (when the container says it), so everything after it
+        // stays on the timeline instead of arriving early.
+        let channels = self.channels;
+        let silence = |what: &str, e: &dyn std::fmt::Display| {
+            log::warn!("audio: {what} packet at {pts:.3}s muted: {e}");
+            let frames = (dur_ts as usize).min(rate as usize);
+            (frames > 0 && channels > 0).then(|| AudioFrame {
+                pts_secs: pts,
+                sample_rate: rate as u32,
+                channels,
+                samples: vec![0.0; frames * usize::from(channels)],
+            })
+        };
         let decoded = match sym.decoder.decode(&pkt) {
             Ok(buf) => buf,
-            Err(SymError::DecodeError(e)) => {
-                log::warn!("audio: skipping undecodable packet at {pts:.3}s: {e}");
-                return Ok(None);
-            }
-            Err(SymError::IoError(e)) => {
-                log::warn!("audio: skipping truncated packet at {pts:.3}s: {e}");
-                return Ok(None);
-            }
+            Err(SymError::DecodeError(e)) => return Ok(silence("undecodable", &e)),
+            Err(SymError::IoError(e)) => return Ok(silence("truncated", &e)),
             Err(SymError::ResetRequired) => {
                 log::warn!("audio: decoder reset required at {pts:.3}s; recreating");
                 sym.decoder = symphonia::default::get_codecs()
@@ -460,10 +470,17 @@ impl AudioDecoder {
     }
 }
 
-/// Gaps in the audio timeline between these bounds are filled with silence
-/// so the clock stays on the media timeline; smaller ones are jitter and
-/// larger ones are treated as discontinuities to ignore.
+/// Timestamp drift of the pushed audio against the samples queued is left
+/// alone below this (container timestamps jitter by a millisecond or so);
+/// once it adds up to this much, a gap is filled with silence and an
+/// overlap trimmed, so the audio stays on the media timeline.
+const DRIFT_FIX_SECS: f64 = 0.02;
+/// Gaps from this size on are logged (smaller ones are routine: a dropped
+/// packet, an encoder's rounding).
 const GAP_FILL_MIN_SECS: f64 = 0.1;
+/// Overlaps up to this long are trimmed; a bigger step backwards is a
+/// discontinuity (left alone, like a gap above [`GAP_FILL_MAX_SECS`]).
+const OVERLAP_TRIM_MAX_SECS: f64 = 0.5;
 
 /// Loudest output volume: 150% (linear gain 1.5). `1.0` is unity gain.
 pub const MAX_VOLUME: f64 = 1.5;
@@ -472,6 +489,9 @@ pub const MAX_VOLUME: f64 = 1.5;
 pub fn clamp_volume(volume: f64) -> Option<f64> {
     volume.is_finite().then(|| volume.clamp(0.0, MAX_VOLUME))
 }
+
+/// Gaps up to this long are filled with silence; bigger ones are
+/// discontinuities to ignore.
 const GAP_FILL_MAX_SECS: f64 = 5.0;
 
 /// Largest audio delay either way, in seconds (see [`AudioOutput::set_delay`]).
@@ -679,6 +699,9 @@ struct ReopenState {
     needs_reopen: AtomicBool,
     last_attempt_ms: AtomicU64,
     attempts: AtomicU32,
+    /// The stream reported a backend error: rebuild it if it also stops
+    /// calling back.
+    suspect: AtomicBool,
 }
 
 impl Default for ReopenState {
@@ -687,6 +710,7 @@ impl Default for ReopenState {
             needs_reopen: AtomicBool::new(false),
             last_attempt_ms: AtomicU64::new(NEVER),
             attempts: AtomicU32::new(0),
+            suspect: AtomicBool::new(false),
         }
     }
 }
@@ -728,6 +752,7 @@ impl ReopenState {
     #[cfg_attr(target_os = "android", allow(dead_code))]
     fn succeeded(&self) {
         self.needs_reopen.store(false, Ordering::Release);
+        self.suspect.store(false, Ordering::Release);
         self.attempts.store(0, Ordering::Release);
         self.last_attempt_ms.store(NEVER, Ordering::Release);
     }
@@ -748,15 +773,20 @@ enum CpalCmd {
     Stop,
 }
 
-/// State shared between the producer (`push_frame`) and the device callback.
-struct Shared {
-    /// Interleaved samples in the device channel layout at `stream_rate`.
+/// State only the device callback touches. It sits behind a mutex the
+/// callback takes with `try_lock` (silence if it ever has to wait): in
+/// steady playback nothing else takes it. Producers reach the callback
+/// through the lock-free [`SampleRing`] and atomics instead.
+struct RenderState {
+    /// Interleaved samples in the queue layout at the stream rate, moved
+    /// out of the ring; fixed capacity (one second), never grown here.
     queue: VecDeque<f32>,
     resampler: Resampler,
     /// Pitch-preserving speed (WSOLA) between `queue` and the resampler;
     /// bypassed at 1x.
     stretch: TimeStretch,
-    /// Time-stretched frames (device layout, stream rate) not resampled yet.
+    /// Time-stretched frames (queue layout, stream rate) not resampled
+    /// yet; fixed capacity, kept across speed changes.
     stretched: VecDeque<f32>,
     /// Media frames `stretched` stands for (its frames were produced at
     /// whatever speed was current then, or 1x when drained).
@@ -766,34 +796,25 @@ struct Shared {
     base_pts: f64,
     /// Frames taken from `queue` since `base_pts`.
     consumed: u64,
-    /// No frame pushed since the last clear.
+    /// No frame of the current timeline seen yet.
     empty_timeline: bool,
     /// Clock must be re-anchored before the next audible sample.
     needs_sync: bool,
+    /// The clear generation this state belongs to (see [`Inner::clear`]).
+    gen: u64,
     /// Gain applied at the end of the last callback; the next one ramps
     /// from here to the target so volume changes never click.
     applied_gain: f32,
-    /// Current DSP settings (sanitised).
-    dsp: AudioDspSettings,
-    /// Smart Night Mode, at the device rate in the callback.
+    /// Smart Night Mode, at the device rate in the callback, and whether
+    /// it was last told to be on.
     night: NightMode,
+    night_on: bool,
     /// When the last unpaused device callback ran (diagnostics).
     last_callback: Option<Instant>,
-    /// Wall ms between unpaused device callbacks (diagnostics).
-    callback_ring: Ring,
 }
 
-impl Shared {
-    fn queued_frames(&self, ch: usize) -> usize {
-        self.queue.len() / ch
-    }
-
-    /// Media time of the next frame that would be appended.
-    fn tail_pts(&self, ch: usize) -> f64 {
-        self.base_pts
-            + (self.consumed + self.queued_frames(ch) as u64) as f64 / f64::from(self.stream_rate)
-    }
-
+impl RenderState {
+    /// Media time of the queue head.
     fn head_pts(&self) -> f64 {
         self.base_pts + self.consumed as f64 / f64::from(self.stream_rate)
     }
@@ -802,12 +823,22 @@ impl Shared {
     /// `speed`, or drain it unstretched. Returns the queue frames taken.
     fn stretch_more(&mut self, ch: usize, speed: f64, want: Option<usize>) -> usize {
         let before = self.stretched.len() / ch;
+        // Never grow `stretched` on the real-time thread: ask for no more
+        // than it has room for (a drain needs room for all the stretcher
+        // holds, which its working size bounds).
+        let room = (self.stretched.capacity() - self.stretched.len()) / ch;
         let (taken, media_per_frame) = match want {
-            Some(want) => (
-                self.stretch
-                    .process(&mut self.queue, &mut self.stretched, speed, want),
-                speed,
-            ),
+            Some(want) => {
+                let want = want.min(room.saturating_sub(self.stretch.hop()));
+                if want == 0 {
+                    return 0;
+                }
+                (
+                    self.stretch
+                        .process(&mut self.queue, &mut self.stretched, speed, want),
+                    speed,
+                )
+            }
             None => {
                 self.stretch.drain(&mut self.stretched);
                 (0, 1.0)
@@ -830,19 +861,32 @@ impl Shared {
         r.written
     }
 
-    /// Media seconds queued and not yet handed to the device, including
-    /// what the time-stretcher holds and has produced but not played.
-    fn buffered_secs(&self, ch: usize) -> f64 {
+    /// Media seconds this state holds and has not handed to the device:
+    /// the local queue, what the stretcher holds and its unplayed output.
+    fn held_secs(&self, ch: usize) -> f64 {
         let frames =
-            self.queued_frames(ch) as f64 + self.stretch.held_frames() + self.stretched_media;
+            (self.queue.len() / ch) as f64 + self.stretch.held_frames() + self.stretched_media;
         frames / f64::from(self.stream_rate)
+    }
+
+    /// Forget the old timeline (a seek): keeps every buffer's capacity.
+    fn reset_timeline(&mut self) {
+        self.queue.clear();
+        self.resampler.reset();
+        self.stretch.reset();
+        self.stretched.clear();
+        self.stretched_media = 0.0;
+        self.consumed = 0;
+        self.empty_timeline = true;
+        self.needs_sync = true;
+        self.night.reset();
     }
 }
 
-/// State only `push` touches: rate conversion, the source-layout DSP and the
-/// remix to the device layout. It sits behind its own mutex so the heavy
-/// per-packet maths never holds the lock the real-time callback needs.
-/// Lock order: `push_state` before `shared`.
+/// State only `push` touches: rate conversion, the source-layout DSP, the
+/// remix to the queue layout and the producer side of the sample ring. The
+/// heavy per-packet maths never holds anything the real-time callback waits
+/// for. Lock order: `push_state` before `render`.
 struct PushState {
     /// Streaming conversion of frames whose rate differs from the stream's.
     converter: Option<RateConverter>,
@@ -856,6 +900,17 @@ struct PushState {
     scratch_dsp: Vec<f32>,
     /// Dialogue Boost / Spatial Audio, at the stream rate on push.
     source_dsp: SourceDsp,
+    /// Current DSP settings (sanitised).
+    dsp: AudioDspSettings,
+    /// Samples that did not fit the ring yet (a long silence fill, or a
+    /// burst pushed with no callback running), in order after it.
+    pending: VecDeque<f32>,
+    /// No frame pushed since the last clear.
+    empty_timeline: bool,
+    /// Media time of the first frame pushed since the last clear.
+    base_pts: f64,
+    /// Frames queued (ring and pending) since `base_pts`.
+    pushed: u64,
 }
 
 impl PushState {
@@ -869,17 +924,79 @@ impl PushState {
         };
         &self.remixers[idx]
     }
+
+    /// Move what waits in `pending` into the ring, oldest first.
+    fn flush_pending(&mut self, ring: &SampleRing) {
+        while !self.pending.is_empty() {
+            let (a, _) = self.pending.as_slices();
+            let n = ring.push_slice(a);
+            let whole = n == a.len();
+            self.pending.drain(..n);
+            if !whole {
+                break;
+            }
+        }
+    }
+
+    /// Queue `data` after everything queued so far.
+    fn enqueue(&mut self, ring: &SampleRing, data: &[f32]) {
+        self.flush_pending(ring);
+        let n = if self.pending.is_empty() {
+            ring.push_slice(data)
+        } else {
+            0
+        };
+        self.pending.extend(data[n..].iter().copied());
+    }
+
+    /// Queue `count` samples of silence after everything queued so far.
+    fn enqueue_silence(&mut self, ring: &SampleRing, count: usize) {
+        self.flush_pending(ring);
+        let n = if self.pending.is_empty() {
+            ring.push_silence(count)
+        } else {
+            0
+        };
+        self.pending.extend(std::iter::repeat_n(0.0f32, count - n));
+    }
 }
 
-/// Everything the device callback needs; kept apart from the cpal stream so
-/// it is testable without an audio device.
+/// Everything the device callback needs; kept apart from the device stream
+/// so it is testable without an audio device.
+///
+/// Decoded audio travels push -> [`SampleRing`] -> the callback's own queue;
+/// a seek ([`Inner::clear`]) is a generation bump plus the ring position it
+/// cuts at, which the callback applies itself. The callback therefore never
+/// waits on the producer, never frees memory and never grows a buffer.
 struct Inner {
-    shared: Mutex<Shared>,
+    render: Mutex<RenderState>,
     /// Push-only DSP state; see [`PushState`].
     push_state: Mutex<PushState>,
-    /// [`Shared::buffered_secs`] as `f64` bits, refreshed whenever the queue
-    /// changes, so reading it never contends with the device callback.
-    buffered_bits: AtomicU64,
+    /// Push -> callback samples (queue layout, stream rate).
+    ring: SampleRing,
+    /// Bumped by every clear; the callback resets when it sees a new one.
+    clear_gen: AtomicU64,
+    /// Ring position the last clear cut at: what precedes it is stale.
+    clear_upto: AtomicU64,
+    /// Media time of the first frame of timeline `timeline_gen` (f64 bits),
+    /// published by the first push after a clear, before its samples.
+    timeline_base: AtomicU64,
+    timeline_gen: AtomicU64,
+    /// `PushState::pending.len()`, readable without the push lock.
+    pending_samples: AtomicU64,
+    /// [`RenderState::held_secs`] as `f64` bits, valid for clear generation
+    /// `render_gen` only.
+    render_secs: AtomicU64,
+    render_gen: AtomicU64,
+    /// Smart Night Mode on (applied by the callback).
+    night_mode: AtomicBool,
+    /// Re-anchor the clock at the next callback (a reopened stream).
+    force_sync: AtomicBool,
+    /// Wall ms between unpaused device callbacks (diagnostics); the
+    /// callback skips a sample rather than wait for a reader.
+    callback_ring: Mutex<Ring>,
+    /// [`now_ms`] of the last unpaused callback (stall watchdog).
+    last_callback_ms: AtomicU64,
     paused: AtomicBool,
     /// Linear output volume as `f64` bits (`1.0` = 100%).
     volume: AtomicU64,
@@ -891,11 +1008,16 @@ struct Inner {
     clock: Arc<MasterClock>,
     /// Rate of the queue (fixed at open).
     stream_rate: u32,
-    /// Rate the device plays at: fixed at open, except that a cpal reopen
-    /// may land on a device running at another rate (a new default device,
+    /// Rate the device plays at: fixed at open, except that a reopen may
+    /// land on a device running at another rate (a new default device,
     /// e.g. a 44.1 kHz Bluetooth headset); see [`Inner::set_device_rate`].
     device_rate: AtomicU32,
+    /// Channel layout of the queue (fixed at open: what the device had).
     device_channels: usize,
+    /// Channels the device plays now: the queue layout, unless a reopen
+    /// landed on a device with another count (5.1 HDMI unplugged, stereo
+    /// speakers left), which the stream callback remixes to.
+    out_channels: AtomicU32,
     /// cpal stream-error recovery (unused by the Pulse backend, which
     /// reconnects on its own thread).
     reopen: ReopenState,
@@ -961,6 +1083,13 @@ fn frames_ms(frames: u64, rate: u32) -> f64 {
     }
 }
 
+/// Seconds of audio the push -> callback ring holds before the producer
+/// spills into its pending queue (the engine keeps ~1.5 s buffered).
+const RING_SECS: usize = 2;
+/// Seconds the callback's own queue and the stretcher output hold: far
+/// more than any one callback needs, at any speed.
+const LOCAL_QUEUE_SECS: usize = 1;
+
 impl Inner {
     fn new(
         stream_rate: u32,
@@ -968,23 +1097,27 @@ impl Inner {
         device_channels: usize,
         clock: Arc<MasterClock>,
     ) -> Self {
+        let ch = device_channels.max(1);
+        let local = (stream_rate as usize)
+            .saturating_mul(ch)
+            .saturating_mul(LOCAL_QUEUE_SECS);
         Self {
-            shared: Mutex::new(Shared {
-                queue: VecDeque::new(),
-                resampler: Resampler::new(device_channels),
-                stretch: TimeStretch::new(device_channels, stream_rate),
-                stretched: VecDeque::new(),
+            render: Mutex::new(RenderState {
+                queue: VecDeque::with_capacity(local),
+                resampler: Resampler::new(ch),
+                stretch: TimeStretch::new(ch, stream_rate),
+                stretched: VecDeque::with_capacity(local),
                 stretched_media: 0.0,
                 stream_rate,
                 base_pts: 0.0,
                 consumed: 0,
                 empty_timeline: true,
                 needs_sync: true,
+                gen: 0,
                 applied_gain: 1.0,
-                dsp: AudioDspSettings::default(),
                 night: NightMode::new(device_rate),
+                night_on: false,
                 last_callback: None,
-                callback_ring: Ring::new(),
             }),
             push_state: Mutex::new(PushState {
                 converter: None,
@@ -993,8 +1126,28 @@ impl Inner {
                 scratch_mix: Vec::new(),
                 scratch_dsp: Vec::new(),
                 source_dsp: SourceDsp::new(stream_rate),
+                dsp: AudioDspSettings::default(),
+                pending: VecDeque::new(),
+                empty_timeline: true,
+                base_pts: 0.0,
+                pushed: 0,
             }),
-            buffered_bits: AtomicU64::new(0.0f64.to_bits()),
+            ring: SampleRing::new(
+                (stream_rate as usize)
+                    .saturating_mul(ch)
+                    .saturating_mul(RING_SECS),
+            ),
+            clear_gen: AtomicU64::new(0),
+            clear_upto: AtomicU64::new(0),
+            timeline_base: AtomicU64::new(0.0f64.to_bits()),
+            timeline_gen: AtomicU64::new(u64::MAX),
+            pending_samples: AtomicU64::new(0),
+            render_secs: AtomicU64::new(0.0f64.to_bits()),
+            render_gen: AtomicU64::new(0),
+            night_mode: AtomicBool::new(false),
+            force_sync: AtomicBool::new(false),
+            callback_ring: Mutex::new(Ring::new()),
+            last_callback_ms: AtomicU64::new(NEVER),
             paused: AtomicBool::new(false),
             volume: AtomicU64::new(1.0f64.to_bits()),
             muted: AtomicBool::new(false),
@@ -1003,7 +1156,8 @@ impl Inner {
             clock,
             stream_rate,
             device_rate: AtomicU32::new(device_rate),
-            device_channels,
+            device_channels: ch,
+            out_channels: AtomicU32::new(ch as u32),
             reopen: ReopenState::default(),
             reopen_tx: Mutex::new(None),
             underruns: AtomicU64::new(0),
@@ -1031,10 +1185,7 @@ impl Inner {
     /// Counters since the output opened (`server_near_underruns` is the
     /// backend's and left at 0 here).
     fn diag_counters(&self) -> AudioCounters {
-        let (ring, stream_rate) = {
-            let sh = self.lock();
-            (sh.callback_ring, sh.stream_rate)
-        };
+        let ring = *self.callback_ring.lock().unwrap_or_else(|p| p.into_inner());
         AudioCounters {
             underruns: self.underruns.load(Ordering::Relaxed),
             short_callbacks: self.short_callbacks.load(Ordering::Relaxed),
@@ -1044,7 +1195,7 @@ impl Inner {
             server_near_underruns: 0,
             device_latency_secs: f64::from_bits(self.device_latency_bits.load(Ordering::Relaxed)),
             device_rate: self.device_rate(),
-            stream_rate,
+            stream_rate: self.stream_rate,
             callback_interval: ring.stats(),
         }
     }
@@ -1052,6 +1203,11 @@ impl Inner {
     /// The rate the device plays at now.
     fn device_rate(&self) -> u32 {
         self.device_rate.load(Ordering::Acquire)
+    }
+
+    /// Channels the device plays now (see [`Inner::out_channels`]).
+    fn out_channels(&self) -> usize {
+        self.out_channels.load(Ordering::Acquire) as usize
     }
 
     /// The device now plays at `rate` (a reopened stream landed on a device
@@ -1063,13 +1219,19 @@ impl Inner {
     #[cfg_attr(target_os = "android", allow(dead_code))]
     fn set_device_rate(&self, rate: u32) {
         let rate = rate.clamp(8_000, 192_000);
-        let mut sh = self.lock();
+        let mut rs = self.lock_render();
         if self.device_rate.swap(rate, Ordering::AcqRel) == rate {
             return;
         }
-        sh.resampler.reset();
-        sh.night.set_sample_rate(rate);
-        sh.needs_sync = true;
+        rs.resampler.reset();
+        rs.night.set_sample_rate(rate);
+        rs.needs_sync = true;
+    }
+
+    /// Re-anchor the clock at the next callback (the device changed).
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    fn request_sync(&self) {
+        self.force_sync.store(true, Ordering::Release);
     }
 
     /// After a stream error: ask the owner thread to rebuild the stream,
@@ -1092,18 +1254,19 @@ impl Inner {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Shared> {
-        self.shared.lock().unwrap_or_else(|p| p.into_inner())
+    /// The callback state, waiting for it (never on the real-time thread).
+    fn lock_render(&self) -> MutexGuard<'_, RenderState> {
+        self.render.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn lock_push(&self) -> MutexGuard<'_, PushState> {
         self.push_state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Publish the buffered duration for the lock-free reader.
-    fn publish_buffered(&self, sh: &Shared) {
-        let secs = sh.buffered_secs(self.device_channels);
-        self.buffered_bits.store(secs.to_bits(), Ordering::Release);
+    /// Publish how much `pending` holds for the lock-free readers.
+    fn publish_pending(&self, ps: &PushState) {
+        self.pending_samples
+            .store(ps.pending.len() as u64, Ordering::Release);
     }
 
     fn push(&self, frame: &AudioFrame) -> Result<()> {
@@ -1122,8 +1285,6 @@ impl Inner {
         // The stream rate never changes after open.
         let rate = self.stream_rate;
 
-        // Rate conversion, source DSP and the remix all run here, outside
-        // the lock the device callback takes.
         let mut guard = self.lock_push();
         let ps = &mut *guard;
         // Another rate (a track switch): a stateful streaming converter, so
@@ -1164,33 +1325,50 @@ impl Inner {
             ps.scratch_dsp = pre;
         }
 
-        // Only the timeline check and the queue append need the shared lock.
-        {
-            let mut sh = self.lock();
-            if sh.empty_timeline {
-                sh.base_pts = if frame.pts_secs.is_finite() {
-                    frame.pts_secs.max(0.0)
-                } else {
-                    0.0
-                };
-                sh.consumed = 0;
-                sh.empty_timeline = false;
-                sh.needs_sync = true;
-            } else if frame.pts_secs.is_finite() {
-                let gap = frame.pts_secs - sh.tail_pts(out_ch);
-                if (GAP_FILL_MIN_SECS..=GAP_FILL_MAX_SECS).contains(&gap) {
-                    log::debug!("audio: filling {gap:.3}s gap with silence");
-                    let frames = (gap * f64::from(rate)).round() as usize;
-                    let n = frames * out_ch;
-                    sh.queue.extend(std::iter::repeat_n(0.0f32, n));
-                    self.gap_fills.fetch_add(1, Ordering::Relaxed);
-                    self.gap_fill_frames
-                        .fetch_add(frames as u64, Ordering::Relaxed);
+        let mut skip = 0;
+        if ps.empty_timeline {
+            let base = if frame.pts_secs.is_finite() {
+                frame.pts_secs.max(0.0)
+            } else {
+                0.0
+            };
+            ps.base_pts = base;
+            ps.pushed = 0;
+            ps.empty_timeline = false;
+            // Before the first sample: the callback reads the base once it
+            // sees samples of this generation.
+            self.timeline_base.store(base.to_bits(), Ordering::Release);
+            self.timeline_gen
+                .store(self.clear_gen.load(Ordering::Acquire), Ordering::Release);
+        } else if frame.pts_secs.is_finite() {
+            // Where this frame lands against where its timestamp says it
+            // belongs. Timestamps jitter (millisecond container clocks), so
+            // nothing is done until the drift adds up to `DRIFT_FIX_SECS`;
+            // then a gap is filled with silence and an overlap trimmed, so
+            // the audio stays on the media timeline. Bigger jumps either
+            // way are discontinuities, left alone.
+            let tail = ps.base_pts + ps.pushed as f64 / f64::from(rate);
+            let drift = frame.pts_secs - tail;
+            if (DRIFT_FIX_SECS..=GAP_FILL_MAX_SECS).contains(&drift) {
+                let frames = (drift * f64::from(rate)).round() as usize;
+                if drift >= GAP_FILL_MIN_SECS {
+                    log::debug!("audio: filling {drift:.3}s gap with silence");
                 }
+                ps.enqueue_silence(&self.ring, frames * out_ch);
+                ps.pushed += frames as u64;
+                self.gap_fills.fetch_add(1, Ordering::Relaxed);
+                self.gap_fill_frames
+                    .fetch_add(frames as u64, Ordering::Relaxed);
+            } else if (-OVERLAP_TRIM_MAX_SECS..=-DRIFT_FIX_SECS).contains(&drift) {
+                let frames = (-drift * f64::from(rate)).round() as usize;
+                skip = frames.min(mixed.len() / out_ch);
+                log::debug!("audio: trimming {skip} overlapping frames");
             }
-            sh.queue.extend(mixed.iter().copied());
-            self.publish_buffered(&sh);
         }
+        let body = &mixed[skip * out_ch..];
+        ps.enqueue(&self.ring, body);
+        ps.pushed += (body.len() / out_ch) as u64;
+        self.publish_pending(ps);
         ps.scratch_mix = mixed;
         ps.scratch_rate = converted;
         Ok(())
@@ -1200,13 +1378,12 @@ impl Inner {
         let s = settings.sanitized();
         let mut ps = self.lock_push();
         ps.source_dsp.set_settings(s);
-        let mut sh = self.lock();
-        sh.dsp = s;
-        sh.night.set_enabled(s.night_mode);
+        ps.dsp = s;
+        self.night_mode.store(s.night_mode, Ordering::Release);
     }
 
     fn dsp(&self) -> AudioDspSettings {
-        self.lock().dsp
+        self.lock_push().dsp
     }
 
     fn set_delay(&self, delay: f64) {
@@ -1223,36 +1400,25 @@ impl Inner {
         f64::from_bits(self.sync_offset.load(Ordering::Acquire)) * 1_000.0
     }
 
+    /// Drop everything queued (a seek). Lock-free for the callback: the cut
+    /// is a ring position plus a new generation, which the callback applies
+    /// on its next call (resetting its own queue and filters).
     fn clear(&self) {
-        // Lock order: push state first, so a push in flight finishes before
-        // everything is dropped (as when one mutex covered both).
         let mut ps = self.lock_push();
         ps.converter = None;
         ps.source_dsp.reset();
-        let mut sh = self.lock();
-        sh.queue.clear();
-        // A long seek-ahead can leave the ring far larger than steady
-        // playback needs: hand that memory back.
+        ps.pending.clear();
+        // A long seek-ahead can leave the spill queue large: hand it back.
         let keep = (self.stream_rate as usize)
             .saturating_mul(self.device_channels)
             .saturating_mul(QUEUE_KEEP_SECS);
-        sh.queue.shrink_to(keep);
-        sh.resampler.reset();
-        sh.stretch.reset();
-        sh.stretched.clear();
-        // At 1x nothing stretched is coming: give it all back.
-        sh.stretched
-            .shrink_to(if stretch::is_unity(self.clock.speed()) {
-                0
-            } else {
-                keep
-            });
-        sh.stretched_media = 0.0;
-        sh.consumed = 0;
-        sh.empty_timeline = true;
-        sh.needs_sync = true;
-        sh.night.reset();
-        self.publish_buffered(&sh);
+        ps.pending.shrink_to(keep);
+        ps.empty_timeline = true;
+        ps.pushed = 0;
+        self.publish_pending(&ps);
+        self.clear_upto
+            .store(self.ring.write_pos(), Ordering::Release);
+        self.clear_gen.fetch_add(1, Ordering::AcqRel);
     }
 
     fn set_volume(&self, volume: f64) {
@@ -1282,53 +1448,140 @@ impl Inner {
         }
     }
 
-    /// Media seconds queued and not yet handed to the device, including
-    /// what the time-stretcher holds and has produced but not played.
+    /// Media seconds queued and not yet handed to the device: the ring past
+    /// the last clear, the producer's spill queue, and what the callback
+    /// holds (its queue and the time-stretcher) unless a clear made that
+    /// stale. Lock-free.
     fn buffered_secs(&self) -> f64 {
-        f64::from_bits(self.buffered_bits.load(Ordering::Acquire))
+        let gen = self.clear_gen.load(Ordering::Acquire);
+        let upto = self.clear_upto.load(Ordering::Acquire);
+        let samples =
+            self.ring.len_after(upto) as u64 + self.pending_samples.load(Ordering::Acquire);
+        let held = if self.render_gen.load(Ordering::Acquire) == gen {
+            f64::from_bits(self.render_secs.load(Ordering::Acquire))
+        } else {
+            0.0
+        };
+        samples as f64 / self.device_channels as f64 / f64::from(self.stream_rate) + held
     }
 
-    /// Device callback body: fill `out` (interleaved, device layout) and move
+    /// Bring the callback state up to date with the producers: apply a
+    /// clear, adopt a new timeline's base, and move ring samples into the
+    /// local queue. Never blocks; returns `false` when a clear raced it
+    /// (play silence this once).
+    fn take_from_ring(&self, rs: &mut RenderState) -> bool {
+        let ch = self.device_channels;
+        // Samples waiting in the spill queue: move them along if the
+        // producer is not busy (it does the same on every push).
+        if self.pending_samples.load(Ordering::Acquire) > 0 && self.ring.free() > 0 {
+            if let Ok(mut ps) = self.push_state.try_lock() {
+                ps.flush_pending(&self.ring);
+                self.publish_pending(&ps);
+            }
+        }
+        // Order matters: the write position first (everything before it is
+        // visible, including the base a first push stored before writing),
+        // then the base, then the generation. A clear between them shows
+        // up in `gen`.
+        let until = self.ring.write_pos();
+        let base = f64::from_bits(self.timeline_base.load(Ordering::Acquire));
+        let tl_gen = self.timeline_gen.load(Ordering::Acquire);
+        let gen = self.clear_gen.load(Ordering::Acquire);
+        if gen != rs.gen {
+            rs.reset_timeline();
+            self.ring.skip_to(self.clear_upto.load(Ordering::Acquire));
+            rs.gen = gen;
+            self.render_gen.store(gen, Ordering::Release);
+        }
+        if rs.empty_timeline {
+            if tl_gen != gen || until <= self.ring.read_pos() {
+                return true;
+            }
+            rs.base_pts = base;
+            rs.consumed = 0;
+            rs.empty_timeline = false;
+            rs.needs_sync = true;
+        }
+        let spare = rs.queue.capacity() - rs.queue.len();
+        self.ring.pop_into(&mut rs.queue, spare, until, ch);
+        // A clear after `gen` was read: this callback's samples may mix
+        // two timelines; the next one starts over cleanly.
+        self.clear_gen.load(Ordering::Acquire) == gen
+    }
+
+    /// Publish what the callback holds, for [`Inner::buffered_secs`].
+    fn publish_held(&self, rs: &RenderState) {
+        let secs = rs.held_secs(self.device_channels);
+        self.render_secs.store(secs.to_bits(), Ordering::Release);
+    }
+
+    /// Note an unpaused callback for the interval statistics.
+    fn note_callback_time(&self, rs: &mut RenderState) {
+        let now = Instant::now();
+        if let Some(prev) = rs.last_callback.replace(now) {
+            if let Ok(mut ring) = self.callback_ring.try_lock() {
+                ring.push(now.saturating_duration_since(prev).as_secs_f32() * 1000.0);
+            }
+        }
+    }
+
+    /// Device callback body: fill `out` (interleaved, queue layout) and move
     /// the clock. `device_latency` is wall seconds until `out` is audible.
     /// Returns `false` when paused: `out` is silence outside the timeline and
     /// nothing was consumed (a pause's rewind must not write it again).
+    ///
+    /// Real-time safe: no allocation, no freeing, and no waiting on another
+    /// thread (the callback state is only ever `try_lock`ed here, the clock
+    /// is locked twice).
     fn render(&self, out: &mut [f32], device_latency: f64) -> bool {
         out.fill(0.0);
+        // Paused or not, the stream is alive (the stall watchdog's input).
+        self.last_callback_ms.store(now_ms(), Ordering::Relaxed);
+        let (clock_paused, speed, audio_pos) = self.clock.audio_view();
+        let mut guard = match self.render.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            // A control call (a device-rate change) holds it: silence now.
+            Err(std::sync::TryLockError::WouldBlock) => return true,
+        };
+        let rs = &mut *guard;
         // A frozen master clock (pause, re-buffer) counts as paused too: the
         // host may pause the clock before the output flag catches up, and
         // audio consumed then would be lost and drift the timeline.
-        if self.paused.load(Ordering::Acquire) || self.clock.is_paused() {
+        if self.paused.load(Ordering::Acquire) || clock_paused {
             // A pause is no callback gap: restart the interval timing.
-            self.lock().last_callback = None;
+            rs.last_callback = None;
             return false;
         }
         if device_latency.is_finite() {
             self.device_latency_bits
                 .store(device_latency.to_bits(), Ordering::Relaxed);
         }
-        let mut guard = self.lock();
-        let sh = &mut *guard;
-        let now = Instant::now();
-        if let Some(prev) = sh.last_callback.replace(now) {
-            sh.callback_ring
-                .push(now.saturating_duration_since(prev).as_secs_f32() * 1000.0);
+        self.note_callback_time(rs);
+        if self.force_sync.swap(false, Ordering::AcqRel) {
+            rs.needs_sync = true;
         }
-        let ch = self.device_channels.max(1);
+        let night_on = self.night_mode.load(Ordering::Acquire);
+        if night_on != rs.night_on {
+            rs.night.set_enabled(night_on);
+            rs.night_on = night_on;
+        }
+        let ch = self.device_channels;
         let frames_out = out.len() / ch;
-        if sh.empty_timeline {
+        let clean = self.take_from_ring(rs);
+        if rs.empty_timeline || !clean {
+            self.publish_held(rs);
             return true;
         }
-        let idle = sh.queue.is_empty() && sh.stretched.is_empty() && !sh.stretch.is_active();
-        if !sh.needs_sync && idle {
+        let idle = rs.queue.is_empty() && rs.stretched.is_empty() && !rs.stretch.is_active();
+        if !rs.needs_sync && idle {
             // Nothing queued: the whole callback is silence.
             self.note_short_callback(frames_out, 0);
             return true;
         }
-        let rate = sh.stream_rate;
-        let speed = self.clock.speed();
+        let rate = rs.stream_rate;
         let stretching = !stretch::is_unity(speed);
-        // Media frames per device frame, whichever path plays them (the
-        // device rate is read under the shared lock `set_device_rate` takes).
+        // Media frames per device frame, whichever path plays them.
         let device_rate = f64::from(self.device_rate());
         let media_step = f64::from(rate) * speed / device_rate;
         // Device frames per stretched frame: the WSOLA output already plays
@@ -1336,10 +1589,10 @@ impl Inner {
         let stretch_step = f64::from(rate) / device_rate;
 
         // Media time of the queue head before this callback takes anything.
-        let head = sh.head_pts();
-        if !stretching && sh.stretch.is_active() {
+        let head = rs.head_pts();
+        if !stretching && rs.stretch.is_active() {
             // Back to 1x: what the stretcher holds plays on unstretched.
-            sh.stretch_more(ch, speed, None);
+            rs.stretch_more(ch, speed, None);
         }
         let mut written = 0;
         let mut taken = 0;
@@ -1347,43 +1600,38 @@ impl Inner {
             let rest = &mut out[written * ch..frames_out * ch];
             if stretching {
                 let want = ((frames_out - written) as f64 * stretch_step).ceil() as usize + 4;
-                let have = sh.stretched.len() / ch;
+                let have = rs.stretched.len() / ch;
                 if have < want {
-                    taken += sh.stretch_more(ch, speed, Some(want - have));
+                    taken += rs.stretch_more(ch, speed, Some(want - have));
                 }
-                written += sh.play_stretched(ch, rest, stretch_step);
+                written += rs.play_stretched(ch, rest, stretch_step);
                 if written < frames_out {
                     // The queue ran dry (end of stream, underrun): play out
                     // what the stretcher holds rather than strand it.
-                    if sh.stretch.is_active() {
-                        sh.stretch_more(ch, speed, None);
-                        if !sh.stretched.is_empty() {
+                    if rs.stretch.is_active() {
+                        rs.stretch_more(ch, speed, None);
+                        if !rs.stretched.is_empty() {
                             continue;
                         }
                     }
                     break;
                 }
-            } else if !sh.stretched.is_empty() {
+            } else if !rs.stretched.is_empty() {
                 // Stretched leftovers play first, then the queue again.
-                let n = sh.play_stretched(ch, rest, media_step);
+                let n = rs.play_stretched(ch, rest, media_step);
                 written += n;
                 if n == 0 {
                     break;
                 }
             } else {
-                if sh.stretched.capacity() > 0 {
-                    // Back at 1x with nothing stretched left to play: the
-                    // buffer is dead weight until the speed changes again.
-                    sh.stretched = VecDeque::new();
-                }
-                let r = sh.resampler.fill(&mut sh.queue, rest, media_step);
+                let r = rs.resampler.fill(&mut rs.queue, rest, media_step);
                 taken += r.consumed;
                 written += r.written;
                 break;
             }
         }
-        sh.consumed += taken as u64;
-        self.publish_buffered(sh);
+        rs.consumed += taken as u64;
+        self.publish_held(rs);
         self.note_short_callback(frames_out, written);
         if written == 0 {
             // Underrun (e.g. one leftover frame the resampler cannot use
@@ -1402,22 +1650,17 @@ impl Inner {
         // Resync on a fresh timeline, a delay change, or if someone moved the
         // clock's audio position (e.g. `MasterClock::set_time` without a
         // `clear`).
-        if (sh.needs_sync || (self.clock.audio_position() - anchor).abs() > RESYNC_TOLERANCE_SECS)
-            && self.clock.sync_to_audio_pts(anchor)
-        {
-            // A clock paused mid-callback refuses the anchor: keep asking.
-            sh.needs_sync = false;
-        }
+        let resync = rs.needs_sync || (audio_pos - anchor).abs() > RESYNC_TOLERANCE_SECS;
         // Smart Night Mode on what is about to be heard, before volume and
         // the limiter, so its make-up gain can never clip.
-        sh.night.process(&mut out[..written * ch], ch);
+        rs.night.process(&mut out[..written * ch], ch);
         // Volume and mute: ramp linearly from the previous callback's gain
         // to the target over this buffer (no zipper noise or clicks), then
         // soft-limit what a gain above unity (or resampler overshoot) pushed
         // towards full scale. Muted output
         // still consumes the queue, so the clock keeps running.
         let target = self.target_gain();
-        let start = sh.applied_gain;
+        let start = rs.applied_gain;
         let frames = out.len() / ch;
         let block = &mut *out;
         if start == target {
@@ -1434,26 +1677,45 @@ impl Inner {
                 frame.iter_mut().for_each(|s| *s = soft_limit(*s * gain));
             }
         }
-        sh.applied_gain = target;
+        rs.applied_gain = target;
         // The clock's audio position is now the queue head. What is audible
         // right now is the first sample just written, still `device_latency`
         // away, which sits behind the head by what the stretcher holds, the
         // stretched frames and resampler look-ahead not played yet (each
         // worth `speed` media frames while stretching), plus the media this
         // callback produced.
-        let lookahead = sh.resampler.lag_frames() * if stretching { speed } else { 1.0 };
+        let lookahead = rs.resampler.lag_frames() * if stretching { speed } else { 1.0 };
         let lag_frames =
-            sh.stretch.held_frames() + sh.stretched_media + lookahead + written as f64 * media_step;
+            rs.stretch.held_frames() + rs.stretched_media + lookahead + written as f64 * media_step;
         let latency = lag_frames / f64::from(rate) + device_latency.max(0.0) * speed;
-        self.clock.set_output_latency(latency);
-        self.clock.advance_audio(taken as u64, rate);
+        // One clock update: latency, re-anchor, advance (in that order).
+        let (synced, now) =
+            self.clock
+                .on_audio_callback(resync.then_some(anchor), latency, taken as u64, rate);
+        if synced {
+            // A clock paused mid-callback refuses the anchor: keep asking.
+            rs.needs_sync = false;
+        }
         // Stats: master clock minus the media time of the audible sample.
         let audible = head + taken as f64 / f64::from(rate) - latency;
-        let offset = self.clock.current_time() - audible;
+        let offset = now - audible;
         if offset.is_finite() {
             self.sync_offset.store(offset.to_bits(), Ordering::Release);
         }
         true
+    }
+
+    /// Everything queued, in play order, without consuming it (tests).
+    #[cfg(test)]
+    fn queued_samples(&self) -> Vec<f32> {
+        let rs = self.lock_render();
+        let mut v: Vec<f32> = rs.queue.iter().copied().collect();
+        v.extend(
+            self.ring
+                .peek_after(self.clear_upto.load(Ordering::Acquire)),
+        );
+        v.extend(self.lock_push().pending.iter().copied());
+        v
     }
 }
 
@@ -1464,9 +1726,11 @@ impl Inner {
 /// cpal (ALSA, WASAPI, CoreAudio).
 ///
 /// Decoded frames are remixed to the device channel count on push and
-/// resampled (including playback speed) in the device callback, which also
-/// keeps the shared [`MasterClock`] on the audible sample. Each backend
-/// lives on its own thread, so this handle is `Send + Sync`.
+/// handed to the device callback through a lock-free ring; the callback
+/// resamples them (including playback speed) and keeps the shared
+/// [`MasterClock`] on the audible sample, without allocating or waiting on
+/// the producer. Each backend lives on its own thread, so this handle is
+/// `Send + Sync`.
 pub struct AudioOutput {
     inner: Arc<Inner>,
     backend: OutputBackend,
@@ -1516,7 +1780,7 @@ impl std::fmt::Debug for AudioOutput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AudioOutput")
             .field("device_rate", &self.inner.device_rate())
-            .field("device_channels", &self.inner.device_channels)
+            .field("device_channels", &self.inner.out_channels())
             .field("backend", &self.backend.name())
             .finish()
     }
@@ -1607,17 +1871,82 @@ fn callback_latency(info: &cpal::OutputCallbackInfo) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// The stream error callback: log, and flag the stream for a rebuild (the
-/// device went away, the server restarted, the default sink changed).
+/// A stream that reported a backend error and has not called back for this
+/// long is rebuilt (an error alone may be a recoverable xrun).
+#[cfg(not(target_os = "android"))]
+const STALLED_STREAM_MS: u64 = 1_500;
+/// How often the owner thread checks which device is the default one.
+#[cfg(not(target_os = "android"))]
+const DEFAULT_DEVICE_POLL_MS: u64 = 2_000;
+
+/// The stream error callback. A device that went away is rebuilt; a
+/// backend-specific error (often a recoverable xrun) is logged and the
+/// stream only rebuilt if it then stops calling back (see
+/// [`STALLED_STREAM_MS`]).
 #[cfg(not(target_os = "android"))]
 fn error_callback(inner: &Arc<Inner>) -> impl FnMut(cpal::StreamError) + Send + 'static {
     let inner = Arc::clone(inner);
-    move |e: cpal::StreamError| {
-        if !inner.reopen.needs_reopen() {
-            log::error!("audio output stream error: {e}; will reopen the stream");
+    let mut backend_errors = 0u64;
+    move |e: cpal::StreamError| match e {
+        cpal::StreamError::DeviceNotAvailable => {
+            if !inner.reopen.needs_reopen() {
+                log::error!("audio output: the device went away; will reopen the stream");
+            }
+            inner.reopen.signal();
         }
-        inner.reopen.signal();
+        cpal::StreamError::BackendSpecific { err } => {
+            backend_errors += 1;
+            if backend_errors <= 8 || backend_errors.is_power_of_two() {
+                log::warn!("audio output stream error #{backend_errors}: {err}");
+            }
+            inner.reopen.suspect.store(true, Ordering::Release);
+        }
     }
+}
+
+/// Plays a queue laid out for one channel count on a device with another
+/// (a reopen onto a different device). Built off the real-time thread; its
+/// scratch only grows if a callback is larger than any seen before.
+#[cfg(not(target_os = "android"))]
+struct OutputRemix {
+    remixer: Remixer,
+    scratch: Vec<f32>,
+}
+
+#[cfg(not(target_os = "android"))]
+impl OutputRemix {
+    /// `None` when the layouts match.
+    fn new(queue_ch: usize, device_ch: usize) -> Option<Self> {
+        (queue_ch != device_ch).then(|| Self {
+            remixer: Remixer::new(queue_ch, device_ch),
+            scratch: vec![0.0; CALLBACK_SCRATCH_FRAMES * queue_ch],
+        })
+    }
+}
+
+/// Frames the stream callbacks' scratch buffers are sized for up front.
+#[cfg(not(target_os = "android"))]
+const CALLBACK_SCRATCH_FRAMES: usize = 16_384;
+
+/// Render one device buffer of `data` (device layout), remixing from the
+/// queue layout when they differ.
+#[cfg(not(target_os = "android"))]
+fn render_device(inner: &Inner, remix: &mut Option<OutputRemix>, data: &mut [f32], latency: f64) {
+    let Some(m) = remix else {
+        inner.render(data, latency);
+        return;
+    };
+    let out_ch = m.remixer.out_channels();
+    let frames = data.len() / out_ch;
+    let need = frames * m.remixer.in_channels();
+    if m.scratch.len() < need {
+        m.scratch.resize(need, 0.0);
+    }
+    let buf = &mut m.scratch[..need];
+    inner.render(buf, latency);
+    m.remixer
+        .process_to_slice(buf, &mut data[..frames * out_ch]);
+    data[frames * out_ch..].fill(0.0);
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1625,19 +1954,21 @@ fn build_stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     inner: Arc<Inner>,
+    mut remix: Option<OutputRemix>,
 ) -> Result<cpal::Stream>
 where
     T: cpal::SizedSample + cpal::FromSample<f32> + 'static,
 {
     let err_cb = error_callback(&inner);
-    let mut scratch: Vec<f32> = Vec::new();
+    let mut scratch: Vec<f32> =
+        vec![0.0; CALLBACK_SCRATCH_FRAMES * usize::from(config.channels.max(1))];
     let data_cb = move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
         let latency = callback_latency(info);
         if scratch.len() < data.len() {
             scratch.resize(data.len(), 0.0);
         }
         let buf = &mut scratch[..data.len()];
-        inner.render(buf, latency);
+        render_device(&inner, &mut remix, buf, latency);
         for (d, s) in data.iter_mut().zip(buf.iter()) {
             *d = <T as cpal::Sample>::from_sample(*s);
         }
@@ -1653,15 +1984,20 @@ fn build_stream_f32(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     inner: Arc<Inner>,
+    mut remix: Option<OutputRemix>,
 ) -> Result<cpal::Stream> {
     let err_cb = error_callback(&inner);
     let data_cb = move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
-        inner.render(data, callback_latency(info));
+        render_device(&inner, &mut remix, data, callback_latency(info));
     };
     device
         .build_output_stream(config, data_cb, err_cb, None)
         .map_err(|e| audio_err("opening output stream", e))
 }
+
+/// An open cpal stream and the name of the device it plays on.
+#[cfg(not(target_os = "android"))]
+type OpenedStream = (cpal::Stream, Option<String>);
 
 #[cfg(not(target_os = "android"))]
 fn open_stream(
@@ -1669,7 +2005,7 @@ fn open_stream(
     clock: Arc<MasterClock>,
     want_channels: u16,
     device_name: Option<&str>,
-) -> Result<(cpal::Stream, Arc<Inner>)> {
+) -> Result<(OpenedStream, Arc<Inner>)> {
     let host = cpal::default_host();
     let device = find_device(&host, device_name)
         .ok_or_else(|| PlayerError::Audio("no default audio output device".into()))?;
@@ -1689,26 +2025,25 @@ fn open_stream(
         config.channels,
         config.buffer_size
     );
-    let stream = match build_for_format(&device, &config, format, &inner) {
+    let stream = match build_for_format(&device, &config, format, &inner, None) {
         Ok(stream) => stream,
         Err(e) if config.buffer_size != cpal::BufferSize::Default => {
             log::warn!("audio output: fixed buffer refused ({e}); using the default");
             config.buffer_size = cpal::BufferSize::Default;
-            build_for_format(&device, &config, format, &inner)?
+            build_for_format(&device, &config, format, &inner, None)?
         }
         Err(e) => return Err(e),
     };
     stream
         .play()
         .map_err(|e| audio_err("starting output stream", e))?;
-    Ok((stream, inner))
+    Ok(((stream, device.name().ok()), inner))
 }
 
 /// The rate a reopened stream plays at on a device offering `ranges`: the
 /// current one when the device takes it with `channels` (nothing changes),
 /// else the device's own default rate, else the supported rate nearest to
-/// the current one. `None` when no range has `channels` at all (the queue's
-/// layout cannot change under a running stream).
+/// the current one. `None` when no range has `channels` at all.
 #[cfg(not(target_os = "android"))]
 fn reopen_rate(
     ranges: &[cpal::SupportedStreamConfigRange],
@@ -1736,33 +2071,56 @@ fn reopen_rate(
         .min_by_key(|&rate| rate.abs_diff(current))
 }
 
-/// Rebuild the stream for an existing `inner` after a stream error, with the
-/// same channel count (the queue is already in that layout), on the named
-/// device or else the default one. The rate stays unless the device cannot
-/// play it (a new default device, such as a 44.1 kHz Bluetooth headset
-/// replacing a 48 kHz output): the stream then opens at the device's rate
-/// and the callback resamples to it ([`Inner::set_device_rate`]) instead of
-/// failing every retry into silence.
+/// Channels and rate of a reopened stream: the queue's own layout when the
+/// device has it (nothing to convert), else the device's default count,
+/// else stereo, else whatever count the device offers nearest the queue's;
+/// the rate as [`reopen_rate`] picks it for that count. `None` only for a
+/// device that offers nothing.
 #[cfg(not(target_os = "android"))]
-fn reopen_stream(inner: &Arc<Inner>, device_name: Option<&str>) -> Result<cpal::Stream> {
+fn reopen_format(
+    ranges: &[cpal::SupportedStreamConfigRange],
+    queue_channels: u16,
+    default: Option<(u16, u32)>,
+    current_rate: u32,
+) -> Option<(u16, u32)> {
+    let mut counts = vec![queue_channels];
+    counts.extend(default.map(|(ch, _)| ch));
+    counts.push(2);
+    let mut others: Vec<u16> = ranges.iter().map(|r| r.channels()).collect();
+    others.sort_by_key(|&ch| (ch.abs_diff(queue_channels), ch));
+    counts.extend(others);
+    let default_rate = default.map(|(_, rate)| rate);
+    counts
+        .into_iter()
+        .filter(|&ch| ch > 0)
+        .find_map(|ch| reopen_rate(ranges, ch, current_rate, default_rate).map(|r| (ch, r)))
+}
+
+/// Rebuild the stream for an existing `inner` (after a stream error, or
+/// when the default device changed), on the named device or else the
+/// default one. The queue's layout and rate stay; the stream follows the
+/// device: at another rate (a 44.1 kHz Bluetooth headset replacing a 48 kHz
+/// output) the callback resamples to it ([`Inner::set_device_rate`]), with
+/// another channel count (5.1 HDMI unplugged, stereo speakers left) it
+/// remixes to it ([`OutputRemix`]), instead of failing every retry into
+/// silence.
+#[cfg(not(target_os = "android"))]
+fn reopen_stream(inner: &Arc<Inner>, device_name: Option<&str>) -> Result<OpenedStream> {
     let host = cpal::default_host();
     let device = find_device(&host, device_name)
         .ok_or_else(|| PlayerError::Audio("no audio output device".into()))?;
-    let channels = inner.device_channels as u16;
+    let queue_ch = inner.device_channels as u16;
     let current = inner.device_rate();
     let ranges: Vec<_> = device
         .supported_output_configs()
         .map_err(|e| audio_err("querying output configs", e))?
         .collect();
-    let default_rate = device
+    let default = device
         .default_output_config()
         .ok()
-        .map(|c| c.sample_rate().0);
-    let rate = reopen_rate(&ranges, channels, current, default_rate).ok_or_else(|| {
-        PlayerError::Audio(format!(
-            "device cannot play {channels} ch (was {current} Hz)"
-        ))
-    })?;
+        .map(|c| (c.channels(), c.sample_rate().0));
+    let (channels, rate) = reopen_format(&ranges, queue_ch, default, current)
+        .ok_or_else(|| PlayerError::Audio("the device offers no output format".into()))?;
     let fits = |r: &&cpal::SupportedStreamConfigRange| {
         r.channels() == channels && r.min_sample_rate().0 <= rate && rate <= r.max_sample_rate().0
     };
@@ -1785,40 +2143,77 @@ fn reopen_stream(inner: &Arc<Inner>, device_name: Option<&str>) -> Result<cpal::
             "audio output: the device plays {rate} Hz now (was {current} Hz); resampling to it"
         );
     }
+    if channels != queue_ch {
+        log::info!(
+            "audio output: the device plays {channels} ch now; remixing {queue_ch} ch to it"
+        );
+    }
     // Before the new stream's first callback: it renders at `rate`.
     inner.set_device_rate(rate);
-    let stream = match build_for_format(&device, &config, format, inner) {
+    let remix = || OutputRemix::new(usize::from(queue_ch), usize::from(channels));
+    let stream = match build_for_format(&device, &config, format, inner, remix()) {
         Ok(s) => s,
         Err(_) if config.buffer_size != cpal::BufferSize::Default => {
             config.buffer_size = cpal::BufferSize::Default;
-            build_for_format(&device, &config, format, inner)?
+            build_for_format(&device, &config, format, inner, remix())?
         }
         Err(e) => return Err(e),
     };
+    inner
+        .out_channels
+        .store(u32::from(channels), Ordering::Release);
     stream
         .play()
         .map_err(|e| audio_err("starting output stream", e))?;
-    Ok(stream)
+    Ok((stream, device.name().ok()))
 }
 
 /// Body of the `veylo-audio-out` thread once the stream is open: keep it
-/// alive, rebuild it after stream errors, drop it on [`CpalCmd::Stop`] or
-/// when every sender is gone.
+/// alive; rebuild it after the device went away, when it stalled after a
+/// backend error, or (playing on the default device) when another device
+/// became the default; drop it on [`CpalCmd::Stop`] or when every sender
+/// is gone.
 #[cfg(not(target_os = "android"))]
 fn own_cpal_stream(
-    stream: cpal::Stream,
+    opened: OpenedStream,
     inner: &Arc<Inner>,
     cmd_rx: &mpsc::Receiver<CpalCmd>,
     device_name: Option<&str>,
 ) {
+    let (stream, mut playing_on) = opened;
     let mut stream = Some(stream);
+    let host = cpal::default_host();
+    let mut next_default_poll = now_ms() + DEFAULT_DEVICE_POLL_MS;
     loop {
         // Also poll: when the stream is dead nothing is played, so the
         // producer may stop pushing (its queue is full) and never ask.
         let reopen = match cmd_rx.recv_timeout(Duration::from_millis(REOPEN_INTERVAL_MS)) {
             Ok(CpalCmd::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Ok(CpalCmd::Reopen) => true,
-            Err(mpsc::RecvTimeoutError::Timeout) => inner.reopen.try_begin(now_ms()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let now = now_ms();
+                let last = inner.last_callback_ms.load(Ordering::Relaxed);
+                if inner.reopen.suspect.load(Ordering::Acquire)
+                    && stream.is_some()
+                    && last != NEVER
+                    && now.saturating_sub(last) > STALLED_STREAM_MS
+                {
+                    log::warn!("audio output: the stream stopped after an error; reopening it");
+                    inner.reopen.signal();
+                }
+                // Following the default device: a cheap name check every
+                // couple of seconds, off the real-time thread (WASAPI and
+                // CoreAudio streams stay on the old device otherwise).
+                if device_name.is_none() && stream.is_some() && now >= next_default_poll {
+                    next_default_poll = now + DEFAULT_DEVICE_POLL_MS;
+                    let default = host.default_output_device().and_then(|d| d.name().ok());
+                    if default.is_some() && default != playing_on {
+                        log::info!("audio output: the default device changed; following it");
+                        inner.reopen.signal();
+                    }
+                }
+                inner.reopen.try_begin(now)
+            }
         };
         if !reopen {
             continue;
@@ -1826,11 +2221,13 @@ fn own_cpal_stream(
         // Free the broken stream (and its device handle) first.
         drop(stream.take());
         match reopen_stream(inner, device_name) {
-            Ok(s) => {
+            Ok((s, name)) => {
                 log::info!("audio output: cpal stream reopened");
                 inner.reopen.succeeded();
-                inner.lock().needs_sync = true;
+                inner.request_sync();
                 stream = Some(s);
+                playing_on = name;
+                next_default_poll = now_ms() + DEFAULT_DEVICE_POLL_MS;
             }
             Err(e) => {
                 log::warn!("audio output: reopening the cpal stream failed: {e}");
@@ -1849,16 +2246,17 @@ fn build_for_format(
     config: &cpal::StreamConfig,
     format: cpal::SampleFormat,
     inner: &Arc<Inner>,
+    remix: Option<OutputRemix>,
 ) -> Result<cpal::Stream> {
     let i = Arc::clone(inner);
     match format {
-        cpal::SampleFormat::F32 => build_stream_f32(device, config, i),
-        cpal::SampleFormat::F64 => build_stream::<f64>(device, config, i),
-        cpal::SampleFormat::I16 => build_stream::<i16>(device, config, i),
-        cpal::SampleFormat::I32 => build_stream::<i32>(device, config, i),
-        cpal::SampleFormat::U16 => build_stream::<u16>(device, config, i),
-        cpal::SampleFormat::U8 => build_stream::<u8>(device, config, i),
-        cpal::SampleFormat::I8 => build_stream::<i8>(device, config, i),
+        cpal::SampleFormat::F32 => build_stream_f32(device, config, i, remix),
+        cpal::SampleFormat::F64 => build_stream::<f64>(device, config, i, remix),
+        cpal::SampleFormat::I16 => build_stream::<i16>(device, config, i, remix),
+        cpal::SampleFormat::I32 => build_stream::<i32>(device, config, i, remix),
+        cpal::SampleFormat::U16 => build_stream::<u16>(device, config, i, remix),
+        cpal::SampleFormat::U8 => build_stream::<u8>(device, config, i, remix),
+        cpal::SampleFormat::I8 => build_stream::<i8>(device, config, i, remix),
         other => Err(PlayerError::Audio(format!(
             "unsupported device sample format {other:?}"
         ))),
@@ -2065,11 +2463,11 @@ impl AudioOutput {
                 #[cfg(not(windows))]
                 let opened = open_stream(sample_rate, clock, want_channels, device.as_deref());
                 match opened {
-                    Ok((stream, inner)) => {
+                    Ok((opened, inner)) => {
                         *inner.reopen_tx.lock().unwrap_or_else(|p| p.into_inner()) =
                             Some(reopen_tx);
                         let _ = ready_tx.send(Ok(Arc::clone(&inner)));
-                        own_cpal_stream(stream, &inner, &cmd_rx, device.as_deref());
+                        own_cpal_stream(opened, &inner, &cmd_rx, device.as_deref());
                         // Break the Inner -> Sender link on the way out.
                         inner
                             .reopen_tx
@@ -2213,8 +2611,10 @@ impl AudioOutput {
         self.inner.device_rate()
     }
 
+    /// Channels the device plays now (a reopen onto another device may
+    /// change it; the output remixes to it).
     pub fn device_channels(&self) -> u16 {
-        self.inner.device_channels as u16
+        self.inner.out_channels() as u16
     }
 
     /// Underrun, gap-fill and latency counters since the output opened
@@ -2577,6 +2977,15 @@ mod tests {
         let mut aac =
             AudioDecoder::new(&track(AudioCodec::Aac, 44_100, 2, vec![0x12, 0x10])).unwrap();
         assert!(aac.decode(&packet(0.0, vec![0xff; 32])).is_ok());
+        // With a known duration the lost packet plays as silence, keeping
+        // the timeline.
+        let mut bad = packet(1.0, vec![0xde, 0xad, 0xbe, 0xef, 1, 2, 3]);
+        bad.duration_secs = 1152.0 / 44_100.0;
+        let out = mp3.decode(&bad).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].pts_secs, out[0].channels), (1.0, 2));
+        assert_eq!(out[0].samples.len(), 1152 * 2);
+        assert!(out[0].samples.iter().all(|&s| s == 0.0));
     }
 
     #[test]
@@ -2974,7 +3383,7 @@ mod tests {
             let mut f = frame(0.0, 48_000, 6, 480, 0.0);
             f.samples.chunks_exact_mut(6).for_each(|s| s[ch_idx] = 0.5);
             inner.push(&f).unwrap();
-            inner.lock().queue[0]
+            inner.queued_samples()[0]
         };
         let (c, l) = (push_one(&inner, 2), push_one(&inner, 0));
         let plain = Inner::new(48_000, 48_000, 2, paused_clock());
@@ -2991,7 +3400,7 @@ mod tests {
         f.samples[2] = 0.5;
         inner.push(&f).unwrap();
         let ref_mix = Remixer::new(6, 2).process(&f.samples);
-        let got: Vec<f32> = inner.lock().queue.iter().copied().collect();
+        let got: Vec<f32> = inner.queued_samples();
         assert_eq!(got, ref_mix);
     }
 
@@ -3497,7 +3906,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        let queue: Vec<f32> = inner.lock().queue.iter().copied().collect();
+        let queue: Vec<f32> = inner.queued_samples();
         // Every output sample sits on the ideal 48 kHz sine: no phase jump
         // at the switch or at any packet boundary.
         let worst = queue
@@ -3582,7 +3991,7 @@ mod tests {
                 last = Some(f[0]);
             }
         }
-        assert!(!inner.lock().stretch.is_active());
+        assert!(!inner.lock_render().stretch.is_active());
         // The clock followed the media actually played.
         let audible = clock.current_time();
         let consumed = 6.0 - inner.buffered_secs();
@@ -3705,12 +4114,149 @@ mod tests {
         assert_eq!(reopen_rate(&two, 2, 48_000, None), Some(44_100));
         // A default the device cannot play in this layout is skipped.
         assert_eq!(reopen_rate(&two, 2, 48_000, Some(22_050)), Some(44_100));
-        // The queue's channel layout cannot change under a running stream.
+        // Per channel count: none of that count, no rate (`reopen_format`
+        // then tries another count).
         assert_eq!(
             reopen_rate(&[fixed(6, 48_000)], 2, 48_000, Some(48_000)),
             None
         );
         assert_eq!(reopen_rate(&[], 2, 48_000, Some(48_000)), None);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn reopen_follows_a_device_with_another_channel_count() {
+        use cpal::SampleFormat::F32;
+        // 5.1 HDMI was unplugged; the new default is a stereo-only device.
+        // The old code demanded 6 ch and failed every retry into silence.
+        let stereo = [range(2, F32)];
+        assert_eq!(
+            reopen_format(&stereo, 6, Some((2, 48_000)), 48_000),
+            Some((2, 48_000))
+        );
+        // The device still has the queue's layout: kept.
+        let surround = [range(2, F32), range(6, F32)];
+        assert_eq!(
+            reopen_format(&surround, 6, Some((2, 44_100)), 48_000),
+            Some((6, 48_000))
+        );
+        // Neither the layout nor stereo: the device default, then the
+        // nearest count it offers.
+        let quad = [range(4, F32)];
+        assert_eq!(
+            reopen_format(&quad, 6, Some((4, 48_000)), 48_000),
+            Some((4, 48_000))
+        );
+        assert_eq!(reopen_format(&quad, 6, None, 48_000), Some((4, 48_000)));
+        assert_eq!(reopen_format(&[], 6, Some((2, 48_000)), 48_000), None);
+
+        // The stream on that device: the 5.1 queue is remixed in the
+        // callback, the clock and the queue are untouched.
+        let clock = paused_clock();
+        clock.set_paused(false);
+        let inner = Inner::new(48_000, 48_000, 6, Arc::clone(&clock));
+        let mut f = frame(0.0, 48_000, 6, 4_800, 0.0);
+        f.samples.chunks_exact_mut(6).for_each(|s| {
+            s[0] = 0.25; // front left
+            s[5] = 0.5; // rear right
+        });
+        inner.push(&f).unwrap();
+        let mut remix = OutputRemix::new(6, 2);
+        assert!(remix.is_some() && OutputRemix::new(2, 2).is_none());
+        let mut out = vec![9.0f32; 480 * 2];
+        render_device(&inner, &mut remix, &mut out, 0.0);
+        let want = Remixer::new(6, 2).process(&[0.25, 0.0, 0.0, 0.0, 0.0, 0.5]);
+        for fr in out.chunks_exact(2).skip(2) {
+            assert!(
+                (fr[0] - want[0]).abs() < 1e-6 && (fr[1] - want[1]).abs() < 1e-6,
+                "{fr:?}"
+            );
+        }
+        assert!((inner.buffered_secs() - 0.09).abs() < 0.001);
+        assert!((clock.audio_position() - 0.01).abs() < 0.001);
+    }
+
+    #[test]
+    fn small_timestamp_drift_is_filled_or_trimmed_once_it_adds_up() {
+        let inner = Inner::new(48_000, 48_000, 2, paused_clock());
+        inner.push(&frame(1.0, 48_000, 2, 960, 0.1)).unwrap();
+        // Each packet's timestamp runs 5 ms ahead of its samples: nothing
+        // until the drift reaches 20 ms, then one fill brings it back.
+        for k in 1..=4 {
+            let pts = 1.0 + k as f64 * 0.025;
+            inner.push(&frame(pts, 48_000, 2, 960, 0.1)).unwrap();
+        }
+        let c = inner.diag_counters();
+        assert_eq!(c.gap_fills, 1, "{c:?}");
+        assert_eq!(c.gap_fill_frames, 960, "{c:?}");
+        // 5 x 20 ms of audio + 20 ms of fill: the tail is at the next pts.
+        assert!(
+            (inner.buffered_secs() - 0.12).abs() < 1e-6,
+            "{}",
+            inner.buffered_secs()
+        );
+        // A 40 ms packet overlapping by 30 ms: its first 30 ms are trimmed.
+        inner.push(&frame(1.09, 48_000, 2, 1_920, 0.1)).unwrap();
+        assert!(
+            (inner.buffered_secs() - 0.13).abs() < 1e-6,
+            "{}",
+            inner.buffered_secs()
+        );
+        // A big jump back is a discontinuity: appended as before.
+        inner.push(&frame(0.0, 48_000, 2, 960, 0.1)).unwrap();
+        assert!(
+            (inner.buffered_secs() - 0.15).abs() < 1e-6,
+            "{}",
+            inner.buffered_secs()
+        );
+    }
+
+    #[test]
+    fn a_clear_between_callbacks_starts_the_new_timeline_cleanly() {
+        let clock = paused_clock();
+        clock.set_paused(false);
+        let inner = Inner::new(48_000, 48_000, 2, Arc::clone(&clock));
+        inner.push(&frame(10.0, 48_000, 2, 9_600, 0.5)).unwrap();
+        let mut out = vec![0.0f32; 480 * 2];
+        inner.render(&mut out, 0.0);
+        assert!((clock.audio_position() - 10.01).abs() < 0.001);
+        // Seek: clear, then the new position's audio. The callback has not
+        // run in between; buffered_secs already ignores the stale audio.
+        inner.clear();
+        assert_eq!(inner.buffered_secs(), 0.0);
+        inner.push(&frame(42.0, 48_000, 2, 4_800, -0.25)).unwrap();
+        assert!((inner.buffered_secs() - 0.1).abs() < 1e-9);
+        inner.render(&mut out, 0.0);
+        assert!(
+            out.iter().skip(4).all(|s| (*s + 0.25).abs() < 1e-6),
+            "only the new timeline's audio plays"
+        );
+        assert!(
+            (clock.audio_position() - 42.01).abs() < 0.001,
+            "{}",
+            clock.audio_position()
+        );
+        assert!((inner.buffered_secs() - 0.09).abs() < 0.001);
+        // Pushes far beyond the ring spill into the pending queue and
+        // still play in order.
+        inner.clear();
+        let big = 48_000 * 2 * (RING_SECS + 2);
+        let mut f = frame(0.0, 48_000, 2, big / 2, 0.0);
+        for (i, s) in f.samples.iter_mut().enumerate() {
+            *s = (i / 2) as f32 / big as f32;
+        }
+        inner.push(&f).unwrap();
+        assert!((inner.buffered_secs() - (RING_SECS + 2) as f64).abs() < 1e-6);
+        let mut last = -1.0f32;
+        let mut out = vec![0.0f32; 4_800 * 2];
+        for _ in 0..30 {
+            inner.render(&mut out, 0.0);
+            for fr in out.chunks_exact(2).skip(1) {
+                assert!(fr[0] > last, "in order: {} after {last}", fr[0]);
+                last = fr[0];
+            }
+        }
+        assert!((inner.buffered_secs() - (RING_SECS + 2) as f64 + 3.0).abs() < 0.01);
     }
 
     #[test]
@@ -3736,9 +4282,9 @@ mod tests {
         inner.set_device_rate(44_100);
         assert_eq!(inner.device_rate(), 44_100);
         assert_eq!(inner.diag_counters().device_rate, 44_100);
-        assert_eq!(inner.lock().night.sample_rate(), 44_100);
+        assert_eq!(inner.lock_render().night.sample_rate(), 44_100);
         assert!(
-            inner.lock().needs_sync,
+            inner.lock_render().needs_sync,
             "the clock re-anchors on the new device"
         );
         let mut out = vec![0.0f32; 4_410 * 2];
@@ -3748,7 +4294,7 @@ mod tests {
             "{}",
             inner.buffered_secs()
         );
-        assert!(!inner.lock().needs_sync);
+        assert!(!inner.lock_render().needs_sync);
         // The picture's clock follows the audible sample, not a stale rate.
         assert!(
             (clock.current_time() - 0.1).abs() < 0.01,
@@ -3757,7 +4303,7 @@ mod tests {
         );
         // Unchanged rate: nothing is reset.
         inner.set_device_rate(44_100);
-        assert!(!inner.lock().needs_sync);
+        assert!(!inner.lock_render().needs_sync);
     }
 
     #[test]

@@ -174,7 +174,9 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config libasound2-dev
+      # ffmpeg (/usr/bin/ffmpeg) encodes the references the AC-3, E-AC-3, DTS, MLP and Opus
+      # decoder tests compare against; without it those tests skip.
+      - run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config libasound2-dev ffmpeg
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: crates/veylo-player -> target

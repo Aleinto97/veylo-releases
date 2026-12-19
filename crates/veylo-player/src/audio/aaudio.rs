@@ -36,6 +36,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use super::mix::Remixer;
 use super::playhead::LatencyTracker;
 use super::AudioDeviceInfo;
 use crate::{PlayerError, Result};
@@ -739,8 +740,14 @@ fn output_loop<F>(
     F: FnMut(&mut [f32], f64),
 {
     raise_writer_priority();
+    // The layout `render` fills (fixed at open). A reopen may land on a
+    // device with another channel count (5.1 HDMI unplugged, the speaker
+    // left): the chunk is then remixed to it instead of failing every
+    // retry into silence.
     let channels = usize::from(params.channels);
     let mut stream = Some(stream);
+    let mut remix: Option<Remixer> = None;
+    let mut mixed: Vec<f32> = Vec::new();
     let mut buf = vec![0.0f32; DEFAULT_CHUNK_FRAMES * channels];
     let mut scratch: Vec<i16> = Vec::new();
     let mut failures = 0u32;
@@ -777,8 +784,22 @@ fn output_loop<F>(
 
         let Some(s) = stream.as_mut() else {
             let use_device = params.device.is_some() && failures < DEVICE_ATTEMPTS;
-            match Stream::open(api, &params, use_device) {
+            let opened = Stream::open(api, &params, use_device).or_else(|e| {
+                if params.channels <= 2 {
+                    return Err(e);
+                }
+                let stereo = Params {
+                    channels: 2,
+                    ..params
+                };
+                Stream::open(api, &stereo, use_device)
+            });
+            match opened {
                 Ok(s) => {
+                    remix = (s.channels != channels).then(|| {
+                        log::info!("aaudio: the device plays {} ch now; remixing", s.channels);
+                        Remixer::new(channels, s.channels.max(1))
+                    });
                     log::info!(
                         "aaudio: reopened on {} after {failures} failed attempts",
                         if use_device {
@@ -831,14 +852,22 @@ fn output_loop<F>(
                 buf.resize(frames * channels, 0.0);
                 let latency = s.latency_secs();
                 render(&mut buf, latency);
+                if let Some(r) = &remix {
+                    mixed.resize(frames * r.out_channels(), 0.0);
+                    r.process_to_slice(&buf, &mut mixed);
+                }
                 (0, frames)
             }
+        };
+        let (out, out_ch) = match &remix {
+            Some(r) => (&mixed, r.out_channels()),
+            None => (&buf, channels),
         };
 
         // Write the whole chunk, unless pause / seek / shutdown interrupts.
         let mut lost = false;
         while done < frames {
-            match s.write(&buf[done * channels..], &mut scratch) {
+            match s.write(&out[done * out_ch..], &mut scratch) {
                 Ok(n) => done += n,
                 Err(e) => {
                     if e == AAUDIO_ERROR_DISCONNECTED || s.disconnected() {
