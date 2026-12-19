@@ -1049,6 +1049,7 @@ impl MfVideoDecoder {
             y_stride: y_stride as u32,
             uv_plane,
             uv_stride: uv_stride as u32,
+            chroma_location: crate::ChromaLocation::default(),
         }))
     }
 

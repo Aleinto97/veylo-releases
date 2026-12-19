@@ -74,8 +74,9 @@ use crate::hwdec::{
     DRM_FORMAT_GR1616, DRM_FORMAT_GR88, DRM_FORMAT_NV12, DRM_FORMAT_P010, DRM_FORMAT_R16,
     DRM_FORMAT_R8,
 };
+use crate::render::deinterlace::FieldOrder;
 use crate::{
-    ColorRange, ColorSpace, DmaBufPlane, FitMode, HdrMetadata, PixelFormat, PlayerError, Result,
+    ChromaLocation, ColorRange, ColorSpace, DmaBufPlane, FitMode, HdrMetadata, PixelFormat, PlayerError, Result,
     TransferFunction, VideoFrame, ZeroCopyFrame,
 };
 
@@ -149,6 +150,10 @@ const EGL_ITU_REC709_EXT: EglInt = 0x3280;
 const EGL_ITU_REC2020_EXT: EglInt = 0x3281;
 const EGL_YUV_FULL_RANGE_EXT: EglInt = 0x3282;
 const EGL_YUV_NARROW_RANGE_EXT: EglInt = 0x3283;
+const EGL_YUV_CHROMA_HORIZONTAL_SITING_HINT_EXT: EglInt = 0x327D;
+const EGL_YUV_CHROMA_VERTICAL_SITING_HINT_EXT: EglInt = 0x327E;
+const EGL_YUV_CHROMA_SITING_0_EXT: EglInt = 0x3284;
+const EGL_YUV_CHROMA_SITING_0_5_EXT: EglInt = 0x3285;
 const EGL_PLATFORM_SURFACELESS_MESA: EglEnum = 0x31DD;
 #[cfg(target_os = "linux")]
 const EGL_PLATFORM_GBM_KHR: EglEnum = 0x31D7;
@@ -598,6 +603,7 @@ gl_api! {
     uniform1i = "glUniform1i": fn(GLint, GLint);
     uniform1f = "glUniform1f": fn(GLint, GLfloat);
     uniform2f = "glUniform2f": fn(GLint, GLfloat, GLfloat);
+    uniform3f = "glUniform3f": fn(GLint, GLfloat, GLfloat, GLfloat);
     uniform4f = "glUniform4f": fn(GLint, GLfloat, GLfloat, GLfloat, GLfloat);
     gen_vertex_arrays = "glGenVertexArrays": fn(GLsizei, *mut GLuint);
     bind_vertex_array = "glBindVertexArray": fn(GLuint);
@@ -1563,6 +1569,13 @@ uniform vec2 u_crop;         // visible share of the coded surface
 uniform vec2 u_crop_offset;  // its top-left corner (coded-surface UV)
 uniform vec4 u_luma_bounds;  // min.xy, max.xy texel centres
 uniform vec4 u_chroma_bounds;
+// Chroma lookup offset in chroma texels for the stream's 4:2:0 chroma
+// location (ChromaLocation::texel_shift): (0.25, 0) for type 0 (left).
+uniform vec2 u_chroma_shift;
+// Field deinterlacing: x = 0 draws the frame as it is, 1 rebuilds it from
+// the even (top) rows, 2 from the odd (bottom) rows; y / z = luma / chroma
+// rows of the coded planes.
+uniform vec3 u_field;
 uniform int u_perceptual_gamut; // 1 = Oklab soft gamut mapping, 0 = desaturating clip
 uniform float u_contrast_recovery; // 0 = off; needs this frame's u_luma_low
 uniform vec2 u_analysis_size;  // luminance grid (VEYLO_ANALYSIS)
@@ -1602,7 +1615,7 @@ uniform highp sampler2D uv_tex;
 #define LUMA_SIZE u_yuv_size
 // Each plane is filtered at its own resolution (as with two planes), so
 // the chroma siting shift below applies alike.
-#define CHROMA_WIDTH max(ceil(0.5 * u_yuv_size.x), 1.0)
+#define CHROMA_SIZE max(ceil(0.5 * u_yuv_size), vec2(1.0))
 // 10-bit samples come back as code / 1023.
 #define P010_SCALE 1023.0
 #else
@@ -1616,7 +1629,7 @@ uniform highp sampler2D uv_tex;
 #define CHROMA_TAP(p) textureLod(uv_tex, p, 0.0)
 #endif
 #define LUMA_SIZE vec2(textureSize(y_tex, 0))
-#define CHROMA_WIDTH float(textureSize(uv_tex, 0).x)
+#define CHROMA_SIZE vec2(textureSize(uv_tex, 0))
 // R16 unorm returns v / 65535; P010 keeps the 10-bit code in bits 6..15.
 #define P010_SCALE (65535.0 / 64.0)
 #endif
@@ -2486,6 +2499,32 @@ vec4 catmull_rom9(vec2 uv, vec2 size) {
 #endif
 #endif
 
+#ifndef VEYLO_NO_FIELD
+// Field "bob" for interlaced pictures: the two rows of the kept field
+// (u_field.x) around texture V coordinate `v` in a plane of `rows` rows,
+// as V coordinates of their texel centres, plus the blend weight; rows
+// stay inside `vb` (the plane's first / last visible texel centres).
+// Taps at row centres filter horizontally only, so the other field never
+// leaks in, at any scale.
+vec3 field_rows(float v, float rows, vec2 vb) {
+    float parity = u_field.x - 1.0;
+    float first = floor(vb.x * rows);
+    float last = floor(vb.y * rows);
+    // Step inward to the nearest rows of the field's parity (row parity
+    // is x - 2 floor(x / 2), 0 or 1 like `parity`).
+    first += abs(parity - (first - 2.0 * floor(first * 0.5)));
+    last = max(last - abs(parity - (last - 2.0 * floor(last * 0.5))), first);
+    float fy = (v * rows - 0.5 - parity) * 0.5;
+    float r0 = floor(fy);
+    float a = clamp(2.0 * r0 + parity, first, last);
+    float b = clamp(2.0 * r0 + parity + 2.0, first, last);
+    return vec3((a + 0.5) / rows, (b + 0.5) / rows, fy - r0);
+}
+#define FIELD_ON (u_field.x > 0.5)
+#else
+#define FIELD_ON false
+#endif
+
 // Display UV -> coded picture UV for a clockwise rotation of `rot` quarter
 // turns (mirrors `render::rotate_display_uv`).
 vec2 rotate_uv(vec2 uv, int rot) {
@@ -2558,22 +2597,32 @@ void main() {
     vec2 luma_size = LUMA_SIZE;
     vec2 footprint = fwidth(tex_uv) * luma_size;
     bool upscaling = any(lessThan(footprint, vec2(0.99)));
-    bool bicubic = u_hq == 1 && upscaling && all(greaterThanEqual(luma_size, vec2(4.0)));
+    bool bicubic = u_hq == 1 && upscaling && all(greaterThanEqual(luma_size, vec2(4.0)))
+        && !FIELD_ON;
 #endif
 #ifndef VEYLO_NO_ENHANCE
     bool enhance = u_sharpness > 0.001 || u_deband > 0.001;
 #endif
 #ifdef VEYLO_EXTERNAL
-    vec3 rgb = texture(ext_tex, clamp(tex_uv, u_chroma_bounds.xy, u_chroma_bounds.zw)).rgb;
+    vec2 ext_uv = clamp(tex_uv, u_chroma_bounds.xy, u_chroma_bounds.zw);
+    vec3 rgb = texture(ext_tex, ext_uv).rgb;
+#ifndef VEYLO_NO_FIELD
+    if (FIELD_ON) {
+        vec3 f = field_rows(ext_uv.y, u_field.y, u_chroma_bounds.yw);
+        rgb = mix(texture(ext_tex, vec2(ext_uv.x, f.x)).rgb,
+                  texture(ext_tex, vec2(ext_uv.x, f.y)).rgb, f.z);
+    }
+#endif
 #ifndef VEYLO_NO_ENHANCE
     if (enhance) {
         rgb = clamp(rgb + luma_delta(dot(rgb, LUMA_709), tex_uv), 0.0, 1.0);
     }
 #endif
 #else
-    // Luma, or the RGBA picture: bicubic or bilinear.
+    // Luma, or the RGBA picture: bicubic or bilinear (or one field).
+    vec2 luma_uv = clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw);
 #ifdef VEYLO_NO_HQ
-    vec4 base = LUMA_TAP(clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw));
+    vec4 base = LUMA_TAP(luma_uv);
 #else
     vec4 base = bicubic
 #ifdef VEYLO_BYTE_SPLIT
@@ -2581,7 +2630,13 @@ void main() {
 #else
         ? catmull_rom9(tex_uv, luma_size)
 #endif
-        : LUMA_TAP(clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw));
+        : LUMA_TAP(luma_uv);
+#endif
+#ifndef VEYLO_NO_FIELD
+    if (FIELD_ON) {
+        vec3 f = field_rows(luma_uv.y, u_field.y, u_luma_bounds.yw);
+        base = mix(LUMA_TAP(vec2(luma_uv.x, f.x)), LUMA_TAP(vec2(luma_uv.x, f.y)), f.z);
+    }
 #endif
     vec3 rgb;
     if (u_format == FORMAT_RGBA) {
@@ -2600,12 +2655,24 @@ void main() {
             y = clamp(y + luma_delta(y, tex_uv), 0.0, 1.0);
         }
 #endif
-        // 4:2:0 chroma is co-sited with the left luma column (MPEG-2,
-        // H.264, HEVC default) and centred vertically: a quarter chroma
-        // texel to the right of the centred position.
-        float chroma_w = CHROMA_WIDTH;
-        vec2 chroma_uv = tex_uv + vec2(0.25 / chroma_w, 0.0);
-        vec2 c = plane_chroma(CHROMA_TAP(clamp(chroma_uv, u_chroma_bounds.xy, u_chroma_bounds.zw)));
+        // 4:2:0 chroma sits where the stream says: type 0 (MPEG-2, H.264,
+        // HEVC default) is co-sited with the left luma column and centred
+        // vertically, a quarter chroma texel right of the centred position;
+        // u_chroma_shift carries the offset for every type.
+        vec2 chroma_uv = clamp(tex_uv + u_chroma_shift / CHROMA_SIZE,
+                               u_chroma_bounds.xy, u_chroma_bounds.zw);
+#ifdef VEYLO_NO_FIELD
+        vec2 c = plane_chroma(CHROMA_TAP(chroma_uv));
+#else
+        vec2 c;
+        if (FIELD_ON) {
+            vec3 f = field_rows(chroma_uv.y, u_field.z, u_chroma_bounds.yw);
+            c = plane_chroma(mix(CHROMA_TAP(vec2(chroma_uv.x, f.x)),
+                                 CHROMA_TAP(vec2(chroma_uv.x, f.y)), f.z));
+        } else {
+            c = plane_chroma(CHROMA_TAP(chroma_uv));
+        }
+#endif
         if (u_format == FORMAT_P010 || u_format == FORMAT_P010_RG8) {
             rgb = p010_to_rgb(vec3(y, c) * P010_SCALE, u_color_space);
         } else {
@@ -2711,6 +2778,8 @@ struct Program {
     crop_offset: GLint,
     luma_bounds: GLint,
     chroma_bounds: GLint,
+    chroma_shift: GLint,
+    field: GLint,
     hdr_mode: GLint,
     bcsg: GLint,
     sharpness: GLint,
@@ -2764,17 +2833,20 @@ impl ShaderFeatures {
     const OKLAB: Self = Self(8);
     /// Contrast recovery from the luminance grid (`VEYLO_NO_CONTRAST`).
     const CONTRAST: Self = Self(16);
+    /// Field deinterlacing of interlaced zero-copy frames (`VEYLO_NO_FIELD`).
+    const FIELD: Self = Self(32);
     /// Plain SDR: bilinear Y'CbCr -> R'G'B', picture controls and dither.
     const NONE: Self = Self(0);
     /// The full uber-shader.
-    const ALL: Self = Self(31);
+    const ALL: Self = Self(63);
 
-    const DEFINES: [(Self, &'static str); 5] = [
+    const DEFINES: [(Self, &'static str); 6] = [
         (Self::HDR, "VEYLO_NO_HDR"),
         (Self::HQ, "VEYLO_NO_HQ"),
         (Self::ENHANCE, "VEYLO_NO_ENHANCE"),
         (Self::OKLAB, "VEYLO_NO_OKLAB"),
         (Self::CONTRAST, "VEYLO_NO_CONTRAST"),
+        (Self::FIELD, "VEYLO_NO_FIELD"),
     ];
 
     fn has(self, other: Self) -> bool {
@@ -2818,6 +2890,7 @@ impl ShaderFeatures {
             .with(Self::ENHANCE, enhance)
             .with(Self::OKLAB, oklab)
             .with(Self::CONTRAST, hdr && contrast_recovery > 0.0)
+            .with(Self::FIELD, spec.field[0] > 0.0)
     }
 
     /// `#define`s that compile the missing stages out.
@@ -3123,6 +3196,8 @@ fn finish_program(gl: &GlApi, pending: PendingProgram) -> Result<Program> {
             crop_offset: loc("u_crop_offset"),
             luma_bounds: loc("u_luma_bounds"),
             chroma_bounds: loc("u_chroma_bounds"),
+            chroma_shift: loc("u_chroma_shift"),
+            field: loc("u_field"),
             hdr_mode: loc("u_hdr_mode"),
             bcsg: loc("u_bcsg"),
             sharpness: loc("u_sharpness"),
@@ -3180,6 +3255,10 @@ const MAX_SPECIALISED: usize = 12;
 
 /// Background program builds in flight at once.
 const MAX_PENDING: usize = 4;
+
+/// How long GPU timing keeps running after the last
+/// [`EglDmaBufRenderer::draw_info`] call.
+const TIMING_LINGER: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Timer queries in flight: a result is read two draws later, and only
 /// once `GL_QUERY_RESULT_AVAILABLE` says so, so timing never stalls.
@@ -3500,16 +3579,18 @@ impl DrawFailures {
 /// The image is re-bound to the texture on every draw
 /// (`glEGLImageTargetTexture2DOES`, as Android's own `GLConsumer` does), so
 /// the decoder's newest content is what gets sampled.
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "linux", test))]
 #[derive(Debug)]
 struct ImageCache<T> {
     entries: Vec<CacheEntry<T>>,
     /// Buffer width, height and format the entries belong to.
     shape: Option<(u32, u32, u32)>,
     tick: u64,
+    /// Entries kept at most ([`Self::CAPACITY`] by default).
+    capacity: usize,
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "linux", test))]
 #[derive(Debug)]
 struct CacheEntry<T> {
     key: usize,
@@ -3519,19 +3600,30 @@ struct CacheEntry<T> {
     at: Instant,
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "linux", test))]
 impl<T> Default for ImageCache<T> {
     fn default() -> Self {
+        Self::with_capacity(Self::CAPACITY)
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "linux", test))]
+impl<T> ImageCache<T> {
+    fn with_capacity(capacity: usize) -> Self {
         Self {
             entries: Vec::new(),
             shape: None,
             tick: 0,
+            capacity: capacity.max(1),
         }
     }
-}
 
-#[cfg(any(target_os = "android", test))]
-impl<T> ImageCache<T> {
+    /// Every cached value.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn values(&self) -> impl Iterator<Item = &T> {
+        self.entries.iter().map(|e| &e.value)
+    }
+
     /// Entries kept: the reader's 10 images plus the few the codec holds
     /// dequeued. A pool cycled in order through more buffers than an LRU
     /// holds would miss every time, so this errs on the large side (the
@@ -3579,7 +3671,7 @@ impl<T> ImageCache<T> {
     /// used entry it pushed out, if the cache was full.
     fn insert(&mut self, key: usize, value: T, now: Instant) -> Option<T> {
         debug_assert!(self.entries.iter().all(|e| e.key != key));
-        let evicted = if self.entries.len() >= Self::CAPACITY {
+        let evicted = if self.entries.len() >= self.capacity {
             let oldest = self
                 .entries
                 .iter()
@@ -3693,10 +3785,36 @@ struct NativeImage {
     _buffer: AcquiredBuffer,
 }
 
+/// Linux: the EGLImages of one decoder surface's DMA-BUF, kept across
+/// draws (see [`ImageCache`]): the decoder hands out the same few buffers
+/// over and over, so creating and destroying images per frame (and per
+/// paused redraw) is wasted driver work.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct DmaBufImages {
+    images: Vec<EglImage>,
+    path: DmaBufImportPath,
+    /// What an external image was created with (its colour hints).
+    hints: (ColorSpace, ColorRange, ChromaLocation),
+}
+
+/// The identity of a DMA-BUF: its inode on the dma-buf filesystem, which
+/// stays unique while any reference (an fd, or a cached EGLImage built
+/// from it) keeps the buffer alive, whatever fd number names it.
+#[cfg(target_os = "linux")]
+fn dmabuf_key(frame: &ZeroCopyFrame) -> Option<usize> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: a valid fd and a stat buffer to fill.
+    let ok = unsafe { libc::fstat(frame.dmabuf.fd.as_raw_fd(), st.as_mut_ptr()) } == 0;
+    // SAFETY: fstat succeeded, so `st` is initialised.
+    ok.then(|| unsafe { st.assume_init() }.st_ino as usize)
+}
+
 /// The visible rectangle `(left, top, width, height)` of a zero-copy
 /// picture in its coded surface ([`DmaBufExport`]'s `width` x `height`).
-/// DMA-BUF pictures start at the surface origin and are `display_width` x
-/// `display_height`; an Android `AHardwareBuffer` carries its crop
+/// DMA-BUF pictures start at `crop_origin` (a VA-API conformance window's
+/// left / top offsets) and are `display_width` x `display_height`; an
+/// Android `AHardwareBuffer` carries its crop
 /// rectangle (`HardwareBufferImage::crop`, the same size), whose top-left
 /// corner may lie inside the buffer. [`dmabuf_geometry_rect`] clamps it to
 /// the surface.
@@ -3709,7 +3827,8 @@ fn visible_rect(frame: &ZeroCopyFrame) -> (u32, u32, u32, u32) {
             return (left, top, right - left, bottom - top);
         }
     }
-    (0, 0, frame.display_width, frame.display_height)
+    let (left, top) = frame.crop_origin;
+    (left, top, frame.display_width, frame.display_height)
 }
 
 /// The DMA-BUF layout facts the import needs.
@@ -4445,6 +4564,47 @@ unsafe fn alloc_rgba8(gl: &GlApi, tex_storage: Option<PfnTexStorage2d>, width: u
     }
 }
 
+/// `u_field` of a progressive draw.
+const NO_FIELD: [GLfloat; 3] = [0.0, 1.0, 1.0];
+
+/// Field-rate deinterlacing of zero-copy frames: each interlaced frame
+/// shows its first field, then (when the host redraws it half a frame
+/// period later, see [`EglDmaBufRenderer::next_field_redraw`]) its second
+/// one. The period is the PTS step between frames.
+#[derive(Debug, Default, Clone, Copy)]
+struct FieldClock {
+    pts: Option<f64>,
+    shown_at: Option<Instant>,
+    /// Frame period in seconds, 0 until two frames were seen.
+    period: f64,
+}
+
+impl FieldClock {
+    /// Whether the second field of the frame at `pts` is due at `now`
+    /// (a new frame starts on its first field).
+    fn second_field(&mut self, pts: f64, now: Instant) -> bool {
+        if self.pts != Some(pts) {
+            if let Some(prev) = self.pts {
+                let step = pts - prev;
+                // 10..120 frames a second; a seek or a drop keeps the old one.
+                if (1.0 / 120.0..=0.1).contains(&step) {
+                    self.period = step;
+                }
+            }
+            self.pts = Some(pts);
+            self.shown_at = Some(now);
+            return false;
+        }
+        self.due_at().is_some_and(|due| now >= due)
+    }
+
+    /// When the current frame's second field is due.
+    fn due_at(&self) -> Option<Instant> {
+        let shown = self.shown_at?;
+        (self.period > 0.0).then(|| shown + std::time::Duration::from_secs_f64(self.period / 2.0))
+    }
+}
+
 /// Uniform values of one draw besides the program.
 struct DrawSpec {
     geo: DmaBufGeometry,
@@ -4458,6 +4618,11 @@ struct DrawSpec {
     analysis: Option<HdrAnalysis>,
     /// `u_yuv_size`: the coded size of a [`Sampler::Yuv`] image.
     yuv_size: Option<[GLfloat; 2]>,
+    /// Where the chroma samples sit (`u_chroma_shift`).
+    chroma_location: ChromaLocation,
+    /// `u_field`: the kept field's mode (0 = none, 1 = even rows, 2 = odd
+    /// rows) and the coded luma / chroma rows.
+    field: [GLfloat; 3],
 }
 
 /// What the luminance analysis of an HDR frame hands to the draw.
@@ -4635,6 +4800,8 @@ pub struct EglDmaBufRenderer {
     /// Size and transfer of the last analysed stream: a change resets the
     /// tracker.
     analysis_stream: Option<(u32, u32, TransferFunction)>,
+    /// Which field of an interlaced zero-copy frame to show now.
+    field_clock: FieldClock,
     live_images: usize,
     /// Diagnostics of the last draw (set from `&self` in `draw_with`).
     draw_info: Cell<DrawInfo>,
@@ -4656,6 +4823,23 @@ pub struct EglDmaBufRenderer {
     /// Android: consecutive failed hardware-buffer draws.
     #[cfg(target_os = "android")]
     hardware_buffer_failures: DrawFailures,
+    /// Linux: EGLImages of the decoder surfaces' DMA-BUFs, reused across
+    /// draws (see [`DmaBufImages`]). Sized for a VA-API pool (DPB, current,
+    /// spare and the frames held downstream).
+    #[cfg(target_os = "linux")]
+    dmabuf_images: ImageCache<DmaBufImages>,
+    /// The EGL context current when the renderer attached to a caller's
+    /// (`new_in_current_gl_context`); null for an owned or CGL context.
+    /// Another context current later is refused rather than drawn into.
+    attached_context: EglContext,
+    /// A render call failed: the next one drains the GL error flags first
+    /// (see [`Self::drain_stale_errors`]).
+    stale_errors: Cell<bool>,
+    /// GPU timer queries forced on ([`Self::set_gpu_timing`]).
+    gpu_timing: bool,
+    /// When [`Self::draw_info`] was last asked for: timing runs while
+    /// someone reads it (a stats overlay, a profile).
+    timing_wanted_at: Cell<Option<Instant>>,
     /// Dropped last: GL objects are deleted in `Drop::drop` first.
     owned: Option<OwnedContext>,
 }
@@ -4716,7 +4900,9 @@ impl EglDmaBufRenderer {
             return Err(render_err("no EGL display"));
         }
         let (info, flavor) = collect_probe(Some(egl), gl, display, "current");
-        Self::build(Some(egl), gl, display, info, flavor, None)
+        let mut renderer = Self::build(Some(egl), gl, display, info, flavor, None)?;
+        renderer.attached_context = (egl.get_current_context)();
+        Ok(renderer)
     }
 
     /// Attaches to the desktop OpenGL context current on this thread
@@ -4804,6 +4990,7 @@ impl EglDmaBufRenderer {
             dynamic_peak: None,
             peak_pending: false,
             analysis_stream: None,
+            field_clock: FieldClock::default(),
             live_images: 0,
             draw_info: Cell::new(DrawInfo::default()),
             gpu_timer: None,
@@ -4811,6 +4998,12 @@ impl EglDmaBufRenderer {
             reduced_quality,
             #[cfg(target_os = "android")]
             native_images: ImageCache::default(),
+            #[cfg(target_os = "linux")]
+            dmabuf_images: ImageCache::with_capacity(32),
+            attached_context: std::ptr::null_mut(),
+            stale_errors: Cell::new(false),
+            gpu_timing: false,
+            timing_wanted_at: Cell::new(None),
             #[cfg(target_os = "android")]
             hardware_buffer_failures: DrawFailures::default(),
             owned,
@@ -5163,10 +5356,49 @@ impl EglDmaBufRenderer {
         }
     }
 
-    /// EGL images currently alive (0 between calls: each frame's images are
-    /// destroyed right after its draw).
+    /// EGL images alive outside the per-buffer cache (0 between calls:
+    /// an uncached frame's images are destroyed right after its draw). On
+    /// Android the cached hardware-buffer images count too.
     pub fn live_egl_images(&self) -> usize {
-        self.live_images
+        self.live_images.saturating_sub(self.cached_egl_images())
+    }
+
+    /// Linux: EGL images kept for the decoder surfaces drawn recently (at
+    /// most two per surface, dropped on a size change, after a few idle
+    /// seconds, on [`clear_current_fb`](Self::clear_current_fb) and with
+    /// the renderer).
+    pub fn cached_egl_images(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        return self.dmabuf_images.values().map(|e| e.images.len()).sum();
+        #[cfg(not(target_os = "linux"))]
+        0
+    }
+
+    /// When an interlaced zero-copy frame drawn last wants a redraw to show
+    /// its second field (field-rate deinterlacing); `None` when nothing is
+    /// due. A host that redraws only on new frames shows one field per
+    /// frame (still deinterlaced, at frame rate).
+    pub fn next_field_redraw(&self) -> Option<Instant> {
+        let due = self.field_clock.due_at()?;
+        (Instant::now() < due).then_some(due)
+    }
+
+    /// `u_field` for `frame` in a surface of `coded_rows` luma rows: the
+    /// field to show now when the engine marked the frame for
+    /// deinterlacing.
+    fn field_uniform(&mut self, frame: &ZeroCopyFrame, coded_rows: u32) -> [GLfloat; 3] {
+        let Some(order) = frame.deinterlace else {
+            self.field_clock = FieldClock::default();
+            return NO_FIELD;
+        };
+        let second = self.field_clock.second_field(frame.pts_secs, Instant::now());
+        let first_parity = u32::from(order == FieldOrder::BottomFieldFirst);
+        let parity = first_parity ^ u32::from(second);
+        [
+            (parity + 1) as GLfloat,
+            coded_rows.max(1) as GLfloat,
+            coded_rows.div_ceil(2).max(1) as GLfloat,
+        ]
     }
 
     /// Forces the HDR source peak; `None` restores the automatic choice
@@ -5231,6 +5463,8 @@ impl EglDmaBufRenderer {
     /// CPU cost, the GPU time of a recent draw (when timer queries work)
     /// and the HDR mapping that was active.
     pub fn draw_info(&self) -> DrawInfo {
+        // Someone reads the timings: keep the GPU timer running a while.
+        self.timing_wanted_at.set(Some(Instant::now()));
         let mut info = self.draw_info.get();
         info.gpu_ms = self.gpu_timer.as_ref().and_then(|t| t.last_ms);
         info
@@ -5238,6 +5472,9 @@ impl EglDmaBufRenderer {
 
     /// Opens a GPU timer query around the coming draw, if timing works.
     fn gpu_begin(&mut self) -> bool {
+        if !self.gpu_timing_wanted() {
+            return false;
+        }
         let gl = self.gl;
         self.gpu_timer.as_mut().is_some_and(|t| t.begin(gl))
     }
@@ -5248,6 +5485,42 @@ impl EglDmaBufRenderer {
             if let Some(t) = self.gpu_timer.as_mut() {
                 t.end(gl);
             }
+        }
+    }
+
+    /// Times every draw on the GPU (timer queries) even while nobody reads
+    /// [`draw_info`](Self::draw_info). Off by default: timing then runs
+    /// only while `draw_info` is being asked for (a stats overlay or a
+    /// profile, within the last [`TIMING_LINGER`]), since each query costs
+    /// driver round trips on every frame.
+    pub fn set_gpu_timing(&mut self, on: bool) {
+        self.gpu_timing = on;
+    }
+
+    /// Whether draws are being timed now (see [`Self::set_gpu_timing`]).
+    fn gpu_timing_wanted(&self) -> bool {
+        self.gpu_timing
+            || self
+                .timing_wanted_at
+                .get()
+                .is_some_and(|at| at.elapsed() < TIMING_LINGER)
+    }
+
+    /// Clears GL error flags left over from before a render call, so its
+    /// checks report its own. Each drain is a `glGetError` round trip (a
+    /// pipeline sync on threaded drivers), so it runs only where stale
+    /// errors can exist: in debug builds, on a context shared with other
+    /// GL code, or after one of this renderer's own calls failed.
+    fn drain_stale_errors(&self) {
+        if cfg!(debug_assertions) || !self.exclusive_context || self.stale_errors.replace(false) {
+            self.gl.drain_errors();
+        }
+    }
+
+    /// A failed render call may leave GL errors behind for the next one.
+    fn note_render_result<T>(&self, result: &Result<T>) {
+        if result.is_err() {
+            self.stale_errors.set(true);
         }
     }
 
@@ -5276,7 +5549,7 @@ impl EglDmaBufRenderer {
         }
         let _current = self.bind_owned()?;
         let gl = self.gl;
-        gl.drain_errors();
+        self.drain_stale_errors();
         let saved = self.save_state(self.has_external_program(), true);
         let result = self
             .ensure_target(out_width, out_height)
@@ -5290,6 +5563,7 @@ impl EglDmaBufRenderer {
             })
             .and_then(|()| self.read_target(out_width, out_height));
         restore_state(gl, saved);
+        self.note_render_result(&result);
         result
     }
 
@@ -5325,11 +5599,12 @@ impl EglDmaBufRenderer {
         }
         let _current = self.bind_owned()?;
         let gl = self.gl;
-        gl.drain_errors();
+        self.drain_stale_errors();
         let saved = self.save_state(self.has_external_program(), false);
         self.begin_current_fb_draw();
         let result = self.draw_frame(frame, vp_width, vp_height, fit, flip_y);
         restore_state(gl, saved);
+        self.note_render_result(&result);
         result
     }
 
@@ -5372,11 +5647,12 @@ impl EglDmaBufRenderer {
         }
         let _current = self.bind_owned()?;
         let gl = self.gl;
-        gl.drain_errors();
+        self.drain_stale_errors();
         let saved = self.save_state(false, false);
         self.begin_current_fb_draw();
         let result = self.draw_cpu_frame(frame, vp_width, vp_height, fit, flip_y);
         restore_state(gl, saved);
+        self.note_render_result(&result);
         result
     }
 
@@ -5395,7 +5671,7 @@ impl EglDmaBufRenderer {
         }
         let _current = self.bind_owned()?;
         let gl = self.gl;
-        gl.drain_errors();
+        self.drain_stale_errors();
         let saved = self.save_state(false, true);
         let result = self
             .ensure_target(out_width, out_height)
@@ -5409,6 +5685,7 @@ impl EglDmaBufRenderer {
             })
             .and_then(|()| self.read_target(out_width, out_height));
         restore_state(gl, saved);
+        self.note_render_result(&result);
         result
     }
 
@@ -5492,6 +5769,8 @@ impl EglDmaBufRenderer {
             hdr_metadata: frame.hdr_metadata,
             analysis: None,
             yuv_size: None,
+            chroma_location: frame.chroma_location,
+            field: NO_FIELD,
         };
         let _current = self.bind_owned()?;
         let gl = self.gl;
@@ -5596,6 +5875,8 @@ impl EglDmaBufRenderer {
         // ...and the decoder's buffers of the last one are let go.
         #[cfg(target_os = "android")]
         self.release_native_images();
+        #[cfg(target_os = "linux")]
+        self.release_dmabuf_images();
         if vp_width == 0 || vp_height == 0 {
             return;
         }
@@ -5679,6 +5960,8 @@ impl EglDmaBufRenderer {
             hdr_metadata: frame.hdr_metadata,
             analysis: None,
             yuv_size: None,
+            chroma_location: frame.chroma_location,
+            field: NO_FIELD,
         };
         unsafe {
             (gl.active_texture)(GL_TEXTURE0);
@@ -5805,8 +6088,17 @@ impl EglDmaBufRenderer {
             }
             None => match self.egl {
                 Some(egl) => {
-                    if unsafe { (egl.get_current_context)() }.is_null() {
+                    let current = unsafe { (egl.get_current_context)() };
+                    if current.is_null() {
                         Err(render_err("no EGL context is current on this thread"))
+                    } else if !self.attached_context.is_null() && current != self.attached_context {
+                        // Its programs, textures and VAO are not this
+                        // context's names (unless shared): drawing would
+                        // bind someone else's objects, and dropping would
+                        // delete them.
+                        Err(render_err(
+                            "another EGL context is current than the one the renderer attached to",
+                        ))
                     } else {
                         Ok(None)
                     }
@@ -6045,6 +6337,8 @@ impl EglDmaBufRenderer {
             analysis: None,
             yuv_size: (sampler == Sampler::Yuv)
                 .then_some([layout.width as GLfloat, layout.height as GLfloat]),
+            chroma_location: frame.chroma_location,
+            field: self.field_uniform(frame, layout.height),
         };
         self.prefetch_programs(sampler, &spec)?;
         spec.analysis = self.analyze(sampler, &spec, (frame.display_width, frame.display_height));
@@ -6407,6 +6701,9 @@ impl EglDmaBufRenderer {
             (gl.uniform4f)(program.luma_bounds, a, b, c, d);
             let [a, b, c, d] = geo.chroma_bounds;
             (gl.uniform4f)(program.chroma_bounds, a, b, c, d);
+            let (sx, sy) = spec.chroma_location.texel_shift();
+            (gl.uniform2f)(program.chroma_shift, sx, sy);
+            (gl.uniform3f)(program.field, 0.0, 1.0, 1.0);
             (gl.uniform2f)(program.analysis_size, gw as GLfloat, gh as GLfloat);
             (gl.bind_vertex_array)(self.vao);
             for cap in DRAW_CAPS {
@@ -6708,6 +7005,10 @@ impl EglDmaBufRenderer {
             (gl.uniform4f)(program.luma_bounds, a, b, c, d);
             let [a, b, c, d] = geo.chroma_bounds;
             (gl.uniform4f)(program.chroma_bounds, a, b, c, d);
+            let (sx, sy) = spec.chroma_location.texel_shift();
+            (gl.uniform2f)(program.chroma_shift, sx, sy);
+            let [fm, fy, fc] = spec.field;
+            (gl.uniform3f)(program.field, fm, fy, fc);
             if let (Some([w, h]), true) = (spec.yuv_size, program.yuv_size >= 0) {
                 (gl.uniform2f)(program.yuv_size, w, h);
             }
@@ -6761,6 +7062,13 @@ impl EglDmaBufRenderer {
                 "Android zero-copy frames need an AHardwareBuffer",
             ));
         }
+        // The images of a buffer drawn before are reused (re-bound).
+        #[cfg(target_os = "linux")]
+        let key = dmabuf_key(frame);
+        #[cfg(target_os = "linux")]
+        if let Some(path) = key.and_then(|key| self.reuse_dmabuf_images(frame, layout, key)) {
+            return Ok((Vec::new(), path));
+        }
         let cached = self.import_path(layout.format);
         let two_plane_ok = layout.format == PixelFormat::Nv12 || self.info.has_r16_norm;
         let order = import_order(
@@ -6793,6 +7101,22 @@ impl EglDmaBufRenderer {
                         PixelFormat::P010 => self.p010_path = Some(path),
                         _ => self.nv12_path = Some(path),
                     }
+                    // Kept for the buffer's next draws; the caller only
+                    // destroys what it gets back.
+                    #[cfg(target_os = "linux")]
+                    if let Some(key) = key {
+                        let entry = DmaBufImages {
+                            images: images.clone(),
+                            path,
+                            hints: (frame.color_space, frame.color_range, frame.chroma_location),
+                        };
+                        if let Some(evicted) =
+                            self.dmabuf_images.insert(key, entry, Instant::now())
+                        {
+                            self.destroy_dmabuf_images(vec![evicted]);
+                        }
+                        return Ok((Vec::new(), path));
+                    }
                     return Ok((images, path));
                 }
                 Err(e) => errors.push(format!("{path:?}: {e}")),
@@ -6810,6 +7134,69 @@ impl EglDmaBufRenderer {
         )))
     }
 
+    /// Re-binds the cached images of the DMA-BUF `key` (drawn before) to
+    /// the textures of their path. `None` when there are none, or they
+    /// are dropped because the stream changed shape or colour hints or the
+    /// bind failed: the caller imports afresh.
+    #[cfg(target_os = "linux")]
+    fn reuse_dmabuf_images(
+        &mut self,
+        frame: &ZeroCopyFrame,
+        layout: &FrameLayout,
+        key: usize,
+    ) -> Option<DmaBufImportPath> {
+        let now = Instant::now();
+        let stale = self
+            .dmabuf_images
+            .prepare((layout.width, layout.height, frame.dmabuf.fourcc), now);
+        self.destroy_dmabuf_images(stale);
+        let hints = (frame.color_space, frame.color_range, frame.chroma_location);
+        let entry = self.dmabuf_images.get(key, now)?;
+        let (path, images) = (entry.path, entry.images.clone());
+        // An external image converts with the hints it was made with.
+        let usable = entry.hints == hints || path != DmaBufImportPath::ExternalOes;
+        let bound = usable
+            && match (path, images.as_slice()) {
+                (DmaBufImportPath::TwoPlaneTexture2D, &[y, uv]) => self
+                    .attach_image(GL_TEXTURE0, GL_TEXTURE_2D, self.y_tex, y, false)
+                    .and_then(|()| {
+                        self.attach_image(GL_TEXTURE1, GL_TEXTURE_2D, self.uv_tex, uv, false)
+                    })
+                    .is_ok(),
+                (DmaBufImportPath::ExternalOes, &[image]) => self
+                    .attach_image(GL_TEXTURE0, GL_TEXTURE_EXTERNAL_OES, self.ext_tex, image, false)
+                    .is_ok(),
+                _ => false,
+            };
+        if bound {
+            return Some(path);
+        }
+        if let Some(entry) = self.dmabuf_images.remove(key) {
+            self.destroy_dmabuf_images(vec![entry]);
+        }
+        None
+    }
+
+    /// Destroys cached DMA-BUF images (EGLImages belong to the display: no
+    /// context needs to be current). The buffers go once no image and no
+    /// frame refers to them.
+    #[cfg(target_os = "linux")]
+    fn destroy_dmabuf_images(&mut self, entries: Vec<DmaBufImages>) {
+        for entry in entries {
+            for image in entry.images {
+                self.destroy_image(image);
+            }
+        }
+    }
+
+    /// Drops every cached DMA-BUF image (stop, drop): the decoder's
+    /// surfaces are not kept alive past their stream.
+    #[cfg(target_os = "linux")]
+    fn release_dmabuf_images(&mut self) {
+        let entries = self.dmabuf_images.clear();
+        self.destroy_dmabuf_images(entries);
+    }
+
     /// Imports an `AHardwareBuffer` as one external image
     /// (`EGL_NATIVE_BUFFER_ANDROID`) on unit 0, sampled through the path
     /// [`hardware_buffer_path`] picks.
@@ -6824,7 +7211,8 @@ impl EglDmaBufRenderer {
             .hardware_buffer_choice(frame, buffer)
             .map_err(|refusal| render_err(refusal.message(buffer.format())))?;
         let (image, cached) = self.native_buffer_image(buffer, layout)?;
-        if let Err(e) = self.attach_image(GL_TEXTURE0, GL_TEXTURE_EXTERNAL_OES, self.ext_tex, image)
+        if let Err(e) =
+            self.attach_image(GL_TEXTURE0, GL_TEXTURE_EXTERNAL_OES, self.ext_tex, image, true)
         {
             // An image that will not bind is not kept.
             if cached {
@@ -7065,8 +7453,10 @@ impl EglDmaBufRenderer {
             }
         };
         let bound = self
-            .attach_image(GL_TEXTURE0, GL_TEXTURE_2D, self.y_tex, y_image)
-            .and_then(|()| self.attach_image(GL_TEXTURE1, GL_TEXTURE_2D, self.uv_tex, uv_image));
+            .attach_image(GL_TEXTURE0, GL_TEXTURE_2D, self.y_tex, y_image, true)
+            .and_then(|()| {
+                self.attach_image(GL_TEXTURE1, GL_TEXTURE_2D, self.uv_tex, uv_image, true)
+            });
         if let Err(e) = bound {
             self.destroy_image(y_image);
             self.destroy_image(uv_image);
@@ -7112,7 +7502,8 @@ impl EglDmaBufRenderer {
                 },
             )),
         )?;
-        if let Err(e) = self.attach_image(GL_TEXTURE0, GL_TEXTURE_EXTERNAL_OES, self.ext_tex, image)
+        if let Err(e) =
+            self.attach_image(GL_TEXTURE0, GL_TEXTURE_EXTERNAL_OES, self.ext_tex, image, true)
         {
             self.destroy_image(image);
             return Err(e);
@@ -7196,6 +7587,23 @@ impl EglDmaBufRenderer {
                 EGL_SAMPLE_RANGE_HINT_EXT,
                 range,
             ]);
+            // Where the driver's conversion takes chroma from: EGL knows
+            // offsets 0 and 0.5 only, so bottom siting (types 4 / 5) gets
+            // the nearer 0.5.
+            let (h, v) = frame.chroma_location.luma_offset();
+            let siting = |offset: f32| {
+                if offset == 0.0 {
+                    EGL_YUV_CHROMA_SITING_0_EXT
+                } else {
+                    EGL_YUV_CHROMA_SITING_0_5_EXT
+                }
+            };
+            attribs.extend([
+                EGL_YUV_CHROMA_HORIZONTAL_SITING_HINT_EXT,
+                siting(h),
+                EGL_YUV_CHROMA_VERTICAL_SITING_HINT_EXT,
+                siting(v),
+            ]);
         }
         attribs.push(EGL_NONE);
         let image = unsafe {
@@ -7229,13 +7637,17 @@ impl EglDmaBufRenderer {
         }
     }
 
-    /// Binds `image` as the storage of `texture` on `unit`.
+    /// Binds `image` as the storage of `texture` on `unit`. `checked`: a
+    /// new image, whose bind is checked in full (a refusal there picks
+    /// another import path); re-binds of cached images take the routine
+    /// check only.
     fn attach_image(
         &self,
         unit: GLenum,
         target: GLenum,
         texture: GLuint,
         image: EglImage,
+        checked: bool,
     ) -> Result<()> {
         let gl = self.gl;
         let target_image = gl
@@ -7246,7 +7658,13 @@ impl EglDmaBufRenderer {
             (gl.bind_texture)(target, texture);
             target_image(target, image);
         }
-        gl.check("glEGLImageTargetTexture2DOES")
+        if checked {
+            gl.check("glEGLImageTargetTexture2DOES")
+        } else {
+            // Every draw re-binds cached images: a full check would sync
+            // the pipeline each frame (see `check_routine`).
+            gl.check_routine("glEGLImageTargetTexture2DOES")
+        }
     }
 }
 
@@ -7257,6 +7675,8 @@ impl Drop for EglDmaBufRenderer {
         // references must not leak).
         #[cfg(target_os = "android")]
         self.release_native_images();
+        #[cfg(target_os = "linux")]
+        self.release_dmabuf_images();
         // Owned: make our context current. Attached: the caller's context
         // must be current (see `new_in_current_gl_context`); without any
         // current context the objects are left to the context's teardown.
@@ -7377,6 +7797,7 @@ fn warm_up_frame(transfer: TransferFunction) -> VideoFrame {
         y_stride: w * bytes as u32,
         uv_plane: sample(c, (cw * 2 * ch) as usize),
         uv_stride: cw * 2 * bytes as u32,
+        chroma_location: crate::ChromaLocation::default(),
     }
 }
 
@@ -7554,6 +7975,8 @@ mod portable_tests {
             hdr_metadata: HdrMetadata::default(),
             analysis: None,
             yuv_size: None,
+            chroma_location: ChromaLocation::default(),
+            field: NO_FIELD,
         }
     }
 
@@ -8695,6 +9118,9 @@ mod tests {
             hdr_metadata: crate::HdrMetadata::default(),
             sar: (1, 1),
             rotation_deg: 0,
+            crop_origin: (0, 0),
+            chroma_location: crate::ChromaLocation::default(),
+            deinterlace: None,
         }
     }
 
@@ -9244,6 +9670,7 @@ mod tests {
             hdr_metadata: crate::HdrMetadata::default(),
             sar: (1, 1),
             rotation_deg: 0,
+            chroma_location: crate::ChromaLocation::default(),
         }
     }
 
@@ -9287,6 +9714,7 @@ mod tests {
             hdr_metadata: crate::HdrMetadata::default(),
             sar: (1, 1),
             rotation_deg: 0,
+            chroma_location: crate::ChromaLocation::default(),
         }
     }
 
@@ -9964,6 +10392,7 @@ mod tests {
             hdr_metadata: crate::HdrMetadata::default(),
             sar: (1, 1),
             rotation_deg: 0,
+            chroma_location: crate::ChromaLocation::default(),
         };
         let (w, h) = (64, 64);
         let pixels = renderer
@@ -11318,6 +11747,7 @@ mod tests {
             hdr_metadata: crate::HdrMetadata::default(),
             sar: (1, 1),
             rotation_deg: 0,
+            chroma_location: crate::ChromaLocation::default(),
         };
         // 2:1 picture in a 4:1 target: bars left and right.
         let (w, h) = (128, 32);
@@ -13536,5 +13966,237 @@ mod tests {
                 .expect("filtered draw");
             assert_eq!(filters(&renderer), [GL_LINEAR; 4], "{:?}", other.format);
         }
+    }
+
+    /// A VA-API NV12 surface of (at least) `coded` size exported as a
+    /// DMA-BUF and painted through `sample`; `None` (test skipped) without
+    /// VA-API export or a CPU-mappable buffer.
+    fn painted_nv12(
+        coded: (u32, u32),
+        sample: impl Fn(u32, u32) -> [u16; 3],
+    ) -> Option<DmaBufExport> {
+        let export = match probe_vaapi_dmabuf_with(PixelFormat::Nv12, coded.0, coded.1) {
+            Ok(e) => e,
+            Err(e) => {
+                skip(&format!("no VA-API DMA-BUF export: {e}"));
+                return None;
+            }
+        };
+        let painted = Mapping::new(&export)
+            .map(|mut map| paint(&mut map, &export, 1, sample))
+            .unwrap_or(false);
+        if !painted {
+            skip("dma-buf is not CPU-mappable here");
+            return None;
+        }
+        Some(export)
+    }
+
+    /// A conformance window that does not start at the surface origin:
+    /// `crop_origin` moves the sampled window, so the picture shows whole
+    /// and none of the (green) surround leaks in.
+    #[test]
+    fn crop_origin_selects_the_visible_window() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let (left, top, w, h) = (16u32, 8u32, 32u32, 24u32);
+        let inner = quadrants((w, h));
+        let Some(export) = painted_nv12((64, 48), |x, y| {
+            if (left..left + w).contains(&x) && (top..top + h).contains(&y) {
+                inner(x - left, y - top)
+            } else {
+                PADDING
+            }
+        }) else {
+            return;
+        };
+        let mut frame = zero_copy_frame(
+            export,
+            (w, h),
+            PixelFormat::Nv12,
+            ColorSpace::Bt709,
+            TransferFunction::Sdr,
+        );
+        frame.crop_origin = (left, top);
+        let pixels = renderer
+            .render_dmabuf_to_fbo(&frame, w, h, FitMode::Stretch)
+            .expect("cropped render");
+        for (x, y, want, what) in [
+            (1, 1, [255, 0, 0], "red corner"),
+            (w - 2, 1, [0, 0, 255], "blue corner"),
+            (1, h - 2, [255, 255, 255], "white corner"),
+            (w - 2, h - 2, [0, 0, 0], "black corner"),
+            (w / 4, h / 4, [255, 0, 0], "red"),
+            (w * 3 / 4, h * 3 / 4, [0, 0, 0], "black"),
+        ] {
+            assert_px(&pixels, w, x, y, want, 8, what);
+        }
+    }
+
+    /// The chroma location moves where chroma is sampled: on a hard Cb
+    /// edge, the luma column a type-0 (left) sample sits on gets that
+    /// sample alone, while centred siting blends in its neighbour; type 2
+    /// (top-left) does the same vertically.
+    #[test]
+    fn chroma_location_moves_the_chroma_lookup() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let (w, h) = (64u32, 32u32);
+        // Cb high left of luma column 16 / above luma row 16, low past it.
+        let Some(export) = painted_nv12((w, h), |x, y| {
+            let cb = if x < 16 || y < 16 { 220 } else { 36 };
+            [126, cb, 128]
+        }) else {
+            return;
+        };
+        let mut frame = zero_copy_frame(
+            export,
+            (w, h),
+            PixelFormat::Nv12,
+            ColorSpace::Bt709,
+            TransferFunction::Sdr,
+        );
+        let mut draw = |frame: &ZeroCopyFrame| {
+            renderer
+                .render_dmabuf_to_fbo(frame, w, h, FitMode::Stretch)
+                .expect("siting render")
+        };
+        let blue = |pixels: &[u8], x: u32, y: u32| i32::from(px(pixels, w, x, y)[2]);
+        // Deep in the low-Cb corner: the reference.
+        let left = draw(&frame);
+        let low = blue(&left, 48, 28);
+        // Type 0: luma column 16 is chroma sample 8's own column.
+        assert!((blue(&left, 16, 28) - low).abs() <= 3, "left siting at its sample");
+        frame.chroma_location = ChromaLocation::Center;
+        let centre = draw(&frame);
+        assert!((blue(&centre, 48, 28) - low).abs() <= 3);
+        assert!(blue(&centre, 16, 28) - low > 20, "centred siting blends the edge");
+        // Vertically: type 0 sits between rows, type 2 on the even row.
+        assert!(blue(&left, 48, 16) - low > 20, "type 0 blends rows 15 / 16");
+        frame.chroma_location = ChromaLocation::TopLeft;
+        let top_left = draw(&frame);
+        assert!((blue(&top_left, 48, 16) - low).abs() <= 3, "type 2 on row 16");
+        assert!((blue(&top_left, 16, 28) - low).abs() <= 3);
+    }
+
+    /// GPU field deinterlacing: a frame whose fields differ (even rows
+    /// white, odd rows black) shows one field across every row, the first
+    /// one first, then the other half a frame period later.
+    #[test]
+    fn interlaced_frames_draw_one_field_at_a_time() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let (w, h) = (32u32, 16u32);
+        let Some(export) = painted_nv12((w, h), |_, y| {
+            if y % 2 == 0 {
+                WHITE
+            } else {
+                BLACK
+            }
+        }) else {
+            return;
+        };
+        let mut frame = zero_copy_frame(
+            export,
+            (w, h),
+            PixelFormat::Nv12,
+            ColorSpace::Bt709,
+            TransferFunction::Sdr,
+        );
+        let rows = |pixels: &[u8], want: [u8; 3], what: &str| {
+            for y in 0..h {
+                assert_px(pixels, w, w / 2, y, want, 6, what);
+            }
+        };
+        // Progressive: the rows alternate.
+        let woven = renderer
+            .render_dmabuf_to_fbo(&frame, w, h, FitMode::Stretch)
+            .expect("woven");
+        assert_px(&woven, w, 5, 4, [255, 255, 255], 6, "even row");
+        assert_px(&woven, w, 5, 5, [0, 0, 0], 6, "odd row");
+        frame.deinterlace = Some(FieldOrder::TopFieldFirst);
+        frame.pts_secs = 1.0;
+        let top = renderer
+            .render_dmabuf_to_fbo(&frame, w, h, FitMode::Stretch)
+            .expect("top field");
+        rows(&top, [255, 255, 255], "top field");
+        // Scaled up the field still never mixes in the other one.
+        let tall = renderer
+            .render_dmabuf_to_fbo(&frame, w, h * 3, FitMode::Stretch)
+            .expect("scaled field");
+        for y in (0..h * 3).step_by(5) {
+            assert_px(&tall, w, w / 2, y, [255, 255, 255], 6, "scaled top field");
+        }
+        // Half a period after the frame was first shown: the other field.
+        renderer.field_clock = FieldClock {
+            pts: Some(1.0),
+            shown_at: Some(Instant::now() - std::time::Duration::from_millis(30)),
+            period: 0.04,
+        };
+        let second = renderer
+            .render_dmabuf_to_fbo(&frame, w, h, FitMode::Stretch)
+            .expect("second field");
+        rows(&second, [0, 0, 0], "bottom field second");
+        assert_eq!(renderer.next_field_redraw(), None, "second field already shown");
+        // Bottom field first on a new frame.
+        frame.deinterlace = Some(FieldOrder::BottomFieldFirst);
+        frame.pts_secs = 1.04;
+        let bottom = renderer
+            .render_dmabuf_to_fbo(&frame, w, h, FitMode::Stretch)
+            .expect("bottom field");
+        rows(&bottom, [0, 0, 0], "bottom field first");
+        assert!(renderer.next_field_redraw().is_some(), "second field pending");
+    }
+
+    /// A decoder surface drawn again reuses its EGLImages (no per-frame
+    /// import); they are released with the renderer's caches.
+    #[test]
+    fn dmabuf_images_are_cached_per_buffer() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        let display = (64, 32);
+        let Some(export) = painted_nv12(display, quadrants(display)) else {
+            return;
+        };
+        let frame = zero_copy_frame(
+            export,
+            display,
+            PixelFormat::Nv12,
+            ColorSpace::Bt709,
+            TransferFunction::Sdr,
+        );
+        let first = renderer
+            .render_dmabuf_to_fbo(&frame, 64, 32, FitMode::Stretch)
+            .expect("first draw");
+        let cached = renderer.cached_egl_images();
+        assert!(cached > 0, "images kept for the buffer");
+        assert_eq!(renderer.live_egl_images(), 0, "nothing else alive");
+        // Same buffer under another fd (as the decoder hands it out again).
+        let again = zero_copy_frame(
+            DmaBufExport {
+                width: frame.dmabuf.width,
+                height: frame.dmabuf.height,
+                fourcc: frame.dmabuf.fourcc,
+                modifier: frame.dmabuf.modifier,
+                fd: frame.dmabuf.fd.try_clone().expect("dup"),
+                planes: frame.dmabuf.planes.clone(),
+            },
+            display,
+            PixelFormat::Nv12,
+            ColorSpace::Bt709,
+            TransferFunction::Sdr,
+        );
+        let second = renderer
+            .render_dmabuf_to_fbo(&again, 64, 32, FitMode::Stretch)
+            .expect("cached draw");
+        assert_eq!(renderer.cached_egl_images(), cached, "no new images");
+        assert_eq!(renderer.live_images, cached, "no image created");
+        assert_eq!(first, second, "same picture from the cached images");
+        renderer.release_dmabuf_images();
+        assert_eq!((renderer.cached_egl_images(), renderer.live_images), (0, 0));
     }
 }

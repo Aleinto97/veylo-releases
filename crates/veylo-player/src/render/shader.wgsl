@@ -13,8 +13,8 @@
 // lightness kept) or the fast desaturating clip. `rotation` turns the picture in
 // quarter turns; brightness / contrast / saturation / gamma run last and are
 // skipped when neutral. `high_quality` swaps bilinear luma (or RGBA) for a
-// 16-tap Catmull-Rom bicubic; chroma always stays bilinear, sampled at its
-// left-cosited 4:2:0 position.
+// 16-tap Catmull-Rom bicubic; chroma always stays bilinear, sampled at the
+// stream's 4:2:0 chroma location (`chroma_shift`).
 
 struct Params {
     // picture_uv = surface_uv * scale + offset
@@ -53,6 +53,13 @@ struct Params {
     output_gamut: u32,
     // 1 = Oklab soft gamut mapping, 0 = desaturating clip.
     perceptual_gamut: u32,
+    // Chroma lookup offset in chroma texels for the stream's chroma
+    // location: (0.25, 0) for type 0 (left), (0, 0) centre, (0.25, 0.25)
+    // top-left, ...
+    chroma_shift_x: f32,
+    chroma_shift_y: f32,
+    reserved0: u32,
+    reserved1: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -342,12 +349,15 @@ fn sample_luma(uv: vec2<f32>) -> f32 {
     return textureSampleLevel(y_tex, picture_sampler, uv, 0.0).r;
 }
 
-// 4:2:0 chroma is co-sited with the left luma column (MPEG-2, H.264, HEVC
-// default) and centred vertically: its sample for picture position `uv` is
-// a quarter chroma texel right of the centred position, as the GLES and
-// HLSL shaders sample it.
-fn chroma_uv(uv: vec2<f32>, chroma_width: u32) -> vec2<f32> {
-    return uv + vec2<f32>(0.25 / f32(max(chroma_width, 1u)), 0.0);
+// 4:2:0 chroma sits where the stream says (H.273 chroma_sample_loc_type):
+// type 0, the MPEG-2 / H.264 / HEVC default, is co-sited with the left
+// luma column and centred vertically, so its sample for picture position
+// `uv` is a quarter chroma texel right of the centred position; top-left
+// siting (type 2) is also a quarter texel down. `chroma_shift` carries the
+// offset, as the GLES and HLSL shaders apply it.
+fn chroma_uv(uv: vec2<f32>, chroma_size: vec2<u32>) -> vec2<f32> {
+    let shift = vec2<f32>(params.chroma_shift_x, params.chroma_shift_y);
+    return uv + shift / vec2<f32>(max(chroma_size, vec2<u32>(1u)));
 }
 
 // P010 keeps each 10-bit code in bits 6..15 of a little-endian u16, so a
@@ -362,11 +372,11 @@ fn sample_p010_codes(uv: vec2<f32>) -> vec3<f32> {
         } else {
             y = bilinear_u16_r(y_u16, uv);
         }
-        let c = bilinear_u16(uv_u16, chroma_uv(uv, textureDimensions(uv_u16).x));
+        let c = bilinear_u16(uv_u16, chroma_uv(uv, textureDimensions(uv_u16)));
         return vec3<f32>(y, c.x, c.y) / 64.0;
     }
     let y = sample_luma(uv);
-    let c = textureSampleLevel(uv_tex, picture_sampler, chroma_uv(uv, textureDimensions(uv_tex).x), 0.0).rg;
+    let c = textureSampleLevel(uv_tex, picture_sampler, chroma_uv(uv, textureDimensions(uv_tex)), 0.0).rg;
     return vec3<f32>(y, c.x, c.y) * (65535.0 / 64.0);
 }
 
@@ -814,7 +824,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         rgb = p010_to_rgb(sample_p010_codes(uv), params.color_space);
     } else {
         let y_code = sample_luma(uv);
-        let chroma = textureSampleLevel(uv_tex, picture_sampler, chroma_uv(uv, textureDimensions(uv_tex).x), 0.0).rg;
+        let chroma = textureSampleLevel(uv_tex, picture_sampler, chroma_uv(uv, textureDimensions(uv_tex)), 0.0).rg;
         rgb = ycbcr_to_rgb(y_code, chroma.x, chroma.y, params.color_space);
     }
     return vec4<f32>(picture_adjust(to_display(rgb)), 1.0);
