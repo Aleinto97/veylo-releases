@@ -37,7 +37,7 @@ const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 const CONFIRM_SETTLE: Duration = Duration::from_millis(750);
 /// Longest provider text kept in a row label.
 const MAX_LABEL_CHARS: usize = 80;
-/// The engine's error for a file it could not read starts like this.
+/// The engine's warning for a file it could not read starts like this.
 const LOAD_ERROR_PREFIX: &str = "loading subtitles";
 
 const SEARCHING: &str = "Searching online subtitles…";
@@ -247,7 +247,8 @@ impl Online {
             has_external: state.has_external_subtitle,
             using_external: state.using_external_subtitle,
             subtitles_enabled: state.subtitle_enabled,
-            error: state.error.as_deref(),
+            // A file the engine could not read is a recoverable `warning`.
+            error: state.warning.as_deref(),
         };
         if let Some((index, path)) = self.ready.take() {
             if handle.send(Cmd::LoadExternalSubtitle(path)).is_ok() {
