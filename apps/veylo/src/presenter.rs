@@ -559,6 +559,31 @@ impl VideoPresenter {
         self.lock().counters
     }
 
+    /// Whether a platform layer under the interface is showing the picture (Android: the
+    /// decoder renders straight into a SurfaceView behind the window, `video_layer_android.rs`).
+    /// The player screen then leaves the picture's rectangle fully transparent instead of
+    /// drawing the picture. Always false on other platforms.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn under_layer_active(&self) -> bool {
+        #[cfg(target_os = "android")]
+        return crate::video_layer_android::showing();
+        #[cfg(not(target_os = "android"))]
+        false
+    }
+
+    /// Drops the held picture and nothing else (the counters stay): the stream moved to the
+    /// layer under the interface, so its last GPU picture goes back to the decoder.
+    #[cfg(target_os = "android")]
+    pub fn drop_held_picture(&self) {
+        let old = {
+            let mut inner = self.lock();
+            inner.fresh = false;
+            inner.redraw_wanted = false;
+            inner.frame.take()
+        };
+        drop(old);
+    }
+
     /// Whether a picture is held (drawn on every repaint).
     pub fn has_frame(&self) -> bool {
         let inner = self.lock();

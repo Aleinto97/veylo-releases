@@ -24,18 +24,37 @@ mod picture_test;
 mod playback;
 mod player;
 mod presenter;
+/// Android: the interface's window onto the video layer under it.
+#[cfg(target_os = "android")]
+mod presenter_android;
 #[allow(dead_code)]
 mod tracks;
 mod updater;
+/// The video layer under the interface (direct-to-display output): geometry and pacing.
+mod video_layer;
+#[cfg(target_os = "android")]
+mod video_layer_android;
+/// The screen the app shows on, as far as the platform tells: Android asks its display for its HDR
+/// formats (`Display.getHdrCapabilities`) and the device for Dolby Vision decoders
+/// (`video_layer_android.rs`); elsewhere nothing is known and HDR is tone-mapped.
 #[allow(dead_code)]
 mod display {
     pub struct Screen {
+        /// The display shows Dolby Vision ("HDR output" on) and a decoder for it exists.
         pub dolby_vision: bool,
     }
     pub fn screen() -> Option<Screen> {
+        #[cfg(target_os = "android")]
+        return crate::video_layer_android::screen().map(|dolby_vision| Screen { dolby_vision });
+        #[cfg(not(target_os = "android"))]
         None
     }
-    pub fn summary(_: Option<Screen>, _: bool) -> (String, String) {
+    #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
+    pub fn summary(_: Option<Screen>, hdr_output: bool) -> (String, String) {
+        #[cfg(target_os = "android")]
+        if let Some(summary) = crate::video_layer_android::summary(hdr_output) {
+            return summary;
+        }
         ("SDR".into(), "HDR is tone-mapped for this surface.".into())
     }
 }
@@ -53,8 +72,11 @@ fn open_external(url: &str) {
 /// command line on desktop (the installers register `veylo-dx.exe "%1"` and `veylo %u`), from the
 /// activity's intent on Android (also while running). Only https manifests (`addons::parse_deep_link`).
 fn take_launch_link() -> Option<String> {
+    // A test link (`veylo://debug-play`, test builds only) is kept for the player instead.
     #[cfg(target_os = "android")]
-    return android::launch_link().and_then(|raw| addons::parse_deep_link(&raw));
+    return android::launch_link()
+        .filter(|raw| !video_layer_android::keep_debug_play(raw))
+        .and_then(|raw| addons::parse_deep_link(&raw));
     #[cfg(not(target_os = "android"))]
     return LAUNCH_LINK.lock().ok().and_then(|mut l| l.take());
 }
@@ -125,6 +147,18 @@ fn attach_parent_console() {
     use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
     // SAFETY: plain Win32 call; failing (no parent console) leaves output where it was.
     let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+/// `VEYLO_PROFILE`: the profile lines on stderr. An Android app gets no environment, so there
+/// `adb shell setprop debug.veylo.profile 1` (before the app starts) turns them on.
+fn profile_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        #[cfg(target_os = "android")]
+        if android::property(c"debug.veylo.profile").is_some_and(|v| v.trim() == "1") {
+            return true;
+        }
+        std::env::var_os("VEYLO_PROFILE").is_some()
+    })
 }
 /// Whether to lay the app out for a television and its remote (`VEYLO_TV` forces it anywhere).
 fn is_tv() -> bool {
