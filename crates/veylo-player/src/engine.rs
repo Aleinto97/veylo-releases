@@ -45,7 +45,7 @@ use crate::diag::{
     TraceSink,
 };
 use crate::io::{CancelToken, DiskCache, HttpConfig, HttpStats, HttpStatsHandle};
-use crate::render::deinterlace::{deinterlace_frame, DeinterlaceMode, FieldOrder};
+use crate::render::deinterlace::{deinterlace_in_place, interlace_hint, DeinterlaceMode, FieldOrder};
 use crate::subs::SubtitleEngine;
 use crate::sync::{AvSync, MasterClock, SyncAction};
 use crate::{
@@ -1049,6 +1049,7 @@ fn copy_frame_into(dst: &mut Option<VideoFrame>, src: &VideoFrame) {
         y_stride,
         uv_plane,
         uv_stride,
+        chroma_location,
     } = src;
     d.width = *width;
     d.height = *height;
@@ -1064,6 +1065,7 @@ fn copy_frame_into(dst: &mut Option<VideoFrame>, src: &VideoFrame) {
     d.y_stride = *y_stride;
     d.uv_plane.clone_from(uv_plane);
     d.uv_stride = *uv_stride;
+    d.chroma_location = *chroma_location;
 }
 
 /// Everything [`PlayerEngine::start`] hands the host.
@@ -1558,6 +1560,7 @@ fn build_worker_with(
         capture_stamps: VecDeque::new(),
         ab_loop: None,
         deinterlace: DeinterlaceMode::Off,
+        interlace: None,
         diag: EngineDiag::new(),
         diag_shared: Arc::clone(&diagnostics),
         trace,
@@ -2476,8 +2479,12 @@ struct Worker {
     audio_decode_errors: u32,
     /// Active A-B loop range `(start_secs, end_secs)`, clamped to `duration` when known.
     ab_loop: Option<(f64, f64)>,
-    /// Active CPU spatial deinterlacing mode.
+    /// Active deinterlacing mode (CPU filter for CPU pictures, field-rate
+    /// GPU bob for zero-copy ones).
     deinterlace: DeinterlaceMode,
+    /// The video track's interlacing ([`interlace_hint`]), by track id:
+    /// read once per track.
+    interlace: Option<(u32, Option<FieldOrder>)>,
     /// Start of the current audio-clock stall check: when, and the clock.
     clock_watch: Option<(Instant, f64)>,
     /// Audio outputs dropped for a stalled clock since the track was chosen
@@ -3135,6 +3142,7 @@ impl Worker {
                     self.capture_stamps.push_back(Instant::now());
                     self.pending_captures.push(reply);
                     self.settle_paused_captures();
+                    self.reshow_for_paused_capture();
                 } else {
                     let _ = reply.0.try_send(self.last_cpu_frame.clone());
                 }
@@ -4928,12 +4936,66 @@ impl Worker {
         self.capture_armed = false;
     }
 
+    /// Paused on an uncopied picture with nothing queued to answer a
+    /// waiting capture: decode the picture on screen again (the paused
+    /// preview path, as a backward step does) so the armed capture copies
+    /// it. Pictures are not copied while paused, so a capture costs one
+    /// re-decode instead of every scrubbed picture costing a copy.
+    fn reshow_for_paused_capture(&mut self) {
+        if self.pending_captures.is_empty()
+            || !self.paused
+            || self.preview_pending
+            || !self.queue.is_empty()
+            || self.video_dec.is_none()
+        {
+            return;
+        }
+        let Some(pts) = self.last_delivered_pts else {
+            return;
+        };
+        if self.seek_to(pts) {
+            self.preview_pending = true;
+            self.dirty = true;
+        }
+    }
+
+    /// The field order to deinterlace with now, `None` to leave pictures
+    /// as they are: the stream's own order when it is known interlaced,
+    /// top field first when forced on a stream that does not say, nothing
+    /// for [`DeinterlaceMode::Auto`] on a progressive or unknown stream.
+    fn deinterlace_order(&mut self) -> Option<FieldOrder> {
+        if self.deinterlace == DeinterlaceMode::Off {
+            return None;
+        }
+        let hint = match (&self.interlace, &self.video_track) {
+            (Some((id, hint)), Some(track)) if *id == track.track_id => *hint,
+            (_, Some(track)) => {
+                let hint = interlace_hint(track);
+                self.interlace = Some((track.track_id, hint));
+                hint
+            }
+            (_, None) => None,
+        };
+        match self.deinterlace {
+            DeinterlaceMode::Auto => hint,
+            _ => Some(hint.unwrap_or_default()),
+        }
+    }
+
     fn deliver(&mut self, frame: EngineFrame) {
-        let frame = match frame {
-            EngineFrame::Cpu(f) if self.deinterlace != DeinterlaceMode::Off => EngineFrame::Cpu(
-                deinterlace_frame(&f, self.deinterlace, FieldOrder::TopFieldFirst),
-            ),
-            other => other,
+        let order = self.deinterlace_order();
+        let frame = match (frame, order) {
+            // Filtered in the picture's own planes: no copy.
+            (EngineFrame::Cpu(mut f), Some(order)) => {
+                deinterlace_in_place(&mut f, self.deinterlace, order);
+                EngineFrame::Cpu(f)
+            }
+            // The renderer rebuilds the fields on the GPU, at field rate.
+            (EngineFrame::ZeroCopy(mut zf), order) => {
+                zf.deinterlace = order;
+                EngineFrame::ZeroCopy(zf)
+            }
+            (other, None) => other,
         };
         if let EngineFrame::ZeroCopy(zf) = &frame {
             // From here the frame belongs to the display side; the decoder
@@ -4943,10 +5005,13 @@ impl Worker {
         self.last_delivered_pts = Some(frame.pts_secs());
         match &frame {
             EngineFrame::Cpu(f) => {
-                // Held while paused (or ended) so a capture there answers at
-                // once; not while merely buffering (startup, rebuffer): those
-                // pictures are shown during playback, a capture gets the next.
-                let hold = self.paused || self.ended;
+                // Held once ended so a capture there answers at once. Not
+                // while paused: scrubbing shows a picture per seek and a
+                // copy each (12-25 MB at 4K) would be wasted; a capture
+                // there re-shows the picture instead (see
+                // `reshow_for_paused_capture`). Not while merely buffering
+                // either: a capture then gets the next picture shown.
+                let hold = self.ended;
                 if self.capture_armed || hold || !self.pending_captures.is_empty() {
                     copy_frame_into(&mut self.last_cpu_frame, f);
                     self.last_cpu_missed = false;
@@ -5510,6 +5575,7 @@ mod tests {
             hdr_metadata: crate::HdrMetadata::default(),
             sar: (1, 1),
             rotation_deg: 0,
+            chroma_location: crate::ChromaLocation::default(),
         }
     }
 
@@ -5552,6 +5618,9 @@ mod tests {
             hdr_metadata: crate::HdrMetadata::default(),
             sar: (1, 1),
             rotation_deg: 0,
+            crop_origin: (0, 0),
+            chroma_location: crate::ChromaLocation::default(),
+            deinterlace: None,
         }
     }
 
@@ -8671,9 +8740,21 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
             .expect("answered")
             .expect("a CPU picture");
         assert_eq!(a, b);
-        // Frozen-clock pictures (a paused seek preview) are always copied.
+        // Paused seek previews (scrubbing) are not copied one by one.
         w.deliver(EngineFrame::Cpu(cpu_frame(2.0)));
-        assert_eq!(w.last_cpu_frame.as_ref().map(|f| f.pts_secs), Some(2.0));
+        assert!(w.last_cpu_frame.is_none(), "no copy per scrubbed picture");
+        assert!(w.last_cpu_missed);
+        // A capture there, with nothing queued, re-shows the picture on
+        // screen through the paused preview path and waits for it.
+        w.queue.clear();
+        w.preview_pending = false;
+        let waiting = capture(w);
+        assert!(waiting.try_recv().is_err(), "waits for the re-shown picture");
+        assert!(w.capture_armed && w.preview_pending);
+        w.deliver(EngineFrame::Cpu(cpu_frame(2.0)));
+        let got = waiting.try_recv().expect("answered").expect("a CPU picture");
+        assert_eq!(got.pts_secs, 2.0);
+        assert!(!w.capture_armed);
     }
 
     #[test]
@@ -9860,8 +9941,8 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         w.deliver(EngineFrame::Cpu(cpu_frame(0.0)));
         assert!(w.last_cpu_frame.is_none(), "no copy while only buffering");
         assert!(w.last_cpu_missed);
-        // Paused: held for an immediate capture.
-        w.paused = true;
+        // Ended: held for an immediate capture.
+        w.ended = true;
         w.deliver(EngineFrame::Cpu(cpu_frame(0.04)));
         assert_eq!(w.last_cpu_frame.as_ref().map(|f| f.pts_secs), Some(0.04));
     }
@@ -10043,6 +10124,7 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
                 y_stride: width,
                 uv_plane: vec![128u8; (width * height.div_ceil(2)) as usize],
                 uv_stride: width,
+                chroma_location: crate::ChromaLocation::default(),
             }
         };
 
@@ -10066,6 +10148,32 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
             for x in 0..4usize {
                 assert_eq!(received_blend.y_plane[y * 4 + x], 120, "row {y} col {x}");
             }
+        }
+
+        // Auto: a stream not known to be interlaced passes untouched.
+        built
+            .worker
+            .handle_command(EngineCommand::SetDeinterlace(DeinterlaceMode::Auto));
+        built.worker.deliver(EngineFrame::Cpu(make_combed()));
+        match built.frame_rx.recv().unwrap() {
+            EngineFrame::Cpu(f) => assert_eq!(f, make_combed(), "auto leaves progressive alone"),
+            EngineFrame::ZeroCopy(_) => panic!("expected CPU frame"),
+        }
+        built.worker.deliver(EngineFrame::ZeroCopy(zero_copy_frame(1.1)));
+        match built.frame_rx.recv().unwrap() {
+            EngineFrame::ZeroCopy(f) => assert_eq!(f.deinterlace, None),
+            EngineFrame::Cpu(_) => panic!("expected zero-copy frame"),
+        }
+        // Forced on: zero-copy pictures go to the GPU field deinterlacer.
+        built
+            .worker
+            .handle_command(EngineCommand::SetDeinterlace(DeinterlaceMode::Bob));
+        built.worker.deliver(EngineFrame::ZeroCopy(zero_copy_frame(1.2)));
+        match built.frame_rx.recv().unwrap() {
+            EngineFrame::ZeroCopy(f) => {
+                assert_eq!(f.deinterlace, Some(FieldOrder::TopFieldFirst))
+            }
+            EngineFrame::Cpu(_) => panic!("expected zero-copy frame"),
         }
     }
 }

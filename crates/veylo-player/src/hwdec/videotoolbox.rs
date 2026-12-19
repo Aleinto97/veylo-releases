@@ -1536,7 +1536,11 @@ mod imp {
             let plane = |index: usize, row: usize, rows: usize| -> Result<Vec<u8>> {
                 let base = CVPixelBufferGetBaseAddressOfPlane(pb, index) as *const u8;
                 let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, index);
-                let rows = rows.min(CVPixelBufferGetHeightOfPlane(pb, index));
+                // A plane shorter than the picture needs would leave the
+                // reported height unbacked: refuse it rather than pad.
+                if CVPixelBufferGetHeightOfPlane(pb, index) < rows {
+                    return Err(hw_err("a decoded picture plane is shorter than the picture"));
+                }
                 if base.is_null() || rows == 0 || row > stride {
                     return Err(hw_err("a decoded picture plane is not readable"));
                 }
@@ -2322,6 +2326,7 @@ mod imp {
                 y_stride: y_row as u32,
                 uv_plane,
                 uv_stride: uv_row as u32,
+                chroma_location: crate::ChromaLocation::default(),
             })
         }
 

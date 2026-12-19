@@ -8,11 +8,17 @@
 //!   linearly interpolates every missing line solely from the kept field.
 //!
 //! `RGBA8` frames and [`DeinterlaceMode::Off`] pass through unchanged. Odd or
-//! tiny dimensions, padded strides, and short/empty planes are handled safely
-//! without panicking.
+//! tiny dimensions, padded strides (a stride of 0 means tightly packed rows),
+//! and short/empty planes are handled safely without panicking.
+//! [`deinterlace_in_place`] filters a frame's own planes (no copy);
+//! [`deinterlace_frame`] returns a filtered copy.
+//!
+//! Zero-copy (GPU) frames are deinterlaced by the renderer instead: the
+//! engine marks them ([`crate::ZeroCopyFrame::deinterlace`]) and the GL
+//! renderer rebuilds each field at field rate. [`interlace_hint`] tells
+//! interlaced streams apart for [`DeinterlaceMode::Auto`].
 
-use crate::pool;
-use crate::{PixelFormat, VideoFrame};
+use crate::{PixelFormat, VideoCodec, VideoFrame, VideoTrackInfo};
 
 /// Spatial deinterlacing mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -24,6 +30,30 @@ pub enum DeinterlaceMode {
     Blend,
     /// Extract one field (top or bottom) and linearly interpolate missing lines.
     Bob,
+    /// [`Bob`](Self::Bob), only on streams known to be interlaced (see
+    /// [`interlace_hint`]); progressive and unknown streams pass through.
+    Auto,
+}
+
+/// The field order of an interlaced `track`, when its codec configuration
+/// says it is interlaced: H.264 with `frame_mbs_only_flag` = 0 (field or
+/// MBAFF coding). The bitstream carries no field order outside picture
+/// timing SEI, so top field first, the broadcast HD default, is assumed.
+/// `None` for progressive streams and whatever cannot be told.
+pub fn interlace_hint(track: &VideoTrackInfo) -> Option<FieldOrder> {
+    use crate::bitstream::h264::{ParsedNal, Sps};
+    use crate::bitstream::AvccConfig;
+    if track.codec != VideoCodec::H264 || track.extra_data.is_empty() {
+        return None;
+    }
+    let config = AvccConfig::parse(&track.extra_data).ok()?;
+    let interlaced = config.sps.iter().any(|nal| {
+        ParsedNal::new(nal)
+            .ok()
+            .and_then(|nal| Sps::parse(&nal.rbsp).ok())
+            .is_some_and(|sps| !sps.frame_mbs_only_flag)
+    });
+    interlaced.then_some(FieldOrder::TopFieldFirst)
 }
 
 /// Which field is kept by [`DeinterlaceMode::Bob`].
@@ -36,90 +66,44 @@ pub enum FieldOrder {
     BottomFieldFirst,
 }
 
-/// Deinterlace `frame` according to `mode` and `field_order`.
+/// Deinterlace `frame` according to `mode` and `field_order`, returning a
+/// filtered copy (see [`deinterlace_in_place`]).
 ///
 /// Preserves `pts_secs`, colour space, transfer function, colour range, HDR
-/// metadata, sample aspect ratio, display rotation, and plane strides.
-/// `RGBA8` frames and [`DeinterlaceMode::Off`] are returned cloned unchanged.
+/// metadata, sample aspect ratio, display rotation, chroma location and
+/// plane strides. `RGBA8` frames and [`DeinterlaceMode::Off`] are returned
+/// cloned unchanged.
 pub fn deinterlace_frame(
     frame: &VideoFrame,
     mode: DeinterlaceMode,
     field_order: FieldOrder,
 ) -> VideoFrame {
+    let mut out = frame.clone();
+    deinterlace_in_place(&mut out, mode, field_order);
+    out
+}
+
+/// Deinterlace `frame`'s own planes according to `mode` and `field_order`:
+/// one pass over the rows it changes, with a row or two of scratch, and no
+/// plane copy. `RGBA8` frames and [`DeinterlaceMode::Off`] are left alone.
+pub fn deinterlace_in_place(frame: &mut VideoFrame, mode: DeinterlaceMode, field_order: FieldOrder) {
     if mode == DeinterlaceMode::Off
         || frame.format == PixelFormat::Rgba8
         || frame.width == 0
         || frame.height <= 1
     {
-        return frame.clone();
+        return;
     }
-
-    let (y_plane, uv_plane) = match frame.format {
-        PixelFormat::Nv12 => {
-            let y_row_bytes = frame.width as usize;
-            let uv_row_bytes = (frame.width.div_ceil(2) as usize).saturating_mul(2);
-            let y_h = frame.height as usize;
-            let uv_h = frame.height.div_ceil(2) as usize;
-            let y = deinterlace_plane_u8(
-                &frame.y_plane,
-                frame.y_stride as usize,
-                y_row_bytes,
-                y_h,
-                mode,
-                field_order,
-            );
-            let uv = deinterlace_plane_u8(
-                &frame.uv_plane,
-                frame.uv_stride as usize,
-                uv_row_bytes,
-                uv_h,
-                mode,
-                field_order,
-            );
-            (y, uv)
-        }
-        PixelFormat::P010 => {
-            let y_row_bytes = (frame.width as usize).saturating_mul(2);
-            let uv_row_bytes = (frame.width.div_ceil(2) as usize).saturating_mul(4);
-            let y_h = frame.height as usize;
-            let uv_h = frame.height.div_ceil(2) as usize;
-            let y = deinterlace_plane_p010(
-                &frame.y_plane,
-                frame.y_stride as usize,
-                y_row_bytes,
-                y_h,
-                mode,
-                field_order,
-            );
-            let uv = deinterlace_plane_p010(
-                &frame.uv_plane,
-                frame.uv_stride as usize,
-                uv_row_bytes,
-                uv_h,
-                mode,
-                field_order,
-            );
-            (y, uv)
-        }
-        PixelFormat::Rgba8 => unreachable!("handled above"),
+    let (wide, bps) = match frame.format {
+        PixelFormat::P010 => (true, 2usize),
+        _ => (false, 1usize),
     };
-
-    VideoFrame {
-        width: frame.width,
-        height: frame.height,
-        pts_secs: frame.pts_secs,
-        format: frame.format,
-        color_space: frame.color_space,
-        transfer: frame.transfer,
-        color_range: frame.color_range,
-        hdr_metadata: frame.hdr_metadata,
-        sar: frame.sar,
-        rotation_deg: frame.rotation_deg,
-        y_plane,
-        y_stride: frame.y_stride,
-        uv_plane,
-        uv_stride: frame.uv_stride,
-    }
+    let y_row_bytes = (frame.width as usize).saturating_mul(bps);
+    let uv_row_bytes = (frame.width.div_ceil(2) as usize).saturating_mul(2 * bps);
+    let (y_h, uv_h) = (frame.height as usize, frame.height.div_ceil(2) as usize);
+    let (y_stride, uv_stride) = (frame.y_stride as usize, frame.uv_stride as usize);
+    deinterlace_plane(&mut frame.y_plane, y_stride, y_row_bytes, y_h, mode, field_order, wide);
+    deinterlace_plane(&mut frame.uv_plane, uv_stride, uv_row_bytes, uv_h, mode, field_order, wide);
 }
 
 /// Number of rows with at least one byte present in `src`, capped at `height`.
@@ -130,17 +114,6 @@ fn available_rows(src_len: usize, stride: usize, height: usize) -> usize {
     }
     let rows = (src_len - 1) / stride + 1;
     rows.min(height)
-}
-
-/// Slice for row `y` (at most `row_bytes` long), safely clamped to `src.len()`.
-#[inline]
-fn row_slice(src: &[u8], stride: usize, y: usize, row_bytes: usize) -> &[u8] {
-    let start = match y.checked_mul(stride) {
-        Some(s) if s < src.len() => s,
-        _ => return &[],
-    };
-    let end = start.saturating_add(row_bytes).min(src.len());
-    &src[start..end]
 }
 
 /// Whether row `y` belongs to the kept field for `field_order`.
@@ -164,135 +137,109 @@ fn bob_neighbours(y: usize, max_y: usize) -> (usize, usize) {
     (prev, next)
 }
 
-/// Deinterlace an 8-bit plane (NV12 luma or interleaved UV chroma).
-fn deinterlace_plane_u8(
-    src: &[u8],
-    stride: usize,
-    row_bytes: usize,
-    height: usize,
-    mode: DeinterlaceMode,
-    field_order: FieldOrder,
-) -> Vec<u8> {
-    let rows = available_rows(src.len(), stride, height);
-    if rows <= 1 || row_bytes == 0 || stride == 0 {
-        return src.to_vec();
-    }
-
-    let mut dst = pool::take_plane_writable(src.len());
-    // Copy once so stride padding and any trailing bytes past `rows * stride`
-    // are preserved deterministically without leaking stale pooled bytes.
-    dst.copy_from_slice(src);
-
-    let max_y = rows - 1;
-    match mode {
-        DeinterlaceMode::Off => {}
-        DeinterlaceMode::Blend => {
-            for y in 0..rows {
-                let top = row_slice(src, stride, y.saturating_sub(1), row_bytes);
-                let mid = row_slice(src, stride, y, row_bytes);
-                let bot = row_slice(src, stride, (y + 1).min(max_y), row_bytes);
-                let start = y * stride;
-                let n = top.len().min(mid.len()).min(bot.len());
-                let out = &mut dst[start..start + n];
-                for x in 0..n {
-                    let v =
-                        (u32::from(top[x]) + 2 * u32::from(mid[x]) + u32::from(bot[x]) + 2) >> 2;
-                    out[x] = v as u8;
-                }
-            }
-        }
-        DeinterlaceMode::Bob => {
-            for y in 0..rows {
-                if is_kept_field(y, field_order) {
-                    continue;
-                }
-                let (prev_y, next_y) = bob_neighbours(y, max_y);
-                let top = row_slice(src, stride, prev_y, row_bytes);
-                let bot = row_slice(src, stride, next_y, row_bytes);
-                let start = y * stride;
-                let dst_len = dst.len().saturating_sub(start).min(row_bytes);
-                let n = top.len().min(bot.len()).min(dst_len);
-                let out = &mut dst[start..start + n];
-                for x in 0..n {
-                    out[x] = ((u32::from(top[x]) + u32::from(bot[x]) + 1) >> 1) as u8;
-                }
-            }
-        }
-    }
-
-    dst
+/// One P010 sample's 10-bit code (the value sits in the top 10 bits).
+#[inline]
+fn code10(s: &[u8], x: usize) -> u32 {
+    u32::from(u16::from_le_bytes([s[x], s[x + 1]]) >> 6)
 }
 
-/// Deinterlace a 16-bit little-endian P010 plane (10-bit sample in upper 10 bits).
-fn deinterlace_plane_p010(
-    src: &[u8],
+#[inline]
+fn put10(out: &mut [u8], x: usize, v: u32) {
+    let bytes = ((v.min(0x03ff) as u16) << 6).to_le_bytes();
+    out[x] = bytes[0];
+    out[x + 1] = bytes[1];
+}
+
+/// `out = [1, 2, 1] / 4` of rows `a`, `b`, `c` (8-bit, or P010 when `wide`).
+fn blend_row(out: &mut [u8], a: &[u8], b: &[u8], c: &[u8], wide: bool) {
+    let n = out.len().min(a.len()).min(b.len()).min(c.len());
+    if wide {
+        for x in (0..n & !1).step_by(2) {
+            put10(out, x, (code10(a, x) + 2 * code10(b, x) + code10(c, x) + 2) >> 2);
+        }
+    } else {
+        for x in 0..n {
+            out[x] = ((u32::from(a[x]) + 2 * u32::from(b[x]) + u32::from(c[x]) + 2) >> 2) as u8;
+        }
+    }
+}
+
+/// `out = (a + b) / 2`, rounded (8-bit, or P010 when `wide`).
+fn average_row(out: &mut [u8], a: &[u8], b: &[u8], wide: bool) {
+    let n = out.len().min(a.len()).min(b.len());
+    if wide {
+        for x in (0..n & !1).step_by(2) {
+            put10(out, x, (code10(a, x) + code10(b, x) + 1) >> 1);
+        }
+    } else {
+        for x in 0..n {
+            out[x] = ((u32::from(a[x]) + u32::from(b[x]) + 1) >> 1) as u8;
+        }
+    }
+}
+
+/// Deinterlace one plane in place: NV12 / P010 luma or interleaved
+/// chroma, `row_bytes` of samples per row every `stride` bytes (0: tightly
+/// packed), P010 when `wide`. Rows the plane holds only part of are
+/// filtered as far as they go; stride padding is never touched.
+fn deinterlace_plane(
+    buf: &mut [u8],
     stride: usize,
     row_bytes: usize,
     height: usize,
     mode: DeinterlaceMode,
     field_order: FieldOrder,
-) -> Vec<u8> {
-    let rows = available_rows(src.len(), stride, height);
-    if rows <= 1 || row_bytes < 2 || stride == 0 {
-        return src.to_vec();
+    wide: bool,
+) {
+    let row_bytes = if wide { row_bytes & !1 } else { row_bytes };
+    // A zero stride means rows follow each other with no padding.
+    let stride = if stride == 0 { row_bytes } else { stride };
+    let rows = available_rows(buf.len(), stride, height);
+    if rows <= 1 || row_bytes == 0 || stride < row_bytes {
+        return;
     }
-
-    let mut dst = pool::take_plane_writable(src.len());
-    dst.copy_from_slice(src);
-
     let max_y = rows - 1;
-    let aligned_row_bytes = row_bytes & !1;
+    let span = |len: usize, y: usize| y * stride..(y * stride + row_bytes).min(len);
     match mode {
         DeinterlaceMode::Off => {}
         DeinterlaceMode::Blend => {
+            // Each output row needs the original rows above and below: keep
+            // the original of the row above (and of this one) aside, the
+            // row below is still untouched.
+            let mut above = buf[span(buf.len(), 0)].to_vec();
+            let mut this = Vec::with_capacity(row_bytes);
             for y in 0..rows {
-                let top = row_slice(src, stride, y.saturating_sub(1), aligned_row_bytes);
-                let mid = row_slice(src, stride, y, aligned_row_bytes);
-                let bot = row_slice(src, stride, (y + 1).min(max_y), aligned_row_bytes);
-                let start = y * stride;
-                let n = top.len().min(mid.len()).min(bot.len()) & !1;
-                let out = &mut dst[start..start + n];
-                let mut x = 0;
-                while x < n {
-                    let a = u16::from_le_bytes([top[x], top[x + 1]]) >> 6;
-                    let b = u16::from_le_bytes([mid[x], mid[x + 1]]) >> 6;
-                    let c = u16::from_le_bytes([bot[x], bot[x + 1]]) >> 6;
-                    let v = ((u32::from(a) + 2 * u32::from(b) + u32::from(c) + 2) >> 2).min(0x03ff)
-                        as u16;
-                    let bytes = (v << 6).to_le_bytes();
-                    out[x] = bytes[0];
-                    out[x + 1] = bytes[1];
-                    x += 2;
+                this.clear();
+                this.extend_from_slice(&buf[span(buf.len(), y)]);
+                let below_y = (y + 1).min(max_y);
+                let out = span(buf.len(), y);
+                if below_y == y {
+                    blend_row(&mut buf[out], &above, &this, &this, wide);
+                } else {
+                    let (head, tail) = buf.split_at_mut(below_y * stride);
+                    let below = &tail[..row_bytes.min(tail.len())];
+                    blend_row(&mut head[out], &above, &this, below, wide);
                 }
+                std::mem::swap(&mut above, &mut this);
             }
         }
-        DeinterlaceMode::Bob => {
+        DeinterlaceMode::Bob | DeinterlaceMode::Auto => {
+            // Missing rows come from kept rows only, which are never
+            // written: a scratch row per output is all it takes.
+            let mut scratch = vec![0u8; row_bytes];
             for y in 0..rows {
                 if is_kept_field(y, field_order) {
                     continue;
                 }
-                let (prev_y, next_y) = bob_neighbours(y, max_y);
-                let top = row_slice(src, stride, prev_y, aligned_row_bytes);
-                let bot = row_slice(src, stride, next_y, aligned_row_bytes);
+                let (prev, next) = bob_neighbours(y, max_y);
+                let (prev, next) = (span(buf.len(), prev), span(buf.len(), next));
+                let n = span(buf.len(), y).len().min(prev.len()).min(next.len());
+                average_row(&mut scratch[..n], &buf[prev], &buf[next], wide);
                 let start = y * stride;
-                let dst_len = dst.len().saturating_sub(start).min(aligned_row_bytes);
-                let n = top.len().min(bot.len()).min(dst_len) & !1;
-                let out = &mut dst[start..start + n];
-                let mut x = 0;
-                while x < n {
-                    let a = u16::from_le_bytes([top[x], top[x + 1]]) >> 6;
-                    let b = u16::from_le_bytes([bot[x], bot[x + 1]]) >> 6;
-                    let v = ((u32::from(a) + u32::from(b) + 1) >> 1).min(0x03ff) as u16;
-                    let bytes = (v << 6).to_le_bytes();
-                    out[x] = bytes[0];
-                    out[x + 1] = bytes[1];
-                    x += 2;
-                }
+                buf[start..start + n].copy_from_slice(&scratch[..n]);
             }
         }
     }
-
-    dst
 }
 
 #[cfg(test)]
@@ -323,6 +270,7 @@ mod tests {
             y_stride,
             uv_plane: vec![128u8; uv_stride as usize * uv_h as usize],
             uv_stride,
+            chroma_location: crate::ChromaLocation::default(),
         }
     }
 
@@ -349,6 +297,7 @@ mod tests {
             y_stride,
             uv_plane: vec![0u8; uv_stride as usize * uv_h as usize],
             uv_stride,
+            chroma_location: crate::ChromaLocation::default(),
         }
     }
 
@@ -388,6 +337,7 @@ mod tests {
             y_stride: 8,
             uv_plane: Vec::new(),
             uv_stride: 0,
+            chroma_location: crate::ChromaLocation::default(),
         };
         let out_rgba = deinterlace_frame(&rgba, DeinterlaceMode::Blend, FieldOrder::TopFieldFirst);
         assert_eq!(out_rgba, rgba);
@@ -586,6 +536,7 @@ mod tests {
                 y_stride: ys,
                 uv_plane: vec![128u8; uv_len],
                 uv_stride: uvs,
+                chroma_location: crate::ChromaLocation::default(),
             };
             for mode in [
                 DeinterlaceMode::Off,
@@ -601,5 +552,83 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An avcC record around one Baseline SPS (32x16, POC type 2) whose
+    /// `frame_mbs_only_flag` is `progressive`.
+    fn avcc(progressive: bool) -> Vec<u8> {
+        let tail: &[u8] = if progressive {
+            &[0xDA, 0x2E, 0x40]
+        } else {
+            // frame_mbs_only_flag 0, mb_adaptive_frame_field_flag 0.
+            &[0xDA, 0x29, 0x20]
+        };
+        let mut sps = vec![0x67, 66, 0, 30];
+        sps.extend_from_slice(tail);
+        let mut out = vec![1, 66, 0, 30, 0xFF, 0xE1];
+        out.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+        out.extend_from_slice(&sps);
+        out.extend_from_slice(&[1, 0, 2, 0x68, 0xCE]);
+        out
+    }
+
+    #[test]
+    fn interlace_hint_reads_the_h264_sps() {
+        let mut track = VideoTrackInfo {
+            track_id: 1,
+            codec: VideoCodec::H264,
+            width: 32,
+            height: 32,
+            fps: 25.0,
+            timescale: 90_000,
+            duration_secs: 1.0,
+            extra_data: avcc(false),
+            nal_length_size: 4,
+            color_space: None,
+            color_range: None,
+            transfer: None,
+            hdr_metadata: HdrMetadata::default(),
+            sar: (1, 1),
+            rotation_deg: 0,
+            dolby_vision_profile: None,
+        };
+        assert_eq!(interlace_hint(&track), Some(FieldOrder::TopFieldFirst));
+        track.extra_data = avcc(true);
+        assert_eq!(interlace_hint(&track), None);
+        track.extra_data.clear();
+        assert_eq!(interlace_hint(&track), None);
+        track.codec = VideoCodec::Hevc;
+        assert_eq!(interlace_hint(&track), None);
+    }
+
+    #[test]
+    fn in_place_matches_the_copy_and_zero_stride_means_packed() {
+        let mut frame = make_nv12(4, 6, 0, 0);
+        // Tightly packed (stride 0): rows of 4 luma / 4 chroma bytes.
+        frame.y_plane = (0..24u8).map(|i| if (i / 4) % 2 == 0 { 20 } else { 220 }).collect();
+        frame.uv_plane = vec![128; 12];
+        let copy = deinterlace_frame(&frame, DeinterlaceMode::Bob, FieldOrder::TopFieldFirst);
+        // The odd rows were rebuilt from the even ones (no longer 220).
+        assert!(copy.y_plane[4..8].iter().all(|&v| v == 20), "{:?}", copy.y_plane);
+        let mut in_place = frame.clone();
+        deinterlace_in_place(&mut in_place, DeinterlaceMode::Bob, FieldOrder::TopFieldFirst);
+        assert_eq!(in_place, copy);
+        // Blend in place equals the out-of-place filter on a padded frame.
+        let mut padded = make_nv12(4, 6, 8, 8);
+        for (i, v) in padded.y_plane.iter_mut().enumerate() {
+            *v = ((i * 37) % 251) as u8;
+        }
+        let copy = deinterlace_frame(&padded, DeinterlaceMode::Blend, FieldOrder::TopFieldFirst);
+        let mut in_place = padded.clone();
+        deinterlace_in_place(&mut in_place, DeinterlaceMode::Blend, FieldOrder::TopFieldFirst);
+        assert_eq!(in_place, copy);
+        // Stride padding is left alone.
+        for y in 0..6 {
+            assert_eq!(in_place.y_plane[y * 8 + 4..y * 8 + 8], padded.y_plane[y * 8 + 4..y * 8 + 8]);
+        }
+        // Row 1 is [1, 2, 1] / 4 of the original rows 0..=2.
+        let orig = |y: usize, x: usize| u32::from(padded.y_plane[y * 8 + x]);
+        let want = ((orig(0, 1) + 2 * orig(1, 1) + orig(2, 1) + 2) >> 2) as u8;
+        assert_eq!(in_place.y_plane[8 + 1], want);
     }
 }

@@ -442,6 +442,87 @@ pub enum PixelFormat {
     P010,
 }
 
+/// Where 4:2:0 chroma samples sit relative to luma (ITU-T H.273
+/// `Chroma420SampleLocType`, the H.264 / HEVC VUI `chroma_sample_loc_type`).
+/// The renderers sample chroma at this position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum ChromaLocation {
+    /// Type 0: co-sited with the left luma column, centred vertically
+    /// (MPEG-2, H.264 / HEVC default).
+    #[default]
+    Left,
+    /// Type 1: centred both ways (MPEG-1, JPEG).
+    Center,
+    /// Type 2: co-sited with the top-left luma sample (UHD Blu-ray, AV1
+    /// "colocated").
+    TopLeft,
+    /// Type 3: centred horizontally, on the top row.
+    Top,
+    /// Type 4: left column, bottom row.
+    BottomLeft,
+    /// Type 5: centred horizontally, on the bottom row.
+    Bottom,
+}
+
+impl ChromaLocation {
+    /// From an H.273 / VUI `chroma_sample_loc_type` (0..=5); anything
+    /// else is the default type 0.
+    pub fn from_h273(code: u32) -> Self {
+        match code {
+            1 => Self::Center,
+            2 => Self::TopLeft,
+            3 => Self::Top,
+            4 => Self::BottomLeft,
+            5 => Self::Bottom,
+            _ => Self::Left,
+        }
+    }
+
+    /// From AV1's `chroma_sample_position` (0 unknown, 1 vertical = type
+    /// 0, 2 colocated = type 2).
+    pub fn from_av1(position: u8) -> Self {
+        if position == 2 {
+            Self::TopLeft
+        } else {
+            Self::Left
+        }
+    }
+
+    /// The H.273 code.
+    pub fn h273(self) -> u32 {
+        match self {
+            Self::Left => 0,
+            Self::Center => 1,
+            Self::TopLeft => 2,
+            Self::Top => 3,
+            Self::BottomLeft => 4,
+            Self::Bottom => 5,
+        }
+    }
+
+    /// Position of the chroma sample from the top-left luma sample of its
+    /// 2x2 block, in luma samples (`(0, 0.5)` for type 0).
+    pub fn luma_offset(self) -> (f32, f32) {
+        match self {
+            Self::Left => (0.0, 0.5),
+            Self::Center => (0.5, 0.5),
+            Self::TopLeft => (0.0, 0.0),
+            Self::Top => (0.5, 0.0),
+            Self::BottomLeft => (0.0, 1.0),
+            Self::Bottom => (0.5, 1.0),
+        }
+    }
+
+    /// How far a renderer moves its chroma lookup, in chroma texels, from
+    /// the position a centred (type 1) sample would have: a picture
+    /// position maps to chroma texel coordinates `uv * size + shift`.
+    /// Type 0 gives `(0.25, 0.0)`: a quarter texel right.
+    pub fn texel_shift(self) -> (f32, f32) {
+        let (x, y) = self.luma_offset();
+        (0.25 - x / 2.0, 0.25 - y / 2.0)
+    }
+}
+
 /// A decoded picture in system memory.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoFrame {
@@ -463,6 +544,8 @@ pub struct VideoFrame {
     /// NV12/P010: interleaved chroma plane. Rgba8: empty.
     pub uv_plane: Vec<u8>,
     pub uv_stride: u32,
+    /// Where the chroma samples sit (NV12 / P010).
+    pub chroma_location: ChromaLocation,
 }
 
 impl Drop for VideoFrame {
@@ -579,6 +662,17 @@ pub struct ZeroCopyFrame {
     pub sar: (u32, u32),
     /// Clockwise display rotation in degrees.
     pub rotation_deg: u16,
+    /// Top-left corner `(left, top)` of the visible picture in the coded
+    /// surface (a conformance window / crop that does not start at the
+    /// origin); `(0, 0)` for most pictures.
+    pub crop_origin: (u32, u32),
+    /// Where the chroma samples sit.
+    pub chroma_location: ChromaLocation,
+    /// Set by the engine when the picture is interlaced and deinterlacing
+    /// is on: the renderer rebuilds the picture from its fields, this one
+    /// first (the GPU counterpart of the CPU filter in
+    /// [`render::deinterlace`]). `None` draws the frame as it is.
+    pub deinterlace: Option<render::deinterlace::FieldOrder>,
     /// Keeps the decoder from reusing the VA surface behind `dmabuf` while
     /// this frame is alive: the decoder holds the matching `Weak` and skips
     /// the surface until every clone of this lease is dropped. `None` for

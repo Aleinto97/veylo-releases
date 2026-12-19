@@ -4,8 +4,11 @@
 //! `VPX_DECODER_ABI_VERSION` 12.
 //!
 //! VP9 has no reordering: each `vpx_codec_decode` call (one superframe)
-//! shows at most one frame, so the packet PTS rides along as the
-//! `user_priv` pointer and comes back on the image.
+//! shows at most one frame, so a per-packet sequence number rides along
+//! as the `user_priv` pointer and comes back on the image, where
+//! [`PtsTags`] maps it to the packet PTS. The PTS itself is not passed:
+//! a pointer is 32 bits on armv7 and microseconds wrap there after
+//! ~35.8 minutes.
 
 use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr};
 use std::sync::OnceLock;
@@ -141,6 +144,42 @@ pub struct VpxDecoder {
     open: bool,
     track: VideoTrackInfo,
     seek_floor: Option<f64>,
+    tags: PtsTags,
+}
+
+/// Maps the small sequence numbers passed through libvpx's pointer-sized
+/// `user_priv` back to 64-bit PTS values.
+#[derive(Default)]
+struct PtsTags {
+    next: usize,
+    pending: std::collections::VecDeque<(usize, i64)>,
+}
+
+impl PtsTags {
+    /// More than libvpx ever holds back (frame-parallel mode keeps a few).
+    const CAPACITY: usize = 64;
+
+    /// A non-zero tag for `pts_us` (0 marks the end-of-stream call).
+    fn tag(&mut self, pts_us: i64) -> usize {
+        self.next = self.next.wrapping_add(1).max(1);
+        if self.pending.len() == Self::CAPACITY {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((self.next, pts_us));
+        self.next
+    }
+
+    /// The PTS of `tag`, forgetting it and every older entry.
+    fn take(&mut self, tag: usize) -> Option<i64> {
+        let at = self.pending.iter().position(|&(t, _)| t == tag)?;
+        let pts = self.pending[at].1;
+        self.pending.drain(..=at);
+        Some(pts)
+    }
+
+    fn clear(&mut self) {
+        self.pending.clear();
+    }
 }
 
 // SAFETY: the context is only used through `&mut self`.
@@ -156,6 +195,7 @@ impl VpxDecoder {
             open: false,
             track: track.clone(),
             seek_floor: None,
+            tags: PtsTags::default(),
         };
         dec.init()?;
         Ok(dec)
@@ -235,8 +275,12 @@ impl VpxDecoder {
         }
     }
 
-    fn convert(&self, img: &VpxImage) -> Result<Option<VideoFrame>> {
-        let pts = us_to_pts(img.user_priv as isize as i64);
+    fn convert(&mut self, img: &VpxImage) -> Result<Option<VideoFrame>> {
+        let Some(pts_us) = self.tags.take(img.user_priv as usize) else {
+            log::warn!("libvpx: dropping a frame with an unknown tag");
+            return Ok(None);
+        };
+        let pts = us_to_pts(pts_us);
         if below_seek_floor(self.seek_floor, pts) {
             return Ok(None);
         }
@@ -300,9 +344,15 @@ impl VpxDecoder {
         } else {
             (data.as_ptr(), data.len() as c_uint)
         };
-        // SAFETY: valid context; `data` outlives the call.
+        let tag = if data.is_empty() {
+            0
+        } else {
+            self.tags.tag(pts_us)
+        };
+        // SAFETY: valid context; `data` outlives the call. The tag is an
+        // opaque integer libvpx never dereferences.
         let err = unsafe {
-            (self.api.decode)(&mut *self.ctx, ptr, len, pts_us as isize as *mut c_void, 0)
+            (self.api.decode)(&mut *self.ctx, ptr, len, tag as *mut c_void, 0)
         };
         let mut out = Vec::new();
         if err != VPX_CODEC_OK {
@@ -340,12 +390,15 @@ impl VideoDecoder for VpxDecoder {
 
     fn flush(&mut self) -> Result<Vec<VideoFrame>> {
         // A null buffer signals end of stream (frame-parallel leftovers).
-        self.decode_buffer(&[], 0)
+        let out = self.decode_buffer(&[], 0);
+        self.tags.clear();
+        out
     }
 
     fn reset(&mut self) -> Result<()> {
         // libvpx has no reset; start a fresh decoder.
         self.close();
+        self.tags.clear();
         self.init()?;
         self.seek_floor = None;
         Ok(())
@@ -353,6 +406,38 @@ impl VideoDecoder for VpxDecoder {
 
     fn set_seek_floor(&mut self, floor_secs: Option<f64>) {
         self.seek_floor = floor_secs.filter(|f| f.is_finite());
+    }
+}
+
+#[cfg(test)]
+mod tag_tests {
+    use super::PtsTags;
+
+    /// Two hours in microseconds does not fit a 32-bit pointer; the tags
+    /// carry it anyway, in order, and forget older entries once taken.
+    #[test]
+    fn tags_round_trip_pts_past_32_bits() {
+        let mut tags = PtsTags::default();
+        let late = 7_200_000_000_i64;
+        let a = tags.tag(late);
+        let b = tags.tag(late + 41_708);
+        assert_ne!(a, 0);
+        assert!(a < u32::MAX as usize && b < u32::MAX as usize);
+        assert_eq!(tags.take(b), Some(late + 41_708));
+        // `a` was older than `b` and is gone with it.
+        assert_eq!(tags.take(a), None);
+        assert_eq!(tags.take(0), None);
+    }
+
+    #[test]
+    fn tags_stay_bounded() {
+        let mut tags = PtsTags::default();
+        for i in 0..1000 {
+            tags.tag(i);
+        }
+        assert_eq!(tags.pending.len(), PtsTags::CAPACITY);
+        tags.clear();
+        assert!(tags.pending.is_empty());
     }
 }
 

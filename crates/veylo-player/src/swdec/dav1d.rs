@@ -196,6 +196,23 @@ pub(super) fn available() -> bool {
     api().is_ok()
 }
 
+/// A `Dav1dData` reference we still own: dropping it gives back whatever
+/// `dav1d_send_data` has not consumed, on every exit path.
+struct OwnedData {
+    api: &'static Api,
+    data: Dav1dData,
+}
+
+impl Drop for OwnedData {
+    fn drop(&mut self) {
+        if self.data.sz != 0 || !self.data.ref_.is_null() {
+            // SAFETY: `data` came from dav1d_data_create and send_data
+            // left the unconsumed rest (with its reference) in place.
+            unsafe { (self.api.data_unref)(&mut self.data) };
+        }
+    }
+}
+
 /// AV1 decoder on dav1d.
 pub struct Dav1dDecoder {
     api: &'static Api,
@@ -319,33 +336,34 @@ impl Dav1dDecoder {
             return Ok(());
         }
         // SAFETY: `data` is initialised by dav1d_data_create.
-        let mut data: Dav1dData = unsafe { std::mem::zeroed() };
-        let buf = unsafe { (self.api.data_create)(&mut data, bytes.len()) };
+        let mut data = OwnedData {
+            api: self.api,
+            data: unsafe { std::mem::zeroed() },
+        };
+        let buf = unsafe { (self.api.data_create)(&mut data.data, bytes.len()) };
         if buf.is_null() {
             return Err(PlayerError::HwDec("dav1d_data_create failed".into()));
         }
         // SAFETY: `buf` has room for `bytes.len()` bytes.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len()) };
-        data.m.timestamp = pts_us;
+        data.data.m.timestamp = pts_us;
+        // Every early return below drops `data`, which releases whatever
+        // the decoder has not taken yet.
         loop {
             // SAFETY: valid context and data.
-            let r = unsafe { (self.api.send_data)(self.ctx, &mut data) };
+            let r = unsafe { (self.api.send_data)(self.ctx, &mut data.data) };
             if r < 0 && r != DAV1D_EAGAIN {
-                // SAFETY: drops our reference to the rejected buffer.
-                unsafe { (self.api.data_unref)(&mut data) };
                 return Err(decode_error(format!("dav1d_send_data failed ({r})")));
             }
             // One non-draining get_picture per send keeps frame threads busy.
             let got = self.get_picture(out)?;
-            if data.sz == 0 {
+            if data.data.sz == 0 {
                 return Ok(());
             }
             if r == DAV1D_EAGAIN && !got {
                 // Neither input nor output moved: try the output once more,
                 // then give up on this buffer rather than spin.
                 if !self.get_picture(out)? {
-                    // SAFETY: drops our reference to the unsent rest.
-                    unsafe { (self.api.data_unref)(&mut data) };
                     return Err(decode_error("dav1d stalled on input"));
                 }
             }
