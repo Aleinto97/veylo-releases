@@ -139,7 +139,8 @@ play_clip() {
     fi
     sleep 1
     adb exec-out screencap -p >"$out/android-$profile-play-$mode-hud.png"
-    python3 "$here/image-stats.py" "$out/android-$profile-play-$mode-hud.png" --require-video \
+    # The bars fill only a quarter of a portrait phone, and the controls cover part of them.
+    python3 "$here/image-stats.py" "$out/android-$profile-play-$mode-hud.png" --require-video --min-saturated 0.15 \
         || fail "playback ($mode): with the controls up the colour bars are gone"
     python3 "$here/image-stats.py" "$out/android-$profile-play-$mode-hud.png" \
         --compare "$out/android-$profile-play-$mode.png" --min-changed 0.01 \
