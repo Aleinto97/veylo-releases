@@ -1139,7 +1139,7 @@ fn parse_moof(
                     !video || sample_flags & NON_SYNC == 0,
                 ));
                 data = data.saturating_add(u64::from(size));
-                dts += i64::from(duration);
+                dts = dts.saturating_add(i64::from(duration));
             }
         }
         prev_end = data;
@@ -1223,13 +1223,13 @@ fn parse_mfra(b: &[u8]) -> Vec<(u32, Vec<(i64, u64)>)> {
 
 impl Track {
     fn secs(&self, t: i64) -> f64 {
-        (t + self.shift) as f64 / f64::from(self.timescale)
+        t.saturating_add(self.shift) as f64 / f64::from(self.timescale)
     }
     fn dts_secs(&self, s: &Sample) -> f64 {
         self.secs(s.dts())
     }
     fn pts_secs(&self, s: &Sample) -> f64 {
-        self.secs(s.dts() + i64::from(s.cts))
+        self.secs(s.dts().saturating_add(i64::from(s.cts)))
     }
     fn duration_secs(&self) -> f64 {
         if self.duration > 0 {
@@ -1364,7 +1364,7 @@ fn parse_edit_shift(
     } else {
         0
     };
-    Ok(delay - start)
+    Ok(delay.saturating_sub(start))
 }
 
 fn parse_trak(trak: &[u8], movie_timescale: u32) -> Result<Option<Track>> {
@@ -1522,7 +1522,9 @@ fn read_moov<R: Read + Seek>(r: &mut R, file_len: u64) -> Result<TopLevel> {
                 top.fragmented = true;
                 top.first_moof.get_or_insert(pos);
             }
-            b"sidx" if top.sidx.is_none() && size - header <= MAX_MOOF => {
+            b"sidx"
+                if top.sidx.is_none() && size <= file_len - pos && size - header <= MAX_MOOF =>
+            {
                 let mut buf = vec![0u8; (size - header) as usize];
                 r.read_exact(&mut buf)?;
                 top.sidx = Some((buf, pos + size));
@@ -2187,7 +2189,7 @@ impl Mp4Demuxer {
 
     /// Box at `at`: (type, header length, total size). `None` past the end.
     fn box_header_at(&mut self, at: u64) -> Result<Option<([u8; 4], u64, u64)>> {
-        if at + 8 > self.file_len {
+        if at.saturating_add(8) > self.file_len {
             return Ok(None);
         }
         let h = self.read_at(at, 8)?;
@@ -2195,7 +2197,7 @@ impl Mp4Demuxer {
         let (header, size) = match u32::from_be_bytes([h[0], h[1], h[2], h[3]]) {
             0 => (8, self.file_len - at),
             1 => {
-                if at + 16 > self.file_len {
+                if at.saturating_add(16) > self.file_len {
                     return Ok(None);
                 }
                 let l = self.read_at(at + 8, 8)?;
@@ -2212,7 +2214,7 @@ impl Mp4Demuxer {
     /// Parses the `moof` at `at` into per-track samples without storing them.
     fn read_moof(&mut self, at: u64, header: u64, size: u64) -> Result<Vec<TrafSamples>> {
         let len = size - header;
-        if len > MAX_MOOF || at + size > self.file_len {
+        if len > MAX_MOOF || at.saturating_add(size) > self.file_len {
             return Err(err("moof box too large or truncated"));
         }
         let body = self.read_at(at + header, len as u32)?;
@@ -3609,5 +3611,74 @@ mod tests {
             p.pts_secs
         );
         remove(&path);
+    }
+
+    #[test]
+    fn malformed_extreme_timestamps_and_sidx_do_not_panic() {
+        let box_bytes = |typ: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+            let mut b = Vec::with_capacity(8 + payload.len());
+            b.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            b.extend_from_slice(typ);
+            b.extend_from_slice(payload);
+            b
+        };
+
+        // elst v1 with media_time = i64::MIN and empty = 0 must saturate instead of panicking.
+        let mut elst = vec![1, 0, 0, 0]; // version 1
+        elst.extend_from_slice(&1u32.to_be_bytes()); // entry count
+        elst.extend_from_slice(&0u64.to_be_bytes()); // segment_duration
+        elst.extend_from_slice(&(i64::MIN as u64).to_be_bytes()); // media_time
+        elst.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // media_rate
+        let edts = box_bytes(b"elst", &elst);
+        assert_eq!(parse_edit_shift(Some(&edts), 1000, 1000).unwrap(), i64::MAX);
+
+        // moof with tfdt v1 baseMediaDecodeTime = i64::MAX and a non-zero sample duration.
+        let mut tfhd = vec![0, 0, 0, 0];
+        tfhd.extend_from_slice(&1u32.to_be_bytes()); // track_id
+        let mut tfdt = vec![1, 0, 0, 0]; // version 1
+        tfdt.extend_from_slice(&(i64::MAX as u64).to_be_bytes());
+        let mut trun = vec![0, 0, 0x01, 0x00]; // flags: sample_duration present
+        trun.extend_from_slice(&1u32.to_be_bytes()); // sample count
+        trun.extend_from_slice(&100u32.to_be_bytes()); // duration
+        let mut traf = Vec::new();
+        traf.extend(box_bytes(b"tfhd", &tfhd));
+        traf.extend(box_bytes(b"tfdt", &tfdt));
+        traf.extend(box_bytes(b"trun", &trun));
+        let moof = box_bytes(b"traf", &traf);
+        let res = parse_moof(&moof, 0, 0, |_| Some((TrexDefaults::default(), 0, true))).unwrap();
+        assert_eq!(res[0].2, i64::MAX);
+
+        // Truncated sidx claiming a large size below MAX_MOOF must not allocate or panic.
+        let mut truncated_sidx = Vec::new();
+        truncated_sidx.extend_from_slice(&(64u32 * 1024 * 1024).to_be_bytes());
+        truncated_sidx.extend_from_slice(b"sidx");
+        truncated_sidx.extend_from_slice(&[0u8; 24]);
+        let mut cur = io::Cursor::new(truncated_sidx);
+        let len = cur.get_ref().len() as u64;
+        assert!(read_moov(&mut cur, len).is_err());
+
+        // Track::secs / Track::pts_secs with extreme shift and cts must not overflow.
+        let track = Track {
+            id: 1,
+            kind: TrackKind::Video,
+            enabled: true,
+            timescale: 1000,
+            duration: 0,
+            shift: i64::MAX,
+            video: None,
+            audio: None,
+            subtitle: None,
+            lang: String::new(),
+            title: String::new(),
+            rotation_deg: 0,
+            samples: Vec::new(),
+            tables: None,
+            moov_samples: 0,
+            trex: TrexDefaults::default(),
+            frag_dts: 0,
+        };
+        assert!(track.secs(i64::MAX).is_finite());
+        let s = Sample::new(0, 10, 1, MAX_PACKED_DTS, i32::MAX, true);
+        assert!(track.pts_secs(&s).is_finite());
     }
 }

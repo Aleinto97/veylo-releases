@@ -325,6 +325,9 @@ impl PgsDecoder {
                 self.pending.remove(&id);
                 return;
             }
+            if self.pending.len() >= MAX_OBJECTS && !self.pending.contains_key(&id) {
+                return;
+            }
             let mut data = Vec::new();
             append_bounded(&mut data, &payload[11..], width, height);
             self.pending.insert(
@@ -576,7 +579,10 @@ impl PgsDecoder {
         }
         // Bounded bytes as well as count: evict the oldest, but always keep
         // the newest event.
-        let mut total: usize = self.events.iter().map(event_bytes).sum();
+        let mut total: usize = self
+            .events
+            .iter()
+            .fold(0usize, |acc, e| acc.saturating_add(event_bytes(e)));
         let mut evict = 0;
         while total > MAX_EVENT_BYTES && evict + 1 < self.events.len() {
             total -= event_bytes(&self.events[evict]);
@@ -1112,7 +1118,8 @@ pub fn inflate_zlib(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(data.len().saturating_mul(4).min(max_out).min(1 << 20));
     // One byte past the limit tells "exactly full" from "too big".
-    let mut decoder = flate2::read::DeflateDecoder::new(&data[2..]).take(max_out as u64 + 1);
+    let mut decoder =
+        flate2::read::DeflateDecoder::new(&data[2..]).take((max_out as u64).saturating_add(1));
     decoder.read_to_end(&mut out).ok()?;
     (out.len() <= max_out).then_some(out)
 }
@@ -1945,5 +1952,29 @@ pub(crate) mod tests {
         }
         let _ = inflate_zlib(&bad, 1 << 20);
         assert!(!is_zlib(&[SEGMENT_PCS, 0]) && !is_zlib(b"PG") && !is_zlib(&[SEGMENT_END, 0, 0]));
+    }
+
+    #[test]
+    fn pending_ods_fragments_are_capped_and_inflate_handles_max_limit() {
+        let mut dec = PgsDecoder::new();
+        for id in 0..(MAX_OBJECTS as u16 + 16) {
+            let mut payload = Vec::with_capacity(12);
+            payload.extend_from_slice(&id.to_be_bytes());
+            payload.push(0); // version
+            payload.push(0x80); // first, not last
+            payload.extend_from_slice(&[0, 0, 1]); // data length
+            payload.extend_from_slice(&1u16.to_be_bytes()); // width
+            payload.extend_from_slice(&1u16.to_be_bytes()); // height
+            payload.push(1);
+            dec.object(&payload);
+        }
+        assert!(dec.pending.len() <= MAX_OBJECTS);
+
+        // Passing usize::MAX must not overflow max_out + 1.
+        assert!(inflate_zlib(
+            &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
+            usize::MAX
+        )
+        .is_some());
     }
 }

@@ -35,15 +35,37 @@ pub(super) fn hw_err(msg: impl Into<String>) -> PlayerError {
 /// pooled buffer the [`VideoFrame`] hands back on drop. Unpadded planes
 /// are one bulk copy.
 pub(super) fn copy_plane(src: &[u8], pitch: usize, rows: usize, row_bytes: usize) -> Vec<u8> {
-    let mut out = crate::pool::take_plane_empty(rows * row_bytes);
-    if rows == 0 {
+    let total = rows
+        .checked_mul(row_bytes)
+        .expect("plane byte size overflows usize");
+    let mut out = crate::pool::take_plane_empty(total);
+    if total == 0 {
         return out;
     }
+    assert!(pitch >= row_bytes, "VA plane pitch smaller than row width");
+    let need = (rows - 1)
+        .checked_mul(pitch)
+        .and_then(|o| o.checked_add(row_bytes))
+        .expect("source plane span overflows usize");
+    assert!(src.len() >= need, "source plane shorter than expected");
+    assert!(out.capacity() >= total, "output plane capacity too small");
     if pitch == row_bytes {
-        out.extend_from_slice(&src[..rows * row_bytes]);
+        out.extend_from_slice(&src[..total]);
     } else {
-        for row in 0..rows {
-            out.extend_from_slice(&src[row * pitch..][..row_bytes]);
+        let dst = out.as_mut_ptr();
+        // SAFETY: `out.capacity() >= total` and `src.len() >= (rows - 1) * pitch + row_bytes`
+        // with `pitch >= row_bytes` were just asserted; `out` is a fresh/pooled heap
+        // allocation that cannot overlap `src`. After copying every row, all `total`
+        // bytes are initialized.
+        unsafe {
+            for row in 0..rows {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr().add(row * pitch),
+                    dst.add(row * row_bytes),
+                    row_bytes,
+                );
+            }
+            out.set_len(total);
         }
     }
     out

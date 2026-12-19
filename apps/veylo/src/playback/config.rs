@@ -222,6 +222,8 @@ pub fn audio_dsp(s: &Settings) -> AudioDspSettings {
         dialogue_boost_db: s.rust_dialogue_boost_db,
         night_mode: s.audio_night_mode,
         spatial_audio: s.rust_spatial_audio,
+        replay_gain_db: s.rust_replay_gain_db,
+        eq_gains_db: s.rust_eq_gains_db,
     }
     .sanitized()
 }
@@ -696,19 +698,28 @@ mod tests {
     fn saved_audio_effects_reach_the_engine() {
         let s = Settings {
             rust_dialogue_boost_db: 6.,
+            rust_replay_gain_db: -3.5,
+            rust_eq_gains_db: [3.0, -2.0, 0.0, 1.5, 4.0],
             audio_night_mode: true,
             rust_spatial_audio: true,
             ..Settings::default()
         };
         let d = audio_dsp(&s);
         assert_eq!(d.dialogue_boost_db, 6.);
+        assert_eq!(d.replay_gain_db, -3.5);
+        assert_eq!(d.eq_gains_db, [3.0, -2.0, 0.0, 1.5, 4.0]);
         assert!(d.night_mode && d.spatial_audio);
         assert_eq!(audio_dsp(&Settings::default()), AudioDspSettings::default());
         let wild = Settings {
             rust_dialogue_boost_db: f32::NAN,
+            rust_replay_gain_db: 99.0,
+            rust_eq_gains_db: [f32::NAN, -99.0, 99.0, f32::INFINITY, -f32::INFINITY],
             ..Settings::default()
         };
-        assert!(audio_dsp(&wild).dialogue_boost_db.is_finite());
+        let wd = audio_dsp(&wild);
+        assert!(wd.dialogue_boost_db.is_finite());
+        assert_eq!(wd.replay_gain_db, 12.0);
+        assert_eq!(wd.eq_gains_db, [0.0, -12.0, 12.0, 0.0, 0.0]);
     }
 
     #[test]

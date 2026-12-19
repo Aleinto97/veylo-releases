@@ -953,16 +953,18 @@ struct VideoStats {
     frames: u64,
     first: Option<FrameSummary>,
     last: Option<FrameSummary>,
+    /// Most recent decoded frame; summarised once in [`Self::finish`] so
+    /// `--headless-decode` does not hash every frame's luma plane.
+    last_frame: Option<VideoFrame>,
     /// Frame count per picture kind, in order of first appearance.
     kinds: Vec<(PictureKind, u64)>,
 }
 
 impl VideoStats {
-    fn add(&mut self, frames: Vec<VideoFrame>) {
-        let Some(last) = frames.last() else {
+    fn add(&mut self, mut frames: Vec<VideoFrame>) {
+        if frames.is_empty() {
             return;
-        };
-        let last = FrameSummary::of(last);
+        }
         for frame in &frames {
             self.frames += 1;
             if self.first.is_none() {
@@ -974,7 +976,13 @@ impl VideoStats {
                 None => self.kinds.push((kind, 1)),
             }
         }
-        self.last = Some(last);
+        self.last_frame = frames.pop();
+    }
+
+    fn finish(&mut self) {
+        if let Some(frame) = self.last_frame.take() {
+            self.last = Some(FrameSummary::of(&frame));
+        }
     }
 }
 
@@ -1117,6 +1125,7 @@ fn decode_all(demuxer: &mut dyn Demuxer, info: &MediaInfo) -> anyhow::Result<Hea
             .add(dec.flush().context("flushing video decoder")?);
     }
     report.elapsed = started.elapsed().as_secs_f64();
+    report.video.finish();
     report.subtitle_cues = subtitles.cue_count();
     report.subtitle_track = subtitle_track;
     Ok(report)

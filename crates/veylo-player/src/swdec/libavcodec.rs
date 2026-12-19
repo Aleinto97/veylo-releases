@@ -536,6 +536,8 @@ pub struct LibavcodecDecoder {
     signal: ColorSignal,
     /// Static HDR metadata of the latest SEI messages (HEVC).
     sei_hdr: HdrMetadata,
+    /// True once static CTA-861.3 `content_light_level_info` provided `max_cll`.
+    has_static_max_cll: bool,
     seek_floor: Option<f64>,
     /// End of stream was sent; the next packet needs a flush first.
     draining: bool,
@@ -594,6 +596,7 @@ impl LibavcodecDecoder {
             config_pending: false,
             signal: ColorSignal::default(),
             sei_hdr: HdrMetadata::default(),
+            has_static_max_cll: false,
             seek_floor: None,
             draining: false,
             last_pts: None,
@@ -734,7 +737,20 @@ impl LibavcodecDecoder {
                 }
                 HEVC_NAL_PREFIX_SEI | HEVC_NAL_SUFFIX_SEI => {
                     if let Some(hdr) = hevc::sei_hdr_metadata(nal) {
+                        if hdr.max_cll.is_some() {
+                            self.has_static_max_cll = true;
+                        }
                         self.sei_hdr = hdr.merge_fallback(&self.sei_hdr);
+                    }
+                    if !self.has_static_max_cll {
+                        if let Some(crate::bitstream::DynamicHdrMetadata::Hdr10Plus(hdr10p)) =
+                            hevc::sei_dynamic_hdr_metadata(nal)
+                        {
+                            if let Some(peak) = hdr10p.peak_nits() {
+                                self.sei_hdr.max_cll =
+                                    Some(peak.round().clamp(1.0, 10_000.0) as u32);
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -762,7 +778,20 @@ impl LibavcodecDecoder {
             match obu.obu_type {
                 av1::OBU_METADATA => {
                     if let Ok(Some(hdr)) = av1::parse_metadata_hdr(obu.payload) {
+                        if hdr.max_cll.is_some() {
+                            self.has_static_max_cll = true;
+                        }
                         self.sei_hdr = hdr.merge_fallback(&self.sei_hdr);
+                    }
+                    if !self.has_static_max_cll {
+                        if let Some(crate::bitstream::DynamicHdrMetadata::Hdr10Plus(hdr10p)) =
+                            av1::parse_metadata_dynamic_hdr(obu.payload)
+                        {
+                            if let Some(peak) = hdr10p.peak_nits() {
+                                self.sei_hdr.max_cll =
+                                    Some(peak.round().clamp(1.0, 10_000.0) as u32);
+                            }
+                        }
                     }
                 }
                 av1::OBU_SEQUENCE_HEADER => {

@@ -24,11 +24,14 @@
 //! - FLAC: `extra_data` is the 34-byte STREAMINFO block body.
 //! - Opus: `extra_data` is an `OpusHead` structure (MP4 `dOps` is converted).
 
+pub mod dash_mpd;
 pub mod dual;
+pub mod flv;
 pub mod hls;
 pub mod mkv;
 pub mod mp4;
 pub mod ts;
+pub mod wav;
 
 pub use dual::DualSourceDemuxer;
 
@@ -48,6 +51,10 @@ pub enum ContainerFormat {
     MpegTs,
     /// HLS playlist (`#EXTM3U`).
     Hls,
+    /// RIFF/WAVE uncompressed PCM (`.wav`).
+    Wav,
+    /// Flash Video (`.flv`).
+    Flv,
 }
 
 /// Bytes read to recognise a container.
@@ -67,6 +74,12 @@ pub fn detect_format(head: &[u8]) -> Option<ContainerFormat> {
     }
     if head.len() >= 8 && MP4_START_BOXES.iter().any(|b| &head[4..8] == *b) {
         return Some(ContainerFormat::Mp4);
+    }
+    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+        return Some(ContainerFormat::Wav);
+    }
+    if head.len() >= 4 && &head[0..4] == b"FLV\x01" {
+        return Some(ContainerFormat::Flv);
     }
     if looks_like_hls(head) {
         return Some(ContainerFormat::Hls);
@@ -106,6 +119,8 @@ fn format_from_extension(path: &Path) -> Option<ContainerFormat> {
         "mkv" | "mka" | "webm" | "mk3d" => Some(ContainerFormat::Matroska),
         "ts" | "m2ts" | "mts" | "m2t" | "tsv" => Some(ContainerFormat::MpegTs),
         "m3u8" | "m3u" => Some(ContainerFormat::Hls),
+        "wav" | "wave" => Some(ContainerFormat::Wav),
+        "flv" | "f4v" => Some(ContainerFormat::Flv),
         _ => None,
     }
 }
@@ -137,6 +152,8 @@ pub fn open_file(path: &Path) -> Result<Box<dyn Demuxer>> {
         ContainerFormat::Matroska => Ok(Box::new(mkv::MkvDemuxer::open(path)?)),
         ContainerFormat::MpegTs => Ok(Box::new(ts::TsDemuxer::open(path)?)),
         ContainerFormat::Hls => Ok(Box::new(hls::HlsDemuxer::open_file(path)?)),
+        ContainerFormat::Wav => Ok(Box::new(wav::WavDemuxer::open(path)?)),
+        ContainerFormat::Flv => Ok(Box::new(flv::FlvDemuxer::open(path)?)),
     }
 }
 
@@ -165,6 +182,8 @@ fn open_format(reader: Box<dyn ReadSeek>, format: ContainerFormat) -> Result<Box
         ContainerFormat::Hls => Err(PlayerError::Demux(
             "HLS playlists must be opened from a URL or file path".into(),
         )),
+        ContainerFormat::Wav => Ok(Box::new(wav::WavDemuxer::open_reader(reader)?)),
+        ContainerFormat::Flv => Ok(Box::new(flv::FlvDemuxer::open_reader(reader)?)),
     }
 }
 
@@ -475,7 +494,7 @@ mod tests {
             detect_format(&[0x1A, 0x45, 0xDF, 0xA3, 0x01]),
             Some(ContainerFormat::Matroska)
         );
-        assert_eq!(detect_format(b"RIFF....WAVE"), None);
+        assert_eq!(detect_format(b"RIFF....WAVE"), Some(ContainerFormat::Wav));
         assert_eq!(
             format_from_extension(Path::new("a/b.WebM")),
             Some(ContainerFormat::Matroska)

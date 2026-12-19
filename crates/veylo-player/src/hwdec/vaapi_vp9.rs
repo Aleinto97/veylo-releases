@@ -10,9 +10,11 @@
 #![allow(non_upper_case_globals)]
 
 use std::ffi::{c_int, c_uint, c_void};
+use std::time::Instant;
 
 use super::ffi::{self, *};
-use super::vaapi::{copy_plane, hw_err, Display, Readback};
+use super::vaapi::{copy_plane, hw_err, Display, Readback, ReadbackTrial};
+use super::vaapi_hevc::readback_name;
 use super::zerocopy::{self, Decoded, ExportInfo, ExportSupport, ZeroCopy, OUTPUT_HOLD};
 use crate::bitstream::vp9::{
     split_vp9_superframe, Vp9FrameHeader, Vp9Parser, Vp9RefPool, Vp9RefSlot, MAX_SEGMENTS,
@@ -96,6 +98,13 @@ pub struct VaapiVp9Decoder {
     session: Option<Session>,
     image: Option<VAImage>,
     readback: Readback,
+    /// Picks between the paths on each session's first frames read back.
+    trial: ReadbackTrial,
+    /// `vaDeriveImage` read a frame back in this session, so it can take
+    /// over if `vaGetImage` fails.
+    derive_works: bool,
+    /// `vaGetImage` was forced (test hook): kept across sessions.
+    forced_copy: bool,
     name: String,
     parser: Vp9Parser,
     pool: Vp9RefPool,
@@ -144,6 +153,9 @@ impl VaapiVp9Decoder {
             session: None,
             image: None,
             readback: Readback::Derive,
+            trial: ReadbackTrial::default(),
+            derive_works: false,
+            forced_copy: false,
             name,
             parser: Vp9Parser::new(),
             pool: Vp9RefPool::new(),
@@ -207,6 +219,13 @@ impl VaapiVp9Decoder {
         }
         // Exported dma-bufs keep their own storage; nothing to hold back.
         self.zc.release_all();
+        // A new session (size, bit depth, fourcc) can favour the other
+        // path: time both again on its first frames.
+        self.derive_works = false;
+        if !self.forced_copy {
+            self.trial = ReadbackTrial::default();
+            self.readback = Readback::Derive;
+        }
     }
 
     /// Make the VA session fit `hdr`. A key frame of another size, or any
@@ -396,26 +415,26 @@ impl VaapiVp9Decoder {
             .as_ref()
             .ok_or_else(|| hw_err("no VA session"))?
             .context;
-        let mut buffers: Vec<VABufferID> = Vec::new();
+        let mut buffers = [VA_INVALID_ID; 3];
+        let mut count = 0usize;
         let result = (|| -> Result<()> {
             let api = self.api();
             let dpy = self.dpy();
             let pp = [self.build_picture_params(hdr)];
             let sp = [Self::build_slice_params(hdr, frame.len())];
-            buffers.push(self.create_buffer(context, VAPictureParameterBufferType, &pp)?);
-            buffers.push(self.create_buffer(context, VASliceParameterBufferType, &sp)?);
-            buffers.push(self.create_buffer(context, VASliceDataBufferType, frame)?);
+            buffers[count] = self.create_buffer(context, VAPictureParameterBufferType, &pp)?;
+            count += 1;
+            buffers[count] = self.create_buffer(context, VASliceParameterBufferType, &sp)?;
+            count += 1;
+            buffers[count] = self.create_buffer(context, VASliceDataBufferType, frame)?;
+            count += 1;
             unsafe {
                 self.display.check(
                     (api.vaBeginPicture)(dpy, context, surface),
                     "vaBeginPicture",
                 )?;
-                let status = (api.vaRenderPicture)(
-                    dpy,
-                    context,
-                    buffers.as_mut_ptr(),
-                    buffers.len() as c_int,
-                );
+                let status =
+                    (api.vaRenderPicture)(dpy, context, buffers.as_mut_ptr(), count as c_int);
                 // vaEndPicture must follow vaBeginPicture even after a failed render.
                 let end = (api.vaEndPicture)(dpy, context);
                 self.display.check(status, "vaRenderPicture")?;
@@ -424,7 +443,7 @@ impl VaapiVp9Decoder {
             Ok(())
         })();
         unsafe {
-            for b in buffers {
+            for &b in &buffers[..count] {
                 (self.api().vaDestroyBuffer)(self.dpy(), b);
             }
         }
@@ -544,64 +563,130 @@ impl VaapiVp9Decoder {
         self.read_frame(&pic).map(Decoded::Frame)
     }
 
-    /// Sync `pic`'s surface and copy it out as an NV12 / P010 frame.
+    /// Sync `pic`'s surface and copy it out as an NV12 / P010 frame,
+    /// timing the readback paths on the session's first frames (see
+    /// [`ReadbackTrial`]).
     fn read_frame(&mut self, pic: &OutPicture) -> Result<VideoFrame> {
-        let dpy = self.dpy();
-        let api = self.display.api.clone();
-        let fourcc = pic.fourcc();
         unsafe {
-            self.display
-                .check((api.vaSyncSurface)(dpy, pic.surface), "vaSyncSurface")?;
+            let status = (self.api().vaSyncSurface)(self.dpy(), pic.surface);
+            self.display.check(status, "vaSyncSurface")?;
         }
-        if self.readback == Readback::Derive {
-            let mut image = VAImage::default();
-            let status = unsafe { (api.vaDeriveImage)(dpy, pic.surface, &mut image) };
-            if status == VA_STATUS_SUCCESS && image.format.fourcc == fourcc {
-                let frame = self.copy_image(&image, pic);
-                unsafe {
-                    (api.vaDestroyImage)(dpy, image.image_id);
-                }
-                return frame;
+        let trial = self.trial.next();
+        let path = trial.unwrap_or(self.readback);
+        let fourcc = pic.fourcc();
+        if path == Readback::GetImage && trial.is_some() {
+            // Creating the image is a one-time setup cost, not the path's.
+            if let Err(e) = self.ensure_image(fourcc) {
+                log::info!("vaCreateImage failed ({e}), keeping vaDeriveImage");
+                self.trial.stop();
+                self.readback = Readback::Derive;
+                return self.read_derived_or_copied(pic);
             }
-            if status == VA_STATUS_SUCCESS {
-                unsafe {
-                    (api.vaDestroyImage)(dpy, image.image_id);
-                }
-                log::info!(
-                    "vaDeriveImage gave fourcc {:#x} (wanted {fourcc:#x}), using vaGetImage",
-                    image.format.fourcc
-                );
-            } else {
-                log::info!("vaDeriveImage unsupported (VAStatus {status:#x}), using vaGetImage");
-            }
-            self.readback = Readback::GetImage;
         }
-        let image = match self.image {
-            Some(img) if img.format.fourcc == fourcc => img,
-            _ => {
-                let (w, h) = self
-                    .session
-                    .as_ref()
-                    .map(|s| (s.width, s.height))
-                    .ok_or_else(|| hw_err("no VA session"))?;
-                if let Some(old) = self.image.take() {
-                    unsafe {
-                        (api.vaDestroyImage)(dpy, old.image_id);
-                    }
+        let started = Instant::now();
+        let frame = match path {
+            Readback::Derive => match self.derive_frame(pic) {
+                Some(frame) => frame,
+                None => {
+                    self.trial.stop();
+                    self.readback = Readback::GetImage;
+                    return self.get_image_frame(pic);
                 }
-                let bpp = if fourcc == VA_FOURCC_P010 { 24 } else { 12 };
-                let mut format = self.display.image_format(fourcc, bpp);
-                let mut image = VAImage::default();
-                unsafe {
-                    self.display.check(
-                        (api.vaCreateImage)(dpy, &mut format, w as c_int, h as c_int, &mut image),
-                        "vaCreateImage",
-                    )?;
+            },
+            Readback::GetImage => match self.get_image_frame(pic) {
+                Ok(frame) => frame,
+                Err(e) if self.derive_works && !self.forced_copy => {
+                    log::info!("vaGetImage failed ({e}), keeping vaDeriveImage");
+                    self.trial.stop();
+                    self.readback = Readback::Derive;
+                    return self.read_derived_or_copied(pic);
                 }
-                self.image = Some(image);
-                image
-            }
+                Err(e) => return Err(e),
+            },
         };
+        let took = started.elapsed();
+        self.readback = path;
+        if let Some(keep) = self.trial.record(path, took) {
+            let (derive, get_image) = self.trial.medians();
+            log::info!(
+                "VA VP9 readback: vaDeriveImage {:.2} ms, vaGetImage {:.2} ms per frame: keeping {}",
+                derive.as_secs_f64() * 1e3,
+                get_image.as_secs_f64() * 1e3,
+                readback_name(keep)
+            );
+            self.readback = keep;
+        }
+        Ok(frame)
+    }
+
+    fn read_derived_or_copied(&mut self, pic: &OutPicture) -> Result<VideoFrame> {
+        if let Some(frame) = self.derive_frame(pic) {
+            return Ok(frame);
+        }
+        self.readback = Readback::GetImage;
+        self.get_image_frame(pic)
+    }
+
+    fn derive_frame(&mut self, pic: &OutPicture) -> Option<VideoFrame> {
+        let fourcc = pic.fourcc();
+        let dpy = self.dpy();
+        let mut image = VAImage::default();
+        let status = unsafe { (self.api().vaDeriveImage)(dpy, pic.surface, &mut image) };
+        if status != VA_STATUS_SUCCESS {
+            log::info!("vaDeriveImage unsupported (VAStatus {status:#x}), using vaGetImage");
+            return None;
+        }
+        let frame = if image.format.fourcc == fourcc {
+            match self.copy_image(&image, pic) {
+                Ok(frame) => Some(frame),
+                Err(e) => {
+                    log::info!("vaDeriveImage readback failed ({e}), using vaGetImage");
+                    None
+                }
+            }
+        } else {
+            log::info!(
+                "vaDeriveImage gave fourcc {:#x} (wanted {fourcc:#x}), using vaGetImage",
+                image.format.fourcc
+            );
+            None
+        };
+        unsafe {
+            (self.api().vaDestroyImage)(dpy, image.image_id);
+        }
+        self.derive_works |= frame.is_some();
+        frame
+    }
+
+    fn ensure_image(&mut self, fourcc: u32) -> Result<VAImage> {
+        if let Some(img) = self.image.filter(|img| img.format.fourcc == fourcc) {
+            return Ok(img);
+        }
+        let (w, h) = self
+            .session
+            .as_ref()
+            .map(|s| (s.width, s.height))
+            .ok_or_else(|| hw_err("no VA session"))?;
+        let dpy = self.dpy();
+        if let Some(old) = self.image.take() {
+            unsafe {
+                (self.api().vaDestroyImage)(dpy, old.image_id);
+            }
+        }
+        let bpp = if fourcc == VA_FOURCC_P010 { 24 } else { 12 };
+        let mut format = self.display.image_format(fourcc, bpp);
+        let mut image = VAImage::default();
+        unsafe {
+            let status =
+                (self.api().vaCreateImage)(dpy, &mut format, w as c_int, h as c_int, &mut image);
+            self.display.check(status, "vaCreateImage")?;
+        }
+        self.image = Some(image);
+        Ok(image)
+    }
+
+    fn get_image_frame(&mut self, pic: &OutPicture) -> Result<VideoFrame> {
+        let image = self.ensure_image(pic.fourcc())?;
         if pic.width > u32::from(image.width) || pic.height > u32::from(image.height) {
             return Err(hw_err(format!(
                 "VP9 picture {}x{} exceeds the {}x{} readback image",
@@ -609,18 +694,16 @@ impl VaapiVp9Decoder {
             )));
         }
         unsafe {
-            self.display.check(
-                (api.vaGetImage)(
-                    dpy,
-                    pic.surface,
-                    0,
-                    0,
-                    image.width as c_uint,
-                    image.height as c_uint,
-                    image.image_id,
-                ),
-                "vaGetImage",
-            )?;
+            let status = (self.api().vaGetImage)(
+                self.dpy(),
+                pic.surface,
+                0,
+                0,
+                image.width as c_uint,
+                image.height as c_uint,
+                image.image_id,
+            );
+            self.display.check(status, "vaGetImage")?;
         }
         self.copy_image(&image, pic)
     }
@@ -687,9 +770,12 @@ impl VaapiVp9Decoder {
         self.readback == Readback::Derive
     }
 
-    /// Always read back through `vaGetImage` (test hook for the fallback).
+    /// Always read back through `vaGetImage`, in this and later sessions
+    /// (test hook for the fallback).
     #[cfg(test)]
     pub(crate) fn force_get_image(&mut self) {
+        self.forced_copy = true;
+        self.trial.stop();
         self.readback = Readback::GetImage;
     }
 

@@ -1449,6 +1449,12 @@ fn dsp_badges(dsp: AudioDspSettings) -> Vec<String> {
     if dsp.spatial_audio {
         out.push("Spatial".into());
     }
+    if dsp.replay_gain_db.abs() > 0.05 {
+        out.push(format!("RG {:+.1}dB", dsp.replay_gain_db));
+    }
+    if dsp.eq_gains_db.iter().any(|g| g.abs() > 0.05) {
+        out.push("EQ".into());
+    }
     out
 }
 

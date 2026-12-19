@@ -52,6 +52,7 @@ use crate::{PlayerError, Result};
 
 #[cfg(windows)]
 pub mod d3d11;
+pub mod deinterlace;
 #[cfg(not(windows))]
 pub mod dmabuf_egl;
 

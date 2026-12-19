@@ -2960,6 +2960,7 @@ mod tests {
             dialogue_boost_db: 99.0,
             night_mode: true,
             spatial_audio: false,
+            ..Default::default()
         });
         let s = inner.dsp();
         assert_eq!(s.dialogue_boost_db, dsp::MAX_DIALOGUE_BOOST_DB);
@@ -3848,6 +3849,7 @@ mod tests {
                 dialogue_boost_db: 6.0,
                 night_mode: true,
                 spatial_audio: true,
+                ..Default::default()
             });
             inner.set_volume(1.5);
             let mut pts = 0.0;

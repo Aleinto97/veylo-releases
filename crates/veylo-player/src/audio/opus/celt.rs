@@ -5,8 +5,9 @@
 //!
 //! The decoder follows the reference implementation's float build
 //! operation for operation, so its output matches libopus to within
-//! rounding. Packet loss runs the reference's noise-based concealment (the
-//! pitch-based variant is not implemented). All state and scratch is
+//! rounding. Packet loss uses pitch-based concealment when a reliable
+//! periodic pitch is present in the decoded history, falling back to the
+//! reference's noise-based concealment otherwise. All state and scratch is
 //! allocated in [`CeltDecoder::new`]; decoding allocates nothing.
 
 // The band loops mirror the reference's indexing.
@@ -37,6 +38,12 @@ const FINE_OFFSET: i32 = 21;
 /// Longest frame: 20 ms.
 pub(crate) const MAX_FRAME: usize = 960;
 const SPREAD_NORMAL: i32 = 2;
+const PLC_MIN_PITCH: usize = COMBFILTER_MINPERIOD as usize;
+const PLC_MAX_PITCH: usize = 768;
+const PLC_PITCH_CORR_LEN: usize = 240;
+const PLC_MIN_PITCH_CORR: f32 = 0.55;
+const PLC_MIN_ENERGY: f32 = 1e-4;
+const PLC_MAX_PITCH_MS: f32 = 240.0;
 
 const TRIM_ICDF: [u8; 11] = [126, 124, 119, 109, 87, 41, 19, 9, 4, 2, 0];
 const SPREAD_ICDF: [u8; 4] = [25, 23, 2, 0];
@@ -99,6 +106,7 @@ pub(crate) struct CeltDecoder {
     rng: u32,
     loss_duration: i32,
     plc_duration: i32,
+    plc_pitch: i32,
     postfilter_period: i32,
     postfilter_period_old: i32,
     postfilter_gain: f32,
@@ -141,6 +149,7 @@ impl CeltDecoder {
             rng: 0,
             loss_duration: 0,
             plc_duration: 0,
+            plc_pitch: 0,
             postfilter_period: 0,
             postfilter_period_old: 0,
             postfilter_gain: 0.0,
@@ -167,6 +176,7 @@ impl CeltDecoder {
         self.rng = 0;
         self.loss_duration = 0;
         self.plc_duration = 0;
+        self.plc_pitch = 0;
         self.postfilter_period = 0;
         self.postfilter_period_old = 0;
         self.postfilter_gain = 0.0;
@@ -539,6 +549,7 @@ impl CeltDecoder {
         self.deemphasis(pcm, n, accum);
         self.loss_duration = 0;
         self.plc_duration = 0;
+        self.plc_pitch = 0;
         if dec.tell() > (8 * len) as i32 {
             return Err(CeltError::Overrun);
         }
@@ -712,17 +723,217 @@ impl CeltDecoder {
         }
     }
 
-    /// Noise-based concealment of a lost frame (`celt_decode_lost`,
+    /// Conceal a lost frame using pitch repetition when a reliable periodic
+    /// pitch is present in the decoded history, falling back to the
+    /// reference's noise-based concealment (`celt_decode_lost`,
     /// `FRAME_PLC_NOISE`).
     fn decode_lost(&mut self, n: usize, lm: usize) {
         let c = self.channels;
-        let start = self.start;
-        let end = self.end.max(start + 1);
-        let eff_end = start.max(end.min(NB_EBANDS));
         for ch in 0..c {
             let mem = &mut self.decode_mem[ch * BUF_LEN..(ch + 1) * BUF_LEN];
             mem.copy_within(n.., 0);
         }
+        let out_off = DECODE_BUFFER_SIZE - n;
+        let loss_ms = self.loss_duration as f32 * 2.5;
+        if self.start == 0 && loss_ms < PLC_MAX_PITCH_MS {
+            if self.plc_duration == 0 {
+                self.plc_pitch = self.find_plc_pitch(out_off).unwrap_or(0) as i32;
+            }
+            if self.plc_pitch > 0 {
+                let period = (self.plc_pitch as usize).clamp(PLC_MIN_PITCH, out_off.min(MAX_FRAME));
+                self.decode_lost_pitch(n, lm, out_off, period);
+                return;
+            }
+        }
+        self.plc_pitch = 0;
+        self.decode_lost_noise(n, lm, out_off);
+    }
+
+    /// Pitch-based concealment for voiced lost frames: repeats the last
+    /// detected pitch cycle with a Princen-Bradley overlap crossfade at the
+    /// frame start, a smooth per-sample amplitude fade, and a windowed tail
+    /// for seamless recovery on the next frame.
+    fn decode_lost_pitch(&mut self, n: usize, lm: usize, out_off: usize, period: usize) {
+        let c = self.channels;
+        let start = self.start;
+        let end = self.end.max(start + 1);
+        let decay = if self.loss_duration == 0 { 1.0 } else { 0.5 };
+        for ch in 0..c {
+            for i in start..end {
+                let k = ch * NB_EBANDS + i;
+                self.old_band_e[k] = self.background_log_e[k].max(self.old_band_e[k] - decay);
+            }
+        }
+
+        let start_ms = self.loss_duration as f32 * 2.5;
+        let end_ms = start_ms + (1 << lm) as f32 * 2.5;
+        let g_start = plc_pitch_gain(start_ms);
+        let g_end = plc_pitch_gain(end_ms);
+        // `mem[out_off - period .. out_off]` already carries `g_start` on
+        // consecutive lost frames, so ramp by the relative gain ratio.
+        let g_rel = if g_start > 1e-6 { g_end / g_start } else { 0.0 };
+        let inv_n = 1.0 / n as f32;
+        let overlap = OVERLAP.min(n);
+
+        for ch in 0..c {
+            let mem = &mut self.decode_mem[ch * BUF_LEN..(ch + 1) * BUF_LEN];
+            // Copy one pitch cycle into pre-allocated scratch (`self.freq`).
+            let cycle = &mut self.freq[..period];
+            cycle.copy_from_slice(&mem[out_off - period..out_off]);
+
+            let mut phase = 0usize;
+            for i in 0..overlap {
+                let g = 1.0 + (g_rel - 1.0) * (i as f32 * inv_n);
+                let w_fwd = WINDOW120[i];
+                let w_rev = WINDOW120[OVERLAP - 1 - i];
+                let p = g * cycle[phase];
+                mem[out_off + i] = mem[out_off + i] * w_rev + p * (w_fwd * w_fwd);
+                phase += 1;
+                if phase == period {
+                    phase = 0;
+                }
+            }
+            for i in overlap..n {
+                let g = 1.0 + (g_rel - 1.0) * (i as f32 * inv_n);
+                mem[out_off + i] = g * cycle[phase];
+                phase += 1;
+                if phase == period {
+                    phase = 0;
+                }
+            }
+            for i in 0..OVERLAP {
+                mem[out_off + n + i] = g_rel * cycle[phase] * WINDOW120[OVERLAP - 1 - i];
+                phase += 1;
+                if phase == period {
+                    phase = 0;
+                }
+            }
+        }
+
+        self.loss_duration = 10_000.min(self.loss_duration + (1 << lm));
+        self.plc_duration = 10_000.min(self.plc_duration + (1 << lm));
+    }
+
+    /// Find the fundamental pitch period in `decode_mem[..out_off]` using
+    /// normalized autocorrelation across active channels. Returns `None` if
+    /// the history is too short, silent, or insufficiently periodic.
+    fn find_plc_pitch(&self, out_off: usize) -> Option<usize> {
+        let max_pitch = out_off
+            .saturating_sub(PLC_PITCH_CORR_LEN)
+            .min(PLC_MAX_PITCH);
+        if max_pitch < PLC_MIN_PITCH {
+            return None;
+        }
+        let c = self.channels;
+        let win_start = out_off - PLC_PITCH_CORR_LEN;
+        let mut e0 = 0.0f32;
+        for ch in 0..c {
+            let mem = &self.decode_mem[ch * BUF_LEN..(ch + 1) * BUF_LEN];
+            for &v in &mem[win_start..out_off] {
+                e0 += v * v;
+            }
+        }
+        if !e0.is_finite() || e0 < PLC_MIN_ENERGY {
+            return None;
+        }
+
+        let mut best_lag = 0usize;
+        let mut best_corr = 0.0f32;
+        // Prefer the bitstream postfilter period if it is strong and valid.
+        if self.postfilter_gain > 0.0 {
+            let pf = self.postfilter_period;
+            if pf >= PLC_MIN_PITCH as i32 && (pf as usize) <= max_pitch {
+                let lag = pf as usize;
+                let corr = self.plc_nacf(win_start, lag, e0);
+                if corr >= PLC_MIN_PITCH_CORR {
+                    best_lag = lag;
+                    best_corr = corr;
+                }
+            }
+        }
+
+        // Coarse search (step 2) over the full range, then refine around peak.
+        let mut coarse_best = 0usize;
+        let mut coarse_corr = 0.0f32;
+        let mut lag = PLC_MIN_PITCH;
+        while lag <= max_pitch {
+            let corr = self.plc_nacf(win_start, lag, e0);
+            if corr > coarse_corr + 0.01 {
+                coarse_corr = corr;
+                coarse_best = lag;
+            }
+            lag += 2;
+        }
+        if coarse_best > 0 {
+            let lo = coarse_best.saturating_sub(2).max(PLC_MIN_PITCH);
+            let hi = (coarse_best + 2).min(max_pitch);
+            for cand in lo..=hi {
+                let corr = self.plc_nacf(win_start, cand, e0);
+                if corr > best_corr {
+                    best_corr = corr;
+                    best_lag = cand;
+                }
+            }
+        }
+
+        if best_lag == 0 || best_corr < PLC_MIN_PITCH_CORR {
+            return None;
+        }
+
+        // Guard against octave doubling by checking sub-multiples (T/2, T/3).
+        let mut fundamental = best_lag;
+        for div in [3usize, 2usize] {
+            let sub = best_lag / div;
+            if sub >= PLC_MIN_PITCH {
+                let lo = sub.saturating_sub(1).max(PLC_MIN_PITCH);
+                let hi = (sub + 1).min(max_pitch);
+                for cand in lo..=hi {
+                    if self.plc_nacf(win_start, cand, e0) >= best_corr * 0.96 {
+                        fundamental = cand;
+                        break;
+                    }
+                }
+                if fundamental != best_lag {
+                    break;
+                }
+            }
+        }
+        Some(fundamental)
+    }
+
+    /// Normalized autocorrelation at `lag` over `PLC_PITCH_CORR_LEN` samples
+    /// starting at `win_start`, summed across all output channels.
+    fn plc_nacf(&self, win_start: usize, lag: usize, e0: f32) -> f32 {
+        let c = self.channels;
+        let mut num = 0.0f32;
+        let mut e1 = 0.0f32;
+        for ch in 0..c {
+            let mem = &self.decode_mem[ch * BUF_LEN..(ch + 1) * BUF_LEN];
+            for i in 0..PLC_PITCH_CORR_LEN {
+                let a = mem[win_start + i];
+                let b = mem[win_start + i - lag];
+                num += a * b;
+                e1 += b * b;
+            }
+        }
+        if !e1.is_finite() || e1 < PLC_MIN_ENERGY {
+            return 0.0;
+        }
+        let denom = (e0 * e1).sqrt();
+        if denom > 0.0 && denom.is_finite() {
+            (num / denom).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Noise-based concealment of a lost frame (`celt_decode_lost`,
+    /// `FRAME_PLC_NOISE`).
+    fn decode_lost_noise(&mut self, n: usize, lm: usize, out_off: usize) {
+        let c = self.channels;
+        let start = self.start;
+        let end = self.end.max(start + 1);
+        let eff_end = start.max(end.min(NB_EBANDS));
         let decay = if self.loss_duration == 0 { 1.5 } else { 0.5 };
         for ch in 0..c {
             for i in start..end {
@@ -745,7 +956,6 @@ impl CeltDecoder {
         }
         self.rng = seed;
         self.synthesis(n, start, eff_end, c, false, lm, false);
-        let out_off = DECODE_BUFFER_SIZE - n;
         for ch in 0..c {
             self.postfilter_period = self.postfilter_period.max(COMBFILTER_MINPERIOD);
             self.postfilter_period_old = self.postfilter_period_old.max(COMBFILTER_MINPERIOD);
@@ -782,6 +992,16 @@ impl CeltDecoder {
         self.postfilter_tapset_old = self.postfilter_tapset;
         self.loss_duration = 10_000.min(self.loss_duration + (1 << lm));
         self.plc_duration = 10_000.min(self.plc_duration + (1 << lm));
+    }
+}
+
+/// Target linear gain for pitch-based PLC at `loss_ms` milliseconds of
+/// consecutive packet loss.
+fn plc_pitch_gain(loss_ms: f32) -> f32 {
+    if loss_ms <= 20.0 {
+        1.0 - 0.005 * loss_ms
+    } else {
+        0.90 * 0.72_f32.powf((loss_ms - 20.0) / 20.0)
     }
 }
 
@@ -1295,4 +1515,164 @@ fn compute_allocation(
         fine_priority[j] = i32::from(ebits[j] < 1);
     }
     coded_bands
+}
+
+#[cfg(test)]
+mod plc_tests {
+    use super::*;
+
+    fn rms(buf: &[f32]) -> f32 {
+        let sum: f32 = buf.iter().map(|&v| v * v).sum();
+        (sum / buf.len().max(1) as f32).sqrt()
+    }
+
+    fn prime_sine(dec: &mut CeltDecoder, freq_hz: f32, amp: f32) -> (f32, f32) {
+        let omega = std::f32::consts::TAU * freq_hz / 48_000.0;
+        let mut prev_s = 0.0f32;
+        for ch in 0..dec.channels {
+            let mem = &mut dec.decode_mem[ch * BUF_LEN..(ch + 1) * BUF_LEN];
+            let mut prev = 0.0f32;
+            for i in 0..DECODE_BUFFER_SIZE {
+                let s = amp * (omega * i as f32).sin();
+                mem[i] = s - PREEMPH * prev;
+                prev = s;
+            }
+            for i in 0..OVERLAP {
+                let s = amp * (omega * (DECODE_BUFFER_SIZE + i) as f32).sin();
+                let pre = s - PREEMPH * prev;
+                mem[DECODE_BUFFER_SIZE + i] = pre * WINDOW120[OVERLAP - 1 - i];
+                prev = s;
+            }
+            if ch == 0 {
+                prev_s = amp * (omega * (DECODE_BUFFER_SIZE - 1) as f32).sin();
+            }
+            dec.preemph_mem[ch] = PREEMPH * prev_s;
+        }
+        (prev_s, omega)
+    }
+
+    #[test]
+    fn pitch_plc_retains_periodic_energy_and_continuity() {
+        let mut dec = CeltDecoder::new(1);
+        let freq = 400.0f32; // exact period = 120 samples at 48 kHz
+        let amp = 8_000.0f32;
+        let (last_s, omega) = prime_sine(&mut dec, freq, amp);
+        let expected_rms = (amp / 32_768.0) * std::f32::consts::FRAC_1_SQRT_2;
+
+        let mut pcm = vec![0.0f32; MAX_FRAME];
+        let got = dec.decode(None, None, &mut pcm, MAX_FRAME, false).unwrap();
+        assert_eq!(got, MAX_FRAME);
+        assert_eq!(
+            dec.plc_pitch, 120,
+            "should detect exact 400 Hz pitch period"
+        );
+        assert!(pcm.iter().all(|v| v.is_finite()));
+
+        // Energy retention on the first lost 20 ms frame.
+        let out_rms = rms(&pcm);
+        assert!(
+            out_rms > expected_rms * 0.85,
+            "expected voiced RMS retention, got {out_rms} vs {expected_rms}"
+        );
+
+        // Continuity at the frame boundary.
+        let last_norm = last_s / 32_768.0;
+        let max_step = (amp / 32_768.0) * omega * 2.0;
+        let boundary_delta = (pcm[0] - last_norm).abs();
+        assert!(
+            boundary_delta < max_step,
+            "boundary discontinuity {boundary_delta} >= {max_step}"
+        );
+
+        // High correlation with the expected sine continuation.
+        let mut num = 0.0f32;
+        let mut den_a = 0.0f32;
+        let mut den_b = 0.0f32;
+        for (i, &v) in pcm.iter().enumerate() {
+            let ref_s = (omega * (DECODE_BUFFER_SIZE + i) as f32).sin();
+            num += v * ref_s;
+            den_a += v * v;
+            den_b += ref_s * ref_s;
+        }
+        let corr = num / (den_a * den_b).sqrt();
+        assert!(
+            corr > 0.95,
+            "expected harmonic phase continuity, got corr={corr}"
+        );
+    }
+
+    #[test]
+    fn pitch_plc_fades_smoothly_on_consecutive_losses() {
+        let mut dec = CeltDecoder::new(2);
+        let freq = 200.0f32; // exact period = 240 samples at 48 kHz
+        let amp = 8_000.0f32;
+        let (_last_s, omega) = prime_sine(&mut dec, freq, amp);
+        let max_step = (amp / 32_768.0) * omega * 3.0;
+
+        let mut pcm = vec![0.0f32; MAX_FRAME * 2];
+        let mut frame_rms = Vec::new();
+        let mut prev_tail = None::<f32>;
+
+        for frame in 0..10 {
+            dec.decode(None, None, &mut pcm, MAX_FRAME, false).unwrap();
+            assert!(
+                pcm.iter().all(|v| v.is_finite()),
+                "NaN/Inf in frame {frame}"
+            );
+            if let Some(last) = prev_tail {
+                let jump = (pcm[0] - last).abs();
+                assert!(
+                    jump < max_step,
+                    "large boundary jump {jump} at frame {frame} (limit {max_step})"
+                );
+            }
+            prev_tail = Some(pcm[(MAX_FRAME - 1) * 2]);
+            frame_rms.push(rms(&pcm));
+        }
+
+        for w in frame_rms.windows(2) {
+            assert!(
+                w[1] < w[0],
+                "expected monotonic fade-out across consecutive losses: {frame_rms:?}"
+            );
+        }
+        assert!(
+            frame_rms[9] < frame_rms[0] * 0.15,
+            "expected substantial attenuation by 200 ms: {frame_rms:?}"
+        );
+    }
+
+    #[test]
+    fn pitch_plc_falls_back_to_noise_for_unvoiced_signal() {
+        let mut dec = CeltDecoder::new(1);
+        let mut seed = 0x1234_5678u32;
+        let mem = &mut dec.decode_mem[..DECODE_BUFFER_SIZE];
+        for v in mem.iter_mut() {
+            seed = lcg_rand(seed);
+            *v = ((seed as i32) >> 16) as f32 * 0.25;
+        }
+        for k in 0..NB_EBANDS {
+            dec.old_band_e[k] = 2.0;
+        }
+        let mut pcm = vec![0.0f32; MAX_FRAME];
+        dec.decode(None, None, &mut pcm, MAX_FRAME, false).unwrap();
+        assert_eq!(
+            dec.plc_pitch, 0,
+            "unvoiced noise must fall back to noise PLC"
+        );
+        assert!(pcm.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn pitch_plc_empty_history_no_panic_no_nan() {
+        for channels in [1usize, 2] {
+            for &frame_size in &[120usize, 240, 480, 960] {
+                let mut dec = CeltDecoder::new(channels);
+                let mut pcm = vec![0.0f32; frame_size * channels];
+                dec.decode(None, None, &mut pcm, frame_size, false).unwrap();
+                assert_eq!(dec.plc_pitch, 0);
+                assert!(pcm.iter().all(|v| v.is_finite()));
+            }
+        }
+    }
 }

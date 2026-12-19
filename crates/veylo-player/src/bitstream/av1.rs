@@ -30,6 +30,7 @@ pub const OBU_PADDING: u8 = 15;
 // Metadata types (6.7.1).
 pub const METADATA_TYPE_HDR_CLL: u64 = 1;
 pub const METADATA_TYPE_HDR_MDCV: u64 = 2;
+pub const METADATA_TYPE_ITUT_T35: u64 = 4;
 
 // Frame types (6.8.2).
 pub const KEY_FRAME: u8 = 0;
@@ -375,6 +376,17 @@ impl Av1Config {
 
 // ---------------------------------------------------------------------
 // Metadata OBUs.
+
+/// Dynamic HDR metadata (HDR10+ / Dolby Vision T.35 marker) of an
+/// `OBU_METADATA` payload carrying `METADATA_TYPE_ITUT_T35` (4).
+/// `None` for other metadata types, unrecognized T.35 providers, or truncated data.
+pub fn parse_metadata_dynamic_hdr(payload: &[u8]) -> Option<super::DynamicHdrMetadata> {
+    let (metadata_type, n) = read_leb128(payload).ok()?;
+    if metadata_type != METADATA_TYPE_ITUT_T35 {
+        return None;
+    }
+    super::parse_t35_payload(&payload[n..])
+}
 
 /// HDR metadata of an `OBU_METADATA` payload (5.8): `metadata_hdr_cll`
 /// and `metadata_hdr_mdcv` (luminance as 24.8 / 18.14 fixed point
@@ -2530,6 +2542,59 @@ pub(crate) mod tests {
         other.extend_from_slice(&[0xb5, 0, 0x3c]);
         assert_eq!(parse_metadata_hdr(&other).unwrap(), None);
         assert!(parse_metadata_hdr(&cll[..3]).is_err());
+    }
+
+    #[test]
+    fn dynamic_hdr_metadata_obu_t35() {
+        let t35 = super::super::tests::hdr10_plus_t35_payload(
+            1,
+            4_000_000,
+            [11_000, 9_500, 8_200],
+            2_900,
+            &[(50, 4_000)],
+            Some((150, 300, &[400, 600])),
+        );
+        let mut obu_payload = Vec::new();
+        write_leb128(METADATA_TYPE_ITUT_T35, &mut obu_payload);
+        obu_payload.extend_from_slice(&t35);
+
+        // Existing static parser keeps returning Ok(None) for T.35.
+        assert_eq!(parse_metadata_hdr(&obu_payload).unwrap(), None);
+
+        let meta = parse_metadata_dynamic_hdr(&obu_payload).expect("HDR10+ AV1 OBU");
+        match meta {
+            super::super::DynamicHdrMetadata::Hdr10Plus(h) => {
+                assert_eq!(h.application_version, 1);
+                assert_eq!(h.maxscl, [11_000, 9_500, 8_200]);
+                assert_eq!(h.average_maxrgb, 2_900);
+                assert_eq!(h.knee_point, Some((150, 300)));
+                assert_eq!(h.bezier_anchors, [400, 600]);
+                assert_eq!(h.peak_nits(), Some(1100.0));
+            }
+            other => panic!("expected HDR10+, got {other:?}"),
+        }
+
+        // Dolby Vision T.35 in AV1 metadata OBU.
+        let mut dv_obu = Vec::new();
+        write_leb128(METADATA_TYPE_ITUT_T35, &mut dv_obu);
+        dv_obu.extend_from_slice(&[super::super::ITU_T_T35_COUNTRY_CODE_US, 0x00, 0x3B, 0x42]);
+        assert_eq!(
+            parse_metadata_dynamic_hdr(&dv_obu),
+            Some(super::super::DynamicHdrMetadata::DolbyVision(
+                super::super::DolbyVisionRpuMarker {
+                    source: super::super::DolbyVisionRpuSource::T35,
+                    payload_len: 4,
+                }
+            ))
+        );
+
+        // Non-T.35 metadata OBU and truncated T.35 return None.
+        let mut cll = Vec::new();
+        write_leb128(METADATA_TYPE_HDR_CLL, &mut cll);
+        cll.extend_from_slice(&1000u16.to_be_bytes());
+        cll.extend_from_slice(&400u16.to_be_bytes());
+        assert_eq!(parse_metadata_dynamic_hdr(&cll), None);
+        assert_eq!(parse_metadata_dynamic_hdr(&obu_payload[..3]), None);
     }
 
     /// Sequence header: 128x96 profile 0, 8-bit, BT.2020 / PQ, full range.

@@ -38,6 +38,8 @@ pub const NAL_EOB: u8 = 37;
 pub const NAL_FD: u8 = 38;
 pub const NAL_PREFIX_SEI: u8 = 39;
 pub const NAL_SUFFIX_SEI: u8 = 40;
+/// Unspecified NAL type 62 (`UNSPEC62`), used by Dolby Vision RPU.
+pub const NAL_UNSPEC62: u8 = 62;
 
 /// Intra random access point picture (BLA, IDR, CRA or reserved IRAP).
 pub fn is_irap(nal_unit_type: u8) -> bool {
@@ -126,6 +128,28 @@ pub fn sei_hdr_metadata(raw: &[u8]) -> Option<HdrMetadata> {
     }
     let hdr = super::sei_hdr_metadata_from_ebsp(&raw[2..]);
     (hdr != HdrMetadata::default()).then_some(hdr)
+}
+
+/// True when `raw` is a valid HEVC NAL unit of type 62 (`UNSPEC62`, Dolby Vision RPU).
+pub fn is_dolby_vision_rpu_nal(raw: &[u8]) -> bool {
+    HevcNalHeader::parse(raw).is_ok_and(|header| header.nal_unit_type == NAL_UNSPEC62)
+}
+
+/// Dynamic HDR metadata (HDR10+ / Dolby Vision marker) of a prefix/suffix SEI
+/// NAL unit or an HEVC `UNSPEC62` Dolby Vision RPU NAL unit (`raw`: 2-byte
+/// header + payload).
+pub fn sei_dynamic_hdr_metadata(raw: &[u8]) -> Option<super::DynamicHdrMetadata> {
+    let header = HevcNalHeader::parse(raw).ok()?;
+    match header.nal_unit_type {
+        NAL_UNSPEC62 => Some(super::DynamicHdrMetadata::DolbyVision(
+            super::DolbyVisionRpuMarker {
+                source: super::DolbyVisionRpuSource::HevcUnspec62,
+                payload_len: raw.len().saturating_sub(2),
+            },
+        )),
+        NAL_PREFIX_SEI | NAL_SUFFIX_SEI => super::sei_dynamic_hdr_metadata_from_ebsp(&raw[2..]),
+        _ => None,
+    }
 }
 
 /// An HEVC NAL unit split into header and RBSP payload.
@@ -2658,6 +2682,68 @@ pub(crate) mod tests {
             sei_hdr_metadata(&[NAL_PREFIX_SEI << 1, 1, 1, 1, 0, 0x80]),
             None
         );
+    }
+
+    #[test]
+    fn dynamic_hdr_sei_and_dovi_unspec62() {
+        let t35 = super::super::tests::hdr10_plus_t35_payload(
+            1,
+            4_000_000,
+            [10_000, 9_000, 8_000],
+            3_000,
+            &[],
+            Some((128, 256, &[512])),
+        );
+        let mut rbsp = vec![
+            super::super::SEI_USER_DATA_REGISTERED_ITU_T_T35 as u8,
+            t35.len() as u8,
+        ];
+        rbsp.extend_from_slice(&t35);
+        rbsp.push(0x80);
+        let payload = ebsp(&rbsp);
+        for nal_type in [NAL_PREFIX_SEI, NAL_SUFFIX_SEI] {
+            let mut nal = HevcNalHeader {
+                nal_unit_type: nal_type,
+                nuh_layer_id: 0,
+                nuh_temporal_id_plus1: 1,
+            }
+            .to_bytes()
+            .to_vec();
+            nal.extend_from_slice(&payload);
+            let meta = sei_dynamic_hdr_metadata(&nal).expect("HDR10+ SEI");
+            match meta {
+                super::super::DynamicHdrMetadata::Hdr10Plus(h) => {
+                    assert_eq!(h.maxscl, [10_000, 9_000, 8_000]);
+                    assert_eq!(h.knee_point, Some((128, 256)));
+                    assert_eq!(h.bezier_anchors, [512]);
+                }
+                other => panic!("expected HDR10+, got {other:?}"),
+            }
+            assert!(!is_dolby_vision_rpu_nal(&nal));
+        }
+
+        // Dolby Vision RPU NAL type 62 (UNSPEC62).
+        let mut dv_nal = HevcNalHeader {
+            nal_unit_type: NAL_UNSPEC62,
+            nuh_layer_id: 0,
+            nuh_temporal_id_plus1: 1,
+        }
+        .to_bytes()
+        .to_vec();
+        dv_nal.extend_from_slice(&[0x7C, 0x01, 0x19, 0x08]);
+        assert!(is_dolby_vision_rpu_nal(&dv_nal));
+        assert_eq!(
+            sei_dynamic_hdr_metadata(&dv_nal),
+            Some(super::super::DynamicHdrMetadata::DolbyVision(
+                super::super::DolbyVisionRpuMarker {
+                    source: super::super::DolbyVisionRpuSource::HevcUnspec62,
+                    payload_len: 4,
+                }
+            ))
+        );
+        // Existing static HDR metadata helper stays None for UNSPEC62.
+        assert_eq!(sei_hdr_metadata(&dv_nal), None);
+        assert_eq!(sei_dynamic_hdr_metadata(&[NAL_SPS << 1, 1, 0x80]), None);
     }
 
     #[test]

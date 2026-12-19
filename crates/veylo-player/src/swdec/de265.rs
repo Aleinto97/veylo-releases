@@ -123,6 +123,8 @@ pub struct De265Decoder {
     signal: ColorSignal,
     /// Static HDR metadata of the latest SEI messages.
     sei_hdr: HdrMetadata,
+    /// True once static CTA-861.3 `content_light_level_info` provided `max_cll`.
+    has_static_max_cll: bool,
     seek_floor: Option<f64>,
     /// `de265_flush_data` was called: the next reset recreates the context.
     flushed: bool,
@@ -169,6 +171,7 @@ impl De265Decoder {
             config_pending: true,
             signal: ColorSignal::default(),
             sei_hdr: HdrMetadata::default(),
+            has_static_max_cll: false,
             seek_floor: None,
             flushed: false,
             pre_roll: PreRollGate::new(NalCodec::Hevc),
@@ -211,7 +214,19 @@ impl De265Decoder {
             }
             HEVC_NAL_PREFIX_SEI | HEVC_NAL_SUFFIX_SEI => {
                 if let Some(hdr) = hevc::sei_hdr_metadata(nal) {
+                    if hdr.max_cll.is_some() {
+                        self.has_static_max_cll = true;
+                    }
                     self.sei_hdr = hdr.merge_fallback(&self.sei_hdr);
+                }
+                if !self.has_static_max_cll {
+                    if let Some(crate::bitstream::DynamicHdrMetadata::Hdr10Plus(hdr10p)) =
+                        hevc::sei_dynamic_hdr_metadata(nal)
+                    {
+                        if let Some(peak) = hdr10p.peak_nits() {
+                            self.sei_hdr.max_cll = Some(peak.round().clamp(1.0, 10_000.0) as u32);
+                        }
+                    }
                 }
             }
             _ => {}

@@ -18,9 +18,9 @@ use super::vaapi::{
 };
 use super::zerocopy::{self, Decoded, ExportInfo, ExportSupport, ZeroCopy, OUTPUT_HOLD};
 use crate::bitstream::hevc::{
-    is_slice, is_sub_layer_non_ref, sei_hdr_metadata, HevcNalHeader, HvccConfig, ParsedNal, Pps,
-    SliceSegmentHeader, Sps, Vps, NAL_AUD, NAL_EOB, NAL_EOS, NAL_PPS, NAL_PREFIX_SEI, NAL_SPS,
-    NAL_SUFFIX_SEI, NAL_VPS,
+    is_slice, is_sub_layer_non_ref, sei_dynamic_hdr_metadata, sei_hdr_metadata, HevcNalHeader,
+    HvccConfig, ParsedNal, Pps, SliceSegmentHeader, Sps, Vps, NAL_AUD, NAL_EOB, NAL_EOS, NAL_PPS,
+    NAL_PREFIX_SEI, NAL_SPS, NAL_SUFFIX_SEI, NAL_VPS,
 };
 use crate::bitstream::hevc_dpb::{CurrentPicture, HevcDpb, HevcPicture, Reference, RpsCurr};
 use crate::bitstream::{self, ColorSignal, PictureColor};
@@ -255,10 +255,15 @@ pub struct VaapiHevcDecoder {
     /// Static HDR metadata from prefix / suffix SEI (MDCV, CLL), newest
     /// message per field.
     sei_hdr: HdrMetadata,
+    /// True once static CTA-861.3 `content_light_level_info` provided `max_cll`,
+    /// so per-scene HDR10+ peaks only populate `max_cll` when static CLL is absent.
+    has_static_max_cll: bool,
     /// Dolby Vision Profile 5: every picture is IPT-PQ-c2.
     dolby_vision_ipt: bool,
     /// Apple AVD: pictures over [`AVD_MAX_HEVC_SLICE_BYTES`] are refused.
     is_apple_avd: bool,
+    /// Reused VA buffer-ID list in `submit` (avoids per-frame allocations).
+    buffer_scratch: Vec<VABufferID>,
     zc: ZeroCopy,
     display: Display,
 }
@@ -322,7 +327,9 @@ impl VaapiHevcDecoder {
             track_signal: ColorSignal::from_track(track),
             dolby_vision_ipt: track.dolby_vision_profile == Some(5),
             sei_hdr: HdrMetadata::default(),
+            has_static_max_cll: false,
             is_apple_avd,
+            buffer_scratch: Vec::new(),
             zc: ZeroCopy::new(),
             display,
         };
@@ -744,9 +751,9 @@ impl VaapiHevcDecoder {
                 .session
                 .as_ref()
                 .ok_or_else(|| hw_err("no VA session for picture"))?;
-            let in_use: Vec<u32> = self.dpb.ids_in_use().collect();
+            let dpb = &self.dpb;
             self.zc
-                .pick_free(&session.surfaces, |s| in_use.contains(&s))
+                .pick_free(&session.surfaces, |s| dpb.ids_in_use().any(|id| id == s))
                 .ok_or_else(|| hw_err("no free VA surface (DPB larger than the surface pool)"))?
         };
         if self.seek_held.as_ref().is_some_and(|h| h.id == surface) {
@@ -1047,7 +1054,7 @@ impl VaapiHevcDecoder {
     }
 
     fn submit(
-        &self,
+        &mut self,
         pic: &PendingPicture,
         cur: &CurrentPicture,
         surface: VASurfaceID,
@@ -1058,10 +1065,11 @@ impl VaapiHevcDecoder {
             .ok_or_else(|| hw_err("no VA session"))?
             .context;
         let reference_frames = self.reference_frames(cur);
-        let mut buffers: Vec<VABufferID> = Vec::new();
+        let head_count = 1 + usize::from(pic.sps.scaling_list_enabled_flag);
+        let mut buffers = std::mem::take(&mut self.buffer_scratch);
+        buffers.clear();
+        buffers.reserve(head_count + pic.slices.len() * 2);
         let result = (|| -> Result<()> {
-            let api = self.api();
-            let dpy = self.dpy();
             let pp = [Self::build_picture_params(
                 pic,
                 cur,
@@ -1074,29 +1082,30 @@ impl VaapiHevcDecoder {
                 buffers.push(self.create_buffer(context, VAIQMatrixBufferType, &iq)?);
             }
             let head = buffers.len();
-            let mut slice_bufs = Vec::with_capacity(pic.slices.len());
             for (i, slice) in pic.slices.iter().enumerate() {
                 let last = i + 1 == pic.slices.len();
                 let sp = [Self::build_slice_params(slice, &reference_frames, last)];
-                let p = self.create_buffer(context, VASliceParameterBufferType, &sp)?;
-                buffers.push(p);
-                let d = self.create_buffer(context, VASliceDataBufferType, &slice.data[..])?;
-                buffers.push(d);
-                slice_bufs.push([p, d]);
+                buffers.push(self.create_buffer(context, VASliceParameterBufferType, &sp)?);
+                buffers.push(self.create_buffer(
+                    context,
+                    VASliceDataBufferType,
+                    &slice.data[..],
+                )?);
             }
+            let api = self.api();
+            let dpy = self.dpy();
             unsafe {
                 self.display.check(
                     (api.vaBeginPicture)(dpy, context, surface),
                     "vaBeginPicture",
                 )?;
-                let mut head_bufs = buffers[..head].to_vec();
                 let mut status =
-                    (api.vaRenderPicture)(dpy, context, head_bufs.as_mut_ptr(), head as c_int);
-                for sb in slice_bufs.iter_mut() {
+                    (api.vaRenderPicture)(dpy, context, buffers.as_mut_ptr(), head as c_int);
+                for pair in buffers[head..].chunks_exact_mut(2) {
                     if status != VA_STATUS_SUCCESS {
                         break;
                     }
-                    status = (api.vaRenderPicture)(dpy, context, sb.as_mut_ptr(), 2);
+                    status = (api.vaRenderPicture)(dpy, context, pair.as_mut_ptr(), 2);
                 }
                 // vaEndPicture must follow vaBeginPicture even after a failed render.
                 let end = (api.vaEndPicture)(dpy, context);
@@ -1106,10 +1115,12 @@ impl VaapiHevcDecoder {
             Ok(())
         })();
         unsafe {
-            for b in buffers {
+            for &b in &buffers {
                 (self.api().vaDestroyBuffer)(self.dpy(), b);
             }
         }
+        buffers.clear();
+        self.buffer_scratch = buffers;
         result
     }
 
@@ -1146,11 +1157,9 @@ impl VaapiHevcDecoder {
     /// `vaGetImage` has the GPU write a linear, cacheable image.
     fn read_frame(&mut self, pic: &HevcPicture) -> Result<VideoFrame> {
         let surface = pic.id;
-        let dpy = self.dpy();
-        let api = self.display.api.clone();
         unsafe {
-            self.display
-                .check((api.vaSyncSurface)(dpy, surface), "vaSyncSurface")?;
+            let status = (self.api().vaSyncSurface)(self.dpy(), surface);
+            self.display.check(status, "vaSyncSurface")?;
         }
         let trial = self.trial.next();
         let path = trial.unwrap_or(self.readback);
@@ -1228,9 +1237,8 @@ impl VaapiHevcDecoder {
     fn derive_frame(&mut self, surface: VASurfaceID, pts_secs: f64) -> Option<VideoFrame> {
         let fourcc = self.session.as_ref()?.fourcc;
         let dpy = self.dpy();
-        let api = self.display.api.clone();
         let mut image = VAImage::default();
-        let status = unsafe { (api.vaDeriveImage)(dpy, surface, &mut image) };
+        let status = unsafe { (self.api().vaDeriveImage)(dpy, surface, &mut image) };
         if status != VA_STATUS_SUCCESS {
             log::info!("vaDeriveImage unsupported (VAStatus {status:#x}), using vaGetImage");
             return None;
@@ -1251,7 +1259,7 @@ impl VaapiHevcDecoder {
             None
         };
         unsafe {
-            (api.vaDestroyImage)(dpy, image.image_id);
+            (self.api().vaDestroyImage)(dpy, image.image_id);
         }
         self.derive_works |= frame.is_some();
         frame
@@ -1268,16 +1276,14 @@ impl VaapiHevcDecoder {
             .ok_or_else(|| hw_err("no VA session"))?;
         let (fourcc, w, h) = (session.fourcc, session.coded_width, session.coded_height);
         let dpy = self.dpy();
-        let api = self.display.api.clone();
         let mut format = self
             .display
             .image_format(fourcc, image_bits_per_pixel(fourcc));
         let mut image = VAImage::default();
         unsafe {
-            self.display.check(
-                (api.vaCreateImage)(dpy, &mut format, w as c_int, h as c_int, &mut image),
-                "vaCreateImage",
-            )?;
+            let status =
+                (self.api().vaCreateImage)(dpy, &mut format, w as c_int, h as c_int, &mut image);
+            self.display.check(status, "vaCreateImage")?;
         }
         self.image = Some(image);
         Ok(image)
@@ -1287,20 +1293,17 @@ impl VaapiHevcDecoder {
     fn get_image_frame(&mut self, surface: VASurfaceID, pts_secs: f64) -> Result<VideoFrame> {
         let image = self.ensure_image()?;
         let dpy = self.dpy();
-        let api = self.display.api.clone();
         unsafe {
-            self.display.check(
-                (api.vaGetImage)(
-                    dpy,
-                    surface,
-                    0,
-                    0,
-                    image.width as c_uint,
-                    image.height as c_uint,
-                    image.image_id,
-                ),
-                "vaGetImage",
-            )?;
+            let status = (self.api().vaGetImage)(
+                dpy,
+                surface,
+                0,
+                0,
+                image.width as c_uint,
+                image.height as c_uint,
+                image.image_id,
+            );
+            self.display.check(status, "vaGetImage")?;
         }
         self.copy_image(&image, pts_secs)
     }
@@ -1387,10 +1390,25 @@ impl VaapiHevcDecoder {
         self.dolby_vision_ipt
     }
 
-    /// Record the static HDR metadata of a prefix / suffix SEI NAL unit.
+    /// Record the static HDR metadata of a prefix / suffix SEI NAL unit,
+    /// falling back to HDR10+ (ST 2094-40) peak luminance when static
+    /// MaxCLL is absent.
     fn handle_sei(&mut self, raw: &[u8]) {
         if let Some(hdr) = sei_hdr_metadata(raw) {
+            if hdr.max_cll.is_some() {
+                self.has_static_max_cll = true;
+            }
             self.sei_hdr = hdr.merge_fallback(&self.sei_hdr);
+        }
+        if !self.has_static_max_cll {
+            if let Some(bitstream::DynamicHdrMetadata::Hdr10Plus(hdr10p)) =
+                sei_dynamic_hdr_metadata(raw)
+            {
+                if let Some(peak) = hdr10p.peak_nits() {
+                    let nits = peak.round().clamp(1.0, 10_000.0) as u32;
+                    self.sei_hdr.max_cll = Some(nits);
+                }
+            }
         }
     }
 
@@ -1453,7 +1471,7 @@ fn image_bits_per_pixel(fourcc: u32) -> u32 {
     }
 }
 
-fn readback_name(path: Readback) -> &'static str {
+pub(super) fn readback_name(path: Readback) -> &'static str {
     match path {
         Readback::Derive => "vaDeriveImage",
         Readback::GetImage => "vaGetImage",
@@ -1612,6 +1630,40 @@ impl Drop for VaapiHevcDecoder {
 mod tests {
     use super::super::vaapi::seek_tests::check_seek_floor;
     use super::*;
+
+    #[test]
+    fn copy_plane_fast_unpadded_and_padded() {
+        // Unpadded plane: rows are contiguous.
+        let unpadded: Vec<u8> = (0..12u8).collect();
+        assert_eq!(copy_plane(&unpadded, 4, 3, 4), unpadded);
+
+        // Padded plane: sentinel bytes between rows must be skipped.
+        let padded = [
+            1, 2, 3, 4, 0xAA, 0xBB, // row 0 (pitch 6, row_bytes 4)
+            5, 6, 7, 8, 0xCC, 0xDD, // row 1
+            9, 10, 11, 12, // row 2 (exact end: no trailing padding required)
+        ];
+        assert_eq!(
+            copy_plane(&padded, 6, 3, 4),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        );
+
+        // Empty dimensions return an empty buffer without touching `src`.
+        assert!(copy_plane(&[], 0, 0, 4).is_empty());
+        assert!(copy_plane(&[], 0, 4, 0).is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "VA plane pitch smaller than row width")]
+    fn copy_plane_fast_rejects_narrow_pitch() {
+        let _ = copy_plane(&[0; 16], 3, 2, 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "source plane shorter than expected")]
+    fn copy_plane_fast_rejects_short_source() {
+        let _ = copy_plane(&[0; 10], 6, 3, 4);
+    }
 
     #[test]
     fn readback_image_formats() {

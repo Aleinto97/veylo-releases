@@ -160,10 +160,264 @@ impl Default for PictureColor {
     }
 }
 
+/// SEI `payloadType` of `user_data_registered_itu_t_t35` (ITU-T T.35).
+pub const SEI_USER_DATA_REGISTERED_ITU_T_T35: u32 = 4;
 /// SEI `payloadType` of `mastering_display_colour_volume` (SMPTE ST 2086).
 pub const SEI_MASTERING_DISPLAY_COLOUR_VOLUME: u32 = 137;
 /// SEI `payloadType` of `content_light_level_info` (CTA-861.3).
 pub const SEI_CONTENT_LIGHT_LEVEL_INFO: u32 = 144;
+
+/// ITU-T T.35 country code for the United States (used by HDR10+ and Dolby Vision).
+pub const ITU_T_T35_COUNTRY_CODE_US: u8 = 0xB5;
+/// ITU-T T.35 terminal provider code for Dolby Laboratories.
+pub const ITU_T_T35_PROVIDER_CODE_DOLBY: u16 = 0x003B;
+/// ITU-T T.35 terminal provider code for Samsung (SMPTE ST 2094-40 / HDR10+).
+pub const ITU_T_T35_PROVIDER_CODE_SAMSUNG: u16 = 0x003C;
+/// ITU-T T.35 provider-oriented code for SMPTE ST 2094-40 (HDR10+).
+pub const HDR10_PLUS_PROVIDER_ORIENTED_CODE: u16 = 0x0001;
+/// SMPTE ST 2094-40 `application_identifier` value.
+pub const HDR10_PLUS_APPLICATION_IDENTIFIER: u8 = 4;
+
+/// Dynamic HDR10+ metadata parsed from a SMPTE ST 2094-40 ITU-T T.35 payload
+/// (window 0 / full-frame summary).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Hdr10PlusMetadata {
+    pub application_version: u8,
+    /// `targeted_system_display_maximum_luminance` in units of 0.0001 cd/m² (27-bit).
+    pub targeted_system_display_max_luminance: u32,
+    /// Scene peak R/G/B (`maxscl[0..3]`) in units of 0.1 cd/m² (17-bit, nominal 0..=100000).
+    pub maxscl: [u32; 3],
+    /// Scene average of max(R, G, B) in units of 0.1 cd/m² (17-bit, nominal 0..=100000).
+    pub average_maxrgb: u32,
+    /// Optional tone-mapping Bézier knee point `(knee_point_x, knee_point_y)` (12-bit each).
+    pub knee_point: Option<(u16, u16)>,
+    /// Optional tone-mapping Bézier curve anchors (up to 15, 10-bit each).
+    pub bezier_anchors: Vec<u16>,
+}
+
+impl Hdr10PlusMetadata {
+    /// Maximum scene luminance from `maxscl` in cd/m² (nits), if present and non-zero.
+    /// Values are clamped to the ST 2094-40 nominal ceiling (10,000 cd/m²).
+    pub fn maxscl_peak_nits(&self) -> Option<f32> {
+        let raw = self.maxscl.iter().copied().max()?;
+        if raw == 0 {
+            return None;
+        }
+        Some((raw.min(100_000) as f32) / 10.0)
+    }
+
+    /// `targeted_system_display_maximum_luminance` in cd/m² (nits), if non-zero.
+    pub fn target_display_max_nits(&self) -> Option<f32> {
+        if self.targeted_system_display_max_luminance == 0 {
+            return None;
+        }
+        let nits = self.targeted_system_display_max_luminance as f32 / 10_000.0;
+        nits.is_finite().then_some(nits)
+    }
+
+    /// Safe dynamic peak luminance in cd/m² (nits) derived from `maxscl`,
+    /// falling back to `targeted_system_display_max_luminance` when `maxscl` is zero.
+    pub fn peak_nits(&self) -> Option<f32> {
+        self.maxscl_peak_nits()
+            .or_else(|| self.target_display_max_nits())
+    }
+}
+
+/// Where a Dolby Vision RPU marker was detected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DolbyVisionRpuSource {
+    /// ITU-T T.35 registered user data (`country_code=0xB5`, `provider_code=0x003B`).
+    T35,
+    /// HEVC NAL unit type 62 (`UNSPEC62`).
+    HevcUnspec62,
+}
+
+/// Lightweight marker for a detected Dolby Vision RPU without decoding or altering it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DolbyVisionRpuMarker {
+    pub source: DolbyVisionRpuSource,
+    /// Payload length in bytes (excluding codec NAL/OBU header).
+    pub payload_len: usize,
+}
+
+/// Dynamic HDR metadata detected from ITU-T T.35 user data or codec-specific markers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DynamicHdrMetadata {
+    Hdr10Plus(Hdr10PlusMetadata),
+    DolbyVision(DolbyVisionRpuMarker),
+}
+
+/// Parse an ITU-T T.35 `user_data_registered_itu_t_t35` payload (starting at
+/// `itu_t_t35_country_code`) for SMPTE ST 2094-40 (HDR10+) or Dolby Vision markers.
+/// Returns `None` for unrecognized providers or truncated/malformed payloads.
+pub fn parse_t35_payload(payload: &[u8]) -> Option<DynamicHdrMetadata> {
+    let mut pos = 0usize;
+    let country_code = *payload.get(pos)?;
+    pos += 1;
+    if country_code == 0xFF {
+        // itu_t_t35_country_code_extension_byte
+        payload.get(pos)?;
+        pos += 1;
+    }
+    if country_code != ITU_T_T35_COUNTRY_CODE_US {
+        return None;
+    }
+    let provider_bytes = payload.get(pos..pos + 2)?;
+    let provider_code = u16::from_be_bytes([provider_bytes[0], provider_bytes[1]]);
+    pos += 2;
+    match provider_code {
+        ITU_T_T35_PROVIDER_CODE_DOLBY => {
+            Some(DynamicHdrMetadata::DolbyVision(DolbyVisionRpuMarker {
+                source: DolbyVisionRpuSource::T35,
+                payload_len: payload.len(),
+            }))
+        }
+        ITU_T_T35_PROVIDER_CODE_SAMSUNG => {
+            let poc_bytes = payload.get(pos..pos + 2)?;
+            let provider_oriented_code = u16::from_be_bytes([poc_bytes[0], poc_bytes[1]]);
+            pos += 2;
+            if provider_oriented_code != HDR10_PLUS_PROVIDER_ORIENTED_CODE {
+                return None;
+            }
+            parse_hdr10_plus_app_data(&payload[pos..]).map(DynamicHdrMetadata::Hdr10Plus)
+        }
+        _ => None,
+    }
+}
+
+/// Parse an ITU-T T.35 payload specifically for SMPTE ST 2094-40 (HDR10+).
+pub fn parse_hdr10_plus_t35(payload: &[u8]) -> Option<Hdr10PlusMetadata> {
+    match parse_t35_payload(payload) {
+        Some(DynamicHdrMetadata::Hdr10Plus(m)) => Some(m),
+        _ => None,
+    }
+}
+
+/// Parse SMPTE ST 2094-40 application data starting at `application_identifier`.
+fn parse_hdr10_plus_app_data(data: &[u8]) -> Option<Hdr10PlusMetadata> {
+    let mut r = BitReader::new(data);
+    let application_identifier = r.read_bits(8).ok()? as u8;
+    if application_identifier != HDR10_PLUS_APPLICATION_IDENTIFIER {
+        return None;
+    }
+    let application_version = r.read_bits(8).ok()? as u8;
+    let num_windows = r.read_bits(2).ok()? as usize;
+    if num_windows == 0 {
+        return None;
+    }
+    // Skip processing window definitions for windows 1..num_windows.
+    for _ in 1..num_windows {
+        r.skip_bits(16 * 4 + 16 * 2 + 8 + 16 * 3 + 1).ok()?;
+    }
+    let targeted_system_display_max_luminance = r.read_bits(27).ok()?;
+    let targeted_peak_flag = r.read_flag().ok()?;
+    if targeted_peak_flag {
+        let rows = r.read_bits(5).ok()? as usize;
+        let cols = r.read_bits(5).ok()? as usize;
+        let bits = rows.checked_mul(cols)?.checked_mul(4)?;
+        r.skip_bits(bits).ok()?;
+    }
+
+    let mut maxscl = [0u32; 3];
+    let mut average_maxrgb = 0u32;
+    for w in 0..num_windows {
+        let s0 = r.read_bits(17).ok()?;
+        let s1 = r.read_bits(17).ok()?;
+        let s2 = r.read_bits(17).ok()?;
+        let avg = r.read_bits(17).ok()?;
+        if w == 0 {
+            maxscl = [s0, s1, s2];
+            average_maxrgb = avg;
+        }
+        let num_dist = r.read_bits(4).ok()? as usize;
+        // Each distribution entry: 7-bit index + 17-bit percentile.
+        r.skip_bits(num_dist.checked_mul(24)?).ok()?;
+        // fraction_bright_pixels: 10 bits.
+        r.skip_bits(10).ok()?;
+    }
+
+    // Optional Bézier tone-mapping curve (ST 2094-40 allows truncation before
+    // the mastering_display_actual_peak_luminance_flag or tone-mapping block;
+    // keep the scene luminance fields already parsed).
+    let mut knee_point = None;
+    let mut bezier_anchors = Vec::new();
+    let parse_tail = |r: &mut BitReader,
+                      knee_point: &mut Option<(u16, u16)>,
+                      bezier_anchors: &mut Vec<u16>|
+     -> Option<()> {
+        let md_peak_flag = r.read_flag().ok()?;
+        if md_peak_flag {
+            let rows = r.read_bits(5).ok()? as usize;
+            let cols = r.read_bits(5).ok()? as usize;
+            let bits = rows.checked_mul(cols)?.checked_mul(4)?;
+            r.skip_bits(bits).ok()?;
+        }
+        for w in 0..num_windows {
+            let tone_mapping_flag = r.read_flag().ok()?;
+            if tone_mapping_flag {
+                let kx = r.read_bits(12).ok()? as u16;
+                let ky = r.read_bits(12).ok()? as u16;
+                let num_anchors = r.read_bits(4).ok()? as usize;
+                if w == 0 {
+                    let mut anchors = Vec::with_capacity(num_anchors);
+                    for _ in 0..num_anchors {
+                        anchors.push(r.read_bits(10).ok()? as u16);
+                    }
+                    *knee_point = Some((kx, ky));
+                    *bezier_anchors = anchors;
+                } else {
+                    r.skip_bits(num_anchors.checked_mul(10)?).ok()?;
+                }
+            }
+            let color_sat_flag = r.read_flag().ok()?;
+            if color_sat_flag {
+                r.skip_bits(6).ok()?;
+            }
+        }
+        Some(())
+    };
+    let _ = parse_tail(&mut r, &mut knee_point, &mut bezier_anchors);
+
+    Some(Hdr10PlusMetadata {
+        application_version,
+        targeted_system_display_max_luminance,
+        maxscl,
+        average_maxrgb,
+        knee_point,
+        bezier_anchors,
+    })
+}
+
+/// Dynamic HDR metadata from one SEI RBSP (`sei_rbsp()`, H.264 7.3.2.3 /
+/// HEVC 7.3.5, without the NAL header): returns the first recognized
+/// ITU-T T.35 (`payloadType == 4`) message carrying HDR10+ or a Dolby Vision marker.
+pub fn parse_sei_dynamic_hdr_metadata(rbsp: &[u8]) -> Option<DynamicHdrMetadata> {
+    let mut pos = 0usize;
+    let read_ff_coded = |pos: &mut usize| -> Option<u32> {
+        let mut value = 0u32;
+        loop {
+            let b = *rbsp.get(*pos)?;
+            *pos += 1;
+            value = value.checked_add(u32::from(b))?;
+            if b != 0xff {
+                return Some(value);
+            }
+        }
+    };
+    while pos + 2 <= rbsp.len() && !(rbsp[pos] == 0x80 && rbsp[pos + 1..].iter().all(|&b| b == 0)) {
+        let payload_type = read_ff_coded(&mut pos)?;
+        let size = read_ff_coded(&mut pos)? as usize;
+        let end = pos.checked_add(size)?;
+        let payload = rbsp.get(pos..end)?;
+        pos = end;
+        if payload_type == SEI_USER_DATA_REGISTERED_ITU_T_T35 {
+            if let Some(meta) = parse_t35_payload(payload) {
+                return Some(meta);
+            }
+        }
+    }
+    None
+}
 
 /// Static HDR metadata from one SEI RBSP (`sei_rbsp()`, H.264 7.3.2.3 /
 /// HEVC 7.3.5, without the NAL header): every `mastering_display_colour_
@@ -498,6 +752,43 @@ pub fn sei_hdr_metadata_from_ebsp(ebsp: &[u8]) -> HdrMetadata {
         return HdrMetadata::default();
     }
     parse_sei_hdr_metadata(&rbsp_from_ebsp(ebsp))
+}
+
+/// Whether an SEI payload (EBSP, without the NAL header) may carry an
+/// ITU-T T.35 (`payloadType == 4`) dynamic HDR message: walks the message
+/// headers in place, without unescaping or allocating.
+pub fn sei_may_carry_dynamic_hdr(ebsp: &[u8]) -> bool {
+    let mut c = EbspCursor {
+        data: ebsp,
+        pos: 0,
+        zeros: 0,
+    };
+    loop {
+        let Some(payload_type) = c.read_ff_coded() else {
+            return false;
+        };
+        if payload_type == SEI_USER_DATA_REGISTERED_ITU_T_T35 {
+            return true;
+        }
+        let Some(size) = c.read_ff_coded() else {
+            return false;
+        };
+        for _ in 0..size {
+            if c.next_byte().is_none() {
+                return false;
+            }
+        }
+    }
+}
+
+/// Dynamic HDR metadata (HDR10+ / Dolby Vision T.35 marker) of an SEI
+/// payload in EBSP form (the NAL unit without its header), skipping the
+/// unescape entirely when no T.35 message is present.
+pub fn sei_dynamic_hdr_metadata_from_ebsp(ebsp: &[u8]) -> Option<DynamicHdrMetadata> {
+    if !sei_may_carry_dynamic_hdr(ebsp) {
+        return None;
+    }
+    parse_sei_dynamic_hdr_metadata(&rbsp_from_ebsp(ebsp))
 }
 
 /// Calls `f` with the `payloadType` of every message of an SEI payload
@@ -1136,6 +1427,201 @@ pub(crate) mod tests {
         let mut short = sei_message(SEI_CONTENT_LIGHT_LEVEL_INFO, &[1, 2]);
         short.push(0x80);
         assert_eq!(parse_sei_hdr_metadata(&short), HdrMetadata::default());
+    }
+
+    pub(crate) fn hdr10_plus_t35_payload(
+        app_version: u8,
+        target_max_lum_e4: u32,
+        maxscl: [u32; 3],
+        avg_maxrgb: u32,
+        percentiles: &[(u8, u32)],
+        bezier: Option<(u16, u16, &[u16])>,
+    ) -> Vec<u8> {
+        let mut bits: Vec<bool> = Vec::new();
+        let push = |bits: &mut Vec<bool>, val: u32, count: u32| {
+            for i in (0..count).rev() {
+                bits.push((val >> i) & 1 == 1);
+            }
+        };
+        push(&mut bits, u32::from(HDR10_PLUS_APPLICATION_IDENTIFIER), 8);
+        push(&mut bits, u32::from(app_version), 8);
+        push(&mut bits, 1, 2); // num_windows = 1
+        push(&mut bits, target_max_lum_e4, 27);
+        push(&mut bits, 0, 1); // targeted_system_display_actual_peak_luminance_flag
+        for v in maxscl {
+            push(&mut bits, v, 17);
+        }
+        push(&mut bits, avg_maxrgb, 17);
+        push(&mut bits, percentiles.len() as u32, 4);
+        for &(idx, val) in percentiles {
+            push(&mut bits, u32::from(idx), 7);
+            push(&mut bits, val, 17);
+        }
+        push(&mut bits, 0, 10); // fraction_bright_pixels
+        push(&mut bits, 0, 1); // mastering_display_actual_peak_luminance_flag
+        if let Some((kx, ky, anchors)) = bezier {
+            push(&mut bits, 1, 1); // tone_mapping_flag
+            push(&mut bits, u32::from(kx), 12);
+            push(&mut bits, u32::from(ky), 12);
+            push(&mut bits, anchors.len() as u32, 4);
+            for &a in anchors {
+                push(&mut bits, u32::from(a), 10);
+            }
+        } else {
+            push(&mut bits, 0, 1);
+        }
+        push(&mut bits, 0, 1); // color_saturation_mapping_flag
+
+        let mut out = vec![ITU_T_T35_COUNTRY_CODE_US];
+        out.extend_from_slice(&ITU_T_T35_PROVIDER_CODE_SAMSUNG.to_be_bytes());
+        out.extend_from_slice(&HDR10_PLUS_PROVIDER_ORIENTED_CODE.to_be_bytes());
+        let mut byte = 0u8;
+        for (i, &bit) in bits.iter().enumerate() {
+            byte = (byte << 1) | u8::from(bit);
+            if i % 8 == 7 {
+                out.push(byte);
+                byte = 0;
+            }
+        }
+        let rem = bits.len() % 8;
+        if rem != 0 {
+            out.push(byte << (8 - rem));
+        }
+        out
+    }
+
+    #[test]
+    fn hdr10_plus_t35_and_sei_parsing() {
+        let anchors = [100u16, 250, 500, 750];
+        let payload = hdr10_plus_t35_payload(
+            1,
+            4_000_000, // 400 nits
+            [12_000, 10_500, 8_000],
+            3_200,
+            &[(1, 500), (50, 3_000), (99, 11_500)],
+            Some((120, 240, &anchors)),
+        );
+        let parsed = parse_hdr10_plus_t35(&payload).expect("valid HDR10+ T.35");
+        assert_eq!(parsed.application_version, 1);
+        assert_eq!(parsed.targeted_system_display_max_luminance, 4_000_000);
+        assert_eq!(parsed.maxscl, [12_000, 10_500, 8_000]);
+        assert_eq!(parsed.average_maxrgb, 3_200);
+        assert_eq!(parsed.knee_point, Some((120, 240)));
+        assert_eq!(parsed.bezier_anchors, anchors);
+        assert_eq!(parsed.maxscl_peak_nits(), Some(1200.0));
+        assert_eq!(parsed.target_display_max_nits(), Some(400.0));
+        assert_eq!(parsed.peak_nits(), Some(1200.0));
+
+        // Zero maxscl falls back to targeted display max luminance.
+        let zero_scl = hdr10_plus_t35_payload(0, 10_000_000, [0, 0, 0], 0, &[], None);
+        let parsed_zero = parse_hdr10_plus_t35(&zero_scl).expect("valid HDR10+ no bezier");
+        assert_eq!(parsed_zero.knee_point, None);
+        assert!(parsed_zero.bezier_anchors.is_empty());
+        assert_eq!(parsed_zero.maxscl_peak_nits(), None);
+        assert_eq!(parsed_zero.peak_nits(), Some(1000.0));
+
+        // Clamping oversized maxscl (> 100_000).
+        let clamped = Hdr10PlusMetadata {
+            maxscl: [131_071, 0, 0],
+            ..Default::default()
+        };
+        assert_eq!(clamped.maxscl_peak_nits(), Some(10_000.0));
+
+        // SEI RBSP & EBSP roundtrip (with emulation prevention bytes).
+        let mut rbsp = sei_message(SEI_USER_DATA_REGISTERED_ITU_T_T35, &payload);
+        rbsp.push(0x80);
+        let ebsp = escape(&rbsp);
+        assert!(sei_may_carry_dynamic_hdr(&ebsp));
+        assert_eq!(
+            sei_dynamic_hdr_metadata_from_ebsp(&ebsp),
+            Some(DynamicHdrMetadata::Hdr10Plus(parsed.clone()))
+        );
+        assert_eq!(
+            parse_sei_dynamic_hdr_metadata(&rbsp),
+            Some(DynamicHdrMetadata::Hdr10Plus(parsed))
+        );
+
+        // No T.35 message skips dynamic HDR parsing.
+        let mut no_t35 = sei_message(SEI_CONTENT_LIGHT_LEVEL_INFO, &[0, 100, 0, 50]);
+        no_t35.push(0x80);
+        let no_t35_ebsp = escape(&no_t35);
+        assert!(!sei_may_carry_dynamic_hdr(&no_t35_ebsp));
+        assert_eq!(sei_dynamic_hdr_metadata_from_ebsp(&no_t35_ebsp), None);
+    }
+
+    #[test]
+    fn t35_edge_cases_and_dolby_vision_marker() {
+        // Empty and truncated headers.
+        assert_eq!(parse_t35_payload(&[]), None);
+        assert_eq!(parse_t35_payload(&[ITU_T_T35_COUNTRY_CODE_US]), None);
+        assert_eq!(parse_t35_payload(&[ITU_T_T35_COUNTRY_CODE_US, 0x00]), None);
+        assert_eq!(
+            parse_t35_payload(&[ITU_T_T35_COUNTRY_CODE_US, 0x00, 0x3C, 0x00]),
+            None
+        );
+
+        // Wrong country code, provider code, provider-oriented code, app_id.
+        let valid = hdr10_plus_t35_payload(1, 4_000_000, [5000, 4000, 3000], 1000, &[], None);
+        let mut bad = valid.clone();
+        bad[0] = 0xB4;
+        assert_eq!(parse_t35_payload(&bad), None);
+
+        let mut bad = valid.clone();
+        bad[2] = 0x3D;
+        assert_eq!(parse_t35_payload(&bad), None);
+
+        let mut bad = valid.clone();
+        bad[4] = 0x02;
+        assert_eq!(parse_t35_payload(&bad), None);
+
+        let mut bad = valid.clone();
+        bad[5] = 0x05; // application_identifier != 4
+        assert_eq!(parse_t35_payload(&bad), None);
+
+        // num_windows == 0.
+        let mut bad = valid.clone();
+        bad[7] &= 0x3F;
+        assert_eq!(parse_t35_payload(&bad), None);
+
+        // Truncated inside required scene luminance bytes returns None without panicking.
+        for len in 0..14 {
+            let _ = parse_t35_payload(&valid[..len.min(valid.len())]);
+        }
+        assert_eq!(parse_t35_payload(&valid[..10]), None);
+
+        // Truncated after scene luminance (before tone-mapping tail) keeps maxscl.
+        let with_bezier = hdr10_plus_t35_payload(
+            1,
+            4_000_000,
+            [9_000, 8_000, 7_000],
+            2_500,
+            &[],
+            Some((100, 200, &[300, 400])),
+        );
+        let partial = parse_hdr10_plus_t35(&with_bezier[..with_bezier.len() - 2])
+            .expect("partial HDR10+ keeps luminance");
+        assert_eq!(partial.maxscl, [9_000, 8_000, 7_000]);
+        assert_eq!(partial.average_maxrgb, 2_500);
+        assert_eq!(partial.knee_point, None);
+
+        // Dolby Vision T.35 marker.
+        let dv_t35 = [
+            ITU_T_T35_COUNTRY_CODE_US,
+            0x00,
+            0x3B,
+            0x00,
+            0x00,
+            0x11,
+            0x22,
+        ];
+        assert_eq!(
+            parse_t35_payload(&dv_t35),
+            Some(DynamicHdrMetadata::DolbyVision(DolbyVisionRpuMarker {
+                source: DolbyVisionRpuSource::T35,
+                payload_len: dv_t35.len(),
+            }))
+        );
+        assert_eq!(parse_hdr10_plus_t35(&dv_t35), None);
     }
 
     #[test]

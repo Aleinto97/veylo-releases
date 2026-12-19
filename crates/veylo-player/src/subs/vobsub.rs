@@ -582,7 +582,10 @@ impl VobSubDecoder {
         }
         // Bounded bytes as well as count: evict the oldest, but always keep
         // the newest event.
-        let mut total: usize = self.events.iter().map(event_bytes).sum();
+        let mut total: usize = self
+            .events
+            .iter()
+            .fold(0usize, |acc, e| acc.saturating_add(event_bytes(e)));
         let mut evict = 0;
         while total > MAX_EVENT_BYTES && evict + 1 < self.events.len() {
             total -= event_bytes(&self.events[evict]);
@@ -751,6 +754,9 @@ fn pes_payload_start(body: &[u8]) -> Option<usize> {
 /// (`0xBD`) payloads of one sub-stream (`0x20..=0x3F`) until the SPU's own
 /// size is reached.
 pub fn read_ps_spu(sub: &[u8], pos: usize) -> Option<Vec<u8>> {
+    if pos >= sub.len() {
+        return None;
+    }
     let limit = sub.len().min(pos.saturating_add(MAX_SUB_SCAN));
     let mut p = pos;
     let mut out: Vec<u8> = Vec::new();
@@ -1597,5 +1603,13 @@ pub(crate) mod tests {
         let e = SubtitleEngine::load_file(&idx_path).unwrap_err();
         assert!(e.to_string().contains(".sub"), "{e}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_ps_spu_extreme_pos_does_not_overflow() {
+        let data = [0u8; 32];
+        assert_eq!(read_ps_spu(&data, usize::MAX), None);
+        assert_eq!(read_ps_spu(&data, usize::MAX - 2), None);
+        assert_eq!(read_ps_spu(&data, data.len()), None);
     }
 }

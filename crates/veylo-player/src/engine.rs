@@ -516,6 +516,8 @@ pub struct EngineState {
     /// Why audio is not playing (no decoder for the track, no output
     /// device, decoding keeps failing); `None` while audio is fine.
     pub audio_error: Option<String>,
+    /// Active A-B loop range `(start_secs, end_secs)`, or `None` when disabled.
+    pub ab_loop: Option<(f64, f64)>,
     /// Most recent error (playback keeps going where it can).
     pub error: Option<String>,
 }
@@ -563,6 +565,7 @@ impl Default for EngineState {
             buffering: false,
             buffered_ahead_secs: 0.0,
             audio_error: None,
+            ab_loop: None,
             error: None,
         }
     }
@@ -607,6 +610,9 @@ pub enum EngineCommand {
     /// Pause (if playing) and show the next decoded picture, moving the
     /// position to it. Playing again resumes from there.
     StepFrame,
+    /// Pause (if playing) and step back by one nominal frame duration,
+    /// showing the picture at that position.
+    StepFrameBackward,
     /// Reply with a copy of the newest picture handed to the host when it
     /// is a CPU frame (`None` before the first picture or when it was a
     /// zero-copy DMA-BUF one; draw that with
@@ -614,6 +620,11 @@ pub enum EngineCommand {
     /// While playing, the first capture may answer with the next picture
     /// shown. See [`PlayerHandle::capture_cpu_frame`].
     CaptureCpuFrame(FrameReply),
+    /// Set or clear the A-B loop range `(start_secs, end_secs)`.
+    /// Non-finite, negative, or inverted (`end_secs <= start_secs`) ranges are
+    /// ignored; when duration is known, endpoints are clamped to `0.0..=duration_secs`.
+    /// Passing `None` clears the loop.
+    SetAbLoop(Option<(f64, f64)>),
     /// Stop playback and end the worker thread.
     Stop,
 }
@@ -695,6 +706,24 @@ impl EngineFrame {
 // Handle and entry point
 // ---------------------------------------------------------------------------
 
+/// Validate and optionally clamp an A-B loop range `(start_secs, end_secs)`.
+/// Returns `None` for non-finite, negative, or inverted (`end <= start`) ranges,
+/// and when clamping to a known positive `duration` leaves no positive span.
+fn normalize_ab_loop(start: f64, end: f64, duration: f64) -> Option<(f64, f64)> {
+    if !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start {
+        return None;
+    }
+    let (start, end) = if duration.is_finite() && duration > 0.0 {
+        (start.min(duration), end.min(duration))
+    } else {
+        (start, end)
+    };
+    if end <= start {
+        return None;
+    }
+    Some((start, end))
+}
+
 fn lock_state<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
     // Plain data: a panic elsewhere cannot leave it torn.
     state.lock().unwrap_or_else(|p| p.into_inner())
@@ -752,7 +781,9 @@ impl PlayerHandle {
             return Ok(());
         }
         let pausing = match cmd {
-            EngineCommand::Pause | EngineCommand::StepFrame => true,
+            EngineCommand::Pause | EngineCommand::StepFrame | EngineCommand::StepFrameBackward => {
+                true
+            }
             EngineCommand::TogglePause => self.state_arc().paused,
             _ => false,
         };
@@ -776,6 +807,16 @@ impl PlayerHandle {
         } else {
             EngineCommand::Play
         })
+    }
+
+    /// Set or clear the A-B loop range `(start_secs, end_secs)`.
+    pub fn set_ab_loop(&self, range: Option<(f64, f64)>) -> Result<()> {
+        self.send(EngineCommand::SetAbLoop(range))
+    }
+
+    /// Clear any active A-B loop.
+    pub fn clear_ab_loop(&self) -> Result<()> {
+        self.send(EngineCommand::SetAbLoop(None))
     }
 
     /// The latest published state (a deep copy, made outside the lock).
@@ -1437,6 +1478,7 @@ fn build_worker_with(
         last_clock_frozen: None,
         capture_armed: false,
         pending_captures: Vec::new(),
+        ab_loop: None,
         diag: EngineDiag::new(),
         diag_shared: Arc::clone(&diagnostics),
         trace,
@@ -2314,6 +2356,8 @@ struct Worker {
     reconnect: Option<Reconnect>,
     /// Audio decode errors in a row.
     audio_decode_errors: u32,
+    /// Active A-B loop range `(start_secs, end_secs)`, clamped to `duration` when known.
+    ab_loop: Option<(f64, f64)>,
     /// Start of the current audio-clock stall check: when, and the clock.
     clock_watch: Option<(Instant, f64)>,
     /// Audio outputs dropped for a stalled clock since the track was chosen
@@ -2622,6 +2666,7 @@ impl Worker {
             self.update_buffering();
             self.check_audio_clock_stall();
             let wait = self.present_due();
+            self.check_ab_loop();
             self.check_ended();
             self.maybe_publish();
 
@@ -2825,6 +2870,7 @@ impl Worker {
                             | EngineCommand::SelectSubtitle(_)
                             | EngineCommand::NextSubtitleTrack
                             | EngineCommand::StepFrame
+                            | EngineCommand::StepFrameBackward
                     );
                     if seeks_itself {
                         if let Some(target) = pending_seek.take() {
@@ -2939,6 +2985,7 @@ impl Worker {
                 self.apply_audio_effects();
             }
             EngineCommand::StepFrame => self.step_frame(),
+            EngineCommand::StepFrameBackward => self.step_frame_backward(),
             EngineCommand::CaptureCpuFrame(reply) => {
                 // Nothing changes: no state publish needed. A host that
                 // gave up waiting dropped the receiver; that is fine.
@@ -2952,6 +2999,14 @@ impl Worker {
                 }
                 return Flow::Continue;
             }
+            EngineCommand::SetAbLoop(range) => match range {
+                None => self.ab_loop = None,
+                Some((start, end)) => {
+                    if let Some(normalized) = normalize_ab_loop(start, end, self.duration) {
+                        self.ab_loop = Some(normalized);
+                    }
+                }
+            },
             EngineCommand::Stop => return Flow::Stop,
         }
         self.dirty = true;
@@ -3036,6 +3091,31 @@ impl Worker {
         self.stepped = true;
         self.step_pending = true;
         // The paused-seek preview path decodes and shows one picture.
+        self.preview_pending = true;
+        self.dirty = true;
+    }
+
+    /// `StepFrameBackward`: pause, then seek back by one nominal frame
+    /// duration (clamped to `0.0`) so the paused preview path shows the
+    /// previous picture.
+    fn step_frame_backward(&mut self) {
+        if self.video_dec.is_none() {
+            return;
+        }
+        if !self.paused {
+            self.set_paused(true);
+        }
+        let fps = self
+            .video_track
+            .as_ref()
+            .map(|t| t.fps)
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .unwrap_or(24.0);
+        let step = 1.0 / fps;
+        let anchor = self.last_delivered_pts.unwrap_or_else(|| self.position());
+        let target = (anchor - step).max(0.0);
+        self.seek_to(target);
+        self.stepped = true;
         self.preview_pending = true;
         self.dirty = true;
     }
@@ -3374,12 +3454,12 @@ impl Worker {
         target.clamp(0.0, upper)
     }
 
-    fn seek_to(&mut self, target: f64) {
+    fn seek_to(&mut self, target: f64) -> bool {
         let target = self.clamp_seek(target);
         log::debug!("seek to {target:.3} s");
         if let Err(e) = self.demuxer.seek(target) {
             self.record_error(format!("seek to {target:.3} s failed: {e}"));
-            return;
+            return false;
         }
         // The seek's floor replaces any catch-up floor.
         self.catch_up_floor = false;
@@ -3437,6 +3517,7 @@ impl Worker {
             self.diag.seek_at = Some(Instant::now());
         }
         self.trace_event(TraceKind::Seek, target, target as f32, 0.0);
+        true
     }
 
     fn select_audio_index(&mut self, index: usize) {
@@ -4581,6 +4662,19 @@ impl Worker {
         );
     }
 
+    fn check_ab_loop(&mut self) {
+        let Some((start, end)) = self.ab_loop else {
+            return;
+        };
+        if self.paused || self.buffering {
+            return;
+        }
+        if self.position() >= end && !self.seek_to(start) {
+            self.ab_loop = None;
+            self.dirty = true;
+        }
+    }
+
     fn check_ended(&mut self) {
         if self.ended || !self.eos || !self.queue.is_empty() {
             return;
@@ -4604,6 +4698,13 @@ impl Worker {
         {
             // Nothing audible or visible: let the clock reach the end.
             return;
+        }
+        if let Some((start, _)) = self.ab_loop {
+            log::debug!("ab loop reached end of stream; seeking to {start:.3} s");
+            if self.seek_to(start) {
+                return;
+            }
+            self.ab_loop = None;
         }
         log::debug!("playback ended");
         self.ended = true;
@@ -4720,6 +4821,7 @@ impl Worker {
         st.speed = self.clock.speed();
         st.volume = self.volume;
         st.muted = self.muted;
+        st.ab_loop = self.ab_loop;
         st.selected_audio_id = selected_audio_id;
         st.selected_subtitle_id = selected_subtitle_id;
         st.has_external_subtitle = self.external_subs.is_some();
@@ -6138,6 +6240,25 @@ mod tests {
     }
 
     #[test]
+    fn step_frame_backward_pauses_and_seeks_back() {
+        let (mut b, seeks, _, _) = manual_worker(4.0);
+        let w = &mut b.worker;
+        w.seek_to(2.0);
+        seeks.lock().unwrap().clear();
+
+        w.handle_command(EngineCommand::StepFrameBackward);
+        assert!(w.paused, "stepping backward pauses");
+        let last_seek = *seeks.lock().unwrap().last().expect("seek backward");
+        assert!((0.0..2.0).contains(&last_seek), "seeked to {last_seek}");
+
+        // Clamps cleanly to 0.0 near start.
+        w.seek_to(0.01);
+        seeks.lock().unwrap().clear();
+        w.handle_command(EngineCommand::StepFrameBackward);
+        assert_eq!(*seeks.lock().unwrap().last().expect("clamped seek"), 0.0);
+    }
+
+    #[test]
     fn step_frame_pauses_and_advances_one_picture() {
         let (mut b, seeks, _, _) = manual_worker(4.0);
         let frames = b.frame_rx.clone();
@@ -6447,6 +6568,7 @@ mod tests {
                 dialogue_boost_db: 40.0,
                 night_mode: true,
                 spatial_audio: true,
+                ..Default::default()
             }))
             .expect("dsp");
         let st = wait_for(&handle, "dsp", |s| s.audio_dsp.night_mode);
@@ -8979,6 +9101,87 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
             ptr,
             "the pool survived the old session's end"
         );
+    }
+
+    #[test]
+    fn ab_loop_normalize_validates_and_clamps() {
+        assert_eq!(normalize_ab_loop(2.0, 5.0, 10.0), Some((2.0, 5.0)));
+        assert_eq!(normalize_ab_loop(0.0, 10.0, 10.0), Some((0.0, 10.0)));
+        // Clamps end to known duration.
+        assert_eq!(normalize_ab_loop(4.0, 25.0, 10.0), Some((4.0, 10.0)));
+        // When duration is unknown (0), valid finite ranges pass through unchanged.
+        assert_eq!(normalize_ab_loop(4.0, 25.0, 0.0), Some((4.0, 25.0)));
+        // Invalid ranges are rejected.
+        assert_eq!(normalize_ab_loop(f64::NAN, 5.0, 10.0), None);
+        assert_eq!(normalize_ab_loop(1.0, f64::NAN, 10.0), None);
+        assert_eq!(normalize_ab_loop(f64::INFINITY, 5.0, 10.0), None);
+        assert_eq!(normalize_ab_loop(1.0, f64::INFINITY, 10.0), None);
+        assert_eq!(normalize_ab_loop(-1.0, 5.0, 10.0), None);
+        assert_eq!(normalize_ab_loop(5.0, 5.0, 10.0), None);
+        assert_eq!(normalize_ab_loop(6.0, 5.0, 10.0), None);
+        // Range entirely past known duration collapses after clamping.
+        assert_eq!(normalize_ab_loop(12.0, 15.0, 10.0), None);
+    }
+
+    #[test]
+    fn ab_loop_command_sets_clamps_ignores_invalid_and_clears() {
+        let mut built = playing_worker(10.0);
+        let w = &mut built.worker;
+        assert_eq!(w.state.ab_loop, None);
+
+        // Set a valid range.
+        w.handle_command(EngineCommand::SetAbLoop(Some((2.0, 6.0))));
+        w.refresh_state();
+        assert_eq!(w.ab_loop, Some((2.0, 6.0)));
+        assert_eq!(w.state.ab_loop, Some((2.0, 6.0)));
+
+        // Invalid range is ignored and keeps the active loop.
+        w.handle_command(EngineCommand::SetAbLoop(Some((8.0, 4.0))));
+        w.handle_command(EngineCommand::SetAbLoop(Some((f64::NAN, 5.0))));
+        w.handle_command(EngineCommand::SetAbLoop(Some((-1.0, 5.0))));
+        w.refresh_state();
+        assert_eq!(w.state.ab_loop, Some((2.0, 6.0)));
+
+        // Clamped to duration.
+        w.handle_command(EngineCommand::SetAbLoop(Some((3.0, 20.0))));
+        w.refresh_state();
+        assert_eq!(w.state.ab_loop, Some((3.0, 10.0)));
+
+        // Clear cleanly.
+        w.handle_command(EngineCommand::SetAbLoop(None));
+        w.refresh_state();
+        assert_eq!(w.ab_loop, None);
+        assert_eq!(w.state.ab_loop, None);
+    }
+
+    #[test]
+    fn ab_loop_wraps_position_back_to_start_when_reaching_end() {
+        let mut built = playing_worker(10.0);
+        let w = &mut built.worker;
+        w.paused = false;
+        w.buffering = false;
+        w.ended = false;
+        w.clock.set_paused(false);
+        w.handle_command(EngineCommand::SetAbLoop(Some((2.0, 5.0))));
+
+        // Before end: does not wrap.
+        w.clock.set_time(4.5);
+        w.check_ab_loop();
+        assert!(w.position() >= 4.5 && w.position() < 5.0);
+
+        // At/past end: seeks back to start.
+        w.clock.set_time(5.2);
+        w.check_ab_loop();
+        assert!((w.clock.current_time() - 2.0).abs() < 0.05);
+        assert!(!w.ended);
+
+        // When paused: does not wrap.
+        w.paused = true;
+        w.buffering = false;
+        w.clock.set_paused(true);
+        w.clock.set_time(6.0);
+        w.check_ab_loop();
+        assert!((w.clock.current_time() - 6.0).abs() < 0.05);
     }
 }
 

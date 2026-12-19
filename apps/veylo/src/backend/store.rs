@@ -45,6 +45,10 @@ pub struct Settings {
     pub native_player: bool,
     /// Rust player: dialogue (centre channel) boost in dB, `0.0..=12.0` (0 = off).
     pub rust_dialogue_boost_db: f32,
+    /// Rust player: ReplayGain / loudness gain trim in dB, `-24.0..=12.0` (0 = off).
+    pub rust_replay_gain_db: f32,
+    /// Rust player: 5-band graphic EQ gains (60, 250, 1k, 4k, 12k Hz) in dB, `-12.0..=12.0`.
+    pub rust_eq_gains_db: [f32; 5],
     /// Rust player: headphone-style spatial downmix of surround tracks to stereo.
     pub rust_spatial_audio: bool,
     /// Rust player: Contrast Adaptive Sharpening strength, `0.0..=1.0` (0 = off).
@@ -191,6 +195,8 @@ impl Default for Settings {
             prefetch_sources: false,
             native_player: cfg!(target_os = "linux"),
             rust_dialogue_boost_db: 0.0,
+            rust_replay_gain_db: 0.0,
+            rust_eq_gains_db: [0.0; 5],
             rust_spatial_audio: false,
             rust_sharpness: 0.0,
             rust_deband: 0.0,
@@ -211,6 +217,16 @@ pub(super) fn parse_max_bitrate(v: &Value) -> Option<u32> {
         .and_then(Value::as_u64)
         .filter(|n| *n <= 500)
         .map(|n| n as u32)
+}
+
+fn parse_eq_gains(v: &Value) -> [f32; 5] {
+    let mut out = [0.0; 5];
+    if let Some(arr) = v.as_array() {
+        for (dst, src) in out.iter_mut().zip(arr.iter()) {
+            *dst = finite_f32(src, 0.0, -12.0, 12.0);
+        }
+    }
+    out
 }
 
 static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
@@ -247,6 +263,8 @@ fn parse_settings(v: &Value) -> Settings {
             .as_bool()
             .unwrap_or(cfg!(target_os = "linux")),
         rust_dialogue_boost_db: finite_f32(&v["rust_dialogue_boost_db"], 0.0, 0.0, 12.0),
+        rust_replay_gain_db: finite_f32(&v["rust_replay_gain_db"], 0.0, -24.0, 12.0),
+        rust_eq_gains_db: parse_eq_gains(&v["rust_eq_gains_db"]),
         rust_spatial_audio: v["rust_spatial_audio"].as_bool().unwrap_or(false),
         rust_sharpness: finite_f32(&v["rust_sharpness"], 0.0, 0.0, 1.0),
         rust_deband: finite_f32(&v["rust_deband"], 0.0, 0.0, 1.0),
@@ -416,6 +434,8 @@ fn settings_json(settings: &Settings) -> Value {
         "prefetch_sources": settings.prefetch_sources,
         "native_player": settings.native_player,
         "rust_dialogue_boost_db": clamp_f32(settings.rust_dialogue_boost_db, 0.0, 0.0, 12.0),
+        "rust_replay_gain_db": clamp_f32(settings.rust_replay_gain_db, 0.0, -24.0, 12.0),
+        "rust_eq_gains_db": settings.rust_eq_gains_db.map(|g| clamp_f32(g, 0.0, -12.0, 12.0)),
         "rust_spatial_audio": settings.rust_spatial_audio,
         "rust_sharpness": clamp_f32(settings.rust_sharpness, 0.0, 0.0, 1.0),
         "rust_deband": clamp_f32(settings.rust_deband, 0.0, 0.0, 1.0),
@@ -1596,6 +1616,8 @@ mod tests {
 
         let custom = Settings {
             rust_dialogue_boost_db: 6.5,
+            rust_replay_gain_db: -4.0,
+            rust_eq_gains_db: [2.0, -1.5, 0.0, 3.0, -2.5],
             rust_spatial_audio: true,
             rust_sharpness: 0.3,
             rust_deband: 0.7,
@@ -1630,10 +1652,13 @@ mod tests {
         // Out-of-range, non-finite and unknown values are tamed on load and on save.
         let wild = parse_settings(&json!({
             "rust_dialogue_boost_db": 99.0, "rust_sharpness": -1.0, "rust_deband": "x",
+            "rust_replay_gain_db": -99.0, "rust_eq_gains_db": [99.0, -99.0, "bad", 1.0],
             "rust_hdr_tone_map": "aces", "rust_hdr_target_nits": 1.0, "rust_ssd_cache": "yes",
             "rust_dynamic_peak": "no", "rust_contrast_recovery": 5.0, "rust_perceptual_gamut": 0,
             "rust_output_gamut": "rec2020",
         }));
+        assert_eq!(wild.rust_replay_gain_db, -24.0);
+        assert_eq!(wild.rust_eq_gains_db, [12.0, -12.0, 0.0, 1.0, 0.0]);
         assert_eq!(
             (
                 wild.rust_dialogue_boost_db,

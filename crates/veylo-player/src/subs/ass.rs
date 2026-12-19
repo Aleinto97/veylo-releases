@@ -543,9 +543,224 @@ struct OverrideCtx<'a> {
     base: AssStyle,
 }
 
+/// Explicit position parsed from an ASS `\pos(x,y)` or
+/// `\move(x1,y1,x2,y2[,t1,t2])` override tag.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AssPosition {
+    /// Fixed `\pos(x, y)`.
+    Fixed { x: f64, y: f64 },
+    /// Animated `\move(x1, y1, x2, y2[, t1, t2])`, with optional start/end
+    /// times in milliseconds.
+    Move {
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        t1_ms: Option<i64>,
+        t2_ms: Option<i64>,
+    },
+}
+
+impl AssPosition {
+    /// Starting coordinates `(x, y)`.
+    pub fn start(self) -> (f64, f64) {
+        match self {
+            Self::Fixed { x, y } => (x, y),
+            Self::Move { x1, y1, .. } => (x1, y1),
+        }
+    }
+
+    /// Starting vertical coordinate (`y` for `\pos`, `y1` for `\move`).
+    pub fn start_y(self) -> f64 {
+        self.start().1
+    }
+}
+
+/// Extra ASS override attributes parsed from an event's `{...}` blocks.
+/// Kept separate from [`StyledText`] so the existing cue/span API stays intact.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AssOverrides {
+    /// First valid `\pos(x,y)` or `\move(...)` in the event.
+    pub position: Option<AssPosition>,
+    /// Last explicit `\fs<size>` (positive, bounded).
+    pub font_size: Option<f64>,
+    /// Last explicit `\fn<name>` (empty reset clears to `None`).
+    pub font_name: Option<String>,
+    /// Last explicit `\bord<width>` (non-negative, bounded).
+    pub border: Option<f64>,
+    /// Last explicit `\shad<depth>` (non-negative, bounded).
+    pub shadow: Option<f64>,
+    /// Last explicit `\3c` / `\3a` outline colour as `0xRRGGBBAA`.
+    pub outline_color_rgba: Option<u32>,
+}
+
+/// Scans `{...}` override blocks in `raw` and extracts positioning
+/// (`\pos`, `\move`), font (`\fs`, `\fn`), outline/shadow (`\bord`, `\shad`),
+/// and outline colour (`\3c`, `\3a`) tags. Malformed or truncated tags are
+/// ignored safely.
+pub fn parse_ass_overrides(raw: &str) -> AssOverrides {
+    let mut out = AssOverrides::default();
+    let mut rest = raw;
+    while let Some(open) = rest.find('{') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            break;
+        };
+        for_each_tag(&after_open[..close], |tag| {
+            if let Some(pos) = parse_ass_position(tag) {
+                if out.position.is_none() {
+                    out.position = Some(pos);
+                }
+            } else if is_karaoke_tag(tag) {
+                // Karaoke timing tags carry no visual override attribute.
+            } else if let Some(v) = tag.strip_prefix("fs") {
+                out.font_size = if v.trim().is_empty() {
+                    None
+                } else {
+                    parse_bounded_f64(v, 0.0, 1000.0, false).or(out.font_size)
+                };
+            } else if let Some(name) = tag.strip_prefix("fn") {
+                let name = name.trim();
+                if name.is_empty() {
+                    out.font_name = None;
+                } else if name.len() <= 128 {
+                    out.font_name = Some(name.to_owned());
+                }
+            } else if let Some(v) = tag.strip_prefix("bord") {
+                out.border = if v.trim().is_empty() {
+                    None
+                } else {
+                    parse_bounded_f64(v, 0.0, 1000.0, true).or(out.border)
+                };
+            } else if let Some(v) = tag.strip_prefix("shad") {
+                out.shadow = if v.trim().is_empty() {
+                    None
+                } else {
+                    parse_bounded_f64(v, 0.0, 1000.0, true).or(out.shadow)
+                };
+            } else if let Some(value) = tag.strip_prefix("3c") {
+                if value.trim().is_empty() {
+                    out.outline_color_rgba = None;
+                } else if value.trim_start().starts_with(['&', 'H', 'h']) {
+                    if let Some(c) = parse_ass_color(value) {
+                        let alpha = out.outline_color_rgba.map_or(0xFF, |prev| prev & 0xFF);
+                        out.outline_color_rgba = Some((c & 0xFFFF_FF00) | alpha);
+                    }
+                }
+            } else if let Some(value) = tag.strip_prefix("3a") {
+                if value.trim().is_empty() {
+                    if let Some(prev) = out.outline_color_rgba {
+                        out.outline_color_rgba = Some((prev & 0xFFFF_FF00) | 0xFF);
+                    }
+                } else if let Some(aa) = parse_ass_alpha(value) {
+                    let rgb = out.outline_color_rgba.unwrap_or(0) & 0xFFFF_FF00;
+                    out.outline_color_rgba = Some(rgb | (255 - aa));
+                }
+            } else if tag.starts_with('r') {
+                out.font_size = None;
+                out.font_name = None;
+                out.border = None;
+                out.shadow = None;
+                out.outline_color_rgba = None;
+            }
+        });
+        rest = &after_open[close + 1..];
+    }
+    out
+}
+
+/// Parses a `\pos(x,y)` or `\move(x1,y1,x2,y2[,t1,t2])` override tag (with or
+/// without its leading `\`). Returns `None` for malformed, truncated, or
+/// non-finite values.
+pub fn parse_ass_position(tag: &str) -> Option<AssPosition> {
+    let tag = tag.trim();
+    let tag = tag.strip_prefix('\\').unwrap_or(tag);
+    if let Some(rest) = tag.strip_prefix("pos(") {
+        let close = rest.find(')')?;
+        let mut it = rest[..close].split(',').map(str::trim);
+        let x = parse_finite_f64(it.next()?)?;
+        let y = parse_finite_f64(it.next()?)?;
+        if it.next().is_some() {
+            return None;
+        }
+        return Some(AssPosition::Fixed { x, y });
+    }
+    if let Some(rest) = tag.strip_prefix("move(") {
+        let close = rest.find(')')?;
+        let parts: Vec<&str> = rest[..close].split(',').map(str::trim).collect();
+        if parts.len() != 4 && parts.len() != 6 {
+            return None;
+        }
+        let x1 = parse_finite_f64(parts[0])?;
+        let y1 = parse_finite_f64(parts[1])?;
+        let x2 = parse_finite_f64(parts[2])?;
+        let y2 = parse_finite_f64(parts[3])?;
+        let (t1_ms, t2_ms) = if parts.len() == 6 {
+            (
+                Some(parse_bounded_ms(parts[4])?),
+                Some(parse_bounded_ms(parts[5])?),
+            )
+        } else {
+            (None, None)
+        };
+        return Some(AssPosition::Move {
+            x1,
+            y1,
+            x2,
+            y2,
+            t1_ms,
+            t2_ms,
+        });
+    }
+    None
+}
+
+fn parse_finite_f64(s: &str) -> Option<f64> {
+    let s = s.trim();
+    if s.is_empty() || s.len() > 32 {
+        return None;
+    }
+    let v = s.parse::<f64>().ok()?;
+    (v.is_finite() && v.abs() <= 1_000_000.0).then_some(v)
+}
+
+fn parse_bounded_f64(s: &str, min: f64, max: f64, inclusive_min: bool) -> Option<f64> {
+    let v = parse_finite_f64(s)?;
+    let above_min = if inclusive_min { v >= min } else { v > min };
+    (above_min && v <= max).then_some(v)
+}
+
+fn parse_bounded_ms(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if s.is_empty() || s.len() > 16 {
+        return None;
+    }
+    let v = s.parse::<i64>().ok()?;
+    (v.abs() <= 86_400_000_000).then_some(v)
+}
+
+/// Whether `tag` (without its leading `\`) is a karaoke timing override
+/// (`\k`, `\kf`, `\ko`, `\K` followed by an optional non-negative integer).
+fn is_karaoke_tag(tag: &str) -> bool {
+    let rest = if let Some(r) = tag.strip_prefix("kf") {
+        r
+    } else if let Some(r) = tag.strip_prefix("ko") {
+        r
+    } else if let Some(r) = tag.strip_prefix(['k', 'K']) {
+        r
+    } else {
+        return false;
+    };
+    rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Applies the tags of one `{...}` block. Tags run from `\` to the next `\`
 /// outside parentheses, so `\t(\c&HFF&)` animations are skipped whole.
 fn apply_overrides(block: &str, ctx: &mut OverrideCtx<'_>) {
+    for_each_tag(block, |tag| apply_tag(tag, ctx));
+}
+
+fn for_each_tag(block: &str, mut f: impl FnMut(&str)) {
     let mut rest = block;
     while let Some(i) = rest.find('\\') {
         rest = &rest[i + 1..];
@@ -553,7 +768,7 @@ fn apply_overrides(block: &str, ctx: &mut OverrideCtx<'_>) {
         let mut end = rest.len();
         for (j, c) in rest.char_indices() {
             match c {
-                '(' => depth += 1,
+                '(' => depth = depth.saturating_add(1),
                 ')' => depth = depth.saturating_sub(1),
                 '\\' if depth == 0 => {
                     end = j;
@@ -562,7 +777,7 @@ fn apply_overrides(block: &str, ctx: &mut OverrideCtx<'_>) {
                 _ => {}
             }
         }
-        apply_tag(rest[..end].trim(), ctx);
+        f(rest[..end].trim());
         rest = &rest[end..];
     }
 }
@@ -577,19 +792,12 @@ fn apply_tag(tag: &str, ctx: &mut OverrideCtx<'_>) {
             None
         }
     };
-    if let Some(args) = tag
-        .strip_prefix("pos(")
-        .or_else(|| tag.strip_prefix("move("))
-    {
+    if let Some(pos) = parse_ass_position(tag) {
         if ctx.pos_y.is_none() {
-            let y = args
-                .trim_end_matches(')')
-                .split(',')
-                .nth(1)
-                .and_then(|v| v.trim().parse::<f64>().ok())
-                .filter(|y| y.is_finite());
-            *ctx.pos_y = y;
+            *ctx.pos_y = Some(pos.start_y());
         }
+    } else if is_karaoke_tag(tag) {
+        // Timing-only karaoke tags never affect plain/styled text.
     } else if let Some(value) = tag.strip_prefix("alpha").or_else(|| tag.strip_prefix("1a")) {
         // `&HAA&`: 00 opaque, FF invisible. Empty: back to the style's.
         let alpha = if value.trim().is_empty() {
@@ -1534,5 +1742,124 @@ Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour,
 Style: Default,FOT-NewRodin Pro DB,40,&H00FFFFFF,0,0,0,0,0,0,0,100,100,0,0,1,2,1,2,10,10,10,1
 ";
         assert!(!header_uses_subsetted_fonts(normal_hdr));
+    }
+
+    #[test]
+    fn parses_pos_and_move_positions() {
+        assert_eq!(
+            parse_ass_position("\\pos(320.5, 180)"),
+            Some(AssPosition::Fixed { x: 320.5, y: 180.0 })
+        );
+        assert_eq!(
+            parse_ass_position("pos(0,0)"),
+            Some(AssPosition::Fixed { x: 0.0, y: 0.0 })
+        );
+        assert_eq!(
+            parse_ass_position("\\move(10, 20, 30, 40)"),
+            Some(AssPosition::Move {
+                x1: 10.0,
+                y1: 20.0,
+                x2: 30.0,
+                y2: 40.0,
+                t1_ms: None,
+                t2_ms: None,
+            })
+        );
+        assert_eq!(
+            parse_ass_position("\\move(10,20,30,40,100,500)"),
+            Some(AssPosition::Move {
+                x1: 10.0,
+                y1: 20.0,
+                x2: 30.0,
+                y2: 40.0,
+                t1_ms: Some(100),
+                t2_ms: Some(500),
+            })
+        );
+        assert_eq!(
+            parse_ass_position("\\move(10,20,30,40,100,500)")
+                .unwrap()
+                .start(),
+            (10.0, 20.0)
+        );
+        // Malformed, truncated, out-of-bounds, or non-finite values.
+        for bad in [
+            "\\pos(10)",
+            "\\pos(10,20,30)",
+            "\\pos(10,20",
+            "\\pos(NaN,10)",
+            "\\pos(inf,10)",
+            "\\pos(1e9,10)",
+            "\\move(1,2,3)",
+            "\\move(1,2,3,4,5)",
+            "\\move(1,2,3,4,5,6,7)",
+            "\\move(1,2,3,4,abc,500)",
+            "\\move(1,2,3,4",
+            "",
+        ] {
+            assert_eq!(parse_ass_position(bad), None, "expected None for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn parses_font_outline_shadow_and_outline_colour_overrides() {
+        let raw = "{\\pos(100,200)\\pos(300,400)\\fnNoto Sans\\fs42.5\\bord2.5\\shad1\\3c&H00FF00&\\3a&H80&}Line";
+        let ov = parse_ass_overrides(raw);
+        assert_eq!(ov.position, Some(AssPosition::Fixed { x: 100.0, y: 200.0 }));
+        assert_eq!(ov.font_name.as_deref(), Some("Noto Sans"));
+        assert_eq!(ov.font_size, Some(42.5));
+        assert_eq!(ov.border, Some(2.5));
+        assert_eq!(ov.shadow, Some(1.0));
+        assert_eq!(ov.outline_color_rgba, Some(0x00FF_007F));
+
+        // `\3c` keeps previous outline alpha; `\3a` alone defaults RGB to black; `\r` resets.
+        let ov2 = parse_ass_overrides("{\\3a&H40&\\3c&H0000FF&}Red");
+        assert_eq!(ov2.outline_color_rgba, Some(0xFF00_00BF));
+        let ov3 = parse_ass_overrides("{\\fs40\\bord3\\shad2\\fnArial\\r}Reset");
+        assert_eq!(ov3, AssOverrides::default());
+        // Out-of-bounds values are ignored, existing valid values stay.
+        let ov4 =
+            parse_ass_overrides("{\\fs24\\fs0\\fs-5\\fs9999\\bord2\\bord-1\\shad1\\shad-2}Ok");
+        assert_eq!(ov4.font_size, Some(24.0));
+        assert_eq!(ov4.border, Some(2.0));
+        assert_eq!(ov4.shadow, Some(1.0));
+        // Empty resets clear individual attributes.
+        let ov5 = parse_ass_overrides(
+            "{\\fs24\\fnArial\\bord2\\shad1\\3c&HFFFFFF&\\fs\\fn\\bord\\shad\\3c}Clr",
+        );
+        assert_eq!(ov5, AssOverrides::default());
+        // `\t(...)` animation blocks do not leak overrides.
+        let ov6 = parse_ass_overrides("{\\t(0,500,\\fs99\\bord10\\3c&H0000FF&)}Anim");
+        assert_eq!(ov6, AssOverrides::default());
+    }
+
+    #[test]
+    fn strips_karaoke_tags_cleanly() {
+        let raw = "{\\k20}Hel{\\kf30}lo {\\ko15}wor{\\K40}ld{\\k}!";
+        assert_eq!(clean_ass_text(raw), "Hello world!");
+        assert_eq!(styled(raw).text(), "Hello world!");
+        assert_eq!(parse_ass_overrides(raw), AssOverrides::default());
+    }
+
+    #[test]
+    fn handles_malformed_and_truncated_override_blocks() {
+        for raw in [
+            "{\\pos(10,20}Text",
+            "{\\move(1,2,3)}Text",
+            "{\\fs\\bordabc\\shad\\3c&Hxyz&\\3a&Hzz&}Text",
+            "{}Text",
+            "{\\t((((\\c&H0000FF&}Text",
+        ] {
+            let plain = clean_ass_text(raw);
+            assert_eq!(plain, "Text", "{raw}");
+            assert_eq!(styled(raw).text(), "Text", "{raw}");
+            let _ = parse_ass_overrides(raw);
+        }
+        // Unclosed trailing override block does not panic.
+        assert_eq!(
+            parse_ass_overrides("Hi {\\pos(1,2"),
+            AssOverrides::default()
+        );
+        assert_eq!(clean_ass_text("Hi {\\pos(1,2"), "Hi {\\pos(1,2");
     }
 }

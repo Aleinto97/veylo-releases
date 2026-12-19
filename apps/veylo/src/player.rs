@@ -969,6 +969,9 @@ impl Session {
             if s.paused && key(Key::Period) {
                 send(Cmd::StepFrame)
             }
+            if s.paused && key(Key::Comma) {
+                send(Cmd::StepFrameBackward)
+            }
             if key(Key::Z) {
                 cycle_fit = true;
             }

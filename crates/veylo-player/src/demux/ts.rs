@@ -173,7 +173,9 @@ impl TsClock {
 
     /// Moves the unwrap reference to timeline position `secs` (after a jump).
     pub fn expect_near(&mut self, secs: f64) {
-        self.last = self.anchor + ((secs - self.anchor_secs) * TS_CLOCK_HZ).round() as i64;
+        self.last = self
+            .anchor
+            .saturating_add(((secs - self.anchor_secs) * TS_CLOCK_HZ).round() as i64);
     }
 
     /// Timeline position of the anchor.
@@ -812,7 +814,7 @@ pub(crate) fn keyframe_verdict(codec: &VideoCodec, data: &[u8], complete: bool) 
 fn sei_first_payload_type(b: &[u8]) -> Option<u32> {
     let mut t = 0u32;
     for &x in b {
-        t += u32::from(x);
+        t = t.saturating_add(u32::from(x));
         if x != 0xFF {
             return Some(t);
         }
@@ -2280,7 +2282,7 @@ impl Demuxer for TsDemuxer {
         let Some((pid, video)) = self.primary() else {
             return self.reader.seek(self.data_start);
         };
-        if time_secs <= start {
+        if !time_secs.is_finite() || time_secs <= start {
             self.clock.expect_near(start);
             return self.reader.seek(self.data_start);
         }
@@ -3612,5 +3614,19 @@ mod tests {
         assert!(audio.iter().all(|p| p.track_id == a1.track_id));
         assert!(d.select_audio_track(9999).is_err());
         remove(&path);
+    }
+
+    #[test]
+    fn clock_expect_near_and_sei_payload_type_do_not_overflow() {
+        let mut clock = TsClock::new(1000, 0.0);
+        clock.expect_near(f64::INFINITY);
+        clock.expect_near(f64::NEG_INFINITY);
+        clock.expect_near(f64::NAN);
+
+        // Long 0xFF run must saturate instead of panicking or wrapping to 6 (recovery point SEI).
+        let mut sei = vec![0xFFu8; 20_000];
+        sei.push(0x00);
+        assert_eq!(sei_first_payload_type(&sei), Some(20_000 * 255));
+        assert_eq!(sei_first_payload_type(&[6]), Some(6));
     }
 }

@@ -21,6 +21,20 @@ const K: f32 = std::f32::consts::FRAC_1_SQRT_2;
 /// Highest Dialogue Boost, in dB.
 pub const MAX_DIALOGUE_BOOST_DB: f32 = 12.0;
 
+/// Lowest ReplayGain / loudness trim, in dB.
+pub const MIN_REPLAY_GAIN_DB: f32 = -24.0;
+/// Highest ReplayGain / loudness trim, in dB.
+pub const MAX_REPLAY_GAIN_DB: f32 = 12.0;
+
+/// Number of bands in the 5-band graphic/peaking EQ.
+pub const EQ_BANDS: usize = 5;
+/// Centre frequencies of the 5-band graphic/peaking EQ, in Hz.
+pub const EQ_FREQS_HZ: [f32; EQ_BANDS] = [60.0, 250.0, 1_000.0, 4_000.0, 12_000.0];
+/// Lowest gain for each EQ band, in dB.
+pub const MIN_EQ_GAIN_DB: f32 = -12.0;
+/// Highest gain for each EQ band, in dB.
+pub const MAX_EQ_GAIN_DB: f32 = 12.0;
+
 /// User-facing audio enhancement settings.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AudioDspSettings {
@@ -31,6 +45,11 @@ pub struct AudioDspSettings {
     pub night_mode: bool,
     /// Headphone Spatial Audio (5.1->2.0 binaural ITD/ILD + natural crossfeed).
     pub spatial_audio: bool,
+    /// ReplayGain / loudness trim (-24.0..=12.0 dB). 0.0 is an exact bypass.
+    pub replay_gain_db: f32,
+    /// 5-band graphic/peaking EQ gains in dB (60 Hz, 250 Hz, 1 kHz, 4 kHz,
+    /// 12 kHz), each clamped to -12.0..=12.0 dB. All zeros is an exact bypass.
+    pub eq_gains_db: [f32; EQ_BANDS],
 }
 
 impl Default for AudioDspSettings {
@@ -39,21 +58,42 @@ impl Default for AudioDspSettings {
             dialogue_boost_db: 0.0,
             night_mode: false,
             spatial_audio: false,
+            replay_gain_db: 0.0,
+            eq_gains_db: [0.0; EQ_BANDS],
         }
     }
 }
 
 impl AudioDspSettings {
     /// The settings with `dialogue_boost_db` clamped to
-    /// `0.0..=`[`MAX_DIALOGUE_BOOST_DB`] (NaN becomes 0).
+    /// `0.0..=`[`MAX_DIALOGUE_BOOST_DB`], `replay_gain_db` clamped to
+    /// [`MIN_REPLAY_GAIN_DB`]`..=`[`MAX_REPLAY_GAIN_DB`], and each EQ band
+    /// clamped to [`MIN_EQ_GAIN_DB`]`..=`[`MAX_EQ_GAIN_DB`] (NaN / infinite
+    /// values become 0).
     pub fn sanitized(self) -> Self {
         let db = if self.dialogue_boost_db.is_finite() {
             self.dialogue_boost_db.clamp(0.0, MAX_DIALOGUE_BOOST_DB)
         } else {
             0.0
         };
+        let replay_gain_db = if self.replay_gain_db.is_finite() {
+            self.replay_gain_db
+                .clamp(MIN_REPLAY_GAIN_DB, MAX_REPLAY_GAIN_DB)
+        } else {
+            0.0
+        };
+        let mut eq_gains_db = [0.0; EQ_BANDS];
+        for (dst, src) in eq_gains_db.iter_mut().zip(self.eq_gains_db) {
+            *dst = if src.is_finite() {
+                src.clamp(MIN_EQ_GAIN_DB, MAX_EQ_GAIN_DB)
+            } else {
+                0.0
+            };
+        }
         Self {
             dialogue_boost_db: db,
+            replay_gain_db,
+            eq_gains_db,
             ..self
         }
     }
@@ -234,6 +274,14 @@ const VOCAL_MIN_BOOST_DB: f32 = 0.1;
 const VOCAL_STEP_DB: f32 = 0.5;
 /// Time constant of the centre-gain smoothing.
 const CENTRE_SMOOTH_SECS: f32 = 0.015;
+/// Time constant of the ReplayGain linear-gain smoothing.
+const REPLAY_GAIN_SMOOTH_SECS: f32 = 0.015;
+/// Quality factor for each band of the 5-band peaking EQ.
+const EQ_Q: f32 = 1.0;
+/// Each EQ band moves at most this far per pushed block.
+const EQ_STEP_DB: f32 = 0.5;
+/// Maximum channels processed inline by the 5-band EQ (no allocation).
+const MAX_EQ_CHANNELS: usize = 8;
 
 /// Target gain of the stereo vocal-band EQ for a Dialogue Boost.
 fn vocal_eq_db(boost_db: f32) -> f32 {
@@ -462,9 +510,9 @@ impl Crossfeed {
 // Source-side DSP (push path)
 // ---------------------------------------------------------------------------
 
-/// Dialogue Boost and Spatial Audio on the source layout, before and around
-/// the device remix. Settings take effect on the next pushed frame and ramp
-/// in, so a change never clicks.
+/// Dialogue Boost, Spatial Audio, ReplayGain trim and 5-band graphic EQ on
+/// the source layout, before and around the device remix. Settings take
+/// effect on the next pushed frame and ramp in, so a change never clicks.
 #[derive(Debug, Clone)]
 pub struct SourceDsp {
     rate: u32,
@@ -476,6 +524,13 @@ pub struct SourceDsp {
     /// Stereo vocal EQ: gain in dB now, its filter.
     eq_db: f32,
     eq: Biquad,
+    /// ReplayGain linear gain now, and where it is heading.
+    replay_gain: f32,
+    replay_target: f32,
+    replay_coef: f32,
+    /// 5-band graphic/peaking EQ: current gains in dB and per-channel filters.
+    eq_band_db: [f32; EQ_BANDS],
+    eq_bands: [[Biquad; EQ_BANDS]; MAX_EQ_CHANNELS],
     /// Spatial crossfade: 0 = plain downmix, 1 = fully spatial.
     spatial_mix: f32,
     spatial_step: f32,
@@ -485,6 +540,9 @@ pub struct SourceDsp {
 
 impl SourceDsp {
     pub fn new(sample_rate: u32) -> Self {
+        let eq_bands = std::array::from_fn(|_| {
+            std::array::from_fn(|b| Biquad::peaking(sample_rate, EQ_FREQS_HZ[b], EQ_Q, 0.0))
+        });
         Self {
             rate: sample_rate,
             settings: AudioDspSettings::default(),
@@ -493,6 +551,11 @@ impl SourceDsp {
             centre_coef: time_coef(CENTRE_SMOOTH_SECS, sample_rate),
             eq_db: 0.0,
             eq: Biquad::peaking(sample_rate, VOCAL_FREQ_HZ, VOCAL_Q, 0.0),
+            replay_gain: 1.0,
+            replay_target: 1.0,
+            replay_coef: time_coef(REPLAY_GAIN_SMOOTH_SECS, sample_rate),
+            eq_band_db: [0.0; EQ_BANDS],
+            eq_bands,
             spatial_mix: 0.0,
             spatial_step: 1.0 / (SPATIAL_FADE_SECS * rate_hz(sample_rate)),
             binaural: Binaural::new(sample_rate),
@@ -510,13 +573,16 @@ impl SourceDsp {
             return;
         }
         let settings = self.settings;
-        let (gain, mix) = (self.centre_gain, self.spatial_mix);
+        let (gain, replay, mix) = (self.centre_gain, self.replay_gain, self.spatial_mix);
         *self = Self::new(sample_rate);
         self.set_settings(settings);
         self.centre_gain = gain;
+        self.replay_gain = replay;
         self.spatial_mix = mix;
         self.eq_db = vocal_eq_db(settings.dialogue_boost_db);
         self.eq = Biquad::peaking(sample_rate, VOCAL_FREQ_HZ, VOCAL_Q, self.eq_db);
+        self.eq_band_db = settings.eq_gains_db;
+        self.retune_all_eq_bands(true);
     }
 
     pub fn settings(&self) -> AudioDspSettings {
@@ -527,11 +593,26 @@ impl SourceDsp {
         let s = settings.sanitized();
         self.settings = s;
         self.centre_target = db_to_lin(s.dialogue_boost_db);
+        self.replay_target = db_to_lin(s.replay_gain_db);
+    }
+
+    fn retune_all_eq_bands(&mut self, reset_state: bool) {
+        for (b, &db) in self.eq_band_db.iter().enumerate() {
+            let coef = Biquad::peaking(self.rate, EQ_FREQS_HZ[b], EQ_Q, db);
+            for ch in &mut self.eq_bands {
+                if reset_state {
+                    ch[b] = coef;
+                } else {
+                    ch[b].retune(&coef);
+                }
+            }
+        }
     }
 
     /// Forget filter history (seek). Ramps settle at their targets.
     pub fn reset(&mut self) {
         self.centre_gain = self.centre_target;
+        self.replay_gain = self.replay_target;
         self.eq.reset();
         self.binaural.reset();
         self.crossfeed.reset();
@@ -542,6 +623,8 @@ impl SourceDsp {
         };
         self.eq_db = vocal_eq_db(self.settings.dialogue_boost_db);
         self.eq = Biquad::peaking(self.rate, VOCAL_FREQ_HZ, VOCAL_Q, self.eq_db);
+        self.eq_band_db = self.settings.eq_gains_db;
+        self.retune_all_eq_bands(true);
     }
 
     /// Spatial rendering applies to stereo and >= 5-channel sources on a
@@ -558,39 +641,43 @@ impl SourceDsp {
             && (self.eq_db != 0.0 || vocal_eq_db(self.settings.dialogue_boost_db) != 0.0);
         let spatial = Self::spatial_applies(in_ch, out_ch)
             && (self.settings.spatial_audio || self.spatial_mix > 0.0);
-        !(centre || eq || spatial)
+        let replay_gain = self.replay_gain != 1.0 || self.replay_target != 1.0;
+        let graphic_eq = in_ch > 0
+            && (self.eq_band_db.iter().any(|&g| g != 0.0)
+                || self.settings.eq_gains_db.iter().any(|&g| g != 0.0));
+        !(centre || eq || spatial || replay_gain || graphic_eq)
     }
 
     /// Stage 1, in place on interleaved source samples: the centre-channel
-    /// boost (multichannel) or the vocal presence EQ (stereo). When the
-    /// source is about to be downmixed (`downmix`), every channel is scaled
-    /// down so the boosted downmix keeps the same worst-case headroom.
+    /// boost (multichannel) or the vocal presence EQ (stereo), the 5-band
+    /// graphic/peaking EQ, and the ReplayGain linear trim. When the source is
+    /// about to be downmixed (`downmix`), every channel is scaled down so the
+    /// boosted downmix keeps the same worst-case headroom.
     pub fn pre_mix(&mut self, buf: &mut [f32], in_ch: usize, downmix: bool) {
         if in_ch == 0 {
             return;
         }
         if let Some(fc) = centre_index(in_ch) {
-            if self.centre_gain == self.centre_target && self.centre_gain == 1.0 {
-                return;
-            }
-            let norm = stereo_downmix_norm(in_ch);
-            let extra_w = CENTRE_DOWNMIX_WEIGHT;
-            let coef = self.centre_coef;
-            for frame in buf.chunks_exact_mut(in_ch) {
-                let g = &mut self.centre_gain;
-                *g = self.centre_target + (*g - self.centre_target) * coef;
-                if (*g - self.centre_target).abs() < 1e-5 {
-                    *g = self.centre_target;
+            if self.centre_gain != self.centre_target || self.centre_gain != 1.0 {
+                let norm = stereo_downmix_norm(in_ch);
+                let extra_w = CENTRE_DOWNMIX_WEIGHT;
+                let coef = self.centre_coef;
+                for frame in buf.chunks_exact_mut(in_ch) {
+                    let g = &mut self.centre_gain;
+                    *g = self.centre_target + (*g - self.centre_target) * coef;
+                    if (*g - self.centre_target).abs() < 1e-5 {
+                        *g = self.centre_target;
+                    }
+                    let h = if downmix {
+                        norm / (norm + extra_w * (*g - 1.0)).max(1.0)
+                    } else {
+                        1.0
+                    };
+                    if h != 1.0 {
+                        frame.iter_mut().for_each(|s| *s *= h);
+                    }
+                    frame[fc] *= *g;
                 }
-                let h = if downmix {
-                    norm / (norm + extra_w * (*g - 1.0)).max(1.0)
-                } else {
-                    1.0
-                };
-                if h != 1.0 {
-                    frame.iter_mut().for_each(|s| *s *= h);
-                }
-                frame[fc] *= *g;
             }
         } else if in_ch == 2 {
             let target = vocal_eq_db(self.settings.dialogue_boost_db);
@@ -610,16 +697,69 @@ impl SourceDsp {
             if self.eq_db == 0.0 {
                 // 0 dB peaking is the identity: drop out of the path.
                 self.eq.reset();
-                return;
+            } else {
+                // Boost the centre-panned (mid) part only: voices come forward,
+                // the stereo width (side) is untouched.
+                for frame in buf.chunks_exact_mut(2) {
+                    let mid = 0.5 * (frame[0] + frame[1]);
+                    let side = 0.5 * (frame[0] - frame[1]);
+                    let mid = self.eq.process(finite_or_zero(mid));
+                    frame[0] = mid + side;
+                    frame[1] = mid - side;
+                }
             }
-            // Boost the centre-panned (mid) part only: voices come forward,
-            // the stereo width (side) is untouched.
-            for frame in buf.chunks_exact_mut(2) {
-                let mid = 0.5 * (frame[0] + frame[1]);
-                let side = 0.5 * (frame[0] - frame[1]);
-                let mid = self.eq.process(finite_or_zero(mid));
-                frame[0] = mid + side;
-                frame[1] = mid - side;
+        }
+
+        // 5-band graphic/peaking EQ (per channel, smoothed per block).
+        let eq_ch = in_ch.min(MAX_EQ_CHANNELS);
+        let mut any_active = false;
+        for b in 0..EQ_BANDS {
+            let target = self.settings.eq_gains_db[b];
+            if self.eq_band_db[b] != target {
+                let d = (target - self.eq_band_db[b]).clamp(-EQ_STEP_DB, EQ_STEP_DB);
+                self.eq_band_db[b] += d;
+                if (self.eq_band_db[b] - target).abs() < 1e-4 {
+                    self.eq_band_db[b] = target;
+                }
+                let coef = Biquad::peaking(self.rate, EQ_FREQS_HZ[b], EQ_Q, self.eq_band_db[b]);
+                for ch in &mut self.eq_bands {
+                    ch[b].retune(&coef);
+                }
+            }
+            if self.eq_band_db[b] == 0.0 {
+                for ch in &mut self.eq_bands {
+                    ch[b].reset();
+                }
+            } else {
+                any_active = true;
+            }
+        }
+        if any_active {
+            for frame in buf.chunks_exact_mut(in_ch) {
+                for (c, sample) in frame.iter_mut().take(eq_ch).enumerate() {
+                    let mut x = finite_or_zero(*sample);
+                    for b in 0..EQ_BANDS {
+                        if self.eq_band_db[b] != 0.0 {
+                            x = self.eq_bands[c][b].process(x);
+                        }
+                    }
+                    *sample = x;
+                }
+            }
+        }
+
+        // ReplayGain / loudness linear trim (smoothed per frame).
+        if self.replay_gain != self.replay_target || self.replay_gain != 1.0 {
+            let coef = self.replay_coef;
+            for frame in buf.chunks_exact_mut(in_ch) {
+                let g = &mut self.replay_gain;
+                *g = self.replay_target + (*g - self.replay_target) * coef;
+                if (*g - self.replay_target).abs() < 1e-5 {
+                    *g = self.replay_target;
+                }
+                for s in frame.iter_mut() {
+                    *s = finite_or_zero(*s) * *g;
+                }
             }
         }
     }
@@ -853,21 +993,45 @@ mod tests {
         let d = AudioDspSettings::default();
         assert_eq!(d.dialogue_boost_db, 0.0);
         assert!(!d.night_mode && !d.spatial_audio);
+        assert_eq!(d.replay_gain_db, 0.0);
+        assert_eq!(d.eq_gains_db, [0.0; EQ_BANDS]);
         let s = AudioDspSettings {
             dialogue_boost_db: 40.0,
+            replay_gain_db: 40.0,
+            eq_gains_db: [50.0, -50.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
             ..d
         };
-        assert_eq!(s.sanitized().dialogue_boost_db, MAX_DIALOGUE_BOOST_DB);
+        let sanitized = s.sanitized();
+        assert_eq!(sanitized.dialogue_boost_db, MAX_DIALOGUE_BOOST_DB);
+        assert_eq!(sanitized.replay_gain_db, MAX_REPLAY_GAIN_DB);
+        assert_eq!(
+            sanitized.eq_gains_db,
+            [MAX_EQ_GAIN_DB, MIN_EQ_GAIN_DB, 0.0, 0.0, 0.0]
+        );
         let s = AudioDspSettings {
             dialogue_boost_db: f32::NAN,
+            replay_gain_db: f32::NAN,
             ..d
         };
         assert_eq!(s.sanitized().dialogue_boost_db, 0.0);
+        assert_eq!(s.sanitized().replay_gain_db, 0.0);
         let s = AudioDspSettings {
             dialogue_boost_db: -3.0,
+            replay_gain_db: -99.0,
             ..d
         };
         assert_eq!(s.sanitized().dialogue_boost_db, 0.0);
+        assert_eq!(s.sanitized().replay_gain_db, MIN_REPLAY_GAIN_DB);
+        let s = AudioDspSettings {
+            replay_gain_db: f32::INFINITY,
+            ..d
+        };
+        assert_eq!(s.sanitized().replay_gain_db, 0.0);
+        let s = AudioDspSettings {
+            replay_gain_db: f32::NEG_INFINITY,
+            ..d
+        };
+        assert_eq!(s.sanitized().replay_gain_db, 0.0);
     }
 
     #[test]
@@ -1128,6 +1292,8 @@ mod tests {
             dialogue_boost_db: 6.0,
             night_mode: true,
             spatial_audio: true,
+            replay_gain_db: -6.0,
+            eq_gains_db: [3.0, -3.0, 2.0, -2.0, 4.0],
         });
         dsp.set_sample_rate(192_000);
         assert_eq!(dsp.sample_rate(), 192_000);
@@ -1137,5 +1303,161 @@ mod tests {
         dsp.spatial(&src, 6, &mut out);
         assert!(out.iter().all(|s| s.is_finite()));
         assert!(FracDelay::new(SURROUND_ITD_SECS, 192_000).delay_samples() < DELAY_CAP as f32);
+    }
+
+    #[test]
+    fn replay_gain_scales_linearly_and_ramps() {
+        // Default 0 dB is an exact no-op and stays idle.
+        let mut dsp = SourceDsp::new(RATE);
+        assert!(dsp.is_idle(2, 2));
+        let orig = vec![0.25f32, -0.5, 0.1, 0.75];
+        let mut buf = orig.clone();
+        dsp.pre_mix(&mut buf, 2, false);
+        assert_eq!(buf, orig);
+
+        // Positive trim (+6 dB) settled via reset scales linearly by 10^(6/20).
+        dsp.set_settings(AudioDspSettings {
+            replay_gain_db: 6.0,
+            ..Default::default()
+        });
+        assert!(!dsp.is_idle(2, 2));
+        dsp.reset();
+        let mut buf = vec![0.1f32, -0.2, 0.1, -0.2];
+        dsp.pre_mix(&mut buf, 2, false);
+        let g = db_to_lin(6.0);
+        for (got, want) in buf.iter().zip([0.1 * g, -0.2 * g, 0.1 * g, -0.2 * g]) {
+            assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+        }
+
+        // Negative trim (-6 dB) ramps smoothly without a step.
+        dsp.set_settings(AudioDspSettings {
+            replay_gain_db: -6.0,
+            ..Default::default()
+        });
+        let mut buf = vec![0.2f32; 2 * 9_600];
+        dsp.pre_mix(&mut buf, 2, false);
+        let left: Vec<f32> = buf.chunks_exact(2).map(|f| f[0]).collect();
+        assert!(left[0] > 0.2 * db_to_lin(5.0), "starts near old gain");
+        assert!(left.windows(2).all(|w| w[1] <= w[0] && w[0] - w[1] < 0.01));
+        assert!((left[left.len() - 1] - 0.2 * db_to_lin(-6.0)).abs() < 1e-4);
+
+        // Non-finite samples never leak NaN/Inf through ReplayGain.
+        let mut garbage = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5];
+        dsp.pre_mix(&mut garbage, 2, false);
+        assert!(garbage.iter().all(|s| s.is_finite()));
+        assert_eq!(garbage[0], 0.0);
+        assert_eq!(garbage[1], 0.0);
+        assert_eq!(garbage[2], 0.0);
+        assert!(garbage[3] > 0.0);
+    }
+
+    #[test]
+    fn five_band_eq_boosts_cuts_and_bypasses() {
+        // Default all-zero bands are an exact bypass.
+        let mut dsp = SourceDsp::new(RATE);
+        assert!(dsp.is_idle(2, 2));
+        let orig = sine(1_000.0, 0.2, 512, 2);
+        let mut buf = orig.clone();
+        dsp.pre_mix(&mut buf, 2, false);
+        assert_eq!(buf, orig);
+
+        // Boost 1 kHz by +6 dB: 1 kHz rises ~+6 dB while 60 Hz stays near unity.
+        let mut eq = [0.0; EQ_BANDS];
+        eq[2] = 6.0; // 1 kHz
+        dsp.set_settings(AudioDspSettings {
+            eq_gains_db: eq,
+            ..Default::default()
+        });
+        assert!(!dsp.is_idle(2, 2));
+        let run = |dsp: &mut SourceDsp, freq: f32| {
+            let mut out = Vec::new();
+            for _ in 0..32 {
+                let mut block = sine(freq, 0.1, 1_024, 2);
+                dsp.pre_mix(&mut block, 2, false);
+                out = block;
+            }
+            peak(&out, 2, 0, 256)
+        };
+        let mid = run(&mut dsp, 1_000.0);
+        let want_mid = 0.1 * db_to_lin(6.0);
+        assert!((mid - want_mid).abs() < 0.015, "1 kHz {mid} vs {want_mid}");
+        dsp.reset();
+        let low = run(&mut dsp, 60.0);
+        assert!((low - 0.1).abs() < 0.01, "60 Hz near unity: {low}");
+
+        // Cut 250 Hz by -6 dB: 250 Hz drops ~-6 dB.
+        let mut eq = [0.0; EQ_BANDS];
+        eq[1] = -6.0; // 250 Hz
+        dsp.set_settings(AudioDspSettings {
+            eq_gains_db: eq,
+            ..Default::default()
+        });
+        dsp.reset();
+        let cut = run(&mut dsp, 250.0);
+        let want_cut = 0.1 * db_to_lin(-6.0);
+        assert!((cut - want_cut).abs() < 0.015, "250 Hz {cut} vs {want_cut}");
+
+        // Returning all bands to 0.0 dB ramps back and becomes idle/bypass again.
+        dsp.set_settings(AudioDspSettings::default());
+        for _ in 0..20 {
+            let mut block = sine(250.0, 0.1, 256, 2);
+            dsp.pre_mix(&mut block, 2, false);
+        }
+        assert!(dsp.is_idle(2, 2));
+        let mut buf = orig.clone();
+        dsp.pre_mix(&mut buf, 2, false);
+        assert_eq!(buf, orig);
+
+        // Non-finite samples are sanitized and never poison the biquad state.
+        let mut eq = [0.0; EQ_BANDS];
+        eq[0] = 6.0;
+        eq[4] = -6.0;
+        dsp.set_settings(AudioDspSettings {
+            eq_gains_db: eq,
+            ..Default::default()
+        });
+        dsp.reset();
+        let mut garbage = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25, 0.1, -0.1];
+        dsp.pre_mix(&mut garbage, 2, false);
+        assert!(garbage.iter().all(|s| s.is_finite()));
+        let mut after = sine(60.0, 0.1, 256, 2);
+        dsp.pre_mix(&mut after, 2, false);
+        assert!(after.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn five_band_eq_applies_to_higher_channels_after_stereo_to_surround_switch() {
+        let mut dsp = SourceDsp::new(48_000);
+        let mut eq = [0.0; EQ_BANDS];
+        eq[2] = 6.0; // +6 dB at 1 kHz
+        dsp.set_settings(AudioDspSettings {
+            eq_gains_db: eq,
+            ..Default::default()
+        });
+        // Settle the EQ gain while playing stereo (2 channels).
+        for _ in 0..20 {
+            let mut block = sine(1_000.0, 0.1, 256, 2);
+            dsp.pre_mix(&mut block, 2, false);
+        }
+        // Switch mid-playback to 6 channels without changing EQ settings:
+        // channel 2 (FC) must receive the same +6 dB boost as channel 0 (FL).
+        let ch_rms = |samples: &[f32], ch: usize, c: usize| -> f32 {
+            let n = samples.len() / ch;
+            let s: f32 = samples.chunks_exact(ch).map(|f| f[c] * f[c]).sum();
+            (s / n as f32).sqrt()
+        };
+        let mut block = sine(1_000.0, 0.1, 1024, 6);
+        let orig_fc = ch_rms(&block, 6, 2);
+        dsp.pre_mix(&mut block, 6, false);
+        let boosted_fl = ch_rms(&block, 6, 0);
+        let boosted_fc = ch_rms(&block, 6, 2);
+        assert!(
+            boosted_fc > orig_fc * 1.7,
+            "FC channel should be boosted after 2->6 ch switch: {boosted_fc} vs {orig_fc}"
+        );
+        assert!(
+            (boosted_fc - boosted_fl).abs() < 0.01,
+            "FC ({boosted_fc}) and FL ({boosted_fl}) should match"
+        );
     }
 }
