@@ -1824,6 +1824,19 @@ impl App {
     }
 }
 impl eframe::App for App {
+    /// Windows and macOS: the interface's surface is composed with alpha over the picture's own
+    /// layer (a Direct3D 11 swap chain, the system video layer), so the window clears to nothing
+    /// while that layer shows a picture and to opaque black otherwise (eframe's default is
+    /// translucent, which an opaque surface never showed).
+    #[cfg(any(windows, target_os = "macos"))]
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.player.is_some() && self.presenter.under_layer_active() {
+            [0.; 4]
+        } else {
+            [0., 0., 0., 1.]
+        }
+    }
+
     /// On a television the page takes Up and Down from egui (see `view::tvnav`): egui's cone
     /// sent Up from a right-hand poster to the bar, and Down from the Search field nowhere.
     ///
@@ -1845,6 +1858,10 @@ impl eframe::App for App {
     }
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         let start = self.profile.as_ref().map(|_| Instant::now());
+        // The video layer under the UI follows the window and the screen before anything is
+        // painted, so the whole frame agrees on who shows the picture.
+        #[cfg(target_os = "macos")]
+        self.presenter.sync_under_layer(ctx);
         // A list still gliding after the finger lifted asks for its next frame; a settled
         // one asks for none.
         if self.touch.needs_frame() || self.wheel.needs_frame() {
@@ -1892,8 +1909,14 @@ impl eframe::App for App {
                 self.local(path.to_string_lossy().to_string());
             }
         }
+        // A picture on a layer of its own under the window shows through a transparent panel.
+        let under_layer = self.player.is_some() && self.presenter.under_layer_active();
         CentralPanel::default()
-            .frame(Frame::NONE.fill(view::BLACK))
+            .frame(Frame::NONE.fill(if under_layer {
+                egui::Color32::TRANSPARENT
+            } else {
+                view::BLACK
+            }))
             .show(ctx, |ui| {
                 let action = match &mut self.player {
                     Some(session) => session.show(ui, &self.presenter, self.reduce_motion),

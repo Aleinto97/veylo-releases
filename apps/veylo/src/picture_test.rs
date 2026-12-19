@@ -21,6 +21,16 @@
 //! more, a full / limited range mix-up by 17 or more), 1 otherwise (`Veylo picture fail ...`
 //! with the reason), also when no picture was drawn within `VEYLO_PICTURE_TEST_TIMEOUT` seconds
 //! (default 60).
+//!
+//! macOS: a picture on the system video layer under the UI is not in the renderer's frame, so
+//! the screen itself is captured then (`picture_test_macos.rs`), also with
+//! `VEYLO_PICTURE_TEST_SCREEN=1` for the GPU path's picture behind the see-through surface, and
+//! the bars must be as large as the picture fitted in the window. `zero_copy` counts the
+//! pictures that reached the screen in the decoder's own buffers, `under_layer=1` says the
+//! system layer showed the picture.
+//!
+//! Windows: a picture on the Direct3D 11 layer under the interface is read back from that
+//! layer's swap chain; `zero_copy` counts the decoder textures drawn there.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -62,6 +72,10 @@ pub fn exit_if_done() {
         std::process::exit(code);
     }
 }
+
+#[cfg(target_os = "macos")]
+#[path = "picture_test_macos.rs"]
+mod screen;
 
 struct PictureTest {
     app: crate::app::App,
@@ -107,6 +121,26 @@ impl eframe::App for PictureTest {
             None => now.saturating_duration_since(self.started) >= self.timeout,
         };
         if due {
+            #[cfg(target_os = "macos")]
+            if presenter.as_ref().is_some_and(|p| p.under_layer_active())
+                || std::env::var_os("VEYLO_PICTURE_TEST_SCREEN").is_some_and(|v| v == "1")
+            {
+                let window = ctx.screen_rect().size() * ctx.pixels_per_point();
+                let fit = screen::fitted((window.x, window.y));
+                let code = self.report(screen::capture(&self.path), Some(fit));
+                RESULT.store(code, Ordering::Relaxed);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+            // Windows: the picture on the layer under the interface is read back from its own
+            // swap chain (the interface's screenshot has a hole there).
+            #[cfg(windows)]
+            if let Some((w, h, rgba)) = presenter.as_ref().and_then(|p| p.under_layer_capture()) {
+                let code = self.report(Ok((rgba, w as usize, h as usize)), None);
+                RESULT.store(code, Ordering::Relaxed);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
             self.requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
             ctx.request_repaint();
@@ -125,6 +159,20 @@ impl PictureTest {
     fn finish(&self, image: &egui::ColorImage) -> i32 {
         let [w, h] = image.size;
         let rgba: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_array()).collect();
+        self.report(Ok((rgba, w, h)), None)
+    }
+
+    /// The same for any picture of the window (`shot`: RGBA, width, height, or why there is
+    /// none). `fit`: the size the bars must have on it, where that is known.
+    fn report(
+        &self,
+        shot: Result<(Vec<u8>, usize, usize), String>,
+        fit: Option<(f32, f32)>,
+    ) -> i32 {
+        let (rgba, w, h, capture_error) = match shot {
+            Ok((rgba, w, h)) => (rgba, w, h, None),
+            Err(e) => (Vec::new(), 0, 0, Some(e)),
+        };
         let presenter = crate::presenter::VideoPresenter::current();
         let counters = presenter.as_ref().map(|p| p.counters()).unwrap_or_default();
         let label = presenter
@@ -137,12 +185,16 @@ impl PictureTest {
                 .as_millis() as i64
         });
         let head = format!(
-            "renderer={renderer} \"{label}\" {w}x{h} drawn={} uploaded={} fallback={} first_picture_ms={first_ms}",
+            "renderer={renderer} \"{label}\" {w}x{h} drawn={} uploaded={} fallback={} first_picture_ms={first_ms} zero_copy={} under_layer={}",
             counters.drawn,
             counters.uploaded,
             u8::from(!presenter.as_ref().is_some_and(|p| p.has_gl_renderer())),
+            counters.dmabuf_draws,
+            u8::from(presenter.as_ref().is_some_and(|p| p.under_layer_active())),
         );
-        let (code, line) = if let Err(e) = image::save_buffer(
+        let (code, line) = if let Some(e) = capture_error {
+            (1, format!("Veylo picture fail {head} {e}"))
+        } else if let Err(e) = image::save_buffer(
             &self.path,
             &rgba,
             w as u32,
@@ -159,7 +211,7 @@ impl PictureTest {
                 format!("Veylo picture fail {head} no video picture was drawn"),
             )
         } else {
-            match check(&rgba, w, h, self.tolerance) {
+            match check(&rgba, w, h, self.tolerance).and_then(|m| fits(m, fit)) {
                 Ok(m) => (0, format!("Veylo picture pass {head} {m}")),
                 Err(m) => (1, format!("Veylo picture fail {head} {m}")),
             }
@@ -176,6 +228,26 @@ impl PictureTest {
             return 1;
         }
         code
+    }
+}
+
+/// The bars of a pass line `tail` (`... at WxH+X+Y`) must be as large as the picture fitted in
+/// the window (`fit`, in the shot's pixels), within 3 %: a layer placed at the wrong scale, or
+/// one that shows only part of the picture, is not a pass.
+fn fits(tail: String, fit: Option<(f32, f32)>) -> Result<String, String> {
+    let Some((fw, fh)) = fit else {
+        return Ok(tail);
+    };
+    let size = tail.rsplit(" at ").next().and_then(|at| {
+        let (w, rest) = at.split_once('x')?;
+        let h = rest.split('+').next()?;
+        Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))
+    });
+    match size {
+        Some((w, h)) if (w - fw).abs() <= fw * 0.03 && (h - fh).abs() <= fh * 0.03 => Ok(tail),
+        _ => Err(format!(
+            "{tail}: the picture should be {fw:.0}x{fh:.0} on this window"
+        )),
     }
 }
 
@@ -285,6 +357,19 @@ mod tests {
         assert!(check(&shot(w, h, 10), w, h, 12).is_ok());
         let e = check(&shot(w, h, 20), w, h, 12).unwrap_err();
         assert!(e.contains("max_error=20"), "{e}");
+    }
+
+    #[test]
+    fn bars_of_another_size_than_the_fitted_picture_fail() {
+        let (w, h) = (640, 360);
+        let tail = check(&shot(w, h, 0), w, h, 12).unwrap();
+        // The bars of `shot`: the middle two thirds of the width, a third of the height less
+        // the control strip's 10 rows.
+        assert!(fits(tail.clone(), None).is_ok());
+        assert!(fits(tail.clone(), Some((427.0, 110.0))).is_ok(), "{tail}");
+        let e = fits(tail.clone(), Some((640.0, 360.0))).unwrap_err();
+        assert!(e.contains("should be 640x360"), "{e}");
+        assert!(fits(tail, Some((427.0, 240.0))).is_err());
     }
 
     #[test]

@@ -26,6 +26,16 @@ impl HdrPref {
         }
     }
 
+    /// The app's "HDR output" setting (`on`), unless `VEYLO_HDR=off`
+    /// (`env`) turns HDR off anyway.
+    pub fn with_setting(env: Self, on: bool) -> Self {
+        if on {
+            env
+        } else {
+            Self::Off
+        }
+    }
+
     /// From `VEYLO_HDR` (unset or unreadable: `Auto`).
     pub fn from_env() -> Self {
         std::env::var("VEYLO_HDR")
@@ -59,7 +69,7 @@ pub struct DisplayHdr {
 pub enum HdrDeclined {
     /// Nothing to do: the stream is SDR.
     StreamIsSdr,
-    /// `VEYLO_HDR=off`.
+    /// The "HDR output" setting is off (or `VEYLO_HDR=off`).
     PreferenceOff,
     /// The picture is drawn inside the interface's own (SDR) surface.
     NoVideoLayer,
@@ -76,7 +86,7 @@ impl HdrDeclined {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::StreamIsSdr => "SDR stream",
-            Self::PreferenceOff => "VEYLO_HDR=off",
+            Self::PreferenceOff => "HDR output off",
             Self::NoVideoLayer => "no video layer under the interface",
             Self::DisplayUnknown => "display not found",
             Self::DisplayNotHdr => "display not in HDR",
@@ -272,8 +282,16 @@ mod tests {
         );
         assert_eq!(
             HdrOutput::Sdr(HdrDeclined::PreferenceOff).describe(),
-            "tone-mapped (VEYLO_HDR=off)"
+            "tone-mapped (HDR output off)"
         );
+    }
+
+    #[test]
+    fn the_setting_and_the_variable_both_turn_hdr_off() {
+        assert_eq!(HdrPref::with_setting(HdrPref::Auto, true), HdrPref::Auto);
+        assert_eq!(HdrPref::with_setting(HdrPref::Auto, false), HdrPref::Off);
+        assert_eq!(HdrPref::with_setting(HdrPref::Off, true), HdrPref::Off);
+        assert_eq!(HdrPref::with_setting(HdrPref::Off, false), HdrPref::Off);
     }
 
     #[test]

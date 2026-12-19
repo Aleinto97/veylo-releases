@@ -12,6 +12,8 @@ pub(crate) mod glass;
 // fallback are wired in by the screens that need them.
 /// Which renderer (gl or wgpu) draws the window and the video; `VEYLO_RENDERER`.
 mod gpu;
+#[cfg(windows)]
+mod gpu_windows;
 #[allow(dead_code)]
 mod picks_ai;
 #[allow(dead_code)]
@@ -35,7 +37,13 @@ mod display {
     pub fn screen() -> Option<Screen> {
         None
     }
-    pub fn summary(_: Option<Screen>, _: bool) -> (String, String) {
+    pub fn summary(_: Option<Screen>, hdr_output: bool) -> (String, String) {
+        // Windows and macOS: the video layer under the UI knows the display.
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(s) = crate::presenter::VideoPresenter::display_summary(hdr_output) {
+            return s;
+        }
+        let _ = hdr_output;
         ("SDR".into(), "HDR is tone-mapped for this surface.".into())
     }
 }

@@ -466,6 +466,20 @@ fn sdr_white_level(device_name: &[u16; 32]) -> Option<u32> {
     }
 }
 
+/// What the display showing `hwnd` reports right now (Windows HDR on,
+/// peak, SDR white), from a fresh DXGI factory; `None` when it cannot be
+/// found. For the app's display summary.
+pub fn window_display(hwnd: *mut c_void) -> Option<DisplayHdr> {
+    // SAFETY: plain DXGI factory creation with an owned result.
+    let factory =
+        unsafe { windows::Win32::Graphics::Dxgi::CreateDXGIFactory1::<IDXGIFactory1>() }.ok()?;
+    display_for_window(&factory, HWND(hwnd)).map(|d| DisplayHdr {
+        hdr: d.hdr,
+        peak_nits: d.peak_nits,
+        sdr_white_nits: d.sdr_white_nits,
+    })
+}
+
 fn display_for_window(factory: &IDXGIFactory1, hwnd: HWND) -> Option<DisplayInfo> {
     let mut window = RECT::default();
     // SAFETY: plain user32 query of a window this process owns.
@@ -1708,6 +1722,14 @@ impl D3d11Renderer {
     /// Pictures presented so far.
     pub fn frames_presented(&self) -> u64 {
         self.frames_presented
+    }
+
+    /// The app's "HDR output" setting: off keeps the surface SDR (HDR
+    /// streams tone-mapped), on lets [`set_hdr_output`](Self::set_hdr_output)
+    /// switch to HDR10; `VEYLO_HDR=off` wins over it. Takes effect with the
+    /// next `set_hdr_output`.
+    pub fn set_hdr_setting(&mut self, on: bool) {
+        self.hdr_pref = HdrPref::with_setting(HdrPref::from_env(), on);
     }
 
     /// Whether the window surface is HDR10 now.

@@ -64,3 +64,8 @@ windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Libr
 # The executable's icon resource (windows/veylo.rc) on Windows builds.
 embed-resource = "3"
 
+# wgpu-hal 24.0.4 plus one hook (vendor/wgpu-hal/VEYLO-PATCH.md): on Windows the interface's
+# Direct3D 12 swap chain goes into a DirectComposition visual with premultiplied alpha, so the
+# picture can sit under it in a swap chain of its own (zero-copy, HDR10). Upstream cannot.
+[patch.crates-io]
+wgpu-hal = { path = "vendor/wgpu-hal" }

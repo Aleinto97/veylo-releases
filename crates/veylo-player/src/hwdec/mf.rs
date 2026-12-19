@@ -1,12 +1,18 @@
 //! Media Foundation video decoding (Windows).
 //!
-//! A synchronous `IMFTransform` decoder (H.264, HEVC Main / Main10 including
-//! the Dolby Vision Profile 5 base layer, VP9, AV1) found with `MFTEnumEx`.
-//! When the MFT is D3D11-aware it gets an `IMFDXGIDeviceManager` on a
-//! video-capable D3D11 device, so it decodes on the GPU (DXVA); otherwise,
-//! or when the GPU refuses the stream, it decodes in software. Either way
-//! the pictures come back as NV12 / P010 [`VideoFrame`]s in system memory
-//! (cropped to the display aperture) for the D3D11 presenter to upload.
+//! An `IMFTransform` decoder (H.264, HEVC Main / Main10 including the Dolby
+//! Vision Profile 5 base layer, VP9, AV1) found with `MFTEnumEx`. The GPU
+//! vendor's own hardware MFTs (Intel, NVIDIA, AMD: asynchronous, driven by
+//! their `METransformNeedInput` / `METransformHaveOutput` events) come first,
+//! then Microsoft's synchronous decoders; an asynchronous decoder that
+//! refuses the stream or stalls hands over to a synchronous one. When the
+//! MFT is D3D11-aware it gets an `IMFDXGIDeviceManager` on the video-capable
+//! D3D11 device it shares with the presenter, so it decodes on the GPU
+//! (DXVA) and its NV12 / P010 textures can be drawn where they are
+//! ([`VideoDecoder::decode_dmabuf`]); otherwise, or when the GPU refuses the
+//! stream, it decodes in software and the pictures come back as
+//! [`VideoFrame`]s in system memory (cropped to the display aperture).
+//! A decoder is shut down (`IMFActivate::ShutdownObject`) when dropped.
 //!
 //! Every free function of `mfplat.dll` is resolved at run time from
 //! System32 ([`MfApi`]): a static import would stop the whole app from
@@ -21,6 +27,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use libloading::os::windows::{Library, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::core::{Interface, GUID, HRESULT, PWSTR};
@@ -35,17 +42,19 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer, IMF2DBuffer2, IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer,
-    IMFMediaType, IMFSample, IMFTransform, MF2DBuffer_LockFlags_Read, MFMediaType_Video,
+    IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, METransformDrainComplete,
+    METransformHaveOutput, METransformNeedInput, MF2DBuffer_LockFlags_Read, MFMediaType_Video,
     MFSampleExtension_CleanPoint, MFSampleExtension_Discontinuity, MFT_FRIENDLY_NAME_Attribute,
     MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_I420,
     MFVideoFormat_IYUV, MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_VP90,
-    MFVideoInterlace_Progressive, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN,
-    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MF_E_DXGI_DEVICE_NOT_INITIALIZED, MF_E_DXGI_NEW_VIDEO_DEVICE,
-    MF_E_NOTACCEPTING, MF_E_SAMPLEALLOCATOR_EMPTY, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MFVideoInterlace_Progressive, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ASYNCMFT,
+    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT,
+    MF_E_DXGI_DEVICE_NOT_INITIALIZED, MF_E_DXGI_NEW_VIDEO_DEVICE, MF_E_NOTACCEPTING,
+    MF_E_NO_EVENTS_AVAILABLE, MF_E_SAMPLEALLOCATOR_EMPTY, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_E_TRANSFORM_TYPE_NOT_SET, MF_MT_DEFAULT_STRIDE,
     MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
     MF_MT_MAX_FRAME_AVERAGE_LUMINANCE_LEVEL, MF_MT_MAX_LUMINANCE_LEVEL,
@@ -53,7 +62,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
     MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_SA_D3D11_BINDFLAGS,
     MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT_PROGRESSIVE,
-    MF_TRANSFORM_ASYNC,
+    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 
@@ -80,6 +89,14 @@ const HNS_PER_SEC: f64 = 10_000_000.0;
 const MAX_RENEGOTIATIONS: u32 = 4;
 /// Most output pictures pulled in one call (a drain holds at most a DPB).
 const MAX_OUTPUTS_PER_PULL: usize = 64;
+/// An asynchronous decoder that asks for no input this long (while it is
+/// given every picture it has) is tried once without being asked, then
+/// given up on.
+const ASYNC_INPUT_WAIT: Duration = Duration::from_millis(1000);
+/// The longest an asynchronous drain may take.
+const ASYNC_DRAIN_WAIT: Duration = Duration::from_millis(3000);
+/// Input refusals (`MF_E_NOTACCEPTING`) in a row before a packet fails.
+const MAX_REFUSALS: u32 = 3;
 
 fn hwdec_err(what: &str, e: windows::core::Error) -> PlayerError {
     PlayerError::HwDec(format!("Media Foundation: {what} failed: {e}"))
@@ -192,16 +209,45 @@ impl MfApi {
         }
     }
 
-    /// Synchronous (and hardware) video decoders taking `subtype`, best
-    /// first.
-    fn decoders(&self, subtype: &GUID) -> Result<Vec<IMFActivate>> {
+    /// Video decoders taking `subtype`, best first: the vendors' hardware
+    /// (asynchronous) MFTs, unless `VEYLO_MF_ASYNC=0`, then the synchronous
+    /// ones.
+    fn decoders(&self, subtype: &GUID) -> Result<Decoders> {
+        let asynchronous = if async_allowed() {
+            self.enumerate(
+                subtype,
+                MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0,
+            )
+            .unwrap_or_else(|e| {
+                log::debug!("mf: no hardware decoder list: {e}");
+                Vec::new()
+            })
+        } else {
+            Vec::new()
+        };
+        let synchronous = self.enumerate(
+            subtype,
+            MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0,
+        );
+        // One list failing is fine while the other has decoders.
+        let synchronous = match synchronous {
+            Ok(list) => list,
+            Err(_) if !asynchronous.is_empty() => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        Ok(Decoders {
+            asynchronous,
+            synchronous,
+        })
+    }
+
+    /// `MFTEnumEx` for video decoders taking `subtype`.
+    fn enumerate(&self, subtype: &GUID, flags: i32) -> Result<Vec<IMFActivate>> {
         let input = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
             guidSubtype: *subtype,
         };
-        let flags = (MFT_ENUM_FLAG_SYNCMFT.0
-            | MFT_ENUM_FLAG_HARDWARE.0
-            | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32;
+        let flags = flags as u32;
         let mut array: *mut *mut c_void = std::ptr::null_mut();
         let mut count = 0u32;
         // SAFETY: MFTEnumEx fills a CoTaskMem array of `count` owned
@@ -230,6 +276,30 @@ impl MfApi {
             Ok(out)
         }
     }
+}
+
+/// The decoder MFTs for one subtype, each list best first.
+#[derive(Default)]
+struct Decoders {
+    /// The vendors' hardware MFTs (asynchronous).
+    asynchronous: Vec<IMFActivate>,
+    /// Microsoft's (and other) synchronous MFTs, DXVA when D3D11-aware.
+    synchronous: Vec<IMFActivate>,
+}
+
+impl Decoders {
+    fn is_empty(&self) -> bool {
+        self.asynchronous.is_empty() && self.synchronous.is_empty()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &IMFActivate> {
+        self.asynchronous.iter().chain(&self.synchronous)
+    }
+}
+
+/// `VEYLO_MF_ASYNC=0` keeps to the synchronous decoders.
+fn async_allowed() -> bool {
+    std::env::var("VEYLO_MF_ASYNC").map_or(true, |v| v.trim() != "0")
 }
 
 thread_local! {
@@ -277,7 +347,7 @@ pub fn probe() -> Result<HwProbe> {
             continue;
         }
         codecs.push(codec);
-        for activate in &decoders {
+        for activate in decoders.iter() {
             if let Some(name) = friendly_name(activate) {
                 let entry = format!("{codec}: {name}");
                 if !profiles.contains(&entry) {
@@ -357,8 +427,9 @@ fn default_adapter_name() -> Option<String> {
 // Decoder
 // ---------------------------------------------------------------------------
 
-/// A Media Foundation decoder for `track`: the first synchronous decoder
-/// MFT that accepts the stream, on the GPU when it is D3D11-aware.
+/// A Media Foundation decoder for `track`: the first decoder MFT that
+/// accepts the stream (the vendors' hardware MFTs first), on the GPU when
+/// it is D3D11-aware.
 pub fn create_video_decoder(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     super::check_dolby_vision(track)?;
     let subtype = match track.codec {
@@ -381,18 +452,48 @@ pub fn create_video_decoder(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecod
             track.codec
         )));
     }
+    let Decoders {
+        asynchronous,
+        synchronous,
+    } = decoders;
     let mut last_err = None;
-    for activate in decoders {
-        match MfVideoDecoder::new(api, &activate, track, subtype) {
-            Ok(decoder) => return Ok(Box::new(decoder)),
+    for activate in &asynchronous {
+        match MfVideoDecoder::new(api, activate, track, subtype) {
+            Ok(mut decoder) => {
+                // What takes over should this one fail while decoding.
+                decoder.sync_fallback = synchronous;
+                return Ok(Box::new(decoder));
+            }
             Err(e) => {
-                // SAFETY: releases what ActivateObject created, if anything.
-                let _ = unsafe { activate.ShutdownObject() };
+                log::info!("mf: hardware decoder MFT not used: {e}");
                 last_err = Some(e);
             }
         }
     }
-    Err(last_err.unwrap_or_else(|| PlayerError::HwDec("no usable decoder MFT".into())))
+    match first_usable(api, &synchronous, track, subtype) {
+        Ok(decoder) => Ok(Box::new(decoder)),
+        Err(e) => Err(e
+            .or(last_err)
+            .unwrap_or_else(|| PlayerError::HwDec("no usable decoder MFT".into()))),
+    }
+}
+
+/// The first of `activates` that accepts the stream; the last error
+/// otherwise (`None` for an empty list).
+fn first_usable(
+    api: &'static MfApi,
+    activates: &[IMFActivate],
+    track: &VideoTrackInfo,
+    subtype: GUID,
+) -> std::result::Result<MfVideoDecoder, Option<PlayerError>> {
+    let mut last_err = None;
+    for activate in activates {
+        match MfVideoDecoder::new(api, activate, track, subtype) {
+            Ok(decoder) => return Ok(decoder),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err)
 }
 
 /// Sample layout of the negotiated output type.
@@ -463,8 +564,18 @@ pub struct MfVideoDecoder {
     /// CPU pictures made while handing out textures (an output that was
     /// not a texture after all): returned by the next `decode`.
     pending_cpu: Vec<VideoFrame>,
-    /// What made this decoder, to make it again after a device loss.
+    /// What made this decoder, to make it again after a device loss; it is
+    /// shut down when the decoder is dropped.
     origin: Option<(IMFActivate, Box<VideoTrackInfo>, GUID)>,
+    /// An asynchronous (hardware) MFT: its event queue.
+    events: Option<IMFMediaEventGenerator>,
+    /// `METransformNeedInput` events not answered yet.
+    need_input: u32,
+    /// `METransformDrainComplete` arrived.
+    drained: bool,
+    /// The synchronous decoders that take over when an asynchronous one
+    /// fails (empty for a synchronous decoder, or once used).
+    sync_fallback: Vec<IMFActivate>,
     /// A call failed because the Direct3D device is gone.
     device_gone: bool,
     /// Rebuilds since the last decoded picture.
@@ -537,18 +648,34 @@ impl MfVideoDecoder {
     ) -> Result<Self> {
         // SAFETY: COM calls on live interfaces; every out value is owned.
         unsafe {
-            let transform: IMFTransform = activate
-                .ActivateObject()
-                .map_err(|e| hwdec_err("IMFActivate::ActivateObject", e))?;
+            let transform: IMFTransform = activate.ActivateObject().map_err(|e| {
+                let _ = activate.ShutdownObject();
+                hwdec_err("IMFActivate::ActivateObject", e)
+            })?;
             let attributes = transform.GetAttributes().ok();
+            let name = friendly_name(activate).unwrap_or_else(|| "Media Foundation".into());
+            // An asynchronous MFT (a vendor's hardware decoder) is unlocked
+            // before anything else and then driven by its events.
+            let mut events = None;
             if let Some(attrs) = &attributes {
                 if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
-                    return Err(PlayerError::HwDec(
-                        "asynchronous decoder MFTs are not supported".into(),
-                    ));
+                    let refused = |what: &str, e: windows::core::Error| {
+                        let _ = activate.ShutdownObject();
+                        PlayerError::HwDec(format!(
+                            "{name}: asynchronous decoder: {what} ({:#010x})",
+                            e.code().0 as u32
+                        ))
+                    };
+                    attrs
+                        .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
+                        .map_err(|e| refused("MF_TRANSFORM_ASYNC_UNLOCK", e))?;
+                    events = Some(
+                        transform
+                            .cast::<IMFMediaEventGenerator>()
+                            .map_err(|e| refused("no event generator", e))?,
+                    );
                 }
             }
-            let name = friendly_name(activate).unwrap_or_else(|| "Media Foundation".into());
 
             let mut dxva = None;
             let mut declined = String::new();
@@ -590,6 +717,14 @@ impl MfVideoDecoder {
                     Err(why) => declined = format!("no hardware decoder ({why})"),
                 }
             }
+            // A vendor's MFT is only worth it on the shared device: without
+            // it a synchronous decoder does the same, with fewer moving parts.
+            if events.is_some() && dxva.is_none() {
+                let _ = activate.ShutdownObject();
+                return Err(PlayerError::HwDec(format!(
+                    "{name}: asynchronous decoder without the shared device ({declined})"
+                )));
+            }
             // Decoder textures the presenter can sample, and enough spare
             // ones for the pictures the display side holds.
             let mut budget = 2;
@@ -623,6 +758,10 @@ impl MfVideoDecoder {
                 force_copy: std::env::var("VEYLO_D3D11_COPY").is_ok_and(|v| v == "1"),
                 pending_cpu: Vec::new(),
                 origin: Some((activate.clone(), Box::new(track.clone()), subtype)),
+                events,
+                need_input: 0,
+                drained: false,
+                sync_fallback: Vec::new(),
                 device_gone: false,
                 rebuilds: 0,
                 await_keyframe: false,
@@ -663,7 +802,7 @@ impl MfVideoDecoder {
             decoder.parse_config(track);
 
             if let Err(e) = decoder.set_input_type(track, subtype) {
-                if decoder.hardware {
+                if decoder.hardware && decoder.events.is_none() {
                     // The GPU refuses this stream (profile, size): software.
                     let _ = decoder
                         .transform
@@ -690,7 +829,11 @@ impl MfVideoDecoder {
                 "mediafoundation-{} ({}{})",
                 codec_name(&decoder.codec),
                 name,
-                if decoder.hardware { ", DXVA" } else { "" }
+                match (decoder.hardware, decoder.events.is_some()) {
+                    (true, true) => ", hardware MFT",
+                    (true, false) => ", DXVA",
+                    _ => "",
+                }
             );
             decoder.publish_path();
             Ok(decoder)
@@ -1031,84 +1174,289 @@ impl MfVideoDecoder {
         }
     }
 
-    /// Pulls every picture the MFT has ready.
     /// Takes every picture the transform has ready into `sink`; returns
     /// how many.
     fn pull(&mut self, sink: &mut Sink<'_>) -> Result<usize> {
         let mut renegotiations = 0;
         let mut produced = 0;
         while produced < MAX_OUTPUTS_PER_PULL {
-            let provided = match self.out {
-                Some(out) if !out.provides_samples => Some(self.output_sample(out.sample_size)?),
-                _ => None,
-            };
-            let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: 0,
-                pSample: ManuallyDrop::new(provided),
-                dwStatus: 0,
-                pEvents: ManuallyDrop::new(None),
-            }];
-            let mut status = 0u32;
-            // SAFETY: one output buffer for stream 0; the sample and event
-            // collection references are taken back (and released) below.
-            let result = unsafe { self.transform.ProcessOutput(0, &mut buffers, &mut status) };
-            let sample = unsafe { ManuallyDrop::take(&mut buffers[0].pSample) };
-            drop(unsafe { ManuallyDrop::take(&mut buffers[0].pEvents) });
-            match result {
-                Ok(()) => {
-                    renegotiations = 0;
-                    if let Some(sample) = sample {
-                        self.pictures += 1;
-                        self.rebuilds = 0;
-                        produced += usize::from(self.take_picture(sample, sink)?);
-                        if self.test_loss_after.is_some_and(|n| self.pictures >= n) {
-                            self.test_loss_after = None;
-                            self.device_gone = true;
-                            return Err(PlayerError::HwDec(
-                                "VEYLO_TEST_DEVICE_LOSS: acting as if the device was lost".into(),
-                            ));
-                        }
-                    }
-                }
-                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(produced),
-                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    renegotiations += 1;
-                    if renegotiations > MAX_RENEGOTIATIONS {
-                        return Err(hwdec_err("output renegotiation", e));
-                    }
-                    self.negotiate_output()?;
-                }
-                Err(e) if e.code() == MF_E_TRANSFORM_TYPE_NOT_SET => {
-                    renegotiations += 1;
-                    // No output type on offer yet: it comes with the first
-                    // sequence header, so feed more input first.
-                    if renegotiations > MAX_RENEGOTIATIONS || self.negotiate_output().is_err() {
-                        return Ok(produced);
-                    }
-                }
-                Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => {
-                    // Every texture of the pool is out: the pictures held
-                    // come back as they are shown. From now on none keeps
-                    // the decoder's own texture.
-                    if !self.force_copy {
-                        log::warn!(
-                            "mf: the decoder ran out of output textures ({} held); \
-                             copying pictures on the GPU from now on",
-                            self.hold.outstanding()
-                        );
-                        self.force_copy = true;
-                    }
-                    return Err(PlayerError::HwDec(
-                        "the decoder is out of output textures (surface allocation)".into(),
-                    ));
-                }
-                Err(e) => {
-                    self.note_device_error(&e);
-                    return Err(hwdec_err("IMFTransform::ProcessOutput", e));
-                }
+            match self.output_once(sink, &mut renegotiations)? {
+                Step::Out(n) => produced += n,
+                Step::NeedInput => return Ok(produced),
+                Step::Again => {}
             }
         }
         Ok(produced)
+    }
+
+    /// One `ProcessOutput`: a picture into `sink` (`Out(0)` for one before
+    /// the seek floor), no picture until more input, or a new output type
+    /// to try again with.
+    fn output_once(&mut self, sink: &mut Sink<'_>, renegotiations: &mut u32) -> Result<Step> {
+        let provided = match self.out {
+            Some(out) if !out.provides_samples => Some(self.output_sample(out.sample_size)?),
+            _ => None,
+        };
+        let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
+            dwStreamID: 0,
+            pSample: ManuallyDrop::new(provided),
+            dwStatus: 0,
+            pEvents: ManuallyDrop::new(None),
+        }];
+        let mut status = 0u32;
+        // SAFETY: one output buffer for stream 0; the sample and event
+        // collection references are taken back (and released) below.
+        let result = unsafe { self.transform.ProcessOutput(0, &mut buffers, &mut status) };
+        let sample = unsafe { ManuallyDrop::take(&mut buffers[0].pSample) };
+        drop(unsafe { ManuallyDrop::take(&mut buffers[0].pEvents) });
+        match result {
+            Ok(()) => {
+                *renegotiations = 0;
+                let Some(sample) = sample else {
+                    return Ok(Step::Out(0));
+                };
+                self.pictures += 1;
+                self.rebuilds = 0;
+                let produced = usize::from(self.take_picture(sample, sink)?);
+                if self.test_loss_after.is_some_and(|n| self.pictures >= n) {
+                    self.test_loss_after = None;
+                    self.device_gone = true;
+                    return Err(PlayerError::HwDec(
+                        "VEYLO_TEST_DEVICE_LOSS: acting as if the device was lost".into(),
+                    ));
+                }
+                Ok(Step::Out(produced))
+            }
+            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(Step::NeedInput),
+            Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                *renegotiations += 1;
+                if *renegotiations > MAX_RENEGOTIATIONS {
+                    return Err(hwdec_err("output renegotiation", e));
+                }
+                self.negotiate_output()?;
+                Ok(Step::Again)
+            }
+            Err(e) if e.code() == MF_E_TRANSFORM_TYPE_NOT_SET => {
+                *renegotiations += 1;
+                // No output type on offer yet: it comes with the first
+                // sequence header, so feed more input first.
+                if *renegotiations > MAX_RENEGOTIATIONS || self.negotiate_output().is_err() {
+                    return Ok(Step::NeedInput);
+                }
+                Ok(Step::Again)
+            }
+            Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => {
+                // Every texture of the pool is out: the pictures held
+                // come back as they are shown. From now on none keeps
+                // the decoder's own texture.
+                if !self.force_copy {
+                    log::warn!(
+                        "mf: the decoder ran out of output textures ({} held); \
+                         copying pictures on the GPU from now on",
+                        self.hold.outstanding()
+                    );
+                    self.force_copy = true;
+                }
+                Err(PlayerError::HwDec(
+                    "the decoder is out of output textures (surface allocation)".into(),
+                ))
+            }
+            Err(e) => {
+                self.note_device_error(&e);
+                Err(hwdec_err("IMFTransform::ProcessOutput", e))
+            }
+        }
+    }
+
+    // --- Asynchronous MFTs -------------------------------------------------
+    //
+    // A vendor's hardware MFT asks for input (`METransformNeedInput`) and
+    // announces pictures (`METransformHaveOutput`) through its event queue;
+    // `ProcessInput` / `ProcessOutput` are called once per event. The queue
+    // is polled (never a blocking wait): a decoder that goes quiet fails the
+    // packet after [`ASYNC_INPUT_WAIT`] instead of hanging the decode thread.
+
+    /// The next event of an asynchronous MFT, waiting up to `wait`; `None`
+    /// when none came.
+    fn next_event(&mut self, wait: Duration) -> Result<Option<i32>> {
+        let Some(events) = self.events.clone() else {
+            return Ok(None);
+        };
+        let deadline = Instant::now() + wait;
+        loop {
+            // SAFETY: COM call on the live event generator.
+            match unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                Ok(event) => {
+                    // SAFETY: COM calls on the event just taken.
+                    let (kind, status) = unsafe { (event.GetType(), event.GetStatus()) };
+                    let kind = kind.map_err(|e| hwdec_err("IMFMediaEvent::GetType", e))? as i32;
+                    if let Ok(status) = status {
+                        if status.is_err() {
+                            let e = windows::core::Error::from(status);
+                            self.note_device_error(&e);
+                            return Err(hwdec_err("decoder event", e));
+                        }
+                    }
+                    return Ok(Some(kind));
+                }
+                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(Duration::from_micros(500));
+                }
+                Err(e) => {
+                    self.note_device_error(&e);
+                    return Err(hwdec_err("IMFMediaEventGenerator::GetEvent", e));
+                }
+            }
+        }
+    }
+
+    /// Answers one event: counts input requests, takes announced pictures
+    /// into `sink`, notes a finished drain.
+    fn on_event(&mut self, kind: i32, sink: &mut Sink<'_>) -> Result<()> {
+        if kind == METransformNeedInput.0 {
+            self.need_input += 1;
+        } else if kind == METransformHaveOutput.0 {
+            self.take_announced(sink)?;
+        } else if kind == METransformDrainComplete.0 {
+            self.drained = true;
+        }
+        Ok(())
+    }
+
+    /// Every event already queued, without waiting.
+    fn take_events(&mut self, sink: &mut Sink<'_>) -> Result<()> {
+        while let Some(kind) = self.next_event(Duration::ZERO)? {
+            self.on_event(kind, sink)?;
+        }
+        Ok(())
+    }
+
+    /// The `ProcessOutput` a `METransformHaveOutput` allows. A new output
+    /// type is followed by one more call at once; its failure is not the
+    /// stream's (the MFT may want to announce the picture again).
+    fn take_announced(&mut self, sink: &mut Sink<'_>) -> Result<()> {
+        let mut renegotiations = 0;
+        let mut retried = false;
+        loop {
+            match self.output_once(sink, &mut renegotiations) {
+                Ok(Step::Out(_) | Step::NeedInput) => return Ok(()),
+                Ok(Step::Again) => retried = true,
+                Err(e) if retried && !self.device_gone => {
+                    log::debug!("mf: output after a format change: {e}");
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// One sample into an asynchronous MFT, when it asks for one; the
+    /// pictures it announces meanwhile into `sink`.
+    fn feed_async(&mut self, sample: &IMFSample, sink: &mut Sink<'_>) -> Result<()> {
+        self.take_events(sink)?;
+        let mut refusals = 0;
+        loop {
+            if self.need_input == 0 {
+                self.await_input(sink)?;
+            }
+            // SAFETY: COM call on the live transform.
+            match unsafe { self.transform.ProcessInput(0, sample, 0) } {
+                Ok(()) => {
+                    self.need_input = self.need_input.saturating_sub(1);
+                    break;
+                }
+                // Asked for less than counted (input requests from before a
+                // flush): wait for the next request.
+                Err(e) if e.code() == MF_E_NOTACCEPTING && refusals + 1 < MAX_REFUSALS => {
+                    refusals += 1;
+                    self.need_input = 0;
+                }
+                Err(e) => {
+                    self.note_device_error(&e);
+                    return Err(hwdec_err("IMFTransform::ProcessInput", e));
+                }
+            }
+        }
+        // Pictures already announced; the rest come with later packets.
+        self.take_events(sink)
+    }
+
+    /// Waits for an input request, taking the pictures announced
+    /// meanwhile. A decoder that asks for nothing for [`ASYNC_INPUT_WAIT`]
+    /// is offered the input anyway (its refusal then fails the packet).
+    fn await_input(&mut self, sink: &mut Sink<'_>) -> Result<()> {
+        let deadline = Instant::now() + ASYNC_INPUT_WAIT;
+        while self.need_input == 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.next_event(left)? {
+                Some(kind) => self.on_event(kind, sink)?,
+                None => {
+                    log::debug!("mf: the hardware decoder asked for no input; offering it anyway");
+                    self.need_input = 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// End of stream on an asynchronous MFT: every picture it holds into
+    /// `sink`, until `METransformDrainComplete`.
+    fn drain_async(&mut self, sink: &mut Sink<'_>) -> Result<()> {
+        self.drained = false;
+        // SAFETY: COM call on the live transform.
+        unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
+            .map_err(|e| hwdec_err("MFT_MESSAGE_COMMAND_DRAIN", e))?;
+        let deadline = Instant::now() + ASYNC_DRAIN_WAIT;
+        while !self.drained {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.next_event(left)? {
+                Some(kind) => self.on_event(kind, sink)?,
+                None => {
+                    log::warn!("mf: the hardware decoder did not finish draining");
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// An asynchronous decoder failed with `cause`: the first synchronous
+    /// decoder that takes the stream carries on from the next key frame.
+    /// `cause` is returned when none does (the engine then decodes in
+    /// software).
+    fn fall_back_to_sync(&mut self, cause: PlayerError) -> Result<()> {
+        let fallback = std::mem::take(&mut self.sync_fallback);
+        let Some((_, track, subtype)) = self.origin.as_ref() else {
+            return Err(cause);
+        };
+        if fallback.is_empty() {
+            return Err(cause);
+        }
+        log::warn!(
+            "mf: {}: {cause}; a synchronous decoder takes over",
+            self.name
+        );
+        let (track, subtype) = (track.clone(), *subtype);
+        let mut fresh = match first_usable(self.api, &fallback, &track, subtype) {
+            Ok(fresh) => fresh,
+            Err(e) => {
+                if let Some(e) = e {
+                    log::warn!("mf: no synchronous decoder took over: {e}");
+                }
+                return Err(cause);
+            }
+        };
+        fresh.seek_floor = self.seek_floor;
+        fresh.pictures = self.pictures;
+        fresh.test_loss_after = None;
+        fresh.await_keyframe = true;
+        fresh.pending_cpu = std::mem::take(&mut self.pending_cpu);
+        // The old decoder is shut down as it is dropped here.
+        *self = fresh;
+        Ok(())
     }
 
     /// Notes an error that means the Direct3D device is gone.
@@ -1398,6 +1746,7 @@ impl MfVideoDecoder {
         }
         match self.decode_once(packet, sink) {
             Err(e) if std::mem::take(&mut self.device_gone) => self.rebuild(e),
+            Err(e) if self.events.is_some() => self.fall_back_to_sync(e),
             result => result,
         }
     }
@@ -1412,6 +1761,11 @@ impl MfVideoDecoder {
         }
         let sample = self.make_sample(prefix, &body, packet)?;
         self.keyframe_seen |= packet.is_keyframe;
+        if self.events.is_some() {
+            self.feed_async(&sample, sink)?;
+            self.discontinuity = false;
+            return Ok(());
+        }
         let mut attempts = 0;
         loop {
             // SAFETY: COM call on the live transform.
@@ -1435,6 +1789,11 @@ impl MfVideoDecoder {
     /// End of stream: everything the transform still holds into `sink`.
     fn drain_into(&mut self, sink: &mut Sink<'_>) -> Result<()> {
         ensure_com();
+        if self.events.is_some() {
+            self.drain_async(sink)?;
+            self.discontinuity = true;
+            return Ok(());
+        }
         // SAFETY: COM call on the live transform.
         unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
             .map_err(|e| hwdec_err("MFT_MESSAGE_COMMAND_DRAIN", e))?;
@@ -1477,6 +1836,7 @@ impl MfVideoDecoder {
         fresh.test_loss_after = None;
         fresh.await_keyframe = true;
         fresh.pending_cpu = std::mem::take(&mut self.pending_cpu);
+        fresh.sync_fallback = std::mem::take(&mut self.sync_fallback);
         *self = fresh;
         Ok(())
     }
@@ -1528,6 +1888,17 @@ impl MfApi {
 }
 
 /// Where [`MfVideoDecoder::pull`] puts the pictures.
+/// What one `ProcessOutput` came to.
+enum Step {
+    /// Output taken: one picture into the sink, or none (before the seek
+    /// floor, or a call that returned no sample).
+    Out(usize),
+    /// Nothing until more input.
+    NeedInput,
+    /// A new output type was set: call again.
+    Again,
+}
+
 enum Sink<'a> {
     /// Copied to system memory.
     Cpu(&'a mut Vec<VideoFrame>),
@@ -1763,6 +2134,26 @@ fn codec_name(codec: &VideoCodec) -> &'static str {
     }
 }
 
+impl Drop for MfVideoDecoder {
+    /// Shuts the MFT down (the activation object owns it; a decoder handed
+    /// over to after a device loss or a failure took the activation along
+    /// and leaves `origin` empty here).
+    fn drop(&mut self) {
+        let Some((activate, _, _)) = self.origin.take() else {
+            return;
+        };
+        ensure_com();
+        // SAFETY: COM calls on the live transform and its activation object;
+        // decoder textures still held keep their own references.
+        unsafe {
+            let _ = self
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            let _ = activate.ShutdownObject();
+        }
+    }
+}
+
 impl VideoDecoder for MfVideoDecoder {
     fn name(&self) -> &str {
         &self.name
@@ -1809,6 +2200,18 @@ impl VideoDecoder for MfVideoDecoder {
                 .transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
         }
+        // Asynchronous MFTs: pictures announced before the flush are gone
+        // (their `ProcessOutput` answers "need more input"); input requests
+        // stay counted, and a refusal corrects the count.
+        // A failure here is the next packet's to report (a lost device
+        // stays noted and rebuilds the decoder then).
+        if self.events.is_some() {
+            let mut dropped = Vec::new();
+            if let Err(e) = self.take_events(&mut Sink::Cpu(&mut dropped)) {
+                log::debug!("mf: events after a flush: {e}");
+            }
+        }
+        self.drained = false;
         self.discontinuity = true;
         self.send_headers = true;
         self.keyframe_seen = false;

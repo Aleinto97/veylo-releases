@@ -831,11 +831,27 @@ impl Session {
         let next_clip = self.lineup.clips.next();
         // What the viewer asked for this frame, handed to the app at the end.
         let mut action: Option<(PlayerAction, &'static str)> = None;
-        ui.painter().rect_filled(rect, 0, C::BLACK);
+        // macOS: tell the video layer how the picture is fitted; with subtitles on, pictures
+        // keep waking the UI (they change with the pictures).
+        #[cfg(target_os = "macos")]
+        if presenter.set_under_layer_view(self.fit, s.subtitle_enabled) {
+            ctx.request_repaint();
+        }
+        // A platform layer under the UI shows the picture (Windows: a Direct3D 11 swap chain,
+        // macOS: the system video layer): its rectangle stays fully transparent, and the layer
+        // paints its own black around the picture.
+        let under_layer = presenter.under_layer_active();
+        if !under_layer {
+            ui.painter().rect_filled(rect, 0, C::BLACK);
+        }
         // The picture first, under everything else: the GL presenter draws
         // over the whole framebuffer (letterbox bars included) on every
         // repaint, black until the first picture arrives.
-        if let Some(cb) = presenter.paint_callback(ctx.screen_rect(), self.fit, s.paused) {
+        if under_layer {
+            if presenter.under_layer_view(self.fit) {
+                ctx.request_repaint();
+            }
+        } else if let Some(cb) = presenter.paint_callback(ctx.screen_rect(), self.fit, s.paused) {
             ctx.layer_painter(egui::LayerId::background()).add(cb);
             if presenter.wants_repaint() {
                 ctx.request_repaint();
@@ -869,6 +885,9 @@ impl Session {
         if !self.seen && (counters.uploaded > 0 || presenter.has_frame() || self.fallback.is_some())
         {
             self.seen = true;
+            // How this stream reaches the screen: zero-copy or copied, HDR or tone-mapped, why.
+            #[cfg(windows)]
+            eprintln!("{}", presenter.video_path_line(s.transfer));
             if let Some(p) = self.profile.as_mut() {
                 p.begin(handle, s);
             }
@@ -2429,6 +2448,9 @@ impl Session {
             if !(s.paused || s.ended || dead) {
                 if let Some(line) = p.tick(handle, s, presenter) {
                     eprintln!("{line}");
+                    if let Some(buffers) = presenter.buffers_line() {
+                        eprintln!("{buffers}");
+                    }
                 }
             }
         }
@@ -6587,11 +6609,18 @@ impl Profile {
     }
 }
 
-/// The profile line's draw-path word: `dmabuf`, `cpu`, `cpu_fallback` (the
-/// RGBA texture without the GL presenter) or `none`.
+/// The profile line's draw-path word: `dmabuf`, `layer` (macOS: the decoder's pixel buffer on
+/// the system video layer), `layer_copied` (a CPU picture copied into one), `cpu`,
+/// `cpu_fallback` (the RGBA texture without the GL presenter) or `none`.
 fn draw_path_word(path: DrawPath, gl_renderer: bool, cpu_draws: u64) -> &'static str {
     match path {
+        #[cfg(windows)]
+        DrawPath::DmaBuf(veylo_player::render::DmaBufImportPath::D3d11Texture) => "d3d11_texture",
+        #[cfg(windows)]
+        DrawPath::DmaBuf(veylo_player::render::DmaBufImportPath::D3d11GpuCopy) => "d3d11_gpu_copy",
         DrawPath::DmaBuf(_) => "dmabuf",
+        DrawPath::SystemLayer { zero_copy: true } => "layer",
+        DrawPath::SystemLayer { zero_copy: false } => "layer_copied",
         DrawPath::CpuUpload => "cpu",
         DrawPath::None if !gl_renderer && cpu_draws > 0 => "cpu_fallback",
         DrawPath::None => "none",
@@ -7883,6 +7912,14 @@ mod tests {
             "dmabuf"
         );
         assert_eq!(draw_path_word(DrawPath::CpuUpload, true, 3), "cpu");
+        assert_eq!(
+            draw_path_word(DrawPath::SystemLayer { zero_copy: true }, true, 0),
+            "layer"
+        );
+        assert_eq!(
+            draw_path_word(DrawPath::SystemLayer { zero_copy: false }, true, 3),
+            "layer_copied"
+        );
         assert_eq!(draw_path_word(DrawPath::None, false, 3), "cpu_fallback");
         assert_eq!(draw_path_word(DrawPath::None, true, 3), "none");
         assert_eq!(draw_path_word(DrawPath::None, false, 0), "none");

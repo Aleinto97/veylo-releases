@@ -195,6 +195,14 @@ fn draw_path_name(p: DrawPath) -> String {
     match p {
         DrawPath::None => "none".into(),
         DrawPath::CpuUpload => "CPU upload".into(),
+        #[cfg(windows)]
+        DrawPath::DmaBuf(DmaBufImportPath::D3d11Texture) => "Direct3D 11 decoder texture".into(),
+        #[cfg(windows)]
+        DrawPath::DmaBuf(DmaBufImportPath::D3d11GpuCopy) => {
+            "Direct3D 11 GPU copy of the decoder texture".into()
+        }
+        DrawPath::SystemLayer { zero_copy: true } => "system video layer (zero-copy)".into(),
+        DrawPath::SystemLayer { zero_copy: false } => "system video layer (copied)".into(),
         DrawPath::DmaBuf(path) => format!(
             "DMA-BUF ({})",
             match path {
@@ -202,6 +210,8 @@ fn draw_path_name(p: DrawPath) -> String {
                 DmaBufImportPath::ExternalOes => "external OES",
                 DmaBufImportPath::HardwareBufferYuv => "HardwareBuffer YUV",
                 DmaBufImportPath::HardwareBufferExternal => "HardwareBuffer external",
+                #[cfg(windows)]
+                DmaBufImportPath::D3d11Texture | DmaBufImportPath::D3d11GpuCopy => "Direct3D 11",
             }
         ),
     }
@@ -392,6 +402,14 @@ mod tests {
         ] {
             assert!(draw_path_name(DrawPath::DmaBuf(p)).starts_with("DMA-BUF ("));
         }
+        assert_eq!(
+            draw_path_name(DrawPath::SystemLayer { zero_copy: true }),
+            "system video layer (zero-copy)"
+        );
+        assert_eq!(
+            draw_path_name(DrawPath::SystemLayer { zero_copy: false }),
+            "system video layer (copied)"
+        );
         assert_eq!(transfer_name(TransferFunction::Hlg), "HLG");
     }
 }
