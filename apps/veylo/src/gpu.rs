@@ -16,15 +16,21 @@
 //!   all, and machines without an OpenGL 3 driver (virtual machines, remote desktop, the basic
 //!   display driver) get no window from glow; Direct3D 12 is on every Windows 10 / 11, with the
 //!   WARP software adapter where there is no GPU.
+//!   Its swap chain goes into the window's DirectComposition tree with premultiplied alpha
+//!   (`gpu_windows.rs`), over a Direct3D 11 swap chain of the picture's own
+//!   (`presenter_windows.rs`): decoder textures drawn without a copy, HDR10 when the display is
+//!   in HDR. Anything that fails there leaves the copy path drawn by wgpu.
 //! - Linux on X11: **wgpu** (Vulkan, else wgpu's own GLES). eframe 0.31.1 asks glutin for GLX
 //!   first (`ApiPreference::FallbackEgl`, fixed in `glow_integration.rs`), and the GL presenter
 //!   needs EGL, so on X11 glow only ever shows the CPU-converted fallback picture.
 //! - Linux on Wayland and Android: **gl**: EGL, the zero-copy path.
-//! - macOS: **gl** (CGL) for now. Both renderers upload the same CPU planes there (VideoToolbox
-//!   pictures arrive as CPU planes), so Metal saves no copy today, and the GL renderer still has
-//!   four picture features the wgpu shader lacks: dynamic HDR peak, contrast recovery, CAS
-//!   sharpening and debanding. wgpu (Metal) is one variable away and is chosen by itself when GL
-//!   cannot start.
+//! - macOS: **wgpu** on Metal. Its window surface is see-through, so a system video layer
+//!   under it shows VideoToolbox's pixel buffers as they are (`presenter_macos.rs`): zero-copy,
+//!   and HDR (EDR) on a screen with headroom. The UI is not repainted for the picture's sake.
+//!   What the layer cannot take is copied and drawn by the wgpu colour pipeline. gl (CGL, an
+//!   API macOS deprecated) is the fallback: an opaque surface, every picture copied and
+//!   uploaded, HDR always tone-mapped; it keeps four picture features the wgpu shader lacks
+//!   (dynamic HDR peak, contrast recovery, CAS sharpening, debanding).
 //!
 //! `VEYLO_RENDERER=wgpu` or `VEYLO_RENDERER=gl` picks one anywhere but Android (no wgpu in the
 //! Android library). Whatever the choice, a renderer that cannot start is followed by the other
@@ -98,8 +104,8 @@ impl Platform {
 /// The renderer a platform starts with when `VEYLO_RENDERER` names none (see the module).
 pub fn default_backend(platform: Platform) -> Backend {
     match platform {
-        Platform::Windows | Platform::LinuxX11 => Backend::Wgpu,
-        Platform::LinuxWayland | Platform::Android | Platform::MacOs => Backend::Gl,
+        Platform::Windows | Platform::LinuxX11 | Platform::MacOs => Backend::Wgpu,
+        Platform::LinuxWayland | Platform::Android => Backend::Gl,
     }
 }
 
@@ -131,6 +137,22 @@ pub fn plan(platform: Platform, requested: Option<Backend>) -> Vec<Backend> {
 
 const NONE: u8 = 0;
 static RUNNING: AtomicU8 = AtomicU8::new(NONE);
+/// The running renderer's window surface is see-through (macOS on wgpu): a layer under it
+/// can show the picture.
+static SURFACE_CLEAR: AtomicBool = AtomicBool::new(false);
+
+/// Whether a platform layer under the UI's surface would be seen (see [`clear_surface`]).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn surface_is_clear() -> bool {
+    SURFACE_CLEAR.load(Ordering::Relaxed)
+}
+
+/// Whether `backend`'s window surface is made see-through on `platform`: wgpu on macOS, whose
+/// Metal layer composites over the system video layer under it. Nowhere else: no other
+/// platform puts a layer under the UI, and a see-through window costs the compositor work.
+pub fn clear_surface(platform: Platform, backend: Backend) -> bool {
+    platform == Platform::MacOs && backend == Backend::Wgpu
+}
 /// `VEYLO_RENDERER` named the running renderer: no switching by itself.
 static FORCED: AtomicBool = AtomicBool::new(false);
 /// The gl run found it cannot draw the picture on the GPU: wgpu next.
@@ -224,6 +246,8 @@ pub fn run_native(
     {
         options.wgpu_options = wgpu_setup::configuration(platform, false);
     }
+    #[cfg(windows)]
+    crate::gpu_windows::install();
     let create = std::rc::Rc::new(create);
     let mut last = None;
     let mut queue = plan(platform, requested);
@@ -248,6 +272,12 @@ pub fn run_native(
             gl_ran |= backend == Backend::Gl;
         }
         RUNNING.store(code(backend), Ordering::Relaxed);
+        let clear = clear_surface(platform, backend);
+        SURFACE_CLEAR.store(clear, Ordering::Relaxed);
+        if platform == Platform::MacOs {
+            // The window itself is made opaque again by the video layer's black backing.
+            options.viewport.transparent = Some(clear);
+        }
         options.renderer = match backend {
             Backend::Gl => eframe::Renderer::Glow,
             #[cfg(not(target_os = "android"))]
@@ -593,7 +623,29 @@ mod tests {
         assert_eq!(default_backend(Platform::LinuxX11), Backend::Wgpu);
         assert_eq!(default_backend(Platform::LinuxWayland), Backend::Gl);
         assert_eq!(default_backend(Platform::Android), Backend::Gl);
-        assert_eq!(default_backend(Platform::MacOs), Backend::Gl);
+        assert_eq!(default_backend(Platform::MacOs), Backend::Wgpu);
+    }
+
+    #[test]
+    fn only_metal_on_macos_gets_a_see_through_surface() {
+        for platform in [
+            Platform::Windows,
+            Platform::LinuxX11,
+            Platform::LinuxWayland,
+            Platform::Android,
+            Platform::MacOs,
+        ] {
+            assert!(!clear_surface(platform, Backend::Gl));
+            assert_eq!(
+                clear_surface(platform, Backend::Wgpu),
+                platform == Platform::MacOs
+            );
+        }
+        // macOS starts on the renderer that can show the layer, with OpenGL behind it.
+        assert_eq!(
+            plan(Platform::MacOs, None),
+            vec![Backend::Wgpu, Backend::Gl]
+        );
     }
 
     #[test]

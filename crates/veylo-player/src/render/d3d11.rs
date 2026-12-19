@@ -31,18 +31,24 @@
 //! only `d3d11.dll` / `dxgi.dll` are imported statically.
 
 use std::ffi::{c_void, CStr};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use libloading::os::windows::{Library, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::core::{Interface, BOOL, GUID, HRESULT, PCSTR};
+use windows::Win32::Devices::Display::{
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+};
 use windows::Win32::Foundation::{
     CloseHandle, DXGI_STATUS_OCCLUDED, HANDLE, HMODULE, HWND, LUID, RECT,
 };
 use windows::Win32::Graphics::Direct3D::{
     ID3DBlob, D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
     D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
-    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SHADER_MACRO,
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SHADER_MACRO, D3D_SRV_DIMENSION_TEXTURE2DARRAY,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Buffer, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext,
@@ -52,10 +58,11 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE, D3D11_FEATURE_D3D11_OPTIONS2,
     D3D11_FEATURE_DATA_D3D11_OPTIONS2, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
-    D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_SHARED, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
-    D3D11_VIEWPORT,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_QUERY_DESC,
+    D3D11_QUERY_EVENT, D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_SHARED, D3D11_SAMPLER_DESC,
+    D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
+    D3D11_TEX2D_ARRAY_SRV, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::DirectComposition::{
     IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -82,12 +89,17 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
 
+use super::hdr_policy::{self, DisplayHdr, HdrDeclined, HdrOutput, HdrPref};
 use super::{
-    effective_transfer, picture_scissor, source_peak_nits, DrawInfo, DrawPath, HdrToneMapMode,
-    OutputGamut, RenderParams, UploadIdentity, VideoRenderSettings, PQ_DEFAULT_PEAK_NITS,
-    SDR_REFERENCE_WHITE_NITS,
+    dcomp_windows, effective_transfer, picture_scissor, source_peak_nits, DmaBufImportPath,
+    DrawInfo, DrawPath, HdrToneMapMode, OutputGamut, RenderParams, UploadIdentity,
+    VideoRenderSettings, PQ_DEFAULT_PEAK_NITS, SDR_REFERENCE_WHITE_NITS,
 };
-use crate::{FitMode, HdrMetadata, PixelFormat, PlayerError, Result, TransferFunction, VideoFrame};
+use crate::hwdec::d3d11_windows::{self, D3d11Picture, SharedDevice};
+use crate::{
+    ColorRange, ColorSpace, FitMode, HdrMetadata, PixelFormat, PlayerError, Result,
+    TransferFunction, VideoFrame, ZeroCopyFrame,
+};
 
 fn render_err(what: &str, e: windows::core::Error) -> PlayerError {
     PlayerError::Render(format!("D3D11: {what} failed: {e}"))
@@ -194,12 +206,18 @@ impl PsFeatures {
     const OKLAB: Self = Self(8);
     const NONE: Self = Self(0);
     const ALL: Self = Self(15);
+    /// The picture is one slice of a `Texture2DArray` (a decoder's NV12 /
+    /// P010 texture) with its visible part somewhere inside, instead of
+    /// two plane textures of exactly the picture's size. Not a stage:
+    /// [`Self::ALL`] (the shader built without macros) samples planes.
+    const ARRAY: Self = Self(16);
 
-    const MACROS: [(Self, &'static CStr); 4] = [
+    const MACROS: [(Self, &'static CStr); 5] = [
         (Self::HDR, c"VEYLO_HDR"),
         (Self::BICUBIC, c"VEYLO_BICUBIC"),
         (Self::POST, c"VEYLO_POST"),
         (Self::OKLAB, c"VEYLO_OKLAB"),
+        (Self::ARRAY, c"VEYLO_ARRAY"),
     ];
 
     fn has(self, other: Self) -> bool {
@@ -218,13 +236,14 @@ impl PsFeatures {
     fn for_draw(shader: &ShaderParams) -> Self {
         let [format, color_space, transfer, _] = shader.mode0;
         let [_, perceptual, _, _] = shader.mode1;
-        let [bicubic, output_pq, _, _] = shader.mode2;
+        let [bicubic, output_pq, array, _] = shader.mode2;
         let output_pq = output_pq == 1;
         let post = shader.enh[0] > 0.001 || shader.enh[1] > 0.001;
         let bicubic = bicubic == 1 && shader.tex[0] >= 4.0 && shader.tex[1] >= 4.0;
         let base = Self::NONE
             .with(Self::BICUBIC, bicubic)
-            .with(Self::POST, post);
+            .with(Self::POST, post)
+            .with(Self::ARRAY, array == 1);
         if format == FORMAT_RGBA {
             // RGBA leaves before the colour pipeline; HDR10 output encodes
             // it to PQ.
@@ -391,13 +410,81 @@ struct DisplayInfo {
     peak_nits: f32,
     wide_gamut: bool,
     bits: u32,
+    /// The monitor's handle (an identifier: which display this is).
+    monitor: isize,
+    /// Where Windows puts SDR white on it in HDR mode, in nits (0 when
+    /// it does not say).
+    sdr_white_nits: f32,
+}
+
+/// `DISPLAYCONFIG_SDR_WHITE_LEVEL` of the display with this GDI device
+/// name (`\\.\DISPLAY1`), raw (1000 is 80 nits).
+fn sdr_white_level(device_name: &[u16; 32]) -> Option<u32> {
+    // SAFETY: the display-config calls fill buffers of the sizes they were
+    // just asked for; every request packet carries its own size.
+    unsafe {
+        let (mut paths_len, mut modes_len) = (0u32, 0u32);
+        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths_len, &mut modes_len)
+            .ok()
+            .ok()?;
+        if paths_len == 0 || paths_len > 256 || modes_len > 1024 {
+            return None;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); paths_len as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); modes_len.max(1) as usize];
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut paths_len,
+            paths.as_mut_ptr(),
+            &mut modes_len,
+            modes.as_mut_ptr(),
+            None,
+        )
+        .ok()
+        .ok()?;
+        for path in paths.iter().take(paths_len as usize) {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            source.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+            source.header.adapterId = path.sourceInfo.adapterId;
+            source.header.id = path.sourceInfo.id;
+            if DisplayConfigGetDeviceInfo(&mut source.header) != 0
+                || source.viewGdiDeviceName != *device_name
+            {
+                continue;
+            }
+            let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+            white.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+            white.header.size = std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
+            white.header.adapterId = path.targetInfo.adapterId;
+            white.header.id = path.targetInfo.id;
+            if DisplayConfigGetDeviceInfo(&mut white.header) == 0 {
+                return Some(white.SDRWhiteLevel);
+            }
+        }
+        None
+    }
+}
+
+/// What the display showing `hwnd` reports right now (Windows HDR on,
+/// peak, SDR white), from a fresh DXGI factory; `None` when it cannot be
+/// found. For the app's display summary.
+pub fn window_display(hwnd: *mut c_void) -> Option<DisplayHdr> {
+    // SAFETY: plain DXGI factory creation with an owned result.
+    let factory =
+        unsafe { windows::Win32::Graphics::Dxgi::CreateDXGIFactory1::<IDXGIFactory1>() }.ok()?;
+    display_for_window(&factory, HWND(hwnd)).map(|d| DisplayHdr {
+        hdr: d.hdr,
+        peak_nits: d.peak_nits,
+        sdr_white_nits: d.sdr_white_nits,
+    })
 }
 
 fn display_for_window(factory: &IDXGIFactory1, hwnd: HWND) -> Option<DisplayInfo> {
     let mut window = RECT::default();
     // SAFETY: plain user32 query of a window this process owns.
     unsafe { GetWindowRect(hwnd, &mut window) }.ok()?;
-    let mut best: Option<(i64, DisplayInfo)> = None;
+    let mut best: Option<(i64, DisplayInfo, [u16; 32])> = None;
     // SAFETY: plain DXGI enumeration.
     unsafe {
         let mut a = 0;
@@ -424,14 +511,23 @@ fn display_for_window(factory: &IDXGIFactory1, hwnd: HWND) -> Option<DisplayInfo
                     // BT.709 red sits at x = 0.64, Display P3 at 0.68.
                     wide_gamut: hdr || desc.red[0] > 0.66,
                     bits: desc.bits_per_color,
+                    monitor: desc.monitor as isize,
+                    sdr_white_nits: 0.0,
                 };
-                if best.as_ref().is_none_or(|(b, _)| area > *b) {
-                    best = Some((area, info));
+                if best.as_ref().is_none_or(|(b, _, _)| area > *b) {
+                    best = Some((area, info, desc.device_name));
                 }
             }
         }
     }
-    best.map(|(_, info)| info)
+    best.map(|(_, mut info, name)| {
+        if info.hdr {
+            info.sdr_white_nits = sdr_white_level(&name)
+                .and_then(hdr_policy::sdr_white_nits)
+                .unwrap_or(0.0);
+        }
+        info
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -594,6 +690,33 @@ fn create_device(adapter_luid: Option<u64>) -> Result<DeviceBundle> {
     }
 }
 
+/// The device shared with the hardware decoder, as a presenter's bundle.
+fn shared_bundle(shared: &SharedDevice) -> Result<DeviceBundle> {
+    // SAFETY: DXGI queries on a live device with owned results.
+    unsafe {
+        let dxgi_device: IDXGIDevice = shared
+            .device
+            .cast()
+            .map_err(|e| render_err("IDXGIDevice", e))?;
+        let adapter = dxgi_device
+            .GetAdapter()
+            .map_err(|e| render_err("IDXGIDevice::GetAdapter", e))?;
+        // Swap chains must come from the device's own factory.
+        let factory: IDXGIFactory2 = adapter
+            .GetParent()
+            .map_err(|e| render_err("IDXGIAdapter::GetParent", e))?;
+        Ok(DeviceBundle {
+            device: shared.device.clone(),
+            context: shared.context.clone(),
+            factory,
+            adapter_name: shared.adapter_name.clone(),
+            warp: shared.software,
+            feature_level: shared.device.GetFeatureLevel(),
+            uma: unified_memory(&shared.device),
+        })
+    }
+}
+
 /// Whether the GPU shares the CPU's memory (integrated GPUs, WARP), from
 /// `D3D11_FEATURE_D3D11_OPTIONS2`; `None` where the runtime does not
 /// answer (before Windows 10).
@@ -632,7 +755,7 @@ pub struct HdrSurfaceState {
     pub depth: u32,
 }
 
-/// Mirror of `cbuffer Params` in the HLSL (160 bytes).
+/// Mirror of `cbuffer Params` in the HLSL (176 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct ShaderParams {
@@ -646,9 +769,48 @@ struct ShaderParams {
     mode0: [i32; 4],
     mode1: [i32; 4],
     mode2: [i32; 4],
+    /// Picture UV to texture UV of a decoder texture: scale.xy, offset.zw.
+    src: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<ShaderParams>() == 160);
+const _: () = assert!(std::mem::size_of::<ShaderParams>() == 176);
+
+/// Shader views of one slice of a decoder texture, kept while the slice
+/// may be drawn again (decoders cycle through a small pool of them).
+struct TextureViews {
+    /// Identity of the texture (its COM pointer) and the slice.
+    key: (usize, u32),
+    luma: ID3D11ShaderResourceView,
+    chroma: ID3D11ShaderResourceView,
+}
+
+/// Slices kept: a decoder's pool (reference pictures plus the ones the
+/// display holds) is rarely larger, and a missing entry only costs two
+/// view creations.
+const TEXTURE_VIEWS_KEPT: usize = 32;
+
+/// What the picture's metadata says, whichever way its pixels arrive.
+#[derive(Clone, Copy)]
+struct PictureMeta<'a> {
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    color_space: ColorSpace,
+    transfer: TransferFunction,
+    color_range: ColorRange,
+    hdr_metadata: &'a HdrMetadata,
+    sar: (u32, u32),
+    rotation_deg: u16,
+}
+
+/// Where the picture's pixels are.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    /// In system memory: uploaded into plane textures.
+    Cpu(&'a VideoFrame),
+    /// Already a texture on this device.
+    Texture(&'a D3d11Picture),
+}
 
 /// Uploaded planes of the current picture.
 struct Planes {
@@ -693,10 +855,16 @@ struct WindowTarget {
     probed_at: Instant,
     /// The last draw was skipped (occluded): its present shows nothing.
     skipped_draw: bool,
+    /// The swap chain is the picture layer under the app's interface
+    /// ([`dcomp_windows`]), not a window of its own.
+    under_ui: bool,
 }
 
 impl Drop for WindowTarget {
     fn drop(&mut self) {
+        if self.under_ui {
+            let _ = dcomp_windows::set_video(self.hwnd.0 as isize, None);
+        }
         if let Some(handle) = self.latency.take() {
             // SAFETY: the handle came from GetFrameLatencyWaitableObject and
             // is closed exactly once.
@@ -775,6 +943,27 @@ pub struct D3d11Renderer {
     /// The shown picture was lost with the device (see
     /// [`take_redraw_request`](Self::take_redraw_request)).
     redraw_requested: bool,
+    /// The device is the one shared with the hardware decoder
+    /// ([`d3d11_windows::shared_device`]), so its textures can be drawn.
+    shared: Option<Arc<SharedDevice>>,
+    /// The window target is the layer under the app's interface.
+    under_ui: bool,
+    /// Views of decoder texture slices drawn lately.
+    texture_views: Vec<TextureViews>,
+    /// The decoder texture slice the next draw samples (instead of
+    /// `planes`).
+    bound_texture: Option<(ID3D11ShaderResourceView, ID3D11ShaderResourceView)>,
+    /// `VEYLO_HDR`.
+    hdr_pref: HdrPref,
+    /// How the picture goes out, and why not as HDR.
+    hdr_output: HdrOutput,
+    /// The display the last HDR decision was made for, and when it was
+    /// last compared with the current one.
+    display_seen: Option<DisplayInfo>,
+    display_checked: Instant,
+    /// Constants of the last draw, to draw the same picture once more
+    /// ([`capture`](Self::capture)).
+    last_shader: Option<ShaderParams>,
 }
 
 // SAFETY: the presenter is owned by one render thread at a time; the
@@ -842,34 +1031,16 @@ fn texel_bounds(width: u32, height: u32) -> [f32; 4] {
 /// and white point are the mastering display's when the stream carries
 /// them, else BT.2020's (the surface's), in 0.00002 steps.
 fn hdr10_metadata(m: &HdrMetadata, peak: f32) -> DXGI_HDR_METADATA_HDR10 {
-    let to_u16 = |v: Option<u32>| v.map_or(0, |v| v.min(u32::from(u16::MAX)) as u16);
-    let cta = |xy: [f32; 2]| {
-        [
-            crate::chromaticity_cta861(xy[0]),
-            crate::chromaticity_cta861(xy[1]),
-        ]
-    };
-    let [red, green, blue] = m
-        .mastering_primaries
-        .map_or([[35400, 14600], [8500, 39850], [6550, 2300]], |p| {
-            p.map(cta)
-        });
+    let u = hdr_policy::hdr10_units(m, peak);
     DXGI_HDR_METADATA_HDR10 {
-        RedPrimary: red,
-        GreenPrimary: green,
-        BluePrimary: blue,
-        WhitePoint: m.mastering_white_point.map_or([15635, 16450], cta),
-        // NaN casts to 0.
-        MaxMasteringLuminance: m
-            .mastering_max_luminance
-            .unwrap_or(peak)
-            .clamp(0.0, 10000.0)
-            .round() as u32,
-        MinMasteringLuminance: (m.mastering_min_luminance.unwrap_or(0.005).clamp(0.0, 100.0)
-            * 10000.0)
-            .round() as u32,
-        MaxContentLightLevel: to_u16(m.max_cll),
-        MaxFrameAverageLightLevel: to_u16(m.max_fall),
+        RedPrimary: u.red,
+        GreenPrimary: u.green,
+        BluePrimary: u.blue,
+        WhitePoint: u.white,
+        MaxMasteringLuminance: u.max_mastering,
+        MinMasteringLuminance: u.min_mastering,
+        MaxContentLightLevel: u.max_cll,
+        MaxFrameAverageLightLevel: u.max_fall,
     }
 }
 
@@ -1019,8 +1190,52 @@ impl D3d11Renderer {
         Self::with_target(adapter_luid, Target::Shared(None))
     }
 
+    /// A presenter for the picture layer under the app's interface in
+    /// `hwnd` (the window must be shown through [`dcomp_windows`]), on
+    /// the device shared with the hardware decoder, whose textures it
+    /// draws without a copy ([`render_texture_frame`](Self::render_texture_frame)).
+    /// `hdr_allowed` lets [`set_hdr_output`](Self::set_hdr_output) switch
+    /// the layer to HDR10.
+    pub fn new_under_ui(hwnd: *mut c_void, hdr_allowed: bool) -> Result<Self> {
+        if hwnd.is_null() {
+            return Err(PlayerError::Render("D3D11: no window".into()));
+        }
+        if !dcomp_windows::is_composed(hwnd as isize) {
+            return Err(PlayerError::Render(
+                "D3D11: the window has no composition tree".into(),
+            ));
+        }
+        let shared = d3d11_windows::shared_device()
+            .map_err(|e| PlayerError::Render(format!("D3D11: {e}")))?;
+        let bundle = shared_bundle(&shared)?;
+        let mut renderer = Self::with_bundle(bundle, None, Target::Offscreen)?;
+        renderer.shared = Some(shared);
+        renderer.under_ui = true;
+        renderer.attach_window(HWND(hwnd), hdr_allowed)?;
+        Ok(renderer)
+    }
+
+    /// An offscreen presenter on the device shared with the hardware
+    /// decoder (tests: draws decoder textures into the internal target).
+    pub fn new_shared_offscreen() -> Result<Self> {
+        let shared = d3d11_windows::shared_device()
+            .map_err(|e| PlayerError::Render(format!("D3D11: {e}")))?;
+        let bundle = shared_bundle(&shared)?;
+        let mut renderer = Self::with_bundle(bundle, None, Target::Offscreen)?;
+        renderer.shared = Some(shared);
+        Ok(renderer)
+    }
+
     fn with_target(adapter_luid: Option<u64>, target: Target) -> Result<Self> {
         let bundle = create_device(adapter_luid)?;
+        Self::with_bundle(bundle, adapter_luid, target)
+    }
+
+    fn with_bundle(
+        bundle: DeviceBundle,
+        adapter_luid: Option<u64>,
+        target: Target,
+    ) -> Result<Self> {
         let pipeline = create_pipeline(&bundle)?;
         if bundle.warp {
             log::info!("d3d11: WARP ({}): heavy passes off", bundle.adapter_name);
@@ -1069,6 +1284,15 @@ impl D3d11Renderer {
             device_lost: None,
             reattach: None,
             redraw_requested: false,
+            shared: None,
+            under_ui: false,
+            texture_views: Vec::new(),
+            bound_texture: None,
+            hdr_pref: HdrPref::from_env(),
+            hdr_output: HdrOutput::Sdr(HdrDeclined::StreamIsSdr),
+            display_seen: None,
+            display_checked: Instant::now(),
+            last_shader: None,
         })
     }
 
@@ -1082,14 +1306,28 @@ impl D3d11Renderer {
         let height = (client.bottom - client.top).max(1) as u32;
         let format = DXGI_FORMAT_B8G8R8A8_UNORM;
         let no_dcomp = std::env::var("VEYLO_D3D11_NO_DCOMP").is_ok_and(|v| v == "1");
-        let composed = if no_dcomp {
-            None
+        let ((swapchain, flags), composition) = if self.under_ui {
+            // The layer under the app's interface: a composition swap
+            // chain handed to the window's tree. Nothing else will do
+            // (a window swap chain would cover the interface).
+            let made = self
+                .composition_swapchain_only(width, height, format)
+                .ok_or_else(|| {
+                    PlayerError::Render("D3D11: no composition swap chain for the picture".into())
+                })?;
+            dcomp_windows::set_video(hwnd.0 as isize, Some(&made.0))
+                .map_err(|e| PlayerError::Render(format!("D3D11: picture layer: {e}")))?;
+            (made, None)
         } else {
-            self.composition_swapchain(hwnd, width, height, format)
-        };
-        let ((swapchain, flags), composition) = match composed {
-            Some((swapchain, tree)) => (swapchain, Some(tree)),
-            None => (self.hwnd_swapchain(hwnd, width, height, format)?, None),
+            let composed = if no_dcomp {
+                None
+            } else {
+                self.composition_swapchain(hwnd, width, height, format)
+            };
+            match composed {
+                Some((swapchain, tree)) => (swapchain, Some(tree)),
+                None => (self.hwnd_swapchain(hwnd, width, height, format)?, None),
+            }
         };
         let latency = Self::latency_object(&swapchain, flags);
         // SAFETY: DXGI calls on live objects.
@@ -1116,11 +1354,42 @@ impl D3d11Renderer {
             occluded: false,
             probed_at: Instant::now(),
             skipped_draw: false,
+            under_ui: self.under_ui,
         });
         self.width = width;
         self.height = height;
         self.output_pq = false;
         self.create_back_buffer_view()
+    }
+
+    /// A composition swap chain on this device and the flags it was made
+    /// with (the caller gives it to a visual).
+    fn composition_swapchain_only(
+        &self,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> Option<(IDXGISwapChain1, u32)> {
+        for effect in [
+            DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        ] {
+            for flags in Self::SWAP_FLAGS {
+                let desc = Self::swapchain_desc(width, height, format, effect, true, flags);
+                // SAFETY: swap chain creation on a live device and factory.
+                let made = unsafe {
+                    self.factory.CreateSwapChainForComposition(
+                        &self.device,
+                        &desc,
+                        None::<&IDXGIOutput>,
+                    )
+                };
+                if let Ok(sc) = made {
+                    return Some((sc, flags));
+                }
+            }
+        }
+        None
     }
 
     /// Swap chain flags to try, best first: a frame-latency waitable object,
@@ -1456,9 +1725,67 @@ impl D3d11Renderer {
         self.frames_presented
     }
 
+    /// The app's "HDR output" setting: off keeps the surface SDR (HDR
+    /// streams tone-mapped), on lets [`set_hdr_output`](Self::set_hdr_output)
+    /// switch to HDR10; `VEYLO_HDR=off` wins over it. Takes effect with the
+    /// next `set_hdr_output`.
+    pub fn set_hdr_setting(&mut self, on: bool) {
+        self.hdr_pref = HdrPref::with_setting(HdrPref::from_env(), on);
+    }
+
     /// Whether the window surface is HDR10 now.
     pub fn output_hdr_pq(&self) -> bool {
         self.output_pq
+    }
+
+    /// How the picture goes out after the last
+    /// [`set_hdr_output`](Self::set_hdr_output): HDR10, or SDR with the
+    /// reason an HDR stream is tone-mapped.
+    pub fn hdr_output(&self) -> HdrOutput {
+        self.hdr_output
+    }
+
+    /// The display's SDR white level in HDR mode, in nits (0: unknown or
+    /// not in HDR), and its peak.
+    pub fn display_levels(&self) -> (f32, f32) {
+        self.display_seen
+            .map_or((0.0, 0.0), |d| (d.sdr_white_nits, d.peak_nits))
+    }
+
+    /// The decoder's textures can be drawn without a copy: the presenter
+    /// is on the shared device.
+    pub fn draws_decoder_textures(&self) -> bool {
+        self.shared.is_some()
+    }
+
+    /// Looks at the display under the window again (at most twice a
+    /// second): after the window moved to another display, or the
+    /// display's HDR mode or SDR white level changed, the HDR output is
+    /// decided anew. Returns whether it changed.
+    pub fn refresh_display(&mut self) -> bool {
+        const EVERY: Duration = Duration::from_millis(500);
+        if !matches!(self.target, Target::Window(_)) || self.display_checked.elapsed() < EVERY {
+            return false;
+        }
+        self.display_checked = Instant::now();
+        let now = self.display();
+        if now == self.display_seen {
+            return false;
+        }
+        let Some((hdr, transfer)) = self.hdr_request else {
+            self.display_seen = now;
+            return false;
+        };
+        let before = (self.output_pq, self.hdr_output);
+        self.set_hdr_output(hdr, transfer);
+        let changed = before != (self.output_pq, self.hdr_output);
+        if changed {
+            log::info!(
+                "d3d11: display changed: picture output is now {}",
+                self.hdr_output.describe()
+            );
+        }
+        changed
     }
 
     /// The display under the window, as DXGI describes it now. A factory caches its outputs'
@@ -1489,7 +1816,23 @@ impl D3d11Renderer {
     /// Shared and offscreen targets are always SDR.
     pub fn set_hdr_output(&mut self, hdr: bool, transfer: TransferFunction) -> HdrSurfaceState {
         self.hdr_request = Some((hdr, transfer));
-        let display = self.display().unwrap_or_default();
+        let found = self.display();
+        self.display_seen = found;
+        self.display_checked = Instant::now();
+        let display = found.unwrap_or_default();
+        let is_window = matches!(self.target, Target::Window(_));
+        let decision = hdr_policy::decide(
+            if hdr { transfer } else { TransferFunction::Sdr },
+            found.map(|d| DisplayHdr {
+                hdr: d.hdr,
+                peak_nits: d.peak_nits,
+                sdr_white_nits: d.sdr_white_nits,
+            }),
+            self.hdr_pref,
+            is_window,
+        );
+        self.hdr_output = decision;
+        let hdr = decision.is_hdr();
         let Target::Window(window) = &self.target else {
             self.output_pq = false;
             return HdrSurfaceState {
@@ -1554,7 +1897,9 @@ impl D3d11Renderer {
             }
         }
         self.output_pq = active;
-        let _ = transfer;
+        if hdr && !active {
+            self.hdr_output = HdrOutput::Sdr(HdrDeclined::SurfaceRefused);
+        }
         HdrSurfaceState {
             hdr_active: active,
             transfer: if active {
@@ -1575,14 +1920,14 @@ impl D3d11Renderer {
     }
 
     /// Hands the picture's static HDR metadata to DXGI (HDR10 surface).
-    fn update_hdr_metadata(&mut self, frame: &VideoFrame, peak: f32) {
+    fn update_hdr_metadata(&mut self, hdr_metadata: &HdrMetadata, peak: f32) {
         if !self.output_pq {
             return;
         }
         let Target::Window(window) = &mut self.target else {
             return;
         };
-        let metadata = hdr10_metadata(&frame.hdr_metadata, peak);
+        let metadata = hdr10_metadata(hdr_metadata, peak);
         if window.hdr_metadata == Some(metadata) {
             return;
         }
@@ -1813,6 +2158,59 @@ impl D3d11Renderer {
         height: u32,
         fit: FitMode,
     ) -> Result<()> {
+        let meta = PictureMeta {
+            width: frame.width,
+            height: frame.height,
+            format: frame.format,
+            color_space: frame.color_space,
+            transfer: frame.transfer,
+            color_range: frame.color_range,
+            hdr_metadata: &frame.hdr_metadata,
+            sar: frame.sar,
+            rotation_deg: frame.rotation_deg,
+        };
+        self.render_picture(Source::Cpu(frame), meta, width, height, fit)
+    }
+
+    /// Draws a hardware decoder's picture straight from its Direct3D 11
+    /// texture (no copy to system memory, no upload), like
+    /// [`render_frame`](Self::render_frame). Needs a presenter on the
+    /// device shared with the decoder
+    /// ([`draws_decoder_textures`](Self::draws_decoder_textures)).
+    pub fn render_texture_frame(
+        &mut self,
+        frame: &ZeroCopyFrame,
+        width: u32,
+        height: u32,
+        fit: FitMode,
+    ) -> Result<()> {
+        let Some(picture) = frame.dmabuf.d3d11.as_ref() else {
+            return Err(PlayerError::Render(
+                "D3D11: the frame carries no texture".into(),
+            ));
+        };
+        let meta = PictureMeta {
+            width: frame.display_width,
+            height: frame.display_height,
+            format: frame.format,
+            color_space: frame.color_space,
+            transfer: frame.transfer,
+            color_range: frame.color_range,
+            hdr_metadata: &frame.hdr_metadata,
+            sar: frame.sar,
+            rotation_deg: frame.rotation_deg,
+        };
+        self.render_picture(Source::Texture(picture), meta, width, height, fit)
+    }
+
+    fn render_picture(
+        &mut self,
+        source: Source<'_>,
+        frame: PictureMeta<'_>,
+        width: u32,
+        height: u32,
+        fit: FitMode,
+    ) -> Result<()> {
         self.ensure_device()?;
         self.ensure_target(width, height)?;
         if self.skip_occluded() {
@@ -1820,13 +2218,30 @@ impl D3d11Renderer {
         }
         self.wait_for_swap_chain();
         let started = Instant::now();
-        self.upload(frame)?;
-        let upload_ms = started.elapsed().as_secs_f32() * 1000.0;
+        // Picture UV to texture UV: the whole of uploaded planes, the
+        // visible part of a decoder texture.
+        let (src, path) = match source {
+            Source::Cpu(cpu) => {
+                self.bound_texture = None;
+                self.upload(cpu)?;
+                ([1.0, 1.0, 0.0, 0.0], DrawPath::CpuUpload)
+            }
+            Source::Texture(picture) => (
+                self.bind_texture(picture, frame)?,
+                DrawPath::DmaBuf(if picture.is_detached() {
+                    DmaBufImportPath::D3d11GpuCopy
+                } else {
+                    DmaBufImportPath::D3d11Texture
+                }),
+            ),
+        };
+        let prepare_ms = started.elapsed().as_secs_f32() * 1000.0;
+        let from_texture = matches!(source, Source::Texture(_));
 
         let settings = self.settings;
         let transfer = effective_transfer(frame.color_space, frame.transfer);
         let hdr_picture = transfer != TransferFunction::Sdr;
-        let peak = source_peak_nits(transfer, &frame.hdr_metadata, self.forced_peak);
+        let peak = source_peak_nits(transfer, frame.hdr_metadata, self.forced_peak);
         let surface = (self.width, self.height);
         let picture = (frame.width, frame.height);
         let params = RenderParams::new(frame.format, frame.color_space, picture, surface, fit)
@@ -1851,6 +2266,13 @@ impl D3d11Renderer {
         } else {
             1.0 / 255.0
         };
+        // An SDR picture inside the HDR10 surface sits where Windows puts
+        // SDR white on this display (the BT.2408 level when it is unknown).
+        let sdr_white = hdr_policy::sdr_white_scale(
+            self.display_seen.map_or(0.0, |d| d.sdr_white_nits),
+            SDR_REFERENCE_WHITE_NITS,
+            1.0,
+        );
         let shader = ShaderParams {
             transform: [
                 params.scale_x,
@@ -1878,12 +2300,7 @@ impl D3d11Renderer {
                 cw as f32,
                 ch as f32,
             ],
-            enh: [
-                settings.sharpness,
-                settings.deband,
-                dither_lsb,
-                SDR_REFERENCE_WHITE_NITS,
-            ],
+            enh: [settings.sharpness, settings.deband, dither_lsb, sdr_white],
             mode0: [
                 params.format_mode as i32,
                 params.color_space as i32,
@@ -1896,14 +2313,21 @@ impl D3d11Renderer {
                 params.color_range as i32,
                 params.rotation as i32,
             ],
-            mode2: [params.high_quality as i32, i32::from(self.output_pq), 0, 0],
+            mode2: [
+                params.high_quality as i32,
+                i32::from(self.output_pq),
+                i32::from(from_texture),
+                0,
+            ],
+            src,
         };
-        self.update_hdr_metadata(frame, peak);
+        self.update_hdr_metadata(frame.hdr_metadata, peak);
         self.draw(&shader)?;
+        self.last_shader = Some(shader);
         self.draw_info = DrawInfo {
-            path: DrawPath::CpuUpload,
-            upload_ms,
-            import_ms: 0.0,
+            path,
+            upload_ms: if from_texture { 0.0 } else { prepare_ms },
+            import_ms: if from_texture { prepare_ms } else { 0.0 },
             gpu_ms: None,
             tone_map: settings.hdr_tone_map,
             passthrough: hdr_picture
@@ -1923,6 +2347,181 @@ impl D3d11Renderer {
             ten_bit_upload: frame.format == PixelFormat::P010,
         };
         Ok(())
+    }
+
+    /// Points the next draw at `picture`'s texture slice and returns the
+    /// mapping from picture UV to its texture UV (scale.xy, offset.zw).
+    /// The views of a slice are kept: decoders cycle through a small pool.
+    fn bind_texture(&mut self, picture: &D3d11Picture, meta: PictureMeta<'_>) -> Result<[f32; 4]> {
+        let on_this_device = self
+            .shared
+            .as_ref()
+            .is_some_and(|shared| Arc::ptr_eq(shared, picture.device()));
+        if !on_this_device {
+            return Err(PlayerError::Render(
+                "D3D11: the picture's texture is on another device".into(),
+            ));
+        }
+        let Some(texture) = picture.texture() else {
+            return Err(PlayerError::Render(
+                "D3D11: the picture has no texture".into(),
+            ));
+        };
+        let (luma_format, chroma_format) = match picture.pixel_format() {
+            Some(PixelFormat::Nv12) => (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM),
+            Some(PixelFormat::P010) => (DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM),
+            _ => {
+                return Err(PlayerError::Render(
+                    "D3D11: the picture's texture is neither NV12 nor P010".into(),
+                ))
+            }
+        };
+        let (coded_w, coded_h) = picture.coded_size();
+        let (x, y, w, h) = picture.crop();
+        if coded_w == 0 || coded_h == 0 || w != meta.width || h != meta.height {
+            return Err(PlayerError::Render(
+                "D3D11: the picture's texture does not match its size".into(),
+            ));
+        }
+        let key = (texture.as_raw() as usize, picture.index());
+        let views = match self.texture_views.iter().position(|v| v.key == key) {
+            Some(at) => {
+                // Most recently drawn last.
+                let views = self.texture_views.remove(at);
+                self.texture_views.push(views);
+                self.texture_views.last()
+            }
+            None => {
+                let view = |format: DXGI_FORMAT| -> Result<ID3D11ShaderResourceView> {
+                    let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                        Format: format,
+                        ViewDimension: D3D_SRV_DIMENSION_TEXTURE2DARRAY,
+                        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
+                                MostDetailedMip: 0,
+                                MipLevels: 1,
+                                FirstArraySlice: picture.index(),
+                                ArraySize: 1,
+                            },
+                        },
+                    };
+                    let mut srv = None;
+                    // SAFETY: a view of one plane of a live texture.
+                    unsafe {
+                        self.device
+                            .CreateShaderResourceView(texture, Some(&desc), Some(&mut srv))
+                    }
+                    .map_err(|e| render_err("CreateShaderResourceView (decoder texture)", e))?;
+                    srv.ok_or_else(|| PlayerError::Render("D3D11: no shader view".into()))
+                };
+                let (luma, chroma) = (view(luma_format)?, view(chroma_format)?);
+                if self.texture_views.len() >= TEXTURE_VIEWS_KEPT {
+                    self.texture_views.remove(0);
+                }
+                self.texture_views.push(TextureViews { key, luma, chroma });
+                self.texture_views.last()
+            }
+        };
+        let Some(views) = views else {
+            return Err(PlayerError::Render("D3D11: no shader view".into()));
+        };
+        self.bound_texture = Some((views.luma.clone(), views.chroma.clone()));
+        Ok([
+            w as f32 / coded_w as f32,
+            h as f32 / coded_h as f32,
+            x as f32 / coded_w as f32,
+            y as f32 / coded_h as f32,
+        ])
+    }
+
+    /// Lets go of every decoder texture (views kept for redraws hold
+    /// them): at the end of a session, so the decoder's pool can go.
+    pub fn release_textures(&mut self) {
+        self.texture_views.clear();
+        self.bound_texture = None;
+        self.last_shader = None;
+        // SAFETY: unbinds the views from the pipeline.
+        unsafe {
+            self.context.PSSetShaderResources(0, Some(&[None, None]));
+        }
+    }
+
+    /// The picture as last drawn, drawn once more into a BGRA8 texture
+    /// and read back as tightly packed RGBA8 (`width`, `height`, bytes):
+    /// for the picture test, which cannot screenshot the layer under the
+    /// interface. `None` before the first picture.
+    pub fn capture(&mut self) -> Result<Option<(u32, u32, Vec<u8>)>> {
+        let Some(shader) = self.last_shader else {
+            return Ok(None);
+        };
+        if self.planes.is_none() && self.bound_texture.is_none() {
+            return Ok(None);
+        }
+        let (w, h) = (self.width.max(1), self.height.max(1));
+        // SAFETY: resource creation, a draw and a mapped read on live
+        // objects; the mapped rows are read within `RowPitch`.
+        unsafe {
+            let mut target = None;
+            self.device
+                .CreateTexture2D(
+                    &texture_desc(
+                        w,
+                        h,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        D3D11_BIND_RENDER_TARGET.0 as u32,
+                        0,
+                    ),
+                    None,
+                    Some(&mut target),
+                )
+                .map_err(|e| render_err("CreateTexture2D (capture)", e))?;
+            let target: ID3D11Texture2D =
+                target.ok_or_else(|| PlayerError::Render("D3D11: no capture texture".into()))?;
+            let mut view = None;
+            self.device
+                .CreateRenderTargetView(&target, None, Some(&mut view))
+                .map_err(|e| render_err("CreateRenderTargetView (capture)", e))?;
+            let saved = std::mem::replace(&mut self.rtv, view);
+            self.context
+                .ClearRenderTargetView(self.rtv.as_ref(), &[0.0, 0.0, 0.0, 1.0]);
+            let drawn = self.draw(&shader);
+            self.rtv = saved;
+            drawn?;
+            let mut desc = texture_desc(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 0, 0);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.CPUAccessFlags =
+                windows::Win32::Graphics::Direct3D11::D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut staging = None;
+            self.device
+                .CreateTexture2D(&desc, None, Some(&mut staging))
+                .map_err(|e| render_err("CreateTexture2D (staging)", e))?;
+            let staging: ID3D11Texture2D =
+                staging.ok_or_else(|| PlayerError::Render("D3D11: no staging texture".into()))?;
+            self.context.CopyResource(&staging, &target);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| render_err("Map (capture)", e))?;
+            let pitch = mapped.RowPitch as usize;
+            let row_bytes = w as usize * 4;
+            let mut rgba = Vec::with_capacity(row_bytes * h as usize);
+            if !mapped.pData.is_null() && pitch >= row_bytes {
+                for row in 0..h as usize {
+                    let line = std::slice::from_raw_parts(
+                        mapped.pData.cast::<u8>().add(row * pitch),
+                        row_bytes,
+                    );
+                    for px in line.chunks_exact(4) {
+                        rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                    }
+                }
+            }
+            self.context.Unmap(&staging, 0);
+            if rgba.len() != row_bytes * h as usize {
+                return Err(PlayerError::Render("D3D11: capture read nothing".into()));
+            }
+            Ok(Some((w, h, rgba)))
+        }
     }
 
     /// Waits (bounded) until the window's swap chain can take a frame, once
@@ -1979,6 +2578,9 @@ impl D3d11Renderer {
             // SAFETY: plain query; S_OK while the device works.
             if let Err(e) = unsafe { self.device.GetDeviceRemovedReason() } {
                 self.device_lost = Some(e.code());
+            } else if self.shared.as_ref().is_some_and(|s| s.is_lost()) {
+                // The decoder found the shared device gone first.
+                self.device_lost = Some(DXGI_ERROR_DEVICE_REMOVED);
             }
         }
         if self.device_lost.is_some() {
@@ -2008,12 +2610,35 @@ impl D3d11Renderer {
             lost.0 as u32,
             reason.0 as u32
         );
-        let bundle = create_device(self.adapter_luid)?;
+        let bundle = match self.shared.take() {
+            // The shared device: whoever notices the loss first marks it,
+            // and decoder and presenter meet again on the next one.
+            Some(old) => {
+                old.mark_lost();
+                let fresh = d3d11_windows::shared_device()
+                    .map_err(|e| PlayerError::Render(format!("D3D11: {e}")));
+                match fresh {
+                    Ok(fresh) => {
+                        let bundle = shared_bundle(&fresh);
+                        self.shared = Some(fresh);
+                        bundle?
+                    }
+                    Err(e) => {
+                        self.shared = Some(old);
+                        return Err(e);
+                    }
+                }
+            }
+            None => create_device(self.adapter_luid)?,
+        };
         let pipeline = create_pipeline(&bundle)?;
         let window = match &self.target {
             Target::Window(w) => Some((w.hwnd, w.hdr_allowed)),
             _ => self.reattach.take(),
         };
+        self.texture_views.clear();
+        self.bound_texture = None;
+        self.last_shader = None;
         // Release everything on the old device, the swap chain last: a
         // window takes one flip-model swap chain at a time, and D3D11 only
         // lets go of the back buffers once the context is cleared.
@@ -2108,11 +2733,28 @@ impl D3d11Renderer {
         if features == PsFeatures::ALL {
             return self.full_pixel_shader();
         }
+        // What draws when a lean variant is refused: every stage, sampling
+        // the same kind of texture (the shader built without macros
+        // samples planes, so a decoder texture needs its own full one).
+        let array = features.has(PsFeatures::ARRAY);
+        let full = PsFeatures::ALL.with(PsFeatures::ARRAY, array);
+        match self.variant(features) {
+            Some(ps) => Ok(ps),
+            None if !array => self.full_pixel_shader(),
+            None if features == full => Err(PlayerError::Render(
+                "D3D11: no pixel shader for decoder textures".into(),
+            )),
+            None => self.variant(full).ok_or_else(|| {
+                PlayerError::Render("D3D11: no pixel shader for decoder textures".into())
+            }),
+        }
+    }
+
+    /// The pixel shader specialised for `features`, built on first use
+    /// (`None`: the compiler or the driver refused it).
+    fn variant(&mut self, features: PsFeatures) -> Option<ID3D11PixelShader> {
         if let Some((_, ps)) = self.ps_variants.iter().find(|(f, _)| *f == features) {
-            return match ps.clone() {
-                Some(ps) => Ok(ps),
-                None => self.full_pixel_shader(),
-            };
+            return ps.clone();
         }
         let started = Instant::now();
         let built = compile("ps_main", self.ps_target, features).and_then(|code| {
@@ -2131,34 +2773,29 @@ impl D3d11Renderer {
                 Some(ps)
             }
             Err(e) => {
-                log::warn!(
-                    "d3d11: pixel shader {features:?} unavailable ({e}); using the full one"
-                );
+                log::warn!("d3d11: pixel shader {features:?} unavailable ({e})");
                 None
             }
         };
         self.ps_variants.push((features, ps.clone()));
-        match ps {
-            Some(ps) => Ok(ps),
-            None => self.full_pixel_shader(),
-        }
+        ps
     }
 
     fn draw(&mut self, shader: &ShaderParams) -> Result<()> {
         let Some(rtv) = self.rtv.clone() else {
             return Err(PlayerError::Render("D3D11: no render target".into()));
         };
-        if self.planes.is_none() {
-            return Err(PlayerError::Render("D3D11: no picture uploaded".into()));
-        }
         let ps = self.pixel_shader(shader)?;
-        let Some(planes) = &self.planes else {
-            return Err(PlayerError::Render("D3D11: no picture uploaded".into()));
+        let views = match (&self.bound_texture, &self.planes) {
+            (Some((luma, chroma)), _) if shader.mode2[2] == 1 => {
+                [Some(luma.clone()), Some(chroma.clone())]
+            }
+            (_, Some(planes)) if shader.mode2[2] != 1 => [
+                Some(planes.y.1.clone()),
+                planes.uv.as_ref().map(|(_, v)| v.clone()),
+            ],
+            _ => return Err(PlayerError::Render("D3D11: no picture to draw".into())),
         };
-        let views = [
-            Some(planes.y.1.clone()),
-            planes.uv.as_ref().map(|(_, v)| v.clone()),
-        ];
         // Letterboxed: the bars are cleared and the shader runs only over
         // the picture's own rectangle (plus a pixel of margin).
         let scissor = picture_scissor(shader.transform, self.width, self.height);
@@ -2393,6 +3030,11 @@ const HLSL: &str = r#"
 #ifndef VEYLO_OKLAB
 #define VEYLO_OKLAB 1
 #endif
+// 1: the picture is slice 0 of two Texture2DArray views of a hardware
+// decoder's NV12 / P010 texture, its visible part inside a larger surface.
+#ifndef VEYLO_ARRAY
+#define VEYLO_ARRAY 0
+#endif
 
 cbuffer Params : register(b0) {
     float4 u_transform;      // picture_uv = surface_uv * xy + zw
@@ -2404,7 +3046,8 @@ cbuffer Params : register(b0) {
     float4 u_enh;            // sharpness, deband, dither LSB, SDR white in HDR10 output
     int4 u_mode0;            // format, colour space, transfer, HDR curve
     int4 u_mode1;            // output gamut, perceptual gamut, range, rotation
-    int4 u_mode2;            // bicubic, HDR10 output, -, -
+    int4 u_mode2;            // bicubic, HDR10 output, decoder texture, -
+    float4 u_src;            // texture_uv = picture_uv * xy + zw (decoder texture)
 };
 
 #define u_ref_white u_tone.x
@@ -2425,9 +3068,21 @@ cbuffer Params : register(b0) {
 #define u_hq u_mode2.x
 #define u_output_pq u_mode2.y
 
+SamplerState samp : register(s0);
+// Every tap goes through these: the colour pipeline works in picture UV
+// (0..1 over the visible picture, with its own texel bounds), whichever
+// texture the picture lives in.
+#if VEYLO_ARRAY
+Texture2DArray<float4> y_tex : register(t0);
+Texture2DArray<float4> uv_tex : register(t1);
+#define Y_TAP(p) y_tex.SampleLevel(samp, float3((p) * u_src.xy + u_src.zw, 0.0), 0.0)
+#define C_TAP(p) uv_tex.SampleLevel(samp, float3((p) * u_src.xy + u_src.zw, 0.0), 0.0)
+#else
 Texture2D<float4> y_tex : register(t0);
 Texture2D<float4> uv_tex : register(t1);
-SamplerState samp : register(s0);
+#define Y_TAP(p) y_tex.SampleLevel(samp, (p), 0.0)
+#define C_TAP(p) uv_tex.SampleLevel(samp, (p), 0.0)
+#endif
 
 struct VsOut {
     float4 pos : SV_Position;
@@ -2937,7 +3592,7 @@ float3 picture_adjust(float3 rgb) {
 }
 
 float luma_at(float2 p) {
-    float4 t = y_tex.SampleLevel(samp, clamp(p, u_luma_bounds.xy, u_luma_bounds.zw), 0.0);
+    float4 t = Y_TAP(clamp(p, u_luma_bounds.xy, u_luma_bounds.zw));
     return u_format == FORMAT_RGBA ? dot(t.rgb, LUMA_709) : t.r;
 }
 
@@ -2992,15 +3647,15 @@ float4 catmull_rom9(float2 uv, float2 size) {
     float2 t3 = clamp((tex_pos1 + 2.0) * inv, lo, hi);
     float2 t12 = clamp((tex_pos1 + w2 / w12) * inv, lo, hi);
     float4 sum =
-        (y_tex.SampleLevel(samp, float2(t0.x, t0.y), 0.0) * w0.x
-            + y_tex.SampleLevel(samp, float2(t12.x, t0.y), 0.0) * w12.x
-            + y_tex.SampleLevel(samp, float2(t3.x, t0.y), 0.0) * w3.x) * w0.y
-        + (y_tex.SampleLevel(samp, float2(t0.x, t12.y), 0.0) * w0.x
-            + y_tex.SampleLevel(samp, float2(t12.x, t12.y), 0.0) * w12.x
-            + y_tex.SampleLevel(samp, float2(t3.x, t12.y), 0.0) * w3.x) * w12.y
-        + (y_tex.SampleLevel(samp, float2(t0.x, t3.y), 0.0) * w0.x
-            + y_tex.SampleLevel(samp, float2(t12.x, t3.y), 0.0) * w12.x
-            + y_tex.SampleLevel(samp, float2(t3.x, t3.y), 0.0) * w3.x) * w3.y;
+        (Y_TAP(float2(t0.x, t0.y)) * w0.x
+            + Y_TAP(float2(t12.x, t0.y)) * w12.x
+            + Y_TAP(float2(t3.x, t0.y)) * w3.x) * w0.y
+        + (Y_TAP(float2(t0.x, t12.y)) * w0.x
+            + Y_TAP(float2(t12.x, t12.y)) * w12.x
+            + Y_TAP(float2(t3.x, t12.y)) * w3.x) * w12.y
+        + (Y_TAP(float2(t0.x, t3.y)) * w0.x
+            + Y_TAP(float2(t12.x, t3.y)) * w12.x
+            + Y_TAP(float2(t3.x, t3.y)) * w3.x) * w3.y;
     return saturate(sum);
 }
 
@@ -3041,10 +3696,10 @@ float4 ps_main(VsOut input) : SV_Target {
     if (u_hq == 1 && all(luma_size >= 4.0)) {
         base = catmull_rom9(tex_uv, luma_size);
     } else {
-        base = y_tex.SampleLevel(samp, clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw), 0.0);
+        base = Y_TAP(clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw));
     }
 #else
-    base = y_tex.SampleLevel(samp, clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw), 0.0);
+    base = Y_TAP(clamp(tex_uv, u_luma_bounds.xy, u_luma_bounds.zw));
 #endif
     if (u_format == FORMAT_RGBA) {
         rgb = base.rgb;
@@ -3072,7 +3727,7 @@ float4 ps_main(VsOut input) : SV_Target {
     // 4:2:0 chroma is co-sited with the left luma column: a quarter chroma
     // texel to the right of the centred position.
     float2 chroma_uv = tex_uv + float2(0.25 / max(u_tex.z, 1.0), 0.0);
-    float2 c = uv_tex.SampleLevel(samp, clamp(chroma_uv, u_chroma_bounds.xy, u_chroma_bounds.zw), 0.0).rg;
+    float2 c = C_TAP(clamp(chroma_uv, u_chroma_bounds.xy, u_chroma_bounds.zw)).rg;
     if (u_format == FORMAT_P010) {
         // R16_UNORM returns v / 65535; P010 keeps the 10-bit code in bits 6..15.
         rgb = p010_to_rgb(float3(y, c) * (65535.0 / 64.0), u_color_space);

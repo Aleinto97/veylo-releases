@@ -791,7 +791,6 @@ mod simd {
         }
         blocks * 8
     }
-
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -857,7 +856,6 @@ mod simd {
         }
         blocks * 8
     }
-
 
     /// 256-bit bodies; `unpack*` work per 128-bit lane, so the two halves
     /// are put back in order with `permute2x128`.
@@ -1372,7 +1370,10 @@ mod tests {
         // Odd width: the last sample repeats past the edge.
         let mut out = [0u8; 4];
         downsample_interleave_row_8(&mut out, &[10, 20, 30], &[40, 40, 40]);
-        assert_eq!(out, [(10 * 3 + 20 + 2) / 4, 40, (20 + 2 * 30 + 30 + 2) / 4, 40]);
+        assert_eq!(
+            out,
+            [(10 * 3 + 20 + 2) / 4, 40, (20 + 2 * 30 + 30 + 2) / 4, 40]
+        );
         // 16-bit: the same filter, then shifted to P010's top bits.
         let le = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
         let mut out = [0u8; 8];

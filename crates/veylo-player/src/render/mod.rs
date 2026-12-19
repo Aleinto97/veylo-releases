@@ -50,9 +50,15 @@ use crate::{PlayerError, Result};
 
 #[cfg(windows)]
 pub mod d3d11;
+#[cfg(windows)]
+pub mod dcomp_windows;
 pub mod deinterlace;
 #[cfg(not(windows))]
 pub mod dmabuf_egl;
+pub mod hdr_policy;
+/// The system video layer under the UI (`AVSampleBufferDisplayLayer`).
+#[cfg(target_os = "macos")]
+pub mod video_layer_macos;
 
 /// How the last picture reached the GPU.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,6 +70,11 @@ pub enum DrawPath {
     CpuUpload,
     /// A DMA-BUF imported zero-copy through this path.
     DmaBuf(DmaBufImportPath),
+    /// macOS: a pixel buffer shown by the system video layer under the UI
+    /// (the window server converts and composites it; nothing is drawn by
+    /// the app). `zero_copy`: it is the decoder's own buffer, not a CPU
+    /// picture copied into one.
+    SystemLayer { zero_copy: bool },
 }
 
 /// Diagnostics of the last draw (`EglDmaBufRenderer::draw_info` on
@@ -110,6 +121,16 @@ pub enum DmaBufImportPath {
     /// the driver converts to R'G'B' (Y'CbCr buffers without
     /// `GL_EXT_YUV_target`, and R'G'B' buffers always).
     HardwareBufferExternal,
+    /// Windows: the hardware decoder's own Direct3D 11 texture (NV12 /
+    /// P010), sampled where it was decoded; Y'CbCr -> R'G'B' runs in the
+    /// shader.
+    #[cfg(windows)]
+    D3d11Texture,
+    /// Windows: the decoder's picture copied on the GPU into a texture of
+    /// the presenter's (the decoder's pool could not spare its own, or
+    /// its textures cannot be sampled); still no system-memory copy.
+    #[cfg(windows)]
+    D3d11GpuCopy,
 }
 
 /// What a CPU frame's texture upload depends on, so a redraw of the same
@@ -3874,13 +3895,19 @@ mod hdr_math_tests {
             assert_eq!(C::from_h273(code).h273(), code);
         }
         assert_eq!(C::from_h273(9), C::Left);
-        assert_eq!((C::from_av1(0), C::from_av1(1), C::from_av1(2)), (C::Left, C::Left, C::TopLeft));
+        assert_eq!(
+            (C::from_av1(0), C::from_av1(1), C::from_av1(2)),
+            (C::Left, C::Left, C::TopLeft)
+        );
         let p = RenderParams::default();
         assert_eq!((p.chroma_shift_x, p.chroma_shift_y), (0.25, 0.0));
         let p = p.with_chroma_location(C::TopLeft);
         assert_eq!((p.chroma_shift_x, p.chroma_shift_y), (0.25, 0.25));
     }
 
+    // The GLSL lives in dmabuf_egl.rs, which Windows does not build; Linux CI
+    // checks all three sources.
+    #[cfg(not(windows))]
     #[test]
     fn shaders_carry_the_reference_constants() {
         // The HLSL lives in the Windows-only d3d11.rs: read it from source

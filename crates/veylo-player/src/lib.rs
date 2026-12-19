@@ -641,6 +641,20 @@ pub struct DmaBufExport {
     /// releases the buffer unrendered.
     #[cfg(target_os = "android")]
     pub direct: Option<crate::hwdec::mediacodec::direct::DirectLease>,
+    /// Windows: the picture is this Direct3D 11 texture of the hardware
+    /// decoder (NV12 / P010) on the device it shares with the presenter,
+    /// instead of a DMA-BUF; `planes` is empty and `width` x `height` is
+    /// the texture's (coded) size. Dropping it hands the texture back to
+    /// the decoder.
+    #[cfg(windows)]
+    pub d3d11: Option<crate::hwdec::d3d11_windows::D3d11Picture>,
+    /// macOS: the picture is this retained `CVPixelBuffer` (VideoToolbox's
+    /// IOSurface) instead of a DMA-BUF; `planes` is empty. The host hands
+    /// it to a system video layer, or copies it out
+    /// ([`crate::hwdec::pixel_buffer_macos::copy_to_cpu`]) for a GPU
+    /// renderer. Dropping it releases the buffer.
+    #[cfg(target_os = "macos")]
+    pub pixel_buffer: Option<crate::hwdec::pixel_buffer_macos::PixelBufferImage>,
 }
 
 /// A decoded hardware picture exported as a Linux DMA-BUF without copying

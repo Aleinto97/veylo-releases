@@ -142,10 +142,16 @@ impl StatsHud {
             draw.path = DrawPath::CpuUpload;
         }
         let mut render = presenter.settings();
-        // A direct HDR picture is not tone-mapped: the stream's signal goes to the display.
-        if host.video_output.is_some_and(|o| o.hdr) {
+        // A direct HDR picture (Android layer) or an HDR swap chain / EDR layer (Windows, macOS)
+        // is not tone-mapped: the stream's signal goes to the display.
+        if host.video_output.is_some_and(|o| o.hdr) || presenter.hdr_output_active() {
             render.hdr_tone_map = HdrToneMapMode::Passthrough;
         }
+        // Windows: how the picture reaches the screen and why not a better way.
+        #[cfg(windows)]
+        let video_path = Some(presenter.video_path(state.transfer));
+        #[cfg(not(windows))]
+        let video_path: Option<(String, String)> = None;
         let quality = classify_quality(diag, state);
 
         let target_w = if self.expanded { 440. * u } else { 390. * u };
@@ -199,7 +205,14 @@ impl StatsHud {
                                         }
                                         StatsTab::Pipeline => {
                                             show_pipeline_tab(
-                                                ui, u, diag, state, &draw, &render, host,
+                                                ui,
+                                                u,
+                                                diag,
+                                                state,
+                                                &draw,
+                                                &render,
+                                                host,
+                                                video_path.as_ref(),
                                             );
                                         }
                                     }
@@ -675,6 +688,7 @@ fn show_buffers_tab(ui: &mut egui::Ui, u: f32, diag: &PlaybackDiagnostics, state
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_pipeline_tab(
     ui: &mut egui::Ui,
     u: f32,
@@ -683,6 +697,7 @@ fn show_pipeline_tab(
     draw: &DrawInfo,
     render: &VideoRenderSettings,
     host: HostCounters,
+    video_path: Option<&(String, String)>,
 ) {
     let src = &diag.source;
     let dec = &diag.decoder;
@@ -738,11 +753,17 @@ fn show_pipeline_tab(
     }
 
     section_heading(ui, u, "Decoder");
-    let zc = matches!(draw.path, DrawPath::DmaBuf(_));
-    let engine_desc = if zc {
-        "Pure Rust (Zero-Copy DMA-BUF)"
-    } else {
-        "Pure Rust (CPU)"
+    let zc = matches!(
+        draw.path,
+        DrawPath::DmaBuf(_) | DrawPath::SystemLayer { zero_copy: true }
+    );
+    let engine_desc = match draw.path {
+        DrawPath::SystemLayer { zero_copy: true } => "Pure Rust (Zero-Copy IOSurface)",
+        #[cfg(windows)]
+        DrawPath::DmaBuf(_) => "Pure Rust (zero-copy Direct3D 11 texture)",
+        #[cfg(not(windows))]
+        DrawPath::DmaBuf(_) => "Pure Rust (Zero-Copy DMA-BUF)",
+        _ => "Pure Rust (CPU)",
     };
     kv_line(
         ui,
@@ -751,6 +772,16 @@ fn show_pipeline_tab(
         engine_desc,
         if zc { HW_GREEN } else { PEARL },
     );
+    if let Some((path, output)) = video_path {
+        kv_line(
+            ui,
+            u,
+            "Picture path",
+            path,
+            if zc { HW_GREEN } else { PEARL },
+        );
+        kv_line(ui, u, "Output", output, PEARL);
+    }
     let backend = if dec.hw_active {
         if state.hwdec.is_empty() {
             "Hardware".to_owned()
@@ -802,6 +833,18 @@ fn show_pipeline_tab(
     section_heading(ui, u, "Renderer");
     if let Some(gpu) = crate::presenter::VideoPresenter::current() {
         kv_line(ui, u, "GPU", gpu.backend_label(), PEARL);
+        // macOS: what the output is, and why the better path was declined.
+        if let Some(note) = gpu.output_note() {
+            let (output, declined) = match note.split_once("; declined: ") {
+                Some((output, why)) => (output, Some(why)),
+                None => (note.as_str(), None),
+            };
+            let good = declined.is_none();
+            kv_line(ui, u, "Output", output, if good { HW_GREEN } else { PEARL });
+            if let Some(why) = declined {
+                kv_line(ui, u, "Declined", why, AMBER);
+            }
+        }
     }
     let direct = host.video_output.is_some_and(|o| o.direct);
     if let Some(out) = host.video_output {
@@ -1537,6 +1580,16 @@ fn render_path_label(p: DrawPath) -> String {
         DrawPath::DmaBuf(DmaBufImportPath::HardwareBufferExternal) => {
             "Zero-copy (AHardwareBuffer OES)".into()
         }
+        #[cfg(windows)]
+        DrawPath::DmaBuf(DmaBufImportPath::D3d11Texture) => {
+            "Zero-copy (Direct3D 11 decoder texture)".into()
+        }
+        #[cfg(windows)]
+        DrawPath::DmaBuf(DmaBufImportPath::D3d11GpuCopy) => {
+            "Zero-copy (Direct3D 11 GPU copy)".into()
+        }
+        DrawPath::SystemLayer { zero_copy: true } => "Zero-copy (system video layer)".into(),
+        DrawPath::SystemLayer { zero_copy: false } => "Copied (system video layer)".into(),
     }
 }
 
@@ -1606,6 +1659,12 @@ pub fn build_redacted_report(
         host.video_output.map_or_else(
             || "Output: GPU".to_owned(),
             |out| format!("Output: {} ({})", video_output_label(out), out.reason),
+        ),
+        format!(
+            "Output: {}",
+            crate::presenter::VideoPresenter::current()
+                .and_then(|p| p.output_note())
+                .unwrap_or_else(|| "drawn by the renderer".to_owned())
         ),
         format!(
             "Timing: decode p50/p95/max = {}/{}/{} ms; late p95 = {} ms; interval p95 = {} ms",

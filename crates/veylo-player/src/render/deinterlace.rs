@@ -86,7 +86,11 @@ pub fn deinterlace_frame(
 /// Deinterlace `frame`'s own planes according to `mode` and `field_order`:
 /// one pass over the rows it changes, with a row or two of scratch, and no
 /// plane copy. `RGBA8` frames and [`DeinterlaceMode::Off`] are left alone.
-pub fn deinterlace_in_place(frame: &mut VideoFrame, mode: DeinterlaceMode, field_order: FieldOrder) {
+pub fn deinterlace_in_place(
+    frame: &mut VideoFrame,
+    mode: DeinterlaceMode,
+    field_order: FieldOrder,
+) {
     if mode == DeinterlaceMode::Off
         || frame.format == PixelFormat::Rgba8
         || frame.width == 0
@@ -102,8 +106,24 @@ pub fn deinterlace_in_place(frame: &mut VideoFrame, mode: DeinterlaceMode, field
     let uv_row_bytes = (frame.width.div_ceil(2) as usize).saturating_mul(2 * bps);
     let (y_h, uv_h) = (frame.height as usize, frame.height.div_ceil(2) as usize);
     let (y_stride, uv_stride) = (frame.y_stride as usize, frame.uv_stride as usize);
-    deinterlace_plane(&mut frame.y_plane, y_stride, y_row_bytes, y_h, mode, field_order, wide);
-    deinterlace_plane(&mut frame.uv_plane, uv_stride, uv_row_bytes, uv_h, mode, field_order, wide);
+    deinterlace_plane(
+        &mut frame.y_plane,
+        y_stride,
+        y_row_bytes,
+        y_h,
+        mode,
+        field_order,
+        wide,
+    );
+    deinterlace_plane(
+        &mut frame.uv_plane,
+        uv_stride,
+        uv_row_bytes,
+        uv_h,
+        mode,
+        field_order,
+        wide,
+    );
 }
 
 /// Number of rows with at least one byte present in `src`, capped at `height`.
@@ -155,7 +175,11 @@ fn blend_row(out: &mut [u8], a: &[u8], b: &[u8], c: &[u8], wide: bool) {
     let n = out.len().min(a.len()).min(b.len()).min(c.len());
     if wide {
         for x in (0..n & !1).step_by(2) {
-            put10(out, x, (code10(a, x) + 2 * code10(b, x) + code10(c, x) + 2) >> 2);
+            put10(
+                out,
+                x,
+                (code10(a, x) + 2 * code10(b, x) + code10(c, x) + 2) >> 2,
+            );
         }
     } else {
         for x in 0..n {
@@ -605,13 +629,23 @@ mod tests {
     fn in_place_matches_the_copy_and_zero_stride_means_packed() {
         let mut frame = make_nv12(4, 6, 0, 0);
         // Tightly packed (stride 0): rows of 4 luma / 4 chroma bytes.
-        frame.y_plane = (0..24u8).map(|i| if (i / 4) % 2 == 0 { 20 } else { 220 }).collect();
+        frame.y_plane = (0..24u8)
+            .map(|i| if (i / 4) % 2 == 0 { 20 } else { 220 })
+            .collect();
         frame.uv_plane = vec![128; 12];
         let copy = deinterlace_frame(&frame, DeinterlaceMode::Bob, FieldOrder::TopFieldFirst);
         // The odd rows were rebuilt from the even ones (no longer 220).
-        assert!(copy.y_plane[4..8].iter().all(|&v| v == 20), "{:?}", copy.y_plane);
+        assert!(
+            copy.y_plane[4..8].iter().all(|&v| v == 20),
+            "{:?}",
+            copy.y_plane
+        );
         let mut in_place = frame.clone();
-        deinterlace_in_place(&mut in_place, DeinterlaceMode::Bob, FieldOrder::TopFieldFirst);
+        deinterlace_in_place(
+            &mut in_place,
+            DeinterlaceMode::Bob,
+            FieldOrder::TopFieldFirst,
+        );
         assert_eq!(in_place, copy);
         // Blend in place equals the out-of-place filter on a padded frame.
         let mut padded = make_nv12(4, 6, 8, 8);
@@ -620,11 +654,18 @@ mod tests {
         }
         let copy = deinterlace_frame(&padded, DeinterlaceMode::Blend, FieldOrder::TopFieldFirst);
         let mut in_place = padded.clone();
-        deinterlace_in_place(&mut in_place, DeinterlaceMode::Blend, FieldOrder::TopFieldFirst);
+        deinterlace_in_place(
+            &mut in_place,
+            DeinterlaceMode::Blend,
+            FieldOrder::TopFieldFirst,
+        );
         assert_eq!(in_place, copy);
         // Stride padding is left alone.
         for y in 0..6 {
-            assert_eq!(in_place.y_plane[y * 8 + 4..y * 8 + 8], padded.y_plane[y * 8 + 4..y * 8 + 8]);
+            assert_eq!(
+                in_place.y_plane[y * 8 + 4..y * 8 + 8],
+                padded.y_plane[y * 8 + 4..y * 8 + 8]
+            );
         }
         // Row 1 is [1, 2, 1] / 4 of the original rows 0..=2.
         let orig = |y: usize, x: usize| u32::from(padded.y_plane[y * 8 + x]);

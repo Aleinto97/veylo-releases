@@ -76,8 +76,8 @@ use crate::hwdec::{
 };
 use crate::render::deinterlace::FieldOrder;
 use crate::{
-    ChromaLocation, ColorRange, ColorSpace, DmaBufPlane, FitMode, HdrMetadata, PixelFormat, PlayerError, Result,
-    TransferFunction, VideoFrame, ZeroCopyFrame,
+    ChromaLocation, ColorRange, ColorSpace, DmaBufPlane, FitMode, HdrMetadata, PixelFormat,
+    PlayerError, Result, TransferFunction, VideoFrame, ZeroCopyFrame,
 };
 
 // ---------------------------------------------------------------------------
@@ -5391,7 +5391,9 @@ impl EglDmaBufRenderer {
             self.field_clock = FieldClock::default();
             return NO_FIELD;
         };
-        let second = self.field_clock.second_field(frame.pts_secs, Instant::now());
+        let second = self
+            .field_clock
+            .second_field(frame.pts_secs, Instant::now());
         let first_parity = u32::from(order == FieldOrder::BottomFieldFirst);
         let parity = first_parity ^ u32::from(second);
         [
@@ -7110,8 +7112,7 @@ impl EglDmaBufRenderer {
                             path,
                             hints: (frame.color_space, frame.color_range, frame.chroma_location),
                         };
-                        if let Some(evicted) =
-                            self.dmabuf_images.insert(key, entry, Instant::now())
+                        if let Some(evicted) = self.dmabuf_images.insert(key, entry, Instant::now())
                         {
                             self.destroy_dmabuf_images(vec![evicted]);
                         }
@@ -7164,7 +7165,13 @@ impl EglDmaBufRenderer {
                     })
                     .is_ok(),
                 (DmaBufImportPath::ExternalOes, &[image]) => self
-                    .attach_image(GL_TEXTURE0, GL_TEXTURE_EXTERNAL_OES, self.ext_tex, image, false)
+                    .attach_image(
+                        GL_TEXTURE0,
+                        GL_TEXTURE_EXTERNAL_OES,
+                        self.ext_tex,
+                        image,
+                        false,
+                    )
                     .is_ok(),
                 _ => false,
             };
@@ -7211,9 +7218,13 @@ impl EglDmaBufRenderer {
             .hardware_buffer_choice(frame, buffer)
             .map_err(|refusal| render_err(refusal.message(buffer.format())))?;
         let (image, cached) = self.native_buffer_image(buffer, layout)?;
-        if let Err(e) =
-            self.attach_image(GL_TEXTURE0, GL_TEXTURE_EXTERNAL_OES, self.ext_tex, image, true)
-        {
+        if let Err(e) = self.attach_image(
+            GL_TEXTURE0,
+            GL_TEXTURE_EXTERNAL_OES,
+            self.ext_tex,
+            image,
+            true,
+        ) {
             // An image that will not bind is not kept.
             if cached {
                 if let Some(entry) = self.native_images.remove(buffer.hardware_buffer() as usize) {
@@ -7502,9 +7513,13 @@ impl EglDmaBufRenderer {
                 },
             )),
         )?;
-        if let Err(e) =
-            self.attach_image(GL_TEXTURE0, GL_TEXTURE_EXTERNAL_OES, self.ext_tex, image, true)
-        {
+        if let Err(e) = self.attach_image(
+            GL_TEXTURE0,
+            GL_TEXTURE_EXTERNAL_OES,
+            self.ext_tex,
+            image,
+            true,
+        ) {
             self.destroy_image(image);
             return Err(e);
         }
@@ -14068,16 +14083,25 @@ mod tests {
         let left = draw(&frame);
         let low = blue(&left, 48, 28);
         // Type 0: luma column 16 is chroma sample 8's own column.
-        assert!((blue(&left, 16, 28) - low).abs() <= 3, "left siting at its sample");
+        assert!(
+            (blue(&left, 16, 28) - low).abs() <= 3,
+            "left siting at its sample"
+        );
         frame.chroma_location = ChromaLocation::Center;
         let centre = draw(&frame);
         assert!((blue(&centre, 48, 28) - low).abs() <= 3);
-        assert!(blue(&centre, 16, 28) - low > 20, "centred siting blends the edge");
+        assert!(
+            blue(&centre, 16, 28) - low > 20,
+            "centred siting blends the edge"
+        );
         // Vertically: type 0 sits between rows, type 2 on the even row.
         assert!(blue(&left, 48, 16) - low > 20, "type 0 blends rows 15 / 16");
         frame.chroma_location = ChromaLocation::TopLeft;
         let top_left = draw(&frame);
-        assert!((blue(&top_left, 48, 16) - low).abs() <= 3, "type 2 on row 16");
+        assert!(
+            (blue(&top_left, 48, 16) - low).abs() <= 3,
+            "type 2 on row 16"
+        );
         assert!((blue(&top_left, 16, 28) - low).abs() <= 3);
     }
 
@@ -14090,13 +14114,8 @@ mod tests {
             return;
         };
         let (w, h) = (32u32, 16u32);
-        let Some(export) = painted_nv12((w, h), |_, y| {
-            if y % 2 == 0 {
-                WHITE
-            } else {
-                BLACK
-            }
-        }) else {
+        let Some(export) = painted_nv12((w, h), |_, y| if y % 2 == 0 { WHITE } else { BLACK })
+        else {
             return;
         };
         let mut frame = zero_copy_frame(
@@ -14140,7 +14159,11 @@ mod tests {
             .render_dmabuf_to_fbo(&frame, w, h, FitMode::Stretch)
             .expect("second field");
         rows(&second, [0, 0, 0], "bottom field second");
-        assert_eq!(renderer.next_field_redraw(), None, "second field already shown");
+        assert_eq!(
+            renderer.next_field_redraw(),
+            None,
+            "second field already shown"
+        );
         // Bottom field first on a new frame.
         frame.deinterlace = Some(FieldOrder::BottomFieldFirst);
         frame.pts_secs = 1.04;
@@ -14148,7 +14171,10 @@ mod tests {
             .render_dmabuf_to_fbo(&frame, w, h, FitMode::Stretch)
             .expect("bottom field");
         rows(&bottom, [0, 0, 0], "bottom field first");
-        assert!(renderer.next_field_redraw().is_some(), "second field pending");
+        assert!(
+            renderer.next_field_redraw().is_some(),
+            "second field pending"
+        );
     }
 
     /// A decoder surface drawn again reuses its EGLImages (no per-frame

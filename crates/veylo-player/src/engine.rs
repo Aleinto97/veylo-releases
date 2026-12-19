@@ -45,7 +45,9 @@ use crate::diag::{
     TraceSink,
 };
 use crate::io::{CancelToken, DiskCache, HttpConfig, HttpStats, HttpStatsHandle};
-use crate::render::deinterlace::{deinterlace_in_place, interlace_hint, DeinterlaceMode, FieldOrder};
+use crate::render::deinterlace::{
+    deinterlace_in_place, interlace_hint, DeinterlaceMode, FieldOrder,
+};
 use crate::subs::SubtitleEngine;
 use crate::sync::{AvSync, MasterClock, SyncAction};
 use crate::{
@@ -5596,6 +5598,10 @@ mod tests {
                 hardware_buffer: None,
                 #[cfg(target_os = "android")]
                 direct: None,
+                #[cfg(windows)]
+                d3d11: None,
+                #[cfg(target_os = "macos")]
+                pixel_buffer: None,
                 planes: vec![
                     DmaBufPlane {
                         offset: 0,
@@ -8749,10 +8755,16 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         w.queue.clear();
         w.preview_pending = false;
         let waiting = capture(w);
-        assert!(waiting.try_recv().is_err(), "waits for the re-shown picture");
+        assert!(
+            waiting.try_recv().is_err(),
+            "waits for the re-shown picture"
+        );
         assert!(w.capture_armed && w.preview_pending);
         w.deliver(EngineFrame::Cpu(cpu_frame(2.0)));
-        let got = waiting.try_recv().expect("answered").expect("a CPU picture");
+        let got = waiting
+            .try_recv()
+            .expect("answered")
+            .expect("a CPU picture");
         assert_eq!(got.pts_secs, 2.0);
         assert!(!w.capture_armed);
     }
@@ -10159,7 +10171,9 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
             EngineFrame::Cpu(f) => assert_eq!(f, make_combed(), "auto leaves progressive alone"),
             EngineFrame::ZeroCopy(_) => panic!("expected CPU frame"),
         }
-        built.worker.deliver(EngineFrame::ZeroCopy(zero_copy_frame(1.1)));
+        built
+            .worker
+            .deliver(EngineFrame::ZeroCopy(zero_copy_frame(1.1)));
         match built.frame_rx.recv().unwrap() {
             EngineFrame::ZeroCopy(f) => assert_eq!(f.deinterlace, None),
             EngineFrame::Cpu(_) => panic!("expected zero-copy frame"),
@@ -10168,7 +10182,9 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         built
             .worker
             .handle_command(EngineCommand::SetDeinterlace(DeinterlaceMode::Bob));
-        built.worker.deliver(EngineFrame::ZeroCopy(zero_copy_frame(1.2)));
+        built
+            .worker
+            .deliver(EngineFrame::ZeroCopy(zero_copy_frame(1.2)));
         match built.frame_rx.recv().unwrap() {
             EngineFrame::ZeroCopy(f) => {
                 assert_eq!(f.deinterlace, Some(FieldOrder::TopFieldFirst))

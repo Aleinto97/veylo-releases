@@ -351,9 +351,7 @@ impl VpxDecoder {
         };
         // SAFETY: valid context; `data` outlives the call. The tag is an
         // opaque integer libvpx never dereferences.
-        let err = unsafe {
-            (self.api.decode)(&mut *self.ctx, ptr, len, tag as *mut c_void, 0)
-        };
+        let err = unsafe { (self.api.decode)(&mut *self.ctx, ptr, len, tag as *mut c_void, 0) };
         let mut out = Vec::new();
         if err != VPX_CODEC_OK {
             let msg = self.error_text();
