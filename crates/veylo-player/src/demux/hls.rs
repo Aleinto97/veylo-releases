@@ -4230,9 +4230,13 @@ mod tests {
         let key = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n\
             #EXT-X-KEY:METHOD=AES-128,URI=\"file:///home/k.key\"\n#EXTINF:2,\ns.ts\n";
         assert!(parse_playlist(key, &url("https://h.example/a/list.m3u8")).is_err());
-        // Local playlists may still name local files.
-        let local = Location::Path(PathBuf::from("/media/list.m3u8"));
-        assert!(parse_playlist(text, &local).is_ok());
+        // Local playlists may still name local files (a Unix path: on
+        // Windows `file:///etc/passwd` names no drive).
+        #[cfg(unix)]
+        {
+            let local = Location::Path(PathBuf::from("/media/list.m3u8"));
+            assert!(parse_playlist(text, &local).is_ok());
+        }
     }
 
     #[test]

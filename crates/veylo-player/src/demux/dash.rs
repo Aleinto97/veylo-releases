@@ -1947,13 +1947,17 @@ mod tests {
             Location::Url(Url::parse("https://a.example/abs/s.m4s").unwrap())
         );
         assert!(join_ref(&root, "file:///etc/passwd").is_err());
-        // Local manifests: a directory BaseURL stays a directory.
-        let local = Location::Path(PathBuf::from("/srv/media/manifest.mpd"));
-        let dir = join_ref(&local, "video/").unwrap();
-        assert_eq!(
-            join_ref(&dir, "s1.m4s").unwrap(),
-            Location::Path(PathBuf::from("/srv/media/video/s1.m4s"))
-        );
+        // Local manifests: a directory BaseURL stays a directory (Unix
+        // paths: Windows has no absolute path without a drive).
+        #[cfg(unix)]
+        {
+            let local = Location::Path(PathBuf::from("/srv/media/manifest.mpd"));
+            let dir = join_ref(&local, "video/").unwrap();
+            assert_eq!(
+                join_ref(&dir, "s1.m4s").unwrap(),
+                Location::Path(PathBuf::from("/srv/media/video/s1.m4s"))
+            );
+        }
     }
 
     #[test]

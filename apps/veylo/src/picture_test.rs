@@ -39,6 +39,12 @@ use std::time::{Duration, Instant};
 /// How long pictures are drawn before the screenshot: the HUD hides after 3 s idle.
 const SETTLE: Duration = Duration::from_millis(4500);
 
+/// macOS: screen captures before a failure counts, one a second. The window server can show the
+/// system video layer dimmed for a while after the first picture (CI saw the bars at a third of
+/// their level 4.5 s in, and at full level later in the same build's launch check).
+#[cfg(target_os = "macos")]
+const SCREEN_TRIES: u32 = 10;
+
 /// The exit status of a finished test (-1: none ran).
 static RESULT: AtomicI32 = AtomicI32::new(-1);
 
@@ -51,6 +57,8 @@ pub fn wrap(app: crate::app::App) -> Box<dyn eframe::App> {
             started: Instant::now(),
             first_picture: None,
             requested: false,
+            screen_tries: 0,
+            next_capture: None,
             timeout: Duration::from_secs(env_u64("VEYLO_PICTURE_TEST_TIMEOUT", 60)),
             tolerance: env_u64("VEYLO_PICTURE_TEST_TOLERANCE", 12).min(255) as u8,
         }),
@@ -83,6 +91,12 @@ struct PictureTest {
     started: Instant,
     first_picture: Option<Instant>,
     requested: bool,
+    /// macOS screen captures taken so far (a failed one is retried, see `SCREEN_TRIES`).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    screen_tries: u32,
+    /// When the next of those captures is due.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    next_capture: Option<Instant>,
     timeout: Duration,
     tolerance: u8,
 }
@@ -122,12 +136,24 @@ impl eframe::App for PictureTest {
         };
         if due {
             #[cfg(target_os = "macos")]
+            if let Some(at) = self.next_capture.filter(|&at| now < at) {
+                ctx.request_repaint_after(at - now);
+                return;
+            }
+            #[cfg(target_os = "macos")]
             if presenter.as_ref().is_some_and(|p| p.under_layer_active())
                 || std::env::var_os("VEYLO_PICTURE_TEST_SCREEN").is_some_and(|v| v == "1")
             {
                 let window = ctx.screen_rect().size() * ctx.pixels_per_point();
                 let fit = screen::fitted((window.x, window.y));
                 let code = self.report(screen::capture(&self.path), Some(fit));
+                self.screen_tries += 1;
+                if code != 0 && self.screen_tries < SCREEN_TRIES {
+                    // Look again in a second (`due` stays true).
+                    self.next_capture = Some(now + Duration::from_secs(1));
+                    ctx.request_repaint_after(Duration::from_secs(1));
+                    return;
+                }
                 RESULT.store(code, Ordering::Relaxed);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
