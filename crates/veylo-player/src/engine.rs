@@ -45,6 +45,7 @@ use crate::diag::{
     TraceSink,
 };
 use crate::io::{DiskCache, HttpConfig, HttpRangeReader, HttpStats, HttpStatsHandle};
+use crate::render::deinterlace::{deinterlace_frame, DeinterlaceMode, FieldOrder};
 use crate::subs::SubtitleEngine;
 use crate::sync::{AvSync, MasterClock, SyncAction};
 use crate::{
@@ -518,6 +519,8 @@ pub struct EngineState {
     pub audio_error: Option<String>,
     /// Active A-B loop range `(start_secs, end_secs)`, or `None` when disabled.
     pub ab_loop: Option<(f64, f64)>,
+    /// Active CPU spatial deinterlacing mode.
+    pub deinterlace: DeinterlaceMode,
     /// Most recent error (playback keeps going where it can).
     pub error: Option<String>,
 }
@@ -566,6 +569,7 @@ impl Default for EngineState {
             buffered_ahead_secs: 0.0,
             audio_error: None,
             ab_loop: None,
+            deinterlace: DeinterlaceMode::Off,
             error: None,
         }
     }
@@ -625,6 +629,9 @@ pub enum EngineCommand {
     /// ignored; when duration is known, endpoints are clamped to `0.0..=duration_secs`.
     /// Passing `None` clears the loop.
     SetAbLoop(Option<(f64, f64)>),
+    /// Set the CPU spatial deinterlacing mode (`Off` has zero cost; zero-copy
+    /// frames are left untouched).
+    SetDeinterlace(DeinterlaceMode),
     /// Stop playback and end the worker thread.
     Stop,
 }
@@ -817,6 +824,11 @@ impl PlayerHandle {
     /// Clear any active A-B loop.
     pub fn clear_ab_loop(&self) -> Result<()> {
         self.send(EngineCommand::SetAbLoop(None))
+    }
+
+    /// Set the CPU spatial deinterlacing mode.
+    pub fn set_deinterlace(&self, mode: DeinterlaceMode) -> Result<()> {
+        self.send(EngineCommand::SetDeinterlace(mode))
     }
 
     /// The latest published state (a deep copy, made outside the lock).
@@ -1479,6 +1491,7 @@ fn build_worker_with(
         capture_armed: false,
         pending_captures: Vec::new(),
         ab_loop: None,
+        deinterlace: DeinterlaceMode::Off,
         diag: EngineDiag::new(),
         diag_shared: Arc::clone(&diagnostics),
         trace,
@@ -2358,6 +2371,8 @@ struct Worker {
     audio_decode_errors: u32,
     /// Active A-B loop range `(start_secs, end_secs)`, clamped to `duration` when known.
     ab_loop: Option<(f64, f64)>,
+    /// Active CPU spatial deinterlacing mode.
+    deinterlace: DeinterlaceMode,
     /// Start of the current audio-clock stall check: when, and the clock.
     clock_watch: Option<(Instant, f64)>,
     /// Audio outputs dropped for a stalled clock since the track was chosen
@@ -3007,6 +3022,7 @@ impl Worker {
                     }
                 }
             },
+            EngineCommand::SetDeinterlace(mode) => self.deinterlace = mode,
             EngineCommand::Stop => return Flow::Stop,
         }
         self.dirty = true;
@@ -4587,6 +4603,12 @@ impl Worker {
     }
 
     fn deliver(&mut self, frame: EngineFrame) {
+        let frame = match frame {
+            EngineFrame::Cpu(f) if self.deinterlace != DeinterlaceMode::Off => EngineFrame::Cpu(
+                deinterlace_frame(&f, self.deinterlace, FieldOrder::TopFieldFirst),
+            ),
+            other => other,
+        };
         if let EngineFrame::ZeroCopy(zf) = &frame {
             // From here the frame belongs to the display side; the decoder
             // may briefly wait for its surface rather than allocate a new one.
@@ -4822,6 +4844,7 @@ impl Worker {
         st.volume = self.volume;
         st.muted = self.muted;
         st.ab_loop = self.ab_loop;
+        st.deinterlace = self.deinterlace;
         st.selected_audio_id = selected_audio_id;
         st.selected_subtitle_id = selected_subtitle_id;
         st.has_external_subtitle = self.external_subs.is_some();
@@ -7958,7 +7981,7 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
             }
         }
         // Neither path decodes an unknown codec; the error names both.
-        let unknown = track(VideoCodec::Unknown("mpeg2".into()));
+        let unknown = track(VideoCodec::Unknown("mpeg1".into()));
         assert!(open_video(&unknown, false).is_err());
         let Err(e) = open_video(&unknown, true) else {
             panic!("an unknown codec opened");
@@ -9182,6 +9205,82 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         w.clock.set_time(6.0);
         w.check_ab_loop();
         assert!((w.clock.current_time() - 6.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn set_deinterlace_command_updates_state() {
+        let mut built = playing_worker(10.0);
+        let w = &mut built.worker;
+        assert_eq!(w.deinterlace, DeinterlaceMode::Off);
+        assert_eq!(w.state.deinterlace, DeinterlaceMode::Off);
+
+        w.handle_command(EngineCommand::SetDeinterlace(DeinterlaceMode::Blend));
+        w.refresh_state();
+        assert_eq!(w.deinterlace, DeinterlaceMode::Blend);
+        assert_eq!(w.state.deinterlace, DeinterlaceMode::Blend);
+
+        w.handle_command(EngineCommand::SetDeinterlace(DeinterlaceMode::Bob));
+        w.refresh_state();
+        assert_eq!(w.deinterlace, DeinterlaceMode::Bob);
+        assert_eq!(w.state.deinterlace, DeinterlaceMode::Bob);
+
+        w.handle_command(EngineCommand::SetDeinterlace(DeinterlaceMode::Off));
+        w.refresh_state();
+        assert_eq!(w.deinterlace, DeinterlaceMode::Off);
+        assert_eq!(w.state.deinterlace, DeinterlaceMode::Off);
+    }
+
+    #[test]
+    fn deliver_deinterlace_off_untouched_and_blend_suppresses_combing() {
+        let mut built = playing_worker(10.0);
+        let make_combed = || {
+            let (width, height) = (4u32, 6u32);
+            let mut y_plane = vec![0u8; (width * height) as usize];
+            for y in 0..height as usize {
+                let val = if y % 2 == 0 { 20u8 } else { 220u8 };
+                for x in 0..width as usize {
+                    y_plane[y * width as usize + x] = val;
+                }
+            }
+            VideoFrame {
+                width,
+                height,
+                pts_secs: 1.0,
+                format: PixelFormat::Nv12,
+                color_space: ColorSpace::Bt709,
+                transfer: TransferFunction::Sdr,
+                color_range: crate::ColorRange::Limited,
+                hdr_metadata: crate::HdrMetadata::default(),
+                sar: (1, 1),
+                rotation_deg: 0,
+                y_plane,
+                y_stride: width,
+                uv_plane: vec![128u8; (width * height.div_ceil(2)) as usize],
+                uv_stride: width,
+            }
+        };
+
+        let original = make_combed();
+        built.worker.deliver(EngineFrame::Cpu(original.clone()));
+        let received_off = match built.frame_rx.recv().unwrap() {
+            EngineFrame::Cpu(f) => f,
+            EngineFrame::ZeroCopy(_) => panic!("expected CPU frame"),
+        };
+        assert_eq!(received_off, original);
+
+        built
+            .worker
+            .handle_command(EngineCommand::SetDeinterlace(DeinterlaceMode::Blend));
+        built.worker.deliver(EngineFrame::Cpu(make_combed()));
+        let received_blend = match built.frame_rx.recv().unwrap() {
+            EngineFrame::Cpu(f) => f,
+            EngineFrame::ZeroCopy(_) => panic!("expected CPU frame"),
+        };
+        for y in 1..5usize {
+            for x in 0..4usize {
+                assert_eq!(received_blend.y_plane[y * 4 + x], 120, "row {y} col {x}");
+            }
+        }
     }
 }
 

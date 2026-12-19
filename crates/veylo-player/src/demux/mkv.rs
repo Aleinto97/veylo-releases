@@ -989,6 +989,11 @@ fn video_codec(id: &str) -> VideoCodec {
         "V_MPEGH/ISO/HEVC" => VideoCodec::Hevc,
         "V_AV1" => VideoCodec::Av1,
         "V_VP9" => VideoCodec::Vp9,
+        "V_MPEG2" => VideoCodec::Unknown("mpeg2".into()),
+        "V_MPEG4/ISO/ASP" | "V_MPEG4/ISO/SP" | "V_MPEG4/ISO/AP" => {
+            VideoCodec::Unknown("mpeg4".into())
+        }
+        "V_VP8" => VideoCodec::Unknown("vp8".into()),
         other => VideoCodec::Unknown(other.to_string()),
     }
 }
@@ -1322,7 +1327,14 @@ impl MkvDemuxer {
         };
         let mut video = None;
         if let Some(t) = video_entry {
-            let codec = video_codec(&t.codec_id);
+            let codec = match t.codec_id.as_str() {
+                "V_MS/VFW/FOURCC"
+                    if t.private.len() >= 20 && t.private[16..20].eq_ignore_ascii_case(b"WVC1") =>
+                {
+                    VideoCodec::Unknown("vc1".into())
+                }
+                id => video_codec(id),
+            };
             let nal_length_size = match codec {
                 VideoCodec::H264 => avcc_nal_length_size(&t.private),
                 VideoCodec::Hevc => hvcc_nal_length_size(&t.private),

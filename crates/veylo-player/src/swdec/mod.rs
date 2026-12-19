@@ -57,6 +57,7 @@ pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
         // hand-written SIMD, so it goes first.
         VideoCodec::Vp9 => &[open_libavcodec, open_vpx],
         VideoCodec::Av1 => &[open_dav1d, open_libavcodec],
+        VideoCodec::Unknown(_) if libavcodec::supports(&track.codec) => &[open_libavcodec],
         ref other => {
             return Err(PlayerError::UnsupportedCodec(format!(
                 "no software decoder for {other:?}"
@@ -1757,7 +1758,7 @@ mod tests {
     #[test]
     fn open_software_refuses_unknown_codecs_and_dv5_outside_hevc() {
         assert!(matches!(
-            open_software(&test_track(VideoCodec::Unknown("vp8".into()))),
+            open_software(&test_track(VideoCodec::Unknown("mpeg1".into()))),
             Err(PlayerError::UnsupportedCodec(_))
         ));
         let mut t = test_track(VideoCodec::Av1);
@@ -2809,6 +2810,103 @@ mod tests {
             open_libavcodec,
             "sw-av1 (libavcodec)",
             PixelFormat::Nv12,
+        );
+    }
+
+    fn encode_and_decode_legacy(
+        encoder: &str,
+        ext: &str,
+        codec_args: &[&str],
+        want_codec: &str,
+        want_decoder: &str,
+    ) {
+        if !have_encoder(encoder) {
+            skip(&format!("no {encoder}"));
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        let path = temp_path(&mut files, ext);
+        let ok = run(Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=25",
+                "-frames:v",
+                "8",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                encoder,
+            ])
+            .args(codec_args)
+            .arg(&path));
+        assert!(ok, "ffmpeg failed to encode {encoder} .{ext}");
+        let (packets, track) = demux_video(&path);
+        assert!(
+            !packets.is_empty(),
+            "no video packets demuxed from {encoder} .{ext}"
+        );
+        assert_eq!(track.codec, VideoCodec::Unknown(want_codec.into()));
+        let mut dec = match open_software(&track) {
+            Ok(dec) => dec,
+            Err(PlayerError::UnsupportedCodec(e)) => {
+                skip(&e);
+                return;
+            }
+            Err(e) => panic!("open_software failed for {want_codec}: {e}"),
+        };
+        assert_eq!(dec.name(), want_decoder);
+        let frames = decode_all(dec.as_mut(), &packets);
+        assert!(
+            !frames.is_empty(),
+            "decoded 0 frames for {encoder} .{ext} via {want_decoder}"
+        );
+        assert_eq!((frames[0].width, frames[0].height), (160, 120));
+        assert_eq!(frames[0].format, PixelFormat::Nv12);
+    }
+
+    #[test]
+    fn live_legacy_mpeg2_ts_and_mkv() {
+        encode_and_decode_legacy(
+            "mpeg2video",
+            "ts",
+            &["-bf", "0"],
+            "mpeg2",
+            "sw-mpeg2 (libavcodec)",
+        );
+        encode_and_decode_legacy(
+            "mpeg2video",
+            "mkv",
+            &["-bf", "0"],
+            "mpeg2",
+            "sw-mpeg2 (libavcodec)",
+        );
+    }
+
+    #[test]
+    fn live_legacy_mpeg4_mp4() {
+        encode_and_decode_legacy(
+            "mpeg4",
+            "mp4",
+            &["-bf", "0"],
+            "mpeg4",
+            "sw-mpeg4 (libavcodec)",
+        );
+    }
+
+    #[test]
+    fn live_legacy_vp8_webm() {
+        encode_and_decode_legacy(
+            "libvpx",
+            "webm",
+            &["-b:v", "200k", "-deadline", "realtime"],
+            "vp8",
+            "sw-vp8 (libavcodec)",
         );
     }
 

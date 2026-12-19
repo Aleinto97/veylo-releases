@@ -45,7 +45,13 @@ use std::{
     time::{Duration, Instant},
 };
 use veylo_player::{
-    audio::{dsp::MAX_DIALOGUE_BOOST_DB, AudioDspSettings, MAX_AUDIO_DELAY_SECS, MAX_VOLUME},
+    audio::{
+        dsp::{
+            MAX_DIALOGUE_BOOST_DB, MAX_EQ_GAIN_DB, MAX_REPLAY_GAIN_DB, MIN_EQ_GAIN_DB,
+            MIN_REPLAY_GAIN_DB,
+        },
+        AudioDspSettings, MAX_AUDIO_DELAY_SECS, MAX_VOLUME,
+    },
     diag::PlaybackDiagnostics,
     engine::{EngineCommand as Cmd, EngineState, PlayerEngine, PlayerHandle},
     render::DrawPath,
@@ -299,6 +305,8 @@ pub struct Session {
     menu_anchor: egui::Rect,
     /// Target of a seek the engine has not reported yet, so the bar holds still.
     pending_seek: Option<(f64, Instant)>,
+    /// Start timestamp (A) of an in-progress A-B loop mark, before B is pressed.
+    ab_mark: Option<f64>,
     /// The open menu is driven by keys: closing it returns focus to its button.
     menu_keyboard: bool,
     /// Focus the selected row once the menu that a key opened is laid out.
@@ -491,6 +499,7 @@ impl Session {
             menu: None,
             menu_anchor: egui::Rect::NOTHING,
             pending_seek: None,
+            ab_mark: None,
             menu_keyboard: false,
             menu_focus_row: false,
             want_focus: None,
@@ -964,6 +973,27 @@ impl Session {
                 } else {
                     self.stats.toggle();
                 }
+            }
+            if key(Key::B) {
+                let (next_mark, cmd) = step_ab_loop(self.ab_mark, s.ab_loop, s.position_secs);
+                self.ab_mark = next_mark;
+                let long_pos = s.duration_secs >= 3600.;
+                if let Some(range) = cmd {
+                    send(Cmd::SetAbLoop(range));
+                    let label = match range {
+                        Some((a, b)) => {
+                            format!("A-B {} - {}", clock(a, long_pos), clock(b, long_pos))
+                        }
+                        None => "A-B loop off".to_owned(),
+                    };
+                    self.flash = Some((label, Instant::now() + OSD));
+                } else if let Some(a) = next_mark {
+                    self.flash = Some((
+                        format!("A {} ...", clock(a, long_pos)),
+                        Instant::now() + OSD,
+                    ));
+                }
+                ctx.request_repaint();
             }
             // One picture at a time while paused.
             if s.paused && key(Key::Period) {
@@ -1895,6 +1925,28 @@ impl Session {
                             spatial_audio: on,
                             ..s.audio_dsp
                         })),
+                        Act::ReplayGain(db) => {
+                            let db = db.clamp(MIN_REPLAY_GAIN_DB, MAX_REPLAY_GAIN_DB);
+                            backend::update_settings(|st| st.rust_replay_gain_db = db);
+                            send(Cmd::SetAudioDsp(AudioDspSettings {
+                                replay_gain_db: db,
+                                ..s.audio_dsp
+                            }));
+                        }
+                        Act::EqPreset(gains) => {
+                            let gains = gains.map(|g| {
+                                if g.is_finite() {
+                                    g.clamp(MIN_EQ_GAIN_DB, MAX_EQ_GAIN_DB)
+                                } else {
+                                    0.0
+                                }
+                            });
+                            backend::update_settings(|st| st.rust_eq_gains_db = gains);
+                            send(Cmd::SetAudioDsp(AudioDspSettings {
+                                eq_gains_db: gains,
+                                ..s.audio_dsp
+                            }));
+                        }
                         Act::Seek(v) => {
                             seek_abs = Some(seek_target(v, 0., s.duration_secs).unwrap_or(v))
                         }
@@ -2301,6 +2353,19 @@ impl Session {
                     &hud,
                 );
             }
+            if let Some(badge) = ab_loop_badge(self.ab_mark, s.ab_loop, long) {
+                let p = ui.painter();
+                let g = p.layout_no_wrap(badge, strong(12. * u), PEARL);
+                let size = g.size() + egui::vec2(24., 12.) * u;
+                let y = safe.top() + hud.m + hud.orb + 14. * u + size.y / 2.;
+                let r = egui::Rect::from_center_size(
+                    egui::pos2(safe.right() - hud.m - size.x / 2., y),
+                    size,
+                );
+                p.rect_filled(r, r.height() / 2., dense());
+                rim(p, r, r.height() / 2., 1.);
+                p.galley(r.center() - g.size() / 2., g, PEARL);
+            }
         }
         if nudge != 0. {
             match seek_target(seek_abs.unwrap_or(shown_pos), nudge, s.duration_secs) {
@@ -2560,7 +2625,71 @@ const AUDIO_DELAY_STEP: f64 = 0.05;
 const SUBTITLE_DELAY_STEP: f64 = 0.1;
 const SUBTITLE_DELAY_MAX: f64 = 30.;
 /// One step of Dialogue Boost, in dB.
+/// Step size for Dialogue Boost in dB.
 const BOOST_STEP: f32 = 3.;
+/// Step size for ReplayGain trim in dB.
+const REPLAY_GAIN_STEP: f32 = 1.;
+/// 5-band EQ presets (60 Hz, 250 Hz, 1 kHz, 4 kHz, 12 kHz) in dB.
+const EQ_PRESETS: [(&str, [f32; 5]); 5] = [
+    ("Flat", [0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("Cinema", [3.0, 1.0, -1.0, 2.0, 3.0]),
+    ("Bass", [6.0, 3.0, 0.0, -1.0, 0.0]),
+    ("Vocal", [-2.0, 0.0, 3.0, 4.0, 1.0]),
+    ("Treble", [-1.0, -1.0, 0.0, 3.0, 5.0]),
+];
+
+fn eq_preset_index(gains: [f32; 5]) -> Option<usize> {
+    EQ_PRESETS.iter().position(|(_, preset)| {
+        preset
+            .iter()
+            .zip(gains.iter())
+            .all(|(a, b)| (a - b).abs() <= 0.05)
+    })
+}
+
+fn eq_preset_name(gains: [f32; 5]) -> &'static str {
+    eq_preset_index(gains).map_or("Custom", |i| EQ_PRESETS[i].0)
+}
+
+fn eq_preset_step(gains: [f32; 5], dir: isize) -> [f32; 5] {
+    let n = EQ_PRESETS.len() as isize;
+    let next = match eq_preset_index(gains) {
+        Some(i) => (i as isize + dir).rem_euclid(n) as usize,
+        None if dir >= 0 => 0,
+        None => EQ_PRESETS.len() - 1,
+    };
+    EQ_PRESETS[next].1
+}
+
+/// Cycles A-B loop state on a `B` key press.
+///
+/// Returns `(next_ab_mark, optional_set_ab_loop_command)`:
+/// - No mark and no active loop: marks `pos` as A.
+/// - Mark `a` and no active loop: if `pos > a`, sets `(a, pos)` and clears mark;
+///   otherwise moves mark A to `pos`.
+/// - Active loop: clears both the loop (`Some(None)`) and the mark.
+fn step_ab_loop(
+    ab_mark: Option<f64>,
+    ab_loop: Option<(f64, f64)>,
+    pos: f64,
+) -> (Option<f64>, Option<Option<(f64, f64)>>) {
+    if ab_loop.is_some() {
+        return (None, Some(None));
+    }
+    match ab_mark {
+        None => (Some(pos), None),
+        Some(a) if pos > a => (None, Some(Some((a, pos)))),
+        Some(_) => (Some(pos), None),
+    }
+}
+
+fn ab_loop_badge(ab_mark: Option<f64>, ab_loop: Option<(f64, f64)>, long: bool) -> Option<String> {
+    if let Some((a, b)) = ab_loop {
+        Some(format!("A-B {} - {}", clock(a, long), clock(b, long)))
+    } else {
+        ab_mark.map(|a| format!("A {} ...", clock(a, long)))
+    }
+}
 
 fn tone(c: C, a: f32) -> C {
     c.gamma_multiply(a.clamp(0., 1.))
@@ -4344,6 +4473,8 @@ enum Act {
     Boost(f32),
     Night(bool),
     Spatial(bool),
+    ReplayGain(f32),
+    EqPreset([f32; 5]),
     Seek(f64),
     Sleep(Option<u32>),
     SleepEndOfVideo,
@@ -4637,6 +4768,35 @@ fn audio_rows(s: &EngineState) -> Vec<MenuRow> {
         dsp.spatial_audio,
         Act::Spatial(!dsp.spatial_audio),
     ));
+    let rg = dsp
+        .replay_gain_db
+        .clamp(MIN_REPLAY_GAIN_DB, MAX_REPLAY_GAIN_DB);
+    rows.push(MenuRow::step(
+        "ReplayGain",
+        if rg.abs() < 0.05 {
+            "Off".into()
+        } else {
+            format!("{:+.0} dB", rg.round())
+        },
+        (rg > MIN_REPLAY_GAIN_DB + 0.05)
+            .then(|| Act::ReplayGain((rg - REPLAY_GAIN_STEP).max(MIN_REPLAY_GAIN_DB))),
+        (rg < MAX_REPLAY_GAIN_DB - 0.05)
+            .then(|| Act::ReplayGain((rg + REPLAY_GAIN_STEP).min(MAX_REPLAY_GAIN_DB))),
+    ));
+    let eq = dsp.eq_gains_db;
+    rows.push(MenuRow::step(
+        "EQ",
+        eq_preset_name(eq).to_owned(),
+        Some(Act::EqPreset(eq_preset_step(eq, -1))),
+        Some(Act::EqPreset(eq_preset_step(eq, 1))),
+    ));
+    if eq.iter().any(|g| g.abs() > 0.05) {
+        rows.push(MenuRow::option(
+            "Reset EQ".to_owned(),
+            false,
+            Act::EqPreset([0.0; 5]),
+        ));
+    }
     rows.push(MenuRow::head("Timing"));
     let (dec, inc) = step_acts(
         s.audio_delay_secs,
@@ -5170,6 +5330,7 @@ fn shortcut_rows() -> Vec<MenuRow> {
         ("Double-click", "Full screen"),
         ("I", "Stats overlay"),
         ("Shift+I", "Expand or compact the stats HUD"),
+        ("B", "Set or clear A-B loop"),
         (".", "Next frame while paused"),
         ("Esc", "Close a panel, leave full screen, then go back"),
     ]
@@ -7084,6 +7245,102 @@ mod tests {
     }
 
     #[test]
+    fn audio_sheet_replay_gain_and_eq_presets() {
+        use super::{
+            audio_rows, eq_preset_name, eq_preset_step, Act, EngineState, Row, EQ_PRESETS,
+        };
+        let mut s = EngineState::default();
+        let rows = audio_rows(&s);
+        match row(&rows, "ReplayGain") {
+            Row::Step { value, dec, inc } => {
+                assert_eq!(value, "Off");
+                assert_eq!(dec, &Some(Act::ReplayGain(-1.)));
+                assert_eq!(inc, &Some(Act::ReplayGain(1.)));
+            }
+            r => panic!("{r:?}"),
+        }
+        match row(&rows, "EQ") {
+            Row::Step { value, dec, inc } => {
+                assert_eq!(value, "Flat");
+                assert_eq!(dec, &Some(Act::EqPreset(EQ_PRESETS[4].1)));
+                assert_eq!(inc, &Some(Act::EqPreset(EQ_PRESETS[1].1)));
+            }
+            r => panic!("{r:?}"),
+        }
+        assert!(!rows.iter().any(|r| r.label == "Reset EQ"));
+
+        // At minimum ReplayGain and with a non-flat EQ preset.
+        s.audio_dsp.replay_gain_db = -24.;
+        s.audio_dsp.eq_gains_db = EQ_PRESETS[1].1; // Cinema
+        let rows = audio_rows(&s);
+        match row(&rows, "ReplayGain") {
+            Row::Step { value, dec, inc } => {
+                assert_eq!(value, "-24 dB");
+                assert_eq!(dec, &None);
+                assert_eq!(inc, &Some(Act::ReplayGain(-23.)));
+            }
+            r => panic!("{r:?}"),
+        }
+        match row(&rows, "EQ") {
+            Row::Step { value, dec, inc } => {
+                assert_eq!(value, "Cinema");
+                assert_eq!(dec, &Some(Act::EqPreset(EQ_PRESETS[0].1)));
+                assert_eq!(inc, &Some(Act::EqPreset(EQ_PRESETS[2].1)));
+            }
+            r => panic!("{r:?}"),
+        }
+        assert!(rows.iter().any(|r| r.label == "Reset EQ"));
+        assert_eq!(eq_preset_name([1., 2., 3., 4., 5.]), "Custom");
+        assert_eq!(eq_preset_step([1., 2., 3., 4., 5.], 1), EQ_PRESETS[0].1);
+        assert_eq!(eq_preset_step([1., 2., 3., 4., 5.], -1), EQ_PRESETS[4].1);
+
+        // At maximum ReplayGain.
+        s.audio_dsp.replay_gain_db = 12.;
+        match row(&audio_rows(&s), "ReplayGain") {
+            Row::Step { value, dec, inc } => {
+                assert_eq!(value, "+12 dB");
+                assert_eq!(dec, &Some(Act::ReplayGain(11.)));
+                assert_eq!(inc, &None);
+            }
+            r => panic!("{r:?}"),
+        }
+        assert!(!Act::ReplayGain(0.).closes() && !Act::EqPreset([0.; 5]).closes());
+    }
+
+    #[test]
+    fn ab_loop_key_cycles_mark_set_replace_and_clear() {
+        use super::{ab_loop_badge, step_ab_loop};
+        // 1st press: mark A.
+        assert_eq!(step_ab_loop(None, None, 10.0), (Some(10.0), None));
+        assert_eq!(
+            ab_loop_badge(Some(10.0), None, false),
+            Some("A 0:10 ...".into())
+        );
+        // 2nd press at <= A: replaces mark A.
+        assert_eq!(step_ab_loop(Some(10.0), None, 5.0), (Some(5.0), None));
+        assert_eq!(step_ab_loop(Some(10.0), None, 10.0), (Some(10.0), None));
+        // 2nd press at > A: sets loop and clears mark.
+        assert_eq!(
+            step_ab_loop(Some(10.0), None, 25.0),
+            (None, Some(Some((10.0, 25.0))))
+        );
+        assert_eq!(
+            ab_loop_badge(None, Some((10.0, 25.0)), false),
+            Some("A-B 0:10 - 0:25".into())
+        );
+        // 3rd press while loop active: clears loop and mark.
+        assert_eq!(
+            step_ab_loop(None, Some((10.0, 25.0)), 15.0),
+            (None, Some(None))
+        );
+        assert_eq!(
+            step_ab_loop(Some(12.0), Some((10.0, 25.0)), 15.0),
+            (None, Some(None))
+        );
+        assert_eq!(ab_loop_badge(None, None, false), None);
+    }
+
+    #[test]
     fn delays_snap_to_their_grid() {
         use super::{delay_ms, delay_secs, delay_step};
         assert_eq!(delay_step(0., 1, 0.05, 5.), 0.05);
@@ -7259,6 +7516,7 @@ mod tests {
             "F",
             "I",
             "Shift+I",
+            "B",
             ".",
             "Esc",
             "Tab",

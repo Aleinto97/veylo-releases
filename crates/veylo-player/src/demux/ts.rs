@@ -455,6 +455,10 @@ fn classify(s: &PmtStream, bdav: bool) -> Option<EsKind> {
     Some(match s.stream_type {
         0x1B => EsKind::Video(VideoCodec::H264),
         0x24 => EsKind::Video(VideoCodec::Hevc),
+        0x02 => EsKind::Video(VideoCodec::Unknown("mpeg2".into())),
+        0x10 => EsKind::Video(VideoCodec::Unknown("mpeg4".into())),
+        0xEA => EsKind::Video(VideoCodec::Unknown("vc1".into())),
+        0x06 if reg == Some(b"VC-1") => EsKind::Video(VideoCodec::Unknown("vc1".into())),
         0x0F => EsKind::Audio(AudioCodec::Aac),
         0x03 | 0x04 => EsKind::Audio(AudioCodec::Mp3),
         0x81 => EsKind::Audio(AudioCodec::Ac3),
@@ -798,6 +802,15 @@ pub(crate) fn keyframe_verdict(codec: &VideoCodec, data: &[u8], complete: bool) 
                 // VCL NAL units are types 0..=31: the first one decides.
                 VideoCodec::Hevc if t < 32 => return Some((16..=21).contains(&t)),
                 VideoCodec::Hevc => {}
+                VideoCodec::Unknown(id) if id == "mpeg2" => {
+                    if nal[0] == 0xB3 {
+                        return Some(true);
+                    }
+                    if nal[0] == 0x00 && nal.len() >= 3 {
+                        return Some(((nal[2] >> 3) & 0x07) == 1);
+                    }
+                }
+                VideoCodec::Unknown(_) => return Some(false),
                 _ if t == 5 => return Some(true),
                 _ if t == 6 && following.is_none() && !complete => return None,
                 _ if t == 6 && sei_first_payload_type(&nal[1..]) == Some(6) => return Some(true),
@@ -3152,9 +3165,9 @@ mod tests {
     #[test]
     fn multi_program_pat_picks_the_playable_program() {
         for (program1, shared) in [
-            (vec![(0x02u8, 0x200u16, vec![])], false),
+            (vec![(0x01u8, 0x200u16, vec![])], false),
             (vec![], false),
-            (vec![(0x02, 0x200, vec![])], true),
+            (vec![(0x01, 0x200, vec![])], true),
         ] {
             let s = two_program_stream(&program1, shared);
             let mut d = TsDemuxer::open_reader(Box::new(Cursor::new(s))).unwrap();
@@ -3188,21 +3201,21 @@ mod tests {
         // wins and fails clearly rather than playing a radio program.
         let mut m = Muxer::new();
         m.psi(0, &pat_programs(&[(1, 0x1000), (2, 0x1010)]));
-        m.psi(0x1000, &pmt_program(1, 0x200, &[(0x02, 0x200, vec![])]));
+        m.psi(0x1000, &pmt_program(1, 0x200, &[(0x01, 0x200, vec![])]));
         m.psi(0x1010, &pmt_program(2, 0x301, &[(0x0F, 0x301, vec![])]));
         m.data(0x301, &pes(0xC0, Some(T0), None, &adts(100), true));
         let e = TsDemuxer::open_reader(Box::new(Cursor::new(m.out))).unwrap_err();
         assert!(matches!(e, PlayerError::UnsupportedCodec(_)), "{e}");
-        assert!(e.to_string().contains("0x02"), "{e}");
+        assert!(e.to_string().contains("0x01"), "{e}");
 
         // No playable program at all: still the clear error.
         let mut m = Muxer::new();
         m.psi(0, &pat_programs(&[(1, 0x1000), (2, 0x1010)]));
-        m.psi(0x1000, &pmt_program(1, 0x200, &[(0x02, 0x200, vec![])]));
+        m.psi(0x1000, &pmt_program(1, 0x200, &[(0x01, 0x200, vec![])]));
         m.psi(0x1010, &pmt_program(2, 0x201, &[]));
         let e = TsDemuxer::open_reader(Box::new(Cursor::new(m.out))).unwrap_err();
         assert!(matches!(e, PlayerError::UnsupportedCodec(_)), "{e}");
-        assert!(e.to_string().contains("0x02"), "{e}");
+        assert!(e.to_string().contains("0x01"), "{e}");
     }
 
     /// Five H.264 frames at 25 fps from `base`, each PES starting with a PCR
@@ -3313,25 +3326,24 @@ mod tests {
         assert!(e.to_string().contains("sync"), "{e}");
         let mut m = Muxer::new();
         m.psi(0, &pat(0x1000));
-        m.psi(0x1000, &pmt(0x100, &[(0x02, 0x100, vec![])])); // MPEG-2 video
+        m.psi(0x1000, &pmt(0x100, &[(0x01, 0x100, vec![])])); // MPEG-1 video
         let e = TsDemuxer::open_reader(Box::new(Cursor::new(m.out))).unwrap_err();
         assert!(matches!(e, PlayerError::UnsupportedCodec(_)), "{e}");
-        assert!(e.to_string().contains("0x02"), "{e}");
+        assert!(e.to_string().contains("0x01"), "{e}");
         let mut m = Muxer::new();
         m.data(0x100, &[0u8; 400]);
         let e = TsDemuxer::open_reader(Box::new(Cursor::new(m.out))).unwrap_err();
         assert!(e.to_string().contains("program association"), "{e}");
     }
 
-    /// MPEG-2 video with AC-3 audio (a DVD/DVB `576i` clip) must not open
-    /// as an audio-only session: the video codec is unsupported.
+    /// Unsupported video (MPEG-1, Dirac, AVS, AV1-in-TS) with AC-3 audio
+    /// must not open as an audio-only session: the video codec is unsupported.
     #[test]
-    fn mpeg2_video_with_ac3_is_unsupported_not_audio_only() {
+    fn unsupported_video_with_ac3_is_unsupported_not_audio_only() {
         for (video_type, reg) in [
-            (0x02u8, None),
-            (0x01, None),
-            (0x10, None),
-            (0xEA, None),
+            (0x01u8, None),
+            (0x42, None),
+            (0xD1, None),
             (0x06, Some(*b"AV01")),
         ] {
             let mut desc = Vec::new();
@@ -3360,7 +3372,7 @@ mod tests {
             &pmt(
                 0x100,
                 &[
-                    (0x02, 0x200, vec![]),
+                    (0x01, 0x200, vec![]),
                     (0x1B, 0x100, vec![]),
                     (0x81, 0x101, vec![]),
                 ],

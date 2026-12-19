@@ -437,6 +437,10 @@ enum Kind {
     Hevc,
     Vp9,
     Av1,
+    Mpeg2,
+    Mpeg4,
+    Vp8,
+    Vc1,
 }
 
 impl Kind {
@@ -446,7 +450,15 @@ impl Kind {
             VideoCodec::Hevc => Some(Self::Hevc),
             VideoCodec::Vp9 => Some(Self::Vp9),
             VideoCodec::Av1 => Some(Self::Av1),
-            _ => None,
+            VideoCodec::Unknown(id) => match id.trim().to_ascii_lowercase().as_str() {
+                "mpeg2" | "mpeg2video" | "v_mpeg2" => Some(Self::Mpeg2),
+                "mpeg4" | "v_mpeg4/iso/asp" | "v_mpeg4/iso/sp" | "v_mpeg4/iso/ap" | "mp4v" => {
+                    Some(Self::Mpeg4)
+                }
+                "vp8" | "v_vp8" | "vp08" => Some(Self::Vp8),
+                "vc1" | "wvc1" | "vc-1" => Some(Self::Vc1),
+                _ => None,
+            },
         }
     }
 
@@ -458,6 +470,10 @@ impl Kind {
             Self::Hevc => &[c"hevc"],
             Self::Vp9 => &[c"vp9"],
             Self::Av1 => &[c"libdav1d", c"libaom-av1"],
+            Self::Mpeg2 => &[c"mpeg2video"],
+            Self::Mpeg4 => &[c"mpeg4"],
+            Self::Vp8 => &[c"vp8"],
+            Self::Vc1 => &[c"vc1"],
         }
     }
 
@@ -469,6 +485,10 @@ impl Kind {
             Self::Hevc => "sw-hevc (libavcodec)",
             Self::Vp9 => "sw-vp9 (libavcodec)",
             Self::Av1 => "sw-av1 (libavcodec)",
+            Self::Mpeg2 => "sw-mpeg2 (libavcodec)",
+            Self::Mpeg4 => "sw-mpeg4 (libavcodec)",
+            Self::Vp8 => "sw-vp8 (libavcodec)",
+            Self::Vc1 => "sw-vc1 (libavcodec)",
         }
     }
 
@@ -629,6 +649,30 @@ impl LibavcodecDecoder {
                     self.inspect_av1(obus);
                 }
             }
+        }
+        if self.kind == Kind::Mpeg4 && !track.extra_data.is_empty() {
+            self.config = track.extra_data.clone();
+            self.config_pending = true;
+            return Ok(());
+        }
+        if self.kind == Kind::Vc1 && !track.extra_data.is_empty() {
+            let seq = if track.extra_data.starts_with(&[0, 0, 1]) {
+                Some(track.extra_data.as_slice())
+            } else if track.extra_data.len() > 40
+                && track.extra_data[16..20].eq_ignore_ascii_case(b"WVC1")
+            {
+                track.extra_data[40..]
+                    .windows(3)
+                    .position(|w| w == [0, 0, 1])
+                    .map(|p| &track.extra_data[40 + p..])
+            } else {
+                None
+            };
+            if let Some(seq) = seq {
+                self.config = seq.to_vec();
+                self.config_pending = true;
+            }
+            return Ok(());
         }
         if !self.kind.is_nal_based() {
             return Ok(());
@@ -1231,7 +1275,15 @@ impl VideoDecoder for LibavcodecDecoder {
                 self.ctx_signal_refresh = self.threads + 4;
             }
             self.keyframe_seen |= packet.is_keyframe;
-            self.send(Some((&packet.data, pts_us)), &mut out)?;
+            if self.config_pending {
+                self.config_pending = false;
+                let mut combined = Vec::with_capacity(self.config.len() + packet.data.len());
+                combined.extend_from_slice(&self.config);
+                combined.extend_from_slice(&packet.data);
+                self.send(Some((&combined, pts_us)), &mut out)?;
+            } else {
+                self.send(Some((&packet.data, pts_us)), &mut out)?;
+            }
         }
         Ok(out)
     }
@@ -1352,7 +1404,23 @@ mod tests {
         assert_eq!(paired_avutil_major(api.avcodec_major), api.avutil_major);
         assert!(supports(&VideoCodec::Hevc), "no hevc decoder");
         assert!(supports(&VideoCodec::H264), "no h264 decoder");
-        assert!(!supports(&VideoCodec::Unknown("mpeg2".into())));
+        assert!(
+            supports(&VideoCodec::Unknown("mpeg2".into())),
+            "no mpeg2video decoder"
+        );
+        assert!(
+            supports(&VideoCodec::Unknown("mpeg4".into())),
+            "no mpeg4 decoder"
+        );
+        assert!(
+            supports(&VideoCodec::Unknown("vp8".into())),
+            "no vp8 decoder"
+        );
+        assert!(
+            supports(&VideoCodec::Unknown("vc1".into())),
+            "no vc1 decoder"
+        );
+        assert!(!supports(&VideoCodec::Unknown("mpeg1".into())));
         let name = |f: c_int| unsafe { CStr::from_ptr((api.pix_fmt_name)(f)) }.to_owned();
         // Enum values from libavutil/pixfmt.h (stable across 6..9).
         assert_eq!(name(0).as_c_str(), c"yuv420p");

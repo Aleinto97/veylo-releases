@@ -24,6 +24,7 @@
 //! - FLAC: `extra_data` is the 34-byte STREAMINFO block body.
 //! - Opus: `extra_data` is an `OpusHead` structure (MP4 `dOps` is converted).
 
+pub mod dash;
 pub mod dash_mpd;
 pub mod dual;
 pub mod flv;
@@ -55,6 +56,8 @@ pub enum ContainerFormat {
     Wav,
     /// Flash Video (`.flv`).
     Flv,
+    /// MPEG-DASH VOD manifest (`.mpd`).
+    Dash,
 }
 
 /// Bytes read to recognise a container.
@@ -84,6 +87,9 @@ pub fn detect_format(head: &[u8]) -> Option<ContainerFormat> {
     if looks_like_hls(head) {
         return Some(ContainerFormat::Hls);
     }
+    if looks_like_dash(head) {
+        return Some(ContainerFormat::Dash);
+    }
     if looks_like_ts(head) {
         return Some(ContainerFormat::MpegTs);
     }
@@ -98,6 +104,17 @@ pub(crate) fn looks_like_hls(head: &[u8]) -> bool {
         .position(|b| !b.is_ascii_whitespace())
         .unwrap_or(h.len());
     h[start..].starts_with(b"#EXTM3U")
+}
+
+/// MPEG-DASH XML manifest (`<MPD` near the start, optionally after BOM / `<?xml`).
+pub(crate) fn looks_like_dash(head: &[u8]) -> bool {
+    let h = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    let Ok(s) = std::str::from_utf8(h) else {
+        return false;
+    };
+    let trimmed = s.trim_start();
+    trimmed.starts_with("<MPD")
+        || (trimmed.starts_with("<?xml") && (trimmed.contains("<MPD") || trimmed.contains(":MPD")))
 }
 
 /// Sync bytes every 188 bytes (offsets 0, 188, 376), or every 192 bytes
@@ -121,6 +138,7 @@ fn format_from_extension(path: &Path) -> Option<ContainerFormat> {
         "m3u8" | "m3u" => Some(ContainerFormat::Hls),
         "wav" | "wave" => Some(ContainerFormat::Wav),
         "flv" | "f4v" => Some(ContainerFormat::Flv),
+        "mpd" => Some(ContainerFormat::Dash),
         _ => None,
     }
 }
@@ -154,6 +172,7 @@ pub fn open_file(path: &Path) -> Result<Box<dyn Demuxer>> {
         ContainerFormat::Hls => Ok(Box::new(hls::HlsDemuxer::open_file(path)?)),
         ContainerFormat::Wav => Ok(Box::new(wav::WavDemuxer::open(path)?)),
         ContainerFormat::Flv => Ok(Box::new(flv::FlvDemuxer::open(path)?)),
+        ContainerFormat::Dash => Ok(Box::new(dash::DashDemuxer::open_file(path)?)),
     }
 }
 
@@ -184,6 +203,9 @@ fn open_format(reader: Box<dyn ReadSeek>, format: ContainerFormat) -> Result<Box
         )),
         ContainerFormat::Wav => Ok(Box::new(wav::WavDemuxer::open_reader(reader)?)),
         ContainerFormat::Flv => Ok(Box::new(flv::FlvDemuxer::open_reader(reader)?)),
+        ContainerFormat::Dash => Err(PlayerError::Demux(
+            "DASH manifests must be opened from a URL or file path".into(),
+        )),
     }
 }
 
@@ -217,6 +239,9 @@ pub fn open_url(url: &str, headers: &[(String, String)]) -> Result<Box<dyn Demux
     if hint == Some(ContainerFormat::Hls) {
         return Ok(Box::new(hls::HlsDemuxer::open_url(url, headers)?));
     }
+    if hint == Some(ContainerFormat::Dash) {
+        return Ok(Box::new(dash::DashDemuxer::open_url(url, headers)?));
+    }
     let config = HttpConfig {
         headers: headers.to_vec(),
         ..HttpConfig::default()
@@ -237,6 +262,10 @@ pub fn open_url(url: &str, headers: &[(String, String)]) -> Result<Box<dyn Demux
     if format == ContainerFormat::Hls {
         drop(reader);
         return Ok(Box::new(hls::HlsDemuxer::open_url(url, headers)?));
+    }
+    if format == ContainerFormat::Dash {
+        drop(reader);
+        return Ok(Box::new(dash::DashDemuxer::open_url(url, headers)?));
     }
     open_format(Box::new(reader), format)
 }

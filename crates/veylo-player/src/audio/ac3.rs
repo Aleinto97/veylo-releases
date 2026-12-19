@@ -8,17 +8,21 @@
 //! dynamic range control and the 512 / 2x256 point IMDCT with the
 //! Kaiser-Bessel derived window and per-channel overlap-add.
 //!
-//! Only the first independent substream is decoded. Dependent substreams
-//! (7.1 extensions, Atmos JOC) and additional independent programs are
-//! skipped, so a 5.1 core plus extensions plays as clean 5.1. Enhanced
-//! coupling (very rare in practice) is detected and its frame muted.
+//! The first independent substream is decoded, along with an E-AC-3
+//! dependent substream (`strmtyp == 1`, `substreamid == 0`) when it adds
+//! rear surrounds (`chanmap` `Lrs/Rrs`) to a 5.1 core for 7.1 output.
+//! Other dependent extensions (height/wide/object metadata such as Atmos
+//! JOC) and additional independent programs are skipped, so a 5.1 core
+//! plus unsupported extensions plays as clean 5.1. Enhanced coupling
+//! (very rare in practice) is detected and its frame muted.
 //!
 //! Output is interleaved f32 in the WAV / SMPTE order the
 //! [`crate::audio::mix::Remixer`] assumes for a channel count:
 //! 1 = C; 2 = FL FR; 3 = FL FR FC; 4 = FL FR BL BR; 5 = FL FR FC BL BR;
-//! 6 = FL FR FC LFE BL BR. Layouts that have no exact count-based
-//! equivalent (LFE without a centre, a single surround) are widened to the
-//! nearest layout with silent slots (a mono surround feeds BL and BR at -3 dB).
+//! 6 = FL FR FC LFE BL BR; 8 = FL FR FC LFE BL BR SL SR. Layouts that
+//! have no exact count-based equivalent (LFE without a centre, a single
+//! surround) are widened to the nearest layout with silent slots (a mono
+//! surround feeds BL and BR at -3 dB).
 
 // Bitstream and DSP loops walk several per-channel / per-bin arrays in
 // lockstep, exactly as the standard's pseudo-code does; indexing reads best.
@@ -53,6 +57,11 @@ const CPL: usize = 0;
 /// Coupling pseudo-channel + 5 full-bandwidth channels + LFE.
 const MAX_CH: usize = 7;
 const N_BANDS: usize = 50;
+
+/// E-AC-3 dependent substream `chanmap` bit assignments (ETSI TS 102 366 Table E.5).
+const CHANMAP_LS: u16 = 0x1000;
+const CHANMAP_RS: u16 = 0x0800;
+const CHANMAP_LRS_RRS: u16 = 0x0200;
 
 const EXP_REUSE: u8 = 0;
 const EXP_D45: u8 = 3;
@@ -517,6 +526,8 @@ struct Core {
     // Frame parameters.
     eac3: bool,
     strmtyp: u8,
+    chanmap_exists: bool,
+    chanmap: u16,
     num_blocks: usize,
     acmod: u8,
     fbw: usize,
@@ -628,6 +639,8 @@ impl Core {
             stats: ToolStats::default(),
             eac3: false,
             strmtyp: 0,
+            chanmap_exists: false,
+            chanmap: 0,
             num_blocks: 6,
             acmod: 2,
             fbw: 2,
@@ -723,6 +736,8 @@ impl Core {
         // The first block of a frame always computes its bit allocation.
         self.ba_key = [None; MAX_CH];
         self.strmtyp = h.strmtyp;
+        self.chanmap_exists = false;
+        self.chanmap = 0;
         self.num_blocks = h.num_blocks;
         self.acmod = h.acmod;
         self.sr_code = h.sr_code;
@@ -805,7 +820,8 @@ impl Core {
             }
         }
         if h.strmtyp == 1 && br.get1() {
-            br.skip(16); // chanmap
+            self.chanmap_exists = true;
+            self.chanmap = br.get(16) as u16;
         }
         if br.get1() {
             // mixmdate
@@ -2155,6 +2171,41 @@ fn output_map(acmod: u8, lfe: bool) -> (usize, Vec<(usize, usize, f32)>) {
     }
 }
 
+/// `(core_routes, dep_routes)` of `(1-based coded channel, 0-based output slot)` pairs.
+type DepChannelMap = (&'static [(usize, usize)], &'static [(usize, usize)]);
+
+/// Channel routing for pairing a 5.1 independent core with a supported
+/// E-AC-3 dependent substream (`strmtyp == 1`, `substreamid == 0`) into
+/// WAV / SMPTE 7.1 order: `FL FR FC LFE BL BR SL SR`.
+///
+/// Returns `(core_map, dep_map)` of `(1-based coded channel, 0-based output slot)` pairs.
+fn dependent_71_map(
+    core_acmod: u8,
+    core_lfe: bool,
+    dep_acmod: u8,
+    dep_lfe: bool,
+    chanmap_exists: bool,
+    chanmap: u16,
+) -> Option<DepChannelMap> {
+    if core_acmod != 7 || !core_lfe || !chanmap_exists || dep_lfe {
+        return None;
+    }
+    match (chanmap, dep_acmod) {
+        // Standard 7.1: core carries L, C, R, Ls(SL), Rs(SR), LFE;
+        // dependent adds Lrs(BL), Rrs(BR).
+        (CHANMAP_LRS_RRS, 2) => Some((
+            &[(1, 0), (2, 2), (3, 1), (4, 6), (5, 7), (6, 3)],
+            &[(1, 4), (2, 5)],
+        )),
+        // 4-channel dependent replaces Ls/Rs and adds Lrs/Rrs.
+        (m, 6) if m == (CHANMAP_LS | CHANMAP_RS | CHANMAP_LRS_RRS) => Some((
+            &[(1, 0), (2, 2), (3, 1), (6, 3)],
+            &[(1, 6), (2, 7), (3, 4), (4, 5)],
+        )),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Public decoder
 // ---------------------------------------------------------------------------
@@ -2162,15 +2213,19 @@ fn output_map(acmod: u8, lfe: bool) -> (usize, Vec<(usize, usize, f32)>) {
 /// AC-3 / E-AC-3 decoder producing interleaved f32 in WAV/SMPTE order.
 pub struct Ac3Decoder {
     core: Box<Core>,
+    dep_core: Option<Box<Core>>,
     imdct512: Imdct,
     imdct256: Imdct,
     window: [f32; 256],
     /// Overlap-add delay lines, by coded channel (1-based minus one).
     delay: [[f32; 128]; 6],
+    /// Overlap-add delay lines for the E-AC-3 dependent substream.
+    dep_delay: [[f32; 128]; 6],
     tmp: [f32; 256],
     short_in: [f32; 128],
     warnings: u64,
     last_layout: Option<(u8, bool, u32)>,
+    dep_layout: Option<(u8, bool, u32, u16)>,
     /// Output channel map of the layout last seen (`map_for`).
     map: (usize, Vec<(usize, usize, f32)>),
     map_for: Option<(u8, bool)>,
@@ -2188,6 +2243,7 @@ impl std::fmt::Debug for Ac3Decoder {
             .field("eac3", &self.core.eac3)
             .field("acmod", &self.core.acmod)
             .field("channels", &self.core.channels)
+            .field("has_dep", &self.dep_core.is_some())
             .field("warnings", &self.warnings)
             .finish_non_exhaustive()
     }
@@ -2197,14 +2253,17 @@ impl Ac3Decoder {
     pub fn new() -> Self {
         Self {
             core: Core::new(),
+            dep_core: None,
             imdct512: Imdct::new(512),
             imdct256: Imdct::new(256),
             window: kbd_window(),
             delay: [[0.0; 128]; 6],
+            dep_delay: [[0.0; 128]; 6],
             tmp: [0.0; 256],
             short_in: [0.0; 128],
             warnings: 0,
             last_layout: None,
+            dep_layout: None,
             map: (0, Vec::new()),
             map_for: None,
         }
@@ -2215,8 +2274,15 @@ impl Ac3Decoder {
         let rng = self.core.rng;
         self.core = Core::new();
         self.core.rng = rng;
+        if let Some(dep) = self.dep_core.as_mut() {
+            let dep_rng = dep.rng;
+            **dep = *Core::new();
+            dep.rng = dep_rng;
+        }
         self.delay = [[0.0; 128]; 6];
+        self.dep_delay = [[0.0; 128]; 6];
         self.last_layout = None;
+        self.dep_layout = None;
     }
 
     fn warn(&mut self, msg: &str) {
@@ -2251,14 +2317,47 @@ impl Ac3Decoder {
             let frame = &data[pos..pos + h.frame_size];
             pos += h.frame_size;
             if h.eac3 && (h.strmtyp == 1 || h.substreamid != 0) {
-                // Dependent substream (7.1 / Atmos JOC) or another program.
+                // Orphan dependent substream or another independent program.
                 continue;
             }
             if crc16(&frame[2..]) != 0 {
                 self.warn("syncframe CRC mismatch, frame dropped");
                 continue;
             }
-            match self.decode_frame(frame, &h) {
+            // Look ahead for a paired E-AC-3 dependent substream (strmtyp=1, substreamid=0).
+            let dep = if h.eac3 && h.strmtyp == 0 && pos + 7 <= data.len() {
+                if let Some(dep_h) = peek_header(&data[pos..]) {
+                    if dep_h.eac3 && dep_h.strmtyp == 1 && dep_h.substreamid == 0 {
+                        if pos + dep_h.frame_size > data.len() {
+                            self.warn("truncated dependent syncframe dropped");
+                            None
+                        } else {
+                            let dep_frame = &data[pos..pos + dep_h.frame_size];
+                            pos += dep_h.frame_size;
+                            if crc16(&dep_frame[2..]) != 0 {
+                                self.warn("dependent syncframe CRC mismatch, frame dropped");
+                                self.dep_delay = [[0.0; 128]; 6];
+                                None
+                            } else {
+                                Some((dep_frame, dep_h))
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let decoded = match dep {
+                Some((dep_frame, dep_h)) => {
+                    self.decode_frame_with_dep(frame, &h, dep_frame, &dep_h)
+                }
+                None => self.decode_frame(frame, &h),
+            };
+            match decoded {
                 Ok(f) => {
                     let n = (f.samples.len() / usize::from(f.channels.max(1))) as f64;
                     let rate = f64::from(f.sample_rate);
@@ -2286,6 +2385,7 @@ impl Ac3Decoder {
                     });
                     pts += n as f64 / f64::from(h.sample_rate);
                     self.delay = [[0.0; 128]; 6];
+                    self.dep_delay = [[0.0; 128]; 6];
                 }
             }
         }
@@ -2329,7 +2429,17 @@ impl Ac3Decoder {
                 break;
             }
             for ch in 1..=channels {
-                self.synthesize(ch, &mut block[ch - 1]);
+                Self::synthesize_with(
+                    &self.core,
+                    &mut self.delay[ch - 1],
+                    &mut self.imdct512,
+                    &mut self.imdct256,
+                    &self.window,
+                    &mut self.tmp,
+                    &mut self.short_in,
+                    ch,
+                    &mut block[ch - 1],
+                );
             }
             let base = blk * 256;
             for &(src, dst, gain) in &map {
@@ -2352,24 +2462,182 @@ impl Ac3Decoder {
         })
     }
 
+    fn decode_frame_with_dep(
+        &mut self,
+        frame: &[u8],
+        h: &FrameHeader,
+        dep_frame: &[u8],
+        dep_h: &FrameHeader,
+    ) -> Res<AudioFrame> {
+        if dep_h.sample_rate != h.sample_rate || dep_h.num_blocks != h.num_blocks {
+            self.warn("dependent substream rate/blocks mismatch; skipping extension");
+            self.dep_delay = [[0.0; 128]; 6];
+            return self.decode_frame(frame, h);
+        }
+        let mut dep_br = Bits::new(dep_frame);
+        let dep_parse = {
+            let dep_core = self.dep_core.get_or_insert_with(Core::new);
+            dep_core
+                .parse_header(&mut dep_br, dep_h)
+                .map(|()| (dep_core.chanmap_exists, dep_core.chanmap, dep_core.channels))
+        };
+        let (chanmap_exists, chanmap, dep_channels) = match dep_parse {
+            Ok(info) => info,
+            Err(e) => {
+                let msg = match e {
+                    DecodeError::Invalid(m) => format!("invalid dependent frame: {m}"),
+                    DecodeError::Unsupported(m) => format!("unsupported dependent tool: {m}"),
+                };
+                self.warn(&format!("{msg}; skipping extension"));
+                self.dep_delay = [[0.0; 128]; 6];
+                return self.decode_frame(frame, h);
+            }
+        };
+        let Some((core_map, dep_map)) = dependent_71_map(
+            h.acmod,
+            h.lfe_on,
+            dep_h.acmod,
+            dep_h.lfe_on,
+            chanmap_exists,
+            chanmap,
+        ) else {
+            // Non-7.1 / replacement / object extension: keep the clean core output.
+            return self.decode_frame(frame, h);
+        };
+
+        let mut br = Bits::new(frame);
+        self.core.parse_header(&mut br, h)?;
+        let layout = (h.acmod, h.lfe_on, h.sample_rate);
+        if self.last_layout != Some(layout) {
+            if self.last_layout.is_some() {
+                self.delay = [[0.0; 128]; 6];
+            }
+            self.last_layout = Some(layout);
+        }
+        let dep_layout = (dep_h.acmod, dep_h.lfe_on, dep_h.sample_rate, chanmap);
+        if self.dep_layout != Some(dep_layout) {
+            if self.dep_layout.is_some() {
+                self.dep_delay = [[0.0; 128]; 6];
+            }
+            self.dep_layout = Some(dep_layout);
+        }
+
+        let core_channels = self.core.channels;
+        let nblocks = h.num_blocks;
+        let nch = 8usize;
+        let mut samples = vec![0.0f32; nblocks * 256 * nch];
+        let mut core_block = [[0.0f32; 256]; 6];
+        let mut dep_block = [[0.0f32; 256]; 6];
+        let mut dep_failed = false;
+
+        for blk in 0..nblocks {
+            self.core.decode_block(&mut br, blk)?;
+            for ch in 1..=core_channels {
+                Self::synthesize_with(
+                    &self.core,
+                    &mut self.delay[ch - 1],
+                    &mut self.imdct512,
+                    &mut self.imdct256,
+                    &self.window,
+                    &mut self.tmp,
+                    &mut self.short_in,
+                    ch,
+                    &mut core_block[ch - 1],
+                );
+            }
+            if !dep_failed {
+                let dep_res = self
+                    .dep_core
+                    .as_mut()
+                    .expect("dep_core initialized")
+                    .decode_block(&mut dep_br, blk);
+                match dep_res {
+                    Ok(()) => {
+                        let dep_core = self.dep_core.as_ref().expect("dep_core initialized");
+                        for ch in 1..=dep_channels {
+                            Self::synthesize_with(
+                                dep_core,
+                                &mut self.dep_delay[ch - 1],
+                                &mut self.imdct512,
+                                &mut self.imdct256,
+                                &self.window,
+                                &mut self.tmp,
+                                &mut self.short_in,
+                                ch,
+                                &mut dep_block[ch - 1],
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        let msg = match e {
+                            DecodeError::Invalid(m) => format!("invalid dependent block: {m}"),
+                            DecodeError::Unsupported(m) => {
+                                format!("unsupported dependent tool: {m}")
+                            }
+                        };
+                        self.warn(&format!("{msg}; extension muted for frame"));
+                        self.dep_delay = [[0.0; 128]; 6];
+                        dep_block = [[0.0; 256]; 6];
+                        dep_failed = true;
+                    }
+                }
+            }
+            let base = blk * 256;
+            let chunk = &mut samples[base * nch..(base + 256) * nch];
+            for &(src, dst) in core_map {
+                if src > core_channels {
+                    continue;
+                }
+                for (out_frame, &v) in chunk.chunks_exact_mut(nch).zip(&core_block[src - 1]) {
+                    out_frame[dst] = v;
+                }
+            }
+            for &(src, dst) in dep_map {
+                if src > dep_channels {
+                    continue;
+                }
+                for (out_frame, &v) in chunk.chunks_exact_mut(nch).zip(&dep_block[src - 1]) {
+                    out_frame[dst] = v;
+                }
+            }
+        }
+
+        Ok(AudioFrame {
+            pts_secs: 0.0,
+            sample_rate: h.sample_rate,
+            channels: nch as u16,
+            samples,
+        })
+    }
+
     /// IMDCT, windowing and overlap-add of one block of channel `ch`.
-    fn synthesize(&mut self, ch: usize, out: &mut [f32]) {
-        let coeffs = self.core.coeffs[ch];
-        let delay = &mut self.delay[ch - 1];
-        if self.core.block_switch[ch] {
+    #[allow(clippy::too_many_arguments)]
+    fn synthesize_with(
+        core: &Core,
+        delay: &mut [f32; 128],
+        imdct512: &mut Imdct,
+        imdct256: &mut Imdct,
+        window: &[f32; 256],
+        tmp: &mut [f32; 256],
+        short_in: &mut [f32; 128],
+        ch: usize,
+        out: &mut [f32],
+    ) {
+        let coeffs = core.coeffs[ch];
+        if core.block_switch[ch] {
             for i in 0..128 {
-                self.short_in[i] = coeffs[2 * i];
+                short_in[i] = coeffs[2 * i];
             }
-            self.imdct256.half(&self.short_in, &mut self.tmp[..128]);
-            window_overlap(out, delay, &self.tmp[..128], &self.window);
+            imdct256.half(short_in, &mut tmp[..128]);
+            window_overlap(out, delay, &tmp[..128], window);
             for i in 0..128 {
-                self.short_in[i] = coeffs[2 * i + 1];
+                short_in[i] = coeffs[2 * i + 1];
             }
-            self.imdct256.half(&self.short_in, &mut delay[..]);
+            imdct256.half(short_in, &mut delay[..]);
         } else {
-            self.imdct512.half(&coeffs, &mut self.tmp);
-            window_overlap(out, delay, &self.tmp[..128], &self.window);
-            delay.copy_from_slice(&self.tmp[128..]);
+            imdct512.half(&coeffs, tmp);
+            window_overlap(out, delay, &tmp[..128], window);
+            delay.copy_from_slice(&tmp[128..]);
         }
     }
 }
@@ -3055,5 +3323,557 @@ mod tests {
             [slot(1), slot(2), slot(3), slot(4), slot(5), slot(6)],
             [Some(0), Some(2), Some(1), Some(4), Some(5), Some(3)]
         );
+    }
+
+    #[test]
+    fn dependent_71_map_routes_expected_slots() {
+        // 5.1 core + 2ch Lrs/Rrs (0x0200) -> FL FR FC LFE BL BR SL SR.
+        let (core, dep) = dependent_71_map(7, true, 2, false, true, CHANMAP_LRS_RRS)
+            .expect("standard 7.1 mapping");
+        let slot = |m: &[(usize, usize)], src| m.iter().find(|e| e.0 == src).map(|e| e.1);
+        assert_eq!(
+            [
+                slot(core, 1), // L -> FL
+                slot(core, 3), // R -> FR
+                slot(core, 2), // C -> FC
+                slot(core, 6), // LFE -> LFE
+                slot(dep, 1),  // Lrs -> BL
+                slot(dep, 2),  // Rrs -> BR
+                slot(core, 4), // Ls -> SL
+                slot(core, 5), // Rs -> SR
+            ],
+            [
+                Some(0),
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(6),
+                Some(7)
+            ]
+        );
+        // 5.1 core + 4ch Ls/Rs/Lrs/Rrs (0x1A00) -> FL FR FC LFE BL BR SL SR.
+        let (core4, dep4) = dependent_71_map(
+            7,
+            true,
+            6,
+            false,
+            true,
+            CHANMAP_LS | CHANMAP_RS | CHANMAP_LRS_RRS,
+        )
+        .expect("4ch dependent 7.1 mapping");
+        assert_eq!(
+            [
+                slot(core4, 1),
+                slot(core4, 3),
+                slot(core4, 2),
+                slot(core4, 6),
+                slot(dep4, 3),
+                slot(dep4, 4),
+                slot(dep4, 1),
+                slot(dep4, 2),
+            ],
+            [
+                Some(0),
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(6),
+                Some(7)
+            ]
+        );
+        // Unsupported / replacement / missing chanmap -> None (keep clean 5.1).
+        assert!(dependent_71_map(7, true, 2, false, false, 0).is_none());
+        assert!(dependent_71_map(7, true, 2, false, true, CHANMAP_LS | CHANMAP_RS).is_none());
+        assert!(dependent_71_map(7, true, 2, false, true, 0x0400).is_none());
+        assert!(dependent_71_map(2, false, 2, false, true, CHANMAP_LRS_RRS).is_none());
+        assert!(dependent_71_map(7, true, 2, true, true, CHANMAP_LRS_RRS).is_none());
+    }
+
+    struct BitWriter {
+        bits: Vec<u8>,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self { bits: Vec::new() }
+        }
+
+        fn put(&mut self, val: u32, n: u32) {
+            for i in (0..n).rev() {
+                self.bits.push(((val >> i) & 1) as u8);
+            }
+        }
+
+        fn copy_from(&mut self, br: &mut Bits, n: u32) -> u32 {
+            let v = br.get(n);
+            self.put(v, n);
+            v
+        }
+
+        fn finish_with_crc(&mut self, frame_len_bytes: usize) -> Vec<u8> {
+            let target_bits = (frame_len_bytes - 2) * 8;
+            if self.bits.len() > target_bits {
+                // Only valid if the extra bits are trailing zero padding.
+                assert!(
+                    self.bits[target_bits..].iter().all(|&b| b == 0),
+                    "dependent frame rewrite overflowed non-zero bits"
+                );
+                self.bits.truncate(target_bits);
+            } else {
+                self.bits.resize(target_bits, 0);
+            }
+            let mut out = vec![0u8; frame_len_bytes];
+            for (i, chunk) in self.bits.chunks_exact(8).enumerate() {
+                let mut byte = 0u8;
+                for &bit in chunk {
+                    byte = (byte << 1) | bit;
+                }
+                out[i] = byte;
+            }
+            let crc = crc16(&out[2..frame_len_bytes - 2]);
+            out[frame_len_bytes - 2] = (crc >> 8) as u8;
+            out[frame_len_bytes - 1] = crc as u8;
+            out
+        }
+    }
+
+    /// Convert a simple FFmpeg-encoded stereo E-AC-3 independent syncframe
+    /// (produced with `-channel_coupling 0`) into a valid E-AC-3 dependent
+    /// substream (`strmtyp = 1`, `substreamid = 0`) with the given `chanmap`
+    /// (or `chanmape = 0` when `chanmap` is `None`).
+    fn stereo_eac3_to_dependent(frame: &[u8], chanmap: Option<u16>) -> Vec<u8> {
+        let mut br = Bits::new(frame);
+        let mut bw = BitWriter::new();
+        bw.copy_from(&mut br, 16); // syncword
+        let _old_strmtyp = br.get(2);
+        bw.put(1, 2); // strmtyp = 1 (dependent)
+        bw.copy_from(&mut br, 3); // substreamid = 0
+        bw.copy_from(&mut br, 11); // frmsiz
+        bw.copy_from(&mut br, 2); // fscod
+        let numblkscod = bw.copy_from(&mut br, 2);
+        assert_eq!(numblkscod, 3, "expected 6 blocks per frame");
+        let acmod = bw.copy_from(&mut br, 3);
+        assert_eq!(acmod, 2, "expected stereo frame");
+        let lfeon = bw.copy_from(&mut br, 1);
+        assert_eq!(lfeon, 0, "expected no LFE");
+        let bsid = bw.copy_from(&mut br, 5);
+        assert_eq!(bsid, 16, "expected E-AC-3 bsid 16");
+        bw.copy_from(&mut br, 5); // dialnorm
+        if bw.copy_from(&mut br, 1) != 0 {
+            bw.copy_from(&mut br, 8); // compr
+        }
+        // Insert chanmape / chanmap for dependent substream.
+        if let Some(cm) = chanmap {
+            bw.put(1, 1);
+            bw.put(u32::from(cm), 16);
+        } else {
+            bw.put(0, 1);
+        }
+        assert_eq!(bw.copy_from(&mut br, 1), 0, "mixmdate");
+        assert_eq!(bw.copy_from(&mut br, 1), 0, "infomdate");
+        assert_eq!(bw.copy_from(&mut br, 1), 0, "addbsie");
+        // audfrm
+        assert_eq!(bw.copy_from(&mut br, 1), 0, "ac3_expstr");
+        assert_eq!(bw.copy_from(&mut br, 1), 0, "ahte");
+        let snr_str = bw.copy_from(&mut br, 2);
+        assert_eq!(bw.copy_from(&mut br, 1), 0, "transproce");
+        let blksw_syn = bw.copy_from(&mut br, 1) != 0;
+        let dither_syn = bw.copy_from(&mut br, 1) != 0;
+        let bamode_syn = bw.copy_from(&mut br, 1) != 0;
+        let fgain_syn = bw.copy_from(&mut br, 1) != 0;
+        let dba_syn = bw.copy_from(&mut br, 1) != 0;
+        let skip_syn = bw.copy_from(&mut br, 1) != 0;
+        assert_eq!(bw.copy_from(&mut br, 1), 0, "spxattene");
+        for blk in 0..6 {
+            let stre = if blk == 0 {
+                1
+            } else {
+                bw.copy_from(&mut br, 1)
+            };
+            if stre != 0 {
+                assert_eq!(bw.copy_from(&mut br, 1), 0, "cpl_in_use must be 0");
+            }
+        }
+        let mut expstr = [[0u8; 3]; 6];
+        for ch in 1..=2 {
+            let idx = bw.copy_from(&mut br, 5) as usize;
+            for blk in 0..6 {
+                expstr[blk][ch] = FRM_EXPSTR[idx][blk];
+            }
+        }
+        // Drop convexpstr (5 * fbw = 10 bits): absent when strmtyp == 1.
+        br.skip(10);
+        if snr_str == 0 {
+            bw.copy_from(&mut br, 10); // csnroffst + fsnroffst
+        }
+        assert_eq!(bw.copy_from(&mut br, 1), 0, "blkstrtinfo");
+
+        // Parse/copy each of the 6 audio blocks, stripping convsnroffste (1 bit
+        // per block when strmtyp == 0).
+        let mut core = Core::new();
+        core.eac3 = true;
+        core.strmtyp = 1;
+        core.num_blocks = 6;
+        core.set_channels(2, false);
+        core.sr_code = ((frame[4] >> 6) & 3) as usize;
+        core.sr_shift = 0;
+        core.snr_offset_strategy = snr_str;
+        core.block_switch_syntax = blksw_syn;
+        core.dither_flag_syntax = dither_syn;
+        core.bit_allocation_syntax = bamode_syn;
+        core.fast_gain_syntax = fgain_syn;
+        core.dba_syntax = dba_syn;
+        core.skip_syntax = skip_syn;
+        if !bamode_syn {
+            core.sdecay = SLOW_DECAY[2];
+            core.fdecay = FAST_DECAY[1];
+            core.sgain = SLOW_GAIN[1];
+            core.dbknee = DB_PER_BIT[2];
+            core.floor = FLOOR[7];
+        }
+        for ch in 1..=2 {
+            core.dither_flag[ch] = !dither_syn;
+            core.fast_gain[ch] = FAST_GAIN[4];
+        }
+        if snr_str == 0 {
+            let mut sbr = Bits::new(frame);
+            sbr.pos = br.pos - 11;
+            let csnr = (sbr.get(6) as i32 - 15) << 4;
+            let snr = (csnr + sbr.get(4) as i32) << 2;
+            core.snr_offset[1] = snr;
+            core.snr_offset[2] = snr;
+        }
+        core.exp_strategy = expstr.map(|e| [0, e[1], e[2], 0, 0, 0, 0]);
+
+        for blk in 0..6 {
+            if blksw_syn {
+                bw.copy_from(&mut br, 2);
+            }
+            if dither_syn {
+                bw.copy_from(&mut br, 2);
+            }
+            if bw.copy_from(&mut br, 1) != 0 {
+                bw.copy_from(&mut br, 8); // dynrng
+            }
+            if blk == 0 || bw.copy_from(&mut br, 1) != 0 {
+                let spx_in_use = bw.copy_from(&mut br, 1) != 0;
+                assert!(!spx_in_use, "expected no SPX in helper frame");
+            }
+            if blk == 0 || bw.copy_from(&mut br, 1) != 0 {
+                for _ in 0..4 {
+                    bw.copy_from(&mut br, 1);
+                }
+            }
+            for ch in 1..=2 {
+                core.start_freq[ch] = 0;
+                let s = core.exp_strategy[blk][ch];
+                if s != EXP_REUSE {
+                    let code = bw.copy_from(&mut br, 6) as usize;
+                    core.end_freq[ch] = code * 3 + 73;
+                    let gs = 3usize << (s - 1);
+                    core.num_exp_groups[ch] = (core.end_freq[ch] + gs - 4) / gs;
+                }
+            }
+            for ch in 1..=2 {
+                let s = core.exp_strategy[blk][ch];
+                if s == EXP_REUSE {
+                    continue;
+                }
+                let start_pos = br.pos;
+                let abs = bw.copy_from(&mut br, 4);
+                core.dexps[ch][0] = abs as u8;
+                let mut ebr = Bits::new(frame);
+                ebr.pos = br.pos;
+                Core::decode_exponents(
+                    &mut ebr,
+                    s.min(EXP_D45),
+                    core.num_exp_groups[ch],
+                    abs,
+                    &mut core.dexps[ch],
+                    1,
+                )
+                .expect("decode exponents");
+                while br.pos < ebr.pos {
+                    bw.copy_from(&mut br, 1);
+                }
+                bw.copy_from(&mut br, 2); // gainrng
+                let _ = start_pos;
+            }
+            if bamode_syn && bw.copy_from(&mut br, 1) != 0 {
+                core.sdecay = SLOW_DECAY[bw.copy_from(&mut br, 2) as usize];
+                core.fdecay = FAST_DECAY[bw.copy_from(&mut br, 2) as usize];
+                core.sgain = SLOW_GAIN[bw.copy_from(&mut br, 2) as usize];
+                core.dbknee = DB_PER_BIT[bw.copy_from(&mut br, 2) as usize];
+                core.floor = FLOOR[bw.copy_from(&mut br, 3) as usize];
+            }
+            if blk == 0 && snr_str != 0 && bw.copy_from(&mut br, 1) != 0 {
+                let csnr = (bw.copy_from(&mut br, 6) as i32 - 15) << 4;
+                let mut snr = 0;
+                for ch in 1..=2 {
+                    if ch == 1 || snr_str == 2 {
+                        snr = (csnr + bw.copy_from(&mut br, 4) as i32) << 2;
+                    }
+                    core.snr_offset[ch] = snr;
+                }
+            }
+            if fgain_syn && bw.copy_from(&mut br, 1) != 0 {
+                for ch in 1..=2 {
+                    core.fast_gain[ch] = FAST_GAIN[bw.copy_from(&mut br, 3) as usize];
+                }
+            }
+            // Drop convsnroffste (1 bit, plus 10 if set): absent when strmtyp == 1.
+            assert_eq!(br.get(1), 0, "unexpected convsnroffste=1");
+            if dba_syn && bw.copy_from(&mut br, 1) != 0 {
+                for ch in 1..=2 {
+                    core.dba_mode[ch] = bw.copy_from(&mut br, 2) as u8;
+                }
+                for ch in 1..=2 {
+                    if core.dba_mode[ch] == DBA_NEW {
+                        core.dba_nsegs[ch] = bw.copy_from(&mut br, 3) as usize + 1;
+                        for seg in 0..core.dba_nsegs[ch] {
+                            core.dba_offsets[ch][seg] = bw.copy_from(&mut br, 5) as u8;
+                            core.dba_lengths[ch][seg] = bw.copy_from(&mut br, 4) as u8;
+                            core.dba_values[ch][seg] = bw.copy_from(&mut br, 3) as u8;
+                        }
+                    }
+                }
+            } else if blk == 0 {
+                core.dba_mode = [DBA_NONE; MAX_CH];
+            }
+            if skip_syn && bw.copy_from(&mut br, 1) != 0 {
+                let skipl = bw.copy_from(&mut br, 9) as usize;
+                for _ in 0..skipl * 8 {
+                    bw.copy_from(&mut br, 1);
+                }
+            }
+            for ch in 1..=2 {
+                core.calc_psd(ch);
+                core.calc_mask(ch).expect("calc_mask");
+                core.calc_bap(ch);
+            }
+            // Copy exact mantissa bits for this block.
+            let m_start = br.pos;
+            let mut g = MantGroups::default();
+            for ch in 1..=2 {
+                core.decode_coeffs_ch(&mut br, ch, &mut g);
+            }
+            let m_end = br.pos;
+            br.pos = m_start;
+            while br.pos < m_end {
+                bw.copy_from(&mut br, 1);
+            }
+        }
+        bw.finish_with_crc(frame.len())
+    }
+
+    #[test]
+    fn eac3_71_dependent_matches_ffmpeg_and_maps_channels() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let scratch = Scratch::new("eac3-71-dep");
+        // WAV / SMPTE 7.1 order: FL FR FC LFE BL BR SL SR.
+        let freqs_51 = [440.0, 660.0, 880.0, 50.0, 1100.0, 1320.0];
+        let freqs_bl_br = [1540.0, 1760.0];
+        let freqs_71 = [440.0, 660.0, 880.0, 50.0, 1540.0, 1760.0, 1100.0, 1320.0];
+        let exprs_51: Vec<String> = freqs_51.iter().map(|&f| voice(f, 1.0)).collect();
+        let exprs_20: Vec<String> = freqs_bl_br.iter().map(|&f| voice(f, 1.0)).collect();
+        let core_path = encode_with(
+            &scratch.0,
+            "core51.eac3",
+            "eac3",
+            48_000,
+            "5.1",
+            &exprs_51,
+            "384k",
+            &[],
+        );
+        let dep_path = encode_with(
+            &scratch.0,
+            "dep20.eac3",
+            "eac3",
+            48_000,
+            "stereo",
+            &exprs_20,
+            "192k",
+            &["-channel_coupling", "0"],
+        );
+        let core_bytes = std::fs::read(&core_path).expect("read core");
+        let dep_bytes = std::fs::read(&dep_path).expect("read dep");
+        let core_frames = syncframes(&core_bytes);
+        let dep_frames = syncframes(&dep_bytes);
+        assert_eq!(core_frames.len(), dep_frames.len());
+
+        let mut combined = Vec::new();
+        for (c, d) in core_frames.iter().zip(dep_frames.iter()) {
+            let dep = stereo_eac3_to_dependent(d, Some(CHANMAP_LRS_RRS));
+            assert_eq!(crc16(&dep[2..]), 0, "rewritten dependent CRC");
+            combined.extend_from_slice(c);
+            combined.extend_from_slice(&dep);
+        }
+        let combined_path = scratch.0.join("combined71.eac3");
+        std::fs::write(&combined_path, &combined).expect("write combined 7.1");
+
+        let ref_combined = reference(&combined_path);
+        assert_eq!(
+            ref_combined.len(),
+            core_frames.len() * 6 * 256 * 8,
+            "ffmpeg decoded 8 channels"
+        );
+        // Assemble the exact 8-channel SMPTE 7.1 oracle from FFmpeg's independent
+        // 5.1 core decode (FL FR FC LFE SL SR) and FFmpeg's 2.0 dependent decode (BL BR).
+        let ref_core = reference(&core_path);
+        let ref_dep = reference(&dep_path);
+        let total_samples = core_frames.len() * 6 * 256;
+        let mut oracle_71 = Vec::with_capacity(total_samples * 8);
+        for i in 0..total_samples {
+            let c = &ref_core[i * 6..i * 6 + 6];
+            let d = &ref_dep[i * 2..i * 2 + 2];
+            // FL FR FC LFE BL BR SL SR
+            oracle_71.extend_from_slice(&[c[0], c[1], c[2], c[3], d[0], d[1], c[4], c[5]]);
+        }
+
+        for per_packet in [2usize, 4] {
+            let mut dec = Ac3Decoder::new();
+            let ours = decode_all(&mut dec, &combined, per_packet);
+            assert_eq!(ours.rate, 48_000);
+            assert_eq!(ours.channels, 8, "7.1 output channels");
+            assert_eq!(
+                ours.samples.len(),
+                oracle_71.len(),
+                "sample count vs ffmpeg oracle"
+            );
+            assert_eq!(
+                ours.frames,
+                core_frames.len(),
+                "one AudioFrame per 7.1 pair"
+            );
+
+            let stats = compare(&oracle_71, &ours.samples, 8);
+            if per_packet == 2 {
+                for (c, (corr, snr)) in stats.iter().enumerate() {
+                    println!(
+                        "eac3-71-dep: ch{c} ({:>6.1} Hz) corr={corr:.6} snr={snr:.2} dB",
+                        freqs_71[c]
+                    );
+                }
+            }
+            for (c, &(corr, snr)) in stats.iter().enumerate() {
+                assert!(corr > 0.99, "eac3-71-dep ch{c}: corr {corr}");
+                assert!(snr > 35.0, "eac3-71-dep ch{c}: snr {snr} dB");
+            }
+            // Also verify direct agreement with FFmpeg's combined 7.1 decode on
+            // FL, FR, FC, LFE, BL, BR (ffmpeg n9.1 zeroes SL and duplicates BL into SR
+            // for standalone chanmap=0x0200 streams).
+            let combined_stats = compare(&ref_combined, &ours.samples, 8);
+            for (c, &(corr, snr)) in combined_stats[..6].iter().enumerate() {
+                assert!(corr > 0.99, "eac3-71-dep vs combined ch{c}: corr {corr}");
+                assert!(snr > 35.0, "eac3-71-dep vs combined ch{c}: snr {snr} dB");
+            }
+            // Verify WAV/SMPTE 7.1 channel mapping: FL FR FC LFE BL BR SL SR.
+            for (c, &f) in freqs_71.iter().enumerate() {
+                let own = tone_power(&ours.samples, 8, c, 48_000, f);
+                for (o, &g) in freqs_71.iter().enumerate() {
+                    if o != c {
+                        let other = tone_power(&ours.samples, 8, c, 48_000, g);
+                        assert!(
+                            own > other * 100.0,
+                            "eac3-71-dep: slot {c} has {g} Hz ({other}) vs own {f} Hz ({own})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify reset() on a 7.1 stream reproduces identical output from sample 0.
+        let mut dec = Ac3Decoder::new();
+        let all_frames = syncframes(&combined);
+        let second_half: Vec<u8> = all_frames[all_frames.len() / 2..].concat();
+        assert!(!dec.decode(&second_half, 1.0).expect("decode").is_empty());
+        dec.reset();
+        let after_reset = decode_all(&mut dec, &combined, 2);
+        assert_eq!(after_reset.channels, 8);
+        for (c, (corr, snr)) in compare(&oracle_71, &after_reset.samples, 8)
+            .into_iter()
+            .enumerate()
+        {
+            assert!(
+                corr > 0.99 && snr > 35.0,
+                "eac3-71-dep after reset ch{c}: corr {corr} snr {snr}"
+            );
+        }
+    }
+
+    #[test]
+    fn eac3_dependent_edge_cases_and_malformed_frames() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let scratch = Scratch::new("eac3-dep-edge");
+        let exprs_51: Vec<String> = FREQS_51.iter().map(|&f| voice(f, 1.0)).collect();
+        let exprs_20: Vec<String> = [1540.0, 1760.0].iter().map(|&f| voice(f, 1.0)).collect();
+        let core_path = encode(
+            &scratch.0, "c51.eac3", "eac3", 48_000, "5.1", &exprs_51, "384k",
+        );
+        let dep_path = encode_with(
+            &scratch.0,
+            "d20.eac3",
+            "eac3",
+            48_000,
+            "stereo",
+            &exprs_20,
+            "192k",
+            &["-channel_coupling", "0"],
+        );
+        let core_bytes = std::fs::read(&core_path).expect("read core");
+        let dep_bytes = std::fs::read(&dep_path).expect("read dep");
+        let core_frames = syncframes(&core_bytes);
+        let dep_frames = syncframes(&dep_bytes);
+
+        let dep_71 = stereo_eac3_to_dependent(dep_frames[0], Some(CHANMAP_LRS_RRS));
+        let dep_ls_rs = stereo_eac3_to_dependent(dep_frames[0], Some(CHANMAP_LS | CHANMAP_RS));
+        let dep_lc_rc = stereo_eac3_to_dependent(dep_frames[0], Some(0x0400));
+        let dep_no_map = stereo_eac3_to_dependent(dep_frames[0], None);
+
+        // Orphan dependent frame: skipped cleanly, no output.
+        let mut dec = Ac3Decoder::new();
+        assert!(dec.decode(&dep_71, 0.0).expect("ok").is_empty());
+
+        // Unsupported / replacement / absent chanmap: clean 5.1 fallback.
+        for dep in [&dep_ls_rs, &dep_lc_rc, &dep_no_map] {
+            let mut dec = Ac3Decoder::new();
+            let pkt = [core_frames[0], dep.as_slice()].concat();
+            let out = dec.decode(&pkt, 0.0).expect("ok");
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].channels, 6);
+        }
+
+        // Truncated dependent frame after core: core still emits cleanly as 5.1.
+        let mut dec = Ac3Decoder::new();
+        let pkt = [core_frames[0], &dep_71[..dep_71.len() / 2]].concat();
+        let out = dec.decode(&pkt, 0.0).expect("ok");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].channels, 6);
+
+        // CRC-corrupted dependent frame: core emits as 5.1, next valid pair emits as 7.1.
+        let mut bad_dep = dep_71.clone();
+        bad_dep[12] ^= 0xff;
+        let dep_71_next = stereo_eac3_to_dependent(dep_frames[1], Some(CHANMAP_LRS_RRS));
+        let mut dec = Ac3Decoder::new();
+        let pkt = [
+            core_frames[0],
+            bad_dep.as_slice(),
+            core_frames[1],
+            dep_71_next.as_slice(),
+        ]
+        .concat();
+        let out = dec.decode(&pkt, 0.0).expect("ok");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].channels, 6);
+        assert_eq!(out[1].channels, 8);
     }
 }

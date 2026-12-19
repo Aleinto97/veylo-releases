@@ -664,19 +664,48 @@ fn parse_video_entry(typ: &[u8; 4], body: &[u8]) -> Result<VideoEntry> {
     let height = u32::from(c.u16()?);
     c.skip(50)?; // resolutions, reserved, frame_count, compressorname, depth, pre_defined
     let boxes = &body[c.p..];
-    let (codec, config): (VideoCodec, Option<&[u8]>) = match typ {
+    let (codec, extra): (VideoCodec, Vec<u8>) = match typ {
         // Dolby Vision `dva1`/`dvav` (AVC) and `dvh1`/`dvhe` (HEVC) entries
         // carry the base layer's ordinary configuration record.
-        b"avc1" | b"avc3" | b"dva1" | b"dvav" => (VideoCodec::H264, find(boxes, b"avcC")),
-        b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" => (VideoCodec::Hevc, find(boxes, b"hvcC")),
-        b"av01" => (VideoCodec::Av1, find(boxes, b"av1C")),
-        b"vp09" => (VideoCodec::Vp9, find(boxes, b"vpcC")),
+        b"avc1" | b"avc3" | b"dva1" | b"dvav" => (
+            VideoCodec::H264,
+            find(boxes, b"avcC").unwrap_or_default().to_vec(),
+        ),
+        b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" => (
+            VideoCodec::Hevc,
+            find(boxes, b"hvcC").unwrap_or_default().to_vec(),
+        ),
+        b"av01" => (
+            VideoCodec::Av1,
+            find(boxes, b"av1C").unwrap_or_default().to_vec(),
+        ),
+        b"vp09" => (
+            VideoCodec::Vp9,
+            find(boxes, b"vpcC").unwrap_or_default().to_vec(),
+        ),
+        b"vp08" => (
+            VideoCodec::Unknown("vp8".into()),
+            find(boxes, b"vpcC").unwrap_or_default().to_vec(),
+        ),
+        b"vc-1" => (
+            VideoCodec::Unknown("vc1".into()),
+            find(boxes, b"dvc1").unwrap_or_default().to_vec(),
+        ),
+        b"mp4v" => {
+            let (oti, dsi) = find(boxes, b"esds")
+                .and_then(|e| parse_esds(e).ok())
+                .unwrap_or((0, Vec::new()));
+            let name = match oti {
+                0x60..=0x65 => "mpeg2",
+                _ => "mpeg4",
+            };
+            (VideoCodec::Unknown(name.into()), dsi)
+        }
         other => (
             VideoCodec::Unknown(String::from_utf8_lossy(other).into_owned()),
-            None,
+            Vec::new(),
         ),
     };
-    let extra = config.unwrap_or_default().to_vec();
     let nal_length_size = match codec {
         VideoCodec::H264 => avcc_nal_length_size(&extra),
         VideoCodec::Hevc => hvcc_nal_length_size(&extra),
