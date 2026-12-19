@@ -163,6 +163,9 @@ wait_ready
 # Profile lines in logcat (which output draws, pictures shown): read when the app starts.
 adb shell setprop debug.veylo.profile 1
 adb shell settings put global package_verifier_enable 0 >/dev/null 2>&1 || true
+# The phone's one-time "Viewing full screen" cling (immersive mode) takes the screen and the Back
+# key the first time the player hides the bars: mark it seen, as on any device used before.
+adb shell settings put secure immersive_mode_confirmations confirmed >/dev/null 2>&1 || true
 adb uninstall "$pkg" >/dev/null 2>&1 || true
 adb logcat -c || true
 
