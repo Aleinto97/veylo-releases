@@ -839,14 +839,26 @@ fn texel_bounds(width: u32, height: u32) -> [f32; 4] {
 /// nits, in the units of the CTA-861.3 infoframe DXGI hands the display
 /// (as Chromium and libplacebo fill it): the mastering maximum in whole
 /// nits, the minimum in 0.0001 nits, the light levels in nits. Primaries
-/// are BT.2020's (the surface's), in 0.00002 steps.
+/// and white point are the mastering display's when the stream carries
+/// them, else BT.2020's (the surface's), in 0.00002 steps.
 fn hdr10_metadata(m: &HdrMetadata, peak: f32) -> DXGI_HDR_METADATA_HDR10 {
     let to_u16 = |v: Option<u32>| v.map_or(0, |v| v.min(u32::from(u16::MAX)) as u16);
+    let cta = |xy: [f32; 2]| {
+        [
+            crate::chromaticity_cta861(xy[0]),
+            crate::chromaticity_cta861(xy[1]),
+        ]
+    };
+    let [red, green, blue] = m
+        .mastering_primaries
+        .map_or([[35400, 14600], [8500, 39850], [6550, 2300]], |p| {
+            p.map(cta)
+        });
     DXGI_HDR_METADATA_HDR10 {
-        RedPrimary: [35400, 14600],
-        GreenPrimary: [8500, 39850],
-        BluePrimary: [6550, 2300],
-        WhitePoint: [15635, 16450],
+        RedPrimary: red,
+        GreenPrimary: green,
+        BluePrimary: blue,
+        WhitePoint: m.mastering_white_point.map_or([15635, 16450], cta),
         // NaN casts to 0.
         MaxMasteringLuminance: m
             .mastering_max_luminance
@@ -3082,6 +3094,7 @@ mod tests {
             max_fall: Some(400),
             mastering_max_luminance: Some(1000.0),
             mastering_min_luminance: Some(0.005),
+            ..Default::default()
         };
         let md = hdr10_metadata(&m, 1000.0);
         // Whole nits: 1000, not 10,000,000 (which read as a 10,000-nit
@@ -3099,6 +3112,17 @@ mod tests {
         assert_eq!(md.MaxFrameAverageLightLevel, 400);
         assert_eq!(md.RedPrimary, [35400, 14600]);
         assert_eq!(md.WhitePoint, [15635, 16450]);
+        // DCI-P3 D65 mastering primaries from the stream win over BT.2020.
+        let p3 = HdrMetadata {
+            mastering_primaries: Some([[0.68, 0.32], [0.265, 0.69], [0.15, 0.06]]),
+            mastering_white_point: Some([0.3127, 0.329]),
+            ..m
+        };
+        let md = hdr10_metadata(&p3, 1000.0);
+        assert_eq!(md.RedPrimary, [34000, 16000]);
+        assert_eq!(md.GreenPrimary, [13250, 34500]);
+        assert_eq!(md.BluePrimary, [7500, 3000]);
+        assert_eq!(md.WhitePoint, [15635, 16450]);
 
         // No mastering metadata: the source peak and a 0.005-nit black.
         let md = hdr10_metadata(&HdrMetadata::default(), 4000.4);
@@ -3115,6 +3139,7 @@ mod tests {
             max_fall: None,
             mastering_max_luminance: Some(20_000.0),
             mastering_min_luminance: Some(0.0001),
+            ..Default::default()
         };
         let md = hdr10_metadata(&m, 1000.0);
         assert_eq!(md.MaxMasteringLuminance, 10_000);

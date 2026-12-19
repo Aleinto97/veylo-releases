@@ -80,6 +80,10 @@ const MAX_PES_SIZE: usize = 32 << 20;
 const MAX_AUDIO_CARRY: usize = 16 * 1024;
 /// Binary search stops when the interval is this small.
 const SEEK_WINDOW: u64 = 1 << 20;
+/// Most bytes one seek reads while looking for a keyframe (a remote file
+/// without keyframes, or with timestamps that never pass the target, would
+/// otherwise be read whole).
+const SEEK_SCAN_BUDGET: u64 = 32 << 20;
 /// Bytes scanned for one timestamp during the binary search.
 const SEEK_PROBE: u64 = 4 << 20;
 /// Bytes kept per PES while looking for keyframe NAL units.
@@ -2028,13 +2032,14 @@ impl TsDemuxer {
     }
 
     /// Keyframe PES starts `(offset, pts secs)` from `from` until a PES
-    /// starts with a decode time after `until`.
+    /// starts with a decode time after `until`, or `budget` bytes were read.
     fn scan_keyframes(
         &mut self,
         from: u64,
         until: f64,
         pid: u16,
         video: bool,
+        budget: u64,
     ) -> Result<Vec<(u64, f64)>> {
         self.reader.seek(from)?;
         let codec = self.video.as_ref().map(|(_, c)| c.clone());
@@ -2062,6 +2067,10 @@ impl TsDemuxer {
                 check(current.take(), &mut keys, &self.clock);
                 break;
             };
+            if at - from > budget {
+                // Out of budget: the picture being collected is cut short.
+                break;
+            }
             let Some(p) = parse_ts_packet(self.reader.packet(&buf)) else {
                 continue;
             };
@@ -2303,13 +2312,25 @@ impl Demuxer for TsDemuxer {
         // Walk back until a keyframe at or before the target turns up.
         let mut from = lo;
         let mut window = SEEK_WINDOW;
+        let mut budget = SEEK_SCAN_BUDGET;
+        // The earliest keyframe seen, for when the budget runs out.
+        let mut fallback: Option<(u64, f64)> = None;
         let (pos, at) = loop {
-            let keys = self.scan_keyframes(from, time_secs, pid, video)?;
+            let keys = self.scan_keyframes(from, time_secs, pid, video, budget)?;
             if let Some(&k) = keys.iter().rev().find(|k| k.1 <= time_secs + 1e-6) {
                 break k;
             }
+            if let Some(&first) = keys.first() {
+                fallback = Some(first);
+            }
             if from == self.data_start {
                 break keys.first().copied().unwrap_or((self.data_start, start));
+            }
+            // The keyframe search read up to the reader's position.
+            let used = self.reader.pos.saturating_sub(from);
+            budget = budget.saturating_sub(used);
+            if budget == 0 {
+                break fallback.unwrap_or((from, start));
             }
             from = self.align(from.saturating_sub(window));
             window = window.saturating_mul(2);
@@ -3640,5 +3661,17 @@ mod tests {
         sei.push(0x00);
         assert_eq!(sei_first_payload_type(&sei), Some(20_000 * 255));
         assert_eq!(sei_first_payload_type(&[6]), Some(6));
+    }
+    #[test]
+    fn damaged_streams_do_not_panic_or_balloon() {
+        let sample = synthetic_stream();
+        crate::robust::hammer_demuxer("mpeg-ts", &sample, |bytes| {
+            Ok(Box::new(TsDemuxer::open_reader(Box::new(Cursor::new(
+                bytes,
+            )))?))
+        });
+        crate::robust::hammer_demuxer("mpeg-ts segment", &sample, |bytes| {
+            Ok(Box::new(TsDemuxer::open_segment(bytes, true)?))
+        });
     }
 }

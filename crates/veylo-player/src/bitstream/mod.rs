@@ -419,6 +419,36 @@ pub fn parse_sei_dynamic_hdr_metadata(rbsp: &[u8]) -> Option<DynamicHdrMetadata>
     None
 }
 
+/// Validated mastering display chromaticities: `primaries` as red, green,
+/// blue CIE 1931 xy pairs and the white point. Each is `None` when it is
+/// absent in practice (all zero, or outside the 0..=1 chromaticity range).
+pub fn mastering_chromaticity(
+    primaries: [[f32; 2]; 3],
+    white_point: [f32; 2],
+) -> (Option<[[f32; 2]; 3]>, Option<[f32; 2]>) {
+    let ok = |v: f32| v.is_finite() && (0.0..=1.0).contains(&v);
+    let primaries_ok =
+        primaries.iter().flatten().all(|&v| ok(v)) && primaries.iter().flatten().any(|&v| v > 0.0);
+    let white_ok = white_point.iter().all(|&v| ok(v)) && white_point.iter().all(|&v| v > 0.0);
+    (
+        primaries_ok.then_some(primaries),
+        white_ok.then_some(white_point),
+    )
+}
+
+/// Mastering display chromaticities of the 16 leading bytes of a
+/// `mastering_display_colour_volume` SEI or `mdcv` box: `x, y` pairs of
+/// the three primaries (green, blue, red order) and the white point, in
+/// units of 0.00002.
+pub fn mastering_chromaticity_gbr(b: &[u8]) -> (Option<[[f32; 2]; 3]>, Option<[f32; 2]>) {
+    if b.len() < 16 {
+        return (None, None);
+    }
+    let v = |i: usize| f32::from(u16::from_be_bytes([b[2 * i], b[2 * i + 1]])) * 0.00002;
+    let gbr = [[v(0), v(1)], [v(2), v(3)], [v(4), v(5)]];
+    mastering_chromaticity([gbr[2], gbr[0], gbr[1]], [v(6), v(7)])
+}
+
 /// Static HDR metadata from one SEI RBSP (`sei_rbsp()`, H.264 7.3.2.3 /
 /// HEVC 7.3.5, without the NAL header): every `mastering_display_colour_
 /// volume` (137) and `content_light_level_info` (144) message. Other
@@ -461,6 +491,8 @@ pub fn parse_sei_hdr_metadata(rbsp: &[u8]) -> HdrMetadata {
                 // each) come first; luminances are in 0.0001 cd/m².
                 let max = be32(16);
                 let min = be32(20);
+                (hdr.mastering_primaries, hdr.mastering_white_point) =
+                    mastering_chromaticity_gbr(payload);
                 if max > 0 {
                     hdr.mastering_max_luminance = Some(max as f32 / 10000.0);
                     hdr.mastering_min_luminance = Some(min as f32 / 10000.0);
@@ -1415,6 +1447,17 @@ pub(crate) mod tests {
         assert_eq!(hdr.mastering_max_luminance, Some(1000.0));
         assert_eq!(hdr.mastering_min_luminance, Some(0.005));
         assert_eq!(hdr.peak_nits(), Some(1203.0));
+        // BT.2020, reordered from the SEI's G, B, R to R, G, B.
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        let [r, g, b] = hdr.mastering_primaries.expect("primaries");
+        assert!(near(r[0], 0.708) && near(r[1], 0.292));
+        assert!(near(g[0], 0.170) && near(g[1], 0.797));
+        assert!(near(b[0], 0.131) && near(b[1], 0.046));
+        let w = hdr.mastering_white_point.expect("white point");
+        assert!(near(w[0], 0.3127) && near(w[1], 0.329));
+        // All-zero chromaticities mean "not signalled".
+        assert_eq!(mastering_chromaticity_gbr(&[0u8; 16]), (None, None));
+        assert_eq!(mastering_chromaticity_gbr(&[0u8; 8]), (None, None));
 
         // Truncated: the CLL message is cut, the MDCV one is kept.
         let full = hdr10_sei_rbsp(4000, 1, 0, 0);
@@ -2153,5 +2196,57 @@ pub(crate) mod tests {
         assert_eq!(AvccConfig::parse(&bytes).unwrap(), cfg);
         assert!(AvccConfig::parse(&bytes[..bytes.len() - 1]).is_err());
         assert!(AvccConfig::parse(&[0, 1, 2]).is_err());
+    }
+    #[test]
+    fn damaged_sei_and_nal_framing_do_not_panic() {
+        let sei = hdr10_sei_rbsp(1000, 50, 1000, 400);
+        crate::robust::hammer("hdr10 sei", &sei, |b| {
+            let _ = parse_sei_dynamic_hdr_metadata(&b);
+            parse_sei_hdr_metadata(&b).max_cll.is_some()
+        });
+        crate::robust::hammer("hdr10 sei, escaped", &escape(&sei), |b| {
+            let _ = (sei_may_carry_hdr(&b), sei_may_carry_dynamic_hdr(&b));
+            let _ = sei_dynamic_hdr_metadata_from_ebsp(&b);
+            sei_hdr_metadata_from_ebsp(&b).max_cll.is_some()
+        });
+        let anchors = [100u16, 250, 500, 750];
+        let t35 = hdr10_plus_t35_payload(
+            1,
+            4_000_000,
+            [12_000, 10_500, 8_000],
+            3_200,
+            &[(1, 500), (50, 3_000), (99, 11_500)],
+            Some((120, 240, &anchors)),
+        );
+        crate::robust::hammer("hdr10+ t35", &t35, |b| parse_hdr10_plus_t35(&b).is_some());
+
+        let mut annexb = Vec::new();
+        for nal in [
+            &[0x67u8, 1, 2, 3][..],
+            &[0x68, 0, 0, 3, 1],
+            &[0x65, 9, 9, 9, 9, 9],
+        ] {
+            annexb.extend_from_slice(&[0, 0, 0, 1]);
+            annexb.extend_from_slice(nal);
+        }
+        crate::robust::hammer("annex b", &annexb, |b| {
+            let _ = rbsp_from_ebsp_with_positions(&b);
+            !split_annexb_nals(&b).is_empty()
+        });
+        let mut avcc = Vec::new();
+        for nal in [
+            &[0x67u8, 1, 2, 3][..],
+            &[0x68, 4, 5],
+            &[0x65, 9, 9, 9, 9, 9],
+        ] {
+            avcc.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            avcc.extend_from_slice(nal);
+        }
+        crate::robust::hammer("avcc", &avcc, |b| {
+            for size in 1..=4 {
+                let _ = split_avcc_nals(&b, size);
+            }
+            split_avcc_nals(&b, 4).is_ok()
+        });
     }
 }

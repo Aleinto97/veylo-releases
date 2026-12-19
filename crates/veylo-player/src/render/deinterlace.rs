@@ -315,6 +315,7 @@ mod tests {
                 max_fall: Some(150),
                 mastering_max_luminance: Some(1000.0),
                 mastering_min_luminance: Some(0.005),
+                ..Default::default()
             },
             sar: (4, 3),
             rotation_deg: 90,
@@ -340,6 +341,7 @@ mod tests {
                 max_fall: Some(300),
                 mastering_max_luminance: Some(4000.0),
                 mastering_min_luminance: Some(0.001),
+                ..Default::default()
             },
             sar: (1, 1),
             rotation_deg: 180,

@@ -1,0 +1,118 @@
+[package]
+name = "veylo-player-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "cargo-fuzz targets for the demuxers, bitstream parsers and subtitle readers"
+
+# Standalone, like the player crate itself: CI does not build this, and a
+# plain `cargo build` in crates/veylo-player never sees it.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+veylo-player = { path = ".." }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "demux_any"
+path = "fuzz_targets/demux_any.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_mp4"
+path = "fuzz_targets/demux_mp4.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_mkv"
+path = "fuzz_targets/demux_mkv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_ts"
+path = "fuzz_targets/demux_ts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_flv"
+path = "fuzz_targets/demux_flv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "demux_wav"
+path = "fuzz_targets/demux_wav.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h264_stream"
+path = "fuzz_targets/h264_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hevc_stream"
+path = "fuzz_targets/hevc_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "av1_stream"
+path = "fuzz_targets/av1_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vp9_headers"
+path = "fuzz_targets/vp9_headers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sei_and_nal_framing"
+path = "fuzz_targets/sei_and_nal_framing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "subs_text"
+path = "fuzz_targets/subs_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "subs_bitmap"
+path = "fuzz_targets/subs_bitmap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "subs_packets"
+path = "fuzz_targets/subs_packets.rs"
+test = false
+doc = false
+bench = false

@@ -4344,6 +4344,7 @@ dependencies = [
  "bytemuck",
  "cpal",
  "crossbeam-channel",
+ "encoding_rs",
  "flate2",
  "libc",
  "libloading",

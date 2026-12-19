@@ -43,6 +43,8 @@ const MAX_IDX_ENTRIES: usize = 1 << 20;
 /// Decoded `.sub` bitmaps kept around the playback position by
 /// [`VobSubFile::trim_cache`].
 const FILE_CACHE_KEEP: usize = 4;
+/// Subtitles decoded ahead of the playback position.
+const FILE_PREFETCH: usize = 2;
 
 /// Bitmap ids of streamed VobSub tracks: bit 62 set, bit 61 clear (PGS ids
 /// count up from 1, `.sup` ids set bit 63).
@@ -379,7 +381,10 @@ pub fn decode_spu(data: &[u8], header: &VobSubHeader) -> Option<SpuDisplay> {
     decode_field(rle, top, w, h, 0, &mut pixels, &visible, &mut bbox);
     decode_field(rle, bottom, w, h, 1, &mut pixels, &visible, &mut bbox);
 
-    let bitmap = to_bitmap(&pixels, w, bbox, x1, y1, &colours, &alpha, header).map(Arc::new);
+    let bitmap = to_bitmap(&pixels, w, bbox, x1, y1, &colours, &alpha, header).map(|mut b| {
+        b.forced = forced;
+        Arc::new(b)
+    });
     Some(SpuDisplay {
         start_secs: start.unwrap_or(0.0),
         end_secs: stop,
@@ -442,6 +447,7 @@ fn to_bitmap(
         video_width: canvas(header.width, DEFAULT_WIDTH, bx + bw),
         video_height: canvas(header.height, DEFAULT_HEIGHT, by + bh),
         rgba,
+        forced: false,
     })
 }
 
@@ -813,11 +819,15 @@ pub fn read_ps_spu(sub: &[u8], pos: usize) -> Option<Vec<u8>> {
 /// drops cached bitmaps away from the playback position.
 #[derive(Debug, Clone)]
 pub struct VobSubFile {
-    header: VobSubHeader,
+    header: Arc<VobSubHeader>,
     /// The `.sub` as loaded: the `Vec` is moved into the `Arc`, never copied.
     sub: Arc<Vec<u8>>,
     entries: Vec<IdxEntry>,
-    cache: Vec<OnceLock<Option<SpuDisplay>>>,
+    /// Shared with the prefetch worker, which fills the slots of the
+    /// subtitles about to be shown.
+    cache: Vec<Arc<OnceLock<Option<SpuDisplay>>>>,
+    /// A prefetch worker is running.
+    prefetching: Arc<std::sync::atomic::AtomicBool>,
     serial: u64,
     /// The window centre of the last [`VobSubFile::trim_cache`], so an
     /// unchanged position costs nothing.
@@ -833,9 +843,12 @@ impl VobSubFile {
             return None;
         }
         Some(Self {
-            header: parse_idx_header(idx_text),
+            header: Arc::new(parse_idx_header(idx_text)),
             sub: sub.into(),
-            cache: (0..entries.len()).map(|_| OnceLock::new()).collect(),
+            cache: (0..entries.len())
+                .map(|_| Arc::new(OnceLock::new()))
+                .collect(),
+            prefetching: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             entries,
             serial: FILE_SERIAL.fetch_add(1, Ordering::Relaxed) + 1,
             last_centre: None,
@@ -852,15 +865,13 @@ impl VobSubFile {
     }
 
     fn decode(&self, i: usize) -> Option<SpuDisplay> {
-        let pos = usize::try_from(self.entries[i].filepos).ok()?;
-        let spu = read_ps_spu(&self.sub, pos)?;
-        let mut disp = decode_spu(&spu, &self.header)?;
-        if let Some(b) = &mut disp.bitmap {
-            // Stable per file and subtitle, distinct from streamed ids.
-            Arc::make_mut(b).id =
-                FILE_ID_TAG | ((self.serial & 0x1FFF_FFFF) << 32) | (i as u64 + 1);
-        }
-        Some(disp)
+        decode_entry(
+            &self.sub,
+            &self.header,
+            self.entries[i].filepos,
+            self.serial,
+            i,
+        )
     }
 
     /// The bitmap on screen at `time_secs` (file time, no delay), decoded on
@@ -911,8 +922,36 @@ impl VobSubFile {
         let keep = centre.saturating_sub(FILE_CACHE_KEEP)..centre + FILE_CACHE_KEEP;
         for (i, slot) in self.cache.iter_mut().enumerate() {
             if !keep.contains(&i) && slot.get().is_some() {
-                *slot = OnceLock::new();
+                *slot = Arc::new(OnceLock::new());
             }
+        }
+        self.prefetch(centre);
+    }
+
+    /// Decodes the next subtitles on a worker thread, so the frame that
+    /// first needs one finds it ready. One worker at a time.
+    fn prefetch(&self, centre: usize) {
+        let end = (centre + FILE_PREFETCH).min(self.entries.len());
+        let jobs: Vec<_> = (centre..end)
+            .filter(|&i| self.cache[i].get().is_none())
+            .map(|i| (i, Arc::clone(&self.cache[i]), self.entries[i].filepos))
+            .collect();
+        if jobs.is_empty() || self.prefetching.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (sub, header) = (Arc::clone(&self.sub), Arc::clone(&self.header));
+        let serial = self.serial;
+        let flag = Arc::clone(&self.prefetching);
+        let spawned = std::thread::Builder::new()
+            .name("vobsub-prefetch".into())
+            .spawn(move || {
+                for (i, slot, filepos) in jobs {
+                    slot.get_or_init(|| decode_entry(&sub, &header, filepos, serial, i));
+                }
+                flag.store(false, Ordering::Release);
+            });
+        if spawned.is_err() {
+            self.prefetching.store(false, Ordering::Release);
         }
     }
 
@@ -920,6 +959,24 @@ impl VobSubFile {
     pub fn cached_count(&self) -> usize {
         self.cache.iter().filter(|s| s.get().is_some()).count()
     }
+}
+
+/// Reads and decodes the SPU at `filepos` of a `.sub` file.
+fn decode_entry(
+    sub: &[u8],
+    header: &VobSubHeader,
+    filepos: u64,
+    serial: u64,
+    i: usize,
+) -> Option<SpuDisplay> {
+    let pos = usize::try_from(filepos).ok()?;
+    let spu = read_ps_spu(sub, pos)?;
+    let mut disp = decode_spu(&spu, header)?;
+    if let Some(b) = &mut disp.bitmap {
+        // Stable per file and subtitle, distinct from streamed ids.
+        Arc::make_mut(b).id = FILE_ID_TAG | ((serial & 0x1FFF_FFFF) << 32) | (i as u64 + 1);
+    }
+    Some(disp)
 }
 
 #[cfg(test)]
@@ -1355,6 +1412,7 @@ pub(crate) mod tests {
             video_width: 1,
             video_height: 1,
             rgba: vec![0u8; bytes],
+            forced: false,
         }
     }
 

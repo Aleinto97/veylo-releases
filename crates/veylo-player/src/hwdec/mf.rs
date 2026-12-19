@@ -1301,6 +1301,7 @@ fn output_signal(mt: &IMFMediaType) -> ColorSignal {
             // Units of 0.0001 cd/m².
             mastering_min_luminance: nonzero(u32_of(&MF_MT_MIN_MASTERING_LUMINANCE))
                 .map(|v| v as f32 / 10_000.0),
+            ..Default::default()
         };
         ColorSignal {
             color_space,

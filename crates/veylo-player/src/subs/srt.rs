@@ -4,7 +4,7 @@ use super::{
     decode_entities, normalize_newlines, parse_html_color, parse_timing_line, strip_tags,
     tidy_lines, SpanBuilder, StyledCue, StyledText,
 };
-use crate::{Result, SubtitleAlign, SubtitleCue};
+use crate::{Result, SubtitleCue, SubtitlePlacement};
 
 /// Parses a whole SubRip file.
 ///
@@ -63,7 +63,7 @@ pub fn clean_srt_text(raw: &str) -> String {
 pub fn styled_srt_text(raw: &str) -> StyledText {
     let mut b = SpanBuilder::default();
     let mut colors: Vec<Option<u32>> = Vec::new();
-    let mut align: Option<SubtitleAlign> = None;
+    let mut anchor: Option<u8> = None;
     let mut pending = String::new();
     let flush = |b: &mut SpanBuilder, pending: &mut String| {
         b.push_str(&decode_entities(&pending.replace("\\N", "\n")));
@@ -89,8 +89,8 @@ pub fn styled_srt_text(raw: &str) -> StyledText {
             }
         } else if rest.starts_with("{\\") {
             if let Some(close) = rest.find('}') {
-                if align.is_none() {
-                    align = block_align(&rest[1..close]);
+                if anchor.is_none() {
+                    anchor = block_anchor(&rest[1..close]);
                 }
                 rest = &rest[close + 1..];
                 continue;
@@ -100,9 +100,11 @@ pub fn styled_srt_text(raw: &str) -> StyledText {
         rest = &rest[c.len_utf8()..];
     }
     flush(&mut b, &mut pending);
+    let placement = SubtitlePlacement::from_anchor(anchor.unwrap_or(2));
     StyledText {
         spans: b.finish(),
-        align: align.unwrap_or_default(),
+        align: placement.align(),
+        placement,
     }
 }
 
@@ -162,8 +164,8 @@ fn attribute<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-/// Vertical alignment from an ASS override block's `\an<n>` / `\a<n>`.
-fn block_align(block: &str) -> Option<SubtitleAlign> {
+/// The numpad anchor of an ASS override block's `\an<n>` / `\a<n>`.
+fn block_anchor(block: &str) -> Option<u8> {
     for tag in block.split('\\').skip(1) {
         let (legacy, digits) = match tag.strip_prefix("an") {
             Some(d) => (false, d),
@@ -175,13 +177,14 @@ fn block_align(block: &str) -> Option<SubtitleAlign> {
         let Ok(n) = digits.trim().parse::<u32>() else {
             continue;
         };
-        let align = match (legacy, n) {
-            (false, 1..=3) | (true, 1..=3) => SubtitleAlign::Bottom,
-            (false, 4..=6) | (true, 9..=11) => SubtitleAlign::Middle,
-            (false, 7..=9) | (true, 5..=7) => SubtitleAlign::Top,
-            _ => continue,
+        let anchor = if legacy {
+            super::ass::legacy_anchor(n)
+        } else {
+            super::ass::numpad_anchor(n)
         };
-        return Some(align);
+        if anchor.is_some() {
+            return anchor;
+        }
     }
     None
 }
@@ -222,7 +225,7 @@ fn strip_ass_blocks(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SubtitleSpan;
+    use crate::{SubtitleAlign, SubtitleSpan};
 
     fn span(text: &str) -> SubtitleSpan {
         SubtitleSpan {

@@ -382,6 +382,12 @@ impl Dav1dDecoder {
             }
             if let Some(md) = pic.mastering_display.as_ref() {
                 if md.max_luminance > 0 {
+                    let xy = |v: u16| f32::from(v) / 65536.0;
+                    (self.hdr.mastering_primaries, self.hdr.mastering_white_point) =
+                        crate::bitstream::mastering_chromaticity(
+                            md.primaries.map(|p| [xy(p[0]), xy(p[1])]),
+                            [xy(md.white_point[0]), xy(md.white_point[1])],
+                        );
                     self.hdr.mastering_max_luminance = Some(md.max_luminance as f32 / 256.0);
                     self.hdr.mastering_min_luminance = Some(md.min_luminance as f32 / 16384.0);
                 }

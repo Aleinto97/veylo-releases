@@ -4,7 +4,7 @@ use super::{
     decode_entities, normalize_newlines, parse_html_color, parse_timing_line, strip_tags,
     tidy_lines, SpanBuilder, StyledCue, StyledText,
 };
-use crate::{PlayerError, Result, SubtitleAlign, SubtitleCue};
+use crate::{PlayerError, Result, SubtitleAlign, SubtitleCue, SubtitlePlacement};
 
 /// Text colours of `::cue(.class)` rules from a file's `STYLE` blocks.
 type ClassColors = Vec<(String, u32)>;
@@ -118,7 +118,8 @@ fn styled_vtt_text_with(raw: &str, settings: &str, classes: &[(String, u32)]) ->
     flush(&mut b, &mut pending);
     StyledText {
         spans: b.finish(),
-        align: line_align(settings),
+        align: line_align_band(settings),
+        placement: cue_placement(settings),
     }
 }
 
@@ -256,10 +257,69 @@ fn cue_settings(timing_line: &str) -> &str {
     }
 }
 
+/// Placement from the `line:`, `position:` and `align:` cue settings. A
+/// percentage `line` puts the box at that height of the frame (its top
+/// edge, or its middle or bottom edge with a `center` / `end` line
+/// alignment); an integer one only picks the top or bottom band. `position`
+/// and `align` choose the horizontal anchor.
+fn cue_placement(settings: &str) -> SubtitlePlacement {
+    let mut line_pct: Option<f32> = None;
+    let mut line_align = "start";
+    let mut position: Option<f32> = None;
+    let mut text_align = "center";
+    for setting in settings.split_whitespace() {
+        if let Some(v) = setting.strip_prefix("line:") {
+            let mut parts = v.split(',');
+            if let Some(p) = parts.next().and_then(|p| p.strip_suffix('%')) {
+                line_pct = p.parse::<f32>().ok().filter(|p| p.is_finite());
+            }
+            if let Some(a) = parts.next() {
+                line_align = a;
+            }
+        } else if let Some(v) = setting.strip_prefix("position:") {
+            let mut parts = v.split(',');
+            position = parts
+                .next()
+                .and_then(|p| p.strip_suffix('%'))
+                .and_then(|p| p.parse::<f32>().ok())
+                .filter(|p| p.is_finite());
+        } else if let Some(v) = setting.strip_prefix("align:") {
+            text_align = v;
+        }
+    }
+    let col = match text_align {
+        "start" | "left" => 0u8,
+        "end" | "right" => 2,
+        _ => 1,
+    };
+    let band = line_align_band(settings);
+    let row = match (line_pct, band) {
+        // The line alignment says which edge of the box sits on the line.
+        (Some(_), _) => match line_align {
+            "center" => 1u8,
+            "end" => 0,
+            _ => 2,
+        },
+        (None, SubtitleAlign::Top) => 2,
+        (None, SubtitleAlign::Middle) => 1,
+        (None, SubtitleAlign::Bottom) => 0,
+    };
+    let mut placement = SubtitlePlacement::from_anchor(row * 3 + col + 1);
+    if let Some(line) = line_pct {
+        let y = (line / 100.0).clamp(0.0, 1.0);
+        let x = match position {
+            Some(p) => (p / 100.0).clamp(0.0, 1.0),
+            None => [0.0, 0.5, 1.0][usize::from(col)],
+        };
+        placement.position = Some([x, y]);
+    }
+    placement
+}
+
 /// Vertical alignment from the `line:` cue setting: a percentage below a
 /// third is top, up to two thirds middle; a non-negative line number counts
 /// from the top, a negative one from the bottom.
-fn line_align(settings: &str) -> SubtitleAlign {
+fn line_align_band(settings: &str) -> SubtitleAlign {
     for setting in settings.split_whitespace() {
         let Some(value) = setting.strip_prefix("line:") else {
             continue;
@@ -507,5 +567,27 @@ trailing note\r\n";
         let texts: Vec<&str> = cues.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(texts, ["First", "Last"]);
         assert!(approx(cues[1].start_secs, 3723.004));
+    }
+
+    #[test]
+    fn cue_settings_place_the_box() {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        // Default: bottom centre, no explicit position.
+        let p = styled_vtt_text("x", "").placement;
+        assert_eq!((p.anchor, p.position), (2, None));
+        // The bottom edge of the box on the 90% line, centred.
+        let p = styled_vtt_text("x", "line:90%,end").placement;
+        assert_eq!(p.anchor, 2);
+        let [x, y] = p.position.unwrap();
+        assert!(near(x, 0.5) && near(y, 0.9));
+        // Left aligned at a position, top edge on the line.
+        let p = styled_vtt_text("x", "line:10% position:20% align:start").placement;
+        assert_eq!(p.anchor, 7);
+        let [x, y] = p.position.unwrap();
+        assert!(near(x, 0.2) && near(y, 0.1));
+        // A horizontal alignment alone keeps the vertical band.
+        let p = styled_vtt_text("x", "align:end").placement;
+        assert_eq!((p.anchor, p.position), (3, None));
+        assert_eq!(styled_vtt_text("x", "line:0").placement.anchor, 8);
     }
 }

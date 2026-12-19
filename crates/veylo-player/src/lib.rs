@@ -22,6 +22,8 @@ pub mod hwdec;
 pub mod io;
 pub mod pool;
 pub mod render;
+#[cfg(test)]
+mod robust;
 pub mod subs;
 pub mod swdec;
 pub mod sync;
@@ -121,6 +123,16 @@ pub struct HdrMetadata {
     pub mastering_max_luminance: Option<f32>,
     /// Mastering display minimum luminance, cd/m².
     pub mastering_min_luminance: Option<f32>,
+    /// Mastering display primaries as CIE 1931 xy chromaticities, in
+    /// red, green, blue order.
+    pub mastering_primaries: Option<[[f32; 2]; 3]>,
+    /// Mastering display white point as a CIE 1931 xy chromaticity.
+    pub mastering_white_point: Option<[f32; 2]>,
+}
+
+/// A CIE 1931 xy chromaticity in CTA-861.3 units (steps of 0.00002).
+pub fn chromaticity_cta861(v: f32) -> u16 {
+    (v * 50_000.0).round().clamp(0.0, 50_000.0) as u16
 }
 
 impl HdrMetadata {
@@ -146,6 +158,10 @@ impl HdrMetadata {
             mastering_min_luminance: self
                 .mastering_min_luminance
                 .or(fallback.mastering_min_luminance),
+            mastering_primaries: self.mastering_primaries.or(fallback.mastering_primaries),
+            mastering_white_point: self
+                .mastering_white_point
+                .or(fallback.mastering_white_point),
         }
     }
 }
@@ -278,6 +294,61 @@ pub enum SubtitleAlign {
     Bottom,
 }
 
+/// Where a text subtitle sits on the video frame, beyond its vertical band
+/// ([`SubtitleAlign`]): the ASS `\an` anchor, an explicit position, and the
+/// margins. Distances are fractions of the frame width (`x`, left and right
+/// margins) or height (`y`, vertical margin), so they do not depend on the
+/// script's own resolution.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SubtitlePlacement {
+    /// Numpad anchor as in ASS `\an`: 1-3 bottom, 4-6 middle, 7-9 top, each
+    /// left, centre, right. 2 is the usual bottom centre.
+    pub anchor: u8,
+    /// Explicit `(x, y)` of the anchor point (`\pos`, the start of
+    /// `\move`, a WebVTT line and position), as frame fractions.
+    pub position: Option<[f32; 2]>,
+    /// Left margin from the frame edge.
+    pub margin_l: f32,
+    /// Right margin from the frame edge.
+    pub margin_r: f32,
+    /// Margin from the top edge for top anchors and from the bottom edge
+    /// for the others.
+    pub margin_v: f32,
+}
+
+impl Default for SubtitlePlacement {
+    fn default() -> Self {
+        Self::from_anchor(2)
+    }
+}
+
+impl SubtitlePlacement {
+    /// A placement with only an anchor (1..=9; anything else is 2).
+    pub fn from_anchor(anchor: u8) -> Self {
+        Self {
+            anchor: if (1..=9).contains(&anchor) { anchor } else { 2 },
+            position: None,
+            margin_l: 0.0,
+            margin_r: 0.0,
+            margin_v: 0.0,
+        }
+    }
+
+    /// The vertical band of the anchor.
+    pub fn align(&self) -> SubtitleAlign {
+        match self.anchor {
+            7..=9 => SubtitleAlign::Top,
+            4..=6 => SubtitleAlign::Middle,
+            _ => SubtitleAlign::Bottom,
+        }
+    }
+
+    /// Horizontal anchor: 0 left, 1 centre, 2 right.
+    pub fn horizontal(&self) -> u8 {
+        (self.anchor.clamp(1, 9) - 1) % 3
+    }
+}
+
 /// A run of subtitle text sharing one style. `\n` inside `text` is a line
 /// break.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -298,6 +369,10 @@ pub struct StyledSubtitle {
     /// Styled runs; their texts concatenated equal `text`.
     pub spans: Vec<SubtitleSpan>,
     pub align: SubtitleAlign,
+    /// Anchor, explicit position and margins (see [`SubtitlePlacement`]);
+    /// `align` is the band of its anchor, except where several cues of
+    /// different anchors were merged into one block.
+    pub placement: SubtitlePlacement,
 }
 
 /// A decoded bitmap subtitle (Blu-ray PGS) placed on the video frame.
@@ -315,6 +390,9 @@ pub struct SubtitleBitmap {
     pub video_height: u32,
     /// Straight (non-premultiplied) RGBA8, `width * height * 4` bytes.
     pub rgba: Vec<u8>,
+    /// The picture is flagged "forced" (foreign-language dialogue, signs):
+    /// the PGS composition object flag or the DVD `FSTA_DSP` command.
+    pub forced: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]

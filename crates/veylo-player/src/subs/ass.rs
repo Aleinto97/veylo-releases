@@ -13,7 +13,7 @@ use super::{
     normalize_newlines, packet_cue, parse_timestamp, tidy_lines, SpanBuilder, SpanStyle, StyledCue,
     StyledText,
 };
-use crate::{Result, SubtitleAlign, SubtitleCue};
+use crate::{Result, SubtitleAlign, SubtitleCue, SubtitlePlacement};
 
 /// Base look of an ASS style (`[V4+ Styles]` line).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -25,6 +25,11 @@ pub struct AssStyle {
     /// their own default text colour.
     pub color_rgba: Option<u32>,
     pub align: SubtitleAlign,
+    /// Numpad anchor of the style's `Alignment` (1..=9); 0 when not set,
+    /// which reads as 2 (bottom centre).
+    pub anchor: u8,
+    /// `MarginL`, `MarginR`, `MarginV` of the style, in script pixels.
+    pub margins: [u16; 3],
     /// Style selects a symbol or subsetted/obfuscated embedded font that
     /// remaps ASCII codepoints to arbitrary glyphs (unreadable without libass).
     pub obfuscated_font: bool,
@@ -49,6 +54,11 @@ pub struct AssStyles {
     /// defaults when only `PlayResX` or neither is given). `None` without a
     /// `[Script Info]` section.
     play_res_y: Option<u32>,
+    /// `PlayResX`, likewise (derived from `PlayResY` when absent).
+    play_res_x: Option<u32>,
+    /// `WrapStyle` of the script (0 by default): `\n` breaks the line only
+    /// in style 2.
+    wrap_style: u8,
     /// True when the ASS header carries font-subsetting markers (`assfonts`,
     /// `AssFontSubset`, `[Fonts]`, or an obfuscated subset style font name).
     subsetted_fonts: bool,
@@ -90,6 +100,17 @@ impl AssStyles {
     /// The script's vertical resolution, which `\pos` coordinates refer to.
     pub fn play_res_y(&self) -> Option<u32> {
         self.play_res_y
+    }
+
+    /// The script's horizontal resolution, which `\pos` x refers to.
+    pub fn play_res_x(&self) -> Option<u32> {
+        self.play_res_x
+    }
+
+    /// Whether a `\n` in event text is a hard line break (`WrapStyle: 2`);
+    /// in the other styles it is a soft break, shown as a space.
+    pub fn newline_breaks(&self) -> bool {
+        self.wrap_style == 2
     }
 
     /// Whether the ASS header advertises font subsetting / obfuscated fonts.
@@ -146,6 +167,8 @@ fn parse_ass_styles_normalized(text: &str) -> AssStyles {
                 res_y = positive(v);
             } else if let Some(v) = strip_prefix_ci(line, "PlayResX:") {
                 res_x = positive(v);
+            } else if let Some(v) = strip_prefix_ci(line, "WrapStyle:") {
+                out.wrap_style = v.trim().parse().unwrap_or(0);
             } else if is_subset_comment(line) {
                 out.subsetted_fonts = true;
             }
@@ -181,18 +204,26 @@ fn parse_ass_styles_normalized(text: &str) -> AssStyles {
                 .and_then(|i| parts.get(i))
                 .and_then(|v| parse_ass_color(v))
                 .filter(|&c| c != 0xFFFF_FFFF);
-            let align = f
+            let number = f
                 .alignment
                 .and_then(|i| parts.get(i))
-                .and_then(|v| v.parse::<u32>().ok())
+                .and_then(|v| v.parse::<u32>().ok());
+            let anchor = number
                 .and_then(|n| {
                     if legacy {
-                        legacy_align(n)
+                        legacy_anchor(n)
                     } else {
-                        numpad_align(n)
+                        numpad_anchor(n)
                     }
                 })
-                .unwrap_or_default();
+                .unwrap_or(0);
+            let align = SubtitlePlacement::from_anchor(anchor).align();
+            let margin = |i: Option<usize>| {
+                i.and_then(|i| parts.get(i))
+                    .and_then(|v| v.parse::<u16>().ok())
+                    .unwrap_or(0)
+            };
+            let margins = [margin(f.margin_l), margin(f.margin_r), margin(f.margin_v)];
             out.styles.insert(
                 name.to_ascii_lowercase(),
                 AssStyle {
@@ -201,6 +232,8 @@ fn parse_ass_styles_normalized(text: &str) -> AssStyles {
                     underline: flag(f.underline),
                     color_rgba,
                     align,
+                    anchor,
+                    margins,
                     obfuscated_font,
                 },
             );
@@ -208,10 +241,18 @@ fn parse_ass_styles_normalized(text: &str) -> AssStyles {
     }
     if saw_info {
         // libass / VSFilter defaults for a missing PlayResY.
-        out.play_res_y = Some(res_y.unwrap_or(match res_x {
+        let y = res_y.unwrap_or(match res_x {
             Some(1280) => 1024,
             Some(x) => (x * 3 / 4).max(1),
             None => 288,
+        });
+        out.play_res_y = Some(y);
+        out.play_res_x = Some(res_x.unwrap_or_else(|| {
+            if res_y.is_some() {
+                (y * 4 / 3).max(1)
+            } else {
+                384
+            }
         }));
     }
     out
@@ -226,6 +267,9 @@ struct StyleFormat {
     italic: Option<usize>,
     underline: Option<usize>,
     alignment: Option<usize>,
+    margin_l: Option<usize>,
+    margin_r: Option<usize>,
+    margin_v: Option<usize>,
 }
 
 impl StyleFormat {
@@ -240,6 +284,9 @@ impl StyleFormat {
         italic: Some(8),
         underline: Some(9),
         alignment: Some(18),
+        margin_l: Some(19),
+        margin_r: Some(20),
+        margin_v: Some(21),
     };
     /// `Name, Fontname, Fontsize, PrimaryColour, SecondaryColour,
     /// TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline,
@@ -252,6 +299,9 @@ impl StyleFormat {
         italic: Some(8),
         underline: None,
         alignment: Some(12),
+        margin_l: Some(13),
+        margin_r: Some(14),
+        margin_v: Some(15),
     };
 
     fn from_spec(spec: &str) -> Self {
@@ -268,6 +318,9 @@ impl StyleFormat {
             italic: pos("italic"),
             underline: pos("underline"),
             alignment: pos("alignment"),
+            margin_l: pos("marginl"),
+            margin_r: pos("marginr"),
+            margin_v: pos("marginv"),
         }
     }
 }
@@ -305,13 +358,14 @@ pub fn parse_ass_file_styled(input: &str) -> Result<Vec<StyledCue>> {
         if let Some(spec) = strip_prefix_ci(line, "Format:") {
             format = EventFormat::from_spec(spec).unwrap_or(EventFormat::ASS_DEFAULT);
         } else if let Some(body) = strip_prefix_ci(line, "Dialogue:") {
-            let Some((start, end, style, raw)) = format.split(body) else {
+            let Some((start, end, style, raw, margins)) = format.split(body) else {
                 continue;
             };
             if end > start {
                 // One scan of the event gives both the styled runs and the
                 // plain text.
                 let (styled, text) = styled_ass_event(raw, &styles, styles.get(style));
+                let styled = with_event_margins(styled, margins, &styles);
                 let positioned = raw.contains("\\pos(") || raw.contains("\\move(");
                 if !text.is_empty()
                     && !is_unreadable_ass_cue(&text, styles.subsetted_fonts || positioned)
@@ -332,7 +386,7 @@ pub fn parse_ass_file_styled(input: &str) -> Result<Vec<StyledCue>> {
             .iter()
             .rev()
             .take_while(|c| c.cue.start_secs == start)
-            .any(|c| c.cue == cue.cue && c.align == cue.align);
+            .any(|c| c.cue == cue.cue && c.align == cue.align && c.placement == cue.placement);
         if !duplicate {
             out.push(cue);
         }
@@ -347,27 +401,41 @@ pub fn parse_ass_file_styled(input: &str) -> Result<Vec<StyledCue>> {
 /// non-breaking space (U+00A0), and drops the vector drawing commands between `{\p1}` (any non-zero
 /// level) and `{\p0}`. Each line is trimmed and empty lines are dropped.
 pub fn clean_ass_text(raw: &str) -> String {
+    clean_ass_text_with(raw, true)
+}
+
+/// [`clean_ass_text`] where `\n` is a line break only when `newline_breaks`
+/// (WrapStyle 2); otherwise it is the soft break libass shows as a space.
+pub(crate) fn clean_ass_text_with(raw: &str, newline_breaks: bool) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut drawing = false;
+    // No `}` follows the last unclosed `{`: later braces need no search.
+    let mut no_close = false;
     let mut rest = raw;
     while let Some(c) = rest.chars().next() {
         match c {
             '{' => {
-                if let Some(close) = rest.find('}') {
+                let close = if no_close { None } else { rest.find('}') };
+                if let Some(close) = close {
                     if let Some(level) = drawing_level(&rest[1..close]) {
                         drawing = level > 0;
                     }
                     rest = &rest[close + 1..];
                     continue;
                 }
+                no_close = true;
                 // Unclosed brace: plain text.
                 if !drawing {
                     out.push('{');
                 }
             }
             '\\' => match rest[1..].chars().next() {
-                Some('N' | 'n') => {
-                    out.push('\n');
+                Some(n @ ('N' | 'n')) => {
+                    out.push(if n == 'N' || newline_breaks {
+                        '\n'
+                    } else {
+                        ' '
+                    });
                     rest = &rest[2..];
                     continue;
                 }
@@ -425,7 +493,7 @@ pub(crate) fn styled_ass_event(
         }
         text
     } else {
-        clean_ass_text(raw)
+        clean_ass_text_with(raw, styles.newline_breaks())
     };
     (styled, text)
 }
@@ -442,22 +510,25 @@ fn scan_ass_event(raw: &str, styles: &AssStyles, base: AssStyle) -> (StyledText,
         style: base.span_style(),
         ..SpanBuilder::default()
     };
-    let mut align = base.align;
+    let mut anchor = base.anchor;
     let mut align_set = false;
-    let mut pos_y: Option<f64> = None;
+    let mut pos: Option<(f64, f64)> = None;
     let mut drawing = false;
     let mut obfuscated_font = base.obfuscated_font;
+    // No `}` follows the last unclosed `{`: later braces need no search.
+    let mut no_close = false;
     let mut rest = raw;
     while let Some(c) = rest.chars().next() {
         let hidden = drawing || obfuscated_font;
         match c {
             '{' => {
-                if let Some(close) = rest.find('}') {
+                let close = if no_close { None } else { rest.find('}') };
+                if let Some(close) = close {
                     let mut ctx = OverrideCtx {
                         style: &mut b.style,
-                        align: &mut align,
+                        anchor: &mut anchor,
                         align_set: &mut align_set,
-                        pos_y: &mut pos_y,
+                        pos: &mut pos,
                         drawing: &mut drawing,
                         obfuscated_font: &mut obfuscated_font,
                         styles,
@@ -471,14 +542,20 @@ fn scan_ass_event(raw: &str, styles: &AssStyles, base: AssStyle) -> (StyledText,
                     rest = &rest[close + 1..];
                     continue;
                 }
+                no_close = true;
                 if !hidden {
                     b.push('{');
                 }
             }
             '\\' => match rest[1..].chars().next() {
-                Some('N' | 'n') => {
+                Some(n @ ('N' | 'n')) => {
                     if !obfuscated_font {
-                        b.push('\n');
+                        // `\n` is a soft break outside WrapStyle 2.
+                        b.push(if n == 'N' || styles.newline_breaks() {
+                            '\n'
+                        } else {
+                            ' '
+                        });
                     }
                     rest = &rest[2..];
                     continue;
@@ -504,18 +581,47 @@ fn scan_ass_event(raw: &str, styles: &AssStyles, base: AssStyle) -> (StyledText,
         }
         rest = &rest[c.len_utf8()..];
     }
+    let mut placement = SubtitlePlacement::from_anchor(anchor);
+    let mut align = placement.align();
     if !align_set {
-        if let (Some(y), Some(res)) = (pos_y, styles.play_res_y()) {
+        if let (Some((_, y)), Some(res)) = (pos, styles.play_res_y()) {
             align = position_align(y, res);
         }
     }
+    // Script pixels to frame fractions (libass' 384x288 without a header).
+    let res_x = f64::from(styles.play_res_x().unwrap_or(384));
+    let res_y = f64::from(styles.play_res_y().unwrap_or(288));
+    let fraction = |v: f64, res: f64| (v / res).clamp(0.0, 1.0) as f32;
+    placement.position = pos.map(|(x, y)| [fraction(x, res_x), fraction(y, res_y)]);
+    placement.margin_l = fraction(f64::from(base.margins[0]), res_x);
+    placement.margin_r = fraction(f64::from(base.margins[1]), res_x);
+    placement.margin_v = fraction(f64::from(base.margins[2]), res_y);
     (
         StyledText {
             spans: b.finish(),
             align,
+            placement,
         },
         agrees,
     )
+}
+
+/// Applies an event's own `MarginL/R/V` (0 keeps the style's) to a scanned
+/// event.
+fn with_event_margins(mut text: StyledText, margins: [u32; 3], styles: &AssStyles) -> StyledText {
+    let res_x = f64::from(styles.play_res_x().unwrap_or(384));
+    let res_y = f64::from(styles.play_res_y().unwrap_or(288));
+    let fraction = |v: u32, res: f64| (f64::from(v) / res).clamp(0.0, 1.0) as f32;
+    if margins[0] > 0 {
+        text.placement.margin_l = fraction(margins[0], res_x);
+    }
+    if margins[1] > 0 {
+        text.placement.margin_r = fraction(margins[1], res_x);
+    }
+    if margins[2] > 0 {
+        text.placement.margin_v = fraction(margins[2], res_y);
+    }
+    text
 }
 
 /// The screen third holding `y` of a `play_res_y`-high script.
@@ -532,11 +638,11 @@ fn position_align(y: f64, play_res_y: u32) -> SubtitleAlign {
 
 struct OverrideCtx<'a> {
     style: &'a mut SpanStyle,
-    align: &'a mut SubtitleAlign,
+    anchor: &'a mut u8,
     /// ASS uses the first alignment tag of a line.
     align_set: &'a mut bool,
-    /// `y` of the first `\pos` / `\move` of the line.
-    pos_y: &'a mut Option<f64>,
+    /// `(x, y)` of the first `\pos` / `\move` of the line.
+    pos: &'a mut Option<(f64, f64)>,
     drawing: &'a mut bool,
     obfuscated_font: &'a mut bool,
     styles: &'a AssStyles,
@@ -793,8 +899,8 @@ fn apply_tag(tag: &str, ctx: &mut OverrideCtx<'_>) {
         }
     };
     if let Some(pos) = parse_ass_position(tag) {
-        if ctx.pos_y.is_none() {
-            *ctx.pos_y = Some(pos.start_y());
+        if ctx.pos.is_none() {
+            *ctx.pos = Some(pos.start());
         }
     } else if is_karaoke_tag(tag) {
         // Timing-only karaoke tags never affect plain/styled text.
@@ -811,16 +917,16 @@ fn apply_tag(tag: &str, ctx: &mut OverrideCtx<'_>) {
         let rgb = ctx.style.color_rgba.unwrap_or(0xFFFF_FFFF) & 0xFFFF_FF00;
         ctx.style.color_rgba = Some(rgb | alpha).filter(|&c| c != 0xFFFF_FFFF);
     } else if let Some(v) = tag.strip_prefix("an").and_then(digits) {
-        if let Some(a) = v.and_then(numpad_align) {
+        if let Some(a) = v.and_then(numpad_anchor) {
             if !*ctx.align_set {
-                *ctx.align = a;
+                *ctx.anchor = a;
                 *ctx.align_set = true;
             }
         }
     } else if let Some(v) = tag.strip_prefix('a').and_then(digits) {
-        if let Some(a) = v.and_then(legacy_align) {
+        if let Some(a) = v.and_then(legacy_anchor) {
             if !*ctx.align_set {
-                *ctx.align = a;
+                *ctx.anchor = a;
                 *ctx.align_set = true;
             }
         }
@@ -891,22 +997,18 @@ fn parse_ass_alpha(value: &str) -> Option<u32> {
     Some(u32::from_str_radix(hex, 16).ok()? & 0xFF)
 }
 
-/// `\an` / ASS numpad alignment.
-fn numpad_align(n: u32) -> Option<SubtitleAlign> {
-    match n {
-        1..=3 => Some(SubtitleAlign::Bottom),
-        4..=6 => Some(SubtitleAlign::Middle),
-        7..=9 => Some(SubtitleAlign::Top),
-        _ => None,
-    }
+/// `\an` / ASS numpad alignment as an anchor (1..=9).
+pub(crate) fn numpad_anchor(n: u32) -> Option<u8> {
+    (1..=9).contains(&n).then_some(n as u8)
 }
 
-/// `\a` / SSA alignment: 1-3 bottom, 5-7 top, 9-11 middle.
-fn legacy_align(n: u32) -> Option<SubtitleAlign> {
+/// `\a` / SSA alignment as a numpad anchor: 1-3 bottom, 5-7 top (left to
+/// right), 9-11 middle.
+pub(crate) fn legacy_anchor(n: u32) -> Option<u8> {
     match n {
-        1..=3 => Some(SubtitleAlign::Bottom),
-        5..=7 => Some(SubtitleAlign::Top),
-        9..=11 => Some(SubtitleAlign::Middle),
+        1..=3 => Some(n as u8),
+        5..=7 => Some(n as u8 + 2),
+        9..=11 => Some(n as u8 - 5),
         _ => None,
     }
 }
@@ -929,20 +1031,28 @@ pub fn parse_mkv_ass_packet_styled(
 ) -> Option<StyledCue> {
     let line = String::from_utf8_lossy(data);
     let line = line.trim_start_matches('\u{feff}').trim();
-    let (style, raw) = match strip_prefix_ci(line, "Dialogue:") {
+    let (style, raw, margins) = match strip_prefix_ci(line, "Dialogue:") {
         Some(body) => {
-            let (_, _, style, raw) = EventFormat::ASS_DEFAULT.split(body)?;
-            (style, raw)
+            let (_, _, style, raw, margins) = EventFormat::ASS_DEFAULT.split(body)?;
+            (style, raw, margins)
         }
         None => {
+            // ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV,
+            // Effect, Text.
             let mut parts = line.splitn(9, ',');
             let style = parts.nth(2)?;
-            (style, parts.nth(5)?)
+            let _name = parts.next();
+            let mut margins = [0u32; 3];
+            for m in &mut margins {
+                *m = parts.next()?.trim().parse().unwrap_or(0);
+            }
+            (style, parts.nth(1)?, margins)
         }
     };
     let empty = AssStyles::default();
     let styles = styles.unwrap_or(&empty);
     let (styled, text) = styled_ass_event(raw, styles, styles.get(style));
+    let styled = with_event_margins(styled, margins, styles);
     let positioned = raw.contains("\\pos(") || raw.contains("\\move(");
     if is_unreadable_ass_cue(&text, styles.subsetted_fonts || positioned) {
         return None;
@@ -1131,6 +1241,7 @@ struct EventFormat {
     end: usize,
     style: Option<usize>,
     text: usize,
+    margins: [Option<usize>; 3],
 }
 
 impl EventFormat {
@@ -1142,6 +1253,7 @@ impl EventFormat {
         end: 2,
         style: Some(3),
         text: 9,
+        margins: [Some(5), Some(6), Some(7)],
     };
 
     fn from_spec(spec: &str) -> Option<Self> {
@@ -1156,13 +1268,16 @@ impl EventFormat {
             end: pos("end")?,
             style: pos("style"),
             text: pos("text")?,
+            margins: [pos("marginl"), pos("marginr"), pos("marginv")],
         })
     }
 
-    /// Start, end, style name and raw text of a `Dialogue:` body. `Text` is
-    /// the last field in valid scripts, so it keeps any commas.
-    fn split(self, body: &str) -> Option<(f64, f64, &str, &str)> {
+    /// Start, end, style name, raw text and event margins (0 when absent)
+    /// of a `Dialogue:` body. `Text` is the last field in valid scripts, so
+    /// it keeps any commas.
+    fn split(self, body: &str) -> Option<(f64, f64, &str, &str, [u32; 3])> {
         let (mut start, mut end, mut style, mut text) = (None, None, "", None);
+        let mut margins = [0u32; 3];
         for (i, part) in body.splitn(self.fields, ',').enumerate() {
             if i == self.start {
                 start = Some(part);
@@ -1176,10 +1291,15 @@ impl EventFormat {
             if i == self.text {
                 text = Some(part);
             }
+            for (m, at) in margins.iter_mut().zip(self.margins) {
+                if Some(i) == at {
+                    *m = part.trim().parse().unwrap_or(0);
+                }
+            }
         }
         let start = parse_timestamp(start?)?;
         let end = parse_timestamp(end?)?;
-        Some((start, end, style, text?))
+        Some((start, end, style, text?, margins))
     }
 }
 
@@ -1452,8 +1572,10 @@ Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Normal\n";
     #[test]
     fn hard_space_breaks_colours_and_alpha() {
         let t = styled("a\\hb\\Nc\\nd");
-        assert_eq!(t.text(), "a\u{a0}b\nc\nd");
+        // `\n` is a soft break (a space) outside WrapStyle 2.
+        assert_eq!(t.text(), "a\u{a0}b\nc d");
         assert_eq!(clean_ass_text("a\\hb\\Nc\\nd"), "a\u{a0}b\nc\nd");
+        assert_eq!(clean_ass_text_with("a\\hb\\Nc\\nd", false), "a\u{a0}b\nc d");
 
         let t = styled("{\\1c&H00FF00&}g{\\c&HFF0000&}b{\\c&H0000FF&\\alpha&H80&}r");
         assert_eq!(
@@ -1634,7 +1756,11 @@ Dialogue: 0,1:02:03.04,1:02:04.00,Default,,0,0,0,,Hard\\hspace\r\n";
                 raw.push_str(frags[next(frags.len())]);
             }
             let (styled, text) = styled_ass_event(&raw, &styles, AssStyle::default());
-            assert_eq!(text, clean_ass_text(&raw), "{raw:?}");
+            assert_eq!(
+                text,
+                clean_ass_text_with(&raw, styles.newline_breaks()),
+                "{raw:?}"
+            );
             assert_eq!(styled, styled_ass_text(&raw, &styles, AssStyle::default()));
             diverged += usize::from(!scan_ass_event(&raw, &styles, AssStyle::default()).1);
         }
@@ -1861,5 +1987,65 @@ Style: Default,FOT-NewRodin Pro DB,40,&H00FFFFFF,0,0,0,0,0,0,0,100,100,0,0,1,2,1
             AssOverrides::default()
         );
         assert_eq!(clean_ass_text("Hi {\\pos(1,2"), "Hi {\\pos(1,2");
+    }
+
+    const PLACED: &str = "[Script Info]\nPlayResX: 640\nPlayResY: 480\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,1,64,32,48,1\n";
+
+    #[test]
+    fn placement_carries_anchor_position_and_margins() {
+        let styles = parse_ass_styles(PLACED);
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        let t = styled_ass_text("Hi", &styles, styles.get("Default"));
+        assert_eq!(t.placement.anchor, 1);
+        assert_eq!(t.align, SubtitleAlign::Bottom);
+        assert!(near(t.placement.margin_l, 0.1) && near(t.placement.margin_r, 0.05));
+        assert!(near(t.placement.margin_v, 0.1));
+        assert_eq!(t.placement.position, None);
+
+        let t = styled_ass_text("{\\an9\\pos(320,120)}Hi", &styles, styles.get("Default"));
+        assert_eq!(t.placement.anchor, 9);
+        assert_eq!(t.align, SubtitleAlign::Top);
+        let [x, y] = t.placement.position.unwrap();
+        assert!(near(x, 0.5) && near(y, 0.25));
+
+        // An event's own margins replace the style's; 0 keeps them.
+        let text = format!(
+            "{PLACED}\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,96,,Low\n"
+        );
+        let cues = parse_ass_file_styled(&text).unwrap();
+        let p = cues[0].placement;
+        assert!(near(p.margin_l, 0.1) && near(p.margin_v, 0.2));
+        // The Matroska packet form carries them too.
+        let cue =
+            parse_mkv_ass_packet_styled(b"0,0,Default,,10,20,48,,Hi", 1.0, 1.0, Some(&styles))
+                .unwrap();
+        assert!(near(cue.placement.margin_l, 10.0 / 640.0));
+        assert!(near(cue.placement.margin_v, 0.1));
+        // SSA's legacy numbers map onto the numpad.
+        assert_eq!(legacy_anchor(6), Some(8));
+        assert_eq!(legacy_anchor(10), Some(5));
+        assert_eq!(numpad_anchor(0), None);
+    }
+
+    #[test]
+    fn soft_newline_is_a_space_unless_wrap_style_two() {
+        let soft = parse_ass_styles("[Script Info]\nPlayResY: 288\n");
+        let hard = parse_ass_styles("[Script Info]\nWrapStyle: 2\n");
+        let text =
+            |styles: &AssStyles| styled_ass_event("a\\nb\\Nc", styles, AssStyle::default()).1;
+        assert_eq!(text(&soft), "a b\nc");
+        assert_eq!(text(&hard), "a\nb\nc");
+    }
+
+    #[test]
+    fn unclosed_braces_scan_in_linear_time() {
+        // Thousands of `{` without a `}`: each used to rescan the rest.
+        let raw = "{".repeat(200_000);
+        let start = std::time::Instant::now();
+        let (styled, text) = styled_ass_event(&raw, &AssStyles::default(), AssStyle::default());
+        assert_eq!(text.len(), 200_000);
+        assert_eq!(styled.text().len(), 200_000);
+        assert_eq!(clean_ass_text(&raw).len(), 200_000);
+        assert!(start.elapsed().as_secs() < 5);
     }
 }

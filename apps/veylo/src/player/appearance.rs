@@ -10,6 +10,7 @@
 //! setting (zoom, sharpening, HDR) is carried through untouched.
 use egui::{self, Color32 as C};
 use veylo_player::render::VideoRenderSettings;
+use veylo_player::SubtitlePlacement;
 
 /// One press of a picture stepper, on the shared `-50..=50` scale.
 pub const PICTURE_STEP: i8 = 5;
@@ -409,25 +410,151 @@ impl Captions {
     /// Paints a plain text caption over the picture `rect`, above controls `lift` tall.
     /// Returns the area covered (box included).
     pub fn paint(&self, ui: &egui::Ui, rect: egui::Rect, text: &str, lift: f32) -> egui::Rect {
+        let wrap = self.wrap_width(rect, rect.width());
+        self.paint_with(ui, rect, text, egui::Align::Center, wrap, |size| {
+            // Room for the 5 px box margin on every side.
+            self.origin(rect.shrink(5.), size, lift)
+        })
+    }
+
+    /// Paints a caption where its subtitle asked to be: the `\an` anchor, an explicit position
+    /// and margins ([`SubtitlePlacement`]), measured on the displayed `picture` (the window
+    /// `rect` is the area the caption may not leave). A default bottom-centre placement is
+    /// painted by [`Captions::paint`], so the viewer's position setting still applies to it.
+    pub fn paint_placed(
+        &self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        picture: egui::Rect,
+        text: &str,
+        placement: &SubtitlePlacement,
+        lift: f32,
+    ) -> egui::Rect {
+        if is_plain_bottom(placement) {
+            return self.paint(ui, rect, text, lift);
+        }
+        let halign = match placement.horizontal() {
+            0 => egui::Align::Min,
+            1 => egui::Align::Center,
+            _ => egui::Align::Max,
+        };
+        let sides = (placement.margin_l + placement.margin_r).clamp(0., 0.5);
+        let wrap = self.wrap_width(rect, picture.width() * (1. - sides));
+        self.paint_with(ui, rect, text, halign, wrap, |size| {
+            self.placed_origin(rect, picture, size, placement, lift)
+        })
+    }
+
+    /// Wrap width for a caption in `rect`, at most `room` wide.
+    fn wrap_width(&self, rect: egui::Rect, room: f32) -> f32 {
+        (room * 0.88).min(rect.width() - 2. * (EDGE + 5.)).max(40.)
+    }
+
+    /// Top-left corner of a caption of `size` for `placement` on `picture`, inside `rect`
+    /// (with the box margin). Without an explicit position the anchor's edges are the picture's,
+    /// less the margins; a bottom anchor without a margin keeps the viewer's position setting.
+    pub fn placed_origin(
+        &self,
+        rect: egui::Rect,
+        picture: egui::Rect,
+        size: egui::Vec2,
+        placement: &SubtitlePlacement,
+        lift: f32,
+    ) -> egui::Pos2 {
+        let lift = if lift.is_finite() { lift.max(0.) } else { 0. };
+        let col = placement.horizontal();
+        // Rows from the bottom: 0 bottom, 1 middle, 2 top.
+        let row = (placement.anchor.clamp(1, 9) - 1) / 3;
+        let (w, h) = (picture.width(), picture.height());
+        let (mut x, mut y) = match placement.position {
+            Some([fx, fy]) => {
+                let at = egui::pos2(
+                    picture.left() + fx.clamp(0., 1.) * w,
+                    picture.top() + fy.clamp(0., 1.) * h,
+                );
+                (
+                    match col {
+                        0 => at.x,
+                        1 => at.x - size.x / 2.,
+                        _ => at.x - size.x,
+                    },
+                    match row {
+                        2 => at.y,
+                        1 => at.y - size.y / 2.,
+                        _ => at.y - size.y,
+                    },
+                )
+            }
+            None => {
+                let left = picture.left() + placement.margin_l.clamp(0., 0.5) * w;
+                let right = picture.right() - placement.margin_r.clamp(0., 0.5) * w;
+                let x = match col {
+                    0 => left,
+                    1 => (left + right) / 2. - size.x / 2.,
+                    _ => right - size.x,
+                };
+                let margin_v = placement.margin_v.clamp(0., 0.5) * h;
+                let y = match row {
+                    2 => picture.top() + margin_v.max(EDGE),
+                    1 => picture.center().y - size.y / 2.,
+                    _ => {
+                        let under = if placement.margin_v > 0. {
+                            margin_v.max(EDGE)
+                        } else {
+                            self.gap(rect)
+                        };
+                        let under = if lift > 0. {
+                            under.max(BASE_GAP + lift)
+                        } else {
+                            under
+                        };
+                        picture.bottom() - under - size.y
+                    }
+                };
+                (x, y)
+            }
+        };
+        // Never leave the window.
+        let inner = rect.shrink(5.);
+        let (min, max) = (
+            inner.min + egui::vec2(EDGE, EDGE),
+            inner.max - size - egui::vec2(EDGE, EDGE),
+        );
+        x = x.clamp(min.x, max.x.max(min.x));
+        y = y.clamp(min.y, max.y.max(min.y));
+        egui::pos2(x, y)
+    }
+
+    fn paint_with(
+        &self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        text: &str,
+        halign: egui::Align,
+        wrap: f32,
+        origin: impl FnOnce(egui::Vec2) -> egui::Pos2,
+    ) -> egui::Rect {
         let painter = ui.painter();
         let color = self.color.color();
-        let wrap = (rect.width() * 0.88)
-            .min(rect.width() - 2. * (EDGE + 5.))
-            .max(40.);
         let mut job = egui::text::LayoutJob::simple(
             text.to_owned(),
             egui::FontId::proportional(self.font_size(rect)),
             color,
             wrap,
         );
-        job.halign = egui::Align::Center;
+        job.halign = halign;
         let galley = painter.layout_job(job);
         let size = galley.size();
-        // Room for the 5 px box margin on every side.
-        let at = self.origin(rect.shrink(5.), size, lift);
+        let at = origin(size);
         let area = egui::Rect::from_min_size(at, size).expand(5.);
-        // Centered galleys lay out rows symmetrically around x = 0.
-        let draw_at = egui::pos2(at.x + size.x * 0.5, at.y);
+        // Rows lay out from x = 0 (left), symmetrically around it (centre) or ending at it
+        // (right).
+        let share = match halign {
+            egui::Align::Min => 0.,
+            egui::Align::Center => 0.5,
+            egui::Align::Max => 1.,
+        };
+        let draw_at = egui::pos2(at.x + size.x * share, at.y);
         if self.boxed {
             painter.rect_filled(area, 4, C::from_black_alpha(180));
         } else {
@@ -449,6 +576,15 @@ impl Captions {
         painter.galley(draw_at, galley, color);
         area
     }
+}
+
+/// The placement every plain subtitle has: bottom centre, nothing explicit.
+fn is_plain_bottom(p: &SubtitlePlacement) -> bool {
+    p.anchor == 2
+        && p.position.is_none()
+        && p.margin_v == 0.
+        && p.margin_l == 0.
+        && p.margin_r == 0.
 }
 
 #[cfg(test)]
@@ -629,5 +765,46 @@ mod tests {
         let raised = high.origin(rect, size, 0.);
         assert!(raised.y < low.y);
         assert_eq!(high.origin(rect, size, 60.), raised);
+    }
+
+    #[test]
+    fn placements_land_where_the_subtitle_asked() {
+        let c = Captions::default();
+        let rect = egui::Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(1000., 500.));
+        let size = egui::vec2(200., 40.);
+        let at = |p: &SubtitlePlacement| c.placed_origin(rect, rect, size, p, 0.);
+
+        // Top right with margins: hugging the corner.
+        let mut p = SubtitlePlacement::from_anchor(9);
+        p.margin_r = 0.05;
+        p.margin_v = 0.1;
+        let o = at(&p);
+        assert!((o.x - (950. - 200.)).abs() < 1e-3, "{o:?}");
+        assert!((o.y - 50.).abs() < 1e-3, "{o:?}");
+
+        // An explicit position: the anchor point is the box's bottom-left corner.
+        let mut p = SubtitlePlacement::from_anchor(1);
+        p.position = Some([0.2, 0.6]);
+        let o = at(&p);
+        assert!(
+            (o.x - 200.).abs() < 1e-3 && (o.y - (300. - 40.)).abs() < 1e-3,
+            "{o:?}"
+        );
+
+        // Centre of the picture for anchor 5.
+        let o = at(&SubtitlePlacement::from_anchor(5));
+        assert!(
+            (o.x - 400.).abs() < 1e-3 && (o.y - 230.).abs() < 1e-3,
+            "{o:?}"
+        );
+
+        // A point past the corner is pulled back inside the window.
+        let mut p = SubtitlePlacement::from_anchor(3);
+        p.position = Some([1., 1.]);
+        let o = at(&p);
+        assert!(o.x + 200. <= 1000. && o.y + 40. <= 500., "{o:?}");
+
+        assert!(is_plain_bottom(&SubtitlePlacement::default()));
+        assert!(!is_plain_bottom(&SubtitlePlacement::from_anchor(8)));
     }
 }

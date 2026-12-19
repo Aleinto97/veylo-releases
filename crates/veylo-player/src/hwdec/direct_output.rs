@@ -513,9 +513,10 @@ pub fn display_size(width: u32, height: u32, sar: (u32, u32)) -> (u32, u32) {
 }
 
 /// `MediaFormat.KEY_HDR_STATIC_INFO` (CTA-861.3 static metadata descriptor
-/// type 1, little-endian `u16`s after the type byte): primaries and white
-/// point unknown (0), mastering luminance max in cd/m² and min in
-/// 0.0001 cd/m², MaxCLL, MaxFALL. `None` without any luminance figure.
+/// type 1, little-endian `u16`s after the type byte): the red, green and
+/// blue primaries and the white point in 0.00002 steps (0 when unknown),
+/// mastering luminance max in cd/m² and min in 0.0001 cd/m², MaxCLL,
+/// MaxFALL. `None` without any luminance figure.
 pub fn hdr_static_info(m: &HdrMetadata) -> Option<[u8; 25]> {
     let max = m
         .mastering_max_luminance
@@ -537,6 +538,17 @@ pub fn hdr_static_info(m: &HdrMetadata) -> Option<[u8; 25]> {
     ];
     let mut out = [0u8; 25];
     // out[0] = 0: descriptor type 1; out[1..17]: primaries and white point.
+    let cta = crate::chromaticity_cta861;
+    if let Some(p) = m.mastering_primaries {
+        for (i, xy) in p.iter().flatten().enumerate() {
+            out[1 + i * 2..3 + i * 2].copy_from_slice(&cta(*xy).to_le_bytes());
+        }
+    }
+    if let Some(w) = m.mastering_white_point {
+        for (i, v) in w.iter().enumerate() {
+            out[13 + i * 2..15 + i * 2].copy_from_slice(&cta(*v).to_le_bytes());
+        }
+    }
     for (i, v) in values.iter().enumerate() {
         out[17 + i * 2..19 + i * 2].copy_from_slice(&v.to_le_bytes());
     }
@@ -847,12 +859,27 @@ mod tests {
             max_fall: Some(400),
             mastering_max_luminance: Some(4000.0),
             mastering_min_luminance: Some(0.005),
+            ..Default::default()
         };
         let info = hdr_static_info(&m).expect("info");
         assert_eq!(info[0], 0);
         assert!(info[1..17].iter().all(|&b| b == 0));
         let at = |i: usize| u16::from_le_bytes([info[i], info[i + 1]]);
         assert_eq!((at(17), at(19), at(21), at(23)), (4000, 50, 1000, 400));
+        // Known primaries and white point are written, 0.00002 steps.
+        let p3 = HdrMetadata {
+            mastering_primaries: Some([[0.68, 0.32], [0.265, 0.69], [0.15, 0.06]]),
+            mastering_white_point: Some([0.3127, 0.329]),
+            ..m
+        };
+        let info = hdr_static_info(&p3).expect("info");
+        let at = |i: usize| u16::from_le_bytes([info[i], info[i + 1]]);
+        assert_eq!(
+            (at(1), at(3), at(5), at(7), at(9), at(11)),
+            (34000, 16000, 13250, 34500, 7500, 3000)
+        );
+        assert_eq!((at(13), at(15)), (15635, 16450));
+        assert_eq!(at(17), 4000);
         let cll_only = hdr_static_info(&HdrMetadata {
             max_cll: Some(70_000),
             ..Default::default()

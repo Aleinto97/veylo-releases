@@ -71,6 +71,11 @@ const MAX_TAG_SIZE: usize = 32 << 20;
 const MAX_DATA_OFFSET: u32 = 1 << 20;
 /// Maximum bytes scanned during open to discover tracks and keyframes.
 const PROBE_LIMIT: u64 = 4 << 20;
+/// Furthest a resync looks for the next valid tag.
+const RESYNC_LIMIT: u64 = 16 << 20;
+/// Bytes of a video tag the keyframe scan needs (the longest header read by
+/// [`parse_video_tag`] is the enhanced one with its composition time).
+const SCAN_HEAD: usize = 8;
 /// Buffered reader capacity.
 const READ_BUFFER: usize = 64 * 1024;
 /// Bounds for AMF0 script data parsing.
@@ -185,6 +190,15 @@ pub struct FlvDemuxer {
     has_audio: bool,
     last_dts_secs: f64,
     tag_buf: Vec<u8>,
+    /// The last tag's `PreviousTagSize` did not match its size: the next
+    /// header must prove itself (type, bounds, its own `PreviousTagSize`)
+    /// before it is trusted.
+    strict_next: bool,
+    /// [`Self::strict_next`] for the keyframe scan, at `indexed_up_to`.
+    scan_strict: bool,
+    /// Audio tags about a second apart, `(time, offset)`, so seeking an
+    /// audio-only stream does not rescan from the start.
+    audio_index: Vec<(f64, u64)>,
 }
 
 impl FlvDemuxer {
@@ -227,6 +241,9 @@ impl FlvDemuxer {
             has_audio: header.has_audio,
             last_dts_secs: 0.0,
             tag_buf: Vec::new(),
+            strict_next: false,
+            scan_strict: false,
+            audio_index: Vec::new(),
         };
 
         demux.probe()?;
@@ -500,35 +517,139 @@ impl FlvDemuxer {
         }
     }
 
+    /// Whether a plausible tag starts at `offset`: a known type, a size that
+    /// fits the file, zero StreamID and, where one follows, a
+    /// `PreviousTagSize` that matches. Moves the reader.
+    fn valid_tag_at(&mut self, offset: u64) -> Result<Option<TagHeader>> {
+        let Some(head_end) = offset.checked_add(TAG_HEADER_SIZE as u64) else {
+            return Ok(None);
+        };
+        if head_end > self.file_len {
+            return Ok(None);
+        }
+        self.reader.seek(SeekFrom::Start(offset))?;
+        let mut hdr = [0u8; TAG_HEADER_SIZE];
+        if read_full(&mut self.reader, &mut hdr)? < TAG_HEADER_SIZE {
+            return Ok(None);
+        }
+        if !is_tag_type(hdr[0] & 0x1F) || hdr[8..11] != [0, 0, 0] {
+            return Ok(None);
+        }
+        let Ok(tag) = parse_tag_header(&hdr) else {
+            return Ok(None);
+        };
+        let end = head_end + tag.data_size as u64;
+        if end > self.file_len {
+            return Ok(None);
+        }
+        if end + PREV_TAG_SIZE as u64 <= self.file_len {
+            self.reader.seek(SeekFrom::Start(end))?;
+            let mut prev = [0u8; PREV_TAG_SIZE];
+            if read_full(&mut self.reader, &mut prev)? < PREV_TAG_SIZE
+                || read_u32_be(&prev) as u64 != TAG_HEADER_SIZE as u64 + tag.data_size as u64
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(tag))
+    }
+
+    /// Looks for the next valid tag at or after `from` (damaged data between
+    /// two tags), within [`RESYNC_LIMIT`]. Moves the reader.
+    fn resync(&mut self, from: u64) -> Result<Option<u64>> {
+        let limit = from.saturating_add(RESYNC_LIMIT).min(self.file_len);
+        let mut chunk = vec![0u8; 64 * 1024];
+        let mut at = from.max(self.data_start);
+        while at.saturating_add(TAG_HEADER_SIZE as u64) <= limit {
+            self.reader.seek(SeekFrom::Start(at))?;
+            let want = chunk.len().min((limit - at) as usize);
+            let got = read_full(&mut self.reader, &mut chunk[..want])?;
+            if got < TAG_HEADER_SIZE {
+                break;
+            }
+            for i in 0..=got - TAG_HEADER_SIZE {
+                let h = &chunk[i..i + TAG_HEADER_SIZE];
+                if is_tag_type(h[0] & 0x1F) && h[8..11] == [0, 0, 0] {
+                    let candidate = at + i as u64;
+                    if self.valid_tag_at(candidate)?.is_some() {
+                        return Ok(Some(candidate));
+                    }
+                    // `valid_tag_at` moved the reader: refill from here.
+                    self.reader.seek(SeekFrom::Start(at))?;
+                    let _ = read_full(&mut self.reader, &mut chunk[..want])?;
+                }
+            }
+            at += (got - (TAG_HEADER_SIZE - 1)) as u64;
+        }
+        Ok(None)
+    }
+
     /// Extends the keyframe index from `self.indexed_up_to` until a keyframe
-    /// with `dts_secs >= target_secs` is seen or EOF is reached.
+    /// with `dts_secs >= target_secs` is seen or EOF is reached. Only the
+    /// head of each video tag is read; the rest is skipped in the buffer.
     fn scan_keyframes_until(&mut self, target_secs: f64) -> Result<()> {
         if self.index_complete {
             return Ok(());
         }
         let mut offset = self.indexed_up_to;
+        let mut strict = self.scan_strict;
         self.reader.seek(SeekFrom::Start(offset))?;
         let mut hdr = [0u8; TAG_HEADER_SIZE];
         while offset.saturating_add(TAG_HEADER_SIZE as u64) <= self.file_len {
-            if self.reader.read(&mut hdr)? < TAG_HEADER_SIZE {
-                self.index_complete = true;
+            if strict {
+                let ok = self.valid_tag_at(offset)?.is_some();
+                if !ok {
+                    match self.resync(offset + 1)? {
+                        Some(o) => offset = o,
+                        None => break,
+                    }
+                }
+                strict = false;
+                self.reader.seek(SeekFrom::Start(offset))?;
+            }
+            if read_full(&mut self.reader, &mut hdr)? < TAG_HEADER_SIZE {
                 break;
             }
-            let tag = parse_tag_header(&hdr)?;
+            let tag = match parse_tag_header(&hdr) {
+                Ok(t) if is_tag_type(t.tag_type) => t,
+                _ => match self.resync(offset + 1)? {
+                    Some(o) => {
+                        offset = o;
+                        self.reader.seek(SeekFrom::Start(offset))?;
+                        continue;
+                    }
+                    None => break,
+                },
+            };
             let payload_end = offset
                 .checked_add(TAG_HEADER_SIZE as u64)
                 .and_then(|v| v.checked_add(tag.data_size as u64))
                 .ok_or_else(|| PlayerError::Demux("FLV tag offset overflow".into()))?;
             if payload_end > self.file_len {
-                self.index_complete = true;
-                break;
+                // Not a tag after all, or the truncated tail.
+                match self.resync(offset + 1)? {
+                    Some(o) => {
+                        offset = o;
+                        self.reader.seek(SeekFrom::Start(offset))?;
+                        continue;
+                    }
+                    None => break,
+                }
             }
             let next_offset = payload_end
                 .saturating_add(PREV_TAG_SIZE as u64)
                 .min(self.file_len);
 
+            // Read the head of a video tag (all the keyframe flag needs),
+            // then skip the rest of the payload and the PreviousTagSize.
+            let mut head_len = 0usize;
+            let mut keyframe = None;
             if tag.tag_type == TAG_VIDEO && tag.data_size > 0 {
-                self.read_tag_payload(tag.data_size)?;
+                head_len = tag.data_size.min(SCAN_HEAD);
+                self.tag_buf.resize(head_len, 0);
+                if read_full(&mut self.reader, &mut self.tag_buf)? < head_len {
+                    break;
+                }
                 if let Ok(VideoTag::Packet {
                     pts_ms,
                     dts_ms,
@@ -536,58 +657,109 @@ impl FlvDemuxer {
                     ..
                 }) = parse_video_tag(&self.tag_buf, tag.timestamp_ms, self.video_codec.as_ref())
                 {
-                    let dts_secs = f64::from(dts_ms) / 1000.0;
-                    let pts_secs = (pts_ms as f64) / 1000.0;
-                    self.record_keyframe(KeyframeEntry {
-                        dts_secs,
-                        pts_secs,
-                        offset,
-                    });
-                    offset = next_offset;
-                    self.indexed_up_to = offset;
-                    if dts_secs > target_secs {
-                        return Ok(());
-                    }
-                    self.reader.seek(SeekFrom::Start(offset))?;
-                    continue;
+                    keyframe = Some((f64::from(dts_ms) / 1000.0, pts_ms as f64 / 1000.0));
                 }
             }
+            let rest = (tag.data_size - head_len) as i64;
+            if payload_end + PREV_TAG_SIZE as u64 <= self.file_len {
+                self.reader.seek_relative(rest)?;
+                let mut prev = [0u8; PREV_TAG_SIZE];
+                let got = read_full(&mut self.reader, &mut prev)?;
+                strict = got < PREV_TAG_SIZE
+                    || read_u32_be(&prev) as u64 != TAG_HEADER_SIZE as u64 + tag.data_size as u64;
+            } else {
+                self.reader.seek_relative(rest)?;
+            }
 
+            if let Some((dts_secs, pts_secs)) = keyframe {
+                self.record_keyframe(KeyframeEntry {
+                    dts_secs,
+                    pts_secs,
+                    offset,
+                });
+                offset = next_offset;
+                self.indexed_up_to = offset;
+                self.scan_strict = strict;
+                if dts_secs > target_secs {
+                    return Ok(());
+                }
+                continue;
+            }
             offset = next_offset;
             self.indexed_up_to = offset;
-            self.reader.seek(SeekFrom::Start(offset))?;
+            self.scan_strict = strict;
         }
         self.index_complete = true;
         Ok(())
     }
 
-    /// Reads the next raw tag at `self.cursor`, returning `None` at EOF or
-    /// truncated tail.
+    /// Reads the next raw tag at `self.cursor`, returning `None` at EOF.
+    /// Damaged data between tags (an unknown tag type, a size past the end
+    /// of the file, a `PreviousTagSize` that does not add up) is skipped by
+    /// looking for the next valid tag.
     fn read_next_tag(&mut self) -> Result<Option<(u64, TagHeader)>> {
-        if self.cursor >= self.file_len {
-            return Ok(None);
+        loop {
+            if self.cursor >= self.file_len {
+                return Ok(None);
+            }
+            let tag_offset = self.cursor;
+            // `Some(truncated)` marks a header that is bad.
+            let mut bad: Option<bool> = None;
+            let mut found = None;
+            match read_tag_header(&mut self.reader) {
+                Ok(Some(tag)) if is_tag_type(tag.tag_type) => {
+                    let end = (tag_offset + TAG_HEADER_SIZE as u64)
+                        .checked_add(tag.data_size as u64)
+                        .ok_or_else(|| PlayerError::Demux("FLV tag offset overflow".into()))?;
+                    if end > self.file_len {
+                        bad = Some(true);
+                    } else if self.strict_next && self.valid_tag_at(tag_offset)?.is_none() {
+                        bad = Some(false);
+                    } else {
+                        found = Some((tag, end));
+                    }
+                }
+                Ok(None) => return Ok(None),
+                Ok(Some(_)) | Err(PlayerError::Demux(_)) => bad = Some(false),
+                Err(e) => return Err(e),
+            }
+            let Some((tag, payload_end)) = found else {
+                match self.resync(tag_offset + 1)? {
+                    Some(o) => {
+                        self.cursor = o;
+                        self.strict_next = false;
+                        self.reader.seek(SeekFrom::Start(o))?;
+                        continue;
+                    }
+                    None if bad == Some(true) => {
+                        self.cursor = self.file_len;
+                        return Err(PlayerError::Demux("truncated FLV tag payload".into()));
+                    }
+                    None => {
+                        self.cursor = self.file_len;
+                        return Ok(None);
+                    }
+                }
+            };
+            if self.strict_next {
+                // `valid_tag_at` moved the reader past the header.
+                self.reader
+                    .seek(SeekFrom::Start(tag_offset + TAG_HEADER_SIZE as u64))?;
+                self.strict_next = false;
+            }
+            self.read_tag_payload(tag.data_size)?;
+            let next_offset = payload_end.saturating_add(PREV_TAG_SIZE as u64);
+            if next_offset <= self.file_len {
+                let mut prev = [0u8; PREV_TAG_SIZE];
+                let got = read_full(&mut self.reader, &mut prev)?;
+                self.strict_next = got < PREV_TAG_SIZE
+                    || read_u32_be(&prev) as u64 != TAG_HEADER_SIZE as u64 + tag.data_size as u64;
+                self.cursor = next_offset;
+            } else {
+                self.cursor = self.file_len;
+            }
+            return Ok(Some((tag_offset, tag)));
         }
-        let Some(tag) = read_tag_header(&mut self.reader)? else {
-            return Ok(None);
-        };
-        let tag_offset = self.cursor;
-        let payload_end = tag_offset
-            .checked_add(TAG_HEADER_SIZE as u64)
-            .and_then(|v| v.checked_add(tag.data_size as u64))
-            .ok_or_else(|| PlayerError::Demux("FLV tag offset overflow".into()))?;
-        if payload_end > self.file_len {
-            return Err(PlayerError::Demux("truncated FLV tag payload".into()));
-        }
-        self.read_tag_payload(tag.data_size)?;
-        let next_offset = payload_end.saturating_add(PREV_TAG_SIZE as u64);
-        if next_offset <= self.file_len {
-            let mut prev = [0u8; PREV_TAG_SIZE];
-            let _ = self.reader.read_exact(&mut prev);
-            self.cursor = next_offset;
-        } else {
-            self.cursor = self.file_len;
-        }
-        Ok(Some((tag_offset, tag)))
     }
 }
 
@@ -658,6 +830,7 @@ impl Demuxer for FlvDemuxer {
                             }
                             if self.cursor > self.indexed_up_to {
                                 self.indexed_up_to = self.cursor;
+                                self.scan_strict = self.strict_next;
                             }
                             self.last_dts_secs = dts_secs;
                             return Ok(Some(Packet {
@@ -710,8 +883,10 @@ impl Demuxer for FlvDemuxer {
                         }
                         let dts_secs = f64::from(tag.timestamp_ms) / 1000.0;
                         self.last_dts_secs = dts_secs;
+                        note_audio(&mut self.audio_index, tag_offset, dts_secs);
                         if self.cursor > self.indexed_up_to {
                             self.indexed_up_to = self.cursor;
+                            self.scan_strict = self.strict_next;
                         }
                         return Ok(Some(Packet {
                             track_id: AUDIO_TRACK_ID,
@@ -756,32 +931,76 @@ impl Demuxer for FlvDemuxer {
                 self.scan_keyframes_until(target)?;
             }
 
-            let target_offset = self
-                .keyframes
-                .iter()
-                .rev()
-                .find(|k| k.dts_secs <= target + 1e-6)
-                .map(|k| k.offset)
-                .unwrap_or(self.data_start);
+            // The keyframe offsets of `onMetaData` are not trusted: a tag
+            // that is not a video tag there is dropped from the index.
+            let target_offset = loop {
+                let Some(i) = self
+                    .keyframes
+                    .iter()
+                    .rposition(|k| k.dts_secs <= target + 1e-6)
+                else {
+                    break self.data_start;
+                };
+                let offset = self.keyframes[i].offset;
+                if matches!(self.valid_tag_at(offset)?, Some(t) if t.tag_type == TAG_VIDEO) {
+                    break offset;
+                }
+                self.keyframes.remove(i);
+            };
 
             self.reader.seek(SeekFrom::Start(target_offset))?;
             self.cursor = target_offset;
+            self.strict_next = false;
             return Ok(());
         }
 
-        // Audio-only stream: scan forward from the start to the first tag >= target.
-        self.reader.seek(SeekFrom::Start(self.data_start))?;
-        self.cursor = self.data_start;
+        // Audio-only stream: scan forward to the first tag >= target,
+        // starting from the nearest audio tag already seen before it.
+        let start = match self.audio_index.partition_point(|&(t, _)| t <= target) {
+            0 => (self.data_start, false),
+            i => (self.audio_index[i - 1].1, true),
+        };
+        self.cursor = start.0;
+        self.strict_next = false;
+        self.reader.seek(SeekFrom::Start(self.cursor))?;
+        let mut checked = !start.1;
         while self.cursor < self.file_len {
             let saved = self.cursor;
-            let Some(tag) = read_tag_header(&mut self.reader)? else {
-                break;
+            if !checked {
+                checked = true;
+                if self.valid_tag_at(saved)?.is_none() {
+                    // A stale index entry: scan from the start instead.
+                    self.audio_index.clear();
+                    self.cursor = self.data_start;
+                    self.reader.seek(SeekFrom::Start(self.cursor))?;
+                    continue;
+                }
+                self.reader.seek(SeekFrom::Start(saved))?;
+            }
+            let tag = match read_tag_header(&mut self.reader) {
+                Ok(Some(t)) if is_tag_type(t.tag_type) => t,
+                Ok(None) => break,
+                Ok(Some(_)) | Err(PlayerError::Demux(_)) => match self.resync(saved + 1)? {
+                    Some(o) => {
+                        self.cursor = o;
+                        self.reader.seek(SeekFrom::Start(o))?;
+                        continue;
+                    }
+                    None => {
+                        self.cursor = self.file_len;
+                        break;
+                    }
+                },
+                Err(e) => return Err(e),
             };
             let ts_secs = f64::from(tag.timestamp_ms) / 1000.0;
-            if tag.tag_type == TAG_AUDIO && ts_secs >= target {
-                self.reader.seek(SeekFrom::Start(saved))?;
-                self.cursor = saved;
-                return Ok(());
+            if tag.tag_type == TAG_AUDIO {
+                note_audio(&mut self.audio_index, saved, ts_secs);
+                if ts_secs >= target {
+                    self.reader.seek(SeekFrom::Start(saved))?;
+                    self.cursor = saved;
+                    return Ok(());
+                }
             }
             let next = saved
                 .checked_add(TAG_HEADER_SIZE as u64)
@@ -792,11 +1011,41 @@ impl Demuxer for FlvDemuxer {
                 self.cursor = self.file_len;
                 break;
             }
-            self.reader.seek(SeekFrom::Start(next))?;
+            self.reader
+                .seek_relative(tag.data_size as i64 + PREV_TAG_SIZE as i64)?;
             self.cursor = next;
         }
         Ok(())
     }
+}
+
+/// Remembers an audio tag about a second after the last one noted.
+fn note_audio(index: &mut Vec<(f64, u64)>, offset: u64, secs: f64) {
+    let due = index
+        .last()
+        .is_none_or(|&(t, o)| secs >= t + 1.0 && offset > o);
+    if due && index.len() < 1 << 20 {
+        index.push((secs, offset));
+    }
+}
+
+fn is_tag_type(t: u8) -> bool {
+    matches!(t, TAG_AUDIO | TAG_VIDEO | TAG_SCRIPT)
+}
+
+/// Fills `buf` unless the source ends first; returns the bytes read. A
+/// short `read` (a network source hands over what it has) is not the end.
+fn read_full<R: Read + ?Sized>(r: &mut R, buf: &mut [u8]) -> Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match r.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(filled)
 }
 
 fn read_exact_or_err<R: Read + ?Sized>(r: &mut R, buf: &mut [u8], msg: &str) -> Result<()> {
@@ -1599,5 +1848,103 @@ mod tests {
         assert!(parse_audio_tag(&[0xAF]).is_err());
         assert!(parse_video_tag(&[], 0, None).is_ok());
         assert!(parse_audio_tag(&[]).is_ok());
+    }
+
+    /// A reader that hands over one byte per `read`.
+    struct Trickle(Cursor<Vec<u8>>);
+    impl Read for Trickle {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(1);
+            self.0.read(&mut buf[..n])
+        }
+    }
+    impl Seek for Trickle {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+
+    #[test]
+    fn short_reads_are_not_the_end_of_the_index() {
+        let mut flv = Vec::new();
+        push_header(&mut flv, FLAG_VIDEO);
+        push_tag(&mut flv, TAG_VIDEO, 0, &build_avc_seq_header());
+        push_tag(
+            &mut flv,
+            TAG_VIDEO,
+            0,
+            &build_avc_packet(true, 0, &[0x65, 1]),
+        );
+        // Past the 4 MiB probe window, so the seek has to scan.
+        let filler = vec![0x41u8; 1 << 20];
+        for i in 1..=6u32 {
+            push_tag(
+                &mut flv,
+                TAG_VIDEO,
+                i * 40,
+                &build_avc_packet(false, 0, &filler),
+            );
+        }
+        push_tag(
+            &mut flv,
+            TAG_VIDEO,
+            5000,
+            &build_avc_packet(true, 0, &[0x65, 2]),
+        );
+        let mut d = FlvDemuxer::open_reader(Box::new(Trickle(Cursor::new(flv)))).unwrap();
+        d.seek(5.0).unwrap();
+        let p = d.next_packet().unwrap().unwrap();
+        assert!(p.is_keyframe);
+        assert!((p.dts_secs - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resyncs_after_garbage_between_tags() {
+        let mut flv = Vec::new();
+        push_header(&mut flv, FLAG_AUDIO);
+        push_tag(&mut flv, TAG_AUDIO, 0, &build_aac_seq_header(&[0x11, 0x90]));
+        push_tag(&mut flv, TAG_AUDIO, 0, &build_aac_packet(&[1, 2]));
+        flv.extend_from_slice(&[0xEE; 37]); // not a tag
+        push_tag(&mut flv, TAG_AUDIO, 20, &build_aac_packet(&[3, 4]));
+        let mut d = FlvDemuxer::open_reader(Box::new(Cursor::new(flv))).unwrap();
+        let mut got = Vec::new();
+        while let Some(p) = d.next_packet().unwrap() {
+            got.push(p.data);
+        }
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[1], [3, 4]);
+    }
+
+    #[test]
+    fn audio_only_seek_uses_and_survives_its_index() {
+        let mut flv = Vec::new();
+        push_header(&mut flv, FLAG_AUDIO);
+        push_tag(&mut flv, TAG_AUDIO, 0, &build_aac_seq_header(&[0x11, 0x90]));
+        for i in 0..50u32 {
+            push_tag(
+                &mut flv,
+                TAG_AUDIO,
+                i * 100,
+                &build_aac_packet(&[i as u8, 0]),
+            );
+        }
+        let mut d = FlvDemuxer::open_reader(Box::new(Cursor::new(flv))).unwrap();
+        d.seek(3.0).unwrap();
+        let p = d.next_packet().unwrap().unwrap();
+        assert!((p.dts_secs - 3.0).abs() < 1e-6);
+        d.seek(4.2).unwrap();
+        let p = d.next_packet().unwrap().unwrap();
+        assert!((p.dts_secs - 4.2).abs() < 1e-6);
+        d.seek(1.0).unwrap();
+        let p = d.next_packet().unwrap().unwrap();
+        assert!((p.dts_secs - 1.0).abs() < 1e-6);
+    }
+    #[test]
+    fn damaged_files_do_not_panic_or_balloon() {
+        crate::robust::hammer_demuxer("flv", &build_sample_h264_aac(), |bytes| {
+            Ok(Box::new(FlvDemuxer::open_reader(Box::new(Cursor::new(
+                bytes,
+            )))?))
+        });
     }
 }

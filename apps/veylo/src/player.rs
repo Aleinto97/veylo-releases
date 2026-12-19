@@ -1356,8 +1356,27 @@ impl Session {
                 );
             }
         }
-        if let Some(text) = s.subtitle_text.as_deref().filter(|_| s.subtitle_enabled) {
-            self.appearance.captions.paint(ui, rect, text, lift);
+        if s.subtitle_enabled {
+            // Every region where it asked to be: a sign at the top beside
+            // dialogue at the bottom, a left- or right-anchored line, an
+            // explicit position. The picture the positions refer to is the
+            // displayed video.
+            let picture = fitted_rect(rect, s.width as f32 / s.height.max(1) as f32, self.fit);
+            if s.subtitle_regions.is_empty() {
+                if let Some(text) = s.subtitle_text.as_deref() {
+                    self.appearance.captions.paint(ui, rect, text, lift);
+                }
+            }
+            for region in &s.subtitle_regions {
+                self.appearance.captions.paint_placed(
+                    ui,
+                    rect,
+                    picture,
+                    &region.text,
+                    &region.placement,
+                    lift,
+                );
+            }
         }
         if let Some(n) = &notice {
             match n.show(ui, egui::pos2(safe.center().x, notice_y), &hud, hid) {

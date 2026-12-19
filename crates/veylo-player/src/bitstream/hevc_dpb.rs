@@ -259,7 +259,9 @@ impl HevcDpb {
             0
         } else {
             let prev_lsb = self.prev_tid0_poc & (max_lsb - 1);
-            let prev_msb = self.prev_tid0_poc - prev_lsb;
+            let prev_msb = i64::from(self.prev_tid0_poc - prev_lsb);
+            let (lsb, prev_lsb, max_lsb) =
+                (i64::from(lsb), i64::from(prev_lsb), i64::from(max_lsb));
             if lsb < prev_lsb && prev_lsb - lsb >= max_lsb / 2 {
                 prev_msb + max_lsb
             } else if lsb > prev_lsb && lsb - prev_lsb > max_lsb / 2 {
@@ -268,7 +270,7 @@ impl HevcDpb {
                 prev_msb
             }
         };
-        let poc = msb.checked_add(lsb).ok_or_else(|| err("POC overflow"))?;
+        let poc = i32::try_from(msb + i64::from(lsb)).map_err(|_| err("POC overflow"))?;
         if sh.temporal_id == 0 && !is_rasl(t) && !is_radl(t) && !is_sub_layer_non_ref(t) {
             self.prev_tid0_poc = poc;
         }
@@ -280,12 +282,16 @@ impl HevcDpb {
                 p.reference = Reference::None;
             }
         }
-        let rps = self.derive_rps(sps, sh, poc);
+        let rps = self.derive_rps(sps, sh, poc)?;
 
         // C.5.2.2 output and removal of pictures.
         let mut out = Vec::new();
-        if irap && no_rasl_output_flag && !first {
-            let no_output_of_prior_pics = is_cra(t) || sh.no_output_of_prior_pics_flag;
+        // After an end of sequence `first` is set but the pictures of the
+        // old sequence are still waiting: they come out before the new
+        // POC numbering starts (a CRA never discards them, as decoders in
+        // practice do not; only an explicit flag on an IDR / BLA does).
+        if irap && no_rasl_output_flag && (!first || !self.pictures.is_empty()) {
+            let no_output_of_prior_pics = !is_cra(t) && sh.no_output_of_prior_pics_flag;
             if no_output_of_prior_pics {
                 self.pictures.clear();
             } else {
@@ -327,14 +333,18 @@ impl HevcDpb {
     }
 
     /// Derive the five RPS lists and update the reference marking (8.3.2).
-    fn derive_rps(&mut self, sps: &Sps, sh: &SliceSegmentHeader, poc: i32) -> RefPicSet {
+    fn derive_rps(&mut self, sps: &Sps, sh: &SliceSegmentHeader, poc: i32) -> Result<RefPicSet> {
         let mut rps = RefPicSet::default();
         if is_idr(sh.nal_unit_type) {
             for p in self.pictures.iter_mut() {
                 p.reference = Reference::None;
             }
-            return rps;
+            return Ok(rps);
         }
+        // POC arithmetic in 64 bits: hostile deltas must not overflow.
+        let at = |d: i32| -> Result<i32> {
+            i32::try_from(i64::from(poc) + i64::from(d)).map_err(|_| err("POC overflow"))
+        };
         let max_lsb = sps.max_pic_order_cnt_lsb() as i32;
         let st = &sh.st_rps;
         let mut before = Vec::new();
@@ -342,28 +352,29 @@ impl HevcDpb {
         let mut st_foll = Vec::new();
         for (d, &used) in st.delta_poc_s0.iter().zip(&st.used_by_curr_pic_s0) {
             if used {
-                before.push(poc + d);
+                before.push(at(*d)?);
             } else {
-                st_foll.push(poc + d);
+                st_foll.push(at(*d)?);
             }
         }
         for (d, &used) in st.delta_poc_s1.iter().zip(&st.used_by_curr_pic_s1) {
             if used {
-                after.push(poc + d);
+                after.push(at(*d)?);
             } else {
-                st_foll.push(poc + d);
+                st_foll.push(at(*d)?);
             }
         }
         // Long-term pictures first: they are looked up among all references.
         let mut lt_curr = Vec::new();
         let mut lt_foll = Vec::new();
         for lt in &sh.long_term_refs {
-            let mut poc_lt = lt.poc_lsb_lt as i32;
+            let mut poc_lt = i64::from(lt.poc_lsb_lt);
             if lt.delta_poc_msb_present_flag {
-                poc_lt += poc
-                    - (lt.delta_poc_msb_cycle_lt as i32).wrapping_mul(max_lsb)
-                    - (poc & (max_lsb - 1));
+                poc_lt += i64::from(poc)
+                    - i64::from(lt.delta_poc_msb_cycle_lt) * i64::from(max_lsb)
+                    - i64::from(poc & (max_lsb - 1));
             }
+            let poc_lt = i32::try_from(poc_lt).map_err(|_| err("POC overflow"))?;
             let entry = (poc_lt, lt.delta_poc_msb_present_flag);
             if lt.used_by_curr_pic_lt {
                 lt_curr.push(entry);
@@ -416,7 +427,7 @@ impl HevcDpb {
                 p.reference = Reference::None;
             }
         }
-        rps
+        Ok(rps)
     }
 
     /// `RefPicList0` / `RefPicList1` for one slice (8.3.4). Entries are
@@ -678,6 +689,29 @@ mod tests {
     }
 
     #[test]
+    fn cra_after_end_of_sequence_outputs_the_old_sequence_first() {
+        let s = sps(2, 5);
+        let mut dpb = HevcDpb::new();
+        let mut id = 0;
+        let pics = [
+            slice(NAL_IDR_W_RADL, 0, SliceType::I, StRefPicSet::default()),
+            slice(NAL_TRAIL_R, 8, SliceType::P, rps(&[-8], &[])),
+            slice(NAL_TRAIL_R, 4, SliceType::B, rps(&[-4], &[4])),
+        ];
+        let mut out = run(&mut dpb, &s, &pics, &mut id);
+        dpb.end_of_sequence();
+        // The new sequence restarts POC numbering below the old pictures.
+        let pics = [
+            slice(NAL_CRA_NUT, 0, SliceType::I, StRefPicSet::default()),
+            slice(NAL_TRAIL_R, 4, SliceType::P, rps(&[-4], &[])),
+        ];
+        out.extend(run(&mut dpb, &s, &pics, &mut id));
+        out.extend(dpb.flush().iter().map(|p| p.poc));
+        // Old pictures 0, 4, 8 come out before the new 0, 4.
+        assert_eq!(out, [0, 4, 8, 0, 4]);
+    }
+
+    #[test]
     fn long_term_reference_by_lsb_and_msb() {
         let mut s = sps(0, 4);
         s.log2_max_pic_order_cnt_lsb_minus4 = 0; // 16
@@ -737,5 +771,81 @@ mod tests {
         let out = run(&mut dpb, &s, &pics, &mut id);
         assert_eq!(out, [0, 1]);
         assert!(dpb.pictures().len() <= 2);
+    }
+    /// Random, often nonsensical, picture sequences: every NAL type, huge
+    /// POC fields, RPS deltas and long-term entries at the edges.
+    #[test]
+    fn random_picture_sequences_never_panic_or_grow() {
+        use crate::bitstream::hevc::{
+            LongTermRef, NAL_BLA_N_LP, NAL_BLA_W_LP, NAL_IDR_N_LP, NAL_RADL_R, NAL_RASL_R,
+            NAL_TRAIL_N, NAL_TSA_R,
+        };
+        use crate::robust::Rng;
+        const NALS: [u8; 14] = [
+            NAL_TRAIL_N,
+            NAL_TRAIL_R,
+            NAL_TSA_R,
+            NAL_RADL_R,
+            NAL_RASL_N,
+            NAL_RASL_R,
+            NAL_BLA_W_LP,
+            NAL_BLA_N_LP,
+            NAL_IDR_W_RADL,
+            NAL_IDR_N_LP,
+            NAL_CRA_NUT,
+            NAL_CRA_NUT,
+            NAL_TRAIL_R,
+            NAL_TRAIL_R,
+        ];
+        for seed in 1..=60u64 {
+            let mut rng = Rng(seed * 0x51ED + 3);
+            let s = sps(rng.below(5) as u32, 1 + rng.below(6) as u32);
+            let mut dpb = HevcDpb::new();
+            let mut id = 0u32;
+            for _ in 0..120 {
+                let ty = [SliceType::I, SliceType::P, SliceType::B][rng.below(3)];
+                let nal = NALS[rng.below(NALS.len())];
+                let mut sh = slice(nal, rng.edge(), ty, StRefPicSet::default());
+                sh.st_rps = StRefPicSet {
+                    delta_poc_s0: (0..rng.below(4))
+                        .map(|_| -(rng.edge() as i32 >> 1))
+                        .collect(),
+                    used_by_curr_pic_s0: (0..4).map(|_| rng.below(2) == 0).collect(),
+                    delta_poc_s1: (0..rng.below(4)).map(|_| rng.edge() as i32 >> 1).collect(),
+                    used_by_curr_pic_s1: (0..4).map(|_| rng.below(2) == 0).collect(),
+                    ..Default::default()
+                };
+                sh.long_term_refs = (0..rng.below(3))
+                    .map(|_| LongTermRef {
+                        poc_lsb_lt: rng.edge(),
+                        used_by_curr_pic_lt: rng.below(2) == 0,
+                        delta_poc_msb_present_flag: rng.below(2) == 0,
+                        delta_poc_msb_cycle_lt: rng.edge(),
+                    })
+                    .collect();
+                sh.no_output_of_prior_pics_flag = rng.below(2) == 0;
+                sh.pic_output_flag = rng.below(5) != 0;
+                sh.num_ref_idx_l0_active_minus1 = rng.below(16) as u32;
+                sh.num_ref_idx_l1_active_minus1 = rng.below(16) as u32;
+                if rng.below(4) == 0 {
+                    sh.ref_pic_list_modification_flag = [true; 2];
+                    sh.list_entry = [
+                        (0..rng.below(5)).map(|_| rng.edge()).collect(),
+                        (0..rng.below(5)).map(|_| rng.edge()).collect(),
+                    ];
+                }
+                if let Ok((Some(cur), _)) = dpb.begin_picture(&s, &sh) {
+                    let _ = dpb.ref_pic_lists(&cur, &sh);
+                    id += 1;
+                    let _ = dpb.end_picture(cur, id, 0.0);
+                }
+                assert!(
+                    dpb.pictures().len() <= 64,
+                    "seed {seed}: {} pictures",
+                    dpb.pictures().len()
+                );
+            }
+            let _ = dpb.flush();
+        }
     }
 }

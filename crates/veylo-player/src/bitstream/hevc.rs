@@ -1386,7 +1386,7 @@ impl Sps {
     /// `SpsMaxLatencyPictures[HighestTid]`, if limited.
     pub fn max_latency_pictures(&self) -> Option<u32> {
         let plus1 = self.sps_max_latency_increase_plus1[self.highest_tid()];
-        (plus1 != 0).then(|| self.max_num_reorder_pics() as u32 + plus1 - 1)
+        (plus1 != 0).then(|| (self.max_num_reorder_pics() as u32).saturating_add(plus1 - 1))
     }
 
     pub fn bit_depth_luma(&self) -> u32 {
@@ -2928,8 +2928,9 @@ pub(crate) mod tests {
         assert!(!pps.loop_filter_across_tiles_enabled_flag);
     }
 
-    #[test]
-    fn parses_slice_headers_with_lt_refs_weights_and_dependent_segments() {
+    /// A Main10 SPS, a tiled PPS and a P slice segment header with
+    /// long-term references, list modification, weights and entry points.
+    fn lt_refs_slice_fixture() -> (Sps, Pps, HevcNalHeader, Vec<u8>, usize) {
         let sps = Sps::parse(&write_main10_sps()).unwrap();
         let pps = Pps::parse(&write_tiled_pps(), &sps).unwrap();
         let nal = HevcNalHeader {
@@ -2966,6 +2967,12 @@ pub(crate) mod tests {
         };
         w.u(8, 0xab); // slice data
         let rbsp = w.bytes.clone();
+        (sps, pps, nal, rbsp, header_bits)
+    }
+
+    #[test]
+    fn parses_slice_headers_with_lt_refs_weights_and_dependent_segments() {
+        let (sps, pps, nal, rbsp, header_bits) = lt_refs_slice_fixture();
         assert_eq!(
             SliceSegmentHeader::peek_pps_id(&rbsp, NAL_TRAIL_R).unwrap(),
             (true, 3)
@@ -3100,5 +3107,55 @@ pub(crate) mod tests {
         // Truncated SPS.
         let raw = rbsp(X265_SPS);
         assert!(Sps::parse(&raw[..10]).is_err());
+    }
+    #[test]
+    fn damaged_parameter_sets_and_slices_do_not_panic() {
+        crate::robust::hammer("hevc vps", &rbsp(X265_VPS), |b| Vps::parse(&b).is_ok());
+        for (what, sps) in [
+            ("x265 sps", rbsp(X265_SPS)),
+            ("main10 sps", write_main10_sps()),
+        ] {
+            crate::robust::hammer(what, &sps, |b| {
+                let _ = Sps::peek_id(&b);
+                let Ok(sps) = Sps::parse(&b) else {
+                    return false;
+                };
+                let _ = (sps.coded_width(), sps.cropped_height(), sps.transfer());
+                let _ = (sps.highest_tid(), sps.max_dec_pic_buffering());
+                let _ = sps.max_num_reorder_pics();
+                true
+            });
+        }
+        let sps = sample_sps_8bit();
+        crate::robust::hammer("x265 pps", &rbsp(X265_PPS), |b| {
+            let _ = Pps::peek_ids(&b);
+            Pps::parse(&b, &sps).is_ok()
+        });
+        let main10 = Sps::parse(&write_main10_sps()).unwrap();
+        crate::robust::hammer("tiled pps", &write_tiled_pps(), |b| {
+            Pps::parse(&b, &main10).is_ok()
+        });
+        let nals = [hex(X265_VPS), hex(X265_SPS), hex(X265_PPS)];
+        let refs: Vec<&[u8]> = nals.iter().map(|n| n.as_slice()).collect();
+        let record = HvccConfig::from_parameter_sets(4, &refs).to_bytes();
+        crate::robust::hammer("hvcc record", &record, |b| {
+            let Ok(cfg) = HvccConfig::parse(&b) else {
+                return false;
+            };
+            let _ = (cfg.vps(), cfg.sps(), cfg.pps(), cfg.parameter_sets());
+            true
+        });
+        let (sps, pps, nal, slice, _) = lt_refs_slice_fixture();
+        crate::robust::hammer("p slice segment header", &slice, |b| {
+            let _ = SliceSegmentHeader::peek_pps_id(&b, NAL_TRAIL_R);
+            SliceSegmentHeader::parse(&b, &nal, &sps, &pps, None).is_ok()
+        });
+        let sei = super::super::tests::hdr10_sei_rbsp(1000, 50, 1000, 400);
+        let mut nal = vec![NAL_PREFIX_SEI << 1, 1];
+        nal.extend_from_slice(&sei);
+        crate::robust::hammer("hevc hdr sei", &nal, |b| {
+            let _ = sei_dynamic_hdr_metadata(&b);
+            sei_hdr_metadata(&b).is_some()
+        });
     }
 }
