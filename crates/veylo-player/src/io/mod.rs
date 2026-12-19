@@ -9,9 +9,11 @@
 
 pub mod disk_cache;
 pub mod http;
+pub mod net;
 
 #[cfg(test)]
 pub(crate) mod test_server;
 
 pub use disk_cache::{cache_root, set_cache_root, DiskCache};
 pub use http::{prewarm_head, HttpConfig, HttpRangeReader, HttpStats, HttpStatsHandle};
+pub use net::CancelToken;

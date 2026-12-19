@@ -16,8 +16,13 @@
 //!   `frameRate`, `mimeType`, `BaseURL`, `SegmentTemplate`, `SegmentBase`.
 //! - `<SegmentTemplate>`: `initialization`, `media`, `timescale`, `duration`,
 //!   `startNumber`, `presentationTimeOffset`, `<SegmentTimeline><S t d r/></SegmentTimeline>`.
-//! - `<SegmentBase>`: `indexRange`, `timescale`, `presentationTimeOffset`,
+//! - `<SegmentBase>` (Representation or AdaptationSet): `indexRange`,
+//!   `timescale`, `presentationTimeOffset`,
 //!   `<Initialization range="..." sourceURL="..."/>`.
+//! - `<SegmentList>` (Period, AdaptationSet or Representation): `duration`,
+//!   `timescale`, `startNumber`, `presentationTimeOffset`,
+//!   `<Initialization sourceURL range/>`, `<SegmentURL media mediaRange/>`,
+//!   `<SegmentTimeline>`.
 
 use crate::{PlayerError, Result};
 
@@ -56,6 +61,7 @@ pub struct DashPeriod {
     pub duration: Option<f64>,
     pub base_urls: Vec<String>,
     pub segment_template: Option<DashSegmentTemplate>,
+    pub segment_list: Option<DashSegmentList>,
     pub adaptation_sets: Vec<DashAdaptationSet>,
 }
 
@@ -69,6 +75,8 @@ pub struct DashAdaptationSet {
     pub codecs: Option<String>,
     pub base_urls: Vec<String>,
     pub segment_template: Option<DashSegmentTemplate>,
+    pub segment_list: Option<DashSegmentList>,
+    pub segment_base: Option<DashSegmentBase>,
     pub representations: Vec<DashRepresentation>,
 }
 
@@ -85,6 +93,32 @@ pub struct DashRepresentation {
     pub base_urls: Vec<String>,
     pub segment_template: Option<DashSegmentTemplate>,
     pub segment_base: Option<DashSegmentBase>,
+    pub segment_list: Option<DashSegmentList>,
+}
+
+/// A `<SegmentList>` element: explicit segment URLs (or byte ranges of one
+/// file).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DashSegmentList {
+    pub timescale: Option<u64>,
+    pub duration: Option<u64>,
+    pub start_number: Option<u64>,
+    pub presentation_time_offset: Option<u64>,
+    /// `<Initialization sourceURL>`.
+    pub initialization: Option<String>,
+    /// `<Initialization range>`.
+    pub initialization_range: Option<String>,
+    pub segment_urls: Vec<DashSegmentUrl>,
+    pub timeline: Vec<DashTimelineEntry>,
+}
+
+/// A `<SegmentURL>` of a [`DashSegmentList`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DashSegmentUrl {
+    /// `media`; `None`: the representation's `BaseURL` itself.
+    pub media: Option<String>,
+    /// `mediaRange` (`first-last`, inclusive).
+    pub media_range: Option<String>,
 }
 
 /// A `<SegmentTemplate>` element (may appear on Period, AdaptationSet, or Representation).
@@ -136,6 +170,22 @@ pub struct DashSegment {
     pub start_secs: f64,
     /// Segment duration in seconds.
     pub duration_secs: f64,
+    /// Byte range `(offset, length)` of `url` holding the segment
+    /// (`SegmentURL@mediaRange`); `None`: the whole resource.
+    pub media_range: Option<(u64, u64)>,
+    /// Byte range `(offset, length)` of `init_url` (`Initialization@range`).
+    pub init_range: Option<(u64, u64)>,
+    /// `presentationTimeOffset` in seconds: subtracted from the media's own
+    /// timestamps to place them on the period's timeline.
+    pub presentation_time_offset_secs: f64,
+}
+
+/// Parses a DASH byte range `first-last` (inclusive) into `(offset, length)`.
+pub fn parse_byte_range(s: &str) -> Option<(u64, u64)> {
+    let (a, b) = s.trim().split_once('-')?;
+    let a: u64 = a.trim().parse().ok()?;
+    let b: u64 = b.trim().parse().ok()?;
+    (b >= a).then(|| (a, b - a + 1))
 }
 
 /// Values substituted into `$...$` placeholders inside a `SegmentTemplate`.
@@ -275,20 +325,59 @@ pub fn parse_mpd(xml: &str) -> Result<DashManifest> {
                         ),
                         "SegmentTemplate",
                     ) => Frame::SegmentTemplate(parse_segment_template_attrs(&attrs)),
-                    (Some(FrameKind::SegmentTemplate), "SegmentTimeline") => Frame::SegmentTimeline,
-                    (Some(FrameKind::SegmentTimeline), "S") => {
-                        let entry = parse_timeline_entry_attrs(&attrs)?;
-                        // Attach to the parent SegmentTimeline -> SegmentTemplate
-                        if let Some(Frame::SegmentTemplate(st)) = stack
-                            .iter_mut()
-                            .rev()
-                            .find(|f| matches!(f, Frame::SegmentTemplate(_)))
-                        {
-                            st.timeline.push(entry);
+                    (
+                        Some(
+                            FrameKind::Period
+                            | FrameKind::AdaptationSet
+                            | FrameKind::Representation,
+                        ),
+                        "SegmentList",
+                    ) => Frame::SegmentList(parse_segment_list_attrs(&attrs)),
+                    (Some(FrameKind::SegmentList), "Initialization") => {
+                        if let Some(Frame::SegmentList(sl)) = stack.last_mut() {
+                            for (k, v) in &attrs {
+                                match local_name(k) {
+                                    "range" => sl.initialization_range = Some(v.clone()),
+                                    "sourceURL" => sl.initialization = Some(v.clone()),
+                                    _ => {}
+                                }
+                            }
                         }
                         Frame::Other(local.to_string())
                     }
-                    (Some(FrameKind::Representation), "SegmentBase") => {
+                    (Some(FrameKind::SegmentList), "SegmentURL") => {
+                        if let Some(Frame::SegmentList(sl)) = stack.last_mut() {
+                            let mut u = DashSegmentUrl::default();
+                            for (k, v) in &attrs {
+                                match local_name(k) {
+                                    "media" => u.media = Some(v.clone()),
+                                    "mediaRange" => u.media_range = Some(v.clone()),
+                                    _ => {}
+                                }
+                            }
+                            if sl.segment_urls.len() < MAX_EXPANDED_SEGMENTS {
+                                sl.segment_urls.push(u);
+                            }
+                        }
+                        Frame::Other(local.to_string())
+                    }
+                    (
+                        Some(FrameKind::SegmentTemplate | FrameKind::SegmentList),
+                        "SegmentTimeline",
+                    ) => Frame::SegmentTimeline,
+                    (Some(FrameKind::SegmentTimeline), "S") => {
+                        let entry = parse_timeline_entry_attrs(&attrs)?;
+                        // Attach to the parent SegmentTimeline's template or list.
+                        match stack.iter_mut().rev().find(|f| {
+                            matches!(f, Frame::SegmentTemplate(_) | Frame::SegmentList(_))
+                        }) {
+                            Some(Frame::SegmentTemplate(st)) => st.timeline.push(entry),
+                            Some(Frame::SegmentList(sl)) => sl.timeline.push(entry),
+                            _ => {}
+                        }
+                        Frame::Other(local.to_string())
+                    }
+                    (Some(FrameKind::Representation | FrameKind::AdaptationSet), "SegmentBase") => {
                         Frame::SegmentBase(parse_segment_base_attrs(&attrs))
                     }
                     (Some(FrameKind::SegmentBase), "Initialization") => {
@@ -492,6 +581,52 @@ pub fn expand_segments(
     adaptation: &DashAdaptationSet,
     representation: &DashRepresentation,
 ) -> Vec<DashSegment> {
+    let base_url = effective_base_url(manifest, period, adaptation, representation);
+    let mut segments = expand_segments_relative(manifest, period, adaptation, representation);
+    for s in &mut segments {
+        s.url = join_base_url(base_url.as_deref(), &s.url);
+        s.init_url = s
+            .init_url
+            .take()
+            .map(|u| join_base_url(base_url.as_deref(), &u));
+    }
+    segments
+}
+
+/// The `BaseURL`s of each level (MPD, Period, AdaptationSet,
+/// Representation), outermost first: each resolves against the one before
+/// (the first of a level is preferred; the others are failover).
+pub fn base_url_layers<'a>(
+    manifest: &'a DashManifest,
+    period: &'a DashPeriod,
+    adaptation: &'a DashAdaptationSet,
+    representation: &'a DashRepresentation,
+) -> [&'a [String]; 4] {
+    [
+        &manifest.base_urls,
+        &period.base_urls,
+        &adaptation.base_urls,
+        &representation.base_urls,
+    ]
+}
+
+/// [`expand_segments`] without the `BaseURL`s: `url` and `init_url` are the
+/// references as the manifest writes them (an empty `url` is the
+/// representation's `BaseURL` itself), to resolve against
+/// [`base_url_layers`]. Handles `SegmentTemplate` and `SegmentList`.
+pub fn expand_segments_relative(
+    manifest: &DashManifest,
+    period: &DashPeriod,
+    adaptation: &DashAdaptationSet,
+    representation: &DashRepresentation,
+) -> Vec<DashSegment> {
+    if let Some(list) = merge_lists(
+        period.segment_list.as_ref(),
+        adaptation.segment_list.as_ref(),
+        representation.segment_list.as_ref(),
+    ) {
+        return expand_list(manifest, period, &list);
+    }
     let Some(template) = merge_templates(
         period.segment_template.as_ref(),
         adaptation.segment_template.as_ref(),
@@ -507,7 +642,7 @@ pub fn expand_segments(
     let timescale = template.timescale.unwrap_or(1).max(1) as f64;
     let start_number = template.start_number.unwrap_or(1);
     let pto = template.presentation_time_offset.unwrap_or(0);
-    let base_url = effective_base_url(manifest, period, adaptation, representation);
+    let pto_secs = pto as f64 / timescale;
     let total_duration = period.duration.or(manifest.media_presentation_duration);
 
     let init_url = template.initialization.as_deref().map(|tpl| {
@@ -517,8 +652,7 @@ pub fn expand_segments(
             bandwidth: representation.bandwidth,
             time: 0,
         };
-        let rendered = format_segment_template(tpl, &vars);
-        join_base_url(base_url.as_deref(), &rendered)
+        format_segment_template(tpl, &vars)
     });
 
     let mut segments = Vec::new();
@@ -566,10 +700,13 @@ pub fn expand_segments(
                 segments.push(DashSegment {
                     number: seg_num,
                     time: cursor_time,
-                    url: join_base_url(base_url.as_deref(), &rendered),
+                    url: rendered,
                     init_url: init_url.clone(),
                     start_secs,
                     duration_secs,
+                    media_range: None,
+                    init_range: None,
+                    presentation_time_offset_secs: pto_secs,
                 });
                 cursor_time = cursor_time.saturating_add(entry.d);
                 seg_num = seg_num.saturating_add(1);
@@ -600,20 +737,146 @@ pub fn expand_segments(
             time,
         };
         let rendered = format_segment_template(media_tpl, &vars);
-        let start_secs = (time as f64 - pto as f64) / timescale;
+        // Number-based timing is already on the period's timeline;
+        // presentationTimeOffset only maps the media's own timestamps.
+        let start_secs = time as f64 / timescale;
         let remaining = (total_secs - i as f64 * seg_dur_secs).max(0.0);
         let duration_secs = seg_dur_secs.min(remaining);
         segments.push(DashSegment {
             number: seg_num,
             time,
-            url: join_base_url(base_url.as_deref(), &rendered),
+            url: rendered,
             init_url: init_url.clone(),
             start_secs,
             duration_secs,
+            media_range: None,
+            init_range: None,
+            presentation_time_offset_secs: pto_secs,
         });
     }
 
     segments
+}
+
+/// Expands a `SegmentList`: one segment per `SegmentURL`, timed by its
+/// `SegmentTimeline` or fixed `duration`.
+fn expand_list(
+    manifest: &DashManifest,
+    period: &DashPeriod,
+    list: &DashSegmentList,
+) -> Vec<DashSegment> {
+    let timescale = list.timescale.unwrap_or(1).max(1) as f64;
+    let start_number = list.start_number.unwrap_or(1);
+    let pto = list.presentation_time_offset.unwrap_or(0);
+    let init_url = list
+        .initialization
+        .clone()
+        .or_else(|| list.initialization_range.as_ref().map(|_| String::new()));
+    let init_range = list
+        .initialization_range
+        .as_deref()
+        .and_then(parse_byte_range);
+    let total = period.duration.or(manifest.media_presentation_duration);
+    // (time, duration) of each listed segment, in timescale units.
+    let mut times: Vec<(u64, u64)> = Vec::new();
+    let mut cursor = 0u64;
+    for entry in &list.timeline {
+        if let Some(t) = entry.t {
+            cursor = t;
+        }
+        let repeat = if entry.r >= 0 {
+            entry.r.saturating_add(1) as usize
+        } else {
+            list.segment_urls.len().saturating_sub(times.len())
+        };
+        for _ in 0..repeat {
+            if times.len() >= list.segment_urls.len() {
+                break;
+            }
+            times.push((cursor, entry.d));
+            cursor = cursor.saturating_add(entry.d);
+        }
+    }
+    let mut segments = Vec::new();
+    for (i, url) in list
+        .segment_urls
+        .iter()
+        .enumerate()
+        .take(MAX_EXPANDED_SEGMENTS)
+    {
+        // Timeline entries are media time (minus presentationTimeOffset);
+        // `@duration` counts from the period start.
+        let (time, dur, pto_here) = match times.get(i) {
+            Some(&(t, d)) => (t, d, pto),
+            None => match list.duration {
+                Some(d) if d > 0 => ((i as u64).saturating_mul(d), d, 0),
+                _ => {
+                    // A single segment without timing spans the period.
+                    if list.segment_urls.len() == 1 {
+                        let d = total.map_or(0, |t| (t * timescale).round().max(0.0) as u64);
+                        (0, d, 0)
+                    } else {
+                        return Vec::new();
+                    }
+                }
+            },
+        };
+        let media_range = url.media_range.as_deref().and_then(parse_byte_range);
+        if url.media_range.is_some() && media_range.is_none() {
+            return Vec::new();
+        }
+        let start_secs = (time as f64 - pto_here as f64) / timescale;
+        let mut duration_secs = dur as f64 / timescale;
+        if let Some(t) = total.filter(|t| t.is_finite() && *t > 0.0) {
+            duration_secs = duration_secs.min((t - start_secs).max(0.0));
+        }
+        segments.push(DashSegment {
+            number: start_number.saturating_add(i as u64),
+            time,
+            url: url.media.clone().unwrap_or_default(),
+            init_url: init_url.clone(),
+            start_secs,
+            duration_secs,
+            media_range,
+            init_range,
+            presentation_time_offset_secs: pto as f64 / timescale,
+        });
+    }
+    segments
+}
+
+fn merge_lists(
+    period: Option<&DashSegmentList>,
+    adaptation: Option<&DashSegmentList>,
+    representation: Option<&DashSegmentList>,
+) -> Option<DashSegmentList> {
+    let mut out: Option<DashSegmentList> = None;
+    for layer in [period, adaptation, representation].into_iter().flatten() {
+        let dst = out.get_or_insert_with(DashSegmentList::default);
+        if layer.timescale.is_some() {
+            dst.timescale = layer.timescale;
+        }
+        if layer.duration.is_some() {
+            dst.duration = layer.duration;
+        }
+        if layer.start_number.is_some() {
+            dst.start_number = layer.start_number;
+        }
+        if layer.presentation_time_offset.is_some() {
+            dst.presentation_time_offset = layer.presentation_time_offset;
+        }
+        if layer.initialization.is_some() || layer.initialization_range.is_some() {
+            dst.initialization = layer.initialization.clone();
+            dst.initialization_range = layer.initialization_range.clone();
+        }
+        if !layer.segment_urls.is_empty() {
+            dst.segment_urls = layer.segment_urls.clone();
+        }
+        if !layer.timeline.is_empty() {
+            dst.timeline = layer.timeline.clone();
+        }
+    }
+    out.filter(|l| !l.segment_urls.is_empty())
 }
 
 fn merge_templates(
@@ -675,6 +938,14 @@ fn effective_base_url(
 }
 
 fn join_base_url(base: Option<&str>, relative: &str) -> String {
+    // An absolute base joins like a browser would (RFC 3986): `../`, `/x`,
+    // `?q` and the like resolve properly.
+    if let Some(joined) = base
+        .and_then(|b| url::Url::parse(b).ok())
+        .and_then(|b| b.join(relative).ok())
+    {
+        return joined.to_string();
+    }
     if relative.contains("://") || relative.starts_with('/') {
         return relative.to_string();
     }
@@ -712,6 +983,20 @@ fn parse_segment_template_attrs(attrs: &[(String, String)]) -> DashSegmentTempla
         }
     }
     st
+}
+
+fn parse_segment_list_attrs(attrs: &[(String, String)]) -> DashSegmentList {
+    let mut sl = DashSegmentList::default();
+    for (k, v) in attrs {
+        match local_name(k) {
+            "timescale" => sl.timescale = v.trim().parse::<u64>().ok(),
+            "duration" => sl.duration = v.trim().parse::<u64>().ok(),
+            "startNumber" => sl.start_number = v.trim().parse::<u64>().ok(),
+            "presentationTimeOffset" => sl.presentation_time_offset = v.trim().parse::<u64>().ok(),
+            _ => {}
+        }
+    }
+    sl
 }
 
 fn parse_segment_base_attrs(attrs: &[(String, String)]) -> DashSegmentBase {
@@ -763,6 +1048,7 @@ enum FrameKind {
     SegmentTemplate,
     SegmentTimeline,
     SegmentBase,
+    SegmentList,
     BaseUrl,
     Other,
 }
@@ -775,6 +1061,7 @@ enum Frame {
     SegmentTemplate(DashSegmentTemplate),
     SegmentTimeline,
     SegmentBase(DashSegmentBase),
+    SegmentList(DashSegmentList),
     BaseUrl(String),
     Other(String),
 }
@@ -789,6 +1076,7 @@ impl Frame {
             Frame::SegmentTemplate(_) => FrameKind::SegmentTemplate,
             Frame::SegmentTimeline => FrameKind::SegmentTimeline,
             Frame::SegmentBase(_) => FrameKind::SegmentBase,
+            Frame::SegmentList(_) => FrameKind::SegmentList,
             Frame::BaseUrl(_) => FrameKind::BaseUrl,
             Frame::Other(_) => FrameKind::Other,
         }
@@ -803,6 +1091,7 @@ impl Frame {
             Frame::SegmentTemplate(_) => "SegmentTemplate",
             Frame::SegmentTimeline => "SegmentTimeline",
             Frame::SegmentBase(_) => "SegmentBase",
+            Frame::SegmentList(_) => "SegmentList",
             Frame::BaseUrl(_) => "BaseURL",
             Frame::Other(name) => name.as_str(),
         }
@@ -835,11 +1124,17 @@ fn attach_frame(stack: &mut [Frame], manifest: &mut Option<DashManifest>, frame:
             Some(Frame::Representation(r)) => r.segment_template = Some(st),
             _ => {}
         },
-        Frame::SegmentBase(sb) => {
-            if let Some(Frame::Representation(r)) = stack.last_mut() {
-                r.segment_base = Some(sb);
-            }
-        }
+        Frame::SegmentBase(sb) => match stack.last_mut() {
+            Some(Frame::Representation(r)) => r.segment_base = Some(sb),
+            Some(Frame::AdaptationSet(a)) => a.segment_base = Some(sb),
+            _ => {}
+        },
+        Frame::SegmentList(sl) => match stack.last_mut() {
+            Some(Frame::Period(p)) => p.segment_list = Some(sl),
+            Some(Frame::AdaptationSet(a)) => a.segment_list = Some(sl),
+            Some(Frame::Representation(r)) => r.segment_list = Some(sl),
+            _ => {}
+        },
         Frame::BaseUrl(url) => {
             let trimmed = url.trim().to_string();
             if !trimmed.is_empty() {
@@ -1317,5 +1612,52 @@ mod tests {
         let mpd = parse_mpd(xml).unwrap();
         assert_eq!(mpd.base_urls, vec!["https://cdn.example.com/a&b/"]);
         assert_eq!(mpd.periods.len(), 1);
+    }
+
+    #[test]
+    fn parses_and_expands_segment_lists() {
+        let xml = r#"<MPD type="static" mediaPresentationDuration="PT5S">
+  <BaseURL>https://cdn.example.com/a/</BaseURL>
+  <Period><AdaptationSet contentType="video">
+    <SegmentList timescale="1000" duration="2000" presentationTimeOffset="500">
+      <Initialization sourceURL="init.mp4" range="0-99"/>
+    </SegmentList>
+    <Representation id="v" bandwidth="1" codecs="avc1.4d401e">
+      <BaseURL>../b/v.mp4</BaseURL>
+      <SegmentList>
+        <SegmentURL mediaRange="100-1099"/>
+        <SegmentURL mediaRange="1100-1599"/>
+        <SegmentURL media="tail.m4s"/>
+      </SegmentList>
+    </Representation>
+  </AdaptationSet></Period></MPD>"#;
+        let m = parse_mpd(xml).unwrap();
+        let (p, a) = (&m.periods[0], &m.periods[0].adaptation_sets[0]);
+        let r = &a.representations[0];
+        let list = r.segment_list.as_ref().unwrap();
+        assert_eq!(list.segment_urls.len(), 3);
+        assert_eq!(list.segment_urls[0].media, None);
+        let segs = expand_segments(&m, p, a, r);
+        assert_eq!(segs.len(), 3);
+        // URL joins follow RFC 3986: `../b/` climbs out of `/a/`.
+        assert_eq!(segs[0].url, "https://cdn.example.com/b/v.mp4");
+        assert_eq!(segs[2].url, "https://cdn.example.com/b/tail.m4s");
+        assert_eq!(segs[0].media_range, Some((100, 1000)));
+        assert_eq!(segs[1].media_range, Some((1100, 500)));
+        assert_eq!(segs[2].media_range, None);
+        assert_eq!(
+            segs[0].init_url.as_deref(),
+            Some("https://cdn.example.com/b/init.mp4")
+        );
+        assert_eq!(segs[0].init_range, Some((0, 100)));
+        assert!((segs[1].start_secs - 2.0).abs() < 1e-9);
+        assert!(
+            (segs[2].duration_secs - 1.0).abs() < 1e-9,
+            "clipped to the period"
+        );
+        assert!((segs[0].presentation_time_offset_secs - 0.5).abs() < 1e-9);
+        // Byte ranges must be well formed.
+        assert_eq!(parse_byte_range("10-9"), None);
+        assert_eq!(parse_byte_range("5-5"), Some((5, 1)));
     }
 }
