@@ -1533,4 +1533,29 @@ mod tests {
             (5347, 7312, DC_QLOOKUP[1][240] as i16, 7312)
         );
     }
+    #[test]
+    fn damaged_headers_and_superframes_do_not_panic() {
+        for (what, data) in [
+            ("vp9 profile 0 key frame", keyframe(0, false, 2, 1920, 1080)),
+            ("vp9 profile 2 key frame", keyframe(2, true, 9, 3840, 2160)),
+            ("vp9 profile 1 key frame", keyframe(1, false, 7, 640, 360)),
+        ] {
+            crate::robust::hammer(what, &data, |b| {
+                let Ok(h) = Vp9FrameHeader::parse(&b) else {
+                    return false;
+                };
+                let _ = (h.is_keyframe(), h.lossless(), h.color.color_signal());
+                for segment in 0..8 {
+                    let _ = h.segment_dequant(segment);
+                }
+                true
+            });
+        }
+        let marker = 0xc0 | (1 << 3) | 1;
+        let sf = vec![1u8, 2, 3, 4, 5, marker, 3, 0, 2, 0, marker];
+        crate::robust::hammer("vp9 superframe", &sf, |b| {
+            let parts = split_vp9_superframe(&b);
+            parts.iter().map(|p| p.len()).sum::<usize>() <= b.len()
+        });
+    }
 }

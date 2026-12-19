@@ -43,11 +43,14 @@ impl DpbPicture {
 
     /// FrameNumWrap (= PicNum for frames) relative to the current frame_num.
     pub fn pic_num(&self, curr_frame_num: u32, max_frame_num: u32) -> i32 {
-        if self.frame_num > curr_frame_num {
-            self.frame_num as i32 - max_frame_num as i32
+        // A parsed frame_num is below max_frame_num; clamp so a hostile
+        // header cannot overflow the arithmetic.
+        let wrap = if self.frame_num > curr_frame_num {
+            i64::from(self.frame_num) - i64::from(max_frame_num)
         } else {
-            self.frame_num as i32
-        }
+            i64::from(self.frame_num)
+        };
+        wrap.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
     }
 
     fn same_ref(&self, other: &DpbPicture) -> bool {
@@ -107,6 +110,11 @@ impl Default for Dpb {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// A POC computed in 64 bits, back in 32 or an error.
+fn to_i32(v: i64) -> Result<i32> {
+    i32::try_from(v).map_err(|_| err("pic order count overflow"))
 }
 
 fn err(msg: impl Into<String>) -> PlayerError {
@@ -217,6 +225,12 @@ impl Dpb {
         self.configure(sps);
         let mut output = Vec::new();
         let max_frame_num = sps.max_frame_num();
+        if sh.frame_num >= max_frame_num {
+            return Err(err(format!(
+                "frame_num {} is outside 0..{max_frame_num}",
+                sh.frame_num
+            )));
+        }
         if sh.is_idr() {
             self.has_prev = true;
         } else if self.has_prev
@@ -225,7 +239,7 @@ impl Dpb {
         {
             output.extend(self.fill_frame_num_gap(sps, sh.frame_num));
         }
-        let cur = self.compute_poc(sps, sh);
+        let cur = self.compute_poc(sps, sh)?;
         self.has_prev = true;
         Ok((cur, output))
     }
@@ -239,7 +253,8 @@ impl Dpb {
         while unused != frame_num && guard < max_frame_num {
             guard += 1;
             let offset = if self.prev_frame_num > unused {
-                self.prev_frame_num_offset + max_frame_num as i32
+                self.prev_frame_num_offset
+                    .saturating_add(max_frame_num as i32)
             } else {
                 self.prev_frame_num_offset
             };
@@ -268,7 +283,7 @@ impl Dpb {
     }
 
     /// 8.2.1: TopFieldOrderCnt / BottomFieldOrderCnt of the current frame.
-    fn compute_poc(&self, sps: &Sps, sh: &SliceHeader) -> CurrentPicture {
+    fn compute_poc(&self, sps: &Sps, sh: &SliceHeader) -> Result<CurrentPicture> {
         let idr = sh.is_idr();
         let max_frame_num = sps.max_frame_num() as i32;
         let mut cur = CurrentPicture {
@@ -282,9 +297,11 @@ impl Dpb {
             frame_num_offset: 0,
             marking: sh.dec_ref_pic_marking.clone(),
         };
-        let frame_num_offset = || -> i32 {
+        // Hostile streams can push every sum past 32 bits: the arithmetic
+        // is done in 64 bits and a result that does not fit is an error.
+        let frame_num_offset = || -> Result<i32> {
             if idr {
-                0
+                Ok(0)
             } else {
                 let prev_offset = if self.prev_has_mmco5 {
                     0
@@ -292,9 +309,9 @@ impl Dpb {
                     self.prev_frame_num_offset
                 };
                 if self.prev_frame_num > sh.frame_num {
-                    prev_offset + max_frame_num
+                    to_i32(i64::from(prev_offset) + i64::from(max_frame_num))
                 } else {
-                    prev_offset
+                    Ok(prev_offset)
                 }
             }
         };
@@ -305,8 +322,9 @@ impl Dpb {
                 } else {
                     (self.prev_poc_msb, self.prev_poc_lsb)
                 };
-                let max_lsb = sps.max_pic_order_cnt_lsb() as i32;
-                let lsb = sh.pic_order_cnt_lsb as i32;
+                let (prev_msb, prev_lsb) = (i64::from(prev_msb), i64::from(prev_lsb));
+                let max_lsb = i64::from(sps.max_pic_order_cnt_lsb());
+                let lsb = i64::from(sh.pic_order_cnt_lsb);
                 let msb = if lsb < prev_lsb && prev_lsb - lsb >= max_lsb / 2 {
                     prev_msb + max_lsb
                 } else if lsb > prev_lsb && lsb - prev_lsb > max_lsb / 2 {
@@ -314,56 +332,64 @@ impl Dpb {
                 } else {
                     prev_msb
                 };
-                cur.pic_order_cnt_msb = msb;
-                cur.top_field_order_cnt = msb + lsb;
-                cur.bottom_field_order_cnt =
-                    cur.top_field_order_cnt + sh.delta_pic_order_cnt_bottom;
+                cur.pic_order_cnt_msb = to_i32(msb)?;
+                cur.top_field_order_cnt = to_i32(msb + lsb)?;
+                cur.bottom_field_order_cnt = to_i32(
+                    i64::from(cur.top_field_order_cnt) + i64::from(sh.delta_pic_order_cnt_bottom),
+                )?;
             }
             1 => {
-                let offset = frame_num_offset();
+                let offset = frame_num_offset()?;
                 cur.frame_num_offset = offset;
-                let n = sps.offset_for_ref_frame.len() as i32;
+                let n = sps.offset_for_ref_frame.len() as i64;
                 let mut abs_frame_num = if n != 0 {
-                    offset + sh.frame_num as i32
+                    i64::from(offset) + i64::from(sh.frame_num)
                 } else {
                     0
                 };
                 if sh.nal_ref_idc == 0 && abs_frame_num > 0 {
                     abs_frame_num -= 1;
                 }
-                let mut expected = 0i32;
+                let mut expected = 0i64;
                 if abs_frame_num > 0 {
                     let cycle_cnt = (abs_frame_num - 1) / n;
                     let in_cycle = (abs_frame_num - 1) % n;
-                    let delta_per_cycle: i32 = sps.offset_for_ref_frame.iter().sum();
-                    expected = cycle_cnt * delta_per_cycle;
+                    let delta_per_cycle: i64 =
+                        sps.offset_for_ref_frame.iter().map(|&d| i64::from(d)).sum();
+                    expected = cycle_cnt
+                        .checked_mul(delta_per_cycle)
+                        .ok_or_else(|| err("pic order count overflow"))?;
                     expected += sps.offset_for_ref_frame[..=in_cycle as usize]
                         .iter()
-                        .sum::<i32>();
+                        .map(|&d| i64::from(d))
+                        .sum::<i64>();
                 }
                 if sh.nal_ref_idc == 0 {
-                    expected += sps.offset_for_non_ref_pic;
+                    expected += i64::from(sps.offset_for_non_ref_pic);
                 }
-                cur.top_field_order_cnt = expected + sh.delta_pic_order_cnt[0];
-                cur.bottom_field_order_cnt = cur.top_field_order_cnt
-                    + sps.offset_for_top_to_bottom_field
-                    + sh.delta_pic_order_cnt[1];
+                let top = expected + i64::from(sh.delta_pic_order_cnt[0]);
+                cur.top_field_order_cnt = to_i32(top)?;
+                cur.bottom_field_order_cnt = to_i32(
+                    top + i64::from(sps.offset_for_top_to_bottom_field)
+                        + i64::from(sh.delta_pic_order_cnt[1]),
+                )?;
             }
             _ => {
-                let offset = frame_num_offset();
+                let offset = frame_num_offset()?;
                 cur.frame_num_offset = offset;
+                let n = i64::from(offset) + i64::from(sh.frame_num);
                 let temp = if idr {
                     0
                 } else if sh.nal_ref_idc == 0 {
-                    2 * (offset + sh.frame_num as i32) - 1
+                    2 * n - 1
                 } else {
-                    2 * (offset + sh.frame_num as i32)
+                    2 * n
                 };
-                cur.top_field_order_cnt = temp;
-                cur.bottom_field_order_cnt = temp;
+                cur.top_field_order_cnt = to_i32(temp)?;
+                cur.bottom_field_order_cnt = cur.top_field_order_cnt;
             }
         }
-        cur
+        Ok(cur)
     }
 
     fn short_term_refs(&self) -> impl Iterator<Item = &DpbPicture> {
@@ -547,9 +573,29 @@ impl Dpb {
                 .min_by_key(|p| p.pic_num(curr_frame_num, mf));
             match oldest {
                 Some(p) => p.reference = Reference::None,
-                None => return,
+                None => {
+                    // Only long-term frames are left (a stream whose MMCOs
+                    // overfill the DPB): drop the lowest index so the
+                    // reference set stays within max_num_ref_frames.
+                    let lowest = self
+                        .pictures
+                        .iter_mut()
+                        .filter(|p| p.reference == Reference::LongTerm)
+                        .min_by_key(|p| p.long_term_frame_idx);
+                    match lowest {
+                        Some(p) => p.reference = Reference::None,
+                        None => return,
+                    }
+                }
             }
         }
+    }
+
+    /// Whether `idx` is a long-term frame index the DPB currently allows
+    /// (at most MaxLongTermFrameIdx, which is "none" until MMCO 4 or a
+    /// long-term IDR sets it).
+    fn long_term_idx_allowed(&self, idx: u32) -> bool {
+        self.max_long_term_frame_idx.is_some_and(|max| idx <= max)
     }
 
     /// 8.2.5.4: adaptive memory control. Returns true when the current
@@ -561,10 +607,11 @@ impl Dpb {
         for m in &cur.marking.mmcos {
             match m.op {
                 1 => {
-                    let pic_num_x = curr_pic_num - (m.difference_of_pic_nums_minus1 as i32 + 1);
+                    let pic_num_x =
+                        i64::from(curr_pic_num) - (i64::from(m.difference_of_pic_nums_minus1) + 1);
                     for p in &mut self.pictures {
                         if p.reference == Reference::ShortTerm
-                            && p.pic_num(cur.frame_num, mf) == pic_num_x
+                            && i64::from(p.pic_num(cur.frame_num, mf)) == pic_num_x
                         {
                             p.reference = Reference::None;
                         }
@@ -580,7 +627,11 @@ impl Dpb {
                     }
                 }
                 3 => {
-                    let pic_num_x = curr_pic_num - (m.difference_of_pic_nums_minus1 as i32 + 1);
+                    if !self.long_term_idx_allowed(m.long_term_frame_idx) {
+                        continue;
+                    }
+                    let pic_num_x =
+                        i64::from(curr_pic_num) - (i64::from(m.difference_of_pic_nums_minus1) + 1);
                     for p in &mut self.pictures {
                         if p.reference == Reference::LongTerm
                             && p.long_term_frame_idx == m.long_term_frame_idx
@@ -590,7 +641,7 @@ impl Dpb {
                     }
                     for p in &mut self.pictures {
                         if p.reference == Reference::ShortTerm
-                            && p.pic_num(cur.frame_num, mf) == pic_num_x
+                            && i64::from(p.pic_num(cur.frame_num, mf)) == pic_num_x
                         {
                             p.reference = Reference::LongTerm;
                             p.long_term_frame_idx = m.long_term_frame_idx;
@@ -617,6 +668,9 @@ impl Dpb {
                     current_long_term = None;
                 }
                 6 => {
+                    if !self.long_term_idx_allowed(m.long_term_frame_idx) {
+                        continue;
+                    }
                     for p in &mut self.pictures {
                         if p.reference == Reference::LongTerm
                             && p.long_term_frame_idx == m.long_term_frame_idx
@@ -669,10 +723,8 @@ impl Dpb {
                     }
                     None => reference = Reference::ShortTerm,
                 }
-                if reference == Reference::ShortTerm {
-                    // Keep the stream within max_num_ref_frames even if its MMCOs do not.
-                    self.sliding_window(cur.frame_num);
-                }
+                // Keep the stream within max_num_ref_frames even if its MMCOs do not.
+                self.sliding_window(cur.frame_num);
             } else {
                 self.sliding_window(cur.frame_num);
                 reference = Reference::ShortTerm;
@@ -681,8 +733,8 @@ impl Dpb {
 
         if mmco5 {
             let temp = cur.poc();
-            cur.top_field_order_cnt -= temp;
-            cur.bottom_field_order_cnt -= temp;
+            cur.top_field_order_cnt = cur.top_field_order_cnt.saturating_sub(temp);
+            cur.bottom_field_order_cnt = cur.bottom_field_order_cnt.saturating_sub(temp);
         }
 
         // Update the POC / frame_num history.
@@ -933,6 +985,53 @@ mod tests {
     }
 
     #[test]
+    fn mmco_long_term_index_must_be_allowed() {
+        let s = sps(2, 3, None);
+        let mut dpb = Dpb::new();
+        decode(&mut dpb, &s, &slice(SliceType::I, true, 3, 0, 0), 0);
+        // MMCO 6 without a MaxLongTermFrameIdx is ignored: the picture
+        // stays short-term and the DPB does not grow past max_num_ref_frames.
+        for i in 1..30u32 {
+            let mut sh = slice(SliceType::P, false, 2, i % 16, 0);
+            sh.dec_ref_pic_marking.adaptive_ref_pic_marking_mode_flag = true;
+            sh.dec_ref_pic_marking.mmcos = vec![Mmco {
+                op: 6,
+                long_term_frame_idx: i,
+                ..Default::default()
+            }];
+            decode(&mut dpb, &s, &sh, i);
+            assert!(dpb.references().count() <= 3, "picture {i}");
+            assert!(dpb
+                .references()
+                .all(|p| p.reference == Reference::ShortTerm));
+        }
+    }
+
+    #[test]
+    fn poc_overflow_is_an_error() {
+        let mut s = sps(1, 3, None);
+        s.offset_for_ref_frame = vec![i32::MAX, i32::MAX];
+        let mut dpb = Dpb::new();
+        decode(&mut dpb, &s, &slice(SliceType::I, true, 3, 0, 0), 0);
+        let mut hit = false;
+        for i in 1..20u32 {
+            let sh = slice(SliceType::P, false, 2, i % 16, 0);
+            if dpb.begin_picture(&s, &sh).is_err() {
+                hit = true;
+                break;
+            }
+        }
+        assert!(hit, "an offset sum past 32 bits is refused");
+        let mut s0 = sps(0, 3, None);
+        s0.log2_max_pic_order_cnt_lsb_minus4 = 12;
+        let mut sh = slice(SliceType::I, true, 3, 0, 0);
+        sh.delta_pic_order_cnt_bottom = i32::MAX;
+        sh.pic_order_cnt_lsb = 100;
+        let mut dpb = Dpb::new();
+        assert!(dpb.begin_picture(&s0, &sh).is_err());
+    }
+
+    #[test]
     fn mmco_long_term_and_reset() {
         let s = sps(2, 3, None);
         let mut dpb = Dpb::new();
@@ -1027,5 +1126,76 @@ mod tests {
             ]
         );
         assert_eq!(dpb.ids_in_use().collect::<Vec<_>>(), vec![4]);
+    }
+    /// Random, often nonsensical, slice sequences: frame_num gaps, huge POC
+    /// fields, every MMCO with edge values, list modifications. Errors are
+    /// fine; panics, overflow and a DPB that outgrows its limits are not.
+    #[test]
+    fn random_slice_sequences_never_panic_or_grow() {
+        use crate::bitstream::h264::{Mmco, RefPicListModification};
+        use crate::robust::Rng;
+        for poc_type in 0..3u32 {
+            for seed in 1..=30u64 {
+                let mut rng = Rng(seed * 0x9E37 + u64::from(poc_type) * 77 + 1);
+                let mut s = sps(poc_type, 1 + rng.below(6) as u32, Some(rng.below(4) as u32));
+                if poc_type == 1 {
+                    s.offset_for_ref_frame = (0..rng.below(4)).map(|_| rng.edge() as i32).collect();
+                    s.offset_for_non_ref_pic = rng.edge() as i32;
+                    s.offset_for_top_to_bottom_field = rng.edge() as i32;
+                }
+                let mut dpb = Dpb::new();
+                for i in 0..120u32 {
+                    let ty = [SliceType::I, SliceType::P, SliceType::B][rng.below(3)];
+                    let idr = rng.below(12) == 0;
+                    let ty = if idr { SliceType::I } else { ty };
+                    let frame_num = if rng.below(10) == 0 {
+                        rng.edge()
+                    } else {
+                        rng.below(16) as u32
+                    };
+                    let mut sh = slice(ty, idr, rng.below(4) as u8, frame_num, rng.edge());
+                    sh.delta_pic_order_cnt = [rng.edge() as i32, rng.edge() as i32];
+                    sh.delta_pic_order_cnt_bottom = rng.edge() as i32;
+                    sh.num_ref_idx_l0_active_minus1 = rng.below(32) as u32;
+                    sh.num_ref_idx_l1_active_minus1 = rng.below(32) as u32;
+                    if rng.below(3) == 0 {
+                        let marking = &mut sh.dec_ref_pic_marking;
+                        marking.adaptive_ref_pic_marking_mode_flag = true;
+                        marking.long_term_reference_flag = rng.below(2) == 0;
+                        marking.no_output_of_prior_pics_flag = rng.below(2) == 0;
+                        marking.mmcos = (0..rng.below(5))
+                            .map(|_| Mmco {
+                                op: 1 + rng.below(6) as u32,
+                                difference_of_pic_nums_minus1: rng.edge(),
+                                long_term_pic_num: rng.edge(),
+                                long_term_frame_idx: rng.edge(),
+                                max_long_term_frame_idx_plus1: rng.edge(),
+                            })
+                            .collect();
+                    }
+                    if rng.below(4) == 0 {
+                        sh.ref_pic_list_modification_flag = [true; 2];
+                        for list in &mut sh.ref_pic_list_modifications {
+                            *list = (0..rng.below(6))
+                                .map(|_| RefPicListModification {
+                                    idc: rng.below(4) as u32,
+                                    value: rng.edge(),
+                                })
+                                .collect();
+                        }
+                    }
+                    if let Ok((cur, _)) = dpb.begin_picture(&s, &sh) {
+                        let _ = dpb.ref_pic_lists(&cur, &sh);
+                        let _ = dpb.end_picture(cur, i, f64::from(i));
+                    }
+                    assert!(
+                        dpb.pictures().len() <= 40,
+                        "poc type {poc_type} seed {seed} picture {i}: {} pictures",
+                        dpb.pictures().len()
+                    );
+                }
+                let _ = dpb.flush();
+            }
+        }
     }
 }

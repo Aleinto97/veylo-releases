@@ -10,8 +10,9 @@
 //! 1..=8 channels) and any other family split each packet into
 //! self-delimited streams (RFC 6716 appendix B). Family 1 output is put in
 //! the SMPTE/WAVE order [`super::mix::Remixer`] expects (FL FR FC LFE BL BR
-//! SL SR) by permuting the mapping table. Pre-skip is dropped after
-//! creation and every reset, and the header's output gain is applied once,
+//! SL SR) by permuting the mapping table. Pre-skip is dropped at the stream
+//! start, 80 ms of pre-roll after a seek, output timestamps are exact media
+//! times, and the header's output gain is applied once,
 //! to the final samples. A packet that fails to decode is concealed (the
 //! decoders' loss concealment) for its duration, keeping the timeline.
 //!
@@ -72,6 +73,11 @@ pub const OPUS_RATE: u32 = 48_000;
 
 /// Always `true`: the decoder is built in. (Kept for callers that used to
 /// probe for a system libopus.)
+/// Samples decoded and discarded after a seek (80 ms, RFC 7845 4.6).
+const SEEK_PREROLL_SAMPLES: usize = 3_840;
+/// Packets at or before this timestamp after a reset are the stream start.
+const START_EPSILON_SECS: f64 = 0.001;
+
 pub fn available() -> bool {
     true
 }
@@ -215,6 +221,9 @@ pub struct OpusDecoder {
     gain: f32,
     /// Samples (per channel) still to drop before output starts.
     skip: usize,
+    /// A reset happened: the next packet decides what to drop (the
+    /// pre-skip at the stream start, the seek pre-roll anywhere else).
+    after_reset: bool,
     /// Duration of the last good packet (concealment length for a bad one).
     last_duration: usize,
     /// One stream's decoded samples (at most stereo).
@@ -267,6 +276,7 @@ impl OpusDecoder {
             routes,
             gain: head.gain(),
             skip: usize::from(head.pre_skip),
+            after_reset: false,
             last_duration: 960,
             buf: vec![0.0; 2 * MAX_PACKET_SAMPLES],
             pcm: vec![0.0; channels * MAX_PACKET_SAMPLES],
@@ -287,6 +297,17 @@ impl OpusDecoder {
     pub fn decode(&mut self, data: &[u8], pts: f64) -> Result<Vec<AudioFrame>> {
         if data.is_empty() {
             return Ok(Vec::new());
+        }
+        if std::mem::take(&mut self.after_reset) {
+            // RFC 7845 4.6: the pre-skip belongs to the stream start only;
+            // after a seek the decoder needs ~80 ms to converge, which is
+            // decoded and discarded (the timestamps stay exact either way).
+            let pre_skip = usize::from(self.head.pre_skip);
+            self.skip = if pts.is_finite() && pts > START_EPSILON_SECS {
+                SEEK_PREROLL_SAMPLES.max(pre_skip)
+            } else {
+                pre_skip
+            };
         }
         let frames = match self.decode_packet(data) {
             Some(n) => {
@@ -387,6 +408,13 @@ impl OpusDecoder {
     }
 
     /// Drop the pre-skip, apply the gain and wrap the samples.
+    ///
+    /// `pts` is the packet's container timestamp, which counts the
+    /// pre-skip (Matroska's `CodecDelay`, Ogg's granule offset) as media
+    /// time: the packet's first decoded sample plays at
+    /// `pts - pre_skip / 48000`. The frame is stamped with the media time
+    /// of its first kept sample, so timestamps are exact after the
+    /// pre-skip, after a seek's pre-roll and in steady playback alike.
     fn emit(&mut self, frames: usize, pts: f64) -> Option<AudioFrame> {
         let frames = frames.min(MAX_PACKET_SAMPLES);
         let skip = self.skip.min(frames);
@@ -394,6 +422,7 @@ impl OpusDecoder {
         if skip == frames {
             return None;
         }
+        let pts = pts + (skip as f64 - f64::from(self.head.pre_skip)) / f64::from(OPUS_RATE);
         let ch = usize::from(self.head.channels);
         let src = &self.pcm[skip * ch..frames * ch];
         // One pass: copy and apply the header gain together.
@@ -411,12 +440,15 @@ impl OpusDecoder {
         })
     }
 
-    /// Drop decoder history (seek); pre-skip applies again.
+    /// Drop decoder history (seek). The next packet's output is discarded
+    /// for the pre-skip if it is the stream start, else for the 80 ms
+    /// pre-roll the decoder needs to converge.
     pub fn reset(&mut self) {
         for s in &mut self.streams {
             s.reset();
         }
-        self.skip = usize::from(self.head.pre_skip);
+        self.skip = 0;
+        self.after_reset = true;
     }
 }
 
@@ -528,5 +560,45 @@ mod tests {
         assert!(dec.decode(&[0xff; 3], 0.0).is_ok());
         assert!(dec.decode(&[], 0.0).unwrap().is_empty());
         dec.reset();
+    }
+
+    #[test]
+    fn seek_pre_roll_and_exact_timestamps() {
+        // 20 ms of CELT silence per packet (TOC config 31, mono, code 0;
+        // an empty payload decodes as silence).
+        let packet = [31u8 << 3, 0, 0];
+        let head = |pre_skip: u16| {
+            let mut h = b"OpusHead".to_vec();
+            h.extend([1, 1]);
+            h.extend(pre_skip.to_le_bytes());
+            h.extend(48_000u32.to_le_bytes());
+            h.extend([0, 0, 0]);
+            h
+        };
+        let mut dec = OpusDecoder::new(&head(312), 1).unwrap();
+        // Stream start: the pre-skip goes, and the first kept sample is
+        // media time 0.
+        let f = dec.decode(&packet, 0.0).unwrap();
+        assert_eq!(f[0].samples.len(), 960 - 312);
+        assert!(f[0].pts_secs.abs() < 1e-9, "{}", f[0].pts_secs);
+        // Steady playback: a packet at 20 ms starts 6.5 ms earlier.
+        let f = dec.decode(&packet, 0.02).unwrap();
+        assert_eq!(f[0].samples.len(), 960);
+        assert!((f[0].pts_secs - (0.02 - 312.0 / 48_000.0)).abs() < 1e-9);
+        // A seek: 80 ms (four packets) decoded and dropped, then exact.
+        dec.reset();
+        for k in 0..4 {
+            assert!(dec
+                .decode(&packet, 10.0 + 0.02 * k as f64)
+                .unwrap()
+                .is_empty());
+        }
+        let f = dec.decode(&packet, 10.08).unwrap();
+        assert_eq!(f[0].samples.len(), 960);
+        assert!((f[0].pts_secs - (10.08 - 312.0 / 48_000.0)).abs() < 1e-9);
+        // A seek back to the start: just the pre-skip, as at open.
+        dec.reset();
+        let f = dec.decode(&packet, 0.0).unwrap();
+        assert_eq!(f[0].samples.len(), 960 - 312);
     }
 }

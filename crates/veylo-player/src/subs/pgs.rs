@@ -418,6 +418,8 @@ impl PgsDecoder {
             dy: u32,
         }
         let mut pieces = Vec::with_capacity(comp.objects.len());
+        // Any object flagged forced makes the picture a forced one.
+        let mut forced = false;
         for co in &comp.objects {
             let Some(obj) = self.objects.get(&co.object_id) else {
                 continue;
@@ -452,6 +454,7 @@ impl PgsDecoder {
             if w == 0 || h == 0 {
                 continue;
             }
+            forced |= co.forced;
             pieces.push(Piece {
                 width: obj.width as usize,
                 pixels,
@@ -536,6 +539,7 @@ impl PgsDecoder {
             video_width: vw,
             video_height: vh,
             rgba,
+            forced,
         })
     }
 
@@ -650,6 +654,8 @@ const MAX_SUP_DISPLAY_SETS: usize = 1 << 20;
 /// Decoded `.sup` bitmaps kept around the playback position by
 /// [`SupTimeline::trim_cache`].
 const SUP_CACHE_KEEP: usize = 4;
+/// Display sets decoded ahead of the playback position.
+const SUP_PREFETCH: usize = 2;
 
 /// Distinguishes the bitmap ids of different loaded `.sup` files.
 static SUP_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -683,7 +689,11 @@ pub struct SupTimeline {
     /// The file as loaded: the `Vec` is moved into the `Arc`, never copied.
     data: std::sync::Arc<Vec<u8>>,
     sets: Vec<SupDisplaySet>,
-    cache: Vec<std::sync::OnceLock<Option<Arc<SubtitleBitmap>>>>,
+    /// Shared with the prefetch worker, which fills the slots of the sets
+    /// about to be shown.
+    cache: Vec<Arc<std::sync::OnceLock<Option<Arc<SubtitleBitmap>>>>>,
+    /// A prefetch worker is running.
+    prefetching: Arc<std::sync::atomic::AtomicBool>,
     serial: u64,
     /// The window centre of the last [`SupTimeline::trim_cache`], so an
     /// unchanged position costs nothing.
@@ -767,12 +777,13 @@ impl SupTimeline {
             }
         }
         let cache = (0..sets.len())
-            .map(|_| std::sync::OnceLock::new())
+            .map(|_| Arc::new(std::sync::OnceLock::new()))
             .collect();
         Some(Self {
             data,
             sets,
             cache,
+            prefetching: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             serial: SUP_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             last_centre: None,
         })
@@ -800,14 +811,18 @@ impl SupTimeline {
     /// first use.
     pub fn active_at(&self, time_secs: f64) -> Option<&SubtitleBitmap> {
         let i = self.index_at(time_secs)?;
-        self.cache[i].get_or_init(|| self.decode(i)).as_deref()
+        self.cache[i]
+            .get_or_init(|| decode_set(&self.data, &self.sets[i], self.serial, i))
+            .as_deref()
     }
 
     /// Like [`SupTimeline::active_at`], but a shared handle: cloning it
     /// copies no pixels.
     pub fn active_bitmap_arc_at(&self, time_secs: f64) -> Option<Arc<SubtitleBitmap>> {
         let i = self.index_at(time_secs)?;
-        self.cache[i].get_or_init(|| self.decode(i)).clone()
+        self.cache[i]
+            .get_or_init(|| decode_set(&self.data, &self.sets[i], self.serial, i))
+            .clone()
     }
 
     /// Drops cached bitmaps other than the few around `time_secs`, bounding
@@ -827,8 +842,39 @@ impl SupTimeline {
         let keep = centre.saturating_sub(SUP_CACHE_KEEP)..centre + SUP_CACHE_KEEP;
         for (i, slot) in self.cache.iter_mut().enumerate() {
             if !keep.contains(&i) && slot.get().is_some() {
-                *slot = std::sync::OnceLock::new();
+                *slot = Arc::new(std::sync::OnceLock::new());
             }
+        }
+        self.prefetch(centre);
+    }
+
+    /// Decodes the next display sets on a worker thread, so the frame that
+    /// first needs one finds it ready instead of replaying its epoch on the
+    /// render path. One worker at a time; a position that moves on meanwhile
+    /// just starts the next one.
+    fn prefetch(&self, centre: usize) {
+        use std::sync::atomic::Ordering;
+        let end = (centre + SUP_PREFETCH).min(self.sets.len());
+        let jobs: Vec<_> = (centre..end)
+            .filter(|&i| self.cache[i].get().is_none() && self.sets[i].has_objects)
+            .map(|i| (i, Arc::clone(&self.cache[i]), self.sets[i].clone()))
+            .collect();
+        if jobs.is_empty() || self.prefetching.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let data = Arc::clone(&self.data);
+        let serial = self.serial;
+        let flag = Arc::clone(&self.prefetching);
+        let spawned = std::thread::Builder::new()
+            .name("sup-prefetch".into())
+            .spawn(move || {
+                for (i, slot, set) in jobs {
+                    slot.get_or_init(|| decode_set(&data, &set, serial, i));
+                }
+                flag.store(false, Ordering::Release);
+            });
+        if spawned.is_err() {
+            self.prefetching.store(false, Ordering::Release);
         }
     }
 
@@ -836,27 +882,31 @@ impl SupTimeline {
     pub fn cached_count(&self) -> usize {
         self.cache.iter().filter(|s| s.get().is_some()).count()
     }
+}
 
-    fn decode(&self, i: usize) -> Option<Arc<SubtitleBitmap>> {
-        let set = &self.sets[i];
-        let bytes = self.data.get(set.replay_from..set.replay_to)?;
-        let mut decoder = PgsDecoder::new();
-        // Replay the epoch up to this set, but compose only this set: the
-        // earlier ones just feed palettes, objects and windows.
-        decoder.compose_only_at = Some(set.start_secs);
-        decoder.push_data(bytes, f64::NAN);
-        let event = decoder
-            .events
-            .iter_mut()
-            .find(|e| (e.start_secs - set.start_secs).abs() <= SAME_PTS_EPSILON)?;
-        // The decoder is throwaway: take the picture instead of copying it.
-        let mut bitmap = event.bitmap.take()?;
-        // Stable per file and display set, distinct from streamed ids. The
-        // handle is unique here, so this does not copy.
-        Arc::make_mut(&mut bitmap).id =
-            SUP_ID_TAG | ((self.serial & 0x7FFF_FFFF) << 32) | (i as u64 + 1);
-        Some(bitmap)
-    }
+/// Decodes display set `i` of a `.sup` file by replaying its epoch.
+fn decode_set(
+    data: &[u8],
+    set: &SupDisplaySet,
+    serial: u64,
+    i: usize,
+) -> Option<Arc<SubtitleBitmap>> {
+    let bytes = data.get(set.replay_from..set.replay_to)?;
+    let mut decoder = PgsDecoder::new();
+    // Replay the epoch up to this set, but compose only this set: the
+    // earlier ones just feed palettes, objects and windows.
+    decoder.compose_only_at = Some(set.start_secs);
+    decoder.push_data(bytes, f64::NAN);
+    let event = decoder
+        .events
+        .iter_mut()
+        .find(|e| (e.start_secs - set.start_secs).abs() <= SAME_PTS_EPSILON)?;
+    // The decoder is throwaway: take the picture instead of copying it.
+    let mut bitmap = event.bitmap.take()?;
+    // Stable per file and display set, distinct from streamed ids. The
+    // handle is unique here, so this does not copy.
+    Arc::make_mut(&mut bitmap).id = SUP_ID_TAG | ((serial & 0x7FFF_FFFF) << 32) | (i as u64 + 1);
+    Some(bitmap)
 }
 
 /// Offset of the next `PG` magic in `data`.
@@ -1327,6 +1377,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn trimming_decodes_the_next_sets_ahead() {
+        let mut long = Vec::new();
+        for i in 0..10 {
+            long.extend(sup_frame(&white_display_set(), f64::from(i) * 10.0));
+            long.extend(sup_frame(&clear_display_set(), f64::from(i) * 10.0 + 2.0));
+        }
+        let mut timeline = SupTimeline::parse(long).unwrap();
+        assert_eq!(timeline.cached_count(), 0);
+        // On the first clear: the next picture set (at 10 s) is prefetched.
+        timeline.trim_cache(5.0);
+        let started = std::time::Instant::now();
+        while timeline.cached_count() == 0 && started.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(timeline.cached_count(), 1);
+        let ahead = timeline.active_at(10.5).expect("ready").id;
+        assert_ne!(ahead, 0);
+        // Forced flag defaults to false for this set.
+        assert!(!timeline.active_at(10.5).unwrap().forced);
+    }
+
+    #[test]
     fn sup_cache_trim_and_corrupt_files() {
         // 40 subtitles, 10 s apart, each cleared after 2 s.
         let mut long = Vec::new();
@@ -1623,6 +1695,7 @@ pub(crate) mod tests {
             video_width: 1,
             video_height: 1,
             rgba: vec![0u8; bytes],
+            forced: false,
         })
     }
 

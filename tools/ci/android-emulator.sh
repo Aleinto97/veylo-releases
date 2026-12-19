@@ -14,6 +14,14 @@
 # shows a picture, and the log (tag veylo) free of panics, "Could not ..." start errors and Java
 # load failures. A veylo:// link sent to the running app must not start a second process or crash
 # it. TV: D-pad presses must not kill it.
+#
+# Then PLAYBACK, twice: the bundled colour-bar clip (apps/veylo/assets/colour-bars.mp4, copied
+# into the app's files) opened with the test link veylo://debug-play (honoured by debuggable
+# builds only), once with video output forced to "direct" (the decoder renders into the
+# SurfaceView under the window: src/video_layer_android.rs) and once forced to "gpu". Each time
+# the screenshot must show the bars, the controls must change the screen when they come up
+# (they are drawn over the picture), the app must say which output drew, and leaving the player
+# must take the video layer away and bring the interface back.
 set -euo pipefail
 profile=$1 apk=$2 out=$3 previous=${4:-}
 pkg=dev.veylo.dx alias=dev.dioxus.main.MainActivity
@@ -93,8 +101,72 @@ screenshot() {
         || echo "::notice::Android $profile: $1 shows the interface without artwork (the emulator had no network yet)"
 }
 
+# The layers of the app's video SurfaceView as SurfaceFlinger lists them (empty: none).
+video_layers() {
+    adb shell dumpsys SurfaceFlinger --list 2>/dev/null | tr -d '\r' | grep -a "SurfaceView\[$pkg" || true
+}
+
+# play_clip <direct|gpu>: see the header.
+play_clip() {
+    local mode=$1 ours line size w h layers n
+    adb shell setprop debug.veylo.video_output "$mode"
+    adb logcat -c || true
+    adb shell am start -W -a android.intent.action.VIEW -d "veylo://debug-play?url=$clip_link" "$pkg" >/dev/null 2>&1 || true
+    sleep 14
+    check_running "playback ($mode)"
+    ours=$(adb logcat -d -s veylo:* 2>/dev/null || true)
+    line=$(grep -a 'Veylo profile video output=' <<<"$ours" | tail -1 || true)
+    echo "${line:-(no video output line)}"
+    grep -a 'Veylo playback ' <<<"$ours" | tail -1 || true
+    has "video output=$mode " "$line" || fail "playback ($mode): the app did not report output=$mode"
+    # The controls hid themselves by now: the picture alone.
+    adb exec-out screencap -p >"$out/android-$profile-play-$mode.png"
+    python3 "$here/image-stats.py" "$out/android-$profile-play-$mode.png" --require-video \
+        || fail "playback ($mode): the screenshot does not show the colour bars"
+    layers=$(video_layers)
+    if [ "$mode" = direct ]; then
+        has '(BLAST)' "$layers" || echo "::notice::Android $profile: no BLAST layer name for the video SurfaceView (older SurfaceFlinger naming)"
+        [ -n "$layers" ] || fail "playback (direct): SurfaceFlinger lists no SurfaceView of $pkg"
+        grep -a -q 'direct_shown=[1-9]' <<<"$ours" || fail "playback (direct): no picture was released to the display layer"
+    fi
+    # Wake the controls (a tap; on a TV a D-pad press, which only shows them): drawn over the picture.
+    if [ "$profile" = tv ]; then
+        adb shell input keyevent 20
+    else
+        size=$(adb shell wm size | tr -d '\r' | grep -oE '[0-9]+x[0-9]+' | tail -1)
+        w=${size%x*} h=${size#*x}
+        adb shell input tap $((w / 2)) $((h / 3))
+    fi
+    sleep 1
+    adb exec-out screencap -p >"$out/android-$profile-play-$mode-hud.png"
+    # The bars fill only a quarter of a portrait phone, and the controls cover part of them.
+    python3 "$here/image-stats.py" "$out/android-$profile-play-$mode-hud.png" --require-video --min-saturated 0.15 \
+        || fail "playback ($mode): with the controls up the colour bars are gone"
+    python3 "$here/image-stats.py" "$out/android-$profile-play-$mode-hud.png" \
+        --compare "$out/android-$profile-play-$mode.png" --min-changed 0.01 \
+        || fail "playback ($mode): the controls did not show over the picture"
+    # Leave the player: the video layer goes, the interface is back.
+    for n in 1 2 3; do
+        adb shell input keyevent 4
+        sleep 3
+        [ -z "$(video_layers)" ] && break
+    done
+    [ -z "$(video_layers)" ] || fail "playback ($mode): the video layer is still there after leaving the player"
+    check_running "after playback ($mode)"
+    screenshot "android-$profile-after-$mode"
+    if python3 "$here/image-stats.py" "$out/android-$profile-after-$mode.png" --require-video >/dev/null 2>&1; then
+        fail "playback ($mode): the colour bars are still on screen after leaving the player"
+    fi
+    echo "playback ($mode): picture shown, controls over it, layer gone after leaving"
+}
+
 wait_ready
+# Profile lines in logcat (which output draws, pictures shown): read when the app starts.
+adb shell setprop debug.veylo.profile 1
 adb shell settings put global package_verifier_enable 0 >/dev/null 2>&1 || true
+# The phone's one-time "Viewing full screen" cling (immersive mode) takes the screen and the Back
+# key the first time the player hides the bars: mark it seen, as on any device used before.
+adb shell settings put secure immersive_mode_confirmations confirmed >/dev/null 2>&1 || true
 adb uninstall "$pkg" >/dev/null 2>&1 || true
 adb logcat -c || true
 
@@ -132,6 +204,15 @@ if [ "$profile" = tv ]; then
     check_running "D-pad"
     screenshot "android-$profile-dpad"
 fi
+# Playback through both video outputs (before the add-on link below, whose dialog stays open).
+adb push "$here/../../apps/veylo/assets/colour-bars.mp4" /data/local/tmp/veylo-ci-bars.mp4 >/dev/null
+adb shell "run-as $pkg cp /data/local/tmp/veylo-ci-bars.mp4 files/ci-bars.mp4" \
+    || fail "could not copy the test clip into the app's files"
+data_dir=$(adb shell "run-as $pkg pwd" | tr -d '\r')
+clip_link=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$data_dir/files/ci-bars.mp4")
+play_clip direct
+play_clip gpu
+adb shell setprop debug.veylo.video_output '""'
 # A link while running: handled by the same process (singleTask), no crash. The link is a dummy.
 adb shell am start -W -a android.intent.action.VIEW \
     -d 'veylo://install?url=https%3A%2F%2Fexample.invalid%2Fmanifest.json' "$pkg" >/dev/null 2>&1 || true

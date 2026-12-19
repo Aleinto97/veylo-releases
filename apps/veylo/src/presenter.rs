@@ -45,6 +45,15 @@ mod wgpu_path;
 #[path = "presenter_cpu.rs"]
 mod cpu_path;
 
+/// macOS: decoded pixel buffers on a system video layer under the UI (zero-copy, HDR).
+#[cfg(target_os = "macos")]
+#[path = "presenter_macos.rs"]
+mod mac_path;
+/// Windows: the picture in a swap chain of its own under the interface (zero-copy, HDR10).
+#[cfg(windows)]
+#[path = "presenter_windows.rs"]
+mod under_path;
+
 /// Frame accounting, so playback logs and the stats HUD can tell decoded,
 /// uploaded and drawn pictures apart.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -200,6 +209,9 @@ struct Inner {
     /// peak came back: one more draw picks it up.
     redraw_wanted: bool,
     fallback_seq: u64,
+    /// The system video layer and what it shows.
+    #[cfg(target_os = "macos")]
+    mac: mac_path::MacOutput,
 }
 
 impl Inner {
@@ -271,6 +283,12 @@ pub struct VideoPresenter {
     label: Arc<str>,
     /// The `VEYLO_PROFILE` start line.
     profile: Arc<str>,
+    /// Windows: the picture's own layer under the interface, when there is one.
+    #[cfg(windows)]
+    under: Option<Arc<under_path::UnderLayer>>,
+    /// Windows: why there is none (`""` when there is).
+    #[cfg(windows)]
+    under_declined: Arc<str>,
 }
 
 /// The presenter of the open window, for the picture test (`picture_test.rs`).
@@ -335,12 +353,18 @@ impl VideoPresenter {
                 warm_up: None,
                 redraw_wanted: false,
                 fallback_seq: 0,
+                #[cfg(target_os = "macos")]
+                mac: mac_path::MacOutput::none(),
             })),
             software_gl,
             dmabuf,
             has_renderer,
             label: Arc::from(""),
             profile: Arc::from(""),
+            #[cfg(windows)]
+            under: None,
+            #[cfg(windows)]
+            under_declined: Arc::from("the interface is not drawn by Direct3D 12"),
         }
     }
 
@@ -355,9 +379,32 @@ impl VideoPresenter {
             let label = video.label();
             let profile = video.profile_line();
             let mut p = Self::build(None, software, Some(video));
+            #[cfg(target_os = "macos")]
+            {
+                p.lock().mac = mac_path::MacOutput::on_wgpu(cc);
+            }
             p.label = Arc::from(label.as_str());
             p.profile = Arc::from(profile.as_str());
             eprintln!("veylo: drawing with {label}");
+            #[cfg(windows)]
+            {
+                let adapter = rs.adapter.get_info().name;
+                match under_path::UnderLayer::new(software.then_some(adapter.as_str())) {
+                    Ok(layer) => {
+                        p.under = Some(layer);
+                        p.under_declined = Arc::from("");
+                        p.profile = Arc::from(format!("{profile} video_layer=1").as_str());
+                        eprintln!("veylo: video layer under the interface (Direct3D 11, zero-copy, HDR10 when the display is)");
+                    }
+                    Err(why) => {
+                        p.profile = Arc::from(
+                            format!("{profile} video_layer=0 declined=\"{why}\"").as_str(),
+                        );
+                        eprintln!("veylo: no video layer under the interface: {why}");
+                        p.under_declined = Arc::from(why.as_str());
+                    }
+                }
+            }
             return p.registered();
         }
         let Some(gl) = cc.gl.as_ref() else {
@@ -459,7 +506,235 @@ impl VideoPresenter {
 
     /// Whether zero-copy frames can be drawn: `EngineConfig::prefer_dmabuf`.
     pub fn supports_dmabuf_import(&self) -> bool {
+        // Windows: decoder textures are drawn by the layer under the interface.
+        #[cfg(windows)]
+        if self.under.as_ref().is_some_and(|u| u.usable()) {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if self.lock().mac.wants_buffers() {
+            return true;
+        }
         self.dmabuf
+    }
+
+    /// The picture is shown by a layer of its own under the interface (Windows: a Direct3D 11
+    /// swap chain below the interface's; macOS: the system video layer; Android: the decoder
+    /// renders straight into a SurfaceView behind the window, `video_layer_android.rs`). The player screen
+    /// then leaves the picture's rectangle fully transparent instead of drawing the picture,
+    /// and the window is cleared with alpha 0.
+    pub fn under_layer_active(&self) -> bool {
+        #[cfg(windows)]
+        return self.under.as_ref().is_some_and(|u| u.showing());
+        #[cfg(target_os = "macos")]
+        return self.lock().mac.under();
+        #[cfg(target_os = "android")]
+        return crate::video_layer_android::showing();
+        #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
+        false
+    }
+
+    /// With [`Self::under_layer_active`], once per interface frame: the fit the layer draws
+    /// with; a resized window, a new fit or new settings draw the held picture again. Returns
+    /// whether to ask again on the next frame (the frame thread was drawing just then).
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub fn under_layer_view(&self, fit: FitMode) -> bool {
+        #[cfg(windows)]
+        {
+            self.under.as_ref().is_some_and(|u| u.view(fit))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = fit;
+            false
+        }
+    }
+
+    /// Windows: how the open stream's pictures reach the screen, in words, for the stats and
+    /// the logs: `(picture path, output)`. `transfer` is the stream's.
+    #[cfg(windows)]
+    pub fn video_path(&self, transfer: TransferFunction) -> (String, String) {
+        use veylo_player::render::hdr_policy::{HdrDeclined, HdrOutput};
+        use veylo_player::render::{DmaBufImportPath, DrawPath};
+        let decode = veylo_player::hwdec::d3d11_windows::decode_path();
+        let layer = self.under.as_ref().filter(|u| u.showing());
+        let path = match layer.map(|u| u.draw_info().path) {
+            Some(DrawPath::DmaBuf(DmaBufImportPath::D3d11Texture)) => {
+                "zero-copy (decoder texture)".to_owned()
+            }
+            Some(DrawPath::DmaBuf(DmaBufImportPath::D3d11GpuCopy)) => {
+                "zero-copy (GPU copy of the decoder texture)".to_owned()
+            }
+            // Copied: the layer's reason first (without it no texture can be drawn at all),
+            // then the decoder's.
+            _ => {
+                let why = if !self.under_declined.is_empty() {
+                    self.under_declined.to_string()
+                } else if !decode.declined.is_empty() {
+                    decode.declined
+                } else if decode.decoder.is_empty() || !decode.gpu_decode {
+                    "no hardware decoder".to_owned()
+                } else {
+                    "the video layer is off".to_owned()
+                };
+                format!("copied ({why})")
+            }
+        };
+        let output = match layer.and_then(|u| u.status()) {
+            Some(status) => status.output,
+            None => {
+                let declined = if transfer == TransferFunction::Sdr {
+                    HdrDeclined::StreamIsSdr
+                } else {
+                    HdrDeclined::NoVideoLayer
+                };
+                HdrOutput::Sdr(declined).describe()
+            }
+        };
+        (path, output)
+    }
+
+    /// Windows: one line saying how this stream is shown, printed once at the start of
+    /// playback.
+    #[cfg(windows)]
+    pub fn video_path_line(&self, transfer: TransferFunction) -> String {
+        let (path, output) = self.video_path(transfer);
+        let decode = veylo_player::hwdec::d3d11_windows::decode_path();
+        let layer = match self
+            .under
+            .as_ref()
+            .filter(|u| u.showing())
+            .and_then(|u| u.status())
+        {
+            Some(s) => format!("under-interface Direct3D 11 on {}", s.adapter),
+            None => "interface".to_owned(),
+        };
+        format!(
+            "Veylo video path={path:?} output={output:?} layer={layer:?} decoder={:?}",
+            decode.decoder
+        )
+    }
+
+    /// Windows: the picture layer's own picture as RGBA8, for the picture test.
+    #[cfg(windows)]
+    pub fn under_layer_capture(&self) -> Option<(u32, u32, Vec<u8>)> {
+        self.under
+            .as_ref()
+            .filter(|u| u.showing())
+            .and_then(|u| u.capture())
+    }
+
+    /// Windows: the picture layer's turn. `Ok(wake)`: it took the picture; `Err`: it did not
+    /// (there is none, or it failed), and the interface's renderer draws it.
+    #[cfg(windows)]
+    #[allow(clippy::result_large_err)] // the picture comes back as it was handed over
+    fn submit_under(&self, frame: EngineFrame) -> Result<bool, EngineFrame> {
+        let Some(layer) = self.under.as_ref() else {
+            return Err(frame);
+        };
+        match layer.submit(frame) {
+            under_path::Shown::Drawn { first, zero_copy } => {
+                let mut inner = self.lock();
+                let c = &mut inner.counters;
+                c.uploaded += 1;
+                c.drawn += 1;
+                if zero_copy {
+                    c.dmabuf_draws += 1;
+                } else {
+                    c.cpu_draws += 1;
+                }
+                Ok(first)
+            }
+            under_path::Shown::Kept => Ok(false),
+            under_path::Shown::Skipped { zero_copy } => {
+                let mut inner = self.lock();
+                inner.counters.import_failures += 1;
+                if zero_copy {
+                    inner.counters.dmabuf_failures += 1;
+                }
+                Ok(false)
+            }
+            under_path::Shown::Refused(frame) => Err(frame),
+        }
+    }
+
+    /// Once per UI frame, before anything is painted (main thread): follows the window's
+    /// screen, places or hides the video layer for a window of `ctx`'s size, and moves the
+    /// picture on screen to the GPU path when it no longer belongs on the layer.
+    #[cfg(target_os = "macos")]
+    pub fn sync_under_layer(&self, ctx: &egui::Context) {
+        let size = ctx.screen_rect().size() * ctx.pixels_per_point();
+        let synced = {
+            let mut inner = self.lock();
+            let inner = &mut *inner;
+            inner.mac.sync(
+                (size.x, size.y),
+                &inner.settings,
+                &mut inner.frame,
+                &mut inner.fresh,
+                &mut inner.counters,
+            )
+        };
+        if synced.repaint {
+            ctx.request_repaint();
+        }
+        // Outside the lock: the pixel buffer goes back to the decoder.
+        drop(synced);
+    }
+
+    /// How the player screen wants the layer's picture: its fit mode, and whether every
+    /// picture should wake the UI (subtitles on: they change with the pictures). Returns
+    /// whether the fit changed (one more frame places the layer).
+    #[cfg(target_os = "macos")]
+    pub fn set_under_layer_view(&self, fit: FitMode, frame_wakes: bool) -> bool {
+        self.lock().mac.set_view(fit, frame_wakes)
+    }
+
+    /// What the video output is, in words: the path, zero-copy or copied, HDR or tone-mapped,
+    /// and why the better path was declined (macOS; `None` elsewhere and before a picture).
+    pub fn output_note(&self) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        return self.lock().mac.note_text();
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
+    /// The Settings screen's display line (name, about) where the picture has a layer of its
+    /// own that can leave as HDR: Windows (HDR10 swap chain) and macOS (EDR). `hdr_output` is
+    /// the "HDR output" setting. `None` before the window exists.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn display_summary(hdr_output: bool) -> Option<(String, String)> {
+        let presenter = Self::current()?;
+        #[cfg(windows)]
+        return Some(match presenter.under.as_ref() {
+            Some(layer) => layer.display_summary(hdr_output),
+            None => under_path::summary_words(None, hdr_output),
+        });
+        #[cfg(target_os = "macos")]
+        return Some(presenter.lock().mac.display_summary(hdr_output));
+    }
+
+    /// Whether the picture leaves as HDR right now (never where the output is always SDR).
+    pub fn hdr_output_active(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.lock().mac.hdr_out();
+        #[cfg(windows)]
+        return self
+            .under
+            .as_ref()
+            .filter(|u| u.showing())
+            .and_then(|u| u.status())
+            .is_some_and(|s| s.hdr);
+        #[cfg(not(any(windows, target_os = "macos")))]
+        false
+    }
+
+    /// The `VEYLO_PROFILE` line of the decoder pixel buffers alive (macOS).
+    pub fn buffers_line(&self) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        return Some(mac_path::buffers_line());
+        #[cfg(not(target_os = "macos"))]
+        None
     }
 
     /// Zero-copy pictures of this source could not be drawn: the next open (a retry) asks the
@@ -483,7 +758,15 @@ impl VideoPresenter {
     /// How the last picture was drawn (default before any draw, or without
     /// the EGL renderer).
     pub fn draw_info(&self) -> DrawInfo {
+        #[cfg(windows)]
+        if let Some(layer) = self.under.as_ref().filter(|u| u.showing()) {
+            return layer.draw_info();
+        }
         let inner = self.lock();
+        #[cfg(target_os = "macos")]
+        if let Some(info) = inner.mac.draw_info(&inner.settings) {
+            return info;
+        }
         #[cfg(not(target_os = "android"))]
         if let Some(w) = inner.wgpu.as_ref() {
             return w.draw_info(&inner.settings);
@@ -506,6 +789,10 @@ impl VideoPresenter {
 
     /// Picture controls for the next draws (any thread; no GL is touched).
     pub fn set_settings(&self, settings: VideoRenderSettings) {
+        #[cfg(windows)]
+        if let Some(layer) = self.under.as_ref() {
+            layer.set_settings(settings);
+        }
         let mut inner = self.lock();
         inner.settings = settings;
         if let Some(p) = inner.renderer.as_mut() {
@@ -524,6 +811,10 @@ impl VideoPresenter {
     /// Builds the shader programs a `transfer` stream will draw with before
     /// its first picture (on the next paint, on the GL thread).
     pub fn warm_up(&self, transfer: TransferFunction) {
+        #[cfg(windows)]
+        if let Some(layer) = self.under.as_ref() {
+            layer.warm_up(transfer);
+        }
         let mut inner = self.lock();
         if inner.renderer.is_some() {
             inner.warm_up = Some(transfer);
@@ -538,6 +829,10 @@ impl VideoPresenter {
     /// Drops the held picture (its decoder surface returns at once), forgets
     /// the dynamic peak history and zeroes the counters.
     pub fn reset_for_new_session(&self) {
+        #[cfg(windows)]
+        if let Some(layer) = self.under.as_ref() {
+            layer.end_session();
+        }
         let old = {
             let mut inner = self.lock();
             inner.fresh = false;
@@ -550,7 +845,12 @@ impl VideoPresenter {
             if let Some(w) = inner.wgpu.as_mut() {
                 w.clear();
             }
-            inner.frame.take()
+            // The layer's picture goes too (its pixel buffer returns to the decoder).
+            #[cfg(target_os = "macos")]
+            let old = (inner.mac.reset(), inner.frame.take());
+            #[cfg(not(target_os = "macos"))]
+            let old = inner.frame.take();
+            old
         };
         drop(old);
     }
@@ -559,8 +859,24 @@ impl VideoPresenter {
         self.lock().counters
     }
 
+    /// Drops the held picture and nothing else (the counters stay): the stream moved to the
+    /// layer under the interface, so its last GPU picture goes back to the decoder.
+    #[cfg(target_os = "android")]
+    pub fn drop_held_picture(&self) {
+        let old = {
+            let mut inner = self.lock();
+            inner.fresh = false;
+            inner.redraw_wanted = false;
+            inner.frame.take()
+        };
+        drop(old);
+    }
+
     /// Whether a picture is held (drawn on every repaint).
     pub fn has_frame(&self) -> bool {
+        if self.under_layer_active() {
+            return true;
+        }
         let inner = self.lock();
         #[cfg(not(target_os = "android"))]
         if inner
@@ -585,6 +901,50 @@ impl VideoPresenter {
     /// whether the slot was empty or held an already drawn picture (i.e.
     /// a repaint should be requested).
     pub fn submit_frame(&self, frame: EngineFrame) -> bool {
+        #[cfg(windows)]
+        let frame = match self.submit_under(frame) {
+            Ok(wake) => return wake,
+            Err(frame) => frame,
+        };
+        // macOS: the system video layer takes the pictures it can show as they are; the rest
+        // comes back for the GPU path, copied out of its pixel buffer.
+        #[cfg(target_os = "macos")]
+        let frame = {
+            let (offer, stale) = {
+                let mut inner = self.lock();
+                let inner = &mut *inner;
+                let offer = inner.mac.offer(frame, &inner.settings, &mut inner.counters);
+                let stale = match offer {
+                    // The GPU path's picture is no longer the newest.
+                    mac_path::Offer::Shown { .. } => {
+                        inner.fresh = false;
+                        inner.frame.take()
+                    }
+                    mac_path::Offer::Gpu(_) => None,
+                };
+                (offer, stale)
+            };
+            drop(stale);
+            match offer {
+                mac_path::Offer::Shown { wake, replaced } => {
+                    // Outside the lock: the replaced pixel buffer goes back to the decoder.
+                    drop(replaced);
+                    return wake;
+                }
+                mac_path::Offer::Gpu(frame) => match mac_path::to_cpu(frame) {
+                    Ok(frame) => frame,
+                    Err(e) => {
+                        let mut inner = self.lock();
+                        if inner.counters.import_failures == 0 {
+                            eprintln!("veylo: a decoded picture could not be copied: {e}");
+                        }
+                        inner.counters.import_failures += 1;
+                        inner.counters.dmabuf_failures += 1;
+                        return false;
+                    }
+                },
+            }
+        };
         let (old, wake) = {
             let mut inner = self.lock();
             if !self.has_renderer && matches!(frame, EngineFrame::ZeroCopy(_)) {
@@ -712,8 +1072,17 @@ impl VideoPresenter {
     /// (eframe's `App::on_exit`). Elsewhere, or never called, the renderer
     /// is leaked rather than freed without its context.
     pub fn destroy_gl(&self) {
+        #[cfg(windows)]
+        if let Some(layer) = self.under.as_ref() {
+            layer.destroy();
+        }
         let mut inner = self.lock();
         inner.frame = None;
+        // The video layer leaves the window's layer tree on the main thread.
+        #[cfg(target_os = "macos")]
+        {
+            inner.mac = mac_path::MacOutput::none();
+        }
         #[cfg(not(target_os = "android"))]
         if let Some(w) = inner.wgpu.as_mut() {
             w.destroy();
@@ -795,6 +1164,7 @@ mod tests {
             y_stride: w,
             uv_plane: [cb, cr].repeat(cw * ch),
             uv_stride: (cw * 2) as u32,
+            chroma_location: veylo_player::ChromaLocation::default(),
         }
     }
 

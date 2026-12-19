@@ -2321,7 +2321,10 @@ impl Ac3Decoder {
                 continue;
             }
             if crc16(&frame[2..]) != 0 {
-                self.warn("syncframe CRC mismatch, frame dropped");
+                // Keep the timeline: a dropped frame would pull everything
+                // after it 32 ms early against the video.
+                self.warn("syncframe CRC mismatch, frame muted");
+                out.push(self.silent_frame(&h, &mut pts));
                 continue;
             }
             // Look ahead for a paired E-AC-3 dependent substream (strmtyp=1, substreamid=0).
@@ -2375,17 +2378,7 @@ impl Ac3Decoder {
                         DecodeError::Unsupported(m) => format!("unsupported tool: {m}"),
                     };
                     self.warn(&format!("{msg}; frame muted"));
-                    let (nch, _) = output_map(h.acmod, h.lfe_on);
-                    let n = h.num_blocks * 256;
-                    out.push(AudioFrame {
-                        pts_secs: pts,
-                        sample_rate: h.sample_rate,
-                        channels: nch as u16,
-                        samples: vec![0.0; n * nch],
-                    });
-                    pts += n as f64 / f64::from(h.sample_rate);
-                    self.delay = [[0.0; 128]; 6];
-                    self.dep_delay = [[0.0; 128]; 6];
+                    out.push(self.silent_frame(&h, &mut pts));
                 }
             }
         }
@@ -2393,6 +2386,23 @@ impl Ac3Decoder {
             self.warn("no syncframe in packet");
         }
         Ok(out)
+    }
+
+    /// The silence standing in for an undecodable syncframe at `pts`
+    /// (advanced past it); the overlap-add history restarts from zero.
+    fn silent_frame(&mut self, h: &FrameHeader, pts: &mut f64) -> AudioFrame {
+        let (nch, _) = output_map(h.acmod, h.lfe_on);
+        let n = h.num_blocks * 256;
+        let f = AudioFrame {
+            pts_secs: *pts,
+            sample_rate: h.sample_rate,
+            channels: nch as u16,
+            samples: vec![0.0; n * nch],
+        };
+        *pts += n as f64 / f64::from(h.sample_rate.max(1));
+        self.delay = [[0.0; 128]; 6];
+        self.dep_delay = [[0.0; 128]; 6];
+        f
     }
 
     fn decode_frame(&mut self, frame: &[u8], h: &FrameHeader) -> Res<AudioFrame> {
@@ -3272,6 +3282,16 @@ mod tests {
                 g[at] ^= 1 << (rnd() % 8);
                 let _ = dec.decode(&g, 0.0).expect("ok");
             }
+            // A CRC failure keeps the timeline: one frame of silence.
+            let mut g = frames[4].to_vec();
+            let mid = g.len() / 2;
+            g[mid] ^= 0x10;
+            let muted = dec.decode(&g, 1.0).expect("ok");
+            assert_eq!(muted.len(), 1, "{codec}: CRC-failed frame muted");
+            let m = &muted[0];
+            assert_eq!(m.pts_secs, 1.0);
+            assert_eq!(m.samples.len() / usize::from(m.channels), 1536);
+            assert!(m.samples.iter().all(|&s| s == 0.0));
             // Valid frames still decode afterwards.
             assert_eq!(dec.decode(frames[5], 0.0).expect("ok").len(), 1);
         }

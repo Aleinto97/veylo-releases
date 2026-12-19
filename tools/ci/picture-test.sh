@@ -11,10 +11,17 @@
 #           0 proves the picture went through the GPU renderer.
 # Linux: run under xvfb-run (DISPLAY set). The result line is kept in <out.png>.txt, the app's
 # output in <out>.log.
+#
+# VEYLO_PICTURE_CLIP=<file>: another colour-bar clip (tools/ci/clips) instead of the app's own.
+# VEYLO_EXPECT_ZERO_COPY=1: pictures must have reached the screen in the decoder's own buffers
+#   (the line's zero_copy counter moved); 0: none may have (the copy path was asked for).
+# VEYLO_EXPECT_LOG=<text>: the app's output must contain it (the output path, a decline reason).
+# The app's own switches pass through: VEYLO_VIDEO_OUTPUT, VEYLO_HDR, VEYLO_PICTURE_TEST_SCREEN,
+# VEYLO_PICTURE_TEST_TOLERANCE.
 set -euo pipefail
 exe=$1 shot=$2 renderer=${3:-auto} fallback=${4:-}
 here=$(cd "$(dirname "$0")" && pwd)
-clip="$here/../../apps/veylo/assets/colour-bars.mp4"
+clip=${VEYLO_PICTURE_CLIP:-"$here/../../apps/veylo/assets/colour-bars.mp4"}
 data=$(mktemp -d)
 trap 'rm -rf "$data"' EXIT
 mkdir -p "$(dirname "$shot")"
@@ -33,7 +40,7 @@ wait "$pid" || code=$?
 pkill -P "$watchdog" 2>/dev/null || true
 kill "$watchdog" 2>/dev/null || true
 grep -m1 '^veylo: drawing with' "$log" || true
-grep -E 'CPU fallback|could not start|reopening on' "$log" || true
+grep -E 'CPU fallback|could not start|reopening on|^veylo: video output' "$log" || true
 line=$(cat "$shot.txt" 2>/dev/null || true)
 echo "${line:-"(no result line)"}"
 fail() { echo "::error::Picture test ($renderer): $*"; echo "--- app output ($log)"; tail -60 "$log" || true; exit 1; }
@@ -45,4 +52,11 @@ if [ "$renderer" != auto ]; then
 fi
 if [ -n "$fallback" ]; then
     case "$line" in *" fallback=$fallback "*) ;; *) fail "expected fallback=$fallback" ;; esac
+fi
+case "${VEYLO_EXPECT_ZERO_COPY:-}" in
+    1) case "$line" in *" zero_copy=0 "*) fail "no picture went out zero-copy" ;; *" zero_copy="*) ;; *) fail "no zero_copy counter" ;; esac ;;
+    0) case "$line" in *" zero_copy=0 "*) ;; *) fail "expected copied pictures (zero_copy=0)" ;; esac ;;
+esac
+if [ -n "${VEYLO_EXPECT_LOG:-}" ] && ! grep -qF -- "$VEYLO_EXPECT_LOG" "$log"; then
+    fail "the app never logged \"$VEYLO_EXPECT_LOG\""
 fi

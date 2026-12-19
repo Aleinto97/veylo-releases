@@ -1345,8 +1345,7 @@ impl VaapiH264Decoder {
     }
 
     /// Output `pic` as a DMA-BUF (during `decode_dmabuf`) or a CPU copy.
-    /// Exports carry the cropped size; H.264 crops from the top-left in
-    /// practice, so the offsets are not part of [`ZeroCopyFrame`].
+    /// Exports carry the cropped size and the crop's top-left corner.
     fn emit(&mut self, pic: &DpbPicture) -> Result<Decoded> {
         if self.zc.active {
             let s = self
@@ -1359,6 +1358,8 @@ impl VaapiH264Decoder {
                 pts_secs: pic.pts_secs,
                 format: PixelFormat::Nv12,
                 color: self.picture_color(s),
+                crop_origin: (s.crop_left, s.crop_top),
+                chroma_location: crate::ChromaLocation::default(),
             };
             return Ok(Decoded::DmaBuf(self.zc.export(
                 &self.display,

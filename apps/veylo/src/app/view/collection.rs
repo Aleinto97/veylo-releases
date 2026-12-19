@@ -48,6 +48,10 @@ const CATEGORIES: [(&str, &icons::Icon); 6] = [
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const PRIVACY_URL: &str = "https://github.com/Aleinto97/veylo-releases/blob/main/PRIVACY.md";
 const TVMAZE_URL: &str = "https://www.tvmaze.com/";
+/// "Video output" (Android): the player's `VideoOutputPref` keys and their names.
+#[cfg(target_os = "android")]
+const VIDEO_OUTPUTS: [(&str, &str); 3] =
+    [("auto", "Automatic"), ("gpu", "GPU"), ("direct", "Direct")];
 /// HDR tone-mapping curves the player knows (`backend::Settings::rust_hdr_tone_map`).
 const TONE_MAPS: [(&str, &str); 5] = [
     ("spline", "Spline"),
@@ -1720,8 +1724,33 @@ impl App {
             ["On", "Always SDR"],
         ) {
             backend::update_settings(|s| s.hdr_output = on);
+            // Android: the display counts as SDR while it is off (streams choose again).
+            #[cfg(target_os = "android")]
+            crate::video_layer_android::hdr_output_changed();
         }
         rule(ui);
+        #[cfg(target_os = "android")]
+        {
+            let outputs: Vec<(String, String)> = VIDEO_OUTPUTS
+                .iter()
+                .map(|(k, n)| ((*k).into(), (*n).into()))
+                .collect();
+            if let Some(key) = choice_row(
+                ui,
+                "video-output",
+                "Video output",
+                "Direct sends the decoder's picture straight to the display, which HDR needs. \
+                 Automatic uses it for HDR on an HDR display and where the GPU cannot keep up.",
+                &outputs,
+                &cfg.video_output,
+            ) {
+                if VIDEO_OUTPUTS.iter().any(|(k, _)| *k == key) {
+                    crate::player::apply_video_output(&key);
+                    backend::update_settings(|s| s.video_output = key);
+                }
+            }
+            rule(ui);
+        }
         let curves: Vec<(String, String)> = TONE_MAPS
             .iter()
             .map(|(k, n)| ((*k).into(), (*n).into()))

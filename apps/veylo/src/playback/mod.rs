@@ -22,7 +22,7 @@ pub use lifecycle::{
     frame_kind, retain_after_present, DeferredTrim, FrameKind, OpenEpoch, StillWatch,
     TempSubCleanup, TEARDOWN_TRIM_DELAY,
 };
-pub use stats::{format_stats_lines, HostCounters, PlaybackStats};
+pub use stats::{format_stats_lines, HostCounters, PlaybackStats, VideoOutput};
 pub use subtitle_fetch::{
     fetch_subtitle, subtitle_ext, subtitle_ext_from_name, subtitle_temp_dir, LocalSubtitle,
     MAX_SUBTITLE_BYTES,

@@ -58,13 +58,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use reqwest::blocking::{Client, Response};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, RANGE};
-use reqwest::StatusCode;
 use url::Url;
 
 use super::mp4::Mp4Demuxer;
 use super::ts::{TsClock, TsDemuxer};
+use crate::io::net::HttpGetter;
+use crate::io::CancelToken;
 use crate::{
     AudioCodec, AudioTrackInfo, Demuxer, MediaInfo, Packet, PlayerError, Result, TrackKind,
     VideoCodec, VideoTrackInfo,
@@ -75,13 +74,12 @@ mod aes128;
 
 /// Largest playlist accepted.
 const MAX_PLAYLIST_BYTES: u64 = 16 << 20;
-/// Largest segment accepted.
-const MAX_SEGMENT_BYTES: u64 = 1 << 30;
+/// Largest segment accepted (a 10 s segment at 200 Mb/s is 250 MB).
+const MAX_SEGMENT_BYTES: u64 = 256 << 20;
 /// Largest fMP4 init section (`#EXT-X-MAP`) accepted.
 const MAX_INIT_BYTES: u64 = 16 << 20;
 /// Segments from the end of a live playlist where playback starts.
 const LIVE_START_SEGMENTS: usize = 3;
-const MAX_BACKOFF: Duration = Duration::from_secs(2);
 
 fn err(msg: impl Into<String>) -> PlayerError {
     PlayerError::Demux(msg.into())
@@ -120,6 +118,10 @@ impl Location {
             let u = Url::parse(r).map_err(|_| err("invalid URI in HLS playlist"))?;
             return match u.scheme() {
                 "http" | "https" => Ok(Location::Url(u)),
+                // A remote playlist must not read local files.
+                "file" if matches!(self, Location::Url(_)) => {
+                    Err(err("remote HLS playlist cannot reference a file:// URI"))
+                }
                 "file" => u
                     .to_file_path()
                     .map(Location::Path)
@@ -158,15 +160,6 @@ fn host_label(url: &Url) -> String {
     match url.port() {
         Some(p) => format!("{host}:{p}"),
         None => host.to_string(),
-    }
-}
-
-fn is_loopback(url: &Url) -> bool {
-    match url.host() {
-        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
     }
 }
 
@@ -513,16 +506,20 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
             let byte_range = attr(&attrs, "BYTERANGE")
                 .map(|r| {
                     let (len, off) = r.split_once('@').unwrap_or((r, "0"));
-                    Some(ByteRange {
+                    let range = ByteRange {
                         length: len.trim().parse().ok()?,
                         offset: off.trim().parse().ok()?,
-                    })
+                    };
+                    range.offset.checked_add(range.length)?;
+                    Some(range)
                 })
                 .map(|r| r.ok_or_else(|| err("invalid #EXT-X-MAP BYTERANGE")))
                 .transpose()?;
             // Without an IV the init section uses the sequence number of
             // the segment that follows it.
-            let next_sequence = media_sequence + segments.len() as u64;
+            let next_sequence = media_sequence
+                .checked_add(segments.len() as u64)
+                .ok_or_else(|| err("invalid #EXT-X-MEDIA-SEQUENCE"))?;
             init = Some(Arc::new(InitSection {
                 location: base.resolve(uri)?,
                 byte_range,
@@ -580,7 +577,10 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
                             _ => 0,
                         },
                     };
-                    prev_range_end = Some((location.clone(), offset + length));
+                    let end = offset
+                        .checked_add(length)
+                        .ok_or_else(|| err("invalid #EXT-X-BYTERANGE"))?;
+                    prev_range_end = Some((location.clone(), end));
                     Some(ByteRange { offset, length })
                 }
                 None => {
@@ -589,7 +589,9 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
                 }
             };
             let d = duration.take().unwrap_or(target_duration);
-            let sequence = media_sequence + segments.len() as u64;
+            let sequence = media_sequence
+                .checked_add(segments.len() as u64)
+                .ok_or_else(|| err("invalid #EXT-X-MEDIA-SEQUENCE"))?;
             segments.push(Segment {
                 location,
                 duration: d,
@@ -665,150 +667,52 @@ pub fn abr_ladder(variants: &[Variant], chosen: &Variant) -> (Vec<Variant>, usiz
 // Fetching
 // ---------------------------------------------------------------------------
 
-enum Failure {
-    Transient(String),
-    Fatal(String),
-}
-
-/// Describes a transport error without its URL.
-fn describe(e: reqwest::Error) -> Failure {
-    let transient = e.is_timeout() || e.is_connect() || e.is_request() || e.is_body();
-    let e = e.without_url();
-    let mut msg = e.to_string();
-    let mut source = std::error::Error::source(&e);
-    while let Some(s) = source {
-        msg.push_str(": ");
-        msg.push_str(&s.to_string());
-        source = s.source();
-    }
-    if transient {
-        Failure::Transient(msg)
-    } else {
-        Failure::Fatal(msg)
-    }
-}
-
-fn build_headers(pairs: &[(String, String)]) -> Result<HeaderMap> {
-    let mut map = HeaderMap::new();
-    for (name, value) in pairs {
-        let name = HeaderName::from_bytes(name.trim().as_bytes())
-            .map_err(|_| PlayerError::Network("invalid HTTP header name".into()))?;
-        let mut value = HeaderValue::from_str(value.trim())
-            .map_err(|_| PlayerError::Network(format!("invalid value for HTTP header {name}")))?;
-        value.set_sensitive(true);
-        map.append(name, value);
-    }
-    map.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-    Ok(map)
-}
-
 /// Message of the error a cancelled fetch ends with.
 const CANCELLED: &str = "cancelled";
 
-fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
-    cancel.is_some_and(|c| c.load(Ordering::Acquire))
-}
-
-/// Most bytes `read_limited` reserves up front on a server's say-so.
-const PREALLOC_CAP: u64 = 64 << 20;
-
-/// Reads at most `limit` bytes of a body, in chunks so a cancel stops it.
-fn read_limited(
-    resp: Response,
-    limit: u64,
-    cancel: Option<&AtomicBool>,
-) -> std::result::Result<Vec<u8>, Failure> {
-    // The announced length sizes the buffer once instead of growing it by
-    // doubling (and copying) through a multi-megabyte segment. It is only a
-    // hint from the server, so the reservation is capped.
-    let hint = resp
-        .content_length()
-        .map_or(0, |n| n.min(limit).min(PREALLOC_CAP));
-    let mut body = Vec::with_capacity(usize::try_from(hint).unwrap_or(0));
-    let mut reader = resp.take(limit + 1);
-    let mut chunk = vec![0u8; 64 << 10];
-    loop {
-        if is_cancelled(cancel) {
-            return Err(Failure::Fatal(CANCELLED.into()));
-        }
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => body.extend_from_slice(&chunk[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(Failure::Transient(format!("reading body: {}", e.kind()))),
-        }
-    }
-    if body.len() as u64 > limit {
-        return Err(Failure::Fatal(format!(
-            "response larger than {limit} bytes"
-        )));
-    }
-    Ok(body)
-}
-
-/// Loads playlists and segments from HTTP(S) or local files.
+/// Loads playlists and segments from HTTP(S) (see [`HttpGetter`]: headers
+/// scoped to the presentation's origin, retries, cancellation) or local
+/// files.
 struct Fetcher {
-    headers: Vec<(String, String)>,
-    /// `headers` as a sensitive-flagged map, put on every request (the
-    /// client is shared process-wide and carries no per-source headers).
-    header_map: Option<HeaderMap>,
-    client: Option<Client>,
-    timeout: Duration,
-    max_retries: u32,
+    http: HttpGetter,
+    /// Run HTTP fetches on a helper thread (the demuxer's own thread), so a
+    /// cancel does not wait for a stalled read.
+    interruptible: bool,
     /// Retries the last HTTP fetch needed (a slow-network hint for ABR).
     last_retries: u32,
 }
 
 impl Fetcher {
-    fn new(headers: &[(String, String)]) -> Self {
+    fn new(headers: &[(String, String)], cancel: Option<CancelToken>) -> Self {
         Self {
-            headers: headers.to_vec(),
-            header_map: None,
-            client: None,
-            timeout: Duration::from_secs(30),
-            max_retries: 3,
+            http: HttpGetter::new(headers, Duration::from_secs(30), cancel),
+            interruptible: true,
             last_retries: 0,
         }
     }
 
     /// A fetcher with the same headers and settings (and the same pooled
-    /// HTTP client, once built) for the prefetch thread.
+    /// HTTP client, once built) for a background thread.
     fn worker_copy(&self) -> Self {
         Self {
-            headers: self.headers.clone(),
-            header_map: self.header_map.clone(),
-            client: self.client.clone(),
-            timeout: self.timeout,
-            max_retries: self.max_retries,
+            http: self.http.clone(),
+            interruptible: false,
             last_retries: 0,
         }
     }
 
-    /// The process-wide HTTP client (shared with the HTTP source, so its
-    /// warm connections and TLS sessions are reused) and this fetcher's
-    /// request headers.
-    fn client(&mut self, url: &Url) -> Result<Client> {
-        if let Some(c) = &self.client {
-            return Ok(c.clone());
-        }
-        let headers = build_headers(&self.headers)?;
-        let (client, _) =
-            crate::io::http::shared_client(is_loopback(url), self.timeout).map_err(|e| {
-                let (Failure::Transient(m) | Failure::Fatal(m)) = describe(e);
-                PlayerError::Network(format!("HTTP client setup: {m}"))
-            })?;
-        self.header_map = Some(headers);
-        self.client = Some(client.clone());
-        Ok(client)
+    fn cancel(&self) -> Option<&CancelToken> {
+        self.http.cancel_token()
     }
 
-    /// A GET for `url` carrying this fetcher's headers.
-    fn get(&self, client: &Client, url: &Url) -> reqwest::blocking::RequestBuilder {
-        let req = client.get(url.clone());
-        match &self.header_map {
-            Some(h) => req.headers(h.clone()),
-            None => req,
-        }
+    fn cancelled(&self) -> bool {
+        self.http.cancelled()
+    }
+
+    /// Sleeps for `wait`; false when this job or the presentation was
+    /// cancelled meanwhile.
+    fn sleep(&self, wait: Duration, job: Option<&AtomicBool>) -> bool {
+        self.http.sleep(wait, job)
     }
 
     /// Fetches a whole resource or one byte range of it. Setting `cancel`
@@ -821,123 +725,119 @@ impl Fetcher {
         limit: u64,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>> {
+        self.fetch_at(loc, range, what, limit, cancel)
+            .map(|(bytes, _)| bytes)
+    }
+
+    /// [`Self::fetch`], also returning where the resource was found (the
+    /// final URL after redirects), for resolving relative URIs in it.
+    fn fetch_at(
+        &mut self,
+        loc: &Location,
+        range: Option<ByteRange>,
+        what: &str,
+        limit: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(Vec<u8>, Location)> {
         self.last_retries = 0;
         match loc {
             Location::Path(p) => {
                 let mut f = std::fs::File::open(p)?;
-                match range {
+                let bytes = match range {
                     Some(r) => {
                         f.seek(SeekFrom::Start(r.offset))?;
                         let mut buf = vec![0u8; usize::try_from(r.length.min(limit)).unwrap_or(0)];
                         f.read_exact(&mut buf)?;
-                        Ok(buf)
+                        buf
                     }
                     None => {
                         let mut buf = Vec::new();
                         f.take(limit).read_to_end(&mut buf)?;
-                        Ok(buf)
+                        buf
                     }
-                }
+                };
+                Ok((bytes, loc.clone()))
             }
             Location::Url(url) => {
-                let client = self.client(url)?;
-                let headers = self.header_map.clone().unwrap_or_default();
-                let label = host_label(url);
-                let mut tries = 0u32;
-                loop {
-                    if is_cancelled(cancel) {
-                        return Err(PlayerError::Network(format!("HLS {what}: {CANCELLED}")));
-                    }
-                    match Self::try_get(&client, &headers, url, range, limit, cancel) {
-                        Ok(body) => return Ok(body),
-                        Err(Failure::Transient(msg))
-                            if tries < self.max_retries && !is_cancelled(cancel) =>
-                        {
-                            let backoff =
-                                Duration::from_millis(100 << tries.min(5)).min(MAX_BACKOFF);
-                            log::warn!(
-                                "hls: {label} {what} failed ({msg}); retry {} of {} in {backoff:?}",
-                                tries + 1,
-                                self.max_retries
-                            );
-                            std::thread::sleep(backoff);
-                            tries += 1;
-                            self.last_retries = tries;
-                        }
-                        Err(Failure::Transient(msg) | Failure::Fatal(msg)) => {
-                            return Err(PlayerError::Network(format!(
-                                "HLS {what} from {label}: {msg}"
-                            )));
-                        }
-                    }
-                }
+                let range = range.map(|r| (r.offset, r.length));
+                let what = format!("HLS {what}");
+                let (bytes, final_url) = if self.interruptible {
+                    self.http.get_interruptible(url, range, limit, &what)?
+                } else {
+                    self.http.get(url, range, limit, &what, cancel)?
+                };
+                self.last_retries = self.http.last_retries;
+                Ok((bytes, Location::Url(final_url)))
             }
         }
     }
 
-    fn try_get(
-        client: &Client,
-        headers: &HeaderMap,
-        url: &Url,
-        range: Option<ByteRange>,
-        limit: u64,
-        cancel: Option<&AtomicBool>,
-    ) -> std::result::Result<Vec<u8>, Failure> {
-        let mut req = client.get(url.clone()).headers(headers.clone());
-        if let Some(r) = range {
-            if r.length == 0 {
-                return Ok(Vec::new());
-            }
-            req = req.header(
-                RANGE,
-                format!("bytes={}-{}", r.offset, r.offset + r.length - 1),
-            );
-        }
-        let resp = req.send().map_err(describe)?;
-        let status = resp.status();
-        if status.is_server_error()
-            || status == StatusCode::TOO_MANY_REQUESTS
-            || status == StatusCode::REQUEST_TIMEOUT
-        {
-            return Err(Failure::Transient(format!("HTTP {status}")));
-        }
-        if !status.is_success() {
-            return Err(Failure::Fatal(format!("HTTP {status}")));
-        }
-        match range {
-            Some(r) if status == StatusCode::OK => {
-                // Range ignored: cut the sub-range out of the whole resource.
-                let body = read_limited(resp, limit.saturating_add(r.offset), cancel)?;
-                let start = usize::try_from(r.offset).unwrap_or(usize::MAX);
-                let end = usize::try_from(r.offset + r.length).unwrap_or(usize::MAX);
-                body.get(start..end)
-                    .map(<[u8]>::to_vec)
-                    .ok_or_else(|| Failure::Fatal("byte range outside the resource".into()))
-            }
-            Some(r) => {
-                let body = read_limited(resp, r.length.min(limit), cancel)?;
-                if (body.len() as u64) < r.length {
-                    return Err(Failure::Transient(format!(
-                        "body ended after {} of {} bytes",
-                        body.len(),
-                        r.length
-                    )));
-                }
-                Ok(body)
-            }
-            None => read_limited(resp, limit, cancel),
-        }
+    /// Fetches and parses a playlist; relative URIs in it resolve against
+    /// where it was found (the final URL after redirects).
+    fn load_playlist(&mut self, loc: &Location, what: &str) -> Result<Playlist> {
+        let (text, base) = self.fetch_text(loc, what)?;
+        parse_playlist(&text, &base)
     }
 
-    fn fetch_text(&mut self, loc: &Location, what: &str) -> Result<String> {
-        let bytes = self.fetch(loc, None, what, MAX_PLAYLIST_BYTES, None)?;
-        String::from_utf8(bytes).map_err(|_| err(format!("HLS {what} is not UTF-8 text")))
+    fn fetch_text(&mut self, loc: &Location, what: &str) -> Result<(String, Location)> {
+        let (bytes, base) = self.fetch_at(loc, None, what, MAX_PLAYLIST_BYTES, None)?;
+        let text =
+            String::from_utf8(bytes).map_err(|_| err(format!("HLS {what} is not UTF-8 text")))?;
+        Ok((text, base))
     }
 }
 
 // ---------------------------------------------------------------------------
 // Prefetch
 // ---------------------------------------------------------------------------
+
+/// A download on its own thread (a key or an init section fetched while
+/// the segment downloads), waited for until the presentation is cancelled.
+struct BackgroundFetch {
+    rx: std::sync::mpsc::Receiver<Result<Vec<u8>>>,
+    what: &'static str,
+}
+
+impl BackgroundFetch {
+    fn start(
+        mut fetcher: Fetcher,
+        loc: Location,
+        range: Option<ByteRange>,
+        what: &'static str,
+        limit: u64,
+    ) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let job = move || {
+            let _ = tx.send(fetcher.fetch(&loc, range, what, limit, None));
+        };
+        if let Err(e) = std::thread::Builder::new()
+            .name("veylo-hls-fetch".into())
+            .spawn(job)
+        {
+            log::warn!("hls: no download thread ({e})");
+        }
+        Self { rx, what }
+    }
+
+    fn wait(self, cancel: Option<&CancelToken>) -> Result<Vec<u8>> {
+        loop {
+            match self.rx.recv_timeout(crate::io::net::POLL) {
+                Ok(r) => return r,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if crate::io::net::is_cancelled(cancel) {
+                        return Err(PlayerError::Network(format!(
+                            "HLS {}: {CANCELLED}",
+                            self.what
+                        )));
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(err(format!("HLS {} download thread failed", self.what)));
+                }
+            }
+        }
+    }
+}
 
 /// A downloaded segment and how long the download took.
 struct Fetched {
@@ -996,6 +896,22 @@ impl Slot {
 struct PrefetchState {
     slot: Slot,
     shutdown: bool,
+    /// The thread left its loop.
+    exited: bool,
+}
+
+/// Longest a dropped prefetcher waits for its thread; one stuck in a
+/// stalled read is left to finish alone (it only holds its own state).
+const PREFETCH_JOIN_WAIT: Duration = Duration::from_millis(500);
+
+/// Marks the prefetch thread as gone, however it leaves.
+struct PrefetchExit<'a>(&'a PrefetchShared);
+
+impl Drop for PrefetchExit<'_> {
+    fn drop(&mut self) {
+        self.0.lock().exited = true;
+        self.0.cond.notify_all();
+    }
 }
 
 struct PrefetchShared {
@@ -1014,6 +930,8 @@ impl PrefetchShared {
 struct Prefetcher {
     shared: Arc<PrefetchShared>,
     thread: Option<JoinHandle<()>>,
+    /// The presentation's cancel token: waits for the thread give up on it.
+    cancel: Option<CancelToken>,
 }
 
 impl Prefetcher {
@@ -1022,9 +940,11 @@ impl Prefetcher {
             state: Mutex::new(PrefetchState {
                 slot: Slot::Idle,
                 shutdown: false,
+                exited: false,
             }),
             cond: Condvar::new(),
         });
+        let cancel = fetcher.cancel().cloned();
         let worker = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name("veylo-hls-prefetch".into())
@@ -1032,10 +952,12 @@ impl Prefetcher {
         Ok(Self {
             shared,
             thread: Some(thread),
+            cancel,
         })
     }
 
     fn run(shared: &PrefetchShared, mut fetcher: Fetcher, label: &str) {
+        let _exit = PrefetchExit(shared);
         loop {
             let job = {
                 let mut st = shared.lock();
@@ -1170,11 +1092,36 @@ impl Prefetcher {
                 } => *i == index && *q == sequence,
                 Slot::Idle | Slot::Ready { .. } => false,
             };
-            if !wait {
+            if !wait || crate::io::net::is_cancelled(self.cancel.as_ref()) {
                 st.slot.discard();
                 return None;
             }
-            st = self.shared.cond.wait(st).unwrap_or_else(|e| e.into_inner());
+            st = self
+                .shared
+                .cond
+                .wait_timeout(st, crate::io::net::POLL)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    /// The playlist dropped its first `k` segments: renumber the slot.
+    fn shift(&self, k: usize) {
+        let mut st = self.shared.lock();
+        let gone = match &mut st.slot {
+            Slot::Queued(PrefetchJob { index, .. })
+            | Slot::Fetching { index, .. }
+            | Slot::Ready { index, .. } => match index.checked_sub(k) {
+                Some(i) => {
+                    *index = i;
+                    false
+                }
+                None => true,
+            },
+            Slot::Idle => false,
+        };
+        if gone {
+            st.slot.discard();
         }
     }
 
@@ -1199,14 +1146,33 @@ impl Prefetcher {
 
 impl Drop for Prefetcher {
     fn drop(&mut self) {
-        {
-            let mut st = self.shared.lock();
-            st.shutdown = true;
-            st.slot.discard();
-        }
+        let deadline = Instant::now() + PREFETCH_JOIN_WAIT;
+        let mut st = self.shared.lock();
+        st.shutdown = true;
+        st.slot.discard();
         self.shared.cond.notify_all();
+        // The discarded job's cancel flag stops its download between body
+        // chunks; a read stalled on the socket is not waited out.
+        while !st.exited {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            st = self
+                .shared
+                .cond
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        let exited = st.exited;
+        drop(st);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            if exited {
+                let _ = t.join();
+            } else {
+                log::debug!("hls: prefetch thread still in a read; detached");
+            }
         }
     }
 }
@@ -1428,7 +1394,16 @@ struct Stream {
     prefetcher: Option<Prefetcher>,
     /// The last HTTP segment download, until ABR consumes it.
     last_stat: Option<FetchStat>,
+    /// Live: the segment where playback jumped ahead (fell out of the live
+    /// window, the encoder restarted, a segment vanished); its run gets a
+    /// fresh timeline anchor when it loads.
+    reanchor_at: Option<usize>,
 }
+
+/// Live: played segments kept behind the playing one (for short seeks back).
+const LIVE_KEEP_BEHIND: usize = 32;
+/// Live: trim only once this many more have piled up (each trim re-indexes).
+const LIVE_TRIM_SLACK: usize = 32;
 
 impl Stream {
     fn new(role: Role, media: Location, playlist: MediaPlaylist, next_index: usize) -> Self {
@@ -1453,6 +1428,7 @@ impl Stream {
             prefetch_hits: 0,
             prefetcher: None,
             last_stat: None,
+            reanchor_at: None,
         }
     }
 
@@ -1567,38 +1543,37 @@ impl Stream {
                         None,
                     )?
                 } else {
-                    let (segment, key_res, init_res) = std::thread::scope(|scope| {
-                        let key_job = key_loc.as_ref().map(|uri| {
-                            let mut f = sh.fetcher.worker_copy();
-                            scope.spawn(move || f.fetch(uri, None, "key", MAX_KEY_BYTES, None))
-                        });
-                        let init_job = init_missing.as_ref().map(|m| {
-                            let mut f = sh.fetcher.worker_copy();
-                            scope.spawn(move || {
-                                f.fetch(
-                                    &m.location,
-                                    m.byte_range,
-                                    "init section",
-                                    MAX_INIT_BYTES,
-                                    None,
-                                )
-                            })
-                        });
-                        let segment = sh.fetcher.fetch(
-                            &seg.location,
-                            seg.byte_range,
-                            &what,
-                            MAX_SEGMENT_BYTES,
+                    let key_job = key_loc.as_ref().map(|uri| {
+                        BackgroundFetch::start(
+                            sh.fetcher.worker_copy(),
+                            uri.clone(),
                             None,
-                        );
-                        let join = |h: std::thread::ScopedJoinHandle<'_, Result<Vec<u8>>>| {
-                            h.join()
-                                .unwrap_or_else(|_| Err(err("HLS download thread panicked")))
-                        };
-                        (segment, key_job.map(join), init_job.map(join))
+                            "key",
+                            MAX_KEY_BYTES,
+                        )
                     });
-                    // Errors surface in the order the sequential code met them.
+                    let init_job = init_missing.as_ref().map(|m| {
+                        BackgroundFetch::start(
+                            sh.fetcher.worker_copy(),
+                            m.location.clone(),
+                            m.byte_range,
+                            "init section",
+                            MAX_INIT_BYTES,
+                        )
+                    });
+                    let segment = sh.fetcher.fetch(
+                        &seg.location,
+                        seg.byte_range,
+                        &what,
+                        MAX_SEGMENT_BYTES,
+                        None,
+                    );
+                    // Errors surface in the order the sequential code met them
+                    // (a failed segment leaves the other downloads alone).
                     let bytes = segment?;
+                    let cancel = sh.fetcher.cancel().cloned();
+                    let key_res = key_job.map(|j| j.wait(cancel.as_ref()));
+                    let init_res = init_job.map(|j| j.wait(cancel.as_ref()));
                     if let (Some(uri), Some(res)) = (&key_loc, key_res) {
                         sh.insert_key(uri, &res?)?;
                     }
@@ -1832,8 +1807,68 @@ impl Stream {
         }
         let i = self.next_index;
         self.next_index += 1;
-        self.load_segment(sh, i, None)?;
-        Ok(true)
+        match self.load_next(sh, i) {
+            Ok(()) => Ok(true),
+            // A live segment that vanished (404 behind the window, a CDN
+            // hiccup at the edge): pick up at the newest segments instead.
+            Err(e @ PlayerError::Network(_)) if !self.playlist.ended && !sh.fetcher.cancelled() => {
+                log::warn!(
+                    "hls: live segment from {} failed ({e}); jumping to the live edge",
+                    self.label
+                );
+                self.reanchor_live(sh)?;
+                while self.next_index >= self.playlist.segments.len() {
+                    if self.playlist.ended || !self.reload_live(sh)? {
+                        return Ok(false);
+                    }
+                }
+                let i = self.next_index;
+                self.next_index += 1;
+                self.load_next(sh, i)?;
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Loads segment `i` in playback order, giving it a fresh timeline
+    /// anchor when playback jumped there.
+    fn load_next(&mut self, sh: &mut Shared, i: usize) -> Result<()> {
+        if self.reanchor_at == Some(i) {
+            self.reanchor_at = None;
+            if let Some(seg) = self.playlist.segments.get(i) {
+                sh.run_clocks.remove(&seg.discontinuity);
+                sh.run_offsets.remove(&seg.discontinuity);
+            }
+            self.clock = None;
+        }
+        self.load_segment(sh, i, None)
+    }
+
+    /// Reloads the live playlist and moves playback to its newest
+    /// segments (a fresh timeline anchor there).
+    fn reanchor_live(&mut self, sh: &mut Shared) -> Result<()> {
+        let media = self.media.clone();
+        let Playlist::Media(fresh) = sh.fetcher.load_playlist(&media, self.what())? else {
+            return Err(err("HLS media playlist turned into a master playlist"));
+        };
+        self.merge_live(fresh);
+        let len = self.playlist.segments.len();
+        let at = len.saturating_sub(LIVE_START_SEGMENTS).max(self.next_index);
+        self.jump_to(at);
+        Ok(())
+    }
+
+    /// Continues playback at segment `at` (a jump in a live stream).
+    fn jump_to(&mut self, at: usize) {
+        if let Some(p) = &self.prefetcher {
+            p.discard();
+        }
+        self.current = None;
+        self.current_index = None;
+        self.clock = None;
+        self.next_index = at;
+        self.reanchor_at = Some(at);
     }
 
     fn next_packet(&mut self, sh: &mut Shared) -> Result<Option<Packet>> {
@@ -1871,6 +1906,7 @@ impl Stream {
         self.next_index = next_index;
         self.clock = None;
         self.last_stat = None;
+        self.reanchor_at = None;
     }
 
     /// Reloads a live playlist until it lists new segments; `false` when
@@ -1879,33 +1915,17 @@ impl Stream {
         let target = self.playlist.target_duration.max(1.0);
         let deadline = Instant::now() + Duration::from_secs_f64((target * 3.0).max(10.0));
         loop {
-            let text = sh.fetcher.fetch_text(&self.media.clone(), self.what())?;
-            let Playlist::Media(fresh) = parse_playlist(&text, &self.media)? else {
+            let media = self.media.clone();
+            let Playlist::Media(fresh) = sh.fetcher.load_playlist(&media, self.what())? else {
                 return Err(err("HLS media playlist turned into a master playlist"));
             };
-            let last = self
-                .playlist
-                .segments
-                .last()
-                .map(|s| (s.sequence, s.start + s.duration));
-            let (last_seq, mut end) = last.map_or((None, 0.0), |(q, e)| (Some(q), e));
-            let mut added = 0;
-            for mut s in fresh.segments {
-                if last_seq.is_none_or(|q| s.sequence > q) {
-                    s.start = end;
-                    end += s.duration;
-                    self.playlist.segments.push(s);
-                    added += 1;
-                }
-            }
-            self.playlist.ended = fresh.ended;
-            if fresh.target_duration > 0.0 {
-                self.playlist.target_duration = fresh.target_duration;
-            }
+            let ended = fresh.ended;
+            let added = self.merge_live(fresh);
             if added > 0 {
+                self.trim_live();
                 return Ok(true);
             }
-            if fresh.ended {
+            if ended {
                 return Ok(false);
             }
             if Instant::now() >= deadline {
@@ -1914,7 +1934,98 @@ impl Stream {
                     self.label
                 )));
             }
-            std::thread::sleep(Duration::from_secs_f64((target / 2.0).clamp(0.5, 5.0)));
+            let pause = Duration::from_secs_f64((target / 2.0).clamp(0.5, 5.0));
+            if !sh.fetcher.sleep(pause, None) {
+                return Err(PlayerError::Network(format!(
+                    "HLS {}: {CANCELLED}",
+                    self.what()
+                )));
+            }
+        }
+    }
+
+    /// Appends the segments of a reloaded live playlist that follow the
+    /// known ones, timed on from the last; returns how many. When the
+    /// reload no longer follows on (playback fell out of the live window,
+    /// or the sequence numbers started over after an encoder restart),
+    /// playback jumps to its newest segments instead.
+    fn merge_live(&mut self, fresh: MediaPlaylist) -> usize {
+        self.playlist.ended = fresh.ended;
+        if fresh.target_duration > 0.0 {
+            self.playlist.target_duration = fresh.target_duration;
+        }
+        let known = self
+            .playlist
+            .segments
+            .first()
+            .zip(self.playlist.segments.last())
+            .map(|(f, l)| (f.sequence, l.sequence, l.start + l.duration));
+        let Some((first_seq, last_seq, mut end)) = known else {
+            let n = fresh.segments.len();
+            self.playlist.segments = fresh.segments;
+            return n;
+        };
+        let fresh_first = fresh.segments.first().map(|s| s.sequence);
+        let fresh_last = fresh.segments.last().map(|s| s.sequence);
+        let gap = fresh_first.is_some_and(|f| f > last_seq.saturating_add(1));
+        // Went back by more than its own window: not a stale cached copy
+        // (a reload or two behind) but numbering that started over.
+        let window = fresh.segments.len() as u64;
+        let restarted =
+            fresh_last.is_some_and(|l| l < first_seq || l.saturating_add(window) < last_seq);
+        let jump = gap || restarted;
+        let mut segments = fresh.segments;
+        if jump {
+            log::warn!(
+                "hls: live playlist from {} {}; continuing at its newest segments",
+                self.label,
+                if gap {
+                    "moved past the segments not yet played"
+                } else {
+                    "started over"
+                }
+            );
+            let keep = segments.len().saturating_sub(LIVE_START_SEGMENTS);
+            segments.drain(..keep);
+        } else {
+            segments.retain(|s| s.sequence > last_seq);
+        }
+        let added = segments.len();
+        let at = self.playlist.segments.len();
+        for mut s in segments {
+            s.start = end;
+            end += s.duration;
+            self.playlist.segments.push(s);
+        }
+        if jump && added > 0 {
+            self.jump_to(at);
+        }
+        added
+    }
+
+    /// Drops played live segments far behind the playing one, so a stream
+    /// that runs for hours keeps a bounded list.
+    fn trim_live(&mut self) {
+        if self.playlist.ended {
+            return;
+        }
+        let playing = self
+            .current_index
+            .unwrap_or(self.next_index.saturating_sub(1))
+            .min(self.next_index);
+        let k = playing.saturating_sub(LIVE_KEEP_BEHIND);
+        if k < LIVE_TRIM_SLACK {
+            return;
+        }
+        self.playlist.segments.drain(..k);
+        self.next_index -= k;
+        self.current_index = self.current_index.map(|i| i - k);
+        self.clock = self
+            .clock
+            .and_then(|(i, c)| i.checked_sub(k).map(|i| (i, c)));
+        self.reanchor_at = self.reanchor_at.and_then(|i| i.checked_sub(k));
+        if let Some(p) = &self.prefetcher {
+            p.shift(k);
         }
     }
 }
@@ -2102,8 +2213,18 @@ impl fmt::Debug for HlsDemuxer {
 
 impl HlsDemuxer {
     /// Opens an `http://` / `https://` playlist, sending `headers` on every
-    /// request. The URL and header values are never logged.
+    /// request to its origin (only the public ones elsewhere). The URL and
+    /// header values are never logged.
     pub fn open_url(url: &str, headers: &[(String, String)]) -> Result<Self> {
+        Self::open_url_with(url, headers, None)
+    }
+
+    /// [`Self::open_url`] with a cancel token that stops every network wait.
+    pub(crate) fn open_url_with(
+        url: &str,
+        headers: &[(String, String)],
+        cancel: Option<CancelToken>,
+    ) -> Result<Self> {
         let parsed = Url::parse(url).map_err(|_| PlayerError::Network("invalid HLS URL".into()))?;
         if parsed.scheme() != "http" && parsed.scheme() != "https" {
             return Err(PlayerError::Network(format!(
@@ -2111,56 +2232,39 @@ impl HlsDemuxer {
                 parsed.scheme()
             )));
         }
-        Self::open_location(Location::Url(parsed), Fetcher::new(headers))
+        Self::open_location(Location::Url(parsed), Fetcher::new(headers, cancel))
+    }
+
+    /// Opens a playlist already downloaded from `url` (the final URL after
+    /// redirects: relative URIs resolve against it, and reloads go there).
+    pub(crate) fn open_url_text(
+        url: Url,
+        headers: &[(String, String)],
+        cancel: Option<CancelToken>,
+        text: &str,
+    ) -> Result<Self> {
+        let mut fetcher = Fetcher::new(headers, cancel);
+        fetcher.http.set_origin(&url);
+        let loc = Location::Url(url);
+        Self::open_text(loc.clone(), &loc, fetcher, text)
     }
 
     /// Opens a local `.m3u8` playlist; segment URIs may be relative paths or URLs.
     pub fn open_file(path: &Path) -> Result<Self> {
-        Self::open_location(Location::Path(path.to_path_buf()), Fetcher::new(&[]))
-    }
-
-    /// Opens `url` only if it serves an HLS playlist: `None` when the body
-    /// does not start with `#EXTM3U` or cannot be fetched (only its first
-    /// bytes are read in that case).
-    pub(crate) fn sniff_url(url: &str, headers: &[(String, String)]) -> Option<Result<Self>> {
-        let parsed = Url::parse(url).ok()?;
-        let mut fetcher = Fetcher::new(headers);
-        let client = fetcher.client(&parsed).ok()?;
-        let resp = fetcher.get(&client, &parsed).send().ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let mut head = Vec::new();
-        let mut resp = resp.take(MAX_PLAYLIST_BYTES + 1);
-        let mut chunk = [0u8; 16];
-        while head.len() < 16 {
-            match resp.read(&mut chunk[..16 - head.len()]) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => head.extend_from_slice(&chunk[..n]),
-            }
-        }
-        if !super::looks_like_hls(&head) {
-            return None;
-        }
-        if resp.read_to_end(&mut head).is_err() || head.len() as u64 > MAX_PLAYLIST_BYTES {
-            return Some(Err(err("HLS playlist could not be read")));
-        }
-        let text = match String::from_utf8(head) {
-            Ok(t) => t,
-            Err(_) => return Some(Err(err("HLS playlist is not UTF-8 text"))),
-        };
-        Some(Self::open_text(Location::Url(parsed), fetcher, &text))
+        Self::open_location(Location::Path(path.to_path_buf()), Fetcher::new(&[], None))
     }
 
     fn open_location(loc: Location, mut fetcher: Fetcher) -> Result<Self> {
-        let text = fetcher.fetch_text(&loc, "playlist")?;
-        Self::open_text(loc, fetcher, &text)
+        let (text, base) = fetcher.fetch_text(&loc, "playlist")?;
+        Self::open_text(loc, &base, fetcher, &text)
     }
 
-    fn open_text(loc: Location, fetcher: Fetcher, text: &str) -> Result<Self> {
+    /// Opens the presentation of playlist `text`, fetched from `loc` and
+    /// found at `base` (after redirects).
+    fn open_text(loc: Location, base: &Location, fetcher: Fetcher, text: &str) -> Result<Self> {
         let label = loc.label();
         let mut sh = Shared::new(fetcher);
-        let (media, mut playlist, chosen, ladder, rung) = match parse_playlist(text, &loc)? {
+        let (media, mut playlist, chosen, ladder, rung) = match parse_playlist(text, base)? {
             Playlist::Master(variants) => {
                 let v = select_variant(&variants)
                     .ok_or_else(|| err("HLS master playlist has no variants"))?
@@ -2173,8 +2277,7 @@ impl HlsDemuxer {
                     v.codecs
                 );
                 let (ladder, rung) = abr_ladder(&variants, &v);
-                let text = sh.fetcher.fetch_text(&v.location, "variant playlist")?;
-                match parse_playlist(&text, &v.location)? {
+                match sh.fetcher.load_playlist(&v.location, "variant playlist")? {
                     Playlist::Media(m) => (v.location.clone(), m, Some(v), ladder, Some(rung)),
                     Playlist::Master(_) => return Err(err("nested HLS master playlists")),
                 }
@@ -2327,8 +2430,7 @@ impl HlsDemuxer {
             .location
             .clone()
             .ok_or_else(|| err("HLS audio rendition has no playlist"))?;
-        let text = self.sh.fetcher.fetch_text(&loc, "audio playlist")?;
-        let Playlist::Media(mut pl) = parse_playlist(&text, &loc)? else {
+        let Playlist::Media(mut pl) = self.sh.fetcher.load_playlist(&loc, "audio playlist")? else {
             return Err(err("HLS audio rendition is a master playlist"));
         };
         if pl.segments.is_empty() {
@@ -2460,11 +2562,11 @@ impl HlsDemuxer {
     /// Continues playback on ladder rung `to` from the next segment boundary.
     fn switch_variant(&mut self, to: usize) -> Result<()> {
         let v = self.ladder[to].clone();
-        let text = self
+        let Playlist::Media(mut pl) = self
             .sh
             .fetcher
-            .fetch_text(&v.location, "variant playlist")?;
-        let Playlist::Media(mut pl) = parse_playlist(&text, &v.location)? else {
+            .load_playlist(&v.location, "variant playlist")?
+        else {
             return Err(err("nested HLS master playlists"));
         };
         if pl.segments.is_empty() {
@@ -3854,7 +3956,11 @@ mod tests {
             rs.iter()
                 .map(|r| (r.language.as_str(), r.default, r.channels))
                 .collect::<Vec<_>>(),
-            [("eng", true, Some(2)), ("ita", false, Some(2))]
+            // FFmpeg 7+ writes CHANNELS; 6.1 (Ubuntu 24.04) leaves it out.
+            {
+                let ch = master.contains("CHANNELS=").then_some(2);
+                [("eng", true, ch), ("ita", false, ch)]
+            }
         );
         assert!(vs[0].has_separate_audio());
         let audio_list = |r: &Rendition| match r.location.as_ref().unwrap() {
@@ -4112,6 +4218,216 @@ mod tests {
         d.seek(2.5).unwrap();
         let first = d.next_packet().unwrap().unwrap();
         assert!(fast.contains(&first), "same packets as the 900k variant");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_playlists_cannot_reach_local_files() {
+        let text =
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nfile:///etc/passwd\n#EXT-X-ENDLIST\n";
+        let e = parse_playlist(text, &url("https://h.example/a/list.m3u8")).unwrap_err();
+        assert!(e.to_string().contains("file"), "{e}");
+        let key = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n\
+            #EXT-X-KEY:METHOD=AES-128,URI=\"file:///home/k.key\"\n#EXTINF:2,\ns.ts\n";
+        assert!(parse_playlist(key, &url("https://h.example/a/list.m3u8")).is_err());
+        // Local playlists may still name local files (a Unix path: on
+        // Windows `file:///etc/passwd` names no drive).
+        #[cfg(unix)]
+        {
+            let local = Location::Path(PathBuf::from("/media/list.m3u8"));
+            assert!(parse_playlist(text, &local).is_ok());
+        }
+    }
+
+    #[test]
+    fn overflowing_numbers_are_parse_errors() {
+        let seq = format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:{}\n\
+             #EXTINF:2,\na.ts\n#EXTINF:2,\nb.ts\n",
+            u64::MAX
+        );
+        assert!(parse_playlist(&seq, &url("https://h.example/l.m3u8")).is_err());
+        let range = format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n#EXT-X-BYTERANGE:10@{}\na.ts\n",
+            u64::MAX - 3
+        );
+        assert!(parse_playlist(&range, &url("https://h.example/l.m3u8")).is_err());
+        let follow = format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n#EXT-X-BYTERANGE:{}@0\na.ts\n\
+             #EXTINF:2,\n#EXT-X-BYTERANGE:{}\na.ts\n",
+            u64::MAX,
+            u64::MAX
+        );
+        assert!(parse_playlist(&follow, &url("https://h.example/l.m3u8")).is_err());
+    }
+
+    fn live_list(first: u64, count: u64) -> MediaPlaylist {
+        let mut text = format!("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:{first}\n");
+        for i in first..first + count {
+            text.push_str(&format!("#EXTINF:2,\ns{i}.ts\n"));
+        }
+        media(parse_playlist(&text, &url("https://h.example/live.m3u8")).unwrap())
+    }
+
+    #[test]
+    fn live_reloads_follow_on_jump_ahead_and_stay_bounded() {
+        let loc = url("https://h.example/live.m3u8");
+        let mut st = Stream::new(Role::Main, loc, live_list(0, 6), 0);
+        // Follows on: only the new segments, timed after the known ones.
+        assert_eq!(st.merge_live(live_list(3, 6)), 3);
+        let segs = &st.playlist.segments;
+        assert_eq!(segs.len(), 9);
+        assert_eq!(segs[8].sequence, 8);
+        assert!((segs[8].start - 16.0).abs() < 1e-9);
+        assert_eq!(st.reanchor_at, None);
+        // Fell out of the window: the newest segments, with a fresh anchor.
+        st.next_index = 4;
+        assert_eq!(st.merge_live(live_list(40, 6)), LIVE_START_SEGMENTS);
+        assert_eq!(st.next_index, 9);
+        assert_eq!(st.reanchor_at, Some(9));
+        assert_eq!(
+            st.playlist.segments[9].sequence,
+            40 + 6 - LIVE_START_SEGMENTS as u64
+        );
+        // The encoder started over: sequence numbers went back to 0.
+        assert!(st.merge_live(live_list(0, 4)) > 0);
+        let n = st.playlist.segments.len();
+        assert_eq!(st.reanchor_at, Some(n - LIVE_START_SEGMENTS.min(4)));
+        assert_eq!(st.playlist.segments[n - 1].sequence, 3);
+        // Hours of live: the list stays bounded behind the playing segment.
+        let mut seq = 4;
+        for _ in 0..200 {
+            assert_eq!(st.merge_live(live_list(seq, 1)), 1);
+            seq += 1;
+            st.next_index = st.playlist.segments.len() - 1;
+            st.reanchor_at = None;
+            st.trim_live();
+        }
+        assert!(
+            st.playlist.segments.len() <= LIVE_KEEP_BEHIND + LIVE_TRIM_SLACK + 2,
+            "{}",
+            st.playlist.segments.len()
+        );
+        assert_eq!(st.playlist.segments.last().unwrap().sequence, seq - 1);
+        assert_eq!(st.next_index, st.playlist.segments.len() - 1);
+        // Times stay continuous after trimming.
+        for w in st.playlist.segments.windows(2) {
+            assert!((w[1].start - w[0].start - 2.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn redirected_playlist_resolves_segments_and_keeps_secrets_home() {
+        let Some((dir, text)) = hls_sample("redir", &["-hls_flags", "single_file"]) else {
+            return;
+        };
+        assert!(text.contains("BYTERANGE"), "{text}");
+        let local = collect(&mut HlsDemuxer::open_file(&dir.join("media.m3u8")).unwrap());
+        // Relative segment names resolve against the redirected playlist,
+        // and a server ignoring Range still yields the byte ranges.
+        let mut files = routes(&dir, "/real/");
+        files.retain(|f| !f.0.ends_with(".m3u8"));
+        files.push(("/real/media.m3u8".into(), text.clone().into_bytes()));
+        let origin = TestServer::start(
+            files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect(),
+            ServerOptions {
+                required_header: Some(("authorization".into(), "Bearer SECRET".into())),
+                redirects: vec![("/p/media.m3u8".into(), "/real/media.m3u8".into())],
+                ignore_ranges: true,
+                ..ServerOptions::default()
+            },
+        );
+        let headers = vec![("Authorization".to_string(), "Bearer SECRET".to_string())];
+        let mut d = HlsDemuxer::open_url(&origin.url("/p/media.m3u8"), &headers).unwrap();
+        assert_eq!(collect(&mut d), local);
+        // Segments on another host do not get the credentials.
+        let cdn = TestServer::start(
+            files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect(),
+            ServerOptions::default(),
+        );
+        let seg_name = text
+            .lines()
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+            .unwrap()
+            .to_string();
+        let moved = text.replace(&seg_name, &cdn.url(&format!("/real/{seg_name}")));
+        let home = TestServer::start(
+            vec![("/list.m3u8", moved.into_bytes())],
+            ServerOptions {
+                required_header: Some(("authorization".into(), "Bearer SECRET".into())),
+                ..ServerOptions::default()
+            },
+        );
+        let mut d = HlsDemuxer::open_url(&home.url("/list.m3u8"), &headers).unwrap();
+        assert_eq!(collect(&mut d), local);
+        let seen = cdn.state.seen();
+        assert!(!seen.is_empty());
+        assert!(seen
+            .iter()
+            .all(|q| !q.headers.contains_key("authorization")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_interrupts_a_stalled_segment_download() {
+        let Some((dir, _)) = hls_sample("cancel", &[]) else {
+            return;
+        };
+        let files = routes(&dir, "/c/");
+        let server = TestServer::start(
+            files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect(),
+            ServerOptions::default(),
+        );
+        let cancel = CancelToken::new();
+        let mut d =
+            HlsDemuxer::open_url_with(&server.url("/c/media.m3u8"), &[], Some(cancel.clone()))
+                .unwrap();
+        d.next_packet().unwrap();
+        server.state.hang.store(true, Ordering::SeqCst);
+        let reader = std::thread::spawn(move || {
+            let r = loop {
+                match d.next_packet() {
+                    Ok(Some(_)) => continue,
+                    other => break other.map(|_| ()),
+                }
+            };
+            let t = Instant::now();
+            drop(d);
+            (r, t.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        let t = Instant::now();
+        cancel.cancel();
+        let (r, dropped) = reader.join().unwrap();
+        assert!(
+            t.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            t.elapsed()
+        );
+        assert!(dropped < Duration::from_secs(1), "{dropped:?}");
+        assert!(r.unwrap_err().to_string().contains("cancelled"));
+        server.state.hang.store(false, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn playlist_without_extension_from_a_server_without_ranges() {
+        let Some((dir, text)) = hls_sample("seqsniff", &[]) else {
+            return;
+        };
+        let mut files = routes(&dir, "/q/");
+        files.push(("/q/playlist".into(), text.into_bytes()));
+        let server = TestServer::start(
+            files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect(),
+            ServerOptions {
+                ignore_ranges: true,
+                redirects: vec![("/start".into(), "/q/playlist?x=1".into())],
+                ..ServerOptions::default()
+            },
+        );
+        // Redirected: the segments resolve against /q/, not /.
+        let mut d = crate::demux::open_url(&server.url("/start"), &[]).unwrap();
+        check_continuous(&collect(&mut *d), 75);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

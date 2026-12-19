@@ -26,8 +26,6 @@
 use std::borrow::Cow;
 #[cfg(feature = "wgpu-window")]
 use std::sync::Arc;
-#[cfg(feature = "wgpu-window")]
-use std::time::{Duration, Instant};
 
 #[cfg(feature = "wgpu-window")]
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
@@ -52,9 +50,15 @@ use crate::{PlayerError, Result};
 
 #[cfg(windows)]
 pub mod d3d11;
+#[cfg(windows)]
+pub mod dcomp_windows;
 pub mod deinterlace;
 #[cfg(not(windows))]
 pub mod dmabuf_egl;
+pub mod hdr_policy;
+/// The system video layer under the UI (`AVSampleBufferDisplayLayer`).
+#[cfg(target_os = "macos")]
+pub mod video_layer_macos;
 
 /// How the last picture reached the GPU.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -66,6 +70,11 @@ pub enum DrawPath {
     CpuUpload,
     /// A DMA-BUF imported zero-copy through this path.
     DmaBuf(DmaBufImportPath),
+    /// macOS: a pixel buffer shown by the system video layer under the UI
+    /// (the window server converts and composites it; nothing is drawn by
+    /// the app). `zero_copy`: it is the decoder's own buffer, not a CPU
+    /// picture copied into one.
+    SystemLayer { zero_copy: bool },
 }
 
 /// Diagnostics of the last draw (`EglDmaBufRenderer::draw_info` on
@@ -112,6 +121,16 @@ pub enum DmaBufImportPath {
     /// the driver converts to R'G'B' (Y'CbCr buffers without
     /// `GL_EXT_YUV_target`, and R'G'B' buffers always).
     HardwareBufferExternal,
+    /// Windows: the hardware decoder's own Direct3D 11 texture (NV12 /
+    /// P010), sampled where it was decoded; Y'CbCr -> R'G'B' runs in the
+    /// shader.
+    #[cfg(windows)]
+    D3d11Texture,
+    /// Windows: the decoder's picture copied on the GPU into a texture of
+    /// the presenter's (the decoder's pool could not spare its own, or
+    /// its textures cannot be sampled); still no system-memory copy.
+    #[cfg(windows)]
+    D3d11GpuCopy,
 }
 
 /// What a CPU frame's texture upload depends on, so a redraw of the same
@@ -232,9 +251,77 @@ pub(crate) fn picture_scissor(transform: [f32; 4], width: u32, height: u32) -> O
 /// The presentation shader source.
 pub const SHADER_SOURCE: &str = include_str!("shader.wgsl");
 
-/// How often the event loop checks the frame channel while idle.
+/// Uniform slots of a renderer: draws per submission that keep their own
+/// uniforms (the ring wraps after that many).
+#[cfg(feature = "wgpu-render")]
+const PARAMS_SLOTS: u32 = 8;
+
+/// Bytes between uniform slots: [`RenderParams`] rounded up to the
+/// device's dynamic-offset alignment.
+#[cfg(feature = "wgpu-render")]
+fn params_slot_stride(alignment: u32) -> u32 {
+    let size = std::mem::size_of::<RenderParams>() as u32;
+    size.next_multiple_of(alignment.max(1))
+}
+
+/// Wakes the window's event loop: a frame or status line is waiting.
 #[cfg(feature = "wgpu-window")]
-const FRAME_POLL_INTERVAL: Duration = Duration::from_millis(2);
+#[derive(Debug, Clone, Copy)]
+struct Wake;
+
+/// Frames queued between [`forward_to_window`] and the window; the window
+/// keeps only the newest anyway.
+#[cfg(feature = "wgpu-window")]
+const WINDOW_FRAME_QUEUE: usize = 2;
+
+/// Moves frames and status lines from the host's channels to the window's
+/// (`frame_tx`, `status_tx`), waking its event loop for each, so the loop
+/// sleeps until something arrives instead of polling. Ends when both
+/// inputs are closed or the window is gone (dropping `frame_rx` tells the
+/// producer).
+#[cfg(feature = "wgpu-window")]
+fn forward_to_window(
+    frame_rx: Receiver<VideoFrame>,
+    status_rx: Option<Receiver<String>>,
+    frame_tx: Sender<VideoFrame>,
+    status_tx: Sender<String>,
+    proxy: winit::event_loop::EventLoopProxy<Wake>,
+) {
+    let mut frames = Some(frame_rx);
+    let mut status = status_rx;
+    while frames.is_some() || status.is_some() {
+        let mut select = crossbeam_channel::Select::new();
+        let frame_index = frames.as_ref().map(|rx| select.recv(rx));
+        let status_index = status.as_ref().map(|rx| select.recv(rx));
+        let op = select.select();
+        let index = Some(op.index());
+        let delivered = if index == frame_index {
+            match frames.as_ref().map(|rx| op.recv(rx)) {
+                Some(Ok(frame)) => frame_tx.send(frame).is_ok(),
+                _ => {
+                    frames = None;
+                    true
+                }
+            }
+        } else if index == status_index {
+            match status.as_ref().map(|rx| op.recv(rx)) {
+                Some(Ok(line)) => status_tx.send(line).is_ok(),
+                _ => {
+                    status = None;
+                    true
+                }
+            }
+        } else {
+            true
+        };
+        if !delivered || proxy.send_event(Wake).is_err() {
+            return;
+        }
+    }
+    // Both closed: the window sees the disconnects on this last wake.
+    drop((frame_tx, status_tx));
+    let _ = proxy.send_event(Wake);
+}
 
 /// Seconds jumped by the arrow keys.
 #[cfg(feature = "wgpu-window")]
@@ -740,7 +827,7 @@ impl P010Path {
     }
 }
 
-/// Mirror of `Params` in `shader.wgsl` (80 bytes, std140-compatible).
+/// Mirror of `Params` in `shader.wgsl` (96 bytes, std140-compatible).
 /// Dynamic peak detection and contrast recovery are GLES-only
 /// ([`dmabuf_egl`]); the wgpu presenters tone-map to the static peak.
 #[repr(C)]
@@ -787,6 +874,13 @@ pub struct RenderParams {
     /// 1 = Oklab soft gamut mapping, 0 = desaturating clip; see
     /// [`VideoRenderSettings::perceptual_gamut`].
     pub perceptual_gamut: u32,
+    /// Chroma lookup offset in chroma texels,
+    /// [`ChromaLocation::texel_shift`](crate::ChromaLocation::texel_shift)
+    /// (`(0.25, 0.0)` for the default left siting).
+    pub chroma_shift_x: f32,
+    pub chroma_shift_y: f32,
+    /// Keeps the struct a multiple of 16 bytes.
+    pub reserved: [u32; 2],
 }
 
 impl Default for RenderParams {
@@ -812,6 +906,9 @@ impl Default for RenderParams {
             high_quality: 0,
             output_gamut: 0,
             perceptual_gamut: 0,
+            chroma_shift_x: 0.25,
+            chroma_shift_y: 0.0,
+            reserved: [0; 2],
         }
     }
 }
@@ -855,6 +952,12 @@ impl RenderParams {
     /// Selects how the shader reads P010 planes.
     pub fn with_p010_path(mut self, path: P010Path) -> Self {
         self.sample_mode = path.sample_mode();
+        self
+    }
+
+    /// Sets where the chroma samples sit.
+    pub fn with_chroma_location(mut self, location: crate::ChromaLocation) -> Self {
+        (self.chroma_shift_x, self.chroma_shift_y) = location.texel_shift();
         self
     }
 
@@ -1443,6 +1546,7 @@ pub fn generate_test_nv12_frame(width: u32, height: u32, frame_idx: u32) -> Vide
         hdr_metadata: crate::HdrMetadata::default(),
         sar: (1, 1),
         rotation_deg: 0,
+        chroma_location: crate::ChromaLocation::default(),
     }
 }
 
@@ -1576,6 +1680,7 @@ pub fn generate_test_p010_hdr10_frame(width: u32, height: u32, frame_idx: u32) -
         hdr_metadata: crate::HdrMetadata::default(),
         sar: (1, 1),
         rotation_deg: 0,
+        chroma_location: crate::ChromaLocation::default(),
     }
 }
 
@@ -1694,7 +1799,16 @@ struct RenderCore {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    /// [`PARAMS_SLOTS`] uniform slots `params_stride` bytes apart, bound
+    /// with a dynamic offset: each draw writes its own slot, so two draws
+    /// in one submission (two views of the picture) keep their own
+    /// uniforms instead of both seeing the last write.
     params_buffer: wgpu::Buffer,
+    params_stride: u32,
+    /// Slot the next [`write_params`](Self::write_params) takes.
+    params_next: std::cell::Cell<u32>,
+    /// Dynamic offset of the slot written last.
+    params_offset: std::cell::Cell<u32>,
     textures: Option<FrameTextures>,
     p010_path: P010Path,
     color_space: ColorSpace,
@@ -1703,6 +1817,7 @@ struct RenderCore {
     hdr_metadata: HdrMetadata,
     sar: (u32, u32),
     rotation_deg: u16,
+    chroma_location: crate::ChromaLocation,
     /// Overrides the metadata / default source peak for HDR pictures.
     hdr_peak_nits: Option<f32>,
     /// Picture controls and HDR curve (clamped).
@@ -1718,7 +1833,7 @@ struct RenderCore {
 /// `egui_wgpu` callback's `prepare`) plus [`paint`](Self::paint) (inside it)
 /// writes the uniforms only when they changed, so redrawing a held picture
 /// costs one draw call and no buffer write. Use one way or the other.
-pub struct EmbeddedRenderer(RenderCore, Option<RenderParams>);
+pub struct EmbeddedRenderer(RenderCore, Option<(RenderParams, u32)>);
 
 #[cfg(feature = "wgpu-render")]
 impl EmbeddedRenderer {
@@ -1743,11 +1858,9 @@ impl EmbeddedRenderer {
             return false;
         }
         let params = self.0.params(size, fit);
-        if self.1 != Some(params) {
-            self.0
-                .queue
-                .write_buffer(&self.0.params_buffer, 0, bytemuck::bytes_of(&params));
-            self.1 = Some(params);
+        if self.1.map(|(p, _)| p) != Some(params) {
+            let offset = self.0.write_params_value(&params);
+            self.1 = Some((params, offset));
         }
         true
     }
@@ -1755,9 +1868,9 @@ impl EmbeddedRenderer {
     /// Draws the uploaded picture over the pass's viewport (letterbox bars
     /// black) with the uniforms [`prepare`](Self::prepare) wrote.
     pub fn paint(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if let (Some(textures), Some(_)) = (&self.0.textures, self.1) {
+        if let (Some(textures), Some((_, offset))) = (&self.0.textures, self.1) {
             pass.set_pipeline(&self.0.pipeline);
-            pass.set_bind_group(0, &textures.bind_group, &[]);
+            pass.set_bind_group(0, &textures.bind_group, &[offset]);
             pass.draw(0..3, 0..1);
         }
     }
@@ -1809,9 +1922,11 @@ impl EmbeddedRenderer {
 
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, size: (u32, u32), fit: FitMode) {
         if let Some(textures) = &self.0.textures {
-            self.0.write_params(size, fit);
+            // Its own uniform slot: a second draw this frame (another
+            // size or fit) does not overwrite this one's.
+            let offset = self.0.write_params(size, fit);
             pass.set_pipeline(&self.0.pipeline);
-            pass.set_bind_group(0, &textures.bind_group, &[]);
+            pass.set_bind_group(0, &textures.bind_group, &[offset]);
             pass.draw(0..3, 0..1);
         }
     }
@@ -1850,7 +1965,7 @@ impl RenderCore {
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
+                        has_dynamic_offset: true,
                         min_binding_size: wgpu::BufferSize::new(
                             std::mem::size_of::<RenderParams>() as u64,
                         ),
@@ -1911,9 +2026,10 @@ impl RenderCore {
             mipmap_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
+        let params_stride = params_slot_stride(device.limits().min_uniform_buffer_offset_alignment);
         let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("veylo-player params"),
-            size: std::mem::size_of::<RenderParams>() as u64,
+            size: u64::from(params_stride) * u64::from(PARAMS_SLOTS),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1925,6 +2041,9 @@ impl RenderCore {
             bind_group_layout,
             sampler,
             params_buffer,
+            params_stride,
+            params_next: std::cell::Cell::new(0),
+            params_offset: std::cell::Cell::new(0),
             textures: None,
             p010_path,
             color_space: ColorSpace::default(),
@@ -1933,6 +2052,7 @@ impl RenderCore {
             hdr_metadata: HdrMetadata::default(),
             sar: (1, 1),
             rotation_deg: 0,
+            chroma_location: crate::ChromaLocation::default(),
             hdr_peak_nits: None,
             settings: VideoRenderSettings::default(),
         }
@@ -1988,6 +2108,7 @@ impl RenderCore {
         self.hdr_metadata = frame.hdr_metadata;
         self.sar = frame.sar;
         self.rotation_deg = frame.rotation_deg;
+        self.chroma_location = frame.chroma_location;
         Ok(())
     }
 
@@ -2012,6 +2133,7 @@ impl RenderCore {
         )
         .with_transfer(self.transfer)
         .with_color_range(self.color_range)
+        .with_chroma_location(self.chroma_location)
         .with_p010_path(self.p010_path);
         let params = if self.transfer == TransferFunction::Sdr {
             params
@@ -2027,10 +2149,23 @@ impl RenderCore {
             .bicubic_only_when_enlarging((t.width, t.height), surface)
     }
 
-    fn write_params(&self, surface: (u32, u32), fit: FitMode) {
-        let params = self.params(surface, fit);
-        self.queue
-            .write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&params));
+    /// Writes the uniforms for a draw into the next slot; returns its
+    /// dynamic offset (also kept for [`encode_pass`](Self::encode_pass)).
+    fn write_params(&self, surface: (u32, u32), fit: FitMode) -> u32 {
+        self.write_params_value(&self.params(surface, fit))
+    }
+
+    fn write_params_value(&self, params: &RenderParams) -> u32 {
+        let slot = self.params_next.get();
+        self.params_next.set((slot + 1) % PARAMS_SLOTS);
+        let offset = slot * self.params_stride;
+        self.queue.write_buffer(
+            &self.params_buffer,
+            u64::from(offset),
+            bytemuck::bytes_of(params),
+        );
+        self.params_offset.set(offset);
+        offset
     }
 
     /// Records a pass that clears `view` to black and draws the frame.
@@ -2052,7 +2187,7 @@ impl RenderCore {
         });
         if let Some(textures) = &self.textures {
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &textures.bind_group, &[]);
+            pass.set_bind_group(0, &textures.bind_group, &[self.params_offset.get()]);
             pass.draw(0..3, 0..1);
         }
     }
@@ -2104,7 +2239,11 @@ impl RenderCore {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.params_buffer.as_entire_binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.params_buffer,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(std::mem::size_of::<RenderParams>() as u64),
+                    }),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -2715,7 +2854,7 @@ impl PlayerApp {
 }
 
 #[cfg(feature = "wgpu-window")]
-impl ApplicationHandler for PlayerApp {
+impl ApplicationHandler<Wake> for PlayerApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.renderer.is_some() {
             return;
@@ -2758,18 +2897,20 @@ impl ApplicationHandler for PlayerApp {
         }
     }
 
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+    /// A frame or status line arrived (see [`forward_to_window`]).
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _wake: Wake) {
         if self.drain_frames() {
             if let Some(renderer) = &self.renderer {
                 renderer.window().request_redraw();
             }
         }
         self.drain_status();
-        event_loop.set_control_flow(if self.frames_closed && self.status_closed {
-            ControlFlow::Wait
-        } else {
-            ControlFlow::WaitUntil(Instant::now() + FRAME_POLL_INTERVAL)
-        });
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Woken by window events and by `user_event` when a frame or a
+        // status line comes in: nothing to poll, paused or not.
+        event_loop.set_control_flow(ControlFlow::Wait);
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
@@ -2779,9 +2920,24 @@ impl ApplicationHandler for PlayerApp {
 }
 
 #[cfg(feature = "wgpu-window")]
-fn run_app(mut app: PlayerApp) -> Result<()> {
-    let event_loop =
-        EventLoop::new().map_err(|e| PlayerError::Render(format!("event loop: {e}")))?;
+fn run_app(
+    title: String,
+    frame_rx: Receiver<VideoFrame>,
+    status_rx: Option<Receiver<String>>,
+    cmd_tx: Sender<PlayerCommand>,
+) -> Result<()> {
+    let event_loop = EventLoop::<Wake>::with_user_event()
+        .build()
+        .map_err(|e| PlayerError::Render(format!("event loop: {e}")))?;
+    let proxy = event_loop.create_proxy();
+    let (frame_tx, window_frames) = crossbeam_channel::bounded(WINDOW_FRAME_QUEUE);
+    let (status_tx, window_status) = crossbeam_channel::unbounded();
+    let window_status = status_rx.is_some().then_some(window_status);
+    std::thread::Builder::new()
+        .name("veylo-window-feed".into())
+        .spawn(move || forward_to_window(frame_rx, status_rx, frame_tx, status_tx, proxy))
+        .map_err(|e| PlayerError::Render(format!("window feed thread: {e}")))?;
+    let mut app = PlayerApp::new(title, window_frames, window_status, cmd_tx);
     event_loop
         .run_app(&mut app)
         .map_err(|e| PlayerError::Render(format!("event loop: {e}")))?;
@@ -2803,7 +2959,7 @@ pub fn run_window(
     frame_rx: Receiver<VideoFrame>,
     cmd_tx: Sender<PlayerCommand>,
 ) -> Result<()> {
-    run_app(PlayerApp::new(title, frame_rx, None, cmd_tx))
+    run_app(title, frame_rx, None, cmd_tx)
 }
 
 /// [`run_window`] whose title also shows the newest line from `status_rx`
@@ -2816,7 +2972,7 @@ pub fn run_window_with_status(
     status_rx: Receiver<String>,
     cmd_tx: Sender<PlayerCommand>,
 ) -> Result<()> {
-    run_app(PlayerApp::new(title, frame_rx, Some(status_rx), cmd_tx))
+    run_app(title, frame_rx, Some(status_rx), cmd_tx)
 }
 
 /// f64 reference of the HDR colour science both shaders implement (tone
@@ -3625,7 +3781,7 @@ mod hdr_math_tests {
         assert_eq!((p.output_gamut, p.perceptual_gamut), (1, 0));
         let p = RenderParams::default().with_settings(&d);
         assert_eq!((p.output_gamut, p.perceptual_gamut), (0, 1));
-        assert_eq!(std::mem::size_of::<RenderParams>(), 80);
+        assert_eq!(std::mem::size_of::<RenderParams>(), 96);
     }
 
     #[test]
@@ -3725,8 +3881,46 @@ mod hdr_math_tests {
 
     #[cfg(not(windows))]
     #[test]
+    fn chroma_locations_shift_the_lookup_from_the_centred_position() {
+        use crate::ChromaLocation as C;
+        // Picture position -> chroma texel: type 0 (left) a quarter texel
+        // right, top-left also a quarter down, centre none.
+        assert_eq!(C::Left.texel_shift(), (0.25, 0.0));
+        assert_eq!(C::Center.texel_shift(), (0.0, 0.0));
+        assert_eq!(C::TopLeft.texel_shift(), (0.25, 0.25));
+        assert_eq!(C::Top.texel_shift(), (0.0, 0.25));
+        assert_eq!(C::BottomLeft.texel_shift(), (0.25, -0.25));
+        assert_eq!(C::Bottom.texel_shift(), (0.0, -0.25));
+        for code in 0..6 {
+            assert_eq!(C::from_h273(code).h273(), code);
+        }
+        assert_eq!(C::from_h273(9), C::Left);
+        assert_eq!(
+            (C::from_av1(0), C::from_av1(1), C::from_av1(2)),
+            (C::Left, C::Left, C::TopLeft)
+        );
+        let p = RenderParams::default();
+        assert_eq!((p.chroma_shift_x, p.chroma_shift_y), (0.25, 0.0));
+        let p = p.with_chroma_location(C::TopLeft);
+        assert_eq!((p.chroma_shift_x, p.chroma_shift_y), (0.25, 0.25));
+    }
+
+    // The GLSL lives in dmabuf_egl.rs, which Windows does not build; Linux CI
+    // checks all three sources.
+    #[cfg(not(windows))]
+    #[test]
     fn shaders_carry_the_reference_constants() {
-        for (name, src) in [("WGSL", SHADER_SOURCE), ("GLSL", dmabuf_egl::FRAGMENT_BODY)] {
+        // The HLSL lives in the Windows-only d3d11.rs: read it from source
+        // so every platform checks it.
+        let d3d11 = include_str!("d3d11.rs");
+        let start = d3d11.find("const HLSL: &str = r#\"").expect("HLSL source");
+        let hlsl = &d3d11[start..];
+        let hlsl = &hlsl[..hlsl.find("\"#;").expect("end of the HLSL source")];
+        for (name, src) in [
+            ("WGSL", SHADER_SOURCE),
+            ("GLSL", dmabuf_egl::FRAGMENT_BODY),
+            ("HLSL", hlsl),
+        ] {
             for m in [
                 gamut::BT2020_TO_BT709,
                 gamut::BT2020_TO_DISPLAY_P3,
@@ -3952,7 +4146,7 @@ mod tests {
         assert_eq!((p.format_mode, p.color_space), (1, 2));
         assert_eq!(color_space_mode(ColorSpace::Bt601), 1);
         assert_eq!(format_mode(PixelFormat::Nv12), 0);
-        assert_eq!(std::mem::size_of::<RenderParams>(), 80);
+        assert_eq!(std::mem::size_of::<RenderParams>(), 96);
     }
 
     #[test]
@@ -4584,6 +4778,7 @@ mod tests {
             hdr_metadata: crate::HdrMetadata::default(),
             sar: (1, 1),
             rotation_deg: 0,
+            chroma_location: crate::ChromaLocation::default(),
         }
     }
 
@@ -4748,7 +4943,7 @@ mod tests {
         // Byte layout seen by the GPU.
         let uniform = pq.with_p010_path(P010Path::Uint16);
         let bytes = bytemuck::bytes_of(&uniform);
-        assert_eq!(bytes.len(), 80);
+        assert_eq!(bytes.len(), 96);
         let word = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
         assert_eq!([word(4), word(5), word(6), word(7)], [2, 2, 1, 1]);
         assert_eq!(f32::from_bits(word(8)), 203.0);
@@ -4801,6 +4996,14 @@ mod tests {
             std::mem::offset_of!(RenderParams, peak_nits)
         );
         for (name, rust) in [
+            (
+                "chroma_shift_x",
+                std::mem::offset_of!(RenderParams, chroma_shift_x),
+            ),
+            (
+                "chroma_shift_y",
+                std::mem::offset_of!(RenderParams, chroma_shift_y),
+            ),
             ("rotation", std::mem::offset_of!(RenderParams, rotation)),
             (
                 "color_range",
@@ -5463,7 +5666,7 @@ mod tests {
     fn render_params_carry_quality_and_view() {
         assert_eq!(
             std::mem::size_of::<RenderParams>(),
-            80,
+            96,
             "matches shader.wgsl"
         );
         let hq = VideoRenderSettings {

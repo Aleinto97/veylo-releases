@@ -358,11 +358,16 @@ impl App {
         let jobs = Jobs(tx, cc.egui_ctx.clone());
         // On eframe's GL context or its wgpu device, whichever renderer runs (`gpu.rs`).
         let presenter = crate::presenter::VideoPresenter::init(cc);
+        #[cfg(target_os = "android")]
+        {
+            crate::video_layer_android::init(&cc.egui_ctx);
+            crate::player::apply_video_output(&backend::load_settings().video_output);
+        }
         let mut a = Self {
             // Review captures on a software rasterizer still want the full lighting.
             software_ui: presenter.is_software_gl() && std::env::var_os("VEYLO_EFFECTS").is_none(),
             auto_zoom: 1.,
-            profile: std::env::var_os("VEYLO_PROFILE").map(|_| {
+            profile: crate::profile_enabled().then(|| {
                 eprintln!("{}", presenter.profile_line());
                 Vec::with_capacity(60)
             }),
@@ -649,6 +654,10 @@ impl App {
             if let Some(url) = crate::take_launch_link() {
                 self.addon_link = Some(view::addon_link::AddonLink::new(url));
             }
+        }
+        // Test builds only: `veylo://debug-play?url=...` opens one stream in the player.
+        if let Some(target) = crate::video_layer_android::take_debug_play() {
+            self.open_video(target, "Test clip".into());
         }
         use crate::updater::Step;
         if self.update.is_some() && matches!(self.update_step, Step::Working | Step::Later) {
@@ -1824,6 +1833,19 @@ impl App {
     }
 }
 impl eframe::App for App {
+    /// Windows and macOS: the interface's surface is composed with alpha over the picture's own
+    /// layer (a Direct3D 11 swap chain, the system video layer), so the window clears to nothing
+    /// while that layer shows a picture and to opaque black otherwise (eframe's default is
+    /// translucent, which an opaque surface never showed).
+    #[cfg(any(windows, target_os = "macos"))]
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.player.is_some() && self.presenter.under_layer_active() {
+            [0.; 4]
+        } else {
+            [0., 0., 0., 1.]
+        }
+    }
+
     /// On a television the page takes Up and Down from egui (see `view::tvnav`): egui's cone
     /// sent Up from a right-hand poster to the bar, and Down from the Search field nowhere.
     ///
@@ -1845,6 +1867,10 @@ impl eframe::App for App {
     }
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         let start = self.profile.as_ref().map(|_| Instant::now());
+        // The video layer under the UI follows the window and the screen before anything is
+        // painted, so the whole frame agrees on who shows the picture.
+        #[cfg(target_os = "macos")]
+        self.presenter.sync_under_layer(ctx);
         // A list still gliding after the finger lifted asks for its next frame; a settled
         // one asks for none.
         if self.touch.needs_frame() || self.wheel.needs_frame() {
@@ -1892,8 +1918,14 @@ impl eframe::App for App {
                 self.local(path.to_string_lossy().to_string());
             }
         }
+        // A picture on a layer of its own under the window shows through a transparent panel.
+        let under_layer = self.player.is_some() && self.presenter.under_layer_active();
         CentralPanel::default()
-            .frame(Frame::NONE.fill(view::BLACK))
+            .frame(Frame::NONE.fill(if under_layer {
+                egui::Color32::TRANSPARENT
+            } else {
+                view::BLACK
+            }))
             .show(ctx, |ui| {
                 let action = match &mut self.player {
                     Some(session) => session.show(ui, &self.presenter, self.reduce_motion),
@@ -1921,6 +1953,13 @@ impl eframe::App for App {
                 batch.clear();
             }
         }
+    }
+    /// Android: the window's pixels carry alpha since the video layer sits under it (the
+    /// interface is see-through only where the player screen opens it onto the picture), so a
+    /// frame starts opaque instead of eframe's translucent default.
+    #[cfg(target_os = "android")]
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0., 0., 0., 1.]
     }
     fn on_exit(&mut self, _gl: Option<&egui_glow::glow::Context>) {
         self.player = None;

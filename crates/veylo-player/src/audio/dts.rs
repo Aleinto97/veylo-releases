@@ -1142,6 +1142,12 @@ fn parse_coding_header(bits: &mut Bits, h: &FrameHeader, s: &mut Side) -> Decode
     }
     for ch in 0..n {
         s.vq_start[ch] = bits.get(5) as usize + 1;
+        // VQ-coded bands are a top slice of the active ones: a start past
+        // them would read allocation and scale factors for bands that do
+        // not exist.
+        if s.vq_start[ch] > s.nsubbands[ch] {
+            return Err("high frequency VQ start past the active subbands");
+        }
     }
     for ch in 0..n {
         let j = bits.get(3) as usize;
@@ -1627,7 +1633,11 @@ mod tests {
                 }
             }
             println!("5.1: channel {ch} carries {f} Hz at amplitude {own:.3}");
-            assert!(own > 0.2, "channel {ch}: {f} Hz amplitude {own}");
+            // The LFE channel (3) is band-limited by the encoder, and how much
+            // of the 60 Hz tone it keeps differs between FFmpeg releases (6.1:
+            // 0.13, 9.x: above 0.2); the decode itself matches FFmpeg above.
+            let floor = if ch == 3 { 0.1 } else { 0.2 };
+            assert!(own > floor, "channel {ch}: {f} Hz amplitude {own}");
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1689,6 +1699,40 @@ mod tests {
         };
         assert_matches("after seek", &tail_ours, &reference[start + skip..]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn vq_start_past_the_active_subbands_is_rejected() {
+        // nsubframes, nchannels (mono, amode 0), nsubbands, vq_start, then
+        // zeros: big-endian bit packing.
+        let header = |nsubbands: u32, vq_start: u32| {
+            let fields = [(0u32, 4u32), (0, 3), (nsubbands - 2, 5), (vq_start - 1, 5)];
+            let mut acc = 0u64;
+            let mut n = 0;
+            for (v, bits) in fields {
+                acc = (acc << bits) | u64::from(v);
+                n += bits;
+            }
+            acc <<= 64 - n;
+            let mut bytes = acc.to_be_bytes().to_vec();
+            bytes.extend([0u8; 64]);
+            bytes
+        };
+        let h = FrameHeader::default();
+        let parse = |data: &[u8]| {
+            let mut side = Side::new();
+            parse_coding_header(&mut Bits::new(data), &h, &mut side)
+        };
+        assert_eq!(
+            parse(&header(10, 11)),
+            Err("high frequency VQ start past the active subbands")
+        );
+        // At or below the active count it parses on (and fails later, if
+        // at all, for another reason).
+        assert_ne!(
+            parse(&header(10, 10)),
+            Err("high frequency VQ start past the active subbands")
+        );
     }
 
     #[test]

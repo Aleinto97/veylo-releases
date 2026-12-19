@@ -14,7 +14,7 @@
 )]
 
 use std::ffi::{c_char, c_int, c_uint, c_void};
-use std::mem::{offset_of, size_of};
+use std::mem::{align_of, offset_of, size_of};
 
 pub type VADisplay = *mut c_void;
 pub type VAStatus = c_int;
@@ -847,7 +847,12 @@ pub fn zeroed<T: Copy>() -> T {
     unsafe { std::mem::zeroed() }
 }
 
-// ABI checks: values printed by gcc for libva 1.24 headers on aarch64.
+/// How much earlier the fields after `anchor_frames_list` sit in
+/// [`VADecPictureParameterBufferAV1`] when pointers are 4 bytes.
+const AV1_PTR_SHIFT: usize = if size_of::<usize>() == 8 { 0 } else { 8 };
+
+// ABI checks: values printed by gcc for libva 1.24 headers on aarch64,
+// with the pointer-dependent ones derived for 32-bit targets.
 const _: () = {
     assert!(size_of::<VAConfigAttrib>() == 8);
     assert!(size_of::<VAImageFormat>() == 48);
@@ -976,37 +981,60 @@ const _: () = {
     assert!(0b11 << vp9_segment_bits::SEGMENT_REFERENCE == 0x0006);
     assert!(1 << vp9_segment_bits::SEGMENT_REFERENCE_SKIPPED == 0x0008);
     // AV1 (va_dec_av1.h).
-    assert!(size_of::<VADecPictureParameterBufferAV1>() == 1160);
+    // `anchor_frames_list` is the only pointer: on 32-bit targets it is 4
+    // bytes at offset 20 and every later field sits 8 bytes earlier; the
+    // tail (no 8-byte members left) then needs no padding.
+    assert!(
+        size_of::<VADecPictureParameterBufferAV1>()
+            == (1156 - AV1_PTR_SHIFT).next_multiple_of(align_of::<usize>())
+    );
     assert!(offset_of!(VADecPictureParameterBufferAV1, seq_info_fields) == 4);
     assert!(offset_of!(VADecPictureParameterBufferAV1, current_frame) == 8);
     assert!(offset_of!(VADecPictureParameterBufferAV1, anchor_frames_num) == 16);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, anchor_frames_list) == 24);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, frame_width_minus1) == 32);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, ref_frame_map) == 40);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, ref_frame_idx) == 72);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, primary_ref_frame) == 79);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, order_hint) == 80);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, seg_info) == 84);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, film_grain_info) == 240);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, tile_cols) == 416);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, width_in_sbs_minus_1) == 418);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, height_in_sbs_minus_1) == 544);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, tile_count_minus_1) == 670);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, context_update_tile_id) == 672);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, pic_info_fields) == 676);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, superres_scale_denominator) == 680);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, filter_level) == 682);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, loop_filter_info_fields) == 686);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, ref_deltas) == 687);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, mode_deltas) == 695);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, base_qindex) == 697);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, qmatrix_fields) == 704);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, mode_control_fields) == 708);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, cdef_damping_minus_3) == 712);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, cdef_y_strengths) == 714);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, loop_restoration_fields) == 730);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, wm) == 732);
-    assert!(offset_of!(VADecPictureParameterBufferAV1, va_reserved) == 1124);
+    assert!(
+        offset_of!(VADecPictureParameterBufferAV1, anchor_frames_list) == 24 - AV1_PTR_SHIFT / 2
+    );
+    assert!(offset_of!(VADecPictureParameterBufferAV1, frame_width_minus1) == 32 - AV1_PTR_SHIFT);
+    assert!(offset_of!(VADecPictureParameterBufferAV1, ref_frame_map) == 40 - AV1_PTR_SHIFT);
+    assert!(offset_of!(VADecPictureParameterBufferAV1, ref_frame_idx) == 72 - AV1_PTR_SHIFT);
+    assert!(offset_of!(VADecPictureParameterBufferAV1, primary_ref_frame) == 79 - AV1_PTR_SHIFT);
+    assert!(offset_of!(VADecPictureParameterBufferAV1, order_hint) == 80 - AV1_PTR_SHIFT);
+    assert!(offset_of!(VADecPictureParameterBufferAV1, seg_info) == 84 - AV1_PTR_SHIFT);
+    assert!(offset_of!(VADecPictureParameterBufferAV1, film_grain_info) == 240 - AV1_PTR_SHIFT);
+    assert!(offset_of!(VADecPictureParameterBufferAV1, tile_cols) == 416 - AV1_PTR_SHIFT);
+    assert!(
+        offset_of!(VADecPictureParameterBufferAV1, width_in_sbs_minus_1) == 418 - AV1_PTR_SHIFT
+    );
+    assert!(
+        offset_of!(VADecPictureParameterBufferAV1, height_in_sbs_minus_1) == 544 - AV1_PTR_SHIFT
+    );
+    assert!(offset_of!(VADecPictureParameterBufferAV1, tile_count_minus_1) == 670 - AV1_PTR_SHIFT);
+    assert!(
+        offset_of!(VADecPictureParameterBufferAV1, context_update_tile_id) == 672 - AV1_PTR_SHIFT
+    );
+    assert!(offset_of!(VADecPictureParameterBufferAV1, pic_info_fields) == 676 - AV1_PTR_SHIFT);
+    assert!(
+        offset_of!(VADecPictureParameterBufferAV1, superres_scale_denominator)
+            == 680 - AV1_PTR_SHIFT
+    );
+    assert!(offset_of!(VADecPictureParameterBufferAV1, filter_level) == 682 - AV1_PTR_SHIFT);
+    assert!(
+        offset_of!(VADecPictureParameterBufferAV1, loop_filter_info_fields) == 686 - AV1_PTR_SHIFT
+    );
+    assert!(offset_of!(VADecPictureParameterBufferAV1, ref_deltas) == 687 - AV1_PTR_SHIFT);
+    assert!(offset_of!(VADecPictureParameterBufferAV1, mode_deltas) == 695 - AV1_PTR_SHIFT);
+    assert!(offset_of!(VADecPictureParameterBufferAV1, base_qindex) == 697 - AV1_PTR_SHIFT);
+    assert!(offset_of!(VADecPictureParameterBufferAV1, qmatrix_fields) == 704 - AV1_PTR_SHIFT);
+    assert!(offset_of!(VADecPictureParameterBufferAV1, mode_control_fields) == 708 - AV1_PTR_SHIFT);
+    assert!(
+        offset_of!(VADecPictureParameterBufferAV1, cdef_damping_minus_3) == 712 - AV1_PTR_SHIFT
+    );
+    assert!(offset_of!(VADecPictureParameterBufferAV1, cdef_y_strengths) == 714 - AV1_PTR_SHIFT);
+    assert!(
+        offset_of!(VADecPictureParameterBufferAV1, loop_restoration_fields) == 730 - AV1_PTR_SHIFT
+    );
+    assert!(offset_of!(VADecPictureParameterBufferAV1, wm) == 732 - AV1_PTR_SHIFT);
+    assert!(offset_of!(VADecPictureParameterBufferAV1, va_reserved) == 1124 - AV1_PTR_SHIFT);
     assert!(size_of::<VASegmentationStructAV1>() == 156);
     assert!(offset_of!(VASegmentationStructAV1, feature_data) == 4);
     assert!(offset_of!(VASegmentationStructAV1, feature_mask) == 132);
@@ -1028,7 +1056,11 @@ const _: () = {
     assert!(offset_of!(VASliceParameterBufferAV1, anchor_frame_idx) == 20);
     assert!(offset_of!(VASliceParameterBufferAV1, tile_idx_in_tile_list) == 22);
     assert!(offset_of!(VASliceParameterBufferAV1, va_reserved) == 24);
-    assert!(size_of::<VADRMPRIMESurfaceDescriptor>() == 312);
+    // 84 + 4 layers of 56 = 308 bytes, padded to the u64 alignment of the
+    // objects' `drm_format_modifier` (8 on 64-bit and armv7, 4 on i686).
+    assert!(
+        size_of::<VADRMPRIMESurfaceDescriptor>() == 308usize.next_multiple_of(align_of::<u64>())
+    );
     assert!(offset_of!(VADRMPRIMESurfaceDescriptor, num_objects) == 12);
     assert!(offset_of!(VADRMPRIMESurfaceDescriptor, objects) == 16);
     assert!(offset_of!(VADRMPRIMEObject, size) == 4);

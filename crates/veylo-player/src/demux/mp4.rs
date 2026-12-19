@@ -43,6 +43,9 @@ const MAX_MOOV: u64 = 512 << 20;
 const MAX_SAMPLE: u32 = 256 << 20;
 /// Upper bound on samples per track (guards against hostile tables).
 const MAX_SAMPLES: usize = 50_000_000;
+/// Upper bound on the samples one `trun` may declare. A fragment holds a
+/// few seconds of media; this is orders of magnitude above any real one.
+const MAX_TRUN_SAMPLES: usize = 1 << 20;
 /// Size of one read window in front of a stream (two of them, see
 /// [`WindowReader`]): 256 KiB of buffer in all, as one `BufReader` had.
 const WINDOW: usize = 128 << 10;
@@ -129,11 +132,21 @@ impl<'a> Cur<'a> {
     }
 }
 
-/// Child boxes of a container payload. Stops quietly at trailing junk.
-fn children(b: &[u8]) -> Vec<([u8; 4], &[u8])> {
-    let mut out = Vec::new();
-    let mut p = 0usize;
-    while b.len() - p >= 8 {
+/// Child boxes of a container payload, one at a time. Stops quietly at
+/// trailing junk.
+struct Children<'a> {
+    b: &'a [u8],
+    p: usize,
+}
+
+impl<'a> Iterator for Children<'a> {
+    type Item = ([u8; 4], &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (b, p) = (self.b, self.p);
+        if b.len() - p < 8 {
+            return None;
+        }
         let size32 = u32::from_be_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]) as u64;
         let mut typ = [0u8; 4];
         typ.copy_from_slice(&b[p + 4..p + 8]);
@@ -142,7 +155,8 @@ fn children(b: &[u8]) -> Vec<([u8; 4], &[u8])> {
             0 => (b.len() - p) as u64,
             1 => {
                 if b.len() - p < 16 {
-                    break;
+                    self.p = b.len();
+                    return None;
                 }
                 header = 16;
                 let mut a = [0u8; 8];
@@ -155,19 +169,20 @@ fn children(b: &[u8]) -> Vec<([u8; 4], &[u8])> {
             header += 16;
         }
         if size < header || size > (b.len() - p) as u64 {
-            break;
+            self.p = b.len();
+            return None;
         }
-        out.push((typ, &b[p + header as usize..p + size as usize]));
-        p += size as usize;
+        self.p = p + size as usize;
+        Some((typ, &b[p + header as usize..p + size as usize]))
     }
-    out
+}
+
+fn children(b: &[u8]) -> Children<'_> {
+    Children { b, p: 0 }
 }
 
 fn find<'a>(b: &'a [u8], typ: &[u8; 4]) -> Option<&'a [u8]> {
-    children(b)
-        .into_iter()
-        .find(|(t, _)| t == typ)
-        .map(|(_, p)| p)
+    children(b).find(|(t, _)| t == typ).map(|(_, p)| p)
 }
 
 fn find_path<'a>(mut b: &'a [u8], path: &[&[u8; 4]]) -> Option<&'a [u8]> {
@@ -283,11 +298,60 @@ struct SampleTables {
     ctts: Vec<(u32, i32)>,
     stss: Option<Vec<u32>>,
     stsc: Vec<(u32, u32)>,
-    sizes: Vec<u32>,
+    sizes: SizeTable,
     chunk_offsets: Vec<u64>,
 }
 
+/// The `stsz` / `stz2` sample sizes. A constant size (`stsz` with a
+/// non-zero `sample_size`) is kept as a pair: its count costs no bytes in
+/// the file, so a hostile one must not be expanded into a vector.
+#[derive(Debug, PartialEq)]
+enum SizeTable {
+    List(Vec<u32>),
+    Constant { size: u32, count: usize },
+}
+
+impl Default for SizeTable {
+    fn default() -> Self {
+        Self::List(Vec::new())
+    }
+}
+
+impl SizeTable {
+    fn len(&self) -> usize {
+        match self {
+            Self::List(v) => v.len(),
+            Self::Constant { count, .. } => *count,
+        }
+    }
+    fn get(&self, i: usize) -> Option<u32> {
+        match self {
+            Self::List(v) => v.get(i).copied(),
+            Self::Constant { size, count } => (i < *count).then_some(*size),
+        }
+    }
+}
+
 impl SampleTables {
+    /// Samples the chunk tables can place (`stsc` runs over `stco` chunks).
+    fn chunk_samples(&self) -> u64 {
+        let chunks = self.chunk_offsets.len() as u64;
+        let mut total = 0u64;
+        for (i, &(first, per_chunk)) in self.stsc.iter().enumerate() {
+            let first = u64::from(first).max(1);
+            let end = self
+                .stsc
+                .get(i + 1)
+                .map_or(chunks + 1, |n| u64::from(n.0))
+                .min(chunks + 1);
+            total = total.saturating_add(
+                end.saturating_sub(first)
+                    .saturating_mul(u64::from(per_chunk)),
+            );
+        }
+        total
+    }
+
     /// Fails for the tables [`build_samples`] would refuse.
     fn validate(&self) -> Result<()> {
         let n = self.sizes.len();
@@ -375,7 +439,7 @@ fn parse_stsc(b: &[u8]) -> Result<Vec<(u32, u32)>> {
         .collect()
 }
 
-fn parse_stsz(b: &[u8]) -> Result<Vec<u32>> {
+fn parse_stsz(b: &[u8]) -> Result<SizeTable> {
     let mut c = Cur::new(b);
     c.full_box()?;
     let constant = c.u32()?;
@@ -384,13 +448,16 @@ fn parse_stsz(b: &[u8]) -> Result<Vec<u32>> {
         if n > MAX_SAMPLES {
             return Err(err("too many samples"));
         }
-        return Ok(vec![constant; n]);
+        return Ok(SizeTable::Constant {
+            size: constant,
+            count: n,
+        });
     }
     let n = c.count(4)?;
-    Ok(be32_table(c.bytes(n * 4)?))
+    Ok(SizeTable::List(be32_table(c.bytes(n * 4)?)))
 }
 
-fn parse_stz2(b: &[u8]) -> Result<Vec<u32>> {
+fn parse_stz2(b: &[u8]) -> Result<SizeTable> {
     let mut c = Cur::new(b);
     c.full_box()?;
     c.skip(3)?;
@@ -400,7 +467,7 @@ fn parse_stz2(b: &[u8]) -> Result<Vec<u32>> {
     if bits.div_ceil(8) > c.remaining() {
         return Err(err("stz2 truncated"));
     }
-    match field {
+    let list: Result<Vec<u32>> = match field {
         4 => {
             let data = c.bytes(n.div_ceil(2))?;
             Ok((0..n)
@@ -413,7 +480,8 @@ fn parse_stz2(b: &[u8]) -> Result<Vec<u32>> {
         8 => (0..n).map(|_| c.u8().map(u32::from)).collect(),
         16 => (0..n).map(|_| c.u16().map(u32::from)).collect(),
         _ => Err(err(format!("stz2 field size {field} invalid"))),
-    }
+    };
+    list.map(SizeTable::List)
 }
 
 fn parse_stco(b: &[u8], wide: bool) -> Result<Vec<u64>> {
@@ -457,7 +525,10 @@ fn build_samples(t: &SampleTables) -> Result<Vec<Sample>> {
     if n == 0 {
         return Ok(Vec::new());
     }
-    let mut samples = Vec::with_capacity(n);
+    // The chunk tables place at most `chunk_samples` of the `n` sizes; a
+    // hostile `n` must not decide the allocation.
+    let placed = usize::try_from(t.chunk_samples()).unwrap_or(usize::MAX);
+    let mut samples = Vec::with_capacity(n.min(placed));
     // Without stss every sample is a sync sample.
     let all_sync = t.stss.is_none();
 
@@ -479,7 +550,7 @@ fn build_samples(t: &SampleTables) -> Result<Vec<Sample>> {
         let per_chunk = t.stsc[run].1;
         let mut offset = chunk_offset;
         for _ in 0..per_chunk {
-            let Some(&size) = t.sizes.get(samples.len()) else {
+            let Some(size) = t.sizes.get(samples.len()) else {
                 break 'chunks;
             };
             while stts_left == 0 && stts_at < t.stts.len() {
@@ -737,6 +808,30 @@ fn parse_video_entry(typ: &[u8; 4], body: &[u8]) -> Result<VideoEntry> {
                 let min = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
                 entry.hdr.mastering_max_luminance = Some(max as f32 / 10000.0);
                 entry.hdr.mastering_min_luminance = Some(min as f32 / 10000.0);
+                (
+                    entry.hdr.mastering_primaries,
+                    entry.hdr.mastering_white_point,
+                ) = crate::bitstream::mastering_chromaticity_gbr(b);
+            }
+            // SMPTE ST 2086 box: version/flags, then primaries (red,
+            // green, blue) and white point as 0.16 fixed point, the peak as
+            // 24.8 and the black level as 18.14.
+            b"SmDm" if b.len() >= 28 => {
+                let xy = |i: usize| {
+                    f32::from(u16::from_be_bytes([b[4 + 2 * i], b[5 + 2 * i]])) / 65536.0
+                };
+                let lum = |o: usize| u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+                (
+                    entry.hdr.mastering_primaries,
+                    entry.hdr.mastering_white_point,
+                ) = crate::bitstream::mastering_chromaticity(
+                    [[xy(0), xy(1)], [xy(2), xy(3)], [xy(4), xy(5)]],
+                    [xy(6), xy(7)],
+                );
+                if lum(20) > 0 {
+                    entry.hdr.mastering_max_luminance = Some(lum(20) as f32 / 256.0);
+                    entry.hdr.mastering_min_luminance = Some(lum(24) as f32 / 16384.0);
+                }
             }
             b"clli" if b.len() >= 4 => {
                 entry.hdr.max_cll = Some(u32::from(u16::from_be_bytes([b[0], b[1]])));
@@ -960,7 +1055,7 @@ fn parse_subtitle_entry(typ: &[u8; 4], body: &[u8]) -> Option<SubtitleEntry> {
 fn is_empty_subtitle(codec: &SubtitleCodec, data: &[u8]) -> bool {
     match codec {
         SubtitleCodec::Tx3g => data.len() < 2 || u16::from_be_bytes([data[0], data[1]]) == 0,
-        SubtitleCodec::WebVtt => !children(data).iter().any(|(t, _)| t == b"vttc"),
+        SubtitleCodec::WebVtt => !children(data).any(|(t, _)| &t == b"vttc"),
         _ => data.is_empty(),
     }
 }
@@ -1050,11 +1145,13 @@ type TrafSamples = (u32, Vec<Sample>, i64);
 /// gives each track's `trex` values, its decode time when `tfdt` is absent
 /// and whether it is video (non-video samples are always sync samples).
 /// `segment_base` is added to explicit `base_data_offset`s (non-zero when an
-/// init segment was prepended to a media segment).
+/// init segment was prepended to a media segment). `file_len` bounds the
+/// sample counts a `trun` without per-sample fields may claim.
 fn parse_moof(
     body: &[u8],
     moof_offset: u64,
     segment_base: u64,
+    file_len: u64,
     defaults: impl Fn(u32) -> Option<(TrexDefaults, i64, bool)>,
 ) -> Result<Vec<TrafSamples>> {
     let mut out = Vec::new();
@@ -1126,8 +1223,18 @@ fn parse_moof(
                 None
             };
             let per_sample = 4 * (flags & 0xF00).count_ones() as usize;
+            // Samples that carry no per-sample fields cost nothing in the
+            // box, so the box size cannot bound them: bound the count and
+            // the bytes the constant-size samples would span instead.
+            let span = (count as u64).saturating_mul(if flags & 0x200 != 0 {
+                0
+            } else {
+                u64::from(def_size)
+            });
             if count.saturating_mul(per_sample) > c.remaining()
+                || count > MAX_TRUN_SAMPLES
                 || samples.len().saturating_add(count) > MAX_SAMPLES
+                || span > file_len
             {
                 return Err(err("trun sample count exceeds box size"));
             }
@@ -1244,7 +1351,6 @@ fn parse_mfra(b: &[u8]) -> Vec<(u32, Vec<(i64, u64)>)> {
         Ok((track_id, entries))
     };
     children(b)
-        .into_iter()
         .filter(|(t, _)| t == b"tfra")
         .filter_map(|(_, t)| parse(t).ok())
         .collect()
@@ -1389,14 +1495,15 @@ fn parse_edit_shift(
         }
     }
     let delay = if movie_timescale > 0 {
-        (i128::from(empty) * i128::from(track_timescale) / i128::from(movie_timescale)) as i64
+        let scaled = i128::from(empty) * i128::from(track_timescale) / i128::from(movie_timescale);
+        scaled.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     } else {
         0
     };
     Ok(delay.saturating_sub(start))
 }
 
-fn parse_trak(trak: &[u8], movie_timescale: u32) -> Result<Option<Track>> {
+fn parse_trak(trak: &[u8], movie_timescale: u32, file_len: u64) -> Result<Option<Track>> {
     let tkhd = find(trak, b"tkhd").ok_or_else(|| err("trak without tkhd"))?;
     let mut c = Cur::new(tkhd);
     let (version, flags) = c.full_box()?;
@@ -1468,6 +1575,12 @@ fn parse_trak(trak: &[u8], movie_timescale: u32) -> Result<Option<Track>> {
     // The tables stay compact: only the tracks that get played are expanded
     // (see `Track::ensure_samples`), and a duplicate video track never is.
     let tables = parse_tables(stbl)?;
+    // Constant-size samples must fit the file; their count costs no bytes.
+    if let SizeTable::Constant { size, count } = &tables.sizes {
+        if (*count as u64).saturating_mul(u64::from(*size)) > file_len {
+            return Err(err("constant-size sample table exceeds the file"));
+        }
+    }
     tables.validate()?;
     let shift = parse_edit_shift(find(trak, b"edts"), movie_timescale, timescale)?;
     let frag_dts = tables.total_duration();
@@ -1996,7 +2109,7 @@ impl Mp4Demuxer {
         let mvex = find(moov, b"mvex");
         let mut trex = std::collections::HashMap::new();
         let mut fragment_duration = 0u64;
-        for (typ, body) in mvex.map(children).unwrap_or_default() {
+        for (typ, body) in children(mvex.unwrap_or_default()) {
             match &typ {
                 b"trex" => {
                     if let Ok((id, d)) = parse_trex(body) {
@@ -2023,7 +2136,7 @@ impl Mp4Demuxer {
             if &typ != b"trak" {
                 continue;
             }
-            let mut track = match parse_trak(body, movie_timescale) {
+            let mut track = match parse_trak(body, movie_timescale, file_len) {
                 Ok(Some(t)) => t,
                 Ok(None) => continue,
                 Err(e) => {
@@ -2249,7 +2362,7 @@ impl Mp4Demuxer {
         let body = self.read_at(at + header, len as u32)?;
         let segment_base = self.frag.as_ref().map_or(0, |f| f.segment_base);
         let tracks = &self.tracks;
-        parse_moof(&body, at, segment_base, |id| {
+        parse_moof(&body, at, segment_base, self.file_len, |id| {
             let t = tracks.iter().find(|t| t.id == id)?;
             Some((t.trex, t.frag_dts, t.kind == TrackKind::Video))
         })
@@ -2666,7 +2779,7 @@ mod tests {
             ctts: vec![(1, 200), (1, -100), (2, 0)],
             stss: Some(vec![1, 4]),
             stsc: vec![(1, 2), (2, 1)],
-            sizes: vec![10, 20, 30, 40],
+            sizes: SizeTable::List(vec![10, 20, 30, 40]),
             chunk_offsets: vec![1000, 2000, 3000],
         };
         let s = build_samples(&t).unwrap();
@@ -2698,7 +2811,7 @@ mod tests {
         let t = SampleTables {
             stts: vec![(2, 1024)],
             stsc: vec![(1, 2)],
-            sizes: vec![5, 6],
+            sizes: SizeTable::List(vec![5, 6]),
             chunk_offsets: vec![8],
             ..SampleTables::default()
         };
@@ -2716,9 +2829,52 @@ mod tests {
     }
 
     #[test]
+    fn hostile_trun_count_is_refused() {
+        fn box_bytes(typ: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+            v.extend_from_slice(typ);
+            v.extend_from_slice(body);
+            v
+        }
+        // A 20-byte trun without per-sample fields claiming 50M samples.
+        let mut tfhd = vec![0, 0, 0, 0];
+        tfhd.extend_from_slice(&1u32.to_be_bytes());
+        let mut trun = vec![0, 0, 0, 0];
+        trun.extend_from_slice(&50_000_000u32.to_be_bytes());
+        let mut traf = Vec::new();
+        traf.extend(box_bytes(b"tfhd", &tfhd));
+        traf.extend(box_bytes(b"trun", &trun));
+        let moof = box_bytes(b"traf", &traf);
+        let res = parse_moof(&moof, 0, 0, 1 << 20, |_| {
+            Some((TrexDefaults::default(), 0, true))
+        });
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn constant_stsz_is_not_expanded() {
+        let mut b = vec![0, 0, 0, 0];
+        b.extend_from_slice(&1000u32.to_be_bytes());
+        b.extend_from_slice(&40_000_000u32.to_be_bytes());
+        let table = parse_stsz(&b).unwrap();
+        assert_eq!(table.len(), 40_000_000);
+        assert_eq!(table.get(39_999_999), Some(1000));
+        assert_eq!(table.get(40_000_000), None);
+        // One chunk of three samples places only three of them.
+        let t = SampleTables {
+            stsc: vec![(1, 3)],
+            sizes: table,
+            chunk_offsets: vec![0],
+            ..SampleTables::default()
+        };
+        assert_eq!(t.chunk_samples(), 3);
+        assert_eq!(build_samples(&t).unwrap().len(), 3);
+    }
+
+    #[test]
     fn stz2_nibbles() {
         let b = [0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3, 0x12, 0x30];
-        assert_eq!(parse_stz2(&b).unwrap(), vec![1, 2, 3]);
+        assert_eq!(parse_stz2(&b).unwrap(), SizeTable::List(vec![1, 2, 3]));
     }
 
     #[test]
@@ -2945,7 +3101,11 @@ mod tests {
         hvcc[22] = 0;
         let mut colr = b"nclx".to_vec();
         colr.extend([0, 9, 0, 16, 0, 9, 0x80]);
-        let mut mdcv = vec![0u8; 16];
+        // BT.2020 primaries (G, B, R) and D65 in 0.00002 units.
+        let mut mdcv = Vec::new();
+        for v in [8500u16, 39850, 6550, 2300, 35400, 14600, 15635, 16450] {
+            mdcv.extend(v.to_be_bytes());
+        }
         mdcv.extend(be32(&[10_000_000, 50]));
         let clli = [0x03, 0xE8, 0x01, 0x90].to_vec();
         // dv_version 1.0, profile 5, level 6, rpu + bl.
@@ -3099,6 +3259,9 @@ mod tests {
             assert_eq!(v.hdr_metadata.max_fall, Some(400));
             assert_eq!(v.hdr_metadata.mastering_max_luminance, Some(1000.0));
             assert_eq!(v.hdr_metadata.mastering_min_luminance, Some(0.005));
+            let [r, _, _] = v.hdr_metadata.mastering_primaries.expect("primaries");
+            assert!((r[0] - 0.708).abs() < 1e-4 && (r[1] - 0.292).abs() < 1e-4);
+            assert!(v.hdr_metadata.mastering_white_point.is_some());
             assert_eq!(v.dolby_vision_profile, Some(5));
             assert_eq!(v.nal_length_size, 4);
             let a = d.info().audio.clone().unwrap();
@@ -3674,7 +3837,10 @@ mod tests {
         traf.extend(box_bytes(b"tfdt", &tfdt));
         traf.extend(box_bytes(b"trun", &trun));
         let moof = box_bytes(b"traf", &traf);
-        let res = parse_moof(&moof, 0, 0, |_| Some((TrexDefaults::default(), 0, true))).unwrap();
+        let res = parse_moof(&moof, 0, 0, u64::MAX, |_| {
+            Some((TrexDefaults::default(), 0, true))
+        })
+        .unwrap();
         assert_eq!(res[0].2, i64::MAX);
 
         // Truncated sidx claiming a large size below MAX_MOOF must not allocate or panic.
@@ -3709,5 +3875,80 @@ mod tests {
         assert!(track.secs(i64::MAX).is_finite());
         let s = Sample::new(0, 10, 1, MAX_PACKED_DTS, i32::MAX, true);
         assert!(track.pts_secs(&s).is_finite());
+    }
+    /// A progressive file with sync, composition and edit-list tables, two
+    /// tracks of twelve samples each.
+    fn progressive_file() -> Vec<u8> {
+        let one = 0x1_0000;
+        let mut file = mp4_box(b"ftyp", b"isom\0\0\0\0isom");
+        let mdat_at = file.len() as u32 + 8;
+        file.extend(mp4_box(b"mdat", &(0..48u8).collect::<Vec<_>>()));
+        let tables = |offset: u32, video: bool| {
+            let mut t = vec![
+                full_box(b"stts", 0, 0, &be32(&[1, 12, 10])),
+                full_box(b"stsc", 0, 0, &be32(&[1, 1, 3, 1])),
+                full_box(
+                    b"stsz",
+                    0,
+                    0,
+                    &be32(&[0, 12, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]),
+                ),
+                full_box(
+                    b"stco",
+                    0,
+                    0,
+                    &be32(&[4, offset, offset + 6, offset + 12, offset + 18]),
+                ),
+            ];
+            if video {
+                t.push(full_box(b"stss", 0, 0, &be32(&[3, 1, 5, 9])));
+                t.push(full_box(b"ctts", 0, 0, &be32(&[2, 6, 10, 6, 0])));
+            }
+            t.concat()
+        };
+        let with_edits = |trak: Vec<u8>| {
+            let elst = full_box(
+                b"elst",
+                0,
+                0,
+                &be32(&[2, 100, u32::MAX, 0x1_0000, 800, 5, 0x1_0000]),
+            );
+            mp4_box(
+                b"trak",
+                &[trak[8..].to_vec(), mp4_box(b"edts", &elst)].concat(),
+            )
+        };
+        let video = with_edits(trak(
+            tkhd(1, one, 0, 0, one),
+            b"vide",
+            25,
+            hdr_hevc_entry(b"hvc1"),
+            &tables(mdat_at, true),
+        ));
+        let audio = trak(
+            tkhd(2, one, 0, 0, one),
+            b"soun",
+            48000,
+            audio_sample_entry(b"sowt", 2, 16, 48000, &[]),
+            &tables(mdat_at + 24, false),
+        );
+        file.extend(mp4_box(b"moov", &[mvhd(1000, 800), video, audio].concat()));
+        file
+    }
+
+    #[test]
+    fn damaged_files_do_not_panic_or_balloon() {
+        let open = |bytes: Vec<u8>| -> crate::Result<Box<dyn crate::Demuxer>> {
+            Ok(Box::new(Mp4Demuxer::open_reader(Box::new(
+                std::io::Cursor::new(bytes),
+            ))?))
+        };
+        crate::robust::hammer_demuxer("progressive mp4", &progressive_file(), open);
+        for sidx in [false, true] {
+            let (file, _, _) = fmp4_file(3, sidx, false);
+            crate::robust::hammer_demuxer("fragmented mp4", &file, open);
+        }
+        let (file, _, _) = fmp4_file(2, false, true);
+        crate::robust::hammer_demuxer("fragmented mp4, explicit base", &file, open);
     }
 }

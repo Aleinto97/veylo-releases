@@ -82,6 +82,14 @@ const MAX_FALL: u32 = 0x55BD;
 const MASTERING_METADATA: u32 = 0x55D0;
 const LUMINANCE_MAX: u32 = 0x55D9;
 const LUMINANCE_MIN: u32 = 0x55DA;
+const PRIMARY_R_X: u32 = 0x55D1;
+const PRIMARY_R_Y: u32 = 0x55D2;
+const PRIMARY_G_X: u32 = 0x55D3;
+const PRIMARY_G_Y: u32 = 0x55D4;
+const PRIMARY_B_X: u32 = 0x55D5;
+const PRIMARY_B_Y: u32 = 0x55D6;
+const WHITE_POINT_X: u32 = 0x55D7;
+const WHITE_POINT_Y: u32 = 0x55D8;
 const BLOCK_ADDITION_MAPPING: u32 = 0x41E4;
 const BLOCK_ADD_ID_TYPE: u32 = 0x41E7;
 const BLOCK_ADD_ID_EXTRA_DATA: u32 = 0x41ED;
@@ -319,7 +327,7 @@ fn split_lacing(flags: u8, data: &[u8]) -> Option<Lacing<'_>> {
                 loop {
                     let byte = *data.get(p)?;
                     p += 1;
-                    size += usize::from(byte);
+                    size = size.checked_add(usize::from(byte))?;
                     if byte != 255 {
                         break;
                     }
@@ -328,17 +336,20 @@ fn split_lacing(flags: u8, data: &[u8]) -> Option<Lacing<'_>> {
             }
         }
         3 => {
-            // EBML: first size unsigned, then signed differences.
-            let (first, len) = vint(data.get(p..)?)?;
-            p += len;
-            let mut size = i64::try_from(first).ok()?;
-            sizes.push(usize::try_from(size).ok()?);
-            for _ in 1..count - 1 {
-                let (raw, len) = vint(data.get(p..)?)?;
+            // EBML: first size unsigned, then signed differences. A single
+            // frame has no size field: the whole remainder is the frame.
+            if count > 1 {
+                let (first, len) = vint(data.get(p..)?)?;
                 p += len;
-                let bias = (1i64 << (7 * len - 1)) - 1;
-                size += raw as i64 - bias;
+                let mut size = i64::try_from(first).ok()?;
                 sizes.push(usize::try_from(size).ok()?);
+                for _ in 1..count - 1 {
+                    let (raw, len) = vint(data.get(p..)?)?;
+                    p += len;
+                    let bias = (1i64 << (7 * len - 1)) - 1;
+                    size = size.checked_add((raw as i64).checked_sub(bias)?)?;
+                    sizes.push(usize::try_from(size).ok()?);
+                }
             }
         }
         _ => {
@@ -351,13 +362,17 @@ fn split_lacing(flags: u8, data: &[u8]) -> Option<Lacing<'_>> {
             sizes = vec![each; count - 1];
         }
     }
-    let used: usize = sizes.iter().sum();
+    let mut used = 0usize;
+    for &size in &sizes {
+        used = used.checked_add(size)?;
+    }
     let last = (data.len() - p).checked_sub(used)?;
     sizes.push(last);
     let mut frames = Vec::with_capacity(count);
     for size in sizes {
-        frames.push(data.get(p..p + size)?);
-        p += size;
+        let end = p.checked_add(size)?;
+        frames.push(data.get(p..end)?);
+        p = end;
     }
     Some(Lacing::Laced(frames))
 }
@@ -546,15 +561,27 @@ fn parse_colour(b: &[u8]) -> Colour {
             MAX_CLL => c.hdr.max_cll = u32::try_from(read_uint(body)).ok(),
             MAX_FALL => c.hdr.max_fall = u32::try_from(read_uint(body)).ok(),
             MASTERING_METADATA => {
+                // r, g, b, white point: x then y; NaN until read.
+                let mut xy = [f32::NAN; 8];
                 for (id, body) in elements(body) {
                     let v = read_float(body) as f32;
                     let v = (v.is_finite() && v >= 0.0).then_some(v);
                     match id {
                         LUMINANCE_MAX => c.hdr.mastering_max_luminance = v,
                         LUMINANCE_MIN => c.hdr.mastering_min_luminance = v,
+                        PRIMARY_R_X | PRIMARY_R_Y | PRIMARY_G_X | PRIMARY_G_Y | PRIMARY_B_X
+                        | PRIMARY_B_Y | WHITE_POINT_X | WHITE_POINT_Y => {
+                            let slot = (id - PRIMARY_R_X) as usize;
+                            xy[slot] = v.unwrap_or(f32::NAN);
+                        }
                         _ => {}
                     }
                 }
+                (c.hdr.mastering_primaries, c.hdr.mastering_white_point) =
+                    crate::bitstream::mastering_chromaticity(
+                        [[xy[0], xy[1]], [xy[2], xy[3]], [xy[4], xy[5]]],
+                        [xy[6], xy[7]],
+                    );
             }
             _ => {}
         }
@@ -1514,7 +1541,7 @@ impl MkvDemuxer {
 
     /// Turns a raw block into packets on the pending queue.
     fn emit(&mut self, block: RawBlock, keyframe: bool, duration_ticks: Option<u64>) -> Result<()> {
-        let start = self.ticks_to_secs(self.cluster_ts + i64::from(block.rel_ts));
+        let start = self.ticks_to_secs(self.cluster_ts.saturating_add(i64::from(block.rel_ts)));
         let Some(sel) = Self::pick(&self.video, &self.audio, &self.subtitle, block.track) else {
             return Ok(());
         };
@@ -1662,7 +1689,7 @@ impl MkvDemuxer {
             }
             (CLUSTER_TIMESTAMP, Some(size)) if size <= 8 => {
                 let b = self.rd.read_vec(size)?;
-                self.cluster_ts = read_uint(&b) as i64;
+                self.cluster_ts = i64::try_from(read_uint(&b)).unwrap_or(i64::MAX);
                 self.pos = h.data + size;
             }
             (SIMPLE_BLOCK, Some(size)) => match self.read_simple_block(h, size) {
@@ -2193,6 +2220,20 @@ mod tests {
         assert_eq!(f.iter().map(|f| f.len()).collect::<Vec<_>>(), vec![3, 2, 4]);
         // Inconsistent sizes are rejected.
         assert!(split_lacing(0x02, &[1, 10, 0]).is_none());
+        // A single laced frame (count 1) has no size field in any mode.
+        for flags in [0x02, 0x04, 0x06] {
+            let f = split_lacing(flags, &[0, 7, 8, 9]).unwrap().frames();
+            assert_eq!(f, vec![&[7u8, 8, 9][..]], "mode {flags:#x}");
+        }
+        // Huge EBML size deltas do not overflow.
+        let mut e = vec![200u8, 0xFF];
+        e.extend(
+            [0x01u8, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+                .iter()
+                .cycle()
+                .take(8 * 199),
+        );
+        assert!(split_lacing(0x06, &e).is_none());
     }
 
     #[test]
@@ -2743,6 +2784,14 @@ mod tests {
             &cat(&[
                 el(LUMINANCE_MAX, &1000f64.to_be_bytes()),
                 el(LUMINANCE_MIN, &0.005f32.to_be_bytes()),
+                el(PRIMARY_R_X, &0.708f64.to_be_bytes()),
+                el(PRIMARY_R_Y, &0.292f64.to_be_bytes()),
+                el(PRIMARY_G_X, &0.170f64.to_be_bytes()),
+                el(PRIMARY_G_Y, &0.797f64.to_be_bytes()),
+                el(PRIMARY_B_X, &0.131f64.to_be_bytes()),
+                el(PRIMARY_B_Y, &0.046f64.to_be_bytes()),
+                el(WHITE_POINT_X, &0.3127f64.to_be_bytes()),
+                el(WHITE_POINT_Y, &0.329f64.to_be_bytes()),
             ]),
         );
         let colour = el(
@@ -2798,6 +2847,10 @@ mod tests {
         assert_eq!(v.hdr_metadata.max_cll, Some(1000));
         assert_eq!(v.hdr_metadata.max_fall, Some(400));
         assert_eq!(v.hdr_metadata.mastering_max_luminance, Some(1000.0));
+        let [r, g, b] = v.hdr_metadata.mastering_primaries.expect("primaries");
+        assert!((r[0] - 0.708).abs() < 1e-6 && (g[1] - 0.797).abs() < 1e-6);
+        assert!((b[0] - 0.131).abs() < 1e-6);
+        assert!((v.hdr_metadata.mastering_white_point.unwrap()[0] - 0.3127).abs() < 1e-6);
         assert!((v.hdr_metadata.mastering_min_luminance.unwrap() - 0.005).abs() < 1e-6);
         assert_eq!(v.sar, (4, 3), "1440x1080 shown at 16:9");
         assert_eq!(v.dolby_vision_profile, Some(8));
@@ -2999,7 +3052,9 @@ mod tests {
         demux.seek(0.5).unwrap();
         let p = demux.next_packet().unwrap().unwrap();
         assert!(
-            p.pts_secs <= 0.5 + 1e-6 && p.pts_secs > 0.4,
+            // Within one Opus frame (20 ms): FFmpeg 6.1's WebM muxer puts the
+            // cluster and cue a millisecond past the target.
+            p.pts_secs <= 0.5 + 0.021 && p.pts_secs > 0.4,
             "audio seek {}",
             p.pts_secs
         );
@@ -3206,5 +3261,104 @@ mod tests {
         assert_eq!(parsed[0].name, "good.ttf");
         assert!(parse_attachments(&[0x61, 0xA7, 0x01, 0xFF]).is_empty());
         assert!(parse_attachments(&[0x00]).is_empty());
+    }
+    /// Video, PCM audio (some frames laced) and a PGS track, in two
+    /// clusters with a cue index.
+    fn rich_file() -> Vec<u8> {
+        let tracks = el(
+            TRACKS,
+            &cat(&[
+                hdr_video_track(Some((1920, 1080, 0)), Some(DVCC)),
+                pcm_track(2, "A_PCM/INT/LIT", 16),
+                el(
+                    TRACK_ENTRY,
+                    &cat(&[
+                        uint(TRACK_NUMBER, 3),
+                        uint(TRACK_TYPE, TRACK_TYPE_SUBTITLE),
+                        text(CODEC_ID, "S_HDMV/PGS"),
+                    ]),
+                ),
+            ]),
+        );
+        let info = el(
+            INFO,
+            &cat(&[
+                uint(TIMESTAMP_SCALE, 1_000_000),
+                el(DURATION, &2000f64.to_be_bytes()),
+            ]),
+        );
+        let laced = |track: u8, flags: u8, payload: &[u8]| {
+            let mut b = vec![0x80 | track, 0, 0, flags];
+            b.extend_from_slice(payload);
+            b
+        };
+        let cluster = |ts: u64| {
+            let mut c = uint(CLUSTER_TIMESTAMP, ts);
+            c.extend(el(
+                SIMPLE_BLOCK,
+                &simple_block(1, 0, &[0, 0, 0, 1, 0x40, 1, 2]),
+            ));
+            c.extend(el(SIMPLE_BLOCK, &simple_block(2, 10, &[7; 64])));
+            // Xiph lacing: three frames, sizes 2 and 3 then the rest.
+            c.extend(el(
+                SIMPLE_BLOCK,
+                &laced(2, 0x02, &[2, 2, 3, 1, 1, 2, 2, 2, 3, 3, 3, 4]),
+            ));
+            // EBML lacing: three frames, 2 bytes then a signed delta.
+            c.extend(el(
+                SIMPLE_BLOCK,
+                &laced(2, 0x06, &[2, 0x82, 0xBF, 1, 1, 2, 2, 2, 3, 3, 3, 4]),
+            ));
+            // Fixed-size lacing.
+            c.extend(el(SIMPLE_BLOCK, &laced(2, 0x04, &[1, 5, 5, 6, 6])));
+            c.extend(el(
+                BLOCK_GROUP,
+                &cat(&[
+                    el(BLOCK, &simple_block(3, 20, &[0x16, 0, 3, 1, 2, 3])),
+                    uint(BLOCK_DURATION, 500),
+                ]),
+            ));
+            el(CLUSTER, &c)
+        };
+        let (first, second) = (cluster(0), cluster(1000));
+        let cues = |at: [u64; 2]| {
+            let point = |time: u64, pos: u64| {
+                el(
+                    CUE_POINT,
+                    &cat(&[
+                        uint(CUE_TIME, time),
+                        el(
+                            CUE_TRACK_POSITIONS,
+                            &cat(&[uint(CUE_TRACK, 1), uint(CUE_CLUSTER_POSITION, pos)]),
+                        ),
+                    ]),
+                )
+            };
+            el(CUES, &cat(&[point(0, at[0]), point(1000, at[1])]))
+        };
+        let cues_len = cues([0, 0]).len() as u64;
+        let first_at = (info.len() + tracks.len()) as u64 + cues_len;
+        let cues = cues([first_at, first_at + first.len() as u64]);
+        cat(&[
+            el(EBML, &text(DOC_TYPE, "matroska")),
+            el(SEGMENT, &cat(&[info, tracks, cues, first, second])),
+        ])
+    }
+
+    #[test]
+    fn damaged_files_do_not_panic_or_balloon() {
+        let sample = rich_file();
+        let mut d = open_bytes(sample.clone());
+        assert!(d.info().video.is_some() && d.info().audio.is_some());
+        let mut packets = 0;
+        while d.next_packet().unwrap().is_some() {
+            packets += 1;
+        }
+        assert!(packets >= 4, "{packets}");
+        crate::robust::hammer_demuxer("matroska", &sample, |bytes| {
+            Ok(Box::new(MkvDemuxer::open_reader(Box::new(
+                std::io::Cursor::new(bytes),
+            ))?))
+        });
     }
 }

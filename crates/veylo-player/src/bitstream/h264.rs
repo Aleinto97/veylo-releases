@@ -1308,7 +1308,7 @@ impl<'a> ParsedNal<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Bit writer to build syntax structures for the tests.
@@ -1567,8 +1567,9 @@ mod tests {
         assert_eq!(Pps::peek_ids(&w.bytes).unwrap(), (3, 1));
     }
 
-    #[test]
-    fn parses_slice_header_with_marking_and_modifications() {
+    /// A baseline SPS, a weighted-prediction PPS and a P slice header
+    /// with list modification and adaptive marking, as RBSP.
+    fn p_slice_fixture() -> (Sps, Pps, Vec<u8>, usize) {
         let sps = Sps::parse(&baseline_sps(0)).unwrap();
         let mut w = BitWriter::new();
         // pps 0, sps 0, CAVLC, no bottom poc, 1 group, defaults 2/0, weighted P
@@ -1608,7 +1609,12 @@ mod tests {
         let header_bits = w.bits();
         w.u(7, 0x55); // some slice data
         let rbsp = w.trailing();
+        (sps, pps, rbsp, header_bits)
+    }
 
+    #[test]
+    fn parses_slice_header_with_marking_and_modifications() {
+        let (sps, pps, rbsp, header_bits) = p_slice_fixture();
         let sh = SliceHeader::parse(&rbsp, NAL_SLICE, 2, &sps, &pps).unwrap();
         assert_eq!(sh.first_mb_in_slice, 5);
         assert_eq!(sh.slice_type, SliceType::P);
@@ -1698,5 +1704,49 @@ mod tests {
             assert_eq!(short.raw_bit_offset(bits), full.raw_bit_offset(bits));
         }
         assert!(!ParsedNal::new_prefix(&raw, raw.len()).unwrap().is_prefix());
+    }
+    #[test]
+    fn damaged_parameter_sets_and_slices_do_not_panic() {
+        let x264_sps = super::super::rbsp_from_ebsp(&hex(
+            "64001facd9405005bb0110000003001000000303c0f1831960",
+        ));
+        for (what, sps) in [
+            ("x264 sps", x264_sps.clone()),
+            ("baseline sps, poc 0", baseline_sps(0)),
+            ("baseline sps, poc 2", baseline_sps(2)),
+        ] {
+            crate::robust::hammer(what, &sps, |b| {
+                let Ok(sps) = Sps::parse(&b) else {
+                    return false;
+                };
+                // Everything a caller derives from a parsed SPS.
+                let _ = (sps.coded_width(), sps.cropped_height(), sps.dpb_frames());
+                let _ = (sps.max_reorder_frames(), sps.color_signal(), sps.sar());
+                true
+            });
+        }
+        let sps = Sps::parse(&x264_sps).unwrap();
+        crate::robust::hammer("x264 pps", &hex("ebe3cb22c0"), |b| {
+            Pps::parse(&b, &sps).is_ok()
+        });
+        let (sps, pps, slice, _) = p_slice_fixture();
+        crate::robust::hammer("p slice header", &slice, |b| {
+            let _ = SliceHeader::peek_pps_id(&b);
+            SliceHeader::parse(&b, NAL_SLICE, 2, &sps, &pps).is_ok()
+        });
+        // The prefix reader used for fast header peeks.
+        let mut nal = vec![0x41u8];
+        nal.extend_from_slice(&slice);
+        crate::robust::hammer("nal prefix", &nal, |b| {
+            let Ok(n) = ParsedNal::new_prefix(&b, 6) else {
+                return false;
+            };
+            let _ = (
+                n.is_prefix(),
+                n.raw_bit_offset(40),
+                n.raw_bit_offset(usize::MAX / 16),
+            );
+            true
+        });
     }
 }

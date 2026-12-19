@@ -11,4 +11,6 @@ crates/media-proxy/src/lib.rs ^10\.0\.0\.1$
 tools/native/test_check.py ^(192\.168\.1\.20|192\.168\.0\.12|10\.11\.12\.13|172\.16\.31\.32)$
 # Crate authors' contact addresses inside the generated licence notices (cargo-about).
 licenses/THIRD_PARTY_RUST.html @
+# The vendored egui-winit's published manifest names its author (apps/veylo/vendor/egui-winit).
+apps/veylo/vendor/egui-winit/Cargo.toml ^emil\.ernerfeldt@gmail\.com$
 apps/veylo/src/updater.rs ^192\.168\.1\.2$

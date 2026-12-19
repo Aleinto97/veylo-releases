@@ -1,0 +1,567 @@
+//! Windows: the picture in a swap chain of its own, under the interface.
+//!
+//! The interface is drawn by wgpu on Direct3D 12 into the top visual of the window's
+//! DirectComposition tree (`gpu_windows.rs`). The picture goes into the visual below it, drawn by
+//! the player's Direct3D 11 presenter on the device the hardware decoder decodes on:
+//!
+//! - a decoded NV12 / P010 texture is sampled where it was decoded (no `Lock`, no upload);
+//! - the layer switches to HDR10 with the stream's metadata when the stream is HDR and the display
+//!   under the window is in HDR, and the compositor shows the interface over it at the Windows SDR
+//!   white level;
+//! - a new picture is drawn and presented on the session's frame thread, so the interface does not
+//!   repaint for it.
+//!
+//! While a picture of the open session is on the layer the player screen leaves its rectangle
+//! transparent ([`UnderLayer::showing`]). Anything that fails hands the pictures back to the
+//! interface's own renderer in the same session, with one log line.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::Duration;
+
+use veylo_player::engine::EngineFrame;
+use veylo_player::hwdec::d3d11_windows;
+use veylo_player::hwdec::direct_output::VideoOutputPref;
+use veylo_player::render::d3d11::D3d11Renderer;
+use veylo_player::render::hdr_policy::{DisplayHdr, HdrDeclined, HdrOutput};
+use veylo_player::render::{dcomp_windows, effective_transfer, DrawInfo, VideoRenderSettings};
+use veylo_player::{FitMode, TransferFunction};
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+/// The layer is let go this long after a session closed without another one opening (its swap
+/// chain is two window-sized buffers, and the device goes with it once the decoder is gone too).
+const PARK_AFTER: Duration = Duration::from_secs(5);
+/// Copied pictures that fail to draw in a row before the layer gives up for the session.
+const MAX_DRAW_FAILURES: u32 = 3;
+/// Sessions the layer may fail in before it stays off until the app restarts.
+const MAX_STRIKES: u32 = 2;
+
+/// What became of a picture handed to the layer. `Refused` hands the frame back by value once
+/// per picture; boxing it would add an allocation on every frame for nothing.
+#[allow(clippy::large_enum_variant)]
+pub enum Shown {
+    /// On screen. `first`: the first of this session (the interface repaints once, to let the
+    /// layer show through).
+    Drawn { first: bool, zero_copy: bool },
+    /// Kept for later, nothing to draw into (a minimised window).
+    Kept,
+    /// Not drawn, and the layer carries on (a picture of a device that was lost meanwhile).
+    Skipped { zero_copy: bool },
+    /// The layer is off: the interface draws this picture itself.
+    Refused(EngineFrame),
+}
+
+/// What the layer is doing, for the stats and the logs.
+#[derive(Clone, Debug)]
+pub struct LayerStatus {
+    /// `"HDR10"`, `"SDR"` or `"tone-mapped (reason)"`.
+    pub output: String,
+    pub hdr: bool,
+    /// The adapter the picture is decoded and drawn on.
+    pub adapter: String,
+}
+
+struct Core {
+    hwnd: isize,
+    renderer: Option<D3d11Renderer>,
+    /// The picture on the layer (kept for redraws; a decoder texture stays out of its pool).
+    frame: Option<EngineFrame>,
+    /// The window size and fit the layer was last drawn for.
+    drawn_view: Option<((u32, u32), FitMode)>,
+    /// The transfer and "HDR output" setting the layer's HDR mode was last decided for.
+    hdr_asked: Option<(TransferFunction, bool)>,
+    settings: VideoRenderSettings,
+    /// Settings changed since the last draw.
+    dirty: bool,
+    failures: u32,
+    texture_failures: u32,
+    strikes: u32,
+    /// Counts sessions, so a parked layer is not let go under a newer one.
+    session: u64,
+    status: Option<LayerStatus>,
+    draw: DrawInfo,
+}
+
+pub struct UnderLayer {
+    /// The window (also in `core`, readable without its lock).
+    hwnd: isize,
+    core: Mutex<Core>,
+    fit: Mutex<FitMode>,
+    /// A picture of the open session is on the layer.
+    showing: AtomicBool,
+    /// The layer is off (for this session, or for good after [`MAX_STRIKES`]).
+    failed: AtomicBool,
+}
+
+impl std::fmt::Debug for UnderLayer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnderLayer")
+            .field("showing", &self.showing())
+            .field("failed", &self.failed.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why the picture is drawn by the interface's renderer instead of on a layer of its own; the
+/// exact words the stats, the profile lines and the start-of-playback line show.
+pub fn unavailable_reason(software_adapter: Option<&str>) -> Option<String> {
+    let pref = crate::gpu_windows::output_pref();
+    if pref == VideoOutputPref::Gpu {
+        return Some("VEYLO_VIDEO_OUTPUT=gpu".into());
+    }
+    if dcomp_windows::composed_window().is_none() {
+        return Some(match dcomp_windows::refusal() {
+            Some(why) => format!("no composition layer ({why})"),
+            None => "the interface is not drawn by Direct3D 12".into(),
+        });
+    }
+    // Everything runs on the CPU there: one swap chain is less work than two. `direct` asks for
+    // the layer anyway (the test suite does, to run this path without a GPU).
+    match software_adapter {
+        Some(name) if pref != VideoOutputPref::Direct => Some(format!("software adapter ({name})")),
+        _ => None,
+    }
+}
+
+/// The display line's words: `layer` is `None` when the picture has no layer of its own (it is
+/// then always SDR), `Some(None)` when the display under the window was not found.
+pub fn summary_words(layer: Option<Option<DisplayHdr>>, hdr_output: bool) -> (String, String) {
+    const TONE_MAPPED: &str = "HDR videos are tone-mapped to SDR";
+    match layer {
+        None => ("SDR".into(), format!("{TONE_MAPPED} on this surface.")),
+        Some(None) => ("SDR".into(), format!("{TONE_MAPPED}: the display was not found.")),
+        Some(Some(d)) if !d.hdr => (
+            "SDR".into(),
+            format!("{TONE_MAPPED}. Turn on Use HDR in the Windows display settings to play them in HDR10."),
+        ),
+        Some(Some(_)) if !hdr_output => {
+            ("HDR display".into(), format!("HDR output is off: {TONE_MAPPED}."))
+        }
+        Some(Some(d)) if d.peak_nits > 0.0 => (
+            "HDR10".into(),
+            format!("HDR videos play in HDR10 (display peak {:.0} nits).", d.peak_nits),
+        ),
+        Some(Some(_)) => ("HDR10".into(), "HDR videos play in HDR10.".into()),
+    }
+}
+
+fn client_size(hwnd: isize) -> Option<(u32, u32)> {
+    let mut rect = RECT::default();
+    // SAFETY: a user32 query of this process's own window.
+    unsafe { GetClientRect(HWND(hwnd as *mut c_void), &mut rect) }.ok()?;
+    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+    (w > 0 && h > 0).then_some((w as u32, h as u32))
+}
+
+fn transfer_of(frame: &EngineFrame) -> TransferFunction {
+    match frame {
+        EngineFrame::Cpu(f) => effective_transfer(f.color_space, f.transfer),
+        EngineFrame::ZeroCopy(f) => effective_transfer(f.color_space, f.transfer),
+    }
+}
+
+impl UnderLayer {
+    /// The layer for the window whose interface is shown through the composition tree, or why
+    /// there is none. Nothing is created yet: the swap chain and the device come with the first
+    /// picture.
+    pub fn new(software_adapter: Option<&str>) -> Result<Arc<Self>, String> {
+        if let Some(why) = unavailable_reason(software_adapter) {
+            return Err(why);
+        }
+        let hwnd = dcomp_windows::composed_window()
+            .ok_or_else(|| "the interface is not drawn by Direct3D 12".to_string())?;
+        // Decoders may hand out textures from now on.
+        d3d11_windows::set_texture_sink(true);
+        Ok(Arc::new(Self {
+            hwnd,
+            core: Mutex::new(Core {
+                hwnd,
+                renderer: None,
+                frame: None,
+                drawn_view: None,
+                hdr_asked: None,
+                settings: VideoRenderSettings::default(),
+                dirty: false,
+                failures: 0,
+                texture_failures: 0,
+                strikes: 0,
+                session: 0,
+                status: None,
+                draw: DrawInfo::default(),
+            }),
+            fit: Mutex::new(FitMode::default()),
+            showing: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+        }))
+    }
+
+    fn core(&self) -> MutexGuard<'_, Core> {
+        self.core.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A picture of the open session is on the layer: the player screen leaves its rectangle
+    /// transparent.
+    pub fn showing(&self) -> bool {
+        self.showing.load(Ordering::Acquire) && !self.failed.load(Ordering::Acquire)
+    }
+
+    /// The layer takes pictures (it has not failed).
+    pub fn usable(&self) -> bool {
+        !self.failed.load(Ordering::Acquire)
+    }
+
+    fn make_renderer(core: &mut Core) -> Result<(), String> {
+        if core.renderer.is_some() {
+            return Ok(());
+        }
+        let mut renderer = D3d11Renderer::new_under_ui(core.hwnd as *mut c_void, true)
+            .map_err(|e| e.to_string())?;
+        renderer.set_settings(core.settings);
+        core.renderer = Some(renderer);
+        core.drawn_view = None;
+        core.hdr_asked = None;
+        Ok(())
+    }
+
+    /// Makes the layer's swap chain and decides its HDR mode before the first picture of a
+    /// `transfer` stream.
+    pub fn warm_up(&self, transfer: TransferFunction) {
+        if !self.usable() {
+            return;
+        }
+        let mut core = self.core();
+        match Self::make_renderer(&mut core) {
+            Ok(()) => Self::ask_hdr(&mut core, transfer),
+            Err(e) => {
+                drop(core);
+                self.fail(&e);
+            }
+        }
+    }
+
+    /// HDR10 for an HDR stream when the display is in HDR and the "HDR output" setting is on;
+    /// SDR (tone-mapped) otherwise.
+    fn ask_hdr(core: &mut Core, transfer: TransferFunction) {
+        let setting = crate::backend::hdr_output();
+        if core.hdr_asked == Some((transfer, setting)) {
+            return;
+        }
+        let Some(renderer) = core.renderer.as_mut() else {
+            return;
+        };
+        renderer.set_hdr_setting(setting);
+        renderer.set_hdr_output(transfer != TransferFunction::Sdr, transfer);
+        core.hdr_asked = Some((transfer, setting));
+        Self::note_status(core);
+    }
+
+    fn note_status(core: &mut Core) {
+        let Some(renderer) = core.renderer.as_ref() else {
+            return;
+        };
+        let output = renderer.hdr_output();
+        let (sdr_white_nits, peak_nits) = renderer.display_levels();
+        let status = LayerStatus {
+            output: output.describe(),
+            hdr: output.is_hdr(),
+            adapter: renderer.adapter_name().to_owned(),
+        };
+        if core.status.as_ref().map(|s| &s.output) != Some(&status.output) {
+            match output {
+                HdrOutput::Hdr10 => eprintln!(
+                    "veylo: video output HDR10 on {} (display peak {:.0} nits, SDR white {:.0} nits)",
+                    status.adapter, peak_nits, sdr_white_nits
+                ),
+                HdrOutput::Sdr(HdrDeclined::StreamIsSdr) => {}
+                HdrOutput::Sdr(why) => {
+                    eprintln!("veylo: HDR stream tone-mapped to SDR: {}", why.as_str());
+                }
+            }
+        }
+        core.status = Some(status);
+    }
+
+    /// Draws `frame` for a `size` window and presents it.
+    fn draw(
+        core: &mut Core,
+        frame: &EngineFrame,
+        size: (u32, u32),
+        fit: FitMode,
+    ) -> Result<(), String> {
+        Self::ask_hdr(core, transfer_of(frame));
+        let settings = core.settings;
+        let dirty = std::mem::take(&mut core.dirty);
+        let Some(renderer) = core.renderer.as_mut() else {
+            return Err("no presenter".into());
+        };
+        if dirty {
+            renderer.set_settings(settings);
+        }
+        let drawn = match frame {
+            EngineFrame::Cpu(f) => renderer.render_frame(f, size.0, size.1, fit),
+            EngineFrame::ZeroCopy(f) => renderer.render_texture_frame(f, size.0, size.1, fit),
+        }
+        .and_then(|()| renderer.present());
+        match drawn {
+            Ok(()) => {
+                core.draw = renderer.draw_info();
+                core.drawn_view = Some((size, fit));
+                Ok(())
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// The newest decoded picture (the session's frame thread): drawn and presented here.
+    pub fn submit(&self, frame: EngineFrame) -> Shown {
+        if !self.usable() {
+            return Shown::Refused(frame);
+        }
+        let fit = *self.fit.lock().unwrap_or_else(|e| e.into_inner());
+        let zero_copy = matches!(frame, EngineFrame::ZeroCopy(_));
+        let mut core = self.core();
+        if let Err(e) = Self::make_renderer(&mut core) {
+            drop(core);
+            self.fail(&e);
+            return Shown::Refused(frame);
+        }
+        let Some(size) = client_size(core.hwnd) else {
+            // Minimised: kept for the redraw when the window is back.
+            let old = core.frame.replace(frame);
+            drop(core);
+            drop(old);
+            return Shown::Kept;
+        };
+        // The display under the window may have changed (moved, HDR switched).
+        if core
+            .renderer
+            .as_mut()
+            .is_some_and(D3d11Renderer::refresh_display)
+        {
+            Self::note_status(&mut core);
+        }
+        match Self::draw(&mut core, &frame, size, fit) {
+            Ok(()) => {
+                core.failures = 0;
+                core.texture_failures = 0;
+                let old = core.frame.replace(frame);
+                drop(core);
+                // Outside the lock: a decoder texture goes back to its pool here.
+                drop(old);
+                let first = !self.showing.swap(true, Ordering::AcqRel);
+                Shown::Drawn { first, zero_copy }
+            }
+            Err(e) if zero_copy => {
+                // A texture of a device that was lost meanwhile is expected once (the decoder
+                // is rebuilding); textures that never draw are a driver's refusal.
+                let device_changed = core
+                    .renderer
+                    .as_mut()
+                    .is_some_and(D3d11Renderer::take_redraw_request);
+                if !device_changed {
+                    core.texture_failures += 1;
+                    if core.texture_failures == 2 {
+                        eprintln!(
+                            "veylo: decoder textures cannot be drawn ({e}); the decoder hands out \
+                             copied pictures from now on"
+                        );
+                        d3d11_windows::set_texture_sink(false);
+                    }
+                }
+                drop(core);
+                drop(frame);
+                Shown::Skipped { zero_copy }
+            }
+            Err(e) => {
+                core.failures += 1;
+                if core.failures >= MAX_DRAW_FAILURES {
+                    drop(core);
+                    self.fail(&e);
+                    return Shown::Refused(frame);
+                }
+                drop(core);
+                Shown::Skipped { zero_copy }
+            }
+        }
+    }
+
+    /// The interface's side, once per interface frame while the layer shows: the fit to draw
+    /// with. The held picture is drawn again when the window size, the fit, the settings or
+    /// the display changed. Returns `true` when the frame thread had the layer at that moment
+    /// (ask again on the next interface frame).
+    pub fn view(&self, fit: FitMode) -> bool {
+        *self.fit.lock().unwrap_or_else(|e| e.into_inner()) = fit;
+        let mut core = match self.core.try_lock() {
+            Ok(core) => core,
+            Err(TryLockError::WouldBlock) => return true,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        };
+        let Some(size) = client_size(core.hwnd) else {
+            return false;
+        };
+        // The display (moved, HDR switched) or the "HDR output" setting changed.
+        let setting_changed = core
+            .hdr_asked
+            .is_some_and(|(_, on)| on != crate::backend::hdr_output());
+        let display_changed = core
+            .renderer
+            .as_mut()
+            .is_some_and(D3d11Renderer::refresh_display)
+            || setting_changed;
+        if display_changed {
+            core.hdr_asked = None;
+        }
+        let lost = core
+            .renderer
+            .as_mut()
+            .is_some_and(D3d11Renderer::take_redraw_request);
+        if core.drawn_view == Some((size, fit)) && !core.dirty && !display_changed && !lost {
+            return false;
+        }
+        let Some(frame) = core.frame.take() else {
+            return false;
+        };
+        if let Err(e) = Self::draw(&mut core, &frame, size, fit) {
+            // The next picture (or the next resize) tries again.
+            if core.failures == 0 {
+                eprintln!("veylo: video redraw failed: {e}");
+            }
+            core.failures += 1;
+        }
+        core.frame = Some(frame);
+        false
+    }
+
+    pub fn set_settings(&self, settings: VideoRenderSettings) {
+        let mut core = self.core();
+        if core.settings != settings {
+            core.settings = settings;
+            core.dirty = true;
+        }
+    }
+
+    /// How the last picture was drawn.
+    pub fn draw_info(&self) -> DrawInfo {
+        self.core().draw
+    }
+
+    pub fn status(&self) -> Option<LayerStatus> {
+        self.core().status.clone()
+    }
+
+    /// The Settings screen's display line (name, about): what the display under the window
+    /// does with HDR now.
+    pub fn display_summary(&self, hdr_output: bool) -> (String, String) {
+        let display = self
+            .usable()
+            .then(|| veylo_player::render::d3d11::window_display(self.hwnd as *mut c_void));
+        summary_words(display, hdr_output)
+    }
+
+    /// The layer's picture as RGBA8 (the picture test: a screenshot of the interface does not
+    /// include the layer under it).
+    pub fn capture(&self) -> Option<(u32, u32, Vec<u8>)> {
+        let mut core = self.core();
+        core.renderer.as_mut()?.capture().ok().flatten()
+    }
+
+    /// Hands the pictures back to the interface's renderer: for this session, and for good
+    /// after [`MAX_STRIKES`] sessions.
+    fn fail(&self, why: &str) {
+        if self.failed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        eprintln!("veylo: the video layer under the interface failed ({why}); the interface draws the picture");
+        d3d11_windows::set_texture_sink(false);
+        self.showing.store(false, Ordering::Release);
+        let (renderer, frame) = {
+            let mut core = self.core();
+            core.strikes += 1;
+            core.status = None;
+            (core.renderer.take(), core.frame.take())
+        };
+        drop(frame);
+        drop(renderer);
+    }
+
+    /// A session closed, or a new one is starting: the held picture goes (and with it its
+    /// decoder texture), and the layer itself a little later unless pictures come again.
+    pub fn end_session(self: &Arc<Self>) {
+        self.showing.store(false, Ordering::Release);
+        let (old, session) = {
+            let mut core = self.core();
+            core.session += 1;
+            core.hdr_asked = None;
+            core.drawn_view = None;
+            core.failures = 0;
+            core.draw = DrawInfo::default();
+            if let Some(renderer) = core.renderer.as_mut() {
+                renderer.release_textures();
+            }
+            // A layer that failed in one session gets another chance in the next.
+            if self.failed.load(Ordering::Acquire) && core.strikes < MAX_STRIKES {
+                self.failed.store(false, Ordering::Release);
+                d3d11_windows::set_texture_sink(true);
+            }
+            (core.frame.take(), core.session)
+        };
+        drop(old);
+        let this = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("veylo-video-layer".into())
+            .spawn(move || {
+                std::thread::sleep(PARK_AFTER);
+                let parked = {
+                    let mut core = this.core();
+                    if core.session == session && core.frame.is_none() {
+                        core.status = None;
+                        core.renderer.take()
+                    } else {
+                        None
+                    }
+                };
+                drop(parked);
+            });
+    }
+
+    /// The window is closing: everything on the device goes now.
+    pub fn destroy(&self) {
+        self.showing.store(false, Ordering::Release);
+        d3d11_windows::set_texture_sink(false);
+        let (renderer, frame) = {
+            let mut core = self.core();
+            core.session += 1;
+            (core.renderer.take(), core.frame.take())
+        };
+        drop(frame);
+        drop(renderer);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_display_line_says_what_happens_to_hdr() {
+        let hdr = DisplayHdr {
+            hdr: true,
+            peak_nits: 1000.0,
+            sdr_white_nits: 240.0,
+        };
+        let sdr = DisplayHdr { hdr: false, ..hdr };
+        assert_eq!(summary_words(None, true).0, "SDR");
+        assert_eq!(summary_words(Some(None), true).0, "SDR");
+        let (name, about) = summary_words(Some(Some(sdr)), true);
+        assert_eq!(name, "SDR");
+        assert!(about.contains("Use HDR"), "{about}");
+        let (name, about) = summary_words(Some(Some(hdr)), false);
+        assert_eq!(name, "HDR display");
+        assert!(about.contains("HDR output is off"), "{about}");
+        let (name, about) = summary_words(Some(Some(hdr)), true);
+        assert_eq!(name, "HDR10");
+        assert!(about.contains("1000 nits"), "{about}");
+    }
+}

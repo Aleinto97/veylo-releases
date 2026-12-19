@@ -4,6 +4,7 @@
 //! t".
 
 pub mod ass;
+mod charset;
 pub mod pgs;
 pub mod srt;
 pub mod vobsub;
@@ -11,7 +12,7 @@ pub mod vtt;
 
 use crate::{
     Packet, PlayerError, Result, StyledSubtitle, SubtitleAlign, SubtitleBitmap, SubtitleCodec,
-    SubtitleCue, SubtitleSpan,
+    SubtitleCue, SubtitlePlacement, SubtitleSpan,
 };
 use std::path::Path;
 
@@ -31,6 +32,7 @@ pub struct StyledCue {
     pub cue: SubtitleCue,
     pub spans: Vec<SubtitleSpan>,
     pub align: SubtitleAlign,
+    pub placement: SubtitlePlacement,
 }
 
 impl StyledCue {
@@ -40,6 +42,7 @@ impl StyledCue {
             cue,
             spans: Vec::new(),
             align: SubtitleAlign::Bottom,
+            placement: SubtitlePlacement::default(),
         }
     }
 
@@ -61,6 +64,7 @@ impl StyledCue {
 pub struct StyledText {
     pub spans: Vec<SubtitleSpan>,
     pub align: SubtitleAlign,
+    pub placement: SubtitlePlacement,
 }
 
 impl StyledText {
@@ -82,6 +86,7 @@ impl StyledText {
             },
             spans: if plain { Vec::new() } else { self.spans },
             align: self.align,
+            placement: self.placement,
         }
     }
 }
@@ -330,6 +335,24 @@ pub fn parse_subtitle_text_styled(text: &str, extension: Option<&str>) -> Result
     }
 }
 
+/// The largest subtitle file read into memory (a Blu-ray `.sup` of a long
+/// film is a few hundred MB at most).
+const MAX_FILE_BYTES: u64 = 256 << 20;
+
+/// Reads a subtitle file, refusing one larger than [`MAX_FILE_BYTES`]
+/// (a wrong file picked as a subtitle must not fill the memory).
+fn read_capped(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    // One byte past the cap tells a file at the cap from a longer one.
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(PlayerError::Subtitle("subtitle file is too large".into()));
+    }
+    Ok(bytes)
+}
+
 /// The existing file next to `path` with extension `ext` (any case).
 fn sibling(path: &Path, ext: &str) -> Option<std::path::PathBuf> {
     [ext.to_ascii_lowercase(), ext.to_ascii_uppercase()]
@@ -338,8 +361,11 @@ fn sibling(path: &Path, ext: &str) -> Option<std::path::PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Decodes subtitle file bytes: UTF-8 (with or without BOM), UTF-16 with a
-/// BOM, and otherwise Windows-1252 (common for older SRT files).
+/// Decodes subtitle file bytes: UTF-8 (with or without BOM), UTF-16 (with
+/// a BOM, or recognised by its zero bytes) and otherwise the legacy
+/// encoding the letters point to (Windows code pages, Shift JIS, EUC-KR,
+/// GBK, Big5), Windows-1252 when none stands out (common for older SRT
+/// files).
 pub fn decode_text(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         return String::from_utf8_lossy(rest).into_owned();
@@ -350,10 +376,21 @@ pub fn decode_text(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
         return decode_utf16(rest, u16::from_be_bytes);
     }
-    match std::str::from_utf8(bytes) {
-        Ok(text) => text.to_owned(),
-        Err(_) => bytes.iter().map(|&b| windows_1252(b)).collect(),
+    // Zero bytes are valid UTF-8, so UTF-16 without a mark is looked for first.
+    if let Some(little_endian) = charset::utf16_without_bom(bytes) {
+        return if little_endian {
+            decode_utf16(bytes, u16::from_le_bytes)
+        } else {
+            decode_utf16(bytes, u16::from_be_bytes)
+        };
     }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    if let Some(encoding) = charset::legacy_encoding(bytes) {
+        return encoding.decode_without_bom_handling(bytes).0.into_owned();
+    }
+    bytes.iter().map(|&b| windows_1252(b)).collect()
 }
 
 /// Timeline of subtitle cues for the selected track.
@@ -387,6 +424,8 @@ pub struct SubtitleEngine {
     vobsub_file: Option<vobsub::VobSubFile>,
     /// `[V4+ Styles]` of the streamed ASS track, from its codec private data.
     ass_styles: Option<ass::AssStyles>,
+    /// Show only the pictures flagged forced (PGS, VobSub).
+    forced_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -394,6 +433,7 @@ struct CueStyle {
     /// Empty for unstyled cues.
     spans: Vec<SubtitleSpan>,
     align: SubtitleAlign,
+    placement: SubtitlePlacement,
 }
 
 impl Default for SubtitleEngine {
@@ -417,6 +457,7 @@ impl SubtitleEngine {
             vobsub: vobsub::VobSubDecoder::new(),
             vobsub_file: None,
             ass_styles: None,
+            forced_only: false,
         }
     }
 
@@ -441,6 +482,7 @@ impl SubtitleEngine {
                 let style = CueStyle {
                     spans: c.spans,
                     align: c.align,
+                    placement: c.placement,
                 };
                 (c.cue, style)
             })
@@ -480,12 +522,12 @@ impl SubtitleEngine {
         if extension.is_some_and(|e| e.eq_ignore_ascii_case("idx")) {
             return Self::load_vobsub(path).map_err(with_path);
         }
-        let bytes = std::fs::read(path)?;
+        let bytes = read_capped(path)?;
         if extension.is_some_and(|e| e.eq_ignore_ascii_case("sub"))
             && vobsub::looks_like_sub(&bytes)
         {
             if let Some(idx) = sibling(path, "idx") {
-                let idx_text = decode_text(&std::fs::read(idx)?);
+                let idx_text = decode_text(&read_capped(&idx)?);
                 return Self::from_vobsub(&idx_text, bytes).map_err(with_path);
             }
         }
@@ -494,11 +536,11 @@ impl SubtitleEngine {
 
     /// Loads an `.idx` file and the `.sub` next to it.
     fn load_vobsub(idx_path: &Path) -> Result<Self> {
-        let idx_text = decode_text(&std::fs::read(idx_path)?);
+        let idx_text = decode_text(&read_capped(idx_path)?);
         let sub_path = sibling(idx_path, "sub").ok_or_else(|| {
             PlayerError::Subtitle("VobSub .sub file not found next to the .idx".into())
         })?;
-        Self::from_vobsub(&idx_text, std::fs::read(sub_path)?)
+        Self::from_vobsub(&idx_text, read_capped(&sub_path)?)
     }
 
     /// A bitmap timeline from VobSub `.idx` text and `.sub` contents.
@@ -580,7 +622,12 @@ impl SubtitleEngine {
 
     /// [`SubtitleEngine::push_cue`] for a styled cue.
     pub fn push_styled_cue(&mut self, styled: StyledCue) {
-        let StyledCue { cue, spans, align } = styled;
+        let StyledCue {
+            cue,
+            spans,
+            align,
+            placement,
+        } = styled;
         if !cue.start_secs.is_finite() || !cue.end_secs.is_finite() {
             return;
         }
@@ -619,7 +666,14 @@ impl SubtitleEngine {
             *m = new_max;
         }
         self.cues.insert(at, cue);
-        self.styles.insert(at, CueStyle { spans, align });
+        self.styles.insert(
+            at,
+            CueStyle {
+                spans,
+                align,
+                placement,
+            },
+        );
     }
 
     /// Decodes a demuxed subtitle packet and adds its cue, if any. PGS and
@@ -745,37 +799,70 @@ impl SubtitleEngine {
     fn styled_of(&self, active: &[usize]) -> Option<StyledSubtitle> {
         let first = *active.first()?;
         let mut align = self.styles[first].align;
+        let mut placement = self.styles[first].placement;
         let mixed = active.iter().any(|&i| self.styles[i].align != align);
-        if mixed
-            && active
+        if mixed {
+            if let Some(&bottom) = active
                 .iter()
-                .any(|&i| self.styles[i].align == SubtitleAlign::Bottom)
-        {
-            align = SubtitleAlign::Bottom;
+                .find(|&&i| self.styles[i].align == SubtitleAlign::Bottom)
+            {
+                align = SubtitleAlign::Bottom;
+                placement = self.styles[bottom].placement;
+            }
         }
-        Some(self.merge_styled(active, align))
+        Some(self.merge_styled(active, align, placement))
     }
 
+    /// The active cues grouped by region: the three vertical bands in order
+    /// (top, middle, bottom); inside a band the cues sharing an anchor and
+    /// no explicit position form one block (by anchor), and every cue with
+    /// an explicit position is a block of its own, after them.
     fn regions_of(&self, active: &[usize]) -> Vec<StyledSubtitle> {
-        [
+        let mut out = Vec::new();
+        for align in [
             SubtitleAlign::Top,
             SubtitleAlign::Middle,
             SubtitleAlign::Bottom,
-        ]
-        .into_iter()
-        .filter_map(|align| {
-            let group: Vec<usize> = active
+        ] {
+            let band: Vec<usize> = active
                 .iter()
                 .copied()
                 .filter(|&i| self.styles[i].align == align)
                 .collect();
-            (!group.is_empty()).then(|| self.merge_styled(&group, align))
-        })
-        .collect()
+            let mut anchors: Vec<u8> = band
+                .iter()
+                .filter(|&&i| self.styles[i].placement.position.is_none())
+                .map(|&i| self.styles[i].placement.anchor)
+                .collect();
+            anchors.sort_unstable();
+            anchors.dedup();
+            for anchor in anchors {
+                let group: Vec<usize> = band
+                    .iter()
+                    .copied()
+                    .filter(|&i| {
+                        let p = &self.styles[i].placement;
+                        p.position.is_none() && p.anchor == anchor
+                    })
+                    .collect();
+                out.push(self.merge_styled(&group, align, self.styles[group[0]].placement));
+            }
+            for &i in &band {
+                if self.styles[i].placement.position.is_some() {
+                    out.push(self.merge_styled(&[i], align, self.styles[i].placement));
+                }
+            }
+        }
+        out
     }
 
     /// Joins the cues at `indices` into one styled subtitle.
-    fn merge_styled(&self, indices: &[usize], align: SubtitleAlign) -> StyledSubtitle {
+    fn merge_styled(
+        &self,
+        indices: &[usize],
+        align: SubtitleAlign,
+        placement: SubtitlePlacement,
+    ) -> StyledSubtitle {
         let mut text = String::new();
         let mut spans: Vec<SubtitleSpan> = Vec::new();
         for &i in indices {
@@ -804,7 +891,12 @@ impl SubtitleEngine {
                 }
             }
         }
-        StyledSubtitle { text, spans, align }
+        StyledSubtitle {
+            text,
+            spans,
+            align,
+            placement,
+        }
     }
 
     /// The bitmap on screen at playback time `time_secs`, from streamed
@@ -816,13 +908,14 @@ impl SubtitleEngine {
             return None;
         }
         let t = time_secs - self.delay_secs;
-        if let Some(sup) = &self.sup {
-            return sup.active_at(t);
-        }
-        if let Some(file) = &self.vobsub_file {
-            return file.active_at(t);
-        }
-        self.pgs.active_at(t).or_else(|| self.vobsub.active_at(t))
+        let found = if let Some(sup) = &self.sup {
+            sup.active_at(t)
+        } else if let Some(file) = &self.vobsub_file {
+            file.active_at(t)
+        } else {
+            self.pgs.active_at(t).or_else(|| self.vobsub.active_at(t))
+        };
+        found.filter(|b| !self.forced_only || b.forced)
     }
 
     /// [`SubtitleEngine::active_bitmap_at`] as a shared handle: the caller
@@ -833,15 +926,28 @@ impl SubtitleEngine {
             return None;
         }
         let t = time_secs - self.delay_secs;
-        if let Some(sup) = &self.sup {
-            return sup.active_bitmap_arc_at(t);
-        }
-        if let Some(file) = &self.vobsub_file {
-            return file.active_bitmap_arc_at(t);
-        }
-        self.pgs
-            .active_bitmap_arc_at(t)
-            .or_else(|| self.vobsub.active_bitmap_arc_at(t))
+        let found = if let Some(sup) = &self.sup {
+            sup.active_bitmap_arc_at(t)
+        } else if let Some(file) = &self.vobsub_file {
+            file.active_bitmap_arc_at(t)
+        } else {
+            self.pgs
+                .active_bitmap_arc_at(t)
+                .or_else(|| self.vobsub.active_bitmap_arc_at(t))
+        };
+        found.filter(|b| !self.forced_only || b.forced)
+    }
+
+    /// Shows only the picture subtitles flagged forced (foreign-language
+    /// dialogue and signs), as DVD and Blu-ray players do with subtitles
+    /// off. Text subtitles carry no such flag and are unaffected.
+    pub fn set_forced_only(&mut self, forced_only: bool) {
+        self.forced_only = forced_only;
+    }
+
+    /// Whether only forced picture subtitles are shown.
+    pub fn forced_only(&self) -> bool {
+        self.forced_only
     }
 
     /// The PGS decoder holding the bitmap timeline.
@@ -2033,5 +2139,129 @@ Dialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,,{\\p1}m 0 0 l 100 100 200 0{\\
             decode_entities("&amp;&lt;&gt;&#65;&#x42;&bogus; & x&"),
             "&<>AB&bogus; & x&"
         );
+    }
+    /// Everything a player does with a loaded subtitle timeline.
+    fn exercise(engine: &mut SubtitleEngine) {
+        for t in [-1.0, 0.0, 0.5, 1.0, 3.0, 10.5, 21.0, 1e9, f64::NAN] {
+            let _ = engine.active_all_at(t);
+            let _ = engine.active_bitmap_arc_at(t);
+            let _ = engine.next_change_after(t);
+            engine.trim_bitmap_cache(t);
+        }
+        engine.set_forced_only(true);
+        let _ = engine.active_bitmap_at(10.5);
+    }
+
+    #[test]
+    fn damaged_text_subtitles_do_not_panic() {
+        let srt = "1\n00:00:01,000 --> 00:00:03,000\n<i>Hello</i> {\\an8}there\n\n\
+                   2\n00:00:04,000 --> 00:00:06,500\nSecond &amp; last\n";
+        let vtt = "WEBVTT\n\nintro\n00:01.000 --> 00:03.000 line:10% position:20% align:start\n\
+                   <v Bob><b>Hi</b> <c.red>there</c>\n\n\
+                   00:00:04.000 --> 00:00:06.000\nSecond\n";
+        let ass = "[Script Info]\nPlayResX: 640\nPlayResY: 480\nWrapStyle: 2\n\n\
+                   [V4+ Styles]\n\
+                   Format: Name, Fontname, Fontsize, PrimaryColour, Bold, Italic, Alignment, MarginL, MarginR, MarginV\n\
+                   Style: Default,Arial,28,&H00FFFFFF,0,0,2,10,10,20\n\n\
+                   [Events]\n\
+                   Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+                   Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\an7\\pos(100,50)\\c&H0000FF&}Top\\Nleft\n\
+                   Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\\b1}Bold {\\i1}both\n";
+        for (ext, text) in [("srt", srt), ("vtt", vtt), ("ass", ass)] {
+            let what = format!("{ext} subtitles");
+            crate::robust::hammer(&what, text.as_bytes(), |bytes| {
+                let Ok(mut engine) = SubtitleEngine::from_file_bytes(bytes, Some(ext)) else {
+                    return false;
+                };
+                exercise(&mut engine);
+                true
+            });
+        }
+        // Without an extension the format is sniffed from the text.
+        crate::robust::hammer("sniffed subtitles", srt.as_bytes(), |bytes| {
+            let _ = decode_text(&bytes);
+            SubtitleEngine::from_file_bytes(bytes, None).is_ok()
+        });
+    }
+
+    #[test]
+    fn damaged_streamed_subtitle_packets_do_not_panic() {
+        let tx3g = [
+            0u8, 5, b'h', b'e', b'l', b'l', b'o', 0, 0, 0, 12, b's', b't', b'y', b'l',
+        ];
+        let ass_event = b"12,0,Default,,0,0,0,,{\\an9}Streamed\\Ntext";
+        let header = b"[V4+ Styles]\nFormat: Name, Fontsize, Alignment\nStyle: Default,20,2\n";
+        for (codec, data) in [
+            (SubtitleCodec::Tx3g, tx3g.to_vec()),
+            (SubtitleCodec::Ass, ass_event.to_vec()),
+            (SubtitleCodec::Srt, b"<b>text</b>".to_vec()),
+            (SubtitleCodec::WebVtt, b"<v A>text</v>".to_vec()),
+        ] {
+            crate::robust::hammer("subtitle packet", &data, |bytes| {
+                let mut engine = SubtitleEngine::new();
+                engine.set_track_header(&codec, header);
+                engine.push_packet(&codec, &packet(1.0, 2.0, &bytes));
+                exercise(&mut engine);
+                true
+            });
+        }
+        crate::robust::hammer("subtitle track header", header, |bytes| {
+            let mut engine = SubtitleEngine::new();
+            engine.set_track_header(&SubtitleCodec::Ass, &bytes);
+            engine.push_packet(
+                &SubtitleCodec::Ass,
+                &packet(1.0, 2.0, b"1,0,Default,,0,0,0,,x"),
+            );
+            exercise(&mut engine);
+            true
+        });
+    }
+
+    #[test]
+    fn damaged_bitmap_subtitles_do_not_panic() {
+        let sup = pgs::tests::sample_sup();
+        crate::robust::hammer("pgs file", &sup, |bytes| {
+            let Ok(mut engine) = SubtitleEngine::from_file_bytes(bytes, Some("sup")) else {
+                return false;
+            };
+            exercise(&mut engine);
+            true
+        });
+        // The same segments arriving as streamed packets.
+        crate::robust::hammer("pgs packets", &sup, |bytes| {
+            let mut engine = SubtitleEngine::new();
+            let mut at = 10.0;
+            for chunk in bytes.chunks(97) {
+                engine.push_packet(&SubtitleCodec::Pgs, &packet(at, 1.0, chunk));
+                at += 0.5;
+            }
+            exercise(&mut engine);
+            true
+        });
+
+        let (sub, offsets) = vobsub::tests::sample_sub(&[vobsub::tests::sample_spu()]);
+        let idx = vobsub::tests::sample_idx(&offsets, &["00:00:10:000"]);
+        crate::robust::hammer("vobsub .sub", &sub, |bytes| {
+            let Ok(mut engine) = SubtitleEngine::from_vobsub(&idx, bytes) else {
+                return false;
+            };
+            exercise(&mut engine);
+            true
+        });
+        crate::robust::hammer("vobsub .idx", idx.as_bytes(), |bytes| {
+            let idx = String::from_utf8_lossy(&bytes).into_owned();
+            let Ok(mut engine) = SubtitleEngine::from_vobsub(&idx, sub.clone()) else {
+                return false;
+            };
+            exercise(&mut engine);
+            true
+        });
+        crate::robust::hammer("vobsub packets", &vobsub::tests::sample_spu(), |bytes| {
+            let mut engine = SubtitleEngine::new();
+            engine.set_track_header(&SubtitleCodec::VobSub, idx.as_bytes());
+            engine.push_packet(&SubtitleCodec::VobSub, &packet(10.0, 2.0, &bytes));
+            exercise(&mut engine);
+            true
+        });
     }
 }

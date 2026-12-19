@@ -44,8 +44,10 @@ use crate::diag::{
     format_diag_line, FallbackReason, Median16, PlaybackDiagnostics, RebufferCause, TraceKind,
     TraceSink,
 };
-use crate::io::{DiskCache, HttpConfig, HttpRangeReader, HttpStats, HttpStatsHandle};
-use crate::render::deinterlace::{deinterlace_frame, DeinterlaceMode, FieldOrder};
+use crate::io::{CancelToken, DiskCache, HttpConfig, HttpStats, HttpStatsHandle};
+use crate::render::deinterlace::{
+    deinterlace_in_place, interlace_hint, DeinterlaceMode, FieldOrder,
+};
 use crate::subs::SubtitleEngine;
 use crate::sync::{AvSync, MasterClock, SyncAction};
 use crate::{
@@ -144,6 +146,21 @@ const STATE_INTERVAL: Duration = Duration::from_millis(250);
 const STATE_HOST_IDLE_AFTER: Duration = Duration::from_secs(2);
 /// Frames this close before a seek target still count as "at" the target.
 const SEEK_FLOOR_TOLERANCE_SECS: f64 = 0.001;
+/// How often a subtitle file read in the background is looked for.
+const EXTERNAL_LOAD_POLL: Duration = Duration::from_millis(10);
+/// A frame step backward lets the decoder skip only pictures more than
+/// this many nominal frame durations before the one on screen.
+const BACK_STEP_DECODE_FRAMES: f64 = 4.0;
+/// An end-of-stream flush that yields nothing for this long while the
+/// decoder still says it holds pictures is given up on (the stream ends).
+const EOS_FLUSH_GIVE_UP: Duration = Duration::from_secs(2);
+/// A video-only stream whose next picture is this far from both the clock
+/// and the picture before it jumped (a TS wrap, an HLS discontinuity): the
+/// clock is moved to it instead of dropping every picture as late.
+const PTS_JUMP_SECS: f64 = 5.0;
+/// A forward jump of a stream without a known duration (live): this far
+/// ahead of the clock.
+const PTS_FORWARD_JUMP_LIVE_SECS: f64 = 60.0;
 /// Compressed video packets read ahead of a full picture queue so the
 /// demuxer can keep feeding audio up to [`AUDIO_HIGH_WATER_SECS`] (3 s of
 /// video at 24 fps, 1.2 s at 60 fps; tens of MiB of ordinary memory for a
@@ -261,6 +278,12 @@ pub struct EngineConfig {
     /// could otherwise have started, and capped at what the stream can hold
     /// ahead. `0.0`: start as soon as the first picture is ready (default).
     pub start_lead_secs: f64,
+    /// Stops the source's network waits; [`PlayerEngine::start`] gives
+    /// every playback a fresh token, which [`PlayerHandle::stop`] cancels
+    /// (it is the engine's stop flag), so a stop or drop never waits out a
+    /// stalled connection. Internal: hosts leave it at its default.
+    #[doc(hidden)]
+    pub cancel: CancelToken,
 }
 
 impl EngineConfig {
@@ -290,6 +313,7 @@ impl Default for EngineConfig {
             prefer_hwdec: true,
             cache_dir: None,
             start_lead_secs: 0.0,
+            cancel: CancelToken::new(),
         }
     }
 }
@@ -413,6 +437,13 @@ fn redact_url(url: &url::Url) -> String {
     out
 }
 
+/// Reads and parses an external subtitle file; the error is the
+/// `warning` text (the path shortened to its file name).
+fn load_subtitle_file(path: &Path) -> std::result::Result<SubtitleEngine, String> {
+    SubtitleEngine::load_file(path)
+        .map_err(|e| format!("loading subtitles {}: {e}", redact_path(path)))
+}
+
 fn redact_path(path: &Path) -> String {
     let Some(name) = path.file_name() else {
         return if path.as_os_str().is_empty() {
@@ -521,8 +552,14 @@ pub struct EngineState {
     pub ab_loop: Option<(f64, f64)>,
     /// Active CPU spatial deinterlacing mode.
     pub deinterlace: DeinterlaceMode,
-    /// Most recent error (playback keeps going where it can).
+    /// Why playback cannot go on: set only when the source is unplayable
+    /// (nothing can be decoded or read any more; `loaded` goes `false` or
+    /// the stream stops early). Hosts treat it as fatal.
     pub error: Option<String>,
+    /// The most recent recoverable problem (a failed seek or track switch,
+    /// a decode error mid-stream, an unreadable subtitle file): playback
+    /// carries on, so hosts show it briefly at most.
+    pub warning: Option<String>,
 }
 
 impl Default for EngineState {
@@ -571,6 +608,7 @@ impl Default for EngineState {
             ab_loop: None,
             deinterlace: DeinterlaceMode::Off,
             error: None,
+            warning: None,
         }
     }
 }
@@ -791,7 +829,8 @@ impl PlayerHandle {
             EngineCommand::Pause | EngineCommand::StepFrame | EngineCommand::StepFrameBackward => {
                 true
             }
-            EngineCommand::TogglePause => self.state_arc().paused,
+            // Toggling from playing is the pause.
+            EngineCommand::TogglePause => !self.state_arc().paused,
             _ => false,
         };
         if pausing {
@@ -928,7 +967,10 @@ impl PlayerHandle {
         self.capture_cpu_frame()
     }
 
-    /// Ask the worker to stop. Idempotent; does not wait.
+    /// Ask the worker to stop. Idempotent; does not wait. The stop flag is
+    /// also the source's network cancel token ([`EngineConfig::cancel`]):
+    /// reads, retries and reconnects blocked on the network give up at once,
+    /// so [`Self::join`] and drop return promptly even on a stalled network.
     pub fn stop(&self) {
         if !self.stopped.swap(true, Ordering::AcqRel) {
             let _ = self.cmd_tx.send(EngineCommand::Stop);
@@ -1009,6 +1051,7 @@ fn copy_frame_into(dst: &mut Option<VideoFrame>, src: &VideoFrame) {
         y_stride,
         uv_plane,
         uv_stride,
+        chroma_location,
     } = src;
     d.width = *width;
     d.height = *height;
@@ -1024,6 +1067,7 @@ fn copy_frame_into(dst: &mut Option<VideoFrame>, src: &VideoFrame) {
     d.y_stride = *y_stride;
     d.uv_plane.clone_from(uv_plane);
     d.uv_stride = *uv_stride;
+    d.chroma_location = *chroma_location;
 }
 
 /// Everything [`PlayerEngine::start`] hands the host.
@@ -1043,6 +1087,9 @@ impl PlayerEngine {
     /// mutes playback; a bad external subtitle file is reported in
     /// [`EngineState::error`].
     pub fn start(mut config: EngineConfig) -> Result<EngineParts> {
+        // Its own token: a config reused for another start must not come
+        // with the previous playback's (cancelled) one.
+        config.cancel = CancelToken::new();
         let (demuxer, http_stats) = open_source(&config)?;
         let (video_dec, using_hwdec) = match &demuxer.info().video {
             Some(track) => {
@@ -1161,19 +1208,9 @@ fn is_http(source: &str) -> bool {
     })
 }
 
-/// An HLS playlist by its URL path (`.m3u8` / `.m3u`).
-fn is_playlist_url(source: &str) -> bool {
-    url::Url::parse(source).is_ok_and(|u| {
-        let path = u.path().to_ascii_lowercase();
-        path.ends_with(".m3u8") || path.ends_with(".m3u")
-    })
-}
-
-/// Opens the source. Progressive HTTP(S) files are streamed through an
-/// [`HttpRangeReader`] with the configured disk cache and connections, and
-/// its [`HttpStatsHandle`] is returned; everything else (local files, HLS
-/// playlists, servers without byte ranges) goes through
-/// [`crate::demux::open_source`].
+/// Opens the source (and its separate audio source, side by side) with
+/// [`open_one`]; the video's [`HttpStatsHandle`] comes back when it streams
+/// through a range reader.
 fn open_source(config: &EngineConfig) -> Result<(Box<dyn Demuxer>, Option<HttpStatsHandle>)> {
     let Some(audio_url) = config.audio_url() else {
         return open_one(&config.source, config, false);
@@ -1207,49 +1244,40 @@ fn open_source(config: &EngineConfig) -> Result<(Box<dyn Demuxer>, Option<HttpSt
 /// second 64 MiB cache alongside the video stream.
 const DUAL_AUDIO_HTTP_BLOCKS: usize = 16;
 
-/// Opens one source for [`open_source`].
+/// Opens one source for [`open_source`]. HTTP(S) sources are requested
+/// once ([`crate::demux::open_http`]): progressive files stream through an
+/// [`crate::io::HttpRangeReader`] (with the configured disk cache and
+/// connections), servers without byte ranges are read front to back, and
+/// playlists open as HLS / DASH; an unreachable server fails at once. All
+/// of it is cancelled by the engine's stop.
 fn open_one(
     source: &str,
     config: &EngineConfig,
     audio_only: bool,
 ) -> Result<(Box<dyn Demuxer>, Option<HttpStatsHandle>)> {
-    if is_http(source) && !is_playlist_url(source) {
-        let mut http = HttpConfig {
-            headers: config.headers.clone(),
-            disk_cache_bytes: if audio_only {
-                0
-            } else {
-                config.disk_cache_bytes
-            },
-            disk_cache_dir: config.cache_dir.clone().map(DiskCache::dir_in),
-            parallel_connections: if audio_only {
-                1
-            } else {
-                config.parallel_connections.max(1)
-            },
-            ..HttpConfig::default()
-        };
-        if audio_only {
-            http.max_cached_blocks = DUAL_AUDIO_HTTP_BLOCKS;
-        }
-        match HttpRangeReader::open(source, http) {
-            Ok(reader) => {
-                let stats = reader.stats_handle();
-                match crate::demux::open_reader(Box::new(reader)) {
-                    Ok(demuxer) => return Ok((demuxer, Some(stats))),
-                    // Unrecognised bytes may be a playlist without an
-                    // `.m3u8` path: let the generic opener sniff it.
-                    Err(e) => log::debug!("progressive open failed ({e}); trying generic open"),
-                }
-            }
-            // Playlists are often served without byte ranges.
-            Err(e @ PlayerError::Network(_)) => {
-                log::debug!("range reader unavailable ({e}); trying generic open");
-            }
-            Err(e) => return Err(e),
-        }
+    if !is_http(source) {
+        return Ok((crate::demux::open_source(source, &config.headers)?, None));
     }
-    Ok((crate::demux::open_source(source, &config.headers)?, None))
+    let mut http = HttpConfig {
+        headers: config.headers.clone(),
+        disk_cache_bytes: if audio_only {
+            0
+        } else {
+            config.disk_cache_bytes
+        },
+        disk_cache_dir: config.cache_dir.clone().map(DiskCache::dir_in),
+        parallel_connections: if audio_only {
+            1
+        } else {
+            config.parallel_connections.max(1)
+        },
+        cancel: Some(config.cancel.clone()),
+        ..HttpConfig::default()
+    };
+    if audio_only {
+        http.max_cached_blocks = DUAL_AUDIO_HTTP_BLOCKS;
+    }
+    crate::demux::open_http(source, http)
 }
 
 /// Starts the worker on an opened demuxer and a non-hardware video decoder.
@@ -1275,7 +1303,13 @@ fn launch_with(
     let built = build_worker_with(config, demuxer, video_dec, using_hwdec, http_stats)?;
     let worker = built.worker;
     let shared = built.shared;
-    let panic_state = Arc::clone(&shared);
+    let panic_out = PanicOutlet {
+        shared: Arc::clone(&shared),
+        state_rev: Arc::clone(&built.state_rev),
+        clock: Arc::clone(&built.clock),
+        tx: worker.state_out.tx.clone(),
+        drain: worker.state_out.drain.clone(),
+    };
     let thread = thread::Builder::new()
         .name("veylo-engine".into())
         .spawn(move || {
@@ -1287,10 +1321,7 @@ fn launch_with(
                 crate::hwdec::mediacodec::set_nonblocking_input(true);
             }
             if std::panic::catch_unwind(AssertUnwindSafe(move || worker.run())).is_err() {
-                let mut guard = lock_state(&panic_state);
-                let st = Arc::make_mut(&mut guard);
-                st.loaded = false;
-                st.error = Some("playback thread panicked".into());
+                panic_out.report();
             }
         })?;
 
@@ -1306,6 +1337,39 @@ fn launch_with(
         worker: Some(thread),
     };
     Ok((handle, built.frame_rx, built.state_rx))
+}
+
+/// What the engine thread keeps aside to report a worker that panicked
+/// (the worker itself is gone with the unwind).
+struct PanicOutlet {
+    shared: SharedState,
+    state_rev: Arc<AtomicU64>,
+    clock: Arc<MasterClock>,
+    tx: Sender<EngineState>,
+    drain: Receiver<EngineState>,
+}
+
+impl PanicOutlet {
+    /// Publishes the final state like a normal finish: unloaded with the
+    /// fatal `error`, on the shared snapshot (with a new revision) and on
+    /// the state channel, with the clock stopped.
+    fn report(self) {
+        self.clock.set_paused(true);
+        let snapshot = {
+            let mut guard = lock_state(&self.shared);
+            let st = Arc::make_mut(&mut guard);
+            st.loaded = false;
+            st.buffering = false;
+            st.error = Some("playback thread panicked".into());
+            EngineState::clone(st)
+        };
+        self.state_rev.fetch_add(1, Ordering::AcqRel);
+        if let Err(TrySendError::Full(state)) = self.tx.try_send(snapshot) {
+            // The newest state wins over a stale one the host has not read.
+            let _ = self.drain.try_recv();
+            let _ = self.tx.try_send(state);
+        }
+    }
 }
 
 /// A prepared worker and the host ends of its channels.
@@ -1392,7 +1456,8 @@ fn build_worker_with(
     let bitmap: SharedBitmap = Arc::new(Mutex::new(None));
     let state_rev = Arc::new(AtomicU64::new(0));
     let meta_rev = Arc::new(AtomicU64::new(0));
-    let stopped = Arc::new(AtomicBool::new(false));
+    // Shared with the source's network cancel token (see `EngineConfig::cancel`).
+    let stopped = config.cancel.flag();
     let trace = TraceSink::from_env(video_dec.as_ref().map_or("", |d| d.name()));
 
     let mut worker = Worker {
@@ -1440,9 +1505,13 @@ fn build_worker_with(
         ended: false,
         seek_floor: None,
         floor_holdback: None,
+        back_step: false,
+        eos_flush_stalled_since: None,
+        eos_flush_given_up: false,
         preview_pending: false,
         streamed_subs: SubtitleEngine::new(),
         external_subs: None,
+        external_load: None,
         subtitle_source: SubtitleSource::Off,
         subtitle_enabled: true,
         subtitle_delay: 0.0,
@@ -1490,8 +1559,10 @@ fn build_worker_with(
         last_clock_frozen: None,
         capture_armed: false,
         pending_captures: Vec::new(),
+        capture_stamps: VecDeque::new(),
         ab_loop: None,
         deinterlace: DeinterlaceMode::Off,
+        interlace: None,
         diag: EngineDiag::new(),
         diag_shared: Arc::clone(&diagnostics),
         trace,
@@ -2133,6 +2204,15 @@ impl StateOutlet {
 // Worker
 // ---------------------------------------------------------------------------
 
+/// The floors of a frame step backward (see [`Worker::step_frame_backward`]).
+#[derive(Debug, Clone, Copy)]
+struct BackStep {
+    /// Just below the picture on screen.
+    floor: f64,
+    /// What the decoder is told it may skip before.
+    decoder_floor: f64,
+}
+
 /// Where on-screen subtitles come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SubtitleSource {
@@ -2195,6 +2275,26 @@ struct ReadInputs {
 /// livelocks playback.
 /// Whether an audio packet at `pts_secs` lies so far before the seek floor
 /// that decoding it is wasted work.
+/// Whether a picture at `pts` is a timestamp jump: far from both the
+/// picture before it (`last`) and the clock (`now`). Backwards that is
+/// always one; forwards a long still picture looks the same, so only past
+/// the end of the media (`duration`, 0 when unknown: then a far longer
+/// gap) does it count.
+fn pts_jumped(pts: f64, last: f64, now: f64, duration: f64) -> bool {
+    if last - pts > PTS_JUMP_SECS && now - pts > PTS_JUMP_SECS {
+        return true;
+    }
+    let ahead = pts - now;
+    if ahead <= PTS_JUMP_SECS || pts - last <= PTS_JUMP_SECS {
+        return false;
+    }
+    if duration > 0.0 {
+        pts > duration + PTS_JUMP_SECS
+    } else {
+        ahead > PTS_FORWARD_JUMP_LIVE_SECS
+    }
+}
+
 fn skip_pre_floor_audio(pts_secs: f64, floor: Option<f64>) -> bool {
     floor.is_some_and(|f| pts_secs + PRE_FLOOR_AUDIO_SKIP_SECS < f)
 }
@@ -2292,12 +2392,22 @@ struct Worker {
     seek_floor: Option<f64>,
     /// Newest frame below the seek floor, shown if nothing reaches it.
     floor_holdback: Option<EngineFrame>,
+    /// The seek is a frame step backward: once the floor is reached the
+    /// held-back picture (the last one before it) is shown first.
+    back_step: bool,
+    /// End-of-stream flushes have yielded nothing since then while the
+    /// decoder still reported pending output.
+    eos_flush_stalled_since: Option<Instant>,
+    /// The decoder's pending output was given up on (see [`EOS_FLUSH_GIVE_UP`]).
+    eos_flush_given_up: bool,
     /// Paused seek: show the first frame at the new position anyway.
     preview_pending: bool,
     /// Cues of the selected embedded track, fed from demuxed packets.
     streamed_subs: SubtitleEngine,
     /// Cues of the external file; kept across seeks and track switches.
     external_subs: Option<SubtitleEngine>,
+    /// A `LoadExternalSubtitle` being read on its helper thread.
+    external_load: Option<Receiver<std::result::Result<SubtitleEngine, String>>>,
     subtitle_source: SubtitleSource,
     subtitle_enabled: bool,
     subtitle_delay: f64,
@@ -2371,8 +2481,12 @@ struct Worker {
     audio_decode_errors: u32,
     /// Active A-B loop range `(start_secs, end_secs)`, clamped to `duration` when known.
     ab_loop: Option<(f64, f64)>,
-    /// Active CPU spatial deinterlacing mode.
+    /// Active deinterlacing mode (CPU filter for CPU pictures, field-rate
+    /// GPU bob for zero-copy ones).
     deinterlace: DeinterlaceMode,
+    /// The video track's interlacing ([`interlace_hint`]), by track id:
+    /// read once per track.
+    interlace: Option<(u32, Option<FieldOrder>)>,
     /// Start of the current audio-clock stall check: when, and the clock.
     clock_watch: Option<(Instant, f64)>,
     /// Audio outputs dropped for a stalled clock since the track was chosen
@@ -2401,6 +2515,9 @@ struct Worker {
     capture_armed: bool,
     /// Captures waiting for the next picture shown.
     pending_captures: Vec<FrameReply>,
+    /// When each of `pending_captures` was asked for, oldest first; a
+    /// capture whose host stopped waiting ([`CAPTURE_TIMEOUT`]) is dropped.
+    capture_stamps: VecDeque<Instant>,
     /// A step moved the clock off the audio: re-sync when playing again.
     stepped: bool,
     /// Playback-quality telemetry (see [`crate::diag`]).
@@ -2659,8 +2776,10 @@ impl Worker {
 
         self.clock.set_time(0.0);
         let start = config.start_secs;
-        if start.is_finite() && start > 0.0 {
-            self.seek_to(start);
+        if start.is_finite() && start > 0.0 && !self.seek_to(start) {
+            // A source that cannot seek (a live or broken index) still
+            // plays: from the start, with the failure only a `warning`.
+            log::info!("resume position unreachable; playing from the start");
         }
         self.buffering = true;
         self.apply_clock();
@@ -2669,15 +2788,25 @@ impl Worker {
     }
 
     fn run(mut self) {
+        // Held only while the clock runs: a paused player leaves the
+        // system timer alone.
         #[cfg(windows)]
-        let _timer_resolution = TimerResolution::begin();
+        let mut timer_resolution: Option<TimerResolution> = None;
         loop {
             if self.stopped.load(Ordering::Acquire) || self.fatal {
                 break;
             }
+            #[cfg(windows)]
+            {
+                let want = !self.paused && !self.ended;
+                if want != timer_resolution.is_some() {
+                    timer_resolution = want.then(TimerResolution::begin);
+                }
+            }
             if let Flow::Stop = self.poll_commands() {
                 break;
             }
+            self.poll_external_load();
             self.update_buffering();
             self.check_audio_clock_stall();
             let wait = self.present_due();
@@ -2776,6 +2905,10 @@ impl Worker {
         };
         if let Some(reconnect) = &self.reconnect {
             timeout = timeout.min(until(reconnect.next_at));
+        }
+        if self.external_load.is_some() {
+            // A subtitle file is being read: look for it soon.
+            timeout = timeout.min(EXTERNAL_LOAD_POLL);
         }
         if let Some(retry) = self.video_input_retry_at.filter(|&at| at > now) {
             // A packet the decoder turned away is offered again then (a
@@ -2988,7 +3121,7 @@ impl Worker {
                     }
                 }
             }
-            EngineCommand::LoadExternalSubtitle(path) => self.load_external(&path),
+            EngineCommand::LoadExternalSubtitle(path) => self.load_external_async(path),
             EngineCommand::SetAudioDelay(delay) => {
                 if let Some(delay) = clamp_audio_delay(delay) {
                     self.audio_delay = delay;
@@ -3007,8 +3140,11 @@ impl Worker {
                 if self.last_cpu_missed {
                     // Copy pictures until this one is answered.
                     self.capture_armed = true;
+                    self.expire_captures();
+                    self.capture_stamps.push_back(Instant::now());
                     self.pending_captures.push(reply);
                     self.settle_paused_captures();
+                    self.reshow_for_paused_capture();
                 } else {
                     let _ = reply.0.try_send(self.last_cpu_frame.clone());
                 }
@@ -3087,6 +3223,8 @@ impl Worker {
         if !paused {
             self.preview_pending = false;
             self.step_pending = false;
+            // Time paused at the end is no stalled end-of-stream flush.
+            self.eos_flush_stalled_since = None;
         }
         self.settle_paused_captures();
         self.apply_clock();
@@ -3130,7 +3268,18 @@ impl Worker {
         let step = 1.0 / fps;
         let anchor = self.last_delivered_pts.unwrap_or_else(|| self.position());
         let target = (anchor - step).max(0.0);
-        self.seek_to(target);
+        // The nominal rate says nothing exact about a variable-rate
+        // stream's previous picture: the floor sits just below the picture
+        // on screen and the last one decoded before it is shown (see
+        // `enqueue`). The decoder may only skip pictures well before it.
+        let back = BackStep {
+            floor: anchor - SEEK_FLOOR_TOLERANCE_SECS,
+            decoder_floor: (anchor - BACK_STEP_DECODE_FRAMES * step).max(0.0),
+        };
+        if self.seek_with(target, Some(back)) {
+            // The position moves to the picture shown.
+            self.step_pending = true;
+        }
         self.stepped = true;
         self.preview_pending = true;
         self.dirty = true;
@@ -3416,29 +3565,66 @@ impl Worker {
                 // keeps the clock stopped (buffering) until data is back.
                 let position = self.position();
                 self.seek_to(position);
+                if self.reconnect.is_some() {
+                    // The seek on the new connection failed on the network
+                    // too: that was this attempt, not a fresh first one.
+                    self.reconnect_failed(attempt, &"seek after reconnecting failed");
+                }
                 self.dirty = true;
             }
-            Err(e) => {
-                log::warn!("reconnect attempt {attempt} failed: {e}");
-                match RECONNECT_BACKOFF.get(attempt) {
-                    Some(wait) => {
-                        self.reconnect = Some(Reconnect {
-                            attempts: attempt,
-                            next_at: Instant::now() + *wait,
-                        });
-                    }
-                    None => {
-                        self.reconnect = None;
-                        self.record_error(format!(
-                            "connection lost; {attempt} reconnect attempts failed: {e}"
-                        ));
-                        self.demux_eos = true;
-                        self.rebuffering = true;
-                    }
-                }
-            }
+            Err(e) => self.reconnect_failed(attempt, &e),
         }
         true
+    }
+
+    /// Reconnect attempt `attempt` failed: the next one after its backoff,
+    /// or the fatal `error` once every attempt was made.
+    fn reconnect_failed(&mut self, attempt: usize, e: &dyn fmt::Display) {
+        log::warn!("reconnect attempt {attempt} failed: {e}");
+        match RECONNECT_BACKOFF.get(attempt) {
+            Some(wait) => {
+                self.reconnect = Some(Reconnect {
+                    attempts: attempt,
+                    next_at: Instant::now() + *wait,
+                });
+            }
+            None => {
+                self.reconnect = None;
+                self.record_error(format!(
+                    "connection lost; {attempt} reconnect attempts failed: {e}"
+                ));
+                self.demux_eos = true;
+                self.rebuffering = true;
+            }
+        }
+    }
+
+    /// A seek to `target` hit a dropped connection: nothing from before it
+    /// is shown, the clock waits at `target`, and the reconnect seeks there.
+    fn reconnect_to(&mut self, target: f64) {
+        self.queue.clear();
+        self.pending_video.clear();
+        self.video_input_retry_at = None;
+        self.floor_holdback = None;
+        while self.frame_drain.try_recv().is_ok() {}
+        if let Some(out) = &self.audio_out {
+            out.clear();
+        }
+        self.demux_eos = false;
+        self.eos = false;
+        self.ended = false;
+        self.reconnect = Some(Reconnect {
+            attempts: 0,
+            next_at: Instant::now() + RECONNECT_BACKOFF[0],
+        });
+        self.start_rebuffering(RebufferCause::Network);
+        self.buffering = true;
+        self.rebuffering = true;
+        self.begin_rebuffer(RebufferCause::Network);
+        self.apply_clock();
+        // Set on the stopped clock, so it stays exactly there.
+        self.clock.set_time(target);
+        self.dirty = true;
     }
 
     /// Selects the audio and subtitle tracks in use on a re-opened demuxer.
@@ -3446,7 +3632,7 @@ impl Worker {
         if let Some(track) = self.audio_index.and_then(|i| self.audio_tracks.get(i)) {
             let id = track.track_id;
             if let Err(e) = self.demuxer.select_audio_track(id) {
-                self.record_error(format!("selecting audio track {id} after reconnect: {e}"));
+                self.record_warning(format!("selecting audio track {id} after reconnect: {e}"));
             }
         }
         let subtitle_id = match self.subtitle_source {
@@ -3454,7 +3640,7 @@ impl Worker {
             SubtitleSource::Off | SubtitleSource::External => None,
         };
         if let Err(e) = self.demuxer.select_subtitle_track(subtitle_id) {
-            self.record_error(format!("selecting subtitles after reconnect: {e}"));
+            self.record_warning(format!("selecting subtitles after reconnect: {e}"));
         }
     }
 
@@ -3470,23 +3656,41 @@ impl Worker {
         target.clamp(0.0, upper)
     }
 
+    /// Seeks to `target`. Returns whether the seek was made (or, for a
+    /// dropped connection, a reconnect to it is under way); a failed seek
+    /// is a `warning` and playback goes on where it was.
     fn seek_to(&mut self, target: f64) -> bool {
+        self.seek_with(target, None)
+    }
+
+    /// [`Worker::seek_to`]; `back_step` makes it a frame step backward.
+    fn seek_with(&mut self, target: f64, back_step: Option<BackStep>) -> bool {
         let target = self.clamp_seek(target);
         log::debug!("seek to {target:.3} s");
         if let Err(e) = self.demuxer.seek(target) {
-            self.record_error(format!("seek to {target:.3} s failed: {e}"));
+            if self.reopen.is_some() && is_network_error(&e) {
+                log::warn!("seek: {e}; reconnecting");
+                self.reconnect_to(target);
+                return true;
+            }
+            self.record_warning(format!("seek to {target:.3} s failed: {e}"));
             return false;
         }
+        let (floor, decoder_floor) =
+            back_step.map_or((target, target), |b| (b.floor, b.decoder_floor));
         // The seek's floor replaces any catch-up floor.
         self.catch_up_floor = false;
         self.late_drop_streak = 0;
         self.slow_hw.interrupt();
+        self.fps_estimator.restart();
+        self.eos_flush_stalled_since = None;
+        self.eos_flush_given_up = false;
         if let Some(dec) = self.video_dec.as_mut() {
             let reset = dec.reset();
             // Pictures before the target only rebuild references.
-            dec.set_seek_floor(Some(target));
+            dec.set_seek_floor(Some(decoder_floor));
             if let Err(e) = reset {
-                self.record_error(format!("resetting video decoder: {e}"));
+                self.record_warning(format!("resetting video decoder: {e}"));
             }
         }
         if let Some(dec) = self.audio_dec.as_mut() {
@@ -3513,7 +3717,9 @@ impl Worker {
         self.demux_eos = false;
         self.eos = false;
         self.ended = false;
-        self.seek_floor = Some(target);
+        // Audio-only playback lifts it at the first audio frame there.
+        self.seek_floor = Some(floor);
+        self.back_step = back_step.is_some();
         self.preview_pending = self.paused && self.video_dec.is_some();
         self.buffering = true;
         self.rebuffering = false;
@@ -3544,7 +3750,7 @@ impl Worker {
             return;
         };
         if let Err(e) = self.demuxer.select_audio_track(track.track_id) {
-            self.record_error(format!("selecting audio track {}: {e}", track.track_id));
+            self.record_warning(format!("selecting audio track {}: {e}", track.track_id));
             return;
         }
         self.audio_index = Some(index);
@@ -3660,7 +3866,7 @@ impl Worker {
             Ok(()) => source,
             Err(e) => {
                 let _ = self.demuxer.select_subtitle_track(None);
-                self.record_error(format!("subtitle track not available: {e}"));
+                self.record_warning(format!("subtitle track not available: {e}"));
                 SubtitleSource::Off
             }
         };
@@ -3690,16 +3896,58 @@ impl Worker {
         }
     }
 
+    /// Reads an external subtitle file on this thread (at open time).
     fn load_external(&mut self, path: &Path) {
-        match SubtitleEngine::load_file(path) {
+        self.apply_external(load_subtitle_file(path));
+    }
+
+    /// `LoadExternalSubtitle`: a big file takes a while to read and parse,
+    /// so a helper thread does it and [`Worker::poll_external_load`] takes
+    /// the result. A newer load replaces one still under way.
+    fn load_external_async(&mut self, path: PathBuf) {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let job = path.clone();
+        let spawned = thread::Builder::new()
+            .name("veylo-subload".into())
+            .spawn(move || {
+                let _ = tx.send(load_subtitle_file(&job));
+            });
+        match spawned {
+            Ok(_) => self.external_load = Some(rx),
+            Err(e) => {
+                log::warn!("subtitle loader thread: {e}; loading here");
+                self.external_load = None;
+                self.load_external(&path);
+            }
+        }
+    }
+
+    /// Applies a finished background subtitle load, if any.
+    fn poll_external_load(&mut self) {
+        let Some(rx) = &self.external_load else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(result) => {
+                self.external_load = None;
+                self.apply_external(result);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => self.external_load = None,
+        }
+    }
+
+    fn apply_external(&mut self, loaded: std::result::Result<SubtitleEngine, String>) {
+        match loaded {
             Ok(mut engine) => {
                 engine.set_delay(self.subtitle_delay);
                 engine.set_enabled(self.subtitle_enabled);
                 self.external_subs = Some(engine);
                 self.invalidate_subtitle_text();
                 self.set_subtitle_source(SubtitleSource::External, false);
+                self.dirty = true;
             }
-            Err(e) => self.record_error(format!("loading subtitles {}: {e}", redact_path(path))),
+            Err(message) => self.record_warning(message),
         }
     }
 
@@ -3807,21 +4055,34 @@ impl Worker {
         if self.eos
             && may_decode
             && self.queue.len() < self.max_video_queue()
-            && self
-                .video_dec
-                .as_ref()
-                .is_some_and(|d| d.has_pending_output())
+            && self.decoder_output_pending()
         {
             // The end-of-stream flush handed out a batch (zero-copy output
             // with every surface held): the next one.
             if let Some(dec) = self.video_dec.as_mut() {
                 match flush_frames(dec.as_mut(), self.prefer_dmabuf) {
-                    Ok(frames) => {
-                        let any = !frames.is_empty();
+                    Ok(frames) if !frames.is_empty() => {
+                        self.eos_flush_stalled_since = None;
                         self.enqueue(frames);
-                        return any;
+                        return true;
                     }
-                    Err(e) => self.record_error(format!("flushing video decoder: {e}")),
+                    Ok(_) => {
+                        // Nothing yet (the host may still hold surfaces):
+                        // only for so long.
+                        let since = *self
+                            .eos_flush_stalled_since
+                            .get_or_insert_with(Instant::now);
+                        if since.elapsed() >= EOS_FLUSH_GIVE_UP {
+                            log::warn!("decoder output pending at the end never came; ending");
+                            self.eos_flush_given_up = true;
+                        }
+                        return false;
+                    }
+                    Err(e) => {
+                        // A failed flush has nothing more to give.
+                        self.eos_flush_given_up = true;
+                        self.record_warning(format!("flushing video decoder: {e}"));
+                    }
                 }
             }
         }
@@ -4114,7 +4375,8 @@ impl Worker {
                     // and only giving up below reports it.
                     log::warn!("{message}");
                 } else {
-                    self.record_error(message.clone());
+                    // Mid-stream: the next keyframe usually recovers.
+                    self.record_warning(message.clone());
                 }
                 if (fatal || dead_hw || stuck_hw) && self.using_hwdec {
                     let reason = if dead_hw || stuck_hw {
@@ -4283,6 +4545,7 @@ impl Worker {
         if reason != FallbackReason::HwReadbackTooSlow {
             // The error was the hardware decoder's (a slow one made none).
             self.state.error = None;
+            self.state.warning = None;
         }
         let at = self.position();
         // Hardware pictures still queued may reference the dead session.
@@ -4332,11 +4595,12 @@ impl Worker {
         if let Some(dec) = self.video_dec.as_mut() {
             match flush_frames(dec.as_mut(), self.prefer_dmabuf) {
                 Ok(frames) => self.enqueue(frames),
-                Err(e) => self.record_error(format!("flushing video decoder: {e}")),
+                Err(e) => self.record_warning(format!("flushing video decoder: {e}")),
             }
         }
         // A seek past the last picture: show the last one there is.
         if self.seek_floor.take().is_some() {
+            self.back_step = false;
             self.clear_decoder_seek_floor();
             if let Some(frame) = self.floor_holdback.take() {
                 self.queue.push_back(frame);
@@ -4380,6 +4644,7 @@ impl Worker {
             }
         };
         let mut output_error = None;
+        let mut reached_floor = false;
         for frame in frames {
             if let Some(floor) = self.seek_floor {
                 let ch = usize::from(frame.channels.max(1));
@@ -4387,11 +4652,17 @@ impl Worker {
                 if frame.pts_secs + len < floor {
                     continue;
                 }
+                reached_floor = true;
             }
             if let Err(e) = out.push_frame(&frame) {
                 log::warn!("audio output: {e}");
                 output_error = Some(e);
             }
+        }
+        if reached_floor && self.video_dec.is_none() {
+            // Without pictures the seek target is reached by the audio: the
+            // floor goes, or a later stall would never rebuffer.
+            self.seek_floor = None;
         }
         if let Some(e) = output_error {
             if self.state.audio_error.is_none() {
@@ -4410,13 +4681,29 @@ impl Worker {
             if let Some(floor) = self.seek_floor {
                 // Frames before the seek target only rebuild references.
                 if frame.pts_secs() + SEEK_FLOOR_TOLERANCE_SECS < floor {
+                    if self.zc_allocation_tight && matches!(frame, EngineFrame::ZeroCopy(_)) {
+                        // Surfaces are short: holding one back could leave
+                        // the decoder none for the pictures still to come.
+                        self.diag.snap.drops.preroll_discarded += 1;
+                        if self.floor_holdback.take().is_some() {
+                            self.diag.snap.drops.preroll_discarded += 1;
+                        }
+                        continue;
+                    }
                     if self.floor_holdback.replace(frame).is_some() {
                         self.diag.snap.drops.preroll_discarded += 1;
                     }
                     continue;
                 }
                 self.seek_floor = None;
-                if self.floor_holdback.take().is_some() {
+                let held = self.floor_holdback.take();
+                if std::mem::take(&mut self.back_step) {
+                    // A step backward shows the last picture before the
+                    // one that was on screen (this frame comes after it).
+                    if let Some(previous) = held {
+                        self.queue.push_back(previous);
+                    }
+                } else if held.is_some() {
                     self.diag.snap.drops.preroll_discarded += 1;
                 }
                 self.clear_decoder_seek_floor();
@@ -4493,11 +4780,12 @@ impl Worker {
     /// until the head frame is due.
     fn present_due(&mut self) -> Duration {
         let mut wait = IDLE_SLICE;
-        while let Some(front) = self.queue.front() {
+        while let Some(front_pts) = self.queue.front().map(EngineFrame::pts_secs) {
+            self.follow_pts_jump(front_pts);
             let (action, ahead) = if self.preview_pending {
                 (SyncAction::PresentNow, None)
             } else {
-                let (action, ahead) = self.sync.evaluate_with_lateness(front.pts_secs());
+                let (action, ahead) = self.sync.evaluate_with_lateness(front_pts);
                 (action, Some(ahead))
             };
             // A picture handed over ahead of its time (a present lead) is
@@ -4557,6 +4845,29 @@ impl Worker {
         wait
     }
 
+    /// Video-only playback whose next picture at `pts` is far from both the
+    /// clock and the picture shown before it: the timestamps jumped (a TS
+    /// wrap, an HLS discontinuity), so the clock follows them rather than
+    /// drop every picture as late (or wait for ever on an early one). With
+    /// audio, the audio device drives the clock instead.
+    fn follow_pts_jump(&mut self, pts: f64) {
+        if self.audio_out.is_some() || self.preview_pending || self.clock_frozen() {
+            return;
+        }
+        let Some(last) = self.last_delivered_pts else {
+            return;
+        };
+        let now = self.clock.current_time();
+        if pts_jumped(pts, last, now, self.duration) {
+            log::info!(
+                "video timestamps jumped by {:.3} s; following them",
+                pts - last
+            );
+            self.clock.set_time(pts);
+            self.dirty = true;
+        }
+    }
+
     /// A late picture was dropped. From [`CATCH_UP_DROP_STREAK`] in a row
     /// (and with no seek floor of its own) the decoder gets a catch-up skip
     /// floor just ahead of the clock, so it skips the output work (plane
@@ -4583,6 +4894,31 @@ impl Worker {
         self.clear_decoder_seek_floor();
     }
 
+    /// Drops captures whose host stopped waiting ([`CAPTURE_TIMEOUT`]), so
+    /// they neither pile up nor keep every picture being copied.
+    fn expire_captures(&mut self) {
+        if self.pending_captures.len() != self.capture_stamps.len() {
+            // Answered since (captures are answered all at once).
+            let now = Instant::now();
+            self.capture_stamps = VecDeque::from(vec![now; self.pending_captures.len()]);
+        }
+        let mut expired = 0;
+        while self
+            .capture_stamps
+            .front()
+            .is_some_and(|at| at.elapsed() >= CAPTURE_TIMEOUT)
+        {
+            self.capture_stamps.pop_front();
+            expired += 1;
+        }
+        if expired > 0 {
+            self.pending_captures.drain(..expired);
+            if self.pending_captures.is_empty() {
+                self.capture_armed = false;
+            }
+        }
+    }
+
     /// Paused by the host on a picture that was not copied (it was shown
     /// during playback, before any capture): answer waiting captures with
     /// the next queued picture, the closest one still at hand. Waiting
@@ -4602,12 +4938,66 @@ impl Worker {
         self.capture_armed = false;
     }
 
+    /// Paused on an uncopied picture with nothing queued to answer a
+    /// waiting capture: decode the picture on screen again (the paused
+    /// preview path, as a backward step does) so the armed capture copies
+    /// it. Pictures are not copied while paused, so a capture costs one
+    /// re-decode instead of every scrubbed picture costing a copy.
+    fn reshow_for_paused_capture(&mut self) {
+        if self.pending_captures.is_empty()
+            || !self.paused
+            || self.preview_pending
+            || !self.queue.is_empty()
+            || self.video_dec.is_none()
+        {
+            return;
+        }
+        let Some(pts) = self.last_delivered_pts else {
+            return;
+        };
+        if self.seek_to(pts) {
+            self.preview_pending = true;
+            self.dirty = true;
+        }
+    }
+
+    /// The field order to deinterlace with now, `None` to leave pictures
+    /// as they are: the stream's own order when it is known interlaced,
+    /// top field first when forced on a stream that does not say, nothing
+    /// for [`DeinterlaceMode::Auto`] on a progressive or unknown stream.
+    fn deinterlace_order(&mut self) -> Option<FieldOrder> {
+        if self.deinterlace == DeinterlaceMode::Off {
+            return None;
+        }
+        let hint = match (&self.interlace, &self.video_track) {
+            (Some((id, hint)), Some(track)) if *id == track.track_id => *hint,
+            (_, Some(track)) => {
+                let hint = interlace_hint(track);
+                self.interlace = Some((track.track_id, hint));
+                hint
+            }
+            (_, None) => None,
+        };
+        match self.deinterlace {
+            DeinterlaceMode::Auto => hint,
+            _ => Some(hint.unwrap_or_default()),
+        }
+    }
+
     fn deliver(&mut self, frame: EngineFrame) {
-        let frame = match frame {
-            EngineFrame::Cpu(f) if self.deinterlace != DeinterlaceMode::Off => EngineFrame::Cpu(
-                deinterlace_frame(&f, self.deinterlace, FieldOrder::TopFieldFirst),
-            ),
-            other => other,
+        let order = self.deinterlace_order();
+        let frame = match (frame, order) {
+            // Filtered in the picture's own planes: no copy.
+            (EngineFrame::Cpu(mut f), Some(order)) => {
+                deinterlace_in_place(&mut f, self.deinterlace, order);
+                EngineFrame::Cpu(f)
+            }
+            // The renderer rebuilds the fields on the GPU, at field rate.
+            (EngineFrame::ZeroCopy(mut zf), order) => {
+                zf.deinterlace = order;
+                EngineFrame::ZeroCopy(zf)
+            }
+            (other, None) => other,
         };
         if let EngineFrame::ZeroCopy(zf) = &frame {
             // From here the frame belongs to the display side; the decoder
@@ -4617,10 +5007,13 @@ impl Worker {
         self.last_delivered_pts = Some(frame.pts_secs());
         match &frame {
             EngineFrame::Cpu(f) => {
-                // Held while paused (or ended) so a capture there answers at
-                // once; not while merely buffering (startup, rebuffer): those
-                // pictures are shown during playback, a capture gets the next.
-                let hold = self.paused || self.ended;
+                // Held once ended so a capture there answers at once. Not
+                // while paused: scrubbing shows a picture per seek and a
+                // copy each (12-25 MB at 4K) would be wasted; a capture
+                // there re-shows the picture instead (see
+                // `reshow_for_paused_capture`). Not while merely buffering
+                // either: a capture then gets the next picture shown.
+                let hold = self.ended;
                 if self.capture_armed || hold || !self.pending_captures.is_empty() {
                     copy_frame_into(&mut self.last_cpu_frame, f);
                     self.last_cpu_missed = false;
@@ -4697,15 +5090,21 @@ impl Worker {
         }
     }
 
+    /// The decoder still holds pictures from the end-of-stream flush (and
+    /// they were not given up on).
+    fn decoder_output_pending(&self) -> bool {
+        !self.eos_flush_given_up
+            && self
+                .video_dec
+                .as_ref()
+                .is_some_and(|d| d.has_pending_output())
+    }
+
     fn check_ended(&mut self) {
         if self.ended || !self.eos || !self.queue.is_empty() {
             return;
         }
-        if self
-            .video_dec
-            .as_ref()
-            .is_some_and(|d| d.has_pending_output())
-        {
+        if self.decoder_output_pending() {
             // The decoder's last pictures come in another flush batch.
             return;
         }
@@ -4736,9 +5135,19 @@ impl Worker {
 
     // -- state ----------------------------------------------------------------
 
+    /// Playback cannot go on: the fatal `error` (hosts give up on the
+    /// source, or fall back to another one before the first picture).
     fn record_error(&mut self, message: String) {
         log::warn!("{message}");
         self.state.error = Some(message);
+        self.dirty = true;
+    }
+
+    /// Something went wrong but playback carries on: the `warning` only,
+    /// never the fatal `error`.
+    fn record_warning(&mut self, message: String) {
+        log::warn!("{message}");
+        self.state.warning = Some(message);
         self.dirty = true;
     }
 
@@ -4887,6 +5296,9 @@ impl Worker {
     /// shown and every [`SUBTITLE_REFRESH_INTERVAL`], so a cue change still
     /// publishes at once.
     fn maybe_publish(&mut self) {
+        if !self.capture_stamps.is_empty() {
+            self.expire_captures();
+        }
         let now = Instant::now();
         if now >= self.diag.next_audio_sample {
             self.sample_audio_diag();
@@ -5165,6 +5577,7 @@ mod tests {
             hdr_metadata: crate::HdrMetadata::default(),
             sar: (1, 1),
             rotation_deg: 0,
+            chroma_location: crate::ChromaLocation::default(),
         }
     }
 
@@ -5185,6 +5598,10 @@ mod tests {
                 hardware_buffer: None,
                 #[cfg(target_os = "android")]
                 direct: None,
+                #[cfg(windows)]
+                d3d11: None,
+                #[cfg(target_os = "macos")]
+                pixel_buffer: None,
                 planes: vec![
                     DmaBufPlane {
                         offset: 0,
@@ -5207,6 +5624,9 @@ mod tests {
             hdr_metadata: crate::HdrMetadata::default(),
             sar: (1, 1),
             rotation_deg: 0,
+            crop_origin: (0, 0),
+            chroma_location: crate::ChromaLocation::default(),
+            deinterlace: None,
         }
     }
 
@@ -5231,6 +5651,17 @@ mod tests {
         delivered_audio: Arc<Mutex<Vec<u32>>>,
         /// Fail with a network error once this many packets were read.
         fail_after: Option<usize>,
+        /// Every seek fails like this.
+        seek_fail: Option<SeekFail>,
+    }
+
+    /// How [`FakeDemuxer::seek`] fails.
+    #[derive(Debug, Clone, Copy)]
+    enum SeekFail {
+        /// The connection dropped.
+        Network,
+        /// The source cannot seek at all.
+        Unseekable,
     }
 
     impl FakeDemuxer {
@@ -5321,6 +5752,7 @@ mod tests {
                 audio: 2,
                 delivered_audio: Arc::default(),
                 fail_after: None,
+                seek_fail: None,
             }
         }
 
@@ -5383,6 +5815,15 @@ mod tests {
         }
 
         fn seek(&mut self, time_secs: f64) -> Result<()> {
+            match self.seek_fail {
+                Some(SeekFail::Network) => {
+                    return Err(PlayerError::Network("connection reset".into()))
+                }
+                Some(SeekFail::Unseekable) => {
+                    return Err(PlayerError::Demux("no index to seek with".into()))
+                }
+                None => {}
+            }
             self.seeks.lock().unwrap().push(time_secs);
             // Every packet from the keyframe at or before the target on,
             // like a container cluster seek.
@@ -5475,6 +5916,7 @@ mod tests {
         decodes: Arc<AtomicUsize>,
         config: EngineConfig,
         extra_subs: Vec<(SubtitleTrackInfo, Vec<Packet>)>,
+        seek_fail: Option<SeekFail>,
     }
 
     impl Fake {
@@ -5491,12 +5933,14 @@ mod tests {
                     ..EngineConfig::default()
                 },
                 extra_subs: Vec::new(),
+                seek_fail: None,
             }
         }
 
         fn start(self) -> (EngineParts, Arc<AtomicUsize>) {
             let selects = Arc::new(AtomicUsize::new(0));
             let mut demuxer = Box::new(FakeDemuxer::new(self.secs, Arc::clone(&selects)));
+            demuxer.seek_fail = self.seek_fail;
             for (track, packets) in self.extra_subs {
                 demuxer.add_subtitle(track, packets);
             }
@@ -6281,6 +6725,418 @@ mod tests {
         assert_eq!(*seeks.lock().unwrap().last().expect("clamped seek"), 0.0);
     }
 
+    // -- recoverable errors, pause, panics, steps, end of stream -------------
+
+    #[test]
+    fn recoverable_errors_are_warnings_never_the_fatal_error() {
+        let selects = Arc::new(AtomicUsize::new(0));
+        let mut demuxer = FakeDemuxer::new(4.0, selects);
+        demuxer.seek_fail = Some(SeekFail::Unseekable);
+        let mut b = build_worker(
+            plain_config(),
+            Box::new(demuxer),
+            Some(fake_decoder()),
+            None,
+        )
+        .expect("build");
+        let w = &mut b.worker;
+        pump_until(w, "playback", |w| !w.buffering);
+        assert!(!w.seek_to(2.0), "the seek failed");
+        assert!(w.state.warning.as_deref().unwrap_or("").contains("seek"));
+        assert_eq!(w.state.error, None);
+        assert!(w.state.loaded);
+        assert!(w.position() < 1.0, "playback goes on where it was");
+    }
+
+    #[test]
+    fn an_unreachable_resume_position_plays_from_the_start() {
+        let mut fake = Fake::new(1.0);
+        fake.config.start_secs = 0.6;
+        fake.seek_fail = Some(SeekFail::Unseekable);
+        let ((handle, frames, _), _) = fake.start();
+        let first = frame_where(&frames, "first picture", |_| true);
+        assert!(first.pts_secs() < 0.05, "from {}", first.pts_secs());
+        let st = wait_for(&handle, "end", |s| s.ended);
+        assert!(st.warning.as_deref().unwrap_or("").contains("seek"));
+        assert_eq!(st.error, None, "a host would give up on the source");
+        assert!(st.loaded);
+        drop(handle);
+    }
+
+    fn plain_config() -> EngineConfig {
+        EngineConfig {
+            source: "fake.mkv".into(),
+            enable_audio_output: false,
+            ..EngineConfig::default()
+        }
+    }
+
+    fn fake_decoder() -> Box<FakeDecoder> {
+        Box::new(FakeDecoder {
+            dmabuf: false,
+            fail: None,
+            fail_msg: "",
+            decodes: Arc::new(AtomicUsize::new(0)),
+            floors: Arc::default(),
+        })
+    }
+
+    #[test]
+    fn a_seek_that_loses_the_connection_reconnects_to_its_target() {
+        let selects = Arc::new(AtomicUsize::new(0));
+        let mut demuxer = FakeDemuxer::new(10.0, Arc::clone(&selects));
+        demuxer.seek_fail = Some(SeekFail::Network);
+        let mut b = build_worker(
+            plain_config(),
+            Box::new(demuxer),
+            Some(fake_decoder()),
+            None,
+        )
+        .expect("build");
+        let w = &mut b.worker;
+        // The first new connection drops again under its seek; the second holds.
+        let reopened: Arc<Mutex<Vec<Seeks>>> = Arc::default();
+        {
+            let reopened = Arc::clone(&reopened);
+            w.reopen = Some(Box::new(move || {
+                let mut d = FakeDemuxer::new(10.0, Arc::default());
+                let mut log = reopened.lock().unwrap();
+                if log.is_empty() {
+                    d.seek_fail = Some(SeekFail::Network);
+                }
+                log.push(Arc::clone(&d.seeks));
+                Ok((Box::new(d) as Box<dyn Demuxer>, None))
+            }));
+        }
+        pump_until(w, "playback", |w| !w.buffering);
+        assert!(w.seek_to(6.0), "a reconnect is under way");
+        assert!(w.reconnect.is_some(), "the network error reconnects");
+        assert!(w.buffering && w.clock.is_paused());
+        assert!(
+            (w.position() - 6.0).abs() < 1e-6,
+            "the clock waits at the target"
+        );
+        assert!(w.queue.is_empty() && w.pending_video.is_empty());
+        assert_eq!(w.state.error, None);
+        assert_eq!(w.state.warning, None);
+        // Attempt 1: connected, but the seek failed on the network again.
+        w.reconnect.as_mut().unwrap().next_at = Instant::now();
+        assert!(w.try_reconnect());
+        let again = w.reconnect.expect("still reconnecting");
+        assert_eq!(
+            again.attempts, 1,
+            "counted as an attempt, not a fresh start"
+        );
+        // Attempt 2 lands on the target.
+        w.reconnect.as_mut().unwrap().next_at = Instant::now();
+        assert!(w.try_reconnect());
+        assert!(w.reconnect.is_none());
+        let seeks = take(&reopened.lock().unwrap()[1]);
+        assert_eq!(seeks, vec![6.0]);
+        pump_until(w, "a picture after the reconnect", |w| {
+            w.last_delivered_pts.is_some()
+        });
+        assert!(w.last_delivered_pts.unwrap() >= 6.0 - 1e-9);
+        assert_eq!(w.state.error, None);
+    }
+
+    #[test]
+    fn toggle_pause_freezes_the_clock_before_a_busy_worker_gets_to_it() {
+        let mut b = playing_worker(10.0);
+        b.worker.publish(Instant::now());
+        assert!(!b.clock.is_paused());
+        // The worker never runs here: it is as busy as a slow decode.
+        let handle = PlayerHandle {
+            cmd_tx: b.cmd_tx.clone(),
+            clock: Arc::clone(&b.clock),
+            state: Arc::clone(&b.shared),
+            diagnostics: Arc::clone(&b.diagnostics),
+            subtitle_bitmap: Arc::clone(&b.bitmap),
+            state_rev: Arc::clone(&b.state_rev),
+            meta_rev: Arc::clone(&b.meta_rev),
+            stopped: Arc::new(AtomicBool::new(false)),
+            worker: None,
+        };
+        assert!(!handle.state_arc().paused);
+        handle.send(EngineCommand::TogglePause).unwrap();
+        assert!(b.clock.is_paused(), "a toggle from playing freezes at once");
+        assert!(matches!(b.worker.poll_commands(), Flow::Continue));
+        assert!(b.worker.paused);
+        b.worker.publish(Instant::now());
+        // From paused the toggle resumes, through the worker.
+        handle.send(EngineCommand::TogglePause).unwrap();
+        assert!(matches!(b.worker.poll_commands(), Flow::Continue));
+        assert!(!b.worker.paused);
+        assert!(!b.clock.is_paused());
+    }
+
+    /// Blocks in its first decode until released, then panics.
+    struct PanicDecoder {
+        entered: Sender<()>,
+        release: Receiver<()>,
+    }
+
+    impl VideoDecoder for PanicDecoder {
+        fn name(&self) -> &str {
+            "panics"
+        }
+
+        fn decode(&mut self, _packet: &Packet) -> Result<Vec<VideoFrame>> {
+            let _ = self.entered.send(());
+            let _ = self.release.recv();
+            panic!("decoder bug (expected by the test)");
+        }
+
+        fn flush(&mut self) -> Result<Vec<VideoFrame>> {
+            Ok(Vec::new())
+        }
+
+        fn reset(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_worker_panic_publishes_a_final_state() {
+        let (entered_tx, entered) = crossbeam_channel::unbounded();
+        let (release, release_rx) = crossbeam_channel::unbounded();
+        let decoder = Box::new(PanicDecoder {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        let demuxer = FakeDemuxer::new(1.0, Arc::default());
+        let (handle, _frames, states) =
+            launch(plain_config(), Box::new(demuxer), Some(decoder), None).expect("launch");
+        entered.recv_timeout(TIMEOUT).expect("decoding");
+        // The worker is held inside the decode: nothing else publishes.
+        let rev = handle.state_rev();
+        while states.try_recv().is_ok() {}
+        release.send(()).unwrap();
+        let st = wait_for(&handle, "panic reported", |s| !s.loaded);
+        assert_eq!(st.error.as_deref(), Some("playback thread panicked"));
+        let deadline = Instant::now() + TIMEOUT;
+        while handle.state_rev() == rev {
+            assert!(Instant::now() < deadline, "no new state revision");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let last = states.recv_timeout(TIMEOUT).expect("final state sent");
+        assert!(!last.loaded);
+        assert_eq!(last.error.as_deref(), Some("playback thread panicked"));
+        assert!(handle.clock.is_paused(), "the clock stopped");
+        drop(handle);
+    }
+
+    /// The fake clip with its pictures not evenly spaced: 25 fps up to
+    /// 1.00 s, which is held for 0.2 s, then 25 fps again from 1.20 s.
+    fn variable_rate_worker() -> BuiltWorker {
+        let mut demuxer = FakeDemuxer::new(4.0, Arc::default());
+        demuxer
+            .packets
+            .retain(|p| p.kind != TrackKind::Video || !(p.pts_secs > 1.001 && p.pts_secs < 1.199));
+        build_worker(
+            plain_config(),
+            Box::new(demuxer),
+            Some(fake_decoder()),
+            None,
+        )
+        .expect("build")
+    }
+
+    #[test]
+    fn step_frame_backward_on_a_variable_rate_reaches_the_previous_picture() {
+        let mut b = variable_rate_worker();
+        let frames = b.frame_rx.clone();
+        let w = &mut b.worker;
+        w.handle_command(EngineCommand::Pause);
+        w.handle_command(EngineCommand::SeekAbsolute(1.2));
+        pump_until(w, "paused seek preview", |w| w.last_delivered_pts.is_some());
+        let shown: Vec<f64> = frames.try_iter().map(|f| f.pts_secs()).collect();
+        assert_eq!(shown.last().copied(), Some(1.2), "{shown:?}");
+        let mut steps = Vec::new();
+        for step in 0..3 {
+            w.handle_command(EngineCommand::StepFrameBackward);
+            pump_until(w, "a step backward shown", |w| {
+                !w.step_pending && !w.preview_pending
+            });
+            let got: Vec<f64> = frames.try_iter().map(|f| f.pts_secs()).collect();
+            assert_eq!(got.len(), 1, "step {step}: one picture: {got:?}");
+            assert!(
+                (w.position() - got[0]).abs() < 1e-9,
+                "step {step}: the position follows"
+            );
+            steps.push(got[0]);
+        }
+        // 1.20 -> 1.00 (0.2 s back, five nominal frames), then 0.96, 0.92.
+        let want = [1.0, 0.96, 0.92];
+        for (got, want) in steps.iter().zip(want) {
+            assert!((got - want).abs() < 1e-9, "{steps:?}");
+        }
+        assert!(w.paused);
+    }
+
+    #[test]
+    fn tight_surfaces_hold_no_zero_copy_picture_back_at_a_seek() {
+        let (mut b, _, _, _) = manual_worker(4.0);
+        let w = &mut b.worker;
+        w.seek_floor = Some(1.0);
+        w.zc_allocation_tight = true;
+        w.enqueue(vec![EngineFrame::ZeroCopy(zero_copy_frame(0.5))]);
+        assert!(w.floor_holdback.is_none(), "the surface goes back at once");
+        w.enqueue(vec![EngineFrame::Cpu(cpu_frame(0.6))]);
+        assert!(w.floor_holdback.is_some(), "memory pictures are still kept");
+        w.enqueue(vec![EngineFrame::ZeroCopy(zero_copy_frame(0.7))]);
+        assert!(w.floor_holdback.is_none());
+        w.zc_allocation_tight = false;
+        w.enqueue(vec![EngineFrame::ZeroCopy(zero_copy_frame(0.8))]);
+        assert!(w.floor_holdback.is_some());
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn audio_only_playback_rebuffers_after_a_seek() {
+        let mut b = worker_with_audio(30.0);
+        let w = &mut b.worker;
+        // No picture decoder: only the audio reaches a seek's target.
+        w.video_dec = None;
+        w.seek_to(5.0);
+        assert_eq!(w.seek_floor, Some(5.0));
+        let track = w.audio_tracks[1].track_id;
+        let packet = Packet {
+            track_id: track,
+            kind: TrackKind::Audio,
+            pts_secs: 5.0,
+            dts_secs: 5.0,
+            duration_secs: 0.1,
+            is_keyframe: true,
+            data: vec![0; 19_200],
+        };
+        w.play_audio_packet(&packet);
+        assert_eq!(w.seek_floor, None, "the audio reached the target");
+        // Later the device runs dry while playing: that is a re-buffer.
+        w.last_audio_read_pts = Some(5.1);
+        w.buffering = false;
+        w.audio_out.as_ref().unwrap().clear();
+        assert_eq!(w.starving_cause(), Some(RebufferCause::AudioStarved));
+        w.update_buffering();
+        assert!(w.buffering && w.rebuffering);
+    }
+
+    /// Always says it holds more pictures, and never hands any out.
+    struct StuckFlushDecoder {
+        flush_fails: bool,
+    }
+
+    impl VideoDecoder for StuckFlushDecoder {
+        fn name(&self) -> &str {
+            "stuck-flush"
+        }
+
+        fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>> {
+            Ok(vec![cpu_frame(packet.pts_secs)])
+        }
+
+        fn flush(&mut self) -> Result<Vec<VideoFrame>> {
+            if self.flush_fails {
+                return Err(PlayerError::HwDec("flush failed".into()));
+            }
+            Ok(Vec::new())
+        }
+
+        fn reset(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn has_pending_output(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn pending_decoder_output_at_the_end_cannot_hold_the_end_off_for_ever() {
+        for flush_fails in [false, true] {
+            let demuxer = FakeDemuxer::new(0.4, Arc::default());
+            let decoder = Box::new(StuckFlushDecoder { flush_fails });
+            let mut b = build_worker(plain_config(), Box::new(demuxer), Some(decoder), None)
+                .expect("build");
+            let w = &mut b.worker;
+            pump_until(w, "playback", |w| !w.buffering);
+            // Every picture late: the queue drains at once.
+            w.clock.set_time(30.0);
+            pump_until(w, "end of stream", |w| w.eos && w.queue.is_empty());
+            if !flush_fails {
+                w.check_ended();
+                assert!(!w.ended, "the decoder's last pictures are waited for");
+                w.eos_flush_stalled_since = Some(Instant::now() - EOS_FLUSH_GIVE_UP);
+            }
+            pump_until(w, "ended", |w| w.ended);
+            assert_eq!(w.state.error, None, "flush_fails {flush_fails}");
+        }
+    }
+
+    #[test]
+    fn captures_nobody_waits_for_expire() {
+        let (mut b, _, _, _) = manual_worker(4.0);
+        let w = &mut b.worker;
+        w.last_cpu_missed = true;
+        let mut keep = Vec::new();
+        for _ in 0..3 {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            keep.push(rx);
+            w.handle_command(EngineCommand::CaptureCpuFrame(FrameReply(tx)));
+        }
+        assert_eq!(w.pending_captures.len(), 3);
+        assert!(w.capture_armed);
+        // The first two timed out on the host's side.
+        for at in w.capture_stamps.iter_mut().take(2) {
+            *at -= CAPTURE_TIMEOUT;
+        }
+        w.maybe_publish();
+        assert_eq!(w.pending_captures.len(), 1);
+        assert!(w.capture_armed, "one is still waited for");
+        w.capture_stamps[0] -= CAPTURE_TIMEOUT;
+        w.maybe_publish();
+        assert!(w.pending_captures.is_empty() && w.capture_stamps.is_empty());
+        assert!(!w.capture_armed, "no more copying for nobody");
+    }
+
+    #[test]
+    fn timestamp_jumps_are_told_from_still_pictures() {
+        // Backwards: a wrap or a discontinuity.
+        assert!(pts_jumped(0.5, 95_000.0, 95_000.1, 0.0));
+        assert!(pts_jumped(3.0, 600.0, 600.0, 7200.0));
+        // A small step back is a reorder or a seek, not a jump.
+        assert!(!pts_jumped(9.0, 10.0, 10.0, 7200.0));
+        // Forwards inside the media: a long still picture.
+        assert!(!pts_jumped(40.0, 30.0, 31.0, 7200.0));
+        // Forwards past its end: a jump.
+        assert!(pts_jumped(9000.0, 30.0, 31.0, 7200.0));
+        // Live (no duration): only a very long gap.
+        assert!(!pts_jumped(40.0, 30.0, 31.0, 0.0));
+        assert!(pts_jumped(500.0, 30.0, 31.0, 0.0));
+    }
+
+    #[test]
+    fn video_only_playback_follows_a_timestamp_jump() {
+        let mut b = playing_worker(10.0);
+        let w = &mut b.worker;
+        pump_until(w, "a picture and more queued", |w| {
+            w.last_delivered_pts.is_some() && !w.queue.is_empty()
+        });
+        // The pictures still to come are far behind the one shown and the
+        // clock (a backward timestamp jump): the clock follows them.
+        w.last_delivered_pts = Some(500.0);
+        w.clock.set_time(500.0);
+        let next = w.queue.front().map(EngineFrame::pts_secs).expect("queued");
+        let dropped = w.state.dropped_frames;
+        w.present_due();
+        assert!(
+            w.clock.current_time() < next + 1.0,
+            "{}",
+            w.clock.current_time()
+        );
+        assert_eq!(w.state.dropped_frames, dropped, "nothing dropped as late");
+    }
+
     #[test]
     fn step_frame_pauses_and_advances_one_picture() {
         let (mut b, seeks, _, _) = manual_worker(4.0);
@@ -6711,8 +7567,6 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         assert!(is_http("HTTPS://h.test/a.mkv"));
         assert!(!is_http("file:///a.mkv"));
         assert!(!is_http("/srv/a.mkv"));
-        assert!(is_playlist_url("https://h.test/x/master.M3U8?sig=1"));
-        assert!(!is_playlist_url("https://h.test/x/movie.mkv?f=a.m3u8"));
     }
 
     #[test]
@@ -7064,12 +7918,13 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         handle
             .send(EngineCommand::LoadExternalSubtitle(missing))
             .expect("load");
-        let st = wait_for(&handle, "load error", |s| s.error.is_some());
+        let st = wait_for(&handle, "load warning", |s| s.warning.is_some());
         assert!(st
-            .error
+            .warning
             .as_deref()
             .unwrap_or("")
             .contains("engine-missing.srt"));
+        assert_eq!(st.error, None, "not fatal");
         assert!(st.using_external_subtitle && st.loaded);
         drop(handle);
         test_util::remove(&sub);
@@ -7321,7 +8176,13 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         let after = frame_where(&frames, "frame after errors", |f| f.pts_secs() >= 0.4);
         assert!(after.pts_secs() < 0.6);
         let st = wait_for(&handle, "end", |s| s.ended);
-        assert!(st.error.as_deref().unwrap_or("").contains("corrupt slice"));
+        // Recoverable mid-stream: a `warning`, never the fatal `error`.
+        assert!(st
+            .warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("corrupt slice"));
+        assert_eq!(st.error, None);
         assert_eq!(st.decoded_frames, 20);
         assert!(st.loaded);
         drop(handle);
@@ -7885,9 +8746,27 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
             .expect("answered")
             .expect("a CPU picture");
         assert_eq!(a, b);
-        // Frozen-clock pictures (a paused seek preview) are always copied.
+        // Paused seek previews (scrubbing) are not copied one by one.
         w.deliver(EngineFrame::Cpu(cpu_frame(2.0)));
-        assert_eq!(w.last_cpu_frame.as_ref().map(|f| f.pts_secs), Some(2.0));
+        assert!(w.last_cpu_frame.is_none(), "no copy per scrubbed picture");
+        assert!(w.last_cpu_missed);
+        // A capture there, with nothing queued, re-shows the picture on
+        // screen through the paused preview path and waits for it.
+        w.queue.clear();
+        w.preview_pending = false;
+        let waiting = capture(w);
+        assert!(
+            waiting.try_recv().is_err(),
+            "waits for the re-shown picture"
+        );
+        assert!(w.capture_armed && w.preview_pending);
+        w.deliver(EngineFrame::Cpu(cpu_frame(2.0)));
+        let got = waiting
+            .try_recv()
+            .expect("answered")
+            .expect("a CPU picture");
+        assert_eq!(got.pts_secs, 2.0);
+        assert!(!w.capture_armed);
     }
 
     #[test]
@@ -9074,8 +9953,8 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         w.deliver(EngineFrame::Cpu(cpu_frame(0.0)));
         assert!(w.last_cpu_frame.is_none(), "no copy while only buffering");
         assert!(w.last_cpu_missed);
-        // Paused: held for an immediate capture.
-        w.paused = true;
+        // Ended: held for an immediate capture.
+        w.ended = true;
         w.deliver(EngineFrame::Cpu(cpu_frame(0.04)));
         assert_eq!(w.last_cpu_frame.as_ref().map(|f| f.pts_secs), Some(0.04));
     }
@@ -9257,6 +10136,7 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
                 y_stride: width,
                 uv_plane: vec![128u8; (width * height.div_ceil(2)) as usize],
                 uv_stride: width,
+                chroma_location: crate::ChromaLocation::default(),
             }
         };
 
@@ -9280,6 +10160,36 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
             for x in 0..4usize {
                 assert_eq!(received_blend.y_plane[y * 4 + x], 120, "row {y} col {x}");
             }
+        }
+
+        // Auto: a stream not known to be interlaced passes untouched.
+        built
+            .worker
+            .handle_command(EngineCommand::SetDeinterlace(DeinterlaceMode::Auto));
+        built.worker.deliver(EngineFrame::Cpu(make_combed()));
+        match built.frame_rx.recv().unwrap() {
+            EngineFrame::Cpu(f) => assert_eq!(f, make_combed(), "auto leaves progressive alone"),
+            EngineFrame::ZeroCopy(_) => panic!("expected CPU frame"),
+        }
+        built
+            .worker
+            .deliver(EngineFrame::ZeroCopy(zero_copy_frame(1.1)));
+        match built.frame_rx.recv().unwrap() {
+            EngineFrame::ZeroCopy(f) => assert_eq!(f.deinterlace, None),
+            EngineFrame::Cpu(_) => panic!("expected zero-copy frame"),
+        }
+        // Forced on: zero-copy pictures go to the GPU field deinterlacer.
+        built
+            .worker
+            .handle_command(EngineCommand::SetDeinterlace(DeinterlaceMode::Bob));
+        built
+            .worker
+            .deliver(EngineFrame::ZeroCopy(zero_copy_frame(1.2)));
+        match built.frame_rx.recv().unwrap() {
+            EngineFrame::ZeroCopy(f) => {
+                assert_eq!(f.deinterlace, Some(FieldOrder::TopFieldFirst))
+            }
+            EngineFrame::Cpu(_) => panic!("expected zero-copy frame"),
         }
     }
 }

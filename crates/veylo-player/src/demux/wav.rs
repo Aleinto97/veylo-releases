@@ -351,4 +351,17 @@ mod tests {
         let bad_fmt = make_wav(99, 2, 48_000, 16, &[0u8; 16]);
         assert!(WavDemuxer::open_reader(Box::new(Cursor::new(bad_fmt))).is_err());
     }
+
+    #[test]
+    fn damaged_files_do_not_panic_or_balloon() {
+        let mut wav = make_wav(WAVE_FORMAT_PCM, 2, 48_000, 16, &[0x55u8; 6000]);
+        // A metadata chunk before the data, as encoders write them.
+        let list = [b"LIST".as_slice(), &5u32.to_le_bytes(), b"INFOx", &[0]].concat();
+        wav.splice(36..36, list);
+        crate::robust::hammer_demuxer("wav", &wav, |bytes| {
+            Ok(Box::new(WavDemuxer::open_reader(Box::new(Cursor::new(
+                bytes,
+            )))?))
+        });
+    }
 }

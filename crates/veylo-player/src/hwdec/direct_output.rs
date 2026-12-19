@@ -79,7 +79,8 @@ impl VideoOutputPref {
 static PREF: AtomicU8 = AtomicU8::new(0);
 /// The GPU renderer's picture settings ask for work only it can do.
 static GL_PROCESSING: AtomicBool = AtomicBool::new(false);
-/// What the display shows: bit 0 known, bit 1 HDR10 (PQ), bit 2 HLG.
+/// What the display shows: bit 0 known, bit 1 HDR10 (PQ), bit 2 HLG,
+/// bit 3 HDR10+, bit 4 Dolby Vision.
 static DISPLAY_HDR: AtomicU8 = AtomicU8::new(0);
 
 /// The app's "Video output" choice, for streams opened from now on.
@@ -102,8 +103,45 @@ pub fn gl_processing_wanted() -> bool {
 
 /// The display's HDR formats (Android: `Display.getHdrCapabilities`).
 pub fn set_display_hdr(hdr10: bool, hlg: bool) {
-    let bits = 1 | u8::from(hdr10) << 1 | u8::from(hlg) << 2;
+    set_display_formats(DisplayFormats {
+        hdr10,
+        hlg,
+        ..DisplayFormats::default()
+    });
+}
+
+/// The HDR formats a display shows by itself (with the app's "HDR output"
+/// switch applied: off reports none).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DisplayFormats {
+    pub hdr10: bool,
+    pub hlg: bool,
+    pub hdr10_plus: bool,
+    pub dolby_vision: bool,
+}
+
+/// The display's HDR formats, all of them (Android:
+/// `Display.getHdrCapabilities`). HDR10+ is PQ with dynamic metadata: a
+/// display that lists it shows PQ.
+pub fn set_display_formats(f: DisplayFormats) {
+    let bits = 1
+        | u8::from(f.hdr10 || f.hdr10_plus) << 1
+        | u8::from(f.hlg) << 2
+        | u8::from(f.hdr10_plus) << 3
+        | u8::from(f.dolby_vision) << 4;
     DISPLAY_HDR.store(bits, Ordering::Relaxed);
+}
+
+/// The display's formats as last reported (`None`: not reported); `hdr10`
+/// reads as "shows PQ", which a display listing HDR10+ does.
+pub fn display_formats() -> Option<DisplayFormats> {
+    let bits = DISPLAY_HDR.load(Ordering::Relaxed);
+    (bits & 1 != 0).then_some(DisplayFormats {
+        hdr10: bits & 2 != 0,
+        hlg: bits & 4 != 0,
+        hdr10_plus: bits & 8 != 0,
+        dolby_vision: bits & 16 != 0,
+    })
 }
 
 /// Whether the display shows `transfer` itself (`None`: not reported).
@@ -138,6 +176,200 @@ pub fn needs_gl(s: &VideoRenderSettings) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Dolby Vision decoders
+// ---------------------------------------------------------------------------
+
+/// One `video/dolby-vision` decoder of the device (Android:
+/// `MediaCodecList`), with what it decodes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DolbyVisionDecoder {
+    /// Codec name for `AMediaCodec_createCodecByName`.
+    pub name: String,
+    /// `(profile, level)` pairs as `MediaCodecInfo.CodecProfileLevel`
+    /// constants (`DolbyVisionProfileDvheSt`, `DolbyVisionLevelUhd60`): the
+    /// level is the highest it decodes of that profile.
+    pub profile_levels: Vec<(i32, i32)>,
+}
+
+static DV_DECODERS: RwLock<Vec<DolbyVisionDecoder>> = RwLock::new(Vec::new());
+
+/// The device's Dolby Vision decoders (secure ones left out by the host).
+pub fn set_dolby_vision_decoders(decoders: Vec<DolbyVisionDecoder>) {
+    *DV_DECODERS.write().unwrap_or_else(|e| e.into_inner()) = decoders;
+}
+
+pub fn dolby_vision_decoders() -> Vec<DolbyVisionDecoder> {
+    DV_DECODERS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// `MediaCodecInfo.CodecProfileLevel`'s constant for Dolby Vision profile
+/// `p` (0..=10: `DolbyVisionProfileDvavPer` = 1 .. `Dvav110` = 0x400).
+pub fn dv_profile_code(profile: u8) -> Option<i32> {
+    (profile <= 10).then(|| 1 << profile)
+}
+
+/// The Dolby Vision level (1..=13) a `width` x `height` stream at `fps`
+/// needs: the smallest whose largest width and pixel rate it fits (a frame
+/// rate that is not known counts as 30; 23.976 fits a 24 level).
+pub fn dv_level_for(width: u32, height: u32, fps: f64) -> u8 {
+    // (largest width, pixels per second) of levels 1..=13.
+    const LEVELS: [(u32, u64); 13] = [
+        (1280, 22_118_400),
+        (1280, 27_648_000),
+        (1920, 49_766_400),
+        (1920, 62_208_000),
+        (1920, 124_416_000),
+        (3840, 199_065_600),
+        (3840, 248_832_000),
+        (3840, 398_131_200),
+        (3840, 497_664_000),
+        (3840, 995_328_000),
+        (7680, 995_328_000),
+        (7680, 1_990_656_000),
+        (7680, 3_981_312_000),
+    ];
+    let fps = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        30.0
+    };
+    let side = width.max(height);
+    let rate = (f64::from(width) * f64::from(height) * fps * 0.99) as u64;
+    LEVELS
+        .iter()
+        .position(|&(w, r)| side <= w && rate <= r)
+        .map_or(13, |i| i as u8 + 1)
+}
+
+/// `MediaCodecInfo.CodecProfileLevel`'s constant for Dolby Vision level
+/// `l` (`DolbyVisionLevelHd24` = 1 .. `Uhd120` = 0x200; 8K levels count as
+/// `DolbyVisionLevel8k60` = 0x400, 8K at 120 above anything listed).
+pub fn dv_level_code(level: u8) -> i32 {
+    match level {
+        0..=1 => 1,
+        2..=10 => 1 << (level - 1),
+        11 | 12 => 0x400,
+        _ => 0x800,
+    }
+}
+
+/// The Dolby Vision decoder that takes a stream of Dolby Vision `profile`
+/// (from its `dvcC` / `dvvC` record) at `level`, and the profile and level
+/// it is configured with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DvTarget {
+    pub name: String,
+    pub profile_code: i32,
+    pub level_code: i32,
+}
+
+/// The first of `decoders` that lists `profile` at `level` or above. Only
+/// the HEVC-based profiles (4, 5, 7, 8) are offered: the stream's own
+/// decoder is HEVC, and its parameter sets are the Dolby Vision decoder's
+/// configuration. Profile 7's enhancement layer goes along only to a
+/// decoder that lists profile 7; elsewhere such a stream plays its HDR10
+/// base layer (an HEVC decoder ignores the RPU and enhancement-layer NAL
+/// units).
+pub fn dv_target(decoders: &[DolbyVisionDecoder], profile: u8, level: u8) -> Option<DvTarget> {
+    if !matches!(profile, 4 | 5 | 7 | 8) {
+        return None;
+    }
+    let profile_code = dv_profile_code(profile)?;
+    let level_code = dv_level_code(level);
+    decoders
+        .iter()
+        .find(|d| {
+            d.profile_levels
+                .iter()
+                .any(|&(p, l)| p == profile_code && l >= level_code)
+        })
+        .map(|d| DvTarget {
+            name: d.name.clone(),
+            profile_code,
+            level_code,
+        })
+}
+
+/// What the display gets from a direct codec ([`set_direct_signal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DirectSignal {
+    #[default]
+    Sdr,
+    Hdr10,
+    /// HDR10 whose decoder passes the stream's HDR10+ metadata on.
+    Hdr10Plus,
+    Hlg,
+    DolbyVision,
+}
+
+impl DirectSignal {
+    fn code(self) -> u8 {
+        match self {
+            Self::Sdr => 0,
+            Self::Hdr10 => 1,
+            Self::Hdr10Plus => 2,
+            Self::Hlg => 3,
+            Self::DolbyVision => 4,
+        }
+    }
+
+    fn from_code(c: u8) -> Self {
+        match c {
+            1 => Self::Hdr10,
+            2 => Self::Hdr10Plus,
+            3 => Self::Hlg,
+            4 => Self::DolbyVision,
+            _ => Self::Sdr,
+        }
+    }
+
+    /// The signal of a direct stream of `transfer` on a display showing
+    /// `formats` (Dolby Vision is set by the decoder that opened as such).
+    pub fn for_transfer(
+        transfer: TransferFunction,
+        hdr10_plus: bool,
+        formats: Option<DisplayFormats>,
+    ) -> Self {
+        let f = formats.unwrap_or_default();
+        match transfer {
+            TransferFunction::Pq if hdr10_plus && f.hdr10_plus => Self::Hdr10Plus,
+            TransferFunction::Pq if f.hdr10 || f.hdr10_plus => Self::Hdr10,
+            TransferFunction::Hlg if f.hlg => Self::Hlg,
+            _ => Self::Sdr,
+        }
+    }
+
+    pub fn is_hdr(self) -> bool {
+        self != Self::Sdr
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sdr => "SDR",
+            Self::Hdr10 => "HDR10",
+            Self::Hdr10Plus => "HDR10+",
+            Self::Hlg => "HLG",
+            Self::DolbyVision => "Dolby Vision",
+        }
+    }
+}
+
+static DIRECT_SIGNAL: AtomicU8 = AtomicU8::new(0);
+
+/// A direct codec opened: what it sends to the display.
+pub fn set_direct_signal(signal: DirectSignal) {
+    DIRECT_SIGNAL.store(signal.code(), Ordering::Relaxed);
+}
+
+/// What the newest direct codec sends to the display.
+pub fn direct_signal() -> DirectSignal {
+    DirectSignal::from_code(DIRECT_SIGNAL.load(Ordering::Relaxed))
+}
+
+// ---------------------------------------------------------------------------
 // Policy
 // ---------------------------------------------------------------------------
 
@@ -161,8 +393,9 @@ pub struct DirectInputs {
     pub omx_decoder: bool,
     /// Dolby Vision Profile 5 (IPT-PQ-c2, needs the renderer's IPT shader).
     pub dolby_vision_ipt: bool,
-    /// The device decodes Dolby Vision itself (not used by MediaCodec's
-    /// HEVC path yet: always false there).
+    /// The stream is Dolby Vision, the display shows Dolby Vision and a
+    /// `video/dolby-vision` decoder takes its profile and level
+    /// ([`dv_target`]): the device decodes and shows it itself.
     pub dv_native: bool,
     /// The stream's transfer.
     pub transfer: TransferFunction,
@@ -172,6 +405,9 @@ pub struct DirectInputs {
     pub system_tone_maps: bool,
     /// The picture settings need the GPU ([`needs_gl`]).
     pub gl_processing: bool,
+    /// The stream is shown rotated (the GPU renderer turns it; the display
+    /// window gets the codec's buffers as they are).
+    pub rotated: bool,
 }
 
 impl DirectInputs {
@@ -207,13 +443,18 @@ impl Decision {
 
 /// Direct or GPU output for one stream. Direct needs a display window and
 /// no GL-only processing (Dolby Vision Profile 5 always needs the IPT
-/// shader unless the device decodes Dolby Vision). With "Direct" chosen
-/// that is all; on "Auto" it is used where the GPU paths fall short:
-/// memory-limited devices, and 4K-class streams whose zero-copy output is
-/// out of reach (refused before, no GPU import, or a vendor OMX decoder),
-/// where the alternative is a CPU copy far too slow for 4K — but not for
-/// HDR the display cannot show (the GPU renderer tone-maps) or when the
-/// picture settings need the GPU.
+/// shader unless the device decodes Dolby Vision; a rotated picture needs
+/// the renderer's turn). With "Direct" chosen that is all; on "Auto" it is
+/// used for Dolby Vision the device decodes and shows itself
+/// ([`DirectInputs::dv_native`], unless the picture settings need the
+/// GPU), for HDR the display shows itself (PQ or HLG reaches the panel as it
+/// is, with the stream's metadata, instead of being tone-mapped to SDR by
+/// the GPU renderer) and where the GPU paths fall short: memory-limited
+/// devices, and 4K-class streams whose zero-copy output is out of reach
+/// (refused before, no GPU import, or a vendor OMX decoder), where the
+/// alternative is a CPU copy far too slow for 4K — but not for HDR the
+/// display cannot show (the GPU renderer tone-maps) or when the picture
+/// settings need the GPU.
 pub fn decide(i: &DirectInputs) -> Decision {
     if !i.window_available {
         return Decision::gpu("no display window to hand over");
@@ -224,14 +465,23 @@ pub fn decide(i: &DirectInputs) -> Decision {
     if i.dolby_vision_ipt && !i.dv_native {
         return Decision::gpu("Dolby Vision Profile 5 needs the IPT shader");
     }
+    if i.rotated {
+        return Decision::gpu("a rotated picture needs the GPU");
+    }
     if i.pref == VideoOutputPref::Direct {
         return Decision::direct("video output set to direct");
+    }
+    if i.dv_native && !i.gl_processing {
+        return Decision::direct("Dolby Vision on a Dolby Vision display");
     }
     if i.hdr_needs_gl() {
         return Decision::gpu("HDR on a display without it needs tone mapping");
     }
     if i.gl_processing {
         return Decision::gpu("picture settings need the GPU");
+    }
+    if i.transfer != TransferFunction::Sdr && i.display_shows_transfer == Some(true) {
+        return Decision::direct("HDR picture on an HDR display");
     }
     if i.memory_limited {
         return Decision::direct("memory-limited device");
@@ -246,6 +496,41 @@ pub fn decide(i: &DirectInputs) -> Decision {
         return Decision::direct("4K on a vendor OMX decoder");
     }
     Decision::gpu("the GPU paths suffice")
+}
+
+// ---------------------------------------------------------------------------
+// What was decided, and when to decide again
+// ---------------------------------------------------------------------------
+
+static POLICY_EPOCH: AtomicU64 = AtomicU64::new(0);
+static LAST_DECISION: RwLock<Option<Decision>> = RwLock::new(None);
+
+/// Something [`decide`] looks at changed while streams play (the display's
+/// HDR formats, the picture settings, the preference): a stream chooses its
+/// output again at its next seek. The host then seeks to where it is, so
+/// the switch happens now, without reopening the stream.
+pub fn policy_changed() {
+    POLICY_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+pub fn policy_epoch() -> u64 {
+    POLICY_EPOCH.load(Ordering::Acquire)
+}
+
+/// The newest choice a stream made (for the host's diagnostics: which
+/// output draws, and why direct output was declined when it was).
+pub fn last_decision() -> Option<Decision> {
+    *LAST_DECISION.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A stream chose its output (or lost direct output for `reason`).
+pub fn note_decision(decision: Decision) {
+    *LAST_DECISION.write().unwrap_or_else(|e| e.into_inner()) = Some(decision);
+}
+
+/// Direct output was chosen and then could not be had.
+pub fn note_direct_lost(reason: &'static str) {
+    note_decision(Decision::gpu(reason));
 }
 
 /// Below this much RAM a device counts as memory-limited.
@@ -513,9 +798,10 @@ pub fn display_size(width: u32, height: u32, sar: (u32, u32)) -> (u32, u32) {
 }
 
 /// `MediaFormat.KEY_HDR_STATIC_INFO` (CTA-861.3 static metadata descriptor
-/// type 1, little-endian `u16`s after the type byte): primaries and white
-/// point unknown (0), mastering luminance max in cd/m² and min in
-/// 0.0001 cd/m², MaxCLL, MaxFALL. `None` without any luminance figure.
+/// type 1, little-endian `u16`s after the type byte): the red, green and
+/// blue primaries and the white point in 0.00002 steps (0 when unknown),
+/// mastering luminance max in cd/m² and min in 0.0001 cd/m², MaxCLL,
+/// MaxFALL. `None` without any luminance figure.
 pub fn hdr_static_info(m: &HdrMetadata) -> Option<[u8; 25]> {
     let max = m
         .mastering_max_luminance
@@ -537,6 +823,17 @@ pub fn hdr_static_info(m: &HdrMetadata) -> Option<[u8; 25]> {
     ];
     let mut out = [0u8; 25];
     // out[0] = 0: descriptor type 1; out[1..17]: primaries and white point.
+    let cta = crate::chromaticity_cta861;
+    if let Some(p) = m.mastering_primaries {
+        for (i, xy) in p.iter().flatten().enumerate() {
+            out[1 + i * 2..3 + i * 2].copy_from_slice(&cta(*xy).to_le_bytes());
+        }
+    }
+    if let Some(w) = m.mastering_white_point {
+        for (i, v) in w.iter().enumerate() {
+            out[13 + i * 2..15 + i * 2].copy_from_slice(&cta(*v).to_le_bytes());
+        }
+    }
     for (i, v) in values.iter().enumerate() {
         out[17 + i * 2..19 + i * 2].copy_from_slice(&v.to_le_bytes());
     }
@@ -562,6 +859,7 @@ mod tests {
             display_shows_transfer: Some(true),
             system_tone_maps: false,
             gl_processing: false,
+            rotated: false,
         }
     }
 
@@ -573,9 +871,11 @@ mod tests {
 
     #[test]
     fn auto_reasons_to_go_direct() {
+        // SDR on a device with memory to spare and a Codec2 decoder: the GPU.
         let big_phone = DirectInputs {
             memory_limited: false,
             omx_decoder: false,
+            transfer: TransferFunction::Sdr,
             display_shows_transfer: Some(true),
             ..auto_4k_tv()
         };
@@ -707,6 +1007,86 @@ mod tests {
             })
             .direct
         );
+    }
+
+    #[test]
+    fn hdr_goes_direct_only_to_a_display_that_shows_it() {
+        // A tablet with an HDR10 / HLG panel, plenty of memory, GPU import.
+        let tablet = DirectInputs {
+            memory_limited: false,
+            omx_decoder: false,
+            uhd: false,
+            ..auto_4k_tv()
+        };
+        for transfer in [TransferFunction::Pq, TransferFunction::Hlg] {
+            let hdr = DirectInputs { transfer, ..tablet };
+            let d = decide(&hdr);
+            assert!(d.direct, "{transfer:?}: {d:?}");
+            assert_eq!(d.reason, "HDR picture on an HDR display");
+            // The display does not show it (or did not say): tone-mapped.
+            for shows in [Some(false), None] {
+                let d = decide(&DirectInputs {
+                    display_shows_transfer: shows,
+                    ..hdr
+                });
+                assert!(!d.direct, "{transfer:?} {shows:?}: {d:?}");
+            }
+            // Picture controls, the preference, Profile 5 and a rotated
+            // picture keep the GPU renderer.
+            assert!(
+                !decide(&DirectInputs {
+                    gl_processing: true,
+                    ..hdr
+                })
+                .direct
+            );
+            assert!(
+                !decide(&DirectInputs {
+                    pref: VideoOutputPref::Gpu,
+                    ..hdr
+                })
+                .direct
+            );
+            assert!(
+                !decide(&DirectInputs {
+                    dolby_vision_ipt: true,
+                    ..hdr
+                })
+                .direct
+            );
+            for pref in [VideoOutputPref::Auto, VideoOutputPref::Direct] {
+                assert!(
+                    !decide(&DirectInputs {
+                        rotated: true,
+                        pref,
+                        ..hdr
+                    })
+                    .direct
+                );
+            }
+        }
+        // The same tablet keeps SDR on the GPU.
+        assert!(
+            !decide(&DirectInputs {
+                transfer: TransferFunction::Sdr,
+                ..tablet
+            })
+            .direct
+        );
+    }
+
+    #[test]
+    fn decisions_are_kept_for_the_host() {
+        // Process-wide state: only this test touches it.
+        let before = policy_epoch();
+        policy_changed();
+        assert_eq!(policy_epoch(), before + 1);
+        note_decision(decide(&auto_4k_tv()));
+        assert!(last_decision().is_some_and(|d| d.direct));
+        note_direct_lost("the display window was not handed over");
+        let d = last_decision().expect("decision");
+        assert!(!d.direct);
+        assert_eq!(d.reason, "the display window was not handed over");
     }
 
     #[test]
@@ -847,12 +1227,27 @@ mod tests {
             max_fall: Some(400),
             mastering_max_luminance: Some(4000.0),
             mastering_min_luminance: Some(0.005),
+            ..Default::default()
         };
         let info = hdr_static_info(&m).expect("info");
         assert_eq!(info[0], 0);
         assert!(info[1..17].iter().all(|&b| b == 0));
         let at = |i: usize| u16::from_le_bytes([info[i], info[i + 1]]);
         assert_eq!((at(17), at(19), at(21), at(23)), (4000, 50, 1000, 400));
+        // Known primaries and white point are written, 0.00002 steps.
+        let p3 = HdrMetadata {
+            mastering_primaries: Some([[0.68, 0.32], [0.265, 0.69], [0.15, 0.06]]),
+            mastering_white_point: Some([0.3127, 0.329]),
+            ..m
+        };
+        let info = hdr_static_info(&p3).expect("info");
+        let at = |i: usize| u16::from_le_bytes([info[i], info[i + 1]]);
+        assert_eq!(
+            (at(1), at(3), at(5), at(7), at(9), at(11)),
+            (34000, 16000, 13250, 34500, 7500, 3000)
+        );
+        assert_eq!((at(13), at(15)), (15635, 16450));
+        assert_eq!(at(17), 4000);
         let cll_only = hdr_static_info(&HdrMetadata {
             max_cll: Some(70_000),
             ..Default::default()
@@ -869,6 +1264,213 @@ mod tests {
         assert_eq!(display_shows(TransferFunction::Pq), Some(true));
         assert_eq!(display_shows(TransferFunction::Hlg), Some(false));
         assert_eq!(display_shows(TransferFunction::Sdr), Some(true));
+        set_display_formats(DisplayFormats {
+            hdr10_plus: true,
+            dolby_vision: true,
+            ..DisplayFormats::default()
+        });
+        // HDR10+ implies PQ.
+        assert_eq!(display_shows(TransferFunction::Pq), Some(true));
+        assert_eq!(display_shows(TransferFunction::Hlg), Some(false));
+        let f = display_formats().expect("reported");
+        // Read back, `hdr10` means PQ (which HDR10+ is).
+        assert!(f.hdr10_plus && f.dolby_vision && f.hdr10 && !f.hlg);
         DISPLAY_HDR.store(0, Ordering::Relaxed);
+        assert_eq!(display_formats(), None);
+    }
+
+    /// A Dolby Vision stream on a display that shows Dolby Vision, decoded
+    /// by a `video/dolby-vision` decoder.
+    fn dv_tablet(dolby_vision_ipt: bool) -> DirectInputs {
+        DirectInputs {
+            memory_limited: false,
+            omx_decoder: false,
+            uhd: false,
+            dolby_vision_ipt,
+            dv_native: true,
+            ..auto_4k_tv()
+        }
+    }
+
+    #[test]
+    fn dolby_vision_decision_matrix() {
+        for p5 in [true, false] {
+            let dv = dv_tablet(p5);
+            let d = decide(&dv);
+            assert!(d.direct, "p5 {p5}: {d:?}");
+            assert_eq!(d.reason, "Dolby Vision on a Dolby Vision display");
+            // A display that lists Dolby Vision but not HDR10: still direct.
+            let d = decide(&DirectInputs {
+                display_shows_transfer: Some(false),
+                ..dv
+            });
+            assert!(d.direct, "p5 {p5}, DV-only display: {d:?}");
+            // An SDR-signalled Profile 5 track: still direct.
+            assert!(
+                decide(&DirectInputs {
+                    transfer: TransferFunction::Sdr,
+                    ..dv
+                })
+                .direct
+            );
+            // No window, the GPU preference, a rotated picture and picture
+            // settings keep the GPU renderer.
+            for gpu in [
+                DirectInputs {
+                    window_available: false,
+                    ..dv
+                },
+                DirectInputs {
+                    pref: VideoOutputPref::Gpu,
+                    ..dv
+                },
+                DirectInputs {
+                    rotated: true,
+                    ..dv
+                },
+                DirectInputs {
+                    gl_processing: true,
+                    ..dv
+                },
+            ] {
+                assert!(!decide(&gpu).direct, "p5 {p5}: {gpu:?}");
+            }
+            // Forced direct goes direct (as Dolby Vision, see dv_target).
+            assert!(
+                decide(&DirectInputs {
+                    pref: VideoOutputPref::Direct,
+                    ..dv
+                })
+                .direct
+            );
+        }
+        // Profile 5 without a Dolby Vision display or decoder: the IPT
+        // shader, also on an HDR10 display and when forced.
+        let p5 = DirectInputs {
+            dv_native: false,
+            ..dv_tablet(true)
+        };
+        for pref in [VideoOutputPref::Auto, VideoOutputPref::Direct] {
+            let d = decide(&DirectInputs { pref, ..p5 });
+            assert!(!d.direct, "{pref:?}: {d:?}");
+            assert_eq!(d.reason, "Dolby Vision Profile 5 needs the IPT shader");
+        }
+        // Profile 8 without Dolby Vision: its HDR10 base layer, direct on an
+        // HDR10 display, tone-mapped elsewhere.
+        let p8 = DirectInputs {
+            dv_native: false,
+            ..dv_tablet(false)
+        };
+        assert_eq!(decide(&p8).reason, "HDR picture on an HDR display");
+        assert!(
+            !decide(&DirectInputs {
+                display_shows_transfer: Some(false),
+                ..p8
+            })
+            .direct
+        );
+    }
+
+    #[test]
+    fn dolby_vision_levels() {
+        assert_eq!(dv_level_for(1280, 720, 24.0), 1);
+        assert_eq!(dv_level_for(1920, 1080, 23.976), 3);
+        assert_eq!(dv_level_for(1920, 1080, 24.0), 3);
+        assert_eq!(dv_level_for(1920, 1080, 0.0), 4);
+        assert_eq!(dv_level_for(1920, 1080, 60.0), 5);
+        assert_eq!(dv_level_for(3840, 2160, 23.976), 6);
+        assert_eq!(dv_level_for(3840, 1600, 24.0), 6);
+        assert_eq!(dv_level_for(3840, 2160, f64::NAN), 7);
+        assert_eq!(dv_level_for(3840, 2160, 59.94), 9);
+        assert_eq!(dv_level_for(3840, 2160, 120.0), 10);
+        assert_eq!(dv_level_for(7680, 4320, 24.0), 11);
+        assert_eq!(dv_level_for(7680, 4320, 240.0), 13);
+        assert_eq!(dv_level_code(1), 0x1);
+        assert_eq!(dv_level_code(6), 0x20);
+        assert_eq!(dv_level_code(9), 0x100);
+        assert_eq!(dv_level_code(10), 0x200);
+        assert_eq!(dv_level_code(11), 0x400);
+        assert_eq!(dv_profile_code(5), Some(0x20));
+        assert_eq!(dv_profile_code(8), Some(0x100));
+        assert_eq!(dv_profile_code(11), None);
+    }
+
+    #[test]
+    fn dolby_vision_decoder_choice() {
+        let decoders = [
+            DolbyVisionDecoder {
+                name: "c2.vendor.dolby.hd".into(),
+                profile_levels: vec![(0x20, 0x10), (0x100, 0x10)],
+            },
+            DolbyVisionDecoder {
+                name: "c2.vendor.dolby.uhd".into(),
+                profile_levels: vec![(0x10, 0x100), (0x20, 0x100), (0x100, 0x100)],
+            },
+        ];
+        // 1080p Profile 8: the first that takes it.
+        let t = dv_target(&decoders, 8, dv_level_for(1920, 1080, 24.0)).unwrap();
+        assert_eq!(
+            t,
+            DvTarget {
+                name: "c2.vendor.dolby.hd".into(),
+                profile_code: 0x100,
+                level_code: 0x4,
+            }
+        );
+        // 4K Profile 5: only the UHD one.
+        let t = dv_target(&decoders, 5, dv_level_for(3840, 2160, 24.0)).unwrap();
+        assert_eq!(t.name, "c2.vendor.dolby.uhd");
+        assert_eq!((t.profile_code, t.level_code), (0x20, 0x20));
+        // Above every listed level, an unlisted profile 7, profiles that are
+        // not HEVC-based, and no decoders: none.
+        assert_eq!(
+            dv_target(&decoders, 8, dv_level_for(3840, 2160, 120.0)),
+            None
+        );
+        assert_eq!(dv_target(&decoders, 7, 6), None);
+        assert_eq!(dv_target(&decoders, 9, 3), None);
+        assert_eq!(dv_target(&decoders, 10, 3), None);
+        assert_eq!(dv_target(&[], 8, 3), None);
+        // A decoder that lists profile 7 takes it, enhancement layer and all.
+        let p7 = [DolbyVisionDecoder {
+            name: "OMX.vendor.dvhe.dtb".into(),
+            profile_levels: vec![(0x80, 0x100)],
+        }];
+        assert_eq!(dv_target(&p7, 7, 6).unwrap().profile_code, 0x80);
+    }
+
+    #[test]
+    fn direct_signals() {
+        let all = Some(DisplayFormats {
+            hdr10: true,
+            hlg: true,
+            hdr10_plus: true,
+            dolby_vision: true,
+        });
+        let hdr10_only = Some(DisplayFormats {
+            hdr10: true,
+            ..DisplayFormats::default()
+        });
+        use DirectSignal as S;
+        assert_eq!(
+            S::for_transfer(TransferFunction::Pq, true, all),
+            S::Hdr10Plus
+        );
+        assert_eq!(S::for_transfer(TransferFunction::Pq, false, all), S::Hdr10);
+        assert_eq!(
+            S::for_transfer(TransferFunction::Pq, true, hdr10_only),
+            S::Hdr10
+        );
+        assert_eq!(S::for_transfer(TransferFunction::Hlg, false, all), S::Hlg);
+        assert_eq!(
+            S::for_transfer(TransferFunction::Hlg, false, hdr10_only),
+            S::Sdr
+        );
+        assert_eq!(S::for_transfer(TransferFunction::Pq, false, None), S::Sdr);
+        assert_eq!(S::for_transfer(TransferFunction::Sdr, false, all), S::Sdr);
+        for s in [S::Sdr, S::Hdr10, S::Hdr10Plus, S::Hlg, S::DolbyVision] {
+            assert_eq!(S::from_code(s.code()), s);
+            assert_eq!(s.is_hdr(), s != S::Sdr);
+        }
     }
 }

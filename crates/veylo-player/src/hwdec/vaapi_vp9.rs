@@ -217,6 +217,9 @@ impl VaapiVp9Decoder {
                 (api.vaDestroyConfig)(dpy, s.config);
             }
         }
+        // The reference slots name surfaces of the session just destroyed;
+        // the driver may hand the same ids out again for the new one.
+        self.pool.clear();
         // Exported dma-bufs keep their own storage; nothing to hold back.
         self.zc.release_all();
         // A new session (size, bit depth, fourcc) can favour the other
@@ -255,7 +258,6 @@ impl VaapiVp9Decoder {
                 hdr.height,
                 hdr.color.bit_depth
             );
-            self.pool.clear();
         }
         let (w, h) = (hdr.width, hdr.height);
         // Reference slots + the current frame + one spare, plus OUTPUT_HOLD
@@ -553,6 +555,8 @@ impl VaapiVp9Decoder {
                 pts_secs: pic.pts_secs,
                 format: pic.format(),
                 color: pic.color,
+                crop_origin: (0, 0),
+                chroma_location: crate::ChromaLocation::default(),
             };
             return Ok(Decoded::DmaBuf(self.zc.export(
                 &self.display,

@@ -3122,6 +3122,7 @@ dependencies = [
  "bytemuck",
  "cpal",
  "crossbeam-channel",
+ "encoding_rs",
  "env_logger",
  "flate2",
  "libc",

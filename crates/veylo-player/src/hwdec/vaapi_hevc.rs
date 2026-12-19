@@ -1126,8 +1126,7 @@ impl VaapiHevcDecoder {
 
     /// Sync `pic`'s surface and copy it out as an NV12 / P010 [`VideoFrame`].
     /// Output `pic` as a DMA-BUF (during `decode_dmabuf`) or a CPU copy.
-    /// Exports carry the cropped size (conformance windows crop from the
-    /// top-left in practice).
+    /// Exports carry the cropped size and the window's top-left corner.
     fn emit(&mut self, pic: &HevcPicture) -> Result<Decoded> {
         if self.zc.active {
             let s = self
@@ -1140,6 +1139,8 @@ impl VaapiHevcDecoder {
                 pts_secs: pic.pts_secs,
                 format: s.pixel_format(),
                 color: self.picture_color(s),
+                crop_origin: (s.crop_left, s.crop_top),
+                chroma_location: crate::ChromaLocation::default(),
             };
             return Ok(Decoded::DmaBuf(self.zc.export(
                 &self.display,

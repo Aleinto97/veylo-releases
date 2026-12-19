@@ -12,7 +12,8 @@ use super::ffi::VASurfaceID;
 use super::vaapi::Display;
 use crate::bitstream::PictureColor;
 use crate::{
-    LeaseNotify, PixelFormat, Result, SurfaceLease, SurfaceLeaseInner, VideoFrame, ZeroCopyFrame,
+    DmaBufExport, LeaseNotify, PixelFormat, Result, SurfaceLease, SurfaceLeaseInner, VideoFrame,
+    ZeroCopyFrame,
 };
 
 /// Spare surfaces every decoder's pool gets on top of its DPB, for
@@ -64,6 +65,11 @@ pub(super) struct ExportInfo {
     pub format: PixelFormat,
     /// Colour, range, HDR metadata, aspect ratio and rotation.
     pub color: PictureColor,
+    /// Top-left corner of the visible picture in the surface (the
+    /// conformance window's left / top offsets).
+    pub crop_origin: (u32, u32),
+    /// Where the chroma samples sit.
+    pub chroma_location: crate::ChromaLocation,
 }
 
 /// A CPU-memory picture described by `color`.
@@ -94,7 +100,20 @@ pub(super) fn video_frame(
         y_stride,
         uv_plane,
         uv_stride,
+        chroma_location: crate::ChromaLocation::default(),
     }
+}
+
+/// The same buffer under a new fd (`F_DUPFD_CLOEXEC`).
+fn duplicate_export(export: &DmaBufExport) -> std::io::Result<DmaBufExport> {
+    Ok(DmaBufExport {
+        width: export.width,
+        height: export.height,
+        fourcc: export.fourcc,
+        modifier: export.modifier,
+        fd: export.fd.try_clone()?,
+        planes: export.planes.clone(),
+    })
 }
 
 /// Whether DMA-BUF export works for a decoder.
@@ -134,6 +153,11 @@ pub(super) struct ZeroCopy {
     /// (on V4L2 request drivers, a CMA CAPTURE buffer). Reusing one costs
     /// nothing; any other surface may need a fresh allocation.
     allocated: Vec<VASurfaceID>,
+    /// One export per surface of the current pool, reused for its later
+    /// frames (each frame gets a `dup` of the fd): `vaExportSurfaceHandle`
+    /// is a driver round trip with its own allocations, and the same
+    /// buffer lets the renderer reuse its EGLImages. Cleared with the pool.
+    exports: Vec<(VASurfaceID, DmaBufExport)>,
 }
 
 impl ZeroCopy {
@@ -144,6 +168,7 @@ impl ZeroCopy {
             leases: Vec::new(),
             notify: Default::default(),
             allocated: Vec::new(),
+            exports: Vec::new(),
         }
     }
 
@@ -152,6 +177,33 @@ impl ZeroCopy {
     pub fn release_all(&mut self) {
         self.leases.clear();
         self.allocated.clear();
+        // The pool's surfaces are gone, and the driver may hand out the
+        // same ids for the next one.
+        self.exports.clear();
+    }
+
+    /// A DMA-BUF of `surface`: a duplicate of its cached export, or a new
+    /// export (then cached).
+    fn export_cached(&mut self, display: &Display, surface: VASurfaceID) -> Result<DmaBufExport> {
+        if let Some((_, cached)) = self.exports.iter().find(|(s, _)| *s == surface) {
+            match duplicate_export(cached) {
+                Ok(dup) => return Ok(dup),
+                Err(e) => {
+                    log::debug!("dup of a cached VA export failed ({e}); exporting again");
+                    self.exports.retain(|(s, _)| *s != surface);
+                }
+            }
+        }
+        let export = dmabuf::export_surface(display, surface)?;
+        let dup = duplicate_export(&export).map_err(|e| {
+            crate::PlayerError::HwDec(format!("duplicating a VA export failed: {e}"))
+        })?;
+        // A pool holds a few dozen surfaces at most.
+        if self.exports.len() >= 64 {
+            self.exports.remove(0);
+        }
+        self.exports.push((surface, export));
+        Ok(dup)
     }
 
     /// Record a new exported frame of `surface`; the returned lease goes
@@ -208,7 +260,7 @@ impl ZeroCopy {
                 "vaSyncSurface",
             )?;
         }
-        let dmabuf = match dmabuf::export_surface(display, surface) {
+        let dmabuf = match self.export_cached(display, surface) {
             Ok(d) => d,
             Err(e) => {
                 if self.support == ExportSupport::Unknown {
@@ -233,6 +285,9 @@ impl ZeroCopy {
             hdr_metadata: info.color.hdr_metadata,
             sar: info.color.sar,
             rotation_deg: info.color.rotation_deg,
+            crop_origin: info.crop_origin,
+            chroma_location: info.chroma_location,
+            deinterlace: None,
         })
     }
 
@@ -362,6 +417,7 @@ mod tests {
             hdr_metadata: crate::HdrMetadata::default(),
             sar: (1, 1),
             rotation_deg: 0,
+            chroma_location: crate::ChromaLocation::default(),
         })];
         assert!(into_dmabufs(out).is_empty());
     }

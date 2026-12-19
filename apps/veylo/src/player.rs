@@ -13,6 +13,10 @@ pub fn resolution_class(width: i64, height: i64) -> &'static str {
 pub mod appearance;
 pub mod choices;
 mod gestures;
+#[cfg(target_os = "android")]
+mod layer_android;
+#[cfg(target_os = "android")]
+pub use layer_android::apply_preference as apply_video_output;
 mod online;
 mod stats_hud;
 
@@ -254,9 +258,24 @@ impl RenderPrefs {
         let mut settings = backend::load_settings();
         self.write_to_settings(&mut settings);
         let _ = backend::save_settings(&settings);
-        let base = playback::config::render_settings(presenter.settings(), &settings, false, false);
+        let base = playback::config::render_settings(
+            presenter.settings(),
+            &settings,
+            hdr_surface(),
+            false,
+        );
         presenter.set_settings(appearance.apply_to(base));
     }
+}
+
+/// Whether the picture reaches an HDR surface, which Settings' passthrough curve needs: Android,
+/// while a direct codec renders HDR into the video layer. The GPU renderer draws into the
+/// interface's SDR surface everywhere.
+fn hdr_surface() -> bool {
+    #[cfg(target_os = "android")]
+    return layer_android::hdr_surface();
+    #[cfg(not(target_os = "android"))]
+    false
 }
 
 /// The Up Next card on screen: what plays next and the seconds left, counted only while playing.
@@ -275,6 +294,9 @@ pub struct Session {
     /// Keeps the present thread running; cleared when the session goes.
     present_alive: Arc<AtomicBool>,
     present_thread: Option<std::thread::JoinHandle<()>>,
+    /// Android: the video layer under the interface, kept up while this session lives.
+    #[cfg(target_os = "android")]
+    layer: layer_android::LayerLink,
     /// The RGBA fallback picture, without the GL presenter.
     fallback: Option<Fallback>,
     /// Shader programs for the stream's transfer were asked for.
@@ -355,6 +377,9 @@ pub struct Session {
     busy: Option<&'static str>,
     /// A short status line and when it goes.
     flash: Option<(String, Instant)>,
+    /// The engine's last recoverable problem seen (`EngineState::warning`), to
+    /// tell a new one from the same one.
+    last_warning: Option<String>,
     /// The automatic switch to the next source after a failed open was made.
     fallback_tried: bool,
     /// The error panel was up last frame (its first frame focuses Retry on a TV).
@@ -414,11 +439,17 @@ impl Session {
         let settings = backend::load_settings();
         // A retry after zero-copy pictures could not be drawn asks for CPU pictures once.
         let dmabuf = presenter.supports_dmabuf_import() && !presenter.take_dmabuf_skip();
+        // Android: where the presenter cannot import the decoder's buffers, the decoder is
+        // still asked, for direct output alone (it then lends pictures only to the display).
+        #[cfg(target_os = "android")]
+        let direct_only = layer_android::direct_only(presenter);
+        #[cfg(not(target_os = "android"))]
+        let direct_only = false;
         let cfg = playback::build_engine_config(
             url,
             &playback::PlaybackConfig {
                 // Zero-copy only where the presenter can import DMA-BUFs.
-                prefer_dmabuf: dmabuf,
+                prefer_dmabuf: dmabuf || direct_only,
                 prefer_hwdec: hardware,
                 disk_cache: settings.rust_ssd_cache,
                 parallel_http: settings.rust_parallel_http,
@@ -427,11 +458,16 @@ impl Session {
                 ..Default::default()
             },
         );
+        // Android: the layer a stream may decode straight into, up before the stream chooses
+        // its output (it goes again with this value if the open fails).
+        #[cfg(target_os = "android")]
+        let layer = layer_android::LayerLink::new(presenter, &settings);
         let (handle, rx, _) = PlayerEngine::start(cfg)?;
         let id = SESSION.fetch_add(1, Relaxed) + 1;
         presenter.reset_for_new_session();
         // Settings' HDR curve and target, gamut, sharpening and debanding; the egui surface
-        // is SDR and no wide-gamut screen is known here.
+        // is SDR and no wide-gamut screen is known here (Android: the session's layer link
+        // sets `hdr_surface` while a direct codec renders HDR into the video layer).
         presenter.set_settings(playback::config::render_settings(
             presenter.settings(),
             &settings,
@@ -449,6 +485,8 @@ impl Session {
         let present_alive = Arc::new(AtomicBool::new(true));
         let alive = present_alive.clone();
         let target = presenter.clone();
+        #[cfg(target_os = "android")]
+        let mut pump = layer_android::DirectPump::new(handle.clock());
         let present_thread = std::thread::Builder::new()
             .name("veylo-present".into())
             .spawn(move || loop {
@@ -457,6 +495,16 @@ impl Session {
                         if !alive.load(Relaxed) {
                             break;
                         }
+                        // A direct picture goes to the display at its time; the interface
+                        // only hears that one did (captions and the position follow it).
+                        #[cfg(target_os = "android")]
+                        let frame = match pump.present(frame) {
+                            layer_android::Pumped::Layer(wake) => {
+                                ctx.request_repaint_after(wake.unwrap_or(Duration::from_micros(1)));
+                                continue;
+                            }
+                            layer_android::Pumped::Gpu(frame) => frame,
+                        };
                         if target.submit_frame(frame) {
                             // Not `request_repaint()`: egui runs two passes for each of
                             // those, which would draw every picture twice.
@@ -476,6 +524,8 @@ impl Session {
             id,
             present_alive,
             present_thread: Some(present_thread),
+            #[cfg(target_os = "android")]
+            layer,
             fallback: None,
             warmed: false,
             title,
@@ -485,7 +535,7 @@ impl Session {
             last_save: Instant::now(),
             previous_position: None,
             watched: 0.,
-            profile: std::env::var_os("VEYLO_PROFILE").map(|_| Profile::default()),
+            profile: crate::profile_enabled().then(Profile::default),
             seen: false,
             failed: false,
             fullscreen: cfg!(target_os = "android"),
@@ -526,6 +576,7 @@ impl Session {
             resume_done: false,
             busy: None,
             flash: None,
+            last_warning: None,
             fallback_tried: false,
             notice_shown: false,
             gestures: Gestures::default(),
@@ -698,6 +749,17 @@ impl Session {
         if let Some(msg) = self.online.poll(handle) {
             self.flash = Some((msg, Instant::now() + FLASH));
         }
+        // A recoverable engine problem: playback goes on, so at most a short line.
+        if s.warning != self.last_warning {
+            self.last_warning.clone_from(&s.warning);
+            if let Some(msg) = s
+                .warning
+                .as_deref()
+                .and_then(|w| warning_notice(w, self.seen))
+            {
+                self.flash = Some((msg.to_owned(), Instant::now() + FLASH));
+            }
+        }
         // The sleep timer pauses once, then is gone.
         match self.sleep {
             Some(SleepTimer::Until(at, _)) if Instant::now() >= at => {
@@ -831,11 +893,33 @@ impl Session {
         let next_clip = self.lineup.clips.next();
         // What the viewer asked for this frame, handed to the app at the end.
         let mut action: Option<(PlayerAction, &'static str)> = None;
-        ui.painter().rect_filled(rect, 0, C::BLACK);
+        // macOS: tell the video layer how the picture is fitted; with subtitles on, pictures
+        // keep waking the UI (they change with the pictures).
+        #[cfg(target_os = "macos")]
+        if presenter.set_under_layer_view(self.fit, s.subtitle_enabled) {
+            ctx.request_repaint();
+        }
+        // A platform layer under the UI shows the picture (Windows: a Direct3D 11 swap chain,
+        // macOS: the system video layer): its rectangle stays fully transparent, and the layer
+        // paints its own black around the picture.
+        let under_layer = presenter.under_layer_active();
+        if !under_layer {
+            ui.painter().rect_filled(rect, 0, C::BLACK);
+        }
         // The picture first, under everything else: the GL presenter draws
         // over the whole framebuffer (letterbox bars included) on every
         // repaint, black until the first picture arrives.
-        if let Some(cb) = presenter.paint_callback(ctx.screen_rect(), self.fit, s.paused) {
+        // Android: while the decoder renders into the layer under the window, the picture's
+        // rectangle is left transparent instead (`VideoPresenter::under_layer_active`).
+        #[cfg(target_os = "android")]
+        let under_layer = self.layer.frame(&ctx, presenter, handle, s, self.fit);
+        if under_layer {
+            // Nothing to draw: the display composes the picture itself.
+            #[cfg(not(target_os = "android"))]
+            if presenter.under_layer_view(self.fit) {
+                ctx.request_repaint();
+            }
+        } else if let Some(cb) = presenter.paint_callback(ctx.screen_rect(), self.fit, s.paused) {
             ctx.layer_painter(egui::LayerId::background()).add(cb);
             if presenter.wants_repaint() {
                 ctx.request_repaint();
@@ -866,9 +950,16 @@ impl Session {
             presenter.warm_up(s.transfer);
         }
         let counters = presenter.counters();
-        if !self.seen && (counters.uploaded > 0 || presenter.has_frame() || self.fallback.is_some())
+        if !self.seen
+            && (counters.uploaded > 0
+                || presenter.has_frame()
+                || self.fallback.is_some()
+                || under_layer)
         {
             self.seen = true;
+            // How this stream reaches the screen: zero-copy or copied, HDR or tone-mapped, why.
+            #[cfg(windows)]
+            eprintln!("{}", presenter.video_path_line(s.transfer));
             if let Some(p) = self.profile.as_mut() {
                 p.begin(handle, s);
             }
@@ -1356,8 +1447,27 @@ impl Session {
                 );
             }
         }
-        if let Some(text) = s.subtitle_text.as_deref().filter(|_| s.subtitle_enabled) {
-            self.appearance.captions.paint(ui, rect, text, lift);
+        if s.subtitle_enabled {
+            // Every region where it asked to be: a sign at the top beside
+            // dialogue at the bottom, a left- or right-anchored line, an
+            // explicit position. The picture the positions refer to is the
+            // displayed video.
+            let picture = fitted_rect(rect, s.width as f32 / s.height.max(1) as f32, self.fit);
+            if s.subtitle_regions.is_empty() {
+                if let Some(text) = s.subtitle_text.as_deref() {
+                    self.appearance.captions.paint(ui, rect, text, lift);
+                }
+            }
+            for region in &s.subtitle_regions {
+                self.appearance.captions.paint_placed(
+                    ui,
+                    rect,
+                    picture,
+                    &region.text,
+                    &region.placement,
+                    lift,
+                );
+            }
         }
         if let Some(n) = &notice {
             match n.show(ui, egui::pos2(safe.center().x, notice_y), &hud, hid) {
@@ -2386,6 +2496,10 @@ impl Session {
                 drawn: counters.drawn,
                 coalesced: counters.coalesced,
                 dynamic_peak_nits: presenter.dynamic_peak_nits(),
+                #[cfg(target_os = "android")]
+                video_output: self.layer.output(s),
+                #[cfg(not(target_os = "android"))]
+                video_output: None,
             };
             let diag = handle.diagnostics();
             self.stats.show(
@@ -2427,8 +2541,15 @@ impl Session {
         }
         if let Some(p) = self.profile.as_mut() {
             if !(s.paused || s.ended || dead) {
-                if let Some(line) = p.tick(handle, s, presenter) {
+                #[cfg(target_os = "android")]
+                let output = self.layer.output(s);
+                #[cfg(not(target_os = "android"))]
+                let output = None;
+                if let Some(line) = p.tick(handle, s, presenter, output) {
                     eprintln!("{line}");
+                    if let Some(buffers) = presenter.buffers_line() {
+                        eprintln!("{buffers}");
+                    }
                 }
             }
         }
@@ -6423,13 +6544,31 @@ fn press_end(
     f.is_finite().then(|| f.clamp(0., 1.))
 }
 
-/// The engine's error for an external subtitle file it could not read; it
-/// keeps playing after one, so the picture is not given up for it.
-const SUBTITLE_LOAD_ERROR: &str = "loading subtitles ";
-
-/// An engine error that stops playback (every error but a subtitle load).
+/// An engine error stops playback: the engine reports only unplayable sources in
+/// `error`; everything it plays on after (a failed seek or track switch, a decode
+/// error mid-stream, an unreadable subtitle file) is a `warning` instead.
 fn fatal_error(error: Option<&str>) -> bool {
-    error.is_some_and(|e| !e.starts_with(SUBTITLE_LOAD_ERROR))
+    error.is_some()
+}
+
+/// The fixed English line for a recoverable engine problem, if it is worth one
+/// (never the engine's own text: it can carry a file name or a link). Subtitle
+/// files are reported by the subtitle flow itself; decode hiccups only in the log.
+/// `seen`: a picture was shown (before one, a failed seek is the resume position).
+fn warning_notice(warning: &str, seen: bool) -> Option<&'static str> {
+    if warning.starts_with("seek to ") {
+        Some(if seen {
+            "Could not jump there"
+        } else {
+            "Could not resume there; playing from the start"
+        })
+    } else if warning.starts_with("selecting audio track") {
+        Some("Could not switch the audio track")
+    } else if warning.starts_with("subtitle track not available") {
+        Some("Could not switch the subtitles")
+    } else {
+        None
+    }
 }
 
 // ---- Playback profile (`VEYLO_PROFILE`) -------------------------------------
@@ -6508,6 +6647,11 @@ struct ProfileSample {
     upload_p50_us: u32,
     upload_p95_us: u32,
     av_offset_ms: f64,
+    /// Direct output (Android): pictures released to the display and dropped as late in this
+    /// session, and whether the picture leaves as HDR.
+    direct_shown: u64,
+    direct_late: u64,
+    hdr_out: bool,
     path: &'static str,
 }
 
@@ -6555,6 +6699,7 @@ impl Profile {
         handle: &PlayerHandle,
         s: &EngineState,
         presenter: &VideoPresenter,
+        output: Option<playback::VideoOutput>,
     ) -> Option<String> {
         let (start, base) = self.start?;
         let now = Instant::now();
@@ -6576,22 +6721,37 @@ impl Profile {
             upload_p50_us: percentile(&self.upload_us, 0.50),
             upload_p95_us: percentile(&self.upload_us, 0.95),
             av_offset_ms: s.audio_sync_offset_ms,
-            path: draw_path_word(
-                presenter.draw_info().path,
-                presenter.has_gl_renderer(),
-                c.cpu_draws,
-            ),
+            direct_shown: output.map_or(0, |o| o.rendered),
+            direct_late: output.map_or(0, |o| o.late),
+            hdr_out: output.is_some_and(|o| o.hdr),
+            path: if output.is_some_and(|o| o.direct) {
+                // The decoder renders into the display's layer: nothing is drawn here.
+                "direct"
+            } else {
+                draw_path_word(
+                    presenter.draw_info().path,
+                    presenter.has_gl_renderer(),
+                    c.cpu_draws,
+                )
+            },
         };
         self.upload_us.clear();
         Some(profile_line(&sample))
     }
 }
 
-/// The profile line's draw-path word: `dmabuf`, `cpu`, `cpu_fallback` (the
-/// RGBA texture without the GL presenter) or `none`.
+/// The profile line's draw-path word: `dmabuf`, `layer` (macOS: the decoder's pixel buffer on
+/// the system video layer), `layer_copied` (a CPU picture copied into one), `cpu`,
+/// `cpu_fallback` (the RGBA texture without the GL presenter) or `none`.
 fn draw_path_word(path: DrawPath, gl_renderer: bool, cpu_draws: u64) -> &'static str {
     match path {
+        #[cfg(windows)]
+        DrawPath::DmaBuf(veylo_player::render::DmaBufImportPath::D3d11Texture) => "d3d11_texture",
+        #[cfg(windows)]
+        DrawPath::DmaBuf(veylo_player::render::DmaBufImportPath::D3d11GpuCopy) => "d3d11_gpu_copy",
         DrawPath::DmaBuf(_) => "dmabuf",
+        DrawPath::SystemLayer { zero_copy: true } => "layer",
+        DrawPath::SystemLayer { zero_copy: false } => "layer_copied",
         DrawPath::CpuUpload => "cpu",
         DrawPath::None if !gl_renderer && cpu_draws > 0 => "cpu_fallback",
         DrawPath::None => "none",
@@ -6631,7 +6791,7 @@ fn profile_line(p: &ProfileSample) -> String {
          drop_late={} drop_error={} drop_host={} coalesced={} uploaded={} drawn={} \
          dmabuf_draws={} cpu_draws={} import_failures={} \
          upload_p50_us={} upload_p95_us={} rebuffers={} audio_underruns={} av_offset_ms={} \
-         path={}",
+         direct_shown={} direct_late={} hdr_out={} path={}",
         p.time_ms,
         fixed(p.pos_secs, 3),
         fixed(p.target_fps, 3),
@@ -6651,6 +6811,9 @@ fn profile_line(p: &ProfileSample) -> String {
         c.rebuffers,
         c.underruns,
         fixed(p.av_offset_ms, 1),
+        p.direct_shown,
+        p.direct_late,
+        u8::from(p.hdr_out),
         p.path,
     )
 }
@@ -7866,12 +8029,23 @@ mod tests {
     }
 
     #[test]
-    fn a_subtitle_load_error_does_not_end_playback() {
-        use super::fatal_error;
+    fn only_the_engine_error_ends_playback_and_warnings_stay_fixed_text() {
+        use super::{fatal_error, warning_notice};
         assert!(!fatal_error(None));
-        assert!(!fatal_error(Some("loading subtitles a.srt: invalid data")));
         assert!(fatal_error(Some("opening source: connection refused")));
-        assert!(fatal_error(Some("loading subtitlesX")));
+        let seek = "seek to 12.000 s failed: https://example.invalid/x?token=1";
+        assert_eq!(warning_notice(seek, true), Some("Could not jump there"));
+        assert!(warning_notice(seek, false).is_some_and(|m| m.contains("from the start")));
+        assert!(warning_notice("selecting audio track 2: gone", true).is_some());
+        // The subtitle flow and the log speak for these.
+        assert_eq!(
+            warning_notice("loading subtitles a.srt: invalid data", true),
+            None
+        );
+        assert_eq!(
+            warning_notice("video decode at 3.000 s: corrupt slice", true),
+            None
+        );
     }
 
     #[test]
@@ -7883,6 +8057,14 @@ mod tests {
             "dmabuf"
         );
         assert_eq!(draw_path_word(DrawPath::CpuUpload, true, 3), "cpu");
+        assert_eq!(
+            draw_path_word(DrawPath::SystemLayer { zero_copy: true }, true, 0),
+            "layer"
+        );
+        assert_eq!(
+            draw_path_word(DrawPath::SystemLayer { zero_copy: false }, true, 3),
+            "layer_copied"
+        );
         assert_eq!(draw_path_word(DrawPath::None, false, 3), "cpu_fallback");
         assert_eq!(draw_path_word(DrawPath::None, true, 3), "none");
         assert_eq!(draw_path_word(DrawPath::None, false, 0), "none");
@@ -7966,6 +8148,9 @@ mod tests {
             upload_p50_us: 812,
             upload_p95_us: 1450,
             av_offset_ms: f64::NAN,
+            direct_shown: 0,
+            direct_late: 0,
+            hdr_out: false,
             path: "dmabuf",
         });
         assert_eq!(
@@ -7974,7 +8159,7 @@ mod tests {
              drop_late=1 drop_error=0 drop_host=2 coalesced=3 uploaded=45 drawn=50 \
              dmabuf_draws=49 cpu_draws=1 import_failures=2 \
              upload_p50_us=812 upload_p95_us=1450 rebuffers=0 audio_underruns=4 av_offset_ms=0.0 \
-             path=dmabuf"
+             direct_shown=0 direct_late=0 hdr_out=0 path=dmabuf"
         );
         let fields = line.strip_prefix("Veylo playback ").unwrap();
         for field in fields.split(' ') {
@@ -7983,7 +8168,7 @@ mod tests {
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'));
             if key == "path" {
-                assert!(["dmabuf", "cpu", "cpu_fallback", "none"].contains(&value));
+                assert!(["dmabuf", "cpu", "cpu_fallback", "none", "direct"].contains(&value));
             } else {
                 assert!(value.parse::<f64>().is_ok_and(f64::is_finite), "{field}");
             }

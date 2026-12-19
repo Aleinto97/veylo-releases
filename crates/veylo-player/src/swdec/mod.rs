@@ -633,38 +633,67 @@ pub(crate) fn interleave_row_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) 
     }
 }
 
-/// Interleave every other 8-bit U and V sample (4:4:4 chroma point-
-/// subsampled to 4:2:0's width) into NV12 pairs: pair `k` is
-/// `(u[2k], v[2k])`, for as many pairs as `out / 2` and the rows allow.
+/// Halve 4:4:4 chroma horizontally into NV12 pairs: pair `k` filters
+/// samples `2k - 1, 2k, 2k + 1` with weights 1/4, 1/2, 1/4 (edges
+/// repeated), so the result stays co-sited with the even luma column as
+/// 4:2:0 "left" siting expects, instead of dropping every other sample.
+/// Writes as many pairs as `out / 2` and the rows allow.
 #[inline]
-pub(crate) fn interleave_even_row_8(out: &mut [u8], u: &[u8], v: &[u8]) {
+pub(crate) fn downsample_interleave_row_8(out: &mut [u8], u: &[u8], v: &[u8]) {
     let n = (out.len() / 2)
         .min(u.len().div_ceil(2))
         .min(v.len().div_ceil(2));
-    let done = simd::interleave_even_8(&mut out[..2 * n], u, v);
-    for k in done..n {
-        out[2 * k] = u[2 * k];
-        out[2 * k + 1] = v[2 * k];
+    let tap = |s: &[u8], k: usize| -> u8 {
+        let c = 2 * k;
+        let l = s[c.saturating_sub(1)] as u16;
+        let r = s[(c + 1).min(s.len() - 1)] as u16;
+        ((l + 2 * s[c] as u16 + r + 2) >> 2) as u8
+    };
+    for (k, o) in out[..2 * n].chunks_exact_mut(2).enumerate() {
+        o[0] = tap(u, k);
+        o[1] = tap(v, k);
     }
 }
 
-/// The 16-bit LE form of [`interleave_even_row_8`]: pair `k` is sample
-/// `2k` of U and of V, each shifted up by `shift`, as P010 words.
+/// The 16-bit LE form of [`downsample_interleave_row_8`], each filtered
+/// sample shifted up by `shift`, as P010 words.
 #[inline]
-pub(crate) fn interleave_even_row_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) {
+pub(crate) fn downsample_interleave_row_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) {
     let n = (out.len() / 4)
         .min((u.len() / 2).div_ceil(2))
         .min((v.len() / 2).div_ceil(2));
-    let done = if shift < 16 {
-        simd::interleave_even_16(&mut out[..4 * n], u, v, shift)
-    } else {
-        0
+    let tap = |s: &[u8], k: usize| -> u16 {
+        let last = s.len() / 2 - 1;
+        let at = |i: usize| u32::from(u16::from_le_bytes([s[2 * i], s[2 * i + 1]]));
+        let c = 2 * k;
+        let f = (at(c.saturating_sub(1)) + 2 * at(c) + at((c + 1).min(last)) + 2) >> 2;
+        (f as u16).checked_shl(shift).unwrap_or(0)
     };
-    for k in done..n {
-        let u = u16::from_le_bytes([u[4 * k], u[4 * k + 1]]) << shift;
-        let v = u16::from_le_bytes([v[4 * k], v[4 * k + 1]]) << shift;
-        out[4 * k..4 * k + 2].copy_from_slice(&u.to_le_bytes());
-        out[4 * k + 2..4 * k + 4].copy_from_slice(&v.to_le_bytes());
+    for (k, o) in out[..4 * n].chunks_exact_mut(4).enumerate() {
+        o[..2].copy_from_slice(&tap(u, k).to_le_bytes());
+        o[2..].copy_from_slice(&tap(v, k).to_le_bytes());
+    }
+}
+
+/// Average two chroma rows (8-bit samples, or 16-bit LE when `wide`),
+/// rounding, into `out`: the vertical half of 4:2:2 / 4:4:4 to 4:2:0,
+/// sited between the two rows as 4:2:0 is.
+#[inline]
+fn average_rows(out: &mut [u8], a: &[u8], b: &[u8], wide: bool) {
+    if wide {
+        for ((o, a), b) in out
+            .chunks_exact_mut(2)
+            .zip(a.chunks_exact(2))
+            .zip(b.chunks_exact(2))
+        {
+            let a = u32::from(u16::from_le_bytes([a[0], a[1]]));
+            let b = u32::from(u16::from_le_bytes([b[0], b[1]]));
+            o.copy_from_slice(&(((a + b + 1) >> 1) as u16).to_le_bytes());
+        }
+    } else {
+        for ((o, &a), &b) in out.iter_mut().zip(a).zip(b) {
+            *o = ((u16::from(a) + u16::from(b) + 1) >> 1) as u8;
+        }
     }
 }
 
@@ -762,51 +791,6 @@ mod simd {
         }
         blocks * 8
     }
-
-    /// `out.len() == 2 * n` pairs; `u` / `v` hold at least `2n - 1`
-    /// samples. Returns the pairs written (whole 16-pair blocks whose 32
-    /// source bytes lie inside both rows).
-    #[inline]
-    pub(super) fn interleave_even_8(out: &mut [u8], u: &[u8], v: &[u8]) -> usize {
-        let blocks = (out.len() / 32).min(u.len() / 32).min(v.len() / 32);
-        let (o, u, v) = (out.as_mut_ptr(), u.as_ptr(), v.as_ptr());
-        for i in 0..blocks {
-            // SAFETY: NEON is baseline. Block `i` reads u/v[32i..32i + 32]
-            // and writes out[32i..32i + 32], all in bounds (`i < blocks`).
-            unsafe {
-                let a = vld2q_u8(u.add(32 * i));
-                let b = vld2q_u8(v.add(32 * i));
-                vst2q_u8(o.add(32 * i), uint8x16x2_t(a.0, b.0));
-            }
-        }
-        blocks * 16
-    }
-
-    /// `out.len() == 4 * n`; 16-bit LE rows; `shift < 16`.
-    #[inline]
-    pub(super) fn interleave_even_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) -> usize {
-        let blocks = (out.len() / 32).min(u.len() / 32).min(v.len() / 32);
-        let (o, u, v) = (out.as_mut_ptr(), u.as_ptr(), v.as_ptr());
-        // SAFETY: NEON is baseline; register-only.
-        let by = unsafe { vdupq_n_s16(shift as i16) };
-        for i in 0..blocks {
-            // SAFETY: block `i` reads u/v[32i..32i + 32] (16 samples, byte
-            // loads so no alignment is assumed) and writes 8 pairs to
-            // out[32i..32i + 32], all in bounds.
-            unsafe {
-                let even = |p: *const u8| {
-                    let lo = vreinterpretq_u16_u8(vld1q_u8(p));
-                    let hi = vreinterpretq_u16_u8(vld1q_u8(p.add(16)));
-                    vshlq_u16(vuzp1q_u16(lo, hi), by)
-                };
-                let a = even(u.add(32 * i));
-                let b = even(v.add(32 * i));
-                vst1q_u8(o.add(32 * i), vreinterpretq_u8_u16(vzip1q_u16(a, b)));
-                vst1q_u8(o.add(32 * i + 16), vreinterpretq_u8_u16(vzip2q_u16(a, b)));
-            }
-        }
-        blocks * 8
-    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -868,63 +852,6 @@ mod simd {
                 let x = _mm_loadu_si128(s.add(16 * i).cast());
                 let y = _mm_or_si128(_mm_slli_epi16::<8>(x), _mm_srli_epi16::<8>(x));
                 _mm_storeu_si128(o.add(16 * i).cast(), y);
-            }
-        }
-        blocks * 8
-    }
-
-    /// `out.len() == 2 * n` pairs; `u` / `v` hold at least `2n - 1`
-    /// samples. Returns the pairs written (whole 16-pair blocks whose 32
-    /// source bytes lie inside both rows).
-    #[inline]
-    pub(super) fn interleave_even_8(out: &mut [u8], u: &[u8], v: &[u8]) -> usize {
-        let blocks = (out.len() / 32).min(u.len() / 32).min(v.len() / 32);
-        let (o, u, v) = (out.as_mut_ptr(), u.as_ptr(), v.as_ptr());
-        // SAFETY: SSE2 is baseline; register-only.
-        let mask = unsafe { _mm_set1_epi16(0x00ff) };
-        for i in 0..blocks {
-            // SAFETY: block `i` reads u/v[32i..32i + 32] and writes
-            // out[32i..32i + 32], in bounds; unaligned loads and stores.
-            // After the mask every 16-bit lane is <= 255, so the unsigned
-            // saturating pack keeps the even bytes exactly.
-            unsafe {
-                let even = |p: *const u8| {
-                    let lo = _mm_and_si128(_mm_loadu_si128(p.cast()), mask);
-                    let hi = _mm_and_si128(_mm_loadu_si128(p.add(16).cast()), mask);
-                    _mm_packus_epi16(lo, hi)
-                };
-                let a = even(u.add(32 * i));
-                let b = even(v.add(32 * i));
-                _mm_storeu_si128(o.add(32 * i).cast(), _mm_unpacklo_epi8(a, b));
-                _mm_storeu_si128(o.add(32 * i + 16).cast(), _mm_unpackhi_epi8(a, b));
-            }
-        }
-        blocks * 16
-    }
-
-    /// `out.len() == 4 * n`; 16-bit LE rows; `shift < 16`.
-    #[inline]
-    pub(super) fn interleave_even_16(out: &mut [u8], u: &[u8], v: &[u8], shift: u32) -> usize {
-        let blocks = (out.len() / 32).min(u.len() / 32).min(v.len() / 32);
-        let (o, u, v) = (out.as_mut_ptr(), u.as_ptr(), v.as_ptr());
-        // SAFETY: SSE2 is baseline; register-only.
-        let by = unsafe { _mm_cvtsi32_si128(shift as i32) };
-        for i in 0..blocks {
-            // SAFETY: block `i` reads u/v[32i..32i + 32] (16 samples) and
-            // writes 8 pairs to out[32i..32i + 32], in bounds. Each even
-            // sample is sign-extended to 32 bits, which the signed
-            // saturating pack returns bit for bit.
-            unsafe {
-                let even = |p: *const u8| {
-                    let ext = |x: __m128i| _mm_srai_epi32::<16>(_mm_slli_epi32::<16>(x));
-                    let lo = ext(_mm_loadu_si128(p.cast()));
-                    let hi = ext(_mm_loadu_si128(p.add(16).cast()));
-                    _mm_sll_epi16(_mm_packs_epi32(lo, hi), by)
-                };
-                let a = even(u.add(32 * i));
-                let b = even(v.add(32 * i));
-                _mm_storeu_si128(o.add(32 * i).cast(), _mm_unpacklo_epi16(a, b));
-                _mm_storeu_si128(o.add(32 * i + 16).cast(), _mm_unpackhi_epi16(a, b));
             }
         }
         blocks * 8
@@ -1090,18 +1017,8 @@ mod simd {
     }
 
     #[inline]
-    pub(super) fn interleave_even_8(_: &mut [u8], _: &[u8], _: &[u8]) -> usize {
-        0
-    }
-
-    #[inline]
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(super) fn swap_pairs_8(_: &mut [u8], _: &[u8]) -> usize {
-        0
-    }
-
-    #[inline]
-    pub(super) fn interleave_even_16(_: &mut [u8], _: &[u8], _: &[u8], _: u32) -> usize {
         0
     }
 }
@@ -1148,7 +1065,8 @@ pub fn i420_hbd_to_p010(
 }
 
 /// Pack a planar picture: 8-bit to NV12, deeper to P010. 4:2:2 and 4:4:4
-/// chroma is point-subsampled to 4:2:0; monochrome gets neutral chroma.
+/// chroma is filtered down to 4:2:0 (rows averaged in pairs, 4:4:4 columns
+/// with a 1-2-1 tap); monochrome gets neutral chroma.
 pub(crate) fn pack(p: &Planar<'_>) -> Packed {
     let (w, h) = (p.width, p.height);
     let cw = w.div_ceil(2);
@@ -1188,20 +1106,39 @@ pub(crate) fn pack(p: &Planar<'_>) -> Packed {
             uv_plane.fill(128);
         }
     } else {
-        // Source chroma row for output row r: r for 4:2:0, 2r otherwise.
-        let row_step = 1usize << (1 - sy);
+        // Source chroma rows for output row r: r for 4:2:0, the average of
+        // 2r and 2r + 1 otherwise (the last row repeats for odd heights).
         let src_cw = (w + (1 << sx) - 1) >> sx;
+        let src_ch = (h + (1 << sy) - 1) >> sy;
+        let row_bytes = src_cw * bps;
+        let (mut u_avg, mut v_avg) = if sy == 0 {
+            (vec![0u8; row_bytes], vec![0u8; row_bytes])
+        } else {
+            (Vec::new(), Vec::new())
+        };
         for (r, out) in uv_plane.chunks_exact_mut(uv_stride.max(1)).enumerate() {
-            let sr = r * row_step;
-            let u_row = &p.planes[1][sr * p.strides[1]..][..src_cw * bps];
-            let v_row = &p.planes[2][sr * p.strides[2]..][..src_cw * bps];
-            // 4:4:4 keeps every other sample, picked and interleaved in one
-            // pass.
+            let (u_row, v_row) = if sy == 1 {
+                (
+                    &p.planes[1][r * p.strides[1]..][..row_bytes],
+                    &p.planes[2][r * p.strides[2]..][..row_bytes],
+                )
+            } else {
+                let (a, b) = (2 * r, (2 * r + 1).min(src_ch.saturating_sub(1)));
+                for (avg, plane, stride) in [
+                    (&mut u_avg, p.planes[1], p.strides[1]),
+                    (&mut v_avg, p.planes[2], p.strides[2]),
+                ] {
+                    let top = &plane[a * stride..][..row_bytes];
+                    let bottom = &plane[b * stride..][..row_bytes];
+                    average_rows(avg, top, bottom, high);
+                }
+                (&u_avg[..], &v_avg[..])
+            };
             match (sx == 1, high) {
                 (true, true) => interleave_row_16(out, u_row, v_row, shift),
                 (true, false) => interleave_row_8(out, u_row, v_row),
-                (false, true) => interleave_even_row_16(out, u_row, v_row, shift),
-                (false, false) => interleave_even_row_8(out, u_row, v_row),
+                (false, true) => downsample_interleave_row_16(out, u_row, v_row, shift),
+                (false, false) => downsample_interleave_row_8(out, u_row, v_row),
             }
         }
     }
@@ -1296,6 +1233,7 @@ fn make_frame(
         y_stride: packed.y_stride,
         uv_plane,
         uv_stride: packed.uv_stride,
+        chroma_location: crate::ChromaLocation::default(),
     }
 }
 
@@ -1420,55 +1358,31 @@ mod tests {
     }
 
     #[test]
-    fn one_pass_444_chroma_matches_pick_then_interleave() {
-        // The old 4:4:4 path: copy every other sample out, then interleave.
-        fn reference(out: &mut [u8], u: &[u8], v: &[u8], bps: usize, shift: u32) {
-            let n = (out.len() / (2 * bps))
-                .min((u.len() / bps).div_ceil(2))
-                .min((v.len() / bps).div_ceil(2));
-            let (mut ut, mut vt) = (Vec::new(), Vec::new());
-            for k in 0..n {
-                ut.extend_from_slice(&u[2 * k * bps..][..bps]);
-                vt.extend_from_slice(&v[2 * k * bps..][..bps]);
-            }
-            if bps == 2 {
-                interleave_row_16(out, &ut, &vt, shift);
-            } else {
-                interleave_row_8(out, &ut, &vt);
-            }
-        }
-        let mut seed = 0x8765_4321u32;
-        let src: Vec<u8> = (0..32768)
-            .map(|_| {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (seed >> 24) as u8
-            })
-            .collect();
-        // Odd, block-edge, 1080p and 4K luma widths, at unaligned offsets.
-        for w in (1usize..70).chain([95, 96, 97, 127, 128, 129, 1919, 1920, 3839, 3840, 4096]) {
-            let cw = w.div_ceil(2);
-            for off in [0usize, 1, 5] {
-                let u = &src[off..off + w];
-                let v = &src[off + 9000..off + 9000 + w];
-                let (mut a, mut b) = (vec![0xaa; 2 * cw + off], vec![0xaa; 2 * cw + off]);
-                interleave_even_row_8(&mut a[off..], u, v);
-                reference(&mut b[off..], u, v, 1, 0);
-                assert_eq!(a, b, "8-bit w={w} off={off}");
-                for shift in [0u32, 4, 6, 7] {
-                    let u = &src[off..off + 2 * w];
-                    let v = &src[off + 16000..off + 16000 + 2 * w];
-                    let (mut a, mut b) = (vec![0x55; 4 * cw + 3], vec![0x55; 4 * cw + 3]);
-                    interleave_even_row_16(&mut a[3..], u, v, shift);
-                    reference(&mut b[3..], u, v, 2, shift);
-                    assert_eq!(a, b, "16-bit w={w} off={off} shift={shift}");
-                }
-            }
-        }
-        // Short outputs and rows bound the pair count like before.
-        let (mut a, mut b) = (vec![0; 64], vec![0; 64]);
-        interleave_even_row_8(&mut a[..10], &src[..300], &src[300..600]);
-        reference(&mut b[..10], &src[..300], &src[300..600], 1, 0);
-        assert_eq!(a, b);
+    fn downsampled_444_chroma_filters_neighbours() {
+        // A flat row stays flat; a lone spike spreads 1/4 to each side.
+        let mut out = [0u8; 8];
+        downsample_interleave_row_8(&mut out, &[100; 8], &[200; 8]);
+        assert_eq!(out, [100, 200, 100, 200, 100, 200, 100, 200]);
+        // Pair k centres on sample 2k: u = [0, 0, 0, 80, 0, 0, 0, 0].
+        let u = [0, 0, 0, 80, 0, 0, 0, 0];
+        downsample_interleave_row_8(&mut out, &u, &[128; 8]);
+        assert_eq!(out, [0, 128, 20, 128, 20, 128, 0, 128]);
+        // Odd width: the last sample repeats past the edge.
+        let mut out = [0u8; 4];
+        downsample_interleave_row_8(&mut out, &[10, 20, 30], &[40, 40, 40]);
+        assert_eq!(
+            out,
+            [(10 * 3 + 20 + 2) / 4, 40, (20 + 2 * 30 + 30 + 2) / 4, 40]
+        );
+        // 16-bit: the same filter, then shifted to P010's top bits.
+        let le = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let mut out = [0u8; 8];
+        downsample_interleave_row_16(&mut out, &le(&[0, 0, 0, 800]), &le(&[512; 4]), 6);
+        assert_eq!(out.to_vec(), le(&[0, 512 << 6, 200 << 6, 512 << 6]));
+        // Short outputs bound the pair count.
+        let mut out = [0xaau8; 6];
+        downsample_interleave_row_8(&mut out[..2], &[1; 300], &[2; 300]);
+        assert_eq!(out, [1, 2, 0xaa, 0xaa, 0xaa, 0xaa]);
     }
 
     #[test]
@@ -1604,8 +1518,11 @@ mod tests {
             strides: [4, 4, 4],
         };
         let out = pack(&p);
-        assert_eq!(out.uv_plane, vec![0, 0, 2, 2, 20, 20, 22, 22]);
-        // 4:2:2, 4x4: chroma 2 wide, 4 tall; rows 0 and 2 are kept.
+        // Rows 2r and 2r + 1 average to 20r + 5 + col; the 1-2-1 column
+        // tap keeps a ramp's centre value (column 0 repeats its edge and
+        // rounds to the same 5 / 25).
+        assert_eq!(out.uv_plane, vec![5, 5, 7, 7, 25, 25, 27, 27]);
+        // 4:2:2, 4x4: chroma 2 wide, 4 tall; rows 0+1 and 2+3 average.
         let c: Vec<u8> = (0..4)
             .flat_map(|r| (0..2).map(move |c| 10 * r + c))
             .collect();
@@ -1617,7 +1534,7 @@ mod tests {
             planes: [&y, &c, &c],
             strides: [4, 2, 2],
         };
-        assert_eq!(pack(&p).uv_plane, vec![0, 0, 1, 1, 20, 20, 21, 21]);
+        assert_eq!(pack(&p).uv_plane, vec![5, 5, 6, 6, 25, 25, 26, 26]);
         let p = Planar {
             width: 4,
             height: 4,

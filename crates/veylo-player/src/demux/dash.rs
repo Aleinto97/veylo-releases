@@ -26,21 +26,21 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::blocking::{Client, Response};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING};
-use reqwest::StatusCode;
 use url::Url;
 
 use super::dash_mpd::{
-    expand_segments, parse_mpd, DashAdaptationSet, DashManifest, DashPeriod, DashRepresentation,
-    MAX_MPD_BYTES as MPD_BYTE_LIMIT,
+    base_url_layers, expand_segments_relative, parse_byte_range, parse_mpd, DashAdaptationSet,
+    DashManifest, DashManifestType, DashPeriod, DashRepresentation, DashSegmentBase,
+    MAX_EXPANDED_SEGMENTS, MAX_MPD_BYTES as MPD_BYTE_LIMIT,
 };
 use super::mp4::Mp4Demuxer;
+use crate::io::net::HttpGetter;
+use crate::io::CancelToken;
 use crate::{
     AudioCodec, AudioTrackInfo, Demuxer, MediaInfo, Packet, PlayerError, Result, TrackKind,
 };
@@ -49,18 +49,16 @@ use crate::{
 const MAX_MPD_BYTES: u64 = MPD_BYTE_LIMIT as u64;
 /// Largest fMP4 initialization segment accepted (16 MiB).
 const MAX_INIT_BYTES: u64 = 16 << 20;
-/// Largest fMP4 media segment accepted (64 MiB).
-const MAX_SEGMENT_BYTES: u64 = 64 << 20;
-/// Maximum buffer preallocated from a server-declared `Content-Length` (16 MiB).
-const PREALLOC_CAP: u64 = 16 << 20;
+/// Largest fMP4 media segment accepted (256 MiB: a 10 s segment at 200 Mb/s).
+const MAX_SEGMENT_BYTES: u64 = 256 << 20;
+/// Largest `sidx` segment index read for a `SegmentBase` representation.
+const MAX_INDEX_BYTES: u64 = 4 << 20;
+/// `BaseURL` combinations tried for one segment (the first is preferred).
+const MAX_BASES: usize = 4;
 /// Track ids for separate audio AdaptationSets (`AUDIO_TRACK_BASE + index`).
 const AUDIO_TRACK_BASE: u32 = 0x0001_0000;
-/// HTTP request timeout.
+/// Longest stall of one HTTP wait (connect, each body read).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// Maximum retries on transient HTTP failures (5xx, 429, timeout).
-const MAX_HTTP_RETRIES: u32 = 2;
-/// Maximum retry backoff.
-const MAX_BACKOFF: Duration = Duration::from_millis(500);
 
 fn err(msg: impl Into<String>) -> PlayerError {
     PlayerError::Demux(msg.into())
@@ -150,185 +148,160 @@ fn host_label(url: &Url) -> String {
     }
 }
 
-fn is_loopback(url: &Url) -> bool {
-    match url.host() {
-        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Fetching
 // ---------------------------------------------------------------------------
 
-enum FetchFailure {
-    Transient(String),
-    Fatal(String),
-}
-
-fn describe_reqwest_error(e: reqwest::Error) -> FetchFailure {
-    let transient = e.is_timeout() || e.is_connect() || e.is_request() || e.is_body();
-    let e = e.without_url();
-    let mut msg = e.to_string();
-    let mut source = std::error::Error::source(&e);
-    while let Some(s) = source {
-        msg.push_str(": ");
-        msg.push_str(&s.to_string());
-        source = s.source();
-    }
-    if transient {
-        FetchFailure::Transient(msg)
-    } else {
-        FetchFailure::Fatal(msg)
-    }
-}
-
-fn build_headers(pairs: &[(String, String)]) -> Result<HeaderMap> {
-    let mut map = HeaderMap::new();
-    for (name, value) in pairs {
-        let name = HeaderName::from_bytes(name.trim().as_bytes())
-            .map_err(|_| PlayerError::Network("invalid HTTP header name".into()))?;
-        let mut value = HeaderValue::from_str(value.trim())
-            .map_err(|_| PlayerError::Network(format!("invalid value for HTTP header {name}")))?;
-        value.set_sensitive(true);
-        map.append(name, value);
-    }
-    map.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-    Ok(map)
-}
-
-fn read_limited(resp: Response, limit: u64) -> std::result::Result<Vec<u8>, FetchFailure> {
-    let hint = resp
-        .content_length()
-        .map_or(0, |n| n.min(limit).min(PREALLOC_CAP));
-    let mut body = Vec::with_capacity(usize::try_from(hint).unwrap_or(0));
-    let mut reader = resp.take(limit.saturating_add(1));
-    let mut chunk = vec![0u8; 64 << 10];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => body.extend_from_slice(&chunk[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => {
-                return Err(FetchFailure::Transient(format!(
-                    "reading body: {}",
-                    e.kind()
-                )))
-            }
-        }
-    }
-    if body.len() as u64 > limit {
-        return Err(FetchFailure::Fatal(format!(
-            "response larger than {limit} bytes"
-        )));
-    }
-    Ok(body)
-}
-
+/// Loads manifests, segments and segment indexes from HTTP(S) (see
+/// [`HttpGetter`]: headers scoped to the manifest's origin, retries within
+/// a time budget, cancellation) or local files.
 struct Fetcher {
-    headers: Vec<(String, String)>,
-    header_map: Option<HeaderMap>,
-    client: Option<Client>,
+    http: HttpGetter,
 }
 
 impl Fetcher {
-    fn new(headers: &[(String, String)]) -> Self {
+    fn new(headers: &[(String, String)], cancel: Option<CancelToken>) -> Self {
         Self {
-            headers: headers.to_vec(),
-            header_map: None,
-            client: None,
+            http: HttpGetter::new(headers, REQUEST_TIMEOUT, cancel),
         }
     }
 
-    fn client(&mut self, url: &Url) -> Result<Client> {
-        if let Some(c) = &self.client {
-            return Ok(c.clone());
-        }
-        let header_map = build_headers(&self.headers)?;
-        let (client, _) = crate::io::http::shared_client(is_loopback(url), REQUEST_TIMEOUT)
-            .map_err(|e| {
-                let (FetchFailure::Transient(m) | FetchFailure::Fatal(m)) =
-                    describe_reqwest_error(e);
-                PlayerError::Network(format!("HTTP client setup: {m}"))
-            })?;
-        self.header_map = Some(header_map);
-        self.client = Some(client.clone());
-        Ok(client)
+    fn cancelled(&self) -> bool {
+        self.http.cancelled()
     }
 
-    fn fetch(&mut self, loc: &Location, what: &str, limit: u64) -> Result<Vec<u8>> {
+    /// The whole resource at `loc`, or `range` (`(offset, length)`) of it;
+    /// also where it was found (the final URL after redirects).
+    fn fetch_at(
+        &mut self,
+        loc: &Location,
+        range: Option<(u64, u64)>,
+        what: &str,
+        limit: u64,
+    ) -> Result<(Vec<u8>, Location)> {
         match loc {
             Location::Path(p) => {
-                let f = std::fs::File::open(p)
-                    .map_err(|e| err(format!("DASH {what} could not be opened: {}", e.kind())))?;
+                let open_err =
+                    |e: std::io::Error| err(format!("DASH {what} could not be read: {}", e.kind()));
+                let mut f = std::fs::File::open(p).map_err(open_err)?;
                 let mut buf = Vec::new();
-                f.take(limit.saturating_add(1))
-                    .read_to_end(&mut buf)
-                    .map_err(|e| err(format!("DASH {what} could not be read: {}", e.kind())))?;
-                if buf.len() as u64 > limit {
-                    return Err(err(format!("DASH {what} larger than {limit} bytes")));
-                }
-                Ok(buf)
-            }
-            Location::Url(url) => {
-                let client = self.client(url)?;
-                let headers = self.header_map.clone().unwrap_or_default();
-                let label = host_label(url);
-                let mut tries = 0u32;
-                loop {
-                    match Self::try_get(&client, &headers, url, limit) {
-                        Ok(body) => return Ok(body),
-                        Err(FetchFailure::Transient(msg)) if tries < MAX_HTTP_RETRIES => {
-                            let backoff =
-                                Duration::from_millis(100 << tries.min(4)).min(MAX_BACKOFF);
-                            log::warn!(
-                                "dash: {label} {what} failed ({msg}); retry {} of {} in {backoff:?}",
-                                tries + 1,
-                                MAX_HTTP_RETRIES
-                            );
-                            std::thread::sleep(backoff);
-                            tries += 1;
+                match range {
+                    Some((offset, length)) => {
+                        if length > limit {
+                            return Err(err(format!("DASH {what} larger than {limit} bytes")));
                         }
-                        Err(FetchFailure::Transient(msg) | FetchFailure::Fatal(msg)) => {
-                            return Err(PlayerError::Network(format!(
-                                "DASH {what} from {label}: {msg}"
-                            )));
+                        f.seek(SeekFrom::Start(offset)).map_err(open_err)?;
+                        f.take(length).read_to_end(&mut buf).map_err(open_err)?;
+                        if (buf.len() as u64) < length {
+                            return Err(err(format!("DASH {what}: byte range outside the file")));
+                        }
+                    }
+                    None => {
+                        f.take(limit.saturating_add(1))
+                            .read_to_end(&mut buf)
+                            .map_err(open_err)?;
+                        if buf.len() as u64 > limit {
+                            return Err(err(format!("DASH {what} larger than {limit} bytes")));
                         }
                     }
                 }
+                Ok((buf, loc.clone()))
+            }
+            Location::Url(url) => {
+                let (bytes, final_url) =
+                    self.http
+                        .get_interruptible(url, range, limit, &format!("DASH {what}"))?;
+                Ok((bytes, Location::Url(final_url)))
             }
         }
     }
 
-    fn try_get(
-        client: &Client,
-        headers: &HeaderMap,
-        url: &Url,
+    /// `media` (or the base itself when empty) resolved against each of
+    /// `bases` in turn until one serves it: further `BaseURL`s are failover.
+    fn fetch_ref(
+        &mut self,
+        bases: &[Location],
+        media: &str,
+        range: Option<(u64, u64)>,
+        what: &str,
         limit: u64,
-    ) -> std::result::Result<Vec<u8>, FetchFailure> {
-        let resp = client
-            .get(url.clone())
-            .headers(headers.clone())
-            .send()
-            .map_err(describe_reqwest_error)?;
-        let status = resp.status();
-        if status.is_server_error()
-            || status == StatusCode::TOO_MANY_REQUESTS
-            || status == StatusCode::REQUEST_TIMEOUT
-        {
-            return Err(FetchFailure::Transient(format!("HTTP {status}")));
+    ) -> Result<Vec<u8>> {
+        let mut last_err = None;
+        for (i, base) in bases.iter().enumerate() {
+            let loc = join_ref(base, media)?;
+            match self.fetch_at(&loc, range, what, limit) {
+                Ok((bytes, _)) => return Ok(bytes),
+                Err(e) if self.cancelled() => return Err(e),
+                Err(e) => {
+                    if i + 1 < bases.len() {
+                        log::warn!(
+                            "dash: {what} from {} failed ({e}); trying the next BaseURL",
+                            base.label()
+                        );
+                    }
+                    last_err = Some(e);
+                }
+            }
         }
-        if !status.is_success() {
-            return Err(FetchFailure::Fatal(format!("HTTP {status}")));
-        }
-        read_limited(resp, limit)
+        Err(last_err.unwrap_or_else(|| err(format!("DASH {what}: no BaseURL to fetch from"))))
     }
 
-    fn fetch_text(&mut self, loc: &Location, what: &str) -> Result<String> {
-        let bytes = self.fetch(loc, what, MAX_MPD_BYTES)?;
-        String::from_utf8(bytes).map_err(|_| err(format!("DASH {what} is not UTF-8 text")))
+    fn fetch_text(&mut self, loc: &Location, what: &str) -> Result<(String, Location)> {
+        let (bytes, base) = self.fetch_at(loc, None, what, MAX_MPD_BYTES)?;
+        let text =
+            String::from_utf8(bytes).map_err(|_| err(format!("DASH {what} is not UTF-8 text")))?;
+        Ok((text, base))
+    }
+}
+
+/// Resolves `reference` against `base` like a browser (RFC 3986): `BaseURL`
+/// levels and segment references alike. An empty reference is `base`
+/// itself. Local manifests resolve through `file:` URLs so a directory
+/// `BaseURL` (`video/`) keeps its meaning; remote ones never reach files.
+fn join_ref(base: &Location, reference: &str) -> Result<Location> {
+    let r = reference.trim();
+    if r.is_empty() {
+        return Ok(base.clone());
+    }
+    match base {
+        Location::Url(_) => base.resolve(r),
+        Location::Path(p) => {
+            let abs = if p.is_absolute() {
+                p.clone()
+            } else {
+                std::env::current_dir()
+                    .map_err(|e| err(format!("DASH local path: {}", e.kind())))?
+                    .join(p)
+            };
+            // A directory BaseURL ("video/") keeps its trailing slash so the
+            // next layer joins inside it rather than next to it.
+            let raw = abs.as_os_str().to_string_lossy();
+            let is_dir = raw.ends_with('/') || raw.ends_with(std::path::MAIN_SEPARATOR);
+            let file_url = if is_dir {
+                Url::from_directory_path(&abs)
+            } else {
+                Url::from_file_path(&abs)
+            };
+            let Ok(file_url) = file_url else {
+                return base.resolve(r);
+            };
+            let joined = file_url
+                .join(r)
+                .map_err(|_| err("invalid relative URI in DASH manifest"))?;
+            match joined.scheme() {
+                "file" => {
+                    let dir = joined.path().ends_with('/');
+                    joined
+                        .to_file_path()
+                        .map(|p| Location::Path(if dir { p.join("") } else { p }))
+                        .map_err(|_| err("invalid file:// URI in DASH manifest"))
+                }
+                "http" | "https" => Ok(Location::Url(joined)),
+                s => Err(err(format!(
+                    "unsupported URI scheme {s:?} in DASH manifest"
+                ))),
+            }
+        }
     }
 }
 
@@ -495,44 +468,277 @@ fn select_audio_representation(adaptation: &DashAdaptationSet) -> Option<&DashRe
 // Segments & Caching
 // ---------------------------------------------------------------------------
 
+/// What to fetch for a segment or init section: a reference (empty: the
+/// representation's `BaseURL` itself) and an optional byte range, resolved
+/// against the stream's `BaseURL` candidates.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MediaRef {
+    media: String,
+    range: Option<(u64, u64)>,
+}
+
 #[derive(Clone)]
 struct ResolvedSegment {
     number: u64,
-    url: Location,
-    init_url: Option<Location>,
+    media: MediaRef,
+    init: Option<MediaRef>,
+    /// Where `media` and `init` resolve, in order of preference (further
+    /// `BaseURL`s are failover).
+    bases: Arc<Vec<Location>>,
+    /// Presentation time of the segment start.
     start_secs: f64,
     duration_secs: f64,
+    /// Seconds added to the segment's own timestamps: its period's start
+    /// minus `presentationTimeOffset`.
+    time_offset: f64,
 }
 
-fn resolve_segments(
-    base: &Location,
-    manifest: &DashManifest,
-    period: &DashPeriod,
-    adaptation: &DashAdaptationSet,
-    rep: &DashRepresentation,
-) -> Result<Vec<ResolvedSegment>> {
-    let expanded = expand_segments(manifest, period, adaptation, rep);
-    let mut out = Vec::with_capacity(expanded.len());
-    for seg in expanded {
-        let url = base.resolve(&seg.url)?;
-        let init_url = seg
-            .init_url
-            .as_deref()
-            .map(|u| base.resolve(u))
-            .transpose()?;
-        out.push(ResolvedSegment {
-            number: seg.number,
-            url,
-            init_url,
-            start_secs: seg.start_secs,
-            duration_secs: seg.duration_secs,
-        });
+/// The `BaseURL` chains of a representation, resolved level by level from
+/// `root` (the manifest's final URL): the first `BaseURL` of every level
+/// first, then each alternative of one level (at most [`MAX_BASES`]).
+fn base_candidates(root: &Location, layers: [&[String]; 4]) -> Result<Vec<Location>> {
+    let mut picks = vec![[0usize; 4]];
+    for (level, urls) in layers.iter().enumerate() {
+        for alt in 1..urls.len() {
+            let mut pick = [0usize; 4];
+            pick[level] = alt;
+            picks.push(pick);
+        }
+    }
+    let mut out: Vec<Location> = Vec::new();
+    for (n, pick) in picks.iter().enumerate() {
+        if out.len() >= MAX_BASES {
+            break;
+        }
+        let mut loc = root.clone();
+        let mut usable = true;
+        for (level, urls) in layers.iter().enumerate() {
+            let Some(b) = urls.get(pick[level]) else {
+                continue;
+            };
+            match join_ref(&loc, b) {
+                Ok(next) => loc = next,
+                // The preferred chain must resolve; an alternative may not.
+                Err(e) if n == 0 => return Err(e),
+                Err(_) => {
+                    usable = false;
+                    break;
+                }
+            }
+        }
+        if usable && !out.contains(&loc) {
+            out.push(loc);
+        }
     }
     Ok(out)
 }
 
+/// The segments of `rep` in `period` (starting at `period_start` seconds of
+/// the presentation): `SegmentTemplate`, `SegmentList`, or `SegmentBase`
+/// (whose `sidx` index is fetched here).
+fn resolve_segments(
+    fetcher: &mut Fetcher,
+    root: &Location,
+    manifest: &DashManifest,
+    period: &DashPeriod,
+    adaptation: &DashAdaptationSet,
+    rep: &DashRepresentation,
+    period_start: f64,
+) -> Result<Vec<ResolvedSegment>> {
+    let bases = Arc::new(base_candidates(
+        root,
+        base_url_layers(manifest, period, adaptation, rep),
+    )?);
+    let expanded = expand_segments_relative(manifest, period, adaptation, rep);
+    if expanded.is_empty() {
+        if let Some(sb) = rep
+            .segment_base
+            .as_ref()
+            .or(adaptation.segment_base.as_ref())
+        {
+            return index_segments(fetcher, &bases, sb, period_start);
+        }
+        return Ok(Vec::new());
+    }
+    Ok(expanded
+        .into_iter()
+        .map(|seg| ResolvedSegment {
+            number: seg.number,
+            media: MediaRef {
+                media: seg.url,
+                range: seg.media_range,
+            },
+            init: seg.init_url.map(|media| MediaRef {
+                media,
+                range: seg.init_range,
+            }),
+            bases: Arc::clone(&bases),
+            start_secs: period_start + seg.start_secs,
+            duration_secs: seg.duration_secs,
+            time_offset: period_start - seg.presentation_time_offset_secs,
+        })
+        .collect())
+}
+
+/// A parsed `sidx` box.
+#[derive(Debug, PartialEq)]
+struct SegmentIndex {
+    timescale: u32,
+    earliest: u64,
+    /// File offset of the first referenced byte.
+    first_offset: u64,
+    /// `(size in bytes, duration in timescale units)` of each subsegment.
+    refs: Vec<(u64, u64)>,
+}
+
+/// Finds and parses the `sidx` box in `data`, which starts at file offset
+/// `at` (offsets in the box count from its end).
+fn parse_sidx(data: &[u8], at: u64) -> Result<SegmentIndex> {
+    let bad = || err("DASH segment index (sidx) is malformed");
+    let be32 = |b: &[u8], i: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?))
+    };
+    let be64 = |b: &[u8], i: usize| -> Option<u64> {
+        Some(u64::from_be_bytes(b.get(i..i + 8)?.try_into().ok()?))
+    };
+    let mut pos = 0usize;
+    while pos + 8 <= data.len() {
+        let size32 = be32(data, pos).ok_or_else(bad)?;
+        let kind = &data[pos + 4..pos + 8];
+        let (size, header) = match size32 {
+            1 => (be64(data, pos + 8).ok_or_else(bad)?, 16usize),
+            0 => ((data.len() - pos) as u64, 8),
+            n => (u64::from(n), 8),
+        };
+        if size < header as u64 {
+            return Err(bad());
+        }
+        if kind != b"sidx" {
+            pos = usize::try_from(size)
+                .ok()
+                .and_then(|s| pos.checked_add(s))
+                .ok_or_else(bad)?;
+            continue;
+        }
+        let body_end = usize::try_from(size)
+            .ok()
+            .and_then(|s| pos.checked_add(s))
+            .filter(|&e| e <= data.len())
+            .ok_or_else(bad)?;
+        let b = &data[pos + header..body_end];
+        let version = *b.first().ok_or_else(bad)?;
+        let timescale = be32(b, 8).ok_or_else(bad)?;
+        let (earliest, first_offset, mut i) = if version == 0 {
+            (
+                u64::from(be32(b, 12).ok_or_else(bad)?),
+                u64::from(be32(b, 16).ok_or_else(bad)?),
+                20,
+            )
+        } else {
+            (
+                be64(b, 12).ok_or_else(bad)?,
+                be64(b, 20).ok_or_else(bad)?,
+                28,
+            )
+        };
+        let count = b
+            .get(i + 2..i + 4)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .ok_or_else(bad)?;
+        i += 4;
+        let mut refs = Vec::with_capacity(usize::from(count));
+        for _ in 0..count {
+            let word = be32(b, i).ok_or_else(bad)?;
+            let duration = be32(b, i + 4).ok_or_else(bad)?;
+            if word & 0x8000_0000 != 0 {
+                return Err(err("DASH hierarchical segment index is not supported"));
+            }
+            refs.push((u64::from(word & 0x7FFF_FFFF), u64::from(duration)));
+            i += 12;
+            if refs.len() >= MAX_EXPANDED_SEGMENTS {
+                break;
+            }
+        }
+        if timescale == 0 {
+            return Err(bad());
+        }
+        let anchor = at
+            .checked_add(body_end as u64)
+            .and_then(|a| a.checked_add(first_offset))
+            .ok_or_else(bad)?;
+        return Ok(SegmentIndex {
+            timescale,
+            earliest,
+            first_offset: anchor,
+            refs,
+        });
+    }
+    Err(err("DASH segment index has no sidx box"))
+}
+
+/// The segments of a `SegmentBase` representation: byte ranges of one file
+/// listed by its `sidx` index (fetched from `indexRange`).
+fn index_segments(
+    fetcher: &mut Fetcher,
+    bases: &Arc<Vec<Location>>,
+    sb: &DashSegmentBase,
+    period_start: f64,
+) -> Result<Vec<ResolvedSegment>> {
+    let (index_at, index_len) = sb
+        .index_range
+        .as_deref()
+        .and_then(parse_byte_range)
+        .ok_or_else(|| err("DASH SegmentBase without a valid indexRange"))?;
+    let data = fetcher.fetch_ref(
+        bases,
+        "",
+        Some((index_at, index_len)),
+        "segment index",
+        MAX_INDEX_BYTES,
+    )?;
+    let index = parse_sidx(&data, index_at)?;
+    let ts = f64::from(index.timescale);
+    let pto_secs = sb.presentation_time_offset.unwrap_or(0) as f64
+        / sb.timescale
+            .filter(|&t| t > 0)
+            .unwrap_or(u64::from(index.timescale)) as f64;
+    // The init section: as declared, else everything before the index.
+    let init_range = sb
+        .initialization_range
+        .as_deref()
+        .and_then(parse_byte_range)
+        .or((index_at > 0).then_some((0, index_at)));
+    let init = MediaRef {
+        media: sb.initialization_url.clone().unwrap_or_default(),
+        range: init_range,
+    };
+    let mut segments = Vec::with_capacity(index.refs.len());
+    let mut offset = index.first_offset;
+    let mut t = index.earliest;
+    for (i, &(size, dur)) in index.refs.iter().enumerate() {
+        segments.push(ResolvedSegment {
+            number: i as u64 + 1,
+            media: MediaRef {
+                media: String::new(),
+                range: Some((offset, size)),
+            },
+            init: Some(init.clone()),
+            bases: Arc::clone(bases),
+            start_secs: period_start + t as f64 / ts - pto_secs,
+            duration_secs: dur as f64 / ts,
+            time_offset: period_start - pto_secs,
+        });
+        offset = offset.saturating_add(size);
+        t = t.saturating_add(dur);
+    }
+    Ok(segments)
+}
+
+/// An init section: where it lives and its byte range, if any.
+type InitKey = (Location, Option<(u64, u64)>);
+
 struct InitCache {
-    entries: HashMap<Location, Arc<Vec<u8>>>,
+    entries: HashMap<InitKey, Arc<Vec<u8>>>,
     fetches: u64,
 }
 
@@ -544,13 +750,28 @@ impl InitCache {
         }
     }
 
-    fn get_or_fetch(&mut self, fetcher: &mut Fetcher, loc: &Location) -> Result<Arc<Vec<u8>>> {
-        if let Some(cached) = self.entries.get(loc) {
+    fn get_or_fetch(
+        &mut self,
+        fetcher: &mut Fetcher,
+        bases: &[Location],
+        init: &MediaRef,
+    ) -> Result<Arc<Vec<u8>>> {
+        let first = bases
+            .first()
+            .ok_or_else(|| err("DASH init segment has no BaseURL"))?;
+        let key = (join_ref(first, &init.media)?, init.range);
+        if let Some(cached) = self.entries.get(&key) {
             return Ok(Arc::clone(cached));
         }
-        let bytes = fetcher.fetch(loc, "init segment", MAX_INIT_BYTES)?;
+        let bytes = fetcher.fetch_ref(
+            bases,
+            &init.media,
+            init.range,
+            "init segment",
+            MAX_INIT_BYTES,
+        )?;
         let arc = Arc::new(bytes);
-        self.entries.insert(loc.clone(), Arc::clone(&arc));
+        self.entries.insert(key, Arc::clone(&arc));
         self.fetches += 1;
         Ok(arc)
     }
@@ -613,24 +834,32 @@ impl SegmentStream {
                 ))
             })?
             .clone();
-        let init_loc = seg.init_url.as_ref().ok_or_else(|| {
+        let init = seg.init.as_ref().ok_or_else(|| {
             err(format!(
                 "DASH {} segment missing init URL",
                 self.what_prefix
             ))
         })?;
-        let init_bytes = init_cache.get_or_fetch(fetcher, init_loc)?;
+        let init_bytes = init_cache.get_or_fetch(fetcher, &seg.bases, init)?;
         let what = format!("{} segment {}", self.what_prefix, seg.number);
-        let seg_bytes = fetcher.fetch(&seg.url, &what, MAX_SEGMENT_BYTES)?;
+        let seg_bytes = fetcher.fetch_ref(
+            &seg.bases,
+            &seg.media.media,
+            seg.media.range,
+            &what,
+            MAX_SEGMENT_BYTES,
+        )?;
         let mut demux = Mp4Demuxer::open_segment(&init_bytes, &seg_bytes)?;
         self.segments_fetched += 1;
 
-        // Detect whether segment timestamps are already absolute (tfdt >= ~seg.start_secs)
-        // or relative to 0.
-        let mut offset = 0.0;
-        if seg.start_secs > 0.1 {
+        // Container times plus the period start minus presentationTimeOffset
+        // are presentation times. A segment whose own times restart at 0
+        // (no absolute `tfdt`) is placed at its manifest start instead.
+        let expected = seg.start_secs - seg.time_offset;
+        let mut offset = seg.time_offset;
+        if expected > 0.1 {
             if let Ok(Some(first)) = demux.next_packet() {
-                if first.pts_secs < seg.start_secs * 0.5 && first.pts_secs < 0.1 {
+                if first.pts_secs < expected * 0.5 && first.pts_secs < 0.1 {
                     offset = seg.start_secs;
                 }
             }
@@ -748,8 +977,18 @@ impl fmt::Debug for DashDemuxer {
 
 impl DashDemuxer {
     /// Opens an `http://` / `https://` VOD MPD manifest, sending `headers` on
-    /// every request. URLs and header values are never logged.
+    /// every request to its origin (only the public ones elsewhere). URLs
+    /// and header values are never logged.
     pub fn open_url(url: &str, headers: &[(String, String)]) -> Result<Self> {
+        Self::open_url_with(url, headers, None)
+    }
+
+    /// [`Self::open_url`] with a cancel token that stops every network wait.
+    pub(crate) fn open_url_with(
+        url: &str,
+        headers: &[(String, String)],
+        cancel: Option<CancelToken>,
+    ) -> Result<Self> {
         let parsed =
             Url::parse(url).map_err(|_| PlayerError::Network("invalid DASH URL".into()))?;
         if parsed.scheme() != "http" && parsed.scheme() != "https" {
@@ -758,12 +997,25 @@ impl DashDemuxer {
                 parsed.scheme()
             )));
         }
-        Self::open_location(Location::Url(parsed), Fetcher::new(headers))
+        Self::open_location(Location::Url(parsed), Fetcher::new(headers, cancel))
+    }
+
+    /// Opens a manifest already downloaded from `url` (the final URL after
+    /// redirects: relative references resolve against it).
+    pub(crate) fn open_url_text(
+        url: Url,
+        headers: &[(String, String)],
+        cancel: Option<CancelToken>,
+        xml: &str,
+    ) -> Result<Self> {
+        let mut fetcher = Fetcher::new(headers, cancel);
+        fetcher.http.set_origin(&url);
+        Self::open_xml(Location::Url(url), fetcher, xml)
     }
 
     /// Opens a local `.mpd` manifest, resolving relative segment paths on disk.
     pub fn open_file(path: &Path) -> Result<Self> {
-        Self::open_location(Location::Path(path.to_path_buf()), Fetcher::new(&[]))
+        Self::open_location(Location::Path(path.to_path_buf()), Fetcher::new(&[], None))
     }
 
     /// Number of unique init segments fetched so far.
@@ -779,41 +1031,98 @@ impl DashDemuxer {
     }
 
     fn open_location(loc: Location, mut fetcher: Fetcher) -> Result<Self> {
-        let xml = fetcher.fetch_text(&loc, "manifest")?;
-        Self::open_xml(loc, fetcher, &xml)
+        let (xml, base) = fetcher.fetch_text(&loc, "manifest")?;
+        Self::open_xml(base, fetcher, &xml)
     }
 
+    /// Opens the presentation of manifest `xml`, found at `loc` (its final
+    /// URL: the root of every relative reference). Periods play one after
+    /// another, each with its own representations.
     fn open_xml(loc: Location, mut fetcher: Fetcher, xml: &str) -> Result<Self> {
         let label = loc.label();
         let manifest = parse_mpd(xml)?;
+        if manifest.manifest_type == DashManifestType::Dynamic {
+            return Err(err("live (dynamic) DASH manifests are not supported"));
+        }
         if manifest.periods.is_empty() {
             return Err(err("DASH manifest has no <Period> elements"));
         }
 
-        // Find the first period containing a playable video AdaptationSet.
-        let (period, video_ad, video_rep) = manifest
-            .periods
-            .iter()
-            .find_map(|p| select_video_representation(p).map(|(ad, rep)| (p, ad, rep)))
-            .ok_or_else(|| err("DASH manifest has no playable video AdaptationSet"))?;
-
-        let video_segments = resolve_segments(&loc, &manifest, period, video_ad, video_rep)?;
+        // Video: the best playable representation of every period, back to
+        // back on the presentation timeline.
+        let mut video_segments = Vec::new();
+        let mut first_video: Option<(&DashPeriod, &DashRepresentation, f64)> = None;
+        let mut period_end = 0.0f64;
+        let mut period_starts = Vec::with_capacity(manifest.periods.len());
+        for period in &manifest.periods {
+            let start = period.start.unwrap_or(period_end);
+            period_starts.push(start);
+            let Some((ad, rep)) = select_video_representation(period) else {
+                period_end = period.duration.map_or(start, |d| start + d);
+                continue;
+            };
+            let segs = resolve_segments(&mut fetcher, &loc, &manifest, period, ad, rep, start)?;
+            let seg_end = segs
+                .last()
+                .map_or(start, |s| s.start_secs + s.duration_secs);
+            period_end = period.duration.map_or(seg_end, |d| start + d);
+            if first_video.is_none() && !segs.is_empty() {
+                first_video = Some((period, rep, start));
+            }
+            video_segments.extend(segs);
+        }
+        let (period, video_rep, first_start) =
+            first_video.ok_or_else(|| err("DASH manifest has no playable video AdaptationSet"))?;
         if video_segments.is_empty() {
             return Err(err("DASH video representation has no segments"));
         }
 
-        // Resolve any separate audio AdaptationSets in the same period.
+        // Separate audio AdaptationSets of the first video period are the
+        // tracks; later periods continue each with the set of the same
+        // language (else the same position among their audio sets).
         let mut audio_specs = Vec::new();
-        for ad in &period.adaptation_sets {
-            if !is_audio_adaptation(ad) {
-                continue;
-            }
+        let audio_sets: Vec<&DashAdaptationSet> = period
+            .adaptation_sets
+            .iter()
+            .filter(|a| is_audio_adaptation(a))
+            .collect();
+        for (pos, ad) in audio_sets.iter().enumerate() {
             let Some(rep) = select_audio_representation(ad) else {
                 continue;
             };
-            let segments = resolve_segments(&loc, &manifest, period, ad, rep)?;
+            let mut segments =
+                resolve_segments(&mut fetcher, &loc, &manifest, period, ad, rep, first_start)?;
             if segments.is_empty() {
                 continue;
+            }
+            for (later, &start) in manifest.periods.iter().zip(&period_starts) {
+                if start <= first_start {
+                    continue;
+                }
+                let sets: Vec<&DashAdaptationSet> = later
+                    .adaptation_sets
+                    .iter()
+                    .filter(|a| is_audio_adaptation(a))
+                    .collect();
+                let matched = sets
+                    .iter()
+                    .find(|a| a.lang.is_some() && a.lang == ad.lang)
+                    .or_else(|| sets.get(pos))
+                    .copied();
+                let Some((later_ad, later_rep)) =
+                    matched.and_then(|a| select_audio_representation(a).map(|r| (a, r)))
+                else {
+                    continue;
+                };
+                segments.extend(resolve_segments(
+                    &mut fetcher,
+                    &loc,
+                    &manifest,
+                    later,
+                    later_ad,
+                    later_rep,
+                    start,
+                )?);
             }
             let idx = audio_specs.len();
             let lang = ad.lang.clone().unwrap_or_default();
@@ -848,7 +1157,11 @@ impl DashDemuxer {
 
         let duration = manifest
             .media_presentation_duration
-            .or(period.duration)
+            .or(if manifest.periods.len() == 1 {
+                period.duration
+            } else {
+                None
+            })
             .filter(|d| d.is_finite() && *d > 0.0)
             .unwrap_or_else(|| video.total_duration());
 
@@ -1554,5 +1867,338 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("larger than"), "{msg}");
         assert!(!msg.contains("HIDE"), "{msg}");
+    }
+
+    fn ffmpeg_ok(dir: &Path, args: &[&str]) -> bool {
+        Command::new("ffmpeg")
+            .current_dir(dir)
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(args)
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    const VIDEO_IN: [&str; 4] = [
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=size=160x120:rate=25:duration=4",
+    ];
+    const H264: [&str; 12] = [
+        "-c:v",
+        "libx264",
+        "-g",
+        "25",
+        "-keyint_min",
+        "25",
+        "-sc_threshold",
+        "0",
+        "-bf",
+        "2",
+        "-pix_fmt",
+        "yuv420p",
+    ];
+
+    #[test]
+    fn live_manifests_are_refused_clearly() {
+        let dir = TempDir::new("dynamic").unwrap();
+        let p = dir.path().join("live.mpd");
+        std::fs::write(
+            &p,
+            r#"<MPD type="dynamic"><Period><AdaptationSet contentType="video">
+              <Representation id="v" bandwidth="1" codecs="avc1.4d401e">
+                <SegmentTemplate media="s-$Number$.m4s" initialization="i.m4s" duration="2"/>
+              </Representation></AdaptationSet></Period></MPD>"#,
+        )
+        .unwrap();
+        let e = DashDemuxer::open_file(&p).unwrap_err();
+        assert!(e.to_string().contains("live (dynamic)"), "{e}");
+    }
+
+    #[test]
+    fn base_urls_join_like_a_browser_and_fail_over() {
+        let root = Location::Url(Url::parse("https://a.example/x/manifest.mpd?t=1").unwrap());
+        let mpd = vec![
+            "https://cdn1.example/base/".to_string(),
+            "https://cdn2.example/b/".into(),
+        ];
+        let period = vec!["../p/".to_string()];
+        let rep = vec!["v/".to_string()];
+        let bases = base_candidates(&root, [&mpd, &period, &[], &rep]).unwrap();
+        let urls: Vec<String> = bases
+            .iter()
+            .map(|b| match b {
+                Location::Url(u) => u.to_string(),
+                Location::Path(_) => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            urls,
+            ["https://cdn1.example/p/v/", "https://cdn2.example/p/v/"]
+        );
+        let seg = join_ref(&bases[0], "seg-1.m4s?x=2").unwrap();
+        assert_eq!(
+            seg,
+            Location::Url(Url::parse("https://cdn1.example/p/v/seg-1.m4s?x=2").unwrap())
+        );
+        // An absolute path keeps the host; no BaseURL keeps the manifest's.
+        assert_eq!(
+            join_ref(&root, "/abs/s.m4s").unwrap(),
+            Location::Url(Url::parse("https://a.example/abs/s.m4s").unwrap())
+        );
+        assert!(join_ref(&root, "file:///etc/passwd").is_err());
+        // Local manifests: a directory BaseURL stays a directory (Unix
+        // paths: Windows has no absolute path without a drive).
+        #[cfg(unix)]
+        {
+            let local = Location::Path(PathBuf::from("/srv/media/manifest.mpd"));
+            let dir = join_ref(&local, "video/").unwrap();
+            assert_eq!(
+                join_ref(&dir, "s1.m4s").unwrap(),
+                Location::Path(PathBuf::from("/srv/media/video/s1.m4s"))
+            );
+        }
+    }
+
+    #[test]
+    fn presentation_time_offset_moves_packets_with_segments() {
+        let xml = r#"<MPD type="static" mediaPresentationDuration="PT8S">
+          <Period start="PT0S" duration="PT4S"><AdaptationSet contentType="video">
+            <Representation id="v" bandwidth="1" codecs="avc1.4d401e">
+              <SegmentTemplate media="s-$Number$.m4s" initialization="i.m4s" timescale="1000"
+                 duration="2000" presentationTimeOffset="10000"/>
+            </Representation></AdaptationSet></Period>
+          <Period duration="PT4S"><AdaptationSet contentType="video">
+            <Representation id="v" bandwidth="1" codecs="avc1.4d401e">
+              <SegmentTemplate media="t-$Number$.m4s" initialization="j.m4s" timescale="1" duration="2"/>
+            </Representation></AdaptationSet></Period></MPD>"#;
+        let m = parse_mpd(xml).unwrap();
+        let root = Location::Url(Url::parse("https://h.example/m.mpd").unwrap());
+        let mut f = Fetcher::new(&[], None);
+        let p0 = &m.periods[0];
+        let (ad, rep) = select_video_representation(p0).unwrap();
+        let segs = resolve_segments(&mut f, &root, &m, p0, ad, rep, 0.0).unwrap();
+        // The media's own time 10 s is presentation time 0.
+        assert!((segs[0].time_offset + 10.0).abs() < 1e-9);
+        assert!(segs[0].start_secs.abs() < 1e-9);
+        assert!((segs[1].start_secs - 2.0).abs() < 1e-9);
+        let p1 = &m.periods[1];
+        let (ad, rep) = select_video_representation(p1).unwrap();
+        let segs = resolve_segments(&mut f, &root, &m, p1, ad, rep, 4.0).unwrap();
+        assert!((segs[0].start_secs - 4.0).abs() < 1e-9);
+        assert!((segs[0].time_offset - 4.0).abs() < 1e-9);
+        assert_eq!(segs[1].media.media, "t-2.m4s");
+    }
+
+    #[test]
+    fn sidx_parsing() {
+        let mut b = Vec::new();
+        b.extend_from_slice(&[0, 0, 0, 8]);
+        b.extend_from_slice(b"free");
+        let body_len = 4 + 4 + 4 + 4 + 4 + 2 + 2 + 2 * 12;
+        b.extend_from_slice(&(8 + body_len as u32).to_be_bytes());
+        b.extend_from_slice(b"sidx");
+        b.extend_from_slice(&[0, 0, 0, 0]); // version 0, flags
+        b.extend_from_slice(&1u32.to_be_bytes()); // reference_ID
+        b.extend_from_slice(&1000u32.to_be_bytes()); // timescale
+        b.extend_from_slice(&500u32.to_be_bytes()); // earliest
+        b.extend_from_slice(&16u32.to_be_bytes()); // first_offset
+        b.extend_from_slice(&[0, 0, 0, 2]); // reserved, count
+        for (size, dur) in [(100u32, 2000u32), (200, 1500)] {
+            b.extend_from_slice(&size.to_be_bytes());
+            b.extend_from_slice(&dur.to_be_bytes());
+            b.extend_from_slice(&0x9000_0000u32.to_be_bytes());
+        }
+        let idx = parse_sidx(&b, 1000).unwrap();
+        assert_eq!(idx.timescale, 1000);
+        assert_eq!(idx.earliest, 500);
+        assert_eq!(idx.first_offset, 1000 + b.len() as u64 + 16);
+        assert_eq!(idx.refs, vec![(100, 2000), (200, 1500)]);
+        assert!(parse_sidx(&b[..20], 0).is_err());
+        assert!(parse_sidx(b"\0\0\0\x08free", 0).is_err());
+    }
+
+    /// Video packets of a file opened directly (no DASH), for comparisons.
+    fn video_pts(path: &Path) -> Vec<f64> {
+        let mut d = crate::demux::open_file(path).unwrap();
+        let mut out = Vec::new();
+        while let Some(p) = d.next_packet().unwrap() {
+            if p.kind == TrackKind::Video {
+                out.push(p.pts_secs);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn segment_list_single_file_over_http_without_ranges() {
+        let Some(dir) = TempDir::new("seglist") else {
+            return;
+        };
+        let mut args: Vec<&str> = VIDEO_IN.to_vec();
+        args.extend(H264);
+        args.extend([
+            "-f",
+            "dash",
+            "-seg_duration",
+            "2",
+            "-single_file",
+            "1",
+            "-single_file_name",
+            "media-$RepresentationID$.mp4",
+            "manifest.mpd",
+        ]);
+        if !ffmpeg_ok(dir.path(), &args) {
+            return;
+        }
+        let xml = std::fs::read_to_string(dir.path().join("manifest.mpd")).unwrap();
+        assert!(
+            xml.contains("SegmentList") && xml.contains("mediaRange"),
+            "{xml}"
+        );
+        let mut local = DashDemuxer::open_file(&dir.path().join("manifest.mpd")).unwrap();
+        let local_pkts = collect_packets(&mut local);
+        assert_eq!(
+            local_pkts
+                .iter()
+                .filter(|p| p.kind == TrackKind::Video)
+                .count(),
+            100
+        );
+        // Over a server that ignores Range: the ranges are cut from the stream.
+        let routes = vec![
+            ("/d/manifest.mpd", xml.clone().into_bytes()),
+            (
+                "/d/media-0.mp4",
+                std::fs::read(dir.path().join("media-0.mp4")).unwrap(),
+            ),
+        ];
+        let server = TestServer::start(
+            routes,
+            ServerOptions {
+                ignore_ranges: true,
+                ..ServerOptions::default()
+            },
+        );
+        let mut http = DashDemuxer::open_url(&server.url("/d/manifest.mpd"), &[]).unwrap();
+        assert_eq!(collect_packets(&mut http), local_pkts);
+    }
+
+    #[test]
+    fn segment_base_with_sidx_and_two_periods() {
+        let Some(dir) = TempDir::new("segbase") else {
+            return;
+        };
+        let mut args: Vec<&str> = VIDEO_IN.to_vec();
+        args.extend(H264);
+        args.extend([
+            "-an",
+            "-f",
+            "mp4",
+            "-frag_duration",
+            "2000000",
+            "-movflags",
+            "+dash+global_sidx",
+            "v.mp4",
+        ]);
+        if !ffmpeg_ok(dir.path(), &args) {
+            return;
+        }
+        let file = std::fs::read(dir.path().join("v.mp4")).unwrap();
+        let sidx = file.windows(4).position(|w| w == b"sidx").unwrap() - 4;
+        let size = u32::from_be_bytes(file[sidx..sidx + 4].try_into().unwrap()) as usize;
+        let rep = format!(
+            r#"<Representation id="v" bandwidth="1" codecs="avc1.64000b" width="160" height="120">
+              <BaseURL>v.mp4</BaseURL>
+              <SegmentBase indexRange="{}-{}"><Initialization range="0-{}"/></SegmentBase>
+            </Representation>"#,
+            sidx,
+            sidx + size - 1,
+            sidx - 1
+        );
+        let xml = format!(
+            r#"<MPD type="static" mediaPresentationDuration="PT8S">
+              <Period duration="PT4S"><AdaptationSet contentType="video">{rep}</AdaptationSet></Period>
+              <Period duration="PT4S"><AdaptationSet contentType="video">{rep}</AdaptationSet></Period>
+            </MPD>"#
+        );
+        let mpd = dir.path().join("two.mpd");
+        std::fs::write(&mpd, &xml).unwrap();
+        let mut d = DashDemuxer::open_file(&mpd).unwrap();
+        assert!((d.info().duration_secs - 8.0).abs() < 1e-6);
+        let pkts = collect_packets(&mut d);
+        let mut pts: Vec<f64> = pkts
+            .iter()
+            .filter(|p| p.kind == TrackKind::Video)
+            .map(|p| p.pts_secs)
+            .collect();
+        pts.sort_by(f64::total_cmp);
+        let mut once = video_pts(&dir.path().join("v.mp4"));
+        once.sort_by(f64::total_cmp);
+        assert_eq!(pts.len(), 2 * once.len(), "both periods play");
+        // The second period continues 4 s later on the same timeline.
+        for (a, b) in once.iter().zip(&pts[once.len()..]) {
+            assert!((b - a - 4.0).abs() < 1e-3, "{a} vs {b}");
+        }
+        // Seeking into the second period.
+        d.seek(5.0).unwrap();
+        let first = collect_packets(&mut d)
+            .into_iter()
+            .find(|p| p.kind == TrackKind::Video)
+            .unwrap();
+        assert!(
+            first.pts_secs >= 3.9 && first.pts_secs <= 5.0,
+            "{}",
+            first.pts_secs
+        );
+    }
+
+    #[test]
+    fn credentials_stay_on_the_manifest_origin() {
+        let Some(dir) = TempDir::new("origins") else {
+            return;
+        };
+        let Some(_) = make_dash_fixture(dir.path()) else {
+            return;
+        };
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            files.push((format!("/c/{name}"), std::fs::read(&path).unwrap()));
+        }
+        let cdn = TestServer::start(
+            files.iter().map(|(k, v)| (k.as_str(), v.clone())).collect(),
+            ServerOptions::default(),
+        );
+        // The manifest (behind a redirect) points at the CDN with a BaseURL.
+        let xml = std::fs::read_to_string(dir.path().join("manifest.mpd")).unwrap();
+        let xml = xml.replacen(
+            "<Period",
+            &format!("<BaseURL>{}</BaseURL><Period", cdn.url("/c/")),
+            1,
+        );
+        let origin = TestServer::start(
+            vec![("/real/m.mpd", xml.into_bytes())],
+            ServerOptions {
+                required_header: Some(("authorization".into(), "Bearer SECRET".into())),
+                redirects: vec![("/m.mpd".into(), "/real/m.mpd".into())],
+                ..ServerOptions::default()
+            },
+        );
+        let headers = vec![("Authorization".to_string(), "Bearer SECRET".to_string())];
+        let mut d = DashDemuxer::open_url(&origin.url("/m.mpd"), &headers).unwrap();
+        assert_eq!(
+            collect_packets(&mut d)
+                .iter()
+                .filter(|p| p.kind == TrackKind::Video)
+                .count(),
+            100
+        );
+        let seen = cdn.state.seen();
+        assert!(!seen.is_empty());
+        assert!(seen
+            .iter()
+            .all(|q| !q.headers.contains_key("authorization")));
     }
 }

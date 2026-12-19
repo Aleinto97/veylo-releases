@@ -110,10 +110,10 @@ fn similarity(dot: f32, energy: f64) -> f32 {
 /// `template` with `window[COARSE_STEP / 2 * k..]`. Energies slide along the
 /// window (add the samples entering, drop those leaving).
 #[inline(always)]
-fn scan_grid_impl(template: &[f32], window: &[f32], steps: usize) -> Vec<f32> {
+fn scan_grid_impl(template: &[f32], window: &[f32], steps: usize, scores: &mut Vec<f32>) {
     const SHIFT: usize = COARSE_STEP / 2;
     let n = template.len();
-    let mut scores = Vec::with_capacity(steps + 1);
+    scores.clear();
     let mut e = energy(&window[..n]);
     for k in 0..=steps {
         let at = SHIFT * k;
@@ -125,24 +125,24 @@ fn scan_grid_impl(template: &[f32], window: &[f32], steps: usize) -> Vec<f32> {
             }
         }
     }
-    scores
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn scan_grid_avx2(template: &[f32], window: &[f32], steps: usize) -> Vec<f32> {
-    scan_grid_impl(template, window, steps)
+unsafe fn scan_grid_avx2(template: &[f32], window: &[f32], steps: usize, scores: &mut Vec<f32>) {
+    scan_grid_impl(template, window, steps, scores)
 }
 
-fn scan_grid(template: &[f32], window: &[f32], steps: usize) -> Vec<f32> {
+/// Fills `scores` (reused scratch: the device callback never allocates).
+fn scan_grid(template: &[f32], window: &[f32], steps: usize, scores: &mut Vec<f32>) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: the CPU supports AVX2 (checked just above).
-            return unsafe { scan_grid_avx2(template, window, steps) };
+            return unsafe { scan_grid_avx2(template, window, steps, scores) };
         }
     }
-    scan_grid_impl(template, window, steps)
+    scan_grid_impl(template, window, steps, scores)
 }
 
 /// Streaming WSOLA over interleaved frames of a fixed channel count.
@@ -174,6 +174,10 @@ pub struct TimeStretch {
     /// correlation runs on plain slices).
     template: Vec<f32>,
     window: Vec<f32>,
+    /// The decimated segment at the nominal position, and the coarse
+    /// candidates' scores (search scratch, reused every hop).
+    centre_dec: Vec<f32>,
+    scores: Vec<f32>,
     /// One output hop, before it is appended to the caller's queue.
     chunk: Vec<f32>,
 }
@@ -190,6 +194,10 @@ impl TimeStretch {
         let rise: Vec<f32> = (0..hop).map(w).collect();
         // Exactly complementary, so a constant passes through unchanged.
         let fall: Vec<f32> = rise.iter().map(|r| 1.0 - r).collect();
+        // Frames the input buffers hold at most: a step at 4x needs the
+        // search window and two hops past `4 * hop`, and up to
+        // `COMPACT_HOPS` dead hops wait at the front before compaction.
+        let work = (2 * seek + (COMPACT_HOPS + 8) * hop) * 2;
         let per_channel = |half: &[f32]| -> Vec<f32> {
             half.iter()
                 .flat_map(|&v| std::iter::repeat_n(v, channels))
@@ -201,8 +209,10 @@ impl TimeStretch {
             seek,
             rise: per_channel(&rise),
             fall: per_channel(&fall),
-            buf: Vec::new(),
-            mono: Vec::new(),
+            // Working size: the search span plus the compaction slack, so
+            // the device callback never grows them.
+            buf: Vec::with_capacity(work * channels),
+            mono: Vec::with_capacity(work),
             start: 0,
             acc: vec![0.0; hop * channels],
             primed: false,
@@ -210,6 +220,8 @@ impl TimeStretch {
             tau: 0.0,
             template: Vec::with_capacity(hop / 2 + 1),
             window: Vec::with_capacity(seek + hop + 2),
+            centre_dec: Vec::with_capacity(hop / 2 + 1),
+            scores: Vec::with_capacity(seek / 2 + 2),
             chunk: Vec::with_capacity(hop * channels),
         }
     }
@@ -342,17 +354,22 @@ impl TimeStretch {
         );
         // The nominal position need not sit on the coarse grid.
         let centre_at = (centre - self.start) as usize;
-        let centre_dec: Vec<f32> = self.mono[centre_at..centre_at + hop]
-            .iter()
-            .step_by(2)
-            .copied()
-            .collect();
+        self.centre_dec.clear();
+        self.centre_dec.extend(
+            self.mono[centre_at..centre_at + hop]
+                .iter()
+                .step_by(2)
+                .copied(),
+        );
         let mut best = centre;
-        let mut best_score = similarity(dot(&self.template, &centre_dec), energy(&centre_dec));
-        let grid = scan_grid(&self.template, &self.window, steps);
-        // `grid[k]` is candidate k's score; strictly greater wins, so the
+        let mut best_score = similarity(
+            dot(&self.template, &self.centre_dec),
+            energy(&self.centre_dec),
+        );
+        scan_grid(&self.template, &self.window, steps, &mut self.scores);
+        // `scores[k]` is candidate k's score; strictly greater wins, so the
         // earliest of equals (and `centre` over all) is kept.
-        for (k, &s) in grid.iter().enumerate() {
+        for (k, &s) in self.scores.iter().enumerate() {
             if s > best_score {
                 best = lo + (COARSE_STEP * k) as u64;
                 best_score = s;

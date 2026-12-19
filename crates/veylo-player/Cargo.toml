@@ -42,6 +42,9 @@ wgpu-window = [
 thiserror = "2"
 # zlib inflate (e.g. MKV ContentCompression); default pure-Rust miniz_oxide backend.
 flate2 = "1"
+# Legacy subtitle code pages (Windows-125x, Shift JIS, EUC-KR, GBK, Big5); already in the
+# lock through reqwest.
+encoding_rs = "0.8"
 anyhow = { version = "1", optional = true }
 libc = "0.2"
 # libva.so.2 / libva-drm.so.2 are opened at runtime: no bindgen or C headers.
@@ -67,11 +70,13 @@ cpal = "0.15"
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Devices_Display",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Gdi",
     "Win32_Media_MediaFoundation",
     "Win32_Media_Audio",
     "Win32_System_Com",

@@ -149,14 +149,20 @@ pub fn estimate_from_pts(pts: &[f64]) -> Option<f64> {
 }
 
 /// Collects presentation timestamps from the first packets of a stream and
-/// yields the rate once it has enough.
+/// yields the rate once it has enough. A window that gives no rate (a
+/// stretch of variable timing, a gap) is followed by another one, up to
+/// [`ESTIMATOR_ATTEMPTS`] windows.
 #[derive(Debug, Default)]
 pub struct PtsEstimator {
     pts: Vec<f64>,
     done: bool,
+    /// Full windows that gave no rate.
+    failures: u32,
 }
 
 const ESTIMATOR_WINDOW: usize = 96;
+/// Windows tried before giving up on a stream with no regular timing.
+const ESTIMATOR_ATTEMPTS: u32 = 8;
 
 impl PtsEstimator {
     /// Adds a video packet's timestamp; the rate when the window is full.
@@ -168,10 +174,28 @@ impl PtsEstimator {
         if self.pts.len() < ESTIMATOR_WINDOW {
             return None;
         }
-        self.done = true;
         let rate = estimate_from_pts(&self.pts);
-        self.pts = Vec::new();
+        self.pts.clear();
+        match rate {
+            Some(_) => {
+                self.done = true;
+                self.pts = Vec::new();
+            }
+            None => {
+                self.failures += 1;
+                if self.failures >= ESTIMATOR_ATTEMPTS {
+                    self.done = true;
+                    self.pts = Vec::new();
+                }
+            }
+        }
         rate
+    }
+
+    /// A seek: timestamps collected so far no longer join up with the next
+    /// ones, so the window starts over (a found rate is kept).
+    pub fn restart(&mut self) {
+        self.pts.clear();
     }
 
     /// Whether the estimator has stopped collecting.
@@ -221,6 +245,37 @@ mod tests {
         pts.extend((0..40).map(|i| 30.0 + f64::from(i) / 25.0));
         assert_eq!(estimate_from_pts(&pts), Some(25.0));
         assert_eq!(estimate_from_pts(&pts[..5]), None);
+    }
+
+    #[test]
+    fn the_estimator_tries_again_after_a_window_without_a_rate() {
+        let mut est = PtsEstimator::default();
+        // A window of irregular timestamps: no rate, but not done.
+        let mut t = 0.0;
+        for i in 0..ESTIMATOR_WINDOW {
+            t += if i % 2 == 0 { 0.01 } else { 0.13 };
+            assert_eq!(est.push(t), None);
+        }
+        assert!(!est.is_done(), "a failed window is retried");
+        // Half a window, then a seek: the half window is forgotten.
+        for i in 0..ESTIMATOR_WINDOW / 2 {
+            assert_eq!(est.push(100.0 + f64::from(i as u32) * 0.37), None);
+        }
+        est.restart();
+        let got = (0..ESTIMATOR_WINDOW).find_map(|i| est.push(200.0 + f64::from(i as u32) / 25.0));
+        assert_eq!(got, Some(25.0));
+        assert!(est.is_done());
+    }
+
+    #[test]
+    fn the_estimator_gives_up_after_enough_failed_windows() {
+        let mut est = PtsEstimator::default();
+        let mut t = 0.0;
+        for i in 0..ESTIMATOR_WINDOW * ESTIMATOR_ATTEMPTS as usize {
+            t += if i % 2 == 0 { 0.01 } else { 0.13 };
+            assert_eq!(est.push(t), None);
+        }
+        assert!(est.is_done());
     }
 
     #[test]

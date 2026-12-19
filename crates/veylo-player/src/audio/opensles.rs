@@ -136,12 +136,21 @@ struct SLPlayItfVtbl {
 type SLBufferQueueItf = *const *const SLBufferQueueItfVtbl;
 type BufferQueueCallback = unsafe extern "C" fn(SLBufferQueueItf, *mut c_void);
 
+/// `SLAndroidSimpleBufferQueueState` (same layout as `SLBufferQueueState`).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+struct SLBufferQueueState {
+    /// Buffers queued, the one playing included.
+    count: SLuint32,
+    index: SLuint32,
+}
+
 /// `SLAndroidSimpleBufferQueueItf_` (same layout as `SLBufferQueueItf_`).
 #[repr(C)]
 struct SLBufferQueueItfVtbl {
     enqueue: unsafe extern "C" fn(SLBufferQueueItf, *const c_void, SLuint32) -> SLresult,
     clear: unsafe extern "C" fn(SLBufferQueueItf) -> SLresult,
-    get_state: *const c_void,
+    get_state: unsafe extern "C" fn(SLBufferQueueItf, *mut SLBufferQueueState) -> SLresult,
     register_callback:
         unsafe extern "C" fn(SLBufferQueueItf, BufferQueueCallback, *mut c_void) -> SLresult,
 }
@@ -605,12 +614,37 @@ impl Player {
         unsafe { ((**self.play).set_play_state)(self.play, state) }
     }
 
+    /// Buffers OpenSL holds right now (queued or playing), if it says.
+    fn queued(&self) -> Option<usize> {
+        let mut state = SLBufferQueueState::default();
+        // SAFETY: live buffer queue, valid out pointer.
+        let r = unsafe { ((**self.queue).get_state)(self.queue, &mut state) };
+        (r == SL_RESULT_SUCCESS).then_some(state.count as usize)
+    }
+
+    /// Set the free-buffer count from the real queue state. A completion
+    /// callback racing a clear (or arriving for a buffer the clear already
+    /// returned) would otherwise count a buffer twice, and the next enqueue
+    /// would overwrite one OpenSL is still reading. Skipped when a callback
+    /// lands while the state is read (the next call catches up); never
+    /// called with the control lock held (OpenSL's callback takes it).
+    fn sync_free(&self, shared: &Shared) {
+        let before = lock(shared).callbacks;
+        if let Some(q) = self.queued() {
+            let mut c = lock(shared);
+            if c.callbacks == before {
+                c.free = NUM_BUFFERS.saturating_sub(q);
+            }
+        }
+    }
+
     /// Stop and drop everything queued; every buffer is free again.
     fn stop_and_clear(&mut self, shared: &Shared) {
         self.set_state(SL_PLAYSTATE_STOPPED);
         // SAFETY: live buffer queue.
         unsafe { ((**self.queue).clear)(self.queue) };
         lock(shared).free = NUM_BUFFERS;
+        self.sync_free(shared);
         self.enqueued = 0;
         self.position_base = None;
         self.cleared = true;
@@ -882,7 +916,9 @@ fn output_loop<F>(
             last_progress = Instant::now();
         }
 
-        // Wait for a free buffer (or a control change).
+        // Wait for a free buffer (or a control change), counted from the
+        // real queue state rather than callbacks alone.
+        p.sync_free(shared);
         let c = lock(shared);
         let gen = c.flush_gen;
         let (mut c, _) = shared
@@ -1090,5 +1126,6 @@ mod tests {
             offset_of!(SLBufferQueueItfVtbl, register_callback),
             3 * size_of::<usize>()
         );
+        assert_eq!(size_of::<SLBufferQueueState>(), 8);
     }
 }

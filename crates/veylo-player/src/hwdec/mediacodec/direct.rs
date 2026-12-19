@@ -26,7 +26,8 @@ use super::{
     BUFFER_FLAG_CODEC_CONFIG, BUFFER_FLAG_END_OF_STREAM, CATALOG, COLOR_FORMAT_SURFACE,
 };
 use crate::hwdec::direct_output::{
-    self as policy, Decision, DirectInputs, DisplaySurface, LeaseBook, TakenWindow, VideoOutputPref,
+    self as policy, Decision, DirectInputs, DirectSignal, DisplaySurface, DvTarget, LeaseBook,
+    TakenWindow, VideoOutputPref,
 };
 use crate::{
     ColorRange, ColorSpace, DmaBufExport, PixelFormat, PlayerError, Result, TransferFunction,
@@ -233,6 +234,13 @@ pub(super) struct DirectState {
     /// The host took its window back: packets are dropped until one is
     /// attached again, then the codec reopens at a keyframe.
     window_lost: bool,
+    /// [`policy::policy_epoch`] when `decision` was made.
+    epoch: u64,
+    /// The last attempt failed for want of a window, not of a decoder.
+    no_window: bool,
+    /// The last attempt failed on the Dolby Vision decoder only (the
+    /// stream's own decoder is not to blame).
+    dv_failed: bool,
 }
 
 /// The `debug.veylo.video_output` system property (`auto`, `gpu`,
@@ -279,11 +287,47 @@ impl MediaCodecDecoder {
         .next()
     }
 
+    /// The stream's transfer as far as it is known before a codec opened:
+    /// what the parameter sets signal, else what the container says (HDR
+    /// wins where they disagree, as in the engine's own merge). A container
+    /// that says nothing about colour must not make an HDR stream count as
+    /// SDR when its output is chosen.
+    fn stream_transfer(&self) -> TransferFunction {
+        let hdr = |t: &TransferFunction| *t != TransferFunction::Sdr;
+        let signalled = self.csd.as_ref().and_then(|c| c.transfer);
+        signalled
+            .filter(hdr)
+            .or(self.track.transfer.filter(hdr))
+            .or(signalled)
+            .or(self.track.transfer)
+            .unwrap_or(TransferFunction::Sdr)
+    }
+
+    /// The `video/dolby-vision` decoder for this stream when it is Dolby
+    /// Vision with an HEVC base, the display shows Dolby Vision ("HDR
+    /// output" on) and a decoder takes its profile at its level that has
+    /// not failed before.
+    pub(super) fn dv_target(&self) -> Option<DvTarget> {
+        if self.kind != super::Kind::Hevc {
+            return None;
+        }
+        let profile = self.track.dolby_vision_profile?;
+        if !policy::display_formats().is_some_and(|f| f.dolby_vision) {
+            return None;
+        }
+        let level = policy::dv_level_for(self.track.width, self.track.height, self.track.fps);
+        let decoders: Vec<_> = policy::dolby_vision_decoders()
+            .into_iter()
+            .filter(|d| !direct_refused_for(&d.name, self.uhd))
+            .collect();
+        policy::dv_target(&decoders, profile, level)
+    }
+
     /// [`policy::decide`]'s inputs for this stream as things stand.
     fn direct_inputs(&self) -> DirectInputs {
         let first = self.first_candidate();
         let key = first.as_deref().unwrap_or(self.kind.mime());
-        let transfer = self.track.transfer.unwrap_or(TransferFunction::Sdr);
+        let transfer = self.stream_transfer();
         let low_ram = system_property("ro.config.low_ram").is_some_and(|v| v.trim() == "true");
         DirectInputs {
             pref: effective_pref(),
@@ -296,11 +340,28 @@ impl MediaCodecDecoder {
                 .as_deref()
                 .is_some_and(|n| n.starts_with("OMX.") && !n.starts_with("OMX.google.")),
             dolby_vision_ipt: self.track.dolby_vision_profile == Some(5),
-            dv_native: false,
+            dv_native: self.dv_target().is_some(),
             transfer,
             display_shows_transfer: policy::display_shows(transfer),
             system_tone_maps: false,
             gl_processing: policy::gl_processing_wanted(),
+            rotated: self.track.rotation_deg % 360 != 0,
+        }
+    }
+
+    /// [`policy::decide`] for this stream now, or the refusal of its
+    /// decoder remembered from earlier in the process.
+    fn decide_now(&self) -> Decision {
+        let key = self
+            .first_candidate()
+            .unwrap_or_else(|| self.kind.mime().to_owned());
+        if direct_refused_for(&key, self.uhd) {
+            Decision {
+                direct: false,
+                reason: "direct output failed before on this decoder",
+            }
+        } else {
+            policy::decide(&self.direct_inputs())
         }
     }
 
@@ -320,18 +381,9 @@ impl MediaCodecDecoder {
         if self.queued_any || self.codec.is_some() {
             return false;
         }
-        let key = self
-            .first_candidate()
-            .unwrap_or_else(|| self.kind.mime().to_owned());
-        let decision = if direct_refused_for(&key, self.uhd) {
-            Decision {
-                direct: false,
-                reason: "direct output failed before on this decoder",
-            }
-        } else {
-            policy::decide(&self.direct_inputs())
-        };
-        // Kept for the stream (without a window now: GPU output throughout).
+        let decision = self.decide_now();
+        // Kept for the stream (without a window now: GPU output until the
+        // host says things changed, see `direct_redecide`).
         log::info!(
             "mediacodec: {} output ({})",
             if decision.direct {
@@ -342,14 +394,68 @@ impl MediaCodecDecoder {
             decision.reason
         );
         self.direct.decision = Some(decision);
+        self.direct.epoch = policy::policy_epoch();
+        policy::note_decision(decision);
         decision.direct
     }
 
+    /// A seek (the codec is about to be flushed): when the host said that
+    /// what [`policy::decide`] looks at changed since this stream chose
+    /// its output ([`policy::policy_changed`]: the display's HDR formats,
+    /// the picture settings, the preference), the stream chooses again. A
+    /// different answer closes the codec; it reopens for the other output
+    /// with the first packet after the seek, which starts at a keyframe.
+    pub(super) fn direct_redecide(&mut self) {
+        let epoch = policy::policy_epoch();
+        let Some(old) = self.direct.decision else {
+            return;
+        };
+        if self.direct.epoch == epoch {
+            return;
+        }
+        self.direct.epoch = epoch;
+        if self.direct.refused {
+            return;
+        }
+        let new = self.decide_now();
+        if new.direct == old.direct {
+            return;
+        }
+        log::info!(
+            "mediacodec: switching to {} output ({})",
+            if new.direct {
+                "direct-to-display"
+            } else {
+                "GPU"
+            },
+            new.reason
+        );
+        // Leases close, the codec goes (before the reader it may render
+        // into), a taken window is handed back.
+        self.codec = None;
+        self.reader = None;
+        self.direct.window_lost = false;
+        self.direct.decision = Some(new);
+        policy::note_decision(new);
+    }
+
     /// Direct output failed (`e`) for this stream: GPU paths from now on.
+    /// A decoder that refused the window is not asked again in this
+    /// process; a window that was not there to take says nothing about the
+    /// decoder.
     pub(super) fn direct_refused(&mut self, e: &PlayerError) {
         log::warn!("mediacodec: direct-to-display output refused: {e}");
         self.direct.refused = true;
         self.direct.window_lost = false;
+        if std::mem::take(&mut self.direct.no_window) {
+            policy::note_direct_lost("the display window was not handed over");
+            return;
+        }
+        if std::mem::take(&mut self.direct.dv_failed) {
+            policy::note_direct_lost("the Dolby Vision decoder failed");
+            return;
+        }
+        policy::note_direct_lost("the decoder refused the display window");
         let key = self
             .first_candidate()
             .unwrap_or_else(|| self.kind.mime().to_owned());
@@ -358,6 +464,8 @@ impl MediaCodecDecoder {
 
     /// Opens the first of `names` that takes the display's window.
     pub(super) fn open_direct_codec(&mut self, names: &[Option<String>]) -> Result<()> {
+        // Set while the failure is the window's, not a decoder's.
+        self.direct.no_window = true;
         let provider =
             policy::display_surface().ok_or_else(|| hwdec("no display window provider"))?;
         let release_at = release_at_fn()
@@ -366,31 +474,67 @@ impl MediaCodecDecoder {
         let taken = provider
             .take(dw, dh)
             .ok_or_else(|| hwdec("the display window was not handed over"))?;
+        self.direct.no_window = false;
         // Handed back on every way out unless a codec takes it.
         let grant = WindowGrant { provider, taken };
         let mime = self.kind.mime();
         let mut last = hwdec(format!("no MediaCodec decoder for {mime}"));
-        for name in names {
-            let name = name.as_deref();
-            if direct_refused_for(name.unwrap_or(mime), self.uhd) {
+        // Dolby Vision first, where the device decodes and shows it; then
+        // the stream's own decoder, unless Dolby Vision was the reason to
+        // go direct and the base layer alone would be wrong (Profile 5) or
+        // tone-mapped anyway (the display does not show its transfer).
+        let dv = self.dv_target();
+        let mut attempts: Vec<(Option<&str>, Option<&DvTarget>)> = Vec::new();
+        if let Some(t) = &dv {
+            attempts.push((Some(t.name.as_str()), Some(t)));
+        }
+        attempts.extend(names.iter().map(|n| (n.as_deref(), None)));
+        let mut dv_failed = false;
+        for (name, target) in attempts {
+            if target.is_none() && dv_failed {
+                let again = self.decide_now();
+                if !again.direct {
+                    // The GPU paths take the stream (the IPT shader for
+                    // Profile 5); the HEVC decoder is not to blame.
+                    self.direct.dv_failed = true;
+                    self.direct.decision = Some(again);
+                    return Err(last);
+                }
+                dv_failed = false;
+            }
+            if target.is_none() && direct_refused_for(name.unwrap_or(mime), self.uhd) {
                 continue;
             }
             self.use_operating_rate = true;
-            let mut opened = self.try_open_direct(name, grant.taken.window);
+            let mut opened = self.try_open_direct(name, grant.taken.window, target);
             if opened.as_ref().is_err_and(OperatingRateRefused::is) {
                 self.use_operating_rate = false;
-                opened = self.try_open_direct(name, grant.taken.window);
+                opened = self.try_open_direct(name, grant.taken.window, target);
             }
             match opened {
                 Ok(mut codec) => {
                     log::info!(
-                        "mediacodec: {} decoding {} {}x{}{} straight to the display",
+                        "mediacodec: {} decoding {}{} {}x{}{} straight to the display",
                         codec.name,
+                        if target.is_some() {
+                            "Dolby Vision "
+                        } else {
+                            ""
+                        },
                         self.kind.label(),
                         self.track.width,
                         self.track.height,
                         if self.ten_bit { " (10-bit)" } else { "" }
                     );
+                    policy::set_direct_signal(if target.is_some() {
+                        DirectSignal::DolbyVision
+                    } else {
+                        DirectSignal::for_transfer(
+                            self.stream_transfer(),
+                            self.hdr10_plus,
+                            policy::display_formats(),
+                        )
+                    });
                     let shared = Arc::new(DirectShared {
                         inner: Mutex::new(Inner {
                             book: LeaseBook::new(),
@@ -409,16 +553,35 @@ impl MediaCodecDecoder {
                     return Ok(());
                 }
                 Err(e) => {
-                    log::debug!("mediacodec: {e}");
+                    if let Some(t) = target {
+                        // Not asked again in this process (`dv_target`).
+                        log::warn!("mediacodec: Dolby Vision decoder refused: {e}");
+                        refuse_direct(&t.name, self.uhd);
+                        dv_failed = true;
+                    } else {
+                        log::debug!("mediacodec: {e}");
+                    }
                     last = e;
                 }
             }
         }
+        if dv_failed {
+            // Dolby Vision was all there was to try.
+            self.direct.dv_failed = true;
+        }
         Err(last)
     }
 
-    /// Create, configure (with `window`) and start one codec.
-    fn try_open_direct(&self, name: Option<&str>, window: *mut c_void) -> Result<Codec> {
+    /// Create, configure (with `window`) and start one codec; a Dolby
+    /// Vision `dv` target is opened as `video/dolby-vision` with its
+    /// profile and level (the stream's HEVC parameter sets are its
+    /// configuration, and every NAL unit, the RPU's too, is fed as it is).
+    fn try_open_direct(
+        &self,
+        name: Option<&str>,
+        window: *mut c_void,
+        dv: Option<&DvTarget>,
+    ) -> Result<Codec> {
         let api = self.api;
         let ptr = match name {
             Some(n) => {
@@ -442,6 +605,11 @@ impl MediaCodecDecoder {
             direct: None,
         };
         let format = self.input_format(COLOR_FORMAT_SURFACE)?;
+        if let Some(t) = dv {
+            format.set_str(c"mime", c"video/dolby-vision");
+            format.set_i32(c"profile", t.profile_code);
+            format.set_i32(c"level", t.level_code);
+        }
         if super::device_api_level() >= API_ALLOW_FRAME_DROP {
             // The display may drop a picture it had no refresh for, like
             // any video player's Surface (the image reader's must not).
@@ -449,7 +617,7 @@ impl MediaCodecDecoder {
         }
         // HDR10: the mastering display and content light levels go with the
         // buffers to the display (the colour keys are set already).
-        if self.track.transfer == Some(TransferFunction::Pq) {
+        if self.stream_transfer() == TransferFunction::Pq {
             let meta = self.sei_hdr.merge_fallback(&self.track.hdr_metadata);
             if let Some(info) = policy::hdr_static_info(&meta) {
                 format.set_buffer(c"hdr-static-info", &info);
@@ -573,6 +741,9 @@ impl MediaCodecDecoder {
             sar: color.sar,
             rotation_deg: color.rotation_deg,
             surface_lease: None,
+            crop_origin: (0, 0),
+            chroma_location: crate::ChromaLocation::default(),
+            deinterlace: None,
         }))
     }
 
@@ -640,6 +811,8 @@ impl MediaCodecDecoder {
         self.resend_csd = true;
         self.surface_mode = true;
         self.direct.decision = Some(decision);
+        self.direct.epoch = policy::policy_epoch();
+        policy::note_decision(decision);
         if let Err(e) = self.open_codec() {
             self.direct_refused(&e);
             return Ok(false);
@@ -673,6 +846,7 @@ impl MediaCodecDecoder {
         }
         let key = self.codec_key().to_owned();
         self.direct.refused = true;
+        policy::note_direct_lost("direct output gave no picture");
         refuse_direct(&key, self.uhd);
         true
     }

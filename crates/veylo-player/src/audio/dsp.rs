@@ -14,7 +14,9 @@
 //! Every setting change ramps (gain smoothing, crossfades), so turning a
 //! feature on or off mid-playback never clicks.
 
-use super::mix::{centre_index, layout, stereo_downmix_norm, Pos, CENTRE_DOWNMIX_WEIGHT};
+use super::mix::{
+    centre_index, layout, stereo_downmix_norm, stereo_downmix_peak, Pos, CENTRE_DOWNMIX_WEIGHT,
+};
 
 const K: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
@@ -99,6 +101,17 @@ impl AudioDspSettings {
     }
 }
 
+/// Values this small (far below audibility, but still normal floats) are
+/// flushed to zero before a filter's feedback path could decay them into
+/// subnormals.
+fn flush_denormal(v: f32) -> f32 {
+    if v.abs() < 1e-30 {
+        0.0
+    } else {
+        v
+    }
+}
+
 fn finite_or_zero(x: f32) -> f32 {
     if x.is_finite() {
         x
@@ -143,7 +156,7 @@ impl OnePoleLp {
     }
 
     fn process(&mut self, x: f32) -> f32 {
-        self.y += self.a * (x - self.y);
+        self.y = flush_denormal(self.y + self.a * (x - self.y));
         if !self.y.is_finite() {
             self.y = 0.0;
         }
@@ -242,8 +255,10 @@ impl Biquad {
 
     fn process(&mut self, x: f32) -> f32 {
         let y = self.b0 * x + self.z1;
-        self.z1 = self.b1 * x - self.a1 * y + self.z2;
-        self.z2 = self.b2 * x - self.a2 * y;
+        // A decaying tail must not sink into subnormals (100x slower on
+        // many CPUs, in the audio path).
+        self.z1 = flush_denormal(self.b1 * x - self.a1 * y + self.z2);
+        self.z2 = flush_denormal(self.b2 * x - self.a2 * y);
         if !(y.is_finite() && self.z1.is_finite() && self.z2.is_finite()) {
             self.reset();
             return 0.0;
@@ -659,7 +674,9 @@ impl SourceDsp {
         }
         if let Some(fc) = centre_index(in_ch) {
             if self.centre_gain != self.centre_target || self.centre_gain != 1.0 {
-                let norm = stereo_downmix_norm(in_ch);
+                // Worst-case headroom is about the summed weights, whatever
+                // the downmix divides by.
+                let norm = stereo_downmix_peak(in_ch);
                 let extra_w = CENTRE_DOWNMIX_WEIGHT;
                 let coef = self.centre_coef;
                 for frame in buf.chunks_exact_mut(in_ch) {
@@ -735,13 +752,21 @@ impl SourceDsp {
             }
         }
         if any_active {
+            // The bands in use, worked out once per block, not per sample.
+            let mut active = [0usize; EQ_BANDS];
+            let mut n = 0;
+            for (b, db) in self.eq_band_db.iter().enumerate() {
+                if *db != 0.0 {
+                    active[n] = b;
+                    n += 1;
+                }
+            }
+            let active = &active[..n];
             for frame in buf.chunks_exact_mut(in_ch) {
-                for (c, sample) in frame.iter_mut().take(eq_ch).enumerate() {
+                for (sample, bands) in frame.iter_mut().zip(self.eq_bands.iter_mut()).take(eq_ch) {
                     let mut x = finite_or_zero(*sample);
-                    for b in 0..EQ_BANDS {
-                        if self.eq_band_db[b] != 0.0 {
-                            x = self.eq_bands[c][b].process(x);
-                        }
+                    for &b in active {
+                        x = bands[b].process(x);
                     }
                     *sample = x;
                 }
@@ -936,7 +961,7 @@ impl NightMode {
                 } else {
                     self.release
                 };
-                self.env = peak + (self.env - peak) * coef;
+                self.env = flush_denormal(peak + (self.env - peak) * coef);
                 if !self.env.is_finite() {
                     self.env = 0.0;
                 }
@@ -969,6 +994,30 @@ const NIGHT_CONTROL_FRAMES: usize = 16;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decaying_filters_never_go_subnormal() {
+        let mut bq = Biquad::peaking(48_000, 1_000.0, 1.0, 6.0);
+        let mut lp = OnePoleLp::new(500.0, 48_000);
+        bq.process(1.0);
+        lp.process(1.0);
+        for _ in 0..200_000 {
+            bq.process(0.0);
+            lp.process(0.0);
+        }
+        for v in [bq.z1, bq.z2, lp.y] {
+            assert!(v == 0.0 || v.is_normal(), "{v:e}");
+        }
+        let mut nm = NightMode::new(48_000);
+        nm.set_enabled(true);
+        let mut buf = vec![0.5f32; 2 * 480];
+        nm.process(&mut buf, 2);
+        for _ in 0..2_000 {
+            let mut silence = vec![0.0f32; 2 * 480];
+            nm.process(&mut silence, 2);
+        }
+        assert!(nm.env == 0.0 || nm.env.is_normal(), "{:e}", nm.env);
+    }
 
     const RATE: u32 = 48_000;
 
@@ -1069,7 +1118,8 @@ mod tests {
         let h = buf[0];
         assert!(h < 1.0 && (buf[2] / h - g).abs() < 1e-4, "{buf:?}");
         let mix = super::super::mix::Remixer::new(6, 2).process(&buf);
-        assert!(mix.iter().all(|s| *s <= 1.0 + 1e-5), "{mix:?}");
+        let bound = stereo_downmix_peak(6) / stereo_downmix_norm(6);
+        assert!(mix.iter().all(|s| *s <= bound + 1e-5), "{mix:?}");
         // Stereo and quad have no discrete centre: left alone by this stage.
         let mut quad = vec![0.3f32; 16];
         dsp.pre_mix(&mut quad, 4, true);
