@@ -353,6 +353,7 @@ pub fn copy_to_cpu(frame: &ZeroCopyFrame) -> Result<VideoFrame> {
         uv_plane,
         uv_stride: uv_row as u32,
         chroma_location: frame.chroma_location,
+        dovi: frame.dovi.clone(),
     })
 }
 

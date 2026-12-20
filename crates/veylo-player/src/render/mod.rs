@@ -1139,6 +1139,25 @@ pub fn source_peak_nits(
     }
 }
 
+/// HDR metadata a renderer takes the tone-mapping peak from: for a Dolby
+/// Vision IPT-PQ-c2 picture with an RPU, the scene's maximum from L1 (as
+/// MaxCLL, so the curve follows the scene) over the L6 values and the
+/// frame's own; any other picture's own metadata as it is.
+pub fn tone_mapping_metadata(
+    color_space: ColorSpace,
+    metadata: &HdrMetadata,
+    dovi: Option<&crate::DoviReshape>,
+) -> HdrMetadata {
+    let Some(dovi) = dovi.filter(|_| color_space == ColorSpace::DolbyVisionIpt) else {
+        return *metadata;
+    };
+    let mut out = metadata.merge_fallback(&dovi.hdr_metadata());
+    if let Some(peak) = dovi.peak_nits() {
+        out.max_cll = Some(peak.round().max(1.0) as u32);
+    }
+    out
+}
+
 /// Shader `color_range` value: 0 = limited, 1 = full.
 pub fn color_range_mode(range: ColorRange) -> u32 {
     match range {
@@ -1547,6 +1566,7 @@ pub fn generate_test_nv12_frame(width: u32, height: u32, frame_idx: u32) -> Vide
         sar: (1, 1),
         rotation_deg: 0,
         chroma_location: crate::ChromaLocation::default(),
+        dovi: None,
     }
 }
 
@@ -1681,6 +1701,7 @@ pub fn generate_test_p010_hdr10_frame(width: u32, height: u32, frame_idx: u32) -
         sar: (1, 1),
         rotation_deg: 0,
         chroma_location: crate::ChromaLocation::default(),
+        dovi: None,
     }
 }
 
@@ -4779,6 +4800,7 @@ mod tests {
             sar: (1, 1),
             rotation_deg: 0,
             chroma_location: crate::ChromaLocation::default(),
+            dovi: None,
         }
     }
 
