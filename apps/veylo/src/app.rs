@@ -1818,6 +1818,7 @@ impl App {
         self.programme = None;
         self.page = page;
         self.theatre = None;
+        self.tv.rate = None;
         self.detail = None;
         // The film page's facts go with it (episode lists can be long).
         self.meta = None;

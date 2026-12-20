@@ -8,6 +8,7 @@ mod stage;
 mod tv_home;
 mod tv_kit;
 mod tv_library;
+mod tv_picks;
 mod tv_pointer;
 mod tv_search;
 mod tv_settings;
@@ -35,6 +36,8 @@ pub(in crate::app) struct Tv {
     pub choice: Option<(tv_kit::ChoiceAsk, tv_kit::TvPanel)>,
     /// The sources drawer's place while it is open.
     pub sources: Option<tv_kit::TvPanel>,
+    /// Picks' Rate, while it is open.
+    pub rate: Option<tv_picks::Rate>,
 }
 /// Entry for `App::raw_input_hook` (see `tvnav::swallow`).
 pub(super) fn swallow_vertical(ctx: &Context, raw: &mut RawInput) {

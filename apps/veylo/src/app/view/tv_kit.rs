@@ -11,7 +11,7 @@ use super::tv_home::{tv_ring, unit, SAFE_X, SAFE_Y};
 use super::*;
 
 /// A remote press, as a TV page reads it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::app) enum TvKey {
     Up,
     Down,
@@ -50,8 +50,11 @@ impl TvKey {
 #[derive(Default)]
 pub(in crate::app) struct Keys {
     claimed: bool,
-    presses: Vec<TvKey>,
+    /// The presses and whether each is the key held down repeating.
+    presses: Vec<(TvKey, bool)>,
     pass: u64,
+    /// The keys down now.
+    down: std::collections::HashSet<TvKey>,
 }
 impl Keys {
     /// This frame's page reads the remote itself.
@@ -60,10 +63,31 @@ impl Keys {
     }
     /// Take the claimed keys out of the frame's input. Returns whether any was taken.
     pub fn hook(&mut self, ctx: &Context, raw: &mut RawInput) -> bool {
+        // Which keys are down, followed whether claimed or not: egui marks a held key's
+        // repeats only after this hook has run (egui-winit sends every press as new).
+        let mut repeats = Vec::with_capacity(raw.events.len());
+        for e in &raw.events {
+            if let Event::Key {
+                key,
+                pressed,
+                modifiers,
+                ..
+            } = e
+            {
+                if let Some(k) = TvKey::of(*key).filter(|_| modifiers.is_none()) {
+                    if *pressed {
+                        repeats.push(!self.down.insert(k));
+                    } else {
+                        self.down.remove(&k);
+                    }
+                }
+            }
+        }
         if !std::mem::take(&mut self.claimed) {
             self.presses.clear();
             return false;
         }
+        let mut repeats = repeats.into_iter();
         let mut presses = Vec::new();
         let mut taken = false;
         raw.events.retain(|e| match e {
@@ -76,7 +100,7 @@ impl Keys {
                 Some(k) => {
                     taken = true;
                     if *pressed {
-                        presses.push(k);
+                        presses.push((k, repeats.next().unwrap_or(false)));
                     }
                     false
                 }
@@ -93,6 +117,17 @@ impl Keys {
     }
     /// The presses taken for this pass; an older pass's are dropped, never replayed.
     pub fn take(&mut self, ctx: &Context) -> Vec<TvKey> {
+        self.take_all(ctx).into_iter().map(|(k, _)| k).collect()
+    }
+    /// The presses taken for this pass, leaving out a held key's repeats: for a choice a
+    /// key held a moment too long must not make twice.
+    pub fn take_fresh(&mut self, ctx: &Context) -> Vec<TvKey> {
+        self.take_all(ctx)
+            .into_iter()
+            .filter_map(|(k, repeat)| (!repeat).then_some(k))
+            .collect()
+    }
+    fn take_all(&mut self, ctx: &Context) -> Vec<(TvKey, bool)> {
         let presses = std::mem::take(&mut self.presses);
         if self.pass == ctx.cumulative_pass_nr() {
             presses
@@ -751,5 +786,51 @@ mod tests {
         assert_eq!(raw.events.len(), 1);
         assert_eq!(k.take(&ctx), vec![TvKey::Down]);
         assert!(k.take(&ctx).is_empty());
+    }
+    #[test]
+    fn a_held_key_repeats_are_left_out_of_fresh_presses() {
+        let ctx = Context::default();
+        let mut k = Keys::default();
+        let key = |key, pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let frame = |k: &mut Keys, events: Vec<Event>| {
+            k.claim();
+            k.hook(
+                &ctx,
+                &mut RawInput {
+                    events,
+                    ..Default::default()
+                },
+            );
+            k.take_fresh(&ctx)
+        };
+        // Held: the first press counts, the repeats do not.
+        assert_eq!(
+            frame(&mut k, vec![key(Key::ArrowRight, true)]),
+            vec![TvKey::Right]
+        );
+        assert!(frame(&mut k, vec![key(Key::ArrowRight, true)]).is_empty());
+        // Down even while nobody claimed the keys: still a repeat.
+        k.hook(
+            &ctx,
+            &mut RawInput {
+                events: vec![key(Key::ArrowRight, true)],
+                ..Default::default()
+            },
+        );
+        assert!(frame(&mut k, vec![key(Key::ArrowRight, true)]).is_empty());
+        // Let go and pressed again: new.
+        assert_eq!(
+            frame(
+                &mut k,
+                vec![key(Key::ArrowRight, false), key(Key::ArrowRight, true)]
+            ),
+            vec![TvKey::Right]
+        );
     }
 }

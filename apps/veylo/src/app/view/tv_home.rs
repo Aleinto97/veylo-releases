@@ -36,6 +36,8 @@ pub(in crate::app) enum Zone {
     #[default]
     Cards,
     Play,
+    /// Picks' Rate, right of Play: never where the remote starts.
+    Rate,
 }
 /// The Channels screen's own state, kept across frames and pages.
 #[derive(Default)]
@@ -109,14 +111,24 @@ fn card_x(i: usize, offset: f32, wide: bool) -> f32 {
 }
 /// What a run of presses does to the position `(shelf, card, zone)`, given each shelf's
 /// length. `None` for a press that asks for the spine instead.
-pub(in crate::app) fn step(
+#[cfg(test)]
+fn step(lens: &[usize], at: (usize, usize, Zone), press: Press) -> Option<(usize, usize, Zone)> {
+    step_on(lens, at, press, false)
+}
+/// [`step`] on a page with Rate beside Play (Picks).
+pub(in crate::app) fn step_on(
     lens: &[usize],
     at: (usize, usize, Zone),
     press: Press,
+    rate: bool,
 ) -> Option<(usize, usize, Zone)> {
     let (shelf, card, zone) = at;
     let last = |s: usize| lens.get(s).copied().unwrap_or(0).saturating_sub(1);
     Some(match (zone, press) {
+        (Zone::Play, Press::Right) if rate => (shelf, card, Zone::Rate),
+        (Zone::Rate, Press::Left) => (shelf, card, Zone::Play),
+        (Zone::Rate, Press::Down) => (shelf, card, Zone::Cards),
+        (Zone::Rate, _) => at,
         (Zone::Play, Press::Down) => (shelf, card, Zone::Cards),
         (Zone::Play, Press::Left) => return None,
         (Zone::Play, _) => at,
@@ -207,7 +219,7 @@ impl Channels {
         let Some(first) = first else {
             return false;
         };
-        if self.zone == Zone::Play {
+        if self.zone != Zone::Cards {
             self.zone = Zone::Cards;
             return true;
         }
@@ -226,7 +238,7 @@ impl Channels {
 }
 /// The facts of a film on one line: the rating (drawn after an amber star), year, genre,
 /// runtime, and what is left when it is under way.
-fn fact_line(m: &Media) -> (Option<String>, Vec<String>) {
+pub(super) fn fact_line(m: &Media) -> (Option<String>, Vec<String>) {
     let rating = m
         .raw
         .get("imdbRating")
@@ -282,10 +294,10 @@ impl App {
     /// The shelves the Channels screen shows for the page, or `None` when the page is not
     /// a Channels page or has nothing yet (the ordinary page shows its loading state).
     pub(super) fn tv_shelves(&mut self) -> Option<Arc<Vec<Shelf>>> {
-        if self.detail.is_some() || !matches!(self.page, Page::Home | Page::Library) {
+        if self.detail.is_some() || !matches!(self.page, Page::Home | Page::Library | Page::Picks) {
             return None;
         }
-        let programme = if self.page == Page::Home {
+        let programme = if self.page != Page::Library {
             Some(match &self.programme {
                 Some(p) => p.clone(),
                 None => {
@@ -306,7 +318,7 @@ impl App {
                     ^ self.viewing_history.len().rotate_left(16)
                     ^ self.tv.library.stamp().rotate_left(40)
             },
-            |p| Arc::as_ptr(p) as usize,
+            |p| Arc::as_ptr(p) as usize ^ self.duel.shortlist.len().rotate_left(48),
         );
         if let Some((was, page, shelves)) = &self.tv.channels.shelves {
             if *was == stamp && *page == self.page {
@@ -314,6 +326,7 @@ impl App {
             }
         }
         let shelves = Arc::new(match programme {
+            Some(p) if self.page == Page::Picks => self.picks_shelves(&p.pool),
             Some(p) => {
                 let mut v = Vec::new();
                 if !p.pool.is_empty() {
@@ -423,12 +436,20 @@ impl App {
         };
         let mut card = card_at(&self.tv.channels, shelf);
         let mut zone = self.tv.channels.zone;
+        // Rate stands on Picks only.
+        let rate_here = page == Page::Picks;
+        if zone == Zone::Rate && !rate_here {
+            zone = Zone::Play;
+        }
+        let rate_id = Id::new(("tv-rate", page));
         let card_id = |s: usize, m: &Media| Id::new(("tv-card", page, &shelves[s].name, m.key()));
         let play_id = Id::new(("tv-play", page));
         // The focus egui holds (a click, the pointer leaving, a return from a title) wins.
         if let Some(f) = ctx.memory(|m| m.focused()) {
             if f == play_id {
                 zone = Zone::Play;
+            } else if f == rate_id && rate_here {
+                zone = Zone::Rate;
             } else if let Some(i) = shelves[shelf]
                 .films
                 .iter()
@@ -452,7 +473,7 @@ impl App {
                     menu_now = true;
                     continue;
                 }
-                match step(&lens, (shelf, card, zone), press) {
+                match step_on(&lens, (shelf, card, zone), press, rate_here) {
                     None => self.tv.channels.open_spine = true,
                     Some((s, c, z)) => {
                         if s != shelf {
@@ -533,6 +554,29 @@ impl App {
         if play.clicked() {
             zone = Zone::Play;
             self.play(&f, episode.clone(), false);
+        }
+        // Picks: Rate, which opens the one-title-at-a-time rating (see `tv_picks`).
+        if rate_here {
+            let label = "Rate titles";
+            let r = Rect::from_min_size(
+                pos2(play_rect.right() + 24. * u, y),
+                vec2(tv_pill_width(&p, label, u), 72. * u),
+            );
+            let rate = ui.interact(r, rate_id, Sense::click());
+            rate.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+            tv_glass_pill(
+                &p,
+                r,
+                label,
+                &icons::SPARKLES,
+                rate.has_focus(),
+                rate.hovered(),
+                u,
+            );
+            if rate.clicked() {
+                zone = Zone::Rate;
+                self.tv_rate_open(&ctx);
+            }
         }
 
         // ---- The shelf: its name, its neighbours' names, the row.
@@ -696,6 +740,7 @@ impl App {
         if keys && !pointer {
             let want = match zone {
                 Zone::Play => play_id,
+                Zone::Rate => rate_id,
                 Zone::Cards => card_id(shelf, &shelves[shelf].films[card]),
             };
             if ctx.memory(|m| m.focused()) != Some(want) {
@@ -1086,6 +1131,52 @@ pub(in crate::app) fn tv_pill(
         tv_ring(p, r, radius, u, 1.);
     }
 }
+/// A ten-foot pill beside Play for a lesser action: glass at rest, pearl when focused.
+pub(in crate::app) fn tv_glass_pill(
+    p: &Painter,
+    r: Rect,
+    label: &str,
+    icon: &'static icons::Icon,
+    focused: bool,
+    hovered: bool,
+    u: f32,
+) {
+    let radius = r.height() / 2.;
+    let r = if focused || hovered {
+        Rect::from_center_size(r.center(), r.size() * 1.04)
+    } else {
+        r
+    };
+    shadow(p, r, radius, C::from_black_alpha(110), 20, 6);
+    let fill = if focused {
+        WHITE
+    } else {
+        glass(C::BLACK, 0.5).lerp_to_gamma(WHITE, if hovered { 0.12 } else { 0. })
+    };
+    p.rect_filled(r, radius, fill);
+    if !focused {
+        rim(p, r, radius, edge(), sheen(), 1.);
+    }
+    let ink = if focused { C::BLACK } else { white(0.92) };
+    let x = r.left() + 34. * u;
+    icons::paint(
+        p,
+        Rect::from_center_size(pos2(x + 14. * u, r.center().y), Vec2::splat(28. * u)),
+        icon,
+        ink,
+        focused,
+    );
+    p.text(
+        pos2(x + 40. * u, r.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        strong(28. * u),
+        ink,
+    );
+    if focused {
+        tv_ring(p, r, radius, u, 1.);
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1107,6 +1198,39 @@ mod tests {
         // The pool re-ranks, gains two titles and loses one.
         let next = steady(&shown, vec![film(5), film(3), film(4), film(1)]);
         assert_eq!(ids(&next), ["tt1", "tt3", "tt5", "tt4"]);
+    }
+    #[test]
+    fn rate_is_reached_only_from_play_and_only_on_picks() {
+        let lens = [5, 5];
+        // The remote starts on the cards; Rate is right of Play.
+        assert_eq!(Zone::default(), Zone::Cards);
+        assert_eq!(
+            step_on(&lens, (0, 2, Zone::Play), Press::Right, true),
+            Some((0, 2, Zone::Rate))
+        );
+        assert_eq!(
+            step_on(&lens, (0, 2, Zone::Play), Press::Right, false),
+            Some((0, 2, Zone::Play))
+        );
+        assert_eq!(
+            step_on(&lens, (0, 2, Zone::Rate), Press::Left, true),
+            Some((0, 2, Zone::Play))
+        );
+        assert_eq!(
+            step_on(&lens, (0, 2, Zone::Rate), Press::Down, true),
+            Some((0, 2, Zone::Cards))
+        );
+        // No way onto Rate from the cards.
+        for press in [
+            Press::Up,
+            Press::Right,
+            Press::Left,
+            Press::Play,
+            Press::Menu,
+        ] {
+            let to = step_on(&lens, (0, 0, Zone::Cards), press, true);
+            assert_ne!(to.map(|(_, _, z)| z), Some(Zone::Rate));
+        }
     }
     #[test]
     fn left_from_the_first_card_and_from_play_asks_for_the_spine() {

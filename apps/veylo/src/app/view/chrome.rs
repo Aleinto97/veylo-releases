@@ -674,7 +674,9 @@ impl App {
                 // already taken the words' focus for this Escape).
                 ctx.memory_mut(|m| m.surrender_focus(tv_search::field_id()));
             } else if self.sources.take().is_none() && self.detail.take().is_none() {
-                if self.page == Page::Search && !self.query.is_empty() {
+                if self.tv.rate.take().is_some() {
+                    // Rate closes on Picks, with Rate still under the remote.
+                } else if self.page == Page::Search && !self.query.is_empty() {
                     self.clear_search();
                     self.tv.search.zone = tv_search::Zone::Keys;
                 } else if self.page == Page::Library && !self.library_query.is_empty() {
@@ -1040,7 +1042,13 @@ impl App {
             }
             self.tv_spine(&ctx, screen, self.detail.is_some());
         }
-        let shelves = if tv { self.tv_shelves() } else { None };
+        let rating =
+            tv && self.page == Page::Picks && self.detail.is_none() && self.tv.rate.is_some();
+        let shelves = if tv && !rating {
+            self.tv_shelves()
+        } else {
+            None
+        };
         self.tv.channels.active = shelves.is_some();
         let title = self.detail.clone().filter(|_| tv);
         if let Some(m) = title {
@@ -1048,6 +1056,10 @@ impl App {
             let keys = !overlay && !self.tv.spine.open;
             let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
             self.tv_title(&mut child, screen, &m, keys);
+        } else if rating {
+            let keys = !overlay && !self.tv.spine.open;
+            let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
+            self.tv_rate(&mut child, screen, keys);
         } else if let Some(shelves) = shelves {
             let keys = !overlay && !self.tv.spine.open;
             let mut child = ui.new_child(UiBuilder::new().max_rect(screen));

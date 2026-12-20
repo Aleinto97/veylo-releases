@@ -500,7 +500,7 @@ impl App {
         });
     }
 }
-fn short(m: &Media) -> bool {
+pub(super) fn short(m: &Media) -> bool {
     m.kind == "movie" && minutes(&m.raw["runtime"]).is_some_and(|t| (1..120).contains(&t))
 }
 fn swipe(ui: &Ui, area: Rect) -> Option<isize> {
