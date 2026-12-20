@@ -658,6 +658,15 @@ impl App {
                 self.cancel_open();
             } else if self.theatre.is_some() {
                 self.close_theatre();
+            } else if self.tv.choice.take().is_some() {
+                // A setting's choices close and the row keeps the remote.
+            } else if crate::is_tv()
+                && self.page == Page::Settings
+                && self.detail.is_none()
+                && self.sources.is_none()
+                && std::mem::take(&mut self.tv.settings.inside)
+            {
+                // Back from a category's rows: its name in the list has the remote again.
             } else if crate::is_tv() && std::mem::take(&mut self.tv.search.typing) {
                 // Back from the system keyboard puts it away and goes no further (egui has
                 // already taken the words' focus for this Escape).
@@ -1045,6 +1054,17 @@ impl App {
             let keys = !overlay && !self.tv.spine.open;
             let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
             self.tv_search(&mut child, screen, keys);
+        } else if tv && self.page == Page::Settings {
+            // Two panes: the categories, then the chosen one's rows as the page.
+            let keys = !overlay && !self.tv.spine.open;
+            let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
+            self.tv_settings_list(&mut child, screen, keys);
+            let mut rows = body;
+            rows.min.x = screen.left() + tv_settings::PANE * unit;
+            rows.max.x = rows.max.x.min(screen.right() - tv_home::SAFE_X * unit);
+            self.page_body(
+                ui, screen, rows, nav, phone, dock, picture, foot, turn, menu, tv, unit,
+            );
         } else {
             self.page_body(
                 ui, screen, body, nav, phone, dock, picture, foot, turn, menu, tv, unit,
@@ -1116,7 +1136,12 @@ impl App {
         let mut child = ui.new_child(UiBuilder::new().max_rect(body));
         child.set_clip_rect(body);
         let scroll = scroller(&child, ScrollArea::vertical())
-            .id_salt((self.page, self.detail.as_ref().map(|m| (&m.kind, &m.id))))
+            .id_salt((
+                self.page,
+                self.detail.as_ref().map(|m| (&m.kind, &m.id)),
+                // Each of the television's Settings categories starts at its top.
+                self.tv.settings.cat,
+            ))
             .auto_shrink([false, false])
             .show(&mut child, |ui| {
                 ui.set_width(ui.available_width());
@@ -1157,6 +1182,7 @@ impl App {
         let ctx = ctx.clone();
         if crate::is_tv() {
             self.tv_sources(&ctx);
+            self.tv_choice(&ctx);
         } else {
             self.show_sources(&ctx);
         }

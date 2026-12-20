@@ -246,6 +246,7 @@ impl App {
     pub(in crate::app) fn tv_overlay(&self, ctx: &Context) -> bool {
         ctx.memory(|m| m.any_popup_open())
             || self.sources.is_some()
+            || self.tv.choice.is_some()
             || self.theatre.is_some()
             || self.shortcuts_open
             || self.addon_link.is_some()

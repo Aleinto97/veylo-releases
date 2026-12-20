@@ -218,7 +218,7 @@ impl App {
             }
             Some((f, true)) => {
                 self.tv.spine.left_from = None;
-                if focused == Some(f) && !self.tv.spine.open {
+                if focused == Some(f) && !self.tv.spine.open && !self.tv_settings_left(ctx, f) {
                     self.tv_spine_open(ctx, Some(f));
                 }
             }

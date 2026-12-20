@@ -170,6 +170,33 @@ fn choice_row(
     options: &[(String, String)],
     current: &str,
 ) -> Option<String> {
+    // A television opens the choices in a panel at the right edge instead.
+    if crate::is_tv() {
+        if let Some(v) = super::tv_kit::take_choice(ui.ctx(), key) {
+            return Some(v);
+        }
+        let mut ask = false;
+        row(ui, key, label, about, |ui| {
+            let it = Pill::new(choice_name(options, current))
+                .icon(&icons::CHEVRON)
+                .size(Size::Small)
+                .trailing()
+                .min_width(180.);
+            ask = activate(pill(ui, MIST, it));
+        });
+        if ask {
+            super::tv_kit::ask_choice(
+                ui.ctx(),
+                super::tv_kit::ChoiceAsk {
+                    key: key.to_owned(),
+                    title: label.to_owned(),
+                    options: options.to_vec(),
+                    current: current.to_owned(),
+                },
+            );
+        }
+        return None;
+    }
     let open_id = Id::new(("choice-open", key));
     let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
     let mut flip = false;
@@ -1318,6 +1345,10 @@ impl App {
     }
     pub(super) fn settings(&mut self, ui: &mut Ui) {
         let shared = work(ui.ctx());
+        if crate::is_tv() {
+            self.tv_settings_body(ui, &shared);
+            return;
+        }
         inset(ui, |ui| {
             let w = ui.available_width().min(LANE);
             ui.with_layout(Layout::top_down(Align::Center), |ui| {
@@ -1370,42 +1401,7 @@ impl App {
                     }
                     if chosen == 0 || chosen == 3 {
                         ui.add_space(if chosen == 0 { 21. } else { 19. });
-                        let checking = shared.lock().ok().is_some_and(|w| w.checking_updates);
-                        let mut do_check = false;
-                        ui.horizontal(|ui| {
-                            group(ui, Some(&icons::STACK), "Providers", None);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let lbl = if checking {
-                                    "Checking\u{2026}"
-                                } else {
-                                    "Check updates"
-                                };
-                                let btn = small(lbl, &icons::REFRESH);
-                                if ui
-                                    .add_enabled_ui(!checking, |ui| activate(pill(ui, MIST, btn)))
-                                    .inner
-                                {
-                                    do_check = true;
-                                }
-                            });
-                        });
-                        if do_check {
-                            if let Ok(mut w) = shared.lock() {
-                                w.checking_updates = true;
-                            }
-                            let sh = shared.clone();
-                            let generation = self.catalog_id;
-                            self.jobs.run(async move {
-                                let (_, note) = addons::check().await;
-                                let ov = addons::overview().await;
-                                if let Ok(mut w) = sh.lock() {
-                                    w.checking_updates = false;
-                                }
-                                Msg::ProvidersChecked(generation, ov.addons, note)
-                            });
-                        }
-                        ui.add_space(5.);
-                        card(ui, |ui| self.providers_body(ui, &shared));
+                        self.providers_section(ui, &shared);
                     }
                     if chosen == 0 || chosen == 4 {
                         ui.add_space(if chosen == 0 { 21. } else { 19. });
@@ -1423,6 +1419,70 @@ impl App {
                 });
             });
         });
+    }
+    /// The television's right pane: the category the list has chosen (see `tv_settings`).
+    fn tv_settings_body(&mut self, ui: &mut Ui, shared: &Shared) {
+        ui.spacing_mut().item_spacing.y = 0.;
+        let cat = self.tv.settings.cat.min(CATEGORIES.len() - 2);
+        let (_, icon) = CATEGORIES[cat + 1];
+        match cat {
+            0 => self.account_section(ui),
+            1 => {
+                group(ui, Some(icon), "Playback", None);
+                ui.add_space(5.);
+                card(ui, |ui| self.playback_body(ui));
+            }
+            2 => self.providers_section(ui, shared),
+            3 => {
+                group(ui, Some(icon), "Display & Discovery", None);
+                ui.add_space(5.);
+                card(ui, |ui| self.display_body(ui));
+            }
+            _ => {
+                group(ui, Some(icon), "Privacy & About", None);
+                ui.add_space(5.);
+                card(ui, |ui| self.about_body(ui));
+            }
+        }
+    }
+    /// Providers: the heading with Check updates, and the installed add-ons.
+    fn providers_section(&mut self, ui: &mut Ui, shared: &Shared) {
+        let checking = shared.lock().ok().is_some_and(|w| w.checking_updates);
+        let mut do_check = false;
+        ui.horizontal(|ui| {
+            group(ui, Some(&icons::STACK), "Providers", None);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let lbl = if checking {
+                    "Checking\u{2026}"
+                } else {
+                    "Check updates"
+                };
+                let btn = small(lbl, &icons::REFRESH);
+                if ui
+                    .add_enabled_ui(!checking, |ui| activate(pill(ui, MIST, btn)))
+                    .inner
+                {
+                    do_check = true;
+                }
+            });
+        });
+        if do_check {
+            if let Ok(mut w) = shared.lock() {
+                w.checking_updates = true;
+            }
+            let sh = shared.clone();
+            let generation = self.catalog_id;
+            self.jobs.run(async move {
+                let (_, note) = addons::check().await;
+                let ov = addons::overview().await;
+                if let Ok(mut w) = sh.lock() {
+                    w.checking_updates = false;
+                }
+                Msg::ProvidersChecked(generation, ov.addons, note)
+            });
+        }
+        ui.add_space(5.);
+        card(ui, |ui| self.providers_body(ui, shared));
     }
     fn playback_body(&mut self, ui: &mut Ui) {
         let cfg = backend::load_settings();

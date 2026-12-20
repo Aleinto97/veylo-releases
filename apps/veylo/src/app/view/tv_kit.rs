@@ -675,6 +675,39 @@ pub(in crate::app) fn episode_card(
     }
 }
 
+/// A setting's choice asked of the television's panel: the row's key, its name, the options
+/// (key, name) and the current key.
+#[derive(Clone, Default)]
+pub(in crate::app) struct ChoiceAsk {
+    pub key: String,
+    pub title: String,
+    pub options: Vec<(String, String)>,
+    pub current: String,
+}
+const ASK: &str = "tv-choice-ask";
+const DONE: &str = "tv-choice-done";
+/// Open the choice panel for a row (it shows from the next frame).
+pub(in crate::app) fn ask_choice(ctx: &Context, ask: ChoiceAsk) {
+    ctx.data_mut(|d| d.insert_temp(Id::new(ASK), ask));
+}
+/// The choice asked for this frame, once.
+pub(in crate::app) fn take_ask(ctx: &Context) -> Option<ChoiceAsk> {
+    ctx.data_mut(|d| d.remove_temp::<ChoiceAsk>(Id::new(ASK)))
+}
+/// The panel chose `value` for the row `key`.
+pub(in crate::app) fn choose(ctx: &Context, key: &str, value: String) {
+    ctx.data_mut(|d| d.insert_temp(Id::new(DONE), (key.to_owned(), value)));
+}
+/// What the panel chose for the row `key`, once.
+pub(in crate::app) fn take_choice(ctx: &Context, key: &str) -> Option<String> {
+    let id = Id::new(DONE);
+    let done = ctx.data(|d| d.get_temp::<(String, String)>(id))?;
+    (done.0 == key).then(|| {
+        ctx.data_mut(|d| d.remove_temp::<(String, String)>(id));
+        done.1
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
