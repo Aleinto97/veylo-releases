@@ -77,8 +77,6 @@ pub(in crate::app) enum Act {
     Watched,
     Unwatched,
     SortFilter,
-    /// The confirmation's safe answer.
-    Keep,
 }
 impl Act {
     fn label(self) -> &'static str {
@@ -92,12 +90,30 @@ impl Act {
             Act::Watched => "Mark watched",
             Act::Unwatched => "Mark unwatched",
             Act::SortFilter => "Sort and filter",
-            Act::Keep => "Keep it",
         }
     }
-    /// Asks again before it acts.
-    fn asks(self) -> bool {
-        matches!(self, Act::DeleteDownload | Act::Forget)
+    /// What it asks before it acts (in the middle of the screen, Keep focused).
+    fn ask(self, name: &str) -> Option<tv_confirm::Ask> {
+        let ask = |title: &str, note: String, yes: &str| {
+            Some(
+                tv_confirm::Ask::new(ASKING, title, yes)
+                    .note(note)
+                    .no("Keep"),
+            )
+        };
+        match self {
+            Act::DeleteDownload => ask(
+                "Delete this download?",
+                format!("{name} will be removed from this device."),
+                "Delete",
+            ),
+            Act::Forget => ask(
+                "Remove from Continue watching?",
+                format!("{name} and where you left it go. Saved and liked titles stay."),
+                "Remove",
+            ),
+            _ => None,
+        }
     }
 }
 /// The actions a card offers, in the panel's order.
@@ -129,8 +145,6 @@ pub(in crate::app) enum Menu {
         film: Film,
         download: Option<backend::DownloadEntry>,
         acts: Vec<Act>,
-        /// The action waiting on its confirmation.
-        asking: Option<Act>,
         panel: TvPanel,
     },
     Sort(TvPanel),
@@ -199,7 +213,6 @@ impl App {
             film,
             download,
             acts,
-            asking: None,
             panel,
         });
     }
@@ -225,6 +238,12 @@ impl App {
     }
     /// The open panel, drawn over the page.
     pub(super) fn tv_menu(&mut self, ctx: &Context) {
+        // An action that asked first, answered.
+        if let Some(yes) = tv_confirm::take_answer(ctx, ASKING) {
+            if let Some((a, film, download)) = self.tv.asking.take().filter(|_| yes) {
+                self.tv_act(ctx, a, film, download);
+            }
+        }
         if self.tv.menu.is_none() {
             return;
         }
@@ -243,34 +262,20 @@ impl App {
                 film,
                 download,
                 acts,
-                asking,
                 panel,
             }) => {
                 if let Some(PanelOut::Chosen(i)) =
                     panel.show(ctx, Id::new("tv-card-menu"), &keys, lamp)
                 {
-                    match *asking {
-                        // The confirmation: Keep, then the action.
-                        Some(a) => {
-                            if i == 1 {
-                                done = Some((a, film.clone(), download.clone()));
-                            }
-                            close = true;
-                        }
-                        None => {
-                            let a = acts[i];
-                            if a.asks() {
-                                *asking = Some(a);
-                                *panel = TvPanel::new(
-                                    format!("{}?", a.label()),
-                                    vec![Row::new(Act::Keep.label()), Row::new(a.label())],
-                                );
-                                panel.note = film.name.clone();
-                            } else {
-                                done = Some((a, film.clone(), download.clone()));
-                                close = a != Act::SortFilter;
-                            }
-                        }
+                    let a = acts[i];
+                    if let Some(ask) = a.ask(&film.name) {
+                        // The panel gives way to the question.
+                        tv_confirm::ask(ctx, ask);
+                        self.tv.asking = Some((a, film.clone(), download.clone()));
+                        close = true;
+                    } else {
+                        done = Some((a, film.clone(), download.clone()));
+                        close = a != Act::SortFilter;
                     }
                 }
             }
@@ -298,33 +303,44 @@ impl App {
             self.tv.menu = None;
         }
         if let Some((a, film, download)) = done {
-            match a {
-                Act::Open => self.open(film),
-                Act::PlayDownload => {
-                    self.tv_play_download(&film);
-                }
-                Act::DeleteDownload => {
-                    if let Some(d) = download {
-                        if backend::remove_download(&d.key).is_ok() {
-                            self.notify("Download deleted.");
-                        } else {
-                            self.notify("Couldn’t delete that download.");
-                        }
-                        self.tv.channels.rebuild();
-                    }
-                }
-                Act::Forget => self.forget_title(&film),
-                Act::Save | Act::Unsave => self.change(&film, Change::Saved),
-                Act::Watched | Act::Unwatched => self.change(&film, Change::Watched),
-                Act::SortFilter => {
-                    self.tv.menu = Some(Menu::Sort(sort_panel(self.tv.library)));
-                }
-                Act::Keep => {}
-            }
-            ctx.request_repaint();
+            self.tv_act(ctx, a, film, download);
         }
     }
+    /// Do a card's action.
+    fn tv_act(
+        &mut self,
+        ctx: &Context,
+        a: Act,
+        film: Film,
+        download: Option<backend::DownloadEntry>,
+    ) {
+        match a {
+            Act::Open => self.open(film),
+            Act::PlayDownload => {
+                self.tv_play_download(&film);
+            }
+            Act::DeleteDownload => {
+                if let Some(d) = download {
+                    if backend::remove_download(&d.key).is_ok() {
+                        self.notify("Download deleted.");
+                    } else {
+                        self.notify("Couldn’t delete that download.");
+                    }
+                    self.tv.channels.rebuild();
+                }
+            }
+            Act::Forget => self.forget_title(&film),
+            Act::Save | Act::Unsave => self.change(&film, Change::Saved),
+            Act::Watched | Act::Unwatched => self.change(&film, Change::Watched),
+            Act::SortFilter => {
+                self.tv.menu = Some(Menu::Sort(sort_panel(self.tv.library)));
+            }
+        }
+        ctx.request_repaint();
+    }
 }
+/// The key a card's confirmation answers under.
+const ASKING: &str = "tv-card-act";
 /// The Library shelf of finished downloads.
 pub(in crate::app) const DOWNLOADS: &str = "Downloads";
 
@@ -380,7 +396,13 @@ mod tests {
         let m = film("movie", "x", 2000);
         let acts = acts_for(&m, true, true);
         assert_eq!(acts[0], Act::Open);
-        assert!(acts.contains(&Act::DeleteDownload) && Act::DeleteDownload.asks());
+        assert!(acts.contains(&Act::DeleteDownload));
+        // Deleting and forgetting ask first, Keep the safe answer; nothing else asks.
+        for a in [Act::DeleteDownload, Act::Forget] {
+            let ask = a.ask("x").expect("asks");
+            assert_eq!(ask.no, "Keep");
+        }
+        assert!(Act::Save.ask("x").is_none() && Act::Open.ask("x").is_none());
         assert!(acts.iter().all(|a| !a.label().contains("Like")));
     }
 }

@@ -658,6 +658,8 @@ impl App {
                 self.cancel_open();
             } else if self.theatre.is_some() {
                 self.close_theatre();
+            } else if self.tv_confirm_back(&ctx) {
+                // A confirmation's Back is its safe answer.
             } else if self.tv.menu.take().is_some() {
                 // A card's actions close and the card keeps the remote.
             } else if self.tv.choice.take().is_some() {
@@ -1064,6 +1066,11 @@ impl App {
             let keys = !overlay && !self.tv.spine.open;
             let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
             self.tv_channels(&mut child, screen, &shelves, keys);
+        } else if tv && matches!(self.page, Page::Home | Page::Picks | Page::Library) {
+            // Nothing to show yet: what is missing and the button that fixes it.
+            let keys = !overlay && !self.tv.spine.open;
+            let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
+            self.tv_empty(&mut child, screen, keys);
         } else if tv && self.page == Page::Search {
             let keys = !overlay && !self.tv.spine.open;
             let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
@@ -1198,6 +1205,7 @@ impl App {
             self.tv_sources(&ctx);
             self.tv_choice(&ctx);
             self.tv_menu(&ctx);
+            self.tv_confirm(&ctx);
         } else {
             self.show_sources(&ctx);
         }
@@ -1206,10 +1214,15 @@ impl App {
         self.theatre_cards(&ctx, screen);
         self.shortcuts_modal(&ctx, screen);
         self.addon_link_modal(&ctx, screen);
+        let tv = crate::is_tv();
         let toast = if theatre {
             None
         } else if self.opening {
-            Some("Opening source…      Cancel")
+            Some(if tv {
+                "Opening source…      Back to cancel"
+            } else {
+                "Opening source…      Cancel"
+            })
         } else {
             self.toast
                 .as_ref()
@@ -1218,10 +1231,29 @@ impl App {
         };
         if let Some(msg) = toast {
             let p = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("notice")));
-            let galley = p.layout(msg.into(), strong(14.), WHITE, screen.width() - 76.);
-            let r =
-                Rect::from_center_size(body.center_bottom() - vec2(0., 49. + foot), galley.size());
-            let bg = r.expand2(vec2(22., 14.));
+            // A television's sits in the safe area at the lower left, at ten-foot size.
+            let u = tv_home::unit(&ctx);
+            let (font, wrap) = if tv {
+                (strong(26. * u), 1100. * u)
+            } else {
+                (strong(14.), screen.width() - 76.)
+            };
+            let galley = p.layout(msg.into(), font, WHITE, wrap);
+            let (r, pad) = if tv {
+                let pad = vec2(32. * u, 20. * u);
+                let min = pos2(
+                    screen.left() + tv_home::LEFT * u + pad.x,
+                    screen.bottom() - tv_home::SAFE_Y * u - pad.y - galley.size().y,
+                );
+                (Rect::from_min_size(min, galley.size()), pad)
+            } else {
+                let r = Rect::from_center_size(
+                    body.center_bottom() - vec2(0., 49. + foot),
+                    galley.size(),
+                );
+                (r, vec2(22., 14.))
+            };
+            let bg = r.expand2(pad);
             let radius = (bg.height() / 2.).min(24.);
             shadow(&p, bg, radius, C::from_black_alpha(120), 28, 10);
             p.rect_filled(bg, radius, C::from_rgba_unmultiplied(18, 19, 23, 244));

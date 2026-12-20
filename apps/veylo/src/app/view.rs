@@ -5,6 +5,8 @@ mod details;
 pub(super) mod discovery;
 mod search;
 mod stage;
+mod tv_confirm;
+mod tv_empty;
 mod tv_home;
 mod tv_kit;
 mod tv_library;
@@ -38,6 +40,10 @@ pub(in crate::app) struct Tv {
     pub sources: Option<tv_kit::TvPanel>,
     /// Picks' Rate, while it is open.
     pub rate: Option<tv_picks::Rate>,
+    /// A confirmation in the middle of the screen.
+    pub confirm: Option<tv_confirm::Confirm>,
+    /// A card's action waiting on its confirmation.
+    pub asking: Option<(tv_library::Act, Film, Option<backend::DownloadEntry>)>,
 }
 /// Entry for `App::raw_input_hook` (see `tvnav::swallow`).
 pub(super) fn swallow_vertical(ctx: &Context, raw: &mut RawInput) {

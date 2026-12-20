@@ -267,6 +267,7 @@ impl App {
             || self.sources.is_some()
             || self.tv.choice.is_some()
             || self.tv.menu.is_some()
+            || self.tv.confirm.is_some()
             || self.theatre.is_some()
             || self.shortcuts_open
             || self.addon_link.is_some()

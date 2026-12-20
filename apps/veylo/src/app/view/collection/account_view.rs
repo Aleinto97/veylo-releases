@@ -500,10 +500,42 @@ impl App {
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.;
                 let idle = busy.is_none();
-                if ui.add_enabled_ui(idle, |ui| activate(pill(ui, MIST, Pill::new("Sign out").size(Size::Small)))).inner {
-                    a.sign_out();
+                // A television asks in the middle of the screen first (see `tv_confirm`): a
+                // stray OK must not sign out or delete.
+                let tv = crate::is_tv();
+                match tv_confirm::take_answer(ui.ctx(), "sign-out") {
+                    Some(true) if idle => a.sign_out(),
+                    _ => {}
                 }
-                if a.confirm_delete {
+                match tv_confirm::take_answer(ui.ctx(), "delete-account") {
+                    Some(true) if idle => {
+                        a.confirm_delete = true;
+                        a.delete_account();
+                    }
+                    Some(_) => a.confirm_delete = false,
+                    None => {}
+                }
+                if ui.add_enabled_ui(idle, |ui| activate(pill(ui, MIST, Pill::new("Sign out").size(Size::Small)))).inner {
+                    if tv {
+                        tv_confirm::ask(
+                            ui.ctx(),
+                            tv_confirm::Ask::new("sign-out", "Sign out?", "Sign out")
+                                .note("Your library stays on this device."),
+                        );
+                    } else {
+                        a.sign_out();
+                    }
+                }
+                if tv && !a.confirm_delete {
+                    if ui.add_enabled_ui(idle, |ui| activate(pill(ui, MIST, small("Delete account", &icons::TRASH).look(Look::Danger)))).inner {
+                        tv_confirm::ask(
+                            ui.ctx(),
+                            tv_confirm::Ask::new("delete-account", "Delete your account?", "Delete account")
+                                .note("Your account and all its encrypted cloud data are removed for good. The library on this device stays.")
+                                .no("Keep account"),
+                        );
+                    }
+                } else if a.confirm_delete {
                     let label = if busy == Some(Busy::Delete) { "Deleting\u{2026}" } else { "Confirm delete" };
                     if ui.add_enabled_ui(idle, |ui| activate(confirm(ui, label))).inner {
                         a.delete_account();

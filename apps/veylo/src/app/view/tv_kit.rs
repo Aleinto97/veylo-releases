@@ -138,19 +138,13 @@ impl Keys {
 }
 
 /// What a big row ends with.
-// Until the Settings and Library pages use every kind (their commits follow).
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::app) enum RowEnd {
     None,
     /// A choice in a list: ticked when it is the current one.
     Check(bool),
-    /// On or off; OK flips it.
-    Switch(bool),
     /// Opens something further.
     Chevron,
-    /// A value, then a chevron: the row opens a panel of choices.
-    Value(String),
 }
 /// One big row: a label, an optional line under it, chips before it and an end.
 #[derive(Clone, Debug, PartialEq)]
@@ -163,7 +157,6 @@ pub(in crate::app) struct Row {
     /// Shown dimmed and skipped by OK.
     pub enabled: bool,
 }
-#[allow(dead_code)]
 impl Row {
     pub fn new(label: impl Into<String>) -> Self {
         Self {
@@ -186,6 +179,7 @@ impl Row {
         self.chips = chips;
         self
     }
+    #[cfg(test)]
     pub fn enabled(mut self, on: bool) -> Self {
         self.enabled = on;
         self
@@ -256,38 +250,9 @@ pub(in crate::app) fn big_row(p: &Painter, r: Rect, row: &Row, lit: f32, lamp: C
             }
             end_left = right - 44. * u;
         }
-        RowEnd::Switch(on) => {
-            let track = Rect::from_min_size(
-                pos2(right - 72. * u, r.center().y - 20. * u),
-                vec2(72., 40.) * u,
-            );
-            let bg = if *on { lamp } else { white(0.18) };
-            p.rect_filled(track, 20. * u, bg);
-            if lit > 0.5 && !*on {
-                p.rect_filled(track, 20. * u, C::from_black_alpha(90));
-            }
-            let knob = if *on {
-                track.right() - 20. * u
-            } else {
-                track.left() + 20. * u
-            };
-            p.circle_filled(pos2(knob, track.center().y), 15. * u, WHITE);
-            end_left = track.left() - 16. * u;
-        }
-        RowEnd::Chevron | RowEnd::Value(_) => {
+        RowEnd::Chevron => {
             chevron(p, pos2(right - 8. * u, r.center().y), 0., ink, u);
             end_left = right - 30. * u;
-            if let RowEnd::Value(v) = &row.end {
-                let g = p.layout_no_wrap(v.clone(), strong(22. * u), soft);
-                let w = g.size().x.min(r.width() * 0.4);
-                let g = one(p, v, strong(22. * u), soft, w + 1.);
-                p.galley(
-                    pos2(end_left - g.size().x, r.center().y - g.size().y / 2.),
-                    g,
-                    soft,
-                );
-                end_left -= w + 20. * u;
-            }
         }
     }
     let room = (end_left - x - 12. * u).max(40. * u);
@@ -339,7 +304,6 @@ pub(in crate::app) enum PanelOut {
 }
 /// The drawer's width, in 1080p pixels.
 pub(in crate::app) const PANEL_W: f32 = 760.;
-#[allow(dead_code)]
 impl TvPanel {
     pub fn new(title: impl Into<String>, rows: Vec<Row>) -> Self {
         Self {
@@ -351,11 +315,7 @@ impl TvPanel {
             waiting: false,
         }
     }
-    pub fn note(mut self, note: impl Into<String>) -> Self {
-        self.note = note.into();
-        self
-    }
-    /// Starts on the row that is ticked (or on), if any.
+    /// Starts on the row that is ticked, if any.
     pub fn at_current(mut self) -> Self {
         if let Some(i) = self
             .rows

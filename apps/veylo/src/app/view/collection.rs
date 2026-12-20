@@ -1082,6 +1082,11 @@ impl App {
         let mut seat = ui.data(|d| d.get_temp::<bool>(seat_id)).unwrap_or(false);
         let mut action: Option<(DownloadAct, backend::DownloadEntry)> = None;
         for entry in entries {
+            // A television asked in the middle of the screen (see `tv_confirm`).
+            let ask_key = format!("delete-download:{}", entry.key);
+            if tv_confirm::take_answer(ui.ctx(), &ask_key) == Some(true) {
+                action = Some((DownloadAct::Delete, entry.clone()));
+            }
             Frame::NONE
                 .fill(glass(MIST, 0.))
                 .stroke(Stroke::new(1.0_f32, edge()))
@@ -1143,8 +1148,24 @@ impl App {
                                     ..Default::default()
                                 };
                                 if activate(orb(ui, MIST, &icons::TRASH, "Delete download", bin)) {
-                                    confirming = Some(entry.key.clone());
-                                    seat = true;
+                                    if crate::is_tv() {
+                                        tv_confirm::ask(
+                                            ui.ctx(),
+                                            tv_confirm::Ask::new(
+                                                ask_key.clone(),
+                                                "Delete this download?",
+                                                "Delete",
+                                            )
+                                            .note(format!(
+                                                "{} will be removed from this device.",
+                                                entry.media.name
+                                            ))
+                                            .no("Keep"),
+                                        );
+                                    } else {
+                                        confirming = Some(entry.key.clone());
+                                        seat = true;
+                                    }
                                 }
                             }
                         },
@@ -1942,7 +1963,8 @@ impl App {
         rule(ui);
         let arm_id = Id::new("veylo-reset-taste-arm");
         let mut armed = ui.data(|d| d.get_temp::<bool>(arm_id)).unwrap_or(false);
-        let mut do_reset = false;
+        // A television asks in the middle of the screen instead (see `tv_confirm`).
+        let mut do_reset = tv_confirm::take_answer(ui.ctx(), "reset-taste") == Some(true);
         row(
             ui,
             "reset-taste",
@@ -1964,7 +1986,15 @@ impl App {
                     MIST,
                     small("Reset taste", &icons::UNDO).look(Look::Danger),
                 )) {
-                    armed = true;
+                    if crate::is_tv() {
+                        tv_confirm::ask(
+                            ui.ctx(),
+                            tv_confirm::Ask::new("reset-taste", "Reset learned taste?", "Reset")
+                                .note("Every Picks vote and the taste learned on this device go. Your Library and history stay."),
+                        );
+                    } else {
+                        armed = true;
+                    }
                 }
             },
         );
@@ -2288,6 +2318,11 @@ impl App {
             if i > 0 {
                 rule(ui);
             }
+            // A television asked in the middle of the screen (see `tv_confirm`).
+            let ask_key = format!("remove-provider:{}", row.name);
+            if tv_confirm::take_answer(ui.ctx(), &ask_key) == Some(true) {
+                start = Some((row.clone(), true));
+            }
             ui.push_id(("provider", i), |ui| {
                 split(
                     ui,
@@ -2362,8 +2397,21 @@ impl App {
                                     }
                                     let keyed = remove.has_focus();
                                     if activate(remove) {
-                                        confirming = Some(row.name.clone());
-                                        seat = keyed.then(|| row.name.clone());
+                                        if crate::is_tv() {
+                                            tv_confirm::ask(
+                                                ui.ctx(),
+                                                tv_confirm::Ask::new(
+                                                    ask_key.clone(),
+                                                    format!("Remove {}?", row.name),
+                                                    "Remove",
+                                                )
+                                                .note("Its catalogs and sources leave Veylo. You can add it again later.")
+                                                .no("Keep"),
+                                            );
+                                        } else {
+                                            confirming = Some(row.name.clone());
+                                            seat = keyed.then(|| row.name.clone());
+                                        }
                                     }
                                 }
                             });
