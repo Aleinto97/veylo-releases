@@ -93,9 +93,12 @@ const WHITE_POINT_Y: u32 = 0x55D8;
 const BLOCK_ADDITION_MAPPING: u32 = 0x41E4;
 const BLOCK_ADD_ID_TYPE: u32 = 0x41E7;
 const BLOCK_ADD_ID_EXTRA_DATA: u32 = 0x41ED;
-/// `BlockAddIDType` FourCCs of Dolby Vision configuration records.
+const BLOCK_ADD_ID_NAME: u32 = 0x41A4;
+/// `BlockAddIDType` FourCCs of Dolby Vision configuration records: `dvcC`
+/// (profiles up to 7), `dvvC` (8 to 10) and `dvwC` (11 and later).
 const DVCC: u64 = 0x6476_6343;
 const DVVC: u64 = 0x6476_7643;
+const DVWC: u64 = 0x6476_7743;
 const AUDIO: u32 = 0xE1;
 const SAMPLING_FREQUENCY: u32 = 0xB5;
 const OUTPUT_SAMPLING_FREQUENCY: u32 = 0x78B5;
@@ -589,6 +592,15 @@ fn parse_colour(b: &[u8]) -> Colour {
     c
 }
 
+/// Whether a `BlockAddIDName` names a Dolby Vision configuration record
+/// (`dvcC` / `dvvC` / `dvwC`, or a spelled-out "Dolby Vision" label).
+fn dovi_mapping_name(name: &[u8]) -> bool {
+    let name = String::from_utf8_lossy(name)
+        .trim_end_matches('\0')
+        .to_ascii_lowercase();
+    matches!(name.as_str(), "dvcc" | "dvvc" | "dvwc") || name.contains("dolby vision")
+}
+
 /// Sample aspect ratio from the pixel and display sizes (any `DisplayUnit`
 /// but "unknown" describes the display aspect ratio).
 fn track_sar(t: &TrackEntry) -> (u32, u32) {
@@ -757,15 +769,19 @@ fn parse_track_entry(b: &[u8]) -> TrackEntry {
             }
             BLOCK_ADDITION_MAPPING => {
                 let mut kind = 0;
+                let mut name: &[u8] = &[];
                 let mut extra: &[u8] = &[];
                 for (id, body) in elements(body) {
                     match id {
                         BLOCK_ADD_ID_TYPE => kind = read_uint(body),
+                        BLOCK_ADD_ID_NAME => name = body,
                         BLOCK_ADD_ID_EXTRA_DATA => extra = body,
                         _ => {}
                     }
                 }
-                if kind == DVCC || kind == DVVC {
+                // Early muxers named the mapping without a `BlockAddIDType`.
+                let named_dovi = kind == 0 && dovi_mapping_name(name);
+                if kind == DVCC || kind == DVVC || kind == DVWC || named_dovi {
                     t.dolby_vision_profile = dovi_profile(extra).or(t.dolby_vision_profile);
                 }
             }
@@ -2779,6 +2795,21 @@ mod tests {
     }
 
     fn hdr_video_track(display: Option<(u64, u64, u64)>, dv: Option<u64>) -> Vec<u8> {
+        // dv_version 1.0, profile 8, level 6, rpu + bl present.
+        let record = [1u8, 0, 8 << 1, (6 << 3) | 0b101, 0x10];
+        let mapping = dv.map(|kind| {
+            el(
+                BLOCK_ADDITION_MAPPING,
+                &cat(&[
+                    uint(BLOCK_ADD_ID_TYPE, kind),
+                    el(BLOCK_ADD_ID_EXTRA_DATA, &record),
+                ]),
+            )
+        });
+        hdr_video_track_with(display, mapping)
+    }
+
+    fn hdr_video_track_with(display: Option<(u64, u64, u64)>, mapping: Option<Vec<u8>>) -> Vec<u8> {
         let mastering = el(
             MASTERING_METADATA,
             &cat(&[
@@ -2819,17 +2850,7 @@ mod tests {
             text(CODEC_ID, "V_MPEGH/ISO/HEVC"),
             el(VIDEO, &video),
         ]);
-        if let Some(kind) = dv {
-            // dv_version 1.0, profile 8, level 6, rpu + bl present.
-            let record = [1u8, 0, 8 << 1, (6 << 3) | 0b101, 0x10];
-            t.extend(el(
-                BLOCK_ADDITION_MAPPING,
-                &cat(&[
-                    uint(BLOCK_ADD_ID_TYPE, kind),
-                    el(BLOCK_ADD_ID_EXTRA_DATA, &record),
-                ]),
-            ));
-        }
+        t.extend(mapping.unwrap_or_default());
         el(TRACK_ENTRY, &t)
     }
 
@@ -2862,6 +2883,30 @@ mod tests {
         ));
         let v = demux.info().video.clone().unwrap();
         assert_eq!((v.sar, v.dolby_vision_profile), ((1, 1), Some(8)));
+        // dvwC (profile 11 onwards) and a type-less mapping named `dvcC`.
+        let demux = open_bytes(mkv_file(&[hdr_video_track(None, Some(DVWC))], &[]));
+        assert_eq!(
+            demux.info().video.clone().unwrap().dolby_vision_profile,
+            Some(8)
+        );
+        let record = [1u8, 0, 7 << 1, (6 << 3) | 0b111, 0];
+        let t = hdr_video_track_with(
+            None,
+            Some(el(
+                BLOCK_ADDITION_MAPPING,
+                &cat(&[
+                    text(BLOCK_ADD_ID_NAME, "dvcC"),
+                    el(BLOCK_ADD_ID_EXTRA_DATA, &record),
+                ]),
+            )),
+        );
+        let demux = open_bytes(mkv_file(&[t], &[]));
+        assert_eq!(
+            demux.info().video.clone().unwrap().dolby_vision_profile,
+            Some(7)
+        );
+        assert!(dovi_mapping_name(b"Dolby Vision configuration\0"));
+        assert!(!dovi_mapping_name(b"hdr10plus"));
         // No display size: square; unknown unit: square; other mappings: no DV.
         for (display, dv) in [(None, Some(0x1234)), (Some((1, 1, 4)), None)] {
             let demux = open_bytes(mkv_file(&[hdr_video_track(display, dv)], &[]));
