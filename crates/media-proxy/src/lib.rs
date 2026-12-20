@@ -353,7 +353,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 fn unhex(s: &str) -> Result<String> {
     ensure!(
-        s.is_ascii() && s.len() <= 2048 && s.len() % 2 == 0,
+        s.is_ascii() && s.len() <= 2048 && s.len().is_multiple_of(2),
         "bad route origin"
     );
     let bytes = (0..s.len())
@@ -1003,7 +1003,9 @@ fn wide_markup(bytes: &[u8]) -> bool {
     }
     for little in [true, false] {
         let units = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|b| {
                 if little {
                     u16::from_le_bytes([b[0], b[1]])
@@ -1016,7 +1018,9 @@ fn wide_markup(bytes: &[u8]) -> bool {
             return true;
         }
         let text = bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter_map(|b| {
                 char::from_u32(if little {
                     u32::from_le_bytes([b[0], b[1], b[2], b[3]])

@@ -2287,7 +2287,7 @@ impl Ac3Decoder {
 
     fn warn(&mut self, msg: &str) {
         self.warnings += 1;
-        if self.warnings <= 16 || self.warnings % 500 == 0 {
+        if self.warnings <= 16 || self.warnings.is_multiple_of(500) {
             log::warn!("ac3: {msg} (warning #{})", self.warnings);
         }
     }

@@ -522,7 +522,7 @@ impl FrameLuminance {
     /// filtering still reads it right), G its maximum PQ luminance. `None`
     /// for an empty or ragged buffer.
     pub fn from_rgba8(texels: &[u8]) -> Option<Self> {
-        if texels.is_empty() || texels.len() % 4 != 0 {
+        if texels.is_empty() || !texels.len().is_multiple_of(4) {
             return None;
         }
         let n = texels.len() / 4;
@@ -1405,7 +1405,7 @@ pub fn pack_plane(
             data.len()
         )));
     }
-    if stride % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT == 0 {
+    if stride.is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) {
         return Ok((Cow::Borrowed(&data[..needed]), stride));
     }
     let padded = padded_bytes_per_row(row_bytes);
@@ -1433,7 +1433,7 @@ pub fn pack_plane_texels(
     rows: u32,
     texel_bytes: u32,
 ) -> Result<(Cow<'_, [u8]>, u32)> {
-    if texel_bytes == 0 || row_bytes % texel_bytes != 0 {
+    if texel_bytes == 0 || !row_bytes.is_multiple_of(texel_bytes) {
         return Err(PlayerError::Render(format!(
             "plane row of {row_bytes} bytes is not whole {texel_bytes}-byte texels"
         )));
@@ -1453,7 +1453,7 @@ pub fn pack_plane_texels(
             data.len()
         )));
     }
-    if stride % texel_bytes == 0 {
+    if stride.is_multiple_of(texel_bytes) {
         return Ok((Cow::Borrowed(&data[..needed]), stride));
     }
     let row = row_bytes as usize;
@@ -4953,8 +4953,8 @@ mod tests {
             assert_eq!(frame.format, PixelFormat::P010);
             assert_eq!(frame.color_space, ColorSpace::Bt2020);
             assert_eq!(frame.transfer, TransferFunction::Pq);
-            assert!(frame.y_stride >= w * 2 && frame.y_stride % 64 == 0);
-            assert!(frame.uv_stride >= w.div_ceil(2) * 4 && frame.uv_stride % 64 == 0);
+            assert!(frame.y_stride >= w * 2 && frame.y_stride.is_multiple_of(64));
+            assert!(frame.uv_stride >= w.div_ceil(2) * 4 && frame.uv_stride.is_multiple_of(64));
             assert_eq!(frame.y_plane.len(), (frame.y_stride * h) as usize);
             assert_eq!(
                 frame.uv_plane.len(),

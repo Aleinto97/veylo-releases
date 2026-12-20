@@ -532,7 +532,7 @@ impl<'a> BitReader<'a> {
     }
 
     pub fn is_byte_aligned(&self) -> bool {
-        self.pos % 8 == 0
+        self.pos.is_multiple_of(8)
     }
 
     pub fn skip_bits(&mut self, n: usize) -> Result<()> {

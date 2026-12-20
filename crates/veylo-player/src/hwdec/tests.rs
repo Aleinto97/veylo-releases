@@ -1849,7 +1849,7 @@ fn make_pcm_main10() -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
         }
         w.se(0); // slice_qp_delta
         w.u(1, 1);
-        while w.bits() % 8 != 0 {
+        while !w.bits().is_multiple_of(8) {
             w.u(1, 0);
         }
         let mut cabac = Cabac::new();
@@ -1860,7 +1860,7 @@ fn make_pcm_main10() -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
             for cx in 0..ctbs_x {
                 cabac.encode_mps(&mut w, &mut part_mode_state); // PART_2Nx2N
                 cabac.encode_terminate(&mut w, true); // pcm_flag
-                while w.bits() % 8 != 0 {
+                while !w.bits().is_multiple_of(8) {
                     w.u(1, 0); // pcm_alignment_zero_bit
                 }
                 for y in 0..16 {
@@ -1880,7 +1880,7 @@ fn make_pcm_main10() -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
                 cabac.encode_terminate(&mut w, last); // end_of_slice_segment_flag
             }
         }
-        while w.bits() % 8 != 0 {
+        while !w.bits().is_multiple_of(8) {
             w.u(1, 0);
         }
         let slice = nal_unit(if idr { 19 } else { 1 }, &w.bytes);

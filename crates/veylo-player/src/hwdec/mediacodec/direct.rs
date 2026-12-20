@@ -345,7 +345,7 @@ impl MediaCodecDecoder {
             display_shows_transfer: policy::display_shows(transfer),
             system_tone_maps: false,
             gl_processing: policy::gl_processing_wanted(),
-            rotated: self.track.rotation_deg % 360 != 0,
+            rotated: !self.track.rotation_deg.is_multiple_of(360),
         }
     }
 

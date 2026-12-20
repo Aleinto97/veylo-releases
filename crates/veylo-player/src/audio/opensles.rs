@@ -393,7 +393,7 @@ impl LatencyFilter {
         let window = &mut sorted[..self.len];
         window.sort_unstable_by(f64::total_cmp);
         let mid = self.len / 2;
-        let median = if self.len % 2 == 0 {
+        let median = if self.len.is_multiple_of(2) {
             (window[mid - 1] + window[mid]) / 2.0
         } else {
             window[mid]

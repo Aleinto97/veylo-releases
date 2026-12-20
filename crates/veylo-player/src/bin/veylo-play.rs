@@ -863,7 +863,7 @@ fn luma_stats(frame: &VideoFrame) -> (u64, f64) {
                 let Some(line) = frame.y_plane.get(start..start + w * 2) else {
                     break;
                 };
-                for px in line.chunks_exact(2) {
+                for px in line.as_chunks::<2>().0 {
                     // 10-bit sample in the upper bits; hash it, average on the 8-bit scale.
                     let y10 = u16::from_le_bytes([px[0], px[1]]) >> 6;
                     hash = (hash ^ u64::from(y10)).wrapping_mul(0x0100_0000_01b3);
@@ -875,7 +875,7 @@ fn luma_stats(frame: &VideoFrame) -> (u64, f64) {
                 let Some(line) = frame.y_plane.get(start..start + w * 4) else {
                     break;
                 };
-                for px in line.chunks_exact(4) {
+                for px in line.as_chunks::<4>().0 {
                     // BT.709 luma, full range.
                     let y = (0.2126 * f64::from(px[0])
                         + 0.7152 * f64::from(px[1])
@@ -1246,7 +1246,7 @@ fn rgba_stats(rgba: &[u8]) -> RgbaStats {
     let mut sum = 0.0f64;
     let mut lit: u64 = 0;
     let mut count: u64 = 0;
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         for &c in &px[..3] {
             checksum = (checksum ^ u64::from(c)).wrapping_mul(0x0100_0000_01b3);
         }
@@ -3534,7 +3534,7 @@ mod tests {
         assert_eq!(stats.mean_brightness, 0.0);
         assert_eq!(stats.non_black, 0.0);
         let mut half = black.clone();
-        for px in half.chunks_exact_mut(4).take(50) {
+        for px in half.as_chunks_mut::<4>().0.iter_mut().take(50) {
             px[..3].copy_from_slice(&[255, 255, 255]);
         }
         let stats = rgba_stats(&half);

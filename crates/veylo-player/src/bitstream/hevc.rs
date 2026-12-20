@@ -73,7 +73,7 @@ pub fn is_slice(nal_unit_type: u8) -> bool {
 
 /// Sub-layer non-reference picture (`*_N` types, 7.4.2.2).
 pub fn is_sub_layer_non_ref(nal_unit_type: u8) -> bool {
-    nal_unit_type <= 14 && nal_unit_type % 2 == 0
+    nal_unit_type <= 14 && nal_unit_type.is_multiple_of(2)
 }
 
 /// HEVC two-byte NAL unit header (7.3.1.2).
@@ -2401,7 +2401,7 @@ pub(crate) mod tests {
         }
         pub fn u(&mut self, n: u32, v: u64) -> &mut Self {
             for i in (0..n).rev() {
-                if self.bit % 8 == 0 {
+                if self.bit.is_multiple_of(8) {
                     self.bytes.push(0);
                 }
                 if (v >> i) & 1 == 1 {
@@ -2434,7 +2434,7 @@ pub(crate) mod tests {
         /// rbsp_trailing_bits() / byte_alignment()
         pub fn trailing(&mut self) -> Vec<u8> {
             self.u(1, 1);
-            while self.bit % 8 != 0 {
+            while !self.bit.is_multiple_of(8) {
                 self.u(1, 0);
             }
             self.bytes.clone()
@@ -2960,7 +2960,7 @@ pub(crate) mod tests {
         w.ue(2).ue(9).u(10, 100).u(10, 200); // entry points
         let header_bits = {
             w.u(1, 1);
-            while w.bits() % 8 != 0 {
+            while !w.bits().is_multiple_of(8) {
                 w.u(1, 0);
             }
             w.bits()

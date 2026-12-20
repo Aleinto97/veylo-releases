@@ -236,7 +236,7 @@ struct BitWriter {
 
 impl BitWriter {
     fn bit(&mut self, b: bool) {
-        if self.bits % 8 == 0 {
+        if self.bits.is_multiple_of(8) {
             self.bytes.push(0);
         }
         if b {
@@ -263,7 +263,7 @@ impl BitWriter {
         });
     }
     fn align(&mut self) {
-        while self.bits % 8 != 0 {
+        while !self.bits.is_multiple_of(8) {
             self.bit(false);
         }
     }

@@ -14,6 +14,15 @@ exclude = ["apps/veylo/vendor", "crates/veylo-player/fuzz"]
 
 [workspace.package]
 license = "MIT"
+# The oldest Rust that builds the workspace (egui 0.38 needs 1.95). CI and releases build on
+# stable; `.cargo/config.toml` lets the resolver take dependency releases that need a newer one.
+rust-version = "1.95"
+
+# Every member takes these (`[lints] workspace = true`).
+[workspace.lints.clippy]
+# `chunks_exact(N)` stays: the audio and subtitle loops read fixed-size frames as slices, and
+# rewriting ~140 of them to `as_chunks::<N>()` arrays changes no behaviour.
+chunks_exact_to_as_chunks = "allow"
 
 # Unwinding stays: the player catches a worker's panic. No `strip`: tools/release.sh hands the
 # symbol table to Sentry and strips debug info itself.

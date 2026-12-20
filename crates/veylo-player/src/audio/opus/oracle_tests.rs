@@ -647,7 +647,7 @@ fn matches_libopus_across_mode_switches() {
         (Force::Auto, 10_000, AUTO),
         (Force::Auto, 128_000, AUTO),
     ];
-    let schedule = |k: usize| (k % 7 == 0).then(|| modes[(k / 7) % modes.len()]);
+    let schedule = |k: usize| k.is_multiple_of(7).then(|| modes[(k / 7) % modes.len()]);
     for (name, channels, voice) in [("switching mono", 1, false), ("switching stereo", 2, true)] {
         let c = case(name, Force::Auto, AUTO, 200, channels, 32_000, voice);
         let db = run_case(lib, &c, &schedule, &|_| false);
@@ -666,7 +666,7 @@ fn losses_are_concealed_and_decoding_recovers() {
     // Losses of single packets and bursts. The concealment differs from
     // libopus's pitch-based one by design, so only the bitstream (final
     // range of every received packet) and sanity are compared.
-    let lose = |i: usize| i % 17 == 5 || (40..44).contains(&i) || i % 23 == 0;
+    let lose = |i: usize| i % 17 == 5 || (40..44).contains(&i) || i.is_multiple_of(23);
     for c in [
         case(
             "loss celt 20ms stereo",

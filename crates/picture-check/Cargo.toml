@@ -2,9 +2,12 @@
 name = "veylo-picture-check"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version.workspace = true
 license = "MIT"
 publish = false
 description = "A clip of known colour bars, and a check that a screenshot really shows it"
+
+[lints]
+workspace = true
 
 [dependencies]

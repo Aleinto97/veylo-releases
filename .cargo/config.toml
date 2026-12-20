@@ -1,0 +1,4 @@
+# Dependencies at their newest release (owner rule): never held back to releases that build on
+# the workspace's declared minimum Rust (`rust-version` in Cargo.toml). CI builds on stable.
+[resolver]
+incompatible-rust-versions = "allow"

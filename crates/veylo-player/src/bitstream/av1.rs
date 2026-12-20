@@ -2731,7 +2731,7 @@ pub(crate) mod tests {
         w.f(true).f(true).f(true); // lr_unit_shift 1 + 1, lr_uv_shift
         w.f(true); // tx_mode_select
         w.f(true); // reduced_tx_set
-        while w.bits() % 8 != 0 {
+        while !w.bits().is_multiple_of(8) {
             w.f(false);
         }
         w.bytes.clone()

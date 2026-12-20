@@ -2,10 +2,13 @@
 name = "veylo-player"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version.workspace = true
 license = "MIT"
 description = "Cross-platform media player core: pure-Rust demux/audio, OS hardware decode (VA-API, VideoToolbox, Media Foundation, MediaCodec), wgpu, EGL/GL or D3D11 presentation (no libmpv)."
 publish = false
+
+[lints]
+workspace = true
 
 [lib]
 path = "src/lib.rs"

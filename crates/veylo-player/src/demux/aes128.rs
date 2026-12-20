@@ -389,7 +389,7 @@ fn cbc_decrypt_blocks_with(
     iv: &[u8; 16],
     data: &mut [u8],
 ) -> Result<(), AesError> {
-    if data.len() % BLOCK != 0 {
+    if !data.len().is_multiple_of(BLOCK) {
         return Err(AesError::Length(data.len()));
     }
     if data.is_empty() {
