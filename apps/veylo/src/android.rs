@@ -269,6 +269,39 @@ pub fn launch_link() -> Option<String> {
     (scheme.eq_ignore_ascii_case("stremio") || scheme.eq_ignore_ascii_case("veylo")).then_some(link)
 }
 
+/// The UI that a link reaching the running app wakes (see `wake_on_links`).
+static LINK_WAKE: OnceLock<egui::Context> = OnceLock::new();
+
+/// Lets a link that reaches the running app wake the UI. An idle app draws no frames, and the
+/// link is only taken on a frame (app.rs `poll_android`), so until something else moved it sat
+/// unread. VeyloActivity calls its `linkArrived` once it keeps a link; this registers it.
+pub fn wake_on_links(ctx: &egui::Context) {
+    extern "system" fn link_arrived(_env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void) {
+        if let Some(ctx) = LINK_WAKE.get() {
+            ctx.request_repaint();
+        }
+    }
+    if LINK_WAKE.set(ctx.clone()).is_err() {
+        return;
+    }
+    let registered = with_activity(|env, activity| {
+        let class = load_app_class(env, activity, "dev.veylo.nativeapp.VeyloActivity")?;
+        // SAFETY: `link_arrived` is a static native method's function, `()V`: it takes the
+        // JNIEnv and the class and returns nothing.
+        let method = unsafe {
+            jni::NativeMethod::from_raw_parts(
+                jni_str!("linkArrived"),
+                jni_str!("()V"),
+                link_arrived as *mut std::ffi::c_void,
+            )
+        };
+        unsafe { env.register_native_methods(&class, &[method]) }
+    });
+    if let Err(e) = registered {
+        eprintln!("Links reaching the running app wait for the next frame: {e:#}");
+    }
+}
+
 /// Call `static String name()` on one of the app's classes, None when it returns null or fails.
 fn take_static_string(class: &str, name: &'static jni::strings::JNIStr) -> Option<String> {
     with_activity(|env, activity| {

@@ -48,8 +48,16 @@ public class VeyloActivity extends NativeActivity {
         }
         if (scheme.equalsIgnoreCase("stremio") || scheme.equalsIgnoreCase("veylo")) {
             LINK.set(link);
+            try {
+                linkArrived();
+            } catch (UnsatisfiedLinkError e) {
+                // Not registered yet (the app is starting): its first frames take the link.
+            }
         }
     }
+
+    /** Wakes the UI so an idle app takes the link now (android.rs wake_on_links registers it). */
+    private static native void linkArrived();
 
     /** The link the app was opened with, once; null when there is none (or it was taken). */
     public static String takeLink() {

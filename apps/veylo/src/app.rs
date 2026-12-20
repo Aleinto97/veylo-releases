@@ -363,6 +363,7 @@ impl App {
         #[cfg(target_os = "android")]
         {
             crate::video_layer_android::init(&cc.egui_ctx);
+            crate::android::wake_on_links(&cc.egui_ctx);
             crate::player::apply_video_output(&backend::load_settings().video_output);
         }
         let mut a = Self {
