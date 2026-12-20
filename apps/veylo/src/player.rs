@@ -19,6 +19,7 @@ mod layer_android;
 pub use layer_android::apply_preference as apply_video_output;
 mod online;
 mod stats_hud;
+mod tv;
 
 use crate::{
     backend::{self, Media},
@@ -390,6 +391,8 @@ pub struct Session {
     hud_before_tap: Option<bool>,
     /// A tap hid the HUD (also while paused) until the next input.
     tap_hidden: bool,
+    /// A television's remote among the player's own TV controls.
+    remote: tv::Remote,
     /// The touch drag under way.
     drag: Option<DragState>,
     /// A horizontal drag's preview: target and offset in seconds.
@@ -582,6 +585,7 @@ impl Session {
             gestures: Gestures::default(),
             hud_before_tap: None,
             tap_hidden: false,
+            remote: Default::default(),
             drag: None,
             scrub_preview: None,
             brightness: saved_brightness(),
@@ -981,6 +985,36 @@ impl Session {
         let id = move |n: &str| hid.with(n);
         let tv = crate::is_tv();
         let focused = ctx.memory(|m| m.focused());
+        // A television's remote drives the player's own TV controls (see `tv`), unless a
+        // panel, a wait or an error has the screen.
+        let tv_live = tv
+            && self.menu.is_none()
+            && self.busy.is_none()
+            && !self.failed
+            && !self.in_pip
+            && !fatal_error(s.error.as_deref());
+        let mut tv_outs = vec![];
+        if tv_live {
+            let presses = ctx.input_mut(|i| tv::take_presses(&mut i.events));
+            let time = ctx.input(|i| i.time);
+            let now = tv::Now {
+                visible: self.visible,
+                position: self.pending_seek.map_or(s.position_secs, |p| p.0),
+                duration: s.duration_secs,
+                time,
+            };
+            for p in presses {
+                tv_outs.extend(self.remote.press(p, now));
+            }
+            if let Some(v) = self.remote.settle(time) {
+                tv_outs.push(tv::Out::Seek(v));
+            }
+            if self.remote.scrub.is_some() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        } else if !tv || self.menu.is_none() {
+            self.remote.cancel();
+        }
         let (plain, pressed) = ctx.input(|i| {
             let m = i.modifiers;
             (
@@ -1006,6 +1040,27 @@ impl Session {
         };
         if gate.pause && key(Key::Space) {
             toggle(&mut seek_abs)
+        }
+        let mut tv_prompt = false;
+        for o in tv_outs {
+            match o {
+                tv::Out::Show => {
+                    self.last_input = Instant::now();
+                    self.tap_hidden = false;
+                }
+                tv::Out::Hide => self.tap_hidden = true,
+                tv::Out::Toggle => toggle(&mut seek_abs),
+                tv::Out::Seek(v) => seek_abs = Some(v),
+                tv::Out::Open(i) => {
+                    if let Some((m, r)) = self.remote.orbs.get(i).copied() {
+                        self.menu = Some(m);
+                        self.menu_anchor = r;
+                        self.menu_keyboard = true;
+                        self.menu_focus_row = true;
+                    }
+                }
+                tv::Out::Prompt => tv_prompt = true,
+            }
         }
         if gate.seek {
             if key(Key::ArrowLeft) {
@@ -1100,7 +1155,7 @@ impl Session {
         }
         // Directional entry into the HUD: TV arrows (and the waking press) and
         // desktop Up/Down land on the last focused control, else on Play.
-        if focused.is_none() && self.menu.is_none() {
+        if focused.is_none() && self.menu.is_none() && !tv_live {
             let vertical = key(Key::ArrowUp) || key(Key::ArrowDown);
             let arrows = vertical || key(Key::ArrowLeft) || key(Key::ArrowRight);
             if (tv && (arrows || blind)) || (!tv && vertical) {
@@ -1249,21 +1304,34 @@ impl Session {
             )
         });
         // A touch on the picture is a gesture: it shows or hides the HUD by itself.
-        if key_input || (!gestured && (engaged || pointer_moved)) {
+        // A television's presses show the controls themselves (see `tv`): Back's own
+        // events must not bring back what it just put away.
+        if (key_input && !tv_live) || (!gestured && (engaged || pointer_moved)) {
             self.last_input = Instant::now();
             self.tap_hidden = false;
         }
-        let forced = self.failed || fatal || self.busy.is_some() || self.menu.is_some();
-        let controls = !self.in_pip
+        let forced = self.failed
+            || fatal
+            || self.busy.is_some()
+            || self.menu.is_some()
+            || self.remote.scrub.is_some();
+        let idle = if tv { tv::IDLE } else { HUD_IDLE };
+        let mut controls = !self.in_pip
             && (forced
-                || (!self.tap_hidden
-                    && (s.paused || s.ended || self.last_input.elapsed() < HUD_IDLE)));
-        self.visible = controls;
+                || (!self.tap_hidden && (s.paused || s.ended || self.last_input.elapsed() < idle)));
         let esc = key(Key::Escape);
         let mut close = esc && self.menu.is_none();
+        // A television's Back puts the controls away before it leaves.
+        if tv_live && close && controls {
+            close = false;
+            self.remote.cancel();
+            self.tap_hidden = true;
+            controls = false;
+        }
+        self.visible = controls;
         if esc {
             if let Some(m) = self.menu.take() {
-                if self.menu_keyboard {
+                if self.menu_keyboard && !tv {
                     self.want_focus = Some(menu_button(hid, m));
                 }
             }
@@ -1505,7 +1573,50 @@ impl Session {
                 note(ui.painter(), c + egui::vec2(0., 72. * hud.u), text, &hud);
             }
         }
-        if let Some(plan) = plan.as_ref() {
+        // A television has its own controls: a big bar, the times and a row of orbs.
+        if tv && plan.is_some() {
+            let shown = tv::Show {
+                title: &self.title,
+                meta: "",
+                position: shown_pos,
+                duration: s.duration_secs,
+                speed: s.speed,
+                paused: s.paused && !s.ended,
+                t,
+                lamp: hud.light,
+                keys: self.menu.is_none(),
+            };
+            if self.remote.orbs.len() != tv::orbs(&avail).len()
+                || self
+                    .remote
+                    .orbs
+                    .iter()
+                    .zip(tv::orbs(&avail))
+                    .any(|(a, b)| a.0 != b)
+            {
+                self.remote.orbs = tv::orbs(&avail)
+                    .into_iter()
+                    .map(|m| (m, egui::Rect::NOTHING))
+                    .collect();
+                self.remote.orb = self
+                    .remote
+                    .orb
+                    .map(|i| i.min(self.remote.orbs.len().saturating_sub(1)));
+            }
+            match tv::paint(ui, rect, &mut self.remote, &shown) {
+                Some(tv::Click::Seek(v)) => seek_abs = Some(v),
+                Some(tv::Click::Open(i)) => {
+                    if let Some((m, r)) = self.remote.orbs.get(i).copied() {
+                        self.remote.orb = Some(i);
+                        self.menu = Some(m);
+                        self.menu_anchor = r;
+                        self.menu_keyboard = false;
+                    }
+                }
+                None => {}
+            }
+        }
+        if let Some(plan) = plan.as_ref().filter(|_| !tv) {
             let u = hud.u;
             // A click that woke the hidden HUD presses the button now under it.
             let woke = wake_point(self.wake_at.take(), Instant::now());
@@ -1926,7 +2037,9 @@ impl Session {
                     focus_span(ui, id(item.key()), r.with_min_y(r.top() - 10. * u));
                 }
             }
-
+        }
+        if let Some(plan) = plan.as_ref() {
+            let u = hud.u;
             if let Some(menu) = self.menu {
                 let online =
                     (menu == Menu::Subtitles && self.source.is_some()).then(|| OnlineView {
@@ -1974,24 +2087,36 @@ impl Session {
                     Menu::Shortcuts => shortcut_rows(),
                 };
                 // One sheet floats over the bottom-right corner, above the whole
-                // bottom block, whichever control opened it.
-                let pos = egui::pos2(safe.right() - hud.m, plan.top - 8. * u);
-                let ceiling = safe.top() + hud.m + hud.orb + 12. * u;
+                // bottom block, whichever control opened it. A television's stands at the
+                // right edge, inside the overscan margins, as tall as the rows need.
+                let k = rect.height() / 1080.;
+                let (pos, width, room) = if tv {
+                    let pos = egui::pos2(rect.right() - 96. * k, rect.bottom() - 54. * k);
+                    (pos, 760. * k, rect.height() - 108. * k)
+                } else {
+                    let pos = egui::pos2(safe.right() - hud.m, plan.top - 8. * u);
+                    let ceiling = safe.top() + hud.m + hud.orb + 12. * u;
+                    (
+                        pos,
+                        (rect.width() - 2. * hud.m).min(420. * u).max(150.),
+                        pos.y - ceiling,
+                    )
+                };
                 let out = sheet(
                     &ctx,
                     &hud,
                     menu.title(),
                     &rows,
                     pos,
-                    (rect.width() - 2. * hud.m).min(420. * u).max(150.),
-                    pos.y - ceiling,
+                    width,
+                    room,
                     self.menu_anchor,
                     &mut self.menu_keyboard,
                     &mut self.menu_focus_row,
                 );
                 if out.close || out.outside {
                     if let Some(m) = self.menu.take() {
-                        if !out.outside && self.menu_keyboard {
+                        if !out.outside && self.menu_keyboard && !tv {
                             self.want_focus = Some(menu_button(hid, m));
                         }
                     }
@@ -2194,7 +2319,7 @@ impl Session {
         let now = Instant::now();
         let live = !self.in_pip && self.seen && !dead && self.busy.is_none() && action.is_none();
         let unfocused = focused.is_none() && plain && !blind;
-        let enter = unfocused && self.menu.is_none() && key(Key::Enter);
+        let enter = (unfocused && self.menu.is_none() && key(Key::Enter)) || tv_prompt;
         let right = safe.right() - if hud.compact { 12. } else { 24. * u };
         let mut bottom = plan
             .as_ref()
@@ -2286,6 +2411,7 @@ impl Session {
         }) {
             prewarm_episode(&mut self.prewarmed, self.source.as_ref(), next);
         }
+        self.remote.prompt = pill.is_some() || self.up_next.is_some();
         if let Some(c) = self.up_next.as_ref() {
             let card_w = (rect.width() - 48. * u).min(336. * u).max(200.);
             let (pad_x, pad_y) = (16. * u, 14. * u);
@@ -2564,10 +2690,7 @@ impl Session {
             // Nothing on screen changes by itself: wake only for engine state.
             4000
         } else if controls {
-            let left = HUD_IDLE
-                .saturating_sub(self.last_input.elapsed())
-                .as_millis() as u64
-                + 30;
+            let left = idle.saturating_sub(self.last_input.elapsed()).as_millis() as u64 + 30;
             left.clamp(16, 250)
         } else {
             500
