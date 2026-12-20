@@ -1,0 +1,438 @@
+//! The spine: the television's navigation, an icon rail along the left edge in place of the
+//! top bar. Left from the first card (or from the edge of a page) opens it: it widens with
+//! the sections' names over a dark scrim, Up and Down go to the section above or below and
+//! open it at once, and Right, Back or OK go back to the page. Last played sits under the
+//! sections, one press below Search.
+use super::tv_home::{unit, SAFE_X};
+use super::*;
+
+/// The sections, top to bottom.
+pub(in crate::app) const SECTIONS: [(Page, &str, &icons::Icon); 5] = [
+    (Page::Home, "Home", &icons::HOUSE),
+    (Page::Picks, "Picks", &icons::SPARKLES),
+    (Page::Library, "Library", &icons::STACK),
+    (Page::Settings, "Settings", &icons::SLIDERS),
+    (Page::Search, "Search", &icons::SEARCH),
+];
+/// The rail's own state.
+#[derive(Default)]
+pub(in crate::app) struct Spine {
+    /// Open: it has the remote.
+    pub open: bool,
+    /// The entry the remote is on (the sections, then Last played).
+    at: usize,
+    /// The page control the remote was on before the spine opened.
+    back_to: Option<Id>,
+    /// The page control the remote was last on, kept for `back_to`.
+    page_focus: Option<Id>,
+    /// Left was pressed on a page control (and the pass it was read in): when the focus
+    /// has not moved one pass later, the page had nothing further left and the spine opens.
+    left_from: Option<(Id, bool)>,
+    /// OK on Last played, to act on in the frame.
+    resume: bool,
+}
+/// An entry's focus id. The sections keep the ids the top bar used (`("navigation", name)`),
+/// which is where `tvnav` sends Up from a page's top row.
+fn entry_id(i: usize) -> Id {
+    match SECTIONS.get(i) {
+        Some((_, name, _)) => Id::new(("navigation", *name)),
+        None => Id::new(("navigation", "last-played")),
+    }
+}
+fn is_entry(id: Id) -> bool {
+    (0..=SECTIONS.len()).any(|i| entry_id(i) == id)
+}
+/// Where an entry sits at 1080p: centred down the left edge.
+fn entry_y(i: usize, count: usize) -> f32 {
+    const STEP: f32 = 84.;
+    let gap = if i >= SECTIONS.len() { 40. } else { 0. };
+    540. - (count as f32 * STEP + if count > SECTIONS.len() { 40. } else { 0. }) / 2.
+        + STEP / 2.
+        + i as f32 * STEP
+        + gap
+}
+impl App {
+    fn spine_count(&self) -> usize {
+        SECTIONS.len() + usize::from(self.last_played.is_some())
+    }
+    fn spine_here(&self) -> usize {
+        SECTIONS
+            .iter()
+            .position(|(page, _, _)| *page == self.page)
+            .unwrap_or(0)
+    }
+    /// Open the spine on the current section; `back_to` is where the remote returns.
+    pub(super) fn tv_spine_open(&mut self, ctx: &Context, back_to: Option<Id>) {
+        let here = self.spine_here();
+        let s = &mut self.tv.spine;
+        if s.open {
+            return;
+        }
+        s.open = true;
+        s.back_to = back_to;
+        s.at = here;
+        ctx.memory_mut(|m| m.request_focus(entry_id(self.tv.spine.at)));
+        ctx.request_repaint();
+    }
+    /// Close it and give the remote back to the page.
+    pub(super) fn tv_spine_close(&mut self, ctx: &Context) {
+        let s = &mut self.tv.spine;
+        if !s.open {
+            return;
+        }
+        s.open = false;
+        let back = s.back_to.take();
+        let to = if self.page == Page::Search && self.detail.is_none() {
+            // The field takes the remote, as when Search is opened any other way.
+            self.focus = true;
+            None
+        } else if self.tv.channels.active {
+            // The Channels screen seats the focus itself.
+            None
+        } else {
+            // The control it came from if it is still on the page, else the page's first.
+            let stops = tvnav::stops(ctx);
+            back.filter(|id| stops.iter().any(|s| s.id == *id))
+                .or_else(|| tvnav::first(&stops))
+        };
+        ctx.memory_mut(|m| match to {
+            Some(id) => m.request_focus(id),
+            // Off the rail, or it would open again next frame.
+            None => {
+                if let Some(id) = m.focused().filter(|id| is_entry(*id)) {
+                    m.surrender_focus(id);
+                }
+            }
+        });
+        ctx.request_repaint();
+    }
+    /// Read the remote for the spine. Runs in `raw_input_hook`. While the spine is open it
+    /// takes the arrows, OK and Back; while closed it only watches Left on a page control.
+    pub(in crate::app) fn tv_spine_keys(
+        &mut self,
+        ctx: &Context,
+        raw: &mut RawInput,
+        overlay: bool,
+    ) {
+        if !self.tv.spine.open {
+            if overlay || self.tv.channels.active || ctx.wants_keyboard_input() {
+                return;
+            }
+            let left = raw.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Key {
+                        key: Key::ArrowLeft,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.is_none()
+                )
+            });
+            if let Some(f) = ctx.memory(|m| m.focused()).filter(|_| left) {
+                if !is_entry(f) {
+                    self.tv.spine.left_from = Some((f, false));
+                }
+            }
+            return;
+        }
+        let count = self.spine_count();
+        let mut moves = Vec::new();
+        raw.events.retain(|e| match e {
+            Event::Key {
+                key:
+                    key @ (Key::ArrowUp
+                    | Key::ArrowDown
+                    | Key::ArrowLeft
+                    | Key::ArrowRight
+                    | Key::Enter
+                    | Key::Escape),
+                pressed,
+                ..
+            } => {
+                if *pressed {
+                    moves.push(*key);
+                }
+                false
+            }
+            _ => true,
+        });
+        for key in moves {
+            match key {
+                Key::ArrowUp | Key::ArrowDown => {
+                    let at = self.tv.spine.at;
+                    let to = if key == Key::ArrowUp {
+                        at.saturating_sub(1)
+                    } else {
+                        (at + 1).min(count - 1)
+                    };
+                    self.tv.spine.at = to;
+                    // A section opens as soon as the remote is on it.
+                    if let Some((page, _, _)) = SECTIONS.get(to) {
+                        if *page != self.page || self.detail.is_some() {
+                            self.nav(*page);
+                            // Search's field waits for the spine to close.
+                            self.focus = false;
+                        }
+                    }
+                    ctx.memory_mut(|m| m.request_focus(entry_id(to)));
+                }
+                Key::Enter if self.tv.spine.at >= SECTIONS.len() => {
+                    self.tv.spine.resume = true;
+                    self.tv_spine_close(ctx);
+                }
+                Key::ArrowRight | Key::Escape | Key::Enter => self.tv_spine_close(ctx),
+                _ => {}
+            }
+        }
+        ctx.request_repaint();
+    }
+    /// Draw the spine over the page and answer the pointer. `quiet` hides the closed rail
+    /// (a title's page keeps its picture to the edge); it still opens from the remote.
+    pub(super) fn tv_spine(&mut self, ctx: &Context, screen: Rect, quiet: bool) {
+        let u = unit(ctx);
+        let focused = ctx.memory(|m| m.focused());
+        // The focus arrived on an entry from the page (Up from its top row): open.
+        if let Some(f) = focused {
+            if is_entry(f) {
+                if !self.tv.spine.open {
+                    let back = self.tv.spine.page_focus;
+                    self.tv_spine_open(ctx, back);
+                }
+            } else {
+                self.tv.spine.page_focus = Some(f);
+            }
+        }
+        // Left on a page control that the page could not take further left.
+        match self.tv.spine.left_from {
+            Some((f, false)) => {
+                self.tv.spine.left_from = Some((f, true));
+                ctx.request_repaint();
+            }
+            Some((f, true)) => {
+                self.tv.spine.left_from = None;
+                if focused == Some(f) && !self.tv.spine.open {
+                    self.tv_spine_open(ctx, Some(f));
+                }
+            }
+            None => {}
+        }
+        if std::mem::take(&mut self.tv.spine.resume) {
+            if let Some(last) = self.last_played.clone() {
+                let current = self.known(&last);
+                self.play(&current, None, false);
+            }
+        }
+        if self.tv.channels.open_spine {
+            self.tv.channels.open_spine = false;
+            self.tv_spine_open(ctx, None);
+        }
+        let open = self.tv.spine.open;
+        let pointer = self.tv.pointer.on;
+        let count = self.spine_count();
+        let here = self.spine_here();
+        let lamp = self.accent;
+        let settings_dot = self.has_settings_dot();
+        let last = self.last_played.clone().map(|m| self.known(&m));
+        let mut go: Option<usize> = None;
+        // The arrow over the rail shows its names, without taking the remote.
+        let reach = if open { 420. } else { 180. };
+        let hover = pointer
+            && ctx
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| p.x < screen.left() + reach * u);
+        egui::Area::new(Id::new("tv-spine"))
+            .order(Order::Middle)
+            .fixed_pos(screen.min)
+            .constrain(false)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(screen);
+                let wide =
+                    ui.ctx()
+                        .animate_bool_with_time(Id::new("tv-spine-open"), open || hover, 0.18);
+                if quiet && wide < 0.01 {
+                    return;
+                }
+                let p = ui.painter();
+                let shade = |a: f32| C::from_black_alpha((a.clamp(0., 1.) * 255.).round() as u8);
+                // At rest a soft shade keeps the icons legible on a bright picture; open,
+                // a scrim darkens the page so the names read and the page steps back.
+                let rest = [(0., 0.5), (0.14, 0.)];
+                let scrim = [(0., 0.95), (0.22, 0.88), (0.5, 0.4), (0.8, 0.)];
+                art::sheet(
+                    p,
+                    screen,
+                    &[0., 0.14, 0.22, 0.5, 0.8, 1.],
+                    &[0., 1.],
+                    None,
+                    |x, _| {
+                        let calm = if quiet { 0. } else { art::ramp(&rest, x) };
+                        shade(calm * (1. - wide) + art::ramp(&scrim, x) * wide)
+                    },
+                );
+                let at = |x: f32, y: f32| pos2(screen.left() + x * u, screen.top() + y * u);
+                // Veylo's mark above the rail.
+                if !quiet || wide > 0.5 {
+                    super::chrome::brand_mark(
+                        p,
+                        Rect::from_center_size(at(SAFE_X + 30., 108.), Vec2::splat(52. * u)),
+                        WHITE,
+                    );
+                }
+                let x0 = SAFE_X;
+                let reach = 64. + 260. * wide;
+                for i in 0..count {
+                    let cy = entry_y(i, count);
+                    let r = Rect::from_min_size(at(x0 - 2., cy - 32.), vec2(reach, 64.) * u);
+                    let id = entry_id(i);
+                    let resp = ui.interact(r, id, Sense::click());
+                    let lit = open && self.tv.spine.at == i;
+                    let current = i == here && self.detail.is_none();
+                    let name = SECTIONS.get(i).map_or("Last played", |s| s.1);
+                    resp.widget_info(|| {
+                        WidgetInfo::selected(WidgetType::SelectableLabel, true, current, name)
+                    });
+                    let hot = lit || (pointer && resp.hovered());
+                    let ink = if hot {
+                        C::BLACK
+                    } else if current {
+                        WHITE
+                    } else {
+                        white(0.68)
+                    };
+                    let radius = 32. * u;
+                    if hot {
+                        p.rect_filled(r, radius, WHITE);
+                    } else if current {
+                        p.rect_filled(r, radius, glass(lamp, 0.2));
+                        rim(p, r, radius, edge(), sheen(), 1.);
+                    }
+                    let icon_at = at(x0 + 30., cy);
+                    match SECTIONS.get(i) {
+                        Some((page, _, icon)) => {
+                            icons::paint(
+                                p,
+                                Rect::from_center_size(icon_at, Vec2::splat(30. * u)),
+                                icon,
+                                ink,
+                                hot || current,
+                            );
+                            if *page == Page::Settings && settings_dot {
+                                p.circle_filled(icon_at + vec2(13., -12.) * u, 6. * u, BLACK);
+                                p.circle_filled(icon_at + vec2(13., -12.) * u, 4.5 * u, AMBER);
+                            }
+                        }
+                        None => {
+                            // Last played: a play mark in a ring of how far it has come.
+                            let frac = last
+                                .as_ref()
+                                .map_or(0., |m| backend::progress_fraction(m) as f32);
+                            p.circle_stroke(
+                                icon_at,
+                                18. * u,
+                                Stroke::new(2.5 * u, ink.gamma_multiply(0.3)),
+                            );
+                            if frac > 0.01 {
+                                let steps = 40;
+                                let pts: Vec<Pos2> = (0..=steps)
+                                    .map(|k| {
+                                        let a = -std::f32::consts::FRAC_PI_2
+                                            + std::f32::consts::TAU * frac * k as f32
+                                                / steps as f32;
+                                        icon_at + vec2(a.cos(), a.sin()) * 18. * u
+                                    })
+                                    .collect();
+                                p.add(Shape::line(
+                                    pts,
+                                    Stroke::new(2.5 * u, if hot { C::BLACK } else { lamp }),
+                                ));
+                            }
+                            icons::paint(
+                                p,
+                                Rect::from_center_size(
+                                    icon_at + vec2(1.5 * u, 0.),
+                                    Vec2::splat(18. * u),
+                                ),
+                                &icons::PLAY,
+                                ink,
+                                true,
+                            );
+                        }
+                    }
+                    if wide > 0.05 {
+                        let tp = p.with_clip_rect(r.intersect(p.clip_rect()));
+                        let mut tp = tp;
+                        tp.multiply_opacity(wide);
+                        let tx = at(x0 + 76., cy).x;
+                        match (SECTIONS.get(i), &last) {
+                            (Some(_), _) => {
+                                tp.text(
+                                    pos2(tx, r.center().y),
+                                    Align2::LEFT_CENTER,
+                                    name,
+                                    strong(28. * u),
+                                    ink,
+                                );
+                            }
+                            (None, Some(m)) => {
+                                let room = r.right() - tx - 20. * u;
+                                let t = one(&tp, &m.name, strong(24. * u), ink, room);
+                                let line = one(
+                                    &tp,
+                                    &chrome::last_played_line(m),
+                                    FontId::proportional(20. * u),
+                                    if hot { C::from_black_alpha(190) } else { GREY },
+                                    room,
+                                );
+                                let h = t.size().y + line.size().y;
+                                let ty = r.center().y - h / 2.;
+                                let th = t.size().y;
+                                tp.galley(pos2(tx, ty), t, ink);
+                                tp.galley(pos2(tx, ty + th), line, ink);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if resp.clicked() {
+                        go = Some(i);
+                    }
+                }
+            });
+        if let Some(i) = go {
+            match SECTIONS.get(i) {
+                Some((page, _, _)) => {
+                    self.tv.spine.open = false;
+                    self.nav(*page);
+                }
+                None => {
+                    if let Some(m) = last {
+                        self.play(&m, None, false);
+                    }
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_rail_sits_inside_the_safe_area_and_its_entries_do_not_touch() {
+        for count in [5, 6] {
+            let ys: Vec<f32> = (0..count).map(|i| entry_y(i, count)).collect();
+            assert!(ys[0] - 32. > 54., "{ys:?}");
+            assert!(ys[count - 1] + 32. < 1080. - 54., "{ys:?}");
+            for w in ys.windows(2) {
+                assert!(w[1] - w[0] >= 64., "{ys:?}");
+            }
+        }
+        const { assert!(SAFE_X >= 96.) };
+    }
+    #[test]
+    fn the_sections_keep_the_bars_focus_ids() {
+        assert_eq!(entry_id(0), Id::new(("navigation", "Home")));
+        assert_eq!(entry_id(4), Id::new(("navigation", "Search")));
+        assert!(is_entry(Id::new(("navigation", "Settings"))));
+        assert!(!is_entry(Id::new("poster")));
+    }
+}

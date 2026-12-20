@@ -350,6 +350,8 @@ pub struct App {
     touch: crate::touch::TouchScroller,
     /// Mouse wheel and trackpad scrolling on the pages (see `wheel`).
     wheel: crate::wheel::WheelScroller,
+    /// The television's Channels screen, spine and pointer mode.
+    tv: view::Tv,
 }
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -452,6 +454,7 @@ impl App {
             account: crate::account::AccountState::new(&cc.egui_ctx),
             touch: Default::default(),
             wheel: Default::default(),
+            tv: Default::default(),
         };
         if let Some(path) = std::env::args()
             .nth(1)
@@ -1870,6 +1873,21 @@ impl eframe::App for App {
             self.touch.hook(ctx, raw_input);
         }
         if crate::is_tv() && self.player.is_none() {
+            // Pointer mode first (it holds OK back to tell a long press from a click), then
+            // the spine, then the Channels screen, then the pages' own Up/Down.
+            let screen = ctx.screen_rect();
+            if self
+                .tv
+                .pointer
+                .hook(ctx, raw_input, screen, screen.height() / 1080.)
+            {
+                ctx.request_repaint();
+            }
+            let overlay = self.tv_overlay(ctx);
+            self.tv_spine_keys(ctx, raw_input, overlay);
+            if !self.tv.spine.open && !overlay {
+                self.tv.channels.hook(ctx, raw_input);
+            }
             view::swallow_vertical(ctx, raw_input);
         }
     }

@@ -766,6 +766,20 @@ pub fn is_in_pip() -> bool {
     .unwrap_or(false)
 }
 
+/// Send Veylo to the background, as Android's own Back does at the bottom of an app's
+/// history (the remote's Back on the television's Home).
+pub fn move_to_back() {
+    let _ = with_activity(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("moveTaskToBack"),
+            jni_sig!("(Z)Z"),
+            &[true.into()],
+        )?
+        .z()
+    });
+}
+
 /// Start Android's native Google account sheet (`dev.veylo.nativeapp.VeyloAccount`, backed by
 /// platform CredentialManager on Android 14+). The answer is polled via `account_result()`.
 pub fn google_id_token(web_client: &str) -> Result<()> {

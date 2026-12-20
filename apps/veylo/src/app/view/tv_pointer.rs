@@ -1,0 +1,418 @@
+//! Pointer mode for a remote without a gyroscope, the way an LG Magic Remote points: hold
+//! OK to bring up an arrow at the focused control, steer it with the D-pad (slow at first
+//! for precision, faster the longer a direction is held), press OK to click where it
+//! points. Back, another long OK or ten seconds without input put it away, and the remote
+//! goes on from the control under it.
+//!
+//! Everything here is input rewriting in `raw_input_hook`: the arrow is egui's own pointer
+//! (`PointerMoved`, `PointerButton`, `MouseWheel`), so every widget hovers and clicks as it
+//! does under a mouse.
+use egui::{
+    vec2, Color32 as C, Context, Event, Id, Key, LayerId, Modifiers, Order, Pos2, RawInput, Rect,
+    Shape, Stroke, Vec2,
+};
+
+/// How long OK must be held to switch pointer mode.
+pub(in crate::app) const LONG: f64 = 0.8;
+/// How long the arrow waits for input before it goes away.
+const IDLE: f64 = 10.;
+/// A press that comes and goes moves the arrow this far (1080p pixels): fine aim.
+const NUDGE: f32 = 12.;
+/// Held, the arrow waits this long, then speeds up from `SLOW` to `FAST` px/s over `RAMP`.
+const WAIT: f64 = 0.22;
+const SLOW: f32 = 280.;
+const FAST: f32 = 1900.;
+const RAMP: f64 = 1.3;
+/// A direction counts as released when nothing about it arrived for this long (a release
+/// lost to a focus change must not leave the arrow drifting). Android repeats a held key
+/// every 50 ms after 400 ms; X11 after about 600 ms.
+const LOST: f64 = 0.9;
+/// The arrow's height at 1080p.
+const SIZE: f32 = 32.;
+
+/// Left, right, up, down.
+const DIRS: [(Key, Vec2); 4] = [
+    (Key::ArrowLeft, vec2(-1., 0.)),
+    (Key::ArrowRight, vec2(1., 0.)),
+    (Key::ArrowUp, vec2(0., -1.)),
+    (Key::ArrowDown, vec2(0., 1.)),
+];
+
+#[derive(Default)]
+pub(in crate::app) struct Pointer {
+    /// Pointer mode is on.
+    pub on: bool,
+    pos: Pos2,
+    /// OK went down at this time and is held back until it comes up (or turns long).
+    ok_since: Option<f64>,
+    /// This press of OK already switched pointer mode: its release does nothing.
+    long_done: bool,
+    /// Each direction: held since, and the last time a press or repeat of it arrived.
+    held: [Option<(f64, f64)>; 4],
+    last_input: f64,
+    last_frame: f64,
+    /// A click went down last frame: it comes up this one.
+    release: bool,
+    /// Pointer mode just ended here: the page focuses whatever is under it.
+    pub dropped_at: Option<Pos2>,
+}
+/// How fast a direction held for `t` seconds moves the arrow, in 1080p pixels a second.
+pub(in crate::app) fn speed(t: f64) -> f32 {
+    if t < WAIT {
+        return 0.;
+    }
+    let k = ((t - WAIT) / RAMP).clamp(0., 1.) as f32;
+    SLOW + (FAST - SLOW) * k.powf(1.6)
+}
+impl Pointer {
+    /// Rewrite this frame's input. Returns `true` when pointer mode was switched.
+    /// `unit` is one 1080p pixel in points, `screen` the window in points.
+    pub(in crate::app) fn hook(
+        &mut self,
+        ctx: &Context,
+        raw: &mut RawInput,
+        screen: Rect,
+        unit: f32,
+    ) -> bool {
+        let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
+        let mut out = Vec::with_capacity(raw.events.len() + 2);
+        let mut switched = false;
+        if std::mem::take(&mut self.release) {
+            out.push(button(self.pos, false));
+        }
+        let mut moved = false;
+        for e in raw.events.drain(..) {
+            match e {
+                Event::Key {
+                    key: Key::Enter,
+                    pressed: true,
+                    ..
+                } => {
+                    // Held back: a short press acts on release, a long one switches modes.
+                    // Repeats while held say nothing new.
+                    if self.ok_since.is_none() {
+                        self.ok_since = Some(now);
+                        self.long_done = false;
+                    }
+                    self.last_input = now;
+                }
+                Event::Key {
+                    key: Key::Enter,
+                    pressed: false,
+                    modifiers,
+                    physical_key,
+                    ..
+                } => match self.ok_since.take() {
+                    Some(_) if self.long_done => {}
+                    Some(_) if self.on => {
+                        out.push(button(self.pos, true));
+                        self.release = true;
+                        ctx.request_repaint();
+                    }
+                    Some(_) => {
+                        for pressed in [true, false] {
+                            out.push(Event::Key {
+                                key: Key::Enter,
+                                physical_key,
+                                pressed,
+                                repeat: false,
+                                modifiers,
+                            });
+                        }
+                    }
+                    None => out.push(e),
+                },
+                Event::Key {
+                    key,
+                    pressed,
+                    modifiers,
+                    ..
+                } if self.on && modifiers == Modifiers::NONE => {
+                    if let Some(d) = DIRS.iter().position(|(k, _)| *k == key) {
+                        self.last_input = now;
+                        if pressed {
+                            match &mut self.held[d] {
+                                Some((_, last)) => *last = now,
+                                None => {
+                                    self.held[d] = Some((now, now));
+                                    self.pos += DIRS[d].1 * NUDGE * unit;
+                                    moved = true;
+                                }
+                            }
+                        } else {
+                            self.held[d] = None;
+                        }
+                    } else if key == Key::Escape {
+                        // Back puts the arrow away and goes no further.
+                        if pressed {
+                            self.off();
+                            switched = true;
+                        }
+                    } else {
+                        out.push(e);
+                    }
+                }
+                Event::PointerMoved(p) => {
+                    // A real mouse or an air mouse: the arrow is wherever it went.
+                    self.pos = p;
+                    out.push(e);
+                }
+                other => out.push(other),
+            }
+        }
+        if let Some(t) = self.ok_since {
+            if !self.long_done && now - t >= LONG {
+                self.long_done = true;
+                switched = true;
+                if self.on {
+                    self.off();
+                } else {
+                    self.on = true;
+                    self.last_input = now;
+                    self.held = Default::default();
+                    // The arrow starts on the control the remote was on.
+                    self.pos = ctx
+                        .memory(|m| m.focused())
+                        .and_then(|id| ctx.read_response(id))
+                        .map_or(screen.center(), |r| r.rect.center());
+                    moved = true;
+                    if let Some(id) = ctx.memory(|m| m.focused()) {
+                        ctx.memory_mut(|m| m.surrender_focus(id));
+                    }
+                }
+            } else if !self.long_done {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(LONG - (now - t)));
+            }
+        }
+        if self.on {
+            let dt = (now - self.last_frame).clamp(0., 0.05) as f32;
+            let mut push = Vec2::ZERO;
+            for (d, (_, dir)) in DIRS.iter().enumerate() {
+                let Some((since, last)) = self.held[d] else {
+                    continue;
+                };
+                if now - last > LOST {
+                    self.held[d] = None;
+                    continue;
+                }
+                push += *dir * speed(now - since);
+            }
+            if push != Vec2::ZERO {
+                self.pos += push * unit * dt;
+                moved = true;
+            }
+            if self.held.iter().any(Option::is_some) {
+                ctx.request_repaint();
+            }
+            let bounds = screen.shrink(2.);
+            let was = self.pos;
+            self.pos = self.pos.clamp(bounds.min, bounds.max);
+            // Pushing against the top or bottom scrolls whatever is under the arrow.
+            let edge = 10. * unit;
+            if push.y != 0.
+                && (was.y != self.pos.y
+                    || (self.pos.y - bounds.top() < edge && push.y < 0.)
+                    || (bounds.bottom() - self.pos.y < edge && push.y > 0.))
+            {
+                out.push(Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., -push.y * unit * dt),
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            if moved {
+                out.push(Event::PointerMoved(self.pos));
+            }
+            if now - self.last_input >= IDLE {
+                self.off();
+                switched = true;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                    IDLE - (now - self.last_input),
+                ));
+            }
+        }
+        self.last_frame = now;
+        raw.events = out;
+        switched
+    }
+    fn off(&mut self) {
+        if !self.on {
+            return;
+        }
+        self.on = false;
+        self.held = Default::default();
+        self.dropped_at = Some(self.pos);
+    }
+    /// The arrow, over everything.
+    pub(in crate::app) fn paint(&self, ctx: &Context, unit: f32) {
+        if !self.on {
+            return;
+        }
+        let p = ctx.layer_painter(LayerId::new(Order::Debug, Id::new("tv-pointer")));
+        let s = SIZE * unit / 26.;
+        let at = |x: f32, y: f32| self.pos + vec2(x * s, y * s);
+        let outline = vec![
+            at(0., 0.),
+            at(0., 22.),
+            at(5.5, 17.),
+            at(9.5, 26.),
+            at(13., 24.5),
+            at(9., 15.5),
+            at(16., 15.5),
+        ];
+        // A soft shadow, the two convex halves filled, and a dark outline round the whole.
+        let shadow: Vec<Pos2> = outline.iter().map(|p| *p + vec2(1.5, 2.5) * s).collect();
+        p.add(Shape::closed_line(
+            shadow,
+            Stroke::new(4. * s, C::from_black_alpha(70)),
+        ));
+        for part in [
+            [at(0., 0.), at(0., 22.), at(5.5, 17.), at(16., 15.5)].to_vec(),
+            [at(5.5, 17.), at(9.5, 26.), at(13., 24.5), at(9., 15.5)].to_vec(),
+        ] {
+            p.add(Shape::convex_polygon(part, C::WHITE, Stroke::NONE));
+        }
+        p.add(Shape::closed_line(
+            outline,
+            Stroke::new(2. * unit.max(0.5), C::from_rgb(12, 12, 14)),
+        ));
+    }
+}
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+/// The one-time "Hold OK to use a pointer" note: whether it is still to be shown, and
+/// the mark that says it was (a file beside the store, like Reduce motion's).
+pub(in crate::app) fn hint_due() -> bool {
+    !crate::backend::backend_data_dir()
+        .join("tv-pointer-hint")
+        .exists()
+}
+pub(in crate::app) fn hint_shown() {
+    let _ = std::fs::write(
+        crate::backend::backend_data_dir().join("tv-pointer-hint"),
+        b"1",
+    );
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::pos2;
+    fn key(key: Key, pressed: bool) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+    fn frame(p: &mut Pointer, ctx: &Context, time: f64, events: Vec<Event>) -> (bool, Vec<Event>) {
+        let mut raw = RawInput {
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920., 1080.));
+        let switched = p.hook(ctx, &mut raw, screen, 1.);
+        (switched, raw.events)
+    }
+    #[test]
+    fn a_short_ok_acts_on_release_and_a_long_one_only_switches() {
+        let ctx = Context::default();
+        let mut p = Pointer::default();
+        let (_, out) = frame(&mut p, &ctx, 1.0, vec![key(Key::Enter, true)]);
+        assert!(out.is_empty(), "held back while down");
+        let (switched, out) = frame(&mut p, &ctx, 1.2, vec![key(Key::Enter, false)]);
+        assert!(!switched && !p.on);
+        assert!(matches!(
+            out[..],
+            [
+                Event::Key {
+                    key: Key::Enter,
+                    pressed: true,
+                    ..
+                },
+                Event::Key {
+                    key: Key::Enter,
+                    pressed: false,
+                    ..
+                }
+            ]
+        ));
+        // Held: repeats are swallowed, and at 0.8 s the arrow comes up without a click.
+        frame(&mut p, &ctx, 2.0, vec![key(Key::Enter, true)]);
+        frame(&mut p, &ctx, 2.5, vec![key(Key::Enter, true)]);
+        let (switched, _) = frame(&mut p, &ctx, 2.81, vec![]);
+        assert!(switched && p.on);
+        let (_, out) = frame(&mut p, &ctx, 3.0, vec![key(Key::Enter, false)]);
+        assert!(out
+            .iter()
+            .all(|e| !matches!(e, Event::Key { .. } | Event::PointerButton { .. })));
+    }
+    #[test]
+    fn ok_clicks_where_the_arrow_points_and_back_puts_it_away() {
+        let ctx = Context::default();
+        let mut p = Pointer {
+            on: true,
+            pos: pos2(500., 400.),
+            last_input: 0.,
+            ..Default::default()
+        };
+        frame(&mut p, &ctx, 0.1, vec![key(Key::Enter, true)]);
+        let (_, out) = frame(&mut p, &ctx, 0.2, vec![key(Key::Enter, false)]);
+        assert!(out.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, pos, .. } if *pos == pos2(500., 400.))));
+        let (_, out) = frame(&mut p, &ctx, 0.25, vec![]);
+        assert!(out
+            .iter()
+            .any(|e| matches!(e, Event::PointerButton { pressed: false, .. })));
+        let (switched, out) = frame(&mut p, &ctx, 0.3, vec![key(Key::Escape, true)]);
+        assert!(switched && !p.on);
+        assert!(out.is_empty(), "Back went to the arrow, not the page");
+        assert_eq!(p.dropped_at, Some(pos2(500., 400.)));
+    }
+    #[test]
+    fn the_arrow_starts_slow_and_speeds_up_while_held() {
+        assert_eq!(speed(0.1), 0.);
+        assert!(speed(0.3) < 400.);
+        assert!(speed(0.8) > speed(0.4));
+        assert_eq!(speed(5.), FAST);
+        let ctx = Context::default();
+        let mut p = Pointer {
+            on: true,
+            pos: pos2(500., 500.),
+            ..Default::default()
+        };
+        frame(&mut p, &ctx, 0.0, vec![key(Key::ArrowRight, true)]);
+        assert_eq!(p.pos.x, 500. + NUDGE, "a tap moves a little");
+        let mut t = 0.;
+        while t < 1.5 {
+            t += 0.016;
+            frame(&mut p, &ctx, t, vec![key(Key::ArrowRight, true)]);
+        }
+        assert!(p.pos.x > 1200., "held, it crosses the screen: {}", p.pos.x);
+        frame(&mut p, &ctx, 1.6, vec![key(Key::ArrowRight, false)]);
+        let x = p.pos.x;
+        frame(&mut p, &ctx, 1.7, vec![]);
+        assert_eq!(p.pos.x, x, "released, it stops");
+    }
+    #[test]
+    fn ten_quiet_seconds_put_the_arrow_away() {
+        let ctx = Context::default();
+        let mut p = Pointer {
+            on: true,
+            pos: pos2(10., 10.),
+            last_input: 1.,
+            ..Default::default()
+        };
+        assert!(!frame(&mut p, &ctx, 10.9, vec![]).0);
+        assert!(frame(&mut p, &ctx, 11.0, vec![]).0);
+        assert!(!p.on);
+    }
+}

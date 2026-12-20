@@ -70,6 +70,25 @@ fn last(ctx: &Context) -> Vec<Stop> {
         .map(|b| b.last)
         .unwrap_or_default()
 }
+/// The page's focus stops as the last frame laid them out.
+pub(in crate::app) fn stops(ctx: &Context) -> Vec<Stop> {
+    last(ctx)
+}
+/// The stop a remote starts from on a page: the top row's left-most.
+pub(in crate::app) fn first(stops: &[Stop]) -> Option<Id> {
+    stops
+        .iter()
+        .min_by(|a, b| {
+            (a.rect.top().round(), a.rect.left())
+                .partial_cmp(&(b.rect.top().round(), b.rect.left()))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|s| s.id)
+}
+/// The stop under a point (where pointer mode was put away).
+pub(in crate::app) fn at(stops: &[Stop], pos: egui::Pos2) -> Option<Id> {
+    stops.iter().find(|s| s.rect.contains(pos)).map(|s| s.id)
+}
 /// Take plain Up/Down presses away from egui while the focus sits on a page stop, so egui
 /// does not also travel; they are acted on by [`step`] in the same frame. Returns whether
 /// one was taken. Runs in `raw_input_hook`, before egui reads the input.

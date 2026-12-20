@@ -5,7 +5,19 @@ mod details;
 pub(super) mod discovery;
 mod search;
 mod stage;
+mod tv_home;
+mod tv_pointer;
+mod tv_spine;
 pub(crate) mod tvnav;
+/// The television's own screens: Channels, the spine and pointer mode (see their modules).
+#[derive(Default)]
+pub(in crate::app) struct Tv {
+    pub channels: tv_home::Channels,
+    pub spine: tv_spine::Spine,
+    pub pointer: tv_pointer::Pointer,
+    /// The one-time pointer note was considered this run.
+    pub hinted: bool,
+}
 /// Entry for `App::raw_input_hook` (see `tvnav::swallow`).
 pub(super) fn swallow_vertical(ctx: &Context, raw: &mut RawInput) {
     tvnav::swallow(ctx, raw);
