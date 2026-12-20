@@ -1618,6 +1618,7 @@ impl MfVideoDecoder {
             chroma_location: crate::ChromaLocation::default(),
             deinterlace: None,
             surface_lease,
+            dovi: None,
         })))
     }
 
@@ -1724,6 +1725,7 @@ impl MfVideoDecoder {
             uv_plane,
             uv_stride: uv_stride as u32,
             chroma_location: crate::ChromaLocation::default(),
+            dovi: None,
         }))
     }
 

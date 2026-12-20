@@ -295,6 +295,7 @@ mod tests {
             uv_plane: vec![128u8; uv_stride as usize * uv_h as usize],
             uv_stride,
             chroma_location: crate::ChromaLocation::default(),
+            dovi: None,
         }
     }
 
@@ -322,6 +323,7 @@ mod tests {
             uv_plane: vec![0u8; uv_stride as usize * uv_h as usize],
             uv_stride,
             chroma_location: crate::ChromaLocation::default(),
+            dovi: None,
         }
     }
 
@@ -362,6 +364,7 @@ mod tests {
             uv_plane: Vec::new(),
             uv_stride: 0,
             chroma_location: crate::ChromaLocation::default(),
+            dovi: None,
         };
         let out_rgba = deinterlace_frame(&rgba, DeinterlaceMode::Blend, FieldOrder::TopFieldFirst);
         assert_eq!(out_rgba, rgba);
@@ -561,6 +564,7 @@ mod tests {
                 uv_plane: vec![128u8; uv_len],
                 uv_stride: uvs,
                 chroma_location: crate::ChromaLocation::default(),
+                dovi: None,
             };
             for mode in [
                 DeinterlaceMode::Off,

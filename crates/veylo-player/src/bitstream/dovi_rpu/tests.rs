@@ -28,6 +28,16 @@ const P81_LIBDOVI: &str = concat!(
     "00030120c1f4000640bb8025806394038980",
 );
 
+/// The libdovi Profile 5 RPU NAL unit (for other modules' tests).
+pub(crate) fn p5_rpu_nal() -> Vec<u8> {
+    hex(P5_LIBDOVI)
+}
+
+/// The libdovi Profile 8.1 RPU NAL unit.
+pub(crate) fn p81_rpu_nal() -> Vec<u8> {
+    hex(P81_LIBDOVI)
+}
+
 fn hex(s: &str) -> Vec<u8> {
     (0..s.len())
         .step_by(2)

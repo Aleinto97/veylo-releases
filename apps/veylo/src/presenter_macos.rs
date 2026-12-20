@@ -403,6 +403,7 @@ impl MacOutput {
                             chroma_location: f.chroma_location,
                             deinterlace: None,
                             surface_lease: None,
+                            dovi: f.dovi.clone(),
                         }
                     }
                     Err(e) => return Err(Box::new((EngineFrame::Cpu(f), e.to_string()))),

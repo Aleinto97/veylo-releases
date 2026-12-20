@@ -7813,6 +7813,7 @@ fn warm_up_frame(transfer: TransferFunction) -> VideoFrame {
         uv_plane: sample(c, (cw * 2 * ch) as usize),
         uv_stride: cw * 2 * bytes as u32,
         chroma_location: crate::ChromaLocation::default(),
+        dovi: None,
     }
 }
 
@@ -9136,6 +9137,7 @@ mod tests {
             crop_origin: (0, 0),
             chroma_location: crate::ChromaLocation::default(),
             deinterlace: None,
+            dovi: None,
         }
     }
 
@@ -9686,6 +9688,7 @@ mod tests {
             sar: (1, 1),
             rotation_deg: 0,
             chroma_location: crate::ChromaLocation::default(),
+            dovi: None,
         }
     }
 
@@ -9730,6 +9733,7 @@ mod tests {
             sar: (1, 1),
             rotation_deg: 0,
             chroma_location: crate::ChromaLocation::default(),
+            dovi: None,
         }
     }
 
@@ -10408,6 +10412,7 @@ mod tests {
             sar: (1, 1),
             rotation_deg: 0,
             chroma_location: crate::ChromaLocation::default(),
+            dovi: None,
         };
         let (w, h) = (64, 64);
         let pixels = renderer
@@ -10865,6 +10870,7 @@ mod tests {
         }
         let rgba = VideoFrame {
             format: PixelFormat::Rgba8,
+            dovi: None,
             y_plane: rgba_plane,
             y_stride: display.0 * 4,
             uv_plane: Vec::new(),
@@ -11763,6 +11769,7 @@ mod tests {
             sar: (1, 1),
             rotation_deg: 0,
             chroma_location: crate::ChromaLocation::default(),
+            dovi: None,
         };
         // 2:1 picture in a 4:1 target: bars left and right.
         let (w, h) = (128, 32);
@@ -13169,6 +13176,7 @@ mod tests {
         }
         let rgba = VideoFrame {
             format: PixelFormat::Rgba8,
+            dovi: None,
             y_plane: rgba_plane,
             y_stride: w * 4,
             uv_plane: Vec::new(),

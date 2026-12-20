@@ -1547,6 +1547,7 @@ pub fn generate_test_nv12_frame(width: u32, height: u32, frame_idx: u32) -> Vide
         sar: (1, 1),
         rotation_deg: 0,
         chroma_location: crate::ChromaLocation::default(),
+        dovi: None,
     }
 }
 
@@ -1681,6 +1682,7 @@ pub fn generate_test_p010_hdr10_frame(width: u32, height: u32, frame_idx: u32) -
         sar: (1, 1),
         rotation_deg: 0,
         chroma_location: crate::ChromaLocation::default(),
+        dovi: None,
     }
 }
 
@@ -4779,6 +4781,7 @@ mod tests {
             sar: (1, 1),
             rotation_deg: 0,
             chroma_location: crate::ChromaLocation::default(),
+            dovi: None,
         }
     }
 

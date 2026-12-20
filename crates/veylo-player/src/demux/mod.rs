@@ -26,6 +26,7 @@
 
 pub mod dash;
 pub mod dash_mpd;
+pub mod dovi_probe;
 pub mod dual;
 pub mod flv;
 pub mod hls;

@@ -484,6 +484,7 @@ mod tests {
             uv_plane: [word(cb10), word(cr10)].concat().repeat(cw * ch),
             uv_stride: (cw * 4) as u32,
             chroma_location: veylo_player::ChromaLocation::default(),
+            dovi: None,
         }
     }
 
