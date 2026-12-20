@@ -307,7 +307,7 @@ fn redirect_policy() -> reqwest::redirect::Policy {
 }
 
 fn client() -> reqwest::Client {
-    let builder = reqwest::Client::builder()
+    let builder = veylo_http::client()
         .user_agent(concat!("veylo/", env!("CARGO_PKG_VERSION")))
         .redirect(redirect_policy())
         .connect_timeout(std::time::Duration::from_secs(15))

@@ -1,0 +1,12 @@
+# HTTP clients come from veylo-http (Mozilla roots and ring on every platform; reqwest's own
+# default verifier needs set-up Android lacks, and panics without a crypto provider).
+disallowed-methods = [
+    { path = "reqwest::Client::new", reason = "use veylo_http::client()" },
+    { path = "reqwest::Client::builder", reason = "use veylo_http::client()" },
+    { path = "reqwest::ClientBuilder::new", reason = "use veylo_http::client()" },
+    { path = "reqwest::blocking::Client::new", reason = "use veylo_http::blocking_client()" },
+    { path = "reqwest::blocking::Client::builder", reason = "use veylo_http::blocking_client()" },
+    { path = "reqwest::blocking::ClientBuilder::new", reason = "use veylo_http::blocking_client()" },
+    { path = "reqwest::get", reason = "use veylo_http::client()" },
+    { path = "reqwest::blocking::get", reason = "use veylo_http::blocking_client()" },
+]

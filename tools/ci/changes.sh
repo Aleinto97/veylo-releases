@@ -29,9 +29,9 @@ has() { printf '%s\n' "$files" | grep -Eq "$1"; }
 # The CI itself changed: run all of it, so a broken job can't hide behind a filter.
 has '^(\.github/|tools/ci/)' && all
 
-core='crates/(core|media-proxy)/|Cargo\.(toml|lock)$'
+core='crates/(core|media-proxy|http)/|Cargo\.(toml|lock)$|clippy\.toml$'
 # The workspace's Cargo.toml and Cargo.lock decide every crate's dependencies, the player's too.
-player='crates/(veylo-player|picture-check)/|Cargo\.(toml|lock)$'
+player='crates/(veylo-player|picture-check|http)/|Cargo\.(toml|lock)$|clippy\.toml$'
 # Files the app compiles in: its own tree, the crates, and the texts it embeds (include_str!/bytes!).
 app_inputs='apps/veylo/|branding/|LICENSE$|PRIVACY\.md$|THIRD_PARTY_LICENSES\.md$|tools/picks-ai/'
 # Files that make or install a package.

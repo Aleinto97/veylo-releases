@@ -646,7 +646,7 @@ fn dl_same_origin(a: &url::Url, b: &url::Url) -> bool {
 /// One client for every download: connections and TLS sessions are reused, and nothing is built
 /// per job. Redirects are followed by hand (`send_download_request`) so each hop is checked.
 static DOWNLOAD_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
+    veylo_http::client()
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())

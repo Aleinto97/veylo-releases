@@ -475,7 +475,7 @@ async fn fetch_hops(
     bail!("Too many addon redirects")
 }
 pub(crate) fn client() -> Result<Client> {
-    Ok(Client::builder()
+    Ok(veylo_http::client()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(30))

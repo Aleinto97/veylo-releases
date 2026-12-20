@@ -131,7 +131,7 @@ impl Default for Cache {
             scenes: HashMap::new(),
             tx,
             rx,
-            http: reqwest::Client::builder()
+            http: veylo_http::client()
                 // Wikimedia Commons (studio marks, Wikidata portraits) answers 403 to a
                 // client with no User-Agent, so those pictures never loaded.
                 .user_agent(concat!(

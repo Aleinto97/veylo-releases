@@ -59,7 +59,7 @@ fn reply(status: &str, headers: &str, body: &str) -> Vec<u8> {
     .into_bytes()
 }
 fn client() -> reqwest::Client {
-    reqwest::Client::builder()
+    veylo_http::client()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
@@ -1206,7 +1206,7 @@ async fn healthy_progress_continues_beyond_ten_seconds() {
     });
     let proxy = MediaProxy::new();
     let p = prepare(&proxy, &url).await;
-    let bytes = reqwest::Client::builder()
+    let bytes = veylo_http::client()
         .no_proxy()
         .timeout(Duration::from_secs(20))
         .build()

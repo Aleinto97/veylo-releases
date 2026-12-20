@@ -32,7 +32,7 @@ const HLS_REQUEST_LIMIT: usize = 8 * 1024;
 
 /// One pooled client for every trailer lookup, so repeated trailers reuse warm TLS connections.
 static CLIENT: LazyLock<reqwest::Result<reqwest::Client>> = LazyLock::new(|| {
-    reqwest::Client::builder()
+    veylo_http::client()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(12))
         .pool_idle_timeout(Duration::from_secs(90))

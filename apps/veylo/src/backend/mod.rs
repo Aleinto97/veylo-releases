@@ -188,7 +188,7 @@ pub fn init() -> Result<()> {
         crate::android::log(&clean);
     }));
     let core = Core::open(&dir)?;
-    let http = reqwest::Client::builder()
+    let http = veylo_http::client()
         .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(8))
         .user_agent(concat!(
@@ -3758,7 +3758,7 @@ mod autoplay_bench {
     async fn first_bytes(src: &Source, want: u64) -> Option<(u128, f64)> {
         let src = src.clone();
         on_runtime(async move {
-            let client = reqwest::Client::builder()
+            let client = veylo_http::client()
                 .timeout(Duration::from_secs(20))
                 .build()
                 .ok()?;

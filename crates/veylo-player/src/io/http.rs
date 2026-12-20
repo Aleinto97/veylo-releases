@@ -398,7 +398,7 @@ fn build_shared_client(
     // the one pool.
     // Redirects are followed by hand ([`net::send`]), so credentials are
     // scoped to their origin on every hop.
-    let mut builder = Client::builder()
+    let mut builder = veylo_http::blocking_client()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .connect_timeout(timeout.min(CONNECT_TIMEOUT))

@@ -5,6 +5,7 @@ resolver = "3"
 members = [
     "apps/veylo",
     "crates/core",
+    "crates/http",
     "crates/media-proxy",
     "crates/picture-check",
     "crates/veylo-player",

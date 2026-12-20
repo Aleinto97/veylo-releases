@@ -2327,7 +2327,7 @@ fn header_http() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         // Autoplay reads many headers from a few CDN hosts: keep warm connections to each, and
         // let idle ones go before a CDN closes them under us.
-        reqwest::Client::builder()
+        veylo_http::client()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(4))
             .timeout(Duration::from_secs(8))
@@ -3590,7 +3590,7 @@ mod unit_tests {
                     let _ = sock.write_all(clip).await;
                 }
             });
-            let client = reqwest::Client::new();
+            let client = veylo_http::client().build().unwrap();
             let local_url = format!("http://127.0.0.1:{port}/video.mp4");
             // Same-origin fetch: Authorization header is sent; picture and audio track parse.
             let mut src = source_of("A", &json!({"title": "Film 2160p", "url": local_url}));

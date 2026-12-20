@@ -154,7 +154,7 @@ impl MediaProxy {
     /// Production uses the generous CDN-miss allowance; tests may shorten it to
     /// observe idle expiry in real time without a slow suite.
     pub fn with_stream_timeout(stream_timeout: Duration) -> Self {
-        let client = Client::builder()
+        let client = veylo_http::client()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             // Explicit even if another workspace dependency enables these features.

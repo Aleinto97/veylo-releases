@@ -565,7 +565,7 @@ pub async fn preview_manifest(raw: &str) -> Result<ManifestPreview> {
         static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
         let client = CLIENT
             .get_or_init(|| {
-                reqwest::Client::builder()
+                veylo_http::client()
                     .user_agent(concat!("veylo/", env!("CARGO_PKG_VERSION")))
                     .redirect(reqwest::redirect::Policy::none())
                     .referer(false)
