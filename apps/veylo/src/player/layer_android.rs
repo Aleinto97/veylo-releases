@@ -95,7 +95,15 @@ impl DirectPump {
         // The interval is in media seconds; the lead is wall time.
         let interval = self.interval.note(pts) / speed;
         let hz = f64::from(layer::display().refresh_hz);
-        let refresh_ms = if hz > 0.0 { 1000.0 / hz } else { 0.0 };
+        // At least a 60 Hz refresh: many devices (Honor's tablets among them) drop the panel to
+        // 60 Hz while HDR video plays and still report their 120 Hz mode, and a lead sized for
+        // 120 Hz then misses the compositor's latch on every other 60 fps picture. Handing a
+        // picture over earlier costs nothing: it still shows at its own timestamp.
+        let refresh_ms = if hz > 0.0 {
+            (1000.0 / hz).max(1000.0 / 60.0)
+        } else {
+            0.0
+        };
         self.set_lead(video_layer::present_lead_secs(refresh_ms, interval));
         let now = veylo_player::time::host_clock_ns();
         let due = now.saturating_add((self.clock.due_in(pts) * 1e9) as i64);
