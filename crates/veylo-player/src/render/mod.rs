@@ -3991,6 +3991,52 @@ mod hdr_math_tests {
         assert_eq!((p.chroma_shift_x, p.chroma_shift_y), (0.25, 0.25));
     }
 
+    /// The three shaders read the Dolby Vision reshaping in the layout
+    /// [`crate::DoviReshape::gpu_data`] packs it in.
+    #[cfg(not(windows))]
+    #[test]
+    fn shaders_carry_the_dolby_vision_reshaping_layout() {
+        use crate::bitstream::dovi_rpu::{DOVI_COMP_VEC4S, DOVI_GPU_VEC4S, MAX_PIECES};
+        let d3d11 = include_str!("d3d11.rs");
+        let start = d3d11.find("const HLSL: &str = r#\"").expect("HLSL source");
+        let hlsl = &d3d11[start..];
+        let hlsl = &hlsl[..hlsl.find("\"#;").expect("end of the HLSL source")];
+        assert_eq!(DOVI_GPU_VEC4S, 1 + 3 * DOVI_COMP_VEC4S);
+        for (name, src, needles) in [
+            (
+                "WGSL",
+                SHADER_SOURCE,
+                [
+                    format!("data: array<vec4<f32>, {DOVI_GPU_VEC4S}>"),
+                    format!("const DOVI_COMP_VEC4S: u32 = {DOVI_COMP_VEC4S}u;"),
+                    format!("const DOVI_MAX_PIECES: u32 = {MAX_PIECES}u;"),
+                ],
+            ),
+            (
+                "GLSL",
+                dmabuf_egl::FRAGMENT_BODY,
+                [
+                    format!("const int DOVI_VEC4S = {DOVI_GPU_VEC4S};"),
+                    format!("const int DOVI_COMP_VEC4S = {DOVI_COMP_VEC4S};"),
+                    format!("const int DOVI_MAX_PIECES = {MAX_PIECES};"),
+                ],
+            ),
+            (
+                "HLSL",
+                hlsl,
+                [
+                    format!("float4 u_dovi_data[{DOVI_GPU_VEC4S}];"),
+                    format!("static const int DOVI_COMP_VEC4S = {DOVI_COMP_VEC4S};"),
+                    format!("static const int DOVI_MAX_PIECES = {MAX_PIECES};"),
+                ],
+            ),
+        ] {
+            for needle in needles {
+                assert!(src.contains(&needle), "{name} lacks `{needle}`");
+            }
+        }
+    }
+
     // The GLSL lives in dmabuf_egl.rs, which Windows does not build; Linux CI
     // checks all three sources.
     #[cfg(not(windows))]

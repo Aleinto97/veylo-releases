@@ -8821,12 +8821,31 @@ mod portable_tests {
                 range: 0,
             }),
         );
+        // A Dolby Vision program (the RPU reshaping block).
+        keys.push(
+            ShaderKey::display(Sampler::Planes, ShaderFeatures::ALL).specialised(SpecConsts {
+                format: FORMAT_P010,
+                color_space: 3,
+                transfer: 1,
+                hdr_mode: 0,
+                output_gamut: 0,
+                range: 1,
+            }),
+        );
         for key in keys {
             let (ok, log) = run(&key.fragment_source(true), "frag").expect("glslangValidator ran");
             assert!(ok, "{key:?} fragment shader:\n{log}");
             let vertex = format!("{}{VERTEX_BODY}", key.vertex_header(true));
             let (ok, log) = run(&vertex, "vert").expect("glslangValidator ran");
             assert!(ok, "{key:?} vertex shader:\n{log}");
+        }
+        // Desktop GL 3.3 (macOS's CGL context) builds the plane programs.
+        for key in [
+            ShaderKey::display(Sampler::Planes, ShaderFeatures::ALL),
+            ShaderKey::analysis(Sampler::Planes),
+        ] {
+            let (ok, log) = run(&key.fragment_source(false), "frag").expect("glslangValidator ran");
+            assert!(ok, "{key:?} desktop fragment shader:\n{log}");
         }
     }
 
