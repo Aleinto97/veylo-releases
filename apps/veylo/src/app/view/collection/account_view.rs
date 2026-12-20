@@ -382,15 +382,12 @@ impl App {
                         "Unlock & sync"
                     };
                     let ready = busy.is_none() && !a.recovery_input.trim().is_empty();
-                    let hit = ui
-                        .add_enabled_ui(ready, |ui| {
-                            activate(pill(
-                                ui,
-                                MIST,
-                                small(label, &icons::UNLOCK).look(Look::Accent),
-                            ))
-                        })
-                        .inner;
+                    let hit = pill_if(
+                        ui,
+                        ready,
+                        MIST,
+                        small(label, &icons::UNLOCK).look(Look::Accent),
+                    );
                     if hit || (ready && f.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
                         a.apply_recovery();
                     }
@@ -440,11 +437,12 @@ impl App {
                         }
                     }
                     let ready = !a.link_input.trim().is_empty();
-                    let hit = ui
-                        .add_enabled_ui(ready && busy.is_none(), |ui| {
-                            activate(pill(ui, MIST, small("Check code", &icons::CHECK)))
-                        })
-                        .inner;
+                    let hit = pill_if(
+                        ui,
+                        ready && busy.is_none(),
+                        MIST,
+                        small("Check code", &icons::CHECK),
+                    );
                     if hit || (ready && f.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
                         a.check_code();
                     }
@@ -605,12 +603,12 @@ impl App {
                 } else {
                     "Browser / Email"
                 };
-                if ui
-                    .add_enabled_ui(!primary_busy && !gbusy, |ui| {
-                        activate(pill(ui, MIST, small(web_label, &icons::PEN).on(web_active)))
-                    })
-                    .inner
-                {
+                if pill_if(
+                    ui,
+                    !primary_busy && !gbusy,
+                    MIST,
+                    small(web_label, &icons::PEN).on(web_active),
+                ) {
                     if web_active {
                         a.reopen_web_sign_in();
                     } else {
@@ -671,19 +669,15 @@ impl App {
                 } else {
                     "Sign in in browser"
                 };
-                if ui
-                    .add_enabled_ui(!primary_busy, |ui| {
-                        activate(pill(
-                            ui,
-                            MIST,
-                            Pill::new(label)
-                                .size(Size::Small)
-                                .look(Look::Accent)
-                                .on(web_active),
-                        ))
-                    })
-                    .inner
-                {
+                if pill_if(
+                    ui,
+                    !primary_busy,
+                    MIST,
+                    Pill::new(label)
+                        .size(Size::Small)
+                        .look(Look::Accent)
+                        .on(web_active),
+                ) {
                     if web_active {
                         a.reopen_web_sign_in();
                     } else {
@@ -759,16 +753,12 @@ impl App {
                     } else {
                         "Sign in"
                     };
-                    if ui
-                        .add_enabled_ui(ready, |ui| {
-                            activate(pill(
-                                ui,
-                                MIST,
-                                Pill::new(label).size(Size::Small).look(Look::Accent),
-                            ))
-                        })
-                        .inner
-                        || (ready && enter)
+                    if pill_if(
+                        ui,
+                        ready,
+                        MIST,
+                        Pill::new(label).size(Size::Small).look(Look::Accent),
+                    ) || (ready && enter)
                     {
                         a.email_sign_in(false);
                     }
@@ -777,12 +767,7 @@ impl App {
                     } else {
                         "Create account"
                     };
-                    if ui
-                        .add_enabled_ui(ready, |ui| {
-                            activate(pill(ui, MIST, Pill::new(label).size(Size::Small)))
-                        })
-                        .inner
-                    {
+                    if pill_if(ui, ready, MIST, Pill::new(label).size(Size::Small)) {
                         a.email_sign_in(true);
                     }
                     let forgot = ui.add_enabled(

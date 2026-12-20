@@ -212,6 +212,24 @@ impl<'a> Pill<'a> {
         self.on = on;
         self
     }
+    /// The width `pill` gives this pill.
+    pub(crate) fn width(&self, ui: &Ui) -> f32 {
+        let (_, left, right, type_size, icon_size) = self.metrics();
+        let text = (!self.label.is_empty()).then(|| {
+            ui.fonts(|f| {
+                f.layout_no_wrap(self.label.to_owned(), strong(type_size), WHITE)
+                    .size()
+                    .x
+            })
+        });
+        let gap = if self.icon.is_some() && text.is_some() {
+            8.
+        } else {
+            0.
+        };
+        let inner = self.icon.map_or(0., |_| icon_size) + gap + text.unwrap_or(0.);
+        (left + inner + right).max(self.min_width)
+    }
     /// height, left pad, right pad, type size, icon size
     fn metrics(&self) -> (f32, f32, f32, f32, f32) {
         match self.size {
@@ -239,6 +257,23 @@ pub(crate) fn touch(ui: &Ui, resp: &Response) -> (f32, f32) {
     (hot, scale)
 }
 /// A pill. Returns its response un-clicked: pass it to `activate` (page) or `press` (chrome).
+/// In a wrapping row, starts the next line when `w` points no longer fit on this one.
+/// A control drawn in a scope of its own (`add_enabled_ui`) cannot wrap by itself: it
+/// would run past the edge and widen everything under it.
+pub(crate) fn make_room(ui: &mut Ui, w: f32) {
+    if ui.layout().main_wrap
+        && ui.available_size_before_wrap().x < w
+        && ui.cursor().min.x > ui.max_rect().left() + 1.
+    {
+        ui.end_row();
+    }
+}
+/// A pill that can be greyed out, in a row that may wrap: true when it is activated.
+pub(crate) fn pill_if(ui: &mut Ui, enabled: bool, lamp: C, it: Pill) -> bool {
+    make_room(ui, it.width(ui));
+    ui.add_enabled_ui(enabled, |ui| activate(pill(ui, lamp, it)))
+        .inner
+}
 pub(crate) fn pill(ui: &mut Ui, lamp: C, it: Pill) -> Response {
     let (h, left, right, type_size, icon_size) = it.metrics();
     let ink = match it.look {
@@ -2301,6 +2336,45 @@ pub(crate) fn orb_tip(ui: &egui::Ui, resp: &egui::Response, r: egui::Rect, tip: 
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_scoped_pill_wraps_instead_of_running_past_the_edge() {
+        let ctx = Context::default();
+        // The app's own faces are registered by `view::setup`; the default ones stand in.
+        let mut fonts = FontDefinitions::default();
+        let faces = fonts.families[&FontFamily::Proportional].clone();
+        fonts
+            .families
+            .insert(FontFamily::Name("Strong".into()), faces);
+        ctx.set_fonts(fonts);
+        frame(&ctx, 0., |_| {});
+        let mut seen = (0., 0., 0., 0.);
+        frame(&ctx, 0.1, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let wide = Pill::new("A label long enough").size(Size::Small);
+                let w = wide.width(ui);
+                // Room for two pills and half of a third.
+                let room = Rect::from_min_size(ui.max_rect().min, vec2(w * 2.5, 200.));
+                let edge = room.right();
+                let mut ui = ui.new_child(UiBuilder::new().max_rect(room));
+                ui.horizontal_wrapped(|ui| {
+                    pill(ui, MIST, wide);
+                    let second = pill(ui, MIST, wide).rect;
+                    pill_if(ui, false, MIST, wide);
+                    let all = ui.min_rect();
+                    seen = (second.height(), all.height(), all.right(), edge);
+                });
+            });
+        });
+        let (one_line, rows, right, edge) = seen;
+        assert!(
+            rows > one_line * 1.5,
+            "the third pill stayed on the first line: {seen:?}"
+        );
+        assert!(
+            right <= edge + 0.5,
+            "the row ran past its edge: {right} > {edge}"
+        );
+    }
     /// Runs one frame of a headless egui at `time` seconds; true when it asked for another.
     fn frame(ctx: &Context, time: f64, f: impl FnMut(&Context)) -> bool {
         let input = RawInput {

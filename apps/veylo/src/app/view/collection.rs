@@ -2115,16 +2115,12 @@ impl App {
                         }
                     }
                     let ready = !text.trim().is_empty();
-                    if ui
-                        .add_enabled_ui(ready, |ui| {
-                            activate(pill(
-                                ui,
-                                MIST,
-                                small("Import history", &icons::CHECK).look(Look::Accent),
-                            ))
-                        })
-                        .inner
-                    {
+                    if pill_if(
+                        ui,
+                        ready,
+                        MIST,
+                        small("Import history", &icons::CHECK).look(Look::Accent),
+                    ) {
                         let raw = text.clone();
                         if let Ok(mut w) = shared.lock() {
                             w.hist_import.clear();
@@ -2523,9 +2519,7 @@ impl App {
                             .icon(&icons::PLUS)
                             .size(Size::Small)
                             .look(Look::Accent);
-                        let hit = ui
-                            .add_enabled_ui(ready, |ui| activate(pill(ui, MIST, install)))
-                            .inner;
+                        let hit = pill_if(ui, ready, MIST, install);
                         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         if (hit || enter) && ready {
                             let link = std::mem::take(&mut self.link).trim().to_owned();
@@ -2587,16 +2581,12 @@ impl App {
                             }
                         }
                         let ready = !raw.trim().is_empty();
-                        if ui
-                            .add_enabled_ui(ready, |ui| {
-                                activate(pill(
-                                    ui,
-                                    MIST,
-                                    small("Import bundle", &icons::DOWNLOAD).look(Look::Accent),
-                                ))
-                            })
-                            .inner
-                        {
+                        if pill_if(
+                            ui,
+                            ready,
+                            MIST,
+                            small("Import bundle", &icons::DOWNLOAD).look(Look::Accent),
+                        ) {
                             let payload = raw.clone();
                             if let Ok(mut w) = shared.lock() {
                                 w.bundle_input.clear();
@@ -2659,16 +2649,12 @@ impl App {
                             }
                         }
                         let ready = !email.trim().is_empty() && !pass.is_empty();
-                        let go = ui
-                            .add_enabled_ui(ready, |ui| {
-                                activate(pill(
-                                    ui,
-                                    MIST,
-                                    small("Import from Stremio", &icons::DOWNLOAD)
-                                        .look(Look::Accent),
-                                ))
-                            })
-                            .inner;
+                        let go = pill_if(
+                            ui,
+                            ready,
+                            MIST,
+                            small("Import from Stremio", &icons::DOWNLOAD).look(Look::Accent),
+                        );
                         let enter = pf.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         if (go || enter) && ready {
                             let e = email.trim().to_owned();
@@ -2730,15 +2716,12 @@ impl App {
                             }
                         }
                         let ready = !dir_url.trim().is_empty();
-                        let hit = ui
-                            .add_enabled_ui(ready, |ui| {
-                                activate(pill(
-                                    ui,
-                                    MIST,
-                                    small("Load", &icons::REFRESH).look(Look::Accent),
-                                ))
-                            })
-                            .inner;
+                        let hit = pill_if(
+                            ui,
+                            ready,
+                            MIST,
+                            small("Load", &icons::REFRESH).look(Look::Accent),
+                        );
                         let enter = df.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         if (hit || enter) && ready {
                             let url = dir_url.trim().to_owned();
