@@ -392,6 +392,31 @@ pub(crate) fn dovi_profile(record: &[u8]) -> Option<u8> {
     record.get(2).map(|b| (b >> 1) & 0x7F)
 }
 
+/// Video codec and Dolby Vision profile of one RFC 6381 codec string
+/// naming a Dolby Vision sample entry (`dvh1.05.06`: profile 5, level 6;
+/// `dav1.10.09`; `dvav.09.05`). Dolby Vision plays through its base layer,
+/// so `dvh1`/`dvhe` are HEVC, `dav1` is AV1 and `dva1`/`dvav` are H.264.
+/// The profile is `None` when the string has no (valid) profile field.
+/// `None` for any other codec string. A `/db1p`-style compatibility brand
+/// (HLS `SUPPLEMENTAL-CODECS`) after the string is ignored.
+pub(crate) fn dovi_codec(codec: &str) -> Option<(crate::VideoCodec, Option<u8>)> {
+    let codec = codec.trim();
+    let codec = codec.split_once('/').map_or(codec, |(c, _)| c);
+    let mut parts = codec.split('.');
+    let fourcc = parts.next()?.to_ascii_lowercase();
+    let base = match fourcc.as_str() {
+        "dvh1" | "dvhe" => crate::VideoCodec::Hevc,
+        "dav1" => crate::VideoCodec::Av1,
+        "dva1" | "dvav" => crate::VideoCodec::H264,
+        _ => return None,
+    };
+    let profile = parts
+        .next()
+        .and_then(|p| p.parse::<u8>().ok())
+        .filter(|&p| p < 0x80);
+    Some((base, profile))
+}
+
 /// Reduced `(num, den)`; `(1, 1)` when either side is zero.
 pub(crate) fn reduce_ratio(num: u64, den: u64) -> (u32, u32) {
     fn gcd(a: u64, b: u64) -> u64 {
@@ -663,6 +688,26 @@ mod http_tests {
     use crate::io::test_server::{ServerOptions, TestServer};
     use crate::io::HttpRangeReader;
     use crate::{AudioCodec, Packet, SubtitleCodec, TrackKind, VideoCodec};
+
+    #[test]
+    fn dolby_vision_codec_strings() {
+        assert_eq!(dovi_codec("dvh1.05.06"), Some((VideoCodec::Hevc, Some(5))));
+        assert_eq!(
+            dovi_codec(" DVHE.08.07 "),
+            Some((VideoCodec::Hevc, Some(8)))
+        );
+        assert_eq!(
+            dovi_codec("dvh1.08.07/db4h"),
+            Some((VideoCodec::Hevc, Some(8)))
+        );
+        assert_eq!(dovi_codec("dav1.10.09"), Some((VideoCodec::Av1, Some(10))));
+        assert_eq!(dovi_codec("dvav.09.05"), Some((VideoCodec::H264, Some(9))));
+        assert_eq!(dovi_codec("dva1"), Some((VideoCodec::H264, None)));
+        assert_eq!(dovi_codec("dvh1.xx.06"), Some((VideoCodec::Hevc, None)));
+        assert_eq!(dovi_codec("hvc1.2.4.L153.b0"), None);
+        assert_eq!(dovi_codec("av01.0.08M.10"), None);
+        assert_eq!(dovi_codec(""), None);
+    }
     use std::sync::atomic::Ordering;
 
     const SRT: &str = "1\n00:00:00,500 --> 00:00:01,000\nHello\n\n\
