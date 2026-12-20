@@ -1,7 +1,6 @@
 //! A cancellation-scoped HTTP loopback relay. Native players must receive ONLY
 //! the returned URL, never original headers. See README for manifest limitations.
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use rand::{rngs::OsRng, RngCore};
 use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue},
     Client, Method, Response,
@@ -345,7 +344,8 @@ impl Drop for MediaProxy {
 }
 fn random_id() -> String {
     let mut bytes = [0; 32];
-    OsRng.fill_bytes(&mut bytes);
+    // A lease token must be unguessable: without OS randomness, no relay.
+    getrandom::fill(&mut bytes).expect("OS random numbers");
     hex(&bytes)
 }
 fn hex(bytes: &[u8]) -> String {

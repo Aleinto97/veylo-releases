@@ -31,12 +31,9 @@ static LOCKS: OnceLock<Mutex<FetchLocks>> = OnceLock::new();
 static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 fn identity(m: &Media) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(
-            format!("{}|{}|{}|{}|{}", m.kind, m.id, m.name, m.year, m.addon_url).as_bytes()
-        )
-    )
+    crate::hex(&Sha256::digest(
+        format!("{}|{}|{}|{}|{}", m.kind, m.id, m.name, m.year, m.addon_url).as_bytes(),
+    ))
 }
 pub fn cached(m: &Media) -> Extra {
     STORE

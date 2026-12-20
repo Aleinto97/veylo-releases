@@ -220,9 +220,9 @@ fn font_attributes(tag: &str) -> Result<bool> {
         let attr = attr?;
         seen += 1;
         if seen > 3
-            || !matches!(attr.key.as_ref(), b"color" | b"face" | b"size")
+            || !matches!(attr.key.0, "color" | "face" | "size")
             || attr.value.is_empty()
-            || !attr.value.iter().all(|b| {
+            || !attr.value.bytes().all(|b| {
                 b.is_ascii_alphanumeric() || matches!(b, b'#' | b' ' | b'-' | b'_' | b'.' | b',')
             })
         {
@@ -646,11 +646,10 @@ fn ttml_attribute(key: &str, value: &str, ns: &Namespaces) -> bool {
 
 fn ttml_start(
     event: &BytesStart<'_>,
-    reader: &Reader<&[u8]>,
     parent: Option<&str>,
     ns: &mut Namespaces,
 ) -> Result<(String, Vec<(String, String)>)> {
-    let name = std::str::from_utf8(event.name().as_ref())?.to_string();
+    let name = event.name().0.to_string();
     ensure!(
         ttml_child(parent, &name),
         "unsupported TTML element/placement"
@@ -659,13 +658,10 @@ fn ttml_start(
     for attr in event.attributes() {
         ensure!(attrs.len() < 64, "TTML attribute limit");
         let attr = attr?; // Includes duplicate-name and XML attribute syntax checks.
-        ensure!(
-            !attr.value.contains(&b'<'),
-            "invalid XML attribute character"
-        );
-        let key = std::str::from_utf8(attr.key.as_ref())?.to_string();
+        ensure!(!attr.value.contains('<'), "invalid XML attribute character");
+        let key = attr.key.0.to_string();
         let value = attr
-            .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, reader.decoder())?
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
             .into_owned();
         valid_characters(&value)?;
         if key == "xmlns" || key.starts_with("xmlns:") {
@@ -741,32 +737,26 @@ impl std::io::Write for CappedOutput {
 
 fn xml_declaration(text: &str) -> Result<()> {
     let declaration = BytesStart::from_content(text, 3);
-    ensure!(
-        declaration.name().as_ref() == b"xml",
-        "invalid XML declaration"
-    );
+    ensure!(declaration.name().0 == "xml", "invalid XML declaration");
     let mut last = 0;
     for (index, attr) in declaration.attributes().enumerate() {
         let attr = attr?;
-        let rank = match attr.key.as_ref() {
-            b"version" => {
-                ensure!(
-                    index == 0 && attr.value.as_ref() == b"1.0",
-                    "XML 1.0 required"
-                );
+        let rank = match attr.key.0 {
+            "version" => {
+                ensure!(index == 0 && attr.value == "1.0", "XML 1.0 required");
                 1
             }
-            b"encoding" => {
+            "encoding" => {
                 ensure!(
-                    attr.value.eq_ignore_ascii_case(b"utf-8")
-                        || attr.value.eq_ignore_ascii_case(b"us-ascii"),
+                    attr.value.eq_ignore_ascii_case("utf-8")
+                        || attr.value.eq_ignore_ascii_case("us-ascii"),
                     "TTML must be UTF-8"
                 );
                 2
             }
-            b"standalone" => {
+            "standalone" => {
                 ensure!(
-                    matches!(attr.value.as_ref(), b"yes" | b"no"),
+                    matches!(attr.value.as_ref(), "yes" | "no"),
                     "invalid XML standalone"
                 );
                 3
@@ -800,7 +790,8 @@ fn ttml(text: &str, cancel: &CancellationToken) -> Result<Vec<u8>> {
         let position = reader.buffer_position();
         let event = reader.read_event()?;
         // Indentation between elements is not structure and must not spend the event budget.
-        let whitespace = matches!(&event, Event::Text(t) if t.iter().all(u8::is_ascii_whitespace));
+        let whitespace =
+            matches!(&event, Event::Text(t) if t.bytes().all(|b| b.is_ascii_whitespace()));
         if !whitespace {
             events += 1;
             ensure!(events <= XML_EVENTS, "TTML XML event limit");
@@ -813,7 +804,7 @@ fn ttml(text: &str, cancel: &CancellationToken) -> Result<Vec<u8>> {
                         "multiple roots/TTML nesting limit"
                     );
                     ensure!(
-                        metadata_child(std::str::from_utf8(e.name().as_ref())?, &ns),
+                        metadata_child(e.name().0, &ns),
                         "unsupported TTML metadata element"
                     );
                     if matches!(event, Event::Start(_)) {
@@ -833,8 +824,7 @@ fn ttml(text: &str, cancel: &CancellationToken) -> Result<Vec<u8>> {
         }
         // `<metadata>` in `<head>` is descriptive only: validated, then dropped from the output.
         if let Event::Start(e) | Event::Empty(e) = &event {
-            if e.name().as_ref() == b"metadata" && stack.last().map(String::as_str) == Some("head")
-            {
+            if e.name().0 == "metadata" && stack.last().map(String::as_str) == Some("head") {
                 if matches!(event, Event::Start(_)) {
                     skipping = 1;
                 }
@@ -847,8 +837,7 @@ fn ttml(text: &str, cancel: &CancellationToken) -> Result<Vec<u8>> {
                     !root_closed && stack.len() < XML_DEPTH,
                     "multiple roots/TTML nesting limit"
                 );
-                let (name, attrs) =
-                    ttml_start(e, &reader, stack.last().map(String::as_str), &mut ns)?;
+                let (name, attrs) = ttml_start(e, stack.last().map(String::as_str), &mut ns)?;
                 if stack.is_empty() {
                     ensure!(!root_seen, "multiple TTML roots");
                     root_seen = true;
@@ -867,27 +856,18 @@ fn ttml(text: &str, cancel: &CancellationToken) -> Result<Vec<u8>> {
             }
             Event::End(e) => {
                 let name = stack.pop().ok_or_else(|| anyhow!("unbalanced TTML"))?;
-                ensure!(
-                    e.name().as_ref() == name.as_bytes(),
-                    "mismatched TTML end tag"
-                );
+                ensure!(e.name().0 == name, "mismatched TTML end tag");
                 writer.write_event(Event::End(BytesEnd::new(name)))?;
                 root_closed = stack.is_empty();
             }
             Event::Text(e) => {
-                ensure!(
-                    !e.as_ref().windows(3).any(|w| w == b"]]>"),
-                    "invalid XML text delimiter"
-                );
-                let value = e.xml10_content()?;
+                ensure!(!e.contains("]]>"), "invalid XML text delimiter");
+                let value = e.xml10_content();
                 valid_characters(&value)?;
                 if stack.is_empty() {
                     // Only literal XML whitespace is legal outside the root.
                     // An entity that decodes to whitespace is not XML prolog text.
-                    ensure!(
-                        std::str::from_utf8(e.as_ref())?.chars().all(xml_space),
-                        "payload outside TTML root"
-                    );
+                    ensure!(e.chars().all(xml_space), "payload outside TTML root");
                 } else {
                     ensure!(
                         matches!(stack.last().map(String::as_str), Some("p" | "span"))
@@ -913,7 +893,7 @@ fn ttml(text: &str, cancel: &CancellationToken) -> Result<Vec<u8>> {
                     matches!(stack.last().map(String::as_str), Some("p" | "span")),
                     "CDATA outside TTML cue"
                 );
-                let value = std::str::from_utf8(&e)?;
+                let value: &str = &e;
                 valid_characters(value)?;
                 writer.write_event(Event::Text(BytesText::new(value)))?;
             }
@@ -922,7 +902,7 @@ fn ttml(text: &str, cancel: &CancellationToken) -> Result<Vec<u8>> {
                     position == 0 && !declaration_seen && !root_seen,
                     "misplaced XML declaration"
                 );
-                xml_declaration(std::str::from_utf8(&e)?)?;
+                xml_declaration(&e)?;
                 declaration_seen = true;
             }
             Event::Comment(_) => {

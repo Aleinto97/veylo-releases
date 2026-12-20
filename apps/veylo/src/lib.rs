@@ -64,6 +64,16 @@ mod display {
         ("SDR".into(), "HDR is tone-mapped for this surface.".into())
     }
 }
+/// Lower-case hex of `bytes` (digests, cache keys).
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(char::from(DIGITS[usize::from(b >> 4)]));
+        out.push(char::from(DIGITS[usize::from(b & 0x0f)]));
+    }
+    out
+}
 /// Open an https page in the system browser (Android: an ACTION_VIEW intent).
 fn open_external(url: &str) {
     if !url.starts_with("https://") {

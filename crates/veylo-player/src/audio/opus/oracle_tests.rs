@@ -90,7 +90,7 @@ fn lib() -> Option<&'static Lib> {
         unsafe {
             let lib = ["libopus.so.0", "libopus.0.dylib", "opus.dll"]
                 .iter()
-                .find_map(|n| libloading::Library::new(n).ok())?;
+                .find_map(|n| libloading::Library::new(*n).ok())?;
             Some(Lib {
                 enc_create: *lib.get(b"opus_encoder_create\0").ok()?,
                 enc_ctl: *lib.get(b"opus_encoder_ctl\0").ok()?,

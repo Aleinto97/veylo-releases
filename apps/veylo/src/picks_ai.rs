@@ -19,7 +19,7 @@ use std::{
     },
     time::Duration,
 };
-use tokenizers::Tokenizer;
+use tokenizers::{EncodeOptions, Tokenizer};
 
 // Changing the model, input construction or normalization requires a new version.
 pub const MODEL_VERSION: &str = "bge-small-en-v1.5-int8-ea104dac-v1";
@@ -223,8 +223,8 @@ fn ensure_cache() {
 const QUERY_PREFIX: &str = "Represent this sentence for searching relevant passages: ";
 fn query_key(text: &str) -> String {
     format!(
-        "{MODEL_VERSION}-q-{:x}",
-        Sha256::digest(text.trim().to_lowercase().as_bytes())
+        "{MODEL_VERSION}-q-{}",
+        crate::hex(&Sha256::digest(text.trim().to_lowercase().as_bytes()))
     )
 }
 
@@ -277,7 +277,10 @@ impl Parts {
     /// Hash only inference input; never put a provider URL, token or raw metadata in this cache.
     fn key(&self) -> String {
         let input = format!("{}\n{}\n{}", self.head, self.synopsis, self.keywords);
-        format!("{MODEL_VERSION}-{:x}", Sha256::digest(input.as_bytes()))
+        format!(
+            "{MODEL_VERSION}-{}",
+            crate::hex(&Sha256::digest(input.as_bytes()))
+        )
     }
 }
 fn parts(m: &Media) -> Option<Parts> {
@@ -470,7 +473,7 @@ impl Embedder {
             builder = builder.with_memory_pattern(false).map_err(plain)?;
         }
         let session = builder.commit_from_file(dir.join("model.onnx"))?;
-        let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
+        let tokenizer = tokenizers::from_file(dir.join("tokenizer.json"))
             .map_err(|e| anyhow!("Tokenizer: {e}"))?;
         let special = |token: &str| {
             tokenizer
@@ -490,10 +493,15 @@ impl Embedder {
         if text.is_empty() {
             return Ok(Vec::new());
         }
-        self.tokenizer
-            .encode(text, false)
-            .map(|e| e.get_ids().iter().map(|id| i64::from(*id)).collect())
-            .map_err(|e| anyhow!("Tokenization: {e}"))
+        let encodings = self
+            .tokenizer
+            .encode(text, &EncodeOptions::no_specials())
+            .wait()
+            .map_err(|e| anyhow!("Tokenization: {e}"))?;
+        Ok(encodings
+            .first()
+            .map(|e| e.ids().iter().map(|id| i64::from(*id)).collect())
+            .unwrap_or_default())
     }
     /// The name and keywords keep a reserved share, so a long synopsis never crowds them out.
     fn input_ids(&self, parts: &Parts) -> Result<Vec<i64>> {
@@ -780,7 +788,10 @@ mod tests {
         assert!(ids.len() <= MAX_TOKENS);
         let decoded = embedder
             .tokenizer
-            .decode(&ids.iter().map(|i| *i as u32).collect::<Vec<_>>(), false)
+            .decode(
+                &ids.iter().map(|i| *i as u32).collect::<Vec<_>>(),
+                &tokenizers::DecodeOptions::keep_specials(),
+            )
             .unwrap();
         assert!(
             decoded.contains("psychological horror") && decoded.contains("input budget fixture")

@@ -2211,7 +2211,7 @@ pub async fn accent(url: String) -> Option<String> {
         return None;
     }
     // Artwork routes can contain provider credentials. Persist the digest and the color only.
-    let key = format!("{:x}", Sha256::digest(url.as_bytes()));
+    let key = crate::hex(&Sha256::digest(url.as_bytes()));
     if let Some(hit) = accent_cache().lock().ok()?.get(&key).cloned() {
         return hit;
     }

@@ -1797,7 +1797,7 @@ pub(super) fn probe_key(src: &Source) -> String {
         h.update(b":");
         h.update(v.as_bytes());
     }
-    format!("{:x}", h.finalize())
+    crate::hex(&h.finalize())
 }
 
 /// Extra (commentary / audio-description) 0-based container audio track indices cached from a

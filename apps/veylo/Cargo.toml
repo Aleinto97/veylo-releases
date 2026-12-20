@@ -24,7 +24,7 @@ egui = { version = "0.38.1", features = ["monochrome_emoji_fonts"] }
 egui_glow = "0.38.1"
 veylo-player = { path = "../../crates/veylo-player", default-features = false }
 crossbeam-channel = "0.5"
-getrandom = "0.3"
+getrandom = "0.4"
 tempfile = "3"
 open = "5"
 rustmedia-core = { path = "../../crates/core" }
@@ -32,7 +32,7 @@ rustmedia-core = { path = "../../crates/core" }
 rustmedia-media-proxy = { path = "../../crates/media-proxy" }
 regex = "1"
 anyhow = "1"
-base64 = "0.22"
+base64 = "0.23"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 reqwest = { version = "0.13", default-features = false, features = ["form", "query"] }
 veylo-http = { path = "../../crates/http" }
@@ -41,11 +41,12 @@ tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"
 unicode-normalization = "0.1"
 # CPU inference on Linux, Windows and Android; runtime shipped beside the app.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
-tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
-sha2 = "0.10"
+# `convert` reads the pinned tokenizer.json, which is in the format tokenizers 0.x wrote.
+tokenizers = { version = "1", default-features = false, features = ["convert", "normalizers", "wordpiece"] }
+sha2 = "0.11"
 # Accounts: the link a phone hands a computer is sealed (AES-256-GCM); the computer shows it as a QR code.
 ring = "0.17"
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 url = "2"
 libc = "0.2"
 # The colour-bar finder of the picture test (VEYLO_PICTURE_TEST, src/picture_test.rs); no dependencies.

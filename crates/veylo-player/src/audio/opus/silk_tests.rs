@@ -411,7 +411,7 @@ mod oracle {
             unsafe {
                 let lib = ["libopus.so.0", "libopus.0.dylib", "opus.dll"]
                     .iter()
-                    .find_map(|n| libloading::Library::new(n).ok())?;
+                    .find_map(|n| libloading::Library::new(*n).ok())?;
                 let enc_create = *lib.get::<EncCreate>(b"opus_encoder_create\0").ok()?;
                 let enc_ctl = *lib.get::<EncCtl>(b"opus_encoder_ctl\0").ok()?;
                 let encode = *lib.get::<Encode>(b"opus_encode\0").ok()?;

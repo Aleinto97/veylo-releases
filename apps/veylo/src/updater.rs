@@ -479,7 +479,7 @@ fn file_matches_sha256(path: &std::path::Path, expected_sha256: &str) -> bool {
             Err(_) => return false,
         }
     }
-    format!("{:x}", hasher.finalize()) == expected
+    crate::hex(&hasher.finalize()) == expected
 }
 
 async fn verify_download_to(url: String, to: PathBuf, expected_sha256: String) -> Result<()> {
@@ -541,7 +541,7 @@ async fn verify_download_to(url: String, to: PathBuf, expected_sha256: String) -
     }
     file.sync_all().context("Couldn't save the update")?;
     drop(file);
-    let actual = format!("{:x}", hasher.finalize());
+    let actual = crate::hex(&hasher.finalize());
     if actual != expected {
         let _ = std::fs::remove_file(&part);
         anyhow::bail!("The downloaded update failed verification. Try again.");
@@ -1277,7 +1277,7 @@ mod tests {
         use sha2::{Digest, Sha256};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let payload = b"veylo release payload bytes for integrity check";
-        let good_hash = format!("{:x}", Sha256::digest(payload));
+        let good_hash = crate::hex(&Sha256::digest(payload));
         let bad_hash = "0".repeat(64);
         let dir = tempfile::tempdir().unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()

@@ -551,7 +551,7 @@ macro_rules! gl_api {
                 // SAFETY: libGLESv2 / libGLESv3 are plain C libraries.
                 let lib = fallback_libs
                     .iter()
-                    .find_map(|name| unsafe { Library::new(name) }.ok());
+                    .find_map(|name| unsafe { Library::new(*name) }.ok());
                 Ok(Self {
                     get_stringi: unsafe { gl_fn(&lookup, lib.as_ref(), "glGetStringi") },
                     egl_image_target_texture_2d_oes: unsafe {
