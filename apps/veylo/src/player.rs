@@ -2507,53 +2507,23 @@ impl Session {
                     "Opening the next episode…",
                 ));
             }
-        } else if let Some(at) = self
-            .lineup
-            .resumed_from
-            .filter(|_| live && !self.resume_done)
-        {
+        } else if live && !self.resume_done && self.lineup.resumed_from.is_some() {
             // Resume: playback already picked up where it stopped; this offers the start.
             let until = *self.resume_until.get_or_insert(now + RESUME_PROMPT);
             if now >= until {
                 self.resume_done = true;
             } else {
-                let resume_label = format!("Resume from {}", clock(at, at >= 3600.));
-                let rw = pill_width(ui, &resume_label, &hud);
                 let sw = pill_width(ui, "Start over", &hud);
                 let pad = 10. * u;
                 let card = egui::Rect::from_min_max(
-                    egui::pos2(
-                        right - (rw + sw + 8. * u + 2. * pad),
-                        bottom - 36. * u - 2. * pad,
-                    ),
+                    egui::pos2(right - (sw + 2. * pad), bottom - 36. * u - 2. * pad),
                     egui::pos2(right, bottom),
                 );
                 panel(ui.painter(), card, card.height() / 2.);
-                let rr = egui::Rect::from_min_size(
-                    card.min + egui::vec2(pad, pad),
-                    egui::vec2(rw, 36. * u),
-                );
                 let sr = egui::Rect::from_min_size(
-                    egui::pos2(rr.right() + 8. * u, rr.top()),
+                    card.min + egui::vec2(pad, pad),
                     egui::vec2(sw, 36. * u),
                 );
-                if pill_button(
-                    ui,
-                    id("resume"),
-                    rr,
-                    &icons::PLAY,
-                    &resume_label,
-                    true,
-                    false,
-                    &hud,
-                )
-                .clicked()
-                {
-                    self.resume_done = true;
-                    if (shown_pos - at).abs() > 2. {
-                        seek_abs = Some(at);
-                    }
-                }
                 if pill_button(
                     ui,
                     id("start-over"),
