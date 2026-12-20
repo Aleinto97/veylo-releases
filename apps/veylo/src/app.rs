@@ -1855,6 +1855,14 @@ impl eframe::App for App {
         if self.player.is_some() {
             self.wheel.reset();
             self.touch.reset(ctx, &mut raw_input.events);
+            // The remote's Play/Pause pauses and plays, like Space.
+            for e in &mut raw_input.events {
+                if let Event::Key { key, .. } = e {
+                    if *key == crate::MEDIA_PLAY {
+                        *key = Key::Space;
+                    }
+                }
+            }
         } else {
             // The wheel first, so the touch scroller's own wheel deltas are not boosted.
             let now = raw_input.time.unwrap_or_else(|| ctx.input(|i| i.time));

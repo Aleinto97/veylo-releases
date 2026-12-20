@@ -166,6 +166,9 @@ fn profile_enabled() -> bool {
         std::env::var_os("VEYLO_PROFILE").is_some()
     })
 }
+/// The remote's Play/Pause (and Play) key. egui has no media keys, so the vendored egui-winit
+/// sends it as F35, which no keyboard layout produces (see `vendor/egui-winit/VEYLO-PATCH.md`).
+pub(crate) const MEDIA_PLAY: egui::Key = egui::Key::F35;
 /// Whether to lay the app out for a television and its remote (`VEYLO_TV` forces it anywhere).
 fn is_tv() -> bool {
     static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
