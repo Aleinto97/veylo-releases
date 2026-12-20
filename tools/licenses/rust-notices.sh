@@ -2,7 +2,7 @@
 # Regenerate the licence notices of every Rust crate in the Veylo app (apps/veylo):
 #   tools/licenses/rust-notices.sh      (needs cargo-about: cargo install cargo-about --locked --features cli)
 # Writes licenses/THIRD_PARTY_RUST.html, which every release carries (tools/release.sh, listed in
-# licenses/INDEX.txt). Run it after changing apps/veylo/Cargo.lock.
+# licenses/INDEX.txt). Run it after changing Cargo.lock.
 # VEYLO_CARGO_ABOUT overrides the command (e.g. "flock /path/build.lock cargo about").
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)

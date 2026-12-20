@@ -225,6 +225,46 @@ fn film_key<'a>(buf: &'a mut String, m: &Media) -> &'a str {
 fn films(items: Vec<Media>) -> Films {
     items.into_iter().map(Arc::new).collect()
 }
+/// How long a poster stays under the hand or the remote before its page is fetched ahead:
+/// long enough that sweeping across a row asks for nothing.
+const DWELL: f64 = 0.35;
+/// The poster the viewer is resting on, since when, and whether its page was fetched ahead.
+struct Dwell {
+    id: Id,
+    since: f64,
+    fetched: bool,
+}
+/// One frame of resting on poster `id` at time `now`: `Some(0.)` once, when its page should be
+/// fetched ahead; `Some(seconds)` still to wait before then; `None` once it was fetched.
+fn dwell_step(slot: &mut Option<Dwell>, id: Id, now: f64) -> Option<f64> {
+    let d = match slot {
+        Some(d) if d.id == id => d,
+        _ => slot.insert(Dwell {
+            id,
+            since: now,
+            fetched: false,
+        }),
+    };
+    if d.fetched {
+        return None;
+    }
+    let left = DWELL - (now - d.since);
+    if left > 0. {
+        return Some(left);
+    }
+    d.fetched = true;
+    Some(0.)
+}
+/// What Play on a title page plays, when that is known before the title's details arrive:
+/// a film, or the episode a series is under way on.
+fn play_video_ahead(f: &Media) -> Option<String> {
+    if !is_episodic(&f.kind) {
+        return Some(f.id.clone());
+    }
+    backend::in_progress(f)
+        .then(|| f.last_video_id.clone())
+        .flatten()
+}
 fn is_episodic(kind: &str) -> bool {
     kind == "series" || kind == "anime"
 }
@@ -287,6 +327,7 @@ pub struct App {
     meta: Option<Arc<TitleMeta>>,
     /// Scratch for [`film_key`].
     key_buf: String,
+    dwell: Option<Dwell>,
     extras: std::collections::HashMap<String, Extra>,
     /// The film whose title slot is on stage, and since when (logo hold).
     titled: Option<(String, Instant)>,
@@ -404,6 +445,7 @@ impl App {
             jump_episodes: false,
             meta: None,
             key_buf: String::new(),
+            dwell: None,
             extras: Default::default(),
             titled: None,
             feature: 0,
@@ -746,6 +788,11 @@ impl App {
         self.detail = Some(m.clone());
         self.jump_episodes = false;
         self.load_seen();
+        // With browsing prefetch on (Settings), the add-ons are asked for what Play would play
+        // now, so Play joins a list already on its way.
+        if let Some(video) = play_video_ahead(&self.known(&m)) {
+            backend::prefetch_sources(&m.kind, &video);
+        }
         let n = m.clone();
         self.jobs.run(async move {
             Msg::Detail(
@@ -755,6 +802,16 @@ impl App {
         });
         self.jobs
             .run(async move { Msg::Similar(m.key(), films(backend::similar_titles(&m).await)) });
+    }
+    /// Call each frame a poster is under the hand or the remote: once it has rested there for
+    /// [`DWELL`], its page's details and artwork are fetched ahead, so opening it paints at once.
+    fn dwell(&mut self, ctx: &Context, m: &Film) {
+        let id = Id::new(film_key(&mut self.key_buf, m));
+        match dwell_step(&mut self.dwell, id, ctx.input(|i| i.time)) {
+            Some(0.) => backend::prefetch_title(m),
+            Some(left) => ctx.request_repaint_after(Duration::from_secs_f64(left)),
+            None => {}
+        }
     }
     /// Free keyless artwork and credits for a film (BetterPosters, TVmaze, ElfHosted's TMDB
     /// mirror), fetched once and shared by the feature stage and the film page. Returns
@@ -1539,6 +1596,17 @@ impl App {
                     entry.depth = Some(Arc::new(*depth));
                 }
                 Msg::Detail(k, meta) if self.detail.as_ref().is_some_and(|m| m.key() == k) => {
+                    // A series not under way plays an episode only its details name: ask
+                    // ahead for that one now (`open` already did for the rest).
+                    if let Some(m) = self.detail.clone() {
+                        let f = self.known(&m);
+                        if is_episodic(&m.kind) && play_video_ahead(&f).is_none() {
+                            if let (_, Some(video)) = view::series_primary_cta(&m, &f, Some(&*meta))
+                            {
+                                backend::prefetch_sources(&m.kind, &video);
+                            }
+                        }
+                    }
                     self.meta = Some(Arc::from(meta))
                 }
                 Msg::Similar(k, list) if self.detail.as_ref().is_some_and(|m| m.key() == k) => {
@@ -2136,6 +2204,35 @@ mod tests {
         assert_eq!(
             trailer_error(&e),
             "This trailer could not be loaded. YouTube returned LOGIN_REQUIRED: Sign in to confirm your age"
+        );
+    }
+
+    #[test]
+    fn a_poster_is_fetched_ahead_once_after_resting_on_it() {
+        let (a, b) = (Id::new("a"), Id::new("b"));
+        let mut slot = None;
+        assert_eq!(dwell_step(&mut slot, a, 10.), Some(DWELL));
+        // Sweeping on to another poster starts its own wait.
+        assert!(dwell_step(&mut slot, b, 10.2).is_some_and(|left| left > 0.));
+        assert!(dwell_step(&mut slot, b, 10.3).is_some_and(|left| left > 0.));
+        assert_eq!(dwell_step(&mut slot, b, 10.21 + DWELL), Some(0.));
+        assert_eq!(dwell_step(&mut slot, b, 12.), None, "asked for once");
+        // Coming back to the first poster waits again.
+        assert_eq!(dwell_step(&mut slot, a, 12.), Some(DWELL));
+    }
+
+    #[test]
+    fn play_is_known_ahead_for_films_and_series_under_way() {
+        let media = |v: serde_json::Value| {
+            Media::from_json(&v, "https://example.invalid/manifest.json").unwrap()
+        };
+        let film = media(serde_json::json!({"id": "tt1160419", "type": "movie"}));
+        assert_eq!(play_video_ahead(&film).as_deref(), Some("tt1160419"));
+        let fresh = media(serde_json::json!({"id": "tt11280740", "type": "series"}));
+        assert_eq!(
+            play_video_ahead(&fresh),
+            None,
+            "its details name the episode"
         );
     }
 

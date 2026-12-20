@@ -17,6 +17,8 @@ mod tv_settings;
 mod tv_spine;
 mod tv_title;
 pub(crate) mod tvnav;
+/// Play's episode for a series, also for the title page's prefetch in `app.rs`.
+pub(super) use stage::series_primary_cta;
 /// The television's own screens: Channels, the spine and pointer mode (see their modules).
 #[derive(Default)]
 pub(in crate::app) struct Tv {
@@ -543,6 +545,9 @@ impl App {
             .is_some_and(|r| r.armed.as_deref() == Some(r.card_id));
         let pointer_in = remove.is_some() && ui.is_enabled() && ui.rect_contains_pointer(outer);
         let raised = resp.hovered() || resp.has_focus() || pointer_in || is_armed;
+        if resp.hovered() || resp.has_focus() {
+            self.dwell(ui.ctx(), f);
+        }
         let hot =
             ui.ctx()
                 .animate_bool_with_time(resp.id.with("hot"), raised, ui.style().animation_time);

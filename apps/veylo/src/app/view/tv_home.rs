@@ -512,6 +512,9 @@ impl App {
             }
         };
         let settled = self.tv.channels.stage.is_none() || now - resting >= SETTLE;
+        if zone == Zone::Cards {
+            self.dwell(&ctx, &focused);
+        }
         if settled {
             if self
                 .tv

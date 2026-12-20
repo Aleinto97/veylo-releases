@@ -30,7 +30,7 @@ const REVEAL: f32 = 0.24;
 const STILL_ROTATE_SECS: f64 = 9.0;
 
 /// Primary Play / Resume CTA label and target episode id for a film or series.
-pub(super) fn series_primary_cta(
+pub(in crate::app) fn series_primary_cta(
     m: &Film,
     f: &Film,
     meta: Option<&TitleMeta>,

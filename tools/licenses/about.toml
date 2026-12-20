@@ -1,5 +1,5 @@
 # cargo-about settings for the Rust crate notices every release carries
-# (tools/licenses/rust-notices.sh -> licenses/THIRD_PARTY_RUST.html, from apps/veylo/Cargo.lock).
+# (tools/licenses/rust-notices.sh -> licenses/THIRD_PARTY_RUST.html, from Cargo.lock).
 accepted = [
     "MIT",
     "MIT-0",

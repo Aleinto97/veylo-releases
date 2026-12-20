@@ -561,14 +561,21 @@ pub async fn preview_manifest(raw: &str) -> Result<ManifestPreview> {
     let host = host_of(&url);
     let fetch_url = url.clone();
     let v: Value = on_runtime(async move {
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("veylo/", env!("CARGO_PKG_VERSION")))
-            .redirect(reqwest::redirect::Policy::none())
-            .referer(false)
-            .connect_timeout(std::time::Duration::from_secs(8))
-            .timeout(std::time::Duration::from_secs(12))
-            .build()
-            .map_err(|_| anyhow::anyhow!("Couldn't prepare the add-on check."))?;
+        // Built once: its TLS roots load once and a second check reuses the connection.
+        static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+        let client = CLIENT
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .user_agent(concat!("veylo/", env!("CARGO_PKG_VERSION")))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .referer(false)
+                    .connect_timeout(std::time::Duration::from_secs(8))
+                    .timeout(std::time::Duration::from_secs(12))
+                    .build()
+                    .ok()
+            })
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Couldn't prepare the add-on check."))?;
         let mut current = url::Url::parse(&fetch_url)
             .map_err(|_| anyhow::anyhow!("That doesn't look like a valid add-on URL."))?;
         let mut resp = None;

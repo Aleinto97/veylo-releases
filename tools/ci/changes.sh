@@ -30,7 +30,8 @@ has() { printf '%s\n' "$files" | grep -Eq "$1"; }
 has '^(\.github/|tools/ci/)' && all
 
 core='crates/(core|media-proxy)/|Cargo\.(toml|lock)$'
-player='crates/(veylo-player|picture-check)/'
+# The workspace's Cargo.toml and Cargo.lock decide every crate's dependencies, the player's too.
+player='crates/(veylo-player|picture-check)/|Cargo\.(toml|lock)$'
 # Files the app compiles in: its own tree, the crates, and the texts it embeds (include_str!/bytes!).
 app_inputs='apps/veylo/|branding/|LICENSE$|PRIVACY\.md$|THIRD_PARTY_LICENSES\.md$|tools/picks-ai/'
 # Files that make or install a package.
@@ -44,5 +45,5 @@ echo "app=$(yes_no "^($app_inputs|$core|$player)")"
 # Packages, installers, launch checks, renderer colour tests, UI walk and emulators: also for a
 # player change, because only the packaged app proves the picture still reaches the screen.
 echo "package=$(yes_no "^($app_inputs|$core|$player|$packaging)")"
-# Licence notices regenerated from apps/veylo/Cargo.lock.
-echo "licences=$(yes_no '^(apps/veylo/Cargo\.lock|tools/licenses/|licenses/)')"
+# Licence notices regenerated from Cargo.lock.
+echo "licences=$(yes_no '^(Cargo\.lock|tools/licenses/|licenses/)')"
