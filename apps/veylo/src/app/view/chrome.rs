@@ -658,9 +658,14 @@ impl App {
                 self.cancel_open();
             } else if self.theatre.is_some() {
                 self.close_theatre();
+            } else if crate::is_tv() && std::mem::take(&mut self.tv.search.typing) {
+                // Back from the system keyboard puts it away and goes no further (egui has
+                // already taken the words' focus for this Escape).
+                ctx.memory_mut(|m| m.surrender_focus(tv_search::field_id()));
             } else if self.sources.take().is_none() && self.detail.take().is_none() {
                 if self.page == Page::Search && !self.query.is_empty() {
                     self.clear_search();
+                    self.tv.search.zone = tv_search::Zone::Keys;
                 } else if self.page == Page::Library && !self.library_query.is_empty() {
                     self.library_query.clear();
                 } else if crate::is_tv() {
@@ -1036,6 +1041,10 @@ impl App {
             let keys = !overlay && !self.tv.spine.open;
             let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
             self.tv_channels(&mut child, screen, &shelves, keys);
+        } else if tv && self.page == Page::Search {
+            let keys = !overlay && !self.tv.spine.open;
+            let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
+            self.tv_search(&mut child, screen, keys);
         } else {
             self.page_body(
                 ui, screen, body, nav, phone, dock, picture, foot, turn, menu, tv, unit,

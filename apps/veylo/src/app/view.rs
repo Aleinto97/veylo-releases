@@ -8,6 +8,7 @@ mod stage;
 mod tv_home;
 mod tv_kit;
 mod tv_pointer;
+mod tv_search;
 mod tv_spine;
 mod tv_title;
 pub(crate) mod tvnav;
@@ -23,6 +24,7 @@ pub(in crate::app) struct Tv {
     pub keys: tv_kit::Keys,
     /// The place on the open title page.
     pub title: tv_title::TitleNav,
+    pub search: tv_search::SearchNav,
     /// The sources drawer's place while it is open.
     pub sources: Option<tv_kit::TvPanel>,
 }
