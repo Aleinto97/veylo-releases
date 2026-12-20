@@ -24,7 +24,7 @@
 #                    (can the new APK replace the installed app?); the x86_64 test APK for:
 #   android-emulator phone (LAUNCHER) and Android TV (LEANBACK_LAUNCHER): launch, resumed, no
 #                    crash, no last-panic.txt, screenshot; phone also updates the previous CI APK
-#   licences         the Rust licence notices still match apps/veylo/Cargo.lock (weekly, or when
+#   licences         the Rust licence notices still match Cargo.lock (weekly, or when
 #                    the lock file or the licence tools change)
 #   ci-ok            one status for branch protection and release.yml
 #
@@ -130,9 +130,6 @@ jobs:
         run: |
           status=0
           cargo fmt --all --check || status=1
-          cargo fmt --manifest-path crates/veylo-player/Cargo.toml --all --check || status=1
-          cargo fmt --manifest-path apps/veylo/Cargo.toml --all --check || status=1
-          cargo fmt --manifest-path crates/picture-check/Cargo.toml --all --check || status=1
           exit $status
       - name: Privacy gate, script syntax, pinned actions, licence set, tools' own tests
         if: "!cancelled()"
@@ -158,8 +155,9 @@ jobs:
         with:
           shared-key: ci-root
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      # The core crates only: the player and the app have jobs of their own.
+      - run: cargo clippy -p rustmedia-core -p rustmedia-media-proxy --all-targets --locked -- -D warnings
+      - run: cargo test -p rustmedia-core -p rustmedia-media-proxy --locked
 
   test-player:
     needs: changes
@@ -179,7 +177,7 @@ jobs:
       - run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config libasound2-dev ffmpeg
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: crates/veylo-player -> target
+          workspaces: . -> target
           shared-key: ci-player
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The app builds the player without default features; the wgpu window + veylo-play binary
@@ -213,7 +211,7 @@ jobs:
       - run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config libasound2-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: apps/veylo -> target
+          workspaces: . -> target
           shared-key: ci-app-linux
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -255,9 +253,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: |
-            apps/veylo -> target
-            crates/veylo-player -> target
+          workspaces: . -> target
           shared-key: ci-check-${{ matrix.os }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -301,9 +297,7 @@ jobs:
           targets: ${{ matrix.rust_target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: |
-            apps/veylo -> target
-            crates/veylo-player -> target
+          workspaces: . -> target
           shared-key: ci-check-android-${{ matrix.abi }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -353,7 +347,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: apps/veylo -> target
+          workspaces: . -> target
           # release.yml's key: the release build reuses these compiled dependencies and vice versa.
           shared-key: native-linux-${{ matrix.arch }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -445,7 +439,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: apps/veylo -> target
+          workspaces: . -> target
           shared-key: native-windows-x64
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -577,7 +571,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: apps/veylo -> target
+          workspaces: . -> target
           shared-key: native-macos-arm64
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -656,7 +650,7 @@ jobs:
           targets: ${{ matrix.rust_target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: apps/veylo -> target
+          workspaces: . -> target
           # arm64/armv7: release.yml's keys; the test APK has its own.
           shared-key: ${{ matrix.abi == 'x86_64-test' && 'ci-android-x86_64' || format('native-android-{0}', matrix.abi) }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -810,7 +804,7 @@ jobs:
           cache-bin: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: command -v cargo-about >/dev/null || cargo install cargo-about --locked --features cli
-      - name: licenses/THIRD_PARTY_RUST.html matches apps/veylo/Cargo.lock
+      - name: licenses/THIRD_PARTY_RUST.html matches Cargo.lock
         run: |
           tools/licenses/rust-notices.sh
           if ! git diff --exit-code --stat -- licenses/THIRD_PARTY_RUST.html; then

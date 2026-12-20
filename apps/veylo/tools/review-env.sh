@@ -5,15 +5,17 @@
 N="${1:-97}"
 APPDIR="$(cd "${2:-$(dirname "${BASH_SOURCE[0]}")/..}" && pwd)"
 export DISPLAY=":$N"; unset WAYLAND_DISPLAY
-SHOTS="$APPDIR/target/review/run-$N"; mkdir -p "$SHOTS"
+# The workspace's target/ (the repository root's), which holds the release build and review runs.
+TGT="$(cd "${CARGO_TARGET_DIR:-$APPDIR/../../target}" && pwd)"
+SHOTS="$TGT/review/run-$N"; mkdir -p "$SHOTS"
 # The owner's library is never used: a copy of a small seeded store (Cinemeta only, one saved film).
 export VEYLO_DX_DATA="$SHOTS/store"
-[ -d "$VEYLO_DX_DATA" ] || { mkdir -p "$VEYLO_DX_DATA"; [ -d "$APPDIR/target/review/store-seed" ] && cp -a "$APPDIR/target/review/store-seed/." "$VEYLO_DX_DATA/"; }
+[ -d "$VEYLO_DX_DATA" ] || { mkdir -p "$VEYLO_DX_DATA"; [ -d "$TGT/review/store-seed" ] && cp -a "$TGT/review/store-seed/." "$VEYLO_DX_DATA/"; }
 export VEYLO_EFFECTS=1 VEYLO_PROFILE=1     # keep the glow on llvmpipe; print UI update timings to app.log
 pgrep -f "Xvfb :$N " >/dev/null || { (nohup Xvfb ":$N" -screen 0 3840x2160x24 -nolisten tcp >/dev/null 2>&1 &); sleep 1.5; }
 win(){ xdotool search --name '^Veylo$' | tail -1; }
 start(){ [ -f "$SHOTS/pid" ] && kill "$(cat "$SHOTS/pid")" 2>/dev/null; sleep 0.4
-  (cd "$APPDIR" && exec nohup target/release/veylo "$@" > "$SHOTS/app.log" 2>&1 & echo $! > "$SHOTS/pid"); sleep "${WAIT:-12}"; xdotool windowfocus "$(win)"; }
+  (cd "$APPDIR" && exec nohup "$TGT/release/veylo" "$@" > "$SHOTS/app.log" 2>&1 & echo $! > "$SHOTS/pid"); sleep "${WAIT:-12}"; xdotool windowfocus "$(win)"; }
 stop(){ [ -f "$SHOTS/pid" ] && kill "$(cat "$SHOTS/pid")" 2>/dev/null; }
 size(){ xdotool windowsize "$(win)" "$1" "$2"; sleep 0.8; }
 tap(){ xdotool mousemove --window "$(win)" "$1" "$2" click 1; }

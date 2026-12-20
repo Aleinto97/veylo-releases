@@ -1,18 +1,18 @@
 # shellcheck shell=bash
 # Shared by tools/release.sh and tools/native/apk.sh (sourced, not run).
 #   VEYLO_CARGO       the cargo command (default "cargo"; e.g. "flock /path/build.lock cargo")
-#   CARGO_TARGET_DIR  honoured as cargo honours it (default apps/veylo/target)
+#   CARGO_TARGET_DIR  honoured as cargo honours it (default target/, the workspace's)
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 app="$root/apps/veylo"
 py=$(command -v python3 || command -v python || true)
 [ -n "$py" ] || { echo "Python 3 is required" >&2; exit 1; }
 
-# The release version: [package] version in apps/veylo/Cargo.toml, which Cargo.lock must match
+# The release version: [package] version in apps/veylo/Cargo.toml, which the workspace's Cargo.lock must match
 # (every build runs with --locked).
 version=$(awk '/^\[package\]/{p=1; next} /^\[/{p=0} p && /^version[[:space:]]*=/{gsub(/^[^"]*"|"[^"]*$/, ""); print; exit}' "$app/Cargo.toml")
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
     || { echo "Couldn't read a version from $app/Cargo.toml ([package] version = \"x.y.z\"): got '$version'" >&2; exit 1; }
-lock_version=$(awk '/^name = "veylo"$/{getline; gsub(/^version = "|"$/, ""); print; exit}' "$app/Cargo.lock")
+lock_version=$(awk '/^name = "veylo"$/{getline; gsub(/^version = "|"$/, ""); print; exit}' "$root/Cargo.lock")
 [ "$lock_version" = "$version" ] || {
     echo "apps/veylo/Cargo.toml is $version but Cargo.lock says $lock_version: run tools/bump-version.sh $version" >&2; exit 1; }
 clean_ver=${version%%-*}
@@ -23,7 +23,7 @@ version_code=$((10#$v_major * 10000 + 10#$v_minor * 100 + 10#$v_patch))
 version_marker="Veylo/$version (+https://github.com/Aleinto97/veylo-releases)"
 
 read -r -a cargo_cmd <<< "${VEYLO_CARGO:-cargo}"
-target_dir=${CARGO_TARGET_DIR:-$app/target}
+target_dir=${CARGO_TARGET_DIR:-$root/target}
 
 host_os=$(uname -s)
 case "$host_os" in MINGW*|MSYS*|CYGWIN*) host_os=Windows ;; esac

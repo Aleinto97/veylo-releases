@@ -144,9 +144,8 @@ VEYLO_PUBLISH=0 VEYLO_SIGN=0 VEYLO_TARGET=android-arm64 tools/release.sh   # uns
 ## Testing & Verification
 
 ```sh
-cd apps/veylo && cargo test --locked && cargo clippy --all-targets --locked -- -D warnings
-cd crates/veylo-player && cargo test --locked && cargo clippy --all-targets --locked -- -D warnings
-cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings   # repository root
+# One workspace from the repository root: the app, the player and the core crates.
+cargo test --workspace --locked && cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
 GitHub Actions (`.github/workflows/ci.yml`) runs on every pull request and every push to `main`, only for what a change touches:

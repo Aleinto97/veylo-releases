@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "veylo"
 version = "0.16.1"
@@ -63,23 +61,3 @@ windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Libr
 [build-dependencies]
 # The executable's icon resource (windows/veylo.rc) on Windows builds.
 embed-resource = "3"
-
-# This is its own workspace, so the root's and crates/veylo-player's profiles never reach the
-# shipped app: without this every package built at Cargo's default (no LTO, 16 codegen units),
-# our own decoders and demuxers included. Unwinding stays: the player catches a worker's panic.
-# No `strip`: tools/release.sh hands the symbol table to Sentry and strips debug info itself.
-[profile.release]
-lto = "thin"
-codegen-units = 1
-
-# wgpu-hal 24.0.4 plus one hook (vendor/wgpu-hal/VEYLO-PATCH.md): on Windows the interface's
-# Direct3D 12 swap chain goes into a DirectComposition visual with premultiplied alpha, so the
-# picture can sit under it in a swap chain of its own (zero-copy, HDR10). Upstream cannot.
-# egui-winit 0.31.1 plus one key mapping (vendor/egui-winit/VEYLO-PATCH.md): Android's Back key
-# reaches the app as Escape. Upstream drops it, so Back did nothing.
-# egui_glow 0.31.1 with highp shaders (vendor/egui_glow/VEYLO-PATCH.md): on GPUs whose mediump is
-# really 16-bit (PowerVR TVs) text showed boxes and slivers around every letter.
-[patch.crates-io]
-wgpu-hal = { path = "vendor/wgpu-hal" }
-egui-winit = { path = "vendor/egui-winit" }
-egui_glow = { path = "vendor/egui_glow" }

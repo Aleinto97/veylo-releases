@@ -7,9 +7,6 @@ license = "MIT"
 description = "Cross-platform media player core: pure-Rust demux/audio, OS hardware decode (VA-API, VideoToolbox, Media Foundation, MediaCodec), wgpu, EGL/GL or D3D11 presentation (no libmpv)."
 publish = false
 
-# Standalone: isolated from the root workspace and apps/veylo.
-[workspace]
-
 [lib]
 path = "src/lib.rs"
 
@@ -90,7 +87,3 @@ windows = { version = "0.62", features = [
 ] }
 # (windows 0.62 always exports `windows::core::implement`; there is no
 # `implement` feature any more.)
-
-[profile.release]
-lto = "thin"
-codegen-units = 1

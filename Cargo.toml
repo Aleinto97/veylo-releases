@@ -1,10 +1,34 @@
+# One workspace for everything: the app, its player and the core crates share one Cargo.lock,
+# one target/ and the same patched crates, so what CI tests is what ships.
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/media-proxy"]
+members = [
+    "apps/veylo",
+    "crates/core",
+    "crates/media-proxy",
+    "crates/picture-check",
+    "crates/veylo-player",
+]
+# Patched copies (see [patch.crates-io]) and the fuzz targets (cargo-fuzz, own workspace).
+exclude = ["apps/veylo/vendor", "crates/veylo-player/fuzz"]
+
 [workspace.package]
 license = "MIT"
+
+# Unwinding stays: the player catches a worker's panic. No `strip`: tools/release.sh hands the
+# symbol table to Sentry and strips debug info itself.
 [profile.release]
-opt-level = "s"
 lto = "thin"
 codegen-units = 1
-strip = "debuginfo"
+
+# wgpu-hal 24.0.4 plus one hook (apps/veylo/vendor/wgpu-hal/VEYLO-PATCH.md): on Windows the interface's
+# Direct3D 12 swap chain goes into a DirectComposition visual with premultiplied alpha, so the
+# picture can sit under it in a swap chain of its own (zero-copy, HDR10). Upstream cannot.
+# egui-winit 0.31.1 plus one key mapping (apps/veylo/vendor/egui-winit/VEYLO-PATCH.md): Android's Back key
+# reaches the app as Escape. Upstream drops it, so Back did nothing.
+# egui_glow 0.31.1 with highp shaders (apps/veylo/vendor/egui_glow/VEYLO-PATCH.md): on GPUs whose mediump is
+# really 16-bit (PowerVR TVs) text showed boxes and slivers around every letter.
+[patch.crates-io]
+wgpu-hal = { path = "apps/veylo/vendor/wgpu-hal" }
+egui-winit = { path = "apps/veylo/vendor/egui-winit" }
+egui_glow = { path = "apps/veylo/vendor/egui_glow" }

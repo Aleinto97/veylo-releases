@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Set Veylo's release version: [package] version in apps/veylo/Cargo.toml and the matching entry in
-# apps/veylo/Cargo.lock, in one step. A push to main that raises it publishes a release
+# Cargo.lock (the workspace's), in one step. A push to main that raises it publishes a release
 # (.github/workflows/release.yml). Nothing else holds the version: the app reads CARGO_PKG_VERSION,
 # and the Android versionCode (major*10000 + minor*100 + patch) and the macOS Info.plist are derived
 # from it at package time (tools/native/).
@@ -20,7 +20,7 @@ fi
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cargo_toml="$root/apps/veylo/Cargo.toml"
-cargo_lock="$root/apps/veylo/Cargo.lock"
+cargo_lock="$root/Cargo.lock"
 
 # Direct rewrites (no temporary files): only the [package] version line, and only the lock entry of
 # the veylo package itself, so no dependency is touched and no network is needed.

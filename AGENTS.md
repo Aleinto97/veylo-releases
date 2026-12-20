@@ -6,7 +6,7 @@ Veylo is one all-Rust app (`apps/veylo`: egui + eframe, a single window, no web 
 
 - `apps/veylo/src/`: `lib.rs` (entry, flags), `app.rs` and `app/view/` for the screens (`chrome.rs` navigation and update pill, `stage.rs` hero, `discovery.rs` Home and Picks, `details.rs` title page, `collection.rs` Library and Settings, `search.rs`, `tvnav.rs` remote focus), `glass.rs` shared controls, `player.rs` and `player/` for the player screen, `playback/` for playback orchestration, `presenter.rs` for the picture, `backend/` for core access (`sources.rs` Play's choice, `metadata.rs` TMDB/BetterPosters/TVmaze, `store.rs` settings and saved state, `subtitles.rs`, `account.rs`), `picks_rules.rs` and `brain.rs` for Picks, `updater.rs`, `android.rs`.
 - `apps/veylo/android/`: manifest template, resources and the Java classes (sign-in, in-app update, activity); `tools/native/apk.sh` builds the APK without Gradle. `apps/veylo/FLUTTER-SPEC.md` and `PROGRAMME.md` define the look.
-- `crates/veylo-player/`: demuxers, hardware and audio decoders, subtitles, renderers (its own workspace). `crates/core/`: addon protocol, SQLite/history, recommendations, subtitles. `crates/media-proxy/`: loopback relay. `crates/picture-check/`: CI's colour-bar picture test.
+- `crates/veylo-player/`: demuxers, hardware and audio decoders, subtitles, renderers. `crates/core/`: addon protocol, SQLite/history, recommendations, subtitles. `crates/media-proxy/`: loopback relay. `crates/picture-check/`: CI's colour-bar picture test.
 - `tools/`: `release.sh` and `native/` (packaging and package checks), `ci/` (launch checks, UI walk, privacy gate), `picks-ai/`, `licenses/`. `licenses/`: the licence set every package carries. `branding/`: logo sources.
 
 ## Change rules
@@ -19,7 +19,7 @@ Veylo is one all-Rust app (`apps/veylo`: egui + eframe, a single window, no web 
 
 ## Verify
 
-`cargo test` and `cargo clippy` in the root, in `crates/veylo-player` and in `apps/veylo`. Look at real pixels before calling UI work done: `. apps/veylo/tools/review-env.sh` (private display, isolated store). For device work, select a serial through `VEYLO_ADB_SERIAL`; do not hardcode a wireless-debugging address.
+`cargo test --workspace` and `cargo clippy --workspace --all-targets` in the root: one workspace (one `Cargo.lock`, one `target/`) holds the app, the player and the core crates; the player's feature variants are `-p veylo-player --no-default-features [--features wgpu-render]`. Look at real pixels before calling UI work done: `. apps/veylo/tools/review-env.sh` (private display, isolated store). For device work, select a serial through `VEYLO_ADB_SERIAL`; do not hardcode a wireless-debugging address.
 
 ## Host filesystem caveat
 
