@@ -1739,8 +1739,9 @@ impl App {
                 ui,
                 "video-output",
                 "Video output",
-                "Direct sends the decoder's picture straight to the display, which HDR needs. \
-                 Automatic uses it for HDR on an HDR display and where the GPU cannot keep up.",
+                "Direct sends the decoder's picture straight to the display; GPU draws it first, \
+                 for the picture controls. Both keep HDR on an HDR display. Automatic picks \
+                 Direct where it can.",
                 &outputs,
                 &cfg.video_output,
             ) {
