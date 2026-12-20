@@ -1060,6 +1060,17 @@ impl OwnedContext {
     }
 
     fn create(egl: &'static EglApi, display: OwnedDisplay) -> Result<Self> {
+        Self::create_with(egl, display, None)
+    }
+
+    /// [`Self::create`]; without a configless context, a context of
+    /// `window_config` (one that can be made current with a window surface
+    /// of that config, see `android_window.rs`) instead of any GLES 3 one.
+    fn create_with(
+        egl: &'static EglApi,
+        display: OwnedDisplay,
+        window_config: Option<EglConfig>,
+    ) -> Result<Self> {
         let exts = egl.string(display.raw, EGL_EXTENSIONS);
         if !has_word(&exts, "EGL_KHR_surfaceless_context") {
             return Err(render_err("display lacks EGL_KHR_surfaceless_context"));
@@ -1068,6 +1079,8 @@ impl OwnedContext {
             || has_word(&exts, "EGL_MESA_configless_context")
         {
             EGL_NO_CONFIG_KHR
+        } else if let Some(config) = window_config {
+            config
         } else {
             let attribs = [
                 EGL_RENDERABLE_TYPE,
@@ -7861,6 +7874,13 @@ fn reduced_settings(settings: VideoRenderSettings) -> VideoRenderSettings {
         ..settings
     }
 }
+
+/// Android: the renderer drawing into a window of its own (the HDR video layer).
+#[cfg(target_os = "android")]
+#[path = "android_window.rs"]
+mod android_window;
+#[cfg(target_os = "android")]
+pub use android_window::{EglWindowOutput, WindowSignal};
 
 #[cfg(test)]
 mod portable_tests {

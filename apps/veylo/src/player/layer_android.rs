@@ -132,7 +132,7 @@ pub(super) struct LayerLink {
     reseek: bool,
     last_reseek: Option<Instant>,
     /// The output last logged (`direct`, reason, signal).
-    logged: Option<(bool, &'static str, DirectSignal)>,
+    logged: Option<(bool, &'static str, DirectSignal, TransferFunction)>,
     cleared_gpu_picture: bool,
     /// Direct output's process-wide counters when this session began.
     base: policy::DirectStats,
@@ -217,6 +217,8 @@ impl LayerLink {
             if layer::has_surface() {
                 match policy::last_decision() {
                     Some(d) if d.direct => self.reseek = true,
+                    // The HDR picture the GPU drew on the old Surface comes back on the new one.
+                    _ if presenter.hdr_layer_holds_picture() => self.reseek = true,
                     Some(d) if d.reason == "no display window to hand over" => {
                         policy::policy_changed();
                         self.reseek = true;
@@ -249,6 +251,7 @@ impl LayerLink {
                 false,
             ));
         }
+        presenter.hdr_layer_tick();
         if !layer::held() {
             self.cleared_gpu_picture = false;
             return false;
@@ -272,6 +275,10 @@ impl LayerLink {
         layer::place(rect_px);
         layer::set_frame_rate(s.video_fps as f32);
         if !presenter.under_layer_active() {
+            // The GPU's first HDR picture is on the layer: look again when it shows.
+            if presenter.hdr_layer_holds_picture() {
+                ctx.request_repaint_after(Duration::from_millis(40));
+            }
             return false;
         }
         if !std::mem::replace(&mut self.cleared_gpu_picture, true) {
@@ -305,7 +312,7 @@ impl LayerLink {
         };
         let direct = decision.direct && layer::held();
         let signal = signal_out(direct);
-        let now = (decision.direct, decision.reason, signal);
+        let now = (decision.direct, decision.reason, signal, s.transfer);
         if self.logged == Some(now) {
             return;
         }
@@ -329,10 +336,15 @@ impl LayerLink {
 /// What a direct codec sends to the display (`Sdr` for the GPU renderer, whose surface is SDR
 /// on Android).
 fn signal_out(direct: bool) -> DirectSignal {
+    use veylo_player::render::dmabuf_egl::WindowSignal;
     if direct {
-        policy::direct_signal()
-    } else {
-        DirectSignal::Sdr
+        return policy::direct_signal();
+    }
+    // The GPU's HDR picture on the video layer (`presenter_android_hdr.rs`).
+    match crate::presenter::android_hdr::active_signal() {
+        Some(WindowSignal::Pq) => DirectSignal::Hdr10,
+        Some(WindowSignal::Hlg) => DirectSignal::Hlg,
+        None => DirectSignal::Sdr,
     }
 }
 

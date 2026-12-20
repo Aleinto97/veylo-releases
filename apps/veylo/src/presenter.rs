@@ -53,6 +53,10 @@ mod mac_path;
 #[cfg(windows)]
 #[path = "presenter_windows.rs"]
 mod under_path;
+/// Android: HDR pictures the GPU draws, on the video layer under the interface (10-bit PQ).
+#[cfg(target_os = "android")]
+#[path = "presenter_android_hdr.rs"]
+pub mod android_hdr;
 
 /// Frame accounting, so playback logs and the stats HUD can tell decoded,
 /// uploaded and drawn pictures apart.
@@ -289,6 +293,9 @@ pub struct VideoPresenter {
     /// Windows: why there is none (`""` when there is).
     #[cfg(windows)]
     under_declined: Arc<str>,
+    /// Android: HDR pictures the GPU draws go on the video layer (`presenter_android_hdr.rs`).
+    #[cfg(target_os = "android")]
+    hdr_layer: Arc<android_hdr::HdrLayer>,
 }
 
 /// The presenter of the open window, for the picture test (`picture_test.rs`).
@@ -365,6 +372,8 @@ impl VideoPresenter {
             under: None,
             #[cfg(windows)]
             under_declined: Arc::from("the interface is not drawn by Direct3D 12"),
+            #[cfg(target_os = "android")]
+            hdr_layer: Arc::default(),
         }
     }
 
@@ -762,6 +771,10 @@ impl VideoPresenter {
         if let Some(layer) = self.under.as_ref().filter(|u| u.showing()) {
             return layer.draw_info();
         }
+        #[cfg(target_os = "android")]
+        if let Some(info) = self.hdr_layer.draw_info() {
+            return info;
+        }
         let inner = self.lock();
         #[cfg(target_os = "macos")]
         if let Some(info) = inner.mac.draw_info(&inner.settings) {
@@ -793,6 +806,8 @@ impl VideoPresenter {
         if let Some(layer) = self.under.as_ref() {
             layer.set_settings(settings);
         }
+        #[cfg(target_os = "android")]
+        self.hdr_layer.set_settings(settings);
         let mut inner = self.lock();
         inner.settings = settings;
         if let Some(p) = inner.renderer.as_mut() {
@@ -833,6 +848,8 @@ impl VideoPresenter {
         if let Some(layer) = self.under.as_ref() {
             layer.end_session();
         }
+        #[cfg(target_os = "android")]
+        self.hdr_layer.end_session();
         let old = {
             let mut inner = self.lock();
             inner.fresh = false;
@@ -857,6 +874,19 @@ impl VideoPresenter {
 
     pub fn counters(&self) -> PresenterCounters {
         self.lock().counters
+    }
+
+    /// Android, once per interface frame: the HDR video layer lets its window go when a
+    /// decoder or Android wants it back, and draws its picture again after a settings change.
+    #[cfg(target_os = "android")]
+    pub fn hdr_layer_tick(&self) {
+        self.hdr_layer.tick();
+    }
+
+    /// Android: the HDR video layer holds a picture of this session.
+    #[cfg(target_os = "android")]
+    pub fn hdr_layer_holds_picture(&self) -> bool {
+        self.hdr_layer.holds_picture()
     }
 
     /// Drops the held picture and nothing else (the counters stay): the stream moved to the
@@ -905,6 +935,29 @@ impl VideoPresenter {
         let frame = match self.submit_under(frame) {
             Ok(wake) => return wake,
             Err(frame) => frame,
+        };
+        // Android: an HDR picture goes on the video layer as HDR when the display shows it.
+        #[cfg(target_os = "android")]
+        let frame = match self.hdr_layer.submit(frame) {
+            android_hdr::Shown::Drawn { first, zero_copy } => {
+                let stale = {
+                    let mut inner = self.lock();
+                    let c = &mut inner.counters;
+                    c.uploaded += 1;
+                    c.drawn += 1;
+                    if zero_copy {
+                        c.dmabuf_draws += 1;
+                    } else {
+                        c.cpu_draws += 1;
+                    }
+                    // The interface's own picture is no longer the newest.
+                    inner.fresh = false;
+                    inner.frame.take()
+                };
+                drop(stale);
+                return first;
+            }
+            android_hdr::Shown::Refused(frame) => frame,
         };
         // macOS: the system video layer takes the pictures it can show as they are; the rest
         // comes back for the GPU path, copied out of its pixel buffer.
