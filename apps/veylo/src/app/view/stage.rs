@@ -14,7 +14,7 @@ fn imdb(m: &Film) -> Option<&str> {
 }
 /// Ease the film light toward `target` so switching titles re-lights the room
 /// instead of snapping. Honours the reduced-motion animation time.
-fn ease(ctx: &Context, target: C) -> C {
+pub(super) fn ease(ctx: &Context, target: C) -> C {
     let time = ctx.style().animation_time * 2.4;
     let ch = |i: usize, v: u8| {
         ctx.animate_value_with_time(Id::new(("film-light", i)), v as f32, time)
@@ -86,6 +86,71 @@ fn shade(alpha: f32) -> C {
     C::from_black_alpha((alpha.clamp(0., 1.) * 255.).round() as u8)
 }
 impl App {
+    /// The film's own title treatment, best source first, and whether its slot is held
+    /// empty for now. A pending picture holds the slot briefly so the name does not flash
+    /// as text and then as a logo. Metahub's address is only written out when the sources
+    /// before it give nothing.
+    pub(super) fn title_mark(
+        &mut self,
+        ctx: &Context,
+        m: &Film,
+        meta: Option<&TitleMeta>,
+    ) -> (Option<egui::TextureHandle>, bool) {
+        let extra = self.extra_shared(m);
+        let found_logo = extra.as_deref().and_then(|a| a.logo.as_deref());
+        let settled = self.extra_settled(m);
+        let firsts = [
+            found_logo.unwrap_or_default(),
+            meta.map_or("", |t| t.logo.as_str()),
+            m.raw["logo"].as_str().unwrap_or_default(),
+        ];
+        let mut metahub = String::new();
+        let mut waiting = !settled;
+        let mut mark = None;
+        for i in 0..4 {
+            let url: &str = if i < 3 {
+                firsts[i]
+            } else {
+                if let Some(id) = imdb(m) {
+                    metahub = format!("https://images.metahub.space/logo/medium/{id}/img");
+                }
+                &metahub
+            };
+            if !url.starts_with("https://") || firsts[..i.min(3)].contains(&url) {
+                continue;
+            }
+            match self.art.get(ctx, url, art::LOGO_SIZE) {
+                Some((tex, _)) => {
+                    if self.art.scene(&tex).logo_ok && (0.65..9.).contains(&tex.aspect_ratio()) {
+                        mark = Some(tex);
+                        break;
+                    }
+                }
+                None if !self.art.unavailable(url, art::LOGO_SIZE) => {
+                    waiting = true;
+                    break;
+                }
+                None => {}
+            }
+        }
+        if self
+            .titled
+            .as_ref()
+            .is_none_or(|(k, _)| k != film_key(&mut self.key_buf, m))
+        {
+            self.titled = Some((m.key(), Instant::now()));
+        }
+        let held = self
+            .titled
+            .as_ref()
+            .map_or(Duration::ZERO, |(_, at)| at.elapsed());
+        const HOLD: Duration = Duration::from_millis(850);
+        let hold = mark.is_none() && waiting && held < HOLD;
+        if hold {
+            ctx.request_repaint_after(HOLD - held);
+        }
+        (mark, hold)
+    }
     /// The picture is skipped once it scrolls out of view. It is laid out in its own id
     /// scope so that everything beneath it keeps the same widget ids either way, and
     /// keyboard focus further down the page survives the picture leaving the screen.
@@ -230,17 +295,10 @@ impl App {
             .as_ref()
             .map(|(tex, _)| self.art.scene(tex))
             .unwrap_or_default();
-        let (found_logo, tagline, certificate) = extra
+        let (tagline, certificate) = extra
             .as_deref()
-            .map(|a| {
-                (
-                    a.logo.as_deref(),
-                    a.tagline.as_deref(),
-                    a.certificate.as_deref(),
-                )
-            })
+            .map(|a| (a.tagline.as_deref(), a.certificate.as_deref()))
             .unwrap_or_default();
-        let settled = self.extra_settled(m);
         let meta = self.meta.clone().filter(|_| detail);
         // Start the slower lookups (scores, chart rank, collection, series status) with the film's page.
         let depth = if detail {
@@ -255,59 +313,7 @@ impl App {
         } else {
             None
         };
-        // The film's own title treatment, best source first. A pending picture holds
-        // the slot briefly so the name does not flash as text and then as a logo.
-        // Metahub's address is only written out when the sources before it give nothing.
-        let firsts = [
-            found_logo.unwrap_or_default(),
-            meta.as_deref().map_or("", |t| t.logo.as_str()),
-            m.raw["logo"].as_str().unwrap_or_default(),
-        ];
-        let mut metahub = String::new();
-        let mut waiting = !settled;
-        let mut mark = None;
-        for i in 0..4 {
-            let url: &str = if i < 3 {
-                firsts[i]
-            } else {
-                if let Some(id) = imdb(m) {
-                    metahub = format!("https://images.metahub.space/logo/medium/{id}/img");
-                }
-                &metahub
-            };
-            if !url.starts_with("https://") || firsts[..i.min(3)].contains(&url) {
-                continue;
-            }
-            match self.art.get(ui.ctx(), url, art::LOGO_SIZE) {
-                Some((tex, _)) => {
-                    if self.art.scene(&tex).logo_ok && (0.65..9.).contains(&tex.aspect_ratio()) {
-                        mark = Some(tex);
-                        break;
-                    }
-                }
-                None if !self.art.unavailable(url, art::LOGO_SIZE) => {
-                    waiting = true;
-                    break;
-                }
-                None => {}
-            }
-        }
-        if self
-            .titled
-            .as_ref()
-            .is_none_or(|(k, _)| k != film_key(&mut self.key_buf, m))
-        {
-            self.titled = Some((m.key(), Instant::now()));
-        }
-        let held = self
-            .titled
-            .as_ref()
-            .map_or(Duration::ZERO, |(_, at)| at.elapsed());
-        const HOLD: Duration = Duration::from_millis(850);
-        let hold = mark.is_none() && waiting && held < HOLD;
-        if hold {
-            ui.ctx().request_repaint_after(HOLD - held);
-        }
+        let (mark, hold) = self.title_mark(ui.ctx(), m, meta.as_deref());
         // The film lends the interface its lamp: one colour, eased between titles.
         let accent = ease(ui.ctx(), scene.lamp.unwrap_or(MIST));
         self.accent = accent;
