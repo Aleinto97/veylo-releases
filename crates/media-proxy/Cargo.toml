@@ -2,15 +2,19 @@
 name = "rustmedia-media-proxy"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version.workspace = true
 license.workspace = true
+
+[lints]
+workspace = true
 
 [dependencies]
 anyhow = "1"
-rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+getrandom = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["stream"] }
+veylo-http = { path = "../http" }
 serde_json = "1"
 tokio = { version = "1", features = ["net", "io-util", "macros", "sync", "time", "rt-multi-thread"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 url = "2"
-quick-xml = "0.41"
+quick-xml = "0.42"

@@ -2562,7 +2562,7 @@ impl Mp4Demuxer {
         // Trimming only has to keep the index bounded (it drops no less
         // than `FRAG_TRIM_MIN` samples at a time), not run for every packet.
         self.trim_tick = self.trim_tick.wrapping_add(1);
-        if self.trim_tick % TRIM_EVERY != 0 {
+        if !self.trim_tick.is_multiple_of(TRIM_EVERY) {
             return;
         }
         let cutoff = position - FRAG_KEEP_BEHIND_SECS;

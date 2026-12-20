@@ -19,7 +19,7 @@ use std::{
     },
     time::Duration,
 };
-use tokenizers::Tokenizer;
+use tokenizers::{EncodeOptions, Tokenizer};
 
 // Changing the model, input construction or normalization requires a new version.
 pub const MODEL_VERSION: &str = "bge-small-en-v1.5-int8-ea104dac-v1";
@@ -163,6 +163,27 @@ static CACHE: OnceLock<RwLock<Cache>> = OnceLock::new();
 static SAVE_DIRTY: AtomicBool = AtomicBool::new(false);
 static SAVE_RUNNING: AtomicBool = AtomicBool::new(false);
 static EMBEDDER: Mutex<Option<Result<Embedder, String>>> = Mutex::new(None);
+
+/// The one ONNX Runtime environment a process may build; sessions hold it too.
+static ENVIRONMENT: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
+
+/// The process's ONNX Runtime environment, loading the bundled runtime on first use.
+/// Telemetry stays off: Microsoft's Windows build would otherwise report usage events.
+fn environment(runtime: &Path) -> Result<ort::environment::Environment> {
+    let mut slot = ENVIRONMENT
+        .lock()
+        .map_err(|_| anyhow!("ONNX Runtime lock"))?;
+    if let Some(environment) = slot.as_ref() {
+        return Ok(environment.clone());
+    }
+    let environment = ort::init_from(runtime)
+        .map_err(|e| anyhow!("ONNX Runtime: {e}"))?
+        .with_name("Veylo Picks")
+        .with_telemetry(false)
+        .build()?;
+    *slot = Some(environment.clone());
+    Ok(environment)
+}
 static FAILURE: Mutex<Option<String>> = Mutex::new(None);
 
 fn cache() -> &'static RwLock<Cache> {
@@ -202,8 +223,8 @@ fn ensure_cache() {
 const QUERY_PREFIX: &str = "Represent this sentence for searching relevant passages: ";
 fn query_key(text: &str) -> String {
     format!(
-        "{MODEL_VERSION}-q-{:x}",
-        Sha256::digest(text.trim().to_lowercase().as_bytes())
+        "{MODEL_VERSION}-q-{}",
+        crate::hex(&Sha256::digest(text.trim().to_lowercase().as_bytes()))
     )
 }
 
@@ -256,7 +277,10 @@ impl Parts {
     /// Hash only inference input; never put a provider URL, token or raw metadata in this cache.
     fn key(&self) -> String {
         let input = format!("{}\n{}\n{}", self.head, self.synopsis, self.keywords);
-        format!("{MODEL_VERSION}-{:x}", Sha256::digest(input.as_bytes()))
+        format!(
+            "{MODEL_VERSION}-{}",
+            crate::hex(&Sha256::digest(input.as_bytes()))
+        )
     }
 }
 fn parts(m: &Media) -> Option<Parts> {
@@ -434,18 +458,22 @@ impl Embedder {
                 )
             }?;
         }
-        ort::init_from(runtime.to_string_lossy())
-            .with_name("Veylo Picks")
-            .commit()?;
+        let environment = environment(runtime)?;
         #[cfg(any(target_os = "android", target_os = "macos"))]
         register_shutdown();
-        let builder = Session::builder()?
-            .with_intra_threads(2)?
-            .with_inter_threads(1)?;
+        // The builder's own errors carry the builder; only the message is kept.
+        let plain = ort::Error::<()>::from;
+        let mut builder = Session::builder(&environment)?
+            .with_intra_threads(2)
+            .map_err(plain)?
+            .with_inter_threads(1)
+            .map_err(plain)?;
         #[cfg(target_pointer_width = "32")]
-        let builder = builder.with_memory_pattern(false)?;
+        {
+            builder = builder.with_memory_pattern(false).map_err(plain)?;
+        }
         let session = builder.commit_from_file(dir.join("model.onnx"))?;
-        let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
+        let tokenizer = tokenizers::from_file(dir.join("tokenizer.json"))
             .map_err(|e| anyhow!("Tokenizer: {e}"))?;
         let special = |token: &str| {
             tokenizer
@@ -465,10 +493,15 @@ impl Embedder {
         if text.is_empty() {
             return Ok(Vec::new());
         }
-        self.tokenizer
-            .encode(text, false)
-            .map(|e| e.get_ids().iter().map(|id| i64::from(*id)).collect())
-            .map_err(|e| anyhow!("Tokenization: {e}"))
+        let encodings = self
+            .tokenizer
+            .encode(text, &EncodeOptions::no_specials())
+            .wait()
+            .map_err(|e| anyhow!("Tokenization: {e}"))?;
+        Ok(encodings
+            .first()
+            .map(|e| e.ids().iter().map(|id| i64::from(*id)).collect())
+            .unwrap_or_default())
     }
     /// The name and keywords keep a reserved share, so a long synopsis never crowds them out.
     fn input_ids(&self, parts: &Parts) -> Result<Vec<i64>> {
@@ -524,24 +557,23 @@ fn unit(vector: &[f32]) -> Result<Vec<f32>> {
     Ok(vector.iter().map(|x| x / norm).collect())
 }
 
-/// ort keeps its Environment in a Rust static, which is not dropped at process exit. On
-/// Android and macOS the native library's C++ static destructors can then destroy a mutex before
-/// the environment releases it ("mutex lock failed", an abort at every exit). Register after dlopen,
+/// The environment lives in a Rust static, which is not dropped at process exit. On Android and
+/// macOS the native library's C++ static destructors can then destroy a mutex before the
+/// environment releases it ("mutex lock failed", an abort at every exit). Register after dlopen,
 /// so cleanup runs before those destructors.
 #[cfg(any(target_os = "android", target_os = "macos"))]
 fn register_shutdown() {
     static REGISTERED: OnceLock<()> = OnceLock::new();
     REGISTERED.get_or_init(|| {
         extern "C" fn shutdown() {
-            use ort::AsPointer;
             if let Ok(mut state) = EMBEDDER.lock() {
                 // Block queued workers from creating another session during process shutdown.
                 let embedder = state.replace(Err("Local inference is shutting down".into()));
                 drop(embedder);
-                if let Ok(environment) = ort::environment::get_environment() {
-                    // No session survives this point. G_ENV itself never drops, so this is
-                    // the only ReleaseEnv; the process exits immediately after atexit hooks.
-                    unsafe { (ort::api().ReleaseEnv)(environment.ptr().cast_mut()) };
+                // With the session gone this is the environment's last handle: dropping it
+                // releases the native environment while the runtime is still intact.
+                if let Ok(mut environment) = ENVIRONMENT.lock() {
+                    drop(environment.take());
                 }
             }
         }
@@ -756,7 +788,10 @@ mod tests {
         assert!(ids.len() <= MAX_TOKENS);
         let decoded = embedder
             .tokenizer
-            .decode(&ids.iter().map(|i| *i as u32).collect::<Vec<_>>(), false)
+            .decode(
+                &ids.iter().map(|i| *i as u32).collect::<Vec<_>>(),
+                &tokenizers::DecodeOptions::keep_specials(),
+            )
             .unwrap();
         assert!(
             decoded.contains("psychological horror") && decoded.contains("input budget fixture")

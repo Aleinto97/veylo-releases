@@ -350,10 +350,10 @@ fn fuzz_random_and_truncated_packets_never_panic() {
             }
             let bw = bws[(rng.next_u32() % 3) as usize];
             let ms = sizes[(rng.next_u32() % 4) as usize];
-            let stereo = rng.next_u32() % 2 == 0;
+            let stereo = rng.next_u32().is_multiple_of(2);
             let ch = 1 + (rng.next_u32() % 2) as usize;
             let n = ms as usize * 48 * ch;
-            if rng.next_u32() % 8 == 0 {
+            if rng.next_u32().is_multiple_of(8) {
                 d.decode(None, bw, ms, stereo, ch, &mut out[..n]).unwrap();
             } else {
                 let mut rd = RangeDecoder::new(&pkt);
@@ -361,7 +361,7 @@ fn fuzz_random_and_truncated_packets_never_panic() {
                     .unwrap();
             }
             assert!(out[..n].iter().all(|x| x.is_finite() && x.abs() <= 1.0));
-            if rng.next_u32() % 50 == 0 {
+            if rng.next_u32().is_multiple_of(50) {
                 d.reset();
             }
         }
@@ -411,7 +411,7 @@ mod oracle {
             unsafe {
                 let lib = ["libopus.so.0", "libopus.0.dylib", "opus.dll"]
                     .iter()
-                    .find_map(|n| libloading::Library::new(n).ok())?;
+                    .find_map(|n| libloading::Library::new(*n).ok())?;
                 let enc_create = *lib.get::<EncCreate>(b"opus_encoder_create\0").ok()?;
                 let enc_ctl = *lib.get::<EncCtl>(b"opus_encoder_ctl\0").ok()?;
                 let encode = *lib.get::<Encode>(b"opus_encode\0").ok()?;

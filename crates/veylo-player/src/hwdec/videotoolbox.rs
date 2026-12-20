@@ -2820,7 +2820,7 @@ mod tests {
 
         fn put(&mut self, value: u64, bits: usize) -> &mut Self {
             for i in (0..bits).rev() {
-                if self.n % 8 == 0 {
+                if self.n.is_multiple_of(8) {
                     self.out.push(0);
                 }
                 if (value >> i) & 1 != 0 {
@@ -2834,7 +2834,7 @@ mod tests {
         fn finish(&mut self) -> Vec<u8> {
             // trailing_bits(): a one, then zeros to the byte boundary.
             self.put(1, 1);
-            while self.n % 8 != 0 {
+            while !self.n.is_multiple_of(8) {
                 self.put(0, 1);
             }
             self.out.clone()

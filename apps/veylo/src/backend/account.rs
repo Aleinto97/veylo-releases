@@ -160,10 +160,9 @@ fn write_key_file(path: &Path, key: &[u8; 32], uid: &str) -> Result<()> {
 }
 
 fn uid_tag(uid: &str) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(format!("veylo-sync-key-owner\0{uid}").as_bytes())
-    )[..16]
+    crate::hex(&Sha256::digest(
+        format!("veylo-sync-key-owner\0{uid}").as_bytes(),
+    ))[..16]
         .to_owned()
 }
 /// Where the key of an account that is not the active one waits.
@@ -1124,7 +1123,7 @@ fn open_item_fields_with(fields: &Value, sync_key: &[u8; 32], allow_legacy: bool
 }
 
 fn doc_id(text: &str) -> String {
-    format!("{:x}", Sha256::digest(text.as_bytes()))[..40].to_owned()
+    crate::hex(&Sha256::digest(text.as_bytes()))[..40].to_owned()
 }
 
 // ---------------------------------------------------------------- sync
@@ -1865,7 +1864,7 @@ async fn get_doc(token: &str, path: String) -> Result<Option<Value>> {
 }
 
 fn keys_digest(payload: &Value) -> String {
-    format!("{:x}", Sha256::digest(payload.to_string().as_bytes()))
+    crate::hex(&Sha256::digest(payload.to_string().as_bytes()))
 }
 
 fn has_any_sync_config(payload: &Value) -> bool {

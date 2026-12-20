@@ -301,6 +301,9 @@ PY
     grep -qF "$version_marker" "$c/MacOS/veylo" || { echo "Contents/MacOS/veylo is not the $version binary" >&2; exit 1; }
     # Ad hoc signatures (Apple Silicon runs only signed code): the library first, then the bundle.
     # No hardened runtime: library validation would refuse the ad hoc ONNX Runtime.
+    # Microsoft's own timestamped signature goes first: replacing it in place compares the
+    # runner's clock with that timestamp and fails on a few minutes of skew.
+    codesign --remove-signature "$c/Resources/picks-ai/runtime/libonnxruntime.dylib"
     codesign --force --sign - "$c/Resources/picks-ai/runtime/libonnxruntime.dylib"
     codesign --force --sign - "$bundle"
     codesign --verify --deep --strict "$bundle"

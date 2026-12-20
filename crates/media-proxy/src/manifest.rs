@@ -290,16 +290,16 @@ enum Node {
     Element(Element),
     Text(String),
 }
-fn start(event: &BytesStart<'_>, reader: &Reader<&[u8]>) -> Result<Element> {
-    let name = std::str::from_utf8(event.name().as_ref())?.to_string();
+fn start(event: &BytesStart<'_>) -> Result<Element> {
+    let name = event.name().0.to_string();
     ensure!(!name.contains(':'), "prefixed DASH elements unsupported");
     let mut attrs = Vec::new();
     for (index, attr) in event.attributes().enumerate() {
         ensure!(index < 64, "DASH attribute limit");
         let attr = attr?;
-        let key = std::str::from_utf8(attr.key.as_ref())?.to_string();
+        let key = attr.key.0.to_string();
         let value = attr
-            .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, reader.decoder())?
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
             .to_string();
         // XML Schema instance attributes (`xmlns:xsi`, `xsi:schemaLocation`) are validation hints
         // many packagers emit. They carry no playback meaning and `schemaLocation` names a URL, so
@@ -348,7 +348,8 @@ fn parse_xml(text: &str) -> Result<Element> {
         let event = reader.read_event()?;
         // Indentation between elements is not structure: pretty-printed manifests must not
         // spend the node budget on whitespace.
-        let whitespace = matches!(&event, Event::Text(t) if t.iter().all(u8::is_ascii_whitespace));
+        let whitespace =
+            matches!(&event, Event::Text(t) if t.bytes().all(|b| b.is_ascii_whitespace()));
         if !whitespace {
             nodes += 1;
             ensure!(nodes <= 65536, "DASH XML node limit");
@@ -356,10 +357,10 @@ fn parse_xml(text: &str) -> Result<Element> {
         match event {
             Event::Start(e) => {
                 ensure!(stack.len() < 64, "DASH XML nesting limit");
-                stack.push(start(&e, &reader)?);
+                stack.push(start(&e)?);
             }
             Event::Empty(e) => {
-                let el = start(&e, &reader)?;
+                let el = start(&e)?;
                 if let Some(parent) = stack.last_mut() {
                     parent.children.push(Node::Element(el));
                 } else {
@@ -368,7 +369,7 @@ fn parse_xml(text: &str) -> Result<Element> {
                 }
             }
             Event::Text(e) => {
-                let value = e.xml10_content()?.to_string();
+                let value = e.xml10_content().to_string();
                 if let Some(parent) = stack.last_mut() {
                     parent.children.push(Node::Text(value));
                 } else {
@@ -384,7 +385,7 @@ fn parse_xml(text: &str) -> Result<Element> {
                     .push(Node::Text(value));
             }
             Event::CData(e) => {
-                let value = std::str::from_utf8(&e)?.to_string();
+                let value = e.to_string();
                 stack
                     .last_mut()
                     .ok_or_else(|| anyhow!("CDATA outside MPD"))?
@@ -404,8 +405,8 @@ fn parse_xml(text: &str) -> Result<Element> {
                 if let Some(encoding) = d.encoding() {
                     let encoding = encoding?;
                     ensure!(
-                        encoding.eq_ignore_ascii_case(b"utf-8")
-                            || encoding.eq_ignore_ascii_case(b"us-ascii"),
+                        encoding.eq_ignore_ascii_case("utf-8")
+                            || encoding.eq_ignore_ascii_case("us-ascii"),
                         "DASH must be UTF-8"
                     );
                 }
@@ -883,5 +884,5 @@ pub(super) fn dash(lease: &Lease, base: &Url, text: &str) -> Result<String> {
 
 /// DTDs are rejected, so only XML's predefined and numeric references resolve.
 pub(super) fn reference_value(reference: &quick_xml::events::BytesRef<'_>) -> Result<String> {
-    Ok(quick_xml::escape::unescape(&format!("&{};", reference.decode()?))?.into_owned())
+    Ok(quick_xml::escape::unescape(&format!("&{};", &**reference))?.into_owned())
 }

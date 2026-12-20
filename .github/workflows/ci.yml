@@ -1,11 +1,11 @@
 # CI for the native Rust app (apps/veylo, egui; playback through crates/veylo-player) and the core
-# (crates/core, crates/media-proxy). Two goals: a FAST first signal, and CATCHING BUGS before a
+# (crates/core, crates/media-proxy, crates/http). Two goals: a FAST first signal, and CATCHING BUGS before a
 # release. Every job starts as soon as `changes` has decided what a commit needs; nothing waits on
 # another platform. release.yml calls this file (`release: true`) and publishes only if it passes.
 #
 #   changes          which parts changed (tools/ci/changes.sh: base..head trees, not HEAD~1)
 #   lint             no compiler: privacy gate, rustfmt, script syntax, pinned actions, licence set
-#   test-root        crates/core + crates/media-proxy: clippy -D warnings, unit tests
+#   test-root        crates/core + crates/media-proxy + crates/http: clippy -D warnings, unit tests
 #   test-player      crates/veylo-player: clippy (both feature sets), unit tests
 #   test-app         apps/veylo on Linux: clippy -D warnings, unit + integration tests (font
 #                    coverage, the committed seed store)
@@ -158,6 +158,8 @@ jobs:
       # The core crates only: the player and the app have jobs of their own.
       - run: cargo clippy -p rustmedia-core -p rustmedia-media-proxy --all-targets --locked -- -D warnings
       - run: cargo test -p rustmedia-core -p rustmedia-media-proxy --locked
+      - run: cargo clippy -p veylo-http --all-features --all-targets --locked -- -D warnings
+      - run: cargo test -p veylo-http --all-features --locked
 
   test-player:
     needs: changes

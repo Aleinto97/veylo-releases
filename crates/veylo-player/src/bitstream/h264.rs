@@ -1326,7 +1326,7 @@ pub(crate) mod tests {
         }
         pub fn u(&mut self, n: u32, v: u32) -> &mut Self {
             for i in (0..n).rev() {
-                if self.bit % 8 == 0 {
+                if self.bit.is_multiple_of(8) {
                     self.bytes.push(0);
                 }
                 if (v >> i) & 1 == 1 {
@@ -1362,7 +1362,7 @@ pub(crate) mod tests {
         /// rbsp_trailing_bits()
         pub fn trailing(&mut self) -> Vec<u8> {
             self.u(1, 1);
-            while self.bit % 8 != 0 {
+            while !self.bit.is_multiple_of(8) {
                 self.u(1, 0);
             }
             self.bytes.clone()

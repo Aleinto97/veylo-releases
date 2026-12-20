@@ -140,7 +140,7 @@ fn available_rows(src_len: usize, stride: usize, height: usize) -> usize {
 #[inline]
 fn is_kept_field(y: usize, field_order: FieldOrder) -> bool {
     match field_order {
-        FieldOrder::TopFieldFirst => y % 2 == 0,
+        FieldOrder::TopFieldFirst => y.is_multiple_of(2),
         FieldOrder::BottomFieldFirst => y % 2 == 1,
     }
 }

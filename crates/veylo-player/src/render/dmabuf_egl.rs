@@ -551,7 +551,7 @@ macro_rules! gl_api {
                 // SAFETY: libGLESv2 / libGLESv3 are plain C libraries.
                 let lib = fallback_libs
                     .iter()
-                    .find_map(|name| unsafe { Library::new(name) }.ok());
+                    .find_map(|name| unsafe { Library::new(*name) }.ok());
                 Ok(Self {
                     get_stringi: unsafe { gl_fn(&lookup, lib.as_ref(), "glGetStringi") },
                     egl_image_target_texture_2d_oes: unsafe {
@@ -4276,7 +4276,7 @@ fn plane_upload<'a>(
 ) -> Result<PlaneUpload<'a>> {
     let row_bytes = width * bpp;
     let needed = plane_span(data, stride, row_bytes, height, what)?;
-    let (data, row_length) = if stride % bpp == 0 {
+    let (data, row_length) = if stride.is_multiple_of(bpp) {
         let row_length = if stride == row_bytes {
             0
         } else {
@@ -12621,7 +12621,7 @@ mod tests {
         let size = (192, 108);
         let (w, h) = size;
         let (lo, hi, flat) = (pq_grey(1200.0), pq_grey(3000.0), pq_grey(2000.0));
-        let bright_cell = |x: u32, y: u32| (x / 2 + y / 2) % 2 == 0;
+        let bright_cell = |x: u32, y: u32| (x / 2 + y / 2).is_multiple_of(2);
         let textured = cpu_p010(size, (w * 2, w * 2), move |x, y| {
             if bright_cell(x, y) {
                 hi
@@ -12732,7 +12732,7 @@ mod tests {
             let mut rgb = [0.0, 2.0, 4.0].map(|o| {
                 nits * (1.0 + sat * (hue + o * std::f64::consts::FRAC_PI_3).cos()).max(0.0)
             });
-            if (x / 64 + y / 64) % 23 == 0 {
+            if (x / 64 + y / 64).is_multiple_of(23) {
                 rgb = rgb.map(|c| c * 6.0 + 800.0);
             }
             pq_codes(rgb.map(|c| c.min(10000.0)))

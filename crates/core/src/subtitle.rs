@@ -203,7 +203,7 @@ pub(crate) fn decode_bytes_for_lang(bytes: &[u8], lang: Option<&str>) -> String 
 }
 
 fn utf16(bytes: &[u8], big_endian: bool) -> String {
-    let units = bytes.chunks_exact(2).map(|pair| {
+    let units = bytes.as_chunks::<2>().0.iter().map(|pair| {
         if big_endian {
             u16::from_be_bytes([pair[0], pair[1]])
         } else {

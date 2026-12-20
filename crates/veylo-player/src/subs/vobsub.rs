@@ -156,7 +156,7 @@ struct Nibbles<'a> {
 impl Nibbles<'_> {
     fn next(&mut self) -> Option<u32> {
         let byte = *self.data.get(self.pos / 2)?;
-        let v = if self.pos % 2 == 0 {
+        let v = if self.pos.is_multiple_of(2) {
             byte >> 4
         } else {
             byte & 0x0F

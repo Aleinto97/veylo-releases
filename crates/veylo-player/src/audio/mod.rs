@@ -34,13 +34,15 @@ use std::time::Instant;
 
 #[cfg(not(target_os = "android"))]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use symphonia::core::audio::{Channels, SampleBuffer, SignalSpec};
-use symphonia::core::codecs::{
-    CodecParameters, CodecType, Decoder, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_FLAC,
-    CODEC_TYPE_MP3, CODEC_TYPE_VORBIS,
+use symphonia::core::audio::{Channels, Position};
+use symphonia::core::codecs::audio::well_known::{
+    CODEC_ID_AAC, CODEC_ID_FLAC, CODEC_ID_MP3, CODEC_ID_VORBIS,
+};
+use symphonia::core::codecs::audio::{
+    AudioCodecId, AudioCodecParameters, AudioDecoder as SymDecoder, AudioDecoderOptions,
 };
 use symphonia::core::errors::Error as SymError;
-use symphonia::core::units::TimeBase;
+use symphonia::core::packet::PacketRef;
 
 use crate::diag::{Ring, WindowStats};
 use crate::sync::MasterClock;
@@ -59,18 +61,18 @@ fn audio_err(context: &str, e: impl std::fmt::Display) -> PlayerError {
 /// Channel mask for an interleaved channel count, in the order symphonia and
 /// the WAV/SMPTE convention use (FL FR FC LFE BL BR SL SR ...).
 fn channels_for_count(count: u16) -> Option<Channels> {
-    use symphonia::core::audio::Channels as C;
+    use Position as C;
     let mask = match count {
         0 => return None,
         1 => C::FRONT_LEFT,
         2 => C::FRONT_LEFT | C::FRONT_RIGHT,
-        3 => C::FRONT_LEFT | C::FRONT_RIGHT | C::FRONT_CENTRE,
+        3 => C::FRONT_LEFT | C::FRONT_RIGHT | C::FRONT_CENTER,
         4 => C::FRONT_LEFT | C::FRONT_RIGHT | C::REAR_LEFT | C::REAR_RIGHT,
-        5 => C::FRONT_LEFT | C::FRONT_RIGHT | C::FRONT_CENTRE | C::REAR_LEFT | C::REAR_RIGHT,
+        5 => C::FRONT_LEFT | C::FRONT_RIGHT | C::FRONT_CENTER | C::REAR_LEFT | C::REAR_RIGHT,
         6 => {
             C::FRONT_LEFT
                 | C::FRONT_RIGHT
-                | C::FRONT_CENTRE
+                | C::FRONT_CENTER
                 | C::LFE1
                 | C::REAR_LEFT
                 | C::REAR_RIGHT
@@ -78,26 +80,26 @@ fn channels_for_count(count: u16) -> Option<Channels> {
         7 => {
             C::FRONT_LEFT
                 | C::FRONT_RIGHT
-                | C::FRONT_CENTRE
+                | C::FRONT_CENTER
                 | C::LFE1
-                | C::REAR_CENTRE
+                | C::REAR_CENTER
                 | C::SIDE_LEFT
                 | C::SIDE_RIGHT
         }
         8 => {
             C::FRONT_LEFT
                 | C::FRONT_RIGHT
-                | C::FRONT_CENTRE
+                | C::FRONT_CENTER
                 | C::LFE1
                 | C::REAR_LEFT
                 | C::REAR_RIGHT
                 | C::SIDE_LEFT
                 | C::SIDE_RIGHT
         }
-        n if n <= 26 => C::from_bits_truncate((1u32 << n) - 1),
+        n if n <= 26 => C::from_bits_truncate((1u64 << n) - 1),
         _ => return None,
     };
-    Some(mask)
+    Some(Channels::Positioned(mask))
 }
 
 /// FLAC decoders want the bare 34-byte STREAMINFO body. Accept that, a
@@ -175,21 +177,26 @@ fn vorbis_headers(extra: &[u8]) -> Vec<u8> {
     extra.to_vec()
 }
 
-fn codec_type(codec: &AudioCodec) -> Result<CodecType> {
+fn codec_type(codec: &AudioCodec) -> Result<AudioCodecId> {
     Ok(match codec {
-        AudioCodec::Aac => CODEC_TYPE_AAC,
-        AudioCodec::Mp3 => CODEC_TYPE_MP3,
-        AudioCodec::Flac => CODEC_TYPE_FLAC,
-        AudioCodec::Vorbis => CODEC_TYPE_VORBIS,
+        AudioCodec::Aac => CODEC_ID_AAC,
+        AudioCodec::Mp3 => CODEC_ID_MP3,
+        AudioCodec::Flac => CODEC_ID_FLAC,
+        AudioCodec::Vorbis => CODEC_ID_VORBIS,
         other => return Err(PlayerError::UnsupportedCodec(format!("audio {other:?}"))),
     })
 }
 
 /// Symphonia decoder state.
 struct SymphoniaBackend {
-    decoder: Box<dyn Decoder>,
-    params: CodecParameters,
-    sample_buf: Option<SampleBuffer<f32>>,
+    decoder: Box<dyn SymDecoder>,
+    params: AudioCodecParameters,
+}
+
+/// Decoder options: no gapless trimming, since packet timestamps come from our
+/// own demuxers and already place every decoded frame on the media timeline.
+fn symphonia_options() -> AudioDecoderOptions {
+    AudioDecoderOptions::default().gapless(false)
 }
 
 /// The pure-Rust decoder behind an [`AudioDecoder`].
@@ -325,12 +332,10 @@ impl AudioDecoder {
 
     fn make_symphonia(track: &AudioTrackInfo) -> Result<SymphoniaBackend> {
         let codec = codec_type(&track.codec)?;
-        let mut params = CodecParameters::new();
+        let mut params = AudioCodecParameters::new();
         params.for_codec(codec);
         if track.sample_rate > 0 {
-            params
-                .with_sample_rate(track.sample_rate)
-                .with_time_base(TimeBase::new(1, track.sample_rate));
+            params.with_sample_rate(track.sample_rate);
         }
         if let Some(ch) = channels_for_count(track.channels) {
             params.with_channels(ch);
@@ -345,7 +350,7 @@ impl AudioDecoder {
             params.with_extra_data(extra.into_boxed_slice());
         }
         let decoder = symphonia::default::get_codecs()
-            .make(&params, &DecoderOptions::default())
+            .make_audio_decoder(&params, &symphonia_options())
             .map_err(|e| match e {
                 SymError::Unsupported(what) => {
                     PlayerError::UnsupportedCodec(format!("{:?}: {what}", track.codec))
@@ -353,11 +358,7 @@ impl AudioDecoder {
                 other => audio_err("creating decoder", other),
             })?;
 
-        Ok(SymphoniaBackend {
-            decoder,
-            params,
-            sample_buf: None,
-        })
+        Ok(SymphoniaBackend { decoder, params })
     }
 
     pub fn codec(&self) -> &AudioCodec {
@@ -387,7 +388,7 @@ impl AudioDecoder {
     fn decode_slice(&mut self, data: &[u8], pts: f64, dur: f64) -> Result<Option<AudioFrame>> {
         let rate = f64::from(self.sample_rate.max(1));
         let ts = if pts.is_finite() && pts > 0.0 {
-            (pts * rate).round() as u64
+            (pts * rate).round() as i64
         } else {
             0
         };
@@ -396,7 +397,8 @@ impl AudioDecoder {
         } else {
             0
         };
-        let pkt = symphonia::core::formats::Packet::new_from_slice(self.track_id, ts, dur_ts, data);
+        // Borrowed: the packet bytes are decoded in place, never copied.
+        let pkt = PacketRef::new(self.track_id, ts.into(), dur_ts.into(), data);
         let AudioBackend::Symphonia(sym) = &mut self.backend else {
             return Ok(None);
         };
@@ -415,45 +417,35 @@ impl AudioDecoder {
                 samples: vec![0.0; frames * usize::from(channels)],
             })
         };
-        let decoded = match sym.decoder.decode(&pkt) {
+        let decoded = match sym.decoder.decode_ref(&pkt) {
             Ok(buf) => buf,
             Err(SymError::DecodeError(e)) => return Ok(silence("undecodable", &e)),
             Err(SymError::IoError(e)) => return Ok(silence("truncated", &e)),
             Err(SymError::ResetRequired) => {
                 log::warn!("audio: decoder reset required at {pts:.3}s; recreating");
                 sym.decoder = symphonia::default::get_codecs()
-                    .make(&sym.params, &DecoderOptions::default())
+                    .make_audio_decoder(&sym.params, &symphonia_options())
                     .map_err(|e| audio_err("recreating decoder", e))?;
-                sym.sample_buf = None;
                 return Ok(None);
             }
             Err(e) => return Err(audio_err("decoding", e)),
         };
 
-        let spec: SignalSpec = *decoded.spec();
         let frames = decoded.frames();
-        let channels = spec.channels.count();
+        let channels = decoded.spec().channels().count();
         if frames == 0 || channels == 0 {
             return Ok(None);
         }
-        let needs_new = match &sym.sample_buf {
-            Some(sb) => sb.capacity() < frames * channels,
-            None => true,
-        };
-        if needs_new {
-            let cap = decoded.capacity().max(frames) as u64;
-            sym.sample_buf = Some(SampleBuffer::<f32>::new(cap, spec));
-        }
-        let Some(sb) = sym.sample_buf.as_mut() else {
-            return Ok(None);
-        };
-        sb.copy_interleaved_ref(decoded);
+        // Straight into the frame's own buffer: one conversion, no
+        // intermediate sample buffer.
+        let mut samples = Vec::with_capacity(frames * channels);
+        decoded.copy_to_vec_interleaved::<f32>(&mut samples);
 
         Ok(Some(AudioFrame {
             pts_secs: pts,
-            sample_rate: spec.rate,
+            sample_rate: decoded.spec().rate(),
             channels: channels as u16,
-            samples: sb.samples().to_vec(),
+            samples,
         }))
     }
 
@@ -649,13 +641,14 @@ pub fn list_output_devices() -> Vec<AudioDeviceInfo> {
 fn list_cpal_output_devices() -> Vec<AudioDeviceInfo> {
     let list = std::panic::catch_unwind(|| {
         let host = cpal::default_host();
-        let default_name = host.default_output_device().and_then(|d| d.name().ok());
+        let default_id = host.default_output_device().as_ref().and_then(device_id);
         let Ok(devices) = host.output_devices() else {
             return Vec::new();
         };
         devices
             .filter_map(|d| {
-                let name = d.name().ok()?;
+                let id = device_id(&d)?;
+                let name = device_label(&d).unwrap_or_else(|| id.clone());
                 let max_channels = d
                     .supported_output_configs()
                     .ok()
@@ -663,8 +656,8 @@ fn list_cpal_output_devices() -> Vec<AudioDeviceInfo> {
                     .or_else(|| d.default_output_config().ok().map(|c| c.channels()))
                     .unwrap_or(0);
                 Some(AudioDeviceInfo {
-                    id: name.clone(),
-                    is_default: default_name.as_deref() == Some(name.as_str()),
+                    is_default: default_id.as_deref() == Some(id.as_str()),
+                    id,
                     name,
                     max_channels,
                 })
@@ -1824,20 +1817,20 @@ fn pick_config(
     // another rate switches the device's nominal rate system-wide; the
     // resampler converts instead.
     #[cfg(target_os = "macos")]
-    let rates = [default.sample_rate().0, stream_rate];
+    let rates = [default.sample_rate(), stream_rate];
     #[cfg(not(target_os = "macos"))]
-    let rates = [stream_rate, default.sample_rate().0];
+    let rates = [stream_rate, default.sample_rate()];
     for want_ch in counts {
         for rate in rates {
             for fmt in formats {
                 let found = ranges.iter().find(|r| {
                     r.channels() == want_ch
                         && r.sample_format() == fmt
-                        && r.min_sample_rate().0 <= rate
-                        && rate <= r.max_sample_rate().0
+                        && r.min_sample_rate() <= rate
+                        && rate <= r.max_sample_rate()
                 });
                 if let Some(r) = found {
-                    return Some(r.with_sample_rate(cpal::SampleRate(rate)));
+                    return Some(r.with_sample_rate(rate));
                 }
             }
         }
@@ -1845,15 +1838,29 @@ fn pick_config(
     None
 }
 
-/// The output device named `name` (as cpal reports it), or the default one
-/// when `name` is `None` or not found.
+/// A device's stable identifier (what [`list_output_devices`] reports as
+/// [`AudioDeviceInfo::id`]).
+#[cfg(not(target_os = "android"))]
+fn device_id(device: &cpal::Device) -> Option<String> {
+    device.id().ok().map(|id| id.to_string())
+}
+
+/// A device's human-readable name.
+#[cfg(not(target_os = "android"))]
+fn device_label(device: &cpal::Device) -> Option<String> {
+    device.description().ok().map(|d| d.name().to_owned())
+}
+
+/// The output device `name` identifies (its id, or its name as Veylo up to
+/// 0.17 saved it), or the default one when `name` is `None` or not found.
 #[cfg(not(target_os = "android"))]
 fn find_device(host: &cpal::Host, name: Option<&str>) -> Option<cpal::Device> {
     if let Some(name) = name {
-        let found = host
-            .output_devices()
-            .ok()
-            .and_then(|mut it| it.find(|d| d.name().is_ok_and(|n| n == name)));
+        let found = host.output_devices().ok().and_then(|mut it| {
+            it.find(|d| {
+                device_id(d).as_deref() == Some(name) || device_label(d).as_deref() == Some(name)
+            })
+        });
         if found.is_some() {
             return found;
         }
@@ -1864,11 +1871,11 @@ fn find_device(host: &cpal::Host, name: Option<&str>) -> Option<cpal::Device> {
 
 #[cfg(not(target_os = "android"))]
 fn callback_latency(info: &cpal::OutputCallbackInfo) -> f64 {
+    // Since cpal 0.18 the playback instant includes the device's own latency (the WASAPI
+    // pipeline, CoreAudio's device latency and safety offset), so a Bluetooth headset or a
+    // soundbar stays in sync with the picture.
     let ts = info.timestamp();
-    ts.playback
-        .duration_since(&ts.callback)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
+    ts.playback.duration_since(ts.callback).as_secs_f64()
 }
 
 /// A stream that reported a backend error and has not called back for this
@@ -1879,25 +1886,39 @@ const STALLED_STREAM_MS: u64 = 1_500;
 #[cfg(not(target_os = "android"))]
 const DEFAULT_DEVICE_POLL_MS: u64 = 2_000;
 
-/// The stream error callback. A device that went away is rebuilt; a
-/// backend-specific error (often a recoverable xrun) is logged and the
-/// stream only rebuilt if it then stops calling back (see
-/// [`STALLED_STREAM_MS`]).
+/// The stream error callback. A device that went away, or a default device
+/// that changed (WASAPI, CoreAudio), is reopened at once: the new device
+/// gets its own channel layout and rate. Under- and overruns are counted;
+/// any other error is logged and the stream only rebuilt if it then stops
+/// calling back (see [`STALLED_STREAM_MS`]).
 #[cfg(not(target_os = "android"))]
-fn error_callback(inner: &Arc<Inner>) -> impl FnMut(cpal::StreamError) + Send + 'static {
+fn error_callback(inner: &Arc<Inner>) -> impl FnMut(cpal::Error) + Send + 'static {
     let inner = Arc::clone(inner);
     let mut backend_errors = 0u64;
-    move |e: cpal::StreamError| match e {
-        cpal::StreamError::DeviceNotAvailable => {
+    let mut xruns = 0u64;
+    move |e: cpal::Error| match e.kind() {
+        cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated => {
             if !inner.reopen.needs_reopen() {
                 log::error!("audio output: the device went away; will reopen the stream");
             }
             inner.reopen.signal();
         }
-        cpal::StreamError::BackendSpecific { err } => {
+        cpal::ErrorKind::DeviceChanged => {
+            if !inner.reopen.needs_reopen() {
+                log::info!("audio output: the default device changed; following it");
+            }
+            inner.reopen.signal();
+        }
+        cpal::ErrorKind::Xrun => {
+            xruns += 1;
+            if xruns <= 4 || xruns.is_power_of_two() {
+                log::warn!("audio output: buffer under- or overrun #{xruns}");
+            }
+        }
+        _ => {
             backend_errors += 1;
             if backend_errors <= 8 || backend_errors.is_power_of_two() {
-                log::warn!("audio output stream error #{backend_errors}: {err}");
+                log::warn!("audio output stream error #{backend_errors}: {e}");
             }
             inner.reopen.suspect.store(true, Ordering::Release);
         }
@@ -1974,7 +1995,7 @@ where
         }
     };
     device
-        .build_output_stream(config, data_cb, err_cb, None)
+        .build_output_stream(*config, data_cb, err_cb, None)
         .map_err(|e| audio_err("opening output stream", e))
 }
 
@@ -1991,11 +2012,11 @@ fn build_stream_f32(
         render_device(&inner, &mut remix, data, callback_latency(info));
     };
     device
-        .build_output_stream(config, data_cb, err_cb, None)
+        .build_output_stream(*config, data_cb, err_cb, None)
         .map_err(|e| audio_err("opening output stream", e))
 }
 
-/// An open cpal stream and the name of the device it plays on.
+/// An open cpal stream and the id of the device it plays on.
 #[cfg(not(target_os = "android"))]
 type OpenedStream = (cpal::Stream, Option<String>);
 
@@ -2015,13 +2036,13 @@ fn open_stream(
     config.buffer_size = device_buffer_size(supported.buffer_size());
     let inner = Arc::new(Inner::new(
         stream_rate,
-        config.sample_rate.0,
+        config.sample_rate,
         usize::from(config.channels.max(1)),
         clock,
     ));
     log::info!(
         "audio output: cpal {} Hz {} ch {format:?}, buffer {:?} (stream {stream_rate} Hz)",
-        config.sample_rate.0,
+        config.sample_rate,
         config.channels,
         config.buffer_size
     );
@@ -2037,7 +2058,7 @@ fn open_stream(
     stream
         .play()
         .map_err(|e| audio_err("starting output stream", e))?;
-    Ok(((stream, device.name().ok()), inner))
+    Ok(((stream, device_id(&device)), inner))
 }
 
 /// The rate a reopened stream plays at on a device offering `ranges`: the
@@ -2053,9 +2074,7 @@ fn reopen_rate(
 ) -> Option<u32> {
     let takes = |rate: u32| {
         ranges.iter().any(|r| {
-            r.channels() == channels
-                && r.min_sample_rate().0 <= rate
-                && rate <= r.max_sample_rate().0
+            r.channels() == channels && r.min_sample_rate() <= rate && rate <= r.max_sample_rate()
         })
     };
     if takes(current) {
@@ -2067,7 +2086,7 @@ fn reopen_rate(
     ranges
         .iter()
         .filter(|r| r.channels() == channels)
-        .map(|r| current.clamp(r.min_sample_rate().0, r.max_sample_rate().0))
+        .map(|r| current.clamp(r.min_sample_rate(), r.max_sample_rate()))
         .min_by_key(|&rate| rate.abs_diff(current))
 }
 
@@ -2118,11 +2137,11 @@ fn reopen_stream(inner: &Arc<Inner>, device_name: Option<&str>) -> Result<Opened
     let default = device
         .default_output_config()
         .ok()
-        .map(|c| (c.channels(), c.sample_rate().0));
+        .map(|c| (c.channels(), c.sample_rate()));
     let (channels, rate) = reopen_format(&ranges, queue_ch, default, current)
         .ok_or_else(|| PlayerError::Audio("the device offers no output format".into()))?;
     let fits = |r: &&cpal::SupportedStreamConfigRange| {
-        r.channels() == channels && r.min_sample_rate().0 <= rate && rate <= r.max_sample_rate().0
+        r.channels() == channels && r.min_sample_rate() <= rate && rate <= r.max_sample_rate()
     };
     let range = ranges
         .iter()
@@ -2135,7 +2154,7 @@ fn reopen_stream(inner: &Arc<Inner>, device_name: Option<&str>) -> Result<Opened
     let format = range.sample_format();
     let mut config = cpal::StreamConfig {
         channels,
-        sample_rate: cpal::SampleRate(rate),
+        sample_rate: rate,
         buffer_size: device_buffer_size(range.buffer_size()),
     };
     if rate != current {
@@ -2165,7 +2184,7 @@ fn reopen_stream(inner: &Arc<Inner>, device_name: Option<&str>) -> Result<Opened
     stream
         .play()
         .map_err(|e| audio_err("starting output stream", e))?;
-    Ok((stream, device.name().ok()))
+    Ok((stream, device_id(&device)))
 }
 
 /// Body of the `veylo-audio-out` thread once the stream is open: keep it
@@ -2206,7 +2225,7 @@ fn own_cpal_stream(
                 // CoreAudio streams stay on the old device otherwise).
                 if device_name.is_none() && stream.is_some() && now >= next_default_poll {
                     next_default_poll = now + DEFAULT_DEVICE_POLL_MS;
-                    let default = host.default_output_device().and_then(|d| d.name().ok());
+                    let default = host.default_output_device().as_ref().and_then(device_id);
                     if default.is_some() && default != playing_on {
                         log::info!("audio output: the default device changed; following it");
                         inner.reopen.signal();
@@ -4032,8 +4051,8 @@ mod tests {
     fn range(ch: u16, fmt: cpal::SampleFormat) -> cpal::SupportedStreamConfigRange {
         cpal::SupportedStreamConfigRange::new(
             ch,
-            cpal::SampleRate(8_000),
-            cpal::SampleRate(192_000),
+            8_000,
+            192_000,
             cpal::SupportedBufferSize::Range { min: 64, max: 8192 },
             fmt,
         )
@@ -4043,7 +4062,7 @@ mod tests {
     fn default_cfg(ch: u16) -> cpal::SupportedStreamConfig {
         cpal::SupportedStreamConfig::new(
             ch,
-            cpal::SampleRate(48_000),
+            48_000,
             cpal::SupportedBufferSize::Unknown,
             cpal::SampleFormat::I16,
         )
@@ -4065,7 +4084,7 @@ mod tests {
             44_100
         };
         assert_eq!(
-            (c.channels(), c.sample_rate().0, c.sample_format()),
+            (c.channels(), c.sample_rate(), c.sample_format()),
             (6, rate, F32)
         );
         // 7.1 only in i16: taken in i16 rather than dropping to stereo.
@@ -4092,8 +4111,8 @@ mod tests {
         let fixed = |ch: u16, rate: u32| {
             cpal::SupportedStreamConfigRange::new(
                 ch,
-                cpal::SampleRate(rate),
-                cpal::SampleRate(rate),
+                rate,
+                rate,
                 cpal::SupportedBufferSize::Unknown,
                 F32,
             )

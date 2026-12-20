@@ -6,7 +6,7 @@ Original model: https://huggingface.co/BAAI/bge-small-en-v1.5
 ONNX export with an INT8 quantized variant: https://huggingface.co/Xenova/bge-small-en-v1.5
 Pinned revision: ea104dacec62c0de699686887e3f920caeb4f3e3 (onnx/model_quantized.onnx and
 tokenizer.json, unmodified).
-ONNX Runtime 1.22.0 by Microsoft (MIT); its LICENSE and ThirdPartyNotices.txt accompany the
+ONNX Runtime 1.32.0 by Microsoft (MIT); its LICENSE and ThirdPartyNotices.txt accompany the
 native library (picks-ai/runtime/ on desktop; on Android, where the runtime is built into
 libveylo.so, they are ONNXRUNTIME-LICENSE.txt and ONNXRUNTIME-ThirdPartyNotices.txt here).
 Microsoft VC++ 2022 app-local runtime dependencies accompany the Windows runtime;
@@ -38,7 +38,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
---- ONNX Runtime 1.22.0 (Microsoft) ---
+--- ONNX Runtime 1.32.0 (Microsoft) ---
 
 MIT License
 
