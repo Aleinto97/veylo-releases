@@ -8,7 +8,10 @@
 //!   URLs with [`super::dash_mpd::expand_segments`].
 //! - Selects the highest-bandwidth playable video `Representation`
 //!   (H.264 / HEVC / VP9 / AV1; falls back to an unspecified codec when none
-//!   declare one).
+//!   declare one). Dolby Vision (`dvh1`/`dvhe`, `dav1`, `dva1`/`dvav`) plays
+//!   through its base layer; the profile the manifest names (codecs,
+//!   `supplementalCodecs` or a property) fills in the video track's when the
+//!   init segment carries no `dvcC`/`dvvC`.
 //! - Lists separate audio `AdaptationSet`s as tracks in [`MediaInfo::audio_tracks`]
 //!   (track ids `AUDIO_TRACK_BASE + index`) and switches between them with
 //!   [`Demuxer::select_audio_track`]. When a manifest has no separate audio
@@ -310,7 +313,7 @@ fn join_ref(base: &Location, reference: &str) -> Result<Location> {
 // ---------------------------------------------------------------------------
 
 const PLAYABLE_VIDEO_PREFIXES: &[&str] = &[
-    "avc1", "avc3", "hvc1", "hev1", "dvh1", "dvhe", "vp09", "vp9", "av01",
+    "avc1", "avc3", "hvc1", "hev1", "dvh1", "dvhe", "dav1", "dva1", "dvav", "vp09", "vp9", "av01",
 ];
 
 const AUDIO_CODEC_PREFIXES: &[&str] = &["mp4a", "opus", "flac", "ac-3", "ec-3", "vorbis"];
@@ -321,6 +324,26 @@ fn effective_codecs<'a>(adaptation: &'a DashAdaptationSet, rep: &'a DashRepresen
         .or(adaptation.codecs.as_deref())
         .unwrap_or("")
         .trim()
+}
+
+/// Dolby Vision profile a video representation declares: a DV `codecs`
+/// string (`dvh1.05.06`), else SCTE 214 `supplementalCodecs`
+/// (`dvh1.08.06` on an `hvc1` base layer), else a `SupplementalProperty` /
+/// `EssentialProperty` whose value is a DV codec string. The
+/// Representation's own values come before its AdaptationSet's.
+fn dovi_profile_of(adaptation: &DashAdaptationSet, rep: &DashRepresentation) -> Option<u8> {
+    let from_list = |list: Option<&String>| {
+        list?
+            .split([',', ' '])
+            .find_map(|c| super::dovi_codec(c).and_then(|(_, p)| p))
+    };
+    let from_properties =
+        |props: &[(String, String)]| props.iter().find_map(|(_, value)| from_list(Some(value)));
+    from_list(rep.codecs.as_ref().or(adaptation.codecs.as_ref()))
+        .or_else(|| from_list(rep.supplemental_codecs.as_ref()))
+        .or_else(|| from_list(adaptation.supplemental_codecs.as_ref()))
+        .or_else(|| from_properties(&rep.properties))
+        .or_else(|| from_properties(&adaptation.properties))
 }
 
 fn effective_mime<'a>(adaptation: &'a DashAdaptationSet, rep: &'a DashRepresentation) -> &'a str {
@@ -1051,7 +1074,7 @@ impl DashDemuxer {
         // Video: the best playable representation of every period, back to
         // back on the presentation timeline.
         let mut video_segments = Vec::new();
-        let mut first_video: Option<(&DashPeriod, &DashRepresentation, f64)> = None;
+        let mut first_video: Option<(&DashPeriod, &DashRepresentation, f64, Option<u8>)> = None;
         let mut period_end = 0.0f64;
         let mut period_starts = Vec::with_capacity(manifest.periods.len());
         for period in &manifest.periods {
@@ -1067,11 +1090,11 @@ impl DashDemuxer {
                 .map_or(start, |s| s.start_secs + s.duration_secs);
             period_end = period.duration.map_or(seg_end, |d| start + d);
             if first_video.is_none() && !segs.is_empty() {
-                first_video = Some((period, rep, start));
+                first_video = Some((period, rep, start, dovi_profile_of(ad, rep)));
             }
             video_segments.extend(segs);
         }
-        let (period, video_rep, first_start) =
+        let (period, video_rep, first_start, manifest_dovi) =
             first_video.ok_or_else(|| err("DASH manifest has no playable video AdaptationSet"))?;
         if video_segments.is_empty() {
             return Err(err("DASH video representation has no segments"));
@@ -1168,6 +1191,9 @@ impl DashDemuxer {
         info.duration_secs = duration;
         if let Some(v) = info.video.as_mut() {
             v.duration_secs = duration;
+            // The init segment's `dvcC`/`dvvC` wins; the manifest fills in
+            // when the segments carry none (WebM, or a stripped init).
+            v.dolby_vision_profile = v.dolby_vision_profile.or(manifest_dovi);
             if v.width == 0 || v.height == 0 {
                 if let (Some(w), Some(h)) = (video_rep.width, video_rep.height) {
                     v.width = w;
@@ -1594,6 +1620,66 @@ mod tests {
         assert!(is_playable_video_codec("avc1.640028"));
         assert!(is_playable_video_codec("hvc1.1.6.L120.90"));
         assert!(!is_playable_video_codec("theora"));
+    }
+
+    #[test]
+    fn dolby_vision_representations() {
+        let xml = r#"<?xml version="1.0"?>
+<MPD type="static" mediaPresentationDuration="PT4S" xmlns:scte214="urn:scte:dash:scte214-extensions">
+  <Period>
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <Representation id="p5" bandwidth="9000000" codecs="dvh1.05.06"/>
+      <Representation id="p81" bandwidth="8000000" codecs="hvc1.2.4.L153.B0" scte214:supplementalCodecs="dvh1.08.06" scte214:supplementalProfiles="db1p"/>
+      <Representation id="hdr10" bandwidth="7000000" codecs="hvc1.2.4.L153.B0"/>
+      <Representation id="p10" bandwidth="6000000" codecs="dav1.10.09"/>
+      <Representation id="p9" bandwidth="5000000" codecs="dvav.09.05"/>
+      <Representation id="prop" bandwidth="4000000" codecs="hvc1.2.4.L150.B0">
+        <SupplementalProperty schemeIdUri="urn:dolby:dash:dolbyvision:2014" value="dvhe.07.06"/>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet contentType="video" mimeType="video/mp4" codecs="hvc1.2.4.L153.B0">
+      <EssentialProperty schemeIdUri="urn:example:supplemental-codecs" value="dvh1.08.07"/>
+      <Representation id="set" bandwidth="1000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        let m = parse_mpd(xml).unwrap();
+        let p = &m.periods[0];
+        let got: Vec<(&str, bool, Option<u8>)> = p
+            .adaptation_sets
+            .iter()
+            .flat_map(|ad| {
+                ad.representations.iter().map(move |r| {
+                    (
+                        r.id.as_str(),
+                        is_playable_video_codec(effective_codecs(ad, r)),
+                        dovi_profile_of(ad, r),
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("p5", true, Some(5)),
+                ("p81", true, Some(8)),
+                ("hdr10", true, None),
+                ("p10", true, Some(10)),
+                ("p9", true, Some(9)),
+                ("prop", true, Some(7)),
+                ("set", true, Some(8)),
+            ]
+        );
+        assert_eq!(
+            p.adaptation_sets[0].representations[5].properties,
+            [(
+                "urn:dolby:dash:dolbyvision:2014".to_string(),
+                "dvhe.07.06".to_string()
+            )]
+        );
+        // DV representations are eligible and rank by bandwidth.
+        let (_, rep) = select_video_representation(p).unwrap();
+        assert_eq!(rep.id, "p5");
     }
 
     #[test]

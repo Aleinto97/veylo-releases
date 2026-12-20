@@ -73,6 +73,12 @@ pub struct DashAdaptationSet {
     pub mime_type: Option<String>,
     pub lang: Option<String>,
     pub codecs: Option<String>,
+    /// SCTE 214 `supplementalCodecs` (Dolby Vision on a compatible base
+    /// layer, e.g. `dvh1.08.06`).
+    pub supplemental_codecs: Option<String>,
+    /// `(schemeIdUri, value)` of each `SupplementalProperty` /
+    /// `EssentialProperty` child.
+    pub properties: Vec<(String, String)>,
     pub base_urls: Vec<String>,
     pub segment_template: Option<DashSegmentTemplate>,
     pub segment_list: Option<DashSegmentList>,
@@ -88,6 +94,11 @@ pub struct DashRepresentation {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub codecs: Option<String>,
+    /// SCTE 214 `supplementalCodecs`.
+    pub supplemental_codecs: Option<String>,
+    /// `(schemeIdUri, value)` of each `SupplementalProperty` /
+    /// `EssentialProperty` child.
+    pub properties: Vec<(String, String)>,
     pub frame_rate: Option<String>,
     pub mime_type: Option<String>,
     pub base_urls: Vec<String>,
@@ -294,6 +305,9 @@ pub fn parse_mpd(xml: &str) -> Result<DashManifest> {
                                 "mimeType" => a.mime_type = Some(v.clone()),
                                 "lang" => a.lang = Some(v.clone()),
                                 "codecs" => a.codecs = Some(v.clone()),
+                                "supplementalCodecs" => {
+                                    a.supplemental_codecs = Some(v.clone());
+                                }
                                 _ => {}
                             }
                         }
@@ -310,6 +324,9 @@ pub fn parse_mpd(xml: &str) -> Result<DashManifest> {
                                 "width" => r.width = v.trim().parse::<u32>().ok(),
                                 "height" => r.height = v.trim().parse::<u32>().ok(),
                                 "codecs" => r.codecs = Some(v.clone()),
+                                "supplementalCodecs" => {
+                                    r.supplemental_codecs = Some(v.clone());
+                                }
                                 "frameRate" => r.frame_rate = Some(v.clone()),
                                 "mimeType" => r.mime_type = Some(v.clone()),
                                 _ => {}
@@ -342,6 +359,28 @@ pub fn parse_mpd(xml: &str) -> Result<DashManifest> {
                                     _ => {}
                                 }
                             }
+                        }
+                        Frame::Other(local.to_string())
+                    }
+                    (
+                        Some(FrameKind::AdaptationSet | FrameKind::Representation),
+                        "SupplementalProperty" | "EssentialProperty",
+                    ) => {
+                        let get = |name: &str| {
+                            attrs
+                                .iter()
+                                .find(|(k, _)| local_name(k) == name)
+                                .map_or_else(String::new, |(_, v)| v.clone())
+                        };
+                        let property = (get("schemeIdUri"), get("value"));
+                        match stack.last_mut() {
+                            Some(Frame::AdaptationSet(a)) if a.properties.len() < 64 => {
+                                a.properties.push(property);
+                            }
+                            Some(Frame::Representation(r)) if r.properties.len() < 64 => {
+                                r.properties.push(property);
+                            }
+                            _ => {}
                         }
                         Frame::Other(local.to_string())
                     }

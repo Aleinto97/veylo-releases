@@ -609,6 +609,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dolby_vision_codec_strings() {
+        use crate::VideoCodec::{Av1, Hevc, H264};
+        assert_eq!(dovi_codec("dvh1.05.06"), Some((Hevc, Some(5))));
+        assert_eq!(dovi_codec(" DVHE.08.07 "), Some((Hevc, Some(8))));
+        assert_eq!(dovi_codec("dvh1.08.07/db4h"), Some((Hevc, Some(8))));
+        assert_eq!(dovi_codec("dav1.10.09"), Some((Av1, Some(10))));
+        assert_eq!(dovi_codec("dvav.09.05"), Some((H264, Some(9))));
+        assert_eq!(dovi_codec("dva1"), Some((H264, None)));
+        assert_eq!(dovi_codec("dvh1.xx.06"), Some((Hevc, None)));
+        assert_eq!(dovi_codec("hvc1.2.4.L153.b0"), None);
+        assert_eq!(dovi_codec("av01.0.08M.10"), None);
+        assert_eq!(dovi_codec(""), None);
+    }
+
+    #[test]
     fn detects_magic() {
         assert_eq!(
             detect_format(&[0, 0, 0, 0x20, b'f', b't', b'y', b'p']),
@@ -689,25 +704,6 @@ mod http_tests {
     use crate::io::HttpRangeReader;
     use crate::{AudioCodec, Packet, SubtitleCodec, TrackKind, VideoCodec};
 
-    #[test]
-    fn dolby_vision_codec_strings() {
-        assert_eq!(dovi_codec("dvh1.05.06"), Some((VideoCodec::Hevc, Some(5))));
-        assert_eq!(
-            dovi_codec(" DVHE.08.07 "),
-            Some((VideoCodec::Hevc, Some(8)))
-        );
-        assert_eq!(
-            dovi_codec("dvh1.08.07/db4h"),
-            Some((VideoCodec::Hevc, Some(8)))
-        );
-        assert_eq!(dovi_codec("dav1.10.09"), Some((VideoCodec::Av1, Some(10))));
-        assert_eq!(dovi_codec("dvav.09.05"), Some((VideoCodec::H264, Some(9))));
-        assert_eq!(dovi_codec("dva1"), Some((VideoCodec::H264, None)));
-        assert_eq!(dovi_codec("dvh1.xx.06"), Some((VideoCodec::Hevc, None)));
-        assert_eq!(dovi_codec("hvc1.2.4.L153.b0"), None);
-        assert_eq!(dovi_codec("av01.0.08M.10"), None);
-        assert_eq!(dovi_codec(""), None);
-    }
     use std::sync::atomic::Ordering;
 
     const SRT: &str = "1\n00:00:00,500 --> 00:00:01,000\nHello\n\n\
