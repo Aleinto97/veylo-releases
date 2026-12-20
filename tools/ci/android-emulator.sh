@@ -167,6 +167,9 @@ adb shell settings put global package_verifier_enable 0 >/dev/null 2>&1 || true
 # The phone's one-time "Viewing full screen" cling (immersive mode) takes the screen and the Back
 # key the first time the player hides the bars: mark it seen, as on any device used before.
 adb shell settings put secure immersive_mode_confirmations confirmed >/dev/null 2>&1 || true
+# A system app's "isn't responding" dialog (the emulator's Pixel Launcher, busy while the app
+# installs) covered the playing picture twice: crash and ANR dialogs are hidden on this test device.
+adb shell settings put global hide_error_dialogs 1 >/dev/null 2>&1 || true
 adb uninstall "$pkg" >/dev/null 2>&1 || true
 adb logcat -c || true
 
