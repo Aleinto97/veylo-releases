@@ -34,13 +34,15 @@ use std::time::Instant;
 
 #[cfg(not(target_os = "android"))]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use symphonia::core::audio::{Channels, SampleBuffer, SignalSpec};
-use symphonia::core::codecs::{
-    CodecParameters, CodecType, Decoder, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_FLAC,
-    CODEC_TYPE_MP3, CODEC_TYPE_VORBIS,
+use symphonia::core::audio::{Channels, Position};
+use symphonia::core::codecs::audio::well_known::{
+    CODEC_ID_AAC, CODEC_ID_FLAC, CODEC_ID_MP3, CODEC_ID_VORBIS,
+};
+use symphonia::core::codecs::audio::{
+    AudioCodecId, AudioCodecParameters, AudioDecoder as SymDecoder, AudioDecoderOptions,
 };
 use symphonia::core::errors::Error as SymError;
-use symphonia::core::units::TimeBase;
+use symphonia::core::packet::PacketRef;
 
 use crate::diag::{Ring, WindowStats};
 use crate::sync::MasterClock;
@@ -59,18 +61,18 @@ fn audio_err(context: &str, e: impl std::fmt::Display) -> PlayerError {
 /// Channel mask for an interleaved channel count, in the order symphonia and
 /// the WAV/SMPTE convention use (FL FR FC LFE BL BR SL SR ...).
 fn channels_for_count(count: u16) -> Option<Channels> {
-    use symphonia::core::audio::Channels as C;
+    use Position as C;
     let mask = match count {
         0 => return None,
         1 => C::FRONT_LEFT,
         2 => C::FRONT_LEFT | C::FRONT_RIGHT,
-        3 => C::FRONT_LEFT | C::FRONT_RIGHT | C::FRONT_CENTRE,
+        3 => C::FRONT_LEFT | C::FRONT_RIGHT | C::FRONT_CENTER,
         4 => C::FRONT_LEFT | C::FRONT_RIGHT | C::REAR_LEFT | C::REAR_RIGHT,
-        5 => C::FRONT_LEFT | C::FRONT_RIGHT | C::FRONT_CENTRE | C::REAR_LEFT | C::REAR_RIGHT,
+        5 => C::FRONT_LEFT | C::FRONT_RIGHT | C::FRONT_CENTER | C::REAR_LEFT | C::REAR_RIGHT,
         6 => {
             C::FRONT_LEFT
                 | C::FRONT_RIGHT
-                | C::FRONT_CENTRE
+                | C::FRONT_CENTER
                 | C::LFE1
                 | C::REAR_LEFT
                 | C::REAR_RIGHT
@@ -78,26 +80,26 @@ fn channels_for_count(count: u16) -> Option<Channels> {
         7 => {
             C::FRONT_LEFT
                 | C::FRONT_RIGHT
-                | C::FRONT_CENTRE
+                | C::FRONT_CENTER
                 | C::LFE1
-                | C::REAR_CENTRE
+                | C::REAR_CENTER
                 | C::SIDE_LEFT
                 | C::SIDE_RIGHT
         }
         8 => {
             C::FRONT_LEFT
                 | C::FRONT_RIGHT
-                | C::FRONT_CENTRE
+                | C::FRONT_CENTER
                 | C::LFE1
                 | C::REAR_LEFT
                 | C::REAR_RIGHT
                 | C::SIDE_LEFT
                 | C::SIDE_RIGHT
         }
-        n if n <= 26 => C::from_bits_truncate((1u32 << n) - 1),
+        n if n <= 26 => C::from_bits_truncate((1u64 << n) - 1),
         _ => return None,
     };
-    Some(mask)
+    Some(Channels::Positioned(mask))
 }
 
 /// FLAC decoders want the bare 34-byte STREAMINFO body. Accept that, a
@@ -175,21 +177,26 @@ fn vorbis_headers(extra: &[u8]) -> Vec<u8> {
     extra.to_vec()
 }
 
-fn codec_type(codec: &AudioCodec) -> Result<CodecType> {
+fn codec_type(codec: &AudioCodec) -> Result<AudioCodecId> {
     Ok(match codec {
-        AudioCodec::Aac => CODEC_TYPE_AAC,
-        AudioCodec::Mp3 => CODEC_TYPE_MP3,
-        AudioCodec::Flac => CODEC_TYPE_FLAC,
-        AudioCodec::Vorbis => CODEC_TYPE_VORBIS,
+        AudioCodec::Aac => CODEC_ID_AAC,
+        AudioCodec::Mp3 => CODEC_ID_MP3,
+        AudioCodec::Flac => CODEC_ID_FLAC,
+        AudioCodec::Vorbis => CODEC_ID_VORBIS,
         other => return Err(PlayerError::UnsupportedCodec(format!("audio {other:?}"))),
     })
 }
 
 /// Symphonia decoder state.
 struct SymphoniaBackend {
-    decoder: Box<dyn Decoder>,
-    params: CodecParameters,
-    sample_buf: Option<SampleBuffer<f32>>,
+    decoder: Box<dyn SymDecoder>,
+    params: AudioCodecParameters,
+}
+
+/// Decoder options: no gapless trimming, since packet timestamps come from our
+/// own demuxers and already place every decoded frame on the media timeline.
+fn symphonia_options() -> AudioDecoderOptions {
+    AudioDecoderOptions::default().gapless(false)
 }
 
 /// The pure-Rust decoder behind an [`AudioDecoder`].
@@ -325,12 +332,10 @@ impl AudioDecoder {
 
     fn make_symphonia(track: &AudioTrackInfo) -> Result<SymphoniaBackend> {
         let codec = codec_type(&track.codec)?;
-        let mut params = CodecParameters::new();
+        let mut params = AudioCodecParameters::new();
         params.for_codec(codec);
         if track.sample_rate > 0 {
-            params
-                .with_sample_rate(track.sample_rate)
-                .with_time_base(TimeBase::new(1, track.sample_rate));
+            params.with_sample_rate(track.sample_rate);
         }
         if let Some(ch) = channels_for_count(track.channels) {
             params.with_channels(ch);
@@ -345,7 +350,7 @@ impl AudioDecoder {
             params.with_extra_data(extra.into_boxed_slice());
         }
         let decoder = symphonia::default::get_codecs()
-            .make(&params, &DecoderOptions::default())
+            .make_audio_decoder(&params, &symphonia_options())
             .map_err(|e| match e {
                 SymError::Unsupported(what) => {
                     PlayerError::UnsupportedCodec(format!("{:?}: {what}", track.codec))
@@ -353,11 +358,7 @@ impl AudioDecoder {
                 other => audio_err("creating decoder", other),
             })?;
 
-        Ok(SymphoniaBackend {
-            decoder,
-            params,
-            sample_buf: None,
-        })
+        Ok(SymphoniaBackend { decoder, params })
     }
 
     pub fn codec(&self) -> &AudioCodec {
@@ -387,7 +388,7 @@ impl AudioDecoder {
     fn decode_slice(&mut self, data: &[u8], pts: f64, dur: f64) -> Result<Option<AudioFrame>> {
         let rate = f64::from(self.sample_rate.max(1));
         let ts = if pts.is_finite() && pts > 0.0 {
-            (pts * rate).round() as u64
+            (pts * rate).round() as i64
         } else {
             0
         };
@@ -396,7 +397,8 @@ impl AudioDecoder {
         } else {
             0
         };
-        let pkt = symphonia::core::formats::Packet::new_from_slice(self.track_id, ts, dur_ts, data);
+        // Borrowed: the packet bytes are decoded in place, never copied.
+        let pkt = PacketRef::new(self.track_id, ts.into(), dur_ts.into(), data);
         let AudioBackend::Symphonia(sym) = &mut self.backend else {
             return Ok(None);
         };
@@ -415,45 +417,35 @@ impl AudioDecoder {
                 samples: vec![0.0; frames * usize::from(channels)],
             })
         };
-        let decoded = match sym.decoder.decode(&pkt) {
+        let decoded = match sym.decoder.decode_ref(&pkt) {
             Ok(buf) => buf,
             Err(SymError::DecodeError(e)) => return Ok(silence("undecodable", &e)),
             Err(SymError::IoError(e)) => return Ok(silence("truncated", &e)),
             Err(SymError::ResetRequired) => {
                 log::warn!("audio: decoder reset required at {pts:.3}s; recreating");
                 sym.decoder = symphonia::default::get_codecs()
-                    .make(&sym.params, &DecoderOptions::default())
+                    .make_audio_decoder(&sym.params, &symphonia_options())
                     .map_err(|e| audio_err("recreating decoder", e))?;
-                sym.sample_buf = None;
                 return Ok(None);
             }
             Err(e) => return Err(audio_err("decoding", e)),
         };
 
-        let spec: SignalSpec = *decoded.spec();
         let frames = decoded.frames();
-        let channels = spec.channels.count();
+        let channels = decoded.spec().channels().count();
         if frames == 0 || channels == 0 {
             return Ok(None);
         }
-        let needs_new = match &sym.sample_buf {
-            Some(sb) => sb.capacity() < frames * channels,
-            None => true,
-        };
-        if needs_new {
-            let cap = decoded.capacity().max(frames) as u64;
-            sym.sample_buf = Some(SampleBuffer::<f32>::new(cap, spec));
-        }
-        let Some(sb) = sym.sample_buf.as_mut() else {
-            return Ok(None);
-        };
-        sb.copy_interleaved_ref(decoded);
+        // Straight into the frame's own buffer: one conversion, no
+        // intermediate sample buffer.
+        let mut samples = Vec::with_capacity(frames * channels);
+        decoded.copy_to_vec_interleaved::<f32>(&mut samples);
 
         Ok(Some(AudioFrame {
             pts_secs: pts,
-            sample_rate: spec.rate,
+            sample_rate: decoded.spec().rate(),
             channels: channels as u16,
-            samples: sb.samples().to_vec(),
+            samples,
         }))
     }
 
