@@ -483,91 +483,9 @@ impl App {
 
         // ---- The title: logo or name, facts, two lines of synopsis, Play.
         let left = LEFT;
-        let (mark, hold) = self.title_mark(&ctx, &stage, None);
-        let slot = vec2(640., 170.) * u;
-        let top = 112.;
-        let mut y = at(0., top).y;
-        if hold {
-            y += slot.y;
-        } else if let Some(tex) = mark {
-            let size = tex.size_vec2() * (slot / tex.size_vec2()).min_elem();
-            // Held to the bottom of the slot, so the facts never move.
-            p.image(
-                tex.id(),
-                Rect::from_min_size(at(left, top) + vec2(0., slot.y - size.y), size),
-                art::full(),
-                C::WHITE,
-            );
-            y += slot.y;
-        } else {
-            let mut size = 72.;
-            let name = loop {
-                let mut job = heading(&stage.name, display(size * u), WHITE);
-                job.wrap.max_width = 900. * u;
-                job.wrap.max_rows = 2;
-                job.sections[0].format.line_height = Some((size * 1.02 * u).round());
-                let g = p.layout_job(job);
-                if (!g.elided && g.size().y <= slot.y) || size <= 48. {
-                    break g;
-                }
-                size -= 4.;
-            };
-            p.galley(
-                pos2(at(left, 0.).x, y + slot.y - name.size().y),
-                name,
-                WHITE,
-            );
-            y += slot.y;
-        }
-        y += 24. * u;
         let f = self.known(&stage);
-        let (rating, mut rest) = fact_line(&stage);
-        if backend::in_progress(&f) {
-            if let Some(left) = discovery::minutes_left(&f) {
-                rest.push(left);
-            }
-        }
-        let size = 26. * u;
-        let mut x = at(left, 0.).x;
-        let mid = y + 18. * u;
-        if let Some(r) = &rating {
-            icons::paint(
-                &p,
-                Rect::from_center_size(pos2(x + 12. * u, mid), Vec2::splat(24. * u)),
-                &icons::STAR,
-                AMBER,
-                true,
-            );
-            x += 32. * u;
-            let g = p.layout_no_wrap(r.clone(), strong(size), WHITE);
-            let w = g.size().x;
-            p.galley(pos2(x, mid - g.size().y / 2.), g, WHITE);
-            x += w;
-        }
-        for (i, word) in rest.iter().enumerate() {
-            if i > 0 || rating.is_some() {
-                p.circle_filled(pos2(x + 14. * u, mid), 2.5 * u, white(0.5));
-                x += 28. * u;
-            }
-            let g = p.layout_no_wrap(word.clone(), strong(size), white(0.86));
-            let w = g.size().x;
-            p.galley(pos2(x, mid - g.size().y / 2.), g, white(0.86));
-            x += w;
-        }
-        y += 36. * u + 14. * u;
-        if !stage.description.is_empty() {
-            let body = copy(
-                &p,
-                &stage.description,
-                FontId::proportional(26. * u),
-                SYNOPSIS,
-                860. * u,
-                2,
-                1.4,
-            );
-            p.galley(pos2(at(left, 0.).x, y), body, SYNOPSIS);
-        }
-        y += 2. * 36.4 * u + 28. * u;
+        let mut y = self.tv_headline(&ctx, &p, screen, &stage, None, 112., 2, true);
+        y += 28. * u;
         let (label, episode) = stage::series_primary_cta(&stage, &f, None);
         let play_rect = Rect::from_min_size(
             pos2(at(left, 0.).x, y),
@@ -775,9 +693,112 @@ impl App {
             self.open(m);
         }
     }
+    /// The title's headline at the upper left: its logo (or name) in a fixed slot so nothing
+    /// below moves when it arrives, the facts line and `lines` of synopsis. Returns where the
+    /// synopsis ends. `left_in_facts` adds "1 h 12 min left" to the facts when under way.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn tv_headline(
+        &mut self,
+        ctx: &Context,
+        p: &Painter,
+        screen: Rect,
+        stage: &Film,
+        meta: Option<&TitleMeta>,
+        top: f32,
+        lines: usize,
+        left_in_facts: bool,
+    ) -> f32 {
+        let u = unit(ctx);
+        let left = LEFT;
+        let at = |x: f32, y: f32| pos2(screen.left() + x * u, screen.top() + y * u);
+        let (mark, hold) = self.title_mark(ctx, stage, meta);
+        let slot = vec2(640., 170.) * u;
+        let mut y = at(0., top).y;
+        if hold {
+            y += slot.y;
+        } else if let Some(tex) = mark {
+            let size = tex.size_vec2() * (slot / tex.size_vec2()).min_elem();
+            // Held to the bottom of the slot, so the facts never move.
+            p.image(
+                tex.id(),
+                Rect::from_min_size(at(left, top) + vec2(0., slot.y - size.y), size),
+                art::full(),
+                C::WHITE,
+            );
+            y += slot.y;
+        } else {
+            let mut size = 72.;
+            let name = loop {
+                let mut job = heading(&stage.name, display(size * u), WHITE);
+                job.wrap.max_width = 900. * u;
+                job.wrap.max_rows = 2;
+                job.sections[0].format.line_height = Some((size * 1.02 * u).round());
+                let g = p.layout_job(job);
+                if (!g.elided && g.size().y <= slot.y) || size <= 48. {
+                    break g;
+                }
+                size -= 4.;
+            };
+            p.galley(
+                pos2(at(left, 0.).x, y + slot.y - name.size().y),
+                name,
+                WHITE,
+            );
+            y += slot.y;
+        }
+        y += 24. * u;
+        let f = self.known(stage);
+        let (rating, mut rest) = fact_line(stage);
+        if left_in_facts && backend::in_progress(&f) {
+            if let Some(left) = discovery::minutes_left(&f) {
+                rest.push(left);
+            }
+        }
+        let size = 26. * u;
+        let mut x = at(left, 0.).x;
+        let mid = y + 18. * u;
+        if let Some(r) = &rating {
+            icons::paint(
+                p,
+                Rect::from_center_size(pos2(x + 12. * u, mid), Vec2::splat(24. * u)),
+                &icons::STAR,
+                AMBER,
+                true,
+            );
+            x += 32. * u;
+            let g = p.layout_no_wrap(r.clone(), strong(size), WHITE);
+            let w = g.size().x;
+            p.galley(pos2(x, mid - g.size().y / 2.), g, WHITE);
+            x += w;
+        }
+        for (i, word) in rest.iter().enumerate() {
+            if i > 0 || rating.is_some() {
+                p.circle_filled(pos2(x + 14. * u, mid), 2.5 * u, white(0.5));
+                x += 28. * u;
+            }
+            let g = p.layout_no_wrap(word.clone(), strong(size), white(0.86));
+            let w = g.size().x;
+            p.galley(pos2(x, mid - g.size().y / 2.), g, white(0.86));
+            x += w;
+        }
+        y += 36. * u + 14. * u;
+        if !stage.description.is_empty() {
+            let body = copy(
+                p,
+                &stage.description,
+                FontId::proportional(26. * u),
+                SYNOPSIS,
+                860. * u,
+                lines,
+                1.4,
+            );
+            p.galley(pos2(at(left, 0.).x, y), body, SYNOPSIS);
+        }
+        y + lines as f32 * 36.4 * u
+    }
     /// The room: the title's picture over the whole screen, cross-faded from the last one,
     /// shaded from the left and from below so the type and the shelf read on any frame.
-    fn tv_room(
+    pub(super) fn tv_room(
         &mut self,
         ctx: &Context,
         p: &Painter,
@@ -850,7 +871,7 @@ impl App {
     /// A card: the artwork with rounded corners and a thin edge. Focused (`lift` 1), it
     /// stands 8% larger in a white ring with a glow of its own colour; the rest are dimmed.
     #[allow(clippy::too_many_arguments)]
-    fn tv_card(
+    pub(super) fn tv_card(
         &mut self,
         ctx: &Context,
         p: &Painter,

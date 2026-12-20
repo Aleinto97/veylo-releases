@@ -1074,6 +1074,11 @@ fn key_from_winit_key(key: &winit::keyboard::Key) -> Option<egui::Key> {
     match key {
         winit::keyboard::Key::Named(named_key) => key_from_named_key(*named_key),
         winit::keyboard::Key::Character(str) => egui::Key::from_name(str.as_str()),
+        // Veylo: Android's KEYCODE_MENU (82) has no named key in winit; a TV remote's Menu
+        // key reaches the app as F34 (`crate::MENU_KEY`), as does a keyboard's ContextMenu.
+        winit::keyboard::Key::Unidentified(winit::keyboard::NativeKey::Android(82)) => {
+            Some(egui::Key::F34)
+        }
         winit::keyboard::Key::Unidentified(_) | winit::keyboard::Key::Dead(_) => None,
     }
 }
@@ -1107,6 +1112,7 @@ fn key_from_named_key(named_key: winit::keyboard::NamedKey) -> Option<egui::Key>
         // Veylo: egui has no media keys. A remote's Play/Pause (and Play) arrive as F35, a key
         // no keyboard layout sends, which the app reads as "play" (`crate::MEDIA_PLAY`).
         NamedKey::MediaPlayPause | NamedKey::MediaPlay => Key::F35,
+        NamedKey::ContextMenu => Key::F34,
         NamedKey::Cut => Key::Cut,
         NamedKey::Copy => Key::Copy,
         NamedKey::Paste => Key::Paste,

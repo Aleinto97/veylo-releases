@@ -1888,6 +1888,8 @@ impl eframe::App for App {
             if !self.tv.spine.open && !overlay {
                 self.tv.channels.hook(ctx, raw_input);
             }
+            // A page that moves its own focus claimed the remote while it drew.
+            self.tv.keys.hook(ctx, raw_input);
             view::swallow_vertical(ctx, raw_input);
         }
     }

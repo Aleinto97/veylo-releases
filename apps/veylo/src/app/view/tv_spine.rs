@@ -3,7 +3,7 @@
 //! the sections' names over a dark scrim, Up and Down go to the section above or below and
 //! open it at once, and Right, Back or OK go back to the page. Last played sits under the
 //! sections, one press below Search.
-use super::tv_home::{unit, LEFT};
+use super::tv_home::unit;
 /// The rail's icons start at the overscan inset (48 px at 1080p); orbs round them.
 const ICON_LEFT: f32 = 48.;
 const ICON: f32 = 38.;
@@ -422,6 +422,7 @@ impl App {
 }
 #[cfg(test)]
 mod tests {
+    use super::super::tv_home::LEFT;
     use super::*;
     #[test]
     fn the_rail_sits_inside_the_safe_area_and_its_entries_do_not_touch() {

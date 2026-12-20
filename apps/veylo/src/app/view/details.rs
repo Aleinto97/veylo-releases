@@ -168,7 +168,7 @@ fn trailer_clips(
     clips
 }
 /// The clip the page's Trailer button opens: the first official-looking trailer, else the first.
-fn lead_trailer(clips: &[TrailerClip]) -> usize {
+pub(super) fn lead_trailer(clips: &[TrailerClip]) -> usize {
     clips
         .iter()
         .position(|c| c.kind.eq_ignore_ascii_case("trailer"))
@@ -215,7 +215,7 @@ fn language_name(code: &str) -> String {
     name.into()
 }
 /// Progress fraction (`0.0..=1.0`) for an individual episode from the store's playback map.
-fn episode_progress_fraction(
+pub(super) fn episode_progress_fraction(
     map: Option<&std::collections::HashMap<String, (i64, i64, bool)>>,
     ep: &backend::Episode,
 ) -> Option<f32> {
@@ -358,18 +358,18 @@ pub(super) struct Sections {
     meta: Option<Arc<TitleMeta>>,
     art: Option<Arc<backend::Artwork>>,
     /// [`Media::key`] of the film.
-    key: String,
+    pub(super) key: String,
     /// The line under the stage's actions.
     reason: String,
     /// A series' regular episodes (what "Mark series watched" marks).
-    regular: Vec<String>,
-    trailer: Option<String>,
+    pub(super) regular: Vec<String>,
+    pub(super) trailer: Option<String>,
     /// The YouTube trailers and clips the in-app theatre plays, in the page's order.
-    clips: Vec<TrailerClip>,
+    pub(super) clips: Vec<TrailerClip>,
     /// Season numbers in the strip's order, specials last.
-    seasons: Vec<i64>,
+    pub(super) seasons: Vec<i64>,
     videos: Vec<(backend::Video, String)>,
-    people: Vec<(String, String, Option<String>)>,
+    pub(super) people: Vec<(String, String, Option<String>)>,
     crew: Vec<(String, Vec<String>)>,
     stills: Vec<String>,
     facts: Vec<(&'static str, String)>,
@@ -500,7 +500,7 @@ pub(super) fn forget_sections(ctx: &Context) {
 impl App {
     /// The film page's [`Sections`], rebuilt only when the film, its title page or its
     /// artwork has changed since the last frame.
-    fn sections(&mut self, ctx: &Context, m: &Film) -> Arc<Sections> {
+    pub(super) fn sections(&mut self, ctx: &Context, m: &Film) -> Arc<Sections> {
         let art = self.extra_shared(m);
         let meta = self.meta.clone();
         let id = Id::new(SECTIONS);

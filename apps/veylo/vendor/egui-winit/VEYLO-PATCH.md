@@ -22,6 +22,8 @@ channel or media keys.
 - `NamedKey::MediaPlayPause | NamedKey::MediaPlay => Key::F35`: no keyboard sends F35, so the app
   reads it as the remote's Play key (`MEDIA_PLAY` in `src/lib.rs`): it plays the focused card on
   the TV layout and toggles pause in the player.
+- `NamedKey::ContextMenu` and Android's unnamed `KEYCODE_MENU` (`Key::Unidentified(NativeKey::Android(82))`
+  in `key_from_winit_key`) `=> Key::F34`: the remote's Menu key (`MENU_KEY`).
 
 Nothing else differs from the published crate (`Cargo.toml.orig` and `.cargo_vcs_info.json`
 aside).

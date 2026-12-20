@@ -6,8 +6,10 @@ pub(super) mod discovery;
 mod search;
 mod stage;
 mod tv_home;
+mod tv_kit;
 mod tv_pointer;
 mod tv_spine;
+mod tv_title;
 pub(crate) mod tvnav;
 /// The television's own screens: Channels, the spine and pointer mode (see their modules).
 #[derive(Default)]
@@ -17,6 +19,12 @@ pub(in crate::app) struct Tv {
     pub pointer: tv_pointer::Pointer,
     /// The one-time pointer note was considered this run.
     pub hinted: bool,
+    /// The remote, for a page that moves its own focus (see `tv_kit::Keys`).
+    pub keys: tv_kit::Keys,
+    /// The place on the open title page.
+    pub title: tv_title::TitleNav,
+    /// The sources drawer's place while it is open.
+    pub sources: Option<tv_kit::TvPanel>,
 }
 /// Entry for `App::raw_input_hook` (see `tvnav::swallow`).
 pub(super) fn swallow_vertical(ctx: &Context, raw: &mut RawInput) {

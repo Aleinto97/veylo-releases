@@ -1,0 +1,719 @@
+//! The television's shared pieces. Every TV page is a fixed composition (a picture or plain
+//! black, a block of information on the left, and one list the remote moves through), so they
+//! share how the remote is read and how the common parts are drawn:
+//!
+//! - [`Keys`]: the remote taken from egui on a page that moves its own focus.
+//! - [`TvPanel`]: the drawer on the right where every choice opens (never a dropdown).
+//! - [`big_row`], [`orb`], [`season_chip`], [`episode_card`]: the ten-foot controls.
+//!
+//! Sizes are 1080p pixels times `u` (see `tv_home::unit`).
+use super::tv_home::{tv_ring, unit, SAFE_X, SAFE_Y};
+use super::*;
+
+/// A remote press, as a TV page reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum TvKey {
+    Up,
+    Down,
+    Left,
+    Right,
+    Ok,
+    /// CH- / Page Up.
+    PrevPage,
+    /// CH+ / Page Down.
+    NextPage,
+    /// The remote's Play/Pause.
+    Play,
+    /// The remote's Menu key.
+    Menu,
+}
+impl TvKey {
+    fn of(key: Key) -> Option<Self> {
+        Some(match key {
+            Key::ArrowUp => Self::Up,
+            Key::ArrowDown => Self::Down,
+            Key::ArrowLeft => Self::Left,
+            Key::ArrowRight => Self::Right,
+            Key::Enter => Self::Ok,
+            Key::PageUp => Self::PrevPage,
+            Key::PageDown => Self::NextPage,
+            k if k == crate::MEDIA_PLAY => Self::Play,
+            k if k == crate::MENU_KEY => Self::Menu,
+            _ => return None,
+        })
+    }
+}
+/// The remote, taken from egui for a page that moves its own focus. A page claims it while it
+/// draws ([`Keys::claim`]); the next frame's `raw_input_hook` then takes the keys before egui
+/// reads them ([`Keys::hook`]), so egui's own arrow travel and Enter-clicks never run under it.
+/// Back is never taken: the app's Back chain closes panels and pages in one place.
+#[derive(Default)]
+pub(in crate::app) struct Keys {
+    claimed: bool,
+    presses: Vec<TvKey>,
+    pass: u64,
+}
+impl Keys {
+    /// This frame's page reads the remote itself.
+    pub fn claim(&mut self) {
+        self.claimed = true;
+    }
+    /// Take the claimed keys out of the frame's input. Returns whether any was taken.
+    pub fn hook(&mut self, ctx: &Context, raw: &mut RawInput) -> bool {
+        if !std::mem::take(&mut self.claimed) {
+            self.presses.clear();
+            return false;
+        }
+        let mut presses = Vec::new();
+        let mut taken = false;
+        raw.events.retain(|e| match e {
+            Event::Key {
+                key,
+                pressed,
+                modifiers,
+                ..
+            } if modifiers.is_none() => match TvKey::of(*key) {
+                Some(k) => {
+                    taken = true;
+                    if *pressed {
+                        presses.push(k);
+                    }
+                    false
+                }
+                None => true,
+            },
+            _ => true,
+        });
+        self.presses = presses;
+        self.pass = ctx.cumulative_pass_nr();
+        if taken {
+            ctx.request_repaint();
+        }
+        taken
+    }
+    /// The presses taken for this pass; an older pass's are dropped, never replayed.
+    pub fn take(&mut self, ctx: &Context) -> Vec<TvKey> {
+        let presses = std::mem::take(&mut self.presses);
+        if self.pass == ctx.cumulative_pass_nr() {
+            presses
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// What a big row ends with.
+// Until the Settings and Library pages use every kind (their commits follow).
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::app) enum RowEnd {
+    None,
+    /// A choice in a list: ticked when it is the current one.
+    Check(bool),
+    /// On or off; OK flips it.
+    Switch(bool),
+    /// Opens something further.
+    Chevron,
+    /// A value, then a chevron: the row opens a panel of choices.
+    Value(String),
+}
+/// One big row: a label, an optional line under it, chips before it and an end.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::app) struct Row {
+    pub label: String,
+    pub sub: String,
+    /// Short tags shown as chips before the label (a source's quality and HDR).
+    pub chips: Vec<String>,
+    pub end: RowEnd,
+    /// Shown dimmed and skipped by OK.
+    pub enabled: bool,
+}
+#[allow(dead_code)]
+impl Row {
+    pub fn new(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            sub: String::new(),
+            chips: vec![],
+            end: RowEnd::None,
+            enabled: true,
+        }
+    }
+    pub fn sub(mut self, sub: impl Into<String>) -> Self {
+        self.sub = sub.into();
+        self
+    }
+    pub fn end(mut self, end: RowEnd) -> Self {
+        self.end = end;
+        self
+    }
+    pub fn chips(mut self, chips: Vec<String>) -> Self {
+        self.chips = chips;
+        self
+    }
+    pub fn enabled(mut self, on: bool) -> Self {
+        self.enabled = on;
+        self
+    }
+    /// How tall the row stands, in 1080p pixels.
+    pub fn height(&self) -> f32 {
+        if self.sub.is_empty() {
+            84.
+        } else {
+            104.
+        }
+    }
+}
+/// A big row in `r`. Focused, it turns pearl with black ink: the one bright thing on the
+/// screen, as the spine's lit entry.
+pub(in crate::app) fn big_row(p: &Painter, r: Rect, row: &Row, lit: f32, lamp: C, u: f32) {
+    let radius = 20. * u;
+    let lit = lit.clamp(0., 1.);
+    let fill = white(0.07).lerp_to_gamma(WHITE, lit);
+    p.rect_filled(r, radius, fill);
+    if lit < 0.99 {
+        p.rect_stroke(
+            r,
+            radius,
+            Stroke::new(1.0_f32, white(0.1 * (1. - lit))),
+            StrokeKind::Inside,
+        );
+    }
+    let fade = if row.enabled { 1. } else { 0.45 };
+    let ink = white(0.92 * fade).lerp_to_gamma(C::from_black_alpha((255. * fade) as u8), lit);
+    let soft = GREY.lerp_to_gamma(C::from_black_alpha((170. * fade) as u8), lit);
+    let mut x = r.left() + 28. * u;
+    for chip in &row.chips {
+        let g = p.layout_no_wrap(chip.clone(), strong(20. * u), C::BLACK);
+        let c = Rect::from_min_size(
+            pos2(x, r.center().y - 16. * u),
+            vec2(g.size().x + 20. * u, 32. * u),
+        );
+        let (bg, fg) = if lit > 0.5 {
+            (C::BLACK, WHITE)
+        } else {
+            (WHITE, C::BLACK)
+        };
+        p.rect_filled(c, 16. * u, bg);
+        p.text(c.center(), Align2::CENTER_CENTER, chip, strong(20. * u), fg);
+        x = c.right() + 10. * u;
+    }
+    if !row.chips.is_empty() {
+        x += 8. * u;
+    }
+    // The end first, so the label knows its room.
+    let right = r.right() - 28. * u;
+    let mut end_left = right;
+    match &row.end {
+        RowEnd::None => {}
+        RowEnd::Check(on) => {
+            if *on {
+                icons::paint(
+                    p,
+                    Rect::from_center_size(
+                        pos2(right - 16. * u, r.center().y),
+                        Vec2::splat(32. * u),
+                    ),
+                    &icons::CHECK,
+                    if lit > 0.5 { C::BLACK } else { lamp },
+                    true,
+                );
+            }
+            end_left = right - 44. * u;
+        }
+        RowEnd::Switch(on) => {
+            let track = Rect::from_min_size(
+                pos2(right - 72. * u, r.center().y - 20. * u),
+                vec2(72., 40.) * u,
+            );
+            let bg = if *on { lamp } else { white(0.18) };
+            p.rect_filled(track, 20. * u, bg);
+            if lit > 0.5 && !*on {
+                p.rect_filled(track, 20. * u, C::from_black_alpha(90));
+            }
+            let knob = if *on {
+                track.right() - 20. * u
+            } else {
+                track.left() + 20. * u
+            };
+            p.circle_filled(pos2(knob, track.center().y), 15. * u, WHITE);
+            end_left = track.left() - 16. * u;
+        }
+        RowEnd::Chevron | RowEnd::Value(_) => {
+            chevron(p, pos2(right - 8. * u, r.center().y), 0., ink, u);
+            end_left = right - 30. * u;
+            if let RowEnd::Value(v) = &row.end {
+                let g = p.layout_no_wrap(v.clone(), strong(22. * u), soft);
+                let w = g.size().x.min(r.width() * 0.4);
+                let g = one(p, v, strong(22. * u), soft, w + 1.);
+                p.galley(
+                    pos2(end_left - g.size().x, r.center().y - g.size().y / 2.),
+                    g,
+                    soft,
+                );
+                end_left -= w + 20. * u;
+            }
+        }
+    }
+    let room = (end_left - x - 12. * u).max(40. * u);
+    let title = one(p, &row.label, strong(26. * u), ink, room);
+    if row.sub.is_empty() {
+        p.galley(pos2(x, r.center().y - title.size().y / 2.), title, ink);
+    } else {
+        let sub = one(p, &row.sub, FontId::proportional(21. * u), soft, room);
+        let h = title.size().y + 4. * u + sub.size().y;
+        let y = r.center().y - h / 2.;
+        let th = title.size().y;
+        p.galley(pos2(x, y), title, ink);
+        p.galley(pos2(x, y + th + 4. * u), sub, soft);
+    }
+}
+/// A chevron pointing right (`turn` 0), left (PI), down (PI/2) or up (-PI/2).
+pub(in crate::app) fn chevron(p: &Painter, c: Pos2, turn: f32, ink: C, u: f32) {
+    let (s, co) = turn.sin_cos();
+    let rot = |v: Vec2| vec2(v.x * co - v.y * s, v.x * s + v.y * co);
+    p.line(
+        vec![
+            c + rot(vec2(-5., -10.) * u),
+            c + rot(vec2(5., 0.) * u),
+            c + rot(vec2(-5., 10.) * u),
+        ],
+        Stroke::new(3. * u, ink),
+    );
+}
+
+/// The drawer on the right where a TV page's choices open: a title, a line under it and big
+/// rows. Up and Down move (the list slides under a still focus once it is longer than the
+/// drawer), OK chooses, Back closes it (the app's Back chain drops the panel).
+pub(in crate::app) struct TvPanel {
+    pub title: String,
+    pub note: String,
+    pub rows: Vec<Row>,
+    pub at: usize,
+    /// When it opened, for the slide in.
+    since: Option<f64>,
+    /// Waiting for its rows ("Checking your providers…").
+    pub waiting: bool,
+}
+/// What a panel was asked this frame.
+#[derive(Debug, PartialEq)]
+pub(in crate::app) enum PanelOut {
+    Chosen(usize),
+    Left,
+    Right,
+}
+/// The drawer's width, in 1080p pixels.
+pub(in crate::app) const PANEL_W: f32 = 760.;
+#[allow(dead_code)]
+impl TvPanel {
+    pub fn new(title: impl Into<String>, rows: Vec<Row>) -> Self {
+        Self {
+            title: title.into(),
+            note: String::new(),
+            rows,
+            at: 0,
+            since: None,
+            waiting: false,
+        }
+    }
+    pub fn note(mut self, note: impl Into<String>) -> Self {
+        self.note = note.into();
+        self
+    }
+    /// Starts on the row that is ticked (or on), if any.
+    pub fn at_current(mut self) -> Self {
+        if let Some(i) = self
+            .rows
+            .iter()
+            .position(|r| matches!(r.end, RowEnd::Check(true)))
+        {
+            self.at = i;
+        }
+        self
+    }
+    /// Move by the remote's presses; returns what was asked. Pure, so tests can drive it.
+    pub fn step(&mut self, keys: &[TvKey]) -> Option<PanelOut> {
+        let n = self.rows.len();
+        let mut out = None;
+        for k in keys {
+            match k {
+                TvKey::Up if self.at > 0 => self.at -= 1,
+                TvKey::Down if self.at + 1 < n => self.at += 1,
+                TvKey::PrevPage => self.at = self.at.saturating_sub(6),
+                TvKey::NextPage => self.at = (self.at + 6).min(n.saturating_sub(1)),
+                TvKey::Ok if self.rows.get(self.at).is_some_and(|r| r.enabled) => {
+                    out = Some(PanelOut::Chosen(self.at));
+                }
+                TvKey::Left => out = Some(PanelOut::Left),
+                TvKey::Right => out = Some(PanelOut::Right),
+                _ => {}
+            }
+        }
+        out
+    }
+    /// Draw the drawer over the screen and read the remote (or a pointer's click).
+    pub fn show(&mut self, ctx: &Context, id: Id, keys: &[TvKey], lamp: C) -> Option<PanelOut> {
+        let mut out = self.step(keys);
+        let screen = ctx.screen_rect();
+        let u = unit(ctx);
+        let now = ctx.input(|i| i.time);
+        let since = *self.since.get_or_insert(now);
+        let t = if still(ctx) {
+            1.
+        } else {
+            ease_out(((now - since) / 0.2).clamp(0., 1.) as f32)
+        };
+        if t < 1. {
+            ctx.request_repaint();
+        }
+        let w = PANEL_W * u;
+        let drawer = Rect::from_min_max(
+            pos2(screen.right() - w * t, screen.top()),
+            pos2(screen.right() - w * t + w, screen.bottom()),
+        );
+        egui::Area::new(id)
+            .order(Order::Foreground)
+            .fixed_pos(screen.min)
+            .constrain(false)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(screen);
+                let p = ui.painter();
+                // The page steps back behind a scrim; the drawer is near-black glass.
+                p.rect_filled(screen, 0., C::from_black_alpha((150. * t) as u8));
+                shadow(p, drawer, 0., C::from_black_alpha(200), 40, 0);
+                p.rect_filled(drawer, 0., C::from_rgb(14, 14, 16));
+                p.vline(
+                    drawer.left(),
+                    drawer.y_range(),
+                    Stroke::new(1.0_f32, white(0.1)),
+                );
+                let left = drawer.left() + 48. * u;
+                let right = drawer.right() - SAFE_X * u;
+                let mut y = screen.top() + (SAFE_Y + 24.) * u;
+                let title = limited(p, &self.title, head(40. * u), WHITE, right - left, 2);
+                let th = title.size().y;
+                p.galley(pos2(left, y), title, WHITE);
+                y += th + 6. * u;
+                if !self.note.is_empty() {
+                    let note = limited(
+                        p,
+                        &self.note,
+                        FontId::proportional(22. * u),
+                        GREY,
+                        right - left,
+                        2,
+                    );
+                    let nh = note.size().y;
+                    p.galley(pos2(left, y), note, GREY);
+                    y += nh;
+                }
+                y += 28. * u;
+                if self.rows.is_empty() {
+                    let text = if self.waiting {
+                        "Checking your providers…"
+                    } else if self.note.is_empty() {
+                        "Nothing to choose here."
+                    } else {
+                        ""
+                    };
+                    p.text(
+                        pos2(left, y + 20. * u),
+                        Align2::LEFT_TOP,
+                        text,
+                        FontId::proportional(24. * u),
+                        GREY,
+                    );
+                    if self.waiting {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                    }
+                    return;
+                }
+                // The list slides so the focused row stays in view, a third of the way down
+                // once the rows run past the drawer.
+                let gap = 12. * u;
+                let tops: Vec<f32> = self
+                    .rows
+                    .iter()
+                    .scan(0., |acc, r| {
+                        let top = *acc;
+                        *acc += r.height() * u + gap;
+                        Some(top)
+                    })
+                    .collect();
+                let total = tops.last().copied().unwrap_or(0.)
+                    + self.rows.last().map_or(0., |r| r.height() * u);
+                let room = screen.bottom() - SAFE_Y * u - y;
+                let at = self.at.min(self.rows.len() - 1);
+                let want = (tops[at] - room / 3.).clamp(0., (total - room).max(0.));
+                let scroll = glide(ctx, id.with("scroll"), want, 0.14);
+                let list = Rect::from_min_max(
+                    pos2(drawer.left(), y),
+                    pos2(drawer.right(), screen.bottom() - SAFE_Y * u + 8. * u),
+                );
+                let lp = p.with_clip_rect(list.intersect(screen));
+                for (i, row) in self.rows.iter().enumerate() {
+                    let top = y + tops[i] - scroll;
+                    let r =
+                        Rect::from_min_size(pos2(left, top), vec2(right - left, row.height() * u));
+                    if r.bottom() < list.top() || r.top() > list.bottom() {
+                        continue;
+                    }
+                    let resp = ui.interact(r.intersect(list), id.with(i), Sense::click());
+                    resp.widget_info(|| {
+                        WidgetInfo::labeled(WidgetType::Button, row.enabled, &row.label)
+                    });
+                    if resp.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
+                        self.at = i;
+                    }
+                    let lit = ctx.animate_bool_with_time(id.with(("lit", i)), i == at, 0.1);
+                    big_row(&lp, r, row, lit, lamp, u);
+                    if resp.clicked() && row.enabled {
+                        out = Some(PanelOut::Chosen(i));
+                    }
+                }
+                if scroll > 1. {
+                    chevron(
+                        &lp,
+                        pos2((left + right) / 2., list.top() + 6. * u),
+                        -std::f32::consts::FRAC_PI_2,
+                        white(0.5),
+                        u,
+                    );
+                }
+                if total - scroll > room + 1. {
+                    chevron(
+                        &lp,
+                        pos2((left + right) / 2., list.bottom() - 12. * u),
+                        std::f32::consts::FRAC_PI_2,
+                        white(0.5),
+                        u,
+                    );
+                }
+            });
+        out
+    }
+}
+
+/// A round action for a TV page: glass at rest, pearl with black ink and a ring when focused.
+/// Its name shows under it only while it has the focus. `on` tints the icon with the lamp
+/// (saved, liked) and fills it.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::app) fn orb(
+    p: &Painter,
+    c: Pos2,
+    icon: &'static icons::Icon,
+    label: &str,
+    lit: f32,
+    on: bool,
+    lamp: C,
+    u: f32,
+) {
+    let d = ORB * u * (1. + 0.06 * lit);
+    let r = Rect::from_center_size(c, Vec2::splat(d));
+    shadow(p, r, d / 2., C::from_black_alpha(120), 16, 4);
+    p.circle_filled(c, d / 2., glass(C::BLACK, 0.55).lerp_to_gamma(WHITE, lit));
+    if lit < 0.99 {
+        rim(p, r, d / 2., edge(), sheen(), 1. - lit);
+    }
+    let ink = if on && lit < 0.5 {
+        lamp
+    } else {
+        white(0.92).lerp_to_gamma(C::BLACK, lit)
+    };
+    icons::paint(
+        p,
+        Rect::from_center_size(c, Vec2::splat(34. * u)),
+        icon,
+        ink,
+        on,
+    );
+    if lit > 0.01 {
+        tv_ring(p, r, d / 2., u, lit);
+        let g = p.layout_no_wrap(label.to_owned(), strong(22. * u), white(0.92 * lit));
+        p.galley(
+            pos2(c.x - g.size().x / 2., r.bottom() + 14. * u),
+            g,
+            white(0.92 * lit),
+        );
+    }
+}
+/// The orbs' size, in 1080p pixels.
+pub(in crate::app) const ORB: f32 = 76.;
+
+/// The season selector in the Episodes header: "‹ Season 2 ›", the arrows showing only
+/// where there is a season to go to.
+pub(in crate::app) fn season_chip(
+    p: &Painter,
+    left_mid: Pos2,
+    label: &str,
+    lit: f32,
+    prev: bool,
+    next: bool,
+    u: f32,
+) -> Rect {
+    let g = p.layout_no_wrap(label.to_owned(), strong(26. * u), WHITE);
+    let r = Rect::from_min_size(
+        pos2(left_mid.x, left_mid.y - 26. * u),
+        vec2(g.size().x + 112. * u, 52. * u),
+    );
+    p.rect_filled(r, 26. * u, white(0.08).lerp_to_gamma(WHITE, lit));
+    if lit > 0.01 {
+        tv_ring(p, r, 26. * u, u, lit);
+    } else {
+        rim(p, r, 26. * u, edge(), sheen(), 1.);
+    }
+    let ink = WHITE.lerp_to_gamma(C::BLACK, lit);
+    let faint = |on: bool| if on { ink } else { ink.gamma_multiply(0.25) };
+    chevron(
+        p,
+        pos2(r.left() + 30. * u, r.center().y),
+        std::f32::consts::PI,
+        faint(prev),
+        u,
+    );
+    chevron(
+        p,
+        pos2(r.right() - 30. * u, r.center().y),
+        0.,
+        faint(next),
+        u,
+    );
+    p.text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        label,
+        strong(26. * u),
+        ink,
+    );
+    r
+}
+
+/// A landscape episode card: the still, "E3" and the title over a shade at its foot, the
+/// runtime, and how far it has been watched. Focused (`lift` 1) it stands larger in the ring.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::app) fn episode_card(
+    p: &Painter,
+    r: Rect,
+    still: Option<&egui::TextureHandle>,
+    tag: &str,
+    title: &str,
+    runtime: &str,
+    progress: f32,
+    seen: bool,
+    lift: f32,
+    lamp: C,
+    u: f32,
+) {
+    let scale = 1. + 0.08 * ease_out(lift);
+    let r = Rect::from_center_size(r.center(), r.size() * scale);
+    let radius = 14. * u;
+    shadow(p, r, radius, C::from_black_alpha(110), 18, 6);
+    p.rect_filled(r, radius, SEAT);
+    if let Some(tex) = still {
+        art::cover(p, r, tex, radius.round() as u8);
+    }
+    let clip = p.with_clip_rect(r.intersect(p.clip_rect()));
+    let veil = Rect::from_min_max(pos2(r.left(), r.top() + r.height() * 0.3), r.max);
+    art::gradient(
+        &clip,
+        veil,
+        C::from_black_alpha(0),
+        C::from_black_alpha(230),
+        true,
+    );
+    let room = r.width() - 28. * u;
+    let name = one(p, title, head(22. * u), WHITE, room);
+    let mut line = tag.to_owned();
+    if !runtime.is_empty() {
+        line.push_str(" · ");
+        line.push_str(runtime);
+    }
+    let sub = one(p, &line, strong(20. * u), white(0.8), room);
+    let ly = r.bottom() - 22. * u - sub.size().y;
+    p.galley(
+        pos2(r.left() + 14. * u, ly - name.size().y - 2. * u),
+        name,
+        WHITE,
+    );
+    p.galley(pos2(r.left() + 14. * u, ly), sub, white(0.8));
+    if seen && progress <= 0.01 {
+        let c = pos2(r.right() - 26. * u, r.top() + 26. * u);
+        p.circle_filled(c, 16. * u, C::from_black_alpha(170));
+        icons::paint(
+            p,
+            Rect::from_center_size(c, Vec2::splat(20. * u)),
+            &icons::CHECK,
+            WHITE,
+            true,
+        );
+    }
+    if progress > 0.01 {
+        let track = Rect::from_min_max(
+            r.left_bottom() + vec2(14. * u, -12. * u),
+            r.right_bottom() + vec2(-14. * u, -7. * u),
+        );
+        p.rect_filled(track, 2. * u, white(0.25));
+        let mut lit = track;
+        lit.set_width(track.width() * progress.clamp(0., 1.));
+        p.rect_filled(lit, 2. * u, lamp);
+    }
+    p.rect_stroke(
+        r,
+        radius,
+        Stroke::new(1.0_f32, edge().lerp_to_gamma(white(0.5), lift)),
+        StrokeKind::Inside,
+    );
+    let dim = 0.3 * (1. - lift);
+    if dim > 0.005 {
+        p.rect_filled(r, radius, C::from_black_alpha((dim * 255.).round() as u8));
+    }
+    if lift > 0.01 {
+        tv_ring(p, r, radius, u, lift);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_panel_moves_within_its_rows_and_never_chooses_a_dimmed_one() {
+        let rows = vec![
+            Row::new("One"),
+            Row::new("Two").enabled(false),
+            Row::new("Three").end(RowEnd::Check(true)),
+        ];
+        let mut p = TvPanel::new("Pick", rows).at_current();
+        assert_eq!(p.at, 2);
+        assert_eq!(p.step(&[TvKey::Down]), None);
+        assert_eq!(p.at, 2);
+        assert_eq!(p.step(&[TvKey::Up, TvKey::Ok]), None);
+        assert_eq!(p.at, 1);
+        assert_eq!(p.step(&[TvKey::Up, TvKey::Ok]), Some(PanelOut::Chosen(0)));
+        assert_eq!(p.step(&[TvKey::NextPage]), None);
+        assert_eq!(p.at, 2);
+    }
+    #[test]
+    fn keys_are_taken_only_when_claimed_and_only_for_their_pass() {
+        let ctx = Context::default();
+        let mut k = Keys::default();
+        let press = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let mut raw = RawInput {
+            events: vec![press(Key::ArrowDown), press(Key::Escape)],
+            ..Default::default()
+        };
+        assert!(!k.hook(&ctx, &mut raw));
+        assert_eq!(raw.events.len(), 2);
+        k.claim();
+        assert!(k.hook(&ctx, &mut raw));
+        // Back stays with the app's Back chain.
+        assert_eq!(raw.events.len(), 1);
+        assert_eq!(k.take(&ctx), vec![TvKey::Down]);
+        assert!(k.take(&ctx).is_empty());
+    }
+}

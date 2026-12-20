@@ -968,19 +968,6 @@ impl App {
             }
             ctx.request_repaint();
         }
-        // A television's title page always has the remote on Play: with nothing to point
-        // at, a remote has no other way in (and never lands on Like or Not for me).
-        if crate::is_tv()
-            && self.detail.is_some()
-            && !menu
-            && self.sources.is_none()
-            && !self.tv.pointer.on
-            && !self.tv.spine.open
-            && ctx.memory(|m| m.focused().is_none())
-        {
-            ctx.data_mut(|d| d.insert_temp(Id::new(SEED), true));
-            ctx.request_repaint();
-        }
         // First arrow press with nothing focused: give the remote (or keyboard) a
         // starting point. On a film stage that is Play; elsewhere the first control.
         let arrows = ctx.input(|i| {
@@ -1039,7 +1026,13 @@ impl App {
         }
         let shelves = if tv { self.tv_shelves() } else { None };
         self.tv.channels.active = shelves.is_some();
-        if let Some(shelves) = shelves {
+        let title = self.detail.clone().filter(|_| tv);
+        if let Some(m) = title {
+            // The title page moves its own focus (see `tv_title`).
+            let keys = !overlay && !self.tv.spine.open;
+            let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
+            self.tv_title(&mut child, screen, &m, keys);
+        } else if let Some(shelves) = shelves {
             let keys = !overlay && !self.tv.spine.open;
             let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
             self.tv_channels(&mut child, screen, &shelves, keys);
@@ -1059,6 +1052,10 @@ impl App {
             self.tv.pointer.paint(&ctx, unit);
         }
         if self.detail.is_none() {
+            // A title opened again starts on Play.
+            if !self.tv.title.is_fresh() {
+                self.tv.title = Default::default();
+            }
             // The last film page's sections hold its title page; they go with the page.
             details::forget_sections(&ctx);
         }
@@ -1149,7 +1146,11 @@ impl App {
     /// an add-on link's dialog, the toast and the update notice.
     fn overlays(&mut self, ui: &mut Ui, ctx: &Context, screen: Rect, body: Rect, foot: f32) {
         let ctx = ctx.clone();
-        self.show_sources(&ctx);
+        if crate::is_tv() {
+            self.tv_sources(&ctx);
+        } else {
+            self.show_sources(&ctx);
+        }
         // The trailer theatre says what it is doing on its own card.
         let theatre = self.theatre.as_ref().is_some_and(Theatre::overlay);
         self.theatre_cards(&ctx, screen);
