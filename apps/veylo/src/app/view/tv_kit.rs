@@ -613,29 +613,32 @@ pub(in crate::app) fn episode_card(
         art::cover(p, r, tex, radius.round() as u8);
     }
     let clip = p.with_clip_rect(r.intersect(p.clip_rect()));
-    let veil = Rect::from_min_max(pos2(r.left(), r.top() + r.height() * 0.3), r.max);
+    // Dark enough under the words that a still's own lettering never reads through.
+    let veil = Rect::from_min_max(pos2(r.left(), r.top() + r.height() * 0.2), r.max);
     art::gradient(
         &clip,
         veil,
         C::from_black_alpha(0),
-        C::from_black_alpha(230),
+        C::from_black_alpha(250),
         true,
     );
     let room = r.width() - 28. * u;
     let name = one(p, title, head(22. * u), WHITE, room);
-    let mut line = tag.to_owned();
-    if !runtime.is_empty() {
-        line.push_str(" · ");
-        line.push_str(runtime);
-    }
-    let sub = one(p, &line, strong(20. * u), white(0.8), room);
-    let ly = r.bottom() - 22. * u - sub.size().y;
-    p.galley(
-        pos2(r.left() + 14. * u, ly - name.size().y - 2. * u),
-        name,
-        WHITE,
-    );
-    p.galley(pos2(r.left() + 14. * u, ly), sub, white(0.8));
+    let line = [tag, runtime]
+        .into_iter()
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let bottom = r.bottom() - 22. * u;
+    let ly = if line.is_empty() {
+        bottom
+    } else {
+        let sub = one(p, &line, strong(20. * u), white(0.8), room);
+        let ly = bottom - sub.size().y;
+        p.galley(pos2(r.left() + 14. * u, ly), sub, white(0.8));
+        ly - 2. * u
+    };
+    p.galley(pos2(r.left() + 14. * u, ly - name.size().y), name, WHITE);
     if seen && progress <= 0.01 {
         let c = pos2(r.right() - 26. * u, r.top() + 26. * u);
         p.circle_filled(c, 16. * u, C::from_black_alpha(170));

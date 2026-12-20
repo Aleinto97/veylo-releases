@@ -555,7 +555,11 @@ impl App {
                         let tex = clip
                             .and_then(|c| self.art.get(&ctx, &c.thumbnail(), 480))
                             .map(|(t, _)| t);
-                        let kind = clip.map_or("Trailer", |c| c.kind.as_str());
+                        // The kind only when the name does not already say it.
+                        let kind = clip
+                            .map(|c| c.kind.as_str())
+                            .filter(|k| !k.eq_ignore_ascii_case(&name))
+                            .unwrap_or("");
                         episode_card(
                             &cp,
                             r,
