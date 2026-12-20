@@ -251,6 +251,11 @@ pub(crate) fn picture_scissor(transform: [f32; 4], width: u32, height: u32) -> O
 /// The presentation shader source.
 pub const SHADER_SOURCE: &str = include_str!("shader.wgsl");
 
+/// Bytes of the wgpu renderer's Dolby Vision reshaping buffer (`dovi` in
+/// `shader.wgsl`).
+#[cfg(feature = "wgpu-render")]
+const DOVI_BUFFER_BYTES: u64 = (crate::bitstream::dovi_rpu::DOVI_GPU_VEC4S * 16) as u64;
+
 /// Uniform slots of a renderer: draws per submission that keep their own
 /// uniforms (the ring wraps after that many).
 #[cfg(feature = "wgpu-render")]
@@ -879,8 +884,11 @@ pub struct RenderParams {
     /// (`(0.25, 0.0)` for the default left siting).
     pub chroma_shift_x: f32,
     pub chroma_shift_y: f32,
+    /// 1 = reshape a Dolby Vision IPT picture with the frame's RPU (the
+    /// renderer's reshaping buffer), 0 = take the base layer as it is.
+    pub dovi: u32,
     /// Keeps the struct a multiple of 16 bytes.
-    pub reserved: [u32; 2],
+    pub reserved: u32,
 }
 
 impl Default for RenderParams {
@@ -908,7 +916,8 @@ impl Default for RenderParams {
             perceptual_gamut: 0,
             chroma_shift_x: 0.25,
             chroma_shift_y: 0.0,
-            reserved: [0; 2],
+            dovi: 0,
+            reserved: 0,
         }
     }
 }
@@ -946,6 +955,13 @@ impl RenderParams {
     /// Overrides the HDR source peak (e.g. from MaxCLL / mastering metadata).
     pub fn with_peak_nits(mut self, nits: f32) -> Self {
         self.peak_nits = nits.max(self.ref_white_nits);
+        self
+    }
+
+    /// Turns the Dolby Vision RPU reshaping on (`true` only for an IPT
+    /// picture whose reshaping is in the renderer's buffer).
+    pub fn with_dovi(mut self, on: bool) -> Self {
+        self.dovi = u32::from(on);
         self
     }
 
@@ -1137,6 +1153,25 @@ pub fn source_peak_nits(
             .unwrap_or(PQ_DEFAULT_PEAK_NITS),
         other => default_peak_nits(other),
     }
+}
+
+/// HDR metadata a renderer takes the tone-mapping peak from: for a Dolby
+/// Vision IPT-PQ-c2 picture with an RPU, the scene's maximum from L1 (as
+/// MaxCLL, so the curve follows the scene) over the L6 values and the
+/// frame's own; any other picture's own metadata as it is.
+pub fn tone_mapping_metadata(
+    color_space: ColorSpace,
+    metadata: &HdrMetadata,
+    dovi: Option<&crate::DoviReshape>,
+) -> HdrMetadata {
+    let Some(dovi) = dovi.filter(|_| color_space == ColorSpace::DolbyVisionIpt) else {
+        return *metadata;
+    };
+    let mut out = metadata.merge_fallback(&dovi.hdr_metadata());
+    if let Some(peak) = dovi.peak_nits() {
+        out.max_cll = Some(peak.round().max(1.0) as u32);
+    }
+    out
 }
 
 /// Shader `color_range` value: 0 = limited, 1 = full.
@@ -1547,6 +1582,7 @@ pub fn generate_test_nv12_frame(width: u32, height: u32, frame_idx: u32) -> Vide
         sar: (1, 1),
         rotation_deg: 0,
         chroma_location: crate::ChromaLocation::default(),
+        dovi: None,
     }
 }
 
@@ -1681,6 +1717,7 @@ pub fn generate_test_p010_hdr10_frame(width: u32, height: u32, frame_idx: u32) -
         sar: (1, 1),
         rotation_deg: 0,
         chroma_location: crate::ChromaLocation::default(),
+        dovi: None,
     }
 }
 
@@ -1809,6 +1846,13 @@ struct RenderCore {
     params_next: std::cell::Cell<u32>,
     /// Dynamic offset of the slot written last.
     params_offset: std::cell::Cell<u32>,
+    /// The Dolby Vision reshaping of the current frame
+    /// ([`DOVI_GPU_VEC4S`](crate::bitstream::dovi_rpu::DOVI_GPU_VEC4S)
+    /// `vec4`s, binding 7); written only when the reshaping changes.
+    dovi_buffer: wgpu::Buffer,
+    /// What `dovi_buffer` holds; `None` when the frame has no RPU (the
+    /// buffer then keeps stale data the shader does not read).
+    dovi: Option<std::sync::Arc<crate::DoviReshape>>,
     textures: Option<FrameTextures>,
     p010_path: P010Path,
     color_space: ColorSpace,
@@ -1983,6 +2027,16 @@ impl RenderCore {
                 },
                 texture_entry(5, uint),
                 texture_entry(6, uint),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(DOVI_BUFFER_BYTES),
+                    },
+                    count: None,
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2033,6 +2087,12 @@ impl RenderCore {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let dovi_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("veylo-player Dolby Vision reshaping"),
+            size: DOVI_BUFFER_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         Self {
             device,
@@ -2044,6 +2104,8 @@ impl RenderCore {
             params_stride,
             params_next: std::cell::Cell::new(0),
             params_offset: std::cell::Cell::new(0),
+            dovi_buffer,
+            dovi: None,
             textures: None,
             p010_path,
             color_space: ColorSpace::default(),
@@ -2105,7 +2167,26 @@ impl RenderCore {
         self.color_space = frame.color_space;
         self.transfer = effective_transfer(frame.color_space, frame.transfer);
         self.color_range = frame.color_range;
-        self.hdr_metadata = frame.hdr_metadata;
+        let dovi = frame
+            .dovi
+            .as_ref()
+            .filter(|_| frame.color_space == ColorSpace::DolbyVisionIpt);
+        self.hdr_metadata =
+            tone_mapping_metadata(frame.color_space, &frame.hdr_metadata, dovi.map(|d| &**d));
+        match dovi {
+            // Reshaping changes per scene, not per frame: most frames
+            // share their predecessor's (the same Arc, or equal data).
+            Some(d)
+                if self.dovi.as_ref().is_some_and(|old| {
+                    std::sync::Arc::ptr_eq(old, d) || old.gpu_data() == d.gpu_data()
+                }) => {}
+            Some(d) => {
+                self.queue
+                    .write_buffer(&self.dovi_buffer, 0, bytemuck::cast_slice(d.gpu_data()));
+                self.dovi = Some(std::sync::Arc::clone(d));
+            }
+            None => self.dovi = None,
+        }
         self.sar = frame.sar;
         self.rotation_deg = frame.rotation_deg;
         self.chroma_location = frame.chroma_location;
@@ -2134,7 +2215,8 @@ impl RenderCore {
         .with_transfer(self.transfer)
         .with_color_range(self.color_range)
         .with_chroma_location(self.chroma_location)
-        .with_p010_path(self.p010_path);
+        .with_p010_path(self.p010_path)
+        .with_dovi(self.color_space == ColorSpace::DolbyVisionIpt && self.dovi.is_some());
         let params = if self.transfer == TransferFunction::Sdr {
             params
         } else {
@@ -2268,6 +2350,10 @@ impl RenderCore {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: wgpu::BindingResource::TextureView(uv_int_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: self.dovi_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -3905,6 +3991,52 @@ mod hdr_math_tests {
         assert_eq!((p.chroma_shift_x, p.chroma_shift_y), (0.25, 0.25));
     }
 
+    /// The three shaders read the Dolby Vision reshaping in the layout
+    /// [`crate::DoviReshape::gpu_data`] packs it in.
+    #[cfg(not(windows))]
+    #[test]
+    fn shaders_carry_the_dolby_vision_reshaping_layout() {
+        use crate::bitstream::dovi_rpu::{DOVI_COMP_VEC4S, DOVI_GPU_VEC4S, MAX_PIECES};
+        let d3d11 = include_str!("d3d11.rs");
+        let start = d3d11.find("const HLSL: &str = r#\"").expect("HLSL source");
+        let hlsl = &d3d11[start..];
+        let hlsl = &hlsl[..hlsl.find("\"#;").expect("end of the HLSL source")];
+        assert_eq!(DOVI_GPU_VEC4S, 1 + 3 * DOVI_COMP_VEC4S);
+        for (name, src, needles) in [
+            (
+                "WGSL",
+                SHADER_SOURCE,
+                [
+                    format!("data: array<vec4<f32>, {DOVI_GPU_VEC4S}>"),
+                    format!("const DOVI_COMP_VEC4S: u32 = {DOVI_COMP_VEC4S}u;"),
+                    format!("const DOVI_MAX_PIECES: u32 = {MAX_PIECES}u;"),
+                ],
+            ),
+            (
+                "GLSL",
+                dmabuf_egl::FRAGMENT_BODY,
+                [
+                    format!("const int DOVI_VEC4S = {DOVI_GPU_VEC4S};"),
+                    format!("const int DOVI_COMP_VEC4S = {DOVI_COMP_VEC4S};"),
+                    format!("const int DOVI_MAX_PIECES = {MAX_PIECES};"),
+                ],
+            ),
+            (
+                "HLSL",
+                hlsl,
+                [
+                    format!("float4 u_dovi_data[{DOVI_GPU_VEC4S}];"),
+                    format!("static const int DOVI_COMP_VEC4S = {DOVI_COMP_VEC4S};"),
+                    format!("static const int DOVI_MAX_PIECES = {MAX_PIECES};"),
+                ],
+            ),
+        ] {
+            for needle in needles {
+                assert!(src.contains(&needle), "{name} lacks `{needle}`");
+            }
+        }
+    }
+
     // The GLSL lives in dmabuf_egl.rs, which Windows does not build; Linux CI
     // checks all three sources.
     #[cfg(not(windows))]
@@ -4779,6 +4911,7 @@ mod tests {
             sar: (1, 1),
             rotation_deg: 0,
             chroma_location: crate::ChromaLocation::default(),
+            dovi: None,
         }
     }
 
@@ -6155,6 +6288,98 @@ mod tests {
         );
         frame.color_range = crate::ColorRange::Full;
         frame
+    }
+
+    /// wgpu: a Dolby Vision frame with an RPU looks like the same picture
+    /// reshaped on the CPU ([`crate::DoviReshape::apply`]) and drawn
+    /// without one, and differs from the base layer drawn as it is.
+    #[test]
+    fn gpu_dolby_vision_rpu_reshaping_matches_the_cpu_reshaping() {
+        let patches: [[u16; 3]; 6] = [
+            [250, 512, 512],
+            // Off the test RPU's luma pivots (400, 800): a sample right on one
+            // takes either piece, as the GPU's division rounds.
+            [410, 560, 480],
+            [520, 450, 600],
+            [450, 530, 500],
+            [600, 512, 430],
+            [350, 470, 540],
+        ];
+        let (w, h) = (240, 8);
+        let Some(mut renderer) = offscreen(w, h, None) else {
+            return;
+        };
+        let reshape = std::sync::Arc::new(
+            crate::bitstream::dovi_rpu::RpuParser::new()
+                .parse(&crate::bitstream::dovi_rpu::tests::p5_reshaping_nal())
+                .expect("RPU")
+                .reshape(),
+        );
+        let dv = |codes: &[[u16; 3]]| {
+            let mut frame = p010_bars_frame(
+                w,
+                h,
+                codes,
+                ColorSpace::DolbyVisionIpt,
+                TransferFunction::Pq,
+            );
+            frame.color_range = crate::ColorRange::Full;
+            // Every frame gets the tone curve of the RPU's L1 peak.
+            frame.hdr_metadata = tone_mapping_metadata(
+                ColorSpace::DolbyVisionIpt,
+                &HdrMetadata::default(),
+                Some(&reshape),
+            );
+            frame
+        };
+        let plain = dv(&patches);
+        let mut with_rpu = plain.clone();
+        with_rpu.hdr_metadata = HdrMetadata::default();
+        with_rpu.dovi = Some(std::sync::Arc::clone(&reshape));
+        let o = reshape.nonlinear_offset;
+        let code = |v: f32, zero: f32| (v * 1023.0 + zero).round().clamp(0.0, 1023.0) as u16;
+        let reshaped_codes: Vec<[u16; 3]> = patches
+            .iter()
+            .map(|p| {
+                let [i, pp, t] = reshape.apply(p.map(|c| f32::from(c) / 1023.0));
+                [
+                    code(i - o[0], 0.0),
+                    code(pp - o[1], 512.0),
+                    code(t - o[2], 512.0),
+                ]
+            })
+            .collect();
+        let reshaped = dv(&reshaped_codes);
+        let got = renderer
+            .render(&with_rpu, FitMode::Stretch)
+            .expect("DV render");
+        assert_eq!(renderer.params(FitMode::Stretch).dovi, 1);
+        let want = renderer
+            .render(&reshaped, FitMode::Stretch)
+            .expect("CPU-reshaped render");
+        let base = renderer
+            .render(&plain, FitMode::Stretch)
+            .expect("plain render");
+        assert_eq!(renderer.params(FitMode::Stretch).dovi, 0);
+        let mut moved = 0.0f64;
+        for k in 0..patches.len() as u32 {
+            // Centre of the patch, away from the chroma blend at its edges.
+            let x = k * 40 + 20;
+            let (g, r, b) = (
+                rgb_at(&got, w, x, 4),
+                rgb_at(&want, w, x, 4),
+                rgb_at(&base, w, x, 4),
+            );
+            eprintln!("wgpu DV patch {k}: RPU {g:?}, CPU-reshaped {r:?}, no RPU {b:?}");
+            assert_close(g, r, 2.0, &format!("patch {k}"));
+            moved = (0..3).map(|c| (g[c] - b[c]).abs()).fold(moved, f64::max);
+        }
+        assert!(moved >= 4.0, "the RPU changes the picture ({moved})");
+        // Back to the RPU frame: the buffer still holds its reshaping.
+        let again = renderer
+            .render(&with_rpu, FitMode::Stretch)
+            .expect("DV render");
+        assert_eq!(again, got);
     }
 
     /// wgpu: neutral IPT greys come out neutral and as bright as the HDR10

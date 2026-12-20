@@ -91,13 +91,13 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
 
 use super::hdr_policy::{self, DisplayHdr, HdrDeclined, HdrOutput, HdrPref};
 use super::{
-    dcomp_windows, effective_transfer, picture_scissor, source_peak_nits, DmaBufImportPath,
-    DrawInfo, DrawPath, HdrToneMapMode, OutputGamut, RenderParams, UploadIdentity,
-    VideoRenderSettings, PQ_DEFAULT_PEAK_NITS, SDR_REFERENCE_WHITE_NITS,
+    dcomp_windows, effective_transfer, picture_scissor, source_peak_nits, tone_mapping_metadata,
+    DmaBufImportPath, DrawInfo, DrawPath, HdrToneMapMode, OutputGamut, RenderParams,
+    UploadIdentity, VideoRenderSettings, PQ_DEFAULT_PEAK_NITS, SDR_REFERENCE_WHITE_NITS,
 };
 use crate::hwdec::d3d11_windows::{self, D3d11Picture, SharedDevice};
 use crate::{
-    ColorRange, ColorSpace, FitMode, HdrMetadata, PixelFormat, PlayerError, Result,
+    ColorRange, ColorSpace, DoviReshape, FitMode, HdrMetadata, PixelFormat, PlayerError, Result,
     TransferFunction, VideoFrame, ZeroCopyFrame,
 };
 
@@ -801,6 +801,8 @@ struct PictureMeta<'a> {
     hdr_metadata: &'a HdrMetadata,
     sar: (u32, u32),
     rotation_deg: u16,
+    /// The frame's Dolby Vision RPU reshaping.
+    dovi: Option<&'a Arc<DoviReshape>>,
 }
 
 /// Where the picture's pixels are.
@@ -912,6 +914,10 @@ pub struct D3d11Renderer {
     /// the driver's staging ring, one PCIe copy per frame.
     dynamic_planes: bool,
     params: ID3D11Buffer,
+    /// `cbuffer Dovi` and the reshaping it holds (`None`: nothing yet, or
+    /// a new device).
+    dovi: ID3D11Buffer,
+    dovi_held: Option<Arc<DoviReshape>>,
     sampler: ID3D11SamplerState,
     rasterizer: ID3D11RasterizerState,
     /// `rasterizer` with the scissor test on (letterboxed pictures).
@@ -1044,11 +1050,16 @@ fn hdr10_metadata(m: &HdrMetadata, peak: f32) -> DXGI_HDR_METADATA_HDR10 {
     }
 }
 
+/// Bytes of `cbuffer Dovi`.
+const DOVI_BYTES: u32 = (crate::bitstream::dovi_rpu::DOVI_GPU_VEC4S * 16) as u32;
+
 /// Pipeline objects bound to one device (made again on a recreated one).
 struct Pipeline {
     vs: ID3D11VertexShader,
     ps_target: &'static str,
     params: ID3D11Buffer,
+    /// `cbuffer Dovi` (b1): the Dolby Vision reshaping.
+    dovi: ID3D11Buffer,
     sampler: ID3D11SamplerState,
     rasterizer: ID3D11RasterizerState,
     rasterizer_scissor: ID3D11RasterizerState,
@@ -1070,7 +1081,7 @@ fn create_pipeline(bundle: &DeviceBundle) -> Result<Pipeline> {
     let vs_code = compile("vs_main", vs_target, PsFeatures::ALL)?;
     let device = &bundle.device;
     // SAFETY: resource creation on a live device; out values owned.
-    let (vs, params, sampler, rasterizer, rasterizer_scissor) = unsafe {
+    let (vs, params, dovi, sampler, rasterizer, rasterizer_scissor) = unsafe {
         let mut vs = None;
         device
             .CreateVertexShader(&vs_code, None, Some(&mut vs))
@@ -1090,6 +1101,23 @@ fn create_pipeline(bundle: &DeviceBundle) -> Result<Pipeline> {
                 Some(&mut params),
             )
             .map_err(|e| render_err("CreateBuffer", e))?;
+        // Written only when the reshaping changes (per scene), so a
+        // DEFAULT buffer filled by UpdateSubresource.
+        let mut dovi = None;
+        device
+            .CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: DOVI_BYTES,
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                    StructureByteStride: 0,
+                },
+                None,
+                Some(&mut dovi),
+            )
+            .map_err(|e| render_err("CreateBuffer (Dolby Vision)", e))?;
         let mut sampler = None;
         device
             .CreateSamplerState(
@@ -1133,6 +1161,7 @@ fn create_pipeline(bundle: &DeviceBundle) -> Result<Pipeline> {
         (
             vs.ok_or_else(missing)?,
             params.ok_or_else(missing)?,
+            dovi.ok_or_else(missing)?,
             sampler.ok_or_else(missing)?,
             rasterizer.ok_or_else(missing)?,
             rasterizer_scissor.ok_or_else(missing)?,
@@ -1142,6 +1171,7 @@ fn create_pipeline(bundle: &DeviceBundle) -> Result<Pipeline> {
         vs,
         ps_target,
         params,
+        dovi,
         sampler,
         rasterizer,
         rasterizer_scissor,
@@ -1264,6 +1294,8 @@ impl D3d11Renderer {
             ps_variants: Vec::new(),
             dynamic_planes,
             params: pipeline.params,
+            dovi: pipeline.dovi,
+            dovi_held: None,
             sampler: pipeline.sampler,
             rasterizer: pipeline.rasterizer,
             rasterizer_scissor: pipeline.rasterizer_scissor,
@@ -1919,6 +1951,29 @@ impl D3d11Renderer {
         }
     }
 
+    /// Puts `dovi`'s reshaping in `cbuffer Dovi` unless it holds it
+    /// already (reshaping changes per scene, not per frame).
+    fn upload_dovi(&mut self, dovi: &Arc<DoviReshape>) -> bool {
+        let data = dovi.gpu_data();
+        if data.len() * 16 != DOVI_BYTES as usize {
+            return false;
+        }
+        let held = self
+            .dovi_held
+            .as_ref()
+            .is_some_and(|h| Arc::ptr_eq(h, dovi) || h.gpu_data() == data);
+        if !held {
+            // SAFETY: the whole of a live DEFAULT constant buffer, from
+            // DOVI_BYTES of data.
+            unsafe {
+                self.context
+                    .UpdateSubresource(&self.dovi, 0, None, data.as_ptr().cast(), 0, 0);
+            }
+            self.dovi_held = Some(Arc::clone(dovi));
+        }
+        true
+    }
+
     /// Hands the picture's static HDR metadata to DXGI (HDR10 surface).
     fn update_hdr_metadata(&mut self, hdr_metadata: &HdrMetadata, peak: f32) {
         if !self.output_pq {
@@ -2168,6 +2223,7 @@ impl D3d11Renderer {
             hdr_metadata: &frame.hdr_metadata,
             sar: frame.sar,
             rotation_deg: frame.rotation_deg,
+            dovi: frame.dovi.as_ref(),
         };
         self.render_picture(Source::Cpu(frame), meta, width, height, fit)
     }
@@ -2199,6 +2255,7 @@ impl D3d11Renderer {
             hdr_metadata: &frame.hdr_metadata,
             sar: frame.sar,
             rotation_deg: frame.rotation_deg,
+            dovi: frame.dovi.as_ref(),
         };
         self.render_picture(Source::Texture(picture), meta, width, height, fit)
     }
@@ -2241,7 +2298,20 @@ impl D3d11Renderer {
         let settings = self.settings;
         let transfer = effective_transfer(frame.color_space, frame.transfer);
         let hdr_picture = transfer != TransferFunction::Sdr;
-        let peak = source_peak_nits(transfer, frame.hdr_metadata, self.forced_peak);
+        // Dolby Vision: the tone curve follows the RPU's scene peak (L1);
+        // the HDR10 surface gets the RPU's static values (L6) where the
+        // stream has none, not the per-scene ones.
+        let dovi = frame
+            .dovi
+            .filter(|_| frame.color_space == ColorSpace::DolbyVisionIpt);
+        let tone_metadata =
+            tone_mapping_metadata(frame.color_space, frame.hdr_metadata, dovi.map(|d| &**d));
+        let static_metadata = frame.dovi.map_or(*frame.hdr_metadata, |d| {
+            frame.hdr_metadata.merge_fallback(&d.hdr_metadata())
+        });
+        let peak = source_peak_nits(transfer, &tone_metadata, self.forced_peak);
+        let static_peak = source_peak_nits(transfer, &static_metadata, self.forced_peak);
+        let dovi_on = dovi.is_some_and(|d| self.upload_dovi(d));
         let surface = (self.width, self.height);
         let picture = (frame.width, frame.height);
         let params = RenderParams::new(frame.format, frame.color_space, picture, surface, fit)
@@ -2317,11 +2387,11 @@ impl D3d11Renderer {
                 params.high_quality as i32,
                 i32::from(self.output_pq),
                 i32::from(from_texture),
-                0,
+                i32::from(dovi_on),
             ],
             src,
         };
-        self.update_hdr_metadata(frame.hdr_metadata, peak);
+        self.update_hdr_metadata(&static_metadata, static_peak);
         self.draw(&shader)?;
         self.last_shader = Some(shader);
         self.draw_info = DrawInfo {
@@ -2667,6 +2737,8 @@ impl D3d11Renderer {
         self.vs = pipeline.vs;
         self.ps_target = pipeline.ps_target;
         self.params = pipeline.params;
+        self.dovi = pipeline.dovi;
+        self.dovi_held = None;
         self.sampler = pipeline.sampler;
         self.rasterizer = pipeline.rasterizer;
         self.rasterizer_scissor = pipeline.rasterizer_scissor;
@@ -2845,9 +2917,11 @@ impl D3d11Renderer {
             ctx.IASetInputLayout(None::<&ID3D11InputLayout>);
             ctx.VSSetShader(&self.vs, None);
             ctx.PSSetShader(&ps, None);
-            let buffers = [Some(self.params.clone())];
-            ctx.VSSetConstantBuffers(0, Some(&buffers));
-            ctx.PSSetConstantBuffers(0, Some(&buffers));
+            ctx.VSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
+            ctx.PSSetConstantBuffers(
+                0,
+                Some(&[Some(self.params.clone()), Some(self.dovi.clone())]),
+            );
             ctx.PSSetShaderResources(0, Some(&views));
             ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             ctx.Draw(3, 0);
@@ -3046,8 +3120,16 @@ cbuffer Params : register(b0) {
     float4 u_enh;            // sharpness, deband, dither LSB, SDR white in HDR10 output
     int4 u_mode0;            // format, colour space, transfer, HDR curve
     int4 u_mode1;            // output gamut, perceptual gamut, range, rotation
-    int4 u_mode2;            // bicubic, HDR10 output, decoder texture, -
+    int4 u_mode2;            // bicubic, HDR10 output, decoder texture, Dolby Vision RPU
     float4 u_src;            // texture_uv = picture_uv * xy + zw (decoder texture)
+};
+
+// A frame's Dolby Vision RPU reshaping, DoviReshape::gpu_data (178 =
+// DOVI_GPU_VEC4S): the offsets, then per component its bounds, interior
+// pivots, one float4 of coefficients per piece and six of MMR weights per
+// piece. Read only when u_dovi is 1.
+cbuffer Dovi : register(b1) {
+    float4 u_dovi_data[178];
 };
 
 #define u_ref_white u_tone.x
@@ -3067,6 +3149,7 @@ cbuffer Params : register(b0) {
 #define u_rotation u_mode1.w
 #define u_hq u_mode2.x
 #define u_output_pq u_mode2.y
+#define u_dovi u_mode2.w
 
 SamplerState samp : register(s0);
 // Every tap goes through these: the colour pipeline works in picture UV
@@ -3157,6 +3240,51 @@ float3 dv_lms_to_bt2020(float3 c) {
         dot(float3(-0.0257268905, -0.0991419206, 1.1248688111), c));
 }
 
+// Dolby Vision RPU reshaping (libplacebo pl_shader_dovi_reshape):
+// component c of the reshaped signal, from the clamped base layer sample
+// sig (fractions of full scale).
+static const int DOVI_COMP_VEC4S = 59;
+static const int DOVI_MAX_PIECES = 8;
+
+float dovi_component(int c, float s, float3 sig) {
+    int base = 1 + c * DOVI_COMP_VEC4S;
+    float4 bounds = u_dovi_data[base];
+    // The piece: one past each interior pivot s reaches (unused pivot
+    // slots hold 1e9).
+    int piece = int(dot(step(u_dovi_data[base + 1], s.xxxx), (float4)1.0)
+        + dot(step(u_dovi_data[base + 2], s.xxxx), (float4)1.0));
+    float4 k = u_dovi_data[base + 3 + piece];
+    float v;
+    if (k.w == 0.0) {
+        // Polynomial of the component itself.
+        v = (k.z * s + k.y) * s + k.x;
+    } else {
+        // MMR (k.w = order) of all three components and their products.
+        int m = base + 3 + DOVI_MAX_PIECES + 6 * piece;
+        float4 x = float4(sig.x * sig.y, sig.x * sig.z, sig.y * sig.z, sig.x * sig.y * sig.z);
+        v = k.x + dot(u_dovi_data[m].xyz, sig) + dot(u_dovi_data[m + 1], x);
+        if (k.w >= 2.0) {
+            v += dot(u_dovi_data[m + 2].xyz, sig * sig) + dot(u_dovi_data[m + 3], x * x);
+            if (k.w >= 3.0) {
+                v += dot(u_dovi_data[m + 4].xyz, sig * sig * sig)
+                    + dot(u_dovi_data[m + 5], x * x * x);
+            }
+        }
+    }
+    return clamp(v, bounds.x, bounds.y);
+}
+
+// A Dolby Vision base layer sample (fractions of full scale) -> reshaped
+// I'P'T' less the RPU's offsets -> PQ-coded L'M'S'.
+float3 dovi_to_lms_pq(float3 sig) {
+    sig = saturate(sig);
+    float3 ipt = float3(
+        dovi_component(0, sig.x, sig),
+        dovi_component(1, sig.y, sig),
+        dovi_component(2, sig.z, sig)) - u_dovi_data[0].xyz;
+    return saturate(dv_ipt_to_lms_pq(ipt.x, ipt.y, ipt.z));
+}
+
 // Y' in [0, 1], Cb/Cr in [-0.5, 0.5]; non-linear RGB in [0, 1] out
 // (for CS_DV_IPT: I, P, T in -> PQ-coded L'M'S' out).
 float3 ycbcr_norm_to_rgb(float y, float cb, float cr, int cs) {
@@ -3174,6 +3302,9 @@ float3 ycbcr_norm_to_rgb(float y, float cb, float cr, int cs) {
 }
 
 float3 ycbcr8_to_rgb(float3 s, int cs) {
+    if (cs == CS_DV_IPT && u_dovi == 1) {
+        return dovi_to_lms_pq(s);
+    }
     if (u_range == RANGE_FULL) {
         return ycbcr_norm_to_rgb(s.x, s.y - 128.0 / 255.0, s.z - 128.0 / 255.0, cs);
     }
@@ -3185,6 +3316,9 @@ float3 ycbcr8_to_rgb(float3 s, int cs) {
 }
 
 float3 p010_to_rgb(float3 codes, int cs) {
+    if (cs == CS_DV_IPT && u_dovi == 1) {
+        return dovi_to_lms_pq(codes / 1023.0);
+    }
     if (u_range == RANGE_FULL) {
         return ycbcr_norm_to_rgb(
             codes.x / 1023.0,

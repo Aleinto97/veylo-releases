@@ -2256,6 +2256,7 @@ pub(super) mod imp {
                 uv_plane,
                 uv_stride: uv_row as u32,
                 chroma_location: crate::ChromaLocation::default(),
+                dovi: None,
             })
         }
 
@@ -2298,6 +2299,7 @@ pub(super) mod imp {
                 chroma_location: crate::ChromaLocation::default(),
                 deinterlace: None,
                 surface_lease: None,
+                dovi: None,
             })
         }
 

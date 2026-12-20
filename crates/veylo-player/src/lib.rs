@@ -29,6 +29,8 @@ pub mod swdec;
 pub mod sync;
 pub mod time;
 
+pub use bitstream::dovi_rpu::DoviReshape;
+
 /// Errors shared by every pipeline stage.
 #[derive(Debug, thiserror::Error)]
 pub enum PlayerError {
@@ -546,6 +548,12 @@ pub struct VideoFrame {
     pub uv_stride: u32,
     /// Where the chroma samples sit (NV12 / P010).
     pub chroma_location: ChromaLocation,
+    /// Dolby Vision reshaping of this picture, from its RPU (set by the
+    /// engine for Dolby Vision HEVC streams; see
+    /// [`bitstream::dovi_rpu::RpuTracker`]). Renderers apply it to
+    /// [`ColorSpace::DolbyVisionIpt`] pictures; `None` keeps the plain
+    /// IPT-PQ-c2 conversion.
+    pub dovi: Option<std::sync::Arc<DoviReshape>>,
 }
 
 impl Drop for VideoFrame {
@@ -682,6 +690,8 @@ pub struct ZeroCopyFrame {
     pub crop_origin: (u32, u32),
     /// Where the chroma samples sit.
     pub chroma_location: ChromaLocation,
+    /// Dolby Vision reshaping of this picture (see [`VideoFrame::dovi`]).
+    pub dovi: Option<std::sync::Arc<DoviReshape>>,
     /// Set by the engine when the picture is interlaced and deinterlacing
     /// is on: the renderer rebuilds the picture from its fields, this one
     /// first (the GPU counterpart of the CPU filter in

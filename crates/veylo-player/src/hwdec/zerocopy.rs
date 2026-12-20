@@ -101,6 +101,7 @@ pub(super) fn video_frame(
         uv_plane,
         uv_stride,
         chroma_location: crate::ChromaLocation::default(),
+        dovi: None,
     }
 }
 
@@ -288,6 +289,7 @@ impl ZeroCopy {
             crop_origin: info.crop_origin,
             chroma_location: info.chroma_location,
             deinterlace: None,
+            dovi: None,
         })
     }
 
@@ -418,6 +420,7 @@ mod tests {
             sar: (1, 1),
             rotation_deg: 0,
             chroma_location: crate::ChromaLocation::default(),
+            dovi: None,
         })];
         assert!(into_dmabufs(out).is_empty());
     }

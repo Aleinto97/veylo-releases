@@ -9,6 +9,7 @@
 //! shared by the codecs (VUI tables, HDR SEI, track fallbacks) is here.
 
 pub mod av1;
+pub mod dovi_rpu;
 pub mod h264;
 pub mod h264_dpb;
 pub mod hevc;

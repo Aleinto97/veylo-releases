@@ -1218,6 +1218,7 @@ mod tests {
             uv_plane: [cb, cr].repeat(cw * ch),
             uv_stride: (cw * 2) as u32,
             chroma_location: veylo_player::ChromaLocation::default(),
+            dovi: None,
         }
     }
 

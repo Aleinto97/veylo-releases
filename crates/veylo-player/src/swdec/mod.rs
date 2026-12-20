@@ -1234,6 +1234,7 @@ fn make_frame(
         uv_plane,
         uv_stride: packed.uv_stride,
         chroma_location: crate::ChromaLocation::default(),
+        dovi: None,
     }
 }
 
