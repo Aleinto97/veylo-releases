@@ -371,6 +371,31 @@ pub(crate) struct PmtStream {
     pub descriptor_tags: Vec<u8>,
     /// Format identifier of a registration descriptor (0x05).
     pub registration: Option<[u8; 4]>,
+    /// Dolby Vision profile from a DOVI video stream descriptor (0xB0).
+    pub dovi_profile: Option<u8>,
+    /// Base-layer PID a Dolby Vision enhancement-layer stream depends on
+    /// (the descriptor's `dependency_pid`, present when `bl_present` is 0).
+    pub dovi_base_pid: Option<u16>,
+}
+
+/// DOVI video stream descriptor (tag 0xB0, Dolby's "Dolby Vision streams
+/// within the MPEG-2 transport stream"): `dv_version_major`,
+/// `dv_version_minor`, then the same profile / level / rpu / el / bl bits
+/// as `dvcC`, and the base layer's PID when this stream carries only the
+/// enhancement layer. Tag 0xB0 is user private, so it is believed only
+/// with a 'DOVI' registration in the stream or program loop, or when its
+/// version byte is a Dolby Vision one (1 or 2).
+fn parse_dovi_descriptor(body: &[u8], registered: bool) -> Option<(u8, Option<u16>)> {
+    let profile = super::dovi_profile(body)?;
+    if !registered && !matches!(body[0], 1 | 2) {
+        return None;
+    }
+    let bl_present = body.get(3).is_some_and(|b| b & 0x01 != 0);
+    let base_pid = match body.get(4..6) {
+        Some(p) if !bl_present => Some(u16::from_be_bytes([p[0], p[1]]) >> 3),
+        _ => None,
+    };
+    Some((profile, base_pid))
 }
 
 /// A parsed PMT section.
@@ -398,6 +423,10 @@ pub(crate) fn parse_pmt_section(section: &[u8]) -> Option<PmtSection> {
     }
     let pcr_pid = Some(be16(section, i) & 0x1FFF).filter(|&p| p != 0x1FFF);
     let program_info_len = usize::from(be16(section, i + 2) & 0x0FFF);
+    // A 'DOVI' registration in the program loop vouches for the 0xB0
+    // descriptors of every stream.
+    let program_dovi = descriptors(section, i + 4, (i + 4 + program_info_len).min(body.end))
+        .any(|(tag, b)| tag == 0x05 && b.starts_with(b"DOVI"));
     i += 4 + program_info_len;
     let mut out = Vec::new();
     while i + 5 <= body.end {
@@ -411,14 +440,11 @@ pub(crate) fn parse_pmt_section(section: &[u8]) -> Option<PmtSection> {
             lang: String::new(),
             descriptor_tags: Vec::new(),
             registration: None,
+            dovi_profile: None,
+            dovi_base_pid: None,
         };
-        let mut d = i + 5;
-        while d + 2 <= desc_end {
-            let tag = section[d];
-            let len = usize::from(section[d + 1]);
-            let Some(body) = section.get(d + 2..(d + 2 + len).min(desc_end)) else {
-                break;
-            };
+        let mut dovi = None;
+        for (tag, body) in descriptors(section, i + 5, desc_end) {
             s.descriptor_tags.push(tag);
             match tag {
                 0x0A if body.len() >= 3 => {
@@ -430,9 +456,15 @@ pub(crate) fn parse_pmt_section(section: &[u8]) -> Option<PmtSection> {
                 0x05 if body.len() >= 4 => {
                     s.registration = Some([body[0], body[1], body[2], body[3]]);
                 }
+                0xB0 => dovi = Some(body),
                 _ => {}
             }
-            d += 2 + len;
+        }
+        // The registration may follow the 0xB0 descriptor, so decide last.
+        let registered = program_dovi || s.registration == Some(*b"DOVI");
+        if let Some((profile, base)) = dovi.and_then(|b| parse_dovi_descriptor(b, registered)) {
+            s.dovi_profile = Some(profile);
+            s.dovi_base_pid = base;
         }
         out.push(s);
         i += 5 + es_info_len;
@@ -441,6 +473,35 @@ pub(crate) fn parse_pmt_section(section: &[u8]) -> Option<PmtSection> {
         program_number,
         pcr_pid,
         streams: out,
+    })
+}
+
+/// `(tag, body)` of each descriptor in `section[start..end]`.
+fn descriptors(section: &[u8], start: usize, end: usize) -> impl Iterator<Item = (u8, &[u8])> {
+    let mut d = start;
+    std::iter::from_fn(move || {
+        if d + 2 > end {
+            return None;
+        }
+        let tag = section[d];
+        let len = usize::from(section[d + 1]);
+        let body = section.get(d + 2..(d + 2 + len).min(end))?;
+        d += 2 + len;
+        Some((tag, body))
+    })
+}
+
+/// Dolby Vision profile of the video stream on `pid`: its own DOVI
+/// descriptor, else that of a separate enhancement-layer stream (profile 7
+/// dual-PID) that names it as the base layer. Only the base layer plays;
+/// the profile still tells the decoders what the picture is.
+fn dovi_profile_for(streams: &[PmtStream], pid: u16) -> Option<u8> {
+    let own = streams.iter().find(|s| s.pid == pid)?.dovi_profile;
+    own.or_else(|| {
+        streams
+            .iter()
+            .find(|s| s.pid != pid && s.dovi_base_pid == Some(pid))
+            .and_then(|s| s.dovi_profile)
     })
 }
 
@@ -1439,7 +1500,7 @@ impl TsDemuxer {
                 hdr_metadata: crate::HdrMetadata::default(),
                 sar: (1, 1),
                 rotation_deg: 0,
-                dolby_vision_profile: None,
+                dolby_vision_profile: dovi_profile_for(&streams, *pid),
             }
         });
         d.info.audio_tracks = d
@@ -2719,6 +2780,102 @@ mod tests {
             ]
         );
         assert_eq!(parse_pmt(&pat_s), None, "wrong table id");
+    }
+
+    /// DOVI video stream descriptor body: version 1.0, `profile`, level 6,
+    /// rpu + el/bl flags, then the base layer PID when `bl` is absent.
+    fn dovi_desc(profile: u8, bl: bool, base_pid: Option<u16>) -> Vec<u8> {
+        let flags = 0b100 | if bl { 0b001 } else { 0b010 };
+        let mut b = vec![0xB0, 0, 1, 0, profile << 1, (6 << 3) | flags];
+        if let Some(pid) = base_pid {
+            b.extend((pid << 3 | 0x7).to_be_bytes());
+        }
+        b.push(0x10); // bl compatibility id 1
+        b[1] = (b.len() - 2) as u8;
+        b
+    }
+
+    #[test]
+    fn dolby_vision_descriptor() {
+        let reg = [0x05, 4, b'D', b'O', b'V', b'I'];
+        let streams = parse_pmt(&pmt(
+            VIDEO_PID,
+            &[
+                // Profile 8.1 HEVC with its registration after the descriptor.
+                (
+                    0x24,
+                    VIDEO_PID,
+                    [dovi_desc(8, true, None), reg.to_vec()].concat(),
+                ),
+                // Profile 9 on H.264, unregistered but with a DV version byte.
+                (0x1B, 0x110, dovi_desc(9, true, None)),
+                // Not a DV version byte and no registration: someone else's 0xB0.
+                (0x24, 0x111, vec![0xB0, 3, 7, 0, 8 << 1]),
+                // Profile 7 enhancement layer depending on 0x112.
+                (
+                    0x06,
+                    0x113,
+                    [reg.to_vec(), dovi_desc(7, false, Some(0x112))].concat(),
+                ),
+                (0x24, 0x112, vec![]),
+            ],
+        ))
+        .unwrap();
+        let got: Vec<_> = streams
+            .iter()
+            .map(|s| (s.dovi_profile, s.dovi_base_pid))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (Some(8), None),
+                (Some(9), None),
+                (None, None),
+                (Some(7), Some(0x112)),
+                (None, None),
+            ]
+        );
+        assert_eq!(dovi_profile_for(&streams, VIDEO_PID), Some(8));
+        assert_eq!(
+            dovi_profile_for(&streams, 0x112),
+            Some(7),
+            "from the EL PID"
+        );
+        assert_eq!(dovi_profile_for(&streams, 0x111), None);
+        assert!(
+            !unsupported_video(&streams[3], false),
+            "the EL is not a video failure"
+        );
+
+        // The track info carries it; a program-level registration counts too.
+        for program_reg in [false, true] {
+            let mut desc = dovi_desc(5, true, None);
+            desc[2] = 0; // version byte no longer vouches for it
+            let mut m = Muxer::new();
+            m.psi(0, &pat(0x1000));
+            let mut section = pmt(
+                VIDEO_PID,
+                &[(0x24, VIDEO_PID, desc), (0x0F, AUDIO_PID, vec![])],
+            );
+            if program_reg {
+                // Splice the registration into program_info (after the
+                // PCR PID), then fix the lengths and CRC.
+                section.truncate(section.len() - 4);
+                section.splice(12..12, reg);
+                section[11] = reg.len() as u8;
+                let len = section.len() + 4 - 3;
+                section[1] = 0xB0 | (len >> 8) as u8;
+                section[2] = len as u8;
+                let crc = crc32_mpeg2(&section);
+                section.extend(crc.to_be_bytes());
+            }
+            m.psi(0x1000, &section);
+            frames_with_pcr(&mut m, T0, false);
+            let d = TsDemuxer::open_reader(Box::new(Cursor::new(m.out))).unwrap();
+            let v = d.info().video.clone().unwrap();
+            assert_eq!(v.codec, VideoCodec::Hevc);
+            assert_eq!(v.dolby_vision_profile, program_reg.then_some(5));
+        }
     }
 
     #[test]
