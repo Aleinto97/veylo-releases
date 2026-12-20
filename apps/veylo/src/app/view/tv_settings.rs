@@ -78,6 +78,13 @@ impl App {
             }
         } else {
             self.tv.settings.at = None;
+            // While the list has the remote no row wears a focus ring (one the spine handed
+            // back would also take OK).
+            if keys {
+                if let Some(f) = ctx.memory(|m| m.focused()) {
+                    ctx.memory_mut(|m| m.surrender_focus(f));
+                }
+            }
         }
         let inside = self.tv.settings.inside;
         if keys && !inside && !self.tv.pointer.on {

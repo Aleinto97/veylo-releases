@@ -658,6 +658,8 @@ impl App {
                 self.cancel_open();
             } else if self.theatre.is_some() {
                 self.close_theatre();
+            } else if self.tv.menu.take().is_some() {
+                // A card's actions close and the card keeps the remote.
             } else if self.tv.choice.take().is_some() {
                 // A setting's choices close and the row keeps the remote.
             } else if crate::is_tv()
@@ -1183,6 +1185,7 @@ impl App {
         if crate::is_tv() {
             self.tv_sources(&ctx);
             self.tv_choice(&ctx);
+            self.tv_menu(&ctx);
         } else {
             self.show_sources(&ctx);
         }

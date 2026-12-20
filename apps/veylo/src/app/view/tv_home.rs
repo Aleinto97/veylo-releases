@@ -27,6 +27,8 @@ pub(in crate::app) enum Press {
     PrevShelf,
     NextShelf,
     Play,
+    /// The remote's MENU: the focused card's actions.
+    Menu,
 }
 /// Where the remote is on the screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -126,7 +128,7 @@ pub(in crate::app) fn step(
         (Zone::Cards, Press::Down | Press::NextShelf) => {
             ((shelf + 1).min(lens.len().saturating_sub(1)), card, zone)
         }
-        (Zone::Cards, Press::Play) => at,
+        (Zone::Cards, Press::Play | Press::Menu) => at,
     })
 }
 /// The picks in a steady order: the pool is re-ranked as titles, progress and metadata
@@ -146,6 +148,10 @@ fn steady(shown: &[String], mut films: Vec<Film>) -> Vec<Film> {
     films
 }
 impl Channels {
+    /// Build the shelves again on the next frame (what they hold changed out of sight).
+    pub(in crate::app) fn rebuild(&mut self) {
+        self.shelves = None;
+    }
     /// Take the remote's arrows, page keys and Play from egui while the screen is on show.
     /// Runs in `raw_input_hook`, before egui reads the input; returns whether any was taken.
     pub(in crate::app) fn hook(&mut self, ctx: &Context, raw: &mut RawInput) -> bool {
@@ -169,6 +175,7 @@ impl Channels {
                     Key::PageUp => Press::PrevShelf,
                     Key::PageDown => Press::NextShelf,
                     k if k == crate::MEDIA_PLAY => Press::Play,
+                    k if k == crate::MENU_KEY => Press::Menu,
                     _ => return true,
                 };
                 taken = true;
@@ -247,6 +254,7 @@ impl App {
         ctx.memory(|m| m.any_popup_open())
             || self.sources.is_some()
             || self.tv.choice.is_some()
+            || self.tv.menu.is_some()
             || self.theatre.is_some()
             || self.shortcuts_open
             || self.addon_link.is_some()
@@ -296,6 +304,7 @@ impl App {
                     ^ self.library.len()
                     ^ self.viewing_history.as_ptr() as usize
                     ^ self.viewing_history.len().rotate_left(16)
+                    ^ self.tv.library.stamp().rotate_left(40)
             },
             |p| Arc::as_ptr(p) as usize,
         );
@@ -364,11 +373,20 @@ impl App {
             .take(60)
             .cloned()
             .collect();
+        let mut seen: HashSet<String> = HashSet::new();
+        let downloads: Films = backend::list_downloads()
+            .into_iter()
+            .filter(|d| seen.insert(d.media.key()))
+            .map(|d| self.known(&Arc::new(d.media)))
+            .collect();
+        // Sort and filter (MENU): Continue watching keeps the order it was watched in.
+        let o = self.tv.library;
         [
-            ("Continue watching", going, true),
-            ("Saved", saved, false),
-            ("Liked", liked, false),
-            ("Recently watched", watched, false),
+            ("Continue watching", o.apply(going, true), true),
+            ("Saved", o.apply(saved, false), false),
+            ("Liked", o.apply(liked, false), false),
+            ("Watched", o.apply(watched, false), false),
+            (tv_library::DOWNLOADS, o.apply(downloads, false), false),
         ]
         .into_iter()
         .filter(|(_, films, _)| !films.is_empty())
@@ -422,11 +440,16 @@ impl App {
         }
         let presses = self.tv.channels.take(&ctx);
         let mut play_now = false;
+        let mut menu_now = false;
         if keys {
             let lens: Vec<usize> = shelves.iter().map(|s| s.films.len()).collect();
             for press in presses {
                 if press == Press::Play {
                     play_now = true;
+                    continue;
+                }
+                if press == Press::Menu {
+                    menu_now = true;
                     continue;
                 }
                 match step(&lens, (shelf, card, zone), press) {
@@ -453,6 +476,10 @@ impl App {
         let films = &shelves[shelf].films;
         card = card.min(films.len().saturating_sub(1));
         let focused = films[card].clone();
+        if menu_now {
+            let film = (zone == Zone::Cards).then(|| focused.clone());
+            self.tv_menu_open(film, &shelves[shelf].name);
+        }
         // The room follows the remote once it rests.
         let key = focused.key();
         let resting = match &self.tv.channels.resting {
@@ -691,7 +718,11 @@ impl App {
             };
             self.play(&f, episode, false);
         } else if let Some(m) = open {
-            self.open(m);
+            // A finished download plays from this device.
+            let download = page == Page::Library && shelves[shelf].name == tv_library::DOWNLOADS;
+            if !(download && self.tv_play_download(&m)) {
+                self.open(m);
+            }
         }
     }
     /// The title's headline at the upper left: its logo (or name) in a fixed slot so nothing

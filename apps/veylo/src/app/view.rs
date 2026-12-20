@@ -7,6 +7,7 @@ mod search;
 mod stage;
 mod tv_home;
 mod tv_kit;
+mod tv_library;
 mod tv_pointer;
 mod tv_search;
 mod tv_settings;
@@ -27,6 +28,9 @@ pub(in crate::app) struct Tv {
     pub title: tv_title::TitleNav,
     pub search: tv_search::SearchNav,
     pub settings: tv_settings::SettingsNav,
+    /// A card's actions, or the Library's sort and filter, open at the right edge.
+    pub menu: Option<tv_library::Menu>,
+    pub library: tv_library::Opts,
     /// A setting's choices, open at the right edge.
     pub choice: Option<(tv_kit::ChoiceAsk, tv_kit::TvPanel)>,
     /// The sources drawer's place while it is open.
