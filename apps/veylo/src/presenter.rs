@@ -672,7 +672,7 @@ impl VideoPresenter {
     /// picture on screen to the GPU path when it no longer belongs on the layer.
     #[cfg(target_os = "macos")]
     pub fn sync_under_layer(&self, ctx: &egui::Context) {
-        let size = ctx.screen_rect().size() * ctx.pixels_per_point();
+        let size = ctx.content_rect().size() * ctx.pixels_per_point();
         let synced = {
             let mut inner = self.lock();
             let inner = &mut *inner;

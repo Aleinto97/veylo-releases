@@ -266,7 +266,7 @@ impl LayerLink {
         }
         // The layer's rectangle is the picture's, in window pixels.
         let ppp = ctx.pixels_per_point();
-        let screen = ctx.screen_rect();
+        let screen = ctx.content_rect();
         let window_px = (
             (screen.width() * ppp).round().max(0.0) as u32,
             (screen.height() * ppp).round().max(0.0) as u32,

@@ -136,7 +136,7 @@ const ROW_STEP: f32 = 372.;
 const ROW_NAME: f32 = 230.;
 /// The id of the words, also the system keyboard's field.
 pub(in crate::app) fn field_id() -> Id {
-    Id::new("tv-search-field")
+    Id::unique("tv-search-field")
 }
 impl App {
     /// The television's Search, in place of the scrolling page.
@@ -268,10 +268,10 @@ impl App {
             words.size(),
             TextEdit::singleline(&mut self.query)
                 .id(field_id())
-                .frame(false)
+                .frame(egui::Frame::NONE)
+                .align(egui::Align2::LEFT_CENTER)
                 .font(FontId::proportional(34. * u))
                 .text_color(WHITE)
-                .vertical_align(Align::Center)
                 .desired_width(words.width())
                 .hint_text(
                     RichText::new("Films and series")
@@ -297,7 +297,7 @@ impl App {
         };
         for (i, (cap, row, col, span)) in caps.iter().enumerate() {
             let r = cell(*row, *col, *span);
-            let id = Id::new(("tv-search-key", i));
+            let id = Id::unique(("tv-search-key", i));
             let resp = ui.interact(r, id, Sense::click());
             let on = lit_page && zone == Zone::Keys && self.tv.search.key == i;
             let hot = on || (pointer && resp.hovered());
@@ -350,7 +350,7 @@ impl App {
                     Cap::Clear => "Clear".into(),
                     Cap::System => "System keyboard".into(),
                 };
-                WidgetInfo::labeled(WidgetType::Button, true, name)
+                WidgetInfo::labeled(Role::Button, true, name)
             });
             if resp.clicked_by(PointerButton::Primary) {
                 self.tv.search.key = i;
@@ -400,7 +400,7 @@ impl App {
                 for (i, q) in queries.iter().enumerate() {
                     let row = Row::new(q.clone()).end(RowEnd::Chevron);
                     let r = Rect::from_min_size(at(x0, y), vec2(right - x0, row.height()) * u);
-                    let resp = ui.interact(r, Id::new(("tv-search-recent", i)), Sense::click());
+                    let resp = ui.interact(r, Id::unique(("tv-search-recent", i)), Sense::click());
                     let on = on_answer && self.tv.search.row == i;
                     let lit = f32::from(u8::from(on || (pointer && resp.hovered())));
                     big_row(&p, r, &row, lit, lamp, u);
@@ -443,7 +443,7 @@ impl App {
                 );
                 // The rows slide up under a focus that stays on the first.
                 let focus_row = self.tv.search.row as f32;
-                let shift = glide(&ctx, Id::new("tv-search-rows"), focus_row, 0.2);
+                let shift = glide(&ctx, Id::unique("tv-search-rows"), focus_row, 0.2);
                 let clip = Rect::from_min_max(at(x0 - 40., 150.), screen.max);
                 for (ri, (name, films)) in rows.iter().enumerate() {
                     let dy = (ri as f32 - shift) * ROW_STEP;
@@ -462,7 +462,12 @@ impl App {
                     );
                     let card = self.tv.search.cards.get(name).copied().unwrap_or(0);
                     let card = card.min(films.len().saturating_sub(1));
-                    let offset = glide(&ctx, Id::new(("tv-search-row", *name)), card as f32, 0.15);
+                    let offset = glide(
+                        &ctx,
+                        Id::unique(("tv-search-row", *name)),
+                        card as f32,
+                        0.15,
+                    );
                     let first = (offset.floor() as usize).saturating_sub(1);
                     let row_clip = Rect::from_min_max(at(x0 - 40., 0.), screen.max);
                     let cp_base = rp.with_clip_rect(row_clip.intersect(rp.clip_rect()));
@@ -480,7 +485,7 @@ impl App {
                             continue;
                         }
                         let r = Rect::from_min_size(at(x, ROW_NAME + 36. + dy), POSTER * u);
-                        let id = Id::new(("tv-search-card", *name, i));
+                        let id = Id::unique(("tv-search-card", *name, i));
                         let resp = ui.interact(r, id, Sense::click());
                         let on = on_answer && ri == self.tv.search.row && i == card;
                         let hot = on || (pointer && resp.hovered());
@@ -492,7 +497,7 @@ impl App {
                         let mut cp = cp_base.clone();
                         cp.multiply_opacity(fade_l);
                         resp.widget_info(|| {
-                            WidgetInfo::labeled(WidgetType::Button, true, f.name.clone())
+                            WidgetInfo::labeled(Role::Button, true, f.name.clone())
                         });
                         self.tv_card(&ctx, &cp, r, f, false, lift, lamp, u);
                         if resp.clicked_by(PointerButton::Primary)

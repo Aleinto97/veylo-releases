@@ -43,8 +43,8 @@ pub(in crate::app) struct Spine {
 /// which is where `tvnav` sends Up from a page's top row.
 fn entry_id(i: usize) -> Id {
     match SECTIONS.get(i) {
-        Some((_, name, _)) => Id::new(("navigation", *name)),
-        None => Id::new(("navigation", "last-played")),
+        Some((_, name, _)) => Id::unique(("navigation", *name)),
+        None => Id::unique(("navigation", "last-played")),
     }
 }
 fn is_entry(id: Id) -> bool {
@@ -122,7 +122,7 @@ impl App {
         overlay: bool,
     ) {
         if !self.tv.spine.open {
-            if overlay || self.tv.channels.active || ctx.wants_keyboard_input() {
+            if overlay || self.tv.channels.active || ctx.egui_wants_keyboard_input() {
                 return;
             }
             let left = raw.events.iter().any(|e| {
@@ -248,15 +248,17 @@ impl App {
             && ctx
                 .input(|i| i.pointer.hover_pos())
                 .is_some_and(|p| p.x < screen.left() + reach * u);
-        egui::Area::new(Id::new("tv-spine"))
+        egui::Area::new(Id::unique("tv-spine"))
             .order(Order::Middle)
             .fixed_pos(screen.min)
             .constrain(false)
             .show(ctx, |ui| {
                 ui.set_clip_rect(screen);
-                let wide =
-                    ui.ctx()
-                        .animate_bool_with_time(Id::new("tv-spine-open"), open || hover, 0.18);
+                let wide = ui.ctx().animate_bool_with_time(
+                    Id::unique("tv-spine-open"),
+                    open || hover,
+                    0.18,
+                );
                 if quiet && wide < 0.01 {
                     return;
                 }
@@ -297,7 +299,7 @@ impl App {
                     let current = i == here && self.detail.is_none();
                     let name = SECTIONS.get(i).map_or("Last played", |s| s.1);
                     resp.widget_info(|| {
-                        WidgetInfo::selected(WidgetType::SelectableLabel, true, current, name)
+                        WidgetInfo::selected(egui::Role::Button, true, current, name)
                     });
                     let hot = lit || (pointer && resp.hovered());
                     let ink = if hot {
@@ -440,9 +442,9 @@ mod tests {
     }
     #[test]
     fn the_sections_keep_the_bars_focus_ids() {
-        assert_eq!(entry_id(0), Id::new(("navigation", "Home")));
-        assert_eq!(entry_id(4), Id::new(("navigation", "Search")));
-        assert!(is_entry(Id::new(("navigation", "Settings"))));
-        assert!(!is_entry(Id::new("poster")));
+        assert_eq!(entry_id(0), Id::unique(("navigation", "Home")));
+        assert_eq!(entry_id(4), Id::unique(("navigation", "Search")));
+        assert!(is_entry(Id::unique(("navigation", "Settings"))));
+        assert!(!is_entry(Id::unique("poster")));
     }
 }

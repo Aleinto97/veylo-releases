@@ -1,7 +1,8 @@
-egui's built-in fallback fonts (epaint_default_fonts 0.31.1, compiled into Veylo)
+egui's built-in fallback fonts (epaint_default_fonts 0.38.1, compiled into Veylo)
 ================================================================================
 
-Ubuntu-Light.ttf, Hack-Regular.ttf, NotoEmoji-Regular.ttf and emoji-icon-font.ttf are
+Ubuntu-Light.ttf, Hack-Regular.ttf, NotoEmoji-Regular.ttf, emoji-icon-font.ttf and
+egui-icons.ttf (a five-glyph subset of emoji-icon-font.ttf, under its MIT licence) are
 compiled into the app as fallback fonts for characters Inter and Outfit lack.
 
 

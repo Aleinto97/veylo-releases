@@ -92,9 +92,9 @@ fn title_scores<'a>(
 }
 fn paint_ident(ui: &mut Ui, name: &str, tex: Option<&egui::TextureHandle>) {
     let (r, resp) = ui.allocate_exact_size(vec2(104., 24.), Sense::hover());
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Image, true, name));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, name));
     if let Some(tex) = tex {
-        let size = tex.size_vec2() * (r.size() / tex.size_vec2()).min_elem();
+        let size = tex.resolution_vec2() * (r.size() / tex.resolution_vec2()).min_elem();
         let at = Rect::from_min_size(pos2(r.left(), r.center().y - size.y / 2.), size);
         ui.painter()
             .image(tex.id(), at, art::full(), WHITE.gamma_multiply(0.72));
@@ -495,7 +495,7 @@ impl Sections {
 }
 /// Lets the last film page's sections go once no film page is on screen.
 pub(super) fn forget_sections(ctx: &Context) {
-    ctx.data_mut(|d| d.remove::<Arc<Sections>>(Id::new(SECTIONS)));
+    ctx.data_mut(|d| d.remove::<Arc<Sections>>(Id::unique(SECTIONS)));
 }
 impl App {
     /// The film page's [`Sections`], rebuilt only when the film, its title page or its
@@ -503,7 +503,7 @@ impl App {
     pub(super) fn sections(&mut self, ctx: &Context, m: &Film) -> Arc<Sections> {
         let art = self.extra_shared(m);
         let meta = self.meta.clone();
-        let id = Id::new(SECTIONS);
+        let id = Id::unique(SECTIONS);
         if let Some(kept) = ctx
             .data(|d| d.get_temp::<Arc<Sections>>(id))
             .filter(|s| s.fits(m, meta.as_ref(), art.as_ref()))
@@ -628,12 +628,7 @@ impl App {
             "Specials".to_owned()
         };
         resp.widget_info(|| {
-            WidgetInfo::selected(
-                WidgetType::Button,
-                true,
-                on,
-                format!("{name}, {}", count.said()),
-            )
+            WidgetInfo::selected(Role::Button, true, on, format!("{name}, {}", count.said()))
         });
         if ui.is_rect_visible(r.expand(8.)) {
             let hot = warm(ui, resp.id.with("hot"), resp.hovered() || resp.has_focus());
@@ -758,7 +753,7 @@ impl App {
         progress: f32,
     ) {
         let accent = self.accent;
-        let id = Id::new(("episode", ep.id.as_str()));
+        let id = Id::unique(("episode", ep.id.as_str()));
         let foot_h = 50.;
         let play_area = Rect::from_min_max(
             tile.min,
@@ -772,7 +767,7 @@ impl App {
         };
         resp.widget_info(|| {
             WidgetInfo::labeled(
-                WidgetType::Button,
+                Role::Button,
                 true,
                 format!("Play episode {}: {name}", ep.number),
             )
@@ -1035,9 +1030,10 @@ impl App {
             t.episodes.iter().map(|e| (e.season, e.id.as_str())),
             self.seen.of(&page.key).unwrap_or(&HashSet::new()),
         );
-        let key = Id::new(("season", m.kind.as_str(), m.id.as_str()));
-        let expand_key = Id::new(("season-expand", m.kind.as_str(), m.id.as_str()));
-        let scroll_toggle_key = Id::new(("season-toggle-scroll", m.kind.as_str(), m.id.as_str()));
+        let key = Id::unique(("season", m.kind.as_str(), m.id.as_str()));
+        let expand_key = Id::unique(("season-expand", m.kind.as_str(), m.id.as_str()));
+        let scroll_toggle_key =
+            Id::unique(("season-toggle-scroll", m.kind.as_str(), m.id.as_str()));
         let mut chosen = ui
             .data(|d| d.get_temp::<i64>(key))
             .filter(|s| order.contains(s))
@@ -1088,7 +1084,7 @@ impl App {
                     .then(|| list.iter().position(|e| !seen.contains(&e.id)))
                     .flatten()
             });
-        let anchor_key = Id::new(("season-window", m.kind.as_str(), m.id.as_str()));
+        let anchor_key = Id::unique(("season-window", m.kind.as_str(), m.id.as_str()));
         let anchor = ui
             .data(|d| d.get_temp::<(i64, usize)>(anchor_key))
             .filter(|(s, _)| *s == chosen)
@@ -1099,7 +1095,7 @@ impl App {
         }
         // Expanded in place: the first card that was shown, and where it stood in the view.
         // The rows that appear above it move the page by their height, so it stays put.
-        let hold_key = Id::new(("season-expand-hold", m.kind.as_str(), m.id.as_str()));
+        let hold_key = Id::unique(("season-expand-hold", m.kind.as_str(), m.id.as_str()));
         let hold = ui
             .data_mut(|d| d.remove_temp::<(usize, f32)>(hold_key))
             .filter(|_| expanded);
@@ -1193,7 +1189,7 @@ impl App {
             v.name.trim()
         };
         resp.widget_info(|| {
-            WidgetInfo::labeled(WidgetType::Button, true, format!("{label}, plays in Veylo"))
+            WidgetInfo::labeled(Role::Button, true, format!("{label}, plays in Veylo"))
         });
         if ui.is_rect_visible(r.expand(24.)) {
             let hot = warm(ui, resp.id.with("hot"), resp.hovered() || resp.has_focus());
@@ -1264,7 +1260,7 @@ impl App {
             } else {
                 format!("{name} as {role}, search for {name}")
             };
-            WidgetInfo::labeled(WidgetType::Button, true, said)
+            WidgetInfo::labeled(Role::Button, true, said)
         });
         if !ui.is_rect_visible(r) {
             return false;
@@ -1308,7 +1304,7 @@ impl App {
     /// A frame from the film, as a rounded card.
     fn still(&mut self, ui: &mut Ui, url: &str) {
         let (r, resp) = ui.allocate_exact_size(vec2(260., 6. + 146. + 6.), Sense::hover());
-        resp.widget_info(|| WidgetInfo::labeled(WidgetType::Image, true, "Still"));
+        resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, "Still"));
         if !ui.is_rect_visible(r) {
             return;
         }
@@ -1363,7 +1359,7 @@ impl App {
     ) {
         let loading = self.meta.is_none();
         let still = self.reduce_motion || self.software_ui;
-        let screen = ui.ctx().screen_rect().width();
+        let screen = ui.ctx().content_rect().width();
         // Secondary actions move below the hero where a single row would overflow.
         if single_column && screen < 980. {
             ui.horizontal_wrapped(|ui| {
@@ -1649,7 +1645,7 @@ impl App {
         similar: &[Film],
     ) {
         let loading = self.meta.is_none();
-        let screen = ui.ctx().screen_rect().width();
+        let screen = ui.ctx().content_rect().width();
         let avail = ui.available_width();
         let idents = depth.map(|d| d.studios.as_slice()).unwrap_or_default();
         let marks = self.studio_marks(ui.ctx(), idents);
@@ -1711,8 +1707,8 @@ impl App {
     }
     pub(super) fn show_sources(&mut self, ctx: &Context) {
         // Whatever had focus when the sheet opened gets it back when the sheet closes.
-        let back = Id::new("sources-return");
-        let waited = Id::new("sources-waited");
+        let back = Id::unique("sources-return");
+        let waited = Id::unique("sources-waited");
         let Some((video, items)) = &self.sources else {
             let from = ctx.data_mut(|d| {
                 d.remove::<bool>(waited);
@@ -1736,7 +1732,7 @@ impl App {
             .as_ref()
             .and_then(|t| t.episodes.iter().find(|e| &e.id == video))
             .map(|e| (e.label(), e.title.trim().to_owned()));
-        let screen = ctx.screen_rect();
+        let screen = ctx.content_rect();
         // The frame's own hairline stands outside this width.
         let w = screen.width().min(900.) - 2.;
         let frame = sheet(28)
@@ -1748,12 +1744,12 @@ impl App {
             })
             .inner_margin(Margin::ZERO);
         let area =
-            Modal::default_area(Id::new("sources")).anchor(Align2::CENTER_BOTTOM, Vec2::ZERO);
+            Modal::default_area(Id::unique("sources")).anchor(Align2::CENTER_BOTTOM, Vec2::ZERO);
         // The sheet hangs from the screen's bottom edge: its last row keeps clear of a gesture bar.
         let foot = system_insets(ctx).bottom;
         let mut close = false;
         let mut chosen = None;
-        let modal = Modal::new(Id::new("sources"))
+        let modal = Modal::new(Id::unique("sources"))
             .area(area)
             .frame(frame)
             .backdrop_color(C::from_black_alpha(158))
@@ -1911,7 +1907,8 @@ impl App {
                             let (slot, _) = ui.allocate_exact_size(vec2(w, tall), Sense::hover());
                             let row = slot.shrink2(vec2(16., 0.));
                             // The row itself plays under a pointer; keys go to its buttons.
-                            let whole = ui.interact(row, Id::new(("source-row", n)), Sense::CLICK);
+                            let whole =
+                                ui.interact(row, Id::unique(("source-row", n)), Sense::CLICK);
                             whole.widget_info(|| {
                                 let file = item
                                     .filename
@@ -1920,7 +1917,7 @@ impl App {
                                     .unwrap_or_default()
                                     .trim();
                                 WidgetInfo::labeled(
-                                    WidgetType::Button,
+                                    Role::Button,
                                     true,
                                     format!(
                                         "Play {}",
@@ -1930,7 +1927,7 @@ impl App {
                             });
                             let lit = ui.rect_contains_pointer(row)
                                 || hot.is_some_and(|f| row.contains_rect(f));
-                            let k = warm(ui, Id::new(("source-row", n, "hot")), lit);
+                            let k = warm(ui, Id::unique(("source-row", n, "hot")), lit);
                             let p = ui.painter().clone();
                             p.rect_filled(row, 18., white(0.05 + 0.035 * k));
                             p.rect_stroke(

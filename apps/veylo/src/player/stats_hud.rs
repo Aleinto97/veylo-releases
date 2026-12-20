@@ -156,7 +156,7 @@ impl StatsHud {
 
         let target_w = if self.expanded { 440. * u } else { 390. * u };
         let card_w = target_w.min(max_w.max(240.));
-        let area_id = egui::Id::new("veylo-stats-hud");
+        let area_id = egui::Id::unique("veylo-stats-hud");
         let dense = crate::glass::sheet(0).fill;
         let radius = 14. * u;
         let body_max = (max_h - 116. * u).clamp(160., 420. * u);

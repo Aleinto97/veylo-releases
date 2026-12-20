@@ -34,6 +34,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long pictures are drawn before the screenshot: the HUD hides after 3 s idle.
@@ -57,6 +58,7 @@ pub fn wrap(app: crate::app::App) -> Box<dyn eframe::App> {
             started: Instant::now(),
             first_picture: None,
             requested: false,
+            shot: Default::default(),
             screen_tries: 0,
             next_capture: None,
             timeout: Duration::from_secs(env_u64("VEYLO_PICTURE_TEST_TIMEOUT", 60)),
@@ -91,6 +93,8 @@ struct PictureTest {
     started: Instant,
     first_picture: Option<Instant>,
     requested: bool,
+    /// The window's screenshot, once the renderer has read it back.
+    shot: Arc<Mutex<Option<Arc<egui::ColorImage>>>>,
     /// macOS screen captures taken so far (a failed one is retried, see `SCREEN_TRIES`).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     screen_tries: u32,
@@ -106,14 +110,10 @@ impl eframe::App for PictureTest {
         self.app.raw_input_hook(ctx, raw_input);
     }
 
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.app.update(ctx, frame);
-        let shot = ctx.input(|i| {
-            i.raw.events.iter().find_map(|e| match e {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                _ => None,
-            })
-        });
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.app.ui(ui, frame);
+        let ctx = &ui.ctx().clone();
+        let shot = self.shot.lock().unwrap().take();
         if let Some(image) = shot {
             let code = self.finish(&image);
             RESULT.store(code, Ordering::Relaxed);
@@ -144,7 +144,7 @@ impl eframe::App for PictureTest {
             if presenter.as_ref().is_some_and(|p| p.under_layer_active())
                 || std::env::var_os("VEYLO_PICTURE_TEST_SCREEN").is_some_and(|v| v == "1")
             {
-                let window = ctx.screen_rect().size() * ctx.pixels_per_point();
+                let window = ctx.content_rect().size() * ctx.pixels_per_point();
                 let fit = screen::fitted((window.x, window.y));
                 let code = self.report(screen::capture(&self.path), Some(fit));
                 self.screen_tries += 1;
@@ -168,7 +168,11 @@ impl eframe::App for PictureTest {
                 return;
             }
             self.requested = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+            let (slot, wake) = (self.shot.clone(), ctx.clone());
+            ctx.request_screenshot(move |image| {
+                *slot.lock().unwrap() = Some(image);
+                wake.request_repaint();
+            });
             ctx.request_repaint();
         } else {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -183,8 +187,8 @@ impl eframe::App for PictureTest {
 impl PictureTest {
     /// Saves and checks the screenshot; prints the result line; returns the exit status.
     fn finish(&self, image: &egui::ColorImage) -> i32 {
-        let [w, h] = image.size;
-        let rgba: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_array()).collect();
+        let [w, h] = image.resolution();
+        let rgba: Vec<u8> = image.pixels().iter().flat_map(|c| c.to_array()).collect();
         self.report(Ok((rgba, w, h)), None)
     }
 

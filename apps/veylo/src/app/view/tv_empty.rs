@@ -66,7 +66,7 @@ impl App {
         if loading && self.page != Page::Library {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
-        let id = Id::new(("tv-empty", self.page));
+        let id = Id::unique(("tv-empty", self.page));
         let mut at = ctx
             .data(|d| d.get_temp::<usize>(id))
             .unwrap_or(0)
@@ -114,7 +114,7 @@ impl App {
             let w = tv_pill_width(&p, fix.label(), u) / u;
             let r = Rect::from_min_size(at_px(x, 540.), vec2(w, 72.) * u);
             let resp = ui.interact(r, id.with(i), Sense::click());
-            resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, fix.label()));
+            resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, fix.label()));
             let on = keys && at == i && !self.tv.pointer.on;
             tv_glass_pill(&p, r, fix.label(), fix.icon(), on, resp.hovered(), u);
             if resp.clicked_by(PointerButton::Primary) {

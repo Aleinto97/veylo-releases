@@ -99,7 +99,7 @@ const SWIPED: &str = "touch-swiped";
 /// The swipe a finger finished this frame on a page: where it went down and how far it
 /// travelled, for gestures that act on a whole swipe (turning the featured film).
 pub(crate) fn swiped(ctx: &Context) -> Option<(Pos2, Vec2)> {
-    ctx.data(|d| d.get_temp(egui::Id::new(SWIPED)))
+    ctx.data(|d| d.get_temp(egui::Id::unique(SWIPED)))
 }
 
 pub(crate) struct TouchScroller {
@@ -145,7 +145,7 @@ impl TouchScroller {
         self.publish(ctx);
     }
     fn publish(&mut self, ctx: &Context) {
-        let id = egui::Id::new(SWIPED);
+        let id = egui::Id::unique(SWIPED);
         if let Some(s) = self.swiped {
             ctx.data_mut(|d| d.insert_temp(id, s));
         } else if self.published {
@@ -247,6 +247,8 @@ impl TouchScroller {
                     unit: MouseWheelUnit::Point,
                     delta: piece,
                     modifiers: Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
                 },
             );
         }
@@ -471,6 +473,7 @@ mod tests {
                     delta,
                     unit: MouseWheelUnit::Point,
                     modifiers,
+                    ..
                 } => {
                     assert_eq!(*modifiers, Modifiers::NONE);
                     assert!(delta.length() < 8., "egui must apply it at once: {delta:?}");

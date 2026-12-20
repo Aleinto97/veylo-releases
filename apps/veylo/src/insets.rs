@@ -154,11 +154,11 @@ struct Cached {
 /// Android they are asked of the window once per size, density or content-rect change,
 /// and again at most twice a second while only estimated; nothing here asks for frames.
 pub(crate) fn system_insets(ctx: &Context) -> SystemInsets {
-    let id = Id::new(KEY);
+    let id = Id::unique(KEY);
     #[cfg(target_os = "android")]
     {
         let ppp = ctx.pixels_per_point();
-        let size = ctx.screen_rect().size() * ppp;
+        let size = ctx.content_rect().size() * ppp;
         let window = (size.x.round() as i32, size.y.round() as i32);
         let content = crate::android::content_rect();
         let epoch = crate::android::insets_epoch();
@@ -207,7 +207,7 @@ pub(crate) fn system_insets(ctx: &Context) -> SystemInsets {
 /// Lays the UI out as if the system drew over these insets (desktop tests only).
 #[cfg(all(test, not(target_os = "android")))]
 pub(crate) fn set_for_test(ctx: &Context, insets: SystemInsets) {
-    ctx.data_mut(|d| d.insert_temp(Id::new(KEY), insets));
+    ctx.data_mut(|d| d.insert_temp(Id::unique(KEY), insets));
 }
 
 #[cfg(test)]
@@ -414,8 +414,8 @@ mod tests {
             left: 0.,
             right: 0.,
         };
-        let _ = ctx.run(Default::default(), |_| {});
-        let screen = ctx.screen_rect();
+        let _ = crate::run_headless(&ctx, Default::default(), |_| {});
+        let screen = ctx.content_rect();
         let before = crate::glass::safe(&ctx);
         set_for_test(&ctx, i);
         assert_eq!(system_insets(&ctx), i);

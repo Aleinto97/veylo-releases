@@ -166,11 +166,11 @@ fn profile_enabled() -> bool {
         std::env::var_os("VEYLO_PROFILE").is_some()
     })
 }
-/// The remote's Play/Pause (and Play) key. egui has no media keys, so the vendored egui-winit
-/// sends it as F35, which no keyboard layout produces (see `vendor/egui-winit/VEYLO-PATCH.md`).
-pub(crate) const MEDIA_PLAY: egui::Key = egui::Key::F35;
-/// The remote's Menu key (KEYCODE_MENU; a keyboard's context-menu key on a desktop), sent as F34.
-pub(crate) const MENU_KEY: egui::Key = egui::Key::F34;
+/// The remote's Play/Pause (and Play) key.
+pub(crate) const MEDIA_PLAY: egui::Key = egui::Key::MediaPlayPause;
+/// The remote's Menu key (Android's KEYCODE_MENU, mapped by the vendored egui-winit: see
+/// `vendor/egui-winit/VEYLO-PATCH.md`; a keyboard's context-menu key on a desktop).
+pub(crate) const MENU_KEY: egui::Key = egui::Key::Menu;
 /// Whether to lay the app out for a television and its remote (`VEYLO_TV` forces it anywhere).
 fn is_tv() -> bool {
     static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -256,6 +256,19 @@ fn message_box(text: &str) {
             MB_OK | MB_ICONERROR,
         );
     }
+}
+
+/// One frame of a headless egui for the tests; the frame's texture changes, which no renderer
+/// takes here, are let go (egui asserts that every change is handled).
+#[cfg(test)]
+pub(crate) fn run_headless(
+    ctx: &egui::Context,
+    input: egui::RawInput,
+    ui: impl FnMut(&mut egui::Ui),
+) -> egui::FullOutput {
+    let mut out = ctx.run_ui(input, ui);
+    out.textures_delta.clear();
+    out
 }
 
 #[cfg(test)]

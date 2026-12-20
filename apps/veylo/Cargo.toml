@@ -11,9 +11,10 @@ publish = false
 crate-type = ["rlib"]
 
 [dependencies]
-eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "android-native-activity"] }
-egui = "0.31.1"
-egui_glow = "0.31.1"
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "android-native-activity"] }
+# Emoji glyphs (the add-ons' language flags, ★, 💾) are no longer among egui's default fonts.
+egui = { version = "0.38.1", features = ["monochrome_emoji_fonts"] }
+egui_glow = "0.38.1"
 veylo-player = { path = "../../crates/veylo-player", default-features = false }
 crossbeam-channel = "0.5"
 getrandom = "0.3"
@@ -45,11 +46,11 @@ veylo-picture-check = { path = "../../crates/picture-check" }
 # Windows, Vulkan on Linux X11, Metal on macOS) and the player's wgpu colour pipeline for the
 # picture. Android keeps the GLES / EGL zero-copy path only, so its library carries no wgpu.
 [target.'cfg(not(target_os = "android"))'.dependencies]
-eframe = { version = "0.31.1", default-features = false, features = ["wgpu"] }
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu"] }
 veylo-player = { path = "../../crates/veylo-player", default-features = false, features = ["wgpu-render"] }
-# The same wgpu eframe 0.31 is built on; named here for its backends (wgpu 24 always builds Vulkan
+# The same wgpu eframe 0.38 is built on; named here for its backends (wgpu always builds Vulkan
 # and GLES on Linux and Windows).
-wgpu = { version = "24.0.5", default-features = false, features = ["dx12", "metal", "wgsl"] }
+wgpu = { version = "30", default-features = false, features = ["dx12", "metal", "wgsl"] }
 [target.'cfg(target_os = "android")'.dependencies]
 winit = { version = "0.30", features = ["android-native-activity"] }
 # Reads the window's system bar insets (edge to edge since Android 15).
@@ -57,6 +58,10 @@ jni = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
+# eframe's own egui-wgpu, with the interface presented into a DirectComposition visual above the
+# window's content (premultiplied alpha): the player's picture goes in a visual underneath
+# (src/gpu_windows.rs).
+egui-wgpu = { version = "0.38.1", features = ["windows-present-above-child-windows"] }
 
 [build-dependencies]
 # The executable's icon resource (windows/veylo.rc) on Windows builds.

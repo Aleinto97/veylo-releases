@@ -15,9 +15,9 @@ fn imdb(m: &Film) -> Option<&str> {
 /// Ease the film light toward `target` so switching titles re-lights the room
 /// instead of snapping. Honours the reduced-motion animation time.
 pub(super) fn ease(ctx: &Context, target: C) -> C {
-    let time = ctx.style().animation_time * 2.4;
+    let time = ctx.global_style().animation_time * 2.4;
     let ch = |i: usize, v: u8| {
-        ctx.animate_value_with_time(Id::new(("film-light", i)), v as f32, time)
+        ctx.animate_value_with_time(Id::unique(("film-light", i)), v as f32, time)
             .round() as u8
     };
     C::from_rgb(ch(0, target.r()), ch(1, target.g()), ch(2, target.b()))
@@ -176,7 +176,7 @@ impl App {
         let w = ui.available_width();
         let narrow = w <= 960.;
         let g = gutter(ui);
-        let viewport = ui.ctx().screen_rect();
+        let viewport = ui.ctx().content_rect();
         // Edge to edge the picture also runs up under the status bar; it grows by as much,
         // so its copy keeps its place below the header.
         let bars = system_insets(ui.ctx());
@@ -260,7 +260,7 @@ impl App {
                     }
                 }
                 if pool.len() > 1 {
-                    let rot_id = Id::new("hero-still-rotate");
+                    let rot_id = Id::unique("hero-still-rotate");
                     let cur_key = m.key();
                     let started = ui.ctx().data_mut(|d| {
                         let entry = d.get_temp::<(String, Instant)>(rot_id);
@@ -331,15 +331,17 @@ impl App {
         };
         debug_assert!(rows.iter().zip(mask).all(|(r, s)| *r == s.0));
         // The picture on stage, kept so the next film can cross-fade over it.
-        let current = Id::new("hero-current");
-        let previous = Id::new("hero-previous");
+        let current = Id::unique("hero-current");
+        let previous = Id::unique("hero-previous");
         let still = self.reduce_motion || self.software_ui;
         if let Some((tex, _)) = &art {
             let ctx = ui.ctx();
             if self.revealed.is_some_and(|(id, _)| id != tex.id()) {
                 let was = ctx.data(|d| d.get_temp::<(egui::TextureHandle, f32)>(current));
                 match was.filter(|(old, _)| !still && old.id() != tex.id()) {
-                    Some(old) => ctx.data_mut(|d| d.insert_temp(previous, old)),
+                    Some(old) => ctx.data_mut(|d| {
+                        d.insert_temp(previous, old);
+                    }),
                     None => ctx.data_mut(|d| d.remove::<(egui::TextureHandle, f32)>(previous)),
                 }
                 self.revealed = Some((tex.id(), Instant::now()));
@@ -565,7 +567,7 @@ impl App {
         if hold {
             // The logo is on its way: keep its place rather than flash the name as text.
         } else if let Some(tex) = mark {
-            let size = tex.size_vec2() * (slot / tex.size_vec2()).min_elem().min(1.6);
+            let size = tex.resolution_vec2() * (slot / tex.resolution_vec2()).min_elem().min(1.6);
             p.image(
                 tex.id(),
                 Rect::from_min_size(pos2(left, y - size.y), size),
@@ -721,12 +723,12 @@ impl App {
                 let resp = ui
                     .interact(
                         card,
-                        ui.id().with(("filmstrip", i)),
+                        ui.scope_id().with(("filmstrip", i)),
                         Sense::click_and_drag(),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 let on = i == selected_idx;
-                resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, on, &film.name));
+                resp.widget_info(|| WidgetInfo::selected(Role::Button, true, on, &film.name));
                 let hot = ui.ctx().animate_bool_with_time(
                     resp.id.with("hot"),
                     resp.hovered() || resp.has_focus(),
@@ -794,7 +796,7 @@ impl App {
             // Sliding lamp playhead beneath the stills (3px tall, bright edge caps).
             let target_x = selected_idx as f32 * step;
             let playhead_x = ui.ctx().animate_value_with_time(
-                Id::new("filmstrip-playhead"),
+                Id::unique("filmstrip-playhead"),
                 target_x,
                 if still { 0. } else { 0.22 },
             );

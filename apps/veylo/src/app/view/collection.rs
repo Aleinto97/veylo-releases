@@ -197,7 +197,7 @@ fn choice_row(
         }
         return None;
     }
-    let open_id = Id::new(("choice-open", key));
+    let open_id = Id::unique(("choice-open", key));
     let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
     let mut flip = false;
     row(ui, key, label, about, |ui| {
@@ -238,7 +238,7 @@ fn toggle_row(ui: &mut Ui, key: &str, label: &str, about: &str, control: impl Fn
         row(ui, key, label, about, control);
         return;
     }
-    let id = Id::new(("toggle-row", key));
+    let id = Id::unique(("toggle-row", key));
     let pad: f32 = 15.;
     let sw_w = SWITCH_SIZE.x;
     let gap = 16.;
@@ -319,7 +319,7 @@ fn sort(ui: &mut Ui, order: &mut usize) {
         *order = i;
     }
     // The shared switch keeps its words to itself; they are found again by the ids it gives them.
-    let words = ui.id().with(("segmented", salt));
+    let words = ui.scope_id().with(("segmented", salt));
     for (i, hint) in ORDER_HINTS.iter().enumerate() {
         if let Some(word) = ui.ctx().read_response(words.with(i)) {
             word.tip(*hint);
@@ -466,7 +466,7 @@ struct Work {
 type Shared = Arc<std::sync::Mutex<Work>>;
 fn work(ctx: &Context) -> Shared {
     ctx.data_mut(|d| {
-        d.get_temp_mut_or_default::<Shared>(Id::new("veylo-provider-work"))
+        d.get_temp_mut_or_default::<Shared>(Id::unique("veylo-provider-work"))
             .clone()
     })
 }
@@ -527,7 +527,7 @@ impl App {
     /// the field that narrows the chosen list.
     fn library_toolbar(&mut self, ui: &mut Ui, counts: &[usize; 7], f: usize) {
         let w = ui.available_width();
-        let screen = ui.ctx().screen_rect().width();
+        let screen = ui.ctx().content_rect().width();
         let one_line = screen > 680. && w >= 886.;
         let field_w = if one_line {
             (w - 666.).clamp(220., 300.)
@@ -554,7 +554,7 @@ impl App {
             };
             field(
                 ui,
-                Id::new("library-filter"),
+                Id::unique("library-filter"),
                 &mut this.library_query,
                 hint,
                 false,
@@ -592,7 +592,7 @@ impl App {
             return false;
         }
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, f.name.clone()));
+        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, f.name.clone()));
         let is_armed = armed.as_deref() == Some(card_id.as_str());
         let pointer_in = ui.is_enabled() && ui.rect_contains_pointer(outer);
         let hot = ui.ctx().animate_bool_with_time(
@@ -776,7 +776,7 @@ impl App {
         act
     }
     pub(super) fn library_view(&mut self, ui: &mut Ui) {
-        let armed_id = Id::new("veylo-library-armed");
+        let armed_id = Id::unique("veylo-library-armed");
         let mut armed = ui.data(|d| d.get_temp::<String>(armed_id));
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             armed = None;
@@ -1055,7 +1055,9 @@ impl App {
         });
 
         ui.data_mut(|d| match &armed {
-            Some(k) => d.insert_temp(armed_id, k.clone()),
+            Some(k) => {
+                d.insert_temp(armed_id, k.clone());
+            }
             None => {
                 d.remove::<String>(armed_id);
             }
@@ -1076,8 +1078,8 @@ impl App {
     /// Finished downloads as rows: what it is, how big, Play (the local file, in the player)
     /// and Delete (two presses: the second, in red, removes the file).
     fn finished_downloads(&mut self, ui: &mut Ui, entries: &[backend::DownloadEntry]) {
-        let confirm_id = Id::new("veylo-download-confirm");
-        let seat_id = Id::new("veylo-download-seat");
+        let confirm_id = Id::unique("veylo-download-confirm");
+        let seat_id = Id::unique("veylo-download-seat");
         let mut confirming = ui.data(|d| d.get_temp::<String>(confirm_id));
         let mut seat = ui.data(|d| d.get_temp::<bool>(seat_id)).unwrap_or(false);
         let mut action: Option<(DownloadAct, backend::DownloadEntry)> = None;
@@ -1175,7 +1177,9 @@ impl App {
         }
         ui.data_mut(|d| {
             match &confirming {
-                Some(key) => d.insert_temp(confirm_id, key.clone()),
+                Some(key) => {
+                    d.insert_temp(confirm_id, key.clone());
+                }
                 None => {
                     d.remove::<String>(confirm_id);
                 }
@@ -1379,7 +1383,7 @@ impl App {
                     ui.add_space(TOP - 3.);
                     page_head(ui, "Settings", &format!("v{APP_VERSION}"), true);
                     ui.add_space(16.);
-                    let id = Id::new("veylo-settings-category");
+                    let id = Id::unique("veylo-settings-category");
                     let mut chosen = ui
                         .data(|d| d.get_temp::<usize>(id))
                         .unwrap_or(0)
@@ -1740,7 +1744,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 8.;
                 let (field, _) = field(
                     ui,
-                    Id::new("local-path"),
+                    Id::unique("local-path"),
                     &mut self.path,
                     "Path to a video file",
                     false,
@@ -1961,7 +1965,7 @@ impl App {
             self.programme = None;
         }
         rule(ui);
-        let arm_id = Id::new("veylo-reset-taste-arm");
+        let arm_id = Id::unique("veylo-reset-taste-arm");
         let mut armed = ui.data(|d| d.get_temp::<bool>(arm_id)).unwrap_or(false);
         // A television asks in the middle of the screen instead (see `tv_confirm`).
         let mut do_reset = tv_confirm::take_answer(ui.ctx(), "reset-taste") == Some(true);
@@ -2044,7 +2048,7 @@ impl App {
             );
             rule(ui);
         }
-        let hist_open_id = Id::new("veylo-hist-import-open");
+        let hist_open_id = Id::unique("veylo-hist-import-open");
         let mut hist_open = ui
             .data(|d| d.get_temp::<bool>(hist_open_id))
             .unwrap_or(false);
@@ -2090,7 +2094,7 @@ impl App {
                     .unwrap_or_default();
                 let resp = ui.add(
                     TextEdit::multiline(&mut text)
-                        .id(Id::new("veylo-hist-import-box"))
+                        .id(Id::unique("veylo-hist-import-box"))
                         .desired_rows(4)
                         .desired_width(ui.available_width())
                         .hint_text("Paste JSON or CSV here…"),
@@ -2153,7 +2157,7 @@ impl App {
             backend::update_settings(|s| s.telemetry_enabled = on);
         }
         rule(ui);
-        let diag_open_id = Id::new("veylo-diag-viewer-open");
+        let diag_open_id = Id::unique("veylo-diag-viewer-open");
         let mut diag_open = ui
             .data(|d| d.get_temp::<bool>(diag_open_id))
             .unwrap_or(false);
@@ -2201,7 +2205,7 @@ impl App {
         }
         ui.data_mut(|d| d.insert_temp(diag_open_id, diag_open));
         rule(ui);
-        let lic_open_id = Id::new("veylo-licences-open");
+        let lic_open_id = Id::unique("veylo-licences-open");
         let mut lic_open = ui
             .data(|d| d.get_temp::<bool>(lic_open_id))
             .unwrap_or(false);
@@ -2293,10 +2297,10 @@ impl App {
         );
     }
     fn providers_body(&mut self, ui: &mut Ui, shared: &Shared) {
-        let confirm_id = Id::new("veylo-remove-confirm");
+        let confirm_id = Id::unique("veylo-remove-confirm");
         // The row whose Remove or Confirm pill takes the keyboard focus when it next appears,
         // so arming and disarming with a remote does not drop the focus.
-        let seat_id = Id::new("veylo-remove-focus");
+        let seat_id = Id::unique("veylo-remove-focus");
         let mut confirming = ui.data(|d| d.get_temp::<String>(confirm_id));
         let mut seat = ui.data(|d| d.get_temp::<String>(seat_id));
         let busy = shared.lock().ok().and_then(|w| w.busy.clone());
@@ -2418,13 +2422,17 @@ impl App {
         }
         ui.data_mut(|d| {
             match &confirming {
-                Some(name) => d.insert_temp(confirm_id, name.clone()),
+                Some(name) => {
+                    d.insert_temp(confirm_id, name.clone());
+                }
                 None => {
                     d.remove::<String>(confirm_id);
                 }
             }
             match &seat {
-                Some(name) => d.insert_temp(seat_id, name.clone()),
+                Some(name) => {
+                    d.insert_temp(seat_id, name.clone());
+                }
                 None => {
                     d.remove::<String>(seat_id);
                 }
@@ -2450,7 +2458,7 @@ impl App {
         }
         rule(ui);
         drawer(ui, |ui| {
-            let tab_id = Id::new("veylo-addon-setup-tab");
+            let tab_id = Id::unique("veylo-addon-setup-tab");
             let mut setup_tab = ui.data(|d| d.get_temp::<usize>(tab_id)).unwrap_or(0).min(3);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(10., 8.);
@@ -2481,7 +2489,7 @@ impl App {
                             .color(GREY),
                     );
                     ui.add_space(10.);
-                    let id = Id::new("veylo-show-link");
+                    let id = Id::unique("veylo-show-link");
                     let mut show = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
                     let room = ui.available_width();
                     let narrow = room < 520.;
@@ -2490,7 +2498,7 @@ impl App {
                         ui.spacing_mut().item_spacing = vec2(8., 8.);
                         let (field, _) = field(
                             ui,
-                            Id::new("provider-link"),
+                            Id::unique("provider-link"),
                             &mut self.link,
                             if narrow {
                                 "Add-on link"
@@ -2556,7 +2564,7 @@ impl App {
                         .unwrap_or_default();
                     let resp = ui.add(
                         TextEdit::multiline(&mut raw)
-                            .id(Id::new("provider-bundle-input"))
+                            .id(Id::unique("provider-bundle-input"))
                             .desired_rows(3)
                             .desired_width(ui.available_width())
                             .hint_text("Paste bundle JSON or manifest links (one per line)…"),
@@ -2624,7 +2632,7 @@ impl App {
                         ui.spacing_mut().item_spacing = vec2(8., 8.);
                         let (ef, _) = field(
                             ui,
-                            Id::new("stremio-email"),
+                            Id::unique("stremio-email"),
                             &mut email,
                             "Stremio email",
                             false,
@@ -2634,7 +2642,7 @@ impl App {
                         );
                         let (pf, _) = field(
                             ui,
-                            Id::new("stremio-pass"),
+                            Id::unique("stremio-pass"),
                             &mut pass,
                             "Password",
                             true,
@@ -2691,7 +2699,7 @@ impl App {
                         ui.spacing_mut().item_spacing = vec2(8., 8.);
                         let (df, _) = field(
                             ui,
-                            Id::new("provider-dir-url"),
+                            Id::unique("provider-dir-url"),
                             &mut dir_url,
                             "https://…/addons.json",
                             false,

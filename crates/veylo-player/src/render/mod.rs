@@ -1793,16 +1793,14 @@ async fn request_device(
         P010Path::Uint16 => wgpu::Features::empty(),
     };
     let (device, queue) = adapter
-        .request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("veylo-player"),
-                required_features,
-                required_limits: wgpu::Limits::downlevel_webgl2_defaults()
-                    .using_resolution(adapter.limits()),
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        )
+        .request_device(&wgpu::DeviceDescriptor {
+            label: Some("veylo-player"),
+            required_features,
+            required_limits: wgpu::Limits::downlevel_webgl2_defaults()
+                .using_resolution(adapter.limits()),
+            memory_hints: wgpu::MemoryHints::Performance,
+            ..Default::default()
+        })
         .await
         .map_err(|e| render_err("request device", &e))?;
     Ok((device, queue, path))
@@ -2041,8 +2039,8 @@ impl RenderCore {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("veylo-player pipeline layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("veylo-player pipeline"),
@@ -2066,7 +2064,7 @@ impl RenderCore {
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
 
@@ -2077,7 +2075,7 @@ impl RenderCore {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
         let params_stride = params_slot_stride(device.limits().min_uniform_buffer_offset_alignment);
@@ -2257,6 +2255,7 @@ impl RenderCore {
             label: Some("veylo-player present"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view,
+                depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -2266,6 +2265,7 @@ impl RenderCore {
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
+            multiview_mask: None,
         });
         if let Some(textures) = &self.textures {
             pass.set_pipeline(&self.pipeline);
@@ -2425,7 +2425,8 @@ impl WgpuRenderer {
     }
 
     async fn new_async(window: Arc<Window>, fit: FitMode) -> Result<Self> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let surface = instance
             .create_surface(window.clone())
             .map_err(|e| render_err("create surface", &e))?;
@@ -2435,11 +2436,10 @@ impl WgpuRenderer {
                     .unwrap_or(wgpu::PowerPreference::LowPower),
                 force_fallback_adapter: false,
                 compatible_surface: Some(&surface),
+                apply_limit_buckets: false,
             })
             .await
-            .ok_or_else(|| {
-                PlayerError::Render("no GPU adapter can present to this window".into())
-            })?;
+            .map_err(|_| PlayerError::Render("no GPU adapter can present to this window".into()))?;
         let info = adapter.get_info();
         let (device, queue, p010_path) = request_device(&adapter, None).await?;
         log::info!(
@@ -2465,6 +2465,7 @@ impl WgpuRenderer {
             height: size.height.max(1),
             present_mode: wgpu::PresentMode::Fifo,
             desired_maximum_frame_latency: 2,
+            color_space: wgpu::SurfaceColorSpace::Auto,
             alpha_mode: caps
                 .alpha_modes
                 .first()
@@ -2534,7 +2535,7 @@ impl WgpuRenderer {
     }
 
     /// Reconfigures the surface at the window's current size, e.g. after
-    /// `SurfaceError::Lost` or `Outdated`.
+    /// [`SurfaceFault::Reconfigure`].
     pub fn reconfigure(&mut self) {
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
@@ -2555,8 +2556,17 @@ impl WgpuRenderer {
 
     /// Draws the latest uploaded frame (or black before the first one) and
     /// presents it.
-    pub fn render(&mut self) -> std::result::Result<(), wgpu::SurfaceError> {
-        let output = self.surface.get_current_texture()?;
+    pub fn render(&mut self) -> std::result::Result<(), SurfaceFault> {
+        let (output, suboptimal) = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t) => (t, false),
+            wgpu::CurrentSurfaceTexture::Suboptimal(t) => (t, true),
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                return Err(SurfaceFault::Reconfigure)
+            }
+            wgpu::CurrentSurfaceTexture::Timeout => return Err(SurfaceFault::Timeout),
+            wgpu::CurrentSurfaceTexture::Occluded => return Err(SurfaceFault::Occluded),
+            wgpu::CurrentSurfaceTexture::Validation => return Err(SurfaceFault::Validation),
+        };
         let view = output.texture.create_view(&wgpu::TextureViewDescriptor {
             format: Some(self.view_format),
             ..Default::default()
@@ -2570,8 +2580,7 @@ impl WgpuRenderer {
         self.core.encode_pass(&mut encoder, &view);
         self.core.queue.submit(Some(encoder.finish()));
         self.window.pre_present_notify();
-        let suboptimal = output.suboptimal;
-        output.present();
+        self.core.queue.present(output);
         if suboptimal {
             self.reconfigure();
         }
@@ -2582,6 +2591,20 @@ impl WgpuRenderer {
         self.core
             .write_params((self.config.width, self.config.height), self.fit);
     }
+}
+
+/// Why [`WgpuRenderer::render`] showed nothing.
+#[cfg(feature = "wgpu-window")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceFault {
+    /// The surface was lost or no longer matches the window: reconfigure it.
+    Reconfigure,
+    /// No frame came in time: try again.
+    Timeout,
+    /// The window is hidden.
+    Occluded,
+    /// The surface refused the request.
+    Validation,
 }
 
 // ---------------------------------------------------------------------------
@@ -2625,7 +2648,8 @@ impl OffscreenRenderer {
                 "offscreen target has no pixels ({width}x{height})"
             )));
         }
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let mut adapter = None;
         for force_fallback_adapter in [false, true] {
             adapter = instance
@@ -2634,8 +2658,10 @@ impl OffscreenRenderer {
                         .unwrap_or(wgpu::PowerPreference::LowPower),
                     force_fallback_adapter,
                     compatible_surface: None,
+                    apply_limit_buckets: false,
                 })
-                .await;
+                .await
+                .ok();
             if adapter.is_some() {
                 break;
             }
@@ -2650,7 +2676,7 @@ impl OffscreenRenderer {
             )));
         }
 
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let core = RenderCore::new(device, queue, OFFSCREEN_FORMAT, p010_path);
         let target = core.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("veylo-player offscreen target"),
@@ -2673,7 +2699,7 @@ impl OffscreenRenderer {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        if let Some(e) = core.device.pop_error_scope().await {
+        if let Some(e) = scope.pop().await {
             return Err(render_err("offscreen pipeline", &e));
         }
 
@@ -2717,7 +2743,7 @@ impl OffscreenRenderer {
     pub fn render(&mut self, frame: &VideoFrame, fit: FitMode) -> Result<Vec<u8>> {
         // A cheap handle, so the core can be borrowed mutably below.
         let device = self.core.device.clone();
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let uploaded = self.core.upload_frame(frame);
         self.core.write_params((self.width, self.height), fit);
 
@@ -2750,7 +2776,7 @@ impl OffscreenRenderer {
             },
         );
         self.core.queue.submit(Some(encoder.finish()));
-        let validation = pollster::block_on(device.pop_error_scope());
+        let validation = pollster::block_on(scope.pop());
         uploaded?;
         if let Some(e) = validation {
             return Err(render_err("offscreen render", &e));
@@ -2761,14 +2787,16 @@ impl OffscreenRenderer {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
-        let _ = device.poll(wgpu::Maintain::Wait);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
         rx.recv()
             .map_err(|e| render_err("offscreen readback", &e))?
             .map_err(|e| render_err("offscreen readback", &e))?;
         let row_bytes = (self.width * 4) as usize;
         let mut pixels = Vec::with_capacity(row_bytes * self.height as usize);
         {
-            let mapped = slice.get_mapped_range();
+            let mapped = slice
+                .get_mapped_range()
+                .map_err(|e| render_err("offscreen readback", &e))?;
             for row in mapped.chunks(self.padded_bytes_per_row as usize) {
                 pixels.extend_from_slice(&row[..row_bytes]);
             }
@@ -2921,19 +2949,21 @@ impl PlayerApp {
         }
         match renderer.render() {
             Ok(()) => {}
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+            Err(SurfaceFault::Reconfigure) => {
                 renderer.reconfigure();
                 renderer.window().request_redraw();
             }
-            Err(wgpu::SurfaceError::Timeout) => {
+            Err(SurfaceFault::Timeout) => {
                 log::warn!("render: surface timeout, retrying");
                 renderer.window().request_redraw();
             }
-            Err(wgpu::SurfaceError::OutOfMemory) => {
-                self.fail(event_loop, PlayerError::Render("GPU out of memory".into()));
-            }
-            Err(e @ wgpu::SurfaceError::Other) => {
-                log::warn!("render: {e}");
+            // Hidden: the next redraw comes when it shows again.
+            Err(SurfaceFault::Occluded) => {}
+            Err(SurfaceFault::Validation) => {
+                self.fail(
+                    event_loop,
+                    PlayerError::Render("the surface's frame was refused".into()),
+                );
             }
         }
     }
@@ -5437,7 +5467,7 @@ mod tests {
             let (device, queue) = (&host.core.device, &host.core.queue);
             let mut embedded = EmbeddedRenderer::new(device, queue, OFFSCREEN_FORMAT);
             assert_eq!(embedded.p010_path(), host.p010_path());
-            device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             embedded.upload(&frame).expect("embedded upload");
             let view = host
                 .target
@@ -5448,17 +5478,19 @@ mod tests {
                     label: Some("embedded test"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: &view,
+                        depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations::default(),
                     })],
                     depth_stencil_attachment: None,
                     timestamp_writes: None,
                     occlusion_query_set: None,
+                    multiview_mask: None,
                 });
                 embedded.draw(&mut pass, (64, 48), FitMode::Fit);
             }
             queue.submit(Some(encoder.finish()));
-            let error = pollster::block_on(device.pop_error_scope());
+            let error = pollster::block_on(scope.pop());
             assert!(error.is_none(), "{:?}: {error:?}", host.p010_path());
         }
     }

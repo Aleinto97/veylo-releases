@@ -119,7 +119,7 @@ fn google_button(ui: &mut Ui, label: &str) -> Response {
         vec2(12. + 20. + 10. + text.size().x + 14., 40.),
         Sense::click(),
     );
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
     if ui.is_rect_visible(r) {
         let dim = if ui.is_enabled() { 1. } else { 0.55 };
         let hot = ui.ctx().animate_bool_with_time(
@@ -178,7 +178,7 @@ fn google_button(ui: &mut Ui, label: &str) -> Response {
 /// A QR code on a white tile, each module a whole number of screen pixels so it stays crisp.
 fn qr_tile(ui: &mut Ui, qr: &QrMatrix, side: f32) {
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Image, true, "Sign-in QR code"));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, "Sign-in QR code"));
     let p = ui.painter();
     p.rect_filled(r, 16., C::WHITE);
     let inner = r.shrink(8.);
@@ -359,7 +359,7 @@ impl App {
                     let w = (ui.available_width() - 160.).clamp(180., 380.);
                     let (f, _) = field(
                         ui,
-                        Id::new("account-recovery"),
+                        Id::unique("account-recovery"),
                         &mut a.recovery_input,
                         "Recovery Key (VEYLO-\u{2026})",
                         true,
@@ -415,7 +415,7 @@ impl App {
                     let w = (ui.available_width() - 150.).clamp(180., 380.);
                     let (f, _) = field(
                         ui,
-                        Id::new("account-link"),
+                        Id::unique("account-link"),
                         &mut a.link_input,
                         "Sign-in code or link",
                         true,
@@ -726,7 +726,7 @@ impl App {
                     let w = ((ui.available_width() - 10.) / 2.).clamp(180., 280.);
                     field(
                         ui,
-                        Id::new("account-email"),
+                        Id::unique("account-email"),
                         &mut a.email,
                         "Email",
                         false,
@@ -736,7 +736,7 @@ impl App {
                     );
                     let (pw, _) = field(
                         ui,
-                        Id::new("account-password"),
+                        Id::unique("account-password"),
                         &mut a.password,
                         "Password",
                         true,

@@ -47,8 +47,8 @@ libc = "0.2"
 # libva.so.2 / libva-drm.so.2 are opened at runtime: no bindgen or C headers.
 libloading = "0.8"
 symphonia = { version = "0.5", features = ["aac", "mp3", "flac", "pcm", "vorbis", "isomp4", "mkv"] }
-# wgpu 24 and winit 0.30 share raw-window-handle 0.6.
-wgpu = { version = "24", optional = true }
+# wgpu 30 (eframe 0.38's) and winit 0.30 share raw-window-handle 0.6.
+wgpu = { version = "30", optional = true }
 winit = { version = "0.30", optional = true }
 pollster = { version = "0.4", optional = true }
 bytemuck = { version = "1", features = ["derive"], optional = true }

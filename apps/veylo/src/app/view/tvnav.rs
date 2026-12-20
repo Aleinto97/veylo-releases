@@ -39,7 +39,7 @@ struct Want {
 
 /// Say which layer the page is drawn on. Called once per frame before the page is laid out.
 pub(in crate::app) fn page_layer(ctx: &Context, layer: LayerId) {
-    ctx.data_mut(|d| d.insert_temp(Id::new(PAGE), layer));
+    ctx.data_mut(|d| d.insert_temp(Id::unique(PAGE), layer));
 }
 /// A page control that took part in this frame's layout. Anything that goes through
 /// `reveal`/`activate`, and the Search field, lands here.
@@ -50,23 +50,23 @@ pub(crate) fn note(resp: &Response) {
     note_at(&resp.ctx, resp.id, resp.rect, resp.layer_id);
 }
 fn note_at(ctx: &Context, id: Id, rect: Rect, layer: LayerId) {
-    if ctx.data(|d| d.get_temp::<LayerId>(Id::new(PAGE))) != Some(layer) {
+    if ctx.data(|d| d.get_temp::<LayerId>(Id::unique(PAGE))) != Some(layer) {
         return;
     }
     ctx.data_mut(|d| {
-        let book = d.get_temp_mut_or_default::<Book>(Id::new(BOOK));
+        let book = d.get_temp_mut_or_default::<Book>(Id::unique(BOOK));
         book.building.push(Stop { id, rect });
     });
 }
 /// The frame is laid out: what was collected becomes what the next key press is read against.
 pub(in crate::app) fn close_frame(ctx: &Context) {
     ctx.data_mut(|d| {
-        let book = d.get_temp_mut_or_default::<Book>(Id::new(BOOK));
+        let book = d.get_temp_mut_or_default::<Book>(Id::unique(BOOK));
         book.last = std::mem::take(&mut book.building);
     });
 }
 fn last(ctx: &Context) -> Vec<Stop> {
-    ctx.data(|d| d.get_temp::<Book>(Id::new(BOOK)))
+    ctx.data(|d| d.get_temp::<Book>(Id::unique(BOOK)))
         .map(|b| b.last)
         .unwrap_or_default()
 }
@@ -122,7 +122,7 @@ pub(in crate::app) fn swallow(ctx: &Context, raw: &mut RawInput) -> bool {
             pass: ctx.cumulative_pass_nr(),
             presses,
         };
-        ctx.data_mut(|d| d.insert_temp(Id::new(WANT), want));
+        ctx.data_mut(|d| d.insert_temp(Id::unique(WANT), want));
         ctx.request_repaint();
     }
     taken
@@ -130,7 +130,7 @@ pub(in crate::app) fn swallow(ctx: &Context, raw: &mut RawInput) -> bool {
 /// Act on a vertical press taken by [`swallow`]. `bar` is where Up goes from the top-most
 /// row. Returns the stop that now has focus, if it moved.
 pub(in crate::app) fn step(ctx: &Context, bar: Id) -> Option<Id> {
-    let want = ctx.data_mut(|d| d.remove_temp::<Want>(Id::new(WANT)))?;
+    let want = ctx.data_mut(|d| d.remove_temp::<Want>(Id::unique(WANT)))?;
     // Taken for an earlier pass that never acted on it: dropped, not replayed now.
     if want.pass != ctx.cumulative_pass_nr() {
         return None;
@@ -222,7 +222,7 @@ mod tests {
 
     fn stop(n: u32, x: f32, y: f32, w: f32, h: f32) -> Stop {
         Stop {
-            id: Id::new(n),
+            id: Id::unique(n),
             rect: Rect::from_min_size(pos2(x, y), vec2(w, h)),
         }
     }
@@ -242,13 +242,19 @@ mod tests {
         let s = shelves();
         // Poster 27 sits at x 1244; the shelf above ends near x 540, far outside egui's cone,
         // and nothing on the page is taller than the bar: the section above still wins.
-        assert_eq!(neighbour(&s, Id::new(27u32), true), Some(Id::new(12u32)));
-        assert_eq!(neighbour(&s, Id::new(21u32), true), Some(Id::new(11u32)));
+        assert_eq!(
+            neighbour(&s, Id::unique(27u32), true),
+            Some(Id::unique(12u32))
+        );
+        assert_eq!(
+            neighbour(&s, Id::unique(21u32), true),
+            Some(Id::unique(11u32))
+        );
     }
     #[test]
     fn up_from_the_top_row_has_nowhere_but_the_bar() {
         let s = shelves();
-        assert_eq!(neighbour(&s, Id::new(11u32), true), None);
+        assert_eq!(neighbour(&s, Id::unique(11u32), true), None);
         let ctx = Context::default();
         page_layer(&ctx, LayerId::background());
         for st in &s {
@@ -258,24 +264,30 @@ mod tests {
         let pass = ctx.cumulative_pass_nr();
         ctx.data_mut(|d| {
             d.insert_temp(
-                Id::new(WANT),
+                Id::unique(WANT),
                 Want {
                     pass,
                     presses: vec![true],
                 },
             )
         });
-        ctx.memory_mut(|m| m.request_focus(Id::new(11u32)));
-        let bar = Id::new(("navigation", "Home"));
+        ctx.memory_mut(|m| m.request_focus(Id::unique(11u32)));
+        let bar = Id::unique(("navigation", "Home"));
         assert_eq!(step(&ctx, bar), Some(bar));
         assert_eq!(ctx.memory(|m| m.focused()), Some(bar));
     }
     #[test]
     fn down_takes_the_next_row_not_a_neighbour_in_the_same_row() {
         let s = shelves();
-        assert_eq!(neighbour(&s, Id::new(11u32), false), Some(Id::new(21u32)));
-        assert_eq!(neighbour(&s, Id::new(12u32), false), Some(Id::new(22u32)));
-        assert_eq!(neighbour(&s, Id::new(27u32), false), None);
+        assert_eq!(
+            neighbour(&s, Id::unique(11u32), false),
+            Some(Id::unique(21u32))
+        );
+        assert_eq!(
+            neighbour(&s, Id::unique(12u32), false),
+            Some(Id::unique(22u32))
+        );
+        assert_eq!(neighbour(&s, Id::unique(27u32), false), None);
     }
     #[test]
     fn down_from_the_search_field_lands_on_the_first_control_below() {
@@ -285,9 +297,15 @@ mod tests {
             s.push(stop(30 + i, 40. + i as f32 * 110., 200., 100., 40.));
         }
         s.push(stop(50, 40., 300., 156., 234.));
-        assert_eq!(neighbour(&s, Id::new(1u32), false), Some(Id::new(30u32)));
+        assert_eq!(
+            neighbour(&s, Id::unique(1u32), false),
+            Some(Id::unique(30u32))
+        );
         // And Up from a filter returns to the field.
-        assert_eq!(neighbour(&s, Id::new(31u32), true), Some(Id::new(1u32)));
+        assert_eq!(
+            neighbour(&s, Id::unique(31u32), true),
+            Some(Id::unique(1u32))
+        );
     }
     /// Regression: only the last of several presses in one frame was kept, so a quick double
     /// Down moved one row.
@@ -298,27 +316,27 @@ mod tests {
         for i in 0..3 {
             s.push(stop(40 + i, 40. + i as f32 * 172., 840., 156., 234.));
         }
-        let bar = Id::new("bar");
+        let bar = Id::unique("bar");
         assert_eq!(
-            walk(&s, Id::new(11u32), &[false, false], bar),
-            Some(Id::new(41u32))
+            walk(&s, Id::unique(11u32), &[false, false], bar),
+            Some(Id::unique(41u32))
         );
         assert_eq!(
-            walk(&s, Id::new(41u32), &[true, true], bar),
-            Some(Id::new(11u32))
+            walk(&s, Id::unique(41u32), &[true, true], bar),
+            Some(Id::unique(11u32))
         );
         // Up past the top row ends on the bar; Down past the last row stays put.
         assert_eq!(
-            walk(&s, Id::new(21u32), &[true, true, true], bar),
+            walk(&s, Id::unique(21u32), &[true, true, true], bar),
             Some(bar)
         );
-        assert_eq!(walk(&s, Id::new(41u32), &[false], bar), None);
+        assert_eq!(walk(&s, Id::unique(41u32), &[false], bar), None);
         assert_eq!(
-            walk(&s, Id::new(21u32), &[false, false, false], bar),
-            Some(Id::new(41u32))
+            walk(&s, Id::unique(21u32), &[false, false, false], bar),
+            Some(Id::unique(41u32))
         );
         // Down then Up is back where it began: no move.
-        assert_eq!(walk(&s, Id::new(21u32), &[false, true], bar), None);
+        assert_eq!(walk(&s, Id::unique(21u32), &[false, true], bar), None);
     }
     /// Regression: a press taken in a frame that never acted on it (the player opened, a
     /// sheet took the keys) was replayed whenever the page next stepped.
@@ -330,23 +348,24 @@ mod tests {
         // One frame of the page: its stops are real focusable widgets, noted for the remote.
         let page = |ctx: &Context, act: bool| {
             let mut moved = None;
-            let _ = ctx.run(RawInput::default(), |ctx| {
+            let _ = crate::run_headless(ctx, RawInput::default(), |ui| {
+                let ctx = &ui.ctx().clone();
                 page_layer(ctx, layer);
-                egui::CentralPanel::default().show(ctx, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     for st in &s {
                         let _ = ui.interact(st.rect, st.id, egui::Sense::click());
                         note_at(ctx, st.id, st.rect, layer);
                     }
                 });
                 if act {
-                    moved = step(ctx, Id::new("bar"));
+                    moved = step(ctx, Id::unique("bar"));
                 }
                 close_frame(ctx);
             });
             moved
         };
         page(&ctx, true);
-        ctx.memory_mut(|m| m.request_focus(Id::new(11u32)));
+        ctx.memory_mut(|m| m.request_focus(Id::unique(11u32)));
         page(&ctx, true);
         let mut raw = RawInput {
             events: vec![arrow(Key::ArrowDown, Modifiers::NONE)],
@@ -357,14 +376,14 @@ mod tests {
         assert_eq!(page(&ctx, false), None);
         // ...so the next one, with no press of its own, must not move.
         assert_eq!(page(&ctx, true), None);
-        assert_eq!(ctx.memory(|m| m.focused()), Some(Id::new(11u32)));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(Id::unique(11u32)));
         // A press taken for the frame that steps still moves.
         let mut raw = RawInput {
             events: vec![arrow(Key::ArrowDown, Modifiers::NONE)],
             ..Default::default()
         };
         assert!(swallow(&ctx, &mut raw));
-        assert_eq!(page(&ctx, true), Some(Id::new(21u32)));
+        assert_eq!(page(&ctx, true), Some(Id::unique(21u32)));
     }
     fn arrow(key: Key, modifiers: Modifiers) -> Event {
         Event::Key {
@@ -382,7 +401,7 @@ mod tests {
         page_layer(&ctx, layer);
         note_at(
             &ctx,
-            Id::new("poster"),
+            Id::unique("poster"),
             Rect::from_min_size(pos2(0., 0.), vec2(10., 10.)),
             layer,
         );
@@ -397,7 +416,7 @@ mod tests {
         // Nothing focused: egui keeps both.
         assert!(!swallow(&ctx, &mut raw));
         assert_eq!(raw.events.len(), 2);
-        ctx.memory_mut(|m| m.request_focus(Id::new("poster")));
+        ctx.memory_mut(|m| m.request_focus(Id::unique("poster")));
         assert!(swallow(&ctx, &mut raw));
         assert_eq!(raw.events.len(), 1, "Left stays egui's");
         let mut shifted = RawInput {
@@ -406,8 +425,8 @@ mod tests {
         };
         assert!(!swallow(&ctx, &mut shifted));
         // A stop drawn on another layer (a dialog) is not a page stop.
-        let other = LayerId::new(egui::Order::Foreground, Id::new("dialog"));
-        note_at(&ctx, Id::new("dialog-button"), Rect::ZERO, other);
+        let other = LayerId::new(egui::Order::Foreground, Id::unique("dialog"));
+        note_at(&ctx, Id::unique("dialog-button"), Rect::ZERO, other);
         close_frame(&ctx);
         assert!(last(&ctx).is_empty());
     }
@@ -419,14 +438,16 @@ mod tests {
         early: bool,
         events: Vec<Event>,
     ) {
-        let id = Id::new("field");
-        let _ = ctx.run(
+        let id = Id::unique("field");
+        let _ = crate::run_headless(
+            ctx,
             RawInput {
                 events,
                 ..Default::default()
             },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            |ui| {
+                let ctx = &ui.ctx().clone();
+                egui::CentralPanel::default().show(ui, |ui| {
                     if early {
                         claim_focus(ctx, id, pending);
                     }
@@ -472,19 +493,21 @@ mod tests {
     /// and typing went nowhere until the field itself was clicked.
     #[test]
     fn a_click_that_opens_the_field_does_not_take_its_focus_away() {
-        let id = Id::new("field");
+        let id = Id::unique("field");
         let orb = Rect::from_min_size(pos2(600., 10.), vec2(40., 40.));
         let run = |ctx: &Context, text: &mut String, pending: &mut bool, events: Vec<Event>| {
-            let _ = ctx.run(
+            let _ = crate::run_headless(
+                ctx,
                 RawInput {
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |ui| {
+                    let ctx = &ui.ctx().clone();
+                    egui::CentralPanel::default().show(ui, |ui| {
                         // The orb, laid out first: clicking it opens the field in this same frame.
                         if ui
-                            .interact(orb, Id::new("orb"), egui::Sense::click())
+                            .interact(orb, Id::unique("orb"), egui::Sense::click())
                             .clicked()
                         {
                             *pending = true;
@@ -535,13 +558,14 @@ mod tests {
         super::super::setup(&ctx);
         let origin = std::cell::Cell::new(egui::Pos2::ZERO);
         let run = |events: Vec<Event>| {
-            ctx.run(
+            crate::run_headless(
+                &ctx,
                 RawInput {
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
                         origin.set(ui.next_widget_position());
                         draw(ui);
                     });

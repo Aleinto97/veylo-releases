@@ -48,8 +48,8 @@ pub(super) fn link(page: Page) -> &'static str {
     }
 }
 fn hit(ui: &Ui, r: Rect, name: &str, selected: bool) -> Response {
-    let resp = ui.interact(r, Id::new(("navigation", name)), Sense::click());
-    resp.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, name));
+    let resp = ui.interact(r, Id::unique(("navigation", name)), Sense::click());
+    resp.widget_info(|| WidgetInfo::selected(egui::Role::Button, true, selected, name));
     resp
 }
 /// The official Veylo closed-eye mark (`branding/veylo-symbol.svg`): one lower semicircle lid
@@ -220,9 +220,9 @@ fn last_played_pill(
     let r = Rect::from_min_max(pos2(right_edge - w, y - 24.), pos2(right_edge, y + 24.));
     let spoken = format!("{line}: {}", m.name);
     let resp = ui
-        .interact(r, Id::new(("navigation", "last-played")), Sense::click())
+        .interact(r, Id::unique(("navigation", "last-played")), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, spoken.clone()));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, spoken.clone()));
     let hot = ui.ctx().animate_bool_with_time(
         resp.id.with("hot"),
         resp.hovered() || resp.has_focus(),
@@ -381,7 +381,7 @@ impl App {
             lamp: self.accent,
             wash: self.wash,
         };
-        let id = Id::new("ambient-room");
+        let id = Id::unique("ambient-room");
         let ctx = ui.ctx();
         let mesh = match ctx.data(|d| d.get_temp::<(Room, Arc<egui::Mesh>)>(id)) {
             Some((was, mesh)) if was == key => mesh,
@@ -420,7 +420,7 @@ impl App {
         // smoke gathers behind the controls and thins out below them.
         let smoke = ui
             .ctx()
-            .animate_bool_with_time(Id::new("header-smoke"), scrolled, 0.18);
+            .animate_bool_with_time(Id::unique("header-smoke"), scrolled, 0.18);
         // Edge to edge, the status bar sits over the window's top: the bar's shade runs up
         // under it at the strength it has at its own top edge.
         let lead = Rect::from_min_max(screen.min, pos2(screen.max.x, nav.top()));
@@ -432,7 +432,7 @@ impl App {
             // Prevent controls under the bar accepting clicks when scrolled.
             ui.interact(
                 nav.union(lead),
-                Id::new("header-background"),
+                Id::unique("header-background"),
                 Sense::click().difference(Sense::focusable_noninteractive()),
             );
         }
@@ -541,7 +541,7 @@ impl App {
             let widths: [f32; LINKS.len()] = std::array::from_fn(|i| {
                 glide(
                     ctx,
-                    Id::new(("navigation-width", LINKS[i].1)),
+                    Id::unique(("navigation-width", LINKS[i].1)),
                     targets[i],
                     TAB_SLIDE,
                 )
@@ -558,7 +558,7 @@ impl App {
             // Where the lit capsule is heading, and where it is now.
             let indicator = chosen.map(|i| {
                 let from = targets[..i].iter().sum::<f32>();
-                let at = glide(ctx, Id::new("navigation-indicator"), from, TAB_SLIDE);
+                let at = glide(ctx, Id::unique("navigation-indicator"), from, TAB_SLIDE);
                 Rect::from_min_size(pos2(tray.left() + 5. + at, y - 23.), vec2(widths[i], 46.))
             });
             let mut left = tray.left() + 5.;
@@ -648,7 +648,7 @@ impl App {
         let screen = ui.max_rect();
         // The status bar, cutout and gesture bar over an edge-to-edge window (zero on desktop).
         let bars = system_insets(&ctx);
-        let menu = ctx.memory(|m| m.any_popup_open());
+        let menu = egui::Popup::is_any_open(&ctx);
         // An add-on link's dialog answers Escape itself (see `addon_link`).
         let link_open = self.addon_link.is_some();
         if !menu && !link_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
@@ -690,7 +690,7 @@ impl App {
                 }
             }
         }
-        let typing = ctx.wants_keyboard_input()
+        let typing = ctx.egui_wants_keyboard_input()
             && self.detail.is_none()
             && matches!(
                 self.page,
@@ -815,7 +815,7 @@ impl App {
             }
         }
         let phone = screen.width() < 600. && !crate::is_tv();
-        let keyboard_up = cfg!(target_os = "android") && ctx.wants_keyboard_input();
+        let keyboard_up = cfg!(target_os = "android") && ctx.egui_wants_keyboard_input();
         let narrow = phone;
         let nav = Rect::from_min_size(
             screen.min + vec2(bars.left, bars.top),
@@ -913,7 +913,7 @@ impl App {
                 (seen, travel, turn)
             });
         if let Some(h) = seen {
-            ctx.data_mut(|d| d.insert_temp(Id::new(HAND), h));
+            ctx.data_mut(|d| d.insert_temp(Id::unique(HAND), h));
         }
         // Tooltips fit the window and keep away from fingers.
         tip_fit(&ctx);
@@ -925,7 +925,7 @@ impl App {
         }
         // A television's Up/Down were taken from egui in `raw_input_hook` (see `tvnav`):
         // move to the section above or below, and from the top-most row on to the bar.
-        let bar = Id::new((
+        let bar = Id::unique((
             "navigation",
             if narrow && self.page == Page::Settings {
                 "Settings"
@@ -938,42 +938,48 @@ impl App {
         }
         let focused = ctx.memory(|m| m.focused());
         let last = ctx
-            .data(|d| d.get_temp::<Option<Id>>(Id::new("focus-last")))
+            .data(|d| d.get_temp::<Option<Id>>(Id::unique("focus-last")))
             .flatten();
         ctx.data_mut(|d| {
-            d.insert_temp(Id::new("focus-last"), focused);
+            d.insert_temp(Id::unique("focus-last"), focused);
             match focused.filter(|_| keys && focused != last) {
-                Some(id) => d.insert_temp(Id::new(MOVED), id),
+                Some(id) => {
+                    d.insert_temp(Id::unique(MOVED), id);
+                }
                 None => {
-                    d.remove::<Id>(Id::new(MOVED));
+                    d.remove::<Id>(Id::unique(MOVED));
                 }
             }
         });
         // Opening a film by key lands on Play; coming back returns to where it was opened.
         let view = (
-            Id::new((self.page, self.detail.as_ref().map(|m| (&m.kind, &m.id)))),
+            Id::unique((self.page, self.detail.as_ref().map(|m| (&m.kind, &m.id)))),
             self.detail.is_some(),
         );
         let was = ctx.data_mut(|d| {
-            let was = d.get_temp::<(Id, bool)>(Id::new("view-last"));
-            d.insert_temp(Id::new("view-last"), view);
+            let was = d.get_temp::<(Id, bool)>(Id::unique("view-last"));
+            d.insert_temp(Id::unique("view-last"), view);
             was
         });
         if let Some(was) = was.filter(|w| *w != view && keys) {
-            let back = Id::new("view-return");
+            let back = Id::unique("view-return");
             match (was.1, view.1) {
                 (false, true) => {
                     ctx.data_mut(|d| {
                         match focused {
-                            Some(id) => d.insert_temp(back, id),
+                            Some(id) => {
+                                d.insert_temp(back, id);
+                            }
                             None => {
                                 d.remove::<Id>(back);
                             }
                         }
-                        d.insert_temp(Id::new(SEED), true);
+                        d.insert_temp(Id::unique(SEED), true);
                     });
                 }
-                (true, true) => ctx.data_mut(|d| d.insert_temp(Id::new(SEED), true)),
+                (true, true) => ctx.data_mut(|d| {
+                    d.insert_temp(Id::unique(SEED), true);
+                }),
                 (true, false) => {
                     let id = ctx.data_mut(|d| {
                         let id = d.get_temp::<Id>(back);
@@ -1004,7 +1010,7 @@ impl App {
         });
         // The press that wakes focus must not also travel: egui has already read this
         // arrow as a direction for the current pass, so the focus is given on the next.
-        let wake = Id::new("wake-focus");
+        let wake = Id::unique("wake-focus");
         if arrows && !menu && self.sources.is_none() && ctx.memory(|m| m.focused().is_none()) {
             ctx.data_mut(|d| d.insert_temp(wake, true));
             ctx.request_repaint();
@@ -1014,7 +1020,7 @@ impl App {
             && ctx.memory(|m| m.focused().is_none())
         {
             if picture {
-                ctx.data_mut(|d| d.insert_temp(Id::new(SEED), true));
+                ctx.data_mut(|d| d.insert_temp(Id::unique(SEED), true));
             } else if crate::is_tv() {
                 // The television has no bar to start from: the page's first control.
                 if let Some(id) = tvnav::first(&tvnav::stops(&ctx)) {
@@ -1026,7 +1032,7 @@ impl App {
                 } else {
                     link(self.page)
                 };
-                ctx.memory_mut(|m| m.request_focus(Id::new(("navigation", here))));
+                ctx.memory_mut(|m| m.request_focus(Id::unique(("navigation", here))));
             }
         }
         // A television has the spine down its left edge instead of the bar, and Home and
@@ -1110,7 +1116,7 @@ impl App {
             details::forget_sections(&ctx);
         }
         ctx.data_mut(|d| {
-            d.remove_temp::<bool>(Id::new(SEED));
+            d.remove_temp::<bool>(Id::unique(SEED));
         });
         self.overlays(ui, &ctx, screen, body, foot);
     }
@@ -1134,10 +1140,10 @@ impl App {
         let ctx = ui.ctx().clone();
         // The navigation lives on its own layer above the page: it is laid out first,
         // so Tab reaches it first, and painted last, so the picture scrolls under it.
-        let offset_id = Id::new(("page-offset", self.page, self.detail.is_some()));
+        let offset_id = Id::unique(("page-offset", self.page, self.detail.is_some()));
         let scrolled = ctx.data(|d| d.get_temp::<f32>(offset_id)).unwrap_or(0.);
         if !tv {
-            egui::Area::new(Id::new("chrome"))
+            egui::Area::new(Id::unique("chrome"))
                 .order(Order::Middle)
                 .fixed_pos(screen.min)
                 .constrain(false)
@@ -1185,7 +1191,7 @@ impl App {
                 }
                 ui.add_space(52. + foot);
                 // Whatever took focus without bringing itself into view is brought here.
-                let moved = Id::new(MOVED);
+                let moved = Id::unique(MOVED);
                 if let Some(r) = ui
                     .data(|d| d.get_temp::<Id>(moved))
                     .and_then(|id| ctx.read_response(id))
@@ -1195,7 +1201,7 @@ impl App {
                     }
                 }
             });
-        ctx.data_mut(|d| d.insert_temp(offset_id, scroll.state.offset.y));
+        ctx.data_mut(|d| d.insert_temp(offset_id, scroll.state.clamped_offset().y));
     }
     /// What is drawn over the page: the sources sheet, the trailer theatre, the shortcuts,
     /// an add-on link's dialog, the toast and the update notice.
@@ -1230,7 +1236,7 @@ impl App {
                 .map(|(_, m)| m.as_str())
         };
         if let Some(msg) = toast {
-            let p = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("notice")));
+            let p = ctx.layer_painter(LayerId::new(Order::Foreground, Id::unique("notice")));
             // A television's sits in the safe area at the lower left, at ten-foot size.
             let u = tv_home::unit(&ctx);
             let (font, wrap) = if tv {
@@ -1304,14 +1310,14 @@ impl App {
         let keys = hand(ctx) == Hand::Keys;
         let still = still(ctx);
         let mut act = None;
-        egui::Area::new(Id::new("theatre"))
+        egui::Area::new(Id::unique("theatre"))
             .order(Order::Foreground)
             .fixed_pos(screen.min)
             .constrain(false)
             .show(ctx, |ui| {
                 ui.set_clip_rect(screen);
                 // The page beneath takes no pointer while the theatre is up.
-                let _ = ui.interact(screen, Id::new("theatre-scrim"), Sense::click());
+                let _ = ui.interact(screen, Id::unique("theatre-scrim"), Sense::click());
                 let bars = system_insets(ctx);
                 let room = Rect::from_min_max(
                     screen.min + vec2(bars.left + 16., bars.top + 16.),
@@ -1485,13 +1491,13 @@ impl App {
 
         let lamp = self.accent;
         let mut close = false;
-        egui::Area::new(Id::new("shortcuts-modal"))
+        egui::Area::new(Id::unique("shortcuts-modal"))
             .order(Order::Foreground)
             .fixed_pos(screen.min)
             .constrain(false)
             .show(ctx, |ui| {
                 ui.set_clip_rect(screen);
-                let scrim = ui.interact(screen, Id::new("shortcuts-scrim"), Sense::click());
+                let scrim = ui.interact(screen, Id::unique("shortcuts-scrim"), Sense::click());
                 ui.painter()
                     .rect_filled(screen, 0., C::from_black_alpha(158));
                 let w = (screen.width() - 48.).min(580.);
@@ -1503,7 +1509,7 @@ impl App {
                 {
                     close = true;
                 }
-                let _ = ui.interact(card, Id::new("shortcuts-card-hit"), Sense::click());
+                let _ = ui.interact(card, Id::unique("shortcuts-card-hit"), Sense::click());
                 let p = ui.painter();
                 shadow(p, card, 28., C::from_black_alpha(140), 32, 12);
                 p.rect_filled(card, 28., C::from_rgba_unmultiplied(18, 19, 24, 246));
@@ -1533,7 +1539,7 @@ impl App {
                 if activate(orb_at(
                     ui,
                     close_r,
-                    Id::new("shortcuts-close"),
+                    Id::unique("shortcuts-close"),
                     &icons::CLOSE,
                     "Close shortcuts",
                     false,
@@ -1609,7 +1615,7 @@ impl App {
         let lamp = self.accent;
         let mut update = false;
         let mut later = false;
-        egui::Area::new(Id::new("update-notice"))
+        egui::Area::new(Id::unique("update-notice"))
             .order(Order::Foreground)
             .fixed_pos(body.min)
             .constrain(false)
@@ -1631,7 +1637,7 @@ impl App {
                 let center = pos2(body.center().x, body.bottom() - foot - 16. - card_h * 0.5);
                 let card = Rect::from_center_size(center, vec2(card_w, card_h));
                 let radius = 25.;
-                let _ = ui.interact(card, Id::new("update-notice-hit"), Sense::click());
+                let _ = ui.interact(card, Id::unique("update-notice-hit"), Sense::click());
                 shadow(p, card, radius, C::from_black_alpha(120), 28, 10);
                 p.rect_filled(card, radius, C::from_rgba_unmultiplied(18, 19, 24, 244));
                 rim(p, card, radius, edge(), sheen(), 1.);

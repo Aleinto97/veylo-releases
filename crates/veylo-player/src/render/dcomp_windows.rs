@@ -1,14 +1,13 @@
-//! The window's DirectComposition tree on Windows.
+//! The window's DirectComposition layer for the picture on Windows.
 //!
 //! The app's interface is drawn by wgpu on Direct3D 12 and the picture by
 //! [`super::d3d11`] on the decoder's Direct3D 11 device. Each has its own
-//! swap chain; this module owns the tree that stacks them in one window:
+//! swap chain, on one of the window's two composition targets:
 //!
 //! ```text
-//! window target
-//!   root
-//!     video   (bottom) the picture's swap chain: SDR, or HDR10 with metadata
-//!     ui      (top)    the interface's swap chain, premultiplied alpha
+//! topmost target   the interface's swap chain, premultiplied alpha
+//!                  (egui-wgpu's `present_above_child_windows`)
+//! lower target     video: the picture's swap chain, SDR or HDR10 with metadata
 //! ```
 //!
 //! The desktop compositor blends the two, so the interface over an HDR
@@ -18,7 +17,7 @@
 //!
 //! `dcomp.dll` is loaded at run time from System32 (it is not a static
 //! import of the package). Everything here can fail: the callers then keep
-//! the plain window swap chain and the copy path.
+//! the copy path, the picture drawn by the interface's renderer.
 
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
@@ -34,6 +33,10 @@ use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SetClassLongPtrW, GCLP_HBRBACKGROUND};
+
+/// `DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED`: the window already has a
+/// target of that kind (here: the interface's topmost one).
+const ALREADY_COMPOSED: HRESULT = HRESULT(0x8898_0800_u32 as i32);
 
 type CreateDeviceFn =
     unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
@@ -79,11 +82,7 @@ struct Tree {
     hwnd: isize,
     device: IDCompositionDevice,
     _target: IDCompositionTarget,
-    _root: IDCompositionVisual,
     video: IDCompositionVisual,
-    ui: IDCompositionVisual,
-    /// The interface's swap chain is the `ui` visual's content.
-    ui_attached: bool,
     /// The picture's swap chain is the `video` visual's content.
     video_attached: bool,
 }
@@ -101,47 +100,52 @@ fn trees() -> std::sync::MutexGuard<'static, Vec<Tree>> {
 }
 
 fn refuse(why: String) {
-    log::warn!("DirectComposition: {why}; the window keeps its own swap chain");
+    log::warn!("DirectComposition: {why}; the interface draws the picture itself");
     *REFUSED.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
 }
 
-fn build(hwnd: isize) -> std::result::Result<Tree, String> {
+fn device() -> std::result::Result<IDCompositionDevice, String> {
     let entry = entry().ok_or("dcomp.dll is not available")?;
+    // SAFETY: the documented prototypes; a null rendering device makes a
+    // device that hosts swap chains.
+    unsafe {
+        let mut last = HRESULT(0);
+        for f in [entry.create2, entry.create].into_iter().flatten() {
+            let mut raw = std::ptr::null_mut();
+            last = f(std::ptr::null_mut(), &IDCompositionDevice::IID, &mut raw);
+            if last.is_ok() && !raw.is_null() {
+                return Ok(IDCompositionDevice::from_raw(raw));
+            }
+        }
+        Err(format!("no composition device ({last:?})"))
+    }
+}
+
+fn build(hwnd: isize) -> std::result::Result<Tree, String> {
+    let device = device()?;
+    let window = HWND(hwnd as *mut c_void);
     // SAFETY: DirectComposition calls with owned results; `hwnd` is the
     // caller's live window.
     unsafe {
-        let mut raw = std::ptr::null_mut();
-        let mut made = false;
-        let mut last = HRESULT(0);
-        for f in [entry.create2, entry.create].into_iter().flatten() {
-            last = f(std::ptr::null_mut(), &IDCompositionDevice::IID, &mut raw);
-            if last.is_ok() && !raw.is_null() {
-                made = true;
-                break;
-            }
-            raw = std::ptr::null_mut();
+        // A window has one topmost target: when it is taken, it is the
+        // interface's. When it is free the interface presents some other way
+        // (OpenGL, or egui-wgpu could not), and a picture underneath would be
+        // hidden by it.
+        match device.CreateTargetForHwnd(window, true) {
+            Err(e) if e.code() == ALREADY_COMPOSED => {}
+            Ok(_) => return Err("the interface is not drawn by Direct3D 12".into()),
+            Err(e) => return Err(format!("CreateTargetForHwnd(topmost): {e}")),
         }
-        if !made {
-            return Err(format!("no composition device ({last:?})"));
-        }
-        let device = IDCompositionDevice::from_raw(raw);
-        let window = HWND(hwnd as *mut c_void);
         let target = device
-            .CreateTargetForHwnd(window, true)
+            .CreateTargetForHwnd(window, false)
             .map_err(|e| format!("CreateTargetForHwnd: {e}"))?;
-        let visual = || {
-            device
-                .CreateVisual()
-                .map_err(|e| format!("CreateVisual: {e}"))
-        };
-        let (root, video, ui) = (visual()?, visual()?, visual()?);
-        root.AddVisual(&video, true, None::<&IDCompositionVisual>)
-            .map_err(|e| format!("AddVisual(video): {e}"))?;
-        // In front of the picture, by reference: no reliance on what a
-        // missing reference visual means.
-        root.AddVisual(&ui, true, &video)
-            .map_err(|e| format!("AddVisual(ui): {e}"))?;
-        target.SetRoot(&root).map_err(|e| format!("SetRoot: {e}"))?;
+        let video = device
+            .CreateVisual()
+            .map_err(|e| format!("CreateVisual: {e}"))?;
+        target
+            .SetRoot(&video)
+            .map_err(|e| format!("SetRoot: {e}"))?;
+        device.Commit().map_err(|e| format!("Commit: {e}"))?;
         // What shows beside a swap chain that is smaller than the window
         // for a moment (a resize in progress) is the window's own surface:
         // keep it black instead of the class default.
@@ -154,78 +158,48 @@ fn build(hwnd: isize) -> std::result::Result<Tree, String> {
             hwnd,
             device,
             _target: target,
-            _root: root,
             video,
-            ui,
-            ui_attached: false,
             video_attached: false,
         })
     }
 }
 
-/// Hook for the interface's renderer: the visual its swap chain for `hwnd`
-/// becomes the content of (one reference handed to the caller), or null to
-/// keep the window swap chain. Makes the tree on first use.
+/// Makes the picture's layer under the interface of `hwnd`, once the
+/// interface's renderer has its surface (egui presents into the window's
+/// topmost composition target). False, with the reason in [`refusal`], when
+/// the window cannot have one.
 ///
 /// # Safety
 /// `hwnd` is a live top-level window of this process.
-pub unsafe fn ui_visual_for(hwnd: *mut c_void) -> *mut c_void {
+pub unsafe fn adopt(hwnd: *mut c_void) -> bool {
     let key = hwnd as isize;
     let mut trees = trees();
     // SAFETY: `IsWindow` accepts any value.
     trees.retain(|t| {
-        t.hwnd == key || unsafe { IsWindow(Some(HWND(t.hwnd as *mut c_void))) }.as_bool()
+        t.hwnd != key && unsafe { IsWindow(Some(HWND(t.hwnd as *mut c_void))) }.as_bool()
     });
-    if !trees.iter().any(|t| t.hwnd == key) {
-        match build(key) {
-            Ok(tree) => trees.push(tree),
-            Err(why) => {
-                refuse(why);
-                return std::ptr::null_mut();
-            }
+    match build(key) {
+        Ok(tree) => {
+            trees.push(tree);
+            *REFUSED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            true
         }
-    }
-    let Some(tree) = trees.iter_mut().find(|t| t.hwnd == key) else {
-        return std::ptr::null_mut();
-    };
-    tree.ui_attached = false;
-    tree.ui.clone().into_raw()
-}
-
-/// Hook for the interface's renderer: its swap chain is now (`ok`) the
-/// content of the visual from [`ui_visual_for`], or could not be and the
-/// window swap chain is used.
-///
-/// # Safety
-/// `hwnd` as in [`ui_visual_for`].
-pub unsafe fn ui_attached(hwnd: *mut c_void, ok: bool) {
-    let key = hwnd as isize;
-    let mut trees = trees();
-    if !ok {
-        // The window swap chain would be hidden under an empty tree.
-        trees.retain(|t| t.hwnd != key);
-        drop(trees);
-        refuse("the interface's composition swap chain was refused".into());
-        return;
-    }
-    if let Some(tree) = trees.iter_mut().find(|t| t.hwnd == key) {
-        // SAFETY: a live composition device.
-        match unsafe { tree.device.Commit() } {
-            Ok(()) => tree.ui_attached = true,
-            Err(e) => log::warn!("DirectComposition: Commit failed: {e}"),
+        Err(why) => {
+            drop(trees);
+            refuse(why);
+            false
         }
     }
 }
 
-/// The window whose interface is shown through a composition tree, if any:
-/// only there can a picture go underneath.
+/// The window with a picture layer under its interface, if any.
 pub fn composed_window() -> Option<isize> {
-    trees().iter().find(|t| t.ui_attached).map(|t| t.hwnd)
+    trees().iter().next().map(|t| t.hwnd)
 }
 
-/// The interface of `hwnd` is shown through the tree.
+/// `hwnd` has a picture layer under its interface.
 pub fn is_composed(hwnd: isize) -> bool {
-    trees().iter().any(|t| t.hwnd == hwnd && t.ui_attached)
+    trees().iter().any(|t| t.hwnd == hwnd)
 }
 
 /// Why no tree exists, when one was tried and refused.
@@ -242,8 +216,8 @@ pub(crate) fn set_video(
     let mut trees = trees();
     let tree = trees
         .iter_mut()
-        .find(|t| t.hwnd == hwnd && t.ui_attached)
-        .ok_or("the window has no composition tree")?;
+        .find(|t| t.hwnd == hwnd)
+        .ok_or("the window has no picture layer")?;
     // SAFETY: live composition objects; the swap chain is the caller's.
     unsafe {
         match swap_chain {

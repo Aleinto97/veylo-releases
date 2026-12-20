@@ -581,7 +581,7 @@ pub(super) fn icon_button(
     let resp = ui
         .interact(r, id, egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
     if resp.clicked() && ui.input(|i| i.pointer.any_released()) {
         // Mouse and touch clicks must not leave keyboard focus on the button,
         // otherwise Space would stop being play/pause.
@@ -694,7 +694,7 @@ pub(super) fn word_button(
     let resp = ui
         .interact(r, id, egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
     if resp.clicked() && ui.input(|i| i.pointer.any_released()) {
         resp.surrender_focus();
     }
@@ -1055,7 +1055,7 @@ pub(super) fn volume_slider(
     let resp = ui
         .interact(r, id, egui::Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Slider, true, "Volume"));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, "Volume"));
     let u = hud.u;
     let (x0, x1) = (r.left() + 6. * u, r.right() - 6. * u);
     let span = (x1 - x0).max(1.);
@@ -1417,7 +1417,7 @@ pub(super) fn pill_button_alpha(
     let resp = ui
         .interact(r, id, egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     if resp.clicked() && ui.input(|i| i.pointer.any_released()) {
         resp.surrender_focus();
     }

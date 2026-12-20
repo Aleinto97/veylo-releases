@@ -95,7 +95,7 @@ pub(super) fn setup(ctx: &Context) {
         defs.families.insert(FontFamily::Name(family.into()), faces);
     }
     ctx.set_fonts(defs);
-    ctx.style_mut(|s| {
+    ctx.all_styles_mut(|s| {
         s.visuals = Visuals::dark();
         s.visuals.panel_fill = BLACK;
         s.animation_time = 0.155;
@@ -160,7 +160,7 @@ fn landing(ui: &mut Ui, name: &Response, key: &str) {
     // Keyed by where it sits in the page, not by widget count, which changes as rows scroll out.
     let stop = ui.interact(
         r,
-        Id::new(("landing", key)),
+        Id::unique(("landing", key)),
         Sense::focusable_noninteractive(),
     );
     tvnav::note(&stop);
@@ -172,7 +172,7 @@ fn landing(ui: &mut Ui, name: &Response, key: &str) {
         pos2(r.left() - 11., r.bottom() - 2.),
     );
     ui.painter().rect_filled(bar, 1, WHITE);
-    let id = Id::new(MOVED);
+    let id = Id::unique(MOVED);
     if ui.data(|d| d.get_temp::<Id>(id)) == Some(stop.id) {
         let room = safe(ui.ctx()).height() * 0.7;
         let section = Rect::from_min_size(r.min - vec2(0., 36.), vec2(r.width(), room));
@@ -201,7 +201,7 @@ fn emblem(label: &str) -> Option<&'static icons::Icon> {
 }
 /// A pill action. `play` is the screen's one primary action, filled with the film's lamp.
 fn action(ui: &mut Ui, label: &str, on: bool, lamp: C, play: bool) -> bool {
-    let compact = ui.ctx().screen_rect().width() < 700.;
+    let compact = ui.ctx().content_rect().width() < 700.;
     let mut it = Pill::new(label).on(on);
     if play {
         it = it.look(Look::Accent).icon(&icons::PLAY);
@@ -215,7 +215,7 @@ fn action(ui: &mut Ui, label: &str, on: bool, lamp: C, play: bool) -> bool {
     if play
         && ui
             .ctx()
-            .data_mut(|d| d.remove_temp::<bool>(Id::new(SEED)))
+            .data_mut(|d| d.remove_temp::<bool>(Id::unique(SEED)))
             .unwrap_or(false)
     {
         resp.request_focus();
@@ -296,7 +296,7 @@ fn text(p: &Painter, at: Pos2, s: &str, size: f32, c: C) {
 /// Flutter's two steps (140 up to 999 points wide, else 156) and a larger card for the
 /// ten-foot screen.
 fn poster_width(ui: &Ui) -> f32 {
-    poster_width_for(ui.ctx().screen_rect().width(), crate::is_tv())
+    poster_width_for(ui.ctx().content_rect().width(), crate::is_tv())
 }
 fn poster_width_for(screen: f32, tv: bool) -> f32 {
     if tv {
@@ -357,7 +357,7 @@ pub(super) fn card_orb(
             Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), tip));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), tip));
     let r = Rect::from_center_size(centre, Vec2::splat(size));
     if ui.is_rect_visible(r.expand(8.)) {
         let hot = warm(ui, id.with("hot"), resp.hovered() || resp.has_focus());
@@ -402,7 +402,7 @@ pub(super) fn card_danger_pill(
     let resp = ui
         .interact(r, id, Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, format!("Confirm: {label}")));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Confirm: {label}")));
     if ui.is_rect_visible(r.expand(8.)) {
         let hot = warm(ui, id.with("hot"), resp.hovered() || resp.has_focus());
         let p = ui.painter();
@@ -481,16 +481,12 @@ impl App {
         ui.label(heading(name, head(20.), WHITE));
         ui.add_space(4.);
         let width = poster_width(ui);
-        ui.scope(|ui| {
-            // Let the clip out a little so a lifted poster or its focus ring is not cut.
-            ui.visuals_mut().clip_rect_margin = 8.;
-            shelf_scroll(ui, (name, items[0].id.as_str()), |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 16.;
-                    for f in items {
-                        self.poster(ui, f, width);
-                    }
-                });
+        shelf_scroll(ui, (name, items[0].id.as_str()), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.;
+                for f in items {
+                    self.poster(ui, f, width);
+                }
             });
         });
     }
@@ -535,7 +531,7 @@ impl App {
         }
         resp.widget_info(|| {
             WidgetInfo::labeled(
-                WidgetType::Button,
+                Role::Button,
                 true,
                 format!("{}, {}", f.name, f.meta_line(true)),
             )

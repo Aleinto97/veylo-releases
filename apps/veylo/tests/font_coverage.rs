@@ -266,12 +266,12 @@ fn app_fonts() -> (Fonts, Vec<String>) {
     for (n, name) in names.iter().enumerate() {
         chain.insert(n, name.clone());
     }
-    (Fonts::new(1.0, 8 * 1024, defs), names)
+    (Fonts::new(Default::default(), defs), names)
 }
 
 #[test]
 fn every_character_in_the_ui_source_has_a_glyph() {
-    let (fonts, names) = app_fonts();
+    let (mut fonts, names) = app_fonts();
     let font = FontId::new(16.0, FontFamily::Proportional);
     let src = manifest_dir().join("src");
     let mut files = Vec::new();

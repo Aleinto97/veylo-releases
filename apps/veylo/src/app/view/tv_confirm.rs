@@ -69,14 +69,14 @@ const ASK: &str = "tv-confirm-ask";
 const ANSWER: &str = "tv-confirm-answer";
 /// Ask on a television (the card shows from the next frame).
 pub(in crate::app) fn ask(ctx: &Context, ask: Ask) {
-    ctx.data_mut(|d| d.insert_temp(Id::new(ASK), ask));
+    ctx.data_mut(|d| d.insert_temp(Id::unique(ASK), ask));
 }
 fn answer(ctx: &Context, key: &str, yes: bool) {
-    ctx.data_mut(|d| d.insert_temp(Id::new(ANSWER), (key.to_owned(), yes)));
+    ctx.data_mut(|d| d.insert_temp(Id::unique(ANSWER), (key.to_owned(), yes)));
 }
 /// The answer to what `key` asked, once.
 pub(in crate::app) fn take_answer(ctx: &Context, key: &str) -> Option<bool> {
-    let id = Id::new(ANSWER);
+    let id = Id::unique(ANSWER);
     let (k, yes) = ctx.data(|d| d.get_temp::<(String, bool)>(id))?;
     (k == key).then(|| {
         ctx.data_mut(|d| d.remove::<(String, bool)>(id));
@@ -97,7 +97,7 @@ impl App {
     /// The card, over everything else.
     pub(super) fn tv_confirm(&mut self, ctx: &Context) {
         let now = ctx.input(|i| i.time);
-        if let Some(a) = ctx.data_mut(|d| d.remove_temp::<Ask>(Id::new(ASK))) {
+        if let Some(a) = ctx.data_mut(|d| d.remove_temp::<Ask>(Id::unique(ASK))) {
             self.tv.confirm = Some(Confirm {
                 ask: a,
                 at: 0,
@@ -121,18 +121,18 @@ impl App {
             ctx.request_repaint_after(Duration::from_secs_f64(STEADY - (now - c.since)));
         }
         let mut out = c.step(&keys, steady);
-        let screen = ctx.screen_rect();
+        let screen = ctx.content_rect();
         let u = unit(ctx);
         let ask = c.ask.clone();
         let at = c.at;
-        egui::Area::new(Id::new("tv-confirm"))
+        egui::Area::new(Id::unique("tv-confirm"))
             .order(Order::Foreground)
             .fixed_pos(screen.min)
             .constrain(false)
             .show(ctx, |ui| {
                 ui.set_clip_rect(screen);
                 // The page beneath takes no pointer while the card is up.
-                let _ = ui.interact(screen, Id::new("tv-confirm-scrim"), Sense::click());
+                let _ = ui.interact(screen, Id::unique("tv-confirm-scrim"), Sense::click());
                 let p = ui.painter().clone();
                 p.rect_filled(screen, 0., C::from_black_alpha(190));
                 let pad = 56. * u;
@@ -171,7 +171,7 @@ impl App {
                 for (i, label) in [(0, &ask.no), (1, &ask.yes)] {
                     let r =
                         Rect::from_min_size(pos2(x + i as f32 * (w + gap), y), vec2(w, button_h));
-                    let resp = ui.interact(r, Id::new(("tv-confirm-button", i)), Sense::click());
+                    let resp = ui.interact(r, Id::unique(("tv-confirm-button", i)), Sense::click());
                     let on = at == i;
                     let hot = resp.hovered();
                     let fill = if on {

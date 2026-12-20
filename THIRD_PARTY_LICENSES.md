@@ -21,7 +21,7 @@ GPL or LGPL library is part of any release.
 | bge-small-en-v1.5 (INT8 ONNX export) and its tokenizer | revision `ea104dacec62c0de699686887e3f920caeb4f3e3` | MIT (BAAI) | `picks-ai/` on desktop; compiled into `libveylo.so` on Android | https://huggingface.co/Xenova/bge-small-en-v1.5; `licenses/PICKS-AI.txt` |
 | Inter (UI font) | Inter 2020 | SIL Open Font License 1.1 | compiled into the app | https://github.com/rsms/inter; `licenses/Inter-OFL.txt` |
 | Outfit (title font) | Outfit 2021 | SIL Open Font License 1.1 | compiled into the app | https://github.com/Outfitio/Outfit-Fonts; `licenses/Outfit-OFL.txt` |
-| egui's fallback fonts: Ubuntu-Light, Hack, Noto Emoji, emoji-icon-font (`epaint_default_fonts`) | 0.31.1 | Ubuntu Font Licence 1.0; MIT with the Bitstream Vera and DejaVu notices; SIL OFL 1.1; MIT | compiled into the app | https://github.com/emilk/egui; `licenses/EGUI-FONTS.txt` |
+| egui's fallback fonts: Ubuntu-Light, Hack, Noto Emoji, emoji-icon-font and its egui-icons subset (`epaint_default_fonts`) | 0.38.1 | Ubuntu Font Licence 1.0; MIT with the Bitstream Vera and DejaVu notices; SIL OFL 1.1; MIT | compiled into the app | https://github.com/emilk/egui; `licenses/EGUI-FONTS.txt` |
 | Lucide icons (`apps/veylo/src/icons_data.rs`) | — | ISC; icons from Feather under MIT | compiled into the app | https://lucide.dev; `licenses/LUCIDE-ISC.txt` |
 
 ## Windows only
