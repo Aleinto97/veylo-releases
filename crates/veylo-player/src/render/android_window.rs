@@ -21,8 +21,7 @@ use super::{
     collect_probe, has_word, lib_fn, render_err, EglApi, EglConfig, EglContext, EglDisplay,
     EglDmaBufRenderer, EglInt, EglSurface, HeadlessPlatform, OwnedContext, EGL_DRAW,
     EGL_EXTENSIONS, EGL_FALSE, EGL_HEIGHT, EGL_NONE, EGL_NO_CONTEXT, EGL_NO_DISPLAY,
-    EGL_NO_SURFACE, EGL_OPENGL_ES3_BIT, EGL_READ, EGL_RENDERABLE_TYPE, EGL_SURFACE_TYPE,
-    EGL_WIDTH,
+    EGL_NO_SURFACE, EGL_OPENGL_ES3_BIT, EGL_READ, EGL_RENDERABLE_TYPE, EGL_SURFACE_TYPE, EGL_WIDTH,
 };
 use crate::engine::EngineFrame;
 use crate::render::{DrawInfo, HdrToneMapMode, VideoRenderSettings};
@@ -339,9 +338,8 @@ impl EglWindowOutput {
         let surface = if surface.is_null() {
             let attribs = [EGL_NONE];
             // SAFETY: as above.
-            let s = unsafe {
-                (api.create_window_surface)(display, config, window, attribs.as_ptr())
-            };
+            let s =
+                unsafe { (api.create_window_surface)(display, config, window, attribs.as_ptr()) };
             if s.is_null() {
                 return Err(egl.error("eglCreateWindowSurface (video layer)"));
             }
@@ -480,30 +478,29 @@ impl EglWindowOutput {
                 (EGL_SMPTE2086_WHITE_POINT_Y_EXT, scaled(y)),
             ]);
         }
-        if let Some(v) = m.mastering_max_luminance.filter(|v| v.is_finite() && *v > 0.0) {
+        if let Some(v) = m
+            .mastering_max_luminance
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
             attribs.push((EGL_SMPTE2086_MAX_LUMINANCE_EXT, scaled(v)));
         }
-        if let Some(v) = m.mastering_min_luminance.filter(|v| v.is_finite() && *v >= 0.0) {
+        if let Some(v) = m
+            .mastering_min_luminance
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        {
             attribs.push((EGL_SMPTE2086_MIN_LUMINANCE_EXT, scaled(v)));
         }
         if let Some(v) = m.max_cll.filter(|v| *v > 0) {
-            attribs.push((
-                EGL_CTA861_3_MAX_CONTENT_LIGHT_LEVEL_EXT,
-                scaled(v as f32),
-            ));
+            attribs.push((EGL_CTA861_3_MAX_CONTENT_LIGHT_LEVEL_EXT, scaled(v as f32)));
         }
         if let Some(v) = m.max_fall.filter(|v| *v > 0) {
-            attribs.push((
-                EGL_CTA861_3_MAX_FRAME_AVERAGE_LEVEL_EXT,
-                scaled(v as f32),
-            ));
+            attribs.push((EGL_CTA861_3_MAX_FRAME_AVERAGE_LEVEL_EXT, scaled(v as f32)));
         }
         for (name, value) in attribs {
             // SAFETY: live display and surface; a refused value only leaves an EGL error,
             // cleared at once.
             unsafe {
-                if (self.api.surface_attrib)(self.display, self.surface, name, value) == EGL_FALSE
-                {
+                if (self.api.surface_attrib)(self.display, self.surface, name, value) == EGL_FALSE {
                     (self.egl.get_error)();
                 }
             }
@@ -554,7 +551,13 @@ fn choose_window_config(
         let mut count = 0;
         // SAFETY: live display; the array holds 64 configs.
         let ok = unsafe {
-            (egl.choose_config)(display, attribs.as_ptr(), configs.as_mut_ptr(), 64, &mut count)
+            (egl.choose_config)(
+                display,
+                attribs.as_ptr(),
+                configs.as_mut_ptr(),
+                64,
+                &mut count,
+            )
         };
         if ok == EGL_FALSE {
             // SAFETY: plain EGL call.
@@ -574,14 +577,17 @@ fn choose_window_config(
             }
         };
         // eglChooseConfig sorts larger colour buffers first: take the exact size, fixed point.
-        let exact = configs[..count.clamp(0, 64) as usize].iter().copied().find(|&c| {
-            get(c, EGL_RED_SIZE) == Some(bits)
-                && get(c, EGL_GREEN_SIZE) == Some(bits)
-                && get(c, EGL_BLUE_SIZE) == Some(bits)
-                && get(c, EGL_ALPHA_SIZE) == Some(alpha)
-                && get(c, EGL_COLOR_COMPONENT_TYPE_EXT)
-                    .is_none_or(|t| t == EGL_COLOR_COMPONENT_TYPE_FIXED_EXT)
-        });
+        let exact = configs[..count.clamp(0, 64) as usize]
+            .iter()
+            .copied()
+            .find(|&c| {
+                get(c, EGL_RED_SIZE) == Some(bits)
+                    && get(c, EGL_GREEN_SIZE) == Some(bits)
+                    && get(c, EGL_BLUE_SIZE) == Some(bits)
+                    && get(c, EGL_ALPHA_SIZE) == Some(alpha)
+                    && get(c, EGL_COLOR_COMPONENT_TYPE_EXT)
+                        .is_none_or(|t| t == EGL_COLOR_COMPONENT_TYPE_FIXED_EXT)
+            });
         if let Some(c) = exact {
             return Ok((c, bits as u8));
         }

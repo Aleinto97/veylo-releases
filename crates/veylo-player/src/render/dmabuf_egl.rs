@@ -7100,7 +7100,12 @@ impl EglDmaBufRenderer {
             }
             (gl.bind_buffer)(GL_UNIFORM_BUFFER, table.buffer);
             if fresh {
-                (gl.buffer_data)(GL_UNIFORM_BUFFER, bytes, data.as_ptr().cast(), GL_DYNAMIC_DRAW);
+                (gl.buffer_data)(
+                    GL_UNIFORM_BUFFER,
+                    bytes,
+                    data.as_ptr().cast(),
+                    GL_DYNAMIC_DRAW,
+                );
                 table.data = data.to_vec();
             } else if table.data != data {
                 (gl.buffer_sub_data)(GL_UNIFORM_BUFFER, 0, bytes, data.as_ptr().cast());
@@ -12966,7 +12971,9 @@ mod tests {
     /// Base layer codes of the Dolby Vision reshaping test's patches.
     const DV_BL_PATCHES: [[u16; 3]; 6] = [
         [250, 512, 512],
-        [400, 560, 480],
+        // Off the test RPU's luma pivots (400, 800): a sample right on one
+        // takes either piece, as the GPU's division rounds.
+        [410, 560, 480],
         [520, 450, 600],
         [450, 530, 500],
         [600, 512, 430],
@@ -13010,8 +13017,13 @@ mod tests {
             move |x: u32, _| {
                 let [i, p, t] = reshape.apply(patch(x).map(|c| f32::from(c) / 1023.0));
                 let o = reshape.nonlinear_offset;
-                let code = |v: f32, zero: f32| (v * 1023.0 + zero).round().clamp(0.0, 1023.0) as u16;
-                [code(i - o[0], 0.0), code(p - o[1], 512.0), code(t - o[2], 512.0)]
+                let code =
+                    |v: f32, zero: f32| (v * 1023.0 + zero).round().clamp(0.0, 1023.0) as u16;
+                [
+                    code(i - o[0], 0.0),
+                    code(p - o[1], 512.0),
+                    code(t - o[2], 512.0),
+                ]
             }
         };
         let mut reshaped = cpu_p010((w, h), (w * 2, w * 2), cpu);

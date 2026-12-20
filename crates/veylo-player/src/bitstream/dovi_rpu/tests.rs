@@ -734,7 +734,10 @@ fn polynomial_and_mmr_curves_parse_and_reshape_like_the_reference() {
 
 #[test]
 fn the_renderers_test_rpu_parses_and_stays_near_identity() {
-    let reshape = RpuParser::new().parse(&p5_reshaping_nal()).unwrap().reshape();
+    let reshape = RpuParser::new()
+        .parse(&p5_reshaping_nal())
+        .unwrap()
+        .reshape();
     for sig in sample_grid() {
         let out = reshape.apply(sig);
         let packed = eval_packed(reshape.gpu_data(), sig);
@@ -1010,4 +1013,3 @@ fn tracker_pairs_rpus_with_reordered_frames() {
     }
     assert_eq!(tracker.pending.len(), MAX_PENDING);
 }
-
