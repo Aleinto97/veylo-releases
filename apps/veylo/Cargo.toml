@@ -11,7 +11,10 @@ publish = false
 crate-type = ["rlib"]
 
 [dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "android-native-activity"] }
+# `system_fonts`: characters the bundled fonts lack (Japanese, Korean, Chinese, Arabic, Hebrew,
+# Thai, Devanagari... in provider titles and searches) come from the system's own fonts, found on
+# demand through its font fallback (fontconfig, DirectWrite, Core Text, Android's fonts.xml).
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "system_fonts", "glow", "x11", "wayland", "android-native-activity"] }
 # Emoji glyphs (the add-ons' language flags, ★, 💾) are no longer among egui's default fonts.
 egui = { version = "0.38.1", features = ["monochrome_emoji_fonts"] }
 egui_glow = "0.38.1"
