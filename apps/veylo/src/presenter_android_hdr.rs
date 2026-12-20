@@ -119,7 +119,10 @@ impl HdrLayer {
         };
         // The window went back to a decoder or the Surface was replaced; or the stream's
         // signal changed: a new output.
-        let stale = core.taken.as_ref().is_some_and(|t| !provider.valid(t.token))
+        let stale = core
+            .taken
+            .as_ref()
+            .is_some_and(|t| !provider.valid(t.token))
             || core.output.as_ref().is_some_and(|o| o.0.signal() != signal);
         let mut old = if stale { release(&mut core) } else { None };
         if core.output.is_none() {
@@ -188,9 +191,10 @@ impl HdrLayer {
     /// back, and draws the held picture again when the settings changed (paused).
     pub fn tick(&self) {
         let mut core = self.core();
-        let revoked = core.taken.as_ref().is_some_and(|t| {
-            policy::display_surface().is_none_or(|p| !p.valid(t.token))
-        });
+        let revoked = core
+            .taken
+            .as_ref()
+            .is_some_and(|t| policy::display_surface().is_none_or(|p| !p.valid(t.token)));
         if revoked {
             let old = release(&mut core);
             drop(core);

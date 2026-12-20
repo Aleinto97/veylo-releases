@@ -45,6 +45,10 @@ mod wgpu_path;
 #[path = "presenter_cpu.rs"]
 mod cpu_path;
 
+/// Android: HDR pictures the GPU draws, on the video layer under the interface (10-bit PQ).
+#[cfg(target_os = "android")]
+#[path = "presenter_android_hdr.rs"]
+pub mod android_hdr;
 /// macOS: decoded pixel buffers on a system video layer under the UI (zero-copy, HDR).
 #[cfg(target_os = "macos")]
 #[path = "presenter_macos.rs"]
@@ -53,10 +57,6 @@ mod mac_path;
 #[cfg(windows)]
 #[path = "presenter_windows.rs"]
 mod under_path;
-/// Android: HDR pictures the GPU draws, on the video layer under the interface (10-bit PQ).
-#[cfg(target_os = "android")]
-#[path = "presenter_android_hdr.rs"]
-pub mod android_hdr;
 
 /// Frame accounting, so playback logs and the stats HUD can tell decoded,
 /// uploaded and drawn pictures apart.
@@ -709,18 +709,18 @@ impl VideoPresenter {
     }
 
     /// The Settings screen's display line (name, about) where the picture has a layer of its
-    /// own that can leave as HDR: Windows (HDR10 swap chain) and macOS (EDR). `hdr_output` is
-    /// the "HDR output" setting. `None` before the window exists.
+    /// own that can leave as HDR: Windows (HDR10 swap chain) and macOS (EDR). `None` before the
+    /// window exists.
     #[cfg(any(windows, target_os = "macos"))]
-    pub fn display_summary(hdr_output: bool) -> Option<(String, String)> {
+    pub fn display_summary() -> Option<(String, String)> {
         let presenter = Self::current()?;
         #[cfg(windows)]
         return Some(match presenter.under.as_ref() {
-            Some(layer) => layer.display_summary(hdr_output),
-            None => under_path::summary_words(None, hdr_output),
+            Some(layer) => layer.display_summary(),
+            None => under_path::summary_words(None),
         });
         #[cfg(target_os = "macos")]
-        return Some(presenter.lock().mac.display_summary(hdr_output));
+        return Some(presenter.lock().mac.display_summary());
     }
 
     /// Whether the picture leaves as HDR right now (never where the output is always SDR).

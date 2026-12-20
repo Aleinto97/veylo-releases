@@ -1690,7 +1690,7 @@ impl App {
     /// Picture and discovery preferences, with what this screen can do with HDR said plainly.
     fn display_body(&mut self, ui: &mut Ui) {
         let cfg = backend::load_settings();
-        let (name, about) = crate::display::summary(crate::display::screen(), cfg.hdr_output);
+        let (name, about) = crate::display::summary(crate::display::screen());
         let status = format!("{name} \u{b7} {about}");
         ui.add_space(12.);
         ui.horizontal(|ui| {
@@ -1714,20 +1714,6 @@ impl App {
             );
         });
         ui.add_space(12.);
-        rule(ui);
-        if let Some(on) = switch_row(
-            ui,
-            "hdr-output",
-            "HDR output",
-            "Use HDR on compatible displays.",
-            cfg.hdr_output,
-            ["On", "Always SDR"],
-        ) {
-            backend::update_settings(|s| s.hdr_output = on);
-            // Android: the display counts as SDR while it is off (streams choose again).
-            #[cfg(target_os = "android")]
-            crate::video_layer_android::hdr_output_changed();
-        }
         rule(ui);
         #[cfg(target_os = "android")]
         {
@@ -2773,13 +2759,12 @@ mod tests {
             s.stream_language = Some("italian".into());
             s.auto_next = false;
             s.auto_skip_intro = false;
-            s.hdr_output = false;
             s.rust_hdr_tone_map = "hable".into();
             s.rust_output_gamut = "p3".into();
         });
         let now = backend::load_settings();
         assert_eq!(now.stream_language.as_deref(), Some("italian"));
-        assert!(!now.auto_next && !now.auto_skip_intro && !now.hdr_output);
+        assert!(!now.auto_next && !now.auto_skip_intro);
         // What is on disk is what a restart reads back.
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap())
@@ -2787,7 +2772,6 @@ mod tests {
         assert_eq!(saved["stream_language"], "italian");
         assert_eq!(saved["auto_next"], false);
         assert_eq!(saved["auto_skip_intro"], false);
-        assert_eq!(saved["hdr_output"], false);
         assert_eq!(saved["rust_hdr_tone_map"], "hable");
         assert_eq!(saved["rust_output_gamut"], "p3");
     }

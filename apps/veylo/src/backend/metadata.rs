@@ -7,18 +7,6 @@ use super::*;
 
 pub(super) static BETTER_POSTERS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
-pub(super) static HDR_OUTPUT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(true);
-
-/// "HDR output": send HDR to a display that shows it (the setting, kept in memory for the
-/// player). Android: off makes the display count as SDR (`video_layer_android.rs`).
-#[cfg_attr(
-    not(any(target_os = "windows", target_os = "android")),
-    allow(dead_code)
-)]
-pub fn hdr_output() -> bool {
-    HDR_OUTPUT.load(std::sync::atomic::Ordering::Relaxed)
-}
 
 /// Poster images in order of preference: BetterPosters (by IMDb id, rating, genre and
 /// 4K/1080p/Dolby quality badges), then the add-on's own poster (Cinemeta for most titles),

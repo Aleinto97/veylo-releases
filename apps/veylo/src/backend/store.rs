@@ -14,9 +14,6 @@ pub struct Settings {
     /// Preferred audio language for streams (a key of `crate::addons::LANGUAGES`): English unless
     /// chosen (there is no "any language"; settings saved without one read as English).
     pub stream_language: Option<String>,
-    /// Send HDR to a display that shows it (off: always tone-map to SDR). Windows: the screen
-    /// in HDR mode; Android: an HDR display, through the video layer under the interface.
-    pub hdr_output: bool,
     /// Android's "Video output": `auto`, `gpu` or `direct` (the player's `VideoOutputPref`).
     pub video_output: String,
     /// Subtitle font scale (0.6..=2.0, default 1.05).
@@ -183,7 +180,6 @@ impl Default for Settings {
             better_posters: true,
             picks_hide_watched: true,
             stream_language: Some(DEFAULT_LANGUAGE.into()),
-            hdr_output: true,
             video_output: "auto".into(),
             sub_scale: 1.05,
             sub_pos: 100,
@@ -249,7 +245,6 @@ fn parse_settings(v: &Value) -> Settings {
         better_posters: v["better_posters"].as_bool().unwrap_or(true),
         picks_hide_watched: v["picks_hide_watched"].as_bool().unwrap_or(true),
         stream_language: Some(audio_language(v)),
-        hdr_output: v["hdr_output"].as_bool().unwrap_or(true),
         video_output: video_output(v["video_output"].as_str()),
         sub_scale: v["sub_scale"].as_f64().unwrap_or(1.05).clamp(0.6, 2.0),
         sub_pos: v["sub_pos"].as_i64().unwrap_or(100).clamp(70, 100) as i32,
@@ -432,7 +427,6 @@ fn settings_json(settings: &Settings) -> Value {
         "better_posters": settings.better_posters,
         "picks_hide_watched": settings.picks_hide_watched,
         "stream_language": settings.stream_language,
-        "hdr_output": settings.hdr_output,
         "video_output": video_output(Some(&settings.video_output)),
         "sub_scale": settings.sub_scale.clamp(0.6, 2.0),
         "sub_pos": settings.sub_pos.clamp(70, 100),
@@ -477,7 +471,6 @@ fn save_settings_unlocked(settings: &Settings) -> std::io::Result<()> {
         settings.better_posters,
         std::sync::atomic::Ordering::Relaxed,
     );
-    HDR_OUTPUT.store(settings.hdr_output, std::sync::atomic::Ordering::Relaxed);
     set_telemetry_enabled(settings.telemetry_enabled);
     set_prefetch_sources_enabled(settings.prefetch_sources);
     set_max_bitrate_mbps(settings.max_bitrate_mbps);
@@ -764,7 +757,7 @@ pub fn record_diag_line(message: &str) {
 pub fn diagnostic_report() -> String {
     let mut out = String::new();
     let settings = load_settings();
-    let (screen_title, _) = crate::display::summary(crate::display::screen(), settings.hdr_output);
+    let (screen_title, _) = crate::display::summary(crate::display::screen());
     out.push_str(&format!(
         "Veylo {} ({}/{})\n",
         env!("CARGO_PKG_VERSION"),

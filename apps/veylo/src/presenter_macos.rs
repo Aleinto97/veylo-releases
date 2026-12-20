@@ -180,23 +180,13 @@ fn needs_gpu(s: &VideoRenderSettings) -> bool {
 
 /// The display line's words: `unavailable` is why there is no video layer (the picture is then
 /// always SDR), `screen` the screen's EDR headroom.
-fn summary_words(
-    unavailable: Option<&'static str>,
-    screen: ScreenHeadroom,
-    hdr_output: bool,
-) -> (String, String) {
+fn summary_words(unavailable: Option<&'static str>, screen: ScreenHeadroom) -> (String, String) {
     const TONE_MAPPED: &str = "HDR videos are tone-mapped to SDR";
     if let Some(why) = unavailable {
         return ("SDR".into(), format!("{TONE_MAPPED}: {why}."));
     }
     if !screen.shows_hdr() {
         return ("SDR".into(), format!("{TONE_MAPPED} on this screen."));
-    }
-    if !hdr_output {
-        return (
-            "HDR display".into(),
-            format!("HDR output is off: {TONE_MAPPED}."),
-        );
     }
     (
         "HDR (EDR)".into(),
@@ -273,7 +263,7 @@ impl MacOutput {
         let (output, hdr) = env_prefs();
         (
             policy::effective_output_pref(output.as_deref(), video_output_pref()),
-            policy::effective_hdr_pref(hdr.as_deref(), crate::backend::hdr_output()),
+            policy::effective_hdr_pref(hdr.as_deref(), true),
         )
     }
 
@@ -550,9 +540,9 @@ impl MacOutput {
     }
 
     /// The Settings screen's display line (name, about): what the screen under the window does
-    /// with HDR now (`hdr_output`: the "HDR output" setting).
-    pub(super) fn display_summary(&self, hdr_output: bool) -> (String, String) {
-        summary_words(self.unavailable, self.screen, hdr_output)
+    /// with HDR now.
+    pub(super) fn display_summary(&self) -> (String, String) {
+        summary_words(self.unavailable, self.screen)
     }
 
     /// Whether the newest picture left as HDR.
@@ -617,12 +607,9 @@ mod tests {
     #[test]
     fn the_display_line_says_what_happens_to_hdr() {
         let edr = ScreenHeadroom::new(4.0, 1.0);
-        assert_eq!(summary_words(Some(ON_OPENGL), edr, true).0, "SDR");
-        assert_eq!(summary_words(None, ScreenHeadroom::SDR, true).0, "SDR");
-        let (name, about) = summary_words(None, edr, false);
-        assert_eq!(name, "HDR display");
-        assert!(about.contains("HDR output is off"), "{about}");
-        let (name, about) = summary_words(None, edr, true);
+        assert_eq!(summary_words(Some(ON_OPENGL), edr).0, "SDR");
+        assert_eq!(summary_words(None, ScreenHeadroom::SDR).0, "SDR");
+        let (name, about) = summary_words(None, edr);
         assert_eq!(name, "HDR (EDR)");
         assert!(about.contains("4.0x"), "{about}");
     }
