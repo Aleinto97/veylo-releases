@@ -202,7 +202,6 @@ const GL_TEXTURE_EXTERNAL_OES: GLenum = 0x8D65;
 const GL_TEXTURE_BINDING_EXTERNAL_OES: GLenum = 0x8D67;
 const GL_UNSIGNED_BYTE: GLenum = 0x1401;
 const GL_RGBA: GLenum = 0x1908;
-const GL_RGBA32F: GLint = 0x8814;
 const GL_RGBA8: GLint = 0x8058;
 const GL_VENDOR: GLenum = 0x1F00;
 const GL_RENDERER: GLenum = 0x1F01;
@@ -222,7 +221,6 @@ const GL_ACTIVE_TEXTURE: GLenum = 0x84E0;
 const GL_TEXTURE0: GLenum = 0x84C0;
 const GL_TEXTURE1: GLenum = 0x84C1;
 const GL_TEXTURE2: GLenum = 0x84C2;
-const GL_TEXTURE3: GLenum = 0x84C3;
 const GL_PIXEL_PACK_BUFFER: GLenum = 0x88EB;
 const GL_PIXEL_PACK_BUFFER_BINDING: GLenum = 0x88ED;
 const GL_FRAGMENT_SHADER: GLenum = 0x8B30;
@@ -260,6 +258,10 @@ const GL_COLOR_WRITEMASK: GLenum = 0x0C23;
 const GL_TRUE: GLboolean = 1;
 const GL_STREAM_READ: GLenum = 0x88E1;
 const GL_STREAM_DRAW: GLenum = 0x88E0;
+const GL_DYNAMIC_DRAW: GLenum = 0x88E8;
+const GL_UNIFORM_BUFFER: GLenum = 0x8A11;
+const GL_UNIFORM_BUFFER_BINDING: GLenum = 0x8A28;
+const GL_INVALID_INDEX: GLuint = 0xFFFF_FFFF;
 const GL_MAP_READ_BIT: GLbitfield = 0x0001;
 const GL_MAP_WRITE_BIT: GLbitfield = 0x0002;
 const GL_MAP_INVALIDATE_RANGE_BIT: GLbitfield = 0x0004;
@@ -634,6 +636,10 @@ gl_api! {
     flush = "glFlush": fn();
     read_pixels = "glReadPixels": fn(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, *mut c_void);
     pixel_storei = "glPixelStorei": fn(GLenum, GLint);
+    get_uniform_block_index = "glGetUniformBlockIndex": fn(GLuint, *const GLchar) -> GLuint;
+    uniform_block_binding = "glUniformBlockBinding": fn(GLuint, GLuint, GLuint);
+    bind_buffer_base = "glBindBufferBase": fn(GLenum, GLuint, GLuint);
+    buffer_sub_data = "glBufferSubData": fn(GLenum, GLintptr, GLsizeiptr, *const c_void);
     gen_buffers = "glGenBuffers": fn(GLsizei, *mut GLuint);
     delete_buffers = "glDeleteBuffers": fn(GLsizei, *const GLuint);
     buffer_data = "glBufferData": fn(GLenum, GLsizeiptr, *const c_void, GLenum);
@@ -1770,22 +1776,28 @@ vec3 dv_lms_to_bt2020(vec3 c) {
 }
 
 // Dolby Vision RPU reshaping (libplacebo pl_shader_dovi_reshape): the
-// frame's curves (DoviReshape::gpu_data, one RGBA32F texel per vec4 on
-// DOVI_UNIT) turn the base layer into I'P'T'. u_dovi = 0 (no RPU) takes
-// the base layer as IPT-PQ-c2 as it is.
+// frame's curves (DoviReshape::gpu_data in the DoviReshaping block) turn
+// the base layer into I'P'T'. u_dovi = 0 (no RPU) takes the base layer as
+// IPT-PQ-c2 as it is. A uniform block rather than a texture: each
+// component's bounds and pivots sit at fixed indices the GPU keeps in its
+// constant registers, and a 4K picture would otherwise cost some 25
+// texture fetches a pixel, too many for a TV's GPU.
 uniform int u_dovi;
-uniform highp sampler2D u_dovi_tex;
-const int DOVI_COMP_TEXELS = 59;
+const int DOVI_VEC4S = 178;
+const int DOVI_COMP_VEC4S = 59;
 const int DOVI_MAX_PIECES = 8;
+layout(std140) uniform DoviReshaping {
+    highp vec4 u_dovi_data[DOVI_VEC4S];
+};
 
 vec4 dovi_texel(int i) {
-    return texelFetch(u_dovi_tex, ivec2(i, 0), 0);
+    return u_dovi_data[i];
 }
 
 // Component c of the reshaped signal; s is that component of sig, the
 // clamped base layer sample as fractions of full scale.
 float dovi_component(int c, float s, vec3 sig) {
-    int base = 1 + c * DOVI_COMP_TEXELS;
+    int base = 1 + c * DOVI_COMP_VEC4S;
     vec4 bounds = dovi_texel(base);
     // The piece: one past each interior pivot s reaches (unused pivot
     // slots hold 1e9).
@@ -2873,15 +2885,17 @@ struct Program {
     dither_lsb: GLint,
     /// `u_yuv_size` ([`Sampler::Yuv`] programs; -1 elsewhere).
     yuv_size: GLint,
-    /// `u_dovi`: reshape Dolby Vision with the table on [`DOVI_UNIT`]
-    /// (-1 in programs without HDR).
+    /// `u_dovi`: reshape Dolby Vision with the `DoviReshaping` block on
+    /// [`DOVI_BINDING`] (-1 in programs without HDR or without the block).
     dovi: GLint,
 }
 
 /// Texture unit of the luminance grid (`u_luma_low`).
 const LUMA_UNIT: GLint = 2;
-/// Texture unit of the Dolby Vision reshaping table (`u_dovi_tex`).
-const DOVI_UNIT: GLint = 3;
+/// Uniform buffer binding point of the Dolby Vision reshaping block
+/// (`DoviReshaping`). Away from 0, which a toolkit sharing the context is
+/// likelier to use.
+const DOVI_BINDING: GLuint = 3;
 
 type PfnGetiv = unsafe extern "C" fn(GLuint, GLenum, *mut GLint);
 type PfnInfoLog = unsafe extern "C" fn(GLuint, GLsizei, *mut GLsizei, *mut GLchar);
@@ -3266,7 +3280,7 @@ fn finish_program(gl: &GlApi, pending: PendingProgram) -> Result<Program> {
             let cname = format!("{name}\0");
             (gl.get_uniform_location)(id, cname.as_ptr().cast())
         };
-        let program = Program {
+        let mut program = Program {
             id,
             transform: loc("u_transform"),
             flip_y: loc("u_flip_y"),
@@ -3311,7 +3325,14 @@ fn finish_program(gl: &GlApi, pending: PendingProgram) -> Result<Program> {
             }
         }
         (gl.uniform1i)(loc("u_luma_low"), LUMA_UNIT);
-        (gl.uniform1i)(loc("u_dovi_tex"), DOVI_UNIT);
+        // The reshaping block, when the program uses it (programs without
+        // HDR, and external-OES ones, which never see IPT, have none).
+        let block = (gl.get_uniform_block_index)(id, c"DoviReshaping".as_ptr());
+        if block == GL_INVALID_INDEX {
+            program.dovi = -1;
+        } else {
+            (gl.uniform_block_binding)(id, block, DOVI_BINDING);
+        }
         gl.check("shader program setup").inspect_err(|_| {
             (gl.delete_program)(id);
         })?;
@@ -3990,8 +4011,10 @@ struct SavedState {
     program: GLint,
     vao: GLint,
     active_texture: GLint,
-    tex_2d: [GLint; 4],
+    tex_2d: [GLint; 3],
     tex_external: Option<GLint>,
+    /// `GL_UNIFORM_BUFFER` (the Dolby Vision reshaping upload binds it).
+    uniform_buffer: GLint,
     viewport: [GLint; 4],
     caps: [bool; DRAW_CAPS.len()],
     /// The draw scissors letterboxed pictures to their own rectangle.
@@ -4004,9 +4027,9 @@ impl SavedState {
     fn capture(gl: &GlApi, with_external: bool) -> Self {
         unsafe {
             let active_texture = gl.integer(GL_ACTIVE_TEXTURE);
-            let mut tex_2d = [0; 4];
+            let mut tex_2d = [0; 3];
             let mut tex_external = None;
-            for (i, unit) in [GL_TEXTURE0, GL_TEXTURE1, GL_TEXTURE2, GL_TEXTURE3]
+            for (i, unit) in [GL_TEXTURE0, GL_TEXTURE1, GL_TEXTURE2]
                 .into_iter()
                 .enumerate()
             {
@@ -4031,6 +4054,7 @@ impl SavedState {
                 active_texture,
                 tex_2d,
                 tex_external,
+                uniform_buffer: gl.integer(GL_UNIFORM_BUFFER_BINDING),
                 viewport,
                 caps: DRAW_CAPS.map(|cap| (gl.is_enabled)(cap) != 0),
                 scissor_box,
@@ -4042,7 +4066,7 @@ impl SavedState {
 
     fn restore(&self, gl: &GlApi) {
         unsafe {
-            for (i, unit) in [GL_TEXTURE0, GL_TEXTURE1, GL_TEXTURE2, GL_TEXTURE3]
+            for (i, unit) in [GL_TEXTURE0, GL_TEXTURE1, GL_TEXTURE2]
                 .into_iter()
                 .enumerate()
             {
@@ -4053,6 +4077,7 @@ impl SavedState {
                 }
             }
             (gl.active_texture)(self.active_texture as GLenum);
+            (gl.bind_buffer)(GL_UNIFORM_BUFFER, self.uniform_buffer as GLuint);
             (gl.use_program)(self.program as GLuint);
             (gl.bind_vertex_array)(self.vao as GLuint);
             let [x, y, w, h] = self.viewport;
@@ -4713,16 +4738,16 @@ struct DrawSpec {
     dovi: Option<std::sync::Arc<crate::DoviReshape>>,
 }
 
-/// The Dolby Vision reshaping table on [`DOVI_UNIT`]: an RGBA32F texture
-/// of [`crate::bitstream::dovi_rpu::DOVI_GPU_VEC4S`] x 1 texels holding the
-/// last drawn frame's [`crate::DoviReshape::gpu_data`] (plain GLES 3.0:
-/// float textures are sampled with `texelFetch`, no filtering needed).
+/// The Dolby Vision reshaping block on [`DOVI_BINDING`]: a uniform buffer
+/// of [`crate::bitstream::dovi_rpu::DOVI_GPU_VEC4S`] `vec4`s (std140 packs
+/// a `vec4` array tightly) holding the last drawn frame's
+/// [`crate::DoviReshape::gpu_data`].
 #[derive(Debug, Default)]
 struct DoviTable {
-    texture: GLuint,
-    /// What the texture holds; empty before the first upload.
+    buffer: GLuint,
+    /// What the buffer holds; empty before the first upload.
     data: Vec<[f32; 4]>,
-    /// The driver refused the texture: Dolby Vision draws without
+    /// The driver refused the buffer: Dolby Vision draws without
     /// reshaping.
     failed: bool,
 }
@@ -7043,9 +7068,9 @@ impl EglDmaBufRenderer {
         result
     }
 
-    /// Puts `spec`'s Dolby Vision reshaping on [`DOVI_UNIT`] and sets
+    /// Puts `spec`'s Dolby Vision reshaping on [`DOVI_BINDING`] and sets
     /// `u_dovi` of `program` (in use): 1 for an IPT-PQ-c2 frame with an RPU
-    /// whose table is in place, else 0.
+    /// whose block is in place, else 0.
     fn bind_dovi(&self, program: &Program, spec: &DrawSpec) {
         if program.dovi < 0 {
             return;
@@ -7058,72 +7083,38 @@ impl EglDmaBufRenderer {
         unsafe { (self.gl.uniform1i)(program.dovi, GLint::from(on)) };
     }
 
-    /// Binds the reshaping table to [`DOVI_UNIT`] holding `data` (uploaded
-    /// only when it changed: reshaping changes per scene). `false` when the
-    /// driver refused the texture.
+    /// Binds the reshaping block to [`DOVI_BINDING`] holding `data`
+    /// (uploaded only when it changed: reshaping changes per scene, not per
+    /// frame). `false` when the driver refused the buffer.
     fn upload_dovi(&self, data: &[[f32; 4]]) -> bool {
         let gl = self.gl;
         let mut table = self.dovi_table.borrow_mut();
         if table.failed {
             return false;
         }
-        let fresh = table.texture == 0;
+        let fresh = table.buffer == 0;
+        let bytes = std::mem::size_of_val(data) as GLsizeiptr;
         unsafe {
             if fresh {
-                (gl.gen_textures)(1, &mut table.texture);
+                (gl.gen_buffers)(1, &mut table.buffer);
             }
-            (gl.active_texture)(GL_TEXTURE3);
-            (gl.bind_texture)(GL_TEXTURE_2D, table.texture);
-            if fresh || table.data != data {
-                let saved = if self.exclusive_context {
-                    UnpackState::reset(gl);
-                    None
-                } else {
-                    Some(UnpackState::capture_and_reset(gl))
-                };
-                let texels = data.len() as GLsizei;
-                if fresh {
-                    // Float textures are not filterable in GLES 3.0: NEAREST,
-                    // or the texture is incomplete and reads as 0.
-                    (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-                    (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-                    (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-                    (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-                    (gl.tex_image_2d)(
-                        GL_TEXTURE_2D,
-                        0,
-                        GL_RGBA32F,
-                        texels,
-                        1,
-                        0,
-                        GL_RGBA,
-                        GL_FLOAT,
-                        data.as_ptr().cast(),
-                    );
-                } else {
-                    (gl.tex_sub_image_2d)(
-                        GL_TEXTURE_2D,
-                        0,
-                        0,
-                        0,
-                        texels,
-                        1,
-                        GL_RGBA,
-                        GL_FLOAT,
-                        data.as_ptr().cast(),
-                    );
-                }
-                if let Some(saved) = saved {
-                    saved.restore(gl);
-                }
+            (gl.bind_buffer)(GL_UNIFORM_BUFFER, table.buffer);
+            if fresh {
+                (gl.buffer_data)(GL_UNIFORM_BUFFER, bytes, data.as_ptr().cast(), GL_DYNAMIC_DRAW);
                 table.data = data.to_vec();
+            } else if table.data != data {
+                (gl.buffer_sub_data)(GL_UNIFORM_BUFFER, 0, bytes, data.as_ptr().cast());
+                table.data.clear();
+                table.data.extend_from_slice(data);
             }
-            (gl.active_texture)(GL_TEXTURE0);
+            // Every draw: whoever else uses the context may have bound
+            // another buffer there.
+            (gl.bind_buffer_base)(GL_UNIFORM_BUFFER, DOVI_BINDING, table.buffer);
         }
         if fresh {
-            if let Err(e) = gl.check("Dolby Vision reshaping table") {
+            if let Err(e) = gl.check("Dolby Vision reshaping block") {
                 log::warn!("{e}; Dolby Vision draws without its RPU reshaping");
-                unsafe { (gl.delete_textures)(1, &table.texture) };
+                unsafe { (gl.delete_buffers)(1, &table.buffer) };
                 gl.drain_errors();
                 *table = DoviTable {
                     failed: true,
@@ -7942,13 +7933,16 @@ impl Drop for EglDmaBufRenderer {
                 self.cpu_y.id,
                 self.cpu_uv.id,
                 self.luma.texture,
-                self.dovi_table.get_mut().texture,
             ]
             .into_iter()
             .filter(|&t| t != 0)
             .collect();
             if !textures.is_empty() {
                 (gl.delete_textures)(textures.len() as GLsizei, textures.as_ptr());
+            }
+            let dovi = self.dovi_table.get_mut().buffer;
+            if dovi != 0 {
+                (gl.delete_buffers)(1, &dovi);
             }
             for fbo in [self.target.fbo, self.luma.fbo] {
                 if fbo != 0 {
@@ -13005,7 +12999,7 @@ mod tests {
             Some(&reshape),
         );
         assert!(with_rpu.hdr_metadata.max_cll.is_some());
-        let mut without = with_rpu.clone();
+        let without = with_rpu.clone();
         with_rpu.hdr_metadata = HdrMetadata::default();
         with_rpu.dovi = Some(std::sync::Arc::clone(&reshape));
         // The same picture reshaped on the CPU (DoviReshape::apply), drawn

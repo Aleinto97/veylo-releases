@@ -432,10 +432,14 @@ impl EglWindowOutput {
         // The window is the picture's rectangle (the layer is placed where the picture goes):
         // the picture fills it.
         renderer.render_engine_frame_to_current_fb(frame, w as u32, h as u32, FitMode::Stretch)?;
-        let meta = match frame {
-            EngineFrame::Cpu(f) => f.hdr_metadata,
-            EngineFrame::ZeroCopy(f) => f.hdr_metadata,
+        let (meta, dovi) = match frame {
+            EngineFrame::Cpu(f) => (f.hdr_metadata, f.dovi.as_deref()),
+            EngineFrame::ZeroCopy(f) => (f.hdr_metadata, f.dovi.as_deref()),
         };
+        // Dolby Vision carries its static metadata (mastering luminance, MaxCLL, MaxFALL) in
+        // the RPU's level 6, not in HEVC SEI: it fills what the stream left out. Only static
+        // values: the scene peaks of level 1 would change the surface's metadata every scene.
+        let meta = dovi.map_or(meta, |d| meta.merge_fallback(&d.hdr_metadata()));
         if self.signal == WindowSignal::Pq && self.metadata_ext && self.metadata != Some(meta) {
             self.put_metadata(&meta);
             self.metadata = Some(meta);
