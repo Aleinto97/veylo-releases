@@ -76,7 +76,7 @@ const SLIDE: f32 = 0.15;
 /// The focused card's size over the others.
 const FOCUS_SCALE: f32 = 1.08;
 /// Where the content starts, right of the spine's icons.
-pub(in crate::app) const LEFT: f32 = 200.;
+pub(in crate::app) const LEFT: f32 = 144.;
 /// The 5% the television may hide behind its frame (Google's 48 x 27 dp).
 pub(in crate::app) const SAFE_X: f32 = 96.;
 pub(in crate::app) const SAFE_Y: f32 = 54.;

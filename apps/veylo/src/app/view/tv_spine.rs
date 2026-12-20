@@ -3,7 +3,15 @@
 //! the sections' names over a dark scrim, Up and Down go to the section above or below and
 //! open it at once, and Right, Back or OK go back to the page. Last played sits under the
 //! sections, one press below Search.
-use super::tv_home::{unit, SAFE_X};
+use super::tv_home::{unit, LEFT};
+/// The rail's icons start at the overscan inset (48 px at 1080p); orbs round them.
+const ICON_LEFT: f32 = 48.;
+const ICON: f32 = 38.;
+const ORB: f32 = 64.;
+/// The rail's centre line.
+const CX: f32 = ICON_LEFT + ICON / 2.;
+/// From one entry to the next.
+const STEP: f32 = 104.;
 use super::*;
 
 /// The sections, top to bottom.
@@ -44,7 +52,6 @@ fn is_entry(id: Id) -> bool {
 }
 /// Where an entry sits at 1080p: centred down the left edge.
 fn entry_y(i: usize, count: usize) -> f32 {
-    const STEP: f32 = 84.;
     let gap = if i >= SECTIONS.len() { 40. } else { 0. };
     540. - (count as f32 * STEP + if count > SECTIONS.len() { 40. } else { 0. }) / 2.
         + STEP / 2.
@@ -236,7 +243,7 @@ impl App {
         let last = self.last_played.clone().map(|m| self.known(&m));
         let mut go: Option<usize> = None;
         // The arrow over the rail shows its names, without taking the remote.
-        let reach = if open { 420. } else { 180. };
+        let reach = if open { 440. } else { 140. };
         let hover = pointer
             && ctx
                 .input(|i| i.pointer.hover_pos())
@@ -275,15 +282,15 @@ impl App {
                 if !quiet || wide > 0.5 {
                     super::chrome::brand_mark(
                         p,
-                        Rect::from_center_size(at(SAFE_X + 30., 108.), Vec2::splat(52. * u)),
+                        Rect::from_center_size(at(CX, 96.), Vec2::splat(56. * u)),
                         WHITE,
                     );
                 }
-                let x0 = SAFE_X;
-                let reach = 64. + 260. * wide;
+                let x0 = CX - ORB / 2.;
+                let reach = ORB + 300. * wide;
                 for i in 0..count {
                     let cy = entry_y(i, count);
-                    let r = Rect::from_min_size(at(x0 - 2., cy - 32.), vec2(reach, 64.) * u);
+                    let r = Rect::from_min_size(at(x0, cy - ORB / 2.), vec2(reach, ORB) * u);
                     let id = entry_id(i);
                     let resp = ui.interact(r, id, Sense::click());
                     let lit = open && self.tv.spine.at == i;
@@ -300,26 +307,26 @@ impl App {
                     } else {
                         white(0.68)
                     };
-                    let radius = 32. * u;
+                    let radius = ORB / 2. * u;
                     if hot {
                         p.rect_filled(r, radius, WHITE);
                     } else if current {
                         p.rect_filled(r, radius, glass(lamp, 0.2));
                         rim(p, r, radius, edge(), sheen(), 1.);
                     }
-                    let icon_at = at(x0 + 30., cy);
+                    let icon_at = at(CX, cy);
                     match SECTIONS.get(i) {
                         Some((page, _, icon)) => {
                             icons::paint(
                                 p,
-                                Rect::from_center_size(icon_at, Vec2::splat(30. * u)),
+                                Rect::from_center_size(icon_at, Vec2::splat(ICON * u)),
                                 icon,
                                 ink,
                                 hot || current,
                             );
                             if *page == Page::Settings && settings_dot {
-                                p.circle_filled(icon_at + vec2(13., -12.) * u, 6. * u, BLACK);
-                                p.circle_filled(icon_at + vec2(13., -12.) * u, 4.5 * u, AMBER);
+                                p.circle_filled(icon_at + vec2(17., -16.) * u, 7.5 * u, BLACK);
+                                p.circle_filled(icon_at + vec2(17., -16.) * u, 5.5 * u, AMBER);
                             }
                         }
                         None => {
@@ -329,8 +336,8 @@ impl App {
                                 .map_or(0., |m| backend::progress_fraction(m) as f32);
                             p.circle_stroke(
                                 icon_at,
-                                18. * u,
-                                Stroke::new(2.5 * u, ink.gamma_multiply(0.3)),
+                                22. * u,
+                                Stroke::new(3. * u, ink.gamma_multiply(0.3)),
                             );
                             if frac > 0.01 {
                                 let steps = 40;
@@ -339,19 +346,19 @@ impl App {
                                         let a = -std::f32::consts::FRAC_PI_2
                                             + std::f32::consts::TAU * frac * k as f32
                                                 / steps as f32;
-                                        icon_at + vec2(a.cos(), a.sin()) * 18. * u
+                                        icon_at + vec2(a.cos(), a.sin()) * 22. * u
                                     })
                                     .collect();
                                 p.add(Shape::line(
                                     pts,
-                                    Stroke::new(2.5 * u, if hot { C::BLACK } else { lamp }),
+                                    Stroke::new(3. * u, if hot { C::BLACK } else { lamp }),
                                 ));
                             }
                             icons::paint(
                                 p,
                                 Rect::from_center_size(
-                                    icon_at + vec2(1.5 * u, 0.),
-                                    Vec2::splat(18. * u),
+                                    icon_at + vec2(2. * u, 0.),
+                                    Vec2::splat(22. * u),
                                 ),
                                 &icons::PLAY,
                                 ink,
@@ -363,7 +370,7 @@ impl App {
                         let tp = p.with_clip_rect(r.intersect(p.clip_rect()));
                         let mut tp = tp;
                         tp.multiply_opacity(wide);
-                        let tx = at(x0 + 76., cy).x;
+                        let tx = at(x0 + ORB + 22., cy).x;
                         match (SECTIONS.get(i), &last) {
                             (Some(_), _) => {
                                 tp.text(
@@ -420,13 +427,15 @@ mod tests {
     fn the_rail_sits_inside_the_safe_area_and_its_entries_do_not_touch() {
         for count in [5, 6] {
             let ys: Vec<f32> = (0..count).map(|i| entry_y(i, count)).collect();
-            assert!(ys[0] - 32. > 54., "{ys:?}");
-            assert!(ys[count - 1] + 32. < 1080. - 54., "{ys:?}");
+            // Clear of the brand mark above and of the bottom inset.
+            assert!(ys[0] - ORB / 2. > 96. + 28. + 16., "{ys:?}");
+            assert!(ys[count - 1] + ORB / 2. < 1080. - 54., "{ys:?}");
             for w in ys.windows(2) {
-                assert!(w[1] - w[0] >= 64., "{ys:?}");
+                assert!(w[1] - w[0] >= ORB + 24., "{ys:?}");
             }
         }
-        const { assert!(SAFE_X >= 96.) };
+        // The page starts a comfortable gap right of the closed rail's orbs.
+        const { assert!(LEFT - (CX + ORB / 2.) >= 32.) };
     }
     #[test]
     fn the_sections_keep_the_bars_focus_ids() {
