@@ -125,15 +125,15 @@ pub fn needs_gpu(s: &VideoRenderSettings) -> bool {
 
 /// How long before its time a picture is handed to the display (wall seconds), for a display
 /// refreshing every `refresh_ms` and pictures `interval` seconds apart: 1.5 refreshes + 8 ms
-/// (the compositor latches a buffer about a refresh ahead), at most three quarters of the
-/// frame interval and 45 ms; 0 while either is unknown.
+/// (the compositor latches a buffer about a refresh ahead), at most two frame intervals and
+/// 45 ms; 0 while either is unknown. Each picture carries its own due time, so handing two
+/// over before the first is shown is fine; a lead under one refresh is not (on 60 fps video
+/// every other picture then misses its refresh and is dropped).
 pub fn present_lead_secs(refresh_ms: f64, interval: f64) -> f64 {
     if !(refresh_ms.is_finite() && refresh_ms > 1.0 && interval.is_finite() && interval > 0.0) {
         return 0.0;
     }
-    (refresh_ms * 1.5e-3 + 0.008)
-        .min(interval * 0.75)
-        .min(0.045)
+    (refresh_ms * 1.5e-3 + 0.008).min(interval * 2.0).min(0.045)
 }
 
 /// The smoothed interval between pictures, from their timestamps.
@@ -377,10 +377,11 @@ mod tests {
         assert_eq!(present_lead_secs(f64::NAN, 0.04), 0.0);
         // 60 Hz, 20 fps: 1.5 refreshes + 8 ms.
         assert!((present_lead_secs(1000.0 / 60.0, 1.0 / 20.0) - 0.033).abs() < 1e-9);
-        // 60 Hz, 24 fps: three quarters of the interval is less than that.
-        assert!((present_lead_secs(1000.0 / 60.0, 1.0 / 24.0) - 0.03125).abs() < 1e-9);
-        // 60 fps content: three quarters of its interval.
-        assert!((present_lead_secs(1000.0 / 60.0, 1.0 / 60.0) - 0.0125).abs() < 1e-9);
+        // 60 Hz, 24 fps and 60 fps: the same 1.5 refreshes + 8 ms.
+        assert!((present_lead_secs(1000.0 / 60.0, 1.0 / 24.0) - 0.033).abs() < 1e-9);
+        assert!((present_lead_secs(1000.0 / 60.0, 1.0 / 60.0) - 0.033).abs() < 1e-9);
+        // 120 fps content on a 60 Hz display: two intervals.
+        assert!((present_lead_secs(1000.0 / 60.0, 1.0 / 120.0) - 2.0 / 120.0).abs() < 1e-9);
         // A slow display: capped.
         assert_eq!(present_lead_secs(1000.0 / 24.0, 1.0), 0.045);
     }

@@ -744,6 +744,7 @@ impl MediaCodecDecoder {
             crop_origin: (0, 0),
             chroma_location: crate::ChromaLocation::default(),
             deinterlace: None,
+            dovi: None,
         }))
     }
 

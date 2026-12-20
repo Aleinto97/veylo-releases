@@ -170,6 +170,33 @@ fn choice_row(
     options: &[(String, String)],
     current: &str,
 ) -> Option<String> {
+    // A television opens the choices in a panel at the right edge instead.
+    if crate::is_tv() {
+        if let Some(v) = super::tv_kit::take_choice(ui.ctx(), key) {
+            return Some(v);
+        }
+        let mut ask = false;
+        row(ui, key, label, about, |ui| {
+            let it = Pill::new(choice_name(options, current))
+                .icon(&icons::CHEVRON)
+                .size(Size::Small)
+                .trailing()
+                .min_width(180.);
+            ask = activate(pill(ui, MIST, it));
+        });
+        if ask {
+            super::tv_kit::ask_choice(
+                ui.ctx(),
+                super::tv_kit::ChoiceAsk {
+                    key: key.to_owned(),
+                    title: label.to_owned(),
+                    options: options.to_vec(),
+                    current: current.to_owned(),
+                },
+            );
+        }
+        return None;
+    }
     let open_id = Id::new(("choice-open", key));
     let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
     let mut flip = false;
@@ -1055,6 +1082,11 @@ impl App {
         let mut seat = ui.data(|d| d.get_temp::<bool>(seat_id)).unwrap_or(false);
         let mut action: Option<(DownloadAct, backend::DownloadEntry)> = None;
         for entry in entries {
+            // A television asked in the middle of the screen (see `tv_confirm`).
+            let ask_key = format!("delete-download:{}", entry.key);
+            if tv_confirm::take_answer(ui.ctx(), &ask_key) == Some(true) {
+                action = Some((DownloadAct::Delete, entry.clone()));
+            }
             Frame::NONE
                 .fill(glass(MIST, 0.))
                 .stroke(Stroke::new(1.0_f32, edge()))
@@ -1116,8 +1148,24 @@ impl App {
                                     ..Default::default()
                                 };
                                 if activate(orb(ui, MIST, &icons::TRASH, "Delete download", bin)) {
-                                    confirming = Some(entry.key.clone());
-                                    seat = true;
+                                    if crate::is_tv() {
+                                        tv_confirm::ask(
+                                            ui.ctx(),
+                                            tv_confirm::Ask::new(
+                                                ask_key.clone(),
+                                                "Delete this download?",
+                                                "Delete",
+                                            )
+                                            .note(format!(
+                                                "{} will be removed from this device.",
+                                                entry.media.name
+                                            ))
+                                            .no("Keep"),
+                                        );
+                                    } else {
+                                        confirming = Some(entry.key.clone());
+                                        seat = true;
+                                    }
                                 }
                             }
                         },
@@ -1318,6 +1366,10 @@ impl App {
     }
     pub(super) fn settings(&mut self, ui: &mut Ui) {
         let shared = work(ui.ctx());
+        if crate::is_tv() {
+            self.tv_settings_body(ui, &shared);
+            return;
+        }
         inset(ui, |ui| {
             let w = ui.available_width().min(LANE);
             ui.with_layout(Layout::top_down(Align::Center), |ui| {
@@ -1370,42 +1422,7 @@ impl App {
                     }
                     if chosen == 0 || chosen == 3 {
                         ui.add_space(if chosen == 0 { 21. } else { 19. });
-                        let checking = shared.lock().ok().is_some_and(|w| w.checking_updates);
-                        let mut do_check = false;
-                        ui.horizontal(|ui| {
-                            group(ui, Some(&icons::STACK), "Providers", None);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let lbl = if checking {
-                                    "Checking\u{2026}"
-                                } else {
-                                    "Check updates"
-                                };
-                                let btn = small(lbl, &icons::REFRESH);
-                                if ui
-                                    .add_enabled_ui(!checking, |ui| activate(pill(ui, MIST, btn)))
-                                    .inner
-                                {
-                                    do_check = true;
-                                }
-                            });
-                        });
-                        if do_check {
-                            if let Ok(mut w) = shared.lock() {
-                                w.checking_updates = true;
-                            }
-                            let sh = shared.clone();
-                            let generation = self.catalog_id;
-                            self.jobs.run(async move {
-                                let (_, note) = addons::check().await;
-                                let ov = addons::overview().await;
-                                if let Ok(mut w) = sh.lock() {
-                                    w.checking_updates = false;
-                                }
-                                Msg::ProvidersChecked(generation, ov.addons, note)
-                            });
-                        }
-                        ui.add_space(5.);
-                        card(ui, |ui| self.providers_body(ui, &shared));
+                        self.providers_section(ui, &shared);
                     }
                     if chosen == 0 || chosen == 4 {
                         ui.add_space(if chosen == 0 { 21. } else { 19. });
@@ -1423,6 +1440,70 @@ impl App {
                 });
             });
         });
+    }
+    /// The television's right pane: the category the list has chosen (see `tv_settings`).
+    fn tv_settings_body(&mut self, ui: &mut Ui, shared: &Shared) {
+        ui.spacing_mut().item_spacing.y = 0.;
+        let cat = self.tv.settings.cat.min(CATEGORIES.len() - 2);
+        let (_, icon) = CATEGORIES[cat + 1];
+        match cat {
+            0 => self.account_section(ui),
+            1 => {
+                group(ui, Some(icon), "Playback", None);
+                ui.add_space(5.);
+                card(ui, |ui| self.playback_body(ui));
+            }
+            2 => self.providers_section(ui, shared),
+            3 => {
+                group(ui, Some(icon), "Display & Discovery", None);
+                ui.add_space(5.);
+                card(ui, |ui| self.display_body(ui));
+            }
+            _ => {
+                group(ui, Some(icon), "Privacy & About", None);
+                ui.add_space(5.);
+                card(ui, |ui| self.about_body(ui));
+            }
+        }
+    }
+    /// Providers: the heading with Check updates, and the installed add-ons.
+    fn providers_section(&mut self, ui: &mut Ui, shared: &Shared) {
+        let checking = shared.lock().ok().is_some_and(|w| w.checking_updates);
+        let mut do_check = false;
+        ui.horizontal(|ui| {
+            group(ui, Some(&icons::STACK), "Providers", None);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let lbl = if checking {
+                    "Checking\u{2026}"
+                } else {
+                    "Check updates"
+                };
+                let btn = small(lbl, &icons::REFRESH);
+                if ui
+                    .add_enabled_ui(!checking, |ui| activate(pill(ui, MIST, btn)))
+                    .inner
+                {
+                    do_check = true;
+                }
+            });
+        });
+        if do_check {
+            if let Ok(mut w) = shared.lock() {
+                w.checking_updates = true;
+            }
+            let sh = shared.clone();
+            let generation = self.catalog_id;
+            self.jobs.run(async move {
+                let (_, note) = addons::check().await;
+                let ov = addons::overview().await;
+                if let Ok(mut w) = sh.lock() {
+                    w.checking_updates = false;
+                }
+                Msg::ProvidersChecked(generation, ov.addons, note)
+            });
+        }
+        ui.add_space(5.);
+        card(ui, |ui| self.providers_body(ui, shared));
     }
     fn playback_body(&mut self, ui: &mut Ui) {
         let cfg = backend::load_settings();
@@ -1690,7 +1771,7 @@ impl App {
     /// Picture and discovery preferences, with what this screen can do with HDR said plainly.
     fn display_body(&mut self, ui: &mut Ui) {
         let cfg = backend::load_settings();
-        let (name, about) = crate::display::summary(crate::display::screen(), cfg.hdr_output);
+        let (name, about) = crate::display::summary(crate::display::screen());
         let status = format!("{name} \u{b7} {about}");
         ui.add_space(12.);
         ui.horizontal(|ui| {
@@ -1715,20 +1796,6 @@ impl App {
         });
         ui.add_space(12.);
         rule(ui);
-        if let Some(on) = switch_row(
-            ui,
-            "hdr-output",
-            "HDR output",
-            "Use HDR on compatible displays.",
-            cfg.hdr_output,
-            ["On", "Always SDR"],
-        ) {
-            backend::update_settings(|s| s.hdr_output = on);
-            // Android: the display counts as SDR while it is off (streams choose again).
-            #[cfg(target_os = "android")]
-            crate::video_layer_android::hdr_output_changed();
-        }
-        rule(ui);
         #[cfg(target_os = "android")]
         {
             let outputs: Vec<(String, String)> = VIDEO_OUTPUTS
@@ -1739,8 +1806,9 @@ impl App {
                 ui,
                 "video-output",
                 "Video output",
-                "Direct sends the decoder's picture straight to the display, which HDR needs. \
-                 Automatic uses it for HDR on an HDR display and where the GPU cannot keep up.",
+                "Direct sends the decoder's picture straight to the display; GPU draws it first, \
+                 for the picture controls. Both keep HDR on an HDR display. Automatic picks \
+                 Direct where it can.",
                 &outputs,
                 &cfg.video_output,
             ) {
@@ -1895,7 +1963,8 @@ impl App {
         rule(ui);
         let arm_id = Id::new("veylo-reset-taste-arm");
         let mut armed = ui.data(|d| d.get_temp::<bool>(arm_id)).unwrap_or(false);
-        let mut do_reset = false;
+        // A television asks in the middle of the screen instead (see `tv_confirm`).
+        let mut do_reset = tv_confirm::take_answer(ui.ctx(), "reset-taste") == Some(true);
         row(
             ui,
             "reset-taste",
@@ -1917,7 +1986,15 @@ impl App {
                     MIST,
                     small("Reset taste", &icons::UNDO).look(Look::Danger),
                 )) {
-                    armed = true;
+                    if crate::is_tv() {
+                        tv_confirm::ask(
+                            ui.ctx(),
+                            tv_confirm::Ask::new("reset-taste", "Reset learned taste?", "Reset")
+                                .note("Every Picks vote and the taste learned on this device go. Your Library and history stay."),
+                        );
+                    } else {
+                        armed = true;
+                    }
                 }
             },
         );
@@ -2038,16 +2115,12 @@ impl App {
                         }
                     }
                     let ready = !text.trim().is_empty();
-                    if ui
-                        .add_enabled_ui(ready, |ui| {
-                            activate(pill(
-                                ui,
-                                MIST,
-                                small("Import history", &icons::CHECK).look(Look::Accent),
-                            ))
-                        })
-                        .inner
-                    {
+                    if pill_if(
+                        ui,
+                        ready,
+                        MIST,
+                        small("Import history", &icons::CHECK).look(Look::Accent),
+                    ) {
                         let raw = text.clone();
                         if let Ok(mut w) = shared.lock() {
                             w.hist_import.clear();
@@ -2241,6 +2314,11 @@ impl App {
             if i > 0 {
                 rule(ui);
             }
+            // A television asked in the middle of the screen (see `tv_confirm`).
+            let ask_key = format!("remove-provider:{}", row.name);
+            if tv_confirm::take_answer(ui.ctx(), &ask_key) == Some(true) {
+                start = Some((row.clone(), true));
+            }
             ui.push_id(("provider", i), |ui| {
                 split(
                     ui,
@@ -2315,8 +2393,21 @@ impl App {
                                     }
                                     let keyed = remove.has_focus();
                                     if activate(remove) {
-                                        confirming = Some(row.name.clone());
-                                        seat = keyed.then(|| row.name.clone());
+                                        if crate::is_tv() {
+                                            tv_confirm::ask(
+                                                ui.ctx(),
+                                                tv_confirm::Ask::new(
+                                                    ask_key.clone(),
+                                                    format!("Remove {}?", row.name),
+                                                    "Remove",
+                                                )
+                                                .note("Its catalogs and sources leave Veylo. You can add it again later.")
+                                                .no("Keep"),
+                                            );
+                                        } else {
+                                            confirming = Some(row.name.clone());
+                                            seat = keyed.then(|| row.name.clone());
+                                        }
                                     }
                                 }
                             });
@@ -2428,9 +2519,7 @@ impl App {
                             .icon(&icons::PLUS)
                             .size(Size::Small)
                             .look(Look::Accent);
-                        let hit = ui
-                            .add_enabled_ui(ready, |ui| activate(pill(ui, MIST, install)))
-                            .inner;
+                        let hit = pill_if(ui, ready, MIST, install);
                         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         if (hit || enter) && ready {
                             let link = std::mem::take(&mut self.link).trim().to_owned();
@@ -2492,16 +2581,12 @@ impl App {
                             }
                         }
                         let ready = !raw.trim().is_empty();
-                        if ui
-                            .add_enabled_ui(ready, |ui| {
-                                activate(pill(
-                                    ui,
-                                    MIST,
-                                    small("Import bundle", &icons::DOWNLOAD).look(Look::Accent),
-                                ))
-                            })
-                            .inner
-                        {
+                        if pill_if(
+                            ui,
+                            ready,
+                            MIST,
+                            small("Import bundle", &icons::DOWNLOAD).look(Look::Accent),
+                        ) {
                             let payload = raw.clone();
                             if let Ok(mut w) = shared.lock() {
                                 w.bundle_input.clear();
@@ -2564,16 +2649,12 @@ impl App {
                             }
                         }
                         let ready = !email.trim().is_empty() && !pass.is_empty();
-                        let go = ui
-                            .add_enabled_ui(ready, |ui| {
-                                activate(pill(
-                                    ui,
-                                    MIST,
-                                    small("Import from Stremio", &icons::DOWNLOAD)
-                                        .look(Look::Accent),
-                                ))
-                            })
-                            .inner;
+                        let go = pill_if(
+                            ui,
+                            ready,
+                            MIST,
+                            small("Import from Stremio", &icons::DOWNLOAD).look(Look::Accent),
+                        );
                         let enter = pf.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         if (go || enter) && ready {
                             let e = email.trim().to_owned();
@@ -2635,15 +2716,12 @@ impl App {
                             }
                         }
                         let ready = !dir_url.trim().is_empty();
-                        let hit = ui
-                            .add_enabled_ui(ready, |ui| {
-                                activate(pill(
-                                    ui,
-                                    MIST,
-                                    small("Load", &icons::REFRESH).look(Look::Accent),
-                                ))
-                            })
-                            .inner;
+                        let hit = pill_if(
+                            ui,
+                            ready,
+                            MIST,
+                            small("Load", &icons::REFRESH).look(Look::Accent),
+                        );
                         let enter = df.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         if (hit || enter) && ready {
                             let url = dir_url.trim().to_owned();
@@ -2772,13 +2850,12 @@ mod tests {
             s.stream_language = Some("italian".into());
             s.auto_next = false;
             s.auto_skip_intro = false;
-            s.hdr_output = false;
             s.rust_hdr_tone_map = "hable".into();
             s.rust_output_gamut = "p3".into();
         });
         let now = backend::load_settings();
         assert_eq!(now.stream_language.as_deref(), Some("italian"));
-        assert!(!now.auto_next && !now.auto_skip_intro && !now.hdr_output);
+        assert!(!now.auto_next && !now.auto_skip_intro);
         // What is on disk is what a restart reads back.
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap())
@@ -2786,7 +2863,6 @@ mod tests {
         assert_eq!(saved["stream_language"], "italian");
         assert_eq!(saved["auto_next"], false);
         assert_eq!(saved["auto_skip_intro"], false);
-        assert_eq!(saved["hdr_output"], false);
         assert_eq!(saved["rust_hdr_tone_map"], "hable");
         assert_eq!(saved["rust_output_gamut"], "p3");
     }

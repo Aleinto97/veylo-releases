@@ -70,8 +70,8 @@ struct Core {
     frame: Option<EngineFrame>,
     /// The window size and fit the layer was last drawn for.
     drawn_view: Option<((u32, u32), FitMode)>,
-    /// The transfer and "HDR output" setting the layer's HDR mode was last decided for.
-    hdr_asked: Option<(TransferFunction, bool)>,
+    /// The transfer the layer's HDR mode was last decided for.
+    hdr_asked: Option<TransferFunction>,
     settings: VideoRenderSettings,
     /// Settings changed since the last draw.
     dirty: bool,
@@ -127,7 +127,7 @@ pub fn unavailable_reason(software_adapter: Option<&str>) -> Option<String> {
 
 /// The display line's words: `layer` is `None` when the picture has no layer of its own (it is
 /// then always SDR), `Some(None)` when the display under the window was not found.
-pub fn summary_words(layer: Option<Option<DisplayHdr>>, hdr_output: bool) -> (String, String) {
+pub fn summary_words(layer: Option<Option<DisplayHdr>>) -> (String, String) {
     const TONE_MAPPED: &str = "HDR videos are tone-mapped to SDR";
     match layer {
         None => ("SDR".into(), format!("{TONE_MAPPED} on this surface.")),
@@ -136,9 +136,6 @@ pub fn summary_words(layer: Option<Option<DisplayHdr>>, hdr_output: bool) -> (St
             "SDR".into(),
             format!("{TONE_MAPPED}. Turn on Use HDR in the Windows display settings to play them in HDR10."),
         ),
-        Some(Some(_)) if !hdr_output => {
-            ("HDR display".into(), format!("HDR output is off: {TONE_MAPPED}."))
-        }
         Some(Some(d)) if d.peak_nits > 0.0 => (
             "HDR10".into(),
             format!("HDR videos play in HDR10 (display peak {:.0} nits).", d.peak_nits),
@@ -241,19 +238,17 @@ impl UnderLayer {
         }
     }
 
-    /// HDR10 for an HDR stream when the display is in HDR and the "HDR output" setting is on;
-    /// SDR (tone-mapped) otherwise.
+    /// HDR10 for an HDR stream when the display is in HDR; SDR (tone-mapped) otherwise.
     fn ask_hdr(core: &mut Core, transfer: TransferFunction) {
-        let setting = crate::backend::hdr_output();
-        if core.hdr_asked == Some((transfer, setting)) {
+        if core.hdr_asked == Some(transfer) {
             return;
         }
         let Some(renderer) = core.renderer.as_mut() else {
             return;
         };
-        renderer.set_hdr_setting(setting);
+        renderer.set_hdr_setting(true);
         renderer.set_hdr_output(transfer != TransferFunction::Sdr, transfer);
-        core.hdr_asked = Some((transfer, setting));
+        core.hdr_asked = Some(transfer);
         Self::note_status(core);
     }
 
@@ -401,15 +396,11 @@ impl UnderLayer {
         let Some(size) = client_size(core.hwnd) else {
             return false;
         };
-        // The display (moved, HDR switched) or the "HDR output" setting changed.
-        let setting_changed = core
-            .hdr_asked
-            .is_some_and(|(_, on)| on != crate::backend::hdr_output());
+        // The display changed (moved, HDR switched).
         let display_changed = core
             .renderer
             .as_mut()
-            .is_some_and(D3d11Renderer::refresh_display)
-            || setting_changed;
+            .is_some_and(D3d11Renderer::refresh_display);
         if display_changed {
             core.hdr_asked = None;
         }
@@ -453,11 +444,11 @@ impl UnderLayer {
 
     /// The Settings screen's display line (name, about): what the display under the window
     /// does with HDR now.
-    pub fn display_summary(&self, hdr_output: bool) -> (String, String) {
+    pub fn display_summary(&self) -> (String, String) {
         let display = self
             .usable()
             .then(|| veylo_player::render::d3d11::window_display(self.hwnd as *mut c_void));
-        summary_words(display, hdr_output)
+        summary_words(display)
     }
 
     /// The layer's picture as RGBA8 (the picture test: a screenshot of the interface does not
@@ -552,15 +543,12 @@ mod tests {
             sdr_white_nits: 240.0,
         };
         let sdr = DisplayHdr { hdr: false, ..hdr };
-        assert_eq!(summary_words(None, true).0, "SDR");
-        assert_eq!(summary_words(Some(None), true).0, "SDR");
-        let (name, about) = summary_words(Some(Some(sdr)), true);
+        assert_eq!(summary_words(None).0, "SDR");
+        assert_eq!(summary_words(Some(None)).0, "SDR");
+        let (name, about) = summary_words(Some(Some(sdr)));
         assert_eq!(name, "SDR");
         assert!(about.contains("Use HDR"), "{about}");
-        let (name, about) = summary_words(Some(Some(hdr)), false);
-        assert_eq!(name, "HDR display");
-        assert!(about.contains("HDR output is off"), "{about}");
-        let (name, about) = summary_words(Some(Some(hdr)), true);
+        let (name, about) = summary_words(Some(Some(hdr)));
         assert_eq!(name, "HDR10");
         assert!(about.contains("1000 nits"), "{about}");
     }

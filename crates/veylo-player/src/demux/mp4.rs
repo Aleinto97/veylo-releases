@@ -19,9 +19,9 @@
 //! followed by one media segment (HLS `#EXT-X-MAP`).
 //!
 //! Video tracks report `colr` / `pasp` / `mdcv` / `clli`, the `tkhd` display
-//! rotation and the Dolby Vision profile (`dvcC` / `dvvC`; `dvh1` / `dvhe`
-//! play as HEVC, `dva1` / `dvav` as H.264). PCM tracks report their sample
-//! layout.
+//! rotation and the Dolby Vision profile (`dvcC` / `dvvC` / `dvwC`; `dvh1` /
+//! `dvhe` play as HEVC, `dva1` / `dvav` as H.264, `dav1` as AV1). PCM tracks
+//! report their sample layout.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -736,8 +736,9 @@ fn parse_video_entry(typ: &[u8; 4], body: &[u8]) -> Result<VideoEntry> {
     c.skip(50)?; // resolutions, reserved, frame_count, compressorname, depth, pre_defined
     let boxes = &body[c.p..];
     let (codec, extra): (VideoCodec, Vec<u8>) = match typ {
-        // Dolby Vision `dva1`/`dvav` (AVC) and `dvh1`/`dvhe` (HEVC) entries
-        // carry the base layer's ordinary configuration record.
+        // Dolby Vision `dva1`/`dvav` (AVC), `dvh1`/`dvhe` (HEVC) and `dav1`
+        // (AV1, profile 10) entries carry the base layer's ordinary
+        // configuration record; the profile comes from `dvcC`/`dvvC`/`dvwC`.
         b"avc1" | b"avc3" | b"dva1" | b"dvav" => (
             VideoCodec::H264,
             find(boxes, b"avcC").unwrap_or_default().to_vec(),
@@ -746,7 +747,7 @@ fn parse_video_entry(typ: &[u8; 4], body: &[u8]) -> Result<VideoEntry> {
             VideoCodec::Hevc,
             find(boxes, b"hvcC").unwrap_or_default().to_vec(),
         ),
-        b"av01" => (
+        b"av01" | b"dav1" => (
             VideoCodec::Av1,
             find(boxes, b"av1C").unwrap_or_default().to_vec(),
         ),
@@ -3295,6 +3296,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!((e.codec, e.nal_length_size), (VideoCodec::H264, 2));
+    }
+
+    /// `dav1` (Dolby Vision profile 10 on AV1) plays as AV1 with its `av1C`;
+    /// the profile comes from whichever of `dvcC` / `dvvC` / `dvwC` it carries.
+    #[test]
+    fn dolby_vision_av1_and_avc_entries() {
+        let av1c = [0x81u8, 0x08, 0x0C, 0x00];
+        // dv_version 1.0, profile 10, level 9, rpu + bl, compatibility id 1.
+        let dv10 = [1u8, 0, 10 << 1, (9 << 3) | 0b101, 1 << 4];
+        for record in [b"dvcC", b"dvvC", b"dvwC"] {
+            let e = parse_video_entry(
+                b"dav1",
+                &video_sample_entry(
+                    b"dav1",
+                    3840,
+                    2160,
+                    &[mp4_box(b"av1C", &av1c), mp4_box(record, &dv10)],
+                )[8..],
+            )
+            .unwrap();
+            assert_eq!(e.codec, VideoCodec::Av1);
+            assert_eq!(e.extra, av1c);
+            assert_eq!(e.dolby_vision_profile, Some(10));
+        }
+        // Profile 9 (AVC base layer) in `dvav` with a `dvvC`.
+        let e = parse_video_entry(
+            b"dvav",
+            &video_sample_entry(
+                b"dvav",
+                1920,
+                1080,
+                &[
+                    mp4_box(b"avcC", &[1, 0x64, 0, 0x28, 0xFF]),
+                    mp4_box(b"dvvC", &[1, 0, 9 << 1, 5 << 3, 2 << 4]),
+                ],
+            )[8..],
+        )
+        .unwrap();
+        assert_eq!(
+            (e.codec, e.nal_length_size, e.dolby_vision_profile),
+            (VideoCodec::H264, 4, Some(9))
+        );
     }
 
     /// A synthetic fragmented file: `ftyp`, `moov` (+`mvex`), optional

@@ -54,7 +54,7 @@ fn hit(ui: &Ui, r: Rect, name: &str, selected: bool) -> Response {
 }
 /// The official Veylo closed-eye mark (`branding/veylo-symbol.svg`): one lower semicircle lid
 /// and five lashes fanning from its centre, all at uniform weight with square butt ends.
-fn brand_mark(p: &Painter, rect: Rect, ink: C) {
+pub(super) fn brand_mark(p: &Painter, rect: Rect, ink: C) {
     let s = rect.width().min(rect.height()) / 1024.0 * 1.15;
     let origin = rect.center() + vec2(0.0, -165.0 * s);
     let pt = |x: f32, y: f32| origin + vec2(x * s, y * s);
@@ -142,7 +142,7 @@ fn paint_play_ring(p: &Painter, center: Pos2, frac: f32, lamp: C) {
 }
 
 /// The secondary line under the title in the top-bar last-played pill (matching Flutter).
-fn last_played_line(m: &Media) -> String {
+pub(super) fn last_played_line(m: &Media) -> String {
     if backend::in_progress(m) {
         let ep = (m.kind != "movie")
             .then(|| m.last_video_id.as_deref().and_then(backend::episode_label))
@@ -658,11 +658,33 @@ impl App {
                 self.cancel_open();
             } else if self.theatre.is_some() {
                 self.close_theatre();
+            } else if self.tv_confirm_back(&ctx) {
+                // A confirmation's Back is its safe answer.
+            } else if self.tv.menu.take().is_some() {
+                // A card's actions close and the card keeps the remote.
+            } else if self.tv.choice.take().is_some() {
+                // A setting's choices close and the row keeps the remote.
+            } else if crate::is_tv()
+                && self.page == Page::Settings
+                && self.detail.is_none()
+                && self.sources.is_none()
+                && std::mem::take(&mut self.tv.settings.inside)
+            {
+                // Back from a category's rows: its name in the list has the remote again.
+            } else if crate::is_tv() && std::mem::take(&mut self.tv.search.typing) {
+                // Back from the system keyboard puts it away and goes no further (egui has
+                // already taken the words' focus for this Escape).
+                ctx.memory_mut(|m| m.surrender_focus(tv_search::field_id()));
             } else if self.sources.take().is_none() && self.detail.take().is_none() {
-                if self.page == Page::Search && !self.query.is_empty() {
+                if self.tv.rate.take().is_some() {
+                    // Rate closes on Picks, with Rate still under the remote.
+                } else if self.page == Page::Search && !self.query.is_empty() {
                     self.clear_search();
+                    self.tv.search.zone = tv_search::Zone::Keys;
                 } else if self.page == Page::Library && !self.library_query.is_empty() {
                     self.library_query.clear();
+                } else if crate::is_tv() {
+                    self.tv_back();
                 } else {
                     self.nav(Page::Home)
                 }
@@ -993,6 +1015,11 @@ impl App {
         {
             if picture {
                 ctx.data_mut(|d| d.insert_temp(Id::new(SEED), true));
+            } else if crate::is_tv() {
+                // The television has no bar to start from: the page's first control.
+                if let Some(id) = tvnav::first(&tvnav::stops(&ctx)) {
+                    ctx.memory_mut(|m| m.request_focus(id));
+                }
             } else {
                 let here = if narrow && self.page == Page::Settings {
                     "Settings"
@@ -1002,22 +1029,140 @@ impl App {
                 ctx.memory_mut(|m| m.request_focus(Id::new(("navigation", here))));
             }
         }
+        // A television has the spine down its left edge instead of the bar, and Home and
+        // Library are the Channels screen (see `tv_home`, `tv_spine`).
+        let tv = crate::is_tv();
+        let unit = tv_home::unit(&ctx);
+        let overlay = self.tv_overlay(&ctx);
+        if tv {
+            if !self.tv.hinted {
+                self.tv.hinted = true;
+                if tv_pointer::hint_due() {
+                    self.notify("Hold OK to use a pointer");
+                    tv_pointer::hint_shown();
+                }
+            }
+            self.tv_spine(&ctx, screen, self.detail.is_some());
+        }
+        let rating =
+            tv && self.page == Page::Picks && self.detail.is_none() && self.tv.rate.is_some();
+        let shelves = if tv && !rating {
+            self.tv_shelves()
+        } else {
+            None
+        };
+        self.tv.channels.active = shelves.is_some();
+        let title = self.detail.clone().filter(|_| tv);
+        if let Some(m) = title {
+            // The title page moves its own focus (see `tv_title`).
+            let keys = !overlay && !self.tv.spine.open;
+            let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
+            self.tv_title(&mut child, screen, &m, keys);
+        } else if rating {
+            let keys = !overlay && !self.tv.spine.open;
+            let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
+            self.tv_rate(&mut child, screen, keys);
+        } else if let Some(shelves) = shelves {
+            let keys = !overlay && !self.tv.spine.open;
+            let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
+            self.tv_channels(&mut child, screen, &shelves, keys);
+        } else if tv && matches!(self.page, Page::Home | Page::Picks | Page::Library) {
+            // Nothing to show yet: what is missing and the button that fixes it.
+            let keys = !overlay && !self.tv.spine.open;
+            let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
+            self.tv_empty(&mut child, screen, keys);
+        } else if tv && self.page == Page::Search {
+            let keys = !overlay && !self.tv.spine.open;
+            let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
+            self.tv_search(&mut child, screen, keys);
+        } else if tv && self.page == Page::Settings {
+            // Two panes: the categories, then the chosen one's rows as the page.
+            let keys = !overlay && !self.tv.spine.open;
+            let mut child = ui.new_child(UiBuilder::new().max_rect(screen));
+            self.tv_settings_list(&mut child, screen, keys);
+            let mut rows = body;
+            rows.min.x = screen.left() + tv_settings::PANE * unit;
+            rows.max.x = rows.max.x.min(screen.right() - tv_home::SAFE_X * unit);
+            self.page_body(
+                ui, screen, rows, nav, phone, dock, picture, foot, turn, menu, tv, unit,
+            );
+        } else {
+            self.page_body(
+                ui, screen, body, nav, phone, dock, picture, foot, turn, menu, tv, unit,
+            );
+        }
+        tvnav::close_frame(&ctx);
+        if tv {
+            // Pointer mode was put away over a control: the remote goes on from there.
+            if let Some(at) = self.tv.pointer.dropped_at.take() {
+                if let Some(id) = tvnav::at(&tvnav::stops(&ctx), at) {
+                    ctx.memory_mut(|m| m.request_focus(id));
+                }
+            }
+            self.tv.pointer.paint(&ctx, unit);
+        }
+        if self.detail.is_none() {
+            // A title opened again starts on Play.
+            if !self.tv.title.is_fresh() {
+                self.tv.title = Default::default();
+            }
+            // The last film page's sections hold its title page; they go with the page.
+            details::forget_sections(&ctx);
+        }
+        ctx.data_mut(|d| {
+            d.remove_temp::<bool>(Id::new(SEED));
+        });
+        self.overlays(ui, &ctx, screen, body, foot);
+    }
+    /// The bar (not on a television) and the page in its scroll area.
+    #[allow(clippy::too_many_arguments)]
+    fn page_body(
+        &mut self,
+        ui: &mut Ui,
+        screen: Rect,
+        mut body: Rect,
+        nav: Rect,
+        phone: bool,
+        dock: Option<Rect>,
+        picture: bool,
+        foot: f32,
+        turn: f32,
+        menu: bool,
+        tv: bool,
+        unit: f32,
+    ) {
+        let ctx = ui.ctx().clone();
         // The navigation lives on its own layer above the page: it is laid out first,
         // so Tab reaches it first, and painted last, so the picture scrolls under it.
         let offset_id = Id::new(("page-offset", self.page, self.detail.is_some()));
         let scrolled = ctx.data(|d| d.get_temp::<f32>(offset_id)).unwrap_or(0.);
-        egui::Area::new(Id::new("chrome"))
-            .order(Order::Middle)
-            .fixed_pos(screen.min)
-            .constrain(false)
-            .show(&ctx, |top| {
-                top.set_clip_rect(screen);
-                self.header(top, screen, nav, phone, dock, scrolled >= 6.);
-            });
+        if !tv {
+            egui::Area::new(Id::new("chrome"))
+                .order(Order::Middle)
+                .fixed_pos(screen.min)
+                .constrain(false)
+                .show(&ctx, |top| {
+                    top.set_clip_rect(screen);
+                    self.header(top, screen, nav, phone, dock, scrolled >= 6.);
+                });
+        } else if self.detail.is_none() {
+            // The page keeps clear of the spine's icons; a title's picture runs to the edge.
+            body.min.x = body.min.x.max(screen.left() + tv_home::LEFT * unit - 20.);
+        }
+        let top_room = if tv {
+            tv_home::SAFE_Y * unit + 6.
+        } else {
+            nav.bottom() - screen.top()
+        };
         let mut child = ui.new_child(UiBuilder::new().max_rect(body));
         child.set_clip_rect(body);
         let scroll = scroller(&child, ScrollArea::vertical())
-            .id_salt((self.page, self.detail.as_ref().map(|m| (&m.kind, &m.id))))
+            .id_salt((
+                self.page,
+                self.detail.as_ref().map(|m| (&m.kind, &m.id)),
+                // Each of the television's Settings categories starts at its top.
+                self.tv.settings.cat,
+            ))
             .auto_shrink([false, false])
             .show(&mut child, |ui| {
                 ui.set_width(ui.available_width());
@@ -1026,7 +1171,7 @@ impl App {
                     ui.scroll_with_delta(vec2(0., turn * body.height() * 0.85));
                 }
                 if !picture {
-                    ui.add_space(nav.bottom() - screen.top());
+                    ui.add_space(top_room);
                 }
                 if let Some(m) = self.detail.clone() {
                     self.details(ui, &m)
@@ -1050,25 +1195,34 @@ impl App {
                     }
                 }
             });
-        tvnav::close_frame(&ctx);
-        if self.detail.is_none() {
-            // The last film page's sections hold its title page; they go with the page.
-            details::forget_sections(&ctx);
+        ctx.data_mut(|d| d.insert_temp(offset_id, scroll.state.offset.y));
+    }
+    /// What is drawn over the page: the sources sheet, the trailer theatre, the shortcuts,
+    /// an add-on link's dialog, the toast and the update notice.
+    fn overlays(&mut self, ui: &mut Ui, ctx: &Context, screen: Rect, body: Rect, foot: f32) {
+        let ctx = ctx.clone();
+        if crate::is_tv() {
+            self.tv_sources(&ctx);
+            self.tv_choice(&ctx);
+            self.tv_menu(&ctx);
+            self.tv_confirm(&ctx);
+        } else {
+            self.show_sources(&ctx);
         }
-        ctx.data_mut(|d| {
-            d.insert_temp(offset_id, scroll.state.offset.y);
-            d.remove_temp::<bool>(Id::new(SEED));
-        });
-        self.show_sources(&ctx);
         // The trailer theatre says what it is doing on its own card.
         let theatre = self.theatre.as_ref().is_some_and(Theatre::overlay);
         self.theatre_cards(&ctx, screen);
         self.shortcuts_modal(&ctx, screen);
         self.addon_link_modal(&ctx, screen);
+        let tv = crate::is_tv();
         let toast = if theatre {
             None
         } else if self.opening {
-            Some("Opening source…      Cancel")
+            Some(if tv {
+                "Opening source…      Back to cancel"
+            } else {
+                "Opening source…      Cancel"
+            })
         } else {
             self.toast
                 .as_ref()
@@ -1077,10 +1231,29 @@ impl App {
         };
         if let Some(msg) = toast {
             let p = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("notice")));
-            let galley = p.layout(msg.into(), strong(14.), WHITE, screen.width() - 76.);
-            let r =
-                Rect::from_center_size(body.center_bottom() - vec2(0., 49. + foot), galley.size());
-            let bg = r.expand2(vec2(22., 14.));
+            // A television's sits in the safe area at the lower left, at ten-foot size.
+            let u = tv_home::unit(&ctx);
+            let (font, wrap) = if tv {
+                (strong(26. * u), 1100. * u)
+            } else {
+                (strong(14.), screen.width() - 76.)
+            };
+            let galley = p.layout(msg.into(), font, WHITE, wrap);
+            let (r, pad) = if tv {
+                let pad = vec2(32. * u, 20. * u);
+                let min = pos2(
+                    screen.left() + tv_home::LEFT * u + pad.x,
+                    screen.bottom() - tv_home::SAFE_Y * u - pad.y - galley.size().y,
+                );
+                (Rect::from_min_size(min, galley.size()), pad)
+            } else {
+                let r = Rect::from_center_size(
+                    body.center_bottom() - vec2(0., 49. + foot),
+                    galley.size(),
+                );
+                (r, vec2(22., 14.))
+            };
+            let bg = r.expand2(pad);
             let radius = (bg.height() / 2.).min(24.);
             shadow(&p, bg, radius, C::from_black_alpha(120), 28, 10);
             p.rect_filled(bg, radius, C::from_rgba_unmultiplied(18, 19, 23, 244));

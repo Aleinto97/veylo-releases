@@ -66,8 +66,7 @@ fn sanitize_text(text: &str, max_chars: usize) -> String {
 }
 
 fn build_fields(kind: &str, summary: &str, details: &str, created: i64) -> Value {
-    let settings = load_settings();
-    let (screen, _) = crate::display::summary(crate::display::screen(), settings.hdr_output);
+    let (screen, _) = crate::display::summary(crate::display::screen());
     let generic_device = format!("{} ({})", platform_tag(), std::env::consts::ARCH);
     json!({
         "kind": {"stringValue": sanitize_text(kind, 40)},

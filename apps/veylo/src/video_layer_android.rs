@@ -87,10 +87,8 @@ struct State {
     holder: Option<Holder>,
     next_token: u64,
     display: DisplayInfo,
-    /// The display's own report, before the "HDR output" switch (for Settings).
+    /// The display's own report, before the test switch `hdr_off` (for Settings).
     reported: DisplayInfo,
-    /// That report as Java sent it (types, refresh rate, peak), to apply the switch again.
-    reported_raw: Option<(u32, f32, f32)>,
     /// Bumped when what the display shows changed.
     display_epoch: u64,
     /// The layer's rectangle and frame rate as last sent to Java.
@@ -126,7 +124,6 @@ static LAYER: (Mutex<State>, Condvar) = (
             refresh_hz: 0.0,
             peak_nits: 0.0,
         },
-        reported_raw: None,
         display_epoch: 0,
         placed: None,
         frame_rate: 0.0,
@@ -242,17 +239,15 @@ fn ask_display() {
     }
 }
 
-/// Settings' "HDR output" switch off, `VEYLO_HDR=off` or `setprop debug.veylo.hdr off`: the
-/// display counts as SDR, so HDR streams are tone-mapped by the GPU renderer as before.
+/// `VEYLO_HDR=off` or `setprop debug.veylo.hdr off` (for tests): the display counts as SDR, so
+/// HDR streams are tone-mapped by the GPU renderer. Otherwise HDR follows what the display shows.
 fn hdr_off() -> bool {
     let off = |v: String| v.trim().eq_ignore_ascii_case("off");
-    !crate::backend::hdr_output()
-        || std::env::var("VEYLO_HDR").is_ok_and(off)
+    std::env::var("VEYLO_HDR").is_ok_and(off)
         || crate::android::property(c"debug.veylo.hdr").is_some_and(off)
 }
 
 fn display_reported(types: u32, refresh_hz: f32, peak_nits: f32) {
-    state().reported_raw = Some((types, refresh_hz, peak_nits));
     let describe = |types: u32| DisplayInfo {
         known: true,
         hdr10: types & HDR10 != 0,
@@ -306,20 +301,6 @@ fn display_reported(types: u32, refresh_hz: f32, peak_nits: f32) {
     wake_ui(ctx);
 }
 
-/// Settings' "HDR output" switch changed: the display's last report is taken again with it (off,
-/// the display counts as SDR; streams choose their output again at their next seek).
-pub fn hdr_output_changed() {
-    let raw = state().reported_raw;
-    match raw {
-        Some((types, hz, peak)) => display_reported(types, hz, peak),
-        None => {
-            if linked() {
-                ask_display();
-            }
-        }
-    }
-}
-
 /// Asks the device for its `video/dolby-vision` decoders, once per process, and hands them to
 /// the player (a Dolby Vision stream then decodes with one of them where the display shows
 /// Dolby Vision).
@@ -369,7 +350,7 @@ fn decodes_dolby_vision() -> bool {
 
 /// What the activity's display shows (asked once when not known yet), for `display::screen`:
 /// `Some(dolby_vision)` once known, where `dolby_vision` is a display that shows Dolby Vision
-/// with "HDR output" on and a decoder for it. Any thread.
+/// and a decoder for it. Any thread.
 pub fn screen() -> Option<bool> {
     if !linked() {
         return None;
@@ -826,9 +807,9 @@ pub fn take_debug_play() -> Option<String> {
 // Settings
 // ---------------------------------------------------------------------------
 
-/// The display in Settings' words: its HDR formats and what Veylo does with them (`hdr_output`
-/// is the "HDR output" switch). `None` when the display shows no HDR, or could not be asked.
-pub fn summary(hdr_output: bool) -> Option<(String, String)> {
+/// The display in Settings' words: its HDR formats and what Veylo does with them. `None` when
+/// the display shows no HDR, or could not be asked.
+pub fn summary() -> Option<(String, String)> {
     screen()?;
     let d = display_as_reported();
     let mut formats = Vec::new();
@@ -847,8 +828,8 @@ pub fn summary(hdr_output: bool) -> Option<(String, String)> {
     if formats.is_empty() {
         return None;
     }
-    let about = if !hdr_output {
-        "HDR output is off: HDR is tone-mapped to SDR."
+    let about = if hdr_off() {
+        "HDR is tone-mapped to SDR (turned off for testing)."
     } else if d.dolby_vision && !decodes_dolby_vision() {
         "HDR films are sent to the display as they are. No Dolby Vision decoder: Dolby Vision \
          plays as HDR10 or tone-mapped."

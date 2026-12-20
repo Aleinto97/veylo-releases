@@ -350,6 +350,8 @@ pub struct App {
     touch: crate::touch::TouchScroller,
     /// Mouse wheel and trackpad scrolling on the pages (see `wheel`).
     wheel: crate::wheel::WheelScroller,
+    /// The television's Channels screen, spine and pointer mode.
+    tv: view::Tv,
 }
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -361,6 +363,7 @@ impl App {
         #[cfg(target_os = "android")]
         {
             crate::video_layer_android::init(&cc.egui_ctx);
+            crate::android::wake_on_links(&cc.egui_ctx);
             crate::player::apply_video_output(&backend::load_settings().video_output);
         }
         let mut a = Self {
@@ -452,6 +455,7 @@ impl App {
             account: crate::account::AccountState::new(&cc.egui_ctx),
             touch: Default::default(),
             wheel: Default::default(),
+            tv: Default::default(),
         };
         if let Some(path) = std::env::args()
             .nth(1)
@@ -1815,6 +1819,7 @@ impl App {
         self.programme = None;
         self.page = page;
         self.theatre = None;
+        self.tv.rate = None;
         self.detail = None;
         // The film page's facts go with it (episode lists can be long).
         self.meta = None;
@@ -1855,6 +1860,14 @@ impl eframe::App for App {
         if self.player.is_some() {
             self.wheel.reset();
             self.touch.reset(ctx, &mut raw_input.events);
+            // The remote's Play/Pause pauses and plays, like Space.
+            for e in &mut raw_input.events {
+                if let Event::Key { key, .. } = e {
+                    if *key == crate::MEDIA_PLAY {
+                        *key = Key::Space;
+                    }
+                }
+            }
         } else {
             // The wheel first, so the touch scroller's own wheel deltas are not boosted.
             let now = raw_input.time.unwrap_or_else(|| ctx.input(|i| i.time));
@@ -1862,6 +1875,23 @@ impl eframe::App for App {
             self.touch.hook(ctx, raw_input);
         }
         if crate::is_tv() && self.player.is_none() {
+            // Pointer mode first (it holds OK back to tell a long press from a click), then
+            // the spine, then the Channels screen, then the pages' own Up/Down.
+            let screen = ctx.screen_rect();
+            if self
+                .tv
+                .pointer
+                .hook(ctx, raw_input, screen, screen.height() / 1080.)
+            {
+                ctx.request_repaint();
+            }
+            let overlay = self.tv_overlay(ctx);
+            self.tv_spine_keys(ctx, raw_input, overlay);
+            if !self.tv.spine.open && !overlay {
+                self.tv.channels.hook(ctx, raw_input);
+            }
+            // A page that moves its own focus claimed the remote while it drew.
+            self.tv.keys.hook(ctx, raw_input);
             view::swallow_vertical(ctx, raw_input);
         }
     }

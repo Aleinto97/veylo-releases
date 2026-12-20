@@ -170,15 +170,15 @@ fn non_blank(s: Option<&str>) -> Option<String> {
 }
 
 /// The tone-mapping curve a saved `rust_hdr_tone_map` names. `passthrough` sends the PQ / HLG
-/// signal out untouched, which only looks right on a surface in HDR with `hdr_output` on; the
+/// signal out untouched, which only looks right on a surface in HDR; the
 /// player's egui surface is always SDR (`hdr_surface` false), so there it falls back to the
 /// default spline instead of showing a washed-out picture.
-pub fn tone_map(saved: &str, hdr_output: bool, hdr_surface: bool) -> HdrToneMapMode {
+pub fn tone_map(saved: &str, hdr_surface: bool) -> HdrToneMapMode {
     match saved.trim() {
         "bt2390" => HdrToneMapMode::Bt2390,
         "hable" => HdrToneMapMode::Hable,
         "reinhard" => HdrToneMapMode::Reinhard,
-        "passthrough" if hdr_output && hdr_surface => HdrToneMapMode::Passthrough,
+        "passthrough" if hdr_surface => HdrToneMapMode::Passthrough,
         _ => HdrToneMapMode::Spline,
     }
 }
@@ -203,7 +203,7 @@ pub fn render_settings(
     wide_screen: bool,
 ) -> VideoRenderSettings {
     VideoRenderSettings {
-        hdr_tone_map: tone_map(&s.rust_hdr_tone_map, s.hdr_output, hdr_surface),
+        hdr_tone_map: tone_map(&s.rust_hdr_tone_map, hdr_surface),
         hdr_target_nits: s.rust_hdr_target_nits,
         dynamic_peak: s.rust_dynamic_peak,
         contrast_recovery: s.rust_contrast_recovery,
@@ -677,17 +677,13 @@ mod tests {
     }
 
     #[test]
-    fn passthrough_needs_hdr_output_and_an_hdr_surface() {
-        assert_eq!(
-            tone_map("passthrough", true, true),
-            HdrToneMapMode::Passthrough
-        );
+    fn passthrough_needs_an_hdr_surface() {
+        assert_eq!(tone_map("passthrough", true), HdrToneMapMode::Passthrough);
         // The SDR surface never shows the raw PQ signal.
-        assert_eq!(tone_map("passthrough", true, false), HdrToneMapMode::Spline);
-        assert_eq!(tone_map("passthrough", false, true), HdrToneMapMode::Spline);
-        assert_eq!(tone_map("bt2390", false, false), HdrToneMapMode::Bt2390);
-        assert_eq!(tone_map("reinhard", false, false), HdrToneMapMode::Reinhard);
-        assert_eq!(tone_map("aces", false, false), HdrToneMapMode::Spline);
+        assert_eq!(tone_map("passthrough", false), HdrToneMapMode::Spline);
+        assert_eq!(tone_map("bt2390", false), HdrToneMapMode::Bt2390);
+        assert_eq!(tone_map("reinhard", false), HdrToneMapMode::Reinhard);
+        assert_eq!(tone_map("aces", false), HdrToneMapMode::Spline);
         assert_eq!(output_gamut("auto", true), OutputGamut::DisplayP3);
         assert_eq!(output_gamut("auto", false), OutputGamut::Bt709);
         assert_eq!(output_gamut("bt709", true), OutputGamut::Bt709);

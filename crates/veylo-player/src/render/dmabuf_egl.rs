@@ -51,7 +51,7 @@
 //! current CGL (desktop OpenGL) context instead of an EGL one.
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 #[cfg(target_os = "linux")]
 use std::ffi::c_int;
 use std::ffi::{c_char, c_void, CStr};
@@ -64,8 +64,8 @@ use libloading::Library;
 
 use super::{
     color_range_mode, color_space_mode, dynamic_source_peak, effective_transfer, picture_scissor,
-    rotation_mode, source_peak_nits, transfer_mode, uv_transform_view, FrameLuminance, PeakTracker,
-    UploadIdentity, LUMA_GRID,
+    rotation_mode, source_peak_nits, tone_mapping_metadata, transfer_mode, uv_transform_view,
+    FrameLuminance, PeakTracker, UploadIdentity, LUMA_GRID,
 };
 pub use super::{DmaBufImportPath, DrawInfo, DrawPath};
 pub use super::{HdrToneMapMode, OutputGamut, VideoRenderSettings};
@@ -258,6 +258,10 @@ const GL_COLOR_WRITEMASK: GLenum = 0x0C23;
 const GL_TRUE: GLboolean = 1;
 const GL_STREAM_READ: GLenum = 0x88E1;
 const GL_STREAM_DRAW: GLenum = 0x88E0;
+const GL_DYNAMIC_DRAW: GLenum = 0x88E8;
+const GL_UNIFORM_BUFFER: GLenum = 0x8A11;
+const GL_UNIFORM_BUFFER_BINDING: GLenum = 0x8A28;
+const GL_INVALID_INDEX: GLuint = 0xFFFF_FFFF;
 const GL_MAP_READ_BIT: GLbitfield = 0x0001;
 const GL_MAP_WRITE_BIT: GLbitfield = 0x0002;
 const GL_MAP_INVALIDATE_RANGE_BIT: GLbitfield = 0x0004;
@@ -632,6 +636,10 @@ gl_api! {
     flush = "glFlush": fn();
     read_pixels = "glReadPixels": fn(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, *mut c_void);
     pixel_storei = "glPixelStorei": fn(GLenum, GLint);
+    get_uniform_block_index = "glGetUniformBlockIndex": fn(GLuint, *const GLchar) -> GLuint;
+    uniform_block_binding = "glUniformBlockBinding": fn(GLuint, GLuint, GLuint);
+    bind_buffer_base = "glBindBufferBase": fn(GLenum, GLuint, GLuint);
+    buffer_sub_data = "glBufferSubData": fn(GLenum, GLintptr, GLsizeiptr, *const c_void);
     gen_buffers = "glGenBuffers": fn(GLsizei, *mut GLuint);
     delete_buffers = "glDeleteBuffers": fn(GLsizei, *const GLuint);
     buffer_data = "glBufferData": fn(GLenum, GLsizeiptr, *const c_void, GLenum);
@@ -1060,6 +1068,17 @@ impl OwnedContext {
     }
 
     fn create(egl: &'static EglApi, display: OwnedDisplay) -> Result<Self> {
+        Self::create_with(egl, display, None)
+    }
+
+    /// [`Self::create`]; without a configless context, a context of
+    /// `window_config` (one that can be made current with a window surface
+    /// of that config, see `android_window.rs`) instead of any GLES 3 one.
+    fn create_with(
+        egl: &'static EglApi,
+        display: OwnedDisplay,
+        window_config: Option<EglConfig>,
+    ) -> Result<Self> {
         let exts = egl.string(display.raw, EGL_EXTENSIONS);
         if !has_word(&exts, "EGL_KHR_surfaceless_context") {
             return Err(render_err("display lacks EGL_KHR_surfaceless_context"));
@@ -1068,6 +1087,8 @@ impl OwnedContext {
             || has_word(&exts, "EGL_MESA_configless_context")
         {
             EGL_NO_CONFIG_KHR
+        } else if let Some(config) = window_config {
+            config
         } else {
             let attribs = [
                 EGL_RENDERABLE_TYPE,
@@ -1753,6 +1774,66 @@ vec3 dv_lms_to_bt2020(vec3 c) {
         dot(vec3(-0.7910608328, 1.9836047542, -0.1925439214), c),
         dot(vec3(-0.0257268905, -0.0991419206, 1.1248688111), c));
 }
+
+// Dolby Vision RPU reshaping (libplacebo pl_shader_dovi_reshape): the
+// frame's curves (DoviReshape::gpu_data in the DoviReshaping block) turn
+// the base layer into I'P'T'. u_dovi = 0 (no RPU) takes the base layer as
+// IPT-PQ-c2 as it is. A uniform block rather than a texture: each
+// component's bounds and pivots sit at fixed indices the GPU keeps in its
+// constant registers, and a 4K picture would otherwise cost some 25
+// texture fetches a pixel, too many for a TV's GPU.
+uniform int u_dovi;
+const int DOVI_VEC4S = 178;
+const int DOVI_COMP_VEC4S = 59;
+const int DOVI_MAX_PIECES = 8;
+layout(std140) uniform DoviReshaping {
+    highp vec4 u_dovi_data[DOVI_VEC4S];
+};
+
+vec4 dovi_texel(int i) {
+    return u_dovi_data[i];
+}
+
+// Component c of the reshaped signal; s is that component of sig, the
+// clamped base layer sample as fractions of full scale.
+float dovi_component(int c, float s, vec3 sig) {
+    int base = 1 + c * DOVI_COMP_VEC4S;
+    vec4 bounds = dovi_texel(base);
+    // The piece: one past each interior pivot s reaches (unused pivot
+    // slots hold 1e9).
+    int piece = int(dot(step(dovi_texel(base + 1), vec4(s)), vec4(1.0))
+        + dot(step(dovi_texel(base + 2), vec4(s)), vec4(1.0)));
+    vec4 k = dovi_texel(base + 3 + piece);
+    float v;
+    if (k.w == 0.0) {
+        // Polynomial of the component itself.
+        v = (k.z * s + k.y) * s + k.x;
+    } else {
+        // MMR (k.w = order) of all three components and their products.
+        int m = base + 3 + DOVI_MAX_PIECES + 6 * piece;
+        vec4 x = vec4(sig.x * sig.y, sig.x * sig.z, sig.y * sig.z, sig.x * sig.y * sig.z);
+        v = k.x + dot(dovi_texel(m).xyz, sig) + dot(dovi_texel(m + 1), x);
+        if (k.w >= 2.0) {
+            v += dot(dovi_texel(m + 2).xyz, sig * sig) + dot(dovi_texel(m + 3), x * x);
+            if (k.w >= 3.0) {
+                v += dot(dovi_texel(m + 4).xyz, sig * sig * sig)
+                    + dot(dovi_texel(m + 5), x * x * x);
+            }
+        }
+    }
+    return clamp(v, bounds.x, bounds.y);
+}
+
+// A Dolby Vision base layer sample (fractions of full scale) -> reshaped
+// I'P'T' less the RPU's offsets -> PQ-coded L'M'S'.
+vec3 dovi_to_lms_pq(vec3 sig) {
+    sig = clamp(sig, 0.0, 1.0);
+    vec3 ipt = vec3(
+        dovi_component(0, sig.x, sig),
+        dovi_component(1, sig.y, sig),
+        dovi_component(2, sig.z, sig)) - dovi_texel(0).xyz;
+    return clamp(dv_ipt_to_lms_pq(ipt.x, ipt.y, ipt.z), 0.0, 1.0);
+}
 #endif
 
 // Y' in [0, 1], Cb/Cr in [-0.5, 0.5]; returns non-linear RGB in [0, 1]
@@ -1777,6 +1858,11 @@ vec3 ycbcr_norm_to_rgb(float y, float cb, float cr, int cs) {
 // Limited (16..235 / 16..240) or full (0..255) range 8-bit, given as unorm
 // samples.
 vec3 ycbcr8_to_rgb(vec3 s, int cs) {
+#ifndef VEYLO_NO_HDR
+    if (cs == CS_DV_IPT && u_dovi == 1) {
+        return dovi_to_lms_pq(s);
+    }
+#endif
     if (u_range == RANGE_FULL) {
         return ycbcr_norm_to_rgb(s.x, s.y - 128.0 / 255.0, s.z - 128.0 / 255.0, cs);
     }
@@ -1790,6 +1876,11 @@ vec3 ycbcr8_to_rgb(vec3 s, int cs) {
 // Limited (64..940 / 64..960) or full (0..1023) range 10-bit, given as
 // code values.
 vec3 p010_to_rgb(vec3 codes, int cs) {
+#ifndef VEYLO_NO_HDR
+    if (cs == CS_DV_IPT && u_dovi == 1) {
+        return dovi_to_lms_pq(codes / 1023.0);
+    }
+#endif
     if (u_range == RANGE_FULL) {
         return ycbcr_norm_to_rgb(
             codes.x / 1023.0,
@@ -2794,10 +2885,17 @@ struct Program {
     dither_lsb: GLint,
     /// `u_yuv_size` ([`Sampler::Yuv`] programs; -1 elsewhere).
     yuv_size: GLint,
+    /// `u_dovi`: reshape Dolby Vision with the `DoviReshaping` block on
+    /// [`DOVI_BINDING`] (-1 in programs without HDR or without the block).
+    dovi: GLint,
 }
 
 /// Texture unit of the luminance grid (`u_luma_low`).
 const LUMA_UNIT: GLint = 2;
+/// Uniform buffer binding point of the Dolby Vision reshaping block
+/// (`DoviReshaping`). Away from 0, which a toolkit sharing the context is
+/// likelier to use.
+const DOVI_BINDING: GLuint = 3;
 
 type PfnGetiv = unsafe extern "C" fn(GLuint, GLenum, *mut GLint);
 type PfnInfoLog = unsafe extern "C" fn(GLuint, GLsizei, *mut GLsizei, *mut GLchar);
@@ -3182,7 +3280,7 @@ fn finish_program(gl: &GlApi, pending: PendingProgram) -> Result<Program> {
             let cname = format!("{name}\0");
             (gl.get_uniform_location)(id, cname.as_ptr().cast())
         };
-        let program = Program {
+        let mut program = Program {
             id,
             transform: loc("u_transform"),
             flip_y: loc("u_flip_y"),
@@ -3215,6 +3313,7 @@ fn finish_program(gl: &GlApi, pending: PendingProgram) -> Result<Program> {
             } else {
                 -1
             },
+            dovi: loc("u_dovi"),
         };
         (gl.use_program)(id);
         match sampler {
@@ -3226,6 +3325,14 @@ fn finish_program(gl: &GlApi, pending: PendingProgram) -> Result<Program> {
             }
         }
         (gl.uniform1i)(loc("u_luma_low"), LUMA_UNIT);
+        // The reshaping block, when the program uses it (programs without
+        // HDR, and external-OES ones, which never see IPT, have none).
+        let block = (gl.get_uniform_block_index)(id, c"DoviReshaping".as_ptr());
+        if block == GL_INVALID_INDEX {
+            program.dovi = -1;
+        } else {
+            (gl.uniform_block_binding)(id, block, DOVI_BINDING);
+        }
         gl.check("shader program setup").inspect_err(|_| {
             (gl.delete_program)(id);
         })?;
@@ -3906,6 +4013,8 @@ struct SavedState {
     active_texture: GLint,
     tex_2d: [GLint; 3],
     tex_external: Option<GLint>,
+    /// `GL_UNIFORM_BUFFER` (the Dolby Vision reshaping upload binds it).
+    uniform_buffer: GLint,
     viewport: [GLint; 4],
     caps: [bool; DRAW_CAPS.len()],
     /// The draw scissors letterboxed pictures to their own rectangle.
@@ -3945,6 +4054,7 @@ impl SavedState {
                 active_texture,
                 tex_2d,
                 tex_external,
+                uniform_buffer: gl.integer(GL_UNIFORM_BUFFER_BINDING),
                 viewport,
                 caps: DRAW_CAPS.map(|cap| (gl.is_enabled)(cap) != 0),
                 scissor_box,
@@ -3967,6 +4077,7 @@ impl SavedState {
                 }
             }
             (gl.active_texture)(self.active_texture as GLenum);
+            (gl.bind_buffer)(GL_UNIFORM_BUFFER, self.uniform_buffer as GLuint);
             (gl.use_program)(self.program as GLuint);
             (gl.bind_vertex_array)(self.vao as GLuint);
             let [x, y, w, h] = self.viewport;
@@ -4623,6 +4734,22 @@ struct DrawSpec {
     /// `u_field`: the kept field's mode (0 = none, 1 = even rows, 2 = odd
     /// rows) and the coded luma / chroma rows.
     field: [GLfloat; 3],
+    /// The frame's Dolby Vision reshaping (IPT-PQ-c2 pictures only).
+    dovi: Option<std::sync::Arc<crate::DoviReshape>>,
+}
+
+/// The Dolby Vision reshaping block on [`DOVI_BINDING`]: a uniform buffer
+/// of [`crate::bitstream::dovi_rpu::DOVI_GPU_VEC4S`] `vec4`s (std140 packs
+/// a `vec4` array tightly) holding the last drawn frame's
+/// [`crate::DoviReshape::gpu_data`].
+#[derive(Debug, Default)]
+struct DoviTable {
+    buffer: GLuint,
+    /// What the buffer holds; empty before the first upload.
+    data: Vec<[f32; 4]>,
+    /// The driver refused the buffer: Dolby Vision draws without
+    /// reshaping.
+    failed: bool,
 }
 
 /// What the luminance analysis of an HDR frame hands to the draw.
@@ -4752,6 +4879,8 @@ pub struct EglDmaBufRenderer {
     /// Luminance grid; zero ids when the driver refused it or before the
     /// first luminance analysis.
     luma: LumaGrid,
+    /// Dolby Vision reshaping table, made on the first frame with an RPU.
+    dovi_table: RefCell<DoviTable>,
     /// The luminance grid was set up (or refused): it comes with the first
     /// analysis program.
     luma_tried: bool,
@@ -4974,6 +5103,7 @@ impl EglDmaBufRenderer {
             settings,
             variants: Vec::new(),
             luma: LumaGrid::default(),
+            dovi_table: RefCell::default(),
             luma_tried: false,
             full_shader_only: false,
             warmed: Vec::new(),
@@ -5768,11 +5898,16 @@ impl EglDmaBufRenderer {
             color_space: frame.color_space,
             transfer: effective_transfer(frame.color_space, frame.transfer),
             color_range: frame.color_range,
-            hdr_metadata: frame.hdr_metadata,
+            hdr_metadata: tone_mapping_metadata(
+                frame.color_space,
+                &frame.hdr_metadata,
+                frame.dovi.as_deref(),
+            ),
             analysis: None,
             yuv_size: None,
             chroma_location: frame.chroma_location,
             field: NO_FIELD,
+            dovi: frame.dovi.clone(),
         };
         let _current = self.bind_owned()?;
         let gl = self.gl;
@@ -5959,11 +6094,16 @@ impl EglDmaBufRenderer {
             color_space: frame.color_space,
             transfer: effective_transfer(frame.color_space, frame.transfer),
             color_range: frame.color_range,
-            hdr_metadata: frame.hdr_metadata,
+            hdr_metadata: tone_mapping_metadata(
+                frame.color_space,
+                &frame.hdr_metadata,
+                frame.dovi.as_deref(),
+            ),
             analysis: None,
             yuv_size: None,
             chroma_location: frame.chroma_location,
             field: NO_FIELD,
+            dovi: frame.dovi.clone(),
         };
         unsafe {
             (gl.active_texture)(GL_TEXTURE0);
@@ -6335,12 +6475,17 @@ impl EglDmaBufRenderer {
             // The external-OES path converts with the range hint itself and
             // hands RGB to the shader, which never reads u_range there.
             color_range: frame.color_range,
-            hdr_metadata: frame.hdr_metadata,
+            hdr_metadata: tone_mapping_metadata(
+                frame.color_space,
+                &frame.hdr_metadata,
+                frame.dovi.as_deref(),
+            ),
             analysis: None,
             yuv_size: (sampler == Sampler::Yuv)
                 .then_some([layout.width as GLfloat, layout.height as GLfloat]),
             chroma_location: frame.chroma_location,
             field: self.field_uniform(frame, layout.height),
+            dovi: frame.dovi.clone(),
         };
         self.prefetch_programs(sampler, &spec)?;
         spec.analysis = self.analyze(sampler, &spec, (frame.display_width, frame.display_height));
@@ -6685,6 +6830,7 @@ impl EglDmaBufRenderer {
         unsafe {
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, self.luma.fbo);
             (gl.use_program)(program.id);
+            self.bind_dovi(program, spec);
             // Grid texel (i, j) covers picture UV ((i, j) + 0.5) / size,
             // row 0 at the top: the display shader samples it at its
             // (unrotated) picture UV.
@@ -6922,6 +7068,69 @@ impl EglDmaBufRenderer {
         result
     }
 
+    /// Puts `spec`'s Dolby Vision reshaping on [`DOVI_BINDING`] and sets
+    /// `u_dovi` of `program` (in use): 1 for an IPT-PQ-c2 frame with an RPU
+    /// whose block is in place, else 0.
+    fn bind_dovi(&self, program: &Program, spec: &DrawSpec) {
+        if program.dovi < 0 {
+            return;
+        }
+        let on = spec.color_space == ColorSpace::DolbyVisionIpt
+            && spec
+                .dovi
+                .as_ref()
+                .is_some_and(|d| self.upload_dovi(d.gpu_data()));
+        unsafe { (self.gl.uniform1i)(program.dovi, GLint::from(on)) };
+    }
+
+    /// Binds the reshaping block to [`DOVI_BINDING`] holding `data`
+    /// (uploaded only when it changed: reshaping changes per scene, not per
+    /// frame). `false` when the driver refused the buffer.
+    fn upload_dovi(&self, data: &[[f32; 4]]) -> bool {
+        let gl = self.gl;
+        let mut table = self.dovi_table.borrow_mut();
+        if table.failed {
+            return false;
+        }
+        let fresh = table.buffer == 0;
+        let bytes = std::mem::size_of_val(data) as GLsizeiptr;
+        unsafe {
+            if fresh {
+                (gl.gen_buffers)(1, &mut table.buffer);
+            }
+            (gl.bind_buffer)(GL_UNIFORM_BUFFER, table.buffer);
+            if fresh {
+                (gl.buffer_data)(
+                    GL_UNIFORM_BUFFER,
+                    bytes,
+                    data.as_ptr().cast(),
+                    GL_DYNAMIC_DRAW,
+                );
+                table.data = data.to_vec();
+            } else if table.data != data {
+                (gl.buffer_sub_data)(GL_UNIFORM_BUFFER, 0, bytes, data.as_ptr().cast());
+                table.data.clear();
+                table.data.extend_from_slice(data);
+            }
+            // Every draw: whoever else uses the context may have bound
+            // another buffer there.
+            (gl.bind_buffer_base)(GL_UNIFORM_BUFFER, DOVI_BINDING, table.buffer);
+        }
+        if fresh {
+            if let Err(e) = gl.check("Dolby Vision reshaping block") {
+                log::warn!("{e}; Dolby Vision draws without its RPU reshaping");
+                unsafe { (gl.delete_buffers)(1, &table.buffer) };
+                gl.drain_errors();
+                *table = DoviTable {
+                    failed: true,
+                    ..Default::default()
+                };
+                return false;
+            }
+        }
+        true
+    }
+
     /// Sets the uniforms of `spec` and draws the fullscreen triangle with
     /// `program` over a `width` x `height` viewport; the planes must be
     /// bound already.
@@ -6959,6 +7168,7 @@ impl EglDmaBufRenderer {
         self.draw_info.set(info);
         unsafe {
             (gl.use_program)(program.id);
+            self.bind_dovi(program, spec);
             let [sx, sy, ox, oy] = geo.transform;
             (gl.uniform4f)(program.transform, sx, sy, ox, oy);
             (gl.uniform1f)(program.flip_y, flip_y);
@@ -7735,6 +7945,10 @@ impl Drop for EglDmaBufRenderer {
             if !textures.is_empty() {
                 (gl.delete_textures)(textures.len() as GLsizei, textures.as_ptr());
             }
+            let dovi = self.dovi_table.get_mut().buffer;
+            if dovi != 0 {
+                (gl.delete_buffers)(1, &dovi);
+            }
             for fbo in [self.target.fbo, self.luma.fbo] {
                 if fbo != 0 {
                     (gl.delete_framebuffers)(1, &fbo);
@@ -7813,6 +8027,7 @@ fn warm_up_frame(transfer: TransferFunction) -> VideoFrame {
         uv_plane: sample(c, (cw * 2 * ch) as usize),
         uv_stride: cw * 2 * bytes as u32,
         chroma_location: crate::ChromaLocation::default(),
+        dovi: None,
     }
 }
 
@@ -7861,6 +8076,13 @@ fn reduced_settings(settings: VideoRenderSettings) -> VideoRenderSettings {
         ..settings
     }
 }
+
+/// Android: the renderer drawing into a window of its own (the HDR video layer).
+#[cfg(target_os = "android")]
+#[path = "android_window.rs"]
+mod android_window;
+#[cfg(target_os = "android")]
+pub use android_window::{EglWindowOutput, WindowSignal};
 
 #[cfg(test)]
 mod portable_tests {
@@ -7992,6 +8214,7 @@ mod portable_tests {
             yuv_size: None,
             chroma_location: ChromaLocation::default(),
             field: NO_FIELD,
+            dovi: None,
         }
     }
 
@@ -8598,12 +8821,31 @@ mod portable_tests {
                 range: 0,
             }),
         );
+        // A Dolby Vision program (the RPU reshaping block).
+        keys.push(
+            ShaderKey::display(Sampler::Planes, ShaderFeatures::ALL).specialised(SpecConsts {
+                format: FORMAT_P010,
+                color_space: 3,
+                transfer: 1,
+                hdr_mode: 0,
+                output_gamut: 0,
+                range: 1,
+            }),
+        );
         for key in keys {
             let (ok, log) = run(&key.fragment_source(true), "frag").expect("glslangValidator ran");
             assert!(ok, "{key:?} fragment shader:\n{log}");
             let vertex = format!("{}{VERTEX_BODY}", key.vertex_header(true));
             let (ok, log) = run(&vertex, "vert").expect("glslangValidator ran");
             assert!(ok, "{key:?} vertex shader:\n{log}");
+        }
+        // Desktop GL 3.3 (macOS's CGL context) builds the plane programs.
+        for key in [
+            ShaderKey::display(Sampler::Planes, ShaderFeatures::ALL),
+            ShaderKey::analysis(Sampler::Planes),
+        ] {
+            let (ok, log) = run(&key.fragment_source(false), "frag").expect("glslangValidator ran");
+            assert!(ok, "{key:?} desktop fragment shader:\n{log}");
         }
     }
 
@@ -9136,6 +9378,7 @@ mod tests {
             crop_origin: (0, 0),
             chroma_location: crate::ChromaLocation::default(),
             deinterlace: None,
+            dovi: None,
         }
     }
 
@@ -9686,6 +9929,7 @@ mod tests {
             sar: (1, 1),
             rotation_deg: 0,
             chroma_location: crate::ChromaLocation::default(),
+            dovi: None,
         }
     }
 
@@ -9730,6 +9974,7 @@ mod tests {
             sar: (1, 1),
             rotation_deg: 0,
             chroma_location: crate::ChromaLocation::default(),
+            dovi: None,
         }
     }
 
@@ -10408,6 +10653,7 @@ mod tests {
             sar: (1, 1),
             rotation_deg: 0,
             chroma_location: crate::ChromaLocation::default(),
+            dovi: None,
         };
         let (w, h) = (64, 64);
         let pixels = renderer
@@ -10865,6 +11111,7 @@ mod tests {
         }
         let rgba = VideoFrame {
             format: PixelFormat::Rgba8,
+            dovi: None,
             y_plane: rgba_plane,
             y_stride: display.0 * 4,
             uv_plane: Vec::new(),
@@ -11763,6 +12010,7 @@ mod tests {
             sar: (1, 1),
             rotation_deg: 0,
             chroma_location: crate::ChromaLocation::default(),
+            dovi: None,
         };
         // 2:1 picture in a 4:1 target: bars left and right.
         let (w, h) = (128, 32);
@@ -12739,6 +12987,108 @@ mod tests {
         frame
     }
 
+    /// Base layer codes of the Dolby Vision reshaping test's patches.
+    const DV_BL_PATCHES: [[u16; 3]; 6] = [
+        [250, 512, 512],
+        // Off the test RPU's luma pivots (400, 800): a sample right on one
+        // takes either piece, as the GPU's division rounds.
+        [410, 560, 480],
+        [520, 450, 600],
+        [450, 530, 500],
+        [600, 512, 430],
+        [350, 470, 540],
+    ];
+
+    #[test]
+    fn dolby_vision_rpu_reshaping_matches_the_cpu_reshaping() {
+        let Some(mut renderer) = headless() else {
+            return;
+        };
+        renderer.set_settings(static_hdr());
+        let rpu = crate::bitstream::dovi_rpu::RpuParser::new()
+            .parse(&crate::bitstream::dovi_rpu::tests::p5_reshaping_nal())
+            .expect("RPU");
+        let reshape = std::sync::Arc::new(rpu.reshape());
+        let patch_w = 40;
+        let (w, h) = (patch_w * DV_BL_PATCHES.len() as u32, 40);
+        let patch = move |x: u32| DV_BL_PATCHES[(x / patch_w) as usize];
+        let base = |x: u32, _| patch(x);
+        let mut with_rpu = cpu_p010((w, h), (w * 2, w * 2), base);
+        with_rpu.color_space = ColorSpace::DolbyVisionIpt;
+        with_rpu.transfer = TransferFunction::Pq;
+        with_rpu.color_range = ColorRange::Full;
+        // The frames without an RPU get the peak the RPU's L1 gives, so
+        // all three take the same tone curve.
+        with_rpu.hdr_metadata = super::super::tone_mapping_metadata(
+            ColorSpace::DolbyVisionIpt,
+            &HdrMetadata::default(),
+            Some(&reshape),
+        );
+        assert!(with_rpu.hdr_metadata.max_cll.is_some());
+        let without = with_rpu.clone();
+        with_rpu.hdr_metadata = HdrMetadata::default();
+        with_rpu.dovi = Some(std::sync::Arc::clone(&reshape));
+        // The same picture reshaped on the CPU (DoviReshape::apply), drawn
+        // without an RPU: the plain IPT path reads I = code / 1023 and
+        // P, T = (code - 512) / 1023.
+        let cpu = {
+            let reshape = std::sync::Arc::clone(&reshape);
+            move |x: u32, _| {
+                let [i, p, t] = reshape.apply(patch(x).map(|c| f32::from(c) / 1023.0));
+                let o = reshape.nonlinear_offset;
+                let code =
+                    |v: f32, zero: f32| (v * 1023.0 + zero).round().clamp(0.0, 1023.0) as u16;
+                [
+                    code(i - o[0], 0.0),
+                    code(p - o[1], 512.0),
+                    code(t - o[2], 512.0),
+                ]
+            }
+        };
+        let mut reshaped = cpu_p010((w, h), (w * 2, w * 2), cpu);
+        reshaped.hdr_metadata = without.hdr_metadata;
+        reshaped.color_space = ColorSpace::DolbyVisionIpt;
+        reshaped.transfer = TransferFunction::Pq;
+        reshaped.color_range = ColorRange::Full;
+        let norm16 = renderer.cpu_p010_is_16bit();
+        for path in [norm16, false] {
+            renderer.cpu_p010_norm16 = path;
+            let got = renderer
+                .render_cpu_to_fbo(&with_rpu, w, h, FitMode::Stretch)
+                .expect("DV render");
+            let want = renderer
+                .render_cpu_to_fbo(&reshaped, w, h, FitMode::Stretch)
+                .expect("CPU-reshaped render");
+            let plain = renderer
+                .render_cpu_to_fbo(&without, w, h, FitMode::Stretch)
+                .expect("DV render without RPU");
+            let mut moved = 0.0f64;
+            for k in 0..DV_BL_PATCHES.len() as u32 {
+                let at = (k * patch_w + patch_w / 2, h / 2);
+                let (g, r, p) = (
+                    mean_px(&got, w, at, 9),
+                    mean_px(&want, w, at, 9),
+                    mean_px(&plain, w, at, 9),
+                );
+                eprintln!("patch {k}: RPU {g:?}, CPU-reshaped {r:?}, no RPU {p:?}");
+                for c in 0..3 {
+                    // Up to half a 10-bit code of rounding in the CPU twin.
+                    assert!((g[c] - r[c]).abs() <= 2.0, "patch {k}: {g:?} vs {r:?}");
+                    moved = moved.max((g[c] - p[c]).abs());
+                }
+            }
+            assert!(moved >= 4.0, "the RPU changes the picture ({moved})");
+        }
+        // A frame without an RPU after one with it is drawn plainly again.
+        let again = renderer
+            .render_cpu_to_fbo(&without, w, h, FitMode::Stretch)
+            .expect("DV render without RPU");
+        let first = renderer
+            .render_cpu_to_fbo(&without, w, h, FitMode::Stretch)
+            .expect("DV render without RPU");
+        assert_eq!(again, first);
+    }
+
     /// I = 0.1 ..= 0.9 in nine vertical bars, P = T = 0.
     const DV_GREY_BARS: u32 = 9;
 
@@ -13169,6 +13519,7 @@ mod tests {
         }
         let rgba = VideoFrame {
             format: PixelFormat::Rgba8,
+            dovi: None,
             y_plane: rgba_plane,
             y_stride: w * 4,
             uv_plane: Vec::new(),

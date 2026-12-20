@@ -36,15 +36,16 @@ const TONIGHT: usize = 4;
 /// Materialize a view only when a catalog, a preference or a filter changes.
 /// Hover, loading, scroll and animation frames reuse this order.
 pub(in crate::app) struct Programme {
-    /// The films the stage turns through: tonight's four on Home, the whole pool on Picks.
-    pool: Films,
+    /// The films the stage turns through: tonight's four on Home (a shelf of them on a
+    /// television), the whole pool on Picks.
+    pub(super) pool: Films,
     /// Picks only: available genres in the unfiltered Picks catalog.
     available_genres: Vec<String>,
     /// Picks only: the ways to narrow the pool (for Browse All fallback).
     channels: Vec<(Option<usize>, String)>,
     /// Home only: what is in progress, then each catalog as a shelf.
-    resume: Films,
-    shelves: Vec<(String, Films)>,
+    pub(super) resume: Films,
+    pub(super) shelves: Vec<(String, Films)>,
     has_taste: bool,
 }
 fn current_calendar_year() -> i32 {
@@ -52,7 +53,7 @@ fn current_calendar_year() -> i32 {
     1970 + (secs / 31_557_600) as i32
 }
 impl App {
-    fn build_programme(&self) -> Programme {
+    pub(super) fn build_programme(&self) -> Programme {
         let picks = self.page == Page::Picks;
         let mut available_genres = vec![];
         let mut pool = if picks {
@@ -204,8 +205,9 @@ impl App {
                 _ => {}
             }
         } else {
-            // Tonight's four lead the page; every catalog follows as a shelf of its own.
-            pool.truncate(TONIGHT);
+            // Tonight's four lead the page; every catalog follows as a shelf of its own. A
+            // television shows them as a shelf, which has room for more.
+            pool.truncate(if crate::is_tv() { 24 } else { TONIGHT });
             resume = self
                 .library
                 .iter()
@@ -498,7 +500,7 @@ impl App {
         });
     }
 }
-fn short(m: &Media) -> bool {
+pub(super) fn short(m: &Media) -> bool {
     m.kind == "movie" && minutes(&m.raw["runtime"]).is_some_and(|t| (1..120).contains(&t))
 }
 fn swipe(ui: &Ui, area: Rect) -> Option<isize> {
@@ -758,7 +760,7 @@ impl App {
 }
 
 /// Subtitle line for a Continue Watching card: `"S2 E5 · 23 min left"`, `"23 min left"`, or `"Continue"`.
-fn continue_subtitle(m: &Media) -> String {
+pub(super) fn continue_subtitle(m: &Media) -> String {
     let ep = if is_episodic(&m.kind) {
         m.last_video_id.as_deref().and_then(backend::episode_label)
     } else {
@@ -773,7 +775,7 @@ fn continue_subtitle(m: &Media) -> String {
     }
 }
 /// How much of a film is left to watch, in words.
-fn minutes_left(m: &Media) -> Option<String> {
+pub(super) fn minutes_left(m: &Media) -> Option<String> {
     let left = m.duration_ms - m.position_ms;
     if m.duration_ms <= 0 || left <= 0 {
         return None;

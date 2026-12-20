@@ -745,6 +745,14 @@ impl EngineFrame {
     pub fn is_zero_copy(&self) -> bool {
         matches!(self, Self::ZeroCopy(_))
     }
+
+    /// The Dolby Vision reshaping of the picture, from its RPU.
+    pub fn dovi(&self) -> Option<&Arc<crate::DoviReshape>> {
+        match self {
+            Self::Cpu(f) => f.dovi.as_ref(),
+            Self::ZeroCopy(f) => f.dovi.as_ref(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1052,6 +1060,7 @@ fn copy_frame_into(dst: &mut Option<VideoFrame>, src: &VideoFrame) {
         uv_plane,
         uv_stride,
         chroma_location,
+        dovi,
     } = src;
     d.width = *width;
     d.height = *height;
@@ -1068,6 +1077,7 @@ fn copy_frame_into(dst: &mut Option<VideoFrame>, src: &VideoFrame) {
     d.uv_plane.clone_from(uv_plane);
     d.uv_stride = *uv_stride;
     d.chroma_location = *chroma_location;
+    d.dovi.clone_from(dovi);
 }
 
 /// Everything [`PlayerEngine::start`] hands the host.
@@ -1091,6 +1101,9 @@ impl PlayerEngine {
         // with the previous playback's (cancelled) one.
         config.cancel = CancelToken::new();
         let (demuxer, http_stats) = open_source(&config)?;
+        // An HEVC stream may say it is Dolby Vision only in its RPUs: the
+        // profile must be known before the decoder and output are chosen.
+        let demuxer = crate::demux::dovi_probe::DoviProbe::wrap(demuxer);
         let (video_dec, using_hwdec) = match &demuxer.info().video {
             Some(track) => {
                 let (dec, hw) = open_video(track, config.prefer_hwdec)?;
@@ -1536,6 +1549,10 @@ fn build_worker_with(
             crate::framerate::complete_track(&mut t);
             t
         }),
+        dovi: info
+            .video
+            .as_ref()
+            .and_then(crate::bitstream::dovi_rpu::RpuTracker::for_track),
         fps_estimator: crate::framerate::PtsEstimator::default(),
         rebuffering: false,
         last_delivered_pts: None,
@@ -2063,6 +2080,19 @@ fn raise_engine_priority() {
     }
 }
 
+/// Hands `frame` the Dolby Vision reshaping of its RPU, unless the
+/// decoder set one itself.
+fn attach_dovi(frame: &mut EngineFrame, dovi: &mut crate::bitstream::dovi_rpu::RpuTracker) {
+    let reshape = dovi.take(frame.pts_secs());
+    let slot = match frame {
+        EngineFrame::Cpu(f) => &mut f.dovi,
+        EngineFrame::ZeroCopy(f) => &mut f.dovi,
+    };
+    if slot.is_none() {
+        *slot = reshape;
+    }
+}
+
 /// Decode one packet, preferring zero-copy export when asked.
 fn decode_frames(
     dec: &mut dyn VideoDecoder,
@@ -2456,6 +2486,9 @@ struct Worker {
     /// Container-level video metadata, the fallback for what a decoded
     /// picture leaves at its default (SAR, rotation, HDR metadata, ...).
     video_track: Option<VideoTrackInfo>,
+    /// Dolby Vision HEVC: the RPU of each packet, handed to the frame with
+    /// the packet's time (whatever the decoder).
+    dovi: Option<crate::bitstream::dovi_rpu::RpuTracker>,
     /// Stream rate from timestamps, while the container and VUI gave none.
     fps_estimator: crate::framerate::PtsEstimator,
     /// `buffering` was entered mid-stream (not by a start or seek).
@@ -3685,6 +3718,9 @@ impl Worker {
         self.fps_estimator.restart();
         self.eos_flush_stalled_since = None;
         self.eos_flush_given_up = false;
+        if let Some(dovi) = self.dovi.as_mut() {
+            dovi.reset();
+        }
         if let Some(dec) = self.video_dec.as_mut() {
             let reset = dec.reset();
             // Pictures before the target only rebuild references.
@@ -4298,6 +4334,11 @@ impl Worker {
         let Some(dec) = self.video_dec.as_mut() else {
             return false;
         };
+        if let Some(dovi) = self.dovi.as_mut() {
+            // Before the decode: the packet's own picture may come out of
+            // this very call.
+            dovi.push_packet(packet);
+        }
         let started = Instant::now();
         let result = decode_frames(dec.as_mut(), packet, self.prefer_dmabuf);
         if matches!(&result, Err(e) if is_would_block(e)) {
@@ -4675,6 +4716,9 @@ impl Worker {
         for mut frame in frames {
             if let Some(track) = &self.video_track {
                 apply_track_fallback(&mut frame, track);
+            }
+            if let Some(dovi) = self.dovi.as_mut() {
+                attach_dovi(&mut frame, dovi);
             }
             self.state.decoded_frames += 1;
             self.note_picture(&frame);
@@ -5578,6 +5622,7 @@ mod tests {
             sar: (1, 1),
             rotation_deg: 0,
             chroma_location: crate::ChromaLocation::default(),
+            dovi: None,
         }
     }
 
@@ -5627,6 +5672,7 @@ mod tests {
             crop_origin: (0, 0),
             chroma_location: crate::ChromaLocation::default(),
             deinterlace: None,
+            dovi: None,
         }
     }
 
@@ -9123,6 +9169,51 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
     }
 
     #[test]
+    fn dolby_vision_frames_get_the_reshaping_of_their_packets_rpu() {
+        let mut demuxer = FakeDemuxer::new(1.0, Arc::default());
+        let video = demuxer.info.video.as_mut().unwrap();
+        video.codec = VideoCodec::Hevc;
+        video.nal_length_size = 0;
+        video.dolby_vision_profile = Some(5);
+        let mut b = build_worker(
+            plain_config(),
+            Box::new(demuxer),
+            Some(fake_decoder()),
+            None,
+        )
+        .expect("build");
+        let w = &mut b.worker;
+        let mut au = vec![0, 0, 0, 1, 0x26, 0x01, 0xaf];
+        au.extend([0, 0, 0, 1]);
+        au.extend(crate::bitstream::dovi_rpu::tests::p5_rpu_nal());
+        let with_rpu = Packet {
+            data: au,
+            ..video_packet(0.5)
+        };
+        w.decode_video(&with_rpu);
+        let frame = w.queue.back().expect("a picture");
+        let reshape = Arc::clone(frame.dovi().expect("its RPU"));
+        assert_eq!(reshape.profile, 5);
+        assert!(reshape.l1.is_some());
+        // The next picture has no RPU of its own: the last one carries on.
+        w.decode_video(&video_packet(0.54));
+        let next = w.queue.back().unwrap().dovi().expect("the last RPU");
+        assert!(Arc::ptr_eq(next, &reshape));
+
+        // Not Dolby Vision: no tracker, no reshaping.
+        let mut b = build_worker(
+            plain_config(),
+            Box::new(FakeDemuxer::new(1.0, Arc::default())),
+            Some(fake_decoder()),
+            None,
+        )
+        .expect("build");
+        assert!(b.worker.dovi.is_none());
+        b.worker.decode_video(&with_rpu);
+        assert!(b.worker.queue.back().unwrap().dovi().is_none());
+    }
+
+    #[test]
     fn avd_bitstream_limit_is_a_dead_session() {
         assert!(hwdec_session_dead(AVD_LIMIT_MSG));
         assert!(!hwdec_session_dead("vaEndPicture failed (VAStatus 0x1)"));
@@ -10137,6 +10228,7 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
                 uv_plane: vec![128u8; (width * height.div_ceil(2)) as usize],
                 uv_stride: width,
                 chroma_location: crate::ChromaLocation::default(),
+                dovi: None,
             }
         };
 

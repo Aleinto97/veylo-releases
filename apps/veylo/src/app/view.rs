@@ -5,7 +5,46 @@ mod details;
 pub(super) mod discovery;
 mod search;
 mod stage;
+mod tv_confirm;
+mod tv_empty;
+mod tv_home;
+mod tv_kit;
+mod tv_library;
+mod tv_picks;
+mod tv_pointer;
+mod tv_search;
+mod tv_settings;
+mod tv_spine;
+mod tv_title;
 pub(crate) mod tvnav;
+/// The television's own screens: Channels, the spine and pointer mode (see their modules).
+#[derive(Default)]
+pub(in crate::app) struct Tv {
+    pub channels: tv_home::Channels,
+    pub spine: tv_spine::Spine,
+    pub pointer: tv_pointer::Pointer,
+    /// The one-time pointer note was considered this run.
+    pub hinted: bool,
+    /// The remote, for a page that moves its own focus (see `tv_kit::Keys`).
+    pub keys: tv_kit::Keys,
+    /// The place on the open title page.
+    pub title: tv_title::TitleNav,
+    pub search: tv_search::SearchNav,
+    pub settings: tv_settings::SettingsNav,
+    /// A card's actions, or the Library's sort and filter, open at the right edge.
+    pub menu: Option<tv_library::Menu>,
+    pub library: tv_library::Opts,
+    /// A setting's choices, open at the right edge.
+    pub choice: Option<(tv_kit::ChoiceAsk, tv_kit::TvPanel)>,
+    /// The sources drawer's place while it is open.
+    pub sources: Option<tv_kit::TvPanel>,
+    /// Picks' Rate, while it is open.
+    pub rate: Option<tv_picks::Rate>,
+    /// A confirmation in the middle of the screen.
+    pub confirm: Option<tv_confirm::Confirm>,
+    /// A card's action waiting on its confirmation.
+    pub asking: Option<(tv_library::Act, Film, Option<backend::DownloadEntry>)>,
+}
 /// Entry for `App::raw_input_hook` (see `tvnav::swallow`).
 pub(super) fn swallow_vertical(ctx: &Context, raw: &mut RawInput) {
     tvnav::swallow(ctx, raw);

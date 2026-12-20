@@ -211,10 +211,6 @@ pub fn init() -> Result<()> {
         saved["better_posters"].as_bool().unwrap_or(true),
         std::sync::atomic::Ordering::Relaxed,
     );
-    HDR_OUTPUT.store(
-        saved["hdr_output"].as_bool().unwrap_or(true),
-        std::sync::atomic::Ordering::Relaxed,
-    );
     set_telemetry_enabled(saved["telemetry_enabled"].as_bool().unwrap_or(false));
     set_prefetch_sources_enabled(saved["prefetch_sources"].as_bool().unwrap_or(false));
     set_max_bitrate_mbps(parse_max_bitrate(&saved));

@@ -31,7 +31,7 @@ The [programme design notes](PROGRAMME.md) describe the look (it follows the Flu
 
 ## Playback
 
-Hardware decoding is enabled by default. The player requests VA-API on Linux, Media Foundation on Windows, VideoToolbox on macOS and MediaCodec on Android. Codec and profile support depend on the device. When supported by installed libraries, software decoding handles incompatible streams. The shader handles scaling, color conversion and HDR tone mapping to SDR. Native HDR output is not enabled in this client.
+Hardware decoding is enabled by default. The player requests VA-API on Linux, Media Foundation on Windows, VideoToolbox on macOS and MediaCodec on Android. Codec and profile support depend on the device. When supported by installed libraries, software decoding handles incompatible streams. The shader handles scaling, color conversion and HDR tone mapping to SDR. On a display that shows HDR (Android HDR10/HLG panels, Windows in HDR mode, macOS EDR screens) HDR videos leave as HDR, with no setting to turn on; Dolby Vision Profile 5 is converted to HDR10 where the device cannot show Dolby Vision itself.
 
 ## Rendering
 

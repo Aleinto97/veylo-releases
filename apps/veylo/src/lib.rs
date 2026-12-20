@@ -42,7 +42,7 @@ mod video_layer_android;
 #[allow(dead_code)]
 mod display {
     pub struct Screen {
-        /// The display shows Dolby Vision ("HDR output" on) and a decoder for it exists.
+        /// The display shows Dolby Vision and a decoder for it exists.
         pub dolby_vision: bool,
     }
     pub fn screen() -> Option<Screen> {
@@ -51,17 +51,16 @@ mod display {
         #[cfg(not(target_os = "android"))]
         None
     }
-    pub fn summary(_: Option<Screen>, hdr_output: bool) -> (String, String) {
+    pub fn summary(_: Option<Screen>) -> (String, String) {
         #[cfg(target_os = "android")]
-        if let Some(summary) = crate::video_layer_android::summary(hdr_output) {
+        if let Some(summary) = crate::video_layer_android::summary() {
             return summary;
         }
         // Windows and macOS: the video layer under the UI knows the display.
         #[cfg(any(windows, target_os = "macos"))]
-        if let Some(s) = crate::presenter::VideoPresenter::display_summary(hdr_output) {
+        if let Some(s) = crate::presenter::VideoPresenter::display_summary() {
             return s;
         }
-        let _ = hdr_output;
         ("SDR".into(), "HDR is tone-mapped for this surface.".into())
     }
 }
@@ -167,6 +166,11 @@ fn profile_enabled() -> bool {
         std::env::var_os("VEYLO_PROFILE").is_some()
     })
 }
+/// The remote's Play/Pause (and Play) key. egui has no media keys, so the vendored egui-winit
+/// sends it as F35, which no keyboard layout produces (see `vendor/egui-winit/VEYLO-PATCH.md`).
+pub(crate) const MEDIA_PLAY: egui::Key = egui::Key::F35;
+/// The remote's Menu key (KEYCODE_MENU; a keyboard's context-menu key on a desktop), sent as F34.
+pub(crate) const MENU_KEY: egui::Key = egui::Key::F34;
 /// Whether to lay the app out for a television and its remote (`VEYLO_TV` forces it anywhere).
 fn is_tv() -> bool {
     static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

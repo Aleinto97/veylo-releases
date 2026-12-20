@@ -45,6 +45,10 @@ mod wgpu_path;
 #[path = "presenter_cpu.rs"]
 mod cpu_path;
 
+/// Android: HDR pictures the GPU draws, on the video layer under the interface (10-bit PQ).
+#[cfg(target_os = "android")]
+#[path = "presenter_android_hdr.rs"]
+pub mod android_hdr;
 /// macOS: decoded pixel buffers on a system video layer under the UI (zero-copy, HDR).
 #[cfg(target_os = "macos")]
 #[path = "presenter_macos.rs"]
@@ -289,6 +293,9 @@ pub struct VideoPresenter {
     /// Windows: why there is none (`""` when there is).
     #[cfg(windows)]
     under_declined: Arc<str>,
+    /// Android: HDR pictures the GPU draws go on the video layer (`presenter_android_hdr.rs`).
+    #[cfg(target_os = "android")]
+    hdr_layer: Arc<android_hdr::HdrLayer>,
 }
 
 /// The presenter of the open window, for the picture test (`picture_test.rs`).
@@ -365,6 +372,8 @@ impl VideoPresenter {
             under: None,
             #[cfg(windows)]
             under_declined: Arc::from("the interface is not drawn by Direct3D 12"),
+            #[cfg(target_os = "android")]
+            hdr_layer: Arc::default(),
         }
     }
 
@@ -700,18 +709,18 @@ impl VideoPresenter {
     }
 
     /// The Settings screen's display line (name, about) where the picture has a layer of its
-    /// own that can leave as HDR: Windows (HDR10 swap chain) and macOS (EDR). `hdr_output` is
-    /// the "HDR output" setting. `None` before the window exists.
+    /// own that can leave as HDR: Windows (HDR10 swap chain) and macOS (EDR). `None` before the
+    /// window exists.
     #[cfg(any(windows, target_os = "macos"))]
-    pub fn display_summary(hdr_output: bool) -> Option<(String, String)> {
+    pub fn display_summary() -> Option<(String, String)> {
         let presenter = Self::current()?;
         #[cfg(windows)]
         return Some(match presenter.under.as_ref() {
-            Some(layer) => layer.display_summary(hdr_output),
-            None => under_path::summary_words(None, hdr_output),
+            Some(layer) => layer.display_summary(),
+            None => under_path::summary_words(None),
         });
         #[cfg(target_os = "macos")]
-        return Some(presenter.lock().mac.display_summary(hdr_output));
+        return Some(presenter.lock().mac.display_summary());
     }
 
     /// Whether the picture leaves as HDR right now (never where the output is always SDR).
@@ -762,6 +771,10 @@ impl VideoPresenter {
         if let Some(layer) = self.under.as_ref().filter(|u| u.showing()) {
             return layer.draw_info();
         }
+        #[cfg(target_os = "android")]
+        if let Some(info) = self.hdr_layer.draw_info() {
+            return info;
+        }
         let inner = self.lock();
         #[cfg(target_os = "macos")]
         if let Some(info) = inner.mac.draw_info(&inner.settings) {
@@ -793,6 +806,8 @@ impl VideoPresenter {
         if let Some(layer) = self.under.as_ref() {
             layer.set_settings(settings);
         }
+        #[cfg(target_os = "android")]
+        self.hdr_layer.set_settings(settings);
         let mut inner = self.lock();
         inner.settings = settings;
         if let Some(p) = inner.renderer.as_mut() {
@@ -833,6 +848,8 @@ impl VideoPresenter {
         if let Some(layer) = self.under.as_ref() {
             layer.end_session();
         }
+        #[cfg(target_os = "android")]
+        self.hdr_layer.end_session();
         let old = {
             let mut inner = self.lock();
             inner.fresh = false;
@@ -857,6 +874,19 @@ impl VideoPresenter {
 
     pub fn counters(&self) -> PresenterCounters {
         self.lock().counters
+    }
+
+    /// Android, once per interface frame: the HDR video layer lets its window go when a
+    /// decoder or Android wants it back, and draws its picture again after a settings change.
+    #[cfg(target_os = "android")]
+    pub fn hdr_layer_tick(&self) {
+        self.hdr_layer.tick();
+    }
+
+    /// Android: the HDR video layer holds a picture of this session.
+    #[cfg(target_os = "android")]
+    pub fn hdr_layer_holds_picture(&self) -> bool {
+        self.hdr_layer.holds_picture()
     }
 
     /// Drops the held picture and nothing else (the counters stay): the stream moved to the
@@ -905,6 +935,29 @@ impl VideoPresenter {
         let frame = match self.submit_under(frame) {
             Ok(wake) => return wake,
             Err(frame) => frame,
+        };
+        // Android: an HDR picture goes on the video layer as HDR when the display shows it.
+        #[cfg(target_os = "android")]
+        let frame = match self.hdr_layer.submit(frame) {
+            android_hdr::Shown::Drawn { first, zero_copy } => {
+                let stale = {
+                    let mut inner = self.lock();
+                    let c = &mut inner.counters;
+                    c.uploaded += 1;
+                    c.drawn += 1;
+                    if zero_copy {
+                        c.dmabuf_draws += 1;
+                    } else {
+                        c.cpu_draws += 1;
+                    }
+                    // The interface's own picture is no longer the newest.
+                    inner.fresh = false;
+                    inner.frame.take()
+                };
+                drop(stale);
+                return first;
+            }
+            android_hdr::Shown::Refused(frame) => frame,
         };
         // macOS: the system video layer takes the pictures it can show as they are; the rest
         // comes back for the GPU path, copied out of its pixel buffer.
@@ -1165,6 +1218,7 @@ mod tests {
             uv_plane: [cb, cr].repeat(cw * ch),
             uv_stride: (cw * 2) as u32,
             chroma_location: veylo_player::ChromaLocation::default(),
+            dovi: None,
         }
     }
 

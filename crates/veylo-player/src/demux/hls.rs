@@ -7,6 +7,10 @@
 //!
 //! - A master playlist (`#EXT-X-STREAM-INF`) starts on the highest-bandwidth
 //!   variant whose `CODECS` are H.264/HEVC/AV1/VP9 (or unspecified).
+//!   Dolby Vision variants (`dvh1`/`dvhe`, `dav1`, `dva1`/`dvav`, or a DV
+//!   entry in `SUPPLEMENTAL-CODECS`) play through their base layer; the
+//!   profile they name fills in the video track's when the segments carry
+//!   none (an fMP4 init segment's `dvcC`/`dvvC` wins).
 //! - Separate audio: when the variant's `AUDIO` group has
 //!   `#EXT-X-MEDIA:TYPE=AUDIO` renditions with their own `URI`, every
 //!   rendition of the group is an audio track (`LANGUAGE`, `NAME`, `DEFAULT`;
@@ -175,6 +179,9 @@ pub struct Variant {
     pub resolution: Option<(u32, u32)>,
     /// `CODECS` attribute as written (may be empty).
     pub codecs: String,
+    /// `SUPPLEMENTAL-CODECS` attribute as written (may be empty): Dolby
+    /// Vision on a backward-compatible base layer, e.g. `dvh1.08.07/db4h`.
+    pub supplemental_codecs: String,
     /// `AUDIO` group ID, when the variant names one.
     pub audio_group: Option<String>,
     /// The `#EXT-X-MEDIA:TYPE=AUDIO` renditions of that group.
@@ -197,15 +204,21 @@ pub struct Rendition {
 }
 
 impl Variant {
-    /// True when the variant is H.264/HEVC/AV1/VP9, or does not say.
+    /// True when the variant is H.264/HEVC/AV1/VP9 (Dolby Vision on one
+    /// of them included), or does not say.
     pub fn is_playable(&self) -> bool {
-        self.codecs.trim().is_empty()
-            || self.codecs.split(',').any(|c| {
-                let c = c.trim().to_ascii_lowercase();
-                ["avc1", "avc3", "hvc1", "hev1", "av01", "vp09"]
-                    .iter()
-                    .any(|p| c.starts_with(p))
-            })
+        self.codecs.trim().is_empty() || self.video_codec().is_some()
+    }
+
+    /// Dolby Vision profile named by `CODECS` (a DV sample entry such as
+    /// `dvh1.05.06`) or else by `SUPPLEMENTAL-CODECS` (`dvh1.08.07/db4h`
+    /// on an `hvc1` base layer).
+    pub fn dolby_vision_profile(&self) -> Option<u8> {
+        let dv = |list: &str| {
+            list.split(',')
+                .find_map(|c| super::dovi_codec(c).and_then(|(_, p)| p))
+        };
+        dv(&self.codecs).or_else(|| dv(&self.supplemental_codecs))
     }
 
     /// True when the variant's audio only exists as separate renditions
@@ -233,7 +246,7 @@ impl Variant {
             } else if c.starts_with("vp09") {
                 Some(VideoCodec::Vp9)
             } else {
-                None
+                super::dovi_codec(&c).map(|(codec, _)| codec)
             }
         })
     }
@@ -559,6 +572,9 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
                     Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
                 }),
                 codecs: attr(&attrs, "CODECS").unwrap_or("").to_string(),
+                supplemental_codecs: attr(&attrs, "SUPPLEMENTAL-CODECS")
+                    .unwrap_or("")
+                    .to_string(),
                 audio_group: attr(&attrs, "AUDIO").map(str::to_string),
                 audio_renditions: Vec::new(),
             });
@@ -2313,6 +2329,11 @@ impl HlsDemuxer {
         info.duration_secs = duration;
         if let Some(v) = info.video.as_mut() {
             v.duration_secs = duration;
+            // TS segments say nothing about Dolby Vision unless the PMT has
+            // a DOVI descriptor; the playlist's codec string fills that in.
+            if v.dolby_vision_profile.is_none() {
+                v.dolby_vision_profile = chosen.as_ref().and_then(Variant::dolby_vision_profile);
+            }
             if v.width == 0 || v.height == 0 {
                 if let Some((w, h)) = chosen.as_ref().and_then(|v| v.resolution) {
                     (v.width, v.height) = (w, h);
@@ -2538,8 +2559,12 @@ impl HlsDemuxer {
             .enumerate()
             .map(|(i, v)| AbrChoice {
                 bandwidth: v.bandwidth,
+                // Same codec and same Dolby Vision profile (or none): the
+                // decoder and the picture path were set up for them.
                 compatible: i == cur
-                    || (!self.blocked[i] && v.video_codec().as_ref() == Some(codec)),
+                    || (!self.blocked[i]
+                        && v.video_codec().as_ref() == Some(codec)
+                        && v.dolby_vision_profile() == self.ladder[cur].dolby_vision_profile()),
             })
             .collect();
         let slow = stat.retries > 0 || stat.secs > stat.media_secs.max(0.5);
@@ -3102,6 +3127,107 @@ mod tests {
         let e = HlsDemuxer::open_file(&path).unwrap_err().to_string();
         assert!(!e.contains("SECRET"), "{e}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dolby_vision_variants() {
+        let text = "#EXTM3U\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=8000000,CODECS=\"hvc1.2.4.L153.b0,ec-3\",VIDEO-RANGE=PQ\n\
+            hdr10.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=9000000,CODECS=\"dvh1.05.06,ec-3\",VIDEO-RANGE=PQ\n\
+            p5.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=8500000,CODECS=\"hvc1.2.4.L153.b0,ec-3\",\
+            SUPPLEMENTAL-CODECS=\"dvh1.08.07/db4h\",VIDEO-RANGE=HLG\n\
+            p84.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=7000000,CODECS=\"dav1.10.09,mp4a.40.2\"\n\
+            p10.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,CODECS=\"dvav.09.05,mp4a.40.2\"\n\
+            p9.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS=\"dvhe.08.06\"\n\
+            dvhe.m3u8\n";
+        let Playlist::Master(vs) = parse_playlist(text, &url("http://h.example/m.m3u8")).unwrap()
+        else {
+            panic!("master expected");
+        };
+        assert!(vs.iter().all(Variant::is_playable));
+        assert_eq!(
+            vs.iter().map(Variant::video_codec).collect::<Vec<_>>(),
+            [
+                VideoCodec::Hevc,
+                VideoCodec::Hevc,
+                VideoCodec::Hevc,
+                VideoCodec::Av1,
+                VideoCodec::H264,
+                VideoCodec::Hevc
+            ]
+            .map(Some)
+        );
+        assert_eq!(
+            vs.iter()
+                .map(Variant::dolby_vision_profile)
+                .collect::<Vec<_>>(),
+            [None, Some(5), Some(8), Some(10), Some(9), Some(8)]
+        );
+        assert_eq!(vs[2].supplemental_codecs, "dvh1.08.07/db4h");
+        // DV variants rank by bandwidth like any other.
+        assert_eq!(select_variant(&vs).unwrap().bandwidth, 9_000_000);
+        let (ladder, at) = abr_ladder(&vs, &vs[1]);
+        assert_eq!(
+            (ladder.len(), ladder[at].dolby_vision_profile()),
+            (6, Some(5))
+        );
+    }
+
+    /// A master playlist naming Dolby Vision over a TS segment whose PMT
+    /// says nothing: the playlist's profile reaches the track; a DOVI
+    /// descriptor in the segment wins over it.
+    #[test]
+    fn dolby_vision_profile_from_the_playlist() {
+        use crate::demux::ts::test_mux::*;
+        for (segment_profile, want) in [(None, Some(8)), (Some(5), Some(5))] {
+            let desc = segment_profile.map_or_else(Vec::new, |p: u8| {
+                vec![0xB0, 5, 1, 0, p << 1, (6 << 3) | 0b101, 0]
+            });
+            let mut m = Muxer::new();
+            m.psi(0, &pat(0x1000));
+            m.psi(0x1000, &pmt(0x100, &[(0x24, 0x100, desc)]));
+            for i in 0..3u64 {
+                let pts = 90_000 + i * 3600;
+                let au = [0, 0, 0, 1, 0x26, 0x01, 0xAF, 0x80];
+                m.data_with_pcr(
+                    0x100,
+                    &pes(0xE0, Some(pts), None, &au, false),
+                    pts - 9000,
+                    false,
+                );
+            }
+            let name = format!("dv_seg_{}.ts", segment_profile.unwrap_or(0));
+            let seg = crate::demux::test_util::write_temp(&name, "").unwrap();
+            std::fs::write(&seg, &m.out).unwrap();
+            let master = format!(
+                "#EXTM3U\n\
+                #EXT-X-STREAM-INF:BANDWIDTH=1000,CODECS=\"hvc1.2.4.L153.b0\",\
+                SUPPLEMENTAL-CODECS=\"dvh1.08.06/db1p\"\n\
+                dv_media_{0}.m3u8\n",
+                segment_profile.unwrap_or(0)
+            );
+            let media_text = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:0.12,\n{name}\n#EXT-X-ENDLIST\n"
+            );
+            crate::demux::test_util::write_temp(
+                &format!("dv_media_{}.m3u8", segment_profile.unwrap_or(0)),
+                &media_text,
+            )
+            .unwrap();
+            let list = crate::demux::test_util::write_temp(
+                &format!("dv_master_{}.m3u8", segment_profile.unwrap_or(0)),
+                &master,
+            )
+            .unwrap();
+            let d = HlsDemuxer::open_file(&list).unwrap();
+            let v = d.info().video.clone().unwrap();
+            assert_eq!((v.codec, v.dolby_vision_profile), (VideoCodec::Hevc, want));
+        }
     }
 
     /// A 3 s H.264 + AAC VOD HLS rendition in its own temp directory:

@@ -46,19 +46,19 @@ type Stamp = (u64, usize, usize, bool, bool, bool);
 /// The results as the page lays them out, worked out once per answer and refinement
 /// instead of filtered, grouped and ranked again on every frame.
 #[derive(Default)]
-struct Shelves {
+pub(super) struct Shelves {
     stamp: Stamp,
     /// After the refinements, best match included.
-    shown: Films,
+    pub(super) shown: Films,
     /// Hidden by Under 2 hours for lacking a runtime.
     unknown: usize,
     /// "12 results for “x”".
     count: String,
-    best: Option<Film>,
+    pub(super) best: Option<Film>,
     /// Films, series, anime and the rest, the best match taken out.
-    groups: [Films; 4],
+    pub(super) groups: [Films; 4],
     /// The heading of the last group.
-    other: String,
+    pub(super) other: String,
 }
 impl Shelves {
     fn new(
@@ -181,8 +181,23 @@ impl App {
             self.search();
         }
     }
+    /// The words changed: typing makes whatever is still on the way obsolete, while keeping
+    /// previous settled results dimmed on screen until the debounced search answers.
+    pub(super) fn query_edited(&mut self) {
+        if let Some(job) = self.search_job.take() {
+            job.abort();
+        }
+        self.search_id += 1;
+        self.searching = false;
+        let trimmed = self.query.trim().to_owned();
+        if trimmed.is_empty() {
+            self.clear_search();
+        } else {
+            self.search_debounce = Some((Instant::now(), trimmed));
+        }
+    }
     /// Run `text` as a search in the current mode.
-    fn run(&mut self, text: &str) {
+    pub(super) fn run(&mut self, text: &str) {
         self.query = text.to_owned();
         self.search();
     }
@@ -213,7 +228,7 @@ impl App {
     }
     /// The results laid out for the page, kept between frames until the answer or a
     /// refinement changes.
-    fn shelves(&self, ui: &Ui) -> Arc<Shelves> {
+    pub(super) fn shelves(&self, ui: &Ui) -> Arc<Shelves> {
         let stamp: Stamp = (
             self.search_id,
             self.results.as_ptr() as usize,
@@ -395,19 +410,7 @@ impl App {
             resp.request_focus();
         }
         if resp.changed() {
-            // Typing makes whatever is still on the way obsolete, while keeping previous
-            // settled results dimmed on screen until the debounced search answers.
-            if let Some(job) = self.search_job.take() {
-                job.abort();
-            }
-            self.search_id += 1;
-            self.searching = false;
-            let trimmed = self.query.trim().to_owned();
-            if trimmed.is_empty() {
-                self.clear_search();
-            } else {
-                self.search_debounce = Some((Instant::now(), trimmed));
-            }
+            self.query_edited();
         }
         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         // The rim takes the lamp while the field has the keyboard.

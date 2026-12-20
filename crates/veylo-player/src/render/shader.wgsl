@@ -58,8 +58,20 @@ struct Params {
     // top-left, ...
     chroma_shift_x: f32,
     chroma_shift_y: f32,
-    reserved0: u32,
-    reserved1: u32,
+    // 1 = reshape Dolby Vision IPT with the frame's RPU (`dovi`), 0 = take
+    // the base layer as IPT-PQ-c2 as it is.
+    dovi: u32,
+    reserved: u32,
+};
+
+// A frame's Dolby Vision RPU reshaping, DoviReshape::gpu_data: the
+// offsets, then per component its bounds, interior pivots, one vec4 of
+// coefficients per piece and six of MMR weights per piece (178 =
+// DOVI_GPU_VEC4S, 59 = DOVI_COMP_VEC4S).
+const DOVI_COMP_VEC4S: u32 = 59u;
+const DOVI_MAX_PIECES: u32 = 8u;
+struct Dovi {
+    data: array<vec4<f32>, 178>,
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -69,6 +81,7 @@ struct Params {
 @group(0) @binding(4) var picture_sampler: sampler;
 @group(0) @binding(5) var y_u16: texture_2d<u32>;
 @group(0) @binding(6) var uv_u16: texture_2d<u32>;
+@group(0) @binding(7) var<uniform> dovi: Dovi;
 
 const FORMAT_RGBA8: u32 = 1u;
 const FORMAT_P010: u32 = 2u;
@@ -180,6 +193,46 @@ fn dv_lms_to_bt2020(c: vec3<f32>) -> vec3<f32> {
     );
 }
 
+// Dolby Vision RPU reshaping (libplacebo pl_shader_dovi_reshape):
+// component c of the reshaped signal, from the clamped base layer sample
+// `sig` (fractions of full scale).
+fn dovi_component(c: u32, sig: vec3<f32>) -> f32 {
+    let base = 1u + c * DOVI_COMP_VEC4S;
+    let s = sig[c];
+    let bounds = dovi.data[base];
+    // The piece: one past each interior pivot s reaches (unused pivot
+    // slots hold 1e9).
+    let piece = u32(dot(step(dovi.data[base + 1u], vec4<f32>(s)), vec4<f32>(1.0))
+        + dot(step(dovi.data[base + 2u], vec4<f32>(s)), vec4<f32>(1.0)));
+    let k = dovi.data[base + 3u + piece];
+    var v: f32;
+    if (k.w == 0.0) {
+        // Polynomial of the component itself.
+        v = (k.z * s + k.y) * s + k.x;
+    } else {
+        // MMR (k.w = order) of all three components and their products.
+        let m = base + 3u + DOVI_MAX_PIECES + 6u * piece;
+        let x = vec4<f32>(sig.x * sig.y, sig.x * sig.z, sig.y * sig.z, sig.x * sig.y * sig.z);
+        v = k.x + dot(dovi.data[m].xyz, sig) + dot(dovi.data[m + 1u], x);
+        if (k.w >= 2.0) {
+            v += dot(dovi.data[m + 2u].xyz, sig * sig) + dot(dovi.data[m + 3u], x * x);
+            if (k.w >= 3.0) {
+                v += dot(dovi.data[m + 4u].xyz, sig * sig * sig) + dot(dovi.data[m + 5u], x * x * x);
+            }
+        }
+    }
+    return clamp(v, bounds.x, bounds.y);
+}
+
+// A Dolby Vision base layer sample (fractions of full scale) -> reshaped
+// I'P'T' less the RPU's offsets -> PQ-coded L'M'S'.
+fn dovi_to_lms_pq(sample: vec3<f32>) -> vec3<f32> {
+    let sig = clamp(sample, vec3<f32>(0.0), vec3<f32>(1.0));
+    let ipt = vec3<f32>(dovi_component(0u, sig), dovi_component(1u, sig), dovi_component(2u, sig))
+        - dovi.data[0].xyz;
+    return clamp(dv_ipt_to_lms_pq(ipt.x, ipt.y, ipt.z), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 // Y' in [0, 1], Cb/Cr in [-0.5, 0.5]; returns non-linear RGB in [0, 1]
 // (for CS_DV_IPT: I, P, T in -> PQ-coded L'M'S' out).
 fn ycbcr_norm_to_rgb(y: f32, cb: f32, cr: f32, color_space: u32) -> vec3<f32> {
@@ -214,6 +267,9 @@ fn ycbcr_norm_to_rgb(y: f32, cb: f32, cr: f32, color_space: u32) -> vec3<f32> {
 // Limited ("TV") range: Y in [16, 235], Cb/Cr in [16, 240] (8-bit codes);
 // full ("PC") range: all of [0, 255]. Given as unorm samples.
 fn ycbcr_to_rgb(y_code: f32, cb_code: f32, cr_code: f32, color_space: u32) -> vec3<f32> {
+    if (color_space == CS_DV_IPT && params.dovi == 1u) {
+        return dovi_to_lms_pq(vec3<f32>(y_code, cb_code, cr_code));
+    }
     if (params.color_range == RANGE_FULL) {
         return ycbcr_norm_to_rgb(y_code, cb_code - 128.0 / 255.0, cr_code - 128.0 / 255.0, color_space);
     }
@@ -226,6 +282,9 @@ fn ycbcr_to_rgb(y_code: f32, cb_code: f32, cr_code: f32, color_space: u32) -> ve
 // Limited range 10-bit: Y in [64, 940], Cb/Cr in [64, 960]; full range: all
 // of [0, 1023]. Given as code values.
 fn p010_to_rgb(codes: vec3<f32>, color_space: u32) -> vec3<f32> {
+    if (color_space == CS_DV_IPT && params.dovi == 1u) {
+        return dovi_to_lms_pq(codes / 1023.0);
+    }
     if (params.color_range == RANGE_FULL) {
         return ycbcr_norm_to_rgb(
             codes.x / 1023.0,
