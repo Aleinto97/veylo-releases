@@ -649,13 +649,14 @@ pub fn list_output_devices() -> Vec<AudioDeviceInfo> {
 fn list_cpal_output_devices() -> Vec<AudioDeviceInfo> {
     let list = std::panic::catch_unwind(|| {
         let host = cpal::default_host();
-        let default_name = host.default_output_device().and_then(|d| d.name().ok());
+        let default_id = host.default_output_device().as_ref().and_then(device_id);
         let Ok(devices) = host.output_devices() else {
             return Vec::new();
         };
         devices
             .filter_map(|d| {
-                let name = d.name().ok()?;
+                let id = device_id(&d)?;
+                let name = device_label(&d).unwrap_or_else(|| id.clone());
                 let max_channels = d
                     .supported_output_configs()
                     .ok()
@@ -663,8 +664,8 @@ fn list_cpal_output_devices() -> Vec<AudioDeviceInfo> {
                     .or_else(|| d.default_output_config().ok().map(|c| c.channels()))
                     .unwrap_or(0);
                 Some(AudioDeviceInfo {
-                    id: name.clone(),
-                    is_default: default_name.as_deref() == Some(name.as_str()),
+                    is_default: default_id.as_deref() == Some(id.as_str()),
+                    id,
                     name,
                     max_channels,
                 })
@@ -1824,20 +1825,20 @@ fn pick_config(
     // another rate switches the device's nominal rate system-wide; the
     // resampler converts instead.
     #[cfg(target_os = "macos")]
-    let rates = [default.sample_rate().0, stream_rate];
+    let rates = [default.sample_rate(), stream_rate];
     #[cfg(not(target_os = "macos"))]
-    let rates = [stream_rate, default.sample_rate().0];
+    let rates = [stream_rate, default.sample_rate()];
     for want_ch in counts {
         for rate in rates {
             for fmt in formats {
                 let found = ranges.iter().find(|r| {
                     r.channels() == want_ch
                         && r.sample_format() == fmt
-                        && r.min_sample_rate().0 <= rate
-                        && rate <= r.max_sample_rate().0
+                        && r.min_sample_rate() <= rate
+                        && rate <= r.max_sample_rate()
                 });
                 if let Some(r) = found {
-                    return Some(r.with_sample_rate(cpal::SampleRate(rate)));
+                    return Some(r.with_sample_rate(rate));
                 }
             }
         }
@@ -1845,15 +1846,29 @@ fn pick_config(
     None
 }
 
-/// The output device named `name` (as cpal reports it), or the default one
-/// when `name` is `None` or not found.
+/// A device's stable identifier (what [`list_output_devices`] reports as
+/// [`AudioDeviceInfo::id`]).
+#[cfg(not(target_os = "android"))]
+fn device_id(device: &cpal::Device) -> Option<String> {
+    device.id().ok().map(|id| id.to_string())
+}
+
+/// A device's human-readable name.
+#[cfg(not(target_os = "android"))]
+fn device_label(device: &cpal::Device) -> Option<String> {
+    device.description().ok().map(|d| d.name().to_owned())
+}
+
+/// The output device `name` identifies (its id, or its name as Veylo up to
+/// 0.17 saved it), or the default one when `name` is `None` or not found.
 #[cfg(not(target_os = "android"))]
 fn find_device(host: &cpal::Host, name: Option<&str>) -> Option<cpal::Device> {
     if let Some(name) = name {
-        let found = host
-            .output_devices()
-            .ok()
-            .and_then(|mut it| it.find(|d| d.name().is_ok_and(|n| n == name)));
+        let found = host.output_devices().ok().and_then(|mut it| {
+            it.find(|d| {
+                device_id(d).as_deref() == Some(name) || device_label(d).as_deref() == Some(name)
+            })
+        });
         if found.is_some() {
             return found;
         }
@@ -1864,11 +1879,11 @@ fn find_device(host: &cpal::Host, name: Option<&str>) -> Option<cpal::Device> {
 
 #[cfg(not(target_os = "android"))]
 fn callback_latency(info: &cpal::OutputCallbackInfo) -> f64 {
+    // Since cpal 0.18 the playback instant includes the device's own latency (the WASAPI
+    // pipeline, CoreAudio's device latency and safety offset), so a Bluetooth headset or a
+    // soundbar stays in sync with the picture.
     let ts = info.timestamp();
-    ts.playback
-        .duration_since(&ts.callback)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
+    ts.playback.duration_since(ts.callback).as_secs_f64()
 }
 
 /// A stream that reported a backend error and has not called back for this
@@ -1879,25 +1894,39 @@ const STALLED_STREAM_MS: u64 = 1_500;
 #[cfg(not(target_os = "android"))]
 const DEFAULT_DEVICE_POLL_MS: u64 = 2_000;
 
-/// The stream error callback. A device that went away is rebuilt; a
-/// backend-specific error (often a recoverable xrun) is logged and the
-/// stream only rebuilt if it then stops calling back (see
-/// [`STALLED_STREAM_MS`]).
+/// The stream error callback. A device that went away, or a default device
+/// that changed (WASAPI, CoreAudio), is reopened at once: the new device
+/// gets its own channel layout and rate. Under- and overruns are counted;
+/// any other error is logged and the stream only rebuilt if it then stops
+/// calling back (see [`STALLED_STREAM_MS`]).
 #[cfg(not(target_os = "android"))]
-fn error_callback(inner: &Arc<Inner>) -> impl FnMut(cpal::StreamError) + Send + 'static {
+fn error_callback(inner: &Arc<Inner>) -> impl FnMut(cpal::Error) + Send + 'static {
     let inner = Arc::clone(inner);
     let mut backend_errors = 0u64;
-    move |e: cpal::StreamError| match e {
-        cpal::StreamError::DeviceNotAvailable => {
+    let mut xruns = 0u64;
+    move |e: cpal::Error| match e.kind() {
+        cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated => {
             if !inner.reopen.needs_reopen() {
                 log::error!("audio output: the device went away; will reopen the stream");
             }
             inner.reopen.signal();
         }
-        cpal::StreamError::BackendSpecific { err } => {
+        cpal::ErrorKind::DeviceChanged => {
+            if !inner.reopen.needs_reopen() {
+                log::info!("audio output: the default device changed; following it");
+            }
+            inner.reopen.signal();
+        }
+        cpal::ErrorKind::Xrun => {
+            xruns += 1;
+            if xruns <= 4 || xruns.is_power_of_two() {
+                log::warn!("audio output: buffer under- or overrun #{xruns}");
+            }
+        }
+        _ => {
             backend_errors += 1;
             if backend_errors <= 8 || backend_errors.is_power_of_two() {
-                log::warn!("audio output stream error #{backend_errors}: {err}");
+                log::warn!("audio output stream error #{backend_errors}: {e}");
             }
             inner.reopen.suspect.store(true, Ordering::Release);
         }
@@ -1974,7 +2003,7 @@ where
         }
     };
     device
-        .build_output_stream(config, data_cb, err_cb, None)
+        .build_output_stream(*config, data_cb, err_cb, None)
         .map_err(|e| audio_err("opening output stream", e))
 }
 
@@ -1991,11 +2020,11 @@ fn build_stream_f32(
         render_device(&inner, &mut remix, data, callback_latency(info));
     };
     device
-        .build_output_stream(config, data_cb, err_cb, None)
+        .build_output_stream(*config, data_cb, err_cb, None)
         .map_err(|e| audio_err("opening output stream", e))
 }
 
-/// An open cpal stream and the name of the device it plays on.
+/// An open cpal stream and the id of the device it plays on.
 #[cfg(not(target_os = "android"))]
 type OpenedStream = (cpal::Stream, Option<String>);
 
@@ -2015,13 +2044,13 @@ fn open_stream(
     config.buffer_size = device_buffer_size(supported.buffer_size());
     let inner = Arc::new(Inner::new(
         stream_rate,
-        config.sample_rate.0,
+        config.sample_rate,
         usize::from(config.channels.max(1)),
         clock,
     ));
     log::info!(
         "audio output: cpal {} Hz {} ch {format:?}, buffer {:?} (stream {stream_rate} Hz)",
-        config.sample_rate.0,
+        config.sample_rate,
         config.channels,
         config.buffer_size
     );
@@ -2037,7 +2066,7 @@ fn open_stream(
     stream
         .play()
         .map_err(|e| audio_err("starting output stream", e))?;
-    Ok(((stream, device.name().ok()), inner))
+    Ok(((stream, device_id(&device)), inner))
 }
 
 /// The rate a reopened stream plays at on a device offering `ranges`: the
@@ -2053,9 +2082,7 @@ fn reopen_rate(
 ) -> Option<u32> {
     let takes = |rate: u32| {
         ranges.iter().any(|r| {
-            r.channels() == channels
-                && r.min_sample_rate().0 <= rate
-                && rate <= r.max_sample_rate().0
+            r.channels() == channels && r.min_sample_rate() <= rate && rate <= r.max_sample_rate()
         })
     };
     if takes(current) {
@@ -2067,7 +2094,7 @@ fn reopen_rate(
     ranges
         .iter()
         .filter(|r| r.channels() == channels)
-        .map(|r| current.clamp(r.min_sample_rate().0, r.max_sample_rate().0))
+        .map(|r| current.clamp(r.min_sample_rate(), r.max_sample_rate()))
         .min_by_key(|&rate| rate.abs_diff(current))
 }
 
@@ -2118,11 +2145,11 @@ fn reopen_stream(inner: &Arc<Inner>, device_name: Option<&str>) -> Result<Opened
     let default = device
         .default_output_config()
         .ok()
-        .map(|c| (c.channels(), c.sample_rate().0));
+        .map(|c| (c.channels(), c.sample_rate()));
     let (channels, rate) = reopen_format(&ranges, queue_ch, default, current)
         .ok_or_else(|| PlayerError::Audio("the device offers no output format".into()))?;
     let fits = |r: &&cpal::SupportedStreamConfigRange| {
-        r.channels() == channels && r.min_sample_rate().0 <= rate && rate <= r.max_sample_rate().0
+        r.channels() == channels && r.min_sample_rate() <= rate && rate <= r.max_sample_rate()
     };
     let range = ranges
         .iter()
@@ -2135,7 +2162,7 @@ fn reopen_stream(inner: &Arc<Inner>, device_name: Option<&str>) -> Result<Opened
     let format = range.sample_format();
     let mut config = cpal::StreamConfig {
         channels,
-        sample_rate: cpal::SampleRate(rate),
+        sample_rate: rate,
         buffer_size: device_buffer_size(range.buffer_size()),
     };
     if rate != current {
@@ -2165,7 +2192,7 @@ fn reopen_stream(inner: &Arc<Inner>, device_name: Option<&str>) -> Result<Opened
     stream
         .play()
         .map_err(|e| audio_err("starting output stream", e))?;
-    Ok((stream, device.name().ok()))
+    Ok((stream, device_id(&device)))
 }
 
 /// Body of the `veylo-audio-out` thread once the stream is open: keep it
@@ -2206,7 +2233,7 @@ fn own_cpal_stream(
                 // CoreAudio streams stay on the old device otherwise).
                 if device_name.is_none() && stream.is_some() && now >= next_default_poll {
                     next_default_poll = now + DEFAULT_DEVICE_POLL_MS;
-                    let default = host.default_output_device().and_then(|d| d.name().ok());
+                    let default = host.default_output_device().as_ref().and_then(device_id);
                     if default.is_some() && default != playing_on {
                         log::info!("audio output: the default device changed; following it");
                         inner.reopen.signal();
@@ -4032,8 +4059,8 @@ mod tests {
     fn range(ch: u16, fmt: cpal::SampleFormat) -> cpal::SupportedStreamConfigRange {
         cpal::SupportedStreamConfigRange::new(
             ch,
-            cpal::SampleRate(8_000),
-            cpal::SampleRate(192_000),
+            8_000,
+            192_000,
             cpal::SupportedBufferSize::Range { min: 64, max: 8192 },
             fmt,
         )
@@ -4043,7 +4070,7 @@ mod tests {
     fn default_cfg(ch: u16) -> cpal::SupportedStreamConfig {
         cpal::SupportedStreamConfig::new(
             ch,
-            cpal::SampleRate(48_000),
+            48_000,
             cpal::SupportedBufferSize::Unknown,
             cpal::SampleFormat::I16,
         )
@@ -4065,7 +4092,7 @@ mod tests {
             44_100
         };
         assert_eq!(
-            (c.channels(), c.sample_rate().0, c.sample_format()),
+            (c.channels(), c.sample_rate(), c.sample_format()),
             (6, rate, F32)
         );
         // 7.1 only in i16: taken in i16 rather than dropping to stereo.
@@ -4092,8 +4119,8 @@ mod tests {
         let fixed = |ch: u16, rate: u32| {
             cpal::SupportedStreamConfigRange::new(
                 ch,
-                cpal::SampleRate(rate),
-                cpal::SampleRate(rate),
+                rate,
+                rate,
                 cpal::SupportedBufferSize::Unknown,
                 F32,
             )

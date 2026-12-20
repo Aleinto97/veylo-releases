@@ -65,7 +65,7 @@ env_logger = { version = "0.11", optional = true }
 # Android plays audio through AAudio / OpenSL ES (`audio::aaudio`,
 # `audio::opensles`), loaded at run time; cpal there would pull in oboe.
 [target.'cfg(not(target_os = "android"))'.dependencies]
-cpal = "0.15"
+cpal = "0.18"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
