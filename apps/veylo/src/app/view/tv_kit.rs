@@ -467,7 +467,7 @@ impl TvPanel {
                     }
                     let lit = ctx.animate_bool_with_time(id.with(("lit", i)), i == at, 0.1);
                     big_row(&lp, r, row, lit, lamp, u);
-                    if resp.clicked() && row.enabled {
+                    if resp.clicked_by(PointerButton::Primary) && row.enabled {
                         out = Some(PanelOut::Chosen(i));
                     }
                 }

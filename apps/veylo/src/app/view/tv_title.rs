@@ -1,7 +1,7 @@
 //! The television's title page, for a film or a series. Like Channels it never scrolls: the
 //! title's picture fills the screen, its logo, facts, synopsis and actions sit at the upper
-//! left, and one channel at a time runs along the bottom (Episodes, Sources, Cast, More like
-//! this), switched in place with Up/Down or CH+/CH-.
+//! left, and one channel at a time runs along the bottom (Episodes, Trailers, Cast, More
+//! like this), switched in place with Up/Down or CH+/CH-. Sources open from their orb.
 //!
 //! Play has the remote when the page opens. Like and Not for me sit at the end of the action
 //! row, so they are reached only by walking to them.
@@ -24,7 +24,7 @@ pub(in crate::app) enum Spot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::app) enum Chan {
     Episodes,
-    Sources,
+    Trailers,
     Cast,
     Similar,
 }
@@ -32,7 +32,7 @@ impl Chan {
     fn name(self) -> &'static str {
         match self {
             Chan::Episodes => "Episodes",
-            Chan::Sources => "Sources",
+            Chan::Trailers => "Trailers",
             Chan::Cast => "Cast",
             Chan::Similar => "More like this",
         }
@@ -62,6 +62,9 @@ pub(in crate::app) struct TitleNav {
     season: Option<i64>,
     /// The episode the page opened on was placed.
     placed: bool,
+    /// When the page opened: an OK or Play this soon after is the press that opened it
+    /// arriving twice, never a choice.
+    opened: f64,
 }
 impl TitleNav {
     /// Nothing has been remembered yet (no title page since the last one closed).
@@ -168,14 +171,15 @@ fn step(
 const ROW_TOP: f32 = 676.;
 const NAME_Y: f32 = 628.;
 const EPISODE: Vec2 = vec2(352., 198.);
-const SOURCES: Vec2 = vec2(520., 198.);
 const PERSON: Vec2 = vec2(168., 236.);
 const POSTER: Vec2 = vec2(176., 264.);
 const GAP: f32 = 28.;
+/// Seconds after a title page opens in which OK and Play are not taken.
+const OPEN_GUARD: f64 = 0.4;
 fn card_size(c: Chan) -> Vec2 {
     match c {
         Chan::Episodes => EPISODE,
-        Chan::Sources => SOURCES,
+        Chan::Trailers => EPISODE,
         Chan::Cast => PERSON,
         Chan::Similar => POSTER,
     }
@@ -198,6 +202,7 @@ impl App {
         if self.tv.title.key != key {
             self.tv.title = TitleNav {
                 key,
+                opened: now,
                 ..Default::default()
             };
         }
@@ -238,8 +243,14 @@ impl App {
         if series && !list.is_empty() {
             chans.push((Chan::Episodes, list.len()));
         }
-        if m.kind == "movie" || cta_episode.is_some() {
-            chans.push((Chan::Sources, 1));
+        // The clips the theatre plays, else the one trailer link.
+        let trailers = if page.clips.is_empty() {
+            usize::from(page.trailer.is_some())
+        } else {
+            page.clips.len()
+        };
+        if trailers > 0 {
+            chans.push((Chan::Trailers, trailers));
         }
         if !page.people.is_empty() {
             chans.push((Chan::Cast, page.people.len()));
@@ -258,7 +269,11 @@ impl App {
         // ---- The remote.
         let mut ask = vec![];
         if keys && !self.tv.pointer.on {
+            let early = now - self.tv.title.opened < OPEN_GUARD;
             for k in self.tv.keys.take(&ctx) {
+                if early && matches!(k, TvKey::Ok | TvKey::Play) {
+                    continue;
+                }
                 let a = step(&mut self.tv.title, acts.len(), &chans, seasons, k);
                 if a != Ask::None {
                     ask.push(a);
@@ -370,7 +385,7 @@ impl App {
             } else {
                 orb(&p, r.center(), icon, name, lit, on, lamp, u);
             }
-            if resp.clicked() {
+            if resp.clicked_by(PointerButton::Primary) {
                 clicked = Some(i);
             }
         }
@@ -417,7 +432,7 @@ impl App {
                 );
                 // A pointer steps the season from either half of the chip.
                 let resp = ui.interact(r, Id::new("tv-title-season"), Sense::click());
-                if resp.clicked() {
+                if resp.clicked_by(PointerButton::Primary) {
                     let right = ctx
                         .input(|i| i.pointer.interact_pos())
                         .is_some_and(|p| p.x > r.center().x);
@@ -531,49 +546,29 @@ impl App {
                             u,
                         );
                     }
-                    Chan::Sources => {
+                    Chan::Trailers => {
+                        let clip = page.clips.get(i);
+                        let name = clip.map_or("Trailer", |c| c.name.as_str()).to_owned();
                         resp.widget_info(|| {
-                            WidgetInfo::labeled(WidgetType::Button, true, "Choose a source")
+                            WidgetInfo::labeled(WidgetType::Button, true, format!("Play {name}"))
                         });
-                        let sr = Rect::from_center_size(r.center(), r.size() * (1. + 0.04 * lift));
-                        cp.rect_filled(sr, 18. * u, white(0.07).lerp_to_gamma(WHITE, lift));
-                        let ink = WHITE.lerp_to_gamma(C::BLACK, lift);
-                        icons::paint(
+                        let tex = clip
+                            .and_then(|c| self.art.get(&ctx, &c.thumbnail(), 480))
+                            .map(|(t, _)| t);
+                        let kind = clip.map_or("Trailer", |c| c.kind.as_str());
+                        episode_card(
                             &cp,
-                            Rect::from_center_size(
-                                sr.left_center() + vec2(64. * u, 0.),
-                                Vec2::splat(52. * u),
-                            ),
-                            &icons::LAYERS,
-                            ink,
+                            r,
+                            tex.as_ref(),
+                            kind,
+                            &name,
+                            "",
+                            0.,
                             false,
+                            lift,
+                            lamp,
+                            u,
                         );
-                        let what = match &cta_episode {
-                            Some(id) if series => backend::episode_label(id)
-                                .unwrap_or_else(|| "the next episode".to_owned()),
-                            _ => "this film".to_owned(),
-                        };
-                        let head_g = one(
-                            &cp,
-                            "Choose a source",
-                            head(28. * u),
-                            ink,
-                            sr.width() - 150. * u,
-                        );
-                        let sub_g = one(
-                            &cp,
-                            &format!("All streams for {what}"),
-                            FontId::proportional(21. * u),
-                            ink.gamma_multiply(0.7),
-                            sr.width() - 150. * u,
-                        );
-                        let hh = head_g.size().y;
-                        let top = sr.center().y - (hh + 6. * u + sub_g.size().y) / 2.;
-                        cp.galley(pos2(sr.left() + 118. * u, top), head_g, ink);
-                        cp.galley(pos2(sr.left() + 118. * u, top + hh + 6. * u), sub_g, ink);
-                        if lift > 0.01 {
-                            super::tv_home::tv_ring(&cp, sr, 18. * u, u, lift);
-                        }
                     }
                     Chan::Cast => {
                         let (name, role, photo) = &people[i];
@@ -594,7 +589,7 @@ impl App {
                         self.tv_card(&ctx, &cp, r, &s, false, lift, lamp, u);
                     }
                 }
-                if resp.clicked() {
+                if resp.clicked_by(PointerButton::Primary) {
                     card_click = Some(i);
                 }
             }
@@ -656,14 +651,13 @@ impl App {
                                 self.play(m, Some(ep.id.clone()), false);
                             }
                         }
-                        Some(Chan::Sources) => {
-                            let video = if series {
-                                cta_episode.clone()
+                        Some(Chan::Trailers) => {
+                            if page.clips.is_empty() {
+                                if let Some(link) = page.trailer.clone() {
+                                    self.open_video(link, format!("{} · Trailer", f.name));
+                                }
                             } else {
-                                Some(f.id.clone())
-                            };
-                            if let Some(v) = video {
-                                self.choose_source(f.clone(), v);
+                                self.play_trailer(f.name.clone(), page.clips.clone(), card);
                             }
                         }
                         Some(Chan::Cast) => {
@@ -928,7 +922,7 @@ mod tests {
     }
     #[test]
     fn a_series_goes_actions_season_episodes_and_back_up() {
-        let chans = [(Chan::Episodes, 10), (Chan::Sources, 1), (Chan::Cast, 5)];
+        let chans = [(Chan::Episodes, 10), (Chan::Trailers, 3), (Chan::Cast, 5)];
         let mut nav = TitleNav::default();
         walk(&mut nav, &chans, true, &[TvKey::Down]);
         assert_eq!(nav.spot, Spot::Season);
