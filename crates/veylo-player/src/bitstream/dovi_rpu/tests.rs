@@ -38,6 +38,46 @@ pub(crate) fn p81_rpu_nal() -> Vec<u8> {
     hex(P81_LIBDOVI)
 }
 
+/// A Profile 5 RPU NAL unit with gentle, realistic curves (luma in three
+/// order-2 pieces, chroma order-2 MMR close to identity), for the
+/// renderers' tests.
+pub(crate) fn p5_reshaping_nal() -> Vec<u8> {
+    let luma = WCurve {
+        pivots: vec![0, 400, 800, 1023],
+        pieces: (0..3)
+            .map(|i| {
+                let f = f64::from(i);
+                WPiece::Poly(vec![
+                    Fx::of(0.004 * f),
+                    Fx::of(1.06 - 0.03 * f),
+                    Fx::of(-0.07 + 0.01 * f),
+                ])
+            })
+            .collect(),
+    };
+    let chroma = |own: usize, cross: f64| {
+        let mut first = [Fx::of(0.0); 7];
+        first[0] = Fx::of(-0.02 * cross);
+        first[own] = Fx::of(0.94);
+        first[3 - own] = Fx::of(0.015 * cross);
+        first[3] = Fx::of(0.02);
+        first[4 + own - 1] = Fx::of(-0.01 * cross);
+        let mut second = [Fx::of(0.0); 7];
+        second[own] = Fx::of(0.035);
+        second[6] = Fx::of(0.004 * cross);
+        WCurve {
+            pivots: vec![0, 1023],
+            pieces: vec![WPiece::Mmr(Fx::of(0.025), vec![first, second])],
+        }
+    };
+    RpuWriter {
+        curves: [luma, chroma(1, 1.0), chroma(2, -1.0)],
+        ext_blocks: Some(vec![level1(0, 2900, 1200)]),
+        ..Default::default()
+    }
+    .nal()
+}
+
 fn hex(s: &str) -> Vec<u8> {
     (0..s.len())
         .step_by(2)
@@ -693,6 +733,19 @@ fn polynomial_and_mmr_curves_parse_and_reshape_like_the_reference() {
 }
 
 #[test]
+fn the_renderers_test_rpu_parses_and_stays_near_identity() {
+    let reshape = RpuParser::new().parse(&p5_reshaping_nal()).unwrap().reshape();
+    for sig in sample_grid() {
+        let out = reshape.apply(sig);
+        let packed = eval_packed(reshape.gpu_data(), sig);
+        for c in 0..3 {
+            assert!((packed[c] - out[c]).abs() < 1e-6, "{packed:?} vs {out:?}");
+            assert!((out[c] - sig[c]).abs() < 0.1, "{sig:?} -> {out:?}");
+        }
+    }
+}
+
+#[test]
 fn mixed_pieces_and_linear_interpolation() {
     let rpu = RpuWriter {
         curves: [
@@ -957,3 +1010,4 @@ fn tracker_pairs_rpus_with_reordered_frames() {
     }
     assert_eq!(tracker.pending.len(), MAX_PENDING);
 }
+
