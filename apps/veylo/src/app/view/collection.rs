@@ -1506,7 +1506,7 @@ impl App {
         card(ui, |ui| self.providers_body(ui, shared));
     }
     fn playback_body(&mut self, ui: &mut Ui) {
-        let cfg = backend::load_settings();
+        let cfg = backend::shared_settings();
         let languages = language_choices();
         let audio = cfg
             .stream_language
@@ -1770,7 +1770,7 @@ impl App {
     }
     /// Picture and discovery preferences, with what this screen can do with HDR said plainly.
     fn display_body(&mut self, ui: &mut Ui) {
-        let cfg = backend::load_settings();
+        let cfg = backend::shared_settings();
         let (name, about) = crate::display::summary(crate::display::screen());
         let status = format!("{name} \u{b7} {about}");
         ui.add_space(12.);
@@ -2010,7 +2010,7 @@ impl App {
     }
     /// Watch history portability, diagnostics, licences, policy and credits.
     fn about_body(&mut self, ui: &mut Ui) {
-        let cfg = backend::load_settings();
+        let cfg = backend::shared_settings();
         let shared = work(ui.ctx());
         // The update the pill offers stays here after Later.
         if let Some(release) = self.update.clone() {

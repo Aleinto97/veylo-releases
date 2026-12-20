@@ -74,10 +74,17 @@ async fn download(url: url::Url, headers: &[(String, String)]) -> Result<Vec<u8>
             redact_message(&e.without_url().to_string())
         )
     };
-    let client = reqwest::Client::builder()
-        .timeout(FETCH_TIMEOUT)
-        .build()
-        .map_err(|_| anyhow!("The subtitle could not be downloaded."))?;
+    // One client for every download: its TLS roots load once and connections are reused.
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    let client = CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(FETCH_TIMEOUT)
+                .build()
+                .ok()
+        })
+        .as_ref()
+        .ok_or_else(|| anyhow!("The subtitle could not be downloaded."))?;
     let mut resp = client
         .get(url)
         .headers(header_map(headers))

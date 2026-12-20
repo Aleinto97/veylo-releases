@@ -230,7 +230,8 @@ fn parse_eq_gains(v: &Value) -> [f32; 5] {
 }
 
 static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
-static SETTINGS_CACHE: Mutex<Option<Settings>> = Mutex::new(None);
+/// Shared, so a screen that reads the settings every frame borrows them instead of copying.
+static SETTINGS_CACHE: Mutex<Option<std::sync::Arc<Settings>>> = Mutex::new(None);
 
 /// A saved "Video output" as one of its three keys (anything else is `auto`).
 fn video_output(saved: Option<&str>) -> String {
@@ -298,26 +299,34 @@ fn parse_settings(v: &Value) -> Settings {
 }
 
 pub fn load_settings() -> Settings {
-    if let Ok(g) = SETTINGS_CACHE.lock() {
-        if let Some(cached) = g.as_ref() {
-            return cached.clone();
-        }
+    Settings::clone(&shared_settings())
+}
+
+/// The saved settings without a copy, for code that only reads them (a Settings screen draws
+/// from them every frame).
+pub fn shared_settings() -> std::sync::Arc<Settings> {
+    let cached = || SETTINGS_CACHE.lock().ok().and_then(|g| g.clone());
+    if let Some(hit) = cached() {
+        return hit;
     }
     let _guard = SETTINGS_LOCK.lock();
-    if let Ok(g) = SETTINGS_CACHE.lock() {
-        if let Some(cached) = g.as_ref() {
-            return cached.clone();
-        }
+    if let Some(hit) = cached() {
+        return hit;
     }
-    let v: Value = std::fs::read_to_string(backend().data_dir.join("settings.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
-    let s = parse_settings(&v);
+    let s = std::sync::Arc::new(read_settings_file());
     if let Ok(mut g) = SETTINGS_CACHE.lock() {
         *g = Some(s.clone());
     }
     s
+}
+
+/// settings.json as it is on disk (defaults for anything missing or unreadable).
+fn read_settings_file() -> Settings {
+    let v: Value = std::fs::read_to_string(backend().data_dir.join("settings.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    parse_settings(&v)
 }
 
 static WRITE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -466,7 +475,7 @@ fn save_settings_unlocked(settings: &Settings) -> std::io::Result<()> {
     let previous = SETTINGS_CACHE
         .lock()
         .ok()
-        .and_then(|mut g| g.replace(settings.clone()));
+        .and_then(|mut g| g.replace(std::sync::Arc::new(settings.clone())));
     BETTER_POSTERS.store(
         settings.better_posters,
         std::sync::atomic::Ordering::Relaxed,
@@ -1081,18 +1090,11 @@ pub fn try_update_settings(
     change: impl FnOnce(&mut Settings),
 ) -> std::result::Result<Settings, (Settings, std::io::Error)> {
     let _guard = SETTINGS_LOCK.lock();
-    let current = if let Ok(g) = SETTINGS_CACHE.lock() {
-        g.clone()
-    } else {
-        None
-    }
-    .unwrap_or_else(|| {
-        let v: Value = std::fs::read_to_string(backend().data_dir.join("settings.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
-        parse_settings(&v)
-    });
+    let current = SETTINGS_CACHE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_deref().cloned())
+        .unwrap_or_else(read_settings_file);
     let mut settings = current.clone();
     change(&mut settings);
     match save_settings_unlocked(&settings) {
