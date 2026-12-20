@@ -428,7 +428,7 @@ pub(super) fn paint(ui: &egui::Ui, rect: egui::Rect, r: &mut Remote, v: &Show) -
         egui::pos2(x0, bar_y - 24. * k),
         egui::pos2(x1, bar_y + 24. * k),
     );
-    let resp = ui.interact(bar_hit, ui.id().with("tv-bar"), egui::Sense::click());
+    let resp = ui.interact(bar_hit, ui.scope_id().with("tv-bar"), egui::Sense::click());
     if resp.clicked_by(egui::PointerButton::Primary) && v.duration > 0. {
         if let Some(pos) = resp.interact_pointer_pos() {
             let f = ((pos.x - x0) / (x1 - x0)).clamp(0., 1.) as f64;
@@ -445,7 +445,7 @@ pub(super) fn paint(ui: &egui::Ui, rect: egui::Rect, r: &mut Remote, v: &Show) -
         let lit = v.keys && r.orb == Some(i);
         let c = egui::pos2(x, cy);
         let orb = egui::Rect::from_center_size(c, egui::Vec2::splat(ORB * k));
-        let resp = ui.interact(orb, ui.id().with(("tv-orb", i)), egui::Sense::click());
+        let resp = ui.interact(orb, ui.scope_id().with(("tv-orb", i)), egui::Sense::click());
         let hot = lit || resp.hovered();
         let rad = ORB / 2. * k * if hot { 1.08 } else { 1. };
         p.circle_filled(c, rad, tone(if hot { PEARL } else { white(0.16) }, t));

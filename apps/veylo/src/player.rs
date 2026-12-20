@@ -929,7 +929,7 @@ impl Session {
             if presenter.under_layer_view(self.fit) {
                 ctx.request_repaint();
             }
-        } else if let Some(cb) = presenter.paint_callback(ctx.screen_rect(), self.fit, s.paused) {
+        } else if let Some(cb) = presenter.paint_callback(ctx.content_rect(), self.fit, s.paused) {
             ctx.layer_painter(egui::LayerId::background()).add(cb);
             if presenter.wants_repaint() {
                 ctx.request_repaint();
@@ -982,12 +982,12 @@ impl Session {
         }
         // The picture is the bottom-most interactive surface: the HUD widgets
         // are created after it, so they win wherever they overlap.
-        let picture = ui.interact(rect, ui.id().with("hud-picture"), egui::Sense::CLICK);
+        let picture = ui.interact(rect, ui.scope_id().with("hud-picture"), egui::Sense::CLICK);
         let send = |c| {
             let _ = handle.send(c);
         };
         let key = |k| ctx.input(|i| i.key_pressed(k));
-        let hid = ui.id().with("hud");
+        let hid = ui.scope_id().with("hud");
         let id = move |n: &str| hid.with(n);
         let tv = crate::is_tv();
         let focused = ctx.memory(|m| m.focused());
@@ -1346,7 +1346,7 @@ impl Session {
             0.0
         } else {
             ctx.animate_bool_with_time_and_easing(
-                egui::Id::new("veylo-hud-fade"),
+                egui::Id::unique("veylo-hud-fade"),
                 controls,
                 if reduce_motion { 0. } else { 0.2 },
                 egui::emath::easing::cubic_out,
@@ -1504,7 +1504,7 @@ impl Session {
                 };
                 let start = rect.center() - base * scale * 0.5
                     + egui::vec2(bitmap.x as f32, bitmap.y as f32) * scale;
-                let mut at = egui::Rect::from_min_size(start, tex.size_vec2() * scale);
+                let mut at = egui::Rect::from_min_size(start, tex.resolution_vec2() * scale);
                 // Picture cues rise above the HUD like text cues do.
                 let limit = rect.bottom() - lift - 8.;
                 if lift > 0. && at.bottom() > limit {
@@ -1676,7 +1676,7 @@ impl Session {
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 let badge_tip = format!("Sleep timer: {label}");
                 badge_resp.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &badge_tip)
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, &badge_tip)
                 });
                 crate::glass::orb_tip(ui, &badge_resp, badge_r, &badge_tip);
                 if badge_resp.clicked() {
@@ -3338,7 +3338,7 @@ mod tests {
         assert_eq!(menu_step(0, 2, 4), 2);
         assert_eq!(menu_step(3, 1, 4), 3);
         assert_eq!(menu_step(0, 1, 1), 0);
-        let hud = egui::Id::new("hud");
+        let hud = egui::Id::unique("hud");
         // Every sheet returns focus to its own button, which a TV HUD remembers.
         for (i, a) in Menu::ALL.iter().enumerate() {
             assert!(HUD_IDS.contains(&a.key()), "{a:?}");
@@ -4164,9 +4164,9 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let _ = ctx.run(input(), |_| {});
-            let _ = ctx.run(input(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = crate::run_headless(&ctx, input(), |_| {});
+            let _ = crate::run_headless(&ctx, input(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
                     let hud = Hud::new(w, w < 600., false, LAMP);
                     let plan = hud_plan(ui, rect, &hud, true, rect.center().y, all);
@@ -4313,9 +4313,9 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let _ = ctx.run(input(), |_| {});
-            let _ = ctx.run(input(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = crate::run_headless(&ctx, input(), |_| {});
+            let _ = crate::run_headless(&ctx, input(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
                     let hud = Hud::new(w, false, false, LAMP);
                     out.push(super::hud_plan(
@@ -4377,9 +4377,9 @@ mod tests {
             )),
             ..Default::default()
         };
-        let _ = ctx.run(tablet_input(), |_| {});
-        let _ = ctx.run(tablet_input(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let _ = crate::run_headless(&ctx, tablet_input(), |_| {});
+        let _ = crate::run_headless(&ctx, tablet_input(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024., 640.));
                 let hud = Hud::new(1024., true, false, LAMP);
                 let avail = Avail {

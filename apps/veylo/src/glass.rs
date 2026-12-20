@@ -216,7 +216,7 @@ impl<'a> Pill<'a> {
     pub(crate) fn width(&self, ui: &Ui) -> f32 {
         let (_, left, right, type_size, icon_size) = self.metrics();
         let text = (!self.label.is_empty()).then(|| {
-            ui.fonts(|f| {
+            ui.fonts_mut(|f| {
                 f.layout_no_wrap(self.label.to_owned(), strong(type_size), WHITE)
                     .size()
                     .x
@@ -296,7 +296,7 @@ pub(crate) fn pill(ui: &mut Ui, lamp: C, it: Pill) -> Response {
         vec2((left + inner + right).max(it.min_width), h),
         Sense::click(),
     );
-    resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, ui.is_enabled(), it.on, it.label));
+    resp.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), it.on, it.label));
     if !ui.is_rect_visible(r.expand(40.)) {
         return resp;
     }
@@ -425,12 +425,7 @@ impl Default for Orb {
 pub(crate) fn orb(ui: &mut Ui, lamp: C, icon: &'static Icon, name: &str, it: Orb) -> Response {
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(it.size.max(44.)), Sense::click());
     resp.widget_info(|| {
-        WidgetInfo::selected(
-            WidgetType::Button,
-            ui.is_enabled(),
-            it.look == Look::Solid,
-            name,
-        )
+        WidgetInfo::selected(Role::Button, ui.is_enabled(), it.look == Look::Solid, name)
     });
     if !ui.is_rect_visible(r.expand(30.)) {
         return resp;
@@ -496,7 +491,7 @@ pub(crate) fn chip(ui: &mut Ui, icon: Option<&'static Icon>, text: &str) -> Resp
         vec2(12. + mark + galley.size().x + 12., 34.),
         Sense::hover(),
     );
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, text));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
     if ui.is_rect_visible(r) {
         let p = ui.painter();
         p.rect_filled(r, 17., white(0.08));
@@ -522,7 +517,7 @@ pub(crate) fn chip(ui: &mut Ui, icon: Option<&'static Icon>, text: &str) -> Resp
 }
 /// One of the bundled critics' marks, decoded once.
 fn critic(ctx: &Context, name: &'static str) -> Option<egui::TextureHandle> {
-    let id = Id::new(("critic", name));
+    let id = Id::unique(("critic", name));
     if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
         return Some(tex);
     }
@@ -587,7 +582,7 @@ pub(crate) fn scores_pill(ui: &mut Ui, imdb: Option<&str>, tomato: Option<u8>, m
             .map(|p| p.2.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        WidgetInfo::labeled(WidgetType::Label, true, said)
+        WidgetInfo::labeled(Role::Label, true, said)
     });
     if !ui.is_rect_visible(r) {
         return;
@@ -659,7 +654,7 @@ const THUMB_SLIDE: f32 = 0.24;
 /// Returns the word the viewer picked, if they picked another.
 pub(crate) fn segmented(
     ui: &mut Ui,
-    salt: impl std::hash::Hash,
+    salt: impl std::hash::Hash + std::fmt::Debug,
     words: &[&str],
     chosen: usize,
     compact: bool,
@@ -683,7 +678,7 @@ pub(crate) fn segmented(
         vec2(widths.iter().sum::<f32>() + 8., h + 8.),
         Sense::hover(),
     );
-    let id = ui.id().with(("segmented", salt));
+    let id = ui.scope_id().with(("segmented", salt));
     let mut picked = None;
     let p = ui.painter().clone();
     p.rect_filled(track, track.height() / 2., white(0.06));
@@ -716,9 +711,7 @@ pub(crate) fn segmented(
         x += widths[i];
         let resp = ui.interact(r, id.with(i), Sense::click());
         let on = i == chosen;
-        resp.widget_info(|| {
-            WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), on, *word)
-        });
+        resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, ui.is_enabled(), on, *word));
         // A word reads black while the thumb is under it, so it never vanishes mid-slide.
         let ink = if thumb.is_some_and(|t| t.contains(r.center())) {
             C::BLACK
@@ -749,12 +742,17 @@ const SWITCH_SLIDE: f32 = 0.18;
 /// A two-way On/Off switch: a 52 x 32 track with a round knob (pearl track with a dark
 /// knob on the right when on; glass track with a dust knob on the left when off).
 /// Returns its response un-clicked: pass it to `activate` (page) or `press` (chrome).
-pub(crate) fn switch(ui: &mut Ui, salt: impl std::hash::Hash, name: &str, on: bool) -> Response {
+pub(crate) fn switch(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    name: &str,
+    on: bool,
+) -> Response {
     let (outer, _) = ui.allocate_exact_size(vec2(SWITCH_SIZE.x, SWITCH_TOUCH_H), Sense::hover());
-    let id = ui.id().with(("switch", salt));
+    let id = ui.scope_id().with(("switch", salt));
     let resp = ui.interact(outer, id, Sense::click());
     let enabled = ui.is_enabled();
-    resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, on, name));
+    resp.widget_info(|| WidgetInfo::selected(egui::Role::CheckBox, enabled, on, name));
     if !ui.is_rect_visible(outer.expand(40.)) {
         return resp;
     }
@@ -872,14 +870,14 @@ pub(crate) fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 const STILL: &str = "motion-still";
 /// The page says once a frame whether motion is off (Reduce motion, or software GL).
 pub(crate) fn set_still(ctx: &Context, still: bool) {
-    let id = Id::new(STILL);
+    let id = Id::unique(STILL);
     if ctx.data(|d| d.get_temp::<bool>(id)) != Some(still) {
         ctx.data_mut(|d| d.insert_temp(id, still));
     }
 }
 /// True when motion and depth effects are off.
 pub(crate) fn still(ctx: &Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(Id::new(STILL)))
+    ctx.data(|d| d.get_temp::<bool>(Id::unique(STILL)))
         .unwrap_or(false)
 }
 /// Cubic ease-out over 0..1: quick to leave, gentle to land.
@@ -984,7 +982,7 @@ pub(crate) const HAND: &str = "hand";
 /// The widget that took focus from the keyboard or remote since the last frame.
 pub(crate) const MOVED: &str = "focus-moved";
 pub(crate) fn hand(ctx: &Context) -> Hand {
-    ctx.data(|d| d.get_temp(Id::new(HAND)))
+    ctx.data(|d| d.get_temp(Id::unique(HAND)))
         .unwrap_or(if crate::is_tv() {
             Hand::Keys
         } else if cfg!(target_os = "android") {
@@ -1000,8 +998,11 @@ pub(crate) fn scroller(ui: &Ui, area: ScrollArea) -> ScrollArea {
     // No bar is ever drawn over the posters: the wheel, a swipe, the remote and the shelf
     // arrows (see [`shelf_scroll`]) move the lists.
     let _ = ui;
-    area.drag_to_scroll(false)
-        .scroll_bar_visibility(scroll_area::ScrollBarVisibility::AlwaysHidden)
+    area.scroll_source(scroll_area::ScrollSource {
+        drag: scroll_area::DragScroll::Never,
+        ..Default::default()
+    })
+    .scroll_bar_visibility(scroll_area::ScrollBarVisibility::AlwaysHidden)
 }
 /// How far a shelf arrow moves the row, as a share of what is visible.
 const SHELF_PAGE: f32 = 0.75;
@@ -1016,12 +1017,15 @@ pub(crate) fn shelf_target(offset: f32, visible: f32, content: f32, dir: f32) ->
 pub(crate) fn shelf_more(offset: f32, visible: f32, content: f32) -> (bool, bool) {
     (offset > 2., offset + visible < content - 2.)
 }
+/// How far a sideways row's clip reaches past its column on each side, so a lifted card
+/// or its focus ring at the edge is not cut.
+const BLEED: f32 = 8.;
 /// A sideways row of cards in a scroll area with no bar. With a mouse in hand, round glass
 /// `<` and `>` buttons float at its ends while the pointer is over it and there is more to
 /// reach; they page the row (a jump under Reduce motion). A finger swipes, a remote steps.
 pub(crate) fn shelf_scroll<R>(
     ui: &mut Ui,
-    salt: impl std::hash::Hash,
+    salt: impl std::hash::Hash + std::fmt::Debug,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> R {
     #[derive(Clone, Copy, Default)]
@@ -1031,9 +1035,11 @@ pub(crate) fn shelf_scroll<R>(
         start: f64,
     }
     let ctx = ui.ctx().clone();
-    let base = Id::new(&salt);
+    let base = Id::unique(&salt);
     let go_id = base.with("shelf-go");
-    let mut area = scroller(ui, ScrollArea::horizontal()).id_salt(salt);
+    let mut area = scroller(ui, ScrollArea::horizontal())
+        .id_salt(salt)
+        .content_margin(Margin::symmetric(BLEED as i8, 0));
     if let Some(go) = ctx.data(|d| d.get_temp::<Go>(go_id)) {
         let now = ctx.input(|i| i.time);
         let (x, landed) = if still(&ctx) {
@@ -1048,17 +1054,26 @@ pub(crate) fn shelf_scroll<R>(
             ctx.request_repaint();
         }
     }
-    let out = area.show(ui, add);
+    // The row is laid out `BLEED` wider on both sides with that much margin inside, so its
+    // cards stay in the column while the clip reaches past it.
+    let wide = ui.available_rect_before_wrap().expand2(vec2(BLEED, 0.));
+    let mut row = ui.new_child(UiBuilder::new().max_rect(wide).layout(*ui.layout()));
+    let out = area.show(&mut row, add);
+    ui.advance_cursor_after_rect(row.min_rect().shrink2(vec2(BLEED, 0.)));
     if hand(&ctx) != Hand::Mouse {
         return out.inner;
     }
     // The row is as tall as its cards: the viewport's own height is what was left of the
     // page when it was laid out, which is nothing far down a long page.
     let view = Rect::from_min_size(
-        out.inner_rect.min,
-        vec2(out.inner_rect.width(), out.content_size.y),
+        out.inner_rect.min + vec2(BLEED, 0.),
+        vec2(out.inner_rect.width() - 2. * BLEED, out.content_size.y),
     );
-    let (offset, visible, content) = (out.state.offset.x, view.width(), out.content_size.x);
+    let (offset, visible, content) = (
+        out.state.clamped_offset().x,
+        view.width(),
+        out.content_size.x,
+    );
     let (left, right) = shelf_more(offset, visible, content);
     let over = ctx
         .input(|i| i.pointer.hover_pos())
@@ -1113,7 +1128,7 @@ pub(crate) use crate::insets::system_insets;
 /// The part of the screen a focused control should sit in: clear of the header and dock,
 /// and of the system bars over an edge-to-edge window.
 pub(crate) fn safe(ctx: &Context) -> Rect {
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     let bars = system_insets(ctx);
     Rect::from_min_max(
         screen.min + vec2(0., 92. + bars.top),
@@ -1127,7 +1142,7 @@ pub(crate) fn safe(ctx: &Context) -> Rect {
 pub(crate) fn reveal(resp: &Response) {
     // Register every page control as a vertical navigation stop on TV (see `tvnav`).
     crate::app::view::tvnav::note(resp);
-    let id = Id::new(MOVED);
+    let id = Id::unique(MOVED);
     if resp.ctx.data(|d| d.get_temp::<Id>(id)) != Some(resp.id) {
         return;
     }
@@ -1247,7 +1262,7 @@ pub(crate) fn centred(ui: &mut Ui, text: &str, font: FontId, ink: C, width: f32)
     let galley = ui.painter().layout_job(job);
     let (r, resp) =
         ui.allocate_exact_size(vec2(ui.available_width(), galley.size().y), Sense::hover());
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, text));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
     ui.painter()
         .galley(pos2(r.center().x, r.top()), galley, ink);
 }
@@ -1290,12 +1305,12 @@ pub(crate) fn picture(
 /// A run of shade from top to bottom, baked once into a small texture so that it can be
 /// laid over a picture with the picture's rounded corners (a mesh would spill past them).
 pub(crate) fn veil(ctx: &Context, name: &'static str, stops: &[(f32, C)]) -> egui::TextureHandle {
-    let id = Id::new(("veil", name));
+    let id = Id::unique(("veil", name));
     if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
         return tex;
     }
     const ROWS: usize = 64;
-    let mut image = egui::ColorImage::new([2, ROWS], C::TRANSPARENT);
+    let mut image = egui::ColorImage::filled([2, ROWS], C::TRANSPARENT);
     for y in 0..ROWS {
         let t = y as f32 / (ROWS - 1) as f32;
         let mut colour = stops.first().map_or(C::TRANSPARENT, |s| s.1);
@@ -1305,8 +1320,8 @@ pub(crate) fn veil(ctx: &Context, name: &'static str, stops: &[(f32, C)]) -> egu
                 colour = from.lerp_to_gamma(to, ((t - a) / (b - a).max(0.0001)).clamp(0., 1.));
             }
         }
-        image.pixels[y * 2] = colour;
-        image.pixels[y * 2 + 1] = colour;
+        image.pixels_mut()[y * 2] = colour;
+        image.pixels_mut()[y * 2 + 1] = colour;
     }
     let tex = ctx.load_texture(name, image, egui::TextureOptions::LINEAR);
     ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
@@ -1375,7 +1390,7 @@ pub(crate) fn orb_at(
     lit: bool,
 ) -> Response {
     let resp = ui.interact(r, id, Sense::click());
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, name));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
     let hot = ui.ctx().animate_bool_with_time(
         id.with("hot"),
         resp.hovered() || resp.has_focus(),
@@ -1413,7 +1428,7 @@ pub(crate) fn query_chip(ui: &mut Ui, icon: &'static icons::Icon, text: &str, ro
         1,
     );
     let (r, resp) = ui.allocate_exact_size(vec2(37. + galley.size().x + 15., 40.), Sense::click());
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, text));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, text));
     if ui.is_rect_visible(r) {
         let hot = ui.ctx().animate_bool_with_time(
             resp.id.with("hot"),
@@ -1464,7 +1479,7 @@ pub(crate) fn dot(
         id,
         Sense::click(),
     );
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), name));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), name));
     let r = Rect::from_center_size(centre, Vec2::splat(size));
     if ui.is_rect_visible(r.expand(8.)) {
         let hot = warm(ui, id.with("hot"), resp.hovered() || resp.has_focus());
@@ -1512,12 +1527,7 @@ pub(crate) fn counted(ui: &mut Ui, label: &str, count: usize, on: bool) -> bool 
     let inner = name.size().x + num.as_ref().map_or(0., |n| 7. + n.size().x);
     let (r, resp) = ui.allocate_exact_size(vec2(14. + inner + 14., 38.), Sense::click());
     resp.widget_info(|| {
-        WidgetInfo::selected(
-            WidgetType::SelectableLabel,
-            true,
-            on,
-            format!("{label}, {count}"),
-        )
+        WidgetInfo::selected(egui::Role::Button, true, on, format!("{label}, {count}"))
     });
     if ui.is_rect_visible(r.expand(12.)) {
         let (hot, scale) = touch(ui, &resp);
@@ -1552,7 +1562,7 @@ pub(crate) fn confirm(ui: &mut Ui, label: &str) -> Response {
         .layout_no_wrap(label.to_owned(), strong(13.5), C::WHITE);
     let inner = 16. + 8. + text.size().x;
     let (r, resp) = ui.allocate_exact_size(vec2(14. + inner + 14., 38.), Sense::click());
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, format!("Confirm: {label}")));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Confirm: {label}")));
     if ui.is_rect_visible(r.expand(12.)) {
         let (hot, scale) = touch(ui, &resp);
         let r = Rect::from_center_size(r.center(), r.size() * scale);
@@ -1639,12 +1649,12 @@ pub(crate) fn field(
             edit.size(),
             TextEdit::singleline(text)
                 .id(id)
-                .frame(false)
+                .frame(egui::Frame::NONE)
+                .align(egui::Align2::LEFT_CENTER)
                 .password(password)
                 .margin(Margin::ZERO)
                 .font(FontId::proportional(14.))
                 .text_color(WHITE)
-                .vertical_align(Align::Center)
                 .desired_width(edit.width())
                 .hint_text(RichText::new(hint).size(14.).color(GREY)),
         );
@@ -1670,7 +1680,7 @@ pub(crate) fn field(
         // below; only the orb that clears it stays a stop of its own.
         let whole = Rect::from_min_max(rect.min, pos2(edit.right(), rect.bottom()));
         let gate = ui.interact(whole, gate_id, Sense::click());
-        gate.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, true, hint));
+        gate.widget_info(|| WidgetInfo::labeled(egui::Role::TextInput, true, hint));
         let (shown, ink) = if text.is_empty() {
             (hint.to_owned(), GREY)
         } else if password {
@@ -1776,16 +1786,12 @@ pub(crate) fn pill_strip(ui: &mut Ui, salt: &str, width: f32, add: impl FnOnce(&
                 });
         });
 }
-/// A row of cards that scrolls sideways. Its clip is let out a little so a focus ring or
-/// a lifted card at the edge is not cut.
+/// A row of cards that scrolls sideways (its clip reaches past the column: see [`BLEED`]).
 pub(crate) fn strip(ui: &mut Ui, salt: &str, gap: f32, add: impl FnOnce(&mut Ui)) {
-    ui.scope(|ui| {
-        ui.visuals_mut().clip_rect_margin = 8.;
-        shelf_scroll(ui, salt, |ui| {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                add(ui);
-            });
+    shelf_scroll(ui, salt, |ui| {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            add(ui);
         });
     });
 }
@@ -1798,12 +1804,12 @@ pub(crate) const CARD_FOOT: f32 = 4.;
 /// Tab, in reading order.
 pub(crate) fn split(
     ui: &mut Ui,
-    key: impl std::hash::Hash,
+    key: impl std::hash::Hash + std::fmt::Debug,
     pad: f32,
     copy: impl FnOnce(&mut Ui),
     control: impl FnOnce(&mut Ui),
 ) {
-    let id = Id::new(("split", key));
+    let id = Id::unique(("split", key));
     let w = ui.available_width();
     if w < 520. {
         ui.add_space(pad);
@@ -1979,7 +1985,7 @@ pub(crate) fn page_head(ui: &mut Ui, name: &str, note: &str, boxed: bool) {
         h + 8. + size.y
     };
     let (r, resp) = ui.allocate_exact_size(vec2(w, tall), Sense::hover());
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, format!("{name}. {note}")));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{name}. {note}")));
     let p = ui.painter();
     p.galley(r.min, title, WHITE);
     if note.is_empty() {
@@ -2128,7 +2134,7 @@ pub(crate) fn makers(
             .map(|(job, names)| format!("{job} {}", names.join(", ")))
             .collect::<Vec<_>>()
             .join(". ");
-        WidgetInfo::labeled(WidgetType::Label, true, said)
+        WidgetInfo::labeled(Role::Label, true, said)
     });
     let mut asked = None;
     if ui.is_rect_visible(r) {
@@ -2140,11 +2146,11 @@ pub(crate) fn makers(
                 let rect = Rect::from_min_size(origin + vec2(0., under) + off, galley.size());
                 let link = ui.interact(
                     rect.expand2(vec2(5., 2.)),
-                    Id::new(("maker", i, name.as_str())),
+                    Id::unique(("maker", i, name.as_str())),
                     Sense::click(),
                 );
                 link.widget_info(|| {
-                    WidgetInfo::labeled(WidgetType::Button, true, format!("Search for {name}"))
+                    WidgetInfo::labeled(Role::Button, true, format!("Search for {name}"))
                 });
                 p.galley(rect.min, galley, WHITE);
                 if link.hovered() {
@@ -2181,7 +2187,7 @@ pub(crate) fn fact(ui: &mut Ui, first: bool, label: &str, value: &str, link: Opt
     let told = p.layout_job(job);
     let h = (told.size().y + 26.).max(46.);
     let (r, resp) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, format!("{label}: {value}")));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{label}: {value}")));
     if !first {
         p.hline(r.x_range(), r.top(), Stroke::new(1.0_f32, divider()));
     }
@@ -2199,10 +2205,10 @@ pub(crate) fn fact(ui: &mut Ui, first: bool, label: &str, value: &str, link: Opt
     let words = Rect::from_min_size(pos2(at.x - size.x, at.y), size);
     let press = ui.interact(
         words.expand2(vec2(6., 8.)),
-        Id::new(("details-link", label)),
+        Id::unique(("details-link", label)),
         Sense::click(),
     );
-    press.widget_info(|| WidgetInfo::labeled(WidgetType::Link, true, value));
+    press.widget_info(|| WidgetInfo::labeled(Role::Link, true, value));
     let lit = press.hovered() || press.has_focus();
     p.hline(
         words.x_range(),
@@ -2250,16 +2256,16 @@ pub(crate) fn tip_style(s: &mut Style) {
 /// Keep tooltips inside the window and away from fingers: called once a frame, it changes
 /// the style only when the window's width or the hand in use changed.
 pub(crate) fn tip_fit(ctx: &Context) {
-    let width = tip_width(ctx.screen_rect().width());
+    let width = tip_width(ctx.content_rect().width());
     // egui has no switch for tooltips; after a touch the wait is made endless instead.
     let wait = if hand(ctx) == Hand::Touch {
         1.0e6
     } else {
         TIP_WAIT
     };
-    let style = ctx.style();
+    let style = ctx.global_style();
     if style.spacing.tooltip_width != width || style.interaction.tooltip_delay != wait {
-        ctx.style_mut(|s| {
+        ctx.all_styles_mut(|s| {
             s.spacing.tooltip_width = width;
             s.interaction.tooltip_delay = wait;
         });
@@ -2308,7 +2314,7 @@ pub(crate) fn orb_tip(ui: &egui::Ui, resp: &egui::Response, r: egui::Rect, tip: 
     if !show {
         return;
     }
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     let below = r.bottom() + 40. <= screen.bottom();
     let (pivot, at) = if below {
         (
@@ -2348,8 +2354,8 @@ mod tests {
         ctx.set_fonts(fonts);
         frame(&ctx, 0., |_| {});
         let mut seen = (0., 0., 0., 0.);
-        frame(&ctx, 0.1, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        frame(&ctx, 0.1, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 let wide = Pill::new("A label long enough").size(Size::Small);
                 let w = wide.width(ui);
                 // Room for two pills and half of a third.
@@ -2376,12 +2382,12 @@ mod tests {
         );
     }
     /// Runs one frame of a headless egui at `time` seconds; true when it asked for another.
-    fn frame(ctx: &Context, time: f64, f: impl FnMut(&Context)) -> bool {
+    fn frame(ctx: &Context, time: f64, f: impl FnMut(&mut Ui)) -> bool {
         let input = RawInput {
             time: Some(time),
             ..Default::default()
         };
-        let out = ctx.run(input, f);
+        let out = crate::run_headless(ctx, input, f);
         out.viewport_output
             .get(&ViewportId::ROOT)
             .is_some_and(|v| v.repaint_delay < Duration::from_secs(1))
@@ -2411,23 +2417,25 @@ mod tests {
                 .families
                 .insert(FontFamily::Name("Strong".into()), faces);
             ctx.set_fonts(fonts);
-            ctx.style_mut(tip_style);
+            ctx.all_styles_mut(tip_style);
             if touch {
-                ctx.data_mut(|d| d.insert_temp(Id::new(HAND), Hand::Touch));
+                ctx.data_mut(|d| d.insert_temp(Id::unique(HAND), Hand::Touch));
             }
             let at = pos2(30., 20.);
             let mut open = false;
             let mut t = 0.;
             for events in [vec![Event::PointerMoved(at)], vec![], vec![], vec![]] {
-                let _ = ctx.run(
+                let _ = crate::run_headless(
+                    &ctx,
                     RawInput {
                         time: Some(t),
                         events,
                         ..Default::default()
                     },
-                    |ctx| {
+                    |ui| {
+                        let ctx = &ui.ctx().clone();
                         tip_fit(ctx);
-                        CentralPanel::default().show(ctx, |ui| {
+                        CentralPanel::default().show(ui, |ui| {
                             let r = ui.button("A control").tip(
                                 "Words long enough to need wrapping in a narrow window, many words",
                             );
@@ -2490,7 +2498,7 @@ mod tests {
     #[test]
     fn a_glide_stops_asking_for_frames_once_it_lands() {
         let ctx = quiet();
-        let id = Id::new("tab");
+        let id = Id::unique("tab");
         let mut v = 0.;
         // First sight: it is where it is, and nothing moves.
         assert!(!frame(&ctx, 0., |c| v = glide(c, id, 52., 0.28)));
@@ -2514,7 +2522,7 @@ mod tests {
     #[test]
     fn a_lift_settles_and_goes_quiet() {
         let ctx = quiet();
-        let id = Id::new("poster");
+        let id = Id::unique("poster");
         let mut s = 0.;
         assert!(!frame(&ctx, 0., |c| s = lift(c, id, false, false)));
         assert_eq!(s, 1.);
@@ -2538,9 +2546,9 @@ mod tests {
         assert!(!lifts(Hand::Touch));
         assert_eq!(lifts(Hand::Mouse), !cfg!(target_os = "android"));
         let ctx = Context::default();
-        ctx.data_mut(|d| d.insert_temp(Id::new(HAND), Hand::Touch));
-        assert_eq!(lift(&ctx, Id::new("p"), true, true), 1.);
-        assert_eq!(lift(&ctx, Id::new("p"), true, false), 1.);
+        ctx.data_mut(|d| d.insert_temp(Id::unique(HAND), Hand::Touch));
+        assert_eq!(lift(&ctx, Id::unique("p"), true, true), 1.);
+        assert_eq!(lift(&ctx, Id::unique("p"), true, false), 1.);
     }
     #[test]
     fn shelf_pages_clamp_and_show_arrows_only_with_more() {
@@ -2556,7 +2564,7 @@ mod tests {
     #[test]
     fn nothing_moves_when_still() {
         let ctx = quiet();
-        let (id, tab) = (Id::new("poster"), Id::new("tab"));
+        let (id, tab) = (Id::unique("poster"), Id::unique("tab"));
         let (mut s, mut v) = (0., 0.);
         assert!(!frame(&ctx, 0., |c| {
             set_still(c, true);
@@ -2580,13 +2588,14 @@ mod tests {
         let mut id = Id::NULL;
         let mut rect = Rect::ZERO;
         let run = |events: Vec<Event>, on: &mut bool, id: &mut Id, rect: &mut Rect| {
-            ctx.run(
+            crate::run_headless(
+                &ctx,
                 RawInput {
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
                         let resp = switch(ui, "night-mode", "Night mode", *on);
                         *id = resp.id;
                         *rect = resp.rect;
@@ -2622,7 +2631,7 @@ mod tests {
             _ => None,
         });
         let info = clicked.expect("checkbox widget_info on click");
-        assert_eq!(info.typ, WidgetType::Checkbox);
+        assert_eq!(info.role, egui::Role::CheckBox);
         assert_eq!(info.label.as_deref(), Some("Night mode"));
         assert_eq!(info.selected, Some(false));
 
@@ -2648,7 +2657,7 @@ mod tests {
     fn switch_slides_and_goes_quiet_and_jumps_when_still() {
         let ctx = quiet();
         let mut on = false;
-        let draw = |c: &Context, on: bool| {
+        let draw = |c: &mut Ui, on: bool| {
             egui::CentralPanel::default().show(c, |ui| {
                 let _ = switch(ui, "slide-test", "Slide test", on);
             });

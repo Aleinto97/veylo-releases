@@ -94,7 +94,7 @@ const GAP: f32 = 28.;
 
 /// One 1080p pixel in points on this screen.
 pub(in crate::app) fn unit(ctx: &Context) -> f32 {
-    ctx.screen_rect().height() / 1080.
+    ctx.content_rect().height() / 1080.
 }
 /// The card size and step of a shelf.
 fn card_size(wide: bool) -> Vec2 {
@@ -263,7 +263,7 @@ impl App {
     /// Something over the page has the remote: a menu, the sources sheet, the trailer
     /// theatre, the shortcuts or an add-on link's dialog.
     pub(in crate::app) fn tv_overlay(&self, ctx: &Context) -> bool {
-        ctx.memory(|m| m.any_popup_open())
+        egui::Popup::is_any_open(ctx)
             || self.sources.is_some()
             || self.tv.choice.is_some()
             || self.tv.menu.is_some()
@@ -442,9 +442,10 @@ impl App {
         if zone == Zone::Rate && !rate_here {
             zone = Zone::Play;
         }
-        let rate_id = Id::new(("tv-rate", page));
-        let card_id = |s: usize, m: &Media| Id::new(("tv-card", page, &shelves[s].name, m.key()));
-        let play_id = Id::new(("tv-play", page));
+        let rate_id = Id::unique(("tv-rate", page));
+        let card_id =
+            |s: usize, m: &Media| Id::unique(("tv-card", page, &shelves[s].name, m.key()));
+        let play_id = Id::unique(("tv-play", page));
         // The focus egui holds (a click, the pointer leaving, a return from a title) wins.
         if let Some(f) = ctx.memory(|m| m.focused()) {
             if f == play_id {
@@ -545,7 +546,7 @@ impl App {
             vec2(tv_pill_width(&p, &label, u), 72. * u),
         );
         let play = ui.interact(play_rect, play_id, Sense::click());
-        play.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &label));
+        play.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
         tv_pill(
             &p,
             play_rect,
@@ -567,7 +568,7 @@ impl App {
                 vec2(tv_pill_width(&p, label, u), 72. * u),
             );
             let rate = ui.interact(r, rate_id, Sense::click());
-            rate.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+            rate.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
             tv_glass_pill(
                 &p,
                 r,
@@ -624,7 +625,7 @@ impl App {
             let offset = if s == shelf {
                 glide(
                     &ctx,
-                    Id::new(("tv-row", page, &row.name)),
+                    Id::unique(("tv-row", page, &row.name)),
                     card as f32,
                     SLIDE,
                 )
@@ -653,9 +654,7 @@ impl App {
                 let id = card_id(s, m);
                 let resp = (s == shelf).then(|| ui.interact(r, id, Sense::click()));
                 if let Some(resp) = &resp {
-                    resp.widget_info(|| {
-                        WidgetInfo::labeled(WidgetType::Button, true, m.name.clone())
-                    });
+                    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, m.name.clone()));
                     if resp.clicked() {
                         open = Some(m.clone());
                         clicked = Some(i);
@@ -700,7 +699,7 @@ impl App {
                 if s > 0 {
                     let r = hint(&p, at(0., SHELF_NAME_Y + dy).y, true, &shelves[s - 1].name);
                     if ui
-                        .interact(r, Id::new(("tv-shelf-up", page)), Sense::click())
+                        .interact(r, Id::unique(("tv-shelf-up", page)), Sense::click())
                         .clicked()
                     {
                         jump = Some(s - 1);
@@ -710,7 +709,7 @@ impl App {
                     let below = ROW_TOP + card_size(row.wide).y + 30.;
                     let r = hint(&p, at(0., below + dy).y, false, &shelves[s + 1].name);
                     if ui
-                        .interact(r, Id::new(("tv-shelf-down", page)), Sense::click())
+                        .interact(r, Id::unique(("tv-shelf-down", page)), Sense::click())
                         .clicked()
                     {
                         jump = Some(s + 1);
@@ -798,7 +797,7 @@ impl App {
         if hold {
             y += slot.y;
         } else if let Some(tex) = mark {
-            let size = tex.size_vec2() * (slot / tex.size_vec2()).min_elem();
+            let size = tex.resolution_vec2() * (slot / tex.resolution_vec2()).min_elem();
             // Held to the bottom of the slot, so the facts never move.
             p.image(
                 tex.id(),
@@ -1326,7 +1325,7 @@ mod tests {
         };
         assert!(c.hook(&ctx, &mut raw));
         assert!(raw.events.is_empty());
-        let _ = ctx.run(RawInput::default(), |_| {});
+        let _ = crate::run_headless(&ctx, RawInput::default(), |_| {});
         assert!(c.take(&ctx).is_empty());
     }
 }

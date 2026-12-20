@@ -65,14 +65,14 @@ impl App {
         };
         let mut act = None;
         let first_focus = !std::mem::replace(&mut link.focused, true);
-        egui::Area::new(Id::new("addon-link-modal"))
+        egui::Area::new(Id::unique("addon-link-modal"))
             .order(Order::Foreground)
             .fixed_pos(screen.min)
             .constrain(false)
             .show(ctx, |ui| {
                 ui.set_clip_rect(screen);
                 // The scrim takes every click and tap: the page under it is out of reach.
-                let _ = ui.interact(screen, Id::new("addon-link-scrim"), Sense::click());
+                let _ = ui.interact(screen, Id::unique("addon-link-scrim"), Sense::click());
                 ui.painter()
                     .rect_filled(screen, 0., C::from_black_alpha(170));
                 let w = (screen.width() - 32.).min(520.);
@@ -83,7 +83,7 @@ impl App {
                 };
                 let h = 64. + 24. + 26. * body_lines + 30. + 56.;
                 let card = Rect::from_center_size(screen.center(), vec2(w, h));
-                let _ = ui.interact(card, Id::new("addon-link-card"), Sense::click());
+                let _ = ui.interact(card, Id::unique("addon-link-card"), Sense::click());
                 let p = ui.painter();
                 shadow(p, card, 26., C::from_black_alpha(140), 32, 12);
                 p.rect_filled(card, 26., C::from_rgba_unmultiplied(18, 19, 24, 248));

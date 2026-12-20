@@ -329,7 +329,7 @@ impl App {
         let mut clicked: Option<usize> = None;
         for (i, a) in acts.iter().enumerate() {
             let r = rects[i];
-            let id = Id::new(("tv-title-act", i));
+            let id = Id::unique(("tv-title-act", i));
             let resp = ui.interact(r, id, Sense::click());
             let (icon, name, on): (&'static icons::Icon, &str, bool) = match a {
                 Act::Play => (&icons::PLAY, label.as_str(), false),
@@ -369,7 +369,7 @@ impl App {
                 Act::Like => (&icons::THUMB_UP, "Like", f.liked > 0),
                 Act::Dislike => (&icons::THUMB_DOWN, "Not for me", f.liked < 0),
             };
-            resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, name));
+            resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
             let focused = (spot == Spot::Actions && act == i && !pointer && keys)
                 || (pointer && resp.hovered());
             let lit = if still {
@@ -395,7 +395,7 @@ impl App {
         if let Some((c, len)) = chan {
             let shift = glide(
                 &ctx,
-                Id::new(("tv-title-chan", m.key())),
+                Id::unique(("tv-title-chan", m.key())),
                 self.tv.title.chan as f32,
                 0.2,
             );
@@ -431,7 +431,7 @@ impl App {
                     u,
                 );
                 // A pointer steps the season from either half of the chip.
-                let resp = ui.interact(r, Id::new("tv-title-season"), Sense::click());
+                let resp = ui.interact(r, Id::unique("tv-title-season"), Sense::click());
                 if resp.clicked_by(PointerButton::Primary) {
                     let right = ctx
                         .input(|i| i.pointer.interact_pos())
@@ -469,7 +469,7 @@ impl App {
             let size = card_size(c);
             let offset = glide(
                 &ctx,
-                Id::new(("tv-title-row", m.key(), c.name())),
+                Id::unique(("tv-title-row", m.key(), c.name())),
                 card as f32,
                 0.15,
             );
@@ -491,7 +491,7 @@ impl App {
                     continue;
                 }
                 let r = Rect::from_min_size(at(x, ROW_TOP) + vec2(0., dy), size * u);
-                let id = Id::new(("tv-title-card", c.name(), i));
+                let id = Id::unique(("tv-title-card", c.name(), i));
                 let resp = ui.interact(r, id, Sense::click());
                 let on = spot == Spot::Cards && i == card && keys && !pointer;
                 let hot = on || (pointer && resp.hovered());
@@ -506,11 +506,7 @@ impl App {
                     Chan::Episodes => {
                         let ep = list[i];
                         resp.widget_info(|| {
-                            WidgetInfo::labeled(
-                                WidgetType::Button,
-                                true,
-                                format!("Play {}", ep.label()),
-                            )
+                            WidgetInfo::labeled(Role::Button, true, format!("Play {}", ep.label()))
                         });
                         let still_tex = (!ep.thumbnail.is_empty())
                             .then(|| self.art.get(&ctx, &ep.thumbnail, 640))
@@ -550,7 +546,7 @@ impl App {
                         let clip = page.clips.get(i);
                         let name = clip.map_or("Trailer", |c| c.name.as_str()).to_owned();
                         resp.widget_info(|| {
-                            WidgetInfo::labeled(WidgetType::Button, true, format!("Play {name}"))
+                            WidgetInfo::labeled(Role::Button, true, format!("Play {name}"))
                         });
                         let tex = clip
                             .and_then(|c| self.art.get(&ctx, &c.thumbnail(), 480))
@@ -576,9 +572,7 @@ impl App {
                     }
                     Chan::Cast => {
                         let (name, role, photo) = &people[i];
-                        resp.widget_info(|| {
-                            WidgetInfo::labeled(WidgetType::Button, true, name.clone())
-                        });
+                        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, name.clone()));
                         let tex = photo
                             .as_deref()
                             .and_then(|url| self.art.get(&ctx, url, 342))
@@ -588,7 +582,7 @@ impl App {
                     Chan::Similar => {
                         let s = similar[i].clone();
                         resp.widget_info(|| {
-                            WidgetInfo::labeled(WidgetType::Button, true, s.name.clone())
+                            WidgetInfo::labeled(Role::Button, true, s.name.clone())
                         });
                         self.tv_card(&ctx, &cp, r, &s, false, lift, lamp, u);
                     }
@@ -887,7 +881,7 @@ impl App {
             self.tv.keys.take(ctx)
         };
         self.tv.keys.claim();
-        let out = panel.show(ctx, Id::new("tv-sources"), &keys, self.accent);
+        let out = panel.show(ctx, Id::unique("tv-sources"), &keys, self.accent);
         if let Some(super::tv_kit::PanelOut::Chosen(i)) = out {
             let video = video.clone();
             if let Some(source) = items.as_ref().and_then(|l| l.get(i)).cloned() {

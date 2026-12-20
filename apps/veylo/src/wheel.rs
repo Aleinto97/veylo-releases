@@ -1,6 +1,6 @@
 //! Mouse wheel and trackpad scrolling for the pages on a desktop.
 //!
-//! egui 0.31 moves 40 points per wheel notch (`line_scroll_speed`) and eases each notch
+//! egui moves 40 points per wheel notch (`line_scroll_speed`) and eases each notch
 //! in over a tenth of a second on its own, which feels slow on long pages. Here instead:
 //!
 //! * a notch ([`MouseWheelUnit::Line`]) is worth [`LINE`] points and glides in with a
@@ -86,6 +86,8 @@ impl WheelScroller {
                     unit,
                     delta,
                     modifiers,
+                    phase,
+                    source,
                 } if !zooms(modifiers) => match unit {
                     MouseWheelUnit::Line => {
                         let d = sideways(delta * LINE, modifiers);
@@ -106,6 +108,8 @@ impl WheelScroller {
                         unit,
                         delta,
                         modifiers,
+                        phase,
+                        source,
                     }),
                 },
                 e => out.push(e),
@@ -175,6 +179,8 @@ fn pieces(out: &mut Vec<Event>, d: Vec2) {
             unit: MouseWheelUnit::Point,
             delta: piece,
             modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
         });
     }
 }
@@ -188,6 +194,8 @@ mod tests {
             unit: MouseWheelUnit::Line,
             delta: Vec2::new(0., y),
             modifiers,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
         }
     }
     fn pad(delta: Vec2) -> Event {
@@ -195,6 +203,8 @@ mod tests {
             unit: MouseWheelUnit::Point,
             delta,
             modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
         }
     }
     /// The total of the point deltas egui will apply at once.
@@ -206,6 +216,7 @@ mod tests {
                     delta,
                     unit: MouseWheelUnit::Point,
                     modifiers,
+                    ..
                 } => {
                     assert_eq!(*modifiers, Modifiers::NONE);
                     assert!(delta.length() < 8., "egui must apply it at once: {delta:?}");
@@ -308,6 +319,8 @@ mod tests {
                 unit: MouseWheelUnit::Point,
                 delta: Vec2::new(0., 4.),
                 modifiers: Modifiers::SHIFT,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
             }],
             t,
             false,
@@ -337,11 +350,15 @@ mod tests {
                 unit: MouseWheelUnit::Point,
                 delta: Vec2::new(0., 30.),
                 modifiers: Modifiers::CTRL,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
             },
             Event::MouseWheel {
                 unit: MouseWheelUnit::Page,
                 delta: Vec2::new(0., 1.),
                 modifiers: Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
             },
         ];
         assert_eq!(s.process(events.clone(), 1., false), events);

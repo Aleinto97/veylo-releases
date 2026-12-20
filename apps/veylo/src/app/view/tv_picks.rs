@@ -327,7 +327,7 @@ impl App {
             let mut q = p.clone();
             q.multiply_opacity(e);
             self.tv_card(&ctx, &q, r, m, false, 1., lamp, u);
-            let open = ui.interact(r, Id::new("tv-rate-card"), Sense::click());
+            let open = ui.interact(r, Id::unique("tv-rate-card"), Sense::click());
             if open.clicked_by(PointerButton::Primary) {
                 self.rate_apply(RateOut::Open, now);
             }
@@ -367,7 +367,7 @@ impl App {
             ] {
                 let c = at_px(centre + dir as f32 * side, y);
                 let hit = Rect::from_center_size(c, Vec2::splat(VOTE * u));
-                let resp = ui.interact(hit, Id::new(("tv-rate-vote", dir)), Sense::click());
+                let resp = ui.interact(hit, Id::unique(("tv-rate-vote", dir)), Sense::click());
                 let lit = flash(dir).max(if resp.hovered() { 0.25 } else { 0. });
                 vote_orb(&p, c, icon, label, dir, lit, ready, u);
                 if steady && resp.clicked_by(PointerButton::Primary) {

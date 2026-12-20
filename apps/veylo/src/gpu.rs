@@ -16,11 +16,11 @@
 //!   all, and machines without an OpenGL 3 driver (virtual machines, remote desktop, the basic
 //!   display driver) get no window from glow; Direct3D 12 is on every Windows 10 / 11, with the
 //!   WARP software adapter where there is no GPU.
-//!   Its swap chain goes into the window's DirectComposition tree with premultiplied alpha
-//!   (`gpu_windows.rs`), over a Direct3D 11 swap chain of the picture's own
+//!   It presents into the window's topmost DirectComposition target with premultiplied alpha
+//!   (`gpu_windows.rs`), over a Direct3D 11 swap chain of the picture's own on a lower target
 //!   (`presenter_windows.rs`): decoder textures drawn without a copy, HDR10 when the display is
 //!   in HDR. Anything that fails there leaves the copy path drawn by wgpu.
-//! - Linux on X11: **wgpu** (Vulkan, else wgpu's own GLES). eframe 0.31.1 asks glutin for GLX
+//! - Linux on X11: **wgpu** (Vulkan, else wgpu's own GLES). eframe 0.38 asks glutin for GLX
 //!   first (`ApiPreference::FallbackEgl`, fixed in `glow_integration.rs`), and the GL presenter
 //!   needs EGL, so on X11 glow only ever shows the CPU-converted fallback picture.
 //! - Linux on Wayland and Android: **gl**: EGL, the zero-copy path.
@@ -261,7 +261,7 @@ pub fn run_native(
             WGPU_TRIED.store(true, Ordering::Relaxed);
             // After an OpenGL window, never wgpu's own GL backend: OpenGL already failed here,
             // and an EGL context on a thread that had GLX current fails (EGL_BAD_ACCESS), which
-            // wgpu-hal 24 turns into a panic.
+            // wgpu-hal has turned into a panic.
             #[cfg(not(target_os = "android"))]
             if gl_ran {
                 options.wgpu_options = wgpu_setup::configuration(platform, true);
@@ -292,6 +292,10 @@ pub fn run_native(
             Box::new(move |cc| {
                 *CONTEXT.lock().unwrap_or_else(|p| p.into_inner()) = Some(cc.egui_ctx.clone());
                 profile::install(&cc.egui_ctx);
+                #[cfg(windows)]
+                if backend == Backend::Wgpu {
+                    crate::gpu_windows::adopt(cc);
+                }
                 (*create)(cc)
             }),
         );
@@ -396,40 +400,57 @@ pub(crate) mod wgpu_setup {
     pub fn configuration(platform: Platform, after_gl: bool) -> egui_wgpu::WgpuConfiguration {
         let backends = backends(wgpu::Backends::from_env(), platform, after_gl);
         egui_wgpu::WgpuConfiguration {
-            // FIFO: no tearing, and a frame waits for the display instead of spinning.
-            present_mode: wgpu::PresentMode::AutoVsync,
-            // Two frames in flight: smooth 60 Hz video with one frame of input latency to spare.
-            desired_maximum_frame_latency: Some(2),
+            surface: egui_wgpu::SurfaceConfig {
+                // FIFO: no tearing, and a frame waits for the display instead of spinning.
+                present_mode: wgpu::PresentMode::AutoVsync,
+                // Two frames in flight: smooth 60 Hz video with one frame of input latency to
+                // spare.
+                desired_maximum_frame_latency: Some(2),
+            },
             wgpu_setup: WgpuSetup::CreateNew(WgpuSetupCreateNew {
                 instance_descriptor: wgpu::InstanceDescriptor {
                     backends,
                     flags: wgpu::InstanceFlags::from_build_config().with_env(),
+                    memory_budget_thresholds: Default::default(),
                     backend_options: wgpu::BackendOptions::from_env_or_default(),
+                    display: None,
                 },
+                display_handle: None,
                 power_preference: wgpu::PowerPreference::from_env()
                     .unwrap_or(wgpu::PowerPreference::None),
                 native_adapter_selector: Some(Arc::new(select_adapter)),
                 device_descriptor: Arc::new(device_descriptor),
-                trace_path: None,
             }),
-            on_surface_error: Arc::new(on_surface_error),
+            // Windows: egui presents into a DirectComposition visual above the window's
+            // content, and the picture's own swap chain sits on a visual beneath it (see
+            // `gpu_windows`), so the interface draws over the video with alpha.
+            #[cfg(windows)]
+            present_above_child_windows: crate::gpu_windows::layered(),
+            on_surface_status: Arc::new(on_surface_status),
         }
     }
 
-    fn on_surface_error(err: wgpu::SurfaceError) -> SurfaceErrorAction {
+    fn on_surface_status(status: &wgpu::CurrentSurfaceTexture) -> SurfaceErrorAction {
+        use wgpu::CurrentSurfaceTexture as S;
         let n = SURFACE_ERRORS_TOTAL.fetch_add(1, Ordering::Relaxed);
-        match err {
-            wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
+        match status {
+            S::Outdated => {
+                repaint_after_surface_error(Duration::ZERO);
+                SurfaceErrorAction::Reconfigure
+            }
+            S::Lost => {
                 repaint_after_surface_error(Duration::ZERO);
                 SurfaceErrorAction::RecreateSurface
             }
-            wgpu::SurfaceError::Timeout => {
+            // A hidden window draws nothing until it shows again.
+            S::Occluded => SurfaceErrorAction::SkipFrame,
+            S::Timeout => {
                 repaint_after_surface_error(Duration::from_millis(100));
                 SurfaceErrorAction::SkipFrame
             }
             other => {
                 if n < 3 {
-                    eprintln!("veylo: frame dropped: {other}");
+                    eprintln!("veylo: frame dropped: {other:?}");
                 }
                 repaint_after_surface_error(Duration::from_millis(100));
                 SurfaceErrorAction::SkipFrame
@@ -573,6 +594,7 @@ pub(crate) mod wgpu_setup {
                 .using_resolution(adapter.limits())
                 .using_alignment(adapter.limits()),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
         }
     }
 }

@@ -53,15 +53,16 @@ impl WgpuVideo {
         }
         // A wgpu validation error must not take the app down (wgpu's default handler panics):
         // log the first few and carry on.
-        rs.device.on_uncaptured_error(Box::new(|e| {
-            static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
-                eprintln!(
-                    "veylo: GPU error: {}",
-                    crate::backend::redact_diagnostic(&e.to_string())
-                );
-            }
-        }));
+        rs.device
+            .on_uncaptured_error(std::sync::Arc::new(|e: wgpu::Error| {
+                static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                    eprintln!(
+                        "veylo: GPU error: {}",
+                        crate::backend::redact_diagnostic(&e.to_string())
+                    );
+                }
+            }));
         let p010 = if rs
             .device
             .features()
@@ -181,17 +182,17 @@ impl WgpuVideo {
             return self.renderer.is_some();
         }
         let started = Instant::now();
-        for filter in [
+        let scopes = [
             wgpu::ErrorFilter::Internal,
             wgpu::ErrorFilter::OutOfMemory,
             wgpu::ErrorFilter::Validation,
-        ] {
-            self.device.push_error_scope(filter);
-        }
+        ]
+        .map(|filter| self.device.push_error_scope(filter));
         let mut renderer = EmbeddedRenderer::new(&self.device, &self.queue, self.format);
         let mut error = None;
-        for _ in 0..3 {
-            if let Some(e) = resolve(self.device.pop_error_scope()) {
+        // Innermost first, as they were pushed.
+        for scope in scopes.into_iter().rev() {
+            if let Some(e) = resolve(scope.pop()) {
                 error.get_or_insert(e);
             }
         }
@@ -230,7 +231,7 @@ fn api_name(b: wgpu::Backend) -> &'static str {
         wgpu::Backend::Metal => "Metal",
         wgpu::Backend::Gl => "OpenGL ES",
         wgpu::Backend::BrowserWebGpu => "WebGPU",
-        wgpu::Backend::Empty => "none",
+        wgpu::Backend::Noop => "none",
     }
 }
 

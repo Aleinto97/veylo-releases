@@ -349,7 +349,7 @@ impl TvPanel {
     /// Draw the drawer over the screen and read the remote (or a pointer's click).
     pub fn show(&mut self, ctx: &Context, id: Id, keys: &[TvKey], lamp: C) -> Option<PanelOut> {
         let mut out = self.step(keys);
-        let screen = ctx.screen_rect();
+        let screen = ctx.content_rect();
         let u = unit(ctx);
         let now = ctx.input(|i| i.time);
         let since = *self.since.get_or_insert(now);
@@ -454,9 +454,7 @@ impl TvPanel {
                         continue;
                     }
                     let resp = ui.interact(r.intersect(list), id.with(i), Sense::click());
-                    resp.widget_info(|| {
-                        WidgetInfo::labeled(WidgetType::Button, row.enabled, &row.label)
-                    });
+                    resp.widget_info(|| WidgetInfo::labeled(Role::Button, row.enabled, &row.label));
                     if resp.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
                         self.at = i;
                     }
@@ -683,19 +681,19 @@ const ASK: &str = "tv-choice-ask";
 const DONE: &str = "tv-choice-done";
 /// Open the choice panel for a row (it shows from the next frame).
 pub(in crate::app) fn ask_choice(ctx: &Context, ask: ChoiceAsk) {
-    ctx.data_mut(|d| d.insert_temp(Id::new(ASK), ask));
+    ctx.data_mut(|d| d.insert_temp(Id::unique(ASK), ask));
 }
 /// The choice asked for this frame, once.
 pub(in crate::app) fn take_ask(ctx: &Context) -> Option<ChoiceAsk> {
-    ctx.data_mut(|d| d.remove_temp::<ChoiceAsk>(Id::new(ASK)))
+    ctx.data_mut(|d| d.remove_temp::<ChoiceAsk>(Id::unique(ASK)))
 }
 /// The panel chose `value` for the row `key`.
 pub(in crate::app) fn choose(ctx: &Context, key: &str, value: String) {
-    ctx.data_mut(|d| d.insert_temp(Id::new(DONE), (key.to_owned(), value)));
+    ctx.data_mut(|d| d.insert_temp(Id::unique(DONE), (key.to_owned(), value)));
 }
 /// What the panel chose for the row `key`, once.
 pub(in crate::app) fn take_choice(ctx: &Context, key: &str) -> Option<String> {
-    let id = Id::new(DONE);
+    let id = Id::unique(DONE);
     let done = ctx.data(|d| d.get_temp::<(String, String)>(id))?;
     (done.0 == key).then(|| {
         ctx.data_mut(|d| d.remove_temp::<(String, String)>(id));

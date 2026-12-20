@@ -218,6 +218,8 @@ impl Pointer {
                     unit: egui::MouseWheelUnit::Point,
                     delta: vec2(0., -push.y * unit * dt),
                     modifiers: Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
                 });
             }
             if moved {
@@ -249,7 +251,7 @@ impl Pointer {
         if !self.on {
             return;
         }
-        let p = ctx.layer_painter(LayerId::new(Order::Debug, Id::new("tv-pointer")));
+        let p = ctx.layer_painter(LayerId::new(Order::Debug, Id::unique("tv-pointer")));
         let s = SIZE * unit / 26.;
         let at = |x: f32, y: f32| self.pos + vec2(x * s, y * s);
         let outline = vec![

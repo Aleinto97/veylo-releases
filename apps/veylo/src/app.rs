@@ -20,7 +20,7 @@ type Film = Arc<Media>;
 type Films = Vec<Film>;
 pub(crate) mod view;
 mod watched;
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 enum Page {
     #[default]
     Home,
@@ -806,7 +806,7 @@ impl App {
     /// Call each frame a poster is under the hand or the remote: once it has rested there for
     /// [`DWELL`], its page's details and artwork are fetched ahead, so opening it paints at once.
     fn dwell(&mut self, ctx: &Context, m: &Film) {
-        let id = Id::new(film_key(&mut self.key_buf, m));
+        let id = Id::unique(film_key(&mut self.key_buf, m));
         match dwell_step(&mut self.dwell, id, ctx.input(|i| i.time)) {
             Some(0.) => backend::prefetch_title(m),
             Some(left) => ctx.request_repaint_after(Duration::from_secs_f64(left)),
@@ -1925,6 +1925,15 @@ impl eframe::App for App {
     /// On the pages a finger scrolls the way Android lists do (see `touch`); the player
     /// reads its own gestures from the raw touches.
     fn raw_input_hook(&mut self, ctx: &Context, raw_input: &mut RawInput) {
+        // Android reports the back gesture and a remote's Back as the browser's Back key; every
+        // screen takes Escape as "back".
+        for e in &mut raw_input.events {
+            if let Event::Key { key, .. } = e {
+                if *key == Key::BrowserBack {
+                    *key = Key::Escape;
+                }
+            }
+        }
         if self.player.is_some() {
             self.wheel.reset();
             self.touch.reset(ctx, &mut raw_input.events);
@@ -1945,7 +1954,7 @@ impl eframe::App for App {
         if crate::is_tv() && self.player.is_none() {
             // Pointer mode first (it holds OK back to tell a long press from a click), then
             // the spine, then the Channels screen, then the pages' own Up/Down.
-            let screen = ctx.screen_rect();
+            let screen = ctx.content_rect();
             if self
                 .tv
                 .pointer
@@ -1963,7 +1972,8 @@ impl eframe::App for App {
             view::swallow_vertical(ctx, raw_input);
         }
     }
-    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &root.ctx().clone();
         let start = self.profile.as_ref().map(|_| Instant::now());
         // The video layer under the UI follows the window and the screen before anything is
         // painted, so the whole frame agrees on who shows the picture.
@@ -1976,7 +1986,7 @@ impl eframe::App for App {
         }
         // Scale large windows in logical points. Preserve manual zoom and OS DPI.
         let zoom = ctx.zoom_factor();
-        let size = ctx.screen_rect().size() * zoom;
+        let size = ctx.content_rect().size() * zoom;
         let desired = (size.x / 1720.).min(size.y / 970.).clamp(1., 2.);
         let desired = (desired * 8.).round() / 8.;
         if !crate::is_tv() && zoom == self.auto_zoom && desired != zoom {
@@ -1986,7 +1996,7 @@ impl eframe::App for App {
         // A television is read from the sofa: its type grows with the screen's height.
         if crate::is_tv() {
             let native = ctx.native_pixels_per_point().unwrap_or(1.);
-            let high = ctx.screen_rect().height() * ctx.pixels_per_point();
+            let high = ctx.content_rect().height() * ctx.pixels_per_point();
             if high > 0. {
                 let tv = tv_zoom(high, native);
                 if tv != zoom {
@@ -2011,7 +2021,7 @@ impl eframe::App for App {
         }
         if self.player.is_none() {
             if let Some(path) =
-                ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
+                ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()))
             {
                 self.local(path.to_string_lossy().to_string());
             }
@@ -2024,7 +2034,7 @@ impl eframe::App for App {
             } else {
                 view::BLACK
             }))
-            .show(ctx, |ui| {
+            .show(root, |ui| {
                 let action = match &mut self.player {
                     Some(session) => session.show(ui, &self.presenter, self.reduce_motion),
                     None => {
@@ -2209,7 +2219,7 @@ mod tests {
 
     #[test]
     fn a_poster_is_fetched_ahead_once_after_resting_on_it() {
-        let (a, b) = (Id::new("a"), Id::new("b"));
+        let (a, b) = (Id::unique("a"), Id::unique("b"));
         let mut slot = None;
         assert_eq!(dwell_step(&mut slot, a, 10.), Some(DWELL));
         // Sweeping on to another poster starts its own wait.

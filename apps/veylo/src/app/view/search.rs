@@ -237,7 +237,7 @@ impl App {
             self.search_short,
             self.vibe,
         );
-        let id = Id::new("veylo-search-shelves");
+        let id = Id::unique("veylo-search-shelves");
         if let Some(kept) = ui
             .data(|d| d.get_temp::<Arc<Shelves>>(id))
             .filter(|k| k.stamp == stamp)
@@ -296,7 +296,7 @@ impl App {
     fn search_field(&mut self, ui: &mut Ui, rect: Rect) {
         let narrow = rect.width() < 360.;
         let radius = rect.height() / 2.;
-        let fid = ui.id().with("search-field");
+        let fid = ui.scope_id().with("search-field");
         let typed = !self.query.is_empty();
         let waiting = typed && !self.searching && self.query.trim() != self.submitted;
         let type_size = if narrow { 16. } else { 17. };
@@ -371,11 +371,11 @@ impl App {
             edit.size(),
             TextEdit::singleline(&mut self.query)
                 .id(fid)
-                .frame(false)
+                .frame(egui::Frame::NONE)
+                .align(egui::Align2::LEFT_CENTER)
                 .margin(Margin::symmetric(0, 4))
                 .font(FontId::proportional(type_size))
                 .text_color(WHITE)
-                .vertical_align(Align::Center)
                 .desired_width(edit.width())
                 .hint_text(RichText::new(hint).size(type_size).color(GREY)),
         );
@@ -482,7 +482,7 @@ impl App {
     pub(super) fn search_view(&mut self, ui: &mut Ui) {
         // A failed search leaves the query typed and nothing submitted; remember that it
         // failed (and not that the user simply typed on) until the query changes.
-        let sid = Id::new("veylo-search-state");
+        let sid = Id::unique("veylo-search-state");
         let (was, mut failed): (bool, String) =
             ui.ctx().data(|d| d.get_temp(sid)).unwrap_or_default();
         if was
@@ -782,7 +782,7 @@ impl App {
         let (r, resp) = ui.allocate_exact_size(vec2(w, poster.y + pad * 2.), Sense::click());
         resp.widget_info(|| {
             WidgetInfo::labeled(
-                WidgetType::Button,
+                Role::Button,
                 true,
                 format!("Best match: {}, {}", f.name, f.meta_line(true)),
             )
@@ -974,7 +974,7 @@ impl App {
     /// history holds whole catalog entries, too heavy to copy on every pass.
     fn recent(&self, ui: &Ui) -> Arc<Films> {
         let items = &self.history.items;
-        let id = Id::new("veylo-search-recent");
+        let id = Id::unique("veylo-search-recent");
         // The history's length and newest entry tell whether it changed; the kept list's
         // first film is that entry, so no key is built to compare them.
         type Kept = (usize, Arc<Films>);
@@ -1030,7 +1030,7 @@ impl App {
             } else {
                 ui.add_space(6.);
             }
-            let cid = Id::new("veylo-search-clear-confirm");
+            let cid = Id::unique("veylo-search-clear-confirm");
             let mut confirming = ui.data(|d| d.get_temp::<bool>(cid)).unwrap_or(false);
             if ui.input(|i| i.key_pressed(Key::Escape)) {
                 confirming = false;
@@ -1125,7 +1125,7 @@ impl App {
     /// (it reads every shelf on Home).
     fn mood_art(&self, ui: &Ui, choices: &[(&str, &str); 4]) -> [Option<Film>; 4] {
         let stamp = (self.catalog_id, self.rows.len());
-        let id = Id::new("veylo-search-mood-art");
+        let id = Id::unique("veylo-search-mood-art");
         type Kept = ((u64, usize), [Option<Film>; 4]);
         if let Some((_, art)) = ui.data(|d| d.get_temp::<Kept>(id)).filter(|k| k.0 == stamp) {
             return art;
@@ -1172,7 +1172,7 @@ impl App {
                         let (r, response) = ui.allocate_exact_size(vec2(w, h), Sense::click());
                         response.widget_info(|| {
                             WidgetInfo::labeled(
-                                WidgetType::Button,
+                                Role::Button,
                                 true,
                                 format!("Search by mood: {query}"),
                             )

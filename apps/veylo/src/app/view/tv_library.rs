@@ -265,7 +265,7 @@ impl App {
                 panel,
             }) => {
                 if let Some(PanelOut::Chosen(i)) =
-                    panel.show(ctx, Id::new("tv-card-menu"), &keys, lamp)
+                    panel.show(ctx, Id::unique("tv-card-menu"), &keys, lamp)
                 {
                     let a = acts[i];
                     if let Some(ask) = a.ask(&film.name) {
@@ -281,7 +281,7 @@ impl App {
             }
             Some(Menu::Sort(panel)) => {
                 if let Some(PanelOut::Chosen(i)) =
-                    panel.show(ctx, Id::new("tv-sort-menu"), &keys, lamp)
+                    panel.show(ctx, Id::unique("tv-sort-menu"), &keys, lamp)
                 {
                     sort = Some(i);
                 }

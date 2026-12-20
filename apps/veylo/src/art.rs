@@ -881,7 +881,7 @@ mod tests {
             // A 2048 x 1536 backdrop: 12 MiB of RGBA, at the default 2048 texture limit.
             let tex = ctx.load_texture(
                 "art",
-                ColorImage::new([2048, 1536], C::BLACK),
+                ColorImage::filled([2048, 1536], C::BLACK),
                 Default::default(),
             );
             let key = (format!("https://example.invalid/{i}"), 2400);

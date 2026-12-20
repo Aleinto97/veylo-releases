@@ -21,14 +21,7 @@ license = "MIT"
 lto = "thin"
 codegen-units = 1
 
-# wgpu-hal 24.0.4 plus one hook (apps/veylo/vendor/wgpu-hal/VEYLO-PATCH.md): on Windows the interface's
-# Direct3D 12 swap chain goes into a DirectComposition visual with premultiplied alpha, so the
-# picture can sit under it in a swap chain of its own (zero-copy, HDR10). Upstream cannot.
-# egui-winit 0.31.1 plus one key mapping (apps/veylo/vendor/egui-winit/VEYLO-PATCH.md): Android's Back key
-# reaches the app as Escape. Upstream drops it, so Back did nothing.
-# egui_glow 0.31.1 with highp shaders (apps/veylo/vendor/egui_glow/VEYLO-PATCH.md): on GPUs whose mediump is
-# really 16-bit (PowerVR TVs) text showed boxes and slivers around every letter.
+# egui-winit 0.38.1 plus three key mappings (apps/veylo/vendor/egui-winit/VEYLO-PATCH.md): a TV
+# remote's channel keys, its Play key and Android's Menu key, which upstream drops.
 [patch.crates-io]
-wgpu-hal = { path = "apps/veylo/vendor/wgpu-hal" }
 egui-winit = { path = "apps/veylo/vendor/egui-winit" }
-egui_glow = { path = "apps/veylo/vendor/egui_glow" }

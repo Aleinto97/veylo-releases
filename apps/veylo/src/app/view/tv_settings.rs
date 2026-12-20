@@ -124,7 +124,7 @@ impl App {
         let width = PANE - 40. - LEFT;
         for (i, (name, icon)) in CATS.iter().enumerate() {
             let r = Rect::from_min_size(at(LEFT, 210. + i as f32 * 86.), vec2(width, 74.) * u);
-            let resp = ui.interact(r, Id::new(("tv-settings-cat", i)), Sense::click());
+            let resp = ui.interact(r, Id::unique(("tv-settings-cat", i)), Sense::click());
             let chosen = self.tv.settings.cat == i;
             let on = chosen && keys && !inside && !self.tv.pointer.on;
             let lit = f32::from(u8::from(on || (self.tv.pointer.on && resp.hovered())));
@@ -163,7 +163,7 @@ impl App {
             if dots[i] {
                 p.circle_filled(pos2(r.right() - 26. * u, r.center().y), 7. * u, AMBER);
             }
-            resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, *name));
+            resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, *name));
             if resp.clicked_by(PointerButton::Primary) {
                 self.tv.settings.cat = i;
             }
@@ -193,7 +193,7 @@ impl App {
         };
         self.tv.keys.claim();
         if let Some(super::tv_kit::PanelOut::Chosen(i)) =
-            panel.show(ctx, Id::new("tv-choice"), &keys, self.accent)
+            panel.show(ctx, Id::unique("tv-choice"), &keys, self.accent)
         {
             if let Some((k, _)) = ask.options.get(i) {
                 super::tv_kit::choose(ctx, &ask.key, k.clone());

@@ -1007,7 +1007,7 @@ pub(super) struct SheetOut {
 }
 
 pub(super) fn width_of(ctx: &egui::Context, s: &str, font: &egui::FontId) -> f32 {
-    ctx.fonts(|f| {
+    ctx.fonts_mut(|f| {
         f.layout_no_wrap(s.to_owned(), font.clone(), C::WHITE)
             .size()
             .x
@@ -1032,7 +1032,7 @@ pub(super) fn sheet(
     focus_row: &mut bool,
 ) -> SheetOut {
     let u = hud.u;
-    let menu_id = egui::Id::new("veylo-hud-menu");
+    let menu_id = egui::Id::unique("veylo-hud-menu");
     let row_id = |i: usize| menu_id.with(("row", i));
     let close_id = menu_id.with("close");
     let key = |k| ctx.input(|i| i.key_pressed(k));
@@ -1342,7 +1342,7 @@ pub(super) fn sheet_row(
                 .interact(r, id, egui::Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             resp.widget_info(|| {
-                egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, *on, &row.label)
+                egui::WidgetInfo::selected(egui::Role::RadioButton, true, *on, &row.label)
             });
             if resp.gained_focus() {
                 resp.scroll_to_me(None);
@@ -1406,7 +1406,7 @@ pub(super) fn sheet_row(
             let resp = ui.interact(r, id, egui::Sense::focusable_noninteractive());
             resp.widget_info(|| {
                 egui::WidgetInfo::labeled(
-                    egui::WidgetType::Slider,
+                    egui::Role::Slider,
                     true,
                     format!("{}: {value}", row.label),
                 )
@@ -1501,7 +1501,7 @@ pub(super) fn sheet_row(
                 .interact(r, id, egui::Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             resp.widget_info(|| {
-                egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *on, &row.label)
+                egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, &row.label)
             });
             if resp.gained_focus() {
                 resp.scroll_to_me(None);
@@ -1549,7 +1549,7 @@ pub(super) fn sheet_row(
             let resp = ui.interact(r, id, egui::Sense::focusable_noninteractive());
             resp.widget_info(|| {
                 egui::WidgetInfo::labeled(
-                    egui::WidgetType::RadioGroup,
+                    egui::Role::RadioGroup,
                     true,
                     format!("{}: {}", row.label, selected.label()),
                 )
@@ -1589,7 +1589,7 @@ pub(super) fn sheet_row(
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 sw_resp.widget_info(|| {
                     egui::WidgetInfo::selected(
-                        egui::WidgetType::RadioButton,
+                        egui::Role::RadioButton,
                         true,
                         *col == *selected,
                         col.label(),

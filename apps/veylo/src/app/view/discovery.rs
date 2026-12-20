@@ -413,7 +413,7 @@ impl App {
             let mut shift = 0;
             if !crate::is_tv()
                 && self.sources.is_none()
-                && !ui.memory(|m| m.any_popup_open() || m.focused().is_some())
+                && !(egui::Popup::is_any_open(ui.ctx()) || ui.memory(|m| m.focused().is_some()))
             {
                 ui.input_mut(|i| {
                     if i.consume_key(Modifiers::NONE, Key::ArrowRight) {
@@ -504,7 +504,7 @@ pub(super) fn short(m: &Media) -> bool {
     m.kind == "movie" && minutes(&m.raw["runtime"]).is_some_and(|t| (1..120).contains(&t))
 }
 fn swipe(ui: &Ui, area: Rect) -> Option<isize> {
-    let id = ui.id().with("swipe-stage");
+    let id = ui.scope_id().with("swipe-stage");
     let (pressed, released, at) = ui.input(|i| {
         (
             i.pointer.primary_pressed(),
@@ -567,7 +567,7 @@ impl App {
         ui.add_space(4.);
         let accent = self.accent;
         let size = vec2(312_f32.min(ui.available_width() - 24.), 176.);
-        let armed_id = Id::new("veylo-continue-armed");
+        let armed_id = Id::unique("veylo-continue-armed");
         let mut armed = ui.data(|d| d.get_temp::<String>(armed_id));
         let mut forget: Option<Film> = None;
         let mut open_detail: Option<Film> = None;
@@ -586,7 +586,7 @@ impl App {
                     }
                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                     resp.widget_info(|| {
-                        WidgetInfo::labeled(WidgetType::Button, true, format!("Resume {}", f.name))
+                        WidgetInfo::labeled(Role::Button, true, format!("Resume {}", f.name))
                     });
                     let is_armed = armed.as_deref() == Some(key.as_str());
                     let pointer_in = ui.is_enabled() && ui.rect_contains_pointer(outer);
@@ -744,7 +744,9 @@ impl App {
             });
         });
         ui.data_mut(|d| match &armed {
-            Some(k) => d.insert_temp(armed_id, k.clone()),
+            Some(k) => {
+                d.insert_temp(armed_id, k.clone());
+            }
             None => {
                 d.remove::<String>(armed_id);
             }
@@ -1151,7 +1153,7 @@ fn pill_with_keycap(ui: &mut Ui, lamp: C, it: Pill, hint: Option<KeyHint>) -> Re
         vec2((left + inner + right).max(it.min_width), h),
         Sense::click(),
     );
-    resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, ui.is_enabled(), it.on, it.label));
+    resp.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), it.on, it.label));
     if !ui.is_rect_visible(r.expand(40.)) {
         return resp;
     }
@@ -1269,7 +1271,7 @@ fn mood_tag(ui: &mut Ui, word: &str) {
         ui.painter()
             .layout_no_wrap(word.to_owned(), strong(12.5), WHITE.gamma_multiply(0.88));
     let (r, resp) = ui.allocate_exact_size(vec2(galley.size().x + 18., 24.), Sense::hover());
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, word));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, word));
     if ui.is_rect_visible(r) {
         let p = ui.painter();
         p.rect_filled(r, 7., white(0.09));
@@ -1343,7 +1345,7 @@ fn shortlist_empty_card(ui: &mut Ui, lamp: C) {
         .min(avail)
         .max(220.0_f32.min(avail));
     let (r, resp) = ui.allocate_exact_size(vec2(card_w, 60.), Sense::hover());
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, format!("{title}. {sub}")));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{title}. {sub}")));
     if !ui.is_rect_visible(r) {
         return;
     }
@@ -1596,7 +1598,7 @@ impl App {
                 let meter_tip = taste_meter_tip(lamps, votes);
                 meter_resp.widget_info(|| {
                     WidgetInfo::labeled(
-                        WidgetType::ProgressIndicator,
+                        Role::ProgressIndicator,
                         true,
                         format!("Tonight\u{2019}s taste meter: {} of 5", lamps.min(5)),
                     )
@@ -1797,7 +1799,7 @@ impl App {
     }
     fn picks_popovers(&mut self, ctx: &Context, anchor_bottom: f32, available_genres: &[String]) {
         let Some(slot) = self.duel.slot else { return };
-        let screen = ctx.screen_rect();
+        let screen = ctx.content_rect();
         let lamp = self.accent;
         let mut close = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let mut toggle_mood: Option<(String, String)> = None;
@@ -1806,13 +1808,13 @@ impl App {
         let mut toggle_hide_watched = false;
         let mut toggle_saved_only = false;
 
-        egui::Area::new(Id::new("picks-popover"))
+        egui::Area::new(Id::unique("picks-popover"))
             .order(Order::Foreground)
             .fixed_pos(screen.min)
             .constrain(false)
             .show(ctx, |ui| {
                 ui.set_clip_rect(screen);
-                let scrim = ui.interact(screen, Id::new("picks-pop-scrim"), Sense::click());
+                let scrim = ui.interact(screen, Id::unique("picks-pop-scrim"), Sense::click());
                 let w = (screen.width() - 32.).min(580.);
                 let top = (anchor_bottom + 8.).min(screen.bottom() - 260.).max(72.);
                 let max_h = (screen.bottom() - top - 18.).clamp(220., 520.);
@@ -1827,7 +1829,7 @@ impl App {
                 {
                     close = true;
                 }
-                let _ = ui.interact(card, Id::new("picks-pop-hit"), Sense::click());
+                let _ = ui.interact(card, Id::unique("picks-pop-hit"), Sense::click());
                 let p = ui.painter();
                 shadow(p, card, 22., C::from_black_alpha(150), 32, 12);
                 p.rect_filled(card, 22., C::from_rgba_unmultiplied(18, 19, 24, 248));
@@ -1868,7 +1870,7 @@ impl App {
                                     let fw = (ui.available_width() - add_w - 10.).max(140.);
                                     let (fresp, _) = field(
                                         ui,
-                                        Id::new("picks-mood-input"),
+                                        Id::unique("picks-mood-input"),
                                         &mut self.duel.mood_input,
                                         "Describe a mood: \u{201c}slow-burn heist in the snow\u{201d}",
                                         false,
@@ -1982,7 +1984,7 @@ impl App {
                                     let prev_t = self.duel.to_year.clone();
                                     let _ = field(
                                         ui,
-                                        Id::new("picks-year-from"),
+                                        Id::unique("picks-year-from"),
                                         &mut self.duel.from_year,
                                         "From",
                                         false,
@@ -1995,7 +1997,7 @@ impl App {
                                     ui.label(RichText::new("–").font(strong(15.)).color(GREY));
                                     let _ = field(
                                         ui,
-                                        Id::new("picks-year-to"),
+                                        Id::unique("picks-year-to"),
                                         &mut self.duel.to_year,
                                         "To",
                                         false,
@@ -2130,7 +2132,7 @@ impl App {
                 );
                 if ui
                     .ctx()
-                    .data_mut(|d| d.remove_temp::<bool>(Id::new(SEED)))
+                    .data_mut(|d| d.remove_temp::<bool>(Id::unique(SEED)))
                     .unwrap_or(false)
                 {
                     clear_resp.request_focus();
@@ -2215,7 +2217,7 @@ impl App {
                     // VS glass medallion with 180° flip pulse on vote.
                     {
                         let spin = ui.ctx().animate_value_with_time(
-                            Id::new("picks-vs-spin"),
+                            Id::unique("picks-vs-spin"),
                             self.duel.vote_spin as f32,
                             if self.reduce_motion { 0. } else { 0.36 },
                         );
@@ -2355,7 +2357,7 @@ impl App {
             && self.duel.slot.is_none()
             && self.sources.is_none()
             && !self.shortcuts_open
-            && !ui.memory(|m| m.any_popup_open() || m.focused().is_some())
+            && !(egui::Popup::is_any_open(ui.ctx()) || ui.memory(|m| m.focused().is_some()))
         {
             ui.input_mut(|i| {
                 if i.consume_key(Modifiers::NONE, Key::ArrowLeft) {
@@ -2459,7 +2461,7 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 8.;
                     let (thumb, resp) = ui.allocate_exact_size(vec2(84., 48.), Sense::click());
                     resp.widget_info(|| {
-                        WidgetInfo::labeled(WidgetType::Button, true, format!("Open {}", m.name))
+                        WidgetInfo::labeled(Role::Button, true, format!("Open {}", m.name))
                     });
                     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                     let p = ui.painter();
@@ -2550,7 +2552,7 @@ impl App {
         compact: bool,
     ) -> Option<Verdict> {
         let f = self.known(m);
-        let id = Id::new(("duel-card", side, m.id.as_str()));
+        let id = Id::unique(("duel-card", side, m.id.as_str()));
         // On TV the card's own controls (Keep, Play, Trailer, Details, Save/Like/Dislike)
         // are the focus stops so arrows never snag on the card backdrop.
         let sense = if crate::is_tv() {
@@ -2563,7 +2565,7 @@ impl App {
         let resp = ui.interact(r, id, sense);
         if !crate::is_tv() {
             resp.widget_info(|| {
-                WidgetInfo::labeled(WidgetType::Button, true, format!("Keep {}", m.name))
+                WidgetInfo::labeled(Role::Button, true, format!("Keep {}", m.name))
             });
         }
 
@@ -2944,7 +2946,7 @@ impl App {
         let p = ui.painter();
         if let Some(tex) = logo_tex {
             let slot = vec2(inner.width().min(280.), if small { 48. } else { 58. });
-            let sz = tex.size_vec2() * (slot / tex.size_vec2()).min_elem().min(1.4);
+            let sz = tex.resolution_vec2() * (slot / tex.resolution_vec2()).min_elem().min(1.4);
             y -= sz.y;
             p.image(
                 tex.id(),
@@ -3015,7 +3017,7 @@ impl App {
             if side == 0
                 && slot
                     .ctx()
-                    .data_mut(|d| d.remove_temp::<bool>(Id::new(SEED)))
+                    .data_mut(|d| d.remove_temp::<bool>(Id::unique(SEED)))
                     .unwrap_or(false)
             {
                 keep_resp.request_focus();
