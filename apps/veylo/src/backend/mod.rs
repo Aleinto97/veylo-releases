@@ -1684,8 +1684,8 @@ pub(super) fn names_title_any_for(
 }
 
 /// Build an `AutoplayContext` synchronously from everything already cached in memory for `media`
-/// (display title + original/localized titles, expected runtime, original language, per-title
-/// remembered audio preference, and requested episode number) with zero extra network latency.
+/// (display title + original/localized titles, expected runtime, original language, the audio
+/// language, and requested episode number) with zero extra network latency.
 pub fn autoplay_context_for_media(
     media: &Media,
     video_id: &str,
@@ -1740,10 +1740,14 @@ pub fn autoplay_context_for_media(
         })
         .map(str::to_owned);
 
-    let preferred_language = load_track_pref(&media.key())
-        .and_then(|p| p.audio_lang)
-        .and_then(|code| language_key_of(&code).map(str::to_owned))
-        .or_else(stream_language);
+    // Settings' language, as in the player. Older versions remembered an audio language per title;
+    // nothing can change those any more, so they must not outrank the setting.
+    let preferred_language = stream_language();
+    // English releases carry the display title already.
+    let localized_lookup = preferred_language
+        .as_deref()
+        .filter(|l| *l != "english")
+        .and_then(|_| imdb_of(media));
 
     let episode_code = parse_video_episode(video_id);
     let episode_title = meta
@@ -1752,7 +1756,7 @@ pub fn autoplay_context_for_media(
         .map(|e| e.title.clone())
         .filter(|t| !t.trim().is_empty());
 
-    AutoplayContext {
+    let mut ctx = AutoplayContext {
         titles,
         // A film's year, a show's first-air year: both tell same-named titles apart.
         year: media.first_year(),
@@ -1763,6 +1767,23 @@ pub fn autoplay_context_for_media(
         episode_code,
         episode_title,
         strict_title: true,
+        localized_lookup,
+    };
+    if let Some((imdb, lang)) = ctx
+        .localized_lookup
+        .as_ref()
+        .zip(ctx.preferred_language.as_ref())
+    {
+        let known = cached_localized_titles(imdb, lang);
+        ctx.add_titles(known);
+    }
+    ctx
+}
+
+/// Learns the title's name in the audio language ahead of Play and of the source chooser.
+pub async fn learn_localized_titles(media: &Media) {
+    if let Some((imdb, lang)) = imdb_of(media).zip(stream_language().filter(|l| l != "english")) {
+        let _ = localized_titles(&imdb, &lang).await;
     }
 }
 

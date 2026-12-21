@@ -706,6 +706,53 @@ async fn wikidata_title(m: &Media) -> Option<Value> {
     once(&TITLES, imdb, sparql(query)).await
 }
 
+static LOCAL_TITLES: OnceLock<Mutex<Shared>> = OnceLock::new();
+
+/// The film's or show's titles in a language (a `crate::addons::LANGUAGES` key), from Wikidata:
+/// an Italian release is named "Il Padrino", not "The Godfather". Asked once per title and
+/// language; None when Wikidata can't be reached (asked again next time).
+pub(super) async fn localized_titles(imdb: &str, language: &str) -> Option<Vec<String>> {
+    let digits = imdb.strip_prefix("tt")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let codes: Vec<String> = track_codes(language)
+        .iter()
+        .chain(&["mul"])
+        .map(|c| format!("\"{c}\""))
+        .collect();
+    let query = format!(
+        r#"SELECT DISTINCT ?t WHERE {{ ?f wdt:P345 "{imdb}". {{ ?f rdfs:label ?t }} UNION {{ ?f skos:altLabel ?t }} FILTER(LCASE(LANG(?t)) IN ({})) }} LIMIT 20"#,
+        codes.join(",")
+    );
+    let rows = once(&LOCAL_TITLES, format!("{imdb}/{language}"), sparql(query)).await?;
+    Some(parse_localized_titles(&rows))
+}
+
+/// The titles `localized_titles` already has, without asking.
+pub(super) fn cached_localized_titles(imdb: &str, language: &str) -> Vec<String> {
+    LOCAL_TITLES
+        .get()
+        .and_then(|c| c.lock().ok()?.get(&format!("{imdb}/{language}")).cloned())
+        .and_then(|cell| cell.get().map(parse_localized_titles))
+        .unwrap_or_default()
+}
+
+/// Each title, and once more with its apostrophes as spaces: release names write "dell'Anello"
+/// both as "dellAnello" and as "dell.Anello".
+pub(super) fn parse_localized_titles(rows: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for row in rows.as_array().into_iter().flatten() {
+        let title = field(row, "t").trim();
+        for t in [title.to_owned(), title.replace(['\'', '\u{2019}'], " ")] {
+            if !t.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+                out.push(t);
+            }
+        }
+    }
+    out
+}
+
 fn field<'a>(row: &'a Value, key: &str) -> &'a str {
     row[key]["value"].as_str().unwrap_or_default()
 }
