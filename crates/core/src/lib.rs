@@ -1031,7 +1031,7 @@ impl Core {
                 }))
             };
             let entries = if let Some(key) = scoped_key {
-                let mut q = db.prepare(
+                let mut q = db.prepare_cached(
                     "SELECT video_id, position_ms, duration_ms, watched_ms, watched
                      FROM playback WHERE media_key=?1 AND (watched<>0 OR position_ms>0 OR watched_ms>0)",
                 )?;
@@ -1040,7 +1040,7 @@ impl Core {
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 rows
             } else {
-                let mut q = db.prepare(
+                let mut q = db.prepare_cached(
                     "SELECT p.video_id, p.position_ms, p.duration_ms, p.watched_ms, p.watched
                      FROM playback p JOIN media m ON m.key=p.media_key
                      WHERE m.type=?1 AND m.raw_id=?2 AND (p.watched<>0 OR p.position_ms>0 OR p.watched_ms>0)",
@@ -1067,14 +1067,15 @@ impl Core {
         };
         self.with_db(|db| {
             let ids = if let Some(key) = scoped_key {
-                let mut q =
-                    db.prepare("SELECT video_id FROM playback WHERE media_key=?1 AND watched<>0")?;
+                let mut q = db.prepare_cached(
+                    "SELECT video_id FROM playback WHERE media_key=?1 AND watched<>0",
+                )?;
                 let rows = q
                     .query_map([key], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 rows
             } else {
-                let mut q = db.prepare(
+                let mut q = db.prepare_cached(
                     "SELECT p.video_id FROM playback p JOIN media m ON m.key=p.media_key
                      WHERE m.type=?1 AND m.raw_id=?2 AND p.watched<>0",
                 )?;
@@ -1090,7 +1091,7 @@ impl Core {
     fn history(&self, req: &Value) -> Result<Value> {
         let limit = req["limit"].as_u64().unwrap_or(600).clamp(1, 2000) as i64;
         self.with_db(|db| {
-            let mut q = db.prepare(
+            let mut q = db.prepare_cached(
                 "SELECT m.type,m.raw_id,m.addon_url,m.meta,m.watched,m.position_ms,m.duration_ms,m.video_id,m.saved,m.liked,
                         COALESCE((SELECT MAX(p.updated) FROM playback p WHERE p.media_key=m.key AND (p.watched<>0 OR p.position_ms>0 OR p.watched_ms>0)),m.updated) AS seen
                  FROM media m
