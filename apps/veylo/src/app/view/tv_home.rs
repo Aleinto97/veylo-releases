@@ -29,6 +29,8 @@ pub(in crate::app) enum Press {
     Play,
     /// The remote's MENU: the focused card's actions.
     Menu,
+    /// A number key: that shelf, the first being 0.
+    Shelf(usize),
 }
 /// Where the remote is on the screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -47,6 +49,9 @@ pub(in crate::app) struct Channels {
     pub zone: Zone,
     /// The shelf each page was left on, by name (shelves come and go as catalogs load).
     shelf_of: HashMap<Page, String>,
+    /// Pages the remote has moved on. Until then a page stands on its first shelf, whichever
+    /// that is: Continue watching loads after the catalogs and goes above them.
+    moved: HashSet<Page>,
     /// The card each shelf was left on.
     card_of: HashMap<(Page, String), usize>,
     /// Presses taken for one pass, and that pass.
@@ -65,6 +70,8 @@ pub(in crate::app) struct Channels {
     shelves: Option<(usize, Page, Arc<Vec<Shelf>>)>,
     /// Ask the spine to open (Left from the first card or from Play).
     pub open_spine: bool,
+    /// The shelves' names down the right (see `tv_dial`).
+    pub dial: super::tv_dial::Dial,
     /// The order "Picks for you" was shown in (see `steady`).
     picks_order: Vec<String>,
 }
@@ -85,11 +92,11 @@ pub(in crate::app) const LEFT: f32 = 144.;
 pub(in crate::app) const SAFE_X: f32 = 96.;
 pub(in crate::app) const SAFE_Y: f32 = 54.;
 /// Where the shelf's name sits, and the row under it.
-const SHELF_NAME_Y: f32 = 606.;
-const ROW_TOP: f32 = 664.;
-/// Posters: about seven across. Landscape cards: about five and a half.
+const SHELF_NAME_Y: f32 = 596.;
+const ROW_TOP: f32 = 650.;
+/// Posters: about seven across. Landscape cards: under four, large enough to read from the sofa.
 const POSTER: Vec2 = vec2(218., 327.);
-const LANDSCAPE: Vec2 = vec2(288., 162.);
+const LANDSCAPE: Vec2 = vec2(464., 261.);
 const GAP: f32 = 28.;
 
 /// One 1080p pixel in points on this screen.
@@ -125,6 +132,8 @@ pub(in crate::app) fn step_on(
     let (shelf, card, zone) = at;
     let last = |s: usize| lens.get(s).copied().unwrap_or(0).saturating_sub(1);
     Some(match (zone, press) {
+        (_, Press::Shelf(to)) if to < lens.len() => (to, card, Zone::Cards),
+        (_, Press::Shelf(_)) => at,
         (Zone::Play, Press::Right) if rate => (shelf, card, Zone::Rate),
         (Zone::Rate, Press::Left) => (shelf, card, Zone::Play),
         (Zone::Rate, Press::Down) => (shelf, card, Zone::Cards),
@@ -188,7 +197,10 @@ impl Channels {
                     Key::PageDown => Press::NextShelf,
                     k if k == crate::MEDIA_PLAY => Press::Play,
                     k if k == crate::MENU_KEY => Press::Menu,
-                    _ => return true,
+                    k => match super::tv_dial::shelf_for(k) {
+                        Some(shelf) => Press::Shelf(shelf),
+                        None => return true,
+                    },
                 };
                 taken = true;
                 if *pressed {
@@ -330,6 +342,14 @@ impl App {
             Some(p) if self.page == Page::Picks => self.picks_shelves(&p.pool),
             Some(p) => {
                 let mut v = Vec::new();
+                // What is under way comes first: one press on Play goes on with it.
+                if !p.resume.is_empty() {
+                    v.push(Shelf {
+                        name: "Continue watching".into(),
+                        films: p.resume.clone(),
+                        wide: true,
+                    });
+                }
                 if !p.pool.is_empty() {
                     let films = steady(&self.tv.channels.picks_order, p.pool.clone());
                     self.tv.channels.picks_order = films.iter().map(|m| m.key()).collect();
@@ -337,13 +357,6 @@ impl App {
                         name: "Picks for you".into(),
                         films,
                         wide: false,
-                    });
-                }
-                if !p.resume.is_empty() {
-                    v.push(Shelf {
-                        name: "Continue watching".into(),
-                        films: p.resume.clone(),
-                        wide: true,
                     });
                 }
                 for (name, films) in &p.shelves {
@@ -426,6 +439,7 @@ impl App {
             .channels
             .shelf_of
             .get(&page)
+            .filter(|_| self.tv.channels.moved.contains(&page))
             .and_then(|name| shelves.iter().position(|s| &s.name == name))
             .unwrap_or(0);
         let card_at = |c: &Channels, s: usize| {
@@ -461,7 +475,11 @@ impl App {
                 card = i;
             }
         }
+        self.tv.channels.dial.arrive(page, now);
         let presses = self.tv.channels.take(&ctx);
+        if keys && !presses.is_empty() {
+            self.tv.channels.moved.insert(page);
+        }
         let mut play_now = false;
         let mut menu_now = false;
         if keys {
@@ -474,6 +492,14 @@ impl App {
                 if press == Press::Menu {
                     menu_now = true;
                     continue;
+                }
+                // Also at the ends, where nothing moves: the names say why.
+                if matches!(
+                    press,
+                    Press::Up | Press::Down | Press::PrevShelf | Press::NextShelf | Press::Shelf(_)
+                ) && zone == Zone::Cards
+                {
+                    self.tv.channels.dial.show(now);
                 }
                 match step_on(&lens, (shelf, card, zone), press, rate_here) {
                     None => self.tv.channels.open_spine = true,
@@ -677,37 +703,25 @@ impl App {
                 self.tv_card(&ctx, &p, r, m, row.wide, lift, lamp, u);
             }
             if s == shelf {
-                // The shelves above and below, named at the right edge.
-                let right = 1920. - SAFE_X;
-                let hint = |p: &Painter, y: f32, up: bool, name: &str| {
-                    let g = p.layout_no_wrap(name.to_owned(), strong(22. * u), white(0.62));
-                    let w = g.size().x;
-                    let gx = at(right, 0.).x - w;
-                    p.galley(pos2(gx, y - g.size().y / 2.), g, white(0.62));
-                    // A chevron pointing the way the shelf lies.
-                    let c = pos2(gx - 20. * u, y);
-                    let k = if up { -1. } else { 1. } * 4. * u;
-                    p.line(
-                        vec![c + vec2(-8. * u, -k), c + vec2(0., k), c + vec2(8. * u, -k)],
-                        Stroke::new(2.5 * u, white(0.62)),
+                // The next shelf, named under the row where the eye goes down to it.
+                if let Some(next) = shelves.get(s + 1) {
+                    let y = at(0., ROW_TOP + size.y + 46. + dy).y;
+                    let x = at(left, 0.).x;
+                    let g = p.layout_no_wrap(next.name.clone(), strong(24. * u), white(0.7));
+                    let r = Rect::from_min_max(
+                        pos2(x, y - 20. * u),
+                        pos2(x + 32. * u + g.size().x, y + 20. * u),
                     );
-                    Rect::from_min_max(
-                        pos2(gx - 34. * u, y - 18. * u),
-                        pos2(at(right, 0.).x, y + 18. * u),
-                    )
-                };
-                if s > 0 {
-                    let r = hint(&p, at(0., SHELF_NAME_Y + dy).y, true, &shelves[s - 1].name);
-                    if ui
-                        .interact(r, Id::unique(("tv-shelf-up", page)), Sense::click())
-                        .clicked()
-                    {
-                        jump = Some(s - 1);
-                    }
-                }
-                if s + 1 < shelves.len() {
-                    let below = ROW_TOP + card_size(row.wide).y + 30.;
-                    let r = hint(&p, at(0., below + dy).y, false, &shelves[s + 1].name);
+                    let c = pos2(x + 9. * u, y);
+                    p.line(
+                        vec![
+                            c + vec2(-9., -4.) * u,
+                            c + vec2(0., 5.) * u,
+                            c + vec2(9., -4.) * u,
+                        ],
+                        Stroke::new(3. * u, white(0.7)),
+                    );
+                    p.galley(pos2(x + 32. * u, y - g.size().y / 2.), g, white(0.7));
                     if ui
                         .interact(r, Id::unique(("tv-shelf-down", page)), Sense::click())
                         .clicked()
@@ -720,11 +734,20 @@ impl App {
                 }
             }
         }
+        let names: Vec<&str> = shelves.iter().map(|s| s.name.as_str()).collect();
+        if let Some(to) = self.tv_dial(ui, screen, &names, shelf, still) {
+            jump = Some(to);
+            zone = Zone::Cards;
+        }
+        if clicked.is_some() || jump.is_some() {
+            self.tv.channels.moved.insert(page);
+        }
         if let Some(i) = clicked {
             card = i;
             zone = Zone::Cards;
         }
-        if let Some(s) = jump {
+        if let Some(s) = jump.filter(|s| *s != shelf) {
+            self.tv.channels.dial.show(now);
             self.tv
                 .channels
                 .card_of
@@ -1017,23 +1040,23 @@ impl App {
                 C::from_black_alpha(220),
                 true,
             );
-            let name = limited(p, &m.name, head(24. * u), WHITE, r.width() - 28. * u, 1);
+            let name = limited(p, &m.name, head(30. * u), WHITE, r.width() - 40. * u, 1);
             let sub = discovery::continue_subtitle(&status);
             let line = limited(
                 p,
                 &sub,
-                strong(20. * u),
-                white(0.78),
-                r.width() - 28. * u,
+                strong(24. * u),
+                white(0.82),
+                r.width() - 40. * u,
                 1,
             );
-            let ly = r.bottom() - 18. * u - line.size().y;
+            let ly = r.bottom() - 26. * u - line.size().y;
             p.galley(
-                pos2(r.left() + 14. * u, ly - name.size().y - 2. * u),
+                pos2(r.left() + 20. * u, ly - name.size().y - 2. * u),
                 name,
                 WHITE,
             );
-            p.galley(pos2(r.left() + 14. * u, ly), line, white(0.78));
+            p.galley(pos2(r.left() + 20. * u, ly), line, white(0.82));
         }
         if backend::in_progress(&status) {
             let track = Rect::from_min_max(
@@ -1287,6 +1310,20 @@ mod tests {
         );
     }
     #[test]
+    fn a_number_key_goes_to_that_shelf_from_anywhere_and_never_past_the_last() {
+        let lens = [2, 3, 4];
+        for zone in [Zone::Cards, Zone::Play, Zone::Rate] {
+            assert_eq!(
+                step_on(&lens, (0, 1, zone), Press::Shelf(2), true),
+                Some((2, 1, Zone::Cards))
+            );
+            assert_eq!(
+                step_on(&lens, (0, 1, zone), Press::Shelf(3), true),
+                Some((0, 1, zone))
+            );
+        }
+    }
+    #[test]
     fn the_focused_card_keeps_the_first_place() {
         // Whatever card has the focus, it stands at the row's left edge once the row lands.
         for i in 0..6 {
@@ -1296,12 +1333,12 @@ mod tests {
         assert_eq!(card_x(3, 2., false), POSTER.x + GAP);
     }
     #[test]
-    fn about_seven_posters_and_five_and_a_half_landscape_cards_fit_across() {
+    fn about_seven_posters_and_under_four_landscape_cards_fit_across() {
         let room = 1920. - LEFT;
         let posters = room / (POSTER.x + GAP);
         let wide = room / (LANDSCAPE.x + GAP);
         assert!((6.5..7.5).contains(&posters), "{posters}");
-        assert!((5.2..5.8).contains(&wide), "{wide}");
+        assert!((3.4..3.9).contains(&wide), "{wide}");
         // Everything interactive stays inside the 5% the set may hide.
         const { assert!(LEFT > SAFE_X) };
         const { assert!(ROW_TOP + POSTER.y * (1. + FOCUS_SCALE) / 2. < 1080. - SAFE_Y) };

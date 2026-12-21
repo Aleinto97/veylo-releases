@@ -6,6 +6,7 @@ pub(super) mod discovery;
 mod search;
 mod stage;
 mod tv_confirm;
+mod tv_dial;
 mod tv_empty;
 mod tv_home;
 mod tv_kit;

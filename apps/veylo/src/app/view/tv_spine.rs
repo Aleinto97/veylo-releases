@@ -264,14 +264,15 @@ impl App {
                 }
                 let p = ui.painter();
                 let shade = |a: f32| C::from_black_alpha((a.clamp(0., 1.) * 255.).round() as u8);
-                // At rest a soft shade keeps the icons legible on a bright picture; open,
-                // a scrim darkens the page so the names read and the page steps back.
+                // At rest a soft shade keeps the icons legible on a bright picture; open, the
+                // names stand on solid ground (nothing of the page shows through them) and the
+                // page steps back.
                 let rest = [(0., 0.5), (0.14, 0.)];
-                let scrim = [(0., 0.95), (0.22, 0.88), (0.5, 0.4), (0.8, 0.)];
+                let scrim = [(0., 1.), (0.23, 1.), (0.36, 0.62), (0.8, 0.3), (1., 0.3)];
                 art::sheet(
                     p,
                     screen,
-                    &[0., 0.14, 0.22, 0.5, 0.8, 1.],
+                    &[0., 0.14, 0.23, 0.36, 0.8, 1.],
                     &[0., 1.],
                     None,
                     |x, _| {
