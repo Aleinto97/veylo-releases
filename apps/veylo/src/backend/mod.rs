@@ -1101,6 +1101,16 @@ fn episodes_from_meta(meta: &Value) -> Vec<Episode> {
     episodes
 }
 
+/// The episodes a title's page lists. A film an add-on lists with itself as its one video
+/// (Kitsu does this for every anime film) is a film: no "Season 1" of one "Episode 1".
+fn title_episodes(kind: &str, id: &str, meta: &Value) -> Vec<Episode> {
+    let episodes = episodes_from_meta(meta);
+    match episodes.as_slice() {
+        [only] if kind == "movie" && only.id == id => Vec::new(),
+        _ => episodes,
+    }
+}
+
 /// Title details kept this long: a catalog's metadata (ratings, new episodes) moves on.
 const TITLE_META_TTL: Duration = Duration::from_secs(30 * 60);
 static TITLE_META_CACHE: OnceLock<Mutex<HashMap<String, (std::time::Instant, TitleMeta)>>> =
@@ -1168,7 +1178,7 @@ pub async fn title_meta(media: &Media) -> Result<TitleMeta> {
         (Err(e), None) => return Err(e),
     };
     let meta = &meta;
-    let episodes = episodes_from_meta(meta);
+    let episodes = title_episodes(&media.kind, &media.id, meta);
     let mut trailers: Vec<Trailer> = Vec::new();
     for t in meta["trailerStreams"].as_array().into_iter().flatten() {
         trailers.push(Trailer {
@@ -2744,6 +2754,21 @@ mod tests {
             "keyed like the same title from Cinemeta"
         );
         assert_eq!(titles[0].raw["runtime"], "173 min");
+    }
+
+    /// Regression: Kitsu's anime films (Spirited Away, …) list themselves as their one video,
+    /// and their pages showed a "Season 1" strip with a lone "Episode 1" card.
+    #[test]
+    fn a_film_listed_as_its_own_one_video_has_no_episodes() {
+        let film = json!({"id": "kitsu:12785", "type": "movie", "videos": [
+            {"id": "kitsu:12785", "season": 1, "episode": 1, "title": "Episode 1"}]});
+        assert!(title_episodes("movie", "kitsu:12785", &film).is_empty());
+        // A series of one episode keeps it, and so does a film with parts of its own.
+        assert_eq!(title_episodes("series", "kitsu:12785", &film).len(), 1);
+        let parts = json!({"videos": [{"id": "yt:1", "title": "Part 1"}, {"id": "yt:2", "title": "Part 2"}]});
+        assert_eq!(title_episodes("movie", "yt:film", &parts).len(), 2);
+        let other = json!({"videos": [{"id": "yt:1", "title": "Part 1"}]});
+        assert_eq!(title_episodes("movie", "yt:film", &other).len(), 1);
     }
 
     #[test]
