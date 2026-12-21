@@ -104,6 +104,7 @@ mod account;
 mod android;
 mod app;
 mod art;
+mod art_disk;
 mod icons;
 mod insets;
 mod light;
