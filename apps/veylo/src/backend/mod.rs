@@ -38,6 +38,7 @@ macro_rules! static_re {
 
 mod account;
 mod downloads;
+mod home_snapshot;
 mod metadata;
 mod open;
 mod releases;
@@ -47,6 +48,7 @@ mod subtitles;
 mod telemetry;
 pub use account::*;
 pub use downloads::*;
+pub use home_snapshot::*;
 pub use metadata::*;
 pub use open::*;
 pub use releases::*;
