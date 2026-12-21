@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Set Veylo's release version: [package] version in apps/veylo/Cargo.toml and the matching entry in
-# Cargo.lock (the workspace's), in one step. A push to main that raises it publishes a release
+# Cargo.lock (the workspace's), and the app's line in licenses/THIRD_PARTY_RUST.html (CI compares
+# that page with Cargo.lock), in one step. A push to main that raises it publishes a release
 # (.github/workflows/release.yml). Nothing else holds the version: the app reads CARGO_PKG_VERSION,
 # and the Android versionCode (major*10000 + minor*100 + patch) and the macOS Info.plist are derived
 # from it at package time (tools/native/).
@@ -24,9 +25,10 @@ cargo_lock="$root/Cargo.lock"
 
 # Direct rewrites (no temporary files): only the [package] version line, and only the lock entry of
 # the veylo package itself, so no dependency is touched and no network is needed.
-python3 - "$ver" "$cargo_toml" "$cargo_lock" <<'PYEOF'
+notices="$root/licenses/THIRD_PARTY_RUST.html"
+python3 - "$ver" "$cargo_toml" "$cargo_lock" "$notices" <<'PYEOF'
 import re, sys
-ver, cargo_toml, cargo_lock = sys.argv[1:4]
+ver, cargo_toml, cargo_lock, notices = sys.argv[1:5]
 
 with open(cargo_toml, encoding="utf-8") as f:
     src = f.read()
@@ -43,7 +45,15 @@ lock, n = re.subn(r'(\[\[package\]\]\nname = "veylo"\nversion = ")([^"]+)(")', r
 assert n == 1, f"No veylo package in {cargo_lock}"
 with open(cargo_lock, "w", encoding="utf-8") as f:
     f.write(lock)
+
+# newline="": the page's own line endings stay as they are.
+with open(notices, encoding="utf-8", newline="") as f:
+    page = f.read()
+page, n = re.subn(r'(crates\.io/crates/veylo">veylo )[^<]+(<)', rf'\g<1>{ver}\g<2>', page)
+assert n == 1, f"No veylo line in {notices}"
+with open(notices, "w", encoding="utf-8", newline="") as f:
+    f.write(page)
 PYEOF
 
 # Prove it: the same parse tools/release.sh and release.yml use.
-(. "$root/tools/native/common.sh"; [ "$version" = "$ver" ] && echo "Bumped Veylo to $ver (apps/veylo/Cargo.toml, Cargo.lock; Android versionCode $version_code).")
+(. "$root/tools/native/common.sh"; [ "$version" = "$ver" ] && echo "Bumped Veylo to $ver (apps/veylo/Cargo.toml, Cargo.lock, licence notices; Android versionCode $version_code).")
