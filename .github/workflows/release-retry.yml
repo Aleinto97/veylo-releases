@@ -26,7 +26,9 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           jobs=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100")
-          failures=$(echo "$jobs" | jq '[.jobs[] | select(.conclusion == "failure")] | length')
+          # The CI gate's ci-ok job fails whenever a job it needs was cancelled, so it is a
+          # consequence, not a build/test error: it does not count as a failure here.
+          failures=$(echo "$jobs" | jq '[.jobs[] | select(.conclusion == "failure" and (.name | test("(^|/ )ci-ok$") | not))] | length')
           unacquired=$(echo "$jobs" | jq '[.jobs[] | select(.conclusion == "cancelled" and ((.steps // []) | length) == 0)] | length')
           other_cancelled=$(echo "$jobs" | jq '[.jobs[] | select(.conclusion == "cancelled" and ((.steps // []) | length) > 0)] | length')
           echo "Release run $RUN_ID attempt $ATTEMPT: failures=$failures unacquired_cancelled=$unacquired other_cancelled=$other_cancelled" | tee -a "$GITHUB_STEP_SUMMARY"
