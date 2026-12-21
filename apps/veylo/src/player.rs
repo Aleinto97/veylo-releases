@@ -3139,13 +3139,13 @@ fn key_gate(focused: bool, menu: bool, plain: bool, tv: bool, blind: bool) -> Ke
     }
 }
 
-/// The C key: `(enable, next)`. Turning disabled subtitles back on shows the
-/// selected track before cycling to another one.
 /// Whether a progress report carries the title's metadata: the session's first and last do,
 /// the ones every ten seconds between them only merge where playback is.
 fn with_meta(sent: bool, last: bool) -> bool {
     !sent || last
 }
+/// The C key: `(enable, next)`. Turning disabled subtitles back on shows the
+/// selected track before cycling to another one.
 fn subtitle_key(enabled: bool, has_source: bool) -> (bool, bool) {
     if enabled {
         (false, true)
