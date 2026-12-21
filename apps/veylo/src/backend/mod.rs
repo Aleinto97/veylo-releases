@@ -934,13 +934,21 @@ pub async fn set_episodes_watched(
     Ok(())
 }
 
-/// Stop tracking a title: its history, progress, marks and rating are deleted from the store.
+/// Stop tracking a title: its history, progress and marks go. A saved or liked title stays in the
+/// Library with nothing watched; any other is deleted from the store.
 pub async fn forget(media: &Media) -> Result<()> {
     // Wait for any in-flight playback progress write so it cannot recreate the row right after DELETE.
     flush_progress().await;
-    exec(json!({"op":"forget","type":media.kind,"id":media.id,"addon_url":media.addon_url}))
-        .await?;
-    sync_forgotten(media);
+    let done =
+        exec(json!({"op":"forget","type":media.kind,"id":media.id,"addon_url":media.addon_url}))
+            .await?;
+    if done["kept"] == true {
+        // The cleared record goes out like any other change; a deletion would take the title
+        // off your other devices.
+        sync_soon();
+    } else {
+        sync_forgotten(media);
+    }
     Ok(())
 }
 

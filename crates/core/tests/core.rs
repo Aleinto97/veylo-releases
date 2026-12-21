@@ -789,6 +789,68 @@ async fn episode_progress_feedback_validation_and_transaction_rollback() {
     );
 }
 
+/// "Remove from Continue watching" on a saved, liked film clears what was watched, on this device
+/// and on the others, and keeps it saved and liked. A title that is neither is deleted.
+#[tokio::test]
+async fn forgetting_keeps_saved_and_liked_titles_on_every_device() {
+    let (here, there) = (Data::new(), Data::new());
+    let (here, there) = (here.core(), there.core());
+    let addon = "https://a.test/manifest.json";
+    let ask = |op: &str, id: &str, extra: Value| {
+        let mut req = json!({"op":op,"type":"movie","id":id,"addon_url":addon});
+        req.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        req
+    };
+    let watch = json!({"position_ms":40_000,"duration_ms":100_000,"watched_ms":40_000});
+    for id in ["tt1", "tt2"] {
+        here.execute(ask("progress", id, watch.clone()))
+            .await
+            .unwrap();
+    }
+    here.execute(ask("set_library", "tt1", json!({"saved":true})))
+        .await
+        .unwrap();
+    here.execute(ask("feedback", "tt1", json!({"value":1})))
+        .await
+        .unwrap();
+    let everything = json!({"op":"sync_changes","media_since":0,"playback_since":0,"since":0});
+    let send = |changes: Value| json!({"op":"sync_apply","media":changes["media"],"playback":changes["playback"]});
+    there
+        .execute(send(here.execute(everything.clone()).await.unwrap()))
+        .await
+        .unwrap();
+
+    let kept = here.execute(ask("forget", "tt1", json!({}))).await.unwrap();
+    assert_eq!(kept["kept"], true);
+    let gone = here.execute(ask("forget", "tt2", json!({}))).await.unwrap();
+    assert_eq!(gone["kept"], false);
+    there
+        .execute(send(here.execute(everything).await.unwrap()))
+        .await
+        .unwrap();
+
+    for (name, core) in [("here", &here), ("there", &there)] {
+        let library = core.execute(json!({"op":"library"})).await.unwrap();
+        let film = library["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "tt1")
+            .unwrap_or_else(|| panic!("{name}: the saved film is gone"));
+        assert_eq!(film["library"], true, "{name}");
+        assert_eq!(film["liked"], 1, "{name}");
+        assert_eq!(film["position_ms"], 0, "{name}");
+        assert_eq!(film["watched_ms"], 0, "{name}");
+        let at = core
+            .execute(ask("playback", "tt1", json!({"video_id":"tt1"})))
+            .await
+            .unwrap();
+        assert_eq!(at["position_ms"], 0, "{name}");
+    }
+}
+
 #[tokio::test]
 async fn curated_relationships_keep_addon_provenance_when_known_ids_merge() {
     let d = Data::new();
