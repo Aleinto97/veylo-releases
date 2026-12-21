@@ -472,8 +472,10 @@ impl App {
                     ui,
                     "That is tonight\u{2019}s duel. Start a new night for fresh pairs.",
                 );
+                // The same new night as the header's: the moods go from the taste too, not
+                // only from the chips.
                 if tab(ui, "New night", false) {
-                    self.duel.reset();
+                    self.start_new_night();
                 }
             }
             if self.anchor.is_some() || self.library.iter().any(|f| f.liked > 0) {
@@ -1013,6 +1015,19 @@ impl Duel {
     pub fn wins(&self, m: &Film) -> u32 {
         self.wins.get(&m.key()).copied().unwrap_or(0)
     }
+    /// Where the mood `label` stands among tonight's, if it is on (case aside, as the chips).
+    pub fn mood_at(&self, label: &str) -> Option<usize> {
+        self.moods
+            .iter()
+            .position(|(l, _)| l.eq_ignore_ascii_case(label))
+    }
+    /// Fresh pairs from a pool that changed (a reload), the same night: the votes go, the
+    /// moods stay on, as they do in the taste the pool is ranked by.
+    pub fn restart(&mut self) {
+        let moods = std::mem::take(&mut self.moods);
+        self.reset();
+        self.moods = moods;
+    }
     /// A new night: forget every vote, shortlist and active moods, keeping filters & view choice.
     pub fn reset(&mut self) {
         let browse = self.browse;
@@ -1462,12 +1477,7 @@ impl App {
         self.duel.pair(pool)
     }
     fn toggle_picks_mood(&mut self, label: String, phrase: String) {
-        if let Some(i) = self
-            .duel
-            .moods
-            .iter()
-            .position(|(l, _)| l.eq_ignore_ascii_case(&label))
-        {
+        if let Some(i) = self.duel.mood_at(&label) {
             self.duel.moods.remove(i);
             if let Some(b) = self.brain.as_mut() {
                 let ev = b.set_mood(&label, None);
@@ -3106,6 +3116,21 @@ mod tests {
         // A short window never shrinks them below the minimum.
         assert_eq!(h(352., 100.), 316.8);
         assert_eq!(h(200., 50.), 300.);
+    }
+    /// Regression: a reload (an add-on installed, an account sync) took the mood chips away
+    /// while the taste kept ranking by the moods; a mood turned off before its embedding
+    /// answered came back on in the taste.
+    #[test]
+    fn a_reload_keeps_tonights_moods_and_a_new_night_drops_them() {
+        let pool: Films = (1..=3).map(film).collect();
+        let mut duel = Duel::default();
+        duel.moods.push(("Cozy".into(), "warm and gentle".into()));
+        duel.keep(&pool[0], &pool[1]);
+        duel.restart();
+        assert_eq!(duel.votes, 0);
+        assert_eq!(duel.mood_at("cozy"), Some(0));
+        duel.reset();
+        assert_eq!(duel.mood_at("Cozy"), None);
     }
     #[test]
     fn duel_pairs_the_first_two_and_needs_two() {

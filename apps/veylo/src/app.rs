@@ -584,7 +584,8 @@ impl App {
         self.programme = None;
         self.selection = None;
         self.picks.clear();
-        self.duel.reset();
+        // The same night: the moods stay on (the taste reloaded below keeps them too).
+        self.duel.restart();
         self.feature = 0;
         self.rank_id += 1;
         if let Some(task) = self.ranking.take() {
@@ -1649,7 +1650,9 @@ impl App {
                     self.programme = None;
                     self.picks = list;
                 }
-                Msg::MoodApplied(label, emb) => {
+                // Not for a mood turned off (or a night cleared) while its words were embedded:
+                // the taste would rank by a mood no chip shows.
+                Msg::MoodApplied(label, emb) if self.duel.mood_at(&label).is_some() => {
                     if let Some(b) = self.brain.as_mut() {
                         let ev = b.set_mood(&label, emb);
                         brain::persist(b, Some(&ev));
