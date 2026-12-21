@@ -835,6 +835,10 @@ impl App {
         if let Some(video) = play_video_ahead(&self.known(&m)) {
             backend::prefetch_sources(&m.kind, &video);
         }
+        if let Ok(rt) = backend::runtime() {
+            let film = m.clone();
+            rt.spawn(async move { backend::learn_localized_titles(&film).await });
+        }
         let n = m.clone();
         self.jobs.run(async move {
             Msg::Detail(
@@ -1162,9 +1166,11 @@ impl App {
         let id = self.source_id;
         self.sources = Some((video.clone(), None));
         self.jobs.run(async move {
-            let (mut list, _) = backend::sources(&media.kind, &video)
-                .await
-                .unwrap_or_default();
+            let (found, ()) = tokio::join!(
+                backend::sources(&media.kind, &video),
+                backend::learn_localized_titles(&media)
+            );
+            let (mut list, _) = found.unwrap_or_default();
             backend::classify_manual_sources(&mut list, &media, &video);
             list.retain(|s| {
                 s.kind == backend::SourceKind::Direct

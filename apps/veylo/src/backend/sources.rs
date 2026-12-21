@@ -69,7 +69,7 @@ impl std::fmt::Debug for Source {
 }
 
 /// Full metadata and playback context passed to Autoplay so it can match localized titles,
-/// pick the right language (including per-title preference & original-language fallback), reject
+/// pick the right language (with the original language as fallback), reject
 /// hidden trailers/extras by runtime, and fit the stream bitrate to the current connection.
 #[derive(Clone, Debug, Default)]
 pub struct AutoplayContext {
@@ -82,7 +82,7 @@ pub struct AutoplayContext {
     /// Expected duration in seconds (free metadata / Cinemeta / TVmaze / TMDB) for pre-probe
     /// bitrate estimation and hidden trailer/clip rejection.
     pub expected_seconds: Option<f64>,
-    /// Preferred audio language key (per-title remembered track pref or global `stream_language`).
+    /// Preferred audio language key (Settings' `stream_language`).
     pub preferred_language: Option<String>,
     /// Film/show's original language key, used as fallback when preferred language isn't present.
     pub original_language: Option<String>,
@@ -93,9 +93,29 @@ pub struct AutoplayContext {
     pub episode_title: Option<String>,
     /// When true, autoplay never silently plays an off-title source (only exact title matches).
     pub strict_title: bool,
+    /// IMDb id to look the title up by in `preferred_language`, when that isn't English: releases
+    /// in that language carry its title ("Il Padrino"), which must not read as another film.
+    pub localized_lookup: Option<String>,
 }
 
+/// How long after Play is pressed the title's name in your language may still be waited for. The
+/// add-ons are asked at the same time and usually take longer.
+const LOCALIZED_TITLE_WAIT: Duration = Duration::from_millis(3500);
+
 impl AutoplayContext {
+    /// Adds the titles a release in the preferred language may be named by.
+    pub(super) fn add_titles(&mut self, found: Vec<String>) {
+        // Without a display title nothing is matched by name: keep it so.
+        if self.titles.is_empty() {
+            return;
+        }
+        for t in found {
+            if !self.titles.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+                self.titles.push(t);
+            }
+        }
+    }
+
     pub fn simple(title: &str, year: Option<i32>, pack_episodes: Option<usize>) -> Self {
         Self {
             titles: if title.trim().is_empty() {
@@ -1421,10 +1441,16 @@ pub async fn autoplay(
 }
 
 /// Play's automatic choice with full metadata context (localized titles, runtime, original
-/// language, per-title audio preference, episode validation, and connection-aware bitrate fitting).
-pub async fn autoplay_for(kind: &str, video_id: &str, ctx: AutoplayContext) -> Pick {
+/// language, audio language, episode validation, and connection-aware bitrate fitting).
+pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) -> Pick {
     let started = std::time::Instant::now();
     dev_log("autoplay: start");
+    let localized = ctx
+        .localized_lookup
+        .clone()
+        .zip(ctx.preferred_language.clone())
+        .zip(RUNTIME.get())
+        .map(|((imdb, lang), rt)| rt.spawn(async move { localized_titles(&imdb, &lang).await }));
     // While slower add-ons answer, gently pre-warm only the top 3 exact-title files (never a
     // full burst) so their probes are already cached when the final list arrives.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Source>>();
@@ -1455,6 +1481,12 @@ pub async fn autoplay_for(kind: &str, video_id: &str, ctx: AutoplayContext) -> P
     tokio::pin!(fetch, early);
     let mut list =
         tokio::select! { biased; res = &mut fetch => res, _ = &mut early => fetch.await };
+    if let Some(lookup) = localized {
+        let until = tokio::time::Instant::from_std(started + LOCALIZED_TITLE_WAIT);
+        if let Ok(Ok(Some(found))) = tokio::time::timeout_at(until, lookup).await {
+            ctx.add_titles(found);
+        }
+    }
     classify_sources(&mut list, &ctx);
     let order = play_order_with_ctx(&list, &ctx);
     let listed = started.elapsed().as_millis();
@@ -4075,6 +4107,66 @@ mod match_tests {
                 "behaviorHints": {"filename": name, "videoSize": bytes}
             }),
         )
+    }
+
+    #[test]
+    fn a_release_named_in_your_language_is_the_film_and_plays_first() {
+        let rows = json!([
+            {"t": {"value": "Il padrino"}},
+            {"t": {"value": "Il Signore degli Anelli - La Compagnia dell'Anello"}},
+        ]);
+        let found = parse_localized_titles(&rows);
+        assert_eq!(
+            found.len(),
+            3,
+            "the apostrophe spelled both ways: {found:?}"
+        );
+
+        let mut film = AutoplayContext {
+            titles: vec!["The Godfather".into()],
+            year: Some(1972),
+            preferred_language: Some("italian".into()),
+            strict_title: true,
+            ..Default::default()
+        };
+        let list = vec![
+            mk(
+                "The.Godfather.1972.2160p.BluRay.REMUX.HDR.mkv",
+                60_000_000_000,
+            ),
+            mk(
+                "Il.Padrino.1972.iTA.ENG.1080p.BluRay.x264.mkv",
+                10_000_000_000,
+            ),
+            mk("Il.Padrino.Parte.II.1974.iTA.ENG.1080p.mkv", 11_000_000_000),
+        ];
+        // The English title alone takes the Italian release for another film.
+        let mut before = list.clone();
+        classify_sources(&mut before, &film);
+        assert!(before[1].off_title);
+
+        film.add_titles(found);
+        let mut list = list;
+        classify_sources(&mut list, &film);
+        assert!(!list[0].off_title && !list[1].off_title);
+        assert!(list[2].off_title, "the sequel stays another film");
+        let order = play_order_with_ctx(&list, &film);
+        assert!(order[0].filename.starts_with("Il.Padrino.1972"));
+
+        let ring = AutoplayContext {
+            titles: parse_localized_titles(&rows),
+            year: Some(2001),
+            strict_title: true,
+            ..Default::default()
+        };
+        for name in [
+            "Il.Signore.degli.Anelli.La.Compagnia.dell.Anello.2001.iTA.1080p.mkv",
+            "Il Signore degli Anelli - La Compagnia dell'Anello (2001) ITA 1080p.mkv",
+        ] {
+            let mut one = vec![mk(name, 9_000_000_000)];
+            classify_sources(&mut one, &ring);
+            assert!(!one[0].off_title, "{name}");
+        }
     }
 
     #[test]
