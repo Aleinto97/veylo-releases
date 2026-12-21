@@ -18,8 +18,10 @@ use std::{
 };
 type Film = Arc<Media>;
 type Films = Vec<Film>;
+mod revised;
 pub(crate) mod view;
 mod watched;
+use revised::Revised;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 enum Page {
     #[default]
@@ -42,7 +44,8 @@ enum Msg {
     SavedRows(u64, Vec<(usize, String, Films)>),
     /// Every live shelf of this load has answered (or failed).
     RowsDone(u64),
-    Library(Films, Vec<backend::Seen>, Option<Film>),
+    /// A library reload: which one, the library, the history and the last title played.
+    Library(u64, Films, Vec<backend::Seen>, Option<Film>),
     Picks(u64, Films, Box<brain::Brain>),
     MoodApplied(String, Option<Vec<f32>>),
     Results(u64, Result<(Films, Vec<String>), ()>),
@@ -303,15 +306,22 @@ pub struct App {
     art: art::Cache,
     page: Page,
     rows: BTreeMap<usize, (String, Films)>,
-    library: Films,
+    /// What the viewer kept, liked or watched (its revision moves with every change).
+    library: Revised<Films>,
     /// Full viewing history with timestamps (newest first) for Library's "This week" & months.
-    viewing_history: Vec<backend::Seen>,
+    viewing_history: Revised<Vec<backend::Seen>>,
+    /// The newest library reload asked for: an older one that answers late is dropped.
+    library_asked: std::cell::Cell<u64>,
+    /// The library reload on show.
+    library_applied: u64,
     /// The most recently watched/started title for the top-bar quick-resume pill.
     last_played: Option<Film>,
     /// Narrow Picks to the viewer's Saved titles (from Library's "Pick from Saved" or Picks filter).
     picks_saved_only: bool,
     library_query: String,
     library_order: usize,
+    /// Library's lists, kept until what they are made of changes.
+    library_lists: Option<Arc<view::collection::LibraryLists>>,
     search_films: bool,
     search_short: bool,
     catalog_id: u64,
@@ -385,10 +395,13 @@ pub struct App {
     lookup: std::collections::HashMap<String, std::collections::HashMap<String, Film>>,
     rank_at: Option<Instant>,
     loading_since: Instant,
-    /// Home: shelves still showing what the last launch saved, live shelves that arrived in this
-    /// load, whether all of them have answered, and whether a live Home has loaded since launch.
+    /// Home: shelves still showing what the last launch saved (or the load before this one), live
+    /// shelves that arrived in this load, whether all of them have answered, and whether a live
+    /// Home has loaded since launch.
     saved_rows: HashSet<usize>,
     live_rows: usize,
+    /// The Home load under way (aborted when another replaces it).
+    shelf_load: Option<tokio::task::JoinHandle<()>>,
     rows_done: bool,
     home_loaded: bool,
     selection: Option<Film>,
@@ -433,12 +446,15 @@ impl App {
             art: Default::default(),
             page: Page::Home,
             rows: Default::default(),
-            library: vec![],
-            viewing_history: vec![],
+            library: Default::default(),
+            viewing_history: Default::default(),
+            library_asked: std::cell::Cell::new(0),
+            library_applied: 0,
             last_played: None,
             picks_saved_only: false,
             library_query: String::new(),
             library_order: 0,
+            library_lists: None,
             search_films: false,
             search_short: false,
             catalog_id: 0,
@@ -504,6 +520,7 @@ impl App {
             loading_since: Instant::now(),
             saved_rows: HashSet::new(),
             live_rows: 0,
+            shelf_load: None,
             rows_done: false,
             home_loaded: false,
             selection: None,
@@ -543,8 +560,10 @@ impl App {
         self.loading_since = Instant::now();
         self.catalog_id += 1;
         let generation = self.catalog_id;
-        self.rows.clear();
-        self.saved_rows.clear();
+        // The shelves on show stay until this load replaces them (each as it answers, the rest
+        // when every catalogue has: see `RowsDone`), so Home does not go blank on a provider
+        // change or an account sync.
+        self.saved_rows = self.rows.keys().copied().collect();
         self.live_rows = 0;
         self.rows_done = false;
         // Until a live Home has loaded (an account sync can start a second load at launch), the
@@ -576,7 +595,11 @@ impl App {
         self.jobs
             .run(async move { Msg::Providers(generation, addons::overview().await.addons) });
         let jobs = self.jobs.clone();
-        backend::runtime().unwrap().spawn(async move {
+        // The load this one replaces stops asking: its answers would be dropped anyway.
+        if let Some(task) = self.shelf_load.take() {
+            task.abort();
+        }
+        self.shelf_load = Some(backend::runtime().unwrap().spawn(async move {
             let mut shelves = tokio::task::JoinSet::new();
             let j = jobs.clone();
             shelves.spawn(async move {
@@ -618,16 +641,27 @@ impl App {
             }
             while shelves.join_next().await.is_some() {}
             jobs.post(Msg::RowsDone(generation));
-        });
+        }));
     }
     fn reload_library(&self) {
-        self.jobs.run(async {
+        let asked = self.library_asked.get() + 1;
+        self.library_asked.set(asked);
+        self.jobs.run(async move {
             backend::flush_progress().await;
             let (library, history) = tokio::join!(backend::library(), backend::viewing_history(),);
             let history = history.unwrap_or_default();
             let last_played = history.first().map(|s| Arc::new(s.media.clone()));
-            Msg::Library(films(library.unwrap_or_default()), history, last_played)
+            Msg::Library(
+                asked,
+                films(library.unwrap_or_default()),
+                history,
+                last_played,
+            )
         });
+    }
+    /// A library reload asked for earlier is still out.
+    fn library_loading(&self) -> bool {
+        self.library_asked.get() > self.library_applied
     }
     fn reload_providers(&self) {
         let generation = self.catalog_id;
@@ -1022,7 +1056,7 @@ impl App {
                 updated.push(f.clone());
             }
         }
-        self.library = updated;
+        self.library = updated.into();
         self.programme = None;
         self.jobs.run(async move {
             backend::flush_progress().await;
@@ -1573,9 +1607,14 @@ impl App {
                         backend::save_home_rows(&rows);
                     }
                 }
-                Msg::Library(list, history, last_played) => {
+                // Only the newest reload: an older one that answers late would undo what came
+                // after it (a change saved meanwhile, a title forgotten).
+                Msg::Library(asked, list, history, last_played)
+                    if asked == self.library_asked.get() =>
+                {
+                    self.library_applied = asked;
                     self.programme = None;
-                    self.viewing_history = history;
+                    self.viewing_history = history.into();
                     self.last_played = last_played;
                     self.lookup.clear();
                     for m in &list {
@@ -1584,7 +1623,7 @@ impl App {
                             .or_default()
                             .insert(m.id.clone(), m.clone());
                     }
-                    self.library = list;
+                    self.library = list.into();
                     self.rank_at = Some(Instant::now());
                 }
                 Msg::Forgotten(ok) => {
@@ -1668,7 +1707,12 @@ impl App {
                     self.extras.entry(k).or_default().art = Some(art.map(Arc::new));
                 }
                 Msg::Depth(k, mut depth) => {
-                    let entry = self.extras.entry(k).or_default();
+                    // The film's entry was dropped while this was on its way (the cache was
+                    // full): an entry made from this alone would hold the slow sources' artwork
+                    // as if the fast ones had answered, and they would never be asked again.
+                    let Some(entry) = self.extras.get_mut(&k) else {
+                        continue;
+                    };
                     if let Some(wiki) = depth.wiki.take() {
                         // Fills only what the fast sources lacked; the logo and backdrop stay put.
                         let art = entry
@@ -1734,6 +1778,10 @@ impl App {
                 Msg::Changed(m, ok) => {
                     self.pending.remove(&m.key());
                     if ok {
+                        // A reload asked before this change was stored may answer without it.
+                        if self.library_loading() {
+                            self.reload_library();
+                        }
                         self.library.retain(|n| !same(n, &m));
                         self.lookup
                             .entry(m.kind.clone())
@@ -2048,6 +2096,8 @@ impl eframe::App for App {
             {
                 ctx.request_repaint();
             }
+            // What pointer mode left are the remote's own presses: keys are in hand.
+            crate::glass::keys_taken(ctx, &raw_input.events);
             let overlay = self.tv_overlay(ctx);
             self.tv_spine_keys(ctx, raw_input, overlay);
             if !self.tv.spine.open && !overlay {

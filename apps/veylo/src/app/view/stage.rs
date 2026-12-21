@@ -595,7 +595,9 @@ impl App {
             p.galley(pos2(left, y - name.size().y), name, WHITE);
         }
         if detail {
-            let row = Rect::from_min_size(pos2(left, facts), vec2(w - g - left + r.left(), 34.));
+            // The row runs on to the screen's edge: on a phone, where the facts do not fit, they
+            // carry on past it and read as a row to swipe, not one cut off short of the edge.
+            let row = Rect::from_min_max(pos2(left, facts), pos2(r.right(), facts + 34.));
             let mut line = ui.new_child(
                 UiBuilder::new()
                     .id_salt("facts")

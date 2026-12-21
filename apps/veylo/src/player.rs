@@ -313,6 +313,8 @@ pub struct Session {
     fit: FitMode,
     last_input: Instant,
     last_save: Instant,
+    /// A progress report with the title's metadata was written (see `save`).
+    meta_sent: bool,
     previous_position: Option<f64>,
     watched: f64,
     /// Playback figures printed under `VEYLO_PROFILE`, `None` otherwise.
@@ -542,6 +544,7 @@ impl Session {
             fit: FitMode::Fit,
             last_input: Instant::now(),
             last_save: Instant::now(),
+            meta_sent: false,
             previous_position: None,
             watched: 0.,
             profile: crate::profile_enabled().then(Profile::default),
@@ -645,7 +648,7 @@ impl Session {
         // What was played is written before the next session (episode, source) reads or
         // overwrites the history.
         if self.seen {
-            self.save();
+            self.save(true);
         }
         if let Some(h) = &self.handle {
             if !h.state_arc().paused {
@@ -709,7 +712,10 @@ impl Session {
         });
     }
 
-    fn save(&mut self) {
+    /// Write where playback is. `last` for the session's final report (it is closing or
+    /// handing over): that one and the first carry the title's metadata, the ones between only
+    /// merge, as `record_progress` asks.
+    fn save(&mut self, last: bool) {
         if let (Some((media, id)), Some(handle)) = (&self.source, &self.handle) {
             let s = handle.state_arc();
             if s.position_secs > 0.0 && s.duration_secs > 0.0 {
@@ -719,8 +725,9 @@ impl Session {
                     (s.position_secs * 1000.) as i64,
                     (s.duration_secs * 1000.) as i64,
                     (self.watched * 1000.) as i64,
-                    true,
+                    with_meta(self.meta_sent, last),
                 );
+                self.meta_sent = true;
             }
         }
         self.last_save = Instant::now();
@@ -738,7 +745,7 @@ impl Session {
             ui.style_mut().animation_time = 0.;
         }
         if self.last_save.elapsed().as_secs() >= 10 {
-            self.save();
+            self.save(false);
         }
         if !self.segments_asked {
             let dur = self
@@ -750,7 +757,7 @@ impl Session {
         // Pausing writes progress at once: an app killed while paused keeps its place.
         let paused_now = self.seen && self.handle.as_ref().is_some_and(|h| h.state_arc().paused);
         if pause_flush(self.was_paused, paused_now) {
-            self.save();
+            self.save(false);
         }
         self.was_paused = paused_now;
         let handle = self.handle.as_ref().unwrap();
@@ -2807,7 +2814,7 @@ fn enter_pip(w: i32, h: i32) -> bool {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.save();
+        self.save(true);
         self.present_alive.store(false, Relaxed);
         let handle = self.handle.take();
         if let Some(h) = &handle {
@@ -3134,6 +3141,11 @@ fn key_gate(focused: bool, menu: bool, plain: bool, tv: bool, blind: bool) -> Ke
 
 /// The C key: `(enable, next)`. Turning disabled subtitles back on shows the
 /// selected track before cycling to another one.
+/// Whether a progress report carries the title's metadata: the session's first and last do,
+/// the ones every ten seconds between them only merge where playback is.
+fn with_meta(sent: bool, last: bool) -> bool {
+    !sent || last
+}
 fn subtitle_key(enabled: bool, has_source: bool) -> (bool, bool) {
     if enabled {
         (false, true)
@@ -4613,6 +4625,16 @@ mod tests {
         assert!(!pause_flush(true, true));
         assert!(!pause_flush(true, false));
         assert!(!pause_flush(false, false));
+    }
+
+    /// The title's metadata went with every ten-second report; only the first and the last
+    /// carry it now.
+    #[test]
+    fn only_the_first_and_last_progress_report_carry_the_metadata() {
+        use super::with_meta;
+        assert!(with_meta(false, false), "the first");
+        assert!(!with_meta(true, false), "the ones between");
+        assert!(with_meta(true, true), "the last");
     }
 
     #[test]

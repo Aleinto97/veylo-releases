@@ -47,7 +47,12 @@ pub(in crate::app) struct Programme {
     pub(super) resume: Films,
     pub(super) shelves: Vec<(String, Films)>,
     has_taste: bool,
+    /// Which build this is: every build gets a new number, so what is made from a programme
+    /// (the TV shelves) can tell a rebuilt one from the one it was made from.
+    pub(super) build: u64,
 }
+/// The number the next programme gets (see `Programme::build`).
+static PROGRAMME_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 fn current_calendar_year() -> i32 {
     let secs = backend::now_secs();
     1970 + (secs / 31_557_600) as i32
@@ -247,6 +252,7 @@ impl App {
             resume,
             shelves,
             has_taste,
+            build: PROGRAMME_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
     fn choose(&mut self, channel: Option<usize>) {
@@ -276,6 +282,7 @@ impl App {
             resume,
             shelves,
             has_taste,
+            ..
         } = &*programme;
         if picks && !self.duel.browse {
             if let Some(pair) = self.duel_pair(pool) {
