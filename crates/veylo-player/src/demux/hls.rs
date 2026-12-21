@@ -84,6 +84,9 @@ const MAX_SEGMENT_BYTES: u64 = 256 << 20;
 const MAX_INIT_BYTES: u64 = 16 << 20;
 /// Segments from the end of a live playlist where playback starts.
 const LIVE_START_SEGMENTS: usize = 3;
+/// Longest `#EXT-X-TARGETDURATION` accepted, in seconds: real streams use a few seconds; a
+/// day is far past any of them and still a wait a `Duration` can hold.
+const MAX_TARGET_DURATION: f64 = 86_400.0;
 
 fn err(msg: impl Into<String>) -> PlayerError {
     PlayerError::Demux(msg.into())
@@ -451,10 +454,15 @@ pub fn parse_playlist(text: &str, base: &Location) -> Result<Playlist> {
         if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
             pending_variant = Some(parse_attributes(rest));
         } else if let Some(rest) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
+            // Checked like `#EXTINF`: "inf", "nan" and "1e30" parse as numbers, and the live
+            // reload turns this into a wait (`Duration::from_secs_f64` panics on them) and a
+            // segment without its own duration takes it.
             target_duration = rest
                 .trim()
-                .parse()
-                .map_err(|_| err("invalid #EXT-X-TARGETDURATION"))?;
+                .parse::<f64>()
+                .ok()
+                .filter(|d| d.is_finite() && (0.0..=MAX_TARGET_DURATION).contains(d))
+                .ok_or_else(|| err("invalid #EXT-X-TARGETDURATION"))?;
         } else if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
             media_sequence = rest
                 .trim()
@@ -2910,6 +2918,21 @@ mod tests {
         // Without playable variants, the best of the rest.
         assert_eq!(select_variant(&vs[2..]).unwrap().bandwidth, 9_000_000);
         assert!(select_variant(&[]).is_none());
+    }
+
+    /// Regression: "inf" or "1e30" passed as a target duration, and a live reload then built
+    /// its wait from it (`Duration::from_secs_f64` panics), taking the player worker down.
+    #[test]
+    fn a_target_duration_that_is_no_real_number_of_seconds_is_refused() {
+        let base = Location::Path(PathBuf::from("/media/live.m3u8"));
+        let list =
+            |target: &str| format!("#EXTM3U\n#EXT-X-TARGETDURATION:{target}\n#EXTINF:2,\nseg.ts\n");
+        for bad in ["inf", "-inf", "NaN", "1e30", "-4", "four"] {
+            assert!(parse_playlist(&list(bad), &base).is_err(), "{bad}");
+        }
+        for good in ["0", "2", "6.006"] {
+            assert!(parse_playlist(&list(good), &base).is_ok(), "{good}");
+        }
     }
 
     #[test]
