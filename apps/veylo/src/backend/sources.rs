@@ -96,6 +96,8 @@ pub struct AutoplayContext {
     /// IMDb id to look the title up by in `preferred_language`, when that isn't English: releases
     /// in that language carry its title ("Il Padrino"), which must not read as another film.
     pub localized_lookup: Option<String>,
+    /// The film itself, while `expected_seconds` is unknown: Play then looks its length up.
+    pub length_lookup: Option<Media>,
 }
 
 /// How long after Play is pressed the title's name in your language may still be waited for. The
@@ -1404,6 +1406,9 @@ pub struct Pick {
     pub verified_rest: usize,
     pub debrid: Option<String>,
     pub audio_known: bool,
+    /// The chosen file has the audio language asked for: its tracks say so, or its label while
+    /// they are unread. True when no language was asked for.
+    pub in_language: bool,
 }
 
 /// Wave probing limits: smaller waves prevent debrid 429 bursts while mirror failover inside each
@@ -1451,6 +1456,15 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
         .zip(ctx.preferred_language.clone())
         .zip(RUNTIME.get())
         .map(|((imdb, lang), rt)| rt.spawn(async move { localized_titles(&imdb, &lang).await }));
+    // Played straight from a card the film's length isn't known yet, and `confirmed_same_film`
+    // needs it.
+    let length = ctx
+        .length_lookup
+        .clone()
+        .zip(RUNTIME.get())
+        .map(|(film, rt)| {
+            rt.spawn(async move { parse_runtime_seconds(&title_meta(&film).await.ok()?.runtime) })
+        });
     // While slower add-ons answer, gently pre-warm only the top 3 exact-title files (never a
     // full burst) so their probes are already cached when the final list arrives.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Source>>();
@@ -1487,6 +1501,12 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
             ctx.add_titles(found);
         }
     }
+    if let Some(lookup) = length {
+        let until = tokio::time::Instant::from_std(started + LOCALIZED_TITLE_WAIT);
+        if let Ok(Ok(found)) = tokio::time::timeout_at(until, lookup).await {
+            ctx.expected_seconds = found;
+        }
+    }
     classify_sources(&mut list, &ctx);
     let order = play_order_with_ctx(&list, &ctx);
     let listed = started.elapsed().as_millis();
@@ -1511,6 +1531,30 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
         } else {
             (order, Vec::new())
         };
+    // Releases marked with your language but named in a way the titles above don't cover. They are
+    // tried first when no recognised release is marked with it, else only if Play's choice turns
+    // out not to have it.
+    let mut unnamed = same_film_candidates(&off_title, &ctx);
+    let mut dubbed = None;
+    if !unnamed.is_empty() && !exact.iter().any(|s| label_in_language(s, &ctx)) {
+        dubbed = confirmed_same_film(std::mem::take(&mut unnamed), &ctx).await;
+    }
+    if let Some(best) = dubbed {
+        dev_log(&format!(
+            "autoplay: {} sources, {} matched; chose {} by its audio and length after {} ms",
+            list.len(),
+            exact.len(),
+            source_summary(&best),
+            started.elapsed().as_millis()
+        ));
+        return Pick {
+            best: Some(best),
+            rest: exact,
+            audio_known: true,
+            in_language: true,
+            ..Default::default()
+        };
+    }
     if exact.is_empty() && !off_title.is_empty() {
         dev_log(&format!(
             "autoplay: {} sources, none matched title (refusing {} off-title)",
@@ -1522,11 +1566,22 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
             rest: off_title,
             verified_rest: 0,
             debrid: Some(NO_MATCHING_TITLE.into()),
-            audio_known: false,
+            ..Default::default()
         };
     }
     let exact_len = exact.len();
     let mut pick = pick_source_with(exact, &ctx).await;
+    if !pick.in_language && !unnamed.is_empty() {
+        if let Some(best) = confirmed_same_film(unnamed, &ctx).await {
+            if let Some(other) = pick.best.replace(best) {
+                pick.rest.insert(0, other);
+                pick.verified_rest += 1;
+            }
+            pick.debrid = None;
+            pick.audio_known = true;
+            pick.in_language = true;
+        }
+    }
     // Keep off-title candidates out of automatic playback, never silently starting the wrong movie.
     let total_ms = started.elapsed().as_millis();
     let speed_note = connection_mbps()
@@ -1546,6 +1601,89 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
         pick.rest.extend(off_title);
     }
     pick
+}
+
+/// The source's label names the language asked for (flag, name or release tag).
+fn label_in_language(s: &Source, ctx: &AutoplayContext) -> bool {
+    ctx.preferred_language
+        .as_deref()
+        .and_then(crate::addons::language)
+        .is_some_and(|l| l.matches(&s.label))
+}
+
+/// Films only: the `off_title` releases that may still be the film under its name in the language
+/// asked for ("Meet the Robinsons - I Robinson - Una Famiglia Spaziale (2007) … Ita"). The add-on
+/// offered them for this film, they are marked with the language, and they name the film's exact
+/// year and no other. `confirmed_same_film` then decides by the file itself. English releases carry
+/// the display title, so English never needs this.
+fn same_film_candidates(off_title: &[Source], ctx: &AutoplayContext) -> Vec<Source> {
+    let Some(want) = ctx.year.filter(|_| {
+        ctx.episode_code.is_none() && ctx.preferred_language.as_deref() != Some("english")
+    }) else {
+        return Vec::new();
+    };
+    off_title
+        .iter()
+        .filter(|s| label_in_language(s, ctx) && !wrong_episode_or_kind(s, ctx))
+        .filter(|s| {
+            let mut years = release_year()
+                .find_iter(release_name(s))
+                .filter_map(|y| y.as_str().parse::<i32>().ok())
+                .peekable();
+            years.peek().is_some() && years.all(|y| y == want)
+        })
+        .cloned()
+        .collect()
+}
+
+/// How far a release's length may be from the film's: catalogues round to minutes, and European
+/// discs run 4% faster.
+const SAME_FILM_LENGTH: f64 = 0.06;
+
+/// Whether an opened file is the film in the language asked for: its own tracks have the language
+/// and it is as long as the film. An unknown length on either side confirms nothing.
+pub(super) fn is_same_film(file: &VerifiedSource, expected_seconds: Option<f64>) -> bool {
+    let length = file.source.picture.as_ref().and_then(|p| p.seconds);
+    matches!(file.audio, Some((true, _)))
+        && length
+            .zip(expected_seconds.filter(|e| *e >= 1200.0))
+            .is_some_and(|(got, want)| (got - want).abs() <= want * SAME_FILM_LENGTH)
+}
+
+/// Opens the best few of `same_film_candidates` and returns the best one that `is_same_film`.
+async fn confirmed_same_film(candidates: Vec<Source>, ctx: &AutoplayContext) -> Option<Source> {
+    let lang = ctx
+        .preferred_language
+        .as_deref()
+        .and_then(crate::addons::language)?;
+    ctx.expected_seconds?;
+    let mut wave = group_releases(&candidates, ctx.pack_episodes);
+    wave.truncate(PROBE_FIRST);
+    let dv_screen = screen_supports_dv();
+    let (mut found, _, _) = probe_wave(
+        wave,
+        Some(lang),
+        ctx.original_language.as_deref(),
+        ctx,
+        Some(tokio::time::Instant::now() + PROBE_BUDGET),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        dv_screen,
+    )
+    .await;
+    found.retain(|f| is_same_film(f, ctx.expected_seconds));
+    let mut best = rank_verified(
+        found,
+        Some(lang),
+        ctx.pack_episodes,
+        ctx.expected_seconds,
+        BandwidthBudget::current(),
+        dv_screen,
+    )
+    .into_iter()
+    .next()?
+    .source;
+    best.off_title = false;
+    Some(best)
 }
 
 /// Apply title matching, episode matching, and extra-clip filtering in place.
@@ -2136,7 +2274,7 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
             rest: Vec::new(),
             verified_rest: 0,
             debrid,
-            audio_known: false,
+            ..Default::default()
         };
     }
     let budget = BandwidthBudget::current();
@@ -2169,6 +2307,10 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
             .join(" | ")
     ));
     let audio_known = ranked[0].audio.is_some();
+    let in_language = lang.is_none_or(|l| match ranked[0].audio {
+        Some((has, _)) => has,
+        None => l.matches(&ranked[0].source.label),
+    });
     let mut ordered: Vec<Source> = ranked.into_iter().map(|w| w.source).collect();
     let mut rest = ordered.split_off(1);
     let verified_rest = rest.len();
@@ -2183,6 +2325,7 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
         verified_rest,
         debrid: None,
         audio_known,
+        in_language,
     }
 }
 
@@ -2856,6 +2999,16 @@ pub(super) fn picture_summary(s: &Source) -> String {
     format!("{}x{}{transfer}{dv}{rate}", p.width, p.height)
 }
 
+/// The link answers with a clip of a few MB where its label promised a film: the notice a debrid
+/// service plays while it is still fetching the file. Whole packs prove nothing (their size isn't
+/// the file's).
+fn is_stand_in(s: &Source, bytes: Option<u64>) -> bool {
+    let promised = s.labelled_bytes.max(s.size_bytes).unwrap_or(0);
+    !s.pack
+        && promised >= 200_000_000
+        && bytes.is_some_and(|b| b > 0 && b < 40_000_000 && b < promised / 10)
+}
+
 /// Reject hidden trailers, bumpers, or broken short clips when the container reports a real duration.
 pub(super) fn duration_plausible(
     pic: &crate::tracks::Picture,
@@ -2940,6 +3093,11 @@ pub(super) async fn probe_wave(
                         } else {
                             st.timeout += 1;
                         }
+                        continue;
+                    }
+                    if is_stand_in(&mirror, result.bytes) {
+                        st.debrid += 1;
+                        last_status = Some("downloading".into());
                         continue;
                     }
                     if let Some(pic) = &result.picture {
@@ -4167,6 +4325,75 @@ mod match_tests {
             classify_sources(&mut one, &ring);
             assert!(!one[0].off_title, "{name}");
         }
+    }
+
+    /// Without the film's Italian title (its lookup was late), the add-ons' Italian copies are
+    /// still offered to the check by audio and length; other films and other years are not.
+    #[test]
+    fn copies_in_your_language_survive_an_unknown_title() {
+        let film = AutoplayContext {
+            titles: vec!["Meet the Robinsons".into()],
+            year: Some(2007),
+            expected_seconds: Some(95.0 * 60.0),
+            preferred_language: Some("italian".into()),
+            strict_title: true,
+            ..Default::default()
+        };
+        let mut list = vec![
+            mk("Meet the Robinsons 2007 1080p BluRay REMUX AVC DTS-HD MA 5 1-DJSF.mkv", 20_554_523_942),
+            mk("Meet the Robinsons - I Robinson - Una Famiglia Spaziale (2007) - 1080p H264 Eng Deu Fre Ita Ac3.mkv", 6_453_995_139),
+            mk("(2007) I Robinsons - Una Famiglia Spaziale ITA 1080p.mkv", 3_030_000_000),
+            mk("(2006) I Robinson - The Robinson ITA ENG 1080p.mkv", 3_100_000_000),
+            mk("Bienvenue Chez Les Robinson (2007) French 1080p.mkv", 1_980_000_000),
+            mk("I.Robinson.S01E02.2007.ITA.1080p.mkv", 1_900_000_000),
+        ];
+        classify_sources(&mut list, &film);
+        let off: Vec<Source> = list.iter().filter(|s| s.off_title).cloned().collect();
+        assert_eq!(off.len(), 5);
+        let names = |ctx: &AutoplayContext| -> Vec<String> {
+            same_film_candidates(&off, ctx)
+                .into_iter()
+                .map(|s| s.filename.chars().take(26).collect())
+                .collect()
+        };
+        assert_eq!(
+            names(&film),
+            ["Meet the Robinsons - I Rob", "(2007) I Robinsons - Una F"]
+        );
+        let english = AutoplayContext {
+            preferred_language: Some("english".into()),
+            ..film.clone()
+        };
+        assert!(names(&english).is_empty());
+
+        // A debrid service's "still getting ready" clip is not the film.
+        assert!(is_stand_in(&off[0], Some(3_100_000)));
+        assert!(!is_stand_in(&off[0], Some(6_453_995_139)));
+        assert!(!is_stand_in(&off[0], None));
+
+        // Only a file with Italian audio and the film's length is taken for it.
+        let file = |audio, seconds| {
+            let mut source = off[0].clone();
+            source.picture = Some(crate::tracks::Picture {
+                width: 1920,
+                height: 1080,
+                seconds,
+                ..Default::default()
+            });
+            is_same_film(
+                &VerifiedSource {
+                    source,
+                    audio,
+                    has_original_lang: true,
+                },
+                film.expected_seconds,
+            )
+        };
+        assert!(file(Some((true, false)), Some(5670.72)));
+        assert!(!file(Some((false, false)), Some(5670.72)), "no Italian");
+        assert!(!file(None, Some(5670.72)), "tracks unread");
+        assert!(!file(Some((true, true)), Some(7200.0)), "another film");
+        assert!(!file(Some((true, true)), None), "length unknown");
     }
 
     #[test]

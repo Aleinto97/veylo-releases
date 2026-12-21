@@ -1756,6 +1756,8 @@ pub fn autoplay_context_for_media(
         .map(|e| e.title.clone())
         .filter(|t| !t.trim().is_empty());
 
+    let length_lookup =
+        (expected_seconds.is_none() && media.kind == "movie").then(|| media.clone());
     let mut ctx = AutoplayContext {
         titles,
         // A film's year, a show's first-air year: both tell same-named titles apart.
@@ -1768,6 +1770,7 @@ pub fn autoplay_context_for_media(
         episode_title,
         strict_title: true,
         localized_lookup,
+        length_lookup,
     };
     if let Some((imdb, lang)) = ctx
         .localized_lookup

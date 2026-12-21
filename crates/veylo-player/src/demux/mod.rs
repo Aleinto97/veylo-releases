@@ -32,6 +32,7 @@ pub mod flv;
 pub mod hls;
 pub mod mkv;
 pub mod mp4;
+mod packed;
 pub mod ts;
 pub mod wav;
 

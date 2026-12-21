@@ -30,6 +30,16 @@ fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> i64 {
 /// GET JSON from a fixed public endpoint, with Wikimedia-compliant User-Agent, per-host
 /// concurrency gating and 429 cooldowns for Wikidata and TVmaze.
 async fn get_json(url: String, query: Vec<(&'static str, String)>) -> Option<Value> {
+    get_json_queued(url, query, true).await
+}
+
+/// `get_json`; with `queued` false a Wikidata request doesn't wait behind the artwork and credits
+/// ones (Play is waiting for it).
+async fn get_json_queued(
+    url: String,
+    query: Vec<(&'static str, String)>,
+    queued: bool,
+) -> Option<Value> {
     let is_wikidata = url.contains("wikidata.org");
     let is_tvmaze = url.contains("tvmaze.com");
     if is_wikidata
@@ -41,7 +51,7 @@ async fn get_json(url: String, query: Vec<(&'static str, String)>) -> Option<Val
         return None;
     }
     on_runtime(async move {
-        let _permit = if is_wikidata {
+        let _permit = if is_wikidata && queued {
             Some(
                 WIKIDATA_GATE
                     .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
@@ -675,9 +685,14 @@ const SPARQL: &str = "https://query.wikidata.org/sparql";
 static TITLES: OnceLock<Mutex<Shared>> = OnceLock::new();
 
 async fn sparql(query: String) -> Option<Value> {
-    let v = get_json(
+    sparql_queued(query, true).await
+}
+
+async fn sparql_queued(query: String, queued: bool) -> Option<Value> {
+    let v = get_json_queued(
         SPARQL.into(),
         vec![("query", query), ("format", "json".into())],
+        queued,
     )
     .await?;
     Some(v["results"]["bindings"].clone()).filter(Value::is_array)
@@ -725,7 +740,12 @@ pub(super) async fn localized_titles(imdb: &str, language: &str) -> Option<Vec<S
         r#"SELECT DISTINCT ?t WHERE {{ ?f wdt:P345 "{imdb}". {{ ?f rdfs:label ?t }} UNION {{ ?f skos:altLabel ?t }} FILTER(LCASE(LANG(?t)) IN ({})) }} LIMIT 20"#,
         codes.join(",")
     );
-    let rows = once(&LOCAL_TITLES, format!("{imdb}/{language}"), sparql(query)).await?;
+    let rows = once(
+        &LOCAL_TITLES,
+        format!("{imdb}/{language}"),
+        sparql_queued(query, false),
+    )
+    .await?;
     Some(parse_localized_titles(&rows))
 }
 

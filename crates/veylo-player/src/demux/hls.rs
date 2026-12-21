@@ -1,5 +1,5 @@
-//! HLS (HTTP Live Streaming, `#EXTM3U`) demuxer over MPEG-TS or fragmented
-//! MP4 (CMAF) segments.
+//! HLS (HTTP Live Streaming, `#EXTM3U`) demuxer over MPEG-TS, fragmented
+//! MP4 (CMAF) or packed audio segments.
 //!
 //! [`HlsDemuxer`] reads a playlist from an `http(s)://` URL
 //! ([`HlsDemuxer::open_url`]) or a local `.m3u8` file
@@ -32,7 +32,8 @@
 //!   `#EXT-X-DISCONTINUITY`, `#EXT-X-MEDIA-SEQUENCE`, `#EXT-X-MAP`). Each
 //!   segment is fetched whole and demuxed from memory: MPEG-TS with
 //!   [`TsDemuxer`], fMP4 / CMAF segments (those under an `#EXT-X-MAP` init
-//!   section, fetched once and cached) with [`Mp4Demuxer::open_segment`].
+//!   section, fetched once and cached) with [`Mp4Demuxer::open_segment`],
+//!   bare AAC or MP3 frames (YouTube's audio renditions) with [`PackedAudio`].
 //! - Timestamps stay continuous across segments: one [`TsClock`] is handed
 //!   from segment to segment (fMP4 segments carry absolute `tfdt` times and
 //!   share one offset per run), and each discontinuity run is anchored at
@@ -65,6 +66,7 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 use super::mp4::Mp4Demuxer;
+use super::packed::PackedAudio;
 use super::ts::{TsClock, TsDemuxer};
 use crate::io::net::HttpGetter;
 use crate::io::CancelToken;
@@ -1668,7 +1670,12 @@ impl Stream {
         }
         // The duration comes from the playlist: the segment's own end is
         // only read when a seek inside it can use it.
-        let mut ts = TsDemuxer::open_segment(bytes, seek_to.is_some()).map_err(in_segment)?;
+        let mut cur = if PackedAudio::sniff(&bytes) {
+            SegmentDemuxer::Packed(Box::new(PackedAudio::open(bytes).map_err(in_segment)?))
+        } else {
+            let ts = TsDemuxer::open_segment(bytes, seek_to.is_some()).map_err(in_segment)?;
+            SegmentDemuxer::Ts(Box::new(ts))
+        };
         let linear = self
             .clock
             .filter(|(prev, _)| prev + 1 == i && i > 0)
@@ -1683,24 +1690,32 @@ impl Stream {
                     c
                 }
                 None => {
-                    let c = TsClock::new(ts.first_timestamp().unwrap_or(0), start);
+                    let c = TsClock::new(cur.first_timestamp().unwrap_or(0), start);
                     sh.run_clocks.insert(discontinuity, c);
                     c
                 }
             },
         };
-        ts.set_clock(clock);
+        match &mut cur {
+            SegmentDemuxer::Ts(ts) => ts.set_clock(clock),
+            SegmentDemuxer::Packed(p) => p.set_clock(clock, start),
+            SegmentDemuxer::Mp4 { .. } => {}
+        }
         let id = self
             .audio_index
-            .and_then(|k| ts.info().audio_tracks.get(k))
+            .and_then(|k| cur.info().audio_tracks.get(k))
             .map(|a| a.track_id);
         if let Some(id) = id {
-            ts.select_audio_track(id)?;
+            cur.select_audio_track(id)?;
         }
         if let Some(t) = seek_to {
-            ts.seek(t)?;
+            match &mut cur {
+                SegmentDemuxer::Ts(ts) => ts.seek(t)?,
+                SegmentDemuxer::Packed(p) => p.seek(t),
+                SegmentDemuxer::Mp4 { .. } => {}
+            }
         }
-        self.current = Some(SegmentDemuxer::Ts(Box::new(ts)));
+        self.current = Some(cur);
         self.current_index = Some(i);
         Ok(())
     }
@@ -1803,8 +1818,12 @@ impl Stream {
                     }
                 }
                 None => {
-                    if let SegmentDemuxer::Ts(ts) = cur {
-                        let clock = ts.clock();
+                    let clock = match cur {
+                        SegmentDemuxer::Ts(ts) => Some(ts.clock()),
+                        SegmentDemuxer::Packed(p) => Some(p.clock()),
+                        SegmentDemuxer::Mp4 { .. } => None,
+                    };
+                    if let Some(clock) = clock {
                         self.clock = self.current_index.map(|i| (i, clock));
                     }
                     self.current = None;
@@ -2705,6 +2724,8 @@ enum SegmentDemuxer {
         demux: Box<Mp4Demuxer>,
         offset: f64,
     },
+    /// Bare audio frames.
+    Packed(Box<PackedAudio>),
 }
 
 impl SegmentDemuxer {
@@ -2712,6 +2733,16 @@ impl SegmentDemuxer {
         match self {
             SegmentDemuxer::Ts(d) => d.info(),
             SegmentDemuxer::Mp4 { demux, .. } => demux.info(),
+            SegmentDemuxer::Packed(p) => p.info(),
+        }
+    }
+
+    /// Raw 90 kHz timestamp the segment starts at (MPEG-TS and packed audio).
+    fn first_timestamp(&self) -> Option<u64> {
+        match self {
+            SegmentDemuxer::Ts(d) => d.first_timestamp(),
+            SegmentDemuxer::Packed(p) => p.first_timestamp(),
+            SegmentDemuxer::Mp4 { .. } => None,
         }
     }
 
@@ -2723,6 +2754,7 @@ impl SegmentDemuxer {
                 dts_secs: p.dts_secs + *offset,
                 ..p
             })),
+            SegmentDemuxer::Packed(p) => Ok(p.next_packet()),
         }
     }
 
@@ -2730,6 +2762,7 @@ impl SegmentDemuxer {
         match self {
             SegmentDemuxer::Ts(d) => d.select_audio_track(id),
             SegmentDemuxer::Mp4 { demux, .. } => demux.select_audio_track(id),
+            SegmentDemuxer::Packed(_) => Ok(()),
         }
     }
 }
