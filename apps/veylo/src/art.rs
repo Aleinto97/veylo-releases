@@ -5,6 +5,7 @@ use egui::{
 use image::{DynamicImage, GenericImageView, RgbaImage};
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -110,6 +111,8 @@ pub struct Cache {
     items: HashMap<String, Sizes>,
     /// Entries in `items`, all sizes counted.
     count: usize,
+    /// Entries in `items` still being fetched.
+    pending: usize,
     /// RGBA bytes held by `items`.
     bytes: usize,
     /// The last eviction left the cache over its budget (everything was in use).
@@ -119,13 +122,21 @@ pub struct Cache {
     rx: crossbeam_channel::Receiver<Done>,
     http: reqwest::Client,
     slots: Arc<tokio::sync::Semaphore>,
+    /// The disk cache's folder (none before the backend starts, as in unit tests).
+    disk: Option<Arc<PathBuf>>,
 }
 impl Default for Cache {
     fn default() -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
+        let disk = backend::try_data_dir().map(|store| Arc::new(crate::art_disk::dir_in(&store)));
+        // Expired and surplus files go once per launch, off the startup path.
+        if let (Some(dir), Ok(runtime)) = (disk.clone(), backend::runtime()) {
+            runtime.spawn_blocking(move || crate::art_disk::prune(&dir, crate::art_disk::BUDGET));
+        }
         Self {
             items: HashMap::new(),
             count: 0,
+            pending: 0,
             bytes: 0,
             over: false,
             scenes: HashMap::new(),
@@ -143,6 +154,7 @@ impl Default for Cache {
                 .build()
                 .unwrap(),
             slots: Arc::new(tokio::sync::Semaphore::new(5)),
+            disk,
         }
     }
 }
@@ -163,8 +175,13 @@ impl Cache {
     }
     /// Puts `e` in the place of `(url, size)`, which may already hold an entry.
     fn insert(&mut self, url: &str, size: u32, e: Entry) {
+        self.pending += usize::from(e.pending);
         match self.entry_mut(url, size) {
-            Some(old) => *old = e,
+            Some(old) => {
+                let was = old.pending;
+                *old = e;
+                self.pending -= usize::from(was);
+            }
             None => {
                 self.items
                     .entry(url.to_owned())
@@ -182,6 +199,7 @@ impl Cache {
             self.items.remove(url);
         }
         self.count -= 1;
+        self.pending -= usize::from(e.pending);
         Some(e)
     }
     /// Entries cached, all sizes counted.
@@ -197,9 +215,10 @@ impl Cache {
             if let Some(e) = self.entry_mut(&url, size) {
                 let old = e.art.take();
                 e.art = done.as_ref().map(|(art, _)| art.clone());
-                e.pending = false;
+                let was = std::mem::replace(&mut e.pending, false);
                 e.at = Instant::now();
                 e.used = e.at;
+                self.pending -= usize::from(was);
                 if let Some((old, _)) = old {
                     self.scenes.remove(&old.id());
                     self.bytes = self.bytes.saturating_sub(old.byte_size());
@@ -263,14 +282,7 @@ impl Cache {
                 return e.art.clone();
             }
         }
-        if self
-            .items
-            .values()
-            .flatten()
-            .filter(|(_, e)| e.pending)
-            .count()
-            >= 28
-        {
+        if self.pending >= 28 {
             return None;
         }
         let key = (url.to_owned(), size);
@@ -284,11 +296,12 @@ impl Cache {
                 pending: true,
             },
         );
-        let (http, slots, tx, ctx) = (
+        let (http, slots, tx, ctx, disk) = (
             self.http.clone(),
             self.slots.clone(),
             self.tx.clone(),
             ctx.clone(),
+            self.disk.clone(),
         );
         // A picture wider than the GPU's texture limit would upload as a blank or broken
         // texture (some older TVs stop at 2048), so it is scaled down to fit first.
@@ -297,7 +310,14 @@ impl Cache {
             let Ok(_permit) = slots.acquire().await else {
                 return;
             };
-            let art = fetch(http, &key.0, size, max_side)
+            // Logos keep their own size: their transparent margins are trimmed before scaling.
+            let side = fit_side(size, max_side);
+            let from = if size == LOGO_SIZE {
+                std::borrow::Cow::Borrowed(key.0.as_str())
+            } else {
+                sized_url(&key.0, side)
+            };
+            let art = fetch(http, disk, &from, size, max_side)
                 .await
                 .map(|(img, c, scene)| {
                     ((ctx.load_texture("art", img, Default::default()), c), scene)
@@ -318,17 +338,81 @@ impl Cache {
         self.scenes.get(&tex.id()).copied().unwrap_or_default()
     }
 }
+/// The widths TMDB's image service serves every picture at (posters, backdrops, logos, stills).
+const TMDB_WIDTHS: [u32; 8] = [92, 154, 185, 300, 342, 500, 780, 1280];
+/// The address to download for a picture shown at most `side` pixels on its longer side. TMDB
+/// and Cinemeta's image service keep smaller copies of every picture, so the smallest one that
+/// still covers `side` is asked for, never a larger one than the address names: a w780 poster
+/// drawn 440 px high was 156 KB to fetch and 0.9 megapixels to decode, its w500 copy 94 KB.
+/// The width covers `side` whatever the picture's shape. Other addresses are used as they are.
+fn sized_url(url: &str, side: u32) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    const TMDB: &str = "https://image.tmdb.org/t/p/";
+    if let Some((size, path)) = url.strip_prefix(TMDB).and_then(|r| r.split_once('/')) {
+        // `w780`, `original`; not the cropped sizes such as `w276_and_h350_face`.
+        let named = match size {
+            "original" => Some(u32::MAX),
+            _ => size.strip_prefix('w').and_then(|w| w.parse::<u32>().ok()),
+        };
+        if let (Some(named), Some(&w)) = (named, TMDB_WIDTHS.iter().find(|&&w| w >= side)) {
+            if w < named {
+                return Cow::Owned(format!("{TMDB}w{w}/{path}"));
+            }
+        }
+    }
+    // Cinemeta's `large` poster is 780 x 1170, `medium` 500 x 750.
+    const LARGE: &str = "https://images.metahub.space/poster/large/";
+    if let Some(rest) = url.strip_prefix(LARGE).filter(|_| side <= 750) {
+        return Cow::Owned(format!("https://images.metahub.space/poster/medium/{rest}"));
+    }
+    Cow::Borrowed(url)
+}
 /// The longest side a picture asked for at `size` may keep on a GPU whose textures stop at
 /// `max_side`.
 fn fit_side(size: u32, max_side: u32) -> u32 {
     size.min(max_side.max(1))
 }
+type Decoded = (ColorImage, C, Scene);
+/// The picture at `url`: from the disk cache when it has it, else downloaded (and saved there
+/// once it decodes).
 async fn fetch(
     http: reqwest::Client,
+    disk: Option<Arc<PathBuf>>,
     url: &str,
     size: u32,
     max_side: u32,
-) -> Option<(ColorImage, C, Scene)> {
+) -> Option<Decoded> {
+    if let Some(dir) = disk.clone() {
+        let url = url.to_owned();
+        let saved = tokio::task::spawn_blocking(move || {
+            let bytes = crate::art_disk::read(&dir, &url)?;
+            let picture = decode(&bytes, size, max_side);
+            if picture.is_none() {
+                crate::art_disk::forget(&dir, &url);
+            }
+            picture
+        })
+        .await
+        .ok()
+        .flatten();
+        if saved.is_some() {
+            return saved;
+        }
+    }
+    let bytes = download(&http, url).await?;
+    let url = url.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let picture = decode(&bytes, size, max_side)?;
+        if let Some(dir) = disk {
+            crate::art_disk::write(&dir, &url, &bytes);
+        }
+        Some(picture)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+async fn download(http: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
     let mut res = http.get(url).send().await.ok()?.error_for_status().ok()?;
     const MAX_BODY: usize = 12 * 1024 * 1024;
     // Sized from the answer when it says how long it is: growing by doubling would leave
@@ -343,62 +427,59 @@ async fn fetch(
         }
         bytes.extend(chunk);
     }
-    tokio::task::spawn_blocking(move || {
-        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-            .with_guessed_format()
-            .ok()?;
-        let mut limits = image::Limits::default();
-        limits.max_alloc = Some(96 * 1024 * 1024);
-        limits.max_image_width = Some(8192);
-        limits.max_image_height = Some(8192);
-        reader.limits(limits);
-        let mut img = reader.decode().ok()?;
-        let decoded = img.as_bytes().len();
-        let alpha = size == LOGO_SIZE && img.color().has_alpha();
-        if alpha {
-            // Logos often ship with wide transparent margins; trim before scaling so
-            // the texture keeps its resolution and layout sizes the visible mark.
-            img = trim(img);
-        }
-        let side = fit_side(size, max_side);
-        if img.width() > side || img.height() > side {
-            img = img.thumbnail(side, side);
-        }
-        // No copy when the picture already is RGBA; the full-size decode is gone by now.
-        let mut rgba = img.into_rgba8();
-        let pixels: Vec<_> = rgba
-            .pixels()
-            .step_by((rgba.len() / 4000).max(1))
-            .map(|p| p.0)
-            .collect();
-        let lamp = backend::artwork_accent(&pixels);
-        let (r, g, b) = lamp.unwrap_or((194, 210, 239));
-        let accent = C::from_rgb(r.max(90), g.max(90), b.max(90));
-        let mut scene = Scene {
-            // Thumbnail grids use simple cover UVs. Reserve saliency analysis for features.
-            focus: if size > LOGO_SIZE {
-                focus(&rgba)
-            } else {
-                Scene::default().focus
-            },
-            lamp: lamp.map(|(r, g, b)| C::from_rgb(r, g, b)),
-            ..Scene::default()
-        };
-        if size != LOGO_SIZE {
-            scene.wash = wash(&rgba);
-        }
-        scene.logo_ok = alpha && judge_logo(&mut rgba);
-        let picture = ColorImage::from_rgba_unmultiplied(
-            [rgba.width() as usize, rgba.height() as usize],
-            &rgba,
-        );
-        drop(rgba);
-        release(decoded);
-        Some((picture, accent, scene))
-    })
-    .await
-    .ok()
-    .flatten()
+    Some(bytes)
+}
+/// Decodes, scales and measures a downloaded picture. Blocking.
+fn decode(bytes: &[u8], size: u32, max_side: u32) -> Option<Decoded> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    reader.limits(limits);
+    let mut img = reader.decode().ok()?;
+    let decoded = img.as_bytes().len();
+    let alpha = size == LOGO_SIZE && img.color().has_alpha();
+    if alpha {
+        // Logos often ship with wide transparent margins; trim before scaling so
+        // the texture keeps its resolution and layout sizes the visible mark.
+        img = trim(img);
+    }
+    let side = fit_side(size, max_side);
+    if img.width() > side || img.height() > side {
+        img = img.thumbnail(side, side);
+    }
+    // No copy when the picture already is RGBA; the full-size decode is gone by now.
+    let mut rgba = img.into_rgba8();
+    let pixels: Vec<_> = rgba
+        .pixels()
+        .step_by((rgba.len() / 4000).max(1))
+        .map(|p| p.0)
+        .collect();
+    let lamp = backend::artwork_accent(&pixels);
+    let (r, g, b) = lamp.unwrap_or((194, 210, 239));
+    let accent = C::from_rgb(r.max(90), g.max(90), b.max(90));
+    let mut scene = Scene {
+        // Thumbnail grids use simple cover UVs. Reserve saliency analysis for features.
+        focus: if size > LOGO_SIZE {
+            focus(&rgba)
+        } else {
+            Scene::default().focus
+        },
+        lamp: lamp.map(|(r, g, b)| C::from_rgb(r, g, b)),
+        ..Scene::default()
+    };
+    if size != LOGO_SIZE {
+        scene.wash = wash(&rgba);
+    }
+    scene.logo_ok = alpha && judge_logo(&mut rgba);
+    let picture =
+        ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], &rgba);
+    drop(rgba);
+    release(decoded);
+    Some((picture, accent, scene))
 }
 /// Hands the decoder's scratch back to the system after a large picture. glibc keeps
 /// freed blocks in the decoding thread's arena (and raises its mmap threshold after the
@@ -874,6 +955,32 @@ mod tests {
     }
 
     #[test]
+    fn pictures_are_fetched_at_the_size_they_are_drawn() {
+        let tmdb = |s: &str| format!("https://image.tmdb.org/t/p/{s}/abc.jpg");
+        // A poster drawn 440 px: the w500 copy, not w780; 300 px: w300.
+        assert_eq!(sized_url(&tmdb("w780"), 440), tmdb("w500"));
+        assert_eq!(sized_url(&tmdb("w780"), 300), tmdb("w300"));
+        assert_eq!(sized_url(&tmdb("original"), 640), tmdb("w780"));
+        assert_eq!(sized_url(&tmdb("w1280"), 1280), tmdb("w1280"));
+        // Never larger than the address names, never a size TMDB does not have.
+        assert_eq!(sized_url(&tmdb("w300"), 440), tmdb("w300"));
+        assert_eq!(sized_url(&tmdb("original"), 1920), tmdb("original"));
+        assert_eq!(sized_url(&tmdb("w1280"), 1920), tmdb("w1280"));
+        // Cropped sizes and other hosts stay as they are.
+        let face = tmdb("w276_and_h350_face");
+        assert_eq!(sized_url(&face, 100), face);
+        let other = "https://example.com/t/p/w780/abc.jpg";
+        assert_eq!(sized_url(other, 300), other);
+        // Cinemeta: large (780 x 1170) to medium (500 x 750) when that covers the box.
+        let large = "https://images.metahub.space/poster/large/tt1/img";
+        assert_eq!(
+            sized_url(large, 440),
+            "https://images.metahub.space/poster/medium/tt1/img"
+        );
+        assert_eq!(sized_url(large, 800), large);
+    }
+
+    #[test]
     fn a_full_cache_is_trimmed_when_pictures_arrive() {
         let ctx = Context::default();
         let mut cache = Cache::default();
@@ -919,6 +1026,40 @@ mod tests {
         assert!(cache.entry("https://example.invalid/6", 2400).is_some());
         assert!(!cache.over);
         assert_eq!(cache.scenes.len(), cache.entries());
+    }
+
+    #[test]
+    fn the_fetch_count_follows_its_entries() {
+        let mut cache = Cache::default();
+        let entry = |pending| Entry {
+            at: Instant::now(),
+            used: Instant::now(),
+            art: None,
+            pending,
+        };
+        let count = |c: &Cache| {
+            c.items
+                .values()
+                .flatten()
+                .filter(|(_, e)| e.pending)
+                .count()
+        };
+        cache.insert("https://example.invalid/a", 300, entry(true));
+        cache.insert("https://example.invalid/b", 300, entry(true));
+        cache.insert("https://example.invalid/c", 300, entry(false));
+        assert_eq!((cache.pending, count(&cache)), (2, 2));
+        // A failure replaced by a retry, a fetch replaced by a failure.
+        cache.insert("https://example.invalid/c", 300, entry(true));
+        cache.insert("https://example.invalid/a", 300, entry(false));
+        assert_eq!((cache.pending, count(&cache)), (2, 2));
+        // One answers, one is removed.
+        cache
+            .tx
+            .send((("https://example.invalid/b".into(), 300), None))
+            .unwrap();
+        cache.collect();
+        cache.remove("https://example.invalid/c", 300);
+        assert_eq!((cache.pending, count(&cache)), (0, 0));
     }
 
     /// Regression: a failed picture's clock was its failure time, never refreshed while it was

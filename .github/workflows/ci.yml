@@ -686,6 +686,8 @@ jobs:
         if: matrix.published
         env:
           GH_TOKEN: ${{ github.token }}
+          # main carries the published version until the next release raises it.
+          ALLOW_SAME_VERSION: "1"
         run: |
           set -euo pipefail
           mkdir -p published

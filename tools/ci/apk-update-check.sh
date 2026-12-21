@@ -27,7 +27,13 @@ echo "published: $name_pub versionCode $code_pub minSdk $sdk_pub abi $abi_pub"
 echo "new:       $name_new versionCode $code_new minSdk $sdk_new abi $abi_new"
 [ "$name_new" = "$name_pub" ] || fail "package $name_new, installed copies are $name_pub"
 [ "$name_new" = dev.veylo.dx ] || fail "package must stay dev.veylo.dx"
-[ "${code_new:-0}" -gt "${code_pub:-0}" ] || fail "versionCode $code_new is not above the published $code_pub (Android refuses a downgrade)"
+# Between releases the branch carries the published version (versionCode equal): ci.yml sets
+# ALLOW_SAME_VERSION=1 so that is not a failure there. A lower one always is; release.yml is strict.
+if [ "${ALLOW_SAME_VERSION:-0}" = 1 ] && [ "${code_new:-0}" -eq "${code_pub:-0}" ]; then
+  echo "versionCode $code_new equals the published one: fine between releases (a release must raise it)"
+else
+  [ "${code_new:-0}" -gt "${code_pub:-0}" ] || fail "versionCode $code_new is not above the published $code_pub (Android refuses a downgrade)"
+fi
 [ "${sdk_new:-99}" -le "${sdk_pub:-0}" ] || fail "minSdk $sdk_new is above the published $sdk_pub: some installed devices could not update"
 [ "$abi_new" = "$abi_pub" ] || fail "native ABI $abi_new differs from the published $abi_pub"
 manifest_new=$("$aapt2" dump xmltree --file AndroidManifest.xml "$new")

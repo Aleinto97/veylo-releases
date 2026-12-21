@@ -38,6 +38,10 @@ enum Change {
 }
 enum Msg {
     Row(u64, usize, String, Films),
+    /// The shelves the last launch saved, shown until the live ones arrive.
+    SavedRows(u64, Vec<(usize, String, Films)>),
+    /// Every live shelf of this load has answered (or failed).
+    RowsDone(u64),
     Library(Films, Vec<backend::Seen>, Option<Film>),
     Picks(u64, Films, Box<brain::Brain>),
     MoodApplied(String, Option<Vec<f32>>),
@@ -222,6 +226,8 @@ fn film_key<'a>(buf: &'a mut String, m: &Media) -> &'a str {
     let _ = write!(buf, "{}|{}|{}", m.kind, m.id, m.addon_url);
     buf
 }
+/// Home's place for the "From the archive" shelf, after the catalogues' (at most 16).
+const ARCHIVE_ROW: usize = 90;
 fn films(items: Vec<Media>) -> Films {
     items.into_iter().map(Arc::new).collect()
 }
@@ -379,6 +385,12 @@ pub struct App {
     lookup: std::collections::HashMap<String, std::collections::HashMap<String, Film>>,
     rank_at: Option<Instant>,
     loading_since: Instant,
+    /// Home: shelves still showing what the last launch saved, live shelves that arrived in this
+    /// load, whether all of them have answered, and whether a live Home has loaded since launch.
+    saved_rows: HashSet<usize>,
+    live_rows: usize,
+    rows_done: bool,
+    home_loaded: bool,
     selection: Option<Film>,
     anchor: Option<Film>,
     /// Watched episodes of the series on the page.
@@ -490,6 +502,10 @@ impl App {
             lookup: Default::default(),
             rank_at: None,
             loading_since: Instant::now(),
+            saved_rows: HashSet::new(),
+            live_rows: 0,
+            rows_done: false,
+            home_loaded: false,
             selection: None,
             anchor: None,
             seen: Default::default(),
@@ -528,6 +544,23 @@ impl App {
         self.catalog_id += 1;
         let generation = self.catalog_id;
         self.rows.clear();
+        self.saved_rows.clear();
+        self.live_rows = 0;
+        self.rows_done = false;
+        // Until a live Home has loaded (an account sync can start a second load at launch), the
+        // shelves the last launch saved show straight away.
+        if !self.home_loaded {
+            self.jobs.run(async move {
+                let rows = tokio::task::spawn_blocking(backend::saved_home_rows)
+                    .await
+                    .unwrap_or_default();
+                let rows = rows
+                    .into_iter()
+                    .map(|(i, name, items)| (i, name, films(items)))
+                    .collect();
+                Msg::SavedRows(generation, rows)
+            });
+        }
         self.channel = None;
         self.programme = None;
         self.selection = None;
@@ -544,12 +577,33 @@ impl App {
             .run(async move { Msg::Providers(generation, addons::overview().await.addons) });
         let jobs = self.jobs.clone();
         backend::runtime().unwrap().spawn(async move {
+            let mut shelves = tokio::task::JoinSet::new();
+            let j = jobs.clone();
+            shelves.spawn(async move {
+                let mut list = backend::discover_candidates(
+                    vec![],
+                    Some("movie".into()),
+                    Style::Both,
+                    Some(1940),
+                    Some(1999),
+                    vec![1, 2],
+                )
+                .await;
+                list.retain(|m| m.first_year().is_some_and(|y| y < 2000));
+                list.truncate(48);
+                j.post(Msg::Row(
+                    generation,
+                    ARCHIVE_ROW,
+                    "From the archive".into(),
+                    films(list),
+                ));
+            });
             let rows = backend::home_rows().await.unwrap_or_default();
             let cap = Arc::new(tokio::sync::Semaphore::new(4));
             for (i, row) in rows.into_iter().take(16).enumerate() {
                 let j = jobs.clone();
                 let guard = cap.clone();
-                tokio::spawn(async move {
+                shelves.spawn(async move {
                     let Ok(_permit) = guard.acquire().await else {
                         return;
                     };
@@ -562,20 +616,8 @@ impl App {
                     }
                 });
             }
-        });
-        self.jobs.run(async move {
-            let mut list = backend::discover_candidates(
-                vec![],
-                Some("movie".into()),
-                Style::Both,
-                Some(1940),
-                Some(1999),
-                vec![1, 2],
-            )
-            .await;
-            list.retain(|m| m.first_year().is_some_and(|y| y < 2000));
-            list.truncate(48);
-            Msg::Row(generation, 90, "From the archive".into(), films(list))
+            while shelves.join_next().await.is_some() {}
+            jobs.post(Msg::RowsDone(generation));
         });
     }
     fn reload_library(&self) {
@@ -1484,7 +1526,51 @@ impl App {
                     self.programme = None;
                     if !items.is_empty() {
                         self.rows.insert(i, (name, items));
+                        self.saved_rows.remove(&i);
+                        // The archive shelf can come from the local store: only a catalogue
+                        // shelf proves the network answers.
+                        if i != ARCHIVE_ROW {
+                            self.live_rows += 1;
+                        }
                         self.rank_at = Some(Instant::now());
+                    }
+                }
+                Msg::SavedRows(generation, rows) if generation == self.catalog_id => {
+                    // Too late: every live shelf already answered.
+                    if self.rows_done && self.live_rows > 0 {
+                        continue;
+                    }
+                    for (i, name, items) in rows {
+                        if let std::collections::btree_map::Entry::Vacant(e) = self.rows.entry(i) {
+                            e.insert((name, items));
+                            self.saved_rows.insert(i);
+                        }
+                    }
+                    if !self.saved_rows.is_empty() {
+                        self.programme = None;
+                        self.rank_at = Some(Instant::now());
+                    }
+                }
+                Msg::RowsDone(generation) if generation == self.catalog_id => {
+                    self.rows_done = true;
+                    // Offline, the saved shelves stay. Online, a saved shelf no live one replaced
+                    // is gone (its catalogue was removed or is empty now), and what loaded is
+                    // saved for the next launch.
+                    if self.live_rows > 0 {
+                        self.home_loaded = true;
+                        if !self.saved_rows.is_empty() {
+                            for i in self.saved_rows.drain() {
+                                self.rows.remove(&i);
+                            }
+                            self.programme = None;
+                            self.rank_at = Some(Instant::now());
+                        }
+                        let rows: Vec<(usize, &str, &[Film])> = self
+                            .rows
+                            .iter()
+                            .map(|(i, (name, items))| (*i, name.as_str(), items.as_slice()))
+                            .collect();
+                        backend::save_home_rows(&rows);
                     }
                 }
                 Msg::Library(list, history, last_played) => {

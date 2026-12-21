@@ -38,6 +38,7 @@ macro_rules! static_re {
 
 mod account;
 mod downloads;
+mod home_snapshot;
 mod metadata;
 mod open;
 mod releases;
@@ -47,6 +48,7 @@ mod subtitles;
 mod telemetry;
 pub use account::*;
 pub use downloads::*;
+pub use home_snapshot::*;
 pub use metadata::*;
 pub use open::*;
 pub use releases::*;
@@ -255,6 +257,10 @@ pub(super) fn cache_insert<K: Eq + std::hash::Hash + Clone, V>(
     map.insert(key, value);
 }
 
+/// The app's store once the backend has started (`None` before, as in unit tests).
+pub(crate) fn try_data_dir() -> Option<PathBuf> {
+    BACKEND.get().map(|b| b.data_dir.clone())
+}
 pub(crate) fn backend_data_dir() -> PathBuf {
     backend().data_dir.clone()
 }

@@ -31,6 +31,14 @@ chunks_exact_to_as_chunks = "allow"
 lto = "thin"
 codegen-units = 1
 
+# Debug builds keep file and line for backtraces but no variable info: the app's debug binary
+# was ~690 MB with full debug info, and cargo keeps every old one (target/ reached 130 GB).
+# Dependencies carry none. Use `CARGO_PROFILE_DEV_DEBUG=full` when a debugger needs it.
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package."*"]
+debug = false
+
 # egui-winit 0.38.1 plus three key mappings (apps/veylo/vendor/egui-winit/VEYLO-PATCH.md): a TV
 # remote's channel keys, its Play key and Android's Menu key, which upstream drops.
 [patch.crates-io]
