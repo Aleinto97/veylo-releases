@@ -506,6 +506,9 @@ fn dovi_profile_for(streams: &[PmtStream], pid: u16) -> Option<u8> {
     })
 }
 
+/// DTS-HD Master Audio on Blu-ray, ad markers in broadcasts.
+const SCTE35_OR_DTS_HD: u8 = 0x86;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum EsKind {
     Video(VideoCodec),
@@ -550,6 +553,21 @@ fn classify(s: &PmtStream, bdav: bool) -> Option<EsKind> {
         0x90 if bdav => EsKind::Subtitle(SubtitleCodec::Pgs),
         _ => return None,
     })
+}
+
+/// DTS or TrueHD under its Blu-ray stream type in a plain TS, as ffmpeg and
+/// remuxers write it. Broadcasts use the same types for other data (SCTE-27
+/// subtitles, SCTE-35 ad markers), so the stream counts as sound only once
+/// the probe has recognised a frame in it.
+fn unproven_audio(s: &PmtStream, bdav: bool) -> Option<AudioCodec> {
+    if bdav || s.registration == Some(*b"CUEI") {
+        return None;
+    }
+    match s.stream_type {
+        0x82 | 0x85 | SCTE35_OR_DTS_HD => Some(AudioCodec::Unknown("dts".into())),
+        0x83 => Some(AudioCodec::Unknown("truehd".into())),
+        _ => None,
+    }
 }
 
 /// A video elementary stream [`classify`] cannot play: MPEG-1/2 video,
@@ -1288,6 +1306,9 @@ struct AudioStream {
     codec: AudioCodec,
     /// ISO 639 language descriptor; may be empty.
     lang: String,
+    /// The PMT's stream type, while only the probe can tell whether this is
+    /// sound at all (see [`unproven_audio`]).
+    unproven: Option<u8>,
 }
 
 /// Splits an audio elementary stream into frames across PES boundaries.
@@ -1422,7 +1443,10 @@ impl TsDemuxer {
         let mut audio_streams = Vec::new();
         let mut subtitle_tracks = Vec::new();
         for s in &streams {
-            match classify(s, size == 192) {
+            let kind = classify(s, size == 192);
+            let unproven = unproven_audio(s, size == 192).filter(|_| kind.is_none());
+            let unproven_type = unproven.as_ref().map(|_| s.stream_type);
+            match kind.or(unproven.map(EsKind::Audio)) {
                 Some(EsKind::Video(codec)) if video.is_none() => video = Some((s.pid, codec)),
                 Some(EsKind::Audio(codec)) => {
                     log::debug!("ts: audio PID {:#x} {codec:?} lang {:?}", s.pid, s.lang);
@@ -1430,6 +1454,7 @@ impl TsDemuxer {
                         pid: s.pid,
                         codec,
                         lang: s.lang.clone(),
+                        unproven: unproven_type,
                     });
                 }
                 Some(EsKind::Subtitle(codec)) => {
@@ -1467,11 +1492,14 @@ impl TsDemuxer {
                 )));
             }
         }
-        if video.is_none() && audio_streams.is_empty() {
-            return Err(PlayerError::UnsupportedCodec(format!(
+        let nothing_to_play = || {
+            PlayerError::UnsupportedCodec(format!(
                 "MPEG-TS has no supported video or audio stream (stream types: {})",
                 types()
-            )));
+            ))
+        };
+        if video.is_none() && audio_streams.is_empty() {
+            return Err(nothing_to_play());
         }
 
         let mut d = Self {
@@ -1497,7 +1525,21 @@ impl TsDemuxer {
             seek_points: Vec::new(),
             batch: vec![0u8; BATCH_PACKETS * 192],
         };
-        let probes = d.probe_streams()?;
+        let mut probes = d.probe_streams()?;
+        // Streams that turned out not to be sound are forgotten, with the
+        // timestamps they may have.
+        d.audio_streams.retain(|a| {
+            let sound =
+                a.unproven.is_none() || probes.get(&a.pid).is_some_and(|p| p.audio.is_some());
+            if !sound {
+                probes.remove(&a.pid);
+            }
+            sound
+        });
+        d.audio = (!d.audio_streams.is_empty()).then_some(0);
+        if d.video.is_none() && d.audio.is_none() {
+            return Err(nothing_to_play());
+        }
         d.first_ts = earliest(probes.values().filter_map(|p| p.first_ts));
         d.clock = TsClock::new(d.first_ts.unwrap_or(0), 0.0);
         d.base_clock = d.clock;
@@ -1679,7 +1721,12 @@ impl TsDemuxer {
         }
         let video_pid = self.video.as_ref().map(|(p, _)| *p);
         let sized = (self.video.as_ref()).is_some_and(|(_, codec)| states_dimensions(codec));
-        let first_audio = self.audio_streams.first().map(|a| a.pid);
+        // The sound worth the whole budget: a sure track, else one that may
+        // be sound. Ad markers come once in minutes: not worth waiting for.
+        let sure = self.audio_streams.iter().find(|a| a.unproven.is_none());
+        let first_audio = sure
+            .or_else(|| (self.audio_streams.iter()).find(|a| a.unproven != Some(SCTE35_OR_DTS_HD)))
+            .map(|a| a.pid);
         let mut asm = PesAssembler::default();
         let mut done = Vec::new();
         let mut buf = [0u8; 192];
@@ -3040,6 +3087,97 @@ mod tests {
                 "{:?}",
                 track.codec
             );
+        }
+    }
+
+    /// ffmpeg writes DTS and TrueHD into a plain TS with the Blu-ray stream
+    /// types and no descriptor.
+    #[test]
+    fn ffmpeg_dts_and_truehd_in_plain_ts() {
+        for (encoder, codec) in [("dca", "dts"), ("truehd", "truehd")] {
+            let args = [
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=25:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                encoder,
+                "-strict",
+                "-2",
+                "-ac",
+                "2",
+                "-f",
+                "mpegts",
+            ];
+            let Some(path) = ffmpeg_sample(&format!("{codec}_plain.ts"), &args) else {
+                continue;
+            };
+            let mut d = TsDemuxer::open(&path).unwrap();
+            let tracks = d.info().audio_tracks.clone();
+            assert_eq!(tracks.len(), 1, "{codec}");
+            assert_eq!(tracks[0].codec, AudioCodec::Unknown(codec.into()));
+            assert_eq!((tracks[0].sample_rate, tracks[0].channels), (48_000, 2));
+            let mut decoder = crate::audio::AudioDecoder::new(&tracks[0]).unwrap();
+            let peak = collect(&mut d)
+                .iter()
+                .filter(|p| p.kind == TrackKind::Audio)
+                .flat_map(|p| decoder.decode(p).unwrap())
+                .flat_map(|f| f.samples)
+                .fold(0.0f32, |peak, s| peak.max(s.abs()));
+            assert!(peak > 0.05, "{codec}: peak {peak}");
+            remove(&path);
+        }
+    }
+
+    /// Other data under the same stream types is no audio track, and its
+    /// timestamps do not move the timeline.
+    #[test]
+    fn unproven_stream_types_without_sound_are_ignored() {
+        for stream_type in [0x82, 0x83, 0x85, 0x86] {
+            let mut m = Muxer::new();
+            m.psi(0, &pat(0x1000));
+            m.psi(
+                0x1000,
+                &pmt(
+                    VIDEO_PID,
+                    &[
+                        (0x1B, VIDEO_PID, vec![]),
+                        (stream_type, 0x103, vec![]),
+                        (0x0F, AUDIO_PID, vec![]),
+                    ],
+                ),
+            );
+            m.data(
+                0x103,
+                &pes(0xBD, Some(T0 - 90_000), None, &[0x5A; 400], true),
+            );
+            m.data(VIDEO_PID, &pes(0xE0, Some(T0), None, &idr_au(), false));
+            m.data(AUDIO_PID, &pes(0xC0, Some(T0), None, &adts(100), true));
+            m.data(VIDEO_PID, &pes(0xE0, Some(T0 + 3600), None, &p_au(), false));
+            let mut d = TsDemuxer::open_reader(Box::new(Cursor::new(m.out.clone()))).unwrap();
+            let pids: Vec<u32> = d.info().audio_tracks.iter().map(|t| t.track_id).collect();
+            assert_eq!(pids, [u32::from(AUDIO_PID)], "{stream_type:#x}");
+            assert_eq!(d.info().audio.as_ref().unwrap().codec, AudioCodec::Aac);
+            assert_eq!(d.first_timestamp(), Some(T0));
+            assert!(collect(&mut d).iter().any(|p| p.kind == TrackKind::Audio));
+
+            // Nothing else in the program: nothing to play.
+            let mut m = Muxer::new();
+            m.psi(0, &pat(0x1000));
+            m.psi(0x1000, &pmt(0x103, &[(stream_type, 0x103, vec![])]));
+            m.data(0x103, &pes(0xBD, Some(T0), None, &[0x5A; 400], true));
+            let e = TsDemuxer::open_reader(Box::new(Cursor::new(m.out.clone())))
+                .err()
+                .unwrap();
+            assert!(matches!(e, PlayerError::UnsupportedCodec(_)), "{e}");
         }
     }
 
