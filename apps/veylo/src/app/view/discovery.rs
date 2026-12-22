@@ -1364,6 +1364,11 @@ fn fit_genres_label(ui: &Ui, genres: &[String], max_w: f32) -> Option<String> {
         Some(genres[0].clone())
     }
 }
+/// The buttons at the foot of a popover, from the right: one row, not the height that is left.
+fn popover_foot(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let row = vec2(ui.available_width(), 38.);
+    ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), add);
+}
 /// Empty Shortlist card sized identically in height (`60 px`) to filled `shortlist_card`
 /// entries so the page never jumps when the first title is kept.
 fn shortlist_empty_card(ui: &mut Ui, lamp: C) {
@@ -1649,6 +1654,17 @@ impl App {
                 orb_tip(ui, &cap_resp, cap_resp.rect, &meter_tip);
             });
             ui.add_space(6.);
+            let hint = if votes == 0 {
+                "Keep the one you\u{2019}d rather watch. Picks learns as you go."
+            } else {
+                "Getting to know tonight\u{2026}"
+            };
+            let hint = RichText::new(hint).size(14.).color(GREY);
+            // Alone, the hint wraps on a narrow phone; in the row it would run off the screen.
+            if leaning.is_empty() && moods.is_empty() {
+                ui.label(hint);
+                return;
+            }
             scroller(ui, ScrollArea::horizontal())
                 .id_salt("picks-leaning-row")
                 .show(ui, |ui| {
@@ -1660,12 +1676,7 @@ impl App {
                                 mood_tag(ui, tag_word);
                             }
                         } else {
-                            let hint = if votes == 0 {
-                                "Keep the one you\u{2019}d rather watch. Picks learns as you go."
-                            } else {
-                                "Getting to know tonight\u{2026}"
-                            };
-                            ui.label(RichText::new(hint).size(14.).color(GREY));
+                            ui.label(hint);
                         }
                         for (label, _) in &moods {
                             let p_chip = Pill::new(label)
@@ -1841,7 +1852,11 @@ impl App {
                 let scrim = ui.interact(screen, Id::unique("picks-pop-scrim"), Sense::click());
                 let w = (screen.width() - 32.).min(580.);
                 let top = (anchor_bottom + 8.).min(screen.bottom() - 260.).max(72.);
+                // As tall as what it held on the frame before, up to the room there is.
                 let max_h = (screen.bottom() - top - 18.).clamp(220., 520.);
+                let tall_id = Id::unique(("picks-popover-tall", slot == PicksSlot::Mood));
+                let tall = ui.data(|d| d.get_temp::<f32>(tall_id));
+                let max_h = tall.map_or(max_h, |h| (h + 36.).min(max_h));
                 let right_x = (screen.right() - 24.).max(screen.left() + w + 16.);
                 let card = Rect::from_min_max(pos2(right_x - w, top), pos2(right_x, top + max_h));
                 if scrim.clicked()
@@ -1860,7 +1875,7 @@ impl App {
                 rim(p, card, 22., edge(), sheen(), 1.);
 
                 let mut inner = ui.new_child(UiBuilder::new().max_rect(card.shrink(18.)));
-                ScrollArea::vertical()
+                let held = ScrollArea::vertical()
                     .id_salt("picks-popover-scroll")
                     .auto_shrink([false, false])
                     .show(&mut inner, |ui| {
@@ -1919,7 +1934,7 @@ impl App {
                                         toggle_mood = Some((text.clone(), text));
                                     }
                                 });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                popover_foot(ui, |ui| {
                                     ui.spacing_mut().item_spacing.x = 8.;
                                     if activate(pill(
                                         ui,
@@ -2076,7 +2091,7 @@ impl App {
                                         }
                                     }
                                 });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                popover_foot(ui, |ui| {
                                     ui.spacing_mut().item_spacing.x = 8.;
                                     if activate(pill(
                                         ui,
@@ -2105,6 +2120,11 @@ impl App {
                             }
                         }
                     });
+                let h = held.content_size.y.ceil();
+                if tall != Some(h) {
+                    ui.data_mut(|d| d.insert_temp(tall_id, h));
+                    ui.ctx().request_discard("the Picks popover was measured");
+                }
             });
 
         if close {

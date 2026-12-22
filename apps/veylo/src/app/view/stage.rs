@@ -661,7 +661,19 @@ impl App {
         );
         let ui = &mut actions;
         ui.spacing_mut().item_spacing.x = if w <= 430. { 8. } else { 10. };
-        let (label, target_ep) = series_primary_cta(m, &f, data);
+        let (mut label, target_ep) = series_primary_cta(m, &f, data);
+        // A narrow phone has no room for every word here, and what ran over left the screen: an
+        // episode goes without "Resume" (the play sign says it), Details becomes its icon.
+        let after = Orb::default().size + ui.spacing().item_spacing.x;
+        let play = |label: &str| Pill::new(label).icon(&icons::PLAY).width(ui);
+        if detail && play(&label) + 3. * after > bar.width() {
+            if let Some((_, episode)) = label.split_once(' ') {
+                label = episode.to_owned();
+            }
+        }
+        let details = Pill::new("Details").icon(&icons::INFO).width(ui);
+        let gap = ui.spacing().item_spacing.x;
+        let spelled = play(&label) + gap + details + 2. * after <= bar.width();
         if action(ui, &label, false, accent, true) {
             self.play(&f, target_ep, false);
         }
@@ -679,7 +691,12 @@ impl App {
                 self.detail_actions(ui, &f);
             }
         } else {
-            if action(ui, "Details", false, accent, false) {
+            let pressed = if spelled {
+                action(ui, "Details", false, accent, false)
+            } else {
+                activate(orb(ui, accent, &icons::INFO, "Details", Orb::default()))
+            };
+            if pressed {
                 self.open(m.clone());
             }
             let picks = self.page == Page::Picks;
