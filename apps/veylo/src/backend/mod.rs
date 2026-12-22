@@ -1908,8 +1908,30 @@ fn names_title_inner(
             Some(got) => {
                 w.len() > wanted.len() + 1 && year.is_none_or(|want| year_fits(want, got, series))
             }
-            None => !require_year && release_word().is_match(next),
+            None => {
+                !require_year
+                    && (release_word().is_match(next)
+                        || language_then_release(&w[wanted.len()..], year, series))
+            }
         }
+    }
+    /// "iTALiAN.1080p": a language straight after the title belongs to the release only when
+    /// release info follows ("The Italian Job" is not a film called "The").
+    fn language_then_release(after: &[String], year: Option<i32>, series: bool) -> bool {
+        static_re!(
+            audio_or_file_word,
+            r"^(?:ac3|eac3|aac|dts|dtshd|ddp?\d*|truehd|atmos|dvdrip|hdrip|hdtvrip|md|ld|sub|subs|mkv|mp4|m4v|avi|ts)$"
+        );
+        let mut rest = after
+            .iter()
+            .skip_while(|t| crate::addons::is_language_word(t));
+        crate::addons::is_language_word(&after[0])
+            && rest.next().is_none_or(|t| {
+                match t.parse::<i32>().ok().filter(|y| (1900..2100).contains(y)) {
+                    Some(got) => year.is_none_or(|want| year_fits(want, got, series)),
+                    None => release_word().is_match(t) || audio_or_file_word().is_match(t),
+                }
+            })
     }
     fn segment_matches(
         line: &str,
@@ -2000,7 +2022,7 @@ fn is_episode_word(word: &str) -> bool {
 }
 static_re!(
     release_word,
-    r"^(?:s\d{1,2}(?:e\d{1,3})?|e\d{1,3}|\d{1,2}x\d{2,3}|season|series|complete|\d{3,4}p|4k|8k|uhd|fhd|hd|sdr|hdr\d*|hdr10plus|dv|dovi|bluray|blu|bdrip|brrip|bdremux|remux|web|webdl|webrip|dl|hdtv|imax|extended|unrated|uncut|remastered|theatrical|directors|criterion|proper|repack|hybrid|multi|dual|x264|x265|h264|h265|hevc|avc|av1|10bit|ita|eng|fre|french|ger|german|spa|spanish|latino|rus|jpn|kor|us|uk)$"
+    r"^(?:s\d{1,2}(?:e\d{1,3})?|e\d{1,3}|\d{1,2}x\d{2,3}|season|stagione|stagioni|series|complete|\d{3,4}p|4k|8k|uhd|fhd|hd|sdr|hdr\d*|hdr10plus|dv|dovi|bluray|blu|bdrip|brrip|bdremux|remux|web|webdl|webrip|dl|hdtv|imax|extended|unrated|uncut|remastered|theatrical|directors|criterion|proper|repack|hybrid|multi|dual|x264|x265|h264|h265|hevc|avc|av1|10bit|ita|eng|fre|french|ger|german|spa|spanish|latino|rus|jpn|kor|us|uk)$"
 );
 
 fn search_words(text: &str) -> Vec<String> {

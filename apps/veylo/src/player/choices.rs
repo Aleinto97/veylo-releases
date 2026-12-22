@@ -588,6 +588,7 @@ mod tests {
             audio_tracks_count: None,
             extra_audio_tracks: vec![],
             video_codec: None,
+            in_language: None,
         }
     }
 

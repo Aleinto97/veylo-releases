@@ -2474,3 +2474,34 @@ async fn upstream_errors_never_carry_the_source_url() {
     let text = format!("{e:#} {e:?}");
     assert!(!text.contains("debrid-secret-token-1234"), "{text}");
 }
+
+#[tokio::test]
+async fn a_checked_link_keeps_its_referer_but_no_secret_on_another_host() {
+    let seen = Arc::new(Mutex::new(String::new()));
+    let heard = seen.clone();
+    let host = fixture(move |r| {
+        *heard.lock().unwrap() = r.to_ascii_lowercase();
+        reply(
+            "206 Partial Content",
+            "Content-Type: video/mp4\r\nContent-Range: bytes 0-0/104857600\r\n",
+            "x",
+        )
+    })
+    .await;
+    let to = format!("Location: {}/film.mp4\r\n", host.base);
+    let site = fixture(move |_| reply("302 Found", &to, "")).await;
+    let headers = json!({
+        "Referer": "https://site.example/",
+        "User-Agent": "Player/1",
+        "Authorization": "Bearer secret",
+        "X-Api-Key": "secret",
+    });
+    let v = MediaProxy::new()
+        .probe(&format!("{}/film", site.base), &headers, false)
+        .await
+        .unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    let seen = seen.lock().unwrap();
+    assert!(seen.contains("referer: https://site.example/") && seen.contains("player/1"));
+    assert!(!seen.contains("secret"), "{seen}");
+}

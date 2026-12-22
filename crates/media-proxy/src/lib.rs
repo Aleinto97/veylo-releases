@@ -256,7 +256,7 @@ impl MediaProxy {
         };
         let mut range = HeaderMap::new();
         range.insert("range", HeaderValue::from_static("bytes=0-0"));
-        let (response, final_url) = probe.fetch(original, Method::GET, &range).await?;
+        let (response, final_url) = probe.fetch(original.clone(), Method::GET, &range).await?;
         if let Some(status) = debrid_status_clip(&final_url) {
             let code = response.status().as_u16();
             drain(response).await;
@@ -303,7 +303,9 @@ impl MediaProxy {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(|secs| secs.min(30).saturating_mul(1000));
-        let resolved_url = (ok && final_url.scheme() == "https").then(|| final_url.as_str());
+        // A plain http link is only worth telling where it moved to.
+        let resolved_url = (ok && (final_url.scheme() == "https" || final_url != original))
+            .then(|| final_url.as_str());
         drain(response).await;
         Ok(
             json!({"ok": ok, "status": status, "bytes": bytes, "debrid_status": null, "playlist": playlist, "resolved_url": resolved_url, "retry_after_ms": retry_after_ms}),
@@ -361,6 +363,34 @@ fn unhex(s: &str) -> Result<String> {
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(String::from_utf8(bytes)?)
+}
+/// Where a redirect from `url` leads. An https link never goes on over plain http.
+fn next_hop(url: &Url, location: &str) -> Result<Url> {
+    validate_reference(location)?;
+    let next = url.join(location)?;
+    ensure!(
+        url.scheme() == "http" || next.scheme() != "http",
+        "redirect drops encryption"
+    );
+    Ok(next)
+}
+/// A configured header that carries no credential, so it may follow a redirect to another host.
+/// Some hosts refuse a request without its `Referer` or `User-Agent`. The player's own rule.
+pub fn is_public_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "user-agent"
+            | "referer"
+            | "origin"
+            | "accept"
+            | "accept-language"
+            | "accept-encoding"
+            | "cache-control"
+            | "pragma"
+            | "dnt"
+            | "x-requested-with"
+    ) || name.starts_with("sec-")
 }
 fn same_origin(a: &Url, b: &Url) -> bool {
     a.scheme() == b.scheme()
@@ -551,11 +581,17 @@ impl Lease {
     ) -> Result<(Response, Url)> {
         for hop in 0..=8 {
             self.validate_url(&url)?;
-            let mut headers = if same_origin(&self.original, &url) {
-                self.headers.clone()
-            } else {
-                HeaderMap::new()
-            };
+            let mut headers = self.headers.clone();
+            if !same_origin(&self.original, &url) {
+                let private: Vec<HeaderName> = headers
+                    .keys()
+                    .filter(|k| !is_public_header(k.as_str()))
+                    .cloned()
+                    .collect();
+                for name in private {
+                    headers.remove(name);
+                }
+            }
             headers.insert("accept-encoding", HeaderValue::from_static("identity"));
             // Only range/cache validators from the engine, never its auth/cookies.
             for name in ["range", "if-range", "if-none-match", "if-modified-since"] {
@@ -582,8 +618,7 @@ impl Lease {
                     .get("location")
                     .ok_or_else(|| anyhow!("redirect without Location"))?
                     .to_str()?;
-                validate_reference(location)?;
-                url = url.join(location)?;
+                url = next_hop(&url, location)?;
                 continue;
             }
             return Ok((response, url));
@@ -1561,6 +1596,15 @@ async fn relay<W: AsyncWriteExt + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_redirect_never_drops_encryption() {
+        let secure = Url::parse("https://home.example/a").unwrap();
+        let plain = Url::parse("http://home.example/a").unwrap();
+        assert!(next_hop(&secure, "http://home.example/b").is_err());
+        assert!(next_hop(&secure, "/b").is_ok());
+        assert!(next_hop(&plain, "http://other.example/b").is_ok());
+        assert!(next_hop(&plain, "https://other.example/b").is_ok());
+    }
     #[test]
     fn redirect_downgrade_and_origin_policy() {
         let original = Url::parse("https://media.example:443/a").unwrap();

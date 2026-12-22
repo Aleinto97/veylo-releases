@@ -1379,6 +1379,7 @@ impl App {
                 return Msg::Playing(id, Err("Already available in Downloads.".into()));
             }
             let mut sources = SourceChoices::default();
+            let mut why = backend::no_source_message(None);
             let (path, headers) = if let Some(d) = local.filter(|_| selected.is_none()) {
                 (d.path.to_string_lossy().to_string(), vec![])
             } else {
@@ -1391,13 +1392,11 @@ impl App {
                     let ctx = backend::autoplay_context_for_media(&m, &video, None);
                     let pick = backend::autoplay_for(&m.kind, &video, ctx).await;
                     sources = SourceChoices::from_pick(&pick);
+                    why = backend::no_source_message(pick.debrid.as_deref());
                     pick.best
                 };
                 let Some(src) = source.filter(|s| s.kind == backend::SourceKind::Direct) else {
-                    return Msg::Playing(
-                        id,
-                        Err("No playable source. Add a provider in Settings.".into()),
-                    );
+                    return Msg::Playing(id, Err(why.into()));
                 };
                 if download {
                     let result = backend::start_download(
