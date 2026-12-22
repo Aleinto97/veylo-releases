@@ -400,9 +400,20 @@ impl Reader {
     }
 
     fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
-        self.r.read_exact(buf)?;
-        self.pos += buf.len() as u64;
-        Ok(())
+        match self.r.read_exact(buf) {
+            Ok(()) => {
+                self.pos += buf.len() as u64;
+                Ok(())
+            }
+            Err(e) => Err(self.failed(e)),
+        }
+    }
+
+    /// A read that failed part way leaves the source somewhere further on:
+    /// the position has to follow, or the next relative seek lands off.
+    fn failed(&mut self, e: std::io::Error) -> PlayerError {
+        self.pos = self.r.stream_position().unwrap_or(self.pos);
+        e.into()
     }
 
     fn read_vec(&mut self, n: u64) -> Result<Vec<u8>> {
@@ -412,7 +423,10 @@ impl Reader {
         // Read into spare capacity: no zero-filling of bytes about to be
         // overwritten. A short read is still an error.
         let mut buf = Vec::with_capacity(n as usize);
-        let got = (&mut self.r).take(n).read_to_end(&mut buf)?;
+        let got = match (&mut self.r).take(n).read_to_end(&mut buf) {
+            Ok(got) => got,
+            Err(e) => return Err(self.failed(e)),
+        };
         self.pos += got as u64;
         if got as u64 != n {
             return Err(PlayerError::Io(ErrorKind::UnexpectedEof.into()));
@@ -488,6 +502,16 @@ fn is_eof(e: &PlayerError) -> bool {
 /// resyncing past a network error would silently drop media.
 fn is_io(e: &PlayerError) -> bool {
     matches!(e, PlayerError::Io(_)) && !is_eof(e)
+}
+
+/// `None` for an element that cannot be read (damage, the end of the file);
+/// I/O failures stay errors.
+fn readable<T>(r: Result<T>) -> Result<Option<T>> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if is_io(&e) => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1682,7 +1706,9 @@ impl MkvDemuxer {
     }
 
     /// Walks block headers from the cluster at `start` up to byte `end`,
-    /// stopping at the first cluster timestamped after `max_ts` ticks.
+    /// stopping at the first cluster timestamped after `max_ts` ticks. An
+    /// I/O failure is an error: an index that ends where the connection
+    /// dropped would send every later seek there.
     fn scan_blocks(&mut self, start: u64, end: u64, max_ts: i64) -> Result<ScanIndex> {
         let video_track = self.video.as_ref().map(|v| v.number);
         let mut index = ScanIndex::default();
@@ -1690,7 +1716,9 @@ impl MkvDemuxer {
         let mut cluster = (0i64, start);
         while pos < end.min(self.segment_end) {
             self.rd.seek(pos)?;
-            let Ok(h) = self.rd.read_header() else { break };
+            let Some(h) = readable(self.rd.read_header())? else {
+                break;
+            };
             match (h.id, h.size) {
                 (CLUSTER, _) => {
                     cluster = (0, pos);
@@ -1709,11 +1737,11 @@ impl MkvDemuxer {
                     pos = h.data + size;
                 }
                 (SIMPLE_BLOCK, Some(size)) => {
-                    let Ok((track, _)) = self.rd.read_vint(false) else {
+                    let Some((track, _)) = readable(self.rd.read_vint(false))? else {
                         break;
                     };
                     let mut hdr = [0u8; 3];
-                    if self.rd.read_exact(&mut hdr).is_err() {
+                    if readable(self.rd.read_exact(&mut hdr))?.is_none() {
                         break;
                     }
                     if Some(track) == video_track && hdr[2] & 0x80 != 0 {
@@ -1723,7 +1751,7 @@ impl MkvDemuxer {
                     pos = h.data + size;
                 }
                 (BLOCK_GROUP, Some(size)) if size <= MAX_BLOCK => {
-                    let Ok(group) = self.walk_group(h, size, false) else {
+                    let Some(group) = readable(self.walk_group(h, size, false))? else {
                         break;
                     };
                     if let Some((block, true, _)) = group {
@@ -1745,29 +1773,29 @@ impl MkvDemuxer {
     }
 
     /// Timestamp (ticks) of a plausible Cluster starting at `pos`.
-    fn cluster_at(&mut self, pos: u64) -> Option<i64> {
-        self.rd.seek(pos).ok()?;
-        let h = self.rd.read_header().ok()?;
+    fn cluster_at(&mut self, pos: u64) -> Result<Option<i64>> {
+        self.rd.seek(pos)?;
+        let h = self.rd.read_header()?;
         if h.id != CLUSTER
             || h.size
                 .is_some_and(|n| h.data.saturating_add(n) > self.segment_end)
         {
-            return None;
+            return Ok(None);
         }
         // The Timestamp comes first, after an optional CRC-32 / Void.
         for _ in 0..3 {
-            let c = self.rd.read_header().ok()?;
+            let c = self.rd.read_header()?;
             match (c.id, c.size) {
                 (CLUSTER_TIMESTAMP, Some(n)) if n <= 8 => {
-                    return Some(read_uint(&self.rd.read_vec(n).ok()?) as i64);
+                    return Ok(Some(read_uint(&self.rd.read_vec(n)?) as i64));
                 }
                 (CRC32 | VOID, Some(n)) if n <= 1 << 20 => {
-                    self.rd.seek(c.data + n).ok()?;
+                    self.rd.seek(c.data + n)?;
                 }
-                _ => return None,
+                _ => return Ok(None),
             }
         }
-        None
+        Ok(None)
     }
 
     /// First valid cluster (offset, timestamp) starting in `[from, limit)`.
@@ -1780,7 +1808,7 @@ impl MkvDemuxer {
             if pos >= limit {
                 return Ok(None);
             }
-            if let Some(ts) = self.cluster_at(pos) {
+            if let Some(ts) = readable(self.cluster_at(pos))?.flatten() {
                 return Ok(Some((pos, ts)));
             }
             from = pos + 1;
@@ -2066,7 +2094,8 @@ mod tests {
     use super::*;
     use crate::demux::test_util::{counting_reader, ffmpeg_sample, h264_aac_args, remove};
     use crate::{ColorSpace, TransferFunction};
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
 
     #[test]
     fn subtitle_codec_ids() {
@@ -2966,7 +2995,7 @@ mod tests {
                 (demux.ticks_to_secs(ts) - key).abs() < 1e-3,
                 "{target} -> {ts}"
             );
-            assert!(demux.cluster_at(cluster).is_some_and(|c| c <= ts));
+            assert!(demux.cluster_at(cluster).unwrap().is_some_and(|c| c <= ts));
         }
         remove(&path);
     }
@@ -3032,6 +3061,76 @@ mod tests {
         let p = demux.next_packet().unwrap().unwrap();
         assert_eq!(&p.data[..2], &[0xFF, 0xF8], "FLAC frame sync");
         remove(&path);
+    }
+
+    /// Fails one read, once, at or after `at`, then works again.
+    struct FailsOnce {
+        inner: std::io::Cursor<Vec<u8>>,
+        at: Arc<AtomicU64>,
+    }
+
+    impl Read for FailsOnce {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.inner.position() >= self.at.load(Ordering::Relaxed) {
+                self.at.store(u64::MAX, Ordering::Relaxed);
+                return Err(std::io::Error::other("connection lost"));
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    impl Seek for FailsOnce {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(to)
+        }
+    }
+
+    /// `secs` one-second clusters of a keyframe and a PCM packet, no Cues.
+    /// Every video payload is its second, then `size` filler bytes.
+    fn uncued_file(secs: u8, size: usize) -> Vec<u8> {
+        let info = el(
+            INFO,
+            &cat(&[
+                uint(TIMESTAMP_SCALE, 1_000_000),
+                el(DURATION, &(f64::from(secs) * 1000.0).to_be_bytes()),
+            ]),
+        );
+        let tracks = el(
+            TRACKS,
+            &cat(&[
+                hdr_video_track(None, None),
+                pcm_track(2, "A_PCM/INT/LIT", 16),
+            ]),
+        );
+        let mut segment = cat(&[info, tracks]);
+        for s in 0..secs {
+            let mut c = uint(CLUSTER_TIMESTAMP, u64::from(s) * 1000);
+            let mut payload = vec![0x55; size];
+            payload[0] = s;
+            c.extend(el(SIMPLE_BLOCK, &simple_block(1, 0, &payload)));
+            c.extend(el(SIMPLE_BLOCK, &simple_block(2, 0, &[7; 64])));
+            segment.extend(el(CLUSTER, &c));
+        }
+        cat(&[el(EBML, &text(DOC_TYPE, "matroska")), el(SEGMENT, &segment)])
+    }
+
+    /// The connection drops while the first seek indexes an uncued file:
+    /// that seek fails, and the next one still reaches the end.
+    #[test]
+    fn index_cut_short_by_a_network_error_is_not_kept() {
+        let at = Arc::new(AtomicU64::new(u64::MAX));
+        let reader = FailsOnce {
+            inner: std::io::Cursor::new(uncued_file(40, 100_000)),
+            at: at.clone(),
+        };
+        let mut demux = MkvDemuxer::open_reader(Box::new(reader)).unwrap();
+        assert!(demux.cues.is_empty());
+        at.store(2_000_000, Ordering::Relaxed);
+        let e = demux.seek(38.0).expect_err("the network error is reported");
+        assert!(is_io(&e), "{e}");
+        demux.seek(38.0).unwrap();
+        let p = demux.next_packet().unwrap().unwrap();
+        assert_eq!((p.kind, p.data[0]), (TrackKind::Video, 38));
     }
 
     /// Embedded fonts and cover art are of no use to the player: opening
