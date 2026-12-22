@@ -1117,7 +1117,7 @@ impl Brain {
         }
     }
     /// Fill in embeddings computed since a title was remembered.
-    pub fn refresh_items(&mut self, pool: &[Media]) {
+    pub fn refresh_items<'a>(&mut self, pool: impl IntoIterator<Item = &'a Media>) {
         let mut changed = false;
         for m in pool {
             let key = id(m);
@@ -1949,6 +1949,24 @@ mod tests {
             brain.score(&fresh_dark) - brain.score(&fresh_light)
                 > brain.lasting(&fresh_dark) - brain.lasting(&fresh_light)
         );
+    }
+
+    #[test]
+    fn a_vote_gains_its_titles_embeddings_once_they_are_computed() {
+        let plain = |name: &str| media(name, "series", "2020", &["Drama"]);
+        let mut brain = Brain {
+            space: Some(space()),
+            ..Brain::default()
+        };
+        brain.keep(&plain("late a"), &plain("late b"));
+        let (a, b) = (
+            embedded("late near a", 2, 11),
+            embedded("late near b", 3, 11),
+        );
+        assert!((brain.score(&a) - brain.score(&b)).abs() < 1e-9);
+        let titles = [embedded("late a", 2, 9), embedded("late b", 3, 9)];
+        brain.refresh_items(&titles);
+        assert!(brain.score(&a) > brain.score(&b) + 0.1);
     }
 
     #[test]

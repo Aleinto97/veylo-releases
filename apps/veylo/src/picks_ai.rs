@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Mutex, OnceLock, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
     },
     time::Duration,
 };
@@ -708,6 +708,51 @@ pub async fn embed(m: &Media) -> Result<()> {
     .await
 }
 
+/// The titles with a text to embed and no embedding of it yet: each once, at most `most`.
+pub fn missing<'a>(
+    titles: impl IntoIterator<Item = &'a Arc<Media>>,
+    most: usize,
+) -> Vec<Arc<Media>> {
+    ensure_cache();
+    let mut asked = std::collections::HashSet::new();
+    titles
+        .into_iter()
+        .filter(|m| {
+            text_keys(m).is_some_and(|(key, _)| {
+                !cache().read().is_ok_and(|c| c.contains_key(&key)) && asked.insert(key)
+            })
+        })
+        .take(most)
+        .cloned()
+        .collect()
+}
+
+/// Nothing is embedded in the background while something plays: the processor is the player's.
+static HOLD: AtomicBool = AtomicBool::new(false);
+pub fn hold(on: bool) {
+    HOLD.store(on, Ordering::Relaxed);
+}
+
+/// Embed what is missing among `titles`, behind the screen: one at a time with as long a rest
+/// after each, once Home has settled, and only so many. The next call goes on from there.
+pub async fn warm(titles: Vec<Arc<Media>>) {
+    let most = if crate::is_tv() { 32 } else { 240 };
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    picks_metadata::load().await;
+    let titles = tokio::task::spawn_blocking(move || missing(&titles, most)).await;
+    for m in titles.unwrap_or_default() {
+        while HOLD.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        if failed() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let _ = embed(&m).await;
+        tokio::time::sleep(started.elapsed().min(Duration::from_secs(3))).await;
+    }
+}
+
 /// Embed a short description (a mood word or what you typed) as a search query.
 pub async fn embed_query(text: &str) -> Result<Vec<f32>> {
     if let Some(v) = query_embedding(text) {
@@ -804,6 +849,27 @@ mod tests {
             "Keywords can stand in for a missing synopsis"
         );
         assert!(Parts::new(&empty, &picks_metadata::Extra::default()).is_none());
+    }
+    /// Regression: only the first 32 catalogue titles were ever embedded, so a mood moved
+    /// those and left the rest where they were.
+    #[test]
+    fn each_warm_up_goes_on_from_the_last() {
+        let synopsis = "A synopsis long enough to be embedded for this very title.";
+        let title = |i: usize| Arc::new(fixture(&format!("Warm {i}"), "2020", synopsis));
+        let mut titles: Vec<Arc<Media>> = (0..70).map(title).collect();
+        titles.insert(1, titles[0].clone());
+        titles.insert(0, Arc::new(fixture("Warm without a synopsis", "2020", "")));
+        let names = |v: &[Arc<Media>]| v.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
+        let expect =
+            |of: std::ops::Range<usize>| of.map(|i| format!("Warm {i}")).collect::<Vec<_>>();
+        for (from, to) in [(0, 32), (32, 64), (64, 70)] {
+            let next = missing(&titles, 32);
+            assert_eq!(names(&next), expect(from..to));
+            for m in &next {
+                cache_test_embedding(m, unit(&vec![1.0; DIM]).unwrap());
+            }
+        }
+        assert!(missing(&titles, 32).is_empty());
     }
     #[test]
     fn packed_vectors_round_trip_and_bad_ones_are_rejected() {

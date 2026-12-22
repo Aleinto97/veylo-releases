@@ -49,6 +49,8 @@ enum Msg {
     /// A library reload: which one, the library, the history and the last title played.
     Library(u64, Films, Vec<backend::Seen>, Option<Film>),
     Picks(u64, Films, Box<brain::Brain>),
+    /// A projection fitted to the titles embedded since that ranking.
+    PicksSpace(u64, Box<brain::Space>),
     MoodApplied(String, Option<Vec<f32>>),
     Results(u64, Result<(Films, Vec<String>), ()>),
     Update(Option<crate::updater::Release>),
@@ -773,10 +775,12 @@ impl App {
         let session = self.picks_session;
         let jobs = self.jobs.clone();
         self.ranking = Some(backend::runtime().unwrap().spawn(async move {
-            let rec = backend::picks().await.map(|p| p.items).unwrap_or_default();
+            let rec = films(backend::picks().await.map(|p| p.items).unwrap_or_default());
             // Warm a bounded portion of the recommendation pool. Reuse cached
-            // vectors, and never run model inference on the event loop.
-            if library.iter().any(|m| m.liked != 0 || m.watched) {
+            // vectors, and never run model inference on the event loop. The rest of the pool
+            // follows below, once this ranking is on screen.
+            let has_taste = library.iter().any(|m| m.liked != 0 || m.watched);
+            if has_taste {
                 for m in library
                     .iter()
                     .filter(|m| m.liked != 0 || m.watched)
@@ -806,8 +810,13 @@ impl App {
             {
                 taste.set_space(Some(space));
             }
+            let kept = library
+                .iter()
+                .filter(|m| m.liked != 0 || m.watched || m.saved);
+            let rest: Films = kept.chain(&rec).chain(&pool).cloned().collect();
             let Ok((ranked, taste)) = tokio::task::spawn_blocking(move || {
                 let lib: Vec<_> = library.iter().map(|m| (**m).clone()).collect();
+                taste.refresh_items(lib.iter().chain(rec.iter().chain(&pool).map(|m| &**m)));
                 taste.set_facts(brain::facts(&lib));
                 let mut seen: HashSet<_> = lib
                     .iter()
@@ -815,8 +824,9 @@ impl App {
                     .map(|m| (m.kind.clone(), m.id.clone()))
                     .collect();
                 let candidates: Vec<_> = rec
-                    .into_iter()
-                    .chain(pool.iter().map(|m| (**m).clone()))
+                    .iter()
+                    .chain(&pool)
+                    .map(|m| (**m).clone())
                     .filter(|m| m.liked >= 0 && seen.insert((m.kind.clone(), m.id.clone())))
                     .collect();
                 let mut ranked = taste.ranked(&candidates);
@@ -832,7 +842,20 @@ impl App {
             else {
                 return;
             };
-            jobs.post(Msg::Picks(id, ranked, Box::new(taste)))
+            let space = taste.space.clone();
+            jobs.post(Msg::Picks(id, ranked, Box::new(taste)));
+            // A title without an embedding follows no mood. What is embedded here counts from
+            // the next vote, mood or ranking on; the films on screen stay where they are.
+            if has_taste || !crate::is_tv() {
+                crate::picks_ai::warm(rest).await;
+            }
+            // Moods need a projection fitted to all that: at once where there are moods to tap
+            // (a television has none), else at the next ranking.
+            if !crate::is_tv() {
+                if let Some(space) = brain::refresh_space(space, Vec::new()).await {
+                    jobs.post(Msg::PicksSpace(id, Box::new(space)));
+                }
+            }
         }));
     }
     /// Tell the taste something said in Picks. Before it has loaded, the word is kept for it
@@ -1782,6 +1805,11 @@ impl App {
                     self.programme = None;
                     self.picks = list;
                 }
+                Msg::PicksSpace(id, space) if id == self.rank_id => {
+                    if let Some(b) = self.brain.as_mut() {
+                        b.set_space(Some(*space));
+                    }
+                }
                 // Not for a mood turned off (or a night cleared) while its words were embedded:
                 // the taste would rank by a mood no chip shows.
                 Msg::MoodApplied(label, emb) if self.duel.mood_at(&label).is_some() => {
@@ -2291,6 +2319,7 @@ impl eframe::App for App {
             }
         }
         self.events();
+        crate::picks_ai::hold(self.player.is_some() || self.opening);
         #[cfg(target_os = "android")]
         self.poll_android(ctx);
         let account_update = self.account.poll();
