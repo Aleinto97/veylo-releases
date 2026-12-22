@@ -351,7 +351,7 @@ fn play_video_ahead(f: &Media) -> Option<String> {
 pub(crate) fn setup_fonts_for_tests(ctx: &egui::Context) {
     view::setup(ctx);
 }
-fn is_episodic(kind: &str) -> bool {
+pub(crate) fn is_episodic(kind: &str) -> bool {
     kind == "series" || kind == "anime"
 }
 

@@ -825,7 +825,7 @@ impl Session {
             return;
         };
         self.segments_asked = true;
-        if media.kind != "series" && media.kind != "anime" {
+        if !crate::app::is_episodic(&media.kind) {
             return;
         }
         let Ok(rt) = backend::runtime() else { return };
@@ -3139,11 +3139,10 @@ fn prewarm_episode(
     if prewarmed.as_deref() == Some(ep.video_id.as_str()) {
         return;
     }
-    *prewarmed = Some(ep.video_id.clone());
-    let Some((media, _)) = source else { return };
-    if media.kind != "series" {
+    let Some((media, _)) = source.filter(|(m, _)| crate::app::is_episodic(&m.kind)) else {
         return;
-    }
+    };
+    *prewarmed = Some(ep.video_id.clone());
     let Ok(rt) = backend::runtime() else { return };
     let (media, video) = (media.clone(), ep.video_id.clone());
     rt.spawn(async move {
@@ -3926,6 +3925,51 @@ mod tests {
         // Unknown or too short runtimes never warm without Up Next.
         assert!(!prewarm_due(false, &[], 100., 110.));
         assert!(!prewarm_due(false, &[], 100., f64::NAN));
+    }
+
+    /// Regression: an anime's next episode was never made ready.
+    #[test]
+    fn the_next_episode_of_an_anime_is_warmed_too() {
+        crate::init_test_backend();
+        let next = super::EpisodeChoice {
+            video_id: "a:1:2".into(),
+            season: 1,
+            number: 2,
+            tag: "S1 E2".into(),
+            title: String::new(),
+        };
+        for (kind, warmed) in [("anime", true), ("series", true), ("movie", false)] {
+            let v = serde_json::json!({"id": "a", "type": kind, "name": "A"});
+            let media = crate::backend::Media::from_json(&v, "https://catalog.invalid").unwrap();
+            let mut done = None;
+            let source = (super::Arc::new(media), "a:1:1".to_owned());
+            super::prewarm_episode(&mut done, Some(&source), &next);
+            assert_eq!(done.is_some(), warmed, "{kind}");
+        }
+    }
+
+    /// Regression: a long message ran off both edges of a phone held upright.
+    #[test]
+    fn a_long_message_stays_on_a_narrow_screen() {
+        let ctx = egui::Context::default();
+        crate::app::setup_fonts_for_tests(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360., 740.));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let mut pills = vec![];
+        crate::run_headless(&ctx, input, |ui| {
+            let hud = super::Hud::new(360., true, false, super::LAMP);
+            let long = "No playable source found. Try again in a moment, or choose one in Sources.";
+            pills = ["Fit", long]
+                .map(|t| super::note(ui.painter(), egui::pos2(180., 112.), t, &hud))
+                .to_vec();
+        });
+        let (short, long) = (pills[0], pills[1]);
+        assert!(long.left() >= 11. && long.right() <= 349., "{long:?}");
+        assert!(long.height() > short.height() * 1.4);
+        assert!((short.center().y - 112.).abs() < 1. && (short.top() - long.top()).abs() < 0.5);
     }
 
     #[test]
