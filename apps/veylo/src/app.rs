@@ -2193,6 +2193,12 @@ impl eframe::App for App {
             }
         } else {
             // The wheel first, so the touch scroller's own wheel deltas are not boosted.
+        if crate::is_tv() {
+            // One press of Back is one step: held a moment long it must not walk out of the
+            // player, the page and the app.
+            let now = raw_input.time.unwrap_or_else(|| ctx.input(|i| i.time));
+            self.tv.back.hook(now, &mut raw_input.events);
+        }
             let now = raw_input.time.unwrap_or_else(|| ctx.input(|i| i.time));
             self.wheel.hook(raw_input, now, self.reduce_motion);
             self.touch.hook(ctx, raw_input);
