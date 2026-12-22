@@ -210,7 +210,7 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config libasound2-dev
+      - run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config libasound2-dev libavcodec60
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: . -> target
@@ -224,9 +224,13 @@ jobs:
         run: python3 tools/picks-ai/fetch.py linux-x64 >/dev/null
       - name: Clippy (all targets)
         run: cargo clippy --manifest-path "$MANIFEST" --locked --all-targets -- -D warnings
+      # libavcodec (the system's, as on a desktop) plays the silent clip of the player's own tests:
+      # VEYLO_TEST_VIDEO makes them fail, not pass quietly, without it.
       # Unit tests plus tests/: font_coverage (every character the UI draws has a glyph in the
       # bundled fonts) and review_store (the committed seed store the UI walk uses still opens).
       - name: Tests
+        env:
+          VEYLO_TEST_VIDEO: "1"
         run: cargo test --manifest-path "$MANIFEST" --locked
 
   check-desktop:

@@ -2542,9 +2542,12 @@ impl Session {
         let look = |p: tv::Prompt| if lit == Some(p) { &lit_hud } else { &hud };
         let asked = |p: tv::Prompt| tv_prompt == Some(p);
         let right = safe.right() - if hud.compact { 12. } else { 24. * u };
-        let mut bottom = plan
-            .as_ref()
-            .map_or(safe.bottom() - 32. * u, |p| p.top - 14. * u);
+        let mut bottom = match &plan {
+            // Above the television's bar and its times.
+            Some(_) if tv => tv::bar_top(rect) - 14. * u,
+            Some(p) => p.top - 14. * u,
+            None => safe.bottom() - 32. * u,
+        };
         // Skip intro / recap, then Undo for a few seconds.
         self.skip_undo = self.skip_undo.filter(|(_, at)| at.elapsed() < SKIP_UNDO);
         let skip = live.then(|| active_skip(&segments, shown_pos)).flatten();
@@ -2640,7 +2643,7 @@ impl Session {
         if let Some(c) = self.up_next.as_ref() {
             let card_w = (rect.width() - 48. * u).min(336. * u).max(200.);
             let (pad_x, pad_y) = (16. * u, 14. * u);
-            let secs = c.left.max(0.).ceil() as u32;
+            let secs = up_next_shown(c.left, shown_pos, s.duration_secs);
             let mut job = egui::text::LayoutJob::default();
             let mut f = egui::TextFormat::simple(strong(12. * u), hud.light);
             f.extra_letter_spacing = 0.7 * u;
@@ -3174,6 +3177,18 @@ fn up_next_left(left: f64, dt: f64, playing: bool, ended: bool, auto: bool) -> f
     }
 }
 
+/// The seconds Up Next shows: its count, or what is left of the film when that is less (it goes
+/// on at the end in any case).
+fn up_next_shown(count: f64, pos: f64, dur: f64) -> u32 {
+    let rest = dur - pos;
+    let secs = if rest.is_finite() && rest > 0. {
+        count.min(rest)
+    } else {
+        count
+    };
+    secs.max(0.).ceil() as u32
+}
+
 /// Up Next plays by itself: only with auto next, once the count ran out.
 fn up_next_fires(left: f64, auto: bool) -> bool {
     auto && left <= 0.
@@ -3616,6 +3631,9 @@ mod tests {
     /// row of an open one, and with the controls down only showed them.
     #[test]
     fn the_remotes_play_pause_only_pauses_and_plays() {
+        if no_video() {
+            return;
+        }
         use super::*;
         let mut tv = Sofa::new(10.);
         assert!(!tv.state().paused);
@@ -3644,6 +3662,9 @@ mod tests {
     /// Up Next card offered the next one; and the card could not be put away.
     #[test]
     fn at_the_end_ok_goes_on_to_the_next_episode() {
+        if no_video() {
+            return;
+        }
         use super::*;
         let mut tv = Sofa::new(177.);
         tv.until("the end", |t| t.state().ended);
@@ -3670,6 +3691,9 @@ mod tests {
     /// reach, and a press towards the controls behind them lost it for good.
     #[test]
     fn the_remote_stays_on_retry_and_close() {
+        if no_video() {
+            return;
+        }
         use super::*;
         let mut tv = Sofa::new(177.);
         tv.until("the end", |t| t.state().ended);
@@ -3785,6 +3809,40 @@ mod tests {
         show("Audio", &rows(20, 40), false, &[]);
         in_view(0);
     }
+    #[test]
+    fn up_next_never_shows_more_than_is_left() {
+        use super::up_next_shown;
+        assert_eq!(up_next_shown(25., 1200., 1300.), 25);
+        assert_eq!(up_next_shown(24., 1288., 1300.), 12);
+        assert_eq!(up_next_shown(3.2, 1300., 1300.), 4);
+        assert_eq!(up_next_shown(-1., 0., f64::NAN), 0);
+    }
+
+    /// Whether this machine can play the silent clip: its H.264 needs a library of the system.
+    /// CI's Linux job has one and says so with `VEYLO_TEST_VIDEO`; elsewhere these tests pass.
+    fn no_video() -> bool {
+        use super::*;
+        static NO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *NO.get_or_init(|| {
+            crate::init_test_backend();
+            let opened = Session::open(
+                concat!(env!("CARGO_MANIFEST_DIR"), "/assets/colour-bars.mp4").into(),
+                None,
+                vec![],
+                "Bars".into(),
+                None,
+                0.,
+                false,
+                &VideoPresenter::new_unavailable(),
+                egui::Context::default(),
+                CancelToken::new(),
+            );
+            if let Err(e) = &opened {
+                assert!(std::env::var_os("VEYLO_TEST_VIDEO").is_none(), "{e}");
+            }
+            opened.is_err()
+        })
+    }
     /// One test at a time plays: which session is the newest is told for the whole program.
     fn one_session() -> std::sync::MutexGuard<'static, ()> {
         ON_SCREEN.lock().unwrap_or_else(|e| e.into_inner())
@@ -3794,6 +3852,9 @@ mod tests {
     /// the presenter, nor take the newest session's place.
     #[test]
     fn a_late_cancelled_open_leaves_the_playing_film_alone() {
+        if no_video() {
+            return;
+        }
         use super::*;
         let _one = one_session();
         crate::init_test_backend();
@@ -3935,6 +3996,9 @@ mod tests {
     /// next episode all the same.
     #[test]
     fn the_end_of_video_sleep_timer_stops_the_next_episode() {
+        if no_video() {
+            return;
+        }
         use super::*;
         let _one = one_session();
         let mut session = playing(None);
@@ -3951,6 +4015,9 @@ mod tests {
     /// Regression: dragging the bar of a paused film to its end opened the next episode.
     #[test]
     fn a_paused_film_moved_to_its_end_stays() {
+        if no_video() {
+            return;
+        }
         let _one = one_session();
         let mut session = playing(None);
         assert!(drawn_past_the_end(&mut session, true).is_none());
@@ -3961,6 +4028,9 @@ mod tests {
     /// the player thinking it was in a window.
     #[test]
     fn the_next_session_keeps_what_the_viewer_set() {
+        if no_video() {
+            return;
+        }
         use super::*;
         let _one = one_session();
         let series = |id: &str| {
@@ -4013,6 +4083,9 @@ mod tests {
     /// newest, so it undid what was watched on another device meanwhile. Closing it did too.
     #[test]
     fn a_player_left_paused_does_not_undo_progress_made_elsewhere() {
+        if no_video() {
+            return;
+        }
         use super::*;
         let _one = one_session();
         let v = serde_json::json!({"id": "tt-paused", "type": "movie", "name": "Bars"});

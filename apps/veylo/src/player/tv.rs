@@ -401,6 +401,10 @@ pub(super) struct Show<'a> {
     /// The remote is on the page (not on a panel).
     pub keys: bool,
 }
+/// Where the bottom block of [`paint`] begins: the bar, with what stands on it while scrubbing.
+pub(super) fn bar_top(rect: egui::Rect) -> f32 {
+    rect.top() + rect.height() * 800. / 1080.
+}
 /// The television's controls over `rect`: the title at the top left, a big seek bar, the
 /// times, and the row of orbs. Sizes are 1080p pixels.
 pub(super) fn paint(ui: &egui::Ui, rect: egui::Rect, r: &mut Remote, v: &Show) -> Option<Click> {
