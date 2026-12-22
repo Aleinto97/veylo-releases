@@ -371,6 +371,15 @@ impl Row {
         !is_cinemeta(&self.url)
     }
 
+    /// Tells this add-on from every other in the app's own state: the same one can be installed
+    /// twice under one name, with other settings. A number made from the link, not the link.
+    pub fn key(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.url.hash(&mut h);
+        format!("{:016x}", h.finish())
+    }
+
     /// Standard Stremio `/configure` page URL derived from `manifest_url`, when `configurable`.
     pub fn configure_url(&self) -> Option<String> {
         if !self.configurable {
@@ -1165,6 +1174,25 @@ pub async fn startup() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: the same add-on installed twice (two configured links) shared one Remove,
+    /// and a television removed the first of them.
+    #[test]
+    fn two_installs_of_one_addon_are_told_apart() {
+        let row = |link: &str| Row {
+            name: "Same".into(),
+            version: String::new(),
+            update: None,
+            offers: String::new(),
+            configurable: false,
+            url: link.into(),
+        };
+        let a = row("https://one.invalid/key-a/manifest.json");
+        let b = row("https://one.invalid/key-b/manifest.json");
+        assert_ne!(a.key(), b.key());
+        assert_eq!(a.key(), a.clone().key());
+        assert!(!a.key().contains("key-a"), "never the link");
+    }
 
     #[test]
     fn languages_match_flags_and_release_tags() {

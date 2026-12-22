@@ -2376,7 +2376,8 @@ impl App {
                 rule(ui);
             }
             // A television asked in the middle of the screen (see `tv_confirm`).
-            let ask_key = format!("remove-provider:{}", row.name);
+            let row_key = row.key();
+            let ask_key = format!("remove-provider:{row_key}");
             if tv_confirm::take_answer(ui.ctx(), &ask_key) == Some(true) {
                 start = Some((row.clone(), true));
             }
@@ -2405,12 +2406,12 @@ impl App {
                     },
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 8.;
-                        let seated = seat.as_deref() == Some(row.name.as_str());
-                        if busy.as_deref() == Some(row.name.as_str()) {
+                        let seated = seat.as_deref() == Some(row_key.as_str());
+                        if busy.as_deref() == Some(row_key.as_str()) {
                             ui.add_enabled_ui(false, |ui| {
                                 pill(ui, MIST, small("Working…", &icons::REFRESH))
                             });
-                        } else if confirming.as_deref() == Some(row.name.as_str()) {
+                        } else if confirming.as_deref() == Some(row_key.as_str()) {
                             ui.spacing_mut().item_spacing.x = 6.;
                             let yes = confirm(ui, "Remove");
                             if seated {
@@ -2428,7 +2429,7 @@ impl App {
                                 confirming = None;
                             } else if activate(no) {
                                 confirming = None;
-                                seat = keyed.then(|| row.name.clone());
+                                seat = keyed.then(|| row_key.clone());
                             }
                         } else {
                             ui.add_enabled_ui(busy.is_none(), |ui| {
@@ -2466,8 +2467,8 @@ impl App {
                                                 .no("Keep"),
                                             );
                                         } else {
-                                            confirming = Some(row.name.clone());
-                                            seat = keyed.then(|| row.name.clone());
+                                            confirming = Some(row_key.clone());
+                                            seat = keyed.then(|| row_key.clone());
                                         }
                                     }
                                 }
@@ -2479,16 +2480,16 @@ impl App {
         }
         ui.data_mut(|d| {
             match &confirming {
-                Some(name) => {
-                    d.insert_temp(confirm_id, name.clone());
+                Some(key) => {
+                    d.insert_temp(confirm_id, key.clone());
                 }
                 None => {
                     d.remove::<String>(confirm_id);
                 }
             }
             match &seat {
-                Some(name) => {
-                    d.insert_temp(seat_id, name.clone());
+                Some(key) => {
+                    d.insert_temp(seat_id, key.clone());
                 }
                 None => {
                     d.remove::<String>(seat_id);
@@ -2497,7 +2498,7 @@ impl App {
         });
         if let Some((row, remove)) = start {
             if let Ok(mut w) = shared.lock() {
-                w.busy = Some(row.name.clone());
+                w.busy = Some(row.key());
             }
             let shared = shared.clone();
             let generation = self.catalog_id;
