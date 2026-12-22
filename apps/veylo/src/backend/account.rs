@@ -321,6 +321,7 @@ pub async fn set_sync_recovery_code(code: &str) -> Result<(usize, usize)> {
     st.taken_doc = None;
     st.keys_hash.clear();
     st.keys_updated = 0;
+    st.keys_addons = None;
     st.key_verified = false;
     anyhow::ensure!(
         save_state_checked(&state_path(), gen, &st),
@@ -1188,6 +1189,11 @@ struct State {
     last: i64,
     keys_hash: String,
     keys_updated: i64,
+    /// The add-ons (`addons::link_tag`) in the last keys & add-ons snapshot synced; None when
+    /// an earlier version synced it.
+    keys_addons: Option<Vec<String>>,
+    /// Add-ons of the account this device could not install yet.
+    addons_pending: Vec<String>,
     key_verified: bool,
 }
 
@@ -1205,6 +1211,20 @@ impl State {
         self
     }
 
+    /// `snapshot` is now both here and in the account, saved at `updated`.
+    fn keys_synced(&mut self, snapshot: &Value, updated: i64) {
+        self.keys_hash = keys_digest(snapshot);
+        self.keys_updated = updated;
+        self.keys_addons = Some(
+            snapshot["addons"]["urls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|u| u.as_str().map(crate::addons::link_tag))
+                .collect(),
+        );
+    }
+
     /// Everything here is to be sent (again): the account's copy of it is going.
     fn send_all_again(&mut self) {
         self.sent_until = 0;
@@ -1215,6 +1235,7 @@ impl State {
         self.seen.clear();
         self.keys_hash.clear();
         self.keys_updated = 0;
+        self.keys_addons = None;
     }
 }
 
@@ -1242,6 +1263,13 @@ fn parse_state(v: &Value, now: i64) -> State {
         v["playback_sent_until"].as_i64().unwrap_or(0).min(now)
     } else {
         0
+    };
+    let texts = |k: &str| -> Vec<String> {
+        v[k].as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(str::to_owned))
+            .collect()
     };
     State {
         uid: s(v, "uid"),
@@ -1271,6 +1299,8 @@ fn parse_state(v: &Value, now: i64) -> State {
         key_verified: v["key_verified"].as_bool().unwrap_or(!keys_hash.is_empty()),
         keys_hash,
         keys_updated: v["keys_updated"].as_i64().unwrap_or(0),
+        keys_addons: v["keys_addons"].is_array().then(|| texts("keys_addons")),
+        addons_pending: texts("addons_pending"),
     }
 }
 
@@ -1314,6 +1344,8 @@ fn state_json(st: &State, forgotten: &[Value]) -> Value {
         "last": st.last,
         "keys_hash": st.keys_hash,
         "keys_updated": st.keys_updated,
+        "keys_addons": st.keys_addons,
+        "addons_pending": st.addons_pending,
         "key_verified": st.key_verified,
     })
 }
@@ -2030,7 +2062,8 @@ fn decide_keys_sync(i: &KeysSyncInput<'_>) -> KeysSyncAction {
 
 /// What both devices saved, combined: this device's own settings win where both have one;
 /// add-ons and per-title track choices from either are kept.
-fn merge_keys(local: &Value, remote: &Value) -> Value {
+/// (`synced_addons`: those in the last snapshot both had, to tell a removed one from a new one.)
+fn merge_keys(local: &Value, remote: &Value, synced_addons: Option<&[String]>) -> Value {
     let mut out = remote.clone();
     if !local["stream_language"].is_null() {
         out["stream_language"] = local["stream_language"].clone();
@@ -2044,22 +2077,8 @@ fn merge_keys(local: &Value, remote: &Value) -> Value {
     };
     out["prefs"] = overlay(&remote["prefs"], &local["prefs"]);
     out["track_prefs"] = overlay(&remote["track_prefs"], &local["track_prefs"]);
-    let mut addons = remote["addons"].as_object().cloned().unwrap_or_default();
-    for list in ["urls", "others"] {
-        let mut union: Vec<Value> = remote["addons"][list]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        for u in local["addons"][list].as_array().into_iter().flatten() {
-            if !union.contains(u) {
-                union.push(u.clone());
-            }
-        }
-        if !union.is_empty() {
-            addons.insert(list.to_owned(), Value::Array(union));
-        }
-    }
-    out["addons"] = Value::Object(addons);
+    out["addons"] =
+        crate::addons::merge_handoffs(&local["addons"], &remote["addons"], synced_addons);
     out
 }
 
@@ -2134,11 +2153,11 @@ fn open_keys_payload(
 }
 
 /// This device's settings, add-ons and track choices as they are synced.
-async fn keys_snapshot() -> Value {
+async fn keys_snapshot(pending: &[String]) -> Value {
     let settings = load_settings();
     json!({
         "stream_language": settings.stream_language,
-        "addons": crate::addons::for_handoff().await,
+        "addons": crate::addons::for_handoff(pending).await,
         "prefs": {
             "better_posters": settings.better_posters,
             "picks_hide_watched": settings.picks_hide_watched,
@@ -2221,6 +2240,46 @@ async fn push_keys(
         .ok_or_else(|| anyhow!("Unexpected precondition failure updating keys"))
 }
 
+/// The account's add-ons still to be installed here: those that just failed, and earlier ones
+/// the account's list lacks without saying they were removed.
+fn still_pending(before: &[String], failed: Vec<String>, adopted: &Value) -> Vec<String> {
+    let listed = |list: &str, x: &str| {
+        adopted["addons"][list]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == x))
+    };
+    let mut out = failed;
+    for url in before {
+        if !listed("urls", url)
+            && !listed("removed", &crate::addons::link_tag(url))
+            && !out.contains(url)
+        {
+            out.push(url.clone());
+        }
+    }
+    out
+}
+
+/// Try the account's add-ons that could not be installed again, now and then: a server that
+/// was slow or down when this device signed in is no reason to go without it.
+async fn retry_pending_addons(st: &mut State) {
+    static TRIED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if st.addons_pending.is_empty() {
+        return;
+    }
+    if let Ok(mut tried) = TRIED.lock() {
+        if tried.is_some_and(|t| t.elapsed() < Duration::from_secs(600)) {
+            return;
+        }
+        *tried = Some(std::time::Instant::now());
+    }
+    let left = crate::addons::install_pending(&st.addons_pending).await;
+    if left.len() < st.addons_pending.len() {
+        library_changed();
+    }
+    st.addons_pending = left;
+}
+
 /// Automatically sync audio language, preferences and add-ons through
 /// `users/{uid}/config/keys` using real zero-knowledge v3 AES-256-GCM encryption.
 async fn sync_keys(
@@ -2235,8 +2294,9 @@ async fn sync_keys(
     let project = config().map(|c| c.project).unwrap_or_default();
     let doc_path = format!("{base}/users/{uid}/config/keys");
 
+    retry_pending_addons(st).await;
     for attempt in 0..2 {
-        let local = keys_snapshot().await;
+        let local = keys_snapshot(&st.addons_pending).await;
         let local_hash = keys_digest(&local);
         let local_has_keys = has_any_sync_config(&local);
 
@@ -2290,23 +2350,23 @@ async fn sync_keys(
                 );
                 continue;
             };
-            st.keys_updated = updated;
-            st.keys_hash = local_hash;
+            st.keys_synced(&local, updated);
             return Ok(());
         }
 
         match action {
             KeysSyncAction::Adopt => {
                 if let Some(remote) = remote_data {
-                    adopt_keys(&remote).await;
+                    let failed = adopt_keys(&remote).await;
                     still_signed_in(gen)?;
-                    let adopted = keys_snapshot().await;
-                    st.keys_hash = keys_digest(&adopted);
-                    st.keys_updated = if remote_is_legacy {
+                    st.addons_pending = still_pending(&st.addons_pending, failed, &remote);
+                    let adopted = keys_snapshot(&st.addons_pending).await;
+                    let updated = if remote_is_legacy {
                         push_keys(token, &doc_path, sync_key, &adopted, remote_updated).await?
                     } else {
                         remote_updated
                     };
+                    st.keys_synced(&adopted, updated);
                     if has_any_sync_config(&remote) {
                         if let Ok(mut a) = ARRIVED.lock() {
                             *a = Some(remote_device);
@@ -2333,25 +2393,26 @@ async fn sync_keys(
                     );
                     continue;
                 };
-                st.keys_updated = updated;
-                st.keys_hash = local_hash;
+                st.keys_synced(&local, updated);
                 dev_log("keys: saved (E2EE v3) to account");
             }
             KeysSyncAction::Merge => {
                 if let Some(remote) = remote_data {
                     // Both sides have something the other lacks: nothing of either is thrown away.
-                    adopt_keys(&merge_keys(&local, &remote)).await;
+                    let merged = merge_keys(&local, &remote, st.keys_addons.as_deref());
+                    let failed = adopt_keys(&merged).await;
                     still_signed_in(gen)?;
-                    let merged = keys_snapshot().await;
-                    st.keys_updated =
+                    st.addons_pending = still_pending(&st.addons_pending, failed, &merged);
+                    let merged = keys_snapshot(&st.addons_pending).await;
+                    let updated =
                         push_keys(token, &doc_path, sync_key, &merged, remote_updated).await?;
-                    st.keys_hash = keys_digest(&merged);
+                    st.keys_synced(&merged, updated);
+                    library_changed();
                     dev_log("keys: merged with the account's newer settings");
                 }
             }
             KeysSyncAction::KeepSynced => {
-                st.keys_hash = local_hash;
-                st.keys_updated = remote_updated;
+                st.keys_synced(&local, remote_updated);
             }
             KeysSyncAction::Noop => {}
         }
@@ -2366,7 +2427,8 @@ fn valid_sub_color(c: &str) -> bool {
 }
 
 /// Settings and add-ons from your account or another device: saved here, then add-ons adopted.
-async fn adopt_keys(v: &Value) {
+/// Returns the add-ons that could not be installed.
+async fn adopt_keys(v: &Value) -> Vec<String> {
     let text = |k: &str| {
         v[k].as_str()
             .map(str::trim)
@@ -2417,7 +2479,7 @@ async fn adopt_keys(v: &Value) {
     if let Some(tp) = v.get("track_prefs") {
         merge_track_prefs_value(tp);
     }
-    crate::addons::adopt(&v["addons"]).await;
+    crate::addons::adopt(&v["addons"]).await
 }
 
 // ---------------------------------------------------------------- linking a computer
@@ -2660,8 +2722,13 @@ pub async fn take_link(offer: &LinkOffer) -> Result<Option<Account>> {
             SYNC_KEY_NEEDED.store(false, std::sync::atomic::Ordering::Relaxed);
         }
     }
-    if v["keys"].is_object() {
-        adopt_keys(&v["keys"]).await;
+    if let Some(mut keys) = v.get("keys").filter(|k| k.is_object()).cloned() {
+        // A device being linked keeps its own add-ons, whatever was once removed on the other.
+        if let Some(addons) = keys["addons"].as_object_mut() {
+            addons.remove("removed");
+        }
+        // One that can't be installed now comes with the account's own list at the first sync.
+        adopt_keys(&keys).await;
     }
     let account = set_session(session);
     // The link has been used up either way: a refresh that only fails for now is not the code's fault.
@@ -2692,7 +2759,7 @@ pub async fn answer_link(code: &str) -> Result<()> {
     let a = &session.account;
     // Your settings, add-ons and E2EE Sync Key travel inside the ephemeral encrypted QR handshake.
     let mut keys = keys_here();
-    keys["addons"] = crate::addons::for_handoff().await;
+    keys["addons"] = crate::addons::for_handoff(&[]).await;
     let plain = json!({
         "uid": a.uid, "email": a.email, "name": a.name, "provider": a.provider,
         "refresh": session.refresh,
@@ -3466,7 +3533,7 @@ mod tests {
             "prefs": {"auto_next": false, "sub_scale": 1.2}, "track_prefs": {"tt1": {"audio": "ita"}}});
         let remote = json!({"stream_language": "english", "addons": {"urls": ["https://b.example/m.json", "https://a.example/m.json"]},
             "prefs": {"auto_next": true, "sub_bg": true}, "track_prefs": {"tt2": {"audio": "eng"}}});
-        let merged = merge_keys(&local, &remote);
+        let merged = merge_keys(&local, &remote, None);
         assert_eq!(merged["stream_language"], "italian");
         assert_eq!(
             merged["addons"]["urls"],
@@ -3821,5 +3888,34 @@ mod tests {
             "a renewed token still says when you signed in"
         );
         assert_eq!(sign_in_age("not a token", expires, now), None);
+    }
+
+    #[test]
+    fn add_ons_that_failed_to_install_stay_in_the_account() {
+        let urls = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+        let (x, y) = (
+            "https://x.example/manifest.json",
+            "https://y.example/manifest.json",
+        );
+        let adopted = json!({"addons": {"urls": [x], "removed": []}});
+        assert_eq!(still_pending(&[], urls(&[x]), &adopted), [x]);
+        assert_eq!(
+            still_pending(&urls(&[x, y]), Vec::new(), &adopted),
+            [y],
+            "installed now, and one a device from before this left out"
+        );
+        let removed = json!({"addons": {"urls": [], "removed": [crate::addons::link_tag(y)]}});
+        assert!(still_pending(&urls(&[y]), Vec::new(), &removed).is_empty());
+        // Kept with the sync progress; a file from before has neither.
+        let mut st = State {
+            addons_pending: urls(&[x]),
+            ..State::default()
+        };
+        st.keys_synced(&json!({"addons": {"urls": [x, y]}}), 9);
+        let back = parse_state(&state_json(&st, &[]), now_secs());
+        assert_eq!((back.addons_pending, back.keys_updated), (urls(&[x]), 9));
+        assert_eq!(back.keys_addons.map(|a| a.len()), Some(2));
+        let old = parse_state(&json!({"last": 7, "keys_hash": "h"}), now_secs());
+        assert!(old.keys_addons.is_none() && old.addons_pending.is_empty());
     }
 }

@@ -10,6 +10,7 @@ use crate::backend::{self, exec, on_runtime, s};
 use anyhow::{bail, ensure, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 
 // ---------------------------------------------------------------- languages
 
@@ -271,10 +272,28 @@ fn is_cinemeta(url: &str) -> bool {
 
 // ---------------------------------------------------------------- local seen-version record
 
-/// addons.json: the add-on versions you have seen, so a newer one can be announced once.
+/// addons.json: the add-on versions you have seen, so a newer one can be announced once, and the
+/// add-ons you removed (`link_tag`s, newest last), so your other devices remove them too.
 #[derive(Default)]
 struct Store {
     seen: HashMap<String, String>,
+    removed: Vec<String>,
+}
+
+/// Removed add-ons remembered at most.
+const REMOVED_LIMIT: usize = 200;
+
+/// An add-on's link, told apart without keeping it: a link can carry a token.
+pub fn link_tag(url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    crate::hex(&Sha256::digest(url.as_bytes()))[..40].to_owned()
+}
+
+fn remember_removed(store: &mut Store, tag: &str) {
+    store.removed.retain(|t| t != tag);
+    store.removed.push(tag.to_owned());
+    let over = store.removed.len().saturating_sub(REMOVED_LIMIT);
+    store.removed.drain(..over);
 }
 
 fn store_path() -> std::path::PathBuf {
@@ -293,18 +312,31 @@ fn load() -> Store {
         .into_iter()
         .filter_map(|(k, v)| v.as_str().map(|v| (k, v.to_owned())))
         .collect();
-    Store { seen }
+    let removed = strings(&v["removed"]);
+    Store { seen, removed }
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str().map(str::to_owned))
+        .collect()
 }
 
 fn save(store: &Store) {
-    let v = json!({"seen": store.seen});
+    let v = json!({"seen": store.seen, "removed": store.removed});
     let _ = backend::write_private_file(&store_path(), v.to_string().as_bytes());
     backend::sync_soon();
 }
 
 /// The installed add-ons (core descriptors: the manifest plus `manifest_url`).
 async fn installed() -> Vec<Value> {
-    exec(json!({"op":"addons"}))
+    installed_in(&exec).await
+}
+
+async fn installed_in<F: Future<Output = Result<Value>>>(core: &impl Fn(Value) -> F) -> Vec<Value> {
+    core(json!({"op":"addons"}))
         .await
         .ok()
         .and_then(|v| v["addons"].as_array().cloned())
@@ -470,8 +502,10 @@ static CHANGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub async fn remove(row: &Row) -> Result<()> {
     let _one = CHANGING.lock().await;
     exec(json!({"op":"remove_addon","url":row.url})).await?;
+    let mut store = load();
+    remember_removed(&mut store, &link_tag(&row.url));
+    save(&store);
     backend::forget_sources();
-    backend::sync_soon();
     Ok(())
 }
 
@@ -972,42 +1006,148 @@ pub async fn fetch_directory(raw_url: String) -> Result<Vec<DirectoryEntry>> {
 
 // ---------------------------------------------------------------- cross-device sync & startup
 
-/// User-installed add-on URLs for encrypted cross-device sync (backend/account.rs).
-/// Travels only inside the end-to-end encrypted sync envelope.
-pub async fn for_handoff() -> Value {
-    let urls: Vec<String> = installed()
-        .await
+/// User-installed add-on URLs for encrypted cross-device sync (backend/account.rs), and the ones
+/// you removed. `pending` are links from your account this device could not install yet: they are
+/// still yours. Travels only inside the end-to-end encrypted sync envelope.
+pub async fn for_handoff(pending: &[String]) -> Value {
+    handoff(&installed().await, pending, &load())
+}
+
+fn handoff(installed: &[Value], pending: &[String], store: &Store) -> Value {
+    let mut urls: Vec<String> = installed
         .iter()
         .map(|a| s(a, "manifest_url"))
         .filter(|u| !u.is_empty() && !is_cinemeta(u) && !crate::backend::retired_addon(u))
         .collect();
-    json!({"urls": urls})
+    for url in pending {
+        if !urls.contains(url) {
+            urls.push(url.clone());
+        }
+    }
+    // An add-on installed again is not a removed one any more.
+    let tags: HashSet<String> = urls.iter().map(|u| link_tag(u)).collect();
+    let removed: Vec<&String> = store
+        .removed
+        .iter()
+        .filter(|t| !tags.contains(*t))
+        .collect();
+    let mut out = json!({"urls": urls});
+    // Left out while there is none: the list then reads as it does on versions without it.
+    if !removed.is_empty() {
+        out["removed"] = json!(removed);
+    }
+    out
 }
 
-/// Adopt user-installed add-ons synced from another of your devices.
+/// Combine this device's add-ons with the account's after both changed. Add-ons of either are
+/// kept, except one that a side removed while the other only still had it from their last sync
+/// (`synced`: the `link_tag`s then). Whatever is unclear is kept.
+pub fn merge_handoffs(local: &Value, remote: &Value, synced: Option<&[String]>) -> Value {
+    let (ours, theirs) = (strings(&local["urls"]), strings(&remote["urls"]));
+    let (dropped_here, dropped_there) = (strings(&local["removed"]), strings(&remote["removed"]));
+    let had = |tag: &String| synced.is_some_and(|s| s.contains(tag));
+    let mut urls: Vec<String> = Vec::new();
+    for url in theirs.iter().chain(&ours) {
+        let tag = link_tag(url);
+        let gone = if ours.contains(url) {
+            !theirs.contains(url) && dropped_there.contains(&tag)
+        } else {
+            dropped_here.contains(&tag)
+        };
+        if !(gone && had(&tag)) && !urls.contains(url) {
+            urls.push(url.clone());
+        }
+    }
+    let kept: HashSet<String> = urls.iter().map(|u| link_tag(u)).collect();
+    let mut removed: Vec<String> = Vec::new();
+    for tag in dropped_there.into_iter().chain(dropped_here) {
+        if !kept.contains(&tag) && !removed.contains(&tag) {
+            removed.push(tag);
+        }
+    }
+    let mut out = remote.as_object().cloned().unwrap_or_default();
+    out.insert("urls".into(), json!(urls));
+    out.remove("removed");
+    if !removed.is_empty() {
+        out.insert("removed".into(), json!(removed));
+    }
+    Value::Object(out)
+}
+
+/// Adopt the add-ons synced from another of your devices: install the missing ones, and remove
+/// those you removed there (only those it names: a list an add-on is merely missing from may
+/// come from a device that could not install it). Returns the links that could not be installed.
 /// Supports both the current `{"urls": [...]}` shape and legacy `{"others": [...]}`.
-pub async fn adopt(handoff: &Value) {
+pub async fn adopt(handoff: &Value) -> Vec<String> {
     let _one = CHANGING.lock().await;
-    let here: HashSet<String> = installed()
+    let mut store = load();
+    let before = store.removed.clone();
+    let failed = adopt_in(&exec, handoff, &mut store).await;
+    if store.removed != before {
+        // Read again: installing took a while, and only this list is ours to change.
+        let mut now = load();
+        now.removed = store.removed;
+        save(&now);
+    }
+    backend::forget_sources();
+    failed
+}
+
+async fn adopt_in<F: Future<Output = Result<Value>>>(
+    core: &impl Fn(Value) -> F,
+    handoff: &Value,
+    store: &mut Store,
+) -> Vec<String> {
+    let here: Vec<String> = installed_in(core)
         .await
         .iter()
         .map(|a| s(a, "manifest_url"))
         .collect();
-    let iter = handoff["urls"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .chain(handoff["others"].as_array().into_iter().flatten())
-        .filter_map(Value::as_str);
-    for raw in iter {
-        let Ok(url) = normalize_custom_addon_url(raw) else {
-            continue;
-        };
-        if !is_cinemeta(&url) && !here.contains(&url) {
-            let _ = exec(json!({"op":"install_addon","url":url})).await;
+    let mut wanted: Vec<String> = Vec::new();
+    for raw in strings(&handoff["urls"])
+        .iter()
+        .chain(&strings(&handoff["others"]))
+    {
+        if let Ok(url) = normalize_custom_addon_url(raw) {
+            if !is_cinemeta(&url) && !backend::retired_addon(&url) && !wanted.contains(&url) {
+                wanted.push(url);
+            }
         }
     }
-    backend::forget_sources();
+    let mut failed = Vec::new();
+    for url in &wanted {
+        if !here.contains(url) && core(json!({"op":"install_addon","url":url})).await.is_err() {
+            failed.push(url.clone());
+        }
+    }
+    let kept: HashSet<String> = wanted.iter().map(|u| link_tag(u)).collect();
+    for tag in strings(&handoff["removed"]) {
+        if kept.contains(&tag) {
+            continue;
+        }
+        for url in here
+            .iter()
+            .filter(|u| !is_cinemeta(u) && link_tag(u) == tag)
+        {
+            let _ = core(json!({"op":"remove_addon","url":url})).await;
+        }
+        if !store.removed.contains(&tag) {
+            remember_removed(store, &tag);
+        }
+    }
+    failed
+}
+
+/// Try again the add-ons from your account that could not be installed. Returns those that still
+/// can't be.
+pub async fn install_pending(pending: &[String]) -> Vec<String> {
+    let _one = CHANGING.lock().await;
+    let mut store = Store::default();
+    let failed = adopt_in(&exec, &json!({"urls": pending}), &mut store).await;
+    if failed.len() < pending.len() {
+        backend::forget_sources();
+    }
+    failed
 }
 
 /// At start: check for new versions on user-installed add-ons (never auto-installs anything).
@@ -1123,5 +1263,102 @@ mod tests {
                 "https://b.example/manifest.json",
             ]
         );
+    }
+
+    #[test]
+    fn a_removed_add_on_goes_everywhere_and_an_unclear_one_stays() {
+        let (x, y, z) = (
+            "https://x.example/manifest.json",
+            "https://y.example/manifest.json",
+            "https://z.example/manifest.json",
+        );
+        let (tx, ty) = (link_tag(x), link_tag(y));
+        assert!(!tx.contains("example"));
+        // Without a removal the list reads as earlier versions write it.
+        let store = Store::default();
+        let installed = [json!({"manifest_url": x}), json!({"manifest_url": y})];
+        assert_eq!(handoff(&installed, &[], &store), json!({"urls": [x, y]}));
+        // A pending one is still yours; a removed one is named, until it is back.
+        let store = Store {
+            removed: vec![tx.clone(), ty.clone()],
+            ..Store::default()
+        };
+        assert_eq!(
+            handoff(&installed[1..], &[z.to_owned()], &store),
+            json!({"urls": [y, z], "removed": [tx]})
+        );
+        // Both changed since they last matched: the other device removed X, this one only still
+        // had it.
+        let had = [tx.clone(), ty.clone()];
+        let ours = json!({"urls": [x, y, z]});
+        let theirs = json!({"urls": [y], "removed": [tx]});
+        assert_eq!(
+            merge_handoffs(&ours, &theirs, Some(&had)),
+            json!({"urls": [y, z], "removed": [tx]})
+        );
+        assert_eq!(
+            merge_handoffs(&theirs, &ours, Some(&had)),
+            json!({"urls": [y, z], "removed": [tx]})
+        );
+        // Not known whether X was added here since: kept. The same when it is merely missing.
+        for (theirs, had) in [
+            (&theirs, None),
+            (&theirs, Some(&had[1..])),
+            (&json!({"urls": [y]}), Some(&had[..])),
+        ] {
+            assert_eq!(
+                merge_handoffs(&ours, theirs, had),
+                json!({"urls": [y, x, z]})
+            );
+        }
+    }
+
+    #[test]
+    fn adopting_installs_removes_and_says_what_failed() {
+        let dir = std::env::temp_dir().join(format!("veylo-adopt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for stream in server.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let _ = stream.read(&mut [0; 2048]);
+                let body = r#"{"id":"t","name":"T","version":"1.0.0","resources":["stream"],"types":["movie"],"catalogs":[]}"#;
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        // A port nobody listens on: the add-on's server is down.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let link = |port: u16, name: &str| format!("http://127.0.0.1:{port}/{name}/manifest.json");
+        let (x, y, down) = (link(port, "x"), link(port, "y"), link(closed, "z"));
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let store_core = rustmedia_core::Core::open(&dir).unwrap();
+            let core = |op: Value| {
+                let core = store_core.clone();
+                async move { core.execute(op).await }
+            };
+            let mut store = Store::default();
+            let failed = adopt_in(&core, &json!({"urls": [x, down]}), &mut store).await;
+            assert_eq!(failed, std::slice::from_ref(&down));
+            let here = installed_in(&core).await;
+            let snapshot = handoff(&here, &failed, &store);
+            assert_eq!(snapshot, json!({"urls": [x, down]}), "not lost");
+            // Removed on another device. One the list only lacks stays.
+            adopt_in(&core, &json!({"urls": [y]}), &mut store).await;
+            let gone = json!({"urls": [y], "removed": [link_tag(&x)]});
+            adopt_in(&core, &gone, &mut store).await;
+            let here = installed_in(&core).await;
+            assert_eq!(handoff(&here, &[], &store), gone);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
