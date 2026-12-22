@@ -2245,19 +2245,16 @@ impl App {
         if diag_open {
             drawer(ui, |ui| {
                 let report = backend::diagnostic_report();
-                ScrollArea::vertical()
-                    .id_salt("veylo-diag-scroll")
-                    .max_height(220.)
-                    .show(ui, |ui| {
-                        ui.add(
-                            Label::new(
-                                RichText::new(report)
-                                    .font(FontId::monospace(11.5))
-                                    .color(SYNOPSIS),
-                            )
-                            .wrap(),
-                        );
-                    });
+                tvnav::reading_box(ui, "veylo-diag-scroll", 220., |ui| {
+                    ui.add(
+                        Label::new(
+                            RichText::new(report)
+                                .font(FontId::monospace(11.5))
+                                .color(SYNOPSIS),
+                        )
+                        .wrap(),
+                    );
+                });
             });
         }
         ui.data_mut(|d| d.insert_temp(diag_open_id, diag_open));
@@ -2291,40 +2288,37 @@ impl App {
         );
         if lic_open {
             drawer(ui, |ui| {
-                ScrollArea::vertical()
-                    .id_salt("veylo-licences-scroll")
-                    .max_height(280.)
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("Veylo License")
-                                .font(strong(14.))
-                                .color(WHITE),
-                        );
-                        ui.add_space(4.);
-                        ui.add(
-                            Label::new(
-                                RichText::new(VEYLO_LICENSE)
-                                    .font(FontId::monospace(11.5))
-                                    .color(SYNOPSIS),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(12.);
-                        ui.label(
-                            RichText::new("Third-Party Notices")
-                                .font(strong(14.))
-                                .color(WHITE),
-                        );
-                        ui.add_space(4.);
-                        ui.add(
-                            Label::new(
-                                RichText::new(THIRD_PARTY_LICENSES)
-                                    .font(FontId::monospace(11.5))
-                                    .color(SYNOPSIS),
-                            )
-                            .wrap(),
-                        );
-                    });
+                tvnav::reading_box(ui, "veylo-licences-scroll", 280., |ui| {
+                    ui.label(
+                        RichText::new("Veylo License")
+                            .font(strong(14.))
+                            .color(WHITE),
+                    );
+                    ui.add_space(4.);
+                    ui.add(
+                        Label::new(
+                            RichText::new(VEYLO_LICENSE)
+                                .font(FontId::monospace(11.5))
+                                .color(SYNOPSIS),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(12.);
+                    ui.label(
+                        RichText::new("Third-Party Notices")
+                            .font(strong(14.))
+                            .color(WHITE),
+                    );
+                    ui.add_space(4.);
+                    ui.add(
+                        Label::new(
+                            RichText::new(THIRD_PARTY_LICENSES)
+                                .font(FontId::monospace(11.5))
+                                .color(SYNOPSIS),
+                        )
+                        .wrap(),
+                    );
+                });
             });
         }
         ui.data_mut(|d| d.insert_temp(lic_open_id, lic_open));
