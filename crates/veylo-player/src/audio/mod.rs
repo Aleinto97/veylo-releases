@@ -471,7 +471,7 @@ const DRIFT_FIX_SECS: f64 = 0.02;
 /// packet, an encoder's rounding).
 const GAP_FILL_MIN_SECS: f64 = 0.1;
 /// Overlaps up to this long are trimmed; a bigger step backwards is a
-/// discontinuity (left alone, like a gap above [`GAP_FILL_MAX_SECS`]).
+/// discontinuity (left alone, like a gap above [`HOLE_FILL_MAX_SECS`]).
 const OVERLAP_TRIM_MAX_SECS: f64 = 0.5;
 
 /// Loudest output volume: 150% (linear gain 1.5). `1.0` is unity gain.
@@ -482,9 +482,14 @@ pub fn clamp_volume(volume: f64) -> Option<f64> {
     volume.is_finite().then(|| volume.clamp(0.0, MAX_VOLUME))
 }
 
-/// Gaps up to this long are filled with silence; bigger ones are
-/// discontinuities to ignore.
+/// Gaps up to this long are filled with silence at once.
 const GAP_FILL_MAX_SECS: f64 = 5.0;
+/// A longer gap may be one bad timestamp: it is filled only after this much
+/// audio in a row says the same ...
+const HOLE_CONFIRM_SECS: f64 = 0.15;
+/// ... and up to this length (the silence is queued as samples: 23 MB of
+/// stereo); beyond it is a discontinuity to ignore.
+const HOLE_FILL_MAX_SECS: f64 = 60.0;
 
 /// Largest audio delay either way, in seconds (see [`AudioOutput::set_delay`]).
 pub const MAX_AUDIO_DELAY_SECS: f64 = 5.0;
@@ -920,6 +925,9 @@ struct PushState {
     base_pts: f64,
     /// Frames queued (ring and pending) since `base_pts`.
     pushed: u64,
+    /// Seconds of audio in a row whose timestamps say there is a gap above
+    /// [`GAP_FILL_MAX_SECS`] before it.
+    hole_secs: f64,
 }
 
 impl PushState {
@@ -1143,6 +1151,7 @@ impl Inner {
                 empty_timeline: true,
                 base_pts: 0.0,
                 pushed: 0,
+                hole_secs: 0.0,
             }),
             ring: SampleRing::new(
                 (stream_rate as usize)
@@ -1361,13 +1370,23 @@ impl Inner {
             // nothing is done until the drift adds up to `DRIFT_FIX_SECS`;
             // then a gap is filled with silence and an overlap trimmed, so
             // the audio stays on the media timeline. Bigger jumps either
-            // way are discontinuities, left alone.
+            // way are discontinuities, left alone; a bigger gap that stays
+            // is a hole in the track.
             let tail = ps.base_pts + ps.pushed as f64 / f64::from(rate);
             let drift = frame.pts_secs - tail;
-            if (DRIFT_FIX_SECS..=GAP_FILL_MAX_SECS).contains(&drift) {
+            let hole = drift > GAP_FILL_MAX_SECS && drift <= HOLE_FILL_MAX_SECS;
+            let confirmed = hole && ps.hole_secs >= HOLE_CONFIRM_SECS;
+            ps.hole_secs = if hole && !confirmed {
+                ps.hole_secs + (mixed.len() / out_ch) as f64 / f64::from(rate)
+            } else {
+                0.0
+            };
+            if confirmed || (DRIFT_FIX_SECS..=GAP_FILL_MAX_SECS).contains(&drift) {
                 let frames = (drift * f64::from(rate)).round() as usize;
                 if drift >= GAP_FILL_MIN_SECS {
                     log::debug!("audio: filling {drift:.3}s gap with silence");
+                    // Part of it may be over already.
+                    self.catch_up.store(true, Ordering::Release);
                 }
                 ps.enqueue_silence(&self.ring, frames * out_ch);
                 ps.pushed += frames as u64;
@@ -1430,6 +1449,7 @@ impl Inner {
         ps.pending.shrink_to(keep);
         ps.empty_timeline = true;
         ps.pushed = 0;
+        ps.hole_secs = 0.0;
         self.publish_pending(&ps);
         self.clear_upto
             .store(self.ring.write_pos(), Ordering::Release);
@@ -3140,6 +3160,28 @@ mod tests {
         assert_eq!(c.gap_fills, 1);
         assert_eq!(c.gap_fill_frames, 24_000);
         assert!((c.gap_fill_ms() - 500.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_long_hole_is_filled_once_it_is_certain() {
+        let inner = Inner::new(48_000, 48_000, 2, paused_clock());
+        let push = |pts: f64| inner.push(&frame(pts, 48_000, 2, 4_800, 0.1)).unwrap();
+        push(0.0);
+        // One wild timestamp is not a hole.
+        push(9.0);
+        push(0.2);
+        assert!((inner.buffered_secs() - 0.3).abs() < 1e-6);
+        // 6 s without audio: after a moment the sound is back in its place.
+        for i in 0..10 {
+            push(6.3 + f64::from(i) * 0.1);
+        }
+        assert!((inner.buffered_secs() - 7.3).abs() < 1e-6);
+        assert_eq!(inner.diag_counters().gap_fills, 1);
+        // A jump of minutes is no hole either.
+        for i in 0..10 {
+            push(500.0 + f64::from(i) * 0.1);
+        }
+        assert!((inner.buffered_secs() - 8.3).abs() < 1e-6);
     }
 
     #[test]
