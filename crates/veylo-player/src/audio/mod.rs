@@ -501,6 +501,11 @@ pub fn clamp_audio_delay(delay: f64) -> Option<f64> {
 /// the output re-anchors it.
 const RESYNC_TOLERANCE_SECS: f64 = 0.005;
 
+/// No callback for this long: the output device was gone.
+const OUTAGE_MIN: std::time::Duration = std::time::Duration::from_millis(500);
+/// Audio overdue by less than this after an outage plays anyway.
+const CATCH_UP_MIN_SECS: f64 = 0.04;
+
 /// Seconds of queue capacity kept when a seek clears it (see `Inner::clear`).
 const QUEUE_KEEP_SECS: usize = 4;
 
@@ -672,8 +677,11 @@ fn list_cpal_output_devices() -> Vec<AudioDeviceInfo> {
 
 /// Minimum spacing of cpal stream reopen attempts.
 const REOPEN_INTERVAL_MS: u64 = 500;
-/// Reopen attempts after a stream error before giving up (~1 min).
-const MAX_REOPEN_ATTEMPTS: u32 = 120;
+/// Reopen attempts after a stream error at that pace (~1 min); then one
+/// every [`SLOW_REOPEN_INTERVAL_MS`] for as long as it takes: a TV that was
+/// off comes back as the only output.
+const FAST_REOPEN_ATTEMPTS: u32 = 120;
+const SLOW_REOPEN_INTERVAL_MS: u64 = 5_000;
 /// `last_attempt_ms` before the first attempt.
 const NEVER: u64 = u64::MAX;
 
@@ -686,7 +694,7 @@ fn now_ms() -> u64 {
 /// Stream-error recovery bookkeeping for the cpal backend: the error
 /// callback raises `needs_reopen`; [`try_begin`](Self::try_begin) lets one
 /// caller at a time rebuild the stream, at most every
-/// [`REOPEN_INTERVAL_MS`] and [`MAX_REOPEN_ATTEMPTS`] times in a row.
+/// [`REOPEN_INTERVAL_MS`], and less often once it has long failed.
 #[derive(Debug)]
 struct ReopenState {
     needs_reopen: AtomicBool,
@@ -720,14 +728,19 @@ impl ReopenState {
     }
 
     /// `true` when the caller should rebuild the stream now: a reopen is
-    /// pending, the retry budget is not spent and the last attempt is at
-    /// least [`REOPEN_INTERVAL_MS`] old. Claims the attempt atomically.
+    /// pending and the last attempt is old enough. Claims the attempt
+    /// atomically.
     fn try_begin(&self, now_ms: u64) -> bool {
-        if !self.needs_reopen() || self.attempts.load(Ordering::Acquire) >= MAX_REOPEN_ATTEMPTS {
+        if !self.needs_reopen() {
             return false;
         }
+        let interval = if self.attempts.load(Ordering::Acquire) < FAST_REOPEN_ATTEMPTS {
+            REOPEN_INTERVAL_MS
+        } else {
+            SLOW_REOPEN_INTERVAL_MS
+        };
         let last = self.last_attempt_ms.load(Ordering::Acquire);
-        if last != NEVER && now_ms.saturating_sub(last) < REOPEN_INTERVAL_MS {
+        if last != NEVER && now_ms.saturating_sub(last) < interval {
             return false;
         }
         if self
@@ -737,11 +750,14 @@ impl ReopenState {
         {
             return false;
         }
-        self.attempts.fetch_add(1, Ordering::AcqRel);
+        // Saturating: the count only picks the pace.
+        let attempts = self.attempts.load(Ordering::Acquire);
+        self.attempts
+            .store(attempts.saturating_add(1), Ordering::Release);
         true
     }
 
-    /// The stream was rebuilt: clear the flag and the retry budget.
+    /// The stream was rebuilt: clear the flag and the attempt count.
     #[cfg_attr(target_os = "android", allow(dead_code))]
     fn succeeded(&self) {
         self.needs_reopen.store(false, Ordering::Release);
@@ -750,10 +766,10 @@ impl ReopenState {
         self.last_attempt_ms.store(NEVER, Ordering::Release);
     }
 
-    /// The retry budget is spent: no more attempts until the next error.
+    /// Attempts since the stream broke.
     #[cfg_attr(target_os = "android", allow(dead_code))]
-    fn exhausted(&self) -> bool {
-        self.needs_reopen() && self.attempts.load(Ordering::Acquire) >= MAX_REOPEN_ATTEMPTS
+    fn attempts(&self) -> u32 {
+        self.attempts.load(Ordering::Acquire)
     }
 }
 
@@ -985,6 +1001,9 @@ struct Inner {
     night_mode: AtomicBool,
     /// Re-anchor the clock at the next callback (a reopened stream).
     force_sync: AtomicBool,
+    /// The clock may have run past the queue: drop what is overdue instead
+    /// of playing it late (see [`Inner::drop_overdue`]).
+    catch_up: AtomicBool,
     /// Wall ms between unpaused device callbacks (diagnostics); the
     /// callback skips a sample rather than wait for a reader.
     callback_ring: Mutex<Ring>,
@@ -1139,6 +1158,7 @@ impl Inner {
             render_gen: AtomicU64::new(0),
             night_mode: AtomicBool::new(false),
             force_sync: AtomicBool::new(false),
+            catch_up: AtomicBool::new(false),
             callback_ring: Mutex::new(Ring::new()),
             last_callback_ms: AtomicU64::new(NEVER),
             paused: AtomicBool::new(false),
@@ -1221,9 +1241,11 @@ impl Inner {
         rs.needs_sync = true;
     }
 
-    /// Re-anchor the clock at the next callback (the device changed).
+    /// Re-anchor the clock at the next callback (the device changed), after
+    /// dropping what fell due while no device played.
     #[cfg_attr(target_os = "android", allow(dead_code))]
     fn request_sync(&self) {
+        self.catch_up.store(true, Ordering::Release);
         self.force_sync.store(true, Ordering::Release);
     }
 
@@ -1502,6 +1524,45 @@ impl Inner {
         self.clear_gen.load(Ordering::Acquire) == gen
     }
 
+    /// Without callbacks (no output device) the clock runs on wall time and
+    /// the queue waits. Playing it from where it stopped would pull the
+    /// clock and the picture back by the whole outage, so what fell due
+    /// meanwhile is dropped. Real-time safe like [`Inner::render`]. Returns
+    /// whether anything was dropped.
+    fn drop_overdue(&self, rs: &mut RenderState, speed: f64, device_latency: f64) -> bool {
+        // In step, the clock is behind the queue head by all the latency
+        // there is; never past it.
+        let late = self.clock.current_time() - self.delay() - rs.head_pts();
+        if !late.is_finite() || late < CATCH_UP_MIN_SECS {
+            return false;
+        }
+        // The head is heard `device_latency` from now.
+        let late = late + device_latency.max(0.0) * speed;
+        let ch = self.device_channels;
+        let mut frames = (late * f64::from(rs.stream_rate)) as usize;
+        let mut dropped = 0;
+        rs.resampler.reset();
+        rs.stretch.reset();
+        rs.stretched.clear();
+        rs.stretched_media = 0.0;
+        let n = frames.min(rs.queue.len() / ch);
+        rs.queue.drain(..n * ch);
+        (frames, dropped) = (frames - n, dropped + n);
+        let n = frames.min(self.ring.len_after(0) / ch);
+        self.ring.skip_to(self.ring.read_pos() + (n * ch) as u64);
+        (frames, dropped) = (frames - n, dropped + n);
+        if frames > 0 {
+            if let Ok(mut ps) = self.push_state.try_lock() {
+                let n = frames.min(ps.pending.len() / ch);
+                ps.pending.drain(..n * ch);
+                dropped += n;
+                self.publish_pending(&ps);
+            }
+        }
+        rs.consumed += dropped as u64;
+        dropped > 0
+    }
+
     /// Publish what the callback holds, for [`Inner::buffered_secs`].
     fn publish_held(&self, rs: &RenderState) {
         let secs = rs.held_secs(self.device_channels);
@@ -1550,6 +1611,10 @@ impl Inner {
             self.device_latency_bits
                 .store(device_latency.to_bits(), Ordering::Relaxed);
         }
+        if rs.last_callback.is_some_and(|t| t.elapsed() >= OUTAGE_MIN) {
+            // The device was gone (every backend reopens it by itself).
+            self.catch_up.store(true, Ordering::Release);
+        }
         self.note_callback_time(rs);
         if self.force_sync.swap(false, Ordering::AcqRel) {
             rs.needs_sync = true;
@@ -1561,7 +1626,15 @@ impl Inner {
         }
         let ch = self.device_channels;
         let frames_out = out.len() / ch;
-        let clean = self.take_from_ring(rs);
+        let mut clean = self.take_from_ring(rs);
+        if clean
+            && !rs.empty_timeline
+            && self.catch_up.load(Ordering::Acquire)
+            && self.drop_overdue(rs, speed, device_latency)
+        {
+            rs.needs_sync = true;
+            clean = self.take_from_ring(rs);
+        }
         if rs.empty_timeline || !clean {
             self.publish_held(rs);
             return true;
@@ -1633,6 +1706,8 @@ impl Inner {
             // and starve the video presenter waiting for it.
             return true;
         }
+        // In step again.
+        self.catch_up.store(false, Ordering::Release);
 
         // The clock follows the audio shifted by the user's audio delay: a
         // positive delay makes the clock read `head + delay` while `head` is
@@ -2249,9 +2324,10 @@ fn own_cpal_stream(
                 next_default_poll = now_ms() + DEFAULT_DEVICE_POLL_MS;
             }
             Err(e) => {
-                log::warn!("audio output: reopening the cpal stream failed: {e}");
-                if inner.reopen.exhausted() {
-                    log::error!("audio output: giving up reopening the stream");
+                // One line per attempt only while they are news.
+                let attempts = inner.reopen.attempts();
+                if attempts <= FAST_REOPEN_ATTEMPTS || attempts.is_power_of_two() {
+                    log::warn!("audio output: reopening the stream failed ({attempts}): {e}");
                 }
             }
         }
@@ -3064,6 +3140,45 @@ mod tests {
         assert_eq!(c.gap_fills, 1);
         assert_eq!(c.gap_fill_frames, 24_000);
         assert!((c.gap_fill_ms() - 500.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn an_outage_drops_what_fell_due_instead_of_turning_the_clock_back() {
+        let clock = paused_clock();
+        clock.set_time(0.0);
+        clock.set_paused(false);
+        let inner = Inner::new(48_000, 48_000, 2, Arc::clone(&clock));
+        // 5 s queued: more than the ring holds, so some waits outside it.
+        for i in 0..50 {
+            inner
+                .push(&frame(f64::from(i) * 0.1, 48_000, 2, 4_800, 0.1))
+                .unwrap();
+        }
+        let mut out = vec![0.0f32; 1_024];
+        inner.render(&mut out, 0.0);
+        // The device is gone while the film goes on (3 s, told as a jump of
+        // the clock; the audio position stays behind).
+        std::thread::sleep(OUTAGE_MIN);
+        let before = clock.current_time();
+        assert!(before > 0.4);
+        for late in [false, true] {
+            if late {
+                // The other backends say so instead of leaving a gap.
+                let audio = clock.audio_position();
+                clock.set_time(3.0);
+                assert!(audio < 1.0);
+                inner.request_sync();
+            }
+            let before = clock.current_time();
+            let queued = inner.buffered_secs();
+            inner.render(&mut out, 0.02);
+            let after = clock.current_time();
+            assert!((after - before).abs() < 0.05, "{before} -> {after}");
+            assert!(inner.buffered_secs() < queued - 0.3);
+            assert!(out.iter().any(|&s| s != 0.0), "the sound goes on at once");
+            assert!((inner.lock_render().head_pts() - after).abs() < 0.05);
+        }
+        assert!((inner.buffered_secs() - 2.0).abs() < 0.1);
     }
 
     #[test]
@@ -4335,7 +4450,7 @@ mod tests {
     }
 
     #[test]
-    fn reopen_state_is_flag_gated_rate_limited_and_bounded() {
+    fn reopen_state_is_flag_gated_rate_limited_and_never_gives_up() {
         let r = ReopenState::default();
         assert!(!r.needs_reopen());
         assert!(!r.try_begin(10_000), "no error, no reopen");
@@ -4349,23 +4464,23 @@ mod tests {
         );
         assert!(r.try_begin(10_000 + REOPEN_INTERVAL_MS));
         r.succeeded();
-        assert!(!r.needs_reopen() && !r.exhausted());
+        assert!(!r.needs_reopen() && r.attempts() == 0);
         assert!(!r.try_begin(20_000));
-        // A new error starts a fresh budget, which runs out.
+        // A device gone for an hour: quick attempts first, then a slow one
+        // now and then, never none.
         r.signal();
-        let mut t = 30_000;
-        let mut tries = 0;
-        while r.try_begin(t) {
-            tries += 1;
-            t += REOPEN_INTERVAL_MS;
-            assert!(tries <= MAX_REOPEN_ATTEMPTS);
+        let (mut quick, mut slow) = (0, 0);
+        for t in (30_000..30_000 + 3_600_000u64).step_by(REOPEN_INTERVAL_MS as usize) {
+            if r.try_begin(t) {
+                *if t < 90_000 { &mut quick } else { &mut slow } += 1;
+            }
         }
-        assert_eq!(tries, MAX_REOPEN_ATTEMPTS);
-        assert!(r.exhausted());
-        assert!(!r.try_begin(t + 60_000));
+        assert_eq!(quick, FAST_REOPEN_ATTEMPTS);
+        assert!((700..=710).contains(&slow), "{slow}");
+        assert!(r.needs_reopen());
         r.succeeded();
         r.signal();
-        assert!(r.try_begin(t + 60_000));
+        assert!(r.try_begin(4_000_000));
     }
 
     #[test]
