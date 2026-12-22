@@ -2163,11 +2163,12 @@ fn open_keys_payload(
 }
 
 /// This device's settings, add-ons and track choices as they are synced.
-async fn keys_snapshot(pending: &[String]) -> Value {
+async fn keys_snapshot(pending: &[String]) -> Result<Value> {
+    let addons = crate::addons::for_handoff(pending).await?;
     let settings = load_settings();
-    json!({
+    Ok(json!({
         "stream_language": settings.stream_language,
-        "addons": crate::addons::for_handoff(pending).await,
+        "addons": addons,
         "prefs": {
             "better_posters": settings.better_posters,
             "picks_hide_watched": settings.picks_hide_watched,
@@ -2181,7 +2182,7 @@ async fn keys_snapshot(pending: &[String]) -> Value {
             "max_bitrate_mbps": settings.max_bitrate_mbps,
         },
         "track_prefs": export_track_prefs_value(),
-    })
+    }))
 }
 
 fn is_create_precondition_failure(status: u16, v: &Value) -> bool {
@@ -2306,7 +2307,7 @@ async fn sync_keys(
 
     retry_pending_addons(st).await;
     for attempt in 0..2 {
-        let local = keys_snapshot(&st.addons_pending).await;
+        let local = keys_snapshot(&st.addons_pending).await?;
         let local_hash = keys_digest(&local);
         let local_has_keys = has_any_sync_config(&local);
 
@@ -2370,7 +2371,7 @@ async fn sync_keys(
                     let failed = adopt_keys(&remote).await;
                     still_signed_in(gen)?;
                     st.addons_pending = still_pending(&st.addons_pending, failed, &remote);
-                    let adopted = keys_snapshot(&st.addons_pending).await;
+                    let adopted = keys_snapshot(&st.addons_pending).await?;
                     let updated = if remote_is_legacy {
                         push_keys(token, &doc_path, sync_key, &adopted, remote_updated).await?
                     } else {
@@ -2413,7 +2414,7 @@ async fn sync_keys(
                     let failed = adopt_keys(&merged).await;
                     still_signed_in(gen)?;
                     st.addons_pending = still_pending(&st.addons_pending, failed, &merged);
-                    let merged = keys_snapshot(&st.addons_pending).await;
+                    let merged = keys_snapshot(&st.addons_pending).await?;
                     let updated =
                         push_keys(token, &doc_path, sync_key, &merged, remote_updated).await?;
                     st.keys_synced(&merged, updated);
@@ -2769,7 +2770,7 @@ pub async fn answer_link(code: &str) -> Result<()> {
     let a = &session.account;
     // Your settings, add-ons and E2EE Sync Key travel inside the ephemeral encrypted QR handshake.
     let mut keys = keys_here();
-    keys["addons"] = crate::addons::for_handoff(&[]).await;
+    keys["addons"] = crate::addons::for_handoff(&[]).await?;
     let plain = json!({
         "uid": a.uid, "email": a.email, "name": a.name, "provider": a.provider,
         "refresh": session.refresh,

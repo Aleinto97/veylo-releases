@@ -1025,8 +1025,13 @@ pub async fn fetch_directory(raw_url: String) -> Result<Vec<DirectoryEntry>> {
 /// User-installed add-on URLs for encrypted cross-device sync (backend/account.rs), and the ones
 /// you removed. `pending` are links from your account this device could not install yet: they are
 /// still yours. Travels only inside the end-to-end encrypted sync envelope.
-pub async fn for_handoff(pending: &[String]) -> Value {
-    handoff(&installed().await, pending, &load())
+/// An error when the add-ons can't be read: an empty list would say you have none.
+pub async fn for_handoff(pending: &[String]) -> Result<Value> {
+    let v = exec(json!({"op":"addons"})).await?;
+    let installed = v["addons"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("Your add-ons could not be read."))?;
+    Ok(handoff(installed, pending, &load()))
 }
 
 fn handoff(installed: &[Value], pending: &[String], store: &Store) -> Value {
