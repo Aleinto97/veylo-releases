@@ -1397,29 +1397,41 @@ pub async fn similar_titles(m: &Media) -> Vec<Media> {
     }
     let target_emb = crate::picks_ai::embedding(&target);
     let list = combined.clone();
+    let library = library().await.unwrap_or_default();
     on_runtime(async move {
         tokio::task::spawn_blocking(move || {
-            let taste = crate::brain::load(0);
-            let mut scored: Vec<(f64, Media)> = list
-                .into_iter()
-                .enumerate()
-                .map(|(i, item)| {
-                    let sim = match (&target_emb, crate::picks_ai::embedding(&item)) {
-                        (Some(a), Some(b)) => crate::picks_ai::cosine(a, &b) * 2.0,
-                        _ => 0.0,
-                    };
-                    let score = sim + taste.lasting(&item) * 0.15 - (i as f64) * 0.015;
-                    (score, item)
-                })
-                .collect();
-            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-            scored.into_iter().map(|(_, item)| item).take(16).collect()
+            rank_similar(list, target_emb, crate::brain::load(0), &library)
         })
         .await
         .unwrap_or(combined)
     })
     .await
     .unwrap_or_default()
+}
+
+/// "More like this" in order: how close each title is, a little of the viewer's lasting taste
+/// (their library's likes, dislikes and finishes with it), and the order it came in.
+fn rank_similar(
+    list: Vec<Media>,
+    target_emb: Option<Vec<f32>>,
+    mut taste: crate::brain::Brain,
+    library: &[Media],
+) -> Vec<Media> {
+    taste.set_facts(crate::brain::facts(library));
+    let mut scored: Vec<(f64, Media)> = list
+        .into_iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let sim = match (&target_emb, crate::picks_ai::embedding(&item)) {
+                (Some(a), Some(b)) => crate::picks_ai::cosine(a, &b) * 2.0,
+                _ => 0.0,
+            };
+            let score = sim + taste.lasting(&item) * 0.15 - (i as f64) * 0.015;
+            (score, item)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored.into_iter().map(|(_, item)| item).take(16).collect()
 }
 
 /// On-device semantic / "Vibe" search using `bge-small-en-v1.5` query embeddings against the
@@ -1430,10 +1442,11 @@ pub async fn semantic_search(query: String) -> Result<Vec<Media>> {
     }
     let q_emb = crate::picks_ai::embed_query(&query).await?;
     let (lib_res, picks_res, seeds) = tokio::join!(library(), picks(), seed_catalogs());
+    let library = lib_res.unwrap_or_default();
     let mut pool = Vec::new();
     let mut seen = HashSet::new();
-    for m in lib_res
-        .unwrap_or_default()
+    for m in library
+        .clone()
         .into_iter()
         .chain(picks_res.map(|p| p.items).unwrap_or_default())
         .chain(seeds)
@@ -1457,31 +1470,38 @@ pub async fn semantic_search(query: String) -> Result<Vec<Media>> {
     }
     let ranked = on_runtime(async move {
         tokio::task::spawn_blocking(move || {
-            let taste = crate::brain::load(0);
-            let mut scored: Vec<(f64, Media)> = pool
-                .into_iter()
-                .filter_map(|m| {
-                    let emb = crate::picks_ai::embedding(&m)?;
-                    let sim = crate::picks_ai::cosine(&q_emb, &emb);
-                    if sim < 0.30 {
-                        return None;
-                    }
-                    let score = sim + taste.lasting(&m) * 0.04;
-                    Some((score, m))
-                })
-                .collect();
-            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-            scored
-                .into_iter()
-                .map(|(_, m)| m)
-                .take(24)
-                .collect::<Vec<_>>()
+            rank_vibe(pool, &q_emb, crate::brain::load(0), &library)
         })
         .await
         .unwrap_or_default()
     })
     .await?;
     Ok(ranked)
+}
+
+/// The titles whose synopsis fits the words `q_emb` stands for, best first, leaning a little to
+/// the viewer's lasting taste (their library's likes, dislikes and finishes with it).
+fn rank_vibe(
+    pool: Vec<Media>,
+    q_emb: &[f32],
+    mut taste: crate::brain::Brain,
+    library: &[Media],
+) -> Vec<Media> {
+    taste.set_facts(crate::brain::facts(library));
+    let mut scored: Vec<(f64, Media)> = pool
+        .into_iter()
+        .filter_map(|m| {
+            let emb = crate::picks_ai::embedding(&m)?;
+            let sim = crate::picks_ai::cosine(q_emb, &emb);
+            if sim < 0.30 {
+                return None;
+            }
+            let score = sim + taste.lasting(&m) * 0.04;
+            Some((score, m))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored.into_iter().map(|(_, m)| m).take(24).collect()
 }
 
 /// Mark a film watched or not: the core's own mutation.
@@ -2730,6 +2750,38 @@ mod subtitle_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: both lists were ordered by a taste that never saw the library, so a like, a
+    /// dislike or a finished film changed neither.
+    #[test]
+    fn similar_titles_and_vibe_search_follow_the_library() {
+        let film = |name: &str, genre: &str| {
+            let raw = json!({"id": format!("library-taste:{name}"), "type": "movie", "name": name,
+                "releaseInfo": "2020", "genres": [genre],
+                "description": format!("A synopsis long enough to be embedded, of {name}.")});
+            Media::from_json(&raw, "fixture").unwrap()
+        };
+        let list = vec![film("Near a", "Horror"), film("Near b", "Comedy")];
+        let mut embedding = vec![0f32; crate::picks_ai::DIM];
+        embedding[0] = 1.;
+        for m in &list {
+            crate::picks_ai::cache_test_embedding(m, embedding.clone());
+        }
+        let names = |v: Vec<Media>| v.into_iter().map(|m| m.name).collect::<Vec<_>>();
+        let taste = crate::brain::Brain::default;
+        let similar = |lib: &[Media]| names(rank_similar(list.clone(), None, taste(), lib));
+        let vibe = |lib: &[Media]| names(rank_vibe(list.clone(), &embedding, taste(), lib));
+        assert_eq!(similar(&[]), ["Near a", "Near b"]);
+        assert_eq!(vibe(&[]), ["Near a", "Near b"]);
+        let mut disliked = film("Disliked", "Horror");
+        disliked.liked = -1;
+        let mut finished = film("Finished", "Comedy");
+        finished.watched = true;
+        for library in [[disliked], [finished]] {
+            assert_eq!(similar(&library), ["Near b", "Near a"]);
+            assert_eq!(vibe(&library), ["Near b", "Near a"]);
+        }
+    }
 
     #[test]
     fn keyless_elfhosted_artwork_and_wikidata_collections_parse() {
