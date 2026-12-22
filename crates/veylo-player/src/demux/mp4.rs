@@ -52,7 +52,7 @@ const WINDOW: usize = 128 << 10;
 /// Fragment samples older than this behind the read position are dropped
 /// (seeking back further reloads the fragments).
 const FRAG_KEEP_BEHIND_SECS: f64 = 30.0;
-/// Samples a track must be able to drop before they are (amortises the
+/// Samples some track must be able to drop before any are (amortises the
 /// shifting of the ones that stay).
 const FRAG_TRIM_MIN: usize = 1024;
 /// [`Mp4Demuxer::trim_consumed`] runs once per this many packets.
@@ -2554,7 +2554,9 @@ impl Mp4Demuxer {
     /// Drops fragment samples that lie more than [`FRAG_KEEP_BEHIND_SECS`]
     /// behind the read position, so a multi-hour fragmented stream keeps a
     /// bounded sample index. Never drops what an active track has yet to
-    /// deliver. Seeking back past what is kept reloads the fragments.
+    /// deliver. Seeking back past what is kept reloads the fragments. All
+    /// tracks are cut at the same time: a seek back that still finds its
+    /// picture loaded must find the sound there too.
     fn trim_consumed(&mut self) {
         let (Some(position), Some(f)) = (self.position, self.frag.as_mut()) else {
             return;
@@ -2567,19 +2569,27 @@ impl Mp4Demuxer {
         }
         let cutoff = position - FRAG_KEEP_BEHIND_SECS;
         let active = [self.video, self.audio, self.subtitle];
-        for (slot, t) in self.tracks.iter_mut().enumerate() {
+        let next = &self.next;
+        let old_samples = |slot: usize, t: &Track| {
             // Samples from a `moov` that also has fragments stay (a restart
             // from the start keeps them).
-            if t.moov_samples > 0 || t.samples.len() < FRAG_TRIM_MIN {
-                continue;
+            if t.moov_samples > 0 {
+                return 0;
             }
-            let mut old = t.samples.partition_point(|s| t.secs(s.end()) < cutoff);
+            let old = t.samples.partition_point(|s| t.secs(s.end()) < cutoff);
             if active.contains(&Some(slot)) {
-                old = old.min(self.next[slot]);
+                old.min(next[slot])
+            } else {
+                old
             }
-            if old < FRAG_TRIM_MIN {
-                continue;
-            }
+        };
+        let old: Vec<usize> = (self.tracks.iter().enumerate())
+            .map(|(slot, t)| old_samples(slot, t))
+            .collect();
+        if old.iter().all(|&n| n < FRAG_TRIM_MIN) {
+            return;
+        }
+        for ((slot, t), old) in self.tracks.iter_mut().enumerate().zip(old) {
             t.samples.drain(..old);
             self.next[slot] = self.next[slot].saturating_sub(old);
             f.trimmed = true;
@@ -3345,6 +3355,17 @@ mod tests {
     /// first) and 10 PCM audio samples each. Payloads are
     /// `[track, fragment, sample]`.
     fn fmp4_file(frags: u8, sidx: bool, explicit_base: bool) -> (Vec<u8>, Vec<u8>, Vec<Vec<u8>>) {
+        fmp4_file_with(u16::from(frags), sidx, explicit_base, 10)
+    }
+
+    /// [`fmp4_file`] with `sounds` audio samples per fragment.
+    fn fmp4_file_with(
+        frags: u16,
+        sidx: bool,
+        explicit_base: bool,
+        sounds: u8,
+    ) -> (Vec<u8>, Vec<u8>, Vec<Vec<u8>>) {
+        let sound_ticks = 19200 / u32::from(sounds);
         let one = 0x1_0000;
         let mut init = mp4_box(b"ftyp", b"iso6\0\0\0\0iso6dash");
         let trex = |id: u32| full_box(b"trex", 0, 0, &be32(&[id, 1, 0, 0, 0]));
@@ -3368,8 +3389,8 @@ mod tests {
             &[mvhd(1000, 0), video, audio, mvex].concat(),
         ));
 
-        let fragment = |f: u8, base: u64| -> Vec<u8> {
-            let payload = |t: u8, i: u8| vec![t, f, i];
+        let fragment = |f: u16, base: u64| -> Vec<u8> {
+            let payload = |t: u8, i: u8| vec![t, f as u8, i];
             let traf = |track: u32, data_offset: u32, video: bool| {
                 let mut tfhd_flags = 0x2_0000 | 0x8 | 0x10;
                 let mut tfhd = be32(&[track]);
@@ -3377,11 +3398,12 @@ mod tests {
                     tfhd_flags = 0x1 | 0x8 | 0x10;
                     tfhd.extend(base.to_be_bytes());
                 }
-                tfhd.extend(be32(&[if video { 40 } else { 1920 }, 3]));
+                tfhd.extend(be32(&[if video { 40 } else { sound_ticks }, 3]));
                 let tfhd = full_box(b"tfhd", 0, tfhd_flags, &tfhd);
                 let start = u64::from(f) * if video { 400 } else { 19200 };
                 let tfdt = full_box(b"tfdt", 1, 0, &start.to_be_bytes());
-                let mut trun = be32(&[10, data_offset]);
+                let count = if video { 10 } else { u32::from(sounds) };
+                let mut trun = be32(&[count, data_offset]);
                 let flags = if video {
                     trun.extend(be32(&[0x0200_0000]));
                     for i in 0..10u32 {
@@ -3411,7 +3433,7 @@ mod tests {
             for i in 0..10 {
                 data.extend(payload(1, i));
             }
-            for i in 0..10 {
+            for i in 0..sounds {
                 data.extend(payload(2, i));
             }
             [moof, mp4_box(b"mdat", &data)].concat()
@@ -3425,7 +3447,7 @@ mod tests {
         if sidx {
             let mut body = be32(&[1, 1000, 0, 0]);
             body.extend([0, 0]);
-            body.extend((frags as u16).to_be_bytes());
+            body.extend(frags.to_be_bytes());
             for seg in &segments {
                 body.extend(be32(&[seg.len() as u32, 400, 0x9000_0000]));
             }
@@ -3528,6 +3550,35 @@ mod tests {
                 d.seek(0.1).unwrap();
                 assert_eq!(d.next_packet().unwrap().unwrap().data, [1, 0, 0]);
             }
+        }
+    }
+
+    /// After minutes of playback the oldest samples are dropped. A skip back
+    /// lands on a picture that has its sound, wherever the cut is.
+    #[test]
+    fn seek_back_in_a_long_fragmented_file_keeps_the_sound() {
+        // 0.4 s per fragment, 200 s in all.
+        let (file, _, _) = fmp4_file_with(500, false, false, 32);
+        for back in 1..=16 {
+            let mut d =
+                Mp4Demuxer::open_reader(Box::new(std::io::Cursor::new(file.clone()))).unwrap();
+            while d.next_packet().unwrap().unwrap().dts_secs < 150.0 {}
+            assert!(d.frag.as_ref().unwrap().trimmed);
+            let target = 150.0 - 5.0 * f64::from(back);
+            d.seek(target).unwrap();
+            let mut first = |kind| loop {
+                let p = d.next_packet().unwrap().unwrap();
+                if p.kind == kind {
+                    break p.dts_secs;
+                }
+            };
+            let video = first(TrackKind::Video);
+            let audio = first(TrackKind::Audio);
+            assert!((target - video).abs() < 0.5, "seek {target} -> {video}");
+            assert!(
+                (audio - video).abs() < 1.0,
+                "seek {target}: video from {video}, audio from {audio}"
+            );
         }
     }
 
