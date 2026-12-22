@@ -368,6 +368,12 @@ fn released_by(released: &str, today: &str) -> bool {
     }
 }
 
+/// Whether an episode is out (see [`released_by`]).
+pub fn aired(e: &crate::backend::Episode, now: i64) -> bool {
+    let (y, m, d, _) = crate::backend::civil(now);
+    released_by(&e.released, &format!("{y:04}-{m:02}-{d:02}"))
+}
+
 /// Normal released episodes only; specials must not become a new viewer's first episode.
 pub fn regular_episodes(
     list: &[crate::backend::Episode],

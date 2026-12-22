@@ -1,6 +1,7 @@
 //! Which episodes of the series on the page have been watched, and the counts the season
 //! strip shows. Pure state: the store is reached from `app.rs`, which keeps this in step
 //! with it (loaded when a series opens and when playback ends, changed on a toggle).
+use crate::backend::Episode;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Which store answer a reload may still be: the series followed and how many writes had
@@ -185,17 +186,45 @@ pub(super) fn season_counts<'a>(
 }
 /// The episodes "Mark series watched" covers: the regular seasons, or everything listed when
 /// a series has nothing else (specials alone, or a single flat list).
-pub(super) fn regular<'a>(episodes: impl IntoIterator<Item = (i64, &'a str)>) -> Vec<String> {
-    let all: Vec<(i64, &str)> = episodes.into_iter().collect();
-    let main: Vec<String> = all
-        .iter()
-        .filter(|(s, _)| *s > 0)
-        .map(|(_, id)| (*id).to_owned())
-        .collect();
-    if main.is_empty() {
-        all.iter().map(|(_, id)| (*id).to_owned()).collect()
-    } else {
-        main
+#[derive(Clone, Debug, Default)]
+pub(super) struct Regular {
+    /// Out by now: what the press marks, and what a watched series has all of.
+    pub aired: Vec<String>,
+    /// Announced only. Never marked, but cleared with the others.
+    pub ahead: Vec<String>,
+}
+impl Regular {
+    pub fn new(episodes: &[Episode], now: i64) -> Self {
+        let main = episodes.iter().any(|e| e.season > 0);
+        let mut out = Self::default();
+        for e in episodes.iter().filter(|e| !main || e.season > 0) {
+            if crate::picks_rules::aired(e, now) {
+                out.aired.push(e.id.clone());
+            } else {
+                out.ahead.push(e.id.clone());
+            }
+        }
+        out
+    }
+    pub fn all_in(&self, seen: &HashSet<String>) -> bool {
+        !self.aired.is_empty() && self.aired.iter().all(|id| seen.contains(id))
+    }
+    /// What a press changes when the series is (`all`) or is not watched: the episodes, and
+    /// whether they become watched.
+    pub fn press(&self, all: bool) -> (Vec<String>, bool) {
+        let mut ids = self.aired.clone();
+        if all {
+            ids.extend(self.ahead.iter().cloned());
+        }
+        (ids, !all)
+    }
+    /// Why there is nothing to mark.
+    pub fn nothing(&self) -> &'static str {
+        if self.ahead.is_empty() {
+            "Episodes are still loading."
+        } else {
+            "No episode has aired yet."
+        }
     }
 }
 /// A person's name as a search: whitespace folded, nothing when there is no name.
@@ -208,6 +237,17 @@ mod tests {
     use super::*;
     fn set(ids: &[&str]) -> HashSet<String> {
         ids.iter().map(|s| (*s).to_owned()).collect()
+    }
+    fn episode(season: i64, id: &str, released: &str) -> Episode {
+        Episode {
+            id: id.into(),
+            season,
+            number: 1,
+            title: String::new(),
+            thumbnail: String::new(),
+            overview: String::new(),
+            released: released.into(),
+        }
     }
     fn eps() -> Vec<(i64, &'static str)> {
         vec![(1, "a"), (1, "b"), (1, "c"), (2, "d"), (2, "e"), (0, "sp")]
@@ -352,9 +392,42 @@ mod tests {
     }
     #[test]
     fn series_pill_covers_regular_seasons() {
-        assert_eq!(regular(eps()), ["a", "b", "c", "d", "e"]);
-        assert_eq!(regular(vec![(0, "sp")]), ["sp"]);
-        assert!(regular(Vec::<(i64, &str)>::new()).is_empty());
+        let list = |eps: Vec<(i64, &str)>| -> Vec<Episode> {
+            eps.into_iter().map(|(s, id)| episode(s, id, "")).collect()
+        };
+        let now = 1_800_000_000; // 2027-01-15
+        assert_eq!(
+            Regular::new(&list(eps()), now).aired,
+            ["a", "b", "c", "d", "e"]
+        );
+        assert_eq!(Regular::new(&list(vec![(0, "sp")]), now).aired, ["sp"]);
+        assert!(Regular::new(&[], now).aired.is_empty());
+    }
+    /// Regression: an announced season was marked too, so its episodes showed as watched on
+    /// the day they came out.
+    #[test]
+    fn episodes_that_have_not_aired_are_not_marked() {
+        let now = 1_800_000_000; // 2027-01-15
+        let mut list = vec![
+            episode(1, "a", "2026-03-01T00:00:00.000Z"),
+            episode(1, "b", "2027-01-15"),
+            episode(2, "c", "2027-09-01"),
+            episode(2, "d", "TBA"),
+            episode(0, "sp", "2026-01-01"),
+        ];
+        let r = Regular::new(&list, now);
+        assert_eq!(r.press(false), (vec!["a".into(), "b".into()], true));
+        // What has aired makes a watched series, whatever is still to come.
+        assert!(r.all_in(&set(&["a", "b"])) && !r.all_in(&set(&["a", "c"])));
+        // Clearing takes everything along, also a mark an announced episode has already.
+        assert_eq!(r.press(true).0, ["a", "b", "c", "d"]);
+        assert!(!r.press(true).1);
+        // Nothing out yet: nothing to mark, not even the specials.
+        list.drain(..2);
+        let r = Regular::new(&list, now);
+        assert!(r.aired.is_empty() && !r.all_in(&set(&["c", "d"])));
+        assert_eq!(r.nothing(), "No episode has aired yet.");
+        assert_eq!(Regular::default().nothing(), "Episodes are still loading.");
     }
     #[test]
     fn people_open_a_search_for_their_name() {

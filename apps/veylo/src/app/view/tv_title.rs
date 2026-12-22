@@ -677,11 +677,10 @@ impl App {
     }
     /// Whether every regular episode of a series is marked watched.
     fn series_watched(&self, f: &Film, page: &details::Sections) -> bool {
-        let ids = &page.regular;
         self.seen
             .of(&page.key)
-            .is_some_and(|s| !ids.is_empty() && ids.iter().all(|id| s.contains(id)))
-            || (ids.is_empty() && f.watched)
+            .is_some_and(|s| page.regular.all_in(s))
+            || (page.regular.aired.is_empty() && f.watched)
     }
     fn tv_title_act(
         &mut self,
@@ -706,11 +705,11 @@ impl App {
                 }
             }
             Act::Watched if is_episodic(&m.kind) => {
-                if page.regular.is_empty() {
-                    self.notify("Episodes are still loading.");
+                if page.regular.aired.is_empty() {
+                    self.notify(page.regular.nothing());
                 } else {
-                    let all = self.series_watched(f, page);
-                    self.mark_episodes(f, page.regular.clone(), !all);
+                    let (ids, watched) = page.regular.press(self.series_watched(f, page));
+                    self.mark_episodes(f, ids, watched);
                 }
             }
             Act::Watched => self.change(f, Change::Watched),

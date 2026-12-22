@@ -768,22 +768,19 @@ impl App {
                         Key::S => self.change(&f, Change::Saved),
                         Key::W => {
                             if is_episodic(&f.kind) {
-                                let regular: Vec<String> = meta
+                                let regular = meta
                                     .as_ref()
                                     .map(|t| {
-                                        t.episodes
-                                            .iter()
-                                            .filter(|e| e.season > 0)
-                                            .map(|e| e.id.clone())
-                                            .collect()
+                                        watched::Regular::new(&t.episodes, backend::now_secs())
                                     })
                                     .unwrap_or_default();
-                                if !regular.is_empty() {
-                                    let all = self
-                                        .seen
-                                        .of(&f.key())
-                                        .is_some_and(|s| regular.iter().all(|id| s.contains(id)));
-                                    self.mark_episodes(&f, regular, !all);
+                                if !regular.aired.is_empty() {
+                                    let all =
+                                        self.seen.of(&f.key()).is_some_and(|s| regular.all_in(s));
+                                    let (ids, watched) = regular.press(all);
+                                    self.mark_episodes(&f, ids, watched);
+                                } else if !regular.ahead.is_empty() {
+                                    self.notify(regular.nothing());
                                 } else {
                                     self.change(&f, Change::Watched);
                                 }
