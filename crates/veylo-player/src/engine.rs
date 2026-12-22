@@ -199,6 +199,9 @@ const RECONNECT_BACKOFF: [Duration; 3] = [
     Duration::from_millis(750),
     Duration::from_millis(1500),
 ];
+/// Media seconds read past the point where the connection was lost before a
+/// new loss counts as another one, with its own attempts.
+const RECONNECT_PROGRESS_SECS: f64 = 1.0;
 /// Audio decode errors in a row that mean the track cannot be played.
 const MAX_AUDIO_DECODE_ERRORS: u32 = 8;
 /// Media seconds of packets needed before the stream's byte rate is
@@ -475,7 +478,8 @@ pub struct EngineState {
     pub duration_secs: f64,
     /// Paused by the host (buffering after a seek is not a pause).
     pub paused: bool,
-    /// Everything was played; the worker waits for a seek or `Stop`.
+    /// Everything was played; the worker waits for a seek or `Stop`. Never
+    /// set when an `error` cut the stream short: the position stays there.
     pub ended: bool,
     pub speed: f64,
     /// Linear audio volume: `1.0` is 100%, up to
@@ -554,7 +558,8 @@ pub struct EngineState {
     pub deinterlace: DeinterlaceMode,
     /// Why playback cannot go on: set only when the source is unplayable
     /// (nothing can be decoded or read any more; `loaded` goes `false` or
-    /// the stream stops early). Hosts treat it as fatal.
+    /// the stream stops early, with the position kept). Hosts treat it as
+    /// fatal; a seek that gets away from the bad place clears it.
     pub error: Option<String>,
     /// The most recent recoverable problem (a failed seek or track switch,
     /// a decode error mid-stream, an unreadable subtitle file): playback
@@ -1564,6 +1569,9 @@ fn build_worker_with(
         lead_wait_since: None,
         reopen,
         reconnect: None,
+        outage: None,
+        cut_short: false,
+        halted: false,
         audio_decode_errors: 0,
         clock_watch: None,
         audio_stall_drops: 0,
@@ -2538,6 +2546,14 @@ struct Worker {
     reopen: Option<Reopen>,
     /// A reconnect after a network error is under way.
     reconnect: Option<Reconnect>,
+    /// The lost connection reconnects are being made for, until playback
+    /// gets past it.
+    outage: Option<Outage>,
+    /// The stream stopped on the fatal `error`, short of its end.
+    cut_short: bool,
+    /// `cut_short`, and everything read before it was played: the clock
+    /// waits there.
+    halted: bool,
     /// Audio decode errors in a row.
     audio_decode_errors: u32,
     /// Active A-B loop range `(start_secs, end_secs)`, clamped to `duration` when known.
@@ -2742,6 +2758,16 @@ struct Reconnect {
     attempts: usize,
     /// When the next attempt runs.
     next_at: Instant,
+}
+
+/// A lost connection playback has not got past yet. The source may open and
+/// seek fine and still fail at the same place, so its attempts add up.
+#[derive(Debug, Clone, Copy)]
+struct Outage {
+    /// Reconnect attempts made for it.
+    attempts: usize,
+    /// Newest media time read when it was lost.
+    read_to: f64,
 }
 
 /// Whether a demuxer error may be a dropped connection worth reconnecting.
@@ -3229,7 +3255,7 @@ impl Worker {
     // -- clock --------------------------------------------------------------
 
     fn clock_frozen(&self) -> bool {
-        self.paused || self.buffering || self.ended
+        self.paused || self.buffering || self.ended || self.halted
     }
 
     /// Freeze or run the clock and the audio device to match the state.
@@ -3627,10 +3653,14 @@ impl Worker {
                 }
                 self.reconnect = None;
                 self.restore_tracks();
+                let read_to = self.outage.map(|o| o.read_to);
                 // Restart decoding at the position being watched; seeking
                 // keeps the clock stopped (buffering) until data is back.
-                let position = self.position();
-                self.seek_to(position);
+                self.seek_to(self.position());
+                self.outage = Some(Outage {
+                    attempts: attempt,
+                    read_to: read_to.unwrap_or_else(|| self.position()),
+                });
                 if self.reconnect.is_some() {
                     // The seek on the new connection failed on the network
                     // too: that was this attempt, not a fresh first one.
@@ -3643,24 +3673,57 @@ impl Worker {
         true
     }
 
-    /// Reconnect attempt `attempt` failed: the next one after its backoff,
-    /// or the fatal `error` once every attempt was made.
+    /// The connection broke in the middle of the stream. Attempts already
+    /// made for the same place count: a source that opens fine but cannot
+    /// deliver one part of the file must end in the `error` too.
+    fn connection_lost(&mut self, e: &PlayerError) {
+        let read_to = [self.last_video_read_pts, self.last_audio_read_pts]
+            .into_iter()
+            .flatten()
+            .fold(self.position(), f64::max);
+        let known = self
+            .outage
+            .filter(|o| read_to <= o.read_to + RECONNECT_PROGRESS_SECS);
+        let outage = Outage {
+            attempts: known.map_or(0, |o| o.attempts),
+            read_to: known.map_or(read_to, |o| o.read_to.max(read_to)),
+        };
+        self.outage = Some(outage);
+        log::warn!("demux: {e}; {} reconnects so far", outage.attempts);
+        self.reconnect_after(outage.attempts, e);
+        if self.reconnect.is_some() {
+            // Keep the picture and position, stop the clock and reconnect in
+            // the background.
+            self.start_rebuffering(RebufferCause::Network);
+            self.rebuffering = true;
+            self.begin_rebuffer(RebufferCause::Network);
+        }
+    }
+
+    /// Reconnect attempt `attempt` failed.
     fn reconnect_failed(&mut self, attempt: usize, e: &dyn fmt::Display) {
         log::warn!("reconnect attempt {attempt} failed: {e}");
-        match RECONNECT_BACKOFF.get(attempt) {
+        self.reconnect_after(attempt, e);
+    }
+
+    /// Plans the reconnect that follows `attempts` failed ones after its
+    /// backoff, or the fatal `error` once every attempt was made.
+    fn reconnect_after(&mut self, attempts: usize, e: &dyn fmt::Display) {
+        match RECONNECT_BACKOFF.get(attempts) {
             Some(wait) => {
                 self.reconnect = Some(Reconnect {
-                    attempts: attempt,
+                    attempts,
                     next_at: Instant::now() + *wait,
                 });
             }
             None => {
                 self.reconnect = None;
                 self.record_error(format!(
-                    "connection lost; {attempt} reconnect attempts failed: {e}"
+                    "connection lost; {attempts} reconnect attempts failed: {e}"
                 ));
                 self.demux_eos = true;
-                self.rebuffering = true;
+                self.cut_short = true;
+                self.rebuffering = self.buffering;
             }
         }
     }
@@ -3668,29 +3731,15 @@ impl Worker {
     /// A seek to `target` hit a dropped connection: nothing from before it
     /// is shown, the clock waits at `target`, and the reconnect seeks there.
     fn reconnect_to(&mut self, target: f64) {
-        self.queue.clear();
-        self.pending_video.clear();
-        self.video_input_retry_at = None;
-        self.floor_holdback = None;
-        while self.frame_drain.try_recv().is_ok() {}
-        if let Some(out) = &self.audio_out {
-            out.clear();
-        }
-        self.demux_eos = false;
-        self.eos = false;
-        self.ended = false;
+        self.land(target, None);
         self.reconnect = Some(Reconnect {
             attempts: 0,
             next_at: Instant::now() + RECONNECT_BACKOFF[0],
         });
-        self.start_rebuffering(RebufferCause::Network);
-        self.buffering = true;
         self.rebuffering = true;
         self.begin_rebuffer(RebufferCause::Network);
-        self.apply_clock();
         // Set on the stopped clock, so it stays exactly there.
         self.clock.set_time(target);
-        self.dirty = true;
     }
 
     /// Selects the audio and subtitle tracks in use on a re-opened demuxer.
@@ -3745,6 +3794,19 @@ impl Worker {
             }
             self.record_warning(format!("seek to {target:.3} s failed: {e}"));
             return false;
+        }
+        self.land(target, back_step);
+        true
+    }
+
+    /// Restarts decoding, clock and queues at `target`, where the demuxer
+    /// was just positioned.
+    fn land(&mut self, target: f64, back_step: Option<BackStep>) {
+        self.outage = None;
+        self.halted = false;
+        if std::mem::take(&mut self.cut_short) {
+            // Away from where the stream broke off: it goes on.
+            self.state.error = None;
         }
         let (floor, decoder_floor) =
             back_step.map_or((target, target), |b| (b.floor, b.decoder_floor));
@@ -3812,7 +3874,6 @@ impl Worker {
             self.diag.seek_at = Some(Instant::now());
         }
         self.trace_event(TraceKind::Seek, target, target as f32, 0.0);
-        true
     }
 
     /// Has the demuxer deliver track `index`, which may teach us its real
@@ -4199,20 +4260,12 @@ impl Worker {
             }
             Err(e) => {
                 if self.reopen.is_some() && is_network_error(&e) {
-                    // A dropped connection: keep the picture and position,
-                    // stop the clock and reconnect in the background.
-                    log::warn!("demux: {e}; reconnecting");
-                    self.reconnect = Some(Reconnect {
-                        attempts: 0,
-                        next_at: Instant::now() + RECONNECT_BACKOFF[0],
-                    });
-                    self.start_rebuffering(RebufferCause::Network);
-                    self.rebuffering = true;
-                    self.begin_rebuffer(RebufferCause::Network);
+                    self.connection_lost(&e);
                     return;
                 }
                 self.record_error(format!("demux: {e}"));
                 self.demux_eos = true;
+                self.cut_short = true;
                 return;
             }
         };
@@ -5205,7 +5258,7 @@ impl Worker {
     }
 
     fn check_ended(&mut self) {
-        if self.ended || !self.eos || !self.queue.is_empty() {
+        if self.ended || self.halted || !self.eos || !self.queue.is_empty() {
             return;
         }
         if self.decoder_output_pending() {
@@ -5216,6 +5269,14 @@ impl Worker {
             if out.buffered_secs() > AUDIO_DRAINED_SECS {
                 return;
             }
+        }
+        if self.cut_short {
+            // Not the end: hosts must find the place where it broke off.
+            log::debug!("the stream broke off here");
+            self.halted = true;
+            self.apply_clock();
+            self.dirty = true;
+            return;
         }
         if self.video_dec.is_none()
             && self.audio_out.is_none()
@@ -6594,6 +6655,9 @@ mod tests {
         };
         w.queue.clear();
         w.pending_video.clear();
+        // Played on past the first loss: this one is new.
+        w.outage = None;
+        let position = w.position();
         fail_reopens.store(RECONNECT_BACKOFF.len(), Ordering::SeqCst);
         w.read_packet();
         assert!(w.reconnect.is_some());
@@ -6607,6 +6671,100 @@ mod tests {
         assert!(error.contains("reconnect attempts failed"), "{error}");
         w.update_buffering();
         assert!(!w.buffering, "what is left plays out");
+        // A lost connection is not the end of the film: the place is kept.
+        for _ in 0..20 {
+            pump(w);
+        }
+        assert!(w.halted && w.clock.is_paused());
+        w.refresh_state();
+        assert!(!w.state.ended);
+        assert!((w.state.position_secs - position).abs() < 0.5);
+    }
+
+    /// Has every reopen of `w` deliver a fake 10 s clip changed by `with`;
+    /// counts them.
+    fn reopen_as(
+        w: &mut Worker,
+        with: impl Fn(&mut FakeDemuxer) + Send + 'static,
+    ) -> Arc<AtomicUsize> {
+        let reopens = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&reopens);
+        w.reopen = Some(Box::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            let mut d = FakeDemuxer::new(10.0, Arc::default());
+            with(&mut d);
+            Ok((Box::new(d) as Box<dyn Demuxer>, None))
+        }));
+        reopens
+    }
+
+    /// [`pump_until`], with no wait before reconnects.
+    fn pump_reconnecting(w: &mut Worker, what: &str, mut done: impl FnMut(&Worker) -> bool) {
+        pump_until(w, what, |w| done(w) || w.reconnect.is_some());
+        for _ in 0..20 {
+            if done(w) {
+                return;
+            }
+            if let Some(r) = w.reconnect.as_mut() {
+                r.next_at = Instant::now();
+            }
+            pump(w);
+            pump_until(w, what, |w| done(w) || w.reconnect.is_some());
+        }
+        panic!("{what} never happened: reconnecting without end");
+    }
+
+    /// Regression: a server that opens and seeks but cannot deliver one part
+    /// of the file was reconnected to for ever, and its error then counted
+    /// as the end of the film.
+    #[test]
+    fn a_place_that_never_loads_ends_in_an_error_with_the_position_kept() {
+        let mut demuxer = FakeDemuxer::new(10.0, Arc::default());
+        demuxer.fail_after = Some(40);
+        let decoder = Some(fake_decoder() as Box<dyn VideoDecoder>);
+        let mut b = build_worker(plain_config(), Box::new(demuxer), decoder, None).expect("build");
+        let w = &mut b.worker;
+        let reopens = reopen_as(w, |d| d.fail_after = Some(40));
+        pump_reconnecting(w, "the error", |w| w.state.error.is_some());
+        assert_eq!(reopens.load(Ordering::SeqCst), RECONNECT_BACKOFF.len());
+        let deadline = Instant::now() + TIMEOUT;
+        while !w.halted && Instant::now() < deadline {
+            pump(w);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(w.halted, "what was read plays out, then the clock waits");
+        w.refresh_state();
+        assert!(!w.state.ended, "not the end of the film");
+        let at = w.state.position_secs;
+        assert!((1.0..2.5).contains(&at), "{at}");
+
+        // A seek past it plays on.
+        w.demuxer = Box::new(FakeDemuxer::new(10.0, Arc::default()));
+        assert!(w.seek_to(6.0));
+        pump_until(w, "a picture past the bad place", |w| {
+            w.last_delivered_pts.is_some()
+        });
+        assert_eq!(w.state.error, None);
+        assert!(!w.halted && !w.cut_short);
+    }
+
+    /// A connection that keeps dropping but brings the film forward each
+    /// time is reconnected to as often as it takes.
+    #[test]
+    fn drops_with_progress_in_between_keep_their_attempts() {
+        let (mut b, _, _, _) = manual_worker(10.0);
+        let w = &mut b.worker;
+        w.reopen = Some(Box::new(|| Err(PlayerError::Network("offline".into()))));
+        let lost = PlayerError::Network("connection reset".into());
+        for n in 1..=5 {
+            w.last_video_read_pts = Some(f64::from(n) * 1.5);
+            w.connection_lost(&lost);
+            assert_eq!(w.reconnect.take().expect("reconnects").attempts, 0);
+            w.outage.as_mut().unwrap().attempts = 2;
+        }
+        w.connection_lost(&lost);
+        assert_eq!(w.reconnect.expect("the last attempt").attempts, 2);
+        assert_eq!(w.state.error, None);
     }
 
     /// Regression: HLS and DASH tell a track's real format only once it is

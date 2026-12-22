@@ -213,7 +213,8 @@ impl StillWatch {
         }
         self.rev = Some(rev);
         let st = watch.state_arc();
-        self.set_still(st.paused || st.ended)
+        // After a fatal error the last picture stays, behind the notice.
+        self.set_still(st.paused || st.ended || st.error.is_some())
     }
 
     /// Sets stillness directly; `true` when it changed.

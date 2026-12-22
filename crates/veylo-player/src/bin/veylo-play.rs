@@ -2183,7 +2183,7 @@ fn bench(source: &SourceArgs, options: BenchOptions) -> anyhow::Result<()> {
             if first_frame.is_some() && decoded_base.is_none() {
                 decoded_base = Some((now, state.decoded_frames));
             }
-            if state.ended || !state.loaded {
+            if state.ended || !state.loaded || state.error.is_some() {
                 ended = state.ended;
                 break;
             }
