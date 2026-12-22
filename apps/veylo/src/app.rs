@@ -406,6 +406,8 @@ pub struct App {
     picks: Films,
     /// Tonight's two-card Picks duel: votes, shortlist, filters, moods and what was passed over.
     duel: view::discovery::Duel,
+    /// What the duel shows of the taste, kept from frame to frame.
+    reading: view::discovery::Reading,
     /// Learned Picks taste model (kept in sync with votes, moods, and New night).
     brain: Option<brain::Brain>,
     /// Tonight, as the taste's log names it (`brain::new_night`).
@@ -546,6 +548,7 @@ impl App {
             duel: view::discovery::Duel::with_hide_watched(
                 backend::load_settings().picks_hide_watched,
             ),
+            reading: Default::default(),
             brain: None,
             picks_session: brain::new_night(),
             untaught: vec![],

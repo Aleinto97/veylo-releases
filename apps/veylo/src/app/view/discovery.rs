@@ -281,18 +281,20 @@ impl App {
             resume,
             shelves,
             has_taste,
-            ..
+            build,
         } = &*programme;
         if picks && !self.duel.browse {
+            self.reading
+                .refresh(*build, self.brain.as_ref(), &self.duel, pool);
             if let Some(pair) = self.duel_pair(pool) {
-                self.duel_view(ui, pair, pool, available_genres);
+                self.duel_view(ui, pair, available_genres);
                 return;
             }
             if self.duel.has_active_filters()
                 || self.picks_saved_only
                 || !self.duel.moods.is_empty()
             {
-                self.duel_empty_view(ui, pool, available_genres);
+                self.duel_empty_view(ui, available_genres);
                 return;
             }
         }
@@ -1461,6 +1463,111 @@ fn why_text(why: brain::Why) -> String {
         brain::Why::Fits => "Fits your taste tonight".into(),
     }
 }
+/// What the duel shows of the taste, worked out when something changes it and not on every
+/// frame: a card's words alone compare the title with everything liked.
+#[derive(Default)]
+pub(in crate::app) struct Reading {
+    /// What it was made from: the programme (built anew whenever the taste or the pool changes),
+    /// the votes and skips, and the size of the shortlist.
+    of: Option<(u64, u32, usize)>,
+    /// How many of the five taste lamps are lit.
+    lamps: usize,
+    leaning: Vec<String>,
+    /// The typical title of the pool, which a match is measured against.
+    reference: Vec<f64>,
+    /// Each title's match in percent, and what a card says it feels like and why it is there.
+    matches: std::collections::HashMap<String, u32>,
+    words: std::collections::HashMap<String, (Vec<String>, String)>,
+    #[cfg(test)]
+    made: usize,
+}
+impl Reading {
+    fn refresh(&mut self, build: u64, taste: Option<&brain::Brain>, duel: &Duel, pool: &[Film]) {
+        let of = Some((build, duel.vote_spin, duel.shortlist.len()));
+        if self.of == of {
+            return;
+        }
+        self.of = of;
+        self.matches.clear();
+        self.words.clear();
+        #[cfg(test)]
+        {
+            self.made += 1;
+        }
+        let pool_media: Vec<Media> = pool.iter().take(80).map(|m| (**m).clone()).collect();
+        self.reference = taste.map(|b| b.reference(&pool_media)).unwrap_or_default();
+        self.lamps = if let Some(b) = taste {
+            let learned = (b.learning(&pool_media, &self.reference) * 5.0).round() as usize;
+            learned.max(duel.votes as usize).min(5)
+        } else {
+            (duel.votes as usize).min(5)
+        };
+        self.leaning = taste
+            .map(|b| b.leaning().into_iter().map(|(l, _)| l).collect())
+            .unwrap_or_default();
+        if self.leaning.is_empty() && !duel.shortlist.is_empty() {
+            let mut gcounts: std::collections::HashMap<String, usize> = Default::default();
+            for m in &duel.shortlist {
+                for g in crate::picks_rules::genre_choices(m) {
+                    *gcounts.entry(g).or_default() += 1;
+                }
+            }
+            let mut gvec: Vec<(String, usize)> = gcounts.into_iter().collect();
+            gvec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            self.leaning = gvec.into_iter().take(2).map(|(g, _)| g).collect();
+        }
+    }
+    fn match_pct(&mut self, taste: Option<&brain::Brain>, duel: &Duel, m: &Film) -> u32 {
+        if let Some(pct) = self.matches.get(&m.key()) {
+            return *pct;
+        }
+        #[cfg(test)]
+        {
+            self.made += 1;
+        }
+        let pct = match taste.filter(|_| !self.reference.is_empty()) {
+            Some(b) => {
+                let p = b.match_of(m, &self.reference);
+                (p * 100.0).round().clamp(52.0, 99.0) as u32
+            }
+            None => (72 + (duel.wins(m) * 5).min(24)).min(98),
+        };
+        self.matches.insert(m.key(), pct);
+        pct
+    }
+    /// What the title feels like, and why it is on a card.
+    fn words(
+        &mut self,
+        taste: Option<&brain::Brain>,
+        duel: &Duel,
+        m: &Film,
+    ) -> (Vec<String>, String) {
+        if let Some(words) = self.words.get(&m.key()) {
+            return words.clone();
+        }
+        #[cfg(test)]
+        {
+            self.made += 1;
+        }
+        let mut feels = taste.map(|b| b.feels(m)).unwrap_or_default();
+        if feels.is_empty() {
+            feels = crate::picks_rules::genre_choices(m)
+                .into_iter()
+                .take(2)
+                .collect();
+        }
+        let kept: Vec<Media> = duel.shortlist.iter().map(|k| (**k).clone()).collect();
+        let why = if let Some(w) = taste.and_then(|b| b.why(m, &kept)) {
+            why_text(w)
+        } else if !m.reason.is_empty() && !m.reason.contains("cached catalogs") {
+            m.reason.clone()
+        } else {
+            "Selected for you".into()
+        };
+        self.words.insert(m.key(), (feels.clone(), why.clone()));
+        (feels, why)
+    }
+}
 impl App {
     /// Whether the duel is what Picks shows now, and with which two films.
     fn duel_pair(&self, pool: &[Film]) -> Option<(Film, Film)> {
@@ -1506,70 +1613,6 @@ impl App {
         }
         self.duel.reset();
         self.programme = None;
-    }
-    fn compute_picks_signals(&self, pool: &[Film]) -> (usize, Vec<String>, Vec<f64>) {
-        let pool_media: Vec<Media> = pool.iter().take(80).map(|m| (**m).clone()).collect();
-        let reference = self
-            .brain
-            .as_ref()
-            .map(|b| b.reference(&pool_media))
-            .unwrap_or_default();
-        let lamps = if let Some(b) = self.brain.as_ref() {
-            let learned = (b.learning(&pool_media, &reference) * 5.0).round() as usize;
-            learned.max(self.duel.votes as usize).min(5)
-        } else {
-            (self.duel.votes as usize).min(5)
-        };
-        let mut leaning: Vec<String> = self
-            .brain
-            .as_ref()
-            .map(|b| b.leaning().into_iter().map(|(l, _)| l).collect())
-            .unwrap_or_default();
-        if leaning.is_empty() && !self.duel.shortlist.is_empty() {
-            let mut gcounts: std::collections::HashMap<String, usize> = Default::default();
-            for m in &self.duel.shortlist {
-                for g in crate::picks_rules::genre_choices(m) {
-                    *gcounts.entry(g).or_default() += 1;
-                }
-            }
-            let mut gvec: Vec<(String, usize)> = gcounts.into_iter().collect();
-            gvec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            leaning = gvec.into_iter().take(2).map(|(g, _)| g).collect();
-        }
-        (lamps, leaning, reference)
-    }
-    fn card_match_pct(&self, m: &Film, reference: &[f64]) -> u32 {
-        if let Some(b) = self.brain.as_ref() {
-            if !reference.is_empty() {
-                let p = b.match_of(m, reference);
-                return (p * 100.0).round().clamp(52.0, 99.0) as u32;
-            }
-        }
-        let wins = self.duel.wins(m);
-        (72 + (wins * 5).min(24)).min(98)
-    }
-    fn card_feels(&self, m: &Film) -> Vec<String> {
-        let mut feels = self.brain.as_ref().map(|b| b.feels(m)).unwrap_or_default();
-        if feels.is_empty() {
-            feels = crate::picks_rules::genre_choices(m)
-                .into_iter()
-                .take(2)
-                .collect();
-        }
-        feels
-    }
-    fn card_why(&self, m: &Film) -> String {
-        if let Some(b) = self.brain.as_ref() {
-            let kept: Vec<Media> = self.duel.shortlist.iter().map(|k| (**k).clone()).collect();
-            if let Some(w) = b.why(m, &kept) {
-                return why_text(w);
-            }
-        }
-        if !m.reason.is_empty() && !m.reason.contains("cached catalogs") {
-            m.reason.clone()
-        } else {
-            "Selected for you".into()
-        }
     }
     fn picks_header(
         &mut self,
@@ -2113,9 +2156,9 @@ impl App {
             self.programme = None;
         }
     }
-    fn duel_empty_view(&mut self, ui: &mut Ui, pool: &[Film], available_genres: &[String]) {
+    fn duel_empty_view(&mut self, ui: &mut Ui, available_genres: &[String]) {
         self.accent = MIST;
-        let (lamps, leaning, _) = self.compute_picks_signals(pool);
+        let (lamps, leaning) = (self.reading.lamps, self.reading.leaning.clone());
         let mut hdr_bottom = 140.;
         inset(ui, |ui| {
             let compact = ui.available_width() < 700.;
@@ -2153,13 +2196,7 @@ impl App {
         });
         self.picks_popovers(ui.ctx(), hdr_bottom, available_genres);
     }
-    fn duel_view(
-        &mut self,
-        ui: &mut Ui,
-        pair: (Film, Film),
-        pool: &[Film],
-        available_genres: &[String],
-    ) {
+    fn duel_view(&mut self, ui: &mut Ui, pair: (Film, Film), available_genres: &[String]) {
         let (a, b) = pair;
         self.selection = None;
         // Tint the room and each card from the backdrops (left, else right, else default lamp),
@@ -2183,7 +2220,7 @@ impl App {
             self.wash = Some((scene.wash, 0.72));
         }
 
-        let (lamps, leaning, reference) = self.compute_picks_signals(pool);
+        let (lamps, leaning) = (self.reading.lamps, self.reading.leaning.clone());
         let mut verdict: Option<(usize, Verdict)> = None;
         let mut pass: Option<bool> = None;
         let mut hdr_bottom = 140.;
@@ -2217,8 +2254,7 @@ impl App {
                     let second =
                         Rect::from_min_size(pos2(row.right() - cw, row.top()), vec2(cw, ch));
 
-                    if let Some(v) = self.duel_card(ui, 0, first, &a, &reference, left_lamp, false)
-                    {
+                    if let Some(v) = self.duel_card(ui, 0, first, &a, left_lamp, false) {
                         verdict = Some((0, v));
                     }
                     // VS glass medallion with 180° flip pulse on vote.
@@ -2244,9 +2280,7 @@ impl App {
                         );
                         p.text(r.center(), Align2::CENTER_CENTER, "VS", display(15.), WHITE);
                     }
-                    if let Some(v) =
-                        self.duel_card(ui, 1, second, &b, &reference, right_lamp, false)
-                    {
+                    if let Some(v) = self.duel_card(ui, 1, second, &b, right_lamp, false) {
                         verdict = Some((1, v));
                     }
                 });
@@ -2261,9 +2295,7 @@ impl App {
                     } else {
                         (&b, right_lamp)
                     };
-                    if let Some(v) =
-                        self.duel_card(ui, side, card_rect, film, &reference, lamp, true)
-                    {
+                    if let Some(v) = self.duel_card(ui, side, card_rect, film, lamp, true) {
                         verdict = Some((side, v));
                     }
                 });
@@ -2337,7 +2369,8 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.;
                             for m in &list {
-                                let pct = self.card_match_pct(m, &reference);
+                                let pct =
+                                    self.reading.match_pct(self.brain.as_ref(), &self.duel, m);
                                 let star = best_wins >= 2 && self.duel.wins(m) == best_wins;
                                 let (open_m, play_m, rm_m) =
                                     self.shortlist_card(ui, m, pct, star, lamp);
@@ -2542,7 +2575,6 @@ impl App {
         side: usize,
         r: Rect,
         m: &Film,
-        reference: &[f64],
         card_lamp: C,
         compact: bool,
     ) -> Option<Verdict> {
@@ -2608,9 +2640,9 @@ impl App {
             .map(|(tex, _)| tex);
         let clips = card_trailers(extra.as_deref());
         let director = card_director(extra.as_deref());
-        let match_pct = self.card_match_pct(m, reference);
-        let feels = self.card_feels(m);
-        let why = self.card_why(m);
+        let taste = self.brain.as_ref();
+        let match_pct = self.reading.match_pct(taste, &self.duel, m);
+        let (feels, why) = self.reading.words(taste, &self.duel, m);
         let wins = self.duel.wins(m);
 
         let p = ui.painter();
@@ -3127,6 +3159,32 @@ mod tests {
         assert_eq!(unread(Some(&taste)), ["Cosy", "Dark"], "nothing fitted yet");
         taste.space = Some(brain::Space::default());
         assert_eq!(unread(Some(&taste)), ["Cosy"]);
+    }
+    /// Regression: the whole reading (140 feature vectors, and every liked title for each card)
+    /// was made again on every frame.
+    #[test]
+    fn the_taste_is_read_once_until_something_changes() {
+        let pool: Films = (1..=4).map(film).collect();
+        let taste = brain::Brain::default();
+        let mut duel = Duel::default();
+        let mut reading = Reading::default();
+        let mut frame = |build: u64, duel: &Duel| {
+            reading.refresh(build, Some(&taste), duel, &pool);
+            for m in &pool[..2] {
+                assert!((52..=99).contains(&reading.match_pct(Some(&taste), duel, m)));
+                assert!(!reading.words(Some(&taste), duel, m).1.is_empty());
+            }
+            reading.made
+        };
+        let once = frame(1, &duel);
+        assert_eq!(frame(1, &duel), once);
+        // A vote, a new programme and a changed shortlist are each read again.
+        duel.keep(&pool[0], &pool[1]);
+        assert_eq!(frame(1, &duel), 2 * once);
+        assert_eq!(frame(2, &duel), 3 * once);
+        duel.remove_from_shortlist(&pool[0].key());
+        assert_eq!(frame(2, &duel), 4 * once);
+        assert_eq!(frame(2, &duel), 4 * once);
     }
     #[test]
     fn duel_pairs_the_first_two_and_needs_two() {
