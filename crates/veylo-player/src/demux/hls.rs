@@ -2280,14 +2280,16 @@ impl HlsDemuxer {
 
     /// Opens a playlist already downloaded from `url` (the final URL after
     /// redirects: relative URIs resolve against it, and reloads go there).
+    /// `headers` belong to `origin`, the link as given.
     pub(crate) fn open_url_text(
         url: Url,
+        origin: &Url,
         headers: &[(String, String)],
         cancel: Option<CancelToken>,
         text: &str,
     ) -> Result<Self> {
         let mut fetcher = Fetcher::new(headers, cancel);
-        fetcher.http.set_origin(&url);
+        fetcher.http.set_origin(origin);
         let loc = Location::Url(url);
         Self::open_text(loc.clone(), &loc, fetcher, text)
     }
@@ -4610,6 +4612,62 @@ mod tests {
         // Redirected: the segments resolve against /q/, not /.
         let mut d = crate::demux::open_url(&server.url("/start"), &[]).unwrap();
         check_continuous(&collect(&mut *d), 75);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redirected_playlist_without_extension_from_a_server_with_ranges() {
+        let Some((dir, text)) = hls_sample("rangesniff", &[]) else {
+            return;
+        };
+        let mut files = routes(&dir, "/q/");
+        files.push(("/q/playlist".into(), text.into_bytes()));
+        let files = || files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect();
+        let headers = vec![("X-Test-Auth".to_string(), "abc".to_string())];
+        // The same link opens fresh, and from a head fetched in advance.
+        let server = TestServer::start(
+            files(),
+            ServerOptions {
+                redirects: vec![("/start".into(), "/q/playlist?x=1".into())],
+                required_header: Some(("x-test-auth".into(), "abc".into())),
+                ..ServerOptions::default()
+            },
+        );
+        let url = server.url("/start");
+        let mut d = crate::demux::open_url(&url, &headers).unwrap();
+        check_continuous(&collect(&mut *d), 75);
+        let config = crate::io::HttpConfig {
+            headers: headers.clone(),
+            ..crate::io::HttpConfig::default()
+        };
+        crate::io::prewarm_head(&url, &config, 1 << 20).unwrap();
+        let mut d = crate::demux::open_url(&url, &headers).unwrap();
+        check_continuous(&collect(&mut *d), 75);
+
+        // Redirected to another host: its segments play, and the headers
+        // set for the link stay on the link's own host, ranges or not.
+        for ignore_ranges in [false, true] {
+            let cdn = TestServer::start(
+                files(),
+                ServerOptions {
+                    ignore_ranges,
+                    ..ServerOptions::default()
+                },
+            );
+            let home = TestServer::start(
+                vec![],
+                ServerOptions {
+                    redirects: vec![("/start".into(), cdn.url("/q/playlist"))],
+                    ..ServerOptions::default()
+                },
+            );
+            let mut d = crate::demux::open_url(&home.url("/start"), &headers).unwrap();
+            check_continuous(&collect(&mut *d), 75);
+            let seen = cdn.state.seen();
+            assert!(seen.len() > 3, "{}", seen.len());
+            assert!(seen.iter().all(|q| !q.headers.contains_key("x-test-auth")));
+            assert!(home.state.seen()[0].headers.contains_key("x-test-auth"));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

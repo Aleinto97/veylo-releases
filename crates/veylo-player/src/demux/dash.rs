@@ -1024,15 +1024,17 @@ impl DashDemuxer {
     }
 
     /// Opens a manifest already downloaded from `url` (the final URL after
-    /// redirects: relative references resolve against it).
+    /// redirects: relative references resolve against it). `headers` belong
+    /// to `origin`, the link as given.
     pub(crate) fn open_url_text(
         url: Url,
+        origin: &Url,
         headers: &[(String, String)],
         cancel: Option<CancelToken>,
         xml: &str,
     ) -> Result<Self> {
         let mut fetcher = Fetcher::new(headers, cancel);
-        fetcher.http.set_origin(&url);
+        fetcher.http.set_origin(origin);
         Self::open_xml(Location::Url(url), fetcher, xml)
     }
 

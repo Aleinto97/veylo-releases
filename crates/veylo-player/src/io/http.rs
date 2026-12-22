@@ -1891,6 +1891,8 @@ pub struct HttpRangeReader {
     far_probe: u8,
     worker: Option<JoinHandle<()>>,
     helpers: Vec<JoinHandle<()>>,
+    /// Where a prewarmed head was found, after redirects; never logged.
+    prewarmed_from: Option<Url>,
 }
 
 /// A few recently used blocks, least recently used replaced first.
@@ -2028,6 +2030,8 @@ struct Prewarmed {
     total_len: Option<u64>,
     /// Bytes `0..data.len()` of the resource.
     data: Vec<u8>,
+    /// Where the redirects ended (see [`HttpRangeReader::final_url`]); never logged.
+    final_url: Url,
     stored_at: Instant,
 }
 
@@ -2133,6 +2137,7 @@ pub fn prewarm_head(url: &str, config: &HttpConfig, bytes: u64) -> Result<Vec<u8
                 Prewarmed {
                     total_len: Some(total),
                     data: data.clone(),
+                    final_url: fetcher.url(),
                     stored_at: Instant::now(),
                 },
                 Instant::now(),
@@ -2192,11 +2197,13 @@ impl HttpRangeReader {
         let probe_blocks = (PROBE_BYTES / block_size).clamp(1, 2);
         let prewarmed = prewarm_cache()
             .take(&prewarm_key(url, &config.headers), Instant::now())
-            .and_then(|p| Some((p.total_len?, p.data)));
+            .and_then(|p| Some((p.total_len?, p.data, p.final_url)));
         let from_prewarm = prewarmed.is_some();
+        let mut prewarmed_from = None;
         let probe_started = Instant::now();
         let (len, first) = match prewarmed {
-            Some((total, mut data)) => {
+            Some((total, mut data, final_url)) => {
+                prewarmed_from = Some(final_url);
                 log::debug!("http: {label} opening from a prewarmed head");
                 data.truncate(usize::try_from(total).unwrap_or(usize::MAX));
                 (total, data)
@@ -2330,6 +2337,7 @@ impl HttpRangeReader {
             far_probe: 0,
             worker: None,
             helpers: Vec::new(),
+            prewarmed_from,
         };
         log::info!(
             "http: streaming {} bytes from {} ({} requests to open)",
@@ -2359,6 +2367,18 @@ impl HttpRangeReader {
     /// `host[:port]` of the source, safe to show or log.
     pub fn label(&self) -> &str {
         &self.label
+    }
+
+    /// Where the resource was found (the final URL after redirects); never log it.
+    pub(crate) fn final_url(&self) -> Url {
+        let fetcher = &self.shared.fetcher;
+        let url = fetcher.url();
+        match &self.prewarmed_from {
+            // Read from the prewarmed head alone: no request of this reader
+            // has met the redirects.
+            Some(found) if url == fetcher.origin => found.clone(),
+            _ => url,
+        }
     }
 
     /// Blocks currently held in the cache.
@@ -4136,6 +4156,7 @@ mod tests {
         Prewarmed {
             total_len: Some(1 << 20),
             data: vec![7; len],
+            final_url: Url::parse("http://127.0.0.1/v").unwrap(),
             stored_at: at,
         }
     }
