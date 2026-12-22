@@ -581,6 +581,65 @@ async fn a_deletion_leaves_the_episodes_marked_after_it() {
 }
 
 #[tokio::test]
+async fn an_import_adds_and_never_takes_away() {
+    let data = Data::new();
+    let core = data.core();
+    let t = unix_now() - 86_400;
+    core.execute(film("progress", json!({"position_ms":900_000,"duration_ms":6_000_000,"meta":{"name":"Good name","releaseInfo":"1999"}})))
+        .await
+        .unwrap();
+    let backup = json!({"op":"import_history","addon_url":CINEMETA,"items":[
+        {"type":"movie","id":"tt1","name":"tt1","year":"","saved":true,"watched":false,"liked":0,"position_ms":100,"duration_ms":6_000_000,"updated":t},
+        {"type":"series","id":"tt5","name":"Show","updated":t,"videos":[
+            {"id":"tt5:1:1","watched":true,"updated":t},
+            {"id":"tt5:1:2","position_ms":60_000,"duration_ms":3_000_000,"updated":t}]},
+        {"type":"movie","id":"tt9","name":"Nothing to say"}
+    ]});
+    let done = core.execute(backup.clone()).await.unwrap();
+    assert_eq!(done["imported"], json!(2), "only what changed something");
+    let film_now = item(&core, "movie", "tt1").await;
+    assert_eq!(
+        (
+            &film_now["name"],
+            &film_now["releaseInfo"],
+            &film_now["library"],
+            &film_now["position_ms"]
+        ),
+        (
+            &json!("Good name"),
+            &json!("1999"),
+            &json!(true),
+            &json!(900_000)
+        )
+    );
+    let show = changes(&core, 0).await;
+    assert_eq!(show["playback"][0]["updated"], json!(t), "its own dates");
+    assert_eq!(
+        core.execute(backup.clone()).await.unwrap()["imported"],
+        json!(0),
+        "a second time changes nothing"
+    );
+    // Restoring what was deleted here is what a backup is for: it is dated after the deletion.
+    core.execute(json!({"op":"forget","type":"series","id":"tt5","addon_url":CINEMETA}))
+        .await
+        .unwrap();
+    assert_eq!(core.execute(backup).await.unwrap()["imported"], json!(1));
+    let rows = changes(&core, 0).await;
+    let episode = rows["playback"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["video_id"] == "tt5:1:1")
+        .unwrap()
+        .clone();
+    let conn = rusqlite::Connection::open(data.0.join("core.sqlite3")).unwrap();
+    let deleted: i64 = conn
+        .query_row("SELECT deleted_at FROM deleted_media", [], |r| r.get(0))
+        .unwrap();
+    assert!(episode["updated"].as_i64().unwrap() > deleted);
+}
+
+#[tokio::test]
 async fn a_store_from_before_the_clearing_times_opens_and_syncs() {
     let data = Data::new();
     {

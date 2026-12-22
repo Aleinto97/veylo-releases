@@ -2,6 +2,7 @@
 //! Stream objects are returned verbatim and cached only in volatile memory.
 mod addon;
 mod db;
+mod history_import;
 mod local_history;
 mod recommendations;
 mod subtitle;
@@ -478,6 +479,8 @@ impl Core {
             // Sync between a person's devices (the app's account): what changed here, and another's changes.
             "sync_changes" => self.with_db(|db| db::sync_changes(db, &request)),
             "sync_apply" => self.with_db(|db| db::sync_apply(db, &request)),
+            // A backup of your history, or another service's export: it only adds.
+            "import_history" => self.with_db(|db| history_import::import_history(db, &request)),
             "recommendations" => Ok(recommendations::recommend(
                 &self.with_db(|db| db::personal_media(db))?,
                 None,

@@ -1888,7 +1888,7 @@ impl App {
                 Msg::HistoryImported(res) => match res {
                     Ok(n) => {
                         self.notify(if n == 0 {
-                            "No recognizable titles found to import.".into()
+                            "Nothing new to import: your history already has it all.".into()
                         } else {
                             format!(
                                 "Imported {n} title{} into your history.",
@@ -1897,6 +1897,7 @@ impl App {
                         });
                         if n > 0 {
                             self.reload_library();
+                            self.load_seen();
                         }
                     }
                     Err(e) => self.notify(e),

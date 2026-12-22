@@ -1809,6 +1809,19 @@ async fn sync_now_locked() -> Result<(usize, usize)> {
     Ok((taken, total_sent))
 }
 
+/// Send again what this device has that the account may not: after an import, whose rows keep
+/// their own (old) times and would lie behind the cursors.
+pub(super) async fn resend_library() {
+    let Some(me) = account() else { return };
+    let _one = SYNCING.lock().await;
+    let gen = SESSION_GEN.load(Acquire);
+    let mut st = state_for(&me.uid);
+    st.media_sent_until = 0;
+    st.playback_sent_until = 0;
+    save_state_checked(&state_path(), gen, &st);
+    sync_soon();
+}
+
 /// A title forgotten here (at `at`, the core's time for it) is forgotten on the other devices too.
 pub fn sync_forgotten(media: &Media, at: i64) {
     let Some(me) = account() else { return };

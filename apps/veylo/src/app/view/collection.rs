@@ -2132,7 +2132,7 @@ impl App {
             ui,
             "watch-history-portability",
             "Watch history export & import",
-            "Export your history as JSON, or import from Veylo JSON, Trakt JSON or Letterboxd CSV.",
+            "Export your history as JSON, or import from Veylo JSON, Trakt JSON or IMDb CSV.",
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.;
                 if activate(pill(ui, MIST, small("Export", &icons::UPLOAD))) {
@@ -2157,7 +2157,7 @@ impl App {
             drawer(ui, |ui| {
                 ui.label(
                     RichText::new(
-                        "Paste a Veylo JSON export, Trakt watched JSON, or Letterboxd watched.csv:",
+                        "Paste a Veylo JSON export, Trakt watched JSON, or an IMDb ratings CSV:",
                     )
                     .size(13.)
                     .color(GREY),

@@ -17,7 +17,7 @@ const META_BUDGET_BYTES: usize = 1 << 20;
 const RECENCY_REFRESH_SECS: i64 = 3600;
 
 /// How far ahead of this clock a remote device's change time may be before it is clamped.
-const MAX_REMOTE_SKEW_SECS: i64 = 300;
+pub(crate) const MAX_REMOTE_SKEW_SECS: i64 = 300;
 
 /// A title with state of its own (saved, watched, liked, started). The same text as the
 /// `media_in_library` index, so queries can use it.
@@ -453,7 +453,7 @@ pub(crate) fn record_cleared(db: &Connection, key: &str, at: i64) -> Result<()> 
     Ok(())
 }
 
-fn deleted_at(db: &Connection, key: &str) -> Result<Option<i64>> {
+pub(crate) fn deleted_at(db: &Connection, key: &str) -> Result<Option<i64>> {
     Ok(db
         .query_row(
             "SELECT deleted_at FROM deleted_media WHERE key=?1",
