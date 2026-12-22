@@ -3251,6 +3251,11 @@ impl Worker {
             // A step must show the very next picture: no catch-up skipping.
             self.late_drop_streak = 0;
             self.clear_catch_up_floor();
+            // Nothing on screen yet: the first picture still comes.
+            let more_to_show = !(self.eos && self.queue.is_empty()) && !self.ended;
+            if self.video_dec.is_some() && self.last_delivered_pts.is_none() && more_to_show {
+                self.preview_pending = true;
+            }
         }
         self.paused = paused;
         if !paused {
@@ -6542,6 +6547,20 @@ mod tests {
         assert!(error.contains("reconnect attempts failed"), "{error}");
         w.update_buffering();
         assert!(!w.buffering, "what is left plays out");
+    }
+
+    /// Regression: Pause while a title opened left the spinner until Play.
+    #[test]
+    fn pausing_before_the_first_picture_still_shows_it() {
+        let (mut b, _, _, _) = manual_worker(10.0);
+        let w = &mut b.worker;
+        assert!(w.last_delivered_pts.is_none());
+        w.set_paused(true);
+        pump_until(w, "the first picture", |w| {
+            w.last_delivered_pts.is_some() && !w.buffering
+        });
+        assert!(w.paused && w.clock.is_paused());
+        assert!(!w.preview_pending);
     }
 
     /// Regression: choosing the subtitle track already on dropped the lines
