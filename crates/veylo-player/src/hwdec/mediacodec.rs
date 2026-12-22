@@ -3324,6 +3324,12 @@ impl VideoDecoder for MediaCodecDecoder {
         self.window_retry()
     }
 
+    fn picture_queue_limit(&self) -> Option<usize> {
+        // One of the lent buffers is with the display side.
+        self.direct_active()
+            .then_some(crate::hwdec::direct_output::MAX_DIRECT_LEASES - 1)
+    }
+
     fn reset(&mut self) -> Result<()> {
         // Before the flush: a codec that is to go needs none.
         self.direct_redecide();

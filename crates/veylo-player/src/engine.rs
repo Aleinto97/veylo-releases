@@ -3437,7 +3437,13 @@ impl Worker {
                 .is_none_or(|f| matches!(f, EngineFrame::ZeroCopy(_)));
         if zero_copy {
             let (width, height, format) = self.last_zc_format.unwrap_or((0, 0, PixelFormat::P010));
-            zero_copy_queue_limit(width, height, format, self.zc_allocation_tight)
+            let limit = zero_copy_queue_limit(width, height, format, self.zc_allocation_tight);
+            // More than the decoder lends would never fill the queue: every
+            // attempt to would be turned away, hundreds of times a second.
+            self.video_dec
+                .as_ref()
+                .and_then(|d| d.picture_queue_limit())
+                .map_or(limit, |lent| limit.min(lent.max(1)))
         } else {
             let bytes = match self.last_cpu_frame_bytes {
                 0 => self.video_track.as_ref().map_or(0, track_frame_bytes),
@@ -9714,7 +9720,7 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         assert_eq!(ASKED.load(Ordering::SeqCst), 1);
     }
 
-    // -- a display window that goes away ----------------------------------------
+    // -- a display window that goes away, buffers that are lent -----------------
 
     /// Direct output as the engine sees it: pictures up to `gone_at`, then
     /// every packet is turned away until the window is back.
@@ -9795,6 +9801,86 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
             assert!(!w.video_held && !w.buffering);
             assert!(w.position() > at);
         }
+    }
+
+    /// Lends out at most three pictures and has six input slots: a codec
+    /// rendering into a window. A slot frees up when a picture leaves.
+    struct LendingDecoder {
+        inputs: VecDeque<f64>,
+        lent: Arc<Mutex<usize>>,
+        calls: Arc<AtomicUsize>,
+        limit: Option<usize>,
+    }
+
+    impl VideoDecoder for LendingDecoder {
+        fn name(&self) -> &str {
+            "lending"
+        }
+        fn decode(&mut self, _: &Packet) -> Result<Vec<VideoFrame>> {
+            unreachable!("zero-copy only")
+        }
+        fn decode_dmabuf(&mut self, packet: &Packet) -> Result<Option<Vec<ZeroCopyFrame>>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut out = Vec::new();
+            if self.inputs.len() >= 6 {
+                if *self.lent.lock().unwrap() >= 3 {
+                    return Err(PlayerError::Io(std::io::ErrorKind::WouldBlock.into()));
+                }
+                *self.lent.lock().unwrap() += 1;
+                out.push(zero_copy_frame(self.inputs.pop_front().expect("full")));
+            }
+            self.inputs.push_back(packet.pts_secs);
+            Ok(Some(out))
+        }
+        fn flush(&mut self) -> Result<Vec<VideoFrame>> {
+            Ok(Vec::new())
+        }
+        fn reset(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn picture_queue_limit(&self) -> Option<usize> {
+            self.limit
+        }
+    }
+
+    #[test]
+    fn lent_out_pictures_are_not_asked_for_in_a_busy_loop() {
+        let calls_per_picture = |limit: Option<usize>| {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let lent = Arc::new(Mutex::new(0));
+            let decoder = Box::new(LendingDecoder {
+                inputs: VecDeque::new(),
+                lent: Arc::clone(&lent),
+                calls: Arc::clone(&calls),
+                limit,
+            });
+            let config = EngineConfig {
+                prefer_dmabuf: true,
+                ..plain_config()
+            };
+            let demuxer = FakeDemuxer::new(20.0, Arc::default());
+            let mut b = build_worker_with(config, Box::new(demuxer), Some(decoder), true, None)
+                .expect("build");
+            let w = &mut b.worker;
+            let mut shown = 0;
+            let end = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < end {
+                pump(w);
+                while w.frame_drain.try_recv().is_ok() {
+                    // The display takes it: its buffer goes back.
+                    *lent.lock().unwrap() -= 1;
+                    shown += 1;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(shown > 20, "it played: {shown}");
+            calls.load(Ordering::SeqCst) as f64 / f64::from(shown)
+        };
+        let capped = calls_per_picture(Some(2));
+        assert!(capped < 3.0, "{capped:.1} calls per picture");
+        // The queue alone (more than is ever lent) polls all the time.
+        let uncapped = calls_per_picture(None);
+        assert!(uncapped > capped * 2.0, "{uncapped:.1} calls per picture");
     }
 
     // -- slow hardware CPU pictures -------------------------------------------

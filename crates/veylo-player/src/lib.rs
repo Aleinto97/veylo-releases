@@ -822,6 +822,11 @@ pub trait VideoDecoder: Send {
     fn held_retry(&self) -> Option<std::time::Duration> {
         None
     }
+    /// The most pictures worth queueing when this backend lends out only a
+    /// few output buffers at once. `None`: no such limit.
+    fn picture_queue_limit(&self) -> Option<usize> {
+        None
+    }
     /// Whether this backend, on this stream, reads CPU frames back so
     /// slowly that software decoding would keep up better. Only a hint for
     /// the CPU-frame path ([`VideoDecoder::decode`] /
