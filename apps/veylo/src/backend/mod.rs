@@ -1530,30 +1530,6 @@ pub async fn earlier_part(m: &Media, watched: &HashSet<String>) -> Option<Media>
     None
 }
 
-/// The trailers to play for a Picks card: curated artwork trailers first when available, the
-/// add-on's YouTube trailers after them as alternatives; the add-on's own list only when empty.
-pub fn official_first(tmdb: &[String], addon: &[Trailer]) -> Vec<Trailer> {
-    if tmdb.is_empty() {
-        return addon.to_vec();
-    }
-    let mut out: Vec<Trailer> = tmdb
-        .iter()
-        .map(|k| Trailer {
-            youtube: Some(k.clone()),
-            url: None,
-        })
-        .collect();
-    for t in addon {
-        if t.youtube.is_some() && !out.iter().any(|o| o.youtube == t.youtube) {
-            out.push(Trailer {
-                youtube: t.youtube.clone(),
-                url: None,
-            });
-        }
-    }
-    out
-}
-
 /// Whether a title can stand in a duel: a poster to show and a trailer to watch.
 pub async fn duel_ready(m: &Media) -> Option<Media> {
     if posters(m).is_empty() {
@@ -3693,33 +3669,6 @@ mod tests {
             play_order_for(std::slice::from_ref(&sdr), None, None),
             [sdr]
         );
-    }
-
-    #[test]
-    fn picks_trailers_are_tmdb_s_official_ones_first() {
-        let addon = vec![
-            Trailer {
-                youtube: None,
-                url: Some("https://x.invalid/trailer.mp4".into()),
-            },
-            Trailer {
-                youtube: Some("fan".into()),
-                url: None,
-            },
-        ];
-        let tmdb = vec!["official".to_owned(), "teaser".to_owned()];
-        let list = official_first(&tmdb, &addon);
-        assert_eq!(
-            list.iter()
-                .map(|t| t.youtube.clone().unwrap())
-                .collect::<Vec<_>>(),
-            ["official", "teaser", "fan"]
-        );
-        assert!(
-            list.iter().all(|t| t.url.is_none()),
-            "an add-on link must not jump ahead of TMDB's trailers"
-        );
-        assert_eq!(official_first(&[], &addon), addon);
     }
 
     #[test]
