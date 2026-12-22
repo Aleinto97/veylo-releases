@@ -2421,6 +2421,53 @@ fn vp9_resolution_changes_at_key_frames() {
     assert_eq!(at, got.len());
 }
 
+/// `frame` (a shown, not error-resilient profile 0 inter frame) with its
+/// size taken from the header, `w`x`h`, instead of from a reference.
+fn with_explicit_size(frame: &[u8], w: u32, h: u32) -> Vec<u8> {
+    // frame_marker .. ref_frame_sign_bias[2], then found_ref[0].
+    const FOUND_REF: usize = 30;
+    let bit = |i: usize| frame[i / 8] >> (7 - i % 8) & 1;
+    assert_eq!(bit(FOUND_REF), 1, "the size comes from the first reference");
+    let mut bits: Vec<u8> = (0..FOUND_REF).map(bit).collect();
+    bits.extend([0, 0, 0]);
+    for v in [w - 1, h - 1] {
+        bits.extend((0..16).rev().map(|i| (v >> i & 1) as u8));
+    }
+    bits.extend((FOUND_REF + 1..frame.len() * 8).map(bit));
+    bits.chunks(8)
+        .map(|c| c.iter().enumerate().fold(0, |b, (i, v)| b | v << (7 - i)))
+        .collect()
+}
+
+/// A picture that outgrows the session between key frames is a stream this
+/// decoder cannot follow, not a quiet wait for the next key frame.
+#[test]
+fn vp9_growing_between_key_frames_is_refused() {
+    if !vp9_ready("VAProfileVP9Profile0") {
+        return;
+    }
+    let mut files = TempFiles(Vec::new());
+    let webm = make_vp9_webm(208, 120, 0.5, false, false, &mut files);
+    let (track, packets) = webm_packets(&webm);
+    let Some(mut dec) = open_decoder(&track) else {
+        return;
+    };
+    for p in &packets[..3] {
+        assert_eq!(dec.decode(p).expect("decode").len(), 1);
+    }
+    let grown = Packet {
+        data: with_explicit_size(&packets[3].data, 352, 240),
+        ..packets[3].clone()
+    };
+    assert!(matches!(
+        dec.decode(&grown),
+        Err(crate::PlayerError::UnsupportedCodec(_))
+    ));
+    // Without anyone to take over, the next key frame brings it back.
+    assert!(dec.decode(&packets[4]).expect("skipped").is_empty());
+    assert_eq!(dec.decode(&packets[0]).expect("key frame").len(), 1);
+}
+
 const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200;
 const DMA_BUF_SYNC_READ: u64 = 1;
 const DMA_BUF_SYNC_END: u64 = 4;
