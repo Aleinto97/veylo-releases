@@ -26,7 +26,8 @@ pub struct Settings {
     pub sub_color: String,
     /// Dynamic range compression / dialogue boost for quiet 5.1/7.1 tracks on speakers.
     pub audio_night_mode: bool,
-    /// HDMI bitstream audio passthrough (AC3/EAC3/DTS/TrueHD) for AVRs and soundbars.
+    /// The HDMI passthrough switch of earlier versions, kept so settings files and synced
+    /// preferences written by them round-trip; the player decodes all audio itself.
     pub audio_passthrough: bool,
     /// Desktop hardware decoding mode: "auto", "copy", or "no".
     pub hwdec_mode: String,

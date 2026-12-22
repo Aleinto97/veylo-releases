@@ -1647,17 +1647,6 @@ impl App {
         rule(ui);
         if let Some(on) = switch_row(
             ui,
-            "hdmi-passthrough",
-            "HDMI audio passthrough",
-            "Send AC3, EAC3, DTS and TrueHD bitstreams directly to an AVR or soundbar.",
-            cfg.audio_passthrough,
-            ["On", "Off"],
-        ) {
-            backend::update_settings(|s| s.audio_passthrough = on);
-        }
-        rule(ui);
-        if let Some(on) = switch_row(
-            ui,
             "night-mode",
             "Night mode",
             "Compress loud scenes so dialogue stays clear at low speaker volume.",
