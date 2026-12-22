@@ -1161,6 +1161,10 @@ fn is_obfuscated_glyph_line(line: &str) -> bool {
     let mut digit_letter_flips = 0usize;
     let mut prev_letter: Option<bool> = None; // Some(true)=upper, Some(false)=lower
     let mut prev_digit: Option<bool> = None;
+    // How a shouted or trailing-off word ends (`Dottore...`, `Davvero?!?"`)
+    // is ordinary punctuation.
+    let word_end = line.trim_end_matches(['.', '!', '?', '"', '\'', ',']).len();
+    let sentence_mark = |at: usize| matches!(bytes.get(at), Some(b'.' | b'!' | b'?'));
 
     for (i, &b) in bytes.iter().enumerate() {
         let is_u = b.is_ascii_uppercase();
@@ -1197,7 +1201,10 @@ fn is_obfuscated_glyph_line(line: &str) -> bool {
             prev_letter = None;
             prev_digit = None;
             // Internal punctuation (not normal contractions/hyphens or numeric `12:30` / `3.14`).
-            let is_mid = i > 0 && i + 1 < bytes.len();
+            let is_mid = i > 0 && i + 1 < bytes.len() && i < word_end;
+            // Inside the line too: `No...Aspetta`, `Cosa?!Dai`.
+            let repeated =
+                sentence_mark(i) && (sentence_mark(i + 1) || (i > 0 && sentence_mark(i - 1)));
             let between_digits =
                 is_mid && bytes[i - 1].is_ascii_digit() && bytes[i + 1].is_ascii_digit();
             let weird_apos = is_mid
@@ -1205,7 +1212,8 @@ fn is_obfuscated_glyph_line(line: &str) -> bool {
                 && (bytes[i - 1].is_ascii_digit() || bytes[i + 1].is_ascii_digit());
             if (is_mid
                 && matches!(b, b'!' | b'?' | b';' | b':' | b'"' | b',' | b'.')
-                && !between_digits)
+                && !between_digits
+                && !repeated)
                 || weird_apos
             {
                 weird_punct += 1;
@@ -1823,10 +1831,22 @@ Dialogue: 0,1:02:03.04,1:02:04.00,Default,,0,0,0,,Hard\\hspace\r\n";
             "iPhone15ProMax",
             "10:30:45",
             "1,000,000",
+            "Dottore...",
+            "Fermati!!!",
+            "Davvero?!?",
+            "\"Aspetta...\"",
+            "\"Aspetta!\",",
+            "No...Aspetta",
+            "Ma...no...Dai!",
             "https://example.com/aB3dE5fG",
             "Later, the Gojo and Kamo clans proposed removing the Zen'in clan.",
         ] {
             assert!(!is_obfuscated_glyph_line(ok), "should keep {ok:?}");
+            let pkt = format!("0,0,Default,,0,0,0,,{ok}");
+            assert!(
+                parse_mkv_ass_packet_styled(pkt.as_bytes(), 1.0, 2.0, None).is_some(),
+                "packet should be kept for {ok:?}"
+            );
         }
 
         // Header & style subsetting detection.
