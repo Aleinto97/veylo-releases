@@ -1142,6 +1142,7 @@ impl Core {
                 .query_row("SELECT deleted_at FROM deleted_media WHERE key=?1", [&key], |r| r.get(0))
                 .optional()?;
             let ts = db::now().max(deleted_at.map_or(0, |t| t.saturating_add(1)));
+            let mut kept=false;
             match op {
                 "set_library"=>{
                     tx.execute("UPDATE media SET saved=?2,updated=?3 WHERE key=?1",params![key,boolean(req,"saved",false)?,ts])?;
@@ -1180,6 +1181,21 @@ impl Core {
                     }
                     // The title's measured total follows its episodes.
                     tx.execute("UPDATE media SET watched_ms=(SELECT COALESCE(SUM(watched_ms),0) FROM playback WHERE media_key=?1),updated=?2 WHERE key=?1",params![key,ts])?;
+                },
+                "forget" if tx.query_row("SELECT saved<>0 OR liked<>0 FROM media WHERE key=?1",[&key],|r|r.get::<_,bool>(0))? => {
+                    // A saved or liked title stays: only where you left it, what you watched and its
+                    // marks go. The cleared rows are newer than what they replace, so sync_changes
+                    // carries the clearing to other devices.
+                    kept=true;
+                    let last:i64=tx.query_row(
+                        "SELECT MAX(m.updated,COALESCE((SELECT MAX(updated) FROM playback WHERE media_key=?1),0)) FROM media m WHERE m.key=?1",
+                        [&key],|r|r.get(0))?;
+                    let ts=ts.max(last.saturating_add(1));
+                    tx.execute("UPDATE playback SET position_ms=0,duration_ms=0,watched_ms=0,watched=0,updated=?2 WHERE media_key=?1",params![key,ts])?;
+                    tx.execute(
+                        "UPDATE media SET watched=0,position_ms=0,duration_ms=0,watched_ms=0,video_id=NULL,updated=?2 WHERE key=?1",
+                        params![key,ts],
+                    )?;
                 },
                 "forget"=>{
                     // Stop tracking a title: record a tombstone so older playback from another device cannot resurrect it.
@@ -1242,7 +1258,7 @@ impl Core {
                 _=>unreachable!(),
             }
             tx.commit()?;
-            if op=="forget" { return Ok(json!({"forgotten":key})); }
+            if op=="forget" { return Ok(json!({"forgotten":key,"kept":kept})); }
             let item=db::media_item(db,&key)?.context("History item missing")?;
             Ok(json!({"item":item.value()}))
         })
