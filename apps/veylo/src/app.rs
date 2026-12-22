@@ -385,7 +385,12 @@ fn play_video_ahead(f: &Media) -> Option<String> {
         .then(|| f.last_video_id.clone())
         .flatten()
 }
-fn is_episodic(kind: &str) -> bool {
+/// The app's fonts and style, for a test that draws outside this module.
+#[cfg(test)]
+pub(crate) fn setup_fonts_for_tests(ctx: &egui::Context) {
+    view::setup(ctx);
+}
+pub(crate) fn is_episodic(kind: &str) -> bool {
     kind == "series" || kind == "anime"
 }
 
@@ -2072,6 +2077,7 @@ impl App {
                             // picture and captions keep the viewer's look.
                             if let Some(old) = self.player.take() {
                                 p.light = old.light;
+                                p.carry_over(&old);
                                 self.look = old.appearance();
                             } else {
                                 p.light = self.accent;

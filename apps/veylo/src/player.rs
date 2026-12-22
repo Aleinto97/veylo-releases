@@ -371,6 +371,8 @@ pub struct Session {
     last_save: Instant,
     /// A progress report with the title's metadata was written (see `save`).
     meta_sent: bool,
+    /// The position the last progress report wrote, and whether the sync was asked since.
+    reported: Option<(f64, bool)>,
     previous_position: Option<f64>,
     watched: f64,
     /// Playback figures printed under `VEYLO_PROFILE`, `None` otherwise.
@@ -557,6 +559,7 @@ impl Session {
             last_input: Instant::now(),
             last_save: Instant::now(),
             meta_sent: false,
+            reported: None,
             previous_position: None,
             watched: 0.,
             profile: crate::profile_enabled().then(Profile::default),
@@ -722,6 +725,35 @@ impl Session {
         self.appearance
     }
 
+    /// What the viewer set in `old`, the session this one takes over from (the next episode,
+    /// another source, a retry), after [`Session::activate`]. The sound and picture choices
+    /// made for the title stay with it; the audio and subtitle delays belong to one file.
+    pub fn carry_over(&mut self, old: &Session) {
+        self.sleep = old.sleep;
+        // Android: the new session is immersive already.
+        if !cfg!(target_os = "android") {
+            self.fullscreen = old.fullscreen;
+        }
+        let same_title = match (&self.source, &old.source) {
+            (Some((a, _)), Some((b, _))) => a.key() == b.key(),
+            (None, None) => self.title == old.title,
+            _ => false,
+        };
+        if same_title {
+            self.fit = old.fit;
+        }
+        let (Some(new), Some(old)) = (&self.handle, &old.handle) else {
+            return;
+        };
+        let was = old.state_arc();
+        let _ = new.send(Cmd::SetVolume(was.volume));
+        let _ = new.send(Cmd::SetMuted(was.muted));
+        if same_title {
+            let _ = new.send(Cmd::SetSpeed(was.speed));
+            let _ = new.send(Cmd::SetAudioDsp(was.audio_dsp));
+        }
+    }
+
     pub fn lineup(&self) -> &Lineup {
         &self.lineup
     }
@@ -795,7 +827,7 @@ impl Session {
             return;
         };
         self.segments_asked = true;
-        if media.kind != "series" && media.kind != "anime" {
+        if !crate::app::is_episodic(&media.kind) {
             return;
         }
         let Ok(rt) = backend::runtime() else { return };
@@ -824,6 +856,16 @@ impl Session {
     fn save(&mut self, last: bool, sync: bool) {
         if let (Some((media, id)), Some(handle)) = (&self.source, &self.handle) {
             let s = handle.state_arc();
+            if let Some((at, synced)) = self.reported {
+                if nothing_new(at, s.position_secs, self.watched, s.paused) {
+                    if sync && !synced {
+                        backend::sync_soon();
+                        self.reported = Some((at, true));
+                    }
+                    self.last_save = Instant::now();
+                    return;
+                }
+            }
             if s.position_secs > 0.0 && s.duration_secs > 0.0 {
                 backend::record_progress(
                     (**media).clone(),
@@ -835,6 +877,7 @@ impl Session {
                     sync,
                 );
                 self.meta_sent = true;
+                self.reported = Some((s.position_secs, sync));
             }
         }
         self.last_save = Instant::now();
@@ -864,6 +907,7 @@ impl Session {
         // Pausing writes progress at once: an app killed while paused keeps its place.
         let paused_now = self.seen && self.handle.as_ref().is_some_and(|h| h.state_arc().paused);
         if pause_flush(self.was_paused, paused_now) {
+            self.reported = None;
             self.save(false, true);
         }
         self.was_paused = paused_now;
@@ -886,7 +930,8 @@ impl Session {
         }
         // The sleep timer pauses once, then is gone.
         match self.sleep {
-            Some(SleepTimer::Until(at, _)) if Instant::now() >= at => {
+            // One that runs out while the next session opens is left for that one to act on.
+            Some(SleepTimer::Until(at, _)) if self.busy.is_none() && Instant::now() >= at => {
                 self.sleep = None;
                 if !s.paused {
                     let _ = handle.send(Cmd::Pause);
@@ -894,6 +939,9 @@ impl Session {
             }
             Some(SleepTimer::EndOfVideo) if s.ended => {
                 self.sleep = None;
+                // The timer is gone from here on: this is what keeps the next episode from
+                // playing by itself.
+                self.up_next_dismissed = true;
             }
             _ => {}
         }
@@ -2568,7 +2616,8 @@ impl Session {
                             c.left,
                             c.last.elapsed().as_secs_f64(),
                             !s.paused && !s.buffering,
-                            s.ended,
+                            // Paused and moved to the end, the film did not play out.
+                            s.ended && !s.paused,
                             self.next_gate.auto(self.auto_next),
                         );
                         c.last = now;
@@ -3112,7 +3161,7 @@ fn auto_skip(enabled: bool, entered: &mut Vec<i64>, skip: Option<Segment>) -> Op
 }
 
 /// The Up Next seconds left after `dt` seconds: counted only while playing, at most one second
-/// per frame, zero once the film ended. Without auto next it never counts.
+/// per frame, zero once the film played to its end. Without auto next it never counts.
 fn up_next_left(left: f64, dt: f64, playing: bool, ended: bool, auto: bool) -> f64 {
     if !auto {
         left
@@ -3155,11 +3204,10 @@ fn prewarm_episode(
     if prewarmed.as_deref() == Some(ep.video_id.as_str()) {
         return;
     }
-    *prewarmed = Some(ep.video_id.clone());
-    let Some((media, _)) = source else { return };
-    if media.kind != "series" {
+    let Some((media, _)) = source.filter(|(m, _)| crate::app::is_episodic(&m.kind)) else {
         return;
-    }
+    };
+    *prewarmed = Some(ep.video_id.clone());
     let Ok(rt) = backend::runtime() else { return };
     let (media, video) = (media.clone(), ep.video_id.clone());
     rt.spawn(async move {
@@ -3319,6 +3367,14 @@ fn key_gate(focused: bool, menu: bool, plain: bool, tv: bool, blind: bool) -> Ke
         seek: plain && !focused && !menu && !tv,
         letters: plain && !blind,
     }
+}
+
+/// Whether a progress report would only repeat the last one (written at `reported`). A report
+/// is newer than every other device's, so one from a player left paused would undo what was
+/// watched elsewhere meanwhile. Paused, the position still settles a little after the pause.
+fn nothing_new(reported: f64, position: f64, watched: f64, paused: bool) -> bool {
+    let slack = if paused { 2. } else { 0. };
+    (position - reported).abs() <= slack && watched <= slack
 }
 
 /// Whether a progress report carries the title's metadata: the session's first and last do,
@@ -3494,6 +3550,7 @@ mod tests {
             let presenter = VideoPresenter::new_unavailable();
             let mut session = Session::open(
                 concat!(env!("CARGO_MANIFEST_DIR"), "/assets/colour-bars.mp4").into(),
+                None,
                 vec![],
                 "Bars".into(),
                 None,
@@ -3728,13 +3785,17 @@ mod tests {
         show("Audio", &rows(20, 40), false, &[]);
         in_view(0);
     }
+    /// One test at a time plays: which session is the newest is told for the whole program.
+    fn one_session() -> std::sync::MutexGuard<'static, ()> {
+        ON_SCREEN.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// An open that was cancelled can still finish while another film plays: it must not reset
     /// the presenter, nor take the newest session's place.
     #[test]
     fn a_late_cancelled_open_leaves_the_playing_film_alone() {
         use super::*;
-        let _turn = ON_SCREEN.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = one_session();
         crate::init_test_backend();
         let presenter = VideoPresenter::new_unavailable();
         // A silent clip: no test may be heard.
@@ -3782,6 +3843,219 @@ mod tests {
         // The film's own end still resets.
         drop(playing);
         assert_eq!(presenter.counters().coalesced, 0);
+    }
+
+    /// A playing session of the silent clip, of `source`'s title, with an episode after it.
+    fn playing(source: Option<(super::Arc<super::Media>, String)>) -> super::Session {
+        use super::*;
+        crate::init_test_backend();
+        let presenter = VideoPresenter::new_unavailable();
+        let mut session = Session::open(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/assets/colour-bars.mp4").into(),
+            None,
+            vec![],
+            "Bars".into(),
+            source,
+            0.,
+            false,
+            &presenter,
+            egui::Context::default(),
+            CancelToken::new(),
+        )
+        .unwrap();
+        session.activate().unwrap();
+        session.auto_next = true;
+        let episode = |number: i64| backend::Episode {
+            id: format!("e{number}"),
+            season: 1,
+            number,
+            title: String::new(),
+            thumbnail: String::new(),
+            overview: String::new(),
+            released: String::new(),
+        };
+        session.set_lineup(Lineup {
+            episodes: EpisodeChoices::new(&[episode(1), episode(2)], "e1"),
+            ..Lineup::default()
+        });
+        session
+    }
+    fn until(session: &super::Session, what: &str, done: impl Fn(&super::EngineState) -> bool) {
+        let until = super::Instant::now() + super::Duration::from_secs(20);
+        while !done(&session.handle.as_ref().unwrap().state_arc()) {
+            assert!(super::Instant::now() < until, "{what}");
+            std::thread::sleep(super::Duration::from_millis(5));
+        }
+    }
+    /// Draws the player until its picture shows, moves to the end (`paused` or playing) and
+    /// draws on a while: what the player asked the app for.
+    fn drawn_past_the_end(
+        session: &mut super::Session,
+        paused: bool,
+    ) -> Option<super::PlayerAction> {
+        use super::*;
+        let ctx = egui::Context::default();
+        crate::app::setup_fonts_for_tests(&ctx);
+        let presenter = session.presenter.clone();
+        let started = Instant::now();
+        let (mut moved, mut after) = (false, 0);
+        while after < 10 {
+            assert!(started.elapsed() < Duration::from_secs(20), "no end");
+            let mut asked = None;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280., 800.),
+                )),
+                ..Default::default()
+            };
+            crate::run_headless(&ctx, input, |ui| {
+                asked = asked.take().or(session.show(ui, &presenter, true));
+            });
+            if asked.is_some() {
+                return asked;
+            }
+            let h = session.handle.as_ref().unwrap();
+            if session.seen && !std::mem::replace(&mut moved, session.seen) {
+                if paused {
+                    h.send(Cmd::Pause).unwrap();
+                }
+                h.send(Cmd::SeekAbsolute(h.state_arc().duration_secs))
+                    .unwrap();
+            }
+            if h.state_arc().ended {
+                after += 1;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
+    }
+
+    /// Regression: the timer was cleared on the frame the film ended, and Up Next played the
+    /// next episode all the same.
+    #[test]
+    fn the_end_of_video_sleep_timer_stops_the_next_episode() {
+        use super::*;
+        let _one = one_session();
+        let mut session = playing(None);
+        assert!(matches!(
+            drawn_past_the_end(&mut session, false),
+            Some(PlayerAction::PlayEpisode(_))
+        ));
+        let mut session = playing(None);
+        session.sleep = Some(SleepTimer::EndOfVideo);
+        assert!(drawn_past_the_end(&mut session, false).is_none());
+        assert!(session.sleep.is_none(), "the timer is spent");
+    }
+
+    /// Regression: dragging the bar of a paused film to its end opened the next episode.
+    #[test]
+    fn a_paused_film_moved_to_its_end_stays() {
+        let _one = one_session();
+        let mut session = playing(None);
+        assert!(drawn_past_the_end(&mut session, true).is_none());
+        assert!(session.up_next.is_some(), "the card is offered");
+    }
+
+    /// Regression: the next episode began without the sleep timer, at full volume, and with
+    /// the player thinking it was in a window.
+    #[test]
+    fn the_next_session_keeps_what_the_viewer_set() {
+        use super::*;
+        let _one = one_session();
+        let series = |id: &str| {
+            let v = serde_json::json!({"id": id, "type": "series", "name": "Bars"});
+            Arc::new(Media::from_json(&v, "https://catalog.invalid").unwrap())
+        };
+        let mut old = playing(Some((series("tt1"), "tt1:1:1".into())));
+        let timer = SleepTimer::Until(Instant::now() + Duration::from_secs(900), 15);
+        old.sleep = Some(timer);
+        old.fullscreen = true;
+        old.fit = FitMode::Fill;
+        let night = AudioDspSettings {
+            night_mode: true,
+            ..Default::default()
+        };
+        let h = old.handle.as_ref().unwrap();
+        for cmd in [
+            Cmd::SetVolume(0.25),
+            Cmd::SetMuted(true),
+            Cmd::SetSpeed(1.5),
+            Cmd::SetAudioDsp(night),
+            Cmd::SetAudioDelay(0.2),
+        ] {
+            h.send(cmd).unwrap();
+        }
+        until(&old, "set", |s| s.audio_delay_secs == 0.2);
+        let mut next = playing(Some((series("tt1"), "tt1:1:2".into())));
+        next.carry_over(&old);
+        assert_eq!(next.sleep, Some(timer));
+        assert!(next.fullscreen && next.fit == FitMode::Fill);
+        until(&next, "carried", |s| {
+            s.volume == 0.25 && s.muted && s.speed == 1.5 && s.audio_dsp == night
+        });
+        // The delay was for that one file.
+        assert_eq!(
+            next.handle.as_ref().unwrap().state_arc().audio_delay_secs,
+            0.
+        );
+        // Another title: the room stays as it is, what was set for the title does not.
+        let mut other = playing(Some((series("tt2"), "tt2:1:1".into())));
+        other.carry_over(&old);
+        assert_eq!(other.sleep, Some(timer));
+        assert!(other.fullscreen && other.fit == FitMode::Fit);
+        until(&other, "carried", |s| s.volume == 0.25 && s.muted);
+        let s = other.handle.as_ref().unwrap().state_arc();
+        assert!(s.speed == 1. && s.audio_dsp != night);
+    }
+
+    /// Regression: a player left paused wrote its place every few seconds, each time as the
+    /// newest, so it undid what was watched on another device meanwhile. Closing it did too.
+    #[test]
+    fn a_player_left_paused_does_not_undo_progress_made_elsewhere() {
+        use super::*;
+        let _one = one_session();
+        let v = serde_json::json!({"id": "tt-paused", "type": "movie", "name": "Bars"});
+        let film = Arc::new(Media::from_json(&v, "https://catalog.invalid").unwrap());
+        let mut here = playing(Some((film.clone(), film.id.clone())));
+        until(&here, "it opens", |s| s.loaded && s.duration_secs > 0.);
+        let h = here.handle.as_ref().unwrap();
+        h.send(Cmd::Pause).unwrap();
+        h.send(Cmd::SeekAbsolute(60.)).unwrap();
+        until(&here, "at 60 s", |s| {
+            s.paused && (s.position_secs - 60.).abs() < 1. && !s.buffering
+        });
+        let rt = backend::runtime().unwrap();
+        let stored = || {
+            rt.block_on(async {
+                backend::flush_progress().await;
+                backend::single_episode_playback(&film, &film.id).await.0
+            })
+        };
+        here.save(false, true);
+        assert!((59_000..=61_000).contains(&stored()));
+        // Watched on, on another device.
+        let elsewhere = |at: i64| {
+            backend::record_progress(
+                (*film).clone(),
+                Some(film.id.clone()),
+                at,
+                180_000,
+                0,
+                false,
+                false,
+            );
+        };
+        elsewhere(120_000);
+        here.save(false, false);
+        assert_eq!(stored(), 120_000, "the regular report");
+        drop(here);
+        assert_eq!(stored(), 120_000, "closing it");
+        // Played on or moved, it does report.
+        assert!(!nothing_new(60., 60.5, 0.5, false));
+        assert!(!nothing_new(60., 75., 0., true));
+        assert!(nothing_new(60., 60.3, 0.3, true));
+        assert!(nothing_new(180., 180., 0., false), "left at its end");
     }
 
     #[test]
@@ -3984,7 +4258,7 @@ mod tests {
         // Paused or buffering: holds.
         assert_eq!(up_next_left(10., 0.5, false, false, true), 10.);
         // The end plays it at once.
-        assert_eq!(up_next_left(10., 0.5, false, true, true), 0.);
+        assert_eq!(up_next_left(10., 0.5, true, true, true), 0.);
         assert!(up_next_fires(0., true));
         assert!(!up_next_fires(0.5, true));
         // Auto next off: never counts, never plays by itself, even at the end.
@@ -4010,6 +4284,51 @@ mod tests {
         // Unknown or too short runtimes never warm without Up Next.
         assert!(!prewarm_due(false, &[], 100., 110.));
         assert!(!prewarm_due(false, &[], 100., f64::NAN));
+    }
+
+    /// Regression: an anime's next episode was never made ready.
+    #[test]
+    fn the_next_episode_of_an_anime_is_warmed_too() {
+        crate::init_test_backend();
+        let next = super::EpisodeChoice {
+            video_id: "a:1:2".into(),
+            season: 1,
+            number: 2,
+            tag: "S1 E2".into(),
+            title: String::new(),
+        };
+        for (kind, warmed) in [("anime", true), ("series", true), ("movie", false)] {
+            let v = serde_json::json!({"id": "a", "type": kind, "name": "A"});
+            let media = crate::backend::Media::from_json(&v, "https://catalog.invalid").unwrap();
+            let mut done = None;
+            let source = (super::Arc::new(media), "a:1:1".to_owned());
+            super::prewarm_episode(&mut done, Some(&source), &next);
+            assert_eq!(done.is_some(), warmed, "{kind}");
+        }
+    }
+
+    /// Regression: a long message ran off both edges of a phone held upright.
+    #[test]
+    fn a_long_message_stays_on_a_narrow_screen() {
+        let ctx = egui::Context::default();
+        crate::app::setup_fonts_for_tests(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360., 740.));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let mut pills = vec![];
+        crate::run_headless(&ctx, input, |ui| {
+            let hud = super::Hud::new(360., true, false, super::LAMP);
+            let long = "No playable source found. Try again in a moment, or choose one in Sources.";
+            pills = ["Fit", long]
+                .map(|t| super::note(ui.painter(), egui::pos2(180., 112.), t, &hud))
+                .to_vec();
+        });
+        let (short, long) = (pills[0], pills[1]);
+        assert!(long.left() >= 11. && long.right() <= 349., "{long:?}");
+        assert!(long.height() > short.height() * 1.4);
+        assert!((short.center().y - 112.).abs() < 1. && (short.top() - long.top()).abs() < 0.5);
     }
 
     #[test]
