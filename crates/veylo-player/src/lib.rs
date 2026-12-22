@@ -814,6 +814,14 @@ pub trait VideoDecoder: Send {
     /// for a seek and will not be displayed. Backends may skip non-reference
     /// pictures and skip syncing/exporting pre-floor surfaces.
     fn set_seek_floor(&mut self, _floor_secs: Option<f64>) {}
+    /// After [`Self::decode`] / [`Self::decode_dmabuf`] turned a packet
+    /// away (`WouldBlock`): `Some` when no picture can come before
+    /// something outside the decoder changes (Android direct output whose
+    /// window is gone), and how long to wait before asking again. `None`:
+    /// it is only busy.
+    fn held_retry(&self) -> Option<std::time::Duration> {
+        None
+    }
     /// Whether this backend, on this stream, reads CPU frames back so
     /// slowly that software decoding would keep up better. Only a hint for
     /// the CPU-frame path ([`VideoDecoder::decode`] /

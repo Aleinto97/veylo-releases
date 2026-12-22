@@ -2076,6 +2076,7 @@ impl MediaCodecDecoder {
         if self.surface_mode && self.wants_direct() {
             match self.open_direct_codec(&names) {
                 Ok(()) => return Ok(()),
+                Err(_) if self.window_died_while_opening() => return Err(would_block()),
                 Err(e) => self.direct_refused(&e),
             }
         }
@@ -3191,10 +3192,13 @@ impl MediaCodecDecoder {
             if self.replay.len() > 0 {
                 self.replay.clear();
             }
-            return false;
+            if !self.direct_reopened() {
+                return false;
+            }
+        } else {
+            self.replay
+                .push(packet.clone(), packet.data.len(), packet.is_keyframe);
         }
-        self.replay
-            .push(packet.clone(), packet.data.len(), packet.is_keyframe);
         if self.codec.is_none() || self.outputs_seen || !self.queued_any {
             return false;
         }
@@ -3233,8 +3237,9 @@ impl VideoDecoder for MediaCodecDecoder {
 
     fn decode_dmabuf(&mut self, packet: &Packet) -> Result<Option<Vec<ZeroCopyFrame>>> {
         if self.direct_window_gone() {
-            // Direct output without a display window: nothing to show.
-            return Ok(Some(Vec::new()));
+            // Direct output without a display window: nothing to show, and
+            // nothing to read on for.
+            return Err(would_block());
         }
         let surface = self.wants_surface() || self.wants_direct();
         self.set_surface_mode(surface)?;
@@ -3250,6 +3255,13 @@ impl VideoDecoder for MediaCodecDecoder {
             Ok(out) => out,
             // Bitstream errors are no zero-copy failure.
             Err(e) if !matches!(e, PlayerError::HwDec(_)) => return Err(e),
+            // The codec failed because its window went away: it waits for
+            // one, or opens again on the new one.
+            Err(_)
+                if self.direct_active() && (self.direct_window_gone() || !self.direct_active()) =>
+            {
+                return Err(would_block());
+            }
             Err(e) => {
                 // Any zero-copy failure before the first picture (and
                 // repeated ones after it) continues in system memory with
@@ -3257,6 +3269,9 @@ impl VideoDecoder for MediaCodecDecoder {
                 self.surface_errors += 1;
                 if !surface_out::surface_error_is_fatal(self.pictures_shown, self.surface_errors) {
                     return Err(e);
+                }
+                if self.reopen_direct(&e.to_string()) {
+                    return Ok(Some(Vec::new()));
                 }
                 if !self.pictures_shown {
                     self.replay
@@ -3303,6 +3318,10 @@ impl VideoDecoder for MediaCodecDecoder {
 
     fn has_pending_output(&self) -> bool {
         self.surface_pending()
+    }
+
+    fn held_retry(&self) -> Option<Duration> {
+        self.window_retry()
     }
 
     fn reset(&mut self) -> Result<()> {

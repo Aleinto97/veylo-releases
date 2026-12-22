@@ -1542,6 +1542,7 @@ fn build_worker_with(
         initial_hwdec_failures: 0,
         silent_hw: SilentHwWatch::new(!cfg!(target_os = "android")),
         unsupported_hw_kept: false,
+        video_held: false,
         mid_stream_hwdec_failures: 0,
         slow_hw: SlowHwWatch::new(using_hwdec && !cfg!(target_os = "android")),
         fatal: false,
@@ -2548,6 +2549,9 @@ struct Worker {
     /// The hardware decoder cannot take part of this stream, and no
     /// software decoder opened to replace it: not tried again.
     unsupported_hw_kept: bool,
+    /// The decoder turned packets away until something outside it changes
+    /// ([`VideoDecoder::held_retry`]).
+    video_held: bool,
     /// Hardware CPU pictures that cannot keep up: switch to software.
     slow_hw: SlowHwWatch,
     /// The video decoder died before its first picture: stop the engine.
@@ -3405,6 +3409,9 @@ impl Worker {
     }
 
     fn buffering_done(&self) -> bool {
+        if self.video_held {
+            return false;
+        }
         if self.eos || self.demux_eos {
             return true;
         }
@@ -3444,7 +3451,7 @@ impl Worker {
     /// stream, the demuxer is done, or nothing more would be read (a
     /// full queue must end it or playback would never resume).
     fn rebuffering_done(&self) -> bool {
-        if self.reconnect.is_some() {
+        if self.reconnect.is_some() || self.video_held {
             return false;
         }
         if self.eos || self.demux_eos {
@@ -3483,15 +3490,23 @@ impl Worker {
 
     /// [`Worker::starving`], and which stream ran dry (video first).
     fn starving_cause(&self) -> Option<RebufferCause> {
-        if self.paused || self.ended || self.eos || self.demux_eos || self.seek_floor.is_some() {
+        if self.paused || self.ended || self.seek_floor.is_some() {
             return None;
         }
-        let video_starving = self.video_dec.is_some()
-            && self.queue.is_empty()
-            && self.pending_video.is_empty()
+        let picture_overdue = self.queue.is_empty()
             && self
                 .last_delivered_pts
                 .is_some_and(|last| self.position() > last + REBUFFER_VIDEO_GRACE_SECS);
+        if self.video_held && picture_overdue {
+            // No picture can come for now, whatever was read ahead: hold
+            // the position (and the sound) until one can.
+            return Some(RebufferCause::VideoStarved);
+        }
+        if self.eos || self.demux_eos {
+            return None;
+        }
+        let video_starving =
+            self.video_dec.is_some() && self.pending_video.is_empty() && picture_overdue;
         let audio_starving = match (&self.audio_out, &self.audio_dec) {
             (Some(out), Some(_)) => {
                 out.buffered_secs() < AUDIO_DRAINED_SECS && self.audio_keeps_up()
@@ -3817,6 +3832,7 @@ impl Worker {
         self.queue.clear();
         self.pending_video.clear();
         self.video_input_retry_at = None;
+        self.video_held = false;
         self.silent_hw.restart();
         self.floor_holdback = None;
         // Pictures from before the seek must not reach the host afterwards.
@@ -4417,10 +4433,13 @@ impl Worker {
         let result = decode_frames(dec.as_mut(), packet, self.prefer_dmabuf);
         if matches!(&result, Err(e) if is_would_block(e)) {
             // Not a decode: no timing sample, no error, nothing dropped.
-            self.video_input_retry_at = Some(Instant::now() + VIDEO_INPUT_RETRY);
+            let held = dec.held_retry();
+            self.video_held = held.is_some();
+            self.video_input_retry_at = Some(Instant::now() + held.unwrap_or(VIDEO_INPUT_RETRY));
             return true;
         }
         self.video_input_retry_at = None;
+        self.video_held = false;
         let silent = !matches!(&result, Ok(frames) if !frames.is_empty());
         // Before `enqueue`, which lifts the seek floor.
         let shown = self.shows_picture_at(packet.pts_secs);
@@ -9693,6 +9712,89 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         assert!(w.using_hwdec && !w.fatal);
         assert!(w.diag.snap.drops.decode_error > 10);
         assert_eq!(ASKED.load(Ordering::SeqCst), 1);
+    }
+
+    // -- a display window that goes away ----------------------------------------
+
+    /// Direct output as the engine sees it: pictures up to `gone_at`, then
+    /// every packet is turned away until the window is back.
+    struct WindowedDecoder {
+        gone_at: f64,
+        back: Arc<AtomicBool>,
+        calls: Arc<AtomicUsize>,
+        held: bool,
+    }
+
+    impl VideoDecoder for WindowedDecoder {
+        fn name(&self) -> &str {
+            "windowed"
+        }
+        fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.held = packet.pts_secs >= self.gone_at && !self.back.load(Ordering::SeqCst);
+            if self.held {
+                return Err(PlayerError::Io(std::io::ErrorKind::WouldBlock.into()));
+            }
+            Ok(vec![cpu_frame(packet.pts_secs)])
+        }
+        fn flush(&mut self) -> Result<Vec<VideoFrame>> {
+            Ok(Vec::new())
+        }
+        fn reset(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn held_retry(&self) -> Option<Duration> {
+            self.held.then_some(Duration::from_millis(100))
+        }
+    }
+
+    #[test]
+    fn a_window_that_goes_away_holds_playback_and_reads_no_further() {
+        for secs in [60.0, 1.5] {
+            // The short clip is read to its end before the window goes.
+            let back = Arc::new(AtomicBool::new(false));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let decoder = Box::new(WindowedDecoder {
+                gone_at: 0.4,
+                back: Arc::clone(&back),
+                calls: Arc::clone(&calls),
+                held: false,
+            });
+            let demuxer = FakeDemuxer::new(secs, Arc::default());
+            let mut b =
+                build_worker_with(plain_config(), Box::new(demuxer), Some(decoder), true, None)
+                    .expect("build");
+            let w = &mut b.worker;
+            let run_for = |w: &mut Worker, t: Duration| {
+                let end = Instant::now() + t;
+                while Instant::now() < end {
+                    pump(w);
+                    while w.frame_drain.try_recv().is_ok() {}
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            run_for(w, Duration::from_millis(1200));
+            assert!(w.video_held && w.buffering);
+            let at = w.position();
+            assert!(at < 1.0, "the clock waits: {at:.2} s");
+            let read = w.last_video_read_pts.expect("read");
+            assert!(
+                read <= 0.4 + (MAX_PENDING_VIDEO_PACKETS + 1) as f64 / FPS,
+                "read ahead to {read:.2} s"
+            );
+            calls.store(0, Ordering::SeqCst);
+            let rebuffers = w.diag.snap.rebuffer.count;
+            run_for(w, Duration::from_millis(500));
+            assert!(calls.load(Ordering::SeqCst) <= 6, "asked now and then");
+            assert_eq!(w.diag.snap.rebuffer.count, rebuffers, "no flapping");
+            assert_eq!(w.position(), at);
+            assert!(!w.ended && w.using_hwdec);
+            // Back: playback goes on where it was.
+            back.store(true, Ordering::SeqCst);
+            run_for(w, Duration::from_millis(400));
+            assert!(!w.video_held && !w.buffering);
+            assert!(w.position() > at);
+        }
     }
 
     // -- slow hardware CPU pictures -------------------------------------------
