@@ -408,6 +408,8 @@ pub struct App {
     brain: Option<brain::Brain>,
     /// Tonight, as the taste's log names it (`brain::new_night`).
     picks_session: u64,
+    /// What was said in Picks before the taste had loaded, and on which night.
+    untaught: Vec<(u64, brain::Lesson)>,
     results: Films,
     /// Shared with the film page's frame (see `view::details`), never copied per frame.
     similar: Arc<Films>,
@@ -544,6 +546,7 @@ impl App {
             ),
             brain: None,
             picks_session: brain::new_night(),
+            untaught: vec![],
             results: vec![],
             similar: Default::default(),
             detail: None,
@@ -803,7 +806,7 @@ impl App {
             {
                 taste.set_space(Some(space));
             }
-            let (ranked, taste) = tokio::task::spawn_blocking(move || {
+            let Ok((ranked, taste)) = tokio::task::spawn_blocking(move || {
                 let lib: Vec<_> = library.iter().map(|m| (**m).clone()).collect();
                 taste.set_facts(brain::facts(&lib));
                 let mut seen: HashSet<_> = lib
@@ -826,9 +829,23 @@ impl App {
                 (films(ranked), taste)
             })
             .await
-            .unwrap_or_else(|_| (Vec::new(), brain::Brain::default()));
+            else {
+                return;
+            };
             jobs.post(Msg::Picks(id, ranked, Box::new(taste)))
         }));
+    }
+    /// Tell the taste something said in Picks. Before it has loaded, the word is kept for it
+    /// (see `Msg::Picks`). The pool is ranked again, so what was said shows in the next films.
+    fn teach(&mut self, lesson: brain::Lesson) {
+        match self.brain.as_mut() {
+            Some(b) => {
+                let event = b.take(&lesson);
+                brain::persist(b, Some(&event));
+            }
+            None => self.untaught.push((self.picks_session, lesson)),
+        }
+        self.programme = None;
     }
     fn notify(&mut self, text: impl Into<String>) {
         self.toast = Some((Instant::now(), text.into()));
@@ -1750,18 +1767,30 @@ impl App {
                     {
                         self.selection = None;
                     }
-                    self.brain = Some(*taste);
+                    let mut taste = *taste;
+                    // What was said while it was being made.
+                    if let Some(old) = self.brain.take() {
+                        taste.carry_on(old);
+                    }
+                    for (night, lesson) in std::mem::take(&mut self.untaught) {
+                        taste.set_session(night);
+                        let event = taste.take(&lesson);
+                        brain::persist(&mut taste, Some(&event));
+                    }
+                    taste.set_session(self.picks_session);
+                    self.brain = Some(taste);
                     self.programme = None;
                     self.picks = list;
                 }
                 // Not for a mood turned off (or a night cleared) while its words were embedded:
                 // the taste would rank by a mood no chip shows.
                 Msg::MoodApplied(label, emb) if self.duel.mood_at(&label).is_some() => {
-                    if let Some(b) = self.brain.as_mut() {
-                        let ev = b.set_mood(&label, emb);
-                        brain::persist(b, Some(&ev));
+                    match emb {
+                        Some(_) => self.teach(brain::Lesson::Mood(label, emb)),
+                        // Words that could not be embedded steer by the words alone
+                        // (see `build_programme`).
+                        None => self.programme = None,
                     }
-                    self.programme = None;
                 }
                 Msg::Results(id, result) if id == self.search_id => {
                     self.searching = false;

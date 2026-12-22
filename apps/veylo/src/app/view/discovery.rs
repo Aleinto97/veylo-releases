@@ -122,12 +122,11 @@ impl App {
                 filtered
             };
             let mut out: Films = ordered.into_iter().map(Arc::new).collect();
-            // Lightweight lexical boost for active moods when embeddings aren't yet warmed.
-            if !self.duel.moods.is_empty() && self.brain.as_ref().is_none_or(|b| b.space.is_none())
-            {
-                let terms: Vec<String> = self
-                    .duel
-                    .moods
+            // Lightweight lexical boost for the moods the taste cannot rank by: it is not
+            // loaded, embeddings aren't yet warmed, or the mood's words could not be embedded.
+            let unread = self.duel.moods_unread(self.brain.as_ref());
+            if !unread.is_empty() {
+                let terms: Vec<String> = unread
                     .iter()
                     .flat_map(|(l, p)| {
                         l.split_whitespace()
@@ -1008,6 +1007,13 @@ impl Duel {
             .iter()
             .position(|(l, _)| l.eq_ignore_ascii_case(label))
     }
+    /// Tonight's moods that `taste` cannot rank by.
+    fn moods_unread(&self, taste: Option<&brain::Brain>) -> Vec<&(String, String)> {
+        self.moods
+            .iter()
+            .filter(|(l, _)| taste.is_none_or(|b| b.space.is_none() || !b.has_mood(l)))
+            .collect()
+    }
     /// Fresh pairs from a pool that changed (a reload), the same night: the votes go, the
     /// moods stay on, as they do in the taste the pool is ranked by.
     pub fn restart(&mut self) {
@@ -1466,14 +1472,10 @@ impl App {
     fn toggle_picks_mood(&mut self, label: String, phrase: String) {
         if let Some(i) = self.duel.mood_at(&label) {
             self.duel.moods.remove(i);
-            if let Some(b) = self.brain.as_mut() {
-                let ev = b.set_mood(&label, None);
-                brain::persist(b, Some(&ev));
-            }
-            self.programme = None;
+            self.teach(brain::Lesson::Mood(label, None));
         } else {
+            // The films follow once the words are embedded (`Msg::MoodApplied`).
             self.duel.moods.push((label.clone(), phrase.clone()));
-            self.programme = None;
             self.jobs.run(async move {
                 let emb = if crate::picks_ai::failed() {
                     None
@@ -1485,10 +1487,14 @@ impl App {
         }
     }
     fn clear_picks_moods(&mut self) {
-        self.duel.moods.clear();
+        let moods = std::mem::take(&mut self.duel.moods);
         if let Some(b) = self.brain.as_mut() {
             for ev in b.clear_moods() {
                 brain::persist(b, Some(&ev));
+            }
+        } else {
+            for (label, _) in moods {
+                self.teach(brain::Lesson::Mood(label, None));
             }
         }
         self.programme = None;
@@ -1496,9 +1502,6 @@ impl App {
     fn start_new_night(&mut self) {
         self.picks_session = brain::new_night();
         if let Some(b) = self.brain.as_mut() {
-            for ev in b.clear_moods() {
-                brain::persist(b, Some(&ev));
-            }
             b.set_session(self.picks_session);
         }
         self.duel.reset();
@@ -2379,10 +2382,7 @@ impl App {
         if let Some(m) = short_open {
             self.open(m);
         } else if let Some(m) = short_play {
-            if let Some(b) = self.brain.as_mut() {
-                let ev = b.play(&m);
-                brain::persist(b, Some(&ev));
-            }
+            self.teach(brain::Lesson::Play(m.clone()));
             self.play(&m, None, false);
         } else if let Some(key) = short_remove {
             self.duel.remove_from_shortlist(&key);
@@ -2392,17 +2392,11 @@ impl App {
             (Some((side, Verdict::Keep)), _) => {
                 let (win, lose) = if side == 0 { (&a, &b) } else { (&b, &a) };
                 self.duel.keep(win, lose);
-                if let Some(b) = self.brain.as_mut() {
-                    let ev = b.keep(win, lose);
-                    brain::persist(b, Some(&ev));
-                }
+                self.teach(brain::Lesson::Keep(win.clone(), lose.clone()));
             }
             (Some((side, Verdict::Play)), _) => {
                 let m = if side == 0 { a } else { b };
-                if let Some(b) = self.brain.as_mut() {
-                    let ev = b.play(&m);
-                    brain::persist(b, Some(&ev));
-                }
+                self.teach(brain::Lesson::Play(m.clone()));
                 self.play(&m, None, false);
             }
             (Some((side, Verdict::Details)), _) => self.open(if side == 0 { a } else { b }),
@@ -2429,10 +2423,7 @@ impl App {
             (None, Some(neither)) => {
                 self.duel.pass(&a, &b, neither);
                 if neither {
-                    if let Some(b_brain) = self.brain.as_mut() {
-                        let ev = b_brain.neither(&a, &b);
-                        brain::persist(b_brain, Some(&ev));
-                    }
+                    self.teach(brain::Lesson::Neither(a, b));
                 }
             }
             (None, None) => {}
@@ -3118,6 +3109,24 @@ mod tests {
         assert_eq!(duel.mood_at("cozy"), Some(0));
         duel.reset();
         assert_eq!(duel.mood_at("Cozy"), None);
+    }
+    /// Regression: with a fitted taste a mood whose words could not be embedded did nothing at
+    /// all, while its chip stayed lit.
+    #[test]
+    fn a_mood_the_taste_does_not_have_falls_back_to_its_words() {
+        let mut duel = Duel::default();
+        duel.moods.push(("Cosy".into(), "warm and gentle".into()));
+        duel.moods.push(("Dark".into(), "grim".into()));
+        let unread = |b: Option<&brain::Brain>| {
+            let of = duel.moods_unread(b);
+            of.iter().map(|(l, _)| l.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(unread(None), ["Cosy", "Dark"]);
+        let mut taste = brain::Brain::default();
+        taste.set_mood("dark", Some(vec![0.; crate::picks_ai::DIM]));
+        assert_eq!(unread(Some(&taste)), ["Cosy", "Dark"], "nothing fitted yet");
+        taste.space = Some(brain::Space::default());
+        assert_eq!(unread(Some(&taste)), ["Cosy"]);
     }
     #[test]
     fn duel_pairs_the_first_two_and_needs_two() {

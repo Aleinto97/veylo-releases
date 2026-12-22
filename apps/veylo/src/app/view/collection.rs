@@ -2063,6 +2063,7 @@ impl App {
         if do_reset {
             crate::brain::reset();
             self.brain = None;
+            self.untaught.clear();
             self.duel.reset();
             self.programme = None;
             self.rank();

@@ -17,11 +17,11 @@
 use crate::{backend::Media, picks_ai, picks_rules as rules};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{hash_map::Entry, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc, Mutex, OnceLock,
+        mpsc, Arc, Mutex, OnceLock,
     },
 };
 
@@ -306,7 +306,7 @@ fn same_title(fact: &Fact, id: &str, title: &str) -> bool {
 
 /// The main directions titles differ along in embedding space, from the titles embedded so far.
 /// Whitening gives every direction the same prior weight.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Space {
     mean: Vec<f32>,
     basis: Vec<Vec<f32>>,
@@ -681,6 +681,17 @@ impl Event {
     }
 }
 
+/// Something said in Picks, as the app hands it to the taste ([`Brain::take`]).
+#[derive(Clone, Debug)]
+pub enum Lesson {
+    /// Kept the first over the second.
+    Keep(Arc<Media>, Arc<Media>),
+    Neither(Arc<Media>, Arc<Media>),
+    Play(Arc<Media>),
+    /// A mood on (with its words' embedding) or off.
+    Mood(String, Option<Vec<f32>>),
+}
+
 // ---------------------------------------------------------------- the brain
 
 /// Why a card is on screen, in words Picks can show.
@@ -934,6 +945,41 @@ impl Brain {
         let x = self.remember(m);
         self.learn(Signal::Play(x))
     }
+    /// Learn one [`Lesson`]; the event is returned for the log.
+    pub fn take(&mut self, lesson: &Lesson) -> Event {
+        match lesson {
+            Lesson::Keep(won, lost) => self.keep(won, lost),
+            Lesson::Neither(a, b) => self.neither(a, b),
+            Lesson::Play(m) => self.play(m),
+            Lesson::Mood(words, emb) => self.set_mood(words, emb.clone()),
+        }
+    }
+    /// Take over from the taste in use while this one was being made. This one read the log
+    /// before the latest votes, so the other's log and night stand, and every title it knows
+    /// comes along: the next save writes this one's titles over the file.
+    pub fn carry_on(&mut self, old: Brain) {
+        let mut changed = self.session != old.session || self.events != old.events;
+        self.session = old.session;
+        self.events = old.events;
+        self.dirty |= old.dirty;
+        for (key, item) in old.items {
+            match self.items.entry(key) {
+                Entry::Vacant(e) => {
+                    e.insert(item);
+                    changed = true;
+                }
+                Entry::Occupied(mut e) => {
+                    if e.get().emb.is_none() && item.emb.is_some() {
+                        e.get_mut().emb = item.emb;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.rebuild();
+        }
+    }
     fn push_event(&mut self, e: Event) {
         self.events.push(e);
         if self.events.len() > MAX_EVENTS {
@@ -998,6 +1044,15 @@ impl Brain {
         }
         self.rebuild();
         out
+    }
+    /// Whether tonight's taste leans to this mood.
+    pub fn has_mood(&self, words: &str) -> bool {
+        let tonight: Vec<&Event> = self
+            .events
+            .iter()
+            .filter(|e| e.session == self.session)
+            .collect();
+        active_moods(&tonight).contains(&mood_id(words))
     }
     /// Moods on tonight, as their words.
     pub fn moods(&self) -> Vec<String> {
@@ -2317,6 +2372,50 @@ mod tests {
         }
         assert!(dir.join("keep.json").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Regression: a ranking loads its own copy of the taste and then replaces the one in use.
+    /// A vote made meanwhile was missing from it, and the next vote wrote that copy's titles
+    /// over the file: the first vote stayed in the log without its titles, never read again.
+    #[test]
+    fn votes_made_while_another_taste_is_made_are_kept_with_their_titles() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        std::fs::write(dir.join(SPACE_FILE), space().encode().to_string()).unwrap();
+        let film = |n: usize| Arc::new(embedded(&format!("meanwhile {n}"), n % 4, 9));
+        let films: Vec<Arc<Media>> = (0..4).map(film).collect();
+        let vote = |brain: &mut Brain, lesson: Lesson| {
+            let event = brain.take(&lesson);
+            let mut pending = Pending::default();
+            let items = (brain.items.clone(), Vec::new(), Vec::new());
+            let gen = RESET_GEN.load(Ordering::Acquire);
+            pending.accept(gen, dir.to_path_buf(), Some(event), Some(items));
+            assert!(pending.flush());
+        };
+        let mut in_use = load_from(dir, 7);
+        let mut ranked = load_from(dir, 7);
+        vote(
+            &mut in_use,
+            Lesson::Keep(films[0].clone(), films[1].clone()),
+        );
+        vote(
+            &mut in_use,
+            Lesson::Mood("Dark".into(), Some(axis(0, 9, 0.1))),
+        );
+        let score = in_use.score(&films[0]);
+        ranked.carry_on(in_use);
+        assert!((ranked.score(&films[0]) - score).abs() < 1e-9);
+        assert!(ranked.has_mood("dark"));
+        vote(
+            &mut ranked,
+            Lesson::Keep(films[2].clone(), films[3].clone()),
+        );
+        let again = load_from(dir, 7);
+        assert_eq!(again.events.len(), 3);
+        for m in &films {
+            assert!(again.items.contains_key(&id(m)), "{} is gone", m.name);
+        }
+        assert!((again.score(&films[0]) - ranked.score(&films[0])).abs() < 1e-3);
     }
 
     #[test]
