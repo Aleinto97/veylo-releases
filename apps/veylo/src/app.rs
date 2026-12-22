@@ -1496,16 +1496,15 @@ impl App {
                 sources.mark_current(&src.url);
                 (src.url, src.headers)
             };
-            let (resume, duration) = if episodic {
-                let (p, d, _) = backend::single_episode_playback(&m, &video).await;
-                (p, d)
+            let (resume, duration, watched) = if episodic {
+                backend::single_episode_playback(&m, &video).await
             } else {
-                (m.position_ms, m.duration_ms)
+                (m.position_ms, m.duration_ms, m.watched)
             };
-            let start = if m.watched && !episodic {
+            let start = if watched && !episodic {
                 0.
             } else {
-                resume.max(0) as f64 / 1000.
+                crate::player::start_position(resume, duration, watched)
             };
             let episodes = match episodes {
                 Some(mut e) => {

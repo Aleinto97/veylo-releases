@@ -124,6 +124,8 @@ pub struct Lineup {
 pub const RESUME_MIN: f64 = 10.;
 /// Fraction of the runtime past which a title counts as finished (no resume prompt).
 pub const RESUME_MAX: f64 = 0.95;
+/// Fraction of the runtime a video reached when core marks it watched.
+const WATCHED_FROM: f64 = 0.8;
 /// How long the resume prompt stays up once the picture shows.
 const RESUME_PROMPT: Duration = Duration::from_secs(8);
 /// The Up Next countdown, and how close to the end it starts without a credits segment.
@@ -175,6 +177,17 @@ pub fn resumable(position: f64, duration: f64) -> bool {
     position.is_finite()
         && position > RESUME_MIN
         && (!(duration.is_finite() && duration > 0.) || position < duration * RESUME_MAX)
+}
+
+/// Where Play starts (seconds) a video whose saved place is `position` of `duration`, in ms. One
+/// left at its end starts over: its saved place shows no picture. The credits of one that was
+/// watched are an end too.
+pub fn start_position(position: i64, duration: i64, watched: bool) -> f64 {
+    let end = if watched { WATCHED_FROM } else { RESUME_MAX };
+    if duration > 0 && position as f64 >= duration as f64 * end {
+        return 0.;
+    }
+    position.max(0) as f64 / 1000.
 }
 
 /// Sleep timer mode: either a countdown deadline or pausing when the current video ends.
@@ -3408,6 +3421,23 @@ mod tests {
         // The film's own end still resets.
         drop(playing);
         assert_eq!(presenter.counters().coalesced, 0);
+    }
+
+    #[test]
+    fn a_video_left_at_its_end_starts_over() {
+        use super::start_position;
+        let hour = 3_600_000;
+        assert_eq!(start_position(hour, hour, true), 0.);
+        assert_eq!(start_position(hour, hour, false), 0.);
+        assert_eq!(start_position(hour / 100 * 96, hour, false), 0.);
+        // Left in the credits: watched, so it starts over; not watched, it goes on.
+        assert_eq!(start_position(hour / 10 * 9, hour, true), 0.);
+        assert_eq!(start_position(hour / 10 * 9, hour, false), 3240.);
+        // Being watched again, it goes on from there.
+        assert_eq!(start_position(hour / 2, hour, true), 1800.);
+        // No known length (or nothing saved).
+        assert_eq!(start_position(90_000, 0, false), 90.);
+        assert_eq!(start_position(-5, 0, true), 0.);
     }
 
     #[test]
