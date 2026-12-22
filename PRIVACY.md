@@ -20,11 +20,12 @@ it.
 
 ## 2. Data that stays on your device
 
-Your library, watch progress and history, likes, search history, settings, Picks taste profile
-and installed add-on links are stored only in Veylo's app data folder (on Unix with owner-only
-permissions; user-only ACLs on Windows). Picks recommendations are computed on your device by a
-small bundled AI model (ONNX Runtime); your history and taste are never sent anywhere for them.
-Add-on links and credentials are masked in the interface and removed from logs and diagnostics.
+Your library, watch progress and history, likes, search history, settings, Picks taste profile,
+downloads (with the links of unfinished ones) and installed add-on links are stored only in Veylo's
+app data folder (on Unix with owner-only permissions; user-only ACLs on Windows). Picks
+recommendations are computed on your device by a small bundled AI model (ONNX Runtime); your
+history and taste are never sent anywhere for them. Add-on links and credentials are masked in the
+interface and removed from logs and diagnostics.
 
 **Retention:** until you delete them (Settings, or by removing Veylo's data folder; uninstalling
 the Android app removes it).
@@ -110,7 +111,7 @@ players); never your account, history or settings.
   your browser instead. Google's privacy policy applies to these requests.
 - **Stream add-ons:** Veylo ships none. The ones you install are asked for streams only when you
   press Play or Download, open a title's Sources, or go on to the next episode (or, if you enable it
-  in Settings, while browsing). An add-on that also offers catalogs, details, search or subtitles is
+  in Settings, while browsing), and again when a download's link has expired. An add-on that also offers catalogs, details, search or subtitles is
   asked for those as you browse and play. Their own policies apply.
 - **Stremio import:** if you choose to import your add-ons from a Stremio account, the email and
   password you type are sent once to Stremio's API (`api.strem.io`) to fetch your add-on list, then

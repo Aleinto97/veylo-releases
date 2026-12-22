@@ -95,6 +95,236 @@ fn downloads_index_path() -> PathBuf {
     backend().data_dir.join("downloads.json")
 }
 
+/// The downloads not finished yet, so that they outlive the app (`resume_downloads`).
+fn queue_path(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("downloads-queue.json")
+}
+
+/// Keep `jobs` on disk. Holds links and request headers: a private file, never logged. Called with
+/// the list locked, so the last write is the last state.
+fn save_queue(jobs: &HashMap<String, ActiveJob>) {
+    if let Some(dir) = try_data_dir() {
+        write_soon(queue_path(&dir), queue_json(jobs.values()).to_string());
+    }
+}
+
+fn queue_json<'a>(jobs: impl Iterator<Item = &'a ActiveJob>) -> Value {
+    jobs.map(|j| {
+        json!({
+            "media": media_json(&j.spec.media),
+            "video_id": j.spec.video_id,
+            "title": j.spec.title,
+            "subtitle": j.spec.subtitle,
+            "url": j.spec.url,
+            "headers": j.spec.headers,
+            "filename": j.spec.filename,
+            "failed": match &j.progress.state {
+                DownloadState::Failed(why) => Some(why),
+                DownloadState::Running => None,
+            },
+        })
+    })
+    .collect()
+}
+
+/// The saved downloads, each with why it had failed (`None`: it was under way).
+fn read_queue(text: &str) -> Vec<(DownloadSpec, Option<String>)> {
+    let Ok(Value::Array(list)) = serde_json::from_str(text) else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|e| {
+            let media = Media::from_json(&e["media"], "")?;
+            let (video_id, url) = (s(e, "video_id"), s(e, "url"));
+            if video_id.is_empty() || url.is_empty() {
+                return None;
+            }
+            Some((
+                DownloadSpec {
+                    key: download_key(&media.key(), &video_id),
+                    media,
+                    video_id,
+                    title: s(e, "title"),
+                    subtitle: s(e, "subtitle"),
+                    url,
+                    headers: serde_json::from_value(e["headers"].clone()).unwrap_or_default(),
+                    filename: e["filename"].as_str().map(str::to_owned),
+                    generation: 0,
+                },
+                e["failed"].as_str().map(str::to_owned),
+            ))
+        })
+        .collect()
+}
+
+/// Once per launch, off the UI thread: sweep what nobody will resume, then bring back the downloads
+/// the last run did not finish. Those under way go on where they stopped; the failed ones are
+/// listed again with their reason, to retry or dismiss.
+pub fn resume_downloads() {
+    let Some(runtime) = RUNTIME.get() else { return };
+    runtime.spawn_blocking(|| {
+        sweep_stale_parts();
+        let text = std::fs::read_to_string(queue_path(&backend().data_dir)).unwrap_or_default();
+        for (spec, failed) in read_queue(&text) {
+            // It finished right before the app went: only the list was not written any more.
+            if find_download(&spec.media.key(), &spec.video_id).is_some() {
+                continue;
+            }
+            match failed {
+                None => {
+                    let _ = start_spec(spec);
+                }
+                Some(why) => {
+                    if let Ok(mut g) = ACTIVE_DOWNLOADS.lock() {
+                        g.get_or_insert_with(HashMap::new)
+                            .entry(spec.key.clone())
+                            .or_insert_with(|| ActiveJob {
+                                progress: DownloadProgress {
+                                    key: spec.key.clone(),
+                                    title: spec.title.clone(),
+                                    downloaded: 0,
+                                    total: None,
+                                    state: DownloadState::Failed(why),
+                                },
+                                cancel_tx: tokio::sync::watch::channel(false).0,
+                                spec,
+                                generation: 0,
+                            });
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Why a download stopped when there is something to do about it: every other error is final.
+#[derive(Debug)]
+enum Stop {
+    /// The connection or the host gave out: the same link is worth another try.
+    Interrupted(String),
+    /// HTTP 401, 403, 404 or 410: most often a link that has expired.
+    LinkGone(u16),
+}
+
+impl std::fmt::Display for Stop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Stop::Interrupted(why) => f.write_str(why),
+            Stop::LinkGone(status) => {
+                write!(
+                    f,
+                    "The source\u{2019}s link no longer works (HTTP {status})"
+                )
+            }
+        }
+    }
+}
+impl std::error::Error for Stop {}
+
+/// Why the file starting with `head` is no video: a playlist (the film is a stream in pieces), or
+/// the page or message a host sends instead of the file. No video container starts with text.
+fn not_a_video(head: &[u8]) -> Option<&'static str> {
+    let text = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    let text = text.trim_ascii_start().to_ascii_lowercase();
+    let has = |mark: &str| text.windows(mark.len()).any(|w| w == mark.as_bytes());
+    if text.starts_with(b"#extm3u") || (text.starts_with(b"<") && has("<mpd")) {
+        Some("This source streams only and can\u{2019}t be downloaded")
+    } else if text.starts_with(b"<") || text.starts_with(b"{") {
+        Some("The source sent a web page instead of the video")
+    } else {
+        None
+    }
+}
+
+fn read_head(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut head = Vec::with_capacity(512);
+    std::fs::File::open(path)?
+        .take(512)
+        .read_to_end(&mut head)?;
+    Ok(head)
+}
+
+/// Whether the link names a playlist: a stream in pieces, which plays but can't be downloaded.
+pub fn streams_only(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    let path = path.to_ascii_lowercase();
+    path.ends_with(".m3u8") || path.ends_with(".mpd")
+}
+
+/// Left free on the disk by a download: a full disk stops settings and history from being saved.
+const KEEP_FREE: u64 = 500 * 1024 * 1024;
+
+/// Whether `needs` more bytes fit in `free` (`None`: the system did not say) and leave [`KEEP_FREE`].
+fn check_space(needs: u64, free: Option<u64>) -> Result<()> {
+    let gb = |bytes: u64| format!("{:.1} GB", bytes as f64 / 1e9);
+    match free {
+        Some(free) if needs.saturating_add(KEEP_FREE) > free => Err(anyhow!(
+            "Not enough space: needs {}, {} free",
+            gb(needs),
+            gb(free)
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Bytes this user can still write to the disk `dir` is on.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // The fields are 32 bits wide on some targets.
+fn free_space(dir: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: a valid NUL-terminated path and a buffer of the right type, read only once the call
+    // says it filled it.
+    let info = unsafe {
+        if libc::statvfs(path.as_ptr(), info.as_mut_ptr()) != 0 {
+            return None;
+        }
+        info.assume_init()
+    };
+    Some((info.f_bavail as u64).saturating_mul(info.f_frsize as u64))
+}
+#[cfg(windows)]
+fn free_space(dir: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: a NUL-terminated UTF-16 path and one u64 to fill, both alive for the call.
+    unsafe {
+        windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            windows::core::PCWSTR(path.as_ptr()),
+            Some(&mut free),
+            None,
+            None,
+        )
+    }
+    .ok()?;
+    Some(free)
+}
+
+/// What the other downloads under way still have to write.
+fn promised_bytes(but: &str) -> u64 {
+    let Ok(g) = ACTIVE_DOWNLOADS.lock() else {
+        return 0;
+    };
+    g.iter()
+        .flat_map(|m| m.values())
+        .filter(|j| j.progress.key != but && j.progress.state == DownloadState::Running)
+        .filter_map(|j| Some(j.progress.total?.saturating_sub(j.progress.downloaded)))
+        .sum()
+}
+
+/// A failed write of `part`. One that filled the disk goes, or the disk would stay full.
+fn write_failed(e: std::io::Error, part: &std::path::Path) -> anyhow::Error {
+    if e.kind() == std::io::ErrorKind::StorageFull {
+        let _ = std::fs::remove_file(part);
+        let _ = std::fs::remove_file(part_meta_path(part));
+        return anyhow!("Not enough space on this device");
+    }
+    anyhow!("Couldn\u{2019}t write the file: {e}")
+}
+
 fn key_hash(key: &str) -> String {
     use sha2::{Digest, Sha256};
     let hash = Sha256::digest(key.as_bytes());
@@ -353,8 +583,8 @@ fn write_index(path: &std::path::Path, entries: &[DownloadEntry]) -> std::io::Re
 }
 
 /// Leftovers of interrupted downloads: a `.part` (and its `.part.meta`) not touched for a week
-/// will never be resumed, and a `.part.meta` without its `.part` is useless. Run once at launch.
-pub(super) fn sweep_stale_parts() {
+/// will never be resumed, and a `.part.meta` without its `.part` is useless.
+fn sweep_stale_parts() {
     sweep_stale_in(
         &downloads_dir(),
         std::time::Duration::from_secs(7 * 24 * 3600),
@@ -421,6 +651,8 @@ pub fn find_download(media_key: &str, video_id: &str) -> Option<DownloadEntry> {
     list_downloads()
         .into_iter()
         .find(|e| e.key == want && e.path.is_file())
+        // Earlier versions kept a playlist or a web page as a finished film: Play streams instead.
+        .filter(|e| read_head(&e.path).is_ok_and(|head| not_a_video(&head).is_none()))
 }
 
 pub fn active_downloads() -> Vec<DownloadProgress> {
@@ -445,6 +677,7 @@ pub fn cancel_download(key: &str) {
                 if matches!(job.progress.state, DownloadState::Failed(_)) {
                     part_to_clean = Some(downloads_dir().join(part_filename(key, &job.spec.url)));
                 }
+                save_queue(map);
             }
         }
     }
@@ -463,15 +696,7 @@ pub fn retry_download(key: &str) -> Result<()> {
         g.as_ref().and_then(|m| m.get(key)).map(|j| j.spec.clone())
     }
     .context("Download is no longer queued")?;
-    start_download(
-        spec.media,
-        spec.video_id,
-        spec.title,
-        spec.subtitle,
-        spec.url,
-        spec.headers,
-        spec.filename,
-    )
+    start_spec(spec)
 }
 
 pub fn remove_download(key: &str) -> Result<()> {
@@ -507,20 +732,25 @@ pub fn start_download(
     headers: Vec<(String, String)>,
     filename: Option<String>,
 ) -> Result<()> {
-    let key = download_key(&media.key(), &video_id);
-    let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
-    let generation = DOWNLOAD_GENERATION.fetch_add(1, Ordering::Relaxed);
-    let spec = DownloadSpec {
-        key: key.clone(),
+    start_spec(DownloadSpec {
+        key: download_key(&media.key(), &video_id),
         media,
         video_id,
-        title: title.clone(),
+        title,
         subtitle,
         url,
         headers,
         filename,
-        generation,
-    };
+        generation: 0,
+    })
+}
+
+fn start_spec(mut spec: DownloadSpec) -> Result<()> {
+    let runtime = RUNTIME.get().context("Backend not started")?;
+    let key = spec.key.clone();
+    let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    let generation = DOWNLOAD_GENERATION.fetch_add(1, Ordering::Relaxed);
+    spec.generation = generation;
     {
         let mut g = ACTIVE_DOWNLOADS
             .lock()
@@ -536,7 +766,7 @@ pub fn start_download(
             ActiveJob {
                 progress: DownloadProgress {
                     key: key.clone(),
-                    title,
+                    title: spec.title.clone(),
                     downloaded: 0,
                     total: None,
                     state: DownloadState::Running,
@@ -546,56 +776,45 @@ pub fn start_download(
                 generation,
             },
         );
+        save_queue(map);
     }
     let dir = downloads_dir();
     let idx = downloads_index_path();
-    let runtime = RUNTIME.get().context("Backend not started")?;
     let slots = download_slots();
     runtime.spawn(async move {
-        let cleanup_part_path = dir.join(part_filename(&spec.key, &spec.url));
         // Wait for an earlier (cancelled) job of this title to stop writing its `.part` first.
         let key_turn = tokio::select! {
             biased;
             _ = cancel_rx.wait_for(|&c| c) => None,
             g = key_lock(&spec.key).lock_owned() => Some(g),
         };
-        let permit = if key_turn.is_none() {
-            None
-        } else {
-            tokio::select! {
-                biased;
-                _ = cancel_rx.wait_for(|&c| c) => None,
-                p = slots.acquire_owned() => p.ok(),
-            }
-        };
-        let res = if *cancel_rx.borrow() {
-            if !superseded(&key, generation) {
-                let _ = std::fs::remove_file(&cleanup_part_path);
-                let _ = std::fs::remove_file(part_meta_path(&cleanup_part_path));
-            }
+        let res = if key_turn.is_none() {
             Err(anyhow!("Cancelled"))
         } else {
-            let sub_kind = spec.media.kind.clone();
-            let sub_video = spec.video_id.clone();
-            let sub_fname = spec.filename.clone();
-            let res = run_download_to(&dir, &idx, spec, cancel_rx.clone()).await;
-            // Release the download slot before best-effort subtitle fetching so queued videos start immediately.
-            drop(permit);
-            if *cancel_rx.borrow() && !superseded(&key, generation) {
-                let _ = std::fs::remove_file(&cleanup_part_path);
-                let _ = std::fs::remove_file(part_meta_path(&cleanup_part_path));
-            }
-            if res.is_ok() {
-                if let Ok(subs) =
-                    online_subtitles(&sub_kind, &sub_video, sub_fname.as_deref(), None).await
-                {
-                    if let Some(best) = subs.first() {
-                        let _ = fetch_subtitle(&best.url).await;
-                    }
+            run_with_retries(
+                &dir,
+                &idx,
+                &mut spec,
+                cancel_rx.clone(),
+                slots,
+                &RETRY_AFTER,
+            )
+            .await
+        };
+        if *cancel_rx.borrow() && !superseded(&key, generation) {
+            let part = dir.join(part_filename(&key, &spec.url));
+            let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(part_meta_path(&part));
+        }
+        if res.is_ok() {
+            let fname = spec.filename.as_deref();
+            if let Ok(subs) = online_subtitles(&spec.media.kind, &spec.video_id, fname, None).await
+            {
+                if let Some(best) = subs.first() {
+                    let _ = fetch_subtitle(&best.url).await;
                 }
             }
-            res
-        };
+        }
         if let Ok(mut g) = ACTIVE_DOWNLOADS.lock() {
             if let Some(map) = g.as_mut() {
                 // Only this job's own entry: a cancelled job's task must never remove (or fail) a
@@ -616,11 +835,124 @@ pub fn start_download(
                             }
                         }
                     }
+                    save_queue(map);
                 }
             }
         }
     });
     Ok(())
+}
+
+/// How long to wait before each new try after the connection failed, while nothing arrives.
+const RETRY_AFTER: [Duration; 6] = [
+    Duration::from_secs(2),
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+];
+/// New bytes that make a try count as a success, so the waits start over.
+const RETRY_PROGRESS: u64 = 1024 * 1024;
+
+/// [`run_download_to`], going on after an interruption (each time from where the file stopped)
+/// and once with a fresh link when the old one is gone. A slot is held only while bytes flow.
+async fn run_with_retries(
+    dir: &std::path::Path,
+    index_path: &std::path::Path,
+    spec: &mut DownloadSpec,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+    slots: std::sync::Arc<tokio::sync::Semaphore>,
+    waits: &[Duration],
+) -> Result<()> {
+    let mut failures = 0;
+    let mut farthest = 0;
+    let mut renewed = false;
+    loop {
+        let permit = tokio::select! {
+            biased;
+            _ = cancel_rx.wait_for(|&c| c) => anyhow::bail!("Cancelled"),
+            p = slots.clone().acquire_owned() => p.ok(),
+        };
+        let Err(e) = run_download_to(dir, index_path, spec.clone(), cancel_rx.clone()).await else {
+            return Ok(());
+        };
+        drop(permit);
+        match e.downcast_ref::<Stop>() {
+            Some(Stop::Interrupted(_)) => {}
+            Some(Stop::LinkGone(_)) if !renewed => {
+                renewed = true;
+                if renew_link(dir, spec).await {
+                    continue;
+                }
+                return Err(e);
+            }
+            _ => return Err(e),
+        }
+        // Only a file that can go on counts: a host that always starts over from the first byte
+        // must not be asked for the same gigabytes for ever.
+        let part = dir.join(part_filename(&spec.key, &spec.url));
+        let reached = std::fs::metadata(&part).map_or(0, |m| m.len());
+        if reached >= farthest + RETRY_PROGRESS && read_part_validator(&part).is_some() {
+            failures = 0;
+            farthest = reached;
+        }
+        let Some(wait) = waits.get(failures) else {
+            return Err(e);
+        };
+        failures += 1;
+        tokio::select! {
+            biased;
+            _ = cancel_rx.wait_for(|&c| c) => anyhow::bail!("Cancelled"),
+            () = tokio::time::sleep(*wait) => {}
+        }
+    }
+}
+
+/// Ask the add-ons again for the file `spec` was downloading: a link can expire during a long
+/// download or while the app was closed. Only the very same file name will do, so the viewer never
+/// gets another release than the one they chose.
+async fn renew_link(dir: &std::path::Path, spec: &mut DownloadSpec) -> bool {
+    let Some(name) = spec.filename.clone().filter(|n| !n.trim().is_empty()) else {
+        return false;
+    };
+    let Ok((found, _)) = sources(&spec.media.kind, &spec.video_id).await else {
+        return false;
+    };
+    let fresh = found
+        .into_iter()
+        .find(|s| s.kind == SourceKind::Direct && s.filename == name && s.url != spec.url);
+    let Some(fresh) = fresh else { return false };
+    adopt_link(dir, spec, fresh.url, fresh.headers);
+    true
+}
+
+/// Go on with another link to the same file. What was downloaded so far moves along; the host's
+/// validator decides whether it is still good.
+fn adopt_link(
+    dir: &std::path::Path,
+    spec: &mut DownloadSpec,
+    url: String,
+    headers: Vec<(String, String)>,
+) {
+    let old = dir.join(part_filename(&spec.key, &spec.url));
+    let new = dir.join(part_filename(&spec.key, &url));
+    if std::fs::rename(&old, &new).is_ok() {
+        let _ = std::fs::rename(part_meta_path(&old), part_meta_path(&new));
+    }
+    spec.url = url;
+    spec.headers = headers;
+    if let Ok(mut g) = ACTIVE_DOWNLOADS.lock() {
+        if let Some(map) = g.as_mut() {
+            if let Some(job) = map
+                .get_mut(&spec.key)
+                .filter(|j| j.generation == spec.generation)
+            {
+                job.spec = spec.clone();
+                save_queue(map);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -733,7 +1065,7 @@ async fn send_download_request(
         let resp = req
             .send()
             .await
-            .map_err(|_| anyhow!("Could not reach download source"))?;
+            .map_err(|_| Stop::Interrupted("Could not reach the download source".into()))?;
         if resp.status().is_redirection() {
             if let Some(loc) = resp
                 .headers()
@@ -834,12 +1166,17 @@ async fn run_download_to(
         } else {
             (false, 0u64, None)
         };
-    let mut resp = resp.error_for_status().map_err(|e| {
-        anyhow!(
-            "Download failed (HTTP {})",
-            e.status().map(|s| s.as_u16()).unwrap_or(0)
-        )
-    })?;
+    match resp.status().as_u16() {
+        status @ (401 | 403 | 404 | 410) => return Err(Stop::LinkGone(status).into()),
+        status @ (408 | 429 | 500..=599) => {
+            let why = format!("The download source is not answering (HTTP {status})");
+            return Err(Stop::Interrupted(why).into());
+        }
+        status if resp.status().is_client_error() => {
+            anyhow::bail!("Download failed (HTTP {status})")
+        }
+        _ => {}
+    }
     // Fresh requests must receive a full 200 OK body, never a partial 206 slice.
     if !resumed && resp.status() != reqwest::StatusCode::OK {
         anyhow::bail!(
@@ -857,6 +1194,19 @@ async fn run_download_to(
             }
         })
     });
+    if let Some(total) = total {
+        // A new start gives back what the old partial file holds.
+        let reused = if resumed {
+            0
+        } else {
+            std::fs::metadata(&part_path).map_or(0, |m| m.len())
+        };
+        let free = free_space(dir).map(|free| {
+            free.saturating_add(reused)
+                .saturating_sub(promised_bytes(&key))
+        });
+        check_space(total.saturating_sub(written), free)?;
+    }
     if let Ok(mut g) = ACTIVE_DOWNLOADS.lock() {
         if let Some(job) = g
             .as_mut()
@@ -891,10 +1241,12 @@ async fn run_download_to(
                 cleanup_part(&part_path);
                 anyhow::bail!("Cancelled");
             }
-            c = resp.chunk() => c.map_err(|_| anyhow!("Connection interrupted"))?,
+            c = resp.chunk() => c.map_err(|_| Stop::Interrupted("Connection interrupted".into()))?,
         };
         let Some(chunk) = next else { break };
-        file.write_all(&chunk).await?;
+        if let Err(e) = file.write_all(&chunk).await {
+            return Err(write_failed(e, &part_path));
+        }
         written = written.saturating_add(chunk.len() as u64);
         if last_update.elapsed() >= Duration::from_millis(250) {
             last_update = std::time::Instant::now();
@@ -909,10 +1261,13 @@ async fn run_download_to(
             }
         }
     }
-    file.flush().await?;
     // The bytes are on disk before the file takes its final name and the index points at it.
-    file.sync_all().await?;
+    let kept = match file.flush().await {
+        Ok(()) => file.sync_all().await,
+        Err(e) => Err(e),
+    };
     drop(file);
+    kept.map_err(|e| write_failed(e, &part_path))?;
     if *cancel_rx.borrow() {
         cleanup_part(&part_path);
         anyhow::bail!("Cancelled");
@@ -923,6 +1278,10 @@ async fn run_download_to(
             written == expected,
             "Download size mismatch ({written}/{expected} bytes)"
         );
+    }
+    if let Some(why) = not_a_video(&read_head(&part_path)?) {
+        cleanup_part(&part_path);
+        anyhow::bail!(why);
     }
     let _g = DOWNLOADS_LOCK.lock();
     // An unreadable index is never replaced by a list holding only this download: the finished
@@ -961,10 +1320,268 @@ async fn run_download_to(
     Ok(())
 }
 
+/// One test at a time on the shared test store's downloads, starting from an empty list.
+#[cfg(test)]
+pub(crate) fn downloads_test_turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    *DOWNLOADS_CACHE.lock().unwrap() = None;
+    let _ = std::fs::remove_file(downloads_index_path());
+    let _ = std::fs::remove_file(index_sidecar(&downloads_index_path(), ".bak"));
+    turn
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    /// What a test server says to one request.
+    type Answer = Box<dyn Fn(&str) -> Vec<u8> + Send>;
+
+    /// Answers one connection after the other with `answer(request)`, then closes it.
+    fn serve(answers: Vec<Answer>) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for answer in answers {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let _ = sock.write_all(&answer(&request));
+                asked.push(request);
+            }
+            asked
+        });
+        (addr, server)
+    }
+
+    /// The answer to `request` for `film` from its Range on, cut off after `sends` bytes.
+    fn film_answer(film: &[u8], request: &str, sends: usize) -> Vec<u8> {
+        let from = request
+            .split("range: bytes=")
+            .nth(1)
+            .and_then(|r| r.split('-').next())
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(0);
+        let (status, range) = if from > 0 {
+            let end = film.len() - 1;
+            let range = format!("Content-Range: bytes {from}-{end}/{}\r\n", film.len());
+            ("206 Partial Content", range)
+        } else {
+            ("200 OK", String::new())
+        };
+        let rest = &film[from..];
+        let mut out = format!(
+            "HTTP/1.1 {status}\r\nETag: \"v1\"\r\n{range}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            rest.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(&rest[..sends.min(rest.len())]);
+        out
+    }
+
+    fn spec_for(id: &str, url: String) -> DownloadSpec {
+        let media = Media::from_json(
+            &json!({"id": id, "type": "movie", "name": "Film"}),
+            "https://catalog.invalid/manifest.json",
+        )
+        .unwrap();
+        DownloadSpec {
+            key: download_key(&media.key(), id),
+            media,
+            video_id: id.into(),
+            title: "Film".into(),
+            subtitle: "2020".into(),
+            url,
+            headers: vec![("X-Test".into(), "1".into())],
+            filename: Some("Film.2020.mkv".into()),
+            generation: 0,
+        }
+    }
+
+    fn quick(
+        dir: &std::path::Path,
+        spec: &mut DownloadSpec,
+        waits: &[Duration],
+    ) -> Result<Vec<DownloadEntry>> {
+        let files = dir.join("files");
+        let idx = dir.join("downloads.json");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let done = rt.block_on(run_with_retries(&files, &idx, spec, rx, slots, waits));
+        done.map(|()| read_index(&idx, &files))
+    }
+
+    fn files_in(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir.join("files")).map_or(0, |d| d.count())
+    }
+
+    #[test]
+    fn a_playlist_or_a_web_page_is_never_kept_as_a_film() {
+        for (body, says) in [
+            (&b"#EXTM3U\n#EXT-X-TARGETDURATION:6\n"[..], "streams only"),
+            (
+                b"\xEF\xBB\xBF<?xml version=\"1.0\"?>\n<MPD type=\"static\">",
+                "streams only",
+            ),
+            (b"\n<!DOCTYPE html><title>Sorry</title>", "web page"),
+            (b"{\"error\":\"not found\"}", "web page"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (addr, server) = serve(vec![Box::new(|_: &str| film_answer(body, "", 9999))]);
+            let mut spec = spec_for("tt1", format!("http://{addr}/watch"));
+            let e = quick(dir.path(), &mut spec, &[]).unwrap_err().to_string();
+            assert!(e.contains(says), "{e}");
+            assert_eq!(files_in(dir.path()), 0, "nothing stays on the disk");
+            server.join().unwrap();
+        }
+        // The first bytes of real containers.
+        for head in [
+            &b"\x1A\x45\xDF\xA3\x01"[..],
+            b"\0\0\0\x20ftypisom",
+            b"G@\0\x10",
+            b"RIFF\0\0\0\0AVI ",
+        ] {
+            assert_eq!(not_a_video(head), None);
+        }
+    }
+
+    #[test]
+    fn a_dropped_connection_goes_on_by_itself() {
+        let film: Vec<u8> = (0..50_000).map(|i| (i % 251) as u8).collect();
+        let (a, b) = (film.clone(), film.clone());
+        let (addr, server) = serve(vec![
+            Box::new(move |r| film_answer(&a, r, 20_000)),
+            Box::new(|_| b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n".to_vec()),
+            Box::new(move |r| film_answer(&b, r, usize::MAX)),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = spec_for("tt1", format!("http://{addr}/film.mkv"));
+        let soon = [Duration::from_millis(5); 2];
+        let list = quick(dir.path(), &mut spec, &soon).unwrap();
+        assert_eq!(std::fs::read(&list[0].path).unwrap(), film);
+        let asked = server.join().unwrap();
+        assert!(asked[2].contains("range: bytes=20000-"), "{}", asked[2]);
+        // Nobody answers any more: the last wait passes and the reason is given.
+        let e = quick(dir.path(), &mut spec, &soon).unwrap_err();
+        assert_eq!(e.to_string(), "Could not reach the download source");
+    }
+
+    #[test]
+    fn a_fresh_link_goes_on_with_the_same_file() {
+        let film: Vec<u8> = (0..50_000).map(|i| (i % 251) as u8).collect();
+        let f = film.clone();
+        let (addr, server) = serve(vec![
+            Box::new(|_| b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_vec()),
+            Box::new(move |r| film_answer(&f, r, usize::MAX)),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let files = dir.path().join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        // No file name to find it again by: the reason is given at once.
+        let mut spec = spec_for("tt1", format!("http://{addr}/old.mkv"));
+        spec.filename = None;
+        let part = files.join(part_filename(&spec.key, &spec.url));
+        std::fs::write(&part, &film[..30_000]).unwrap();
+        write_part_validator(&part, Some("\"v1\""));
+        let e = quick(dir.path(), &mut spec, &[]).unwrap_err().to_string();
+        assert!(e.contains("no longer works (HTTP 403)"), "{e}");
+        assert!(part.exists(), "what arrived is kept for a retry");
+        adopt_link(&files, &mut spec, format!("http://{addr}/new.mkv"), vec![]);
+        let list = quick(dir.path(), &mut spec, &[]).unwrap();
+        assert_eq!(std::fs::read(&list[0].path).unwrap(), film);
+        assert!(server.join().unwrap()[1].contains("range: bytes=30000-"));
+    }
+
+    #[test]
+    fn a_download_that_does_not_fit_is_refused_before_it_starts() {
+        assert!(check_space(5_000_000_000, Some(6_000_000_000)).is_ok());
+        assert!(check_space(5_000_000_000, None).is_ok());
+        let e = check_space(5_000_000_000, Some(5_100_000_000)).unwrap_err();
+        assert_eq!(e.to_string(), "Not enough space: needs 5.0 GB, 5.1 GB free");
+        let (addr, server) = serve(vec![Box::new(|_| {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 900000000000000000\r\n\r\nvideo".to_vec()
+        })]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = spec_for("tt1", format!("http://{addr}/film.mkv"));
+        let e = quick(dir.path(), &mut spec, &[]).unwrap_err().to_string();
+        assert!(e.starts_with("Not enough space"), "{e}");
+        assert_eq!(files_in(dir.path()), 0);
+        server.join().unwrap();
+        // A disk that filled up all the same is given back.
+        let part = dir.path().join("x.part");
+        std::fs::write(&part, b"video").unwrap();
+        write_failed(std::io::ErrorKind::StorageFull.into(), &part);
+        assert!(!part.exists());
+    }
+
+    #[test]
+    fn unfinished_downloads_come_back_after_a_restart() {
+        crate::init_test_backend();
+        let _turn = downloads_test_turn();
+        let film: Vec<u8> = (0..50_000).map(|i| (i % 251) as u8).collect();
+        let f = film.clone();
+        let (addr, server) = serve(vec![Box::new(move |r| film_answer(&f, r, usize::MAX))]);
+        let job = |id: &str, state: DownloadState| {
+            let spec = spec_for(id, format!("http://{addr}/{id}.mkv"));
+            let part = downloads_dir().join(part_filename(&spec.key, &spec.url));
+            std::fs::create_dir_all(downloads_dir()).unwrap();
+            std::fs::write(&part, &film[..30_000]).unwrap();
+            write_part_validator(&part, Some("\"v1\""));
+            let job = ActiveJob {
+                progress: DownloadProgress {
+                    key: spec.key.clone(),
+                    title: spec.title.clone(),
+                    downloaded: 0,
+                    total: None,
+                    state,
+                },
+                cancel_tx: tokio::sync::watch::channel(false).0,
+                spec,
+                generation: 1,
+            };
+            (job, part)
+        };
+        // What the last run left: one download under way, one that had failed.
+        let (running, _) = job("restart:1", DownloadState::Running);
+        let (failed, failed_part) = job("restart:2", DownloadState::Failed("Why".into()));
+        let queue = queue_path(&backend().data_dir);
+        std::fs::write(
+            &queue,
+            queue_json([&running, &failed].into_iter()).to_string(),
+        )
+        .unwrap();
+        resume_downloads();
+        let listed = |key: &str| active_downloads().into_iter().find(|d| d.key == key);
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while find_download(&running.spec.media.key(), "restart:1").is_none()
+            || listed(&running.spec.key).is_some()
+            || listed(&failed.spec.key).is_none()
+        {
+            assert!(std::time::Instant::now() < until, "not brought back");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(server.join().unwrap()[0].contains("range: bytes=30000-"));
+        let row = listed(&failed.spec.key).unwrap();
+        assert_eq!(row.state, DownloadState::Failed("Why".into()));
+        // Dismissed: the row, its file and its place in the queue go.
+        cancel_download(&failed.spec.key);
+        assert!(listed(&failed.spec.key).is_none() && !failed_part.exists());
+        flush_writes();
+        let left = read_queue(&std::fs::read_to_string(&queue).unwrap());
+        assert!(!left.iter().any(|(s, _)| s.video_id.starts_with("restart")));
+        // A web page an earlier version kept as a film is not played.
+        let entry = find_download(&running.spec.media.key(), "restart:1").unwrap();
+        std::fs::write(&entry.path, b"<!doctype html>").unwrap();
+        assert!(find_download(&running.spec.media.key(), "restart:1").is_none());
+    }
 
     #[test]
     fn offline_download_streams_to_disk_and_updates_index() {

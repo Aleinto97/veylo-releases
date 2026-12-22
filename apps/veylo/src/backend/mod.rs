@@ -229,10 +229,6 @@ pub fn init() -> Result<()> {
             accents: OnceLock::new(),
         })
         .map_err(|_| anyhow!("Backend already started"))?;
-    // Half-finished downloads nobody will resume (a week old) are swept, off the startup path.
-    if let Some(runtime) = RUNTIME.get() {
-        runtime.spawn_blocking(downloads::sweep_stale_parts);
-    }
     // Signed in: your devices' changes come in, and this one's go out, from launch on.
     start_sync();
     upload_pending_panic();

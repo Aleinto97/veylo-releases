@@ -68,6 +68,8 @@ enum Msg {
     Playing(u64, Result<(Box<Session>, Launch), String>),
     Changed(Film, bool),
     Forgotten(bool),
+    /// Something to tell the viewer about work done in the background.
+    Note(&'static str),
     Providers(u64, Vec<addons::Row>),
     ProvidersChecked(u64, Vec<addons::Row>, String),
     Installed(bool),
@@ -96,6 +98,7 @@ struct Launch {
     title: String,
     source: Option<(Film, String)>,
 }
+const STREAMS_ONLY: &str = "This source streams only and can\u{2019}t be downloaded.";
 /// What an open needs off the UI thread.
 struct Opener {
     id: u64,
@@ -616,6 +619,7 @@ impl App {
         {
             a.local(path);
         }
+        backend::resume_downloads();
         a.refresh();
         // Only a release build installed the way releases install looks for updates: a build run
         // from its build folder never offers to replace itself (`updater::enabled`). A development build can show the pill's
@@ -1374,7 +1378,60 @@ impl App {
         download: bool,
         selected: Option<backend::Source>,
     ) {
-        self.play_with(m, episode, download, selected, None);
+        if download {
+            self.download(m, episode, selected);
+        } else {
+            self.play_with(m, episode, selected, None);
+        }
+    }
+    /// Keeps `selected` (or the best source that is a file) for offline. Not an open: going to
+    /// another page, or playing something else, leaves it alone.
+    fn download(&mut self, m: &Film, episode: Option<String>, selected: Option<backend::Source>) {
+        let m = self.known(m);
+        let video = episode
+            .or_else(|| m.last_video_id.clone())
+            .unwrap_or_else(|| m.id.clone());
+        self.notify("Finding a source to download\u{2026}");
+        self.jobs.run(async move {
+            if backend::find_download(&m.key(), &video).is_some() {
+                return Msg::Note("Already available in Downloads.");
+            }
+            let source = match selected {
+                Some(s) => s,
+                None => {
+                    let ctx = backend::autoplay_context_for_media(&m, &video, None);
+                    let pick = backend::autoplay_for(&m.kind, &video, ctx).await;
+                    // Without a best source nothing could be checked: not worth gigabytes.
+                    if pick.best.is_none() {
+                        return Msg::Note(backend::no_source_message(pick.debrid.as_deref()));
+                    }
+                    match SourceChoices::from_pick(&pick).first_file() {
+                        Some(s) => s,
+                        None => return Msg::Note(STREAMS_ONLY),
+                    }
+                }
+            };
+            if source.kind != backend::SourceKind::Direct {
+                return Msg::Note(backend::no_source_message(None));
+            }
+            if backend::streams_only(&source.url) {
+                return Msg::Note(STREAMS_ONLY);
+            }
+            let started = backend::start_download(
+                (*m).clone(),
+                video,
+                m.name.clone(),
+                m.year.clone(),
+                source.url,
+                source.headers,
+                Some(source.filename),
+            );
+            Msg::Note(if started.is_ok() {
+                "Download started."
+            } else {
+                "Download unavailable."
+            })
+        });
     }
     /// Play's choice (or `selected`) for `m`'s video, with the title's other sources and, for
     /// a series, its episodes in the player. `episodes`: the list the player already has.
@@ -1382,7 +1439,6 @@ impl App {
         &mut self,
         m: &Film,
         episode: Option<String>,
-        download: bool,
         selected: Option<backend::Source>,
         episodes: Option<EpisodeChoices>,
     ) {
@@ -1439,9 +1495,6 @@ impl App {
                 }
             }
             let local = backend::find_download(&m.key(), &video);
-            if download && local.is_some() {
-                return Msg::Playing(id, Err("Already available in Downloads.".into()));
-            }
             let mut sources = SourceChoices::default();
             let mut why = backend::no_source_message(None);
             let mut others = None;
@@ -1463,36 +1516,12 @@ impl App {
                         unchecked: pick.best.is_none(),
                     });
                     // Nothing could be checked in time: opening the sources tells which one works.
-                    pick.best.or_else(|| {
-                        sources
-                            .get(0)
-                            .filter(|_| !download)
-                            .map(|first| first.source)
-                    })
+                    pick.best
+                        .or_else(|| sources.get(0).map(|first| first.source))
                 };
                 let Some(src) = source.filter(|s| s.kind == backend::SourceKind::Direct) else {
                     return Msg::Playing(id, Err(why.into()));
                 };
-                if download {
-                    let result = backend::start_download(
-                        (*m).clone(),
-                        video,
-                        m.name.clone(),
-                        m.year.clone(),
-                        src.url,
-                        src.headers,
-                        Some(src.filename),
-                    );
-                    return Msg::Playing(
-                        id,
-                        Err(if result.is_ok() {
-                            "Download started."
-                        } else {
-                            "Download unavailable."
-                        }
-                        .into()),
-                    );
-                }
                 sources.mark_current(&src.url);
                 (src.url, src.headers)
             };
@@ -1600,7 +1629,7 @@ impl App {
                 let episodes = p.lineup().episodes.clone();
                 match p.source.clone() {
                     Some((media, _)) => {
-                        self.play_with(&media, Some(ep.video_id), false, None, Some(episodes))
+                        self.play_with(&media, Some(ep.video_id), None, Some(episodes))
                     }
                     None => self.in_player_failure("This episode could not be opened."),
                 }
@@ -1722,6 +1751,7 @@ impl App {
                     self.library = list.into();
                     self.rank_at = Some(Instant::now());
                 }
+                Msg::Note(text) => self.notify(text),
                 Msg::Forgotten(ok) => {
                     if !ok {
                         self.notify("Could not remove from history.");
