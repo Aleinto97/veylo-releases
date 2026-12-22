@@ -138,7 +138,7 @@ fn data_dir() -> PathBuf {
 }
 
 #[cfg(not(target_os = "android"))]
-fn data_dir() -> PathBuf {
+pub(crate) fn data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("VEYLO_DX_DATA") {
         return PathBuf::from(dir);
     }
@@ -162,7 +162,7 @@ fn data_dir() -> PathBuf {
 }
 
 pub fn init() -> Result<()> {
-    // Android can launch the UI again in the same process (activity recreated): keep the backend.
+    // Once per process: the tests ask for it many times.
     if BACKEND.get().is_some() {
         return Ok(());
     }
@@ -229,10 +229,6 @@ pub fn init() -> Result<()> {
             accents: OnceLock::new(),
         })
         .map_err(|_| anyhow!("Backend already started"))?;
-    // Half-finished downloads nobody will resume (a week old) are swept, off the startup path.
-    if let Some(runtime) = RUNTIME.get() {
-        runtime.spawn_blocking(downloads::sweep_stale_parts);
-    }
     // Signed in: your devices' changes come in, and this one's go out, from launch on.
     start_sync();
     upload_pending_panic();
@@ -1554,30 +1550,6 @@ pub async fn earlier_part(m: &Media, watched: &HashSet<String>) -> Option<Media>
         return Some(part);
     }
     None
-}
-
-/// The trailers to play for a Picks card: curated artwork trailers first when available, the
-/// add-on's YouTube trailers after them as alternatives; the add-on's own list only when empty.
-pub fn official_first(tmdb: &[String], addon: &[Trailer]) -> Vec<Trailer> {
-    if tmdb.is_empty() {
-        return addon.to_vec();
-    }
-    let mut out: Vec<Trailer> = tmdb
-        .iter()
-        .map(|k| Trailer {
-            youtube: Some(k.clone()),
-            url: None,
-        })
-        .collect();
-    for t in addon {
-        if t.youtube.is_some() && !out.iter().any(|o| o.youtube == t.youtube) {
-            out.push(Trailer {
-                youtube: t.youtube.clone(),
-                url: None,
-            });
-        }
-    }
-    out
 }
 
 /// Whether a title can stand in a duel: a poster to show and a trailer to watch.
@@ -3751,33 +3723,6 @@ mod tests {
             play_order_for(std::slice::from_ref(&sdr), None, None),
             [sdr]
         );
-    }
-
-    #[test]
-    fn picks_trailers_are_tmdb_s_official_ones_first() {
-        let addon = vec![
-            Trailer {
-                youtube: None,
-                url: Some("https://x.invalid/trailer.mp4".into()),
-            },
-            Trailer {
-                youtube: Some("fan".into()),
-                url: None,
-            },
-        ];
-        let tmdb = vec!["official".to_owned(), "teaser".to_owned()];
-        let list = official_first(&tmdb, &addon);
-        assert_eq!(
-            list.iter()
-                .map(|t| t.youtube.clone().unwrap())
-                .collect::<Vec<_>>(),
-            ["official", "teaser", "fan"]
-        );
-        assert!(
-            list.iter().all(|t| t.url.is_none()),
-            "an add-on link must not jump ahead of TMDB's trailers"
-        );
-        assert_eq!(official_first(&[], &addon), addon);
     }
 
     #[test]

@@ -74,6 +74,14 @@ impl SourceChoices {
         }
     }
 
+    /// The first source with a file to keep offline: a playlist plays, but there is none.
+    pub fn first_file(&self) -> Option<Source> {
+        self.list
+            .iter()
+            .find(|s| !backend::streams_only(&s.url))
+            .cloned()
+    }
+
     /// Mark the entry with this link as playing (the session's opened link); None when absent.
     pub fn mark_current(&mut self, url: &str) -> Option<usize> {
         let key = link_key(url);
@@ -575,6 +583,19 @@ fn clip_format(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_download_takes_the_first_source_that_is_a_file() {
+        let list = SourceChoices::from_sources([
+            src("https://a.invalid/film.M3U8?token=x", ""),
+            src("https://a.invalid/film.mpd", ""),
+            src("https://a.invalid/get/film.m3u8/film.mkv", "Film.mkv"),
+        ]);
+        let file = list.first_file().unwrap();
+        assert_eq!(file.filename, "Film.mkv");
+        let streams = SourceChoices::from_sources([src("https://a.invalid/film.m3u8", "")]);
+        assert!(streams.first_file().is_none());
+    }
 
     fn src(url: &str, filename: &str) -> Source {
         Source {

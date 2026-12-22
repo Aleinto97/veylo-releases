@@ -53,7 +53,8 @@ enum Msg {
     PicksSpace(u64, Box<brain::Space>),
     MoodApplied(String, Option<Vec<f32>>),
     Results(u64, Result<(Films, Vec<String>), ()>),
-    Update(Option<crate::updater::Release>),
+    /// A newer release was found.
+    Update(crate::updater::Release),
     /// Install answered (the desktop app quits instead when the helper took over).
     UpdateDone(Result<crate::updater::Outcome, String>),
     /// A `stremio://` or `veylo://` add-on link's manifest, read for the confirmation dialog.
@@ -68,8 +69,12 @@ enum Msg {
     /// The source being opened did not play and the title's next one is tried.
     OpeningNext(u64),
     Playing(u64, Result<(Box<Session>, Launch), String>),
+    /// The theatre's clip can't be played, which says nothing about the title's other clips.
+    ClipUnavailable(u64, String),
     Changed(Film, bool),
     Forgotten(bool),
+    /// Something to tell the viewer about work done in the background.
+    Note(&'static str),
     Providers(u64, Vec<addons::Row>),
     ProvidersChecked(u64, Vec<addons::Row>, String),
     Installed(bool),
@@ -94,10 +99,13 @@ enum Msg {
 #[derive(Clone)]
 struct Launch {
     url: String,
+    /// The sound's own link, when `url` is the picture alone (a YouTube trailer's fallback).
+    audio_url: Option<String>,
     headers: Vec<(String, String)>,
     title: String,
     source: Option<(Film, String)>,
 }
+const STREAMS_ONLY: &str = "This source streams only and can\u{2019}t be downloaded.";
 /// What an open needs off the UI thread.
 struct Opener {
     id: u64,
@@ -124,6 +132,7 @@ impl Opener {
             let session = |l: &Launch, cancel| {
                 Session::open(
                     l.url.clone(),
+                    l.audio_url.clone(),
                     l.headers.clone(),
                     l.title.clone(),
                     l.source.clone(),
@@ -141,6 +150,7 @@ impl Opener {
                     &self.ticket,
                     |source, cancel| {
                         launch.url = source.url.clone();
+                        launch.audio_url = None;
                         launch.headers = source.headers.clone();
                         session(&launch, cancel)
                     },
@@ -199,6 +209,21 @@ pub(crate) struct Theatre {
     /// The clip being opened or played.
     pub index: usize,
     pub phase: TheatrePhase,
+    /// The clips that would not play so far, while any clip will do (the Trailer button). `None`:
+    /// the viewer picked this very clip.
+    pub tried: Option<Vec<usize>>,
+}
+/// How many clips of a title the Trailer button tries before it says that none plays.
+const MAX_CLIPS_TRIED: usize = 4;
+/// The clip to try once those in `tried` would not play: the next trailer, else the next clip.
+fn next_clip_after_failure(clips: &[TrailerClip], tried: &[usize]) -> Option<usize> {
+    if tried.len() >= MAX_CLIPS_TRIED {
+        return None;
+    }
+    let left = || (0..clips.len()).filter(|i| !tried.contains(i));
+    left()
+        .find(|&i| clips[i].kind.eq_ignore_ascii_case("trailer"))
+        .or_else(|| left().next())
 }
 impl Theatre {
     /// `None` without clips; an index past the end opens the first clip.
@@ -216,7 +241,19 @@ impl Theatre {
             clips: clips.into(),
             index,
             phase: TheatrePhase::Loading,
+            tried: None,
         })
+    }
+    /// The clip on the card would not play: the next one to try, if any clip will do.
+    fn after_failure(&mut self) -> Option<usize> {
+        let tried = self.tried.as_mut()?;
+        tried.push(self.index);
+        let next = next_clip_after_failure(&self.clips, tried);
+        if next.is_none() {
+            // None of them played: the card is about the title's trailer again.
+            self.index = tried[0];
+        }
+        next
     }
     pub(crate) fn clip(&self) -> &TrailerClip {
         &self.clips[self.index]
@@ -625,6 +662,7 @@ impl App {
         {
             a.local(path);
         }
+        backend::resume_downloads();
         a.refresh();
         // Only a release build installed the way releases install looks for updates: a build run
         // from its build folder never offers to replace itself (`updater::enabled`). A development build can show the pill's
@@ -638,8 +676,12 @@ impl App {
             a.update = Some(crate::updater::Release::preview("9.9.9"));
             a.update_step = step;
         } else if crate::updater::enabled() {
-            a.jobs
-                .run(async { Msg::Update(crate::updater::check().await) });
+            let jobs = a.jobs.clone();
+            if let Ok(runtime) = backend::runtime() {
+                runtime.spawn(crate::updater::watch(move |release| {
+                    jobs.post(Msg::Update(release))
+                }));
+            }
         }
         a
     }
@@ -1211,11 +1253,30 @@ impl App {
             self.theatre = None;
         }
     }
-    /// Opens the in-app trailer theatre on clip `index` of `clips` (the film page's Trailer
-    /// button and its Trailers & Clips cards).
+    /// The film page's Trailer button: clip `index` of `clips` in the in-app theatre, or the
+    /// title's next one when YouTube does not play that one here.
+    pub(crate) fn play_any_trailer(
+        &mut self,
+        title: String,
+        clips: Vec<TrailerClip>,
+        index: usize,
+    ) {
+        self.open_theatre(title, clips, index, Some(vec![]));
+    }
+    /// A Trailers & Clips card: that clip in the in-app theatre, and no other.
     pub(crate) fn play_trailer(&mut self, title: String, clips: Vec<TrailerClip>, index: usize) {
+        self.open_theatre(title, clips, index, None);
+    }
+    fn open_theatre(
+        &mut self,
+        title: String,
+        clips: Vec<TrailerClip>,
+        index: usize,
+        tried: Option<Vec<usize>>,
+    ) {
         match Theatre::new(title, clips, index) {
-            Some(t) => {
+            Some(mut t) => {
+                t.tried = tried;
                 let index = t.index;
                 self.theatre = Some(t);
                 self.open_theatre_clip(index);
@@ -1223,9 +1284,13 @@ impl App {
             None => self.notify("No playable trailer for this title."),
         }
     }
-    /// The theatre's error card: try the same clip again.
+    /// The theatre's error card: try again.
     pub(crate) fn retry_trailer(&mut self) {
-        if let Some(index) = self.theatre.as_ref().map(|t| t.index) {
+        if let Some(t) = self.theatre.as_mut() {
+            if let Some(tried) = &mut t.tried {
+                tried.clear();
+            }
+            let index = t.index;
             self.open_theatre_clip(index);
         }
     }
@@ -1290,16 +1355,17 @@ impl App {
         self.begin_open(async move {
             let resolved = match crate::youtube::resolve(&clip.id).await {
                 Ok(r) => r,
+                // Not when YouTube is out of reach: the other clips would fail alike.
+                Err(e) if e.is::<crate::youtube::Unavailable>() => {
+                    return Msg::ClipUnavailable(id, trailer_error(&e))
+                }
                 Err(e) => return Msg::Playing(id, Err(trailer_error(&e))),
             };
             // Best first; a stream that will not open hands over to the next one.
-            for stream in resolved
-                .streams
-                .into_iter()
-                .filter(|s| s.audio_url.is_none())
-            {
+            for stream in resolved.streams {
                 let launch = Launch {
                     url: stream.url,
+                    audio_url: stream.audio_url,
                     headers: stream.headers,
                     title: title.clone(),
                     source: None,
@@ -1310,7 +1376,15 @@ impl App {
                 let session = tokio::task::spawn_blocking(move || {
                     ticket.open(|cancel| {
                         Session::open(
-                            l.url, l.headers, l.title, None, 0., hardware, &presenter, ctx_ui,
+                            l.url,
+                            l.audio_url,
+                            l.headers,
+                            l.title,
+                            None,
+                            0.,
+                            hardware,
+                            &presenter,
+                            ctx_ui,
                             cancel,
                         )
                     })
@@ -1323,7 +1397,7 @@ impl App {
                     return Msg::Playing(id, Ok((Box::new(p), launch)));
                 }
             }
-            Msg::Playing(id, Err("This trailer could not be played.".into()))
+            Msg::ClipUnavailable(id, "This trailer could not be played.".into())
         });
     }
     fn opener(&self) -> Opener {
@@ -1384,6 +1458,7 @@ impl App {
         }
         let launch = Launch {
             url: path,
+            audio_url: None,
             headers: vec![],
             title,
             source: None,
@@ -1425,7 +1500,60 @@ impl App {
         download: bool,
         selected: Option<backend::Source>,
     ) {
-        self.play_with(m, episode, download, selected, None);
+        if download {
+            self.download(m, episode, selected);
+        } else {
+            self.play_with(m, episode, selected, None);
+        }
+    }
+    /// Keeps `selected` (or the best source that is a file) for offline. Not an open: going to
+    /// another page, or playing something else, leaves it alone.
+    fn download(&mut self, m: &Film, episode: Option<String>, selected: Option<backend::Source>) {
+        let m = self.known(m);
+        let video = episode
+            .or_else(|| m.last_video_id.clone())
+            .unwrap_or_else(|| m.id.clone());
+        self.notify("Finding a source to download\u{2026}");
+        self.jobs.run(async move {
+            if backend::find_download(&m.key(), &video).is_some() {
+                return Msg::Note("Already available in Downloads.");
+            }
+            let source = match selected {
+                Some(s) => s,
+                None => {
+                    let ctx = backend::autoplay_context_for_media(&m, &video, None);
+                    let pick = backend::autoplay_for(&m.kind, &video, ctx).await;
+                    // Without a best source nothing could be checked: not worth gigabytes.
+                    if pick.best.is_none() {
+                        return Msg::Note(backend::no_source_message(pick.debrid.as_deref()));
+                    }
+                    match SourceChoices::from_pick(&pick).first_file() {
+                        Some(s) => s,
+                        None => return Msg::Note(STREAMS_ONLY),
+                    }
+                }
+            };
+            if source.kind != backend::SourceKind::Direct {
+                return Msg::Note(backend::no_source_message(None));
+            }
+            if backend::streams_only(&source.url) {
+                return Msg::Note(STREAMS_ONLY);
+            }
+            let started = backend::start_download(
+                (*m).clone(),
+                video,
+                m.name.clone(),
+                m.year.clone(),
+                source.url,
+                source.headers,
+                Some(source.filename),
+            );
+            Msg::Note(if started.is_ok() {
+                "Download started."
+            } else {
+                "Download unavailable."
+            })
+        });
     }
     /// Play's choice (or `selected`) for `m`'s video, with the title's other sources and, for
     /// a series, its episodes in the player. `episodes`: the list the player already has.
@@ -1433,7 +1561,6 @@ impl App {
         &mut self,
         m: &Film,
         episode: Option<String>,
-        download: bool,
         selected: Option<backend::Source>,
         episodes: Option<EpisodeChoices>,
     ) {
@@ -1490,9 +1617,6 @@ impl App {
                 }
             }
             let local = backend::find_download(&m.key(), &video);
-            if download && local.is_some() {
-                return Msg::Playing(id, Err("Already available in Downloads.".into()));
-            }
             let mut sources = SourceChoices::default();
             let mut why = backend::no_source_message(None);
             let mut others = None;
@@ -1514,36 +1638,12 @@ impl App {
                         unchecked: pick.best.is_none(),
                     });
                     // Nothing could be checked in time: opening the sources tells which one works.
-                    pick.best.or_else(|| {
-                        sources
-                            .get(0)
-                            .filter(|_| !download)
-                            .map(|first| first.source)
-                    })
+                    pick.best
+                        .or_else(|| sources.get(0).map(|first| first.source))
                 };
                 let Some(src) = source.filter(|s| s.kind == backend::SourceKind::Direct) else {
                     return Msg::Playing(id, Err(why.into()));
                 };
-                if download {
-                    let result = backend::start_download(
-                        (*m).clone(),
-                        video,
-                        m.name.clone(),
-                        m.year.clone(),
-                        src.url,
-                        src.headers,
-                        Some(src.filename),
-                    );
-                    return Msg::Playing(
-                        id,
-                        Err(if result.is_ok() {
-                            "Download started."
-                        } else {
-                            "Download unavailable."
-                        }
-                        .into()),
-                    );
-                }
                 sources.mark_current(&src.url);
                 (src.url, src.headers)
             };
@@ -1577,6 +1677,7 @@ impl App {
             };
             let launch = Launch {
                 url: path,
+                audio_url: None,
                 headers,
                 title: m.name.clone(),
                 source: Some((m, video)),
@@ -1629,6 +1730,7 @@ impl App {
                 lineup.sources.mark_current(&choice.source.url);
                 let launch = Launch {
                     url: choice.source.url,
+                    audio_url: None,
                     headers: choice.source.headers,
                     ..launch
                 };
@@ -1651,7 +1753,7 @@ impl App {
                 let episodes = p.lineup().episodes.clone();
                 match p.source.clone() {
                     Some((media, _)) => {
-                        self.play_with(&media, Some(ep.video_id), false, None, Some(episodes))
+                        self.play_with(&media, Some(ep.video_id), None, Some(episodes))
                     }
                     None => self.in_player_failure("This episode could not be opened."),
                 }
@@ -1684,6 +1786,7 @@ impl App {
                     .to_owned();
                 let launch = Launch {
                     url: clip.url,
+                    audio_url: None,
                     headers: vec![],
                     title: format!("{base} · {}", clip.label),
                     source: None,
@@ -1697,6 +1800,22 @@ impl App {
         match self.player.as_mut() {
             Some(p) => p.open_failed(message),
             None => self.notify(message.to_owned()),
+        }
+    }
+    /// The theatre's clip would not open: the title's next one, or the error card (inside the
+    /// player, its notice).
+    fn clip_unavailable(&mut self, why: String) {
+        self.play_job = None;
+        self.opening = false;
+        match self.theatre.as_mut().filter(|_| self.player.is_none()) {
+            Some(t) => match t.after_failure() {
+                Some(next) => self.open_theatre_clip(next),
+                None => {
+                    backend::report_playback_failure("trailer_unavailable");
+                    t.phase = TheatrePhase::Failed(why);
+                }
+            },
+            None => self.in_player_failure(&why),
         }
     }
     fn events(&mut self) {
@@ -1774,6 +1893,7 @@ impl App {
                     self.library = list.into();
                     self.rank_at = Some(Instant::now());
                 }
+                Msg::Note(text) => self.notify(text),
                 Msg::Forgotten(ok) => {
                     if !ok {
                         self.notify("Could not remove from history.");
@@ -1844,7 +1964,7 @@ impl App {
                     }
                 }
                 Msg::Update(release) => {
-                    self.update = release;
+                    crate::updater::offer_found(&mut self.update, &mut self.update_step, release);
                 }
                 Msg::UpdateDone(result) => {
                     self.update_step = crate::updater::Step::after(result);
@@ -1920,6 +2040,7 @@ impl App {
                         p.trying_another();
                     }
                 }
+                Msg::ClipUnavailable(id, why) if id == self.play_id => self.clip_unavailable(why),
                 Msg::Playing(id, r) if id == self.play_id => {
                     self.play_job = None;
                     self.opening = false;
@@ -1949,7 +2070,10 @@ impl App {
                         }
                         // A trailer that never reached the player: the theatre's error card.
                         Err(e) => match self.theatre.as_mut().filter(|_| self.player.is_none()) {
-                            Some(t) => t.phase = TheatrePhase::Failed(e),
+                            Some(t) => {
+                                backend::report_playback_failure("trailer_not_opened");
+                                t.phase = TheatrePhase::Failed(e);
+                            }
                             None => self.in_player_failure(&e),
                         },
                     }
@@ -2289,6 +2413,27 @@ impl eframe::App for App {
             view::swallow_vertical(ctx, raw_input);
         }
     }
+    /// Also called while the window is hidden, unlike `ui`.
+    #[cfg(any(windows, target_os = "linux"))]
+    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        use crate::instance::{self, Request};
+        // Veylo was started again: this copy opens what that one was given, in front.
+        if let Some(request) = instance::take(ctx) {
+            match request {
+                Request::Show => {}
+                Request::Link(raw) => {
+                    if let Some(url) = addons::parse_deep_link(&raw) {
+                        crate::keep_launch_link(url);
+                    }
+                }
+                Request::File(path) => self.local(path.to_string_lossy().into_owned()),
+            }
+            instance::raise(ctx);
+        }
+        if self.addon_link.is_none() {
+            self.addon_link = crate::take_launch_link().map(view::addon_link::AddonLink::new);
+        }
+    }
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &root.ctx().clone();
         let start = self.profile.as_ref().map(|_| Instant::now());
@@ -2388,6 +2533,8 @@ impl eframe::App for App {
         [0., 0., 0., 1.]
     }
     fn on_exit(&mut self, _gl: Option<&egui_glow::glow::Context>) {
+        #[cfg(any(windows, target_os = "linux"))]
+        crate::instance::close();
         self.player = None;
         // The GL renderer goes while eframe's context is still current.
         self.presenter.destroy_gl();
@@ -2524,6 +2671,41 @@ mod tests {
         assert!(!t.overlay());
         assert_eq!(list.mark_current(&next.url), Some(1));
         assert_eq!(t.lineup_clips().current(), Some(1));
+    }
+
+    #[test]
+    fn a_clip_that_will_not_play_hands_over_to_the_next_trailer() {
+        let clip = |id: &str, kind: &str| TrailerClip {
+            id: id.into(),
+            name: String::new(),
+            kind: kind.into(),
+        };
+        let list = vec![
+            clip("aaaaaaaaaaa", "Clip"),
+            clip("bbbbbbbbbbb", "Trailer"),
+            clip("ccccccccccc", "Teaser"),
+            clip("ddddddddddd", "trailer"),
+            clip("eeeeeeeeeee", "Clip"),
+            clip("fffffffffff", "Clip"),
+        ];
+        let mut t = Theatre::new("Dune".into(), list, 1).unwrap();
+        // A clip picked by hand is the only one tried.
+        assert_eq!(t.after_failure(), None);
+        assert_eq!(t.index, 1);
+        // The Trailer button: the other trailer first, then the rest in their order, a few at most.
+        t.tried = Some(vec![]);
+        for next in [3, 0, 2] {
+            assert_eq!(t.after_failure(), Some(next));
+            t.index = next;
+        }
+        assert_eq!(t.after_failure(), None);
+        assert_eq!(t.index, 1, "the card names the title's trailer again");
+        // Every clip tried once, never twice.
+        let mut two = Theatre::new("Dune".into(), clips(), 0).unwrap();
+        two.tried = Some(vec![]);
+        assert_eq!(two.after_failure(), Some(1));
+        two.index = 1;
+        assert_eq!(two.after_failure(), None);
     }
 
     #[test]

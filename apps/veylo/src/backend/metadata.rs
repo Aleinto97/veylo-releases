@@ -720,18 +720,6 @@ pub async fn artwork(m: &Media) -> Option<Artwork> {
     }
 }
 
-/// Shrink a TMDB backdrop URL to `w300` for the blurred 72px `.ambient` glow: visually identical
-/// after blur, 16x smaller GPU texture, and decodes in ~10ms instead of stalling WebView frames.
-pub fn ambient_url(url: &str) -> String {
-    if url.contains("image.tmdb.org/t/p/") {
-        url.replacen("/original/", "/w300/", 1)
-            .replacen("/w1280/", "/w300/", 1)
-            .replacen("/w780/", "/w300/", 1)
-    } else {
-        url.to_owned()
-    }
-}
-
 /// Hero artwork kept per title: when it was made, and whether it is degraded (a source was
 /// down, or there was no backdrop yet). Complete artwork is kept 30 minutes; a degraded one
 /// only 90 seconds, so a slow or failed source is asked again soon.
@@ -747,33 +735,6 @@ fn art_entry_fresh(entry: &ArtEntry) -> bool {
         } else {
             TITLE_ART_TTL
         }
-}
-
-/// Clear session artwork caches (called when the user toggles BetterPosters).
-pub fn clear_artwork_caches() {
-    if let Some(c) = TITLE_ART_CACHE.get() {
-        if let Ok(mut m) = c.lock() {
-            m.clear();
-        }
-    }
-    if let Some(c) = ARTWORK.get() {
-        if let Ok(mut m) = c.lock() {
-            m.clear();
-        }
-    }
-    if let Some(c) = BP_CACHE.get() {
-        if let Ok(mut m) = c.lock() {
-            m.clear();
-        }
-    }
-    if let Some(c) = ELF_CACHE.get() {
-        if let Ok(mut m) = c.lock() {
-            m.clear();
-        }
-    }
-    // Title details merge BetterPosters' values: they follow the toggle too.
-    clear_title_meta_cache();
-    clear_quality_cache();
 }
 
 /// Synchronously read cached title hero artwork from this session so re-opening a title paints
@@ -796,39 +757,6 @@ pub fn cached_artwork(m: &Media) -> Option<Artwork> {
     ARTWORK.get()?.lock().ok()?.get(&imdb).cloned()
 }
 
-/// Extra hero stills already known for a title. None: Veylo no longer queries a stills-only
-/// source (JustWatch's API was undocumented); the Metahub frame in `title_artwork_fast` and the
-/// add-ons' own backdrops fill the hero instead. Kept so callers need no change.
-pub fn cached_title_stills(_m: &Media) -> Option<Vec<String>> {
-    None
-}
-
-/// Optional extra hero stills fetched apart from the primary artwork: none (see above).
-pub async fn title_stills(_m: &Media) -> Vec<String> {
-    Vec::new()
-}
-
-/// Merge extra stills into hero artwork without displacing an existing primary backdrop.
-pub fn merge_title_stills(art: Option<Artwork>, stills: &[String]) -> Option<Artwork> {
-    if stills.is_empty() {
-        return art;
-    }
-    let mut out = art.unwrap_or_default();
-    let mut iter = stills.iter().cloned();
-    if out.backdrop.is_none() {
-        out.backdrop = iter.next();
-    }
-    for s in iter {
-        if out.stills.len() >= 4 {
-            break;
-        }
-        if Some(s.as_str()) != out.backdrop.as_deref() && !out.stills.contains(&s) {
-            out.stills.push(s);
-        }
-    }
-    Some(out)
-}
-
 /// Fast title hero artwork (~90-200ms): runs BetterPosters + keyless ElfHosted in parallel
 /// without waiting on slower TVmaze/AniList/Wikidata calls.
 pub async fn title_artwork_fast(m: &Media) -> Option<Artwork> {
@@ -844,11 +772,7 @@ pub async fn title_artwork_fast(m: &Media) -> Option<Artwork> {
         (None, Some(e)) => Some(e),
         (None, None) => None,
     };
-    if let Some(cached_stills) = cached_title_stills(m) {
-        out = merge_title_stills(out, &cached_stills);
-    }
-    // Fallback second frame via Metahub (usually a distinct textless backdrop from BetterPosters)
-    // when no stills are cached yet for this IMDb title.
+    // A second frame via Metahub (usually a distinct textless backdrop from BetterPosters).
     if let Some(ref mut art) = out {
         if art.stills.is_empty() && art.backdrop.is_some() {
             if let Some(imdb) = imdb_of(m) {
@@ -916,112 +840,6 @@ pub(super) fn tvmaze_genres(s: &Value) -> Vec<String> {
         genres.push("Animation".into());
     }
     genres
-}
-
-pub(super) static TVMAZE: OnceLock<tokio::sync::OnceCell<Vec<Value>>> = OnceLock::new();
-
-/// Series from TVmaze (free, no key): popular, well-rated shows with IMDb ids, sampled across
-/// its index once per session, as Cinemeta titles so they open and play like any other.
-pub async fn tvmaze_candidates(
-    selected_genres: Vec<String>,
-    style: Style,
-    from: Option<i32>,
-    to: Option<i32>,
-) -> Vec<Media> {
-    let cell = TVMAZE.get_or_init(tokio::sync::OnceCell::new);
-    // An empty answer (offline, TVmaze down) is not kept: the next visit asks again.
-    let shows = cell
-        .get_or_try_init(|| async {
-            // Fetch sampled pages with bounded concurrency (4 at a time) instead of 16 sequential requests.
-            let all = on_runtime(async move {
-                let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
-                let mut jobs = tokio::task::JoinSet::new();
-                for page in [
-                    0u32, 4, 8, 12, 16, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70,
-                ] {
-                    let gate = gate.clone();
-                    jobs.spawn(async move {
-                        let _permit = gate.acquire_owned().await;
-                        let r = backend()
-                            .http
-                            .get(format!("https://api.tvmaze.com/shows?page={page}"))
-                            .send()
-                            .await
-                            .ok()?
-                            .error_for_status()
-                            .ok()?;
-                        r.json::<Vec<Value>>().await.ok()
-                    });
-                }
-                let mut all = Vec::new();
-                while let Some(done) = jobs.join_next().await {
-                    if let Ok(Some(list)) = done {
-                        all.extend(list.into_iter().filter(|s| {
-                            s["externals"]["imdb"].is_string()
-                                && s["weight"].as_i64().unwrap_or(0) >= 70
-                                && s["rating"]["average"].as_f64().unwrap_or(0.0) >= 6.8
-                        }));
-                    }
-                }
-                all
-            })
-            .await
-            .unwrap_or_default();
-            if all.is_empty() {
-                Err(())
-            } else {
-                Ok(all)
-            }
-        })
-        .await;
-    let Ok(shows) = shows else { return Vec::new() };
-    let wanted: Vec<String> = selected_genres
-        .iter()
-        .map(|g| match g.to_lowercase().as_str() {
-            "sci-fi" | "science fiction" => "science-fiction".to_owned(),
-            x => x.to_owned(),
-        })
-        .collect();
-    let mut out: Vec<(f64, Media)> = shows
-        .iter()
-        .filter_map(|s| {
-            let genres = tvmaze_genres(s);
-            let lower: Vec<String> = genres
-                .iter()
-                .map(|g| g.to_lowercase().replace("sci-fi", "science-fiction"))
-                .collect();
-            let animated = lower.iter().any(|g| g == "anime" || g == "animation");
-            match style {
-                Style::Animation if !animated => return None,
-                Style::Live if animated => return None,
-                _ => {}
-            }
-            if !wanted.iter().all(|w| lower.iter().any(|g| g == w)) {
-                return None;
-            }
-            // The years it aired: from its premiere to its end (or still running).
-            let year: i32 = s["premiered"]
-                .as_str()
-                .and_then(|d| d.get(..4))
-                .and_then(|y| y.parse().ok())
-                .unwrap_or(0);
-            let ended: Option<i32> = s["ended"]
-                .as_str()
-                .and_then(|d| d.get(..4))
-                .and_then(|y| y.parse().ok());
-            let last = ended.unwrap_or(9999);
-            if from.is_some_and(|f| year == 0 || last < f)
-                || to.is_some_and(|t| year == 0 || year > t)
-            {
-                return None;
-            }
-            let score = s["weight"].as_f64().unwrap_or(0.0)
-                + s["rating"]["average"].as_f64().unwrap_or(0.0) * 4.0;
-            tvmaze_media(s).map(|m| (score, m))
-        })
-        .collect();
-    out.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    out.into_iter().take(40).map(|(_, m)| m).collect()
 }
 
 /// Episode stills for one season: episode number -> high-resolution image URL.

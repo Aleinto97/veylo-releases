@@ -956,9 +956,6 @@ pub(super) async fn id_token_pub() -> Result<(String, String)> {
 pub(super) async fn commit_pub(token: &str, writes: Vec<Value>) -> Result<()> {
     commit(token, writes).await
 }
-pub(super) async fn get_doc_pub(token: &str, path: String) -> Result<Option<Value>> {
-    get_doc(token, path).await
-}
 pub(super) fn random_id_pub(bytes: usize) -> String {
     random_text(bytes).replace(['-', '_'], "x")
 }

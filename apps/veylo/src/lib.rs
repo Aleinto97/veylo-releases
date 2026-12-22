@@ -85,8 +85,9 @@ fn open_external(url: &str) {
     let _ = open::that_detached(url);
 }
 /// The add-on manifest a `stremio://` or `veylo://` link opened Veylo with, once: from the
-/// command line on desktop (the installers register `veylo-dx.exe "%1"` and `veylo %u`), from the
-/// activity's intent on Android (also while running). Only https manifests (`addons::parse_deep_link`).
+/// command line on desktop (the installers register `veylo-dx.exe "%1"` and `veylo %u`; while Veylo
+/// runs, `instance.rs` hands the second start's over), from the activity's intent on Android (also
+/// while running). Only https manifests (`addons::parse_deep_link`).
 fn take_launch_link() -> Option<String> {
     // A test link (`veylo://debug-play`, test builds only) is kept for the player instead.
     #[cfg(target_os = "android")]
@@ -107,6 +108,8 @@ mod art;
 mod art_disk;
 mod icons;
 mod insets;
+#[cfg(any(windows, target_os = "linux"))]
+mod instance;
 mod light;
 mod probe;
 mod touch;
@@ -153,11 +156,40 @@ pub fn run() {
     }
     #[cfg(not(target_os = "android"))]
     if let Some(url) = args.iter().skip(1).find_map(|a| addons::parse_deep_link(a)) {
-        if let Ok(mut slot) = LAUNCH_LINK.lock() {
-            *slot = Some(url);
+        keep_launch_link(url);
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let dir = backend::data_dir();
+        if instance::hand_over(&dir, &second_start(&args)) {
+            return;
         }
+        // Before the slower parts of starting, for the second click of a double click.
+        let _ = std::fs::create_dir_all(&dir);
+        instance::listen(&dir);
     }
     launch(Default::default());
+}
+#[cfg(not(target_os = "android"))]
+fn keep_launch_link(url: String) {
+    if let Ok(mut slot) = LAUNCH_LINK.lock() {
+        *slot = Some(url);
+    }
+}
+/// What this start would open, for the copy already running to open instead.
+#[cfg(any(windows, target_os = "linux"))]
+fn second_start(args: &[String]) -> instance::Request {
+    let link = args.iter().skip(1);
+    if let Some(link) = link.clone().find(|a| addons::parse_deep_link(a).is_some()) {
+        return instance::Request::Link(link.clone());
+    }
+    // The first argument, as `App::new` reads it; the other copy has its own working directory.
+    match args.get(1).map(std::path::Path::new) {
+        Some(file) if file.is_file() => {
+            std::path::absolute(file).map_or(instance::Request::Show, instance::Request::File)
+        }
+        _ => instance::Request::Show,
+    }
 }
 #[cfg(windows)]
 fn attach_parent_console() {

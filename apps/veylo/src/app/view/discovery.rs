@@ -2437,7 +2437,7 @@ impl App {
                 let m = if side == 0 { &a } else { &b };
                 let clips = card_trailers(self.extra(m));
                 if !clips.is_empty() {
-                    self.play_trailer(m.name.clone(), clips, 0);
+                    self.play_any_trailer(m.name.clone(), clips, 0);
                 }
             }
             (Some((side, Verdict::Save)), _) => {

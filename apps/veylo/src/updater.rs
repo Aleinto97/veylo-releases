@@ -1,11 +1,11 @@
 //! Updates from the public releases repo, on Windows, macOS, Linux and Android.
 //!
-//! At launch an installed copy asks GitHub for the latest release. A newer one with this
-//! platform's file and a verified SHA-256 is offered in the update pill (`app/view/chrome.rs`);
-//! Update downloads it, checks the SHA-256 and installs it: the desktop platforms hand the file to
-//! a small helper script that waits for Veylo to quit, swaps the install folder with a backup
-//! (rolled back when anything fails) and starts the new copy; Android hands the APK to the
-//! system installer (`crate::android::install_update`).
+//! At launch and every few hours an installed copy asks GitHub for the latest release. A newer one
+//! with this platform's file and a verified SHA-256 is offered in the update pill
+//! (`app/view/chrome.rs`); Update downloads it, checks the SHA-256 and installs it: the desktop
+//! platforms hand the file to a small helper script that waits for Veylo to quit, swaps the install
+//! folder with a backup (rolled back when anything fails) and starts the new copy; Android hands the
+//! APK to the system installer (`crate::android::install_update`).
 //!
 //! The release check, download and install scripts are the ones the Dioxus and Flutter clients
 //! used, so a release published for the native app installs over either of them and the other way
@@ -189,18 +189,6 @@ pub fn newer(latest: &str, current: &str) -> bool {
 
 const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// How the last release check ended. A definitive answer (a newer release, or none) is kept for
-/// the session; a transient failure (offline, rate limit, GitHub down) is remembered only briefly,
-/// so launching offline doesn't hide an update for the whole session.
-#[derive(Clone)]
-enum CheckState {
-    Done(Option<Release>),
-    Failed(std::time::Instant),
-}
-static CHECKED: std::sync::Mutex<Option<CheckState>> = std::sync::Mutex::new(None);
-/// A check is only repeated after a transient failure once this has passed.
-const RETRY_AFTER_FAILURE: std::time::Duration = std::time::Duration::from_secs(60);
-
 /// CI's stand-in for GitHub (`VEYLO_UPDATE_FEED`, see `tools/ci/fake-release.py`): honoured only
 /// as an http(s) URL on this machine's loopback, so it can never send an update elsewhere.
 fn feed() -> Option<&'static str> {
@@ -372,29 +360,56 @@ pub fn update_now() -> i32 {
     }
 }
 
-/// The latest release when it is newer than this build and has this platform's file; None offline
-/// or up to date. A definitive answer is cached for the session so the check never burns through
-/// GitHub's unauthenticated rate limit; an offline or rate-limited check is retried after a minute.
-pub async fn check() -> Option<Release> {
-    let asset = ASSET?;
+/// How long until the next release check: 6 hours after an answer, sooner after `failures` in a row
+/// (offline, GitHub down or refusing), so starting before the network is up hides no update.
+fn wait_after(failures: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(match failures {
+        0 => 6 * 3600,
+        1 => 60,
+        2 => 5 * 60,
+        _ => 15 * 60,
+    })
+}
+
+/// Looks for a newer release now and again for as long as the app runs (a television's stays open
+/// for days), and hands each one found to `tell`. Runs on the backend's runtime.
+pub async fn watch(tell: impl Fn(Release)) {
+    let Some(asset) = ASSET else { return };
+    // Once, before anything can be downloading: it sweeps partial files.
     #[cfg(target_os = "android")]
     prune_old_android_apks();
-    match CHECKED.lock().ok().and_then(|g| g.clone()) {
-        Some(CheckState::Done(found)) => return found,
-        Some(CheckState::Failed(at)) if at.elapsed() < RETRY_AFTER_FAILURE => return None,
-        _ => {}
+    let mut failures = 0;
+    loop {
+        match fetch_latest(asset).await {
+            Ok(found) => {
+                failures = 0;
+                if let Some(release) = found {
+                    tell(release);
+                }
+            }
+            Err(()) => failures += 1,
+        }
+        // By the wall clock, in short steps: the timer stands still while the device sleeps.
+        let wait = wait_after(failures);
+        let asked = std::time::SystemTime::now();
+        while asked.elapsed().is_ok_and(|passed| passed < wait) {
+            tokio::time::sleep(wait.min(wait_after(u32::MAX))).await;
+        }
     }
-    let outcome = crate::backend::on_runtime(async move { fetch_latest(asset).await })
-        .await
-        .unwrap_or(Err(()));
-    let state = match &outcome {
-        Ok(found) => CheckState::Done(found.clone()),
-        Err(()) => CheckState::Failed(std::time::Instant::now()),
-    };
-    if let Ok(mut g) = CHECKED.lock() {
-        *g = Some(state);
+}
+
+/// A release `found` while the app runs, for the update pill: a version not offered yet comes
+/// forward, also after Later; the one already offered changes nothing on screen. An update being
+/// installed is left alone.
+pub fn offer_found(offered: &mut Option<Release>, step: &mut Step, found: Release) {
+    if *step == Step::Working {
+        return;
     }
-    outcome.ok().flatten()
+    let new = offered.as_ref().is_none_or(|r| r.version != found.version);
+    if new && *step != Step::Permission {
+        *step = Step::Offer;
+    }
+    *offered = Some(found);
 }
 
 /// One release check: `Ok(Some)` a newer release with a verified checksum, `Ok(None)` up to date or
@@ -1170,6 +1185,36 @@ pub fn pill_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_found_while_running_is_offered_once() {
+        let (mut offered, mut step) = (None, Step::Offer);
+        offer_found(&mut offered, &mut step, Release::preview("9.0.0"));
+        assert_eq!(offered.as_ref().unwrap().version, "9.0.0");
+        assert_eq!(step, Step::Offer);
+        // Put away: finding the same release again does not bring the pill back.
+        step = Step::Later;
+        offer_found(&mut offered, &mut step, Release::preview("9.0.0"));
+        assert_eq!(step, Step::Later);
+        // A newer one does.
+        offer_found(&mut offered, &mut step, Release::preview("9.1.0"));
+        assert_eq!(offered.as_ref().unwrap().version, "9.1.0");
+        assert_eq!(step, Step::Offer);
+        // The update under way keeps its name and its progress.
+        step = Step::Working;
+        offer_found(&mut offered, &mut step, Release::preview("9.2.0"));
+        assert_eq!(offered.as_ref().unwrap().version, "9.1.0");
+        assert_eq!(step, Step::Working);
+    }
+
+    #[test]
+    fn a_failed_release_check_is_repeated_soon() {
+        let minutes = |n| wait_after(n).as_secs() / 60;
+        assert_eq!(
+            [minutes(0), minutes(1), minutes(2), minutes(3), minutes(99)],
+            [360, 1, 5, 15, 15]
+        );
+    }
 
     #[test]
     fn compares_versions_numerically() {

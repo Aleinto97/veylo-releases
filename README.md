@@ -79,7 +79,7 @@ Veylo 0.15 is the native Rust app. It replaces the earlier Flutter app (0.14) an
 
 ### In-App Updates
 
-Veylo checks the latest GitHub release at launch, verifies downloads against `SHA256SUMS.txt` (failing closed if verification fails), and offers a one-click **Update** button on Linux, macOS, Windows, and Android. On Android, the first in-app update asks for "Install unknown apps" permission once.
+Veylo checks the latest GitHub release at launch and every few hours while it is open, verifies downloads against `SHA256SUMS.txt` (failing closed if verification fails), and offers a one-click **Update** button on Linux, macOS, Windows, and Android. On Android, the first in-app update asks for "Install unknown apps" permission once.
 
 ---
 

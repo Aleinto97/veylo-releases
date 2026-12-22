@@ -582,7 +582,7 @@ impl App {
         let clips: &[TrailerClip] = page.as_ref().map_or(&[], |s| &s.clips);
         if !clips.is_empty() {
             if action(ui, "Trailer", false, accent, false) {
-                self.play_trailer(f.name.clone(), clips.to_vec(), lead_trailer(clips));
+                self.play_any_trailer(f.name.clone(), clips.to_vec(), lead_trailer(clips));
             }
         } else if let Some(link) = page.as_ref().and_then(|s| s.trailer.as_ref()) {
             if action(ui, "Trailer", false, accent, false) {

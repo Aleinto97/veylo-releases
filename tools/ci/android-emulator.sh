@@ -13,7 +13,7 @@
 # files/last-panic.txt (the test APK is debuggable, so run-as can read it), a screenshot that
 # shows a picture, and the log (tag veylo) free of panics, "Could not ..." start errors and Java
 # load failures. A veylo:// link sent to the running app must not start a second process or crash
-# it. TV: D-pad presses must not kill it.
+# it, and switching the system's Bold text must not restart it. TV: D-pad presses must not kill it.
 #
 # Then PLAYBACK, twice: the bundled colour-bar clip (apps/veylo/assets/colour-bars.mp4, copied
 # into the app's files) opened with the test link veylo://debug-play (honoured by debuggable
@@ -224,5 +224,13 @@ pids=$(adb shell pidof "$pkg" | tr -d '\r' || true)
 [ "$(wc -w <<<"$pids")" = 1 ] || fail "after a veylo:// link: processes '$pids' (expected exactly one)"
 # The dummy add-on can't be reached, so "Could not ..." is expected here: only a panic fails.
 LOG_ERRORS='panicked at' check_running "veylo:// link"
+# The system's Bold text switched while Veylo runs: a change its manifest names, so the same process
+# goes on. (Nothing happens before Android 12, which has no such setting.)
+adb shell settings put secure font_weight_adjustment 300 >/dev/null 2>&1 || true
+sleep 5
+bold=$(adb shell pidof "$pkg" | tr -d '\r' || true)
+adb shell settings delete secure font_weight_adjustment >/dev/null 2>&1 || true
+[ "$bold" = "$pids" ] || fail "switching Bold text restarted Veylo (process $pids, then '${bold:-none}')"
+LOG_ERRORS='panicked at' check_running "Bold text switched"
 adb logcat -d >"$out/logcat-$profile.txt" 2>&1 || true
 echo "Android $profile: passed"

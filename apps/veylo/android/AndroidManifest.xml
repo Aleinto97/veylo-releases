@@ -49,7 +49,9 @@
         <!-- NativeActivity with two additions (VeyloActivity.java): it keeps the stremio:// or
              veylo:// link it was opened with, and takes links that arrive while it runs
              (onNewIntent). singleTask: there is never a second NativeActivity in the process,
-             which the Rust activity glue does not support; a link reaches the running one. -->
+             which the Rust activity glue does not support; a link reaches the running one.
+             configChanges names every change it can, so that none of them destroys the activity (and
+             with it the process, see onDestroy) in the middle of a film. -->
         <activity
             android:name="dev.veylo.nativeapp.VeyloActivity"
             android:exported="true"
@@ -57,7 +59,7 @@
             android:supportsPictureInPicture="true"
             android:resizeableActivity="true"
             android:windowSoftInputMode="adjustResize"
-            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|density|screenSize|smallestScreenSize|layoutDirection|colorMode">
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|density|screenSize|smallestScreenSize|layoutDirection|colorMode|fontWeightAdjustment|grammaticalGender">
             <!-- NativeActivity loads lib<lib_name>.so: libveylo.so. -->
             <meta-data android:name="android.app.lib_name" android:value="veylo"/>
             <!-- Add-on install links: stremio://... and veylo://install?url=... -->

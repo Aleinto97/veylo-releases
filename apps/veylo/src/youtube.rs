@@ -5,14 +5,16 @@
 //! Primary: the VISIONOS client's `hlsManifestUrl`, trimmed to the single best hardware-friendly
 //! H.264 (else VP9) variant plus its matching AAC audio group and served from a tiny loopback
 //! `.m3u8` endpoint, so the player opens it quickly instead of probing every variant.
-//! Fallback: the ANDROID client's muxed MP4 (`formats`, e.g. itag 18), fetched in parallel.
+//! Fallback, from the same answer: the direct links to the picture and the sound
+//! (`adaptiveFormats`), which the player joins. YouTube no longer gives any client a link to one
+//! file with both.
 //!
-//! Stream and caption links carry signed per-session parameters: they are never logged, and
+//! Stream links carry signed per-session parameters: they are never logged, and
 //! errors leave the URL out.
 
 use anyhow::{anyhow, ensure, Result};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -23,8 +25,6 @@ const VISITOR_ENDPOINT: &str = "https://www.youtube.com/youtubei/v1/visitor_id?p
 
 const VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const VISIONOS_VER: &str = "1.02";
-const ANDROID_UA: &str = "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip";
-const ANDROID_VER: &str = "21.26.364";
 
 /// Loopback playlist requests: the whole header block must arrive within this, in this many bytes.
 const HLS_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -207,31 +207,6 @@ fn quality_label(height: u64) -> String {
     }
 }
 
-fn format_bytes(bytes: u64) -> Option<String> {
-    if bytes == 0 {
-        return None;
-    }
-    let mb = bytes as f64 / (1024.0 * 1024.0);
-    if mb >= 1024.0 {
-        Some(format!("{:.2} GiB", mb / 1024.0))
-    } else {
-        Some(format!("{:.1} MiB", mb))
-    }
-}
-
-fn codec_label(mime: &str) -> &'static str {
-    let m = mime.to_ascii_lowercase();
-    if m.contains("avc1") {
-        "H.264"
-    } else if m.contains("vp09") || m.contains("vp9") {
-        "VP9"
-    } else if m.contains("av01") {
-        "AV1"
-    } else {
-        "MP4"
-    }
-}
-
 struct TrimmedHls {
     m3u8: String,
     quality: Option<String>,
@@ -326,65 +301,13 @@ fn trim_hls_master(m3u8: &str) -> Option<TrimmedHls> {
     })
 }
 
-fn replace_query_param(raw: &str, key: &str, value: &str) -> String {
-    let Ok(mut parsed) = url::Url::parse(raw) else {
-        return format!("{raw}&{key}={value}");
-    };
-    let pairs: Vec<(String, String)> = parsed
-        .query_pairs()
-        .filter(|(k, _)| k != key)
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-    {
-        let mut q = parsed.query_pairs_mut();
-        q.clear();
-        for (k, v) in pairs {
-            q.append_pair(&k, &v);
-        }
-        q.append_pair(key, value);
-    }
-    parsed.into()
-}
-
-fn extract_captions(body: &Value) -> Vec<Caption> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    let tracks = body
-        .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")
-        .and_then(Value::as_array);
-    for t in tracks.into_iter().flatten() {
-        let Some(base) = t["baseUrl"].as_str().filter(|u| u.starts_with("https://")) else {
-            continue;
-        };
-        let lang_code = t["languageCode"].as_str().unwrap_or("").to_owned();
-        let label = t
-            .pointer("/name/simpleText")
-            .and_then(Value::as_str)
-            .or_else(|| t.pointer("/name/runs/0/text").and_then(Value::as_str))
-            .unwrap_or(&lang_code)
-            .trim()
-            .to_owned();
-        if label.is_empty() || !seen.insert(format!("{lang_code}:{label}")) {
-            continue;
-        }
-        out.push(Caption {
-            language: label,
-            lang_code,
-            auto: t["kind"].as_str() == Some("asr"),
-            url: replace_query_param(base, "fmt", "vtt"),
-        });
-    }
-    out
-}
-
-/// One playable stream of a clip, best first. Muxed (or HLS with its own audio group), so
-/// `audio_url` is set only for a dual video + audio pair.
+/// One playable stream of a clip. `audio_url` is set when `url` is the picture alone.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Stream {
     pub url: String,
     pub audio_url: Option<String>,
     pub headers: Vec<(String, String)>,
-    /// "1080p · HLS", "360p · H.264".
+    /// "1080p · HLS", "1080p · H.264".
     pub label: String,
 }
 
@@ -397,26 +320,6 @@ impl std::fmt::Debug for Stream {
     }
 }
 
-/// A caption track YouTube offers for the clip, as WebVTT.
-#[derive(Clone, PartialEq, Eq)]
-#[allow(dead_code)]
-pub struct Caption {
-    pub language: String,
-    pub lang_code: String,
-    /// Speech recognition rather than the uploader's own track.
-    pub auto: bool,
-    pub url: String,
-}
-
-impl std::fmt::Debug for Caption {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Caption")
-            .field("language", &self.language)
-            .field("auto", &self.auto)
-            .finish_non_exhaustive()
-    }
-}
-
 /// What [`resolve`] found for one clip.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -425,9 +328,8 @@ pub struct Resolved {
     pub title: String,
     pub author: String,
     pub duration_secs: u64,
-    /// Best first: the trimmed HLS stream, then muxed MP4s from the highest height down.
+    /// Best first: the trimmed HLS stream, then the picture and sound by their own links.
     pub streams: Vec<Stream>,
-    pub captions: Vec<Caption>,
 }
 
 fn ua_headers(ua: &str) -> Vec<(String, String)> {
@@ -448,42 +350,64 @@ fn hls_stream(url: &str, quality: Option<String>, hdr: Option<&'static str>, ua:
     }
 }
 
-/// The muxed (video + audio in one file) formats, highest first. Formats without a direct
-/// https link (ciphered ones carry `signatureCipher` instead) are left out.
-fn muxed_streams(body: &Value, ua: &str) -> Vec<Stream> {
-    let muxed = body
-        .pointer("/streamingData/formats")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let mut rows: Vec<(u64, Stream)> = Vec::new();
-    for f in muxed {
-        let Some(url) = f["url"].as_str().filter(|u| u.starts_with("https://")) else {
-            continue;
-        };
-        let h = f["height"].as_u64().unwrap_or(360);
-        let mime = f["mimeType"].as_str().unwrap_or("");
-        let bytes = f["contentLength"]
+/// The best picture up to 1080p (H.264, else VP9) with the AAC sound, by their direct https links.
+fn dual_stream(body: &Value, ua: &str) -> Option<Stream> {
+    let formats = body
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(Value::as_array)?;
+    let link = |f: &Value| {
+        f["url"]
             .as_str()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        let mut label = format!("{} · {}", quality_label(h), codec_label(mime));
-        if let Some(size) = format_bytes(bytes) {
-            label = format!("{label} · {size}");
-        }
-        rows.push((
-            h,
-            Stream {
-                url: url.to_owned(),
-                audio_url: None,
-                headers: ua_headers(ua),
-                label,
-            },
-        ));
-    }
-    rows.sort_by_key(|a| std::cmp::Reverse(a.0));
-    rows.into_iter().map(|(_, s)| s).collect()
+            .filter(|u| u.starts_with("https://"))
+            .map(str::to_owned)
+    };
+    let mime = |f: &Value| f["mimeType"].as_str().unwrap_or("").to_ascii_lowercase();
+    let bitrate = |f: &Value| f["bitrate"].as_u64().unwrap_or(0);
+    let (_, url, height, codec) = formats
+        .iter()
+        .filter_map(|f| {
+            let mime = mime(f);
+            let codec = if mime.contains("avc1") {
+                "H.264"
+            } else if mime.contains("vp9") || mime.contains("vp09") {
+                "VP9"
+            } else {
+                return None;
+            };
+            let height = f["height"].as_u64().filter(|h| (1..=1080).contains(h))?;
+            let rank = (codec == "H.264", height, bitrate(f));
+            Some((rank, link(f)?, height, codec))
+        })
+        .max_by_key(|(rank, ..)| *rank)?;
+    let (_, audio_url) = formats
+        .iter()
+        .filter(|f| mime(f).starts_with("audio/mp4") && mime(f).contains("mp4a"))
+        .filter_map(|f| {
+            // The clip's own language before a dub, the original loudness before the flattened one.
+            let own = f["audioTrack"]["audioIsDefault"].as_bool().unwrap_or(true);
+            let flat = f["isDrc"].as_bool().unwrap_or(false);
+            Some(((own, !flat, bitrate(f)), link(f)?))
+        })
+        .max_by_key(|(rank, _)| *rank)?;
+    Some(Stream {
+        url,
+        audio_url: Some(audio_url),
+        headers: ua_headers(ua),
+        label: format!("{} · {codec}", quality_label(height)),
+    })
 }
+
+/// YouTube answered that it does not play this clip (removed, private, not in this country):
+/// another clip may well play.
+#[derive(Debug)]
+pub struct Unavailable(String);
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Unavailable {}
 
 /// The facts of a player response whose playability is OK, else YouTube's own reason.
 struct Details {
@@ -507,7 +431,7 @@ fn playable(body: &Value) -> Result<Details> {
         } else {
             status
         };
-        return Err(anyhow!("YouTube returned {status}: {reason}"));
+        return Err(Unavailable(format!("YouTube returned {status}: {reason}")).into());
     }
     let text = |p: &str| {
         body.pointer(p)
@@ -527,68 +451,24 @@ fn playable(body: &Value) -> Result<Details> {
     })
 }
 
-/// Folds the two clients' answers into one [`Resolved`]: VISIONOS's HLS first (`hls` is the
-/// stream already made from it), then ANDROID's muxed files. VISIONOS's facts win.
-fn merge(
-    id: String,
-    vision: Result<Value>,
-    hls: Option<Stream>,
-    android: Result<Value>,
-) -> Result<Resolved> {
-    let mut out = Resolved {
+/// The clip's facts and streams from the player answer `body`; `hls` is the stream already made
+/// from it.
+fn resolved(id: String, body: &Value, hls: Option<Stream>) -> Result<Resolved> {
+    let facts = playable(body)?;
+    let streams: Vec<Stream> = hls
+        .into_iter()
+        .chain(dual_stream(body, VISIONOS_UA))
+        .collect();
+    if streams.is_empty() {
+        return Err(Unavailable("No playable YouTube stream found".into()).into());
+    }
+    Ok(Resolved {
         id,
-        title: String::new(),
-        author: String::new(),
-        duration_secs: 0,
-        streams: Vec::new(),
-        captions: Vec::new(),
-    };
-    let mut last_err = anyhow!("No playable YouTube stream found");
-    // VISIONOS brings the HLS stream; ANDROID's muxed files play with its own user agent.
-    for (body, android) in [(vision, false), (android, true)] {
-        let body = match body {
-            Ok(b) => b,
-            Err(e) => {
-                if out.streams.is_empty() {
-                    last_err = e;
-                }
-                continue;
-            }
-        };
-        match playable(&body) {
-            Ok(d) => {
-                if out.title.is_empty() {
-                    out.title = d.title.unwrap_or_default();
-                }
-                if out.author.is_empty() {
-                    out.author = d.author.unwrap_or_default();
-                }
-                if out.duration_secs == 0 {
-                    out.duration_secs = d.duration_secs;
-                }
-                if out.captions.is_empty() {
-                    out.captions = extract_captions(&body);
-                }
-                if android {
-                    out.streams.extend(muxed_streams(&body, ANDROID_UA));
-                } else {
-                    out.streams.extend(hls.clone());
-                }
-            }
-            Err(e) => {
-                if out.streams.is_empty() {
-                    last_err = e;
-                }
-            }
-        }
-    }
-    if out.streams.is_empty() {
-        return Err(last_err);
-    }
-    if out.title.is_empty() {
-        out.title = "Trailer".to_owned();
-    }
-    Ok(out)
+        title: facts.title.unwrap_or_else(|| "Trailer".to_owned()),
+        author: facts.author.unwrap_or_default(),
+        duration_secs: facts.duration_secs,
+        streams,
+    })
 }
 
 async fn json_body(resp: reqwest::Response) -> Result<Value> {
@@ -669,42 +549,9 @@ async fn fetch_visionos(client: &reqwest::Client, id: &str, vd: &str) -> Result<
     json_body(resp).await
 }
 
-async fn fetch_android(client: &reqwest::Client, id: &str) -> Result<Value> {
-    let payload = json!({
-        "context": {
-            "client": {
-                "clientName": "ANDROID",
-                "clientVersion": ANDROID_VER,
-                "androidSdkVersion": 30,
-                "userAgent": ANDROID_UA,
-                "osName": "Android",
-                "osVersion": "11",
-                "hl": "en",
-                "gl": "US"
-            }
-        },
-        "videoId": id,
-        "contentCheckOk": true,
-        "racyCheckOk": true,
-    });
-    let resp = client
-        .post(PLAYER_ENDPOINT)
-        .header("User-Agent", ANDROID_UA)
-        .header("Content-Type", "application/json")
-        .header("X-YouTube-Client-Name", "3")
-        .header("X-YouTube-Client-Version", ANDROID_VER)
-        .body(payload.to_string())
-        .send()
-        .await
-        .map_err(net)?;
-    ensure!(resp.status().is_success(), "YouTube HTTP {}", resp.status());
-    json_body(resp).await
-}
-
 /// VISIONOS's HLS master as one stream: trimmed and served on loopback when it can be, else
 /// the master itself.
-async fn hls_from(client: &reqwest::Client, vision: &Result<Value>) -> Option<Stream> {
-    let body = vision.as_ref().ok()?;
+async fn hls_from(client: &reqwest::Client, body: &Value) -> Option<Stream> {
     playable(body).ok()?;
     let hls = body
         .pointer("/streamingData/hlsManifestUrl")
@@ -733,17 +580,12 @@ async fn hls_from(client: &reqwest::Client, vision: &Result<Value>) -> Option<St
 pub async fn resolve(id_or_url: &str) -> Result<Resolved> {
     let id = extract_id(id_or_url).ok_or_else(|| anyhow!("Invalid YouTube video id"))?;
     let client = client()?;
-    let (vision, android) = tokio::join!(
-        async {
-            match visitor_data(client).await.as_deref() {
-                Some(v) => fetch_visionos(client, &id, v).await,
-                None => Err(anyhow!("No YouTube visitorData")),
-            }
-        },
-        fetch_android(client, &id),
-    );
-    let hls = hls_from(client, &vision).await;
-    merge(id, vision, hls, android)
+    let visitor = visitor_data(client)
+        .await
+        .ok_or_else(|| anyhow!("YouTube could not be reached"))?;
+    let body = fetch_visionos(client, &id, &visitor).await?;
+    let hls = hls_from(client, &body).await;
+    resolved(id, &body, hls)
 }
 
 // ---------------------------------------------------------------- clip links
@@ -863,102 +705,77 @@ https://cdn.invalid/8k.m3u8
         assert!(trim_hls_master("#EXTM3U\n").is_none());
     }
 
-    fn android_body() -> Value {
+    /// The shape of YouTube's answer to the VISIONOS client (links made up).
+    fn player_answer() -> Value {
         json!({
             "playabilityStatus": { "status": "OK" },
             "videoDetails": { "title": "Official Trailer", "author": "Studio", "lengthSeconds": "151" },
-            "streamingData": {
-                "formats": [
-                    { "url": "https://cdn.invalid/360.mp4", "height": 360, "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"", "contentLength": "9000000" },
-                    { "url": "https://cdn.invalid/720.mp4", "height": 720, "mimeType": "video/mp4; codecs=\"avc1.64001F, mp4a.40.2\"" },
-                    { "signatureCipher": "s=abc&url=https%3A%2F%2Fcdn.invalid%2Fx", "height": 1080 }
-                ]
-            },
-            "captions": {
-                "playerCaptionsTracklistRenderer": {
-                    "captionTracks": [
-                        { "baseUrl": "https://www.youtube.com/api/timedtext?v=test&lang=en", "languageCode": "en", "name": { "simpleText": "English" } },
-                        { "baseUrl": "https://www.youtube.com/api/timedtext?v=test&lang=en&kind=asr", "languageCode": "en", "kind": "asr", "name": { "runs": [{ "text": "English (auto-generated)" }] } },
-                        { "baseUrl": "http://insecure.invalid/t", "languageCode": "fr", "name": { "simpleText": "French" } }
-                    ]
-                }
-            }
+            "streamingData": { "adaptiveFormats": [
+                { "itag": 401, "url": "https://cdn.invalid/2160", "height": 2160, "mimeType": "video/mp4; codecs=\"avc1.640033\"", "bitrate": 9000000 },
+                { "itag": 248, "url": "https://cdn.invalid/1080-vp9", "height": 1080, "mimeType": "video/webm; codecs=\"vp9\"", "bitrate": 4000000 },
+                { "itag": 136, "url": "https://cdn.invalid/720", "height": 720, "mimeType": "video/mp4; codecs=\"avc1.4D401F\"", "bitrate": 1400000 },
+                { "itag": 137, "url": "https://cdn.invalid/1080", "height": 1080, "mimeType": "video/mp4; codecs=\"avc1.640028\"", "bitrate": 3000000 },
+                { "itag": 299, "signatureCipher": "s=abc&url=x", "height": 1080, "mimeType": "video/mp4; codecs=\"avc1.64002a\"", "bitrate": 5000000 },
+                { "itag": 139, "url": "https://cdn.invalid/aac-low", "mimeType": "audio/mp4; codecs=\"mp4a.40.5\"", "bitrate": 50000 },
+                { "itag": 140, "url": "https://cdn.invalid/aac-flat", "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 131000, "isDrc": true },
+                { "itag": 140, "url": "https://cdn.invalid/aac", "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 130000 },
+                { "itag": 140, "url": "https://cdn.invalid/aac-dub", "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 132000, "audioTrack": { "audioIsDefault": false } },
+                { "itag": 251, "url": "https://cdn.invalid/opus", "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 145000 }
+            ] }
         })
     }
 
     #[test]
-    fn ranks_muxed_streams_highest_first_and_reads_vtt_captions() {
-        let streams = muxed_streams(&android_body(), "test-ua");
-        assert_eq!(streams.len(), 2, "ciphered formats are left out");
-        assert_eq!(streams[0].url, "https://cdn.invalid/720.mp4");
-        assert_eq!(streams[0].label, "720p · H.264");
-        assert_eq!(streams[1].label, "360p · H.264 · 8.6 MiB");
-        assert_eq!(
-            streams[1].headers,
-            [("User-Agent".to_owned(), "test-ua".to_owned())]
-        );
-        let caps = extract_captions(&android_body());
-        assert_eq!(caps.len(), 2);
-        assert_eq!(
-            caps[0].url,
-            "https://www.youtube.com/api/timedtext?v=test&lang=en&fmt=vtt"
-        );
-        assert!(!caps[0].auto && caps[1].auto);
-        assert_eq!(caps[1].language, "English (auto-generated)");
+    fn without_hls_the_picture_and_sound_links_play() {
+        let r = resolved("vKQi3bBA1y8".into(), &player_answer(), None).unwrap();
+        assert_eq!(r.streams.len(), 1);
+        let s = &r.streams[0];
+        assert_eq!(s.url, "https://cdn.invalid/1080");
+        assert_eq!(s.audio_url.as_deref(), Some("https://cdn.invalid/aac"));
+        assert_eq!(s.label, "1080p · H.264");
+        assert_eq!(s.headers, ua_headers(VISIONOS_UA));
         // Debug output never carries a signed link.
-        assert!(!format!("{:?} {:?}", streams[0], caps[0]).contains("https://"));
+        assert!(!format!("{s:?}").contains("https://"));
+        // A picture without sound is no trailer.
+        let mut silent = player_answer();
+        let formats = silent["streamingData"]["adaptiveFormats"]
+            .as_array_mut()
+            .unwrap();
+        formats.retain(|f| f["height"].is_u64());
+        assert!(dual_stream(&silent, "ua").is_none());
     }
 
     #[test]
-    fn merge_puts_hls_first_and_keeps_visionos_facts() {
-        let mut vision = android_body();
-        vision["videoDetails"]["title"] = json!("Teaser");
+    fn hls_comes_first_and_the_links_after_it() {
         let hls = hls_stream(
             "http://127.0.0.1:1/yt/t.m3u8",
             Some("1080p".into()),
             None,
-            "vision-ua",
+            "ua",
         );
-        let r = merge(
-            "vKQi3bBA1y8".into(),
-            Ok(vision),
-            Some(hls),
-            Ok(android_body()),
-        )
-        .unwrap();
-        assert_eq!(r.title, "Teaser");
-        assert_eq!(r.author, "Studio");
+        let r = resolved("vKQi3bBA1y8".into(), &player_answer(), Some(hls)).unwrap();
+        assert_eq!(
+            (r.title.as_str(), r.author.as_str()),
+            ("Official Trailer", "Studio")
+        );
         assert_eq!(r.duration_secs, 151);
-        assert_eq!(r.streams.len(), 3, "VISIONOS's own formats are not used");
+        assert_eq!(r.streams.len(), 2);
         assert_eq!(r.streams[0].label, "1080p · HLS");
-        assert_eq!(r.streams[1].url, "https://cdn.invalid/720.mp4");
+        assert!(r.streams[0].audio_url.is_none() && r.streams[1].audio_url.is_some());
     }
 
     #[test]
-    fn merge_falls_back_to_android_and_reports_youtubes_reason() {
-        let r = merge(
-            "vKQi3bBA1y8".into(),
-            Err(anyhow!("No YouTube visitorData")),
-            None,
-            Ok(android_body()),
-        )
-        .unwrap();
-        assert_eq!(r.streams.len(), 2);
-        assert_eq!(r.title, "Official Trailer");
+    fn an_unavailable_clip_keeps_youtubes_reason() {
         let blocked = json!({ "playabilityStatus": { "status": "LOGIN_REQUIRED", "reason": "Sign in to confirm your age" } });
-        let e = merge("vKQi3bBA1y8".into(), Ok(blocked.clone()), None, Ok(blocked)).unwrap_err();
+        let e = resolved("vKQi3bBA1y8".into(), &blocked, None).unwrap_err();
+        assert!(e.is::<Unavailable>());
         assert_eq!(
             e.to_string(),
             "YouTube returned LOGIN_REQUIRED: Sign in to confirm your age"
         );
-        let e = merge(
-            "vKQi3bBA1y8".into(),
-            Err(anyhow!("offline")),
-            None,
-            Err(anyhow!("offline")),
-        )
-        .unwrap_err();
-        assert_eq!(e.to_string(), "offline");
+        let empty = json!({ "playabilityStatus": { "status": "OK" } });
+        let e = resolved("vKQi3bBA1y8".into(), &empty, None).unwrap_err();
+        assert!(e.is::<Unavailable>());
     }
 
     #[tokio::test]
@@ -995,7 +812,7 @@ https://cdn.invalid/8k.m3u8
     async fn live_resolve() {
         let id = std::env::var("VEYLO_YT_LIVE").unwrap_or_else(|_| "dQw4w9WgXcQ".into());
         let r = resolve(&id).await.unwrap();
-        assert!(!r.streams.is_empty());
+        assert!(r.streams.len() >= 2, "HLS and its fallback");
         eprintln!("{} · {}s · {:?}", r.title, r.duration_secs, r.streams);
     }
 }

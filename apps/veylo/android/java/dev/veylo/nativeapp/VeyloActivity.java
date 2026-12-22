@@ -3,6 +3,7 @@ package dev.veylo.nativeapp;
 import android.app.NativeActivity;
 import android.content.Intent;
 import android.os.Bundle;
+import android.os.Process;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -34,6 +35,25 @@ public class VeyloActivity extends NativeActivity {
         keep(intent);
     }
 
+    /**
+     * The process ends with the activity. The Rust side cannot run a second time in one process
+     * (its event loop is made once), and NativeActivity's own onDestroy waits for a Rust side that
+     * is never told to stop: Veylo would hang here. Android starts a fresh process next time.
+     * After a normal exit everything is saved already; otherwise what still waits is written now.
+     * Downloads under way go on at the next start, and an update handed to Android's installer
+     * does not need Veylo any more.
+     */
+    @Override
+    protected void onDestroy() {
+        try {
+            saveNow();
+        } catch (UnsatisfiedLinkError e) {
+            // Not registered yet: the app was still starting and has nothing to save.
+        }
+        Process.killProcess(Process.myPid());
+        super.onDestroy();
+    }
+
     private static void keep(Intent intent) {
         if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) {
             return;
@@ -58,6 +78,9 @@ public class VeyloActivity extends NativeActivity {
 
     /** Wakes the UI so an idle app takes the link now (android.rs wake_on_links registers it). */
     private static native void linkArrived();
+
+    /** Writes what Rust still holds in memory, waiting a moment at most (android.rs save_now). */
+    private static native void saveNow();
 
     /** The link the app was opened with, once; null when there is none (or it was taken). */
     public static String takeLink() {

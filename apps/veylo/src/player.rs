@@ -497,6 +497,7 @@ impl Session {
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         url: String,
+        audio_url: Option<String>,
         headers: Vec<(String, String)>,
         title: String,
         source: Option<(Arc<Media>, String)>,
@@ -526,6 +527,7 @@ impl Session {
                 disk_cache: settings.rust_ssd_cache,
                 parallel_http: settings.rust_parallel_http,
                 headers,
+                audio_url,
                 start_secs: resume,
                 ..Default::default()
             },
@@ -1565,9 +1567,12 @@ impl Session {
             buttons.push(NoticeButton::Close);
             Notice::new(ui, safe, &hud, &hint, &buttons)
         });
-        if notice.is_some() && !self.notice_shown && tv {
-            // A remote lands on Retry; a press never acts blind.
-            self.want_focus = Some(hid.with(NoticeButton::Retry.key()));
+        if notice.is_some() && !self.notice_shown {
+            backend::report_playback_failure(kind.code());
+            if tv {
+                // A remote lands on Retry; a press never acts blind.
+                self.want_focus = Some(hid.with(NoticeButton::Retry.key()));
+            }
         }
         self.notice_shown = notice.is_some();
         let (notice_y, centre_y) = match &notice {
@@ -3383,6 +3388,7 @@ mod tests {
         let open = |cancel: CancelToken| {
             Session::open(
                 clip.into(),
+                None,
                 vec![],
                 "Bars".into(),
                 None,

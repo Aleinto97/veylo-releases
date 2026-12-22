@@ -17,28 +17,6 @@ type QualityProbe = tokio::sync::watch::Receiver<Option<bool>>;
 static QUALITY_INFLIGHT: OnceLock<Mutex<HashMap<String, QualityProbe>>> = OnceLock::new();
 static QUALITY_SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
 
-pub(super) fn clear_quality_cache() {
-    // Clearing in-flight identities also prevents old results from repopulating the cache.
-    let mut inflight = QUALITY_INFLIGHT
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    inflight.clear();
-    if let Some(m) = FEED_MEM.get() {
-        if let Ok(mut g) = m.lock() {
-            g.1.clear();
-        }
-    }
-    if let Some(b) = BACKEND.get() {
-        if let Ok(mut cache) = quality_cache().lock() {
-            cache.clear();
-        }
-        let _ = std::fs::remove_file(b.data_dir.join(QUALITY_CACHE_FILE));
-        write_soon(b.data_dir.join(QUALITY_CACHE_FILE), "{}".into());
-        let _ = std::fs::remove_file(b.data_dir.join(FEED_CACHE_FILE));
-    }
-}
-
 fn current_year() -> i32 {
     civil(now_secs()).0 as i32
 }

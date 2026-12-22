@@ -1311,9 +1311,7 @@ impl App {
                             (backend::DownloadState::Running, None) => {
                                 line13(ui, "Downloading", GREY)
                             }
-                            (backend::DownloadState::Failed(_), _) => {
-                                line13(ui, "Download failed", AMBER)
-                            }
+                            (backend::DownloadState::Failed(why), _) => line13(ui, why, AMBER),
                         }
                     },
                     |ui| {
@@ -2212,7 +2210,7 @@ impl App {
             ui,
             "diagnostics-opt-in",
             "Opt-in diagnostics",
-            "Share redacted crash and performance diagnostics to help improve Veylo. Add-on links, tokens and watch history are never sent.",
+            "Share redacted crash, playback and performance diagnostics to help improve Veylo. Add-on links, tokens and watch history are never sent.",
             cfg.telemetry_enabled,
             ["On", "Off"],
         ) {
@@ -3101,6 +3099,7 @@ mod tests {
     #[test]
     fn a_finished_download_lists_plays_and_deletes() {
         let dir = store();
+        let _turn = backend::downloads_test_turn();
         let files = dir.join("downloads");
         std::fs::create_dir_all(&files).unwrap();
         std::fs::write(files.join("a.mkv"), vec![7u8; 2048]).unwrap();

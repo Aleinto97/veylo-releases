@@ -20,11 +20,12 @@ it.
 
 ## 2. Data that stays on your device
 
-Your library, watch progress and history, likes, search history, settings, Picks taste profile
-and installed add-on links are stored only in Veylo's app data folder (on Unix with owner-only
-permissions; user-only ACLs on Windows). Picks recommendations are computed on your device by a
-small bundled AI model (ONNX Runtime); your history and taste are never sent anywhere for them.
-Add-on links and credentials are masked in the interface and removed from logs and diagnostics.
+Your library, watch progress and history, likes, search history, settings, Picks taste profile,
+downloads (with the links of unfinished ones) and installed add-on links are stored only in Veylo's
+app data folder (on Unix with owner-only permissions; user-only ACLs on Windows). Picks
+recommendations are computed on your device by a small bundled AI model (ONNX Runtime); your
+history and taste are never sent anywhere for them. Add-on links and credentials are masked in the
+interface and removed from logs and diagnostics.
 
 **Retention:** until you delete them (Settings, or by removing Veylo's data folder; uninstalling
 the Android app removes it).
@@ -63,7 +64,9 @@ Firestore; Google LLC / Google Ireland Ltd.):
 - a **crash report** the next time Veylo starts after a crash: the error message and stack trace. If
   a crash was already recorded on the device when you turned diagnostics on, that one is sent too;
 - a **performance report** when finding something to play took 8 seconds or more: how long it took,
-  how many sources there were, film or series, and whether one was chosen, never the title.
+  how many sources there were, film or series, and whether one was chosen, never the title;
+- a **playback report** when a film, episode or trailer would not play: that it failed and one fixed
+  word for why (such as "network"), never the title, the source or its address.
 
 Each report carries the app version, the operating system (or "Android TV"), the CPU architecture,
 the HDR formats of the screen and the time, and at most 15 are sent per session. Web addresses,
@@ -110,14 +113,14 @@ players); never your account, history or settings.
   your browser instead. Google's privacy policy applies to these requests.
 - **Stream add-ons:** Veylo ships none. The ones you install are asked for streams only when you
   press Play or Download, open a title's Sources, or go on to the next episode (or, if you enable it
-  in Settings, while browsing). An add-on that also offers catalogs, details, search or subtitles is
+  in Settings, while browsing), and again when a download's link has expired. An add-on that also offers catalogs, details, search or subtitles is
   asked for those as you browse and play. Their own policies apply.
 - **Stremio import:** if you choose to import your add-ons from a Stremio account, the email and
   password you type are sent once to Stremio's API (`api.strem.io`) to fetch your add-on list, then
   Veylo logs that session out. Nothing is stored.
-- **Update checks:** at launch, Veylo asks GitHub's API (`api.github.com`) for the latest release,
-  and downloads updates only from GitHub (`github.com` and its release servers), refusing any file
-  whose SHA-256 checksum doesn't match.
+- **Update checks:** at launch and every few hours while it is open, Veylo asks GitHub's API
+  (`api.github.com`) for the latest release, and downloads updates only from GitHub (`github.com`
+  and its release servers), refusing any file whose SHA-256 checksum doesn't match.
 
 **Legal basis:** these requests are what you ask the app to do, made by your device; the Veylo
 maintainer does not receive or store them.

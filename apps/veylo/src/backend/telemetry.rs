@@ -1,26 +1,11 @@
-//! Firebase cross-OS diagnostics & issue reporting (strictly opt-in: disabled by default in Settings).
-//! Captures crashes (`last-panic.txt`), WebView JS / layout overflow errors, playback failures,
-//! frame-drop / slow-autoplay performance issues, and manual user reports—always strictly redacted
-//! (never URLs, API keys, tokens, emails, hostnames, user home paths, or watch history).
+//! Diagnostics to Firebase, strictly opt-in (off by default in Settings): crashes
+//! (`last-panic.txt`), a film or trailer that would not play (a fixed code, nothing else) and
+//! finding something to play taking long. Always redacted: never URLs, API
+//! keys, tokens, emails, hostnames, home paths or what was watched.
 //!
-//! Signed-in devices write to `users/{uid}/diagnostics/{id}` (readable across all your devices
-//! in Settings and in Firebase Console). Signed-out devices submit create-only anonymous reports
-//! to `diagnostics/{id}` only when explicitly opted in or manually submitted.
+//! Signed-in devices write to `users/{uid}/diagnostics/{id}`. Signed-out devices submit
+//! create-only anonymous reports to `diagnostics/{id}`.
 use super::*;
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct DiagReport {
-    pub id: String,
-    pub kind: String,
-    pub os: String,
-    pub arch: String,
-    pub version: String,
-    pub device: String,
-    pub screen: String,
-    pub summary: String,
-    pub details: String,
-    pub created_at: i64,
-}
 
 /// Canonical platform tag so issues can be triaged cleanly per OS (including Android TV).
 pub fn platform_tag() -> String {
@@ -78,33 +63,6 @@ fn build_fields(kind: &str, summary: &str, details: &str, created: i64) -> Value
         "summary": {"stringValue": sanitize_text(summary, 360)},
         "details": {"stringValue": sanitize_text(details, 7500)},
         "created": {"integerValue": created.to_string()},
-    })
-}
-
-fn parse_report_doc(doc: &Value) -> Option<DiagReport> {
-    let name = doc["name"].as_str()?;
-    let id = name.rsplit('/').next().unwrap_or(name).to_owned();
-    let f = &doc["fields"];
-    let str_f = |k: &str| f[k]["stringValue"].as_str().unwrap_or_default().to_owned();
-    let created_at = f["created"]["integerValue"]
-        .as_str()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let summary = str_f("summary");
-    if summary.is_empty() {
-        return None;
-    }
-    Some(DiagReport {
-        id,
-        kind: str_f("kind"),
-        os: str_f("os"),
-        arch: str_f("arch"),
-        version: str_f("version"),
-        device: str_f("device"),
-        screen: str_f("screen"),
-        summary,
-        details: str_f("details"),
-        created_at,
     })
 }
 
@@ -168,6 +126,17 @@ pub fn report_issue_bg(kind: &'static str, summary: impl Into<String>, details: 
     });
 }
 
+/// Tell that a film or a trailer would not play: `code` alone, the fixed word for the coarse
+/// reason. It is `&'static str` so that no title, link or message of the player can get in. Each
+/// one goes once per session.
+pub fn report_playback_failure(code: &'static str) {
+    report_issue_bg("playback", playback_failure(code), "");
+}
+
+fn playback_failure(code: &'static str) -> String {
+    format!("Playback failed: {code}")
+}
+
 static PANIC_UPLOAD_STARTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -212,76 +181,33 @@ pub fn upload_pending_panic() {
     });
 }
 
-/// Explicit user bug/UI/performance report from Settings, including the redacted recent log.
-pub async fn send_manual_report(category: &str, message: &str) -> Result<()> {
-    let msg = message.trim();
-    anyhow::ensure!(!msg.is_empty(), "Describe the issue first.");
-    anyhow::ensure!(
-        accounts_available(),
-        "Firebase isn't configured in this build."
-    );
-    let log = diagnostic_report();
-    let details = format!("User report ({category}):\n{msg}\n\n{log}");
-    let fields = build_fields(category, msg, &details, now_secs());
-    upload_fields(fields).await
-}
-
-/// Fetch recent diagnostic reports across all of your devices (signed-in account only).
-pub async fn list_remote_reports(os_filter: Option<&str>) -> Result<Vec<DiagReport>> {
-    let (token, uid) = account::id_token_pub()
-        .await
-        .context("Sign in to view reports across your devices.")?;
-    let base = account::documents_pub().context("Firebase isn't configured in this build.")?;
-    let doc = account::get_doc_pub(
-        &token,
-        format!("{base}/users/{uid}/diagnostics?pageSize=100"),
-    )
-    .await?
-    .unwrap_or_default();
-    let mut list: Vec<DiagReport> = doc["documents"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(parse_report_doc)
-        .filter(|r| os_filter.is_none_or(|want| want.is_empty() || r.os.eq_ignore_ascii_case(want)))
-        .collect();
-    list.sort_by_key(|r| std::cmp::Reverse(r.created_at));
-    Ok(list)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn telemetry_redacts_and_roundtrips_firestore_docs() {
+    fn telemetry_redacts_links_and_tokens() {
         let s = sanitize_text(
             "Failed at https://real-debrid.com/d/SECRET token=abc123",
             200,
         );
         assert!(!s.contains("SECRET") && !s.contains("abc123"), "{s}");
         assert!(s.contains("[URL]") && s.contains("[REDACTED]"), "{s}");
+    }
 
-        let doc = json!({
-            "name": "projects/p/databases/(default)/documents/users/u/diagnostics/1700-abc",
-            "fields": {
-                "kind": {"stringValue": "ui_error"},
-                "os": {"stringValue": "android"},
-                "arch": {"stringValue": "aarch64"},
-                "version": {"stringValue": "0.10.0"},
-                "device": {"stringValue": "YLE_W09"},
-                "screen": {"stringValue": "HDR10+"},
-                "summary": {"stringValue": "Horizontal overflow on .bottom-sheet"},
-                "details": {"stringValue": "width=2100 viewport=1200"},
-                "created": {"integerValue": "1700000000"},
-            }
-        });
-        let parsed = parse_report_doc(&doc).unwrap();
-        assert_eq!(parsed.id, "1700-abc");
-        assert_eq!(parsed.kind, "ui_error");
-        assert_eq!(parsed.os, "android");
-        assert_eq!(parsed.device, "YLE_W09");
-        assert_eq!(parsed.created_at, 1700000000);
+    /// The whole report of a film that would not play: nothing says which film or from where.
+    #[test]
+    fn a_playback_failure_tells_only_its_code() {
+        let error = "network error: https://host.invalid/The.Film.2020.mkv?key=SECRET timed out";
+        let code = crate::playback::classify_error(error).code();
+        let fields = build_fields("playback", &playback_failure(code), "", 1);
+        assert_eq!(fields["kind"]["stringValue"], "playback");
+        assert_eq!(fields["summary"]["stringValue"], "Playback failed: network");
+        assert_eq!(fields["details"]["stringValue"], "");
+        let all = fields.to_string();
+        for private in ["Film", "host.invalid", "SECRET", "mkv", "http"] {
+            assert!(!all.contains(private), "{private} in {all}");
+        }
     }
 
     #[test]
