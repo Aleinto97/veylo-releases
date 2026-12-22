@@ -3,6 +3,7 @@ use crate::{
     backend::{self, Media, TitleMeta},
     brain,
     picks_rules::Style,
+    playback::OpenTicket,
     player::{
         appearance::Appearance,
         choices::{ClipChoices, EpisodeChoices, SourceChoices},
@@ -377,6 +378,8 @@ pub struct App {
     theatre: Option<Theatre>,
     opening: bool,
     play_job: Option<tokio::task::JoinHandle<()>>,
+    /// Ends the open under way: aborting `play_job` does not stop the thread it waits for.
+    open_ticket: OpenTicket,
     source_id: u64,
     sources: Option<(String, Option<Vec<backend::Source>>)>,
     play_id: u64,
@@ -498,6 +501,7 @@ impl App {
             theatre: None,
             opening: false,
             play_job: None,
+            open_ticket: OpenTicket::default(),
             source_id: 0,
             sources: None,
             play_id: 0,
@@ -1073,6 +1077,7 @@ impl App {
         if let Some(job) = self.play_job.take() {
             job.abort();
         }
+        std::mem::take(&mut self.open_ticket).cancel();
         self.play_id += 1;
         self.opening = false;
         // A trailer still loading (or its error card) goes with it; a playing one keeps its clips.
@@ -1155,6 +1160,7 @@ impl App {
         let hardware = self.hardware;
         let ctx_ui = self.jobs.1.clone();
         let presenter = self.presenter.clone();
+        let ticket = self.open_ticket.clone();
         self.begin_open(async move {
             let resolved = match crate::youtube::resolve(&clip.id).await {
                 Ok(r) => r,
@@ -1174,10 +1180,14 @@ impl App {
                 };
                 let l = launch.clone();
                 let (presenter, ctx_ui) = (presenter.clone(), ctx_ui.clone());
+                let ticket = ticket.clone();
                 let session = tokio::task::spawn_blocking(move || {
-                    Session::open(
-                        l.url, l.headers, l.title, None, 0., hardware, &presenter, ctx_ui,
-                    )
+                    ticket.open(|cancel| {
+                        Session::open(
+                            l.url, l.headers, l.title, None, 0., hardware, &presenter, ctx_ui,
+                            cancel,
+                        )
+                    })
                 })
                 .await
                 .ok()
@@ -1262,12 +1272,16 @@ impl App {
         let hardware = self.hardware;
         let ctx_ui = self.jobs.1.clone();
         let presenter = self.presenter.clone();
+        let ticket = self.open_ticket.clone();
         self.begin_open(async move {
             let l = launch.clone();
             let session = tokio::task::spawn_blocking(move || {
-                Session::open(
-                    l.url, l.headers, l.title, l.source, start, hardware, &presenter, ctx_ui,
-                )
+                ticket.open(|cancel| {
+                    Session::open(
+                        l.url, l.headers, l.title, l.source, start, hardware, &presenter, ctx_ui,
+                        cancel,
+                    )
+                })
             })
             .await
             .ok()
@@ -1334,6 +1348,7 @@ impl App {
         let presenter = self.presenter.clone();
         self.cancel_open();
         let id = self.play_id;
+        let ticket = self.open_ticket.clone();
         self.opening = true;
         self.begin_open(async move {
             let mut episodes = match known_episodes {
@@ -1444,9 +1459,12 @@ impl App {
             };
             let l = launch.clone();
             let result = tokio::task::spawn_blocking(move || {
-                Session::open(
-                    l.url, l.headers, l.title, l.source, start, hardware, &presenter, ctx_ui,
-                )
+                ticket.open(|cancel| {
+                    Session::open(
+                        l.url, l.headers, l.title, l.source, start, hardware, &presenter, ctx_ui,
+                        cancel,
+                    )
+                })
             })
             .await
             .ok()
@@ -1759,6 +1777,12 @@ impl App {
                 Msg::Playing(id, r) if id == self.play_id => {
                     self.play_job = None;
                     self.opening = false;
+                    // The new session takes the screen before the old one goes, so that one
+                    // leaves the presenter and the window alone.
+                    let r = r.and_then(|(mut p, launch)| match p.activate() {
+                        Ok(()) => Ok((p, launch)),
+                        Err(_) => Err("This source could not be opened.".into()),
+                    });
                     match r {
                         Ok((mut p, launch)) => {
                             // The room keeps the colour of the film being watched, and the

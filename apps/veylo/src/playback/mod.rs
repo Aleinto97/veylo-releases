@@ -19,7 +19,7 @@ pub use fallback::{
     classify_error, classify_player_error, redact_message, should_try_next_source, ErrorKind,
 };
 pub use lifecycle::{
-    frame_kind, retain_after_present, DeferredTrim, FrameKind, OpenEpoch, StillWatch,
+    frame_kind, retain_after_present, DeferredTrim, FrameKind, OpenTicket, StillWatch,
     TempSubCleanup, TEARDOWN_TRIM_DELAY,
 };
 pub use stats::{format_stats_lines, HostCounters, PlaybackStats, VideoOutput};

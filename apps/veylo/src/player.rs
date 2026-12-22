@@ -64,7 +64,8 @@ use veylo_player::{
         AudioDspSettings, MAX_AUDIO_DELAY_SECS, MAX_VOLUME,
     },
     diag::PlaybackDiagnostics,
-    engine::{EngineCommand as Cmd, EngineState, PlayerEngine, PlayerHandle},
+    engine::{EngineCommand as Cmd, EngineFrame, EngineState, PlayerEngine, PlayerHandle},
+    io::CancelToken,
     render::DrawPath,
     AudioCodec, ChapterInfo, FitMode, SubtitleCodec, TransferFunction,
 };
@@ -319,12 +320,21 @@ impl NextGate {
     }
 }
 
+/// What a session opened off the UI thread still has to do once it takes the screen.
+struct Starting {
+    frames: crossbeam_channel::Receiver<EngineFrame>,
+    settings: backend::Settings,
+    ctx: egui::Context,
+}
+
 pub struct Session {
     handle: Option<PlayerHandle>,
     /// Draws the picture (shared with the app and the present thread).
     presenter: VideoPresenter,
-    /// This session's number in [`SESSION`].
+    /// This session's number in [`SESSION`]; 0 until [`Session::activate`].
     id: u64,
+    /// What [`Session::activate`] needs, until then.
+    starting: Option<Box<Starting>>,
     /// Keeps the present thread running; cleared when the session goes.
     present_alive: Arc<AtomicBool>,
     present_thread: Option<std::thread::JoinHandle<()>>,
@@ -462,6 +472,8 @@ pub struct Session {
 }
 
 impl Session {
+    /// Opens a source, on any thread but the UI one. It touches nothing the film on screen uses
+    /// (it may still be cancelled, and then finish late): [`Session::activate`] takes the screen.
     // The app's open paths pass each of these as they have them.
     #[allow(clippy::too_many_arguments)]
     pub fn open(
@@ -473,6 +485,7 @@ impl Session {
         hardware: bool,
         presenter: &VideoPresenter,
         ctx: egui::Context,
+        cancel: CancelToken,
     ) -> anyhow::Result<Self> {
         // The buffers a closing session left are reused: no trim now.
         playback::DeferredTrim::shared().cancel();
@@ -502,68 +515,17 @@ impl Session {
         // its output (it goes again with this value if the open fails).
         #[cfg(target_os = "android")]
         let layer = layer_android::LayerLink::new(presenter, &settings);
-        let (handle, rx, _) = PlayerEngine::start(cfg)?;
-        let id = SESSION.fetch_add(1, Relaxed) + 1;
-        presenter.reset_for_new_session();
-        // Settings' HDR curve and target, gamut, sharpening and debanding; the egui surface
-        // is SDR and no wide-gamut screen is known here (Android: the session's layer link
-        // sets `hdr_surface` while a direct codec renders HDR into the video layer).
-        presenter.set_settings(playback::config::render_settings(
-            presenter.settings(),
-            &settings,
-            false,
-            false,
-        ));
+        let (handle, frames, _) = PlayerEngine::start_cancellable(cfg, cancel)?;
         let dsp = playback::config::audio_dsp(&settings);
         if dsp != AudioDspSettings::default() {
             let _ = handle.send(Cmd::SetAudioDsp(dsp));
         }
-        // Playback is paced by the engine. The presenter keeps only the
-        // newest picture, so a busy compositor never piles frames up or
-        // blocks decoding, and a replaced zero-copy picture gives its
-        // surface back to the decoder at once.
-        let present_alive = Arc::new(AtomicBool::new(true));
-        let alive = present_alive.clone();
-        let target = presenter.clone();
-        #[cfg(target_os = "android")]
-        let mut pump = layer_android::DirectPump::new(handle.clock());
-        let present_thread = std::thread::Builder::new()
-            .name("veylo-present".into())
-            .spawn(move || loop {
-                match rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(frame) => {
-                        if !alive.load(Relaxed) {
-                            break;
-                        }
-                        // A direct picture goes to the display at its time; the interface
-                        // only hears that one did (captions and the position follow it).
-                        #[cfg(target_os = "android")]
-                        let frame = match pump.present(frame) {
-                            layer_android::Pumped::Layer(wake) => {
-                                ctx.request_repaint_after(wake.unwrap_or(Duration::from_micros(1)));
-                                continue;
-                            }
-                            layer_android::Pumped::Gpu(frame) => frame,
-                        };
-                        if target.submit_frame(frame) {
-                            // Not `request_repaint()`: egui runs two passes for each of
-                            // those, which would draw every picture twice.
-                            ctx.request_repaint_after(Duration::from_micros(1));
-                        }
-                    }
-                    Err(e) if e.is_disconnected() => break,
-                    Err(_) if !alive.load(Relaxed) => break,
-                    Err(_) => {}
-                }
-            })?;
-        #[cfg(target_os = "android")]
-        crate::android::set_immersive(true);
         Ok(Self {
             handle: Some(handle),
             presenter: presenter.clone(),
-            id,
-            present_alive,
-            present_thread: Some(present_thread),
+            id: 0,
+            present_alive: Arc::new(AtomicBool::new(true)),
+            present_thread: None,
             #[cfg(target_os = "android")]
             layer,
             fallback: None,
@@ -642,7 +604,84 @@ impl Session {
             languages_applied: false,
             was_paused: false,
             dmabuf,
+            starting: Some(Box::new(Starting {
+                frames,
+                settings,
+                ctx,
+            })),
         })
+    }
+
+    /// Takes the screen from the session shown until now (drop that one afterwards): from here
+    /// on this one owns the presenter and its pictures reach it. UI thread, once.
+    pub fn activate(&mut self) -> anyhow::Result<()> {
+        let Some(starting) = self.starting.take() else {
+            return Ok(());
+        };
+        let Starting {
+            frames: rx,
+            settings,
+            ctx,
+        } = *starting;
+        let presenter = &self.presenter;
+        self.id = SESSION.fetch_add(1, Relaxed) + 1;
+        presenter.reset_for_new_session();
+        // Settings' HDR curve and target, gamut, sharpening and debanding; the egui surface
+        // is SDR and no wide-gamut screen is known here (Android: the session's layer link
+        // sets `hdr_surface` while a direct codec renders HDR into the video layer).
+        presenter.set_settings(playback::config::render_settings(
+            presenter.settings(),
+            &settings,
+            false,
+            false,
+        ));
+        // Playback is paced by the engine. The presenter keeps only the
+        // newest picture, so a busy compositor never piles frames up or
+        // blocks decoding, and a replaced zero-copy picture gives its
+        // surface back to the decoder at once.
+        let alive = self.present_alive.clone();
+        let target = presenter.clone();
+        #[cfg(target_os = "android")]
+        let mut pump = {
+            let handle = anyhow::Context::context(self.handle.as_ref(), "session closed")?;
+            layer_android::DirectPump::new(handle.clock())
+        };
+        self.present_thread = Some(
+            std::thread::Builder::new()
+                .name("veylo-present".into())
+                .spawn(move || loop {
+                    match rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(frame) => {
+                            if !alive.load(Relaxed) {
+                                break;
+                            }
+                            // A direct picture goes to the display at its time; the interface
+                            // only hears that one did (captions and the position follow it).
+                            #[cfg(target_os = "android")]
+                            let frame = match pump.present(frame) {
+                                layer_android::Pumped::Layer(wake) => {
+                                    ctx.request_repaint_after(
+                                        wake.unwrap_or(Duration::from_micros(1)),
+                                    );
+                                    continue;
+                                }
+                                layer_android::Pumped::Gpu(frame) => frame,
+                            };
+                            if target.submit_frame(frame) {
+                                // Not `request_repaint()`: egui runs two passes for each of
+                                // those, which would draw every picture twice.
+                                ctx.request_repaint_after(Duration::from_micros(1));
+                            }
+                        }
+                        Err(e) if e.is_disconnected() => break,
+                        Err(_) if !alive.load(Relaxed) => break,
+                        Err(_) => {}
+                    }
+                })?,
+        );
+        #[cfg(target_os = "android")]
+        crate::android::set_immersive(true);
+        Ok(())
     }
 
     /// The title's other sources, the series' episodes and the title's clips.
@@ -2849,7 +2888,12 @@ fn enter_pip(w: i32, h: i32) -> bool {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.save(true);
+        // One that never took the screen leaves no trace: no progress, no reset of what the
+        // film on screen uses.
+        let shown = self.starting.is_none();
+        if shown {
+            self.save(true);
+        }
         self.present_alive.store(false, Relaxed);
         let handle = self.handle.take();
         if let Some(h) = &handle {
@@ -2868,12 +2912,12 @@ impl Drop for Session {
                 let _ = thread.join();
             }
             // A newer session owns the presenter (and cancelled the trim).
-            if SESSION.load(Relaxed) == id {
+            if shown && SESSION.load(Relaxed) == id {
                 presenter.reset_for_new_session();
                 playback::DeferredTrim::shared().schedule();
             }
         });
-        if SESSION.load(Relaxed) == id {
+        if shown && SESSION.load(Relaxed) == id {
             // The held picture (and its decoder surface) goes now; a late one
             // is dropped by the reset above.
             self.presenter.reset_for_new_session();
@@ -3289,6 +3333,59 @@ fn warning_notice(warning: &str, seen: bool) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    /// An open that was cancelled can still finish while another film plays: it must not reset
+    /// the presenter, nor take the newest session's place.
+    #[test]
+    fn a_late_cancelled_open_leaves_the_playing_film_alone() {
+        use super::*;
+        crate::init_test_backend();
+        let presenter = VideoPresenter::new_unavailable();
+        // A silent clip: no test may be heard.
+        let clip = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/colour-bars.mp4");
+        let open = |cancel: CancelToken| {
+            Session::open(
+                clip.into(),
+                vec![],
+                "Bars".into(),
+                None,
+                0.,
+                false,
+                &presenter,
+                egui::Context::default(),
+                cancel,
+            )
+        };
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < until, "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let mut playing = open(CancelToken::new()).unwrap();
+        assert!(playing.id == 0 && presenter.counters().coalesced == 0);
+        playing.activate().unwrap();
+        wait("the film's pictures arrive", &|| {
+            presenter.counters().coalesced > 3
+        });
+        let newest = SESSION.load(Relaxed);
+        // Cancelled in time: no decoder (which could take the film's window) is opened.
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        assert!(open(cancelled).is_err());
+        // Cancelled too late: it opened, and goes.
+        let late = open(CancelToken::new()).unwrap();
+        assert_eq!(SESSION.load(Relaxed), newest);
+        let shown = presenter.counters().coalesced;
+        drop(late);
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(presenter.counters().coalesced >= shown, "nothing was reset");
+        assert_eq!(SESSION.load(Relaxed), newest);
+        // The film's own end still resets.
+        drop(playing);
+        assert_eq!(presenter.counters().coalesced, 0);
+    }
+
     #[test]
     fn clock_formats_short_and_long_runtimes() {
         assert_eq!(super::clock(75., false), "1:15");

@@ -1,6 +1,6 @@
 //! Session lifecycle helpers ported from the Flutter bridge's `rust_player.rs`:
 //!
-//! - [`OpenEpoch`]: drops an open that a newer open or a close superseded while it was starting.
+//! - [`OpenTicket`]: ends an open that was cancelled or superseded while it was starting.
 //! - [`DeferredTrim`]: hands pooled plane buffers and free allocator arenas back to the OS shortly
 //!   after a session ends, unless a new session opens first and can reuse them.
 //! - [`StillWatch`]: whether the picture holds still (paused, ended, no session), which decides
@@ -9,42 +9,65 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use veylo_player::engine::{EngineFrame, StateWatch};
+use veylo_player::io::CancelToken;
 
 // ------------------------------------------------------------------ OpenEpoch
 
-/// A counter bumped by every open and every unconditional close, without a lock. An open takes
-/// its epoch with [`OpenEpoch::begin`] and checks [`OpenEpoch::is_current`] after each slow
-/// step (subtitle fetch, engine start); once a newer open or a close bumped the counter it stops
-/// its engine and cleans up instead of taking over.
+/// One open in progress, shared by the interface (which cancels it) and the thread that opens.
+/// Aborting the task that waits for the open does not stop the thread: the ticket does. It ends
+/// the network wait of the source being opened, and whatever still opened is dropped.
+#[derive(Clone, Debug, Default)]
+pub struct OpenTicket(Arc<Mutex<Ticket>>);
+
 #[derive(Debug, Default)]
-pub struct OpenEpoch(AtomicU64);
+struct Ticket {
+    cancelled: bool,
+    /// The source being opened right now.
+    opening: Option<CancelToken>,
+}
 
-impl OpenEpoch {
-    pub const fn new() -> Self {
-        Self(AtomicU64::new(0))
+impl OpenTicket {
+    /// Back, or a newer open. A source this ticket already opened is not touched.
+    pub fn cancel(&self) {
+        let mut t = self.lock();
+        t.cancelled = true;
+        if let Some(token) = t.opening.take() {
+            token.cancel();
+        }
     }
 
-    /// Starts an open: supersedes every earlier one and returns this open's epoch.
-    pub fn begin(&self) -> u64 {
-        self.0.fetch_add(1, Ordering::AcqRel) + 1
+    pub fn is_cancelled(&self) -> bool {
+        self.lock().cancelled
     }
 
-    /// Supersedes every open in flight (a close or a Back press).
-    pub fn invalidate(&self) {
-        self.0.fetch_add(1, Ordering::AcqRel);
+    /// Runs `open` with a token that [`OpenTicket::cancel`] cancels. An error once cancelled, also
+    /// when the source opened all the same.
+    pub fn open<T>(
+        &self,
+        open: impl FnOnce(CancelToken) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let token = CancelToken::new();
+        {
+            let mut t = self.lock();
+            anyhow::ensure!(!t.cancelled, "open cancelled");
+            t.opening = Some(token.clone());
+        }
+        let opened = open(token);
+        let cancelled = {
+            let mut t = self.lock();
+            t.opening = None;
+            t.cancelled
+        };
+        anyhow::ensure!(!cancelled, "open cancelled");
+        opened
     }
 
-    /// Whether the open that began with `epoch` is still the newest.
-    pub fn is_current(&self, epoch: u64) -> bool {
-        self.0.load(Ordering::Acquire) == epoch
-    }
-
-    pub fn current(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
+    fn lock(&self) -> MutexGuard<'_, Ticket> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -306,35 +329,26 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
-    fn epoch_supersedes_older_opens() {
-        let epoch = OpenEpoch::new();
-        let first = epoch.begin();
-        assert!(epoch.is_current(first));
-        let second = epoch.begin();
-        assert!(!epoch.is_current(first));
-        assert!(epoch.is_current(second));
-        assert_eq!(epoch.current(), second);
+    fn a_cancelled_open_ends_its_network_wait_and_drops_what_opened() {
+        let ticket = OpenTicket::default();
+        let other = ticket.clone();
+        let opened = ticket.open(|token| {
+            other.cancel();
+            assert!(token.is_cancelled(), "the wait under way ends");
+            Ok("opened anyway")
+        });
+        assert!(opened.is_err());
+        assert!(ticket.is_cancelled());
+        // No other source is opened after it.
+        assert!(ticket.open(|_| Ok(())).is_err());
     }
 
     #[test]
-    fn close_invalidates_an_open_in_flight() {
-        let epoch = OpenEpoch::new();
-        let open = epoch.begin();
-        epoch.invalidate();
-        assert!(!epoch.is_current(open));
-        let next = epoch.begin();
-        assert!(epoch.is_current(next));
-    }
-
-    #[test]
-    fn epoch_is_shared_across_threads() {
-        let epoch = Arc::new(OpenEpoch::new());
-        let mine = epoch.begin();
-        let other = Arc::clone(&epoch);
-        std::thread::spawn(move || other.invalidate())
-            .join()
-            .unwrap();
-        assert!(!epoch.is_current(mine));
+    fn cancelling_leaves_what_already_opened_alone() {
+        let ticket = OpenTicket::default();
+        let token = ticket.open(Ok).unwrap();
+        ticket.cancel();
+        assert!(!token.is_cancelled(), "that is the film on screen");
     }
 
     fn counting(delay: Duration) -> (DeferredTrim, Arc<AtomicUsize>) {
