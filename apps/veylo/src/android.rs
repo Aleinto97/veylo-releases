@@ -11,8 +11,8 @@ use std::{
 };
 use winit::platform::android::activity::AndroidApp;
 static FILES: OnceLock<PathBuf> = OnceLock::new();
-/// The current activity, kept for questions about its window (see `probe`) and JNI calls. Replaced
-/// when Android starts the activity again in the same process, so calls never reach a dead one.
+/// The activity, kept for questions about its window (see `probe`) and JNI calls. There is one for
+/// the life of the process: VeyloActivity ends the process when it is destroyed.
 static APP: Mutex<Option<AndroidApp>> = Mutex::new(None);
 /// Bumped whenever immersive mode changes so cached window insets re-probe.
 static INSETS_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -274,7 +274,8 @@ static LINK_WAKE: OnceLock<egui::Context> = OnceLock::new();
 
 /// Lets a link that reaches the running app wake the UI. An idle app draws no frames, and the
 /// link is only taken on a frame (app.rs `poll_android`), so until something else moved it sat
-/// unread. VeyloActivity calls its `linkArrived` once it keeps a link; this registers it.
+/// unread. VeyloActivity calls its `linkArrived` once it keeps a link; this registers it, and
+/// `saveNow` (see `save_now`) with it.
 pub fn wake_on_links(ctx: &egui::Context) {
     extern "system" fn link_arrived(_env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void) {
         if let Some(ctx) = LINK_WAKE.get() {
@@ -286,19 +287,45 @@ pub fn wake_on_links(ctx: &egui::Context) {
     }
     let registered = with_activity(|env, activity| {
         let class = load_app_class(env, activity, "dev.veylo.nativeapp.VeyloActivity")?;
-        // SAFETY: `link_arrived` is a static native method's function, `()V`: it takes the
-        // JNIEnv and the class and returns nothing.
-        let method = unsafe {
-            jni::NativeMethod::from_raw_parts(
-                jni_str!("linkArrived"),
-                jni_str!("()V"),
-                link_arrived as *mut std::ffi::c_void,
-            )
+        // SAFETY: both are a static native method's function, `()V`: they take the JNIEnv and
+        // the class and return nothing.
+        let methods = unsafe {
+            [
+                jni::NativeMethod::from_raw_parts(
+                    jni_str!("linkArrived"),
+                    jni_str!("()V"),
+                    link_arrived as *mut std::ffi::c_void,
+                ),
+                jni::NativeMethod::from_raw_parts(
+                    jni_str!("saveNow"),
+                    jni_str!("()V"),
+                    save_now as *mut std::ffi::c_void,
+                ),
+            ]
         };
-        unsafe { env.register_native_methods(&class, &[method]) }
+        unsafe { env.register_native_methods(&class, &methods) }
     });
     if let Err(e) = registered {
         eprintln!("Links reaching the running app wait for the next frame: {e:#}");
+    }
+}
+
+/// VeyloActivity is being destroyed and ends the process next: write the progress and the settings
+/// that still wait. On Java's main thread, so never for longer than two seconds.
+extern "system" fn save_now(_env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void) {
+    let (done, saved) = std::sync::mpsc::channel();
+    let started = std::thread::Builder::new()
+        .name("veylo-save".into())
+        .spawn(move || {
+            // Settings first: they never wait for a busy database.
+            crate::backend::flush_writes();
+            if let Ok(runtime) = crate::backend::runtime() {
+                runtime.block_on(crate::backend::flush_progress());
+            }
+            let _ = done.send(());
+        });
+    if started.is_ok() {
+        let _ = saved.recv_timeout(std::time::Duration::from_secs(2));
     }
 }
 

@@ -162,7 +162,7 @@ pub(crate) fn data_dir() -> PathBuf {
 }
 
 pub fn init() -> Result<()> {
-    // Android can launch the UI again in the same process (activity recreated): keep the backend.
+    // Once per process: the tests ask for it many times.
     if BACKEND.get().is_some() {
         return Ok(());
     }
