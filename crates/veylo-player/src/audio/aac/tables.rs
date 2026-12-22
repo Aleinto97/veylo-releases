@@ -4,8 +4,9 @@
 //!
 //! Every codebook of the standard is a complete canonical prefix code, so
 //! it is stored as the number of codewords per length and the symbols in
-//! codeword order; `Codebook::new` rebuilds the codewords. Generated from
-//! the standard's values: do not edit by hand.
+//! codeword order; `Codebook::new` rebuilds the codewords. Generated: do not
+//! edit by hand. The standard's numbers were read from Symphonia's AAC
+//! tables (<https://github.com/pdeljanov/Symphonia>, MPL-2.0).
 
 /// `counts[n]` codewords are `n + 1` bits long; `symbols` lists the table
 /// indices from the lowest codeword up.
