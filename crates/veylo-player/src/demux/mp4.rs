@@ -57,6 +57,9 @@ const FRAG_KEEP_BEHIND_SECS: f64 = 30.0;
 const FRAG_TRIM_MIN: usize = 1024;
 /// [`Mp4Demuxer::trim_consumed`] runs once per this many packets.
 const TRIM_EVERY: u32 = 256;
+/// Bytes at the end of a fragmented file without an index searched for its
+/// last fragment: a short look first, then a longer one.
+const FRAG_TAIL_SCAN: [u64; 2] = [512 << 10, 4 << 20];
 /// Largest `moof` (or `mfra`) we are willing to load.
 const MAX_MOOF: u64 = 64 << 20;
 /// Fragments are loaded until they reach this far past the next packet
@@ -2248,6 +2251,12 @@ impl Mp4Demuxer {
             }
             if frag_duration_secs.is_none() && fragment_duration == 0 {
                 frag_duration_secs = d.probe_last_fragment_end();
+                // The first fragment says nothing about the length of a
+                // file (a segment in memory gets its length from the
+                // playlist): without the last one it is unknown, 0.
+                if frag_duration_secs.is_none() && matches!(d.reader, Source::Stream(_)) {
+                    frag_duration_secs = Some(d.scan_last_fragment_end().unwrap_or(0.0));
+                }
             }
         }
 
@@ -2537,8 +2546,38 @@ impl Mp4Demuxer {
     /// End time of the seek track's last fragment, found through the index
     /// (its last entry) without loading anything else.
     fn probe_last_fragment_end(&mut self) -> Option<f64> {
-        let slot = self.video.or(self.audio)?;
         let at = self.frag.as_ref()?.index.last()?.1;
+        self.fragment_end(at)
+    }
+
+    /// End time of the seek track's last fragment in a file without an
+    /// index (a recording cut off before its trailer), looked for near the
+    /// end of the file.
+    fn scan_last_fragment_end(&mut self) -> Option<f64> {
+        let first = self.frag.as_ref()?.first;
+        for scan in FRAG_TAIL_SCAN {
+            let from = self.file_len.saturating_sub(scan).max(first);
+            let tail = self.read_at(from, (self.file_len - from) as u32).ok()?;
+            let mut upto = tail.len();
+            while let Some(i) = tail[..upto].windows(4).rposition(|w| w == b"moof") {
+                upto = i + 3;
+                let timed = tail[i..].windows(4).any(|w| w == b"tfdt");
+                if i >= 4 && timed {
+                    if let Some(end) = self.fragment_end(from + i as u64 - 4) {
+                        return Some(end);
+                    }
+                }
+            }
+            if from == first {
+                break;
+            }
+        }
+        None
+    }
+
+    /// End time of the seek track in the `moof` at `at`.
+    fn fragment_end(&mut self, at: u64) -> Option<f64> {
+        let slot = self.video.or(self.audio)?;
         let (typ, header, size) = self.box_header_at(at).ok()??;
         if &typ != b"moof" {
             return None;
@@ -3479,13 +3518,11 @@ mod tests {
             assert!((v.fps - 25.0).abs() < 1e-9, "fps {}", v.fps);
             let a = d.info().audio.clone().unwrap();
             assert_eq!(a.pcm_format, Some(PcmFormat::S16Be));
-            if sidx {
-                assert!(
-                    (d.info().duration_secs - 2.0).abs() < 1e-9,
-                    "{}",
-                    d.info().duration_secs
-                );
-            }
+            assert!(
+                (d.info().duration_secs - 2.0).abs() < 1e-9,
+                "sidx {sidx}: {}",
+                d.info().duration_secs
+            );
             // Only the first fragment is read up front.
             assert_eq!(d.tracks.iter().map(|t| t.samples.len()).sum::<usize>(), 20);
 
@@ -3580,6 +3617,16 @@ mod tests {
                 "seek {target}: video from {video}, audio from {audio}"
             );
         }
+    }
+
+    /// No index and no last fragment within reach: the length is unknown
+    /// (0), not that of the first fragment.
+    #[test]
+    fn unindexed_fragmented_file_does_not_claim_the_first_fragments_length() {
+        let (mut file, _, _) = fmp4_file(5, false, false);
+        file.extend(mp4_box(b"free", &vec![0; 5 << 20]));
+        let d = Mp4Demuxer::open_reader(Box::new(std::io::Cursor::new(file))).unwrap();
+        assert_eq!(d.info().duration_secs, 0.0);
     }
 
     #[test]
