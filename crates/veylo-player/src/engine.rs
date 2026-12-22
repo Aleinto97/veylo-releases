@@ -1587,6 +1587,9 @@ fn build_worker_with(
         late_drop_streak: 0,
         catch_up_floor: false,
         initial_hwdec_failures: 0,
+        silent_hw: SilentHwWatch::new(!cfg!(target_os = "android")),
+        unsupported_hw_kept: false,
+        video_held: false,
         mid_stream_hwdec_failures: 0,
         slow_hw: SlowHwWatch::new(using_hwdec && !cfg!(target_os = "android")),
         fatal: false,
@@ -1835,6 +1838,20 @@ const MAX_INITIAL_HWDEC_FAILURES: u32 = 3;
 /// in between) that replace the hardware decoder with software.
 const MAX_MID_STREAM_HWDEC_FAILURES: u32 = 5;
 
+/// Packets a hardware decoder may take after a keyframe (and past a seek's
+/// target) without a single picture before it counts as stuck: well over
+/// the deepest reordering (16 pictures) and any decoder's own delay.
+const HWDEC_SILENT_PACKETS: u32 = 48;
+
+/// How long that must have gone on as well. VA-API decodes as it is fed;
+/// VideoToolbox and Media Foundation work behind the feeding thread, which
+/// can hand over a burst before the first picture is due.
+const HWDEC_SILENT_FOR: Duration = if cfg!(target_os = "linux") {
+    Duration::ZERO
+} else {
+    Duration::from_secs(3)
+};
+
 /// The VA-API HEVC decoder refused a picture Apple AVD cannot take (over
 /// its 4 MiB bitstream window) without submitting it.
 const AVD_BITSTREAM_LIMIT: &str = "avd-bitstream-limit";
@@ -1959,6 +1976,58 @@ impl SlowHwWatch {
             && self.slow >= SLOW_HW_DECODES_TO_SWITCH
             && self.late_drops >= SLOW_HW_LATE_DROPS_TO_SWITCH
             && self.slow.saturating_mul(2) >= self.decodes
+    }
+}
+
+/// Watches for a hardware decoder that takes packet after packet and never
+/// gives a picture (nor enough errors in a row): one whose keyframes fail
+/// while everything after them is quietly skipped, or a stream without the
+/// intra pictures it waits for. Without it the whole file would be read
+/// with nothing to show.
+///
+/// It counts only from a keyframe on, as a decoder rightly skips what comes
+/// before one, and only packets whose pictures would be shown (not a seek's
+/// pre-roll). Any picture starts it over. Off on Android: MediaCodec has
+/// its own such check, and moves between output modes by itself.
+#[derive(Clone, Copy, Debug)]
+struct SilentHwWatch {
+    enabled: bool,
+    keyframe_seen: bool,
+    packets: u32,
+    since: Option<Instant>,
+}
+
+impl SilentHwWatch {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            keyframe_seen: false,
+            packets: 0,
+            since: None,
+        }
+    }
+
+    /// A picture came out, or the decoder starts over (a seek).
+    fn restart(&mut self) {
+        *self = Self::new(self.enabled);
+    }
+
+    /// The decoder took a packet and gave nothing. `true` once it counts as
+    /// stuck.
+    fn on_silent_packet(&mut self, keyframe: bool, shown: bool, now: Instant) -> bool {
+        self.keyframe_seen |= keyframe;
+        if !self.enabled || !self.keyframe_seen || !shown {
+            return false;
+        }
+        self.packets = self.packets.saturating_add(1);
+        let since = *self.since.get_or_insert(now);
+        self.silent_long_enough() && now.saturating_duration_since(since) >= HWDEC_SILENT_FOR
+    }
+
+    /// Enough packets went in without a picture (at the end of the stream,
+    /// where the decoder was drained, no time needs to have passed).
+    fn silent_long_enough(&self) -> bool {
+        self.packets >= HWDEC_SILENT_PACKETS
     }
 }
 
@@ -2557,6 +2626,14 @@ struct Worker {
     /// Hardware decode errors in a row after the first picture, with no
     /// picture decoded in between.
     mid_stream_hwdec_failures: u32,
+    /// A hardware decoder that takes packets and gives no picture.
+    silent_hw: SilentHwWatch,
+    /// The hardware decoder cannot take part of this stream, and no
+    /// software decoder opened to replace it: not tried again.
+    unsupported_hw_kept: bool,
+    /// The decoder turned packets away until something outside it changes
+    /// ([`VideoDecoder::held_retry`]).
+    video_held: bool,
     /// Hardware CPU pictures that cannot keep up: switch to software.
     slow_hw: SlowHwWatch,
     /// The video decoder died before its first picture: stop the engine.
@@ -3440,6 +3517,9 @@ impl Worker {
     }
 
     fn buffering_done(&self) -> bool {
+        if self.video_held {
+            return false;
+        }
         if self.eos || self.demux_eos {
             return true;
         }
@@ -3465,7 +3545,13 @@ impl Worker {
                 .is_none_or(|f| matches!(f, EngineFrame::ZeroCopy(_)));
         if zero_copy {
             let (width, height, format) = self.last_zc_format.unwrap_or((0, 0, PixelFormat::P010));
-            zero_copy_queue_limit(width, height, format, self.zc_allocation_tight)
+            let limit = zero_copy_queue_limit(width, height, format, self.zc_allocation_tight);
+            // More than the decoder lends would never fill the queue: every
+            // attempt to would be turned away, hundreds of times a second.
+            self.video_dec
+                .as_ref()
+                .and_then(|d| d.picture_queue_limit())
+                .map_or(limit, |lent| limit.min(lent.max(1)))
         } else {
             let bytes = match self.last_cpu_frame_bytes {
                 0 => self.video_track.as_ref().map_or(0, track_frame_bytes),
@@ -3479,7 +3565,7 @@ impl Worker {
     /// stream, the demuxer is done, or nothing more would be read (a
     /// full queue must end it or playback would never resume).
     fn rebuffering_done(&self) -> bool {
-        if self.reconnect.is_some() {
+        if self.reconnect.is_some() || self.video_held {
             return false;
         }
         if self.eos || self.demux_eos {
@@ -3518,15 +3604,23 @@ impl Worker {
 
     /// [`Worker::starving`], and which stream ran dry (video first).
     fn starving_cause(&self) -> Option<RebufferCause> {
-        if self.paused || self.ended || self.eos || self.demux_eos || self.seek_floor.is_some() {
+        if self.paused || self.ended || self.seek_floor.is_some() {
             return None;
         }
-        let video_starving = self.video_dec.is_some()
-            && self.queue.is_empty()
-            && self.pending_video.is_empty()
+        let picture_overdue = self.queue.is_empty()
             && self
                 .last_delivered_pts
                 .is_some_and(|last| self.position() > last + REBUFFER_VIDEO_GRACE_SECS);
+        if self.video_held && picture_overdue {
+            // No picture can come for now, whatever was read ahead: hold
+            // the position (and the sound) until one can.
+            return Some(RebufferCause::VideoStarved);
+        }
+        if self.eos || self.demux_eos {
+            return None;
+        }
+        let video_starving =
+            self.video_dec.is_some() && self.pending_video.is_empty() && picture_overdue;
         let audio_starving = match (&self.audio_out, &self.audio_dec) {
             (Some(out), Some(_)) => {
                 out.buffered_secs() < AUDIO_DRAINED_SECS && self.audio_keeps_up()
@@ -3911,6 +4005,8 @@ impl Worker {
         self.queue.clear();
         self.pending_video.clear();
         self.video_input_retry_at = None;
+        self.video_held = false;
+        self.silent_hw.restart();
         self.floor_holdback = None;
         // Pictures from before the seek must not reach the host afterwards.
         while self.frame_drain.try_recv().is_ok() {}
@@ -4562,10 +4658,16 @@ impl Worker {
         let result = decode_frames(dec.as_mut(), packet, self.prefer_dmabuf);
         if matches!(&result, Err(e) if is_would_block(e)) {
             // Not a decode: no timing sample, no error, nothing dropped.
-            self.video_input_retry_at = Some(Instant::now() + VIDEO_INPUT_RETRY);
+            let held = dec.held_retry();
+            self.video_held = held.is_some();
+            self.video_input_retry_at = Some(Instant::now() + held.unwrap_or(VIDEO_INPUT_RETRY));
             return true;
         }
         self.video_input_retry_at = None;
+        self.video_held = false;
+        let silent = !matches!(&result, Ok(frames) if !frames.is_empty());
+        // Before `enqueue`, which lifts the seek floor.
+        let shown = self.shows_picture_at(packet.pts_secs);
         let decode_ms = started.elapsed().as_secs_f32() * 1000.0;
         self.diag.snap.spark_decode.push(decode_ms);
         match result {
@@ -4612,6 +4714,12 @@ impl Worker {
                 }
                 let fatal = self.note_initial_failure(&e);
                 let stuck_hw = self.note_mid_stream_failure();
+                // A kind of picture this decoder cannot take (field pictures
+                // between frames, a new format): more of them follow, however
+                // many it can decode in between.
+                let unsupported = self.using_hwdec
+                    && !self.unsupported_hw_kept
+                    && matches!(&e, PlayerError::UnsupportedCodec(_));
                 let dead_hw = self.using_hwdec
                     && matches!(&e, PlayerError::HwDec(msg) if hwdec_session_dead(msg));
                 if self.using_hwdec
@@ -4638,8 +4746,8 @@ impl Worker {
                     // Mid-stream: the next keyframe usually recovers.
                     self.record_warning(message.clone());
                 }
-                if (fatal || dead_hw || stuck_hw) && self.using_hwdec {
-                    let reason = if dead_hw || stuck_hw {
+                if (fatal || dead_hw || stuck_hw || unsupported) && self.using_hwdec {
+                    let reason = if dead_hw || stuck_hw || !fatal {
                         FallbackReason::SessionDead
                     } else {
                         FallbackReason::InitialFailures
@@ -4647,15 +4755,12 @@ impl Worker {
                     if self.switch_to_software(reason) {
                         // Done.
                     } else if fatal || dead_hw {
-                        self.diag.snap.decoder.fallback_reason = FallbackReason::NoSoftwareDecoder;
-                        self.diag.snap.decoder.fallback_at_secs = self.position();
-                        self.diag.snap.decoder.fallback_after_frames = self.state.decoded_frames;
-                        self.record_error(message);
-                        self.abandon_video();
+                        self.abandon_hardware(message);
                     } else {
                         // A live session with nothing to replace it: keep
                         // going (a keyframe may recover it), retry later.
                         self.mid_stream_hwdec_failures = 0;
+                        self.unsupported_hw_kept |= unsupported;
                     }
                 } else if fatal {
                     self.record_error(message);
@@ -4663,7 +4768,67 @@ impl Worker {
                 }
             }
         }
+        if !silent {
+            self.silent_hw.restart();
+        } else if self.using_hwdec
+            && self.video_dec.is_some()
+            && self
+                .silent_hw
+                .on_silent_packet(packet.is_keyframe, shown, Instant::now())
+        {
+            self.replace_silent_hardware();
+        }
         false
+    }
+
+    /// Whether the picture of a packet at `pts` is one to show: not before
+    /// a seek's target, nor (while catching up) already late.
+    fn shows_picture_at(&self, pts: f64) -> bool {
+        let floor = match self.seek_floor {
+            Some(floor) => floor,
+            None if self.catch_up_floor => self.clock.current_time(),
+            None => return true,
+        };
+        pts + SEEK_FLOOR_TOLERANCE_SECS >= floor
+    }
+
+    /// The hardware decoder counts as stuck ([`SilentHwWatch`]): software
+    /// takes over. With none to do so, playback that never showed a picture
+    /// ends (the host tries something else); one that did goes on, as a
+    /// later keyframe may bring the picture back. `true` unless it goes on.
+    fn replace_silent_hardware(&mut self) -> bool {
+        log::warn!(
+            "no picture from the hardware decoder in {} packets",
+            self.silent_hw.packets
+        );
+        self.silent_hw.restart();
+        let started = self.state.decoded_frames > 0;
+        let reason = if started {
+            FallbackReason::SessionDead
+        } else {
+            FallbackReason::InitialFailures
+        };
+        if self.switch_to_software(reason) {
+            return true;
+        }
+        if !started {
+            self.abandon_hardware(format!(
+                "video decode at {:.3} s: the hardware decoder gives no picture",
+                self.position()
+            ));
+        }
+        !started
+    }
+
+    /// The hardware decoder failed for good and nothing replaces it.
+    fn abandon_hardware(&mut self, message: String) {
+        let at = self.position();
+        let d = &mut self.diag.snap.decoder;
+        d.fallback_reason = FallbackReason::NoSoftwareDecoder;
+        d.fallback_at_secs = at;
+        d.fallback_after_frames = self.state.decoded_frames;
+        self.record_error(message);
+        self.abandon_video();
     }
 
     /// Whether a decode error before the first picture means the hardware
@@ -4854,9 +5019,19 @@ impl Worker {
         self.eos = true;
         if let Some(dec) = self.video_dec.as_mut() {
             match flush_frames(dec.as_mut(), self.prefer_dmabuf) {
-                Ok(frames) => self.enqueue(frames),
+                Ok(frames) => {
+                    if !frames.is_empty() {
+                        self.silent_hw.restart();
+                    }
+                    self.enqueue(frames);
+                }
                 Err(e) => self.record_warning(format!("flushing video decoder: {e}")),
             }
+        }
+        if self.using_hwdec && self.silent_hw.silent_long_enough() && self.replace_silent_hardware()
+        {
+            // Software plays it from here, or playback stopped.
+            return;
         }
         // A seek past the last picture: show the last one there is.
         if self.seek_floor.take().is_some() {
@@ -9839,6 +10014,403 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         assert!(!w.fatal);
         assert!(w.video_dec.is_some());
         assert_eq!(w.mid_stream_hwdec_failures, 0);
+    }
+
+    // -- decoders that take packets and give nothing ---------------------------
+
+    /// A "hardware" decoder that answers each packet with `answer`.
+    struct ScriptedHw<F> {
+        answer: F,
+        floor: Option<f64>,
+    }
+
+    impl<F> VideoDecoder for ScriptedHw<F>
+    where
+        F: FnMut(&Packet, Option<f64>) -> Result<Vec<VideoFrame>> + Send,
+    {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+        fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>> {
+            (self.answer)(packet, self.floor)
+        }
+        fn flush(&mut self) -> Result<Vec<VideoFrame>> {
+            Ok(Vec::new())
+        }
+        fn reset(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn set_seek_floor(&mut self, floor_secs: Option<f64>) {
+            self.floor = floor_secs;
+        }
+    }
+
+    fn scripted_worker(
+        secs: f64,
+        sw_open: SoftwareOpener,
+        answer: impl FnMut(&Packet, Option<f64>) -> Result<Vec<VideoFrame>> + Send + 'static,
+    ) -> BuiltWorker {
+        let demuxer = FakeDemuxer::new(secs, Arc::default());
+        let decoder = Box::new(ScriptedHw {
+            answer,
+            floor: None,
+        });
+        let mut b = build_worker_with(plain_config(), Box::new(demuxer), Some(decoder), true, None)
+            .expect("build");
+        b.worker.sw_open = sw_open;
+        // The packet count alone, whatever the platform the test runs on.
+        b.worker.silent_hw = SilentHwWatch::new(true);
+        b
+    }
+
+    /// VA-API with interlaced H.264: every keyframe fails, everything after
+    /// it is skipped for want of a reference.
+    fn keyframes_fail(p: &Packet, _: Option<f64>) -> Result<Vec<VideoFrame>> {
+        if p.is_keyframe {
+            Err(PlayerError::HwDec(
+                "vaEndPicture failed (VAStatus 0x1)".into(),
+            ))
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn hardware_that_never_gives_a_picture_is_replaced() {
+        let mut b = scripted_worker(20.0, open_sw_fake, keyframes_fail);
+        let w = &mut b.worker;
+        if !HWDEC_SILENT_FOR.is_zero() {
+            // Elsewhere the switch waits a few seconds (or for the end).
+            return;
+        }
+        pump_until(w, "the software switch", |w| !w.using_hwdec);
+        let read = w.last_video_read_pts.unwrap_or(0.0);
+        assert!(read < 4.0, "not the whole file first: {read:.2} s");
+        assert_eq!(
+            w.diag.snap.decoder.fallback_reason,
+            FallbackReason::InitialFailures
+        );
+        assert_eq!(w.state.error, None);
+        pump_until(w, "a software picture", |w| !w.queue.is_empty());
+        assert!(
+            w.queue[0].pts_secs() < 0.001,
+            "nothing of the film is skipped"
+        );
+    }
+
+    #[test]
+    fn hardware_silent_to_the_end_of_a_short_clip_is_replaced_there() {
+        // Whatever the time it took: the decoder was drained.
+        let mut b = scripted_worker(3.0, open_sw_fake, |_, _| Ok(Vec::new()));
+        let w = &mut b.worker;
+        pump_until(w, "the software switch", |w| !w.using_hwdec);
+        assert!(!w.ended);
+        pump_until(w, "a software picture", |w| !w.queue.is_empty());
+        assert!(w.queue[0].pts_secs() < 0.001);
+    }
+
+    #[test]
+    fn hardware_silent_after_a_seek_is_replaced_at_the_target() {
+        // Intra refresh: no intra picture to start from but the first.
+        let mut b = scripted_worker(20.0, open_sw_fake, |p, floor| {
+            Ok(if floor.is_none() && p.pts_secs < 5.0 {
+                vec![cpu_frame(p.pts_secs)]
+            } else {
+                Vec::new()
+            })
+        });
+        let w = &mut b.worker;
+        pump_until(w, "hardware pictures", |w| w.state.decoded_frames > 0);
+        w.seek_to(15.5);
+        pump_until(w, "the software switch", |w| !w.using_hwdec);
+        pump_until(w, "a software picture", |w| !w.queue.is_empty());
+        assert!((w.queue[0].pts_secs() - 15.5).abs() < 0.05);
+    }
+
+    #[test]
+    fn stuck_hardware_without_software_ends_playback_only_before_the_first_picture() {
+        let mut b = scripted_worker(3.0, no_software, keyframes_fail);
+        let w = &mut b.worker;
+        pump_until(w, "the fatal stop", |w| w.fatal);
+        assert!(w.state.error.is_some());
+
+        let mut b = scripted_worker(20.0, no_software, |p, floor| {
+            Ok(if floor.is_none() && p.pts_secs < 1.0 {
+                vec![cpu_frame(p.pts_secs)]
+            } else {
+                Vec::new()
+            })
+        });
+        let w = &mut b.worker;
+        pump_until(w, "hardware pictures", |w| w.state.decoded_frames > 0);
+        w.seek_to(10.0);
+        for _ in 0..200 {
+            pump(w);
+        }
+        assert!(!w.fatal && w.using_hwdec, "a later keyframe may recover it");
+    }
+
+    #[test]
+    fn the_silence_watch_leaves_healthy_decoders_alone() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(60);
+        let mut watch = SilentHwWatch::new(true);
+        // Landed in the middle of a long GOP: skipped up to the keyframe.
+        for _ in 0..1000 {
+            assert!(!watch.on_silent_packet(false, true, later));
+        }
+        // A seek's pre-roll of ten seconds before the target.
+        assert!(!watch.on_silent_packet(true, false, now));
+        for _ in 0..240 {
+            assert!(!watch.on_silent_packet(false, false, later));
+        }
+        // The deepest reordering, twice over, then a picture.
+        for _ in 0..32 {
+            assert!(!watch.on_silent_packet(false, true, later));
+        }
+        watch.restart();
+        for _ in 0..32 {
+            assert!(!watch.on_silent_packet(true, true, later));
+        }
+        // Off (Android): never.
+        let mut off = SilentHwWatch::new(false);
+        for _ in 0..1000 {
+            assert!(!off.on_silent_packet(true, true, later));
+        }
+        assert!(!off.silent_long_enough());
+        // Stuck: enough packets, and enough time where that counts.
+        watch.restart();
+        for _ in 1..HWDEC_SILENT_PACKETS {
+            assert!(!watch.on_silent_packet(true, true, now));
+        }
+        assert!(watch.on_silent_packet(false, true, now + HWDEC_SILENT_FOR));
+    }
+
+    #[test]
+    fn a_healthy_decoder_with_a_deep_delay_stays_after_seeks() {
+        // 16 pictures of delay, and pre-roll that is never handed out.
+        let mut held: VecDeque<f64> = VecDeque::new();
+        let mut b = scripted_worker(20.0, software_never_asked, move |p, floor| {
+            if held.back().is_some_and(|&last| last > p.pts_secs) || p.pts_secs == 0.0 {
+                held.clear();
+            }
+            held.push_back(p.pts_secs);
+            if held.len() <= 16 {
+                return Ok(Vec::new());
+            }
+            let pts = held.pop_front().expect("held");
+            Ok(if floor.is_some_and(|f| pts < f - 0.001) {
+                Vec::new()
+            } else {
+                vec![cpu_frame(pts)]
+            })
+        });
+        let w = &mut b.worker;
+        for target in [0.0, 12.7, 3.3, 18.0] {
+            w.seek_to(target);
+            pump_until(w, "a picture at the target", |w| !w.queue.is_empty());
+            assert!((w.queue[0].pts_secs() - target).abs() < 0.05);
+            assert!(w.using_hwdec);
+        }
+    }
+
+    #[test]
+    fn field_pictures_between_frames_switch_to_software() {
+        // Every other picture is a field pair the decoder cannot take: the
+        // frames in between never let the errors add up.
+        let mut n = 0;
+        let alternating = move |p: &Packet, _: Option<f64>| {
+            n += 1;
+            if n % 2 == 0 {
+                Err(PlayerError::UnsupportedCodec("field pictures".into()))
+            } else {
+                Ok(vec![cpu_frame(p.pts_secs)])
+            }
+        };
+        let mut b = scripted_worker(4.0, open_sw_fake, alternating);
+        let w = &mut b.worker;
+        pump_until(w, "the software switch", |w| !w.using_hwdec);
+        assert_eq!(w.diag.snap.drops.decode_error, 1, "at the first of them");
+        assert!(!w.fatal);
+
+        // Nothing to switch to: the frames go on, and software is asked
+        // for once only.
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        fn none(_: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            Err(PlayerError::UnsupportedCodec("none".into()))
+        }
+        let mut b = scripted_worker(4.0, none, alternating);
+        let w = &mut b.worker;
+        for i in 0..40 {
+            w.decode_video(&video_packet(f64::from(i) / FPS));
+        }
+        assert!(w.using_hwdec && !w.fatal);
+        assert!(w.diag.snap.drops.decode_error > 10);
+        assert_eq!(ASKED.load(Ordering::SeqCst), 1);
+    }
+
+    // -- a display window that goes away, buffers that are lent -----------------
+
+    /// Direct output as the engine sees it: pictures up to `gone_at`, then
+    /// every packet is turned away until the window is back.
+    struct WindowedDecoder {
+        gone_at: f64,
+        back: Arc<AtomicBool>,
+        calls: Arc<AtomicUsize>,
+        held: bool,
+    }
+
+    impl VideoDecoder for WindowedDecoder {
+        fn name(&self) -> &str {
+            "windowed"
+        }
+        fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.held = packet.pts_secs >= self.gone_at && !self.back.load(Ordering::SeqCst);
+            if self.held {
+                return Err(PlayerError::Io(std::io::ErrorKind::WouldBlock.into()));
+            }
+            Ok(vec![cpu_frame(packet.pts_secs)])
+        }
+        fn flush(&mut self) -> Result<Vec<VideoFrame>> {
+            Ok(Vec::new())
+        }
+        fn reset(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn held_retry(&self) -> Option<Duration> {
+            self.held.then_some(Duration::from_millis(100))
+        }
+    }
+
+    #[test]
+    fn a_window_that_goes_away_holds_playback_and_reads_no_further() {
+        for secs in [60.0, 1.5] {
+            // The short clip is read to its end before the window goes.
+            let back = Arc::new(AtomicBool::new(false));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let decoder = Box::new(WindowedDecoder {
+                gone_at: 0.4,
+                back: Arc::clone(&back),
+                calls: Arc::clone(&calls),
+                held: false,
+            });
+            let demuxer = FakeDemuxer::new(secs, Arc::default());
+            let mut b =
+                build_worker_with(plain_config(), Box::new(demuxer), Some(decoder), true, None)
+                    .expect("build");
+            let w = &mut b.worker;
+            let run_for = |w: &mut Worker, t: Duration| {
+                let end = Instant::now() + t;
+                while Instant::now() < end {
+                    pump(w);
+                    while w.frame_drain.try_recv().is_ok() {}
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            run_for(w, Duration::from_millis(1200));
+            assert!(w.video_held && w.buffering);
+            let at = w.position();
+            assert!(at < 1.0, "the clock waits: {at:.2} s");
+            let read = w.last_video_read_pts.expect("read");
+            assert!(
+                read <= 0.4 + (MAX_PENDING_VIDEO_PACKETS + 1) as f64 / FPS,
+                "read ahead to {read:.2} s"
+            );
+            calls.store(0, Ordering::SeqCst);
+            let rebuffers = w.diag.snap.rebuffer.count;
+            run_for(w, Duration::from_millis(500));
+            assert!(calls.load(Ordering::SeqCst) <= 6, "asked now and then");
+            assert_eq!(w.diag.snap.rebuffer.count, rebuffers, "no flapping");
+            assert_eq!(w.position(), at);
+            assert!(!w.ended && w.using_hwdec);
+            // Back: playback goes on where it was.
+            back.store(true, Ordering::SeqCst);
+            run_for(w, Duration::from_millis(400));
+            assert!(!w.video_held && !w.buffering);
+            assert!(w.position() > at);
+        }
+    }
+
+    /// Lends out at most three pictures and has six input slots: a codec
+    /// rendering into a window. A slot frees up when a picture leaves.
+    struct LendingDecoder {
+        inputs: VecDeque<f64>,
+        lent: Arc<Mutex<usize>>,
+        calls: Arc<AtomicUsize>,
+        limit: Option<usize>,
+    }
+
+    impl VideoDecoder for LendingDecoder {
+        fn name(&self) -> &str {
+            "lending"
+        }
+        fn decode(&mut self, _: &Packet) -> Result<Vec<VideoFrame>> {
+            unreachable!("zero-copy only")
+        }
+        fn decode_dmabuf(&mut self, packet: &Packet) -> Result<Option<Vec<ZeroCopyFrame>>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut out = Vec::new();
+            if self.inputs.len() >= 6 {
+                if *self.lent.lock().unwrap() >= 3 {
+                    return Err(PlayerError::Io(std::io::ErrorKind::WouldBlock.into()));
+                }
+                *self.lent.lock().unwrap() += 1;
+                out.push(zero_copy_frame(self.inputs.pop_front().expect("full")));
+            }
+            self.inputs.push_back(packet.pts_secs);
+            Ok(Some(out))
+        }
+        fn flush(&mut self) -> Result<Vec<VideoFrame>> {
+            Ok(Vec::new())
+        }
+        fn reset(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn picture_queue_limit(&self) -> Option<usize> {
+            self.limit
+        }
+    }
+
+    #[test]
+    fn lent_out_pictures_are_not_asked_for_in_a_busy_loop() {
+        let calls_per_picture = |limit: Option<usize>| {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let lent = Arc::new(Mutex::new(0));
+            let decoder = Box::new(LendingDecoder {
+                inputs: VecDeque::new(),
+                lent: Arc::clone(&lent),
+                calls: Arc::clone(&calls),
+                limit,
+            });
+            let config = EngineConfig {
+                prefer_dmabuf: true,
+                ..plain_config()
+            };
+            let demuxer = FakeDemuxer::new(20.0, Arc::default());
+            let mut b = build_worker_with(config, Box::new(demuxer), Some(decoder), true, None)
+                .expect("build");
+            let w = &mut b.worker;
+            let mut shown = 0;
+            let end = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < end {
+                pump(w);
+                while w.frame_drain.try_recv().is_ok() {
+                    // The display takes it: its buffer goes back.
+                    *lent.lock().unwrap() -= 1;
+                    shown += 1;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(shown > 20, "it played: {shown}");
+            calls.load(Ordering::SeqCst) as f64 / f64::from(shown)
+        };
+        let capped = calls_per_picture(Some(2));
+        assert!(capped < 3.0, "{capped:.1} calls per picture");
+        // The queue alone (more than is ever lent) polls all the time.
+        let uncapped = calls_per_picture(None);
+        assert!(uncapped > capped * 2.0, "{uncapped:.1} calls per picture");
     }
 
     // -- slow hardware CPU pictures -------------------------------------------

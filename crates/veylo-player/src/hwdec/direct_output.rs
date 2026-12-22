@@ -581,6 +581,38 @@ pub fn may_take_output(outstanding: usize, blocking: bool) -> bool {
     blocking || outstanding < MAX_DIRECT_LEASES
 }
 
+/// What follows once direct output counts as failed for a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectFailure {
+    /// The codec is opened again on the display and goes on from the next
+    /// keyframe.
+    Reopen,
+    /// This stream leaves direct output; later ones may still use it.
+    LeaveStream,
+    /// The decoder cannot do it: not asked again in this process.
+    RefuseDecoder,
+}
+
+/// A codec that failed in mid-film is opened again this often within
+/// [`REOPEN_WINDOW`]; past that the stream leaves direct output.
+pub const MAX_REOPENS: usize = 2;
+pub const REOPEN_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether a failed direct codec is worth another try, and whom to blame.
+/// One that showed pictures (`pictures_shown`) can do it: a damaged
+/// stretch, a restarted media server or a codec the system took back says
+/// nothing about the decoder. `recent_reopens`: how often it was opened
+/// again within [`REOPEN_WINDOW`].
+pub fn after_direct_failure(pictures_shown: bool, recent_reopens: usize) -> DirectFailure {
+    if !pictures_shown {
+        DirectFailure::RefuseDecoder
+    } else if recent_reopens < MAX_REOPENS {
+        DirectFailure::Reopen
+    } else {
+        DirectFailure::LeaveStream
+    }
+}
+
 /// Generation bookkeeping of lent output buffers. A flush (or closing the
 /// codec) takes every lent buffer back implicitly and output indices are
 /// reused afterwards, so leases from before it must never release
@@ -1175,6 +1207,22 @@ mod tests {
         assert!(book.is_closed());
         assert!(!book.give_back(d, true));
         assert_eq!(book.outstanding(), 0);
+    }
+
+    #[test]
+    fn a_codec_that_worked_is_reopened_and_never_blamed() {
+        // It never showed a picture: this decoder cannot do it.
+        assert_eq!(after_direct_failure(false, 0), DirectFailure::RefuseDecoder);
+        assert_eq!(after_direct_failure(false, 5), DirectFailure::RefuseDecoder);
+        // In mid-film it gets its chances, then only this film goes on
+        // without direct output.
+        for reopens in 0..MAX_REOPENS {
+            assert_eq!(after_direct_failure(true, reopens), DirectFailure::Reopen);
+        }
+        assert_eq!(
+            after_direct_failure(true, MAX_REOPENS),
+            DirectFailure::LeaveStream
+        );
     }
 
     #[test]

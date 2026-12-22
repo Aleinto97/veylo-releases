@@ -977,7 +977,11 @@ impl VaapiH264Decoder {
                 }
             }
         }
-        if missing && (self.recovery_poc.is_some() || any_ref.is_none()) {
+        // Leading pictures before a non-IDR start were skipped already. From
+        // the recovery point on, an entry a list only names (and no block
+        // uses) must not cost the picture, and with it the ones after it:
+        // the fallback stands in, as after an IDR.
+        if missing && any_ref.is_none() {
             log::debug!(
                 "skipping picture with missing references (POC {})",
                 pic.cur.poc()
@@ -1963,6 +1967,44 @@ pub(super) mod seek_tests {
         assert!(s.should_emit(0.0) && !s.skips_decode(0.0));
         s.set(Some(f64::NAN));
         assert!(s.should_emit(0.0) && !s.skips_decode(0.0));
+    }
+
+    /// Broadcast TS and many Blu-ray remuxes start their GOPs with an I
+    /// picture that is no IDR: a decode from there shows every picture,
+    /// though the first lists still name ones from before it.
+    #[test]
+    fn h264_decodes_every_picture_from_a_non_idr_intra_picture() {
+        let Some((track, packets)) = encode_mkv(&[
+            "-vf",
+            "negate=enable='gte(n,30)'",
+            "-c:v",
+            "libx264",
+            "-x264-params",
+            // The cut to the negative leaves nothing worth predicting
+            // from before it, so no block really uses those pictures.
+            "bframes=0:ref=4:keyint=infinite:min-keyint=1000:scenecut=80:weightp=0",
+        ]) else {
+            return;
+        };
+        let mut dec = match VaapiH264Decoder::new(&track) {
+            Ok(d) => d,
+            Err(e) => {
+                skip(&format!("cannot open decoder: {e}"));
+                return;
+            }
+        };
+        let (full, _) = decode_all(&mut dec, &packets, |_| (0, 0));
+        assert_eq!(full.len(), 60);
+        dec.reset().expect("reset");
+        let (got, _) = decode_all(&mut dec, &packets[30..], |_| (0, 0));
+        assert_eq!(got.len(), 30, "pictures from the I picture on");
+        for (g, want) in got.iter().zip(&full[30..]) {
+            assert!(
+                visible_bytes(g) == visible_bytes(want),
+                "picture at {:.3} s differs from the full decode",
+                g.pts_secs
+            );
+        }
     }
 
     #[test]

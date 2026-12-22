@@ -1494,8 +1494,9 @@ pub(super) mod imp {
         seek_floor: Option<f64>,
         /// The session died (invalid / malfunction): recreate it.
         session_lost: Option<OSStatus>,
-        /// Frames VideoToolbox reported as undecodable.
-        bad_frames: u64,
+        /// Frames in a row VideoToolbox took and then reported as
+        /// undecodable.
+        bad_frames: u32,
     }
 
     extern "C" fn output_callback(
@@ -1523,10 +1524,11 @@ pub(super) mod imp {
                 if matches!(status, VT_INVALID_SESSION | VT_MALFUNCTION) {
                     s.session_lost.get_or_insert(status);
                 } else {
-                    s.bad_frames += 1;
+                    s.bad_frames = s.bad_frames.saturating_add(1);
                 }
                 return;
             }
+            s.bad_frames = 0;
             if image.is_null() || info_flags & DECODE_INFO_FRAME_DROPPED != 0 {
                 return;
             }
@@ -2399,6 +2401,13 @@ pub(super) mod imp {
             } else {
                 self.note_error(status)?;
             }
+            // Most errors only show up later, in the callback.
+            let bad = lock(&self.shared).bad_frames;
+            if bad >= MAX_CONSECUTIVE_ERRORS {
+                return Err(hw_err(format!(
+                    "VideoToolbox could not decode {bad} pictures in a row"
+                )));
+            }
             let frames = self.collect(false);
             self.check_session_lost()?;
             Ok(frames)
@@ -2464,6 +2473,7 @@ pub(super) mod imp {
                 let mut s = lock(&self.shared);
                 s.queue.clear();
                 s.pts.clear();
+                s.bad_frames = 0;
             }
             self.need_keyframe = true;
             self.skip_rasl = false;
