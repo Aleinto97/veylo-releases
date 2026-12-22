@@ -51,8 +51,8 @@ pub(crate) struct ServerState {
     pub gets: AtomicUsize,
     /// The next this-many `GET`s answer `503 Service Unavailable`.
     pub fail_gets: AtomicUsize,
-    /// The next this-many ranged `GET`s close the connection after
-    /// `cut_after` body bytes.
+    /// The next this-many ranged `GET`s (any, with `ignore_ranges`) close
+    /// the connection after `cut_after` body bytes.
     pub cut_gets: AtomicUsize,
     pub cut_after: AtomicUsize,
     /// When non-zero, every ranged `GET` body pauses for 3 s after this many
@@ -235,6 +235,14 @@ fn respond(
     let len = data.len() as u64;
     let accept = "Accept-Ranges: bytes".to_string();
     if shared.opts.ignore_ranges {
+        if take_one(&shared.state.cut_gets) {
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
+            w.write_all(head.as_bytes())?;
+            w.write_all(&data[..shared.state.cut_after.load(Ordering::SeqCst)])?;
+            w.flush()?;
+            let _ = w.shutdown(std::net::Shutdown::Both);
+            return Err(std::io::Error::other("cut"));
+        }
         return send(w, "200 OK", &[], data);
     }
     let Some(spec) = headers.get("range") else {

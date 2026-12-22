@@ -3136,7 +3136,12 @@ impl Read for SequentialHttpReader {
             match self.read_stream(buf) {
                 Ok(n) => return Ok(n),
                 Err(e) if self.fetcher.cancelled() || reconnects >= SEQ_RECONNECTS => {
-                    return Err(e)
+                    // As a network error: a demuxer takes a bare "unexpected
+                    // end" for the end of the file, and the film for over.
+                    return Err(match e.get_ref() {
+                        Some(inner) if inner.is::<PlayerError>() => e,
+                        _ => io::Error::other(PlayerError::Network(format!("{}: {e}", self.label))),
+                    });
                 }
                 Err(e) => {
                     reconnects += 1;
@@ -4559,6 +4564,30 @@ mod tests {
         assert!(out == data);
         let sent = r.http_requests();
         assert!(sent <= 6, "{sent} requests for one pass");
+    }
+
+    /// Regression: a connection cut half way read as "unexpected end", which
+    /// the MKV demuxer takes for the end of the film.
+    #[test]
+    fn a_cut_stream_without_ranges_is_a_network_error() {
+        let data = pattern(200_000);
+        let opts = ServerOptions {
+            ignore_ranges: true,
+            ..ServerOptions::default()
+        };
+        let server = TestServer::start(vec![("/v.bin", data.clone())], opts);
+        server.state.cut_after.store(100_000, Ordering::SeqCst);
+        server.state.cut_gets.store(100, Ordering::SeqCst);
+        let source = open_http_source(&server.url("/v.bin"), small_blocks()).unwrap();
+        let HttpSource::Sequential(mut r) = source else {
+            panic!("expected the sequential fallback");
+        };
+        let mut out = Vec::new();
+        let e = r.read_to_end(&mut out).unwrap_err();
+        assert!(out == data[..100_000]);
+        assert_ne!(e.kind(), io::ErrorKind::UnexpectedEof);
+        let inner = e.get_ref().and_then(|e| e.downcast_ref::<PlayerError>());
+        assert!(matches!(inner, Some(PlayerError::Network(_))), "{e}");
     }
 
     #[test]
