@@ -46,6 +46,25 @@ use crate::io::http::{open_http_source, HttpSource};
 use crate::io::{CancelToken, HttpConfig, HttpStatsHandle};
 use crate::{ColorSpace, Demuxer, PlayerError, ReadSeek, Result, TransferFunction};
 
+/// `remaining` bytes of a source, at most `cap`. The minimum is taken in
+/// 64 bits: a `remaining as usize` first would lose everything above 4 GiB
+/// on a 32-bit device.
+pub(crate) const fn capped_len(remaining: u64, cap: usize) -> usize {
+    if remaining < cap as u64 {
+        remaining as usize
+    } else {
+        cap
+    }
+}
+
+// Checked by the compiler for the target it builds, so the 32-bit Android
+// build proves it too (a test only runs on 64-bit hosts).
+const _: () = {
+    assert!(capped_len(1 << 32, 100) == 100);
+    assert!(capped_len((1 << 32) + 5, 100) == 100);
+    assert!(capped_len(7, 100) == 7);
+};
+
 /// Container formats recognised by [`open_file`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContainerFormat {
@@ -538,8 +557,11 @@ pub(crate) fn make_aac_config(object_type: u8, sample_rate: u32, channels: u16) 
 
 #[cfg(test)]
 pub(crate) mod test_util {
+    use std::io::{Cursor, Read, Seek, SeekFrom};
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
 
     /// Creates `name` (unique per test) in a per-process temp directory with
     /// ffmpeg, or returns `None` when ffmpeg (or the needed encoder) is
@@ -590,6 +612,28 @@ pub(crate) mod test_util {
             "2",
             "-shortest",
         ]
+    }
+
+    /// A byte source over `bytes`, and how many of them were read from it.
+    pub fn counting_reader(bytes: Vec<u8>) -> (Counting, Arc<AtomicU64>) {
+        let read = Arc::new(AtomicU64::new(0));
+        (Counting(Cursor::new(bytes), read.clone()), read)
+    }
+
+    pub struct Counting(Cursor<Vec<u8>>, Arc<AtomicU64>);
+
+    impl Read for Counting {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    impl Seek for Counting {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(to)
+        }
     }
 
     pub fn remove(path: &Path) {

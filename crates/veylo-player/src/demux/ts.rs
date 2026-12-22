@@ -40,6 +40,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use super::capped_len;
 use crate::bitstream::{self, BitReader};
 use crate::{
     AudioCodec, AudioTrackInfo, Demuxer, MediaInfo, Packet, PlayerError, ReadSeek, Result,
@@ -505,6 +506,9 @@ fn dovi_profile_for(streams: &[PmtStream], pid: u16) -> Option<u8> {
     })
 }
 
+/// DTS-HD Master Audio on Blu-ray, ad markers in broadcasts.
+const SCTE35_OR_DTS_HD: u8 = 0x86;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum EsKind {
     Video(VideoCodec),
@@ -549,6 +553,21 @@ fn classify(s: &PmtStream, bdav: bool) -> Option<EsKind> {
         0x90 if bdav => EsKind::Subtitle(SubtitleCodec::Pgs),
         _ => return None,
     })
+}
+
+/// DTS or TrueHD under its Blu-ray stream type in a plain TS, as ffmpeg and
+/// remuxers write it. Broadcasts use the same types for other data (SCTE-27
+/// subtitles, SCTE-35 ad markers), so the stream counts as sound only once
+/// the probe has recognised a frame in it.
+fn unproven_audio(s: &PmtStream, bdav: bool) -> Option<AudioCodec> {
+    if bdav || s.registration == Some(*b"CUEI") {
+        return None;
+    }
+    match s.stream_type {
+        0x82 | 0x85 | SCTE35_OR_DTS_HD => Some(AudioCodec::Unknown("dts".into())),
+        0x83 => Some(AudioCodec::Unknown("truehd".into())),
+        _ => None,
+    }
 }
 
 /// A video elementary stream [`classify`] cannot play: MPEG-1/2 video,
@@ -803,6 +822,23 @@ fn acmod_channels(acmod: u32) -> u16 {
     [2, 1, 2, 3, 3, 4, 4, 5][(acmod & 7) as usize]
 }
 
+/// MPEG audio Layer II (most DVB sound) shares its stream types with MP3 but
+/// needs another decoder; the first whole frame in `data` tells them apart.
+fn is_layer_2(data: &[u8]) -> bool {
+    let layer_2 = |i: usize| (data[i + 1] >> 1) & 0x03 == 2;
+    (0..data.len().saturating_sub(3))
+        .find(|&i| {
+            // Followed by another frame, or by the end: not a chance match.
+            parse_mpeg_audio_header(&data[i..])
+                .and_then(|h| data.get(i + h.frame_len..))
+                .is_some_and(|next| next.len() < 2 || next[..2] == data[i..i + 2])
+        })
+        .is_some_and(layer_2)
+}
+
+/// Codec name of MPEG audio Layer II tracks.
+const MP2: &str = "mp2";
+
 /// Finds the first complete-looking frame header of `codec` in `data`.
 fn first_audio_header(codec: &AudioCodec, data: &[u8]) -> Option<AudioFrameHeader> {
     (0..data.len().saturating_sub(3)).find_map(|i| split_header(codec, &data[i..]))
@@ -812,6 +848,7 @@ fn split_header(codec: &AudioCodec, b: &[u8]) -> Option<AudioFrameHeader> {
     match codec {
         AudioCodec::Aac => parse_adts_header(b),
         AudioCodec::Mp3 => parse_mpeg_audio_header(b),
+        AudioCodec::Unknown(id) if id == MP2 => parse_mpeg_audio_header(b),
         _ => None,
     }
 }
@@ -878,7 +915,7 @@ pub(crate) fn keyframe_verdict(codec: &VideoCodec, data: &[u8], complete: bool) 
                 VideoCodec::Unknown(_) => return Some(false),
                 _ if t == 5 => return Some(true),
                 _ if t == 6 && following.is_none() && !complete => return None,
-                _ if t == 6 && sei_first_payload_type(&nal[1..]) == Some(6) => return Some(true),
+                _ if t == 6 && sei_has_recovery_point(&nal[1..]) => return Some(true),
                 // A non-IDR slice (or slice data partition).
                 _ if (1..=4).contains(&t) => return Some(false),
                 _ => {}
@@ -889,18 +926,39 @@ pub(crate) fn keyframe_verdict(codec: &VideoCodec, data: &[u8], complete: bool) 
     complete.then_some(false)
 }
 
-fn sei_first_payload_type(b: &[u8]) -> Option<u32> {
-    let mut t = 0u32;
-    for &x in b {
-        t = t.saturating_add(u32::from(x));
-        if x != 0xFF {
-            return Some(t);
+/// Whether an H.264 SEI NAL unit (after its header byte) holds a recovery
+/// point message (payload type 6). Encoders may put it behind others, such
+/// as the buffering period, in one NAL unit.
+fn sei_has_recovery_point(ebsp: &[u8]) -> bool {
+    /// A payload type or size: a run of 0xFF bytes and the first other one.
+    fn number(b: &[u8], at: &mut usize) -> Option<usize> {
+        let mut v = 0usize;
+        loop {
+            let x = *b.get(*at)?;
+            *at += 1;
+            v = v.saturating_add(usize::from(x));
+            if x != 0xFF {
+                return Some(v);
+            }
         }
     }
-    None
+    // Sizes count the bytes before emulation prevention was added.
+    let b = bitstream::rbsp_from_ebsp(ebsp);
+    let mut at = 0;
+    while let Some(kind) = number(&b, &mut at) {
+        if kind == 6 {
+            return true;
+        }
+        let Some(size) = number(&b, &mut at) else {
+            break;
+        };
+        at = at.saturating_add(size);
+    }
+    false
 }
 
-/// Display size from the first SPS of an Annex-B access unit.
+/// Display size from the first SPS of an Annex-B access unit, or from its
+/// MPEG-2 sequence header.
 pub(crate) fn video_dimensions(codec: &VideoCodec, data: &[u8]) -> Option<(u32, u32)> {
     bitstream::split_annexb_nals(data)
         .into_iter()
@@ -915,8 +973,22 @@ pub(crate) fn video_dimensions(codec: &VideoCodec, data: &[u8]) -> Option<(u32, 
                     bitstream::hevc::Sps::parse(&bitstream::rbsp_from_ebsp(&nal[2..])).ok()?;
                 Some((sps.cropped_width(), sps.cropped_height()))
             }
+            VideoCodec::Unknown(id) if id == "mpeg2" && nal.len() >= 4 && nal[0] == 0xB3 => {
+                let (w, h) = (be16(nal, 1) >> 4, be16(nal, 2) & 0x0FFF);
+                (w > 0 && h > 0).then_some((u32::from(w), u32::from(h)))
+            }
             _ => None,
         })
+}
+
+/// Whether [`video_dimensions`] can find the size in `codec`'s stream (else
+/// the probe must not wait for it).
+fn states_dimensions(codec: &VideoCodec) -> bool {
+    match codec {
+        VideoCodec::H264 | VideoCodec::Hevc => true,
+        VideoCodec::Unknown(id) => id == "mpeg2",
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1252,6 +1324,9 @@ struct AudioStream {
     codec: AudioCodec,
     /// ISO 639 language descriptor; may be empty.
     lang: String,
+    /// The PMT's stream type, while only the probe can tell whether this is
+    /// sound at all (see [`unproven_audio`]).
+    unproven: Option<u8>,
 }
 
 /// Splits an audio elementary stream into frames across PES boundaries.
@@ -1268,6 +1343,7 @@ struct StreamProbe {
     video_size: Option<(u32, u32)>,
     pts: Vec<u64>,
     audio: Option<(u32, u16, u8)>,
+    layer_2: bool,
 }
 
 /// MPEG-2 Transport Stream demuxer.
@@ -1358,7 +1434,7 @@ impl TsDemuxer {
     fn open_reader_with(mut reader: Box<dyn ReadSeek>, with_duration: bool) -> Result<Self> {
         let len = reader.seek(SeekFrom::End(0))?;
         reader.seek(SeekFrom::Start(0))?;
-        let mut head = vec![0u8; (len as usize).min(SYNC_SEARCH)];
+        let mut head = vec![0u8; capped_len(len, SYNC_SEARCH)];
         let mut n = 0;
         while n < head.len() {
             let got = reader.read(&mut head[n..])?;
@@ -1386,7 +1462,10 @@ impl TsDemuxer {
         let mut audio_streams = Vec::new();
         let mut subtitle_tracks = Vec::new();
         for s in &streams {
-            match classify(s, size == 192) {
+            let kind = classify(s, size == 192);
+            let unproven = unproven_audio(s, size == 192).filter(|_| kind.is_none());
+            let unproven_type = unproven.as_ref().map(|_| s.stream_type);
+            match kind.or(unproven.map(EsKind::Audio)) {
                 Some(EsKind::Video(codec)) if video.is_none() => video = Some((s.pid, codec)),
                 Some(EsKind::Audio(codec)) => {
                     log::debug!("ts: audio PID {:#x} {codec:?} lang {:?}", s.pid, s.lang);
@@ -1394,6 +1473,7 @@ impl TsDemuxer {
                         pid: s.pid,
                         codec,
                         lang: s.lang.clone(),
+                        unproven: unproven_type,
                     });
                 }
                 Some(EsKind::Subtitle(codec)) => {
@@ -1431,11 +1511,14 @@ impl TsDemuxer {
                 )));
             }
         }
-        if video.is_none() && audio_streams.is_empty() {
-            return Err(PlayerError::UnsupportedCodec(format!(
+        let nothing_to_play = || {
+            PlayerError::UnsupportedCodec(format!(
                 "MPEG-TS has no supported video or audio stream (stream types: {})",
                 types()
-            )));
+            ))
+        };
+        if video.is_none() && audio_streams.is_empty() {
+            return Err(nothing_to_play());
         }
 
         let mut d = Self {
@@ -1461,7 +1544,26 @@ impl TsDemuxer {
             seek_points: Vec::new(),
             batch: vec![0u8; BATCH_PACKETS * 192],
         };
-        let probes = d.probe_streams()?;
+        let mut probes = d.probe_streams()?;
+        // Streams that turned out not to be sound are forgotten, with the
+        // timestamps they may have.
+        d.audio_streams.retain(|a| {
+            let sound =
+                a.unproven.is_none() || probes.get(&a.pid).is_some_and(|p| p.audio.is_some());
+            if !sound {
+                probes.remove(&a.pid);
+            }
+            sound
+        });
+        for a in &mut d.audio_streams {
+            if probes.get(&a.pid).is_some_and(|p| p.layer_2) {
+                a.codec = AudioCodec::Unknown(MP2.into());
+            }
+        }
+        d.audio = (!d.audio_streams.is_empty()).then_some(0);
+        if d.video.is_none() && d.audio.is_none() {
+            return Err(nothing_to_play());
+        }
         d.first_ts = earliest(probes.values().filter_map(|p| p.first_ts));
         d.clock = TsClock::new(d.first_ts.unwrap_or(0), 0.0);
         d.base_clock = d.clock;
@@ -1642,7 +1744,13 @@ impl TsDemuxer {
             kinds.insert(a.pid, EsKind::Audio(a.codec.clone()));
         }
         let video_pid = self.video.as_ref().map(|(p, _)| *p);
-        let first_audio = self.audio_streams.first().map(|a| a.pid);
+        let sized = (self.video.as_ref()).is_some_and(|(_, codec)| states_dimensions(codec));
+        // The sound worth the whole budget: a sure track, else one that may
+        // be sound. Ad markers come once in minutes: not worth waiting for.
+        let sure = self.audio_streams.iter().find(|a| a.unproven.is_none());
+        let first_audio = sure
+            .or_else(|| (self.audio_streams.iter()).find(|a| a.unproven != Some(SCTE35_OR_DTS_HD)))
+            .map(|a| a.pid);
         let mut asm = PesAssembler::default();
         let mut done = Vec::new();
         let mut buf = [0u8; 192];
@@ -1692,6 +1800,11 @@ impl TsDemuxer {
                                     crate::audio::probe_format(codec, &payload)
                                         .map(|(r, c)| (r, c, 0))
                                 }
+                                AudioCodec::Mp3 => {
+                                    p.layer_2 = is_layer_2(&payload);
+                                    first_audio_header(codec, &payload)
+                                        .map(|h| (h.sample_rate, h.channels.max(1), 0))
+                                }
                                 _ => first_audio_header(codec, &payload)
                                     .map(|h| (h.sample_rate, h.channels.max(1), h.object_type)),
                             };
@@ -1709,7 +1822,7 @@ impl TsDemuxer {
                     probes.get(&pid).is_some_and(|p| {
                         p.first_ts.is_some()
                             && if video {
-                                p.video_size.is_some() && p.pts.len() >= FPS_SAMPLES
+                                (p.video_size.is_some() || !sized) && p.pts.len() >= FPS_SAMPLES
                             } else {
                                 p.audio.is_some()
                             }
@@ -1907,7 +2020,12 @@ impl TsDemuxer {
             is_keyframe: true,
             data,
         };
-        if !matches!(codec, AudioCodec::Aac | AudioCodec::Mp3) {
+        let split = match &codec {
+            AudioCodec::Aac | AudioCodec::Mp3 => true,
+            AudioCodec::Unknown(id) => id == MP2,
+            _ => false,
+        };
+        if !split {
             let pts = pes_secs.or(self.splitter.next_secs).unwrap_or(0.0);
             self.queue.push_back(packet(pts, 0.0, payload));
             return;
@@ -2673,8 +2791,9 @@ pub(crate) mod test_mux {
 mod tests {
     use super::test_mux::*;
     use super::*;
-    use crate::demux::test_util::{ffmpeg_sample, h264_aac_args, remove};
+    use crate::demux::test_util::{counting_reader, ffmpeg_sample, h264_aac_args, remove};
     use std::io::Cursor;
+    use std::sync::atomic::Ordering;
 
     const VIDEO_PID: u16 = 0x100;
     const AUDIO_PID: u16 = 0x101;
@@ -3005,6 +3124,97 @@ mod tests {
         }
     }
 
+    /// ffmpeg writes DTS and TrueHD into a plain TS with the Blu-ray stream
+    /// types and no descriptor.
+    #[test]
+    fn ffmpeg_dts_and_truehd_in_plain_ts() {
+        for (encoder, codec) in [("dca", "dts"), ("truehd", "truehd")] {
+            let args = [
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=25:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                encoder,
+                "-strict",
+                "-2",
+                "-ac",
+                "2",
+                "-f",
+                "mpegts",
+            ];
+            let Some(path) = ffmpeg_sample(&format!("{codec}_plain.ts"), &args) else {
+                continue;
+            };
+            let mut d = TsDemuxer::open(&path).unwrap();
+            let tracks = d.info().audio_tracks.clone();
+            assert_eq!(tracks.len(), 1, "{codec}");
+            assert_eq!(tracks[0].codec, AudioCodec::Unknown(codec.into()));
+            assert_eq!((tracks[0].sample_rate, tracks[0].channels), (48_000, 2));
+            let mut decoder = crate::audio::AudioDecoder::new(&tracks[0]).unwrap();
+            let peak = collect(&mut d)
+                .iter()
+                .filter(|p| p.kind == TrackKind::Audio)
+                .flat_map(|p| decoder.decode(p).unwrap())
+                .flat_map(|f| f.samples)
+                .fold(0.0f32, |peak, s| peak.max(s.abs()));
+            assert!(peak > 0.05, "{codec}: peak {peak}");
+            remove(&path);
+        }
+    }
+
+    /// Other data under the same stream types is no audio track, and its
+    /// timestamps do not move the timeline.
+    #[test]
+    fn unproven_stream_types_without_sound_are_ignored() {
+        for stream_type in [0x82, 0x83, 0x85, 0x86] {
+            let mut m = Muxer::new();
+            m.psi(0, &pat(0x1000));
+            m.psi(
+                0x1000,
+                &pmt(
+                    VIDEO_PID,
+                    &[
+                        (0x1B, VIDEO_PID, vec![]),
+                        (stream_type, 0x103, vec![]),
+                        (0x0F, AUDIO_PID, vec![]),
+                    ],
+                ),
+            );
+            m.data(
+                0x103,
+                &pes(0xBD, Some(T0 - 90_000), None, &[0x5A; 400], true),
+            );
+            m.data(VIDEO_PID, &pes(0xE0, Some(T0), None, &idr_au(), false));
+            m.data(AUDIO_PID, &pes(0xC0, Some(T0), None, &adts(100), true));
+            m.data(VIDEO_PID, &pes(0xE0, Some(T0 + 3600), None, &p_au(), false));
+            let mut d = TsDemuxer::open_reader(Box::new(Cursor::new(m.out.clone()))).unwrap();
+            let pids: Vec<u32> = d.info().audio_tracks.iter().map(|t| t.track_id).collect();
+            assert_eq!(pids, [u32::from(AUDIO_PID)], "{stream_type:#x}");
+            assert_eq!(d.info().audio.as_ref().unwrap().codec, AudioCodec::Aac);
+            assert_eq!(d.first_timestamp(), Some(T0));
+            assert!(collect(&mut d).iter().any(|p| p.kind == TrackKind::Audio));
+
+            // Nothing else in the program: nothing to play.
+            let mut m = Muxer::new();
+            m.psi(0, &pat(0x1000));
+            m.psi(0x1000, &pmt(0x103, &[(stream_type, 0x103, vec![])]));
+            m.data(0x103, &pes(0xBD, Some(T0), None, &[0x5A; 400], true));
+            let e = TsDemuxer::open_reader(Box::new(Cursor::new(m.out.clone())))
+                .err()
+                .unwrap();
+            assert!(matches!(e, PlayerError::UnsupportedCodec(_)), "{e}");
+        }
+    }
+
     #[test]
     fn sections_span_packets() {
         let streams: Vec<(u8, u16, Vec<u8>)> = (0..40).map(|i| (0x0F, 0x200 + i, vec![])).collect();
@@ -3118,6 +3328,22 @@ mod tests {
         assert!(is_keyframe(
             &VideoCodec::H264,
             &au(&[&[0x06, 0x06, 1, 0x80], &[0x41, 1]])
+        ));
+        // The same behind a buffering period (0) and picture timing (1), the
+        // first with an emulation prevention byte its size does not count.
+        let sei = |last: u8| {
+            let mut n = vec![0x06, 0, 4, 0, 0, 3, 1, 9, 1, 2, 6, 6];
+            n.extend([last, 1, 0x84, 0x80]);
+            n
+        };
+        assert!(is_keyframe(
+            &VideoCodec::H264,
+            &au(&[&[0x67, 1, 2], &sei(6), &[0x41, 1]])
+        ));
+        // The bytes of other messages are not taken for a type.
+        assert!(!is_keyframe(
+            &VideoCodec::H264,
+            &au(&[&[0x67, 1, 2], &sei(5), &[0x41, 1]])
         ));
         // HEVC: IDR_W_RADL (19) is a keyframe, TRAIL_R (1) is not.
         assert!(is_keyframe(
@@ -3738,6 +3964,78 @@ mod tests {
         remove(&path);
     }
 
+    /// Opening a DVB recording reads a normal stretch of it, not the whole
+    /// probe budget, and knows the size of its picture.
+    #[test]
+    fn ffmpeg_mpeg2_ts_opens_without_the_full_probe() {
+        let args = [
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=704x576:rate=25:duration=12,noise=alls=40:allf=t",
+            "-c:v",
+            "mpeg2video",
+            "-b:v",
+            "8M",
+            "-minrate",
+            "8M",
+            "-maxrate",
+            "8M",
+            "-bufsize",
+            "2M",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "mpegts",
+        ];
+        let Some(path) = ffmpeg_sample("mpeg2_probe.ts", &args) else {
+            return;
+        };
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.len() > 9 << 20, "{} bytes", bytes.len());
+        let (reader, read) = counting_reader(bytes);
+        let d = TsDemuxer::open_reader(Box::new(reader)).unwrap();
+        let v = d.info().video.clone().unwrap();
+        assert_eq!((v.width, v.height), (704, 576));
+        assert!((v.fps - 25.0).abs() < 0.01, "{}", v.fps);
+        let read = read.load(Ordering::Relaxed);
+        assert!(read < 3 << 20, "{read} bytes read by open()");
+        remove(&path);
+    }
+
+    #[test]
+    fn ffmpeg_mp2_is_told_from_mp3() {
+        for (encoder, codec) in [
+            ("mp2", AudioCodec::Unknown("mp2".into())),
+            ("libmp3lame", AudioCodec::Mp3),
+        ] {
+            let args = [
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=1",
+                "-c:a",
+                encoder,
+                "-f",
+                "mpegts",
+            ];
+            let Some(path) = ffmpeg_sample(&format!("layer_{encoder}.ts"), &args) else {
+                continue;
+            };
+            let mut d = TsDemuxer::open(&path).unwrap();
+            let a = d.info().audio.clone().unwrap();
+            assert_eq!((a.codec, a.sample_rate), (codec, 48_000));
+            // Whole frames of 24 ms, one per packet.
+            let all = collect(&mut d);
+            assert!(all.len() >= 41, "{encoder}: {} packets", all.len());
+            assert!(all.iter().all(|p| {
+                parse_mpeg_audio_header(&p.data).is_some_and(|h| h.frame_len == p.data.len())
+                    && (p.duration_secs - 0.024).abs() < 1e-9
+            }));
+            remove(&path);
+        }
+    }
+
     #[test]
     fn ffmpeg_multi_audio_ts() {
         let args = [
@@ -3813,11 +4111,11 @@ mod tests {
         clock.expect_near(f64::NEG_INFINITY);
         clock.expect_near(f64::NAN);
 
-        // Long 0xFF run must saturate instead of panicking or wrapping to 6 (recovery point SEI).
+        // A long 0xFF run is one large number, not a wrapped 6 (recovery point SEI).
         let mut sei = vec![0xFFu8; 20_000];
         sei.push(0x00);
-        assert_eq!(sei_first_payload_type(&sei), Some(20_000 * 255));
-        assert_eq!(sei_first_payload_type(&[6]), Some(6));
+        assert!(!sei_has_recovery_point(&sei));
+        assert!(sei_has_recovery_point(&[6]));
     }
     #[test]
     fn damaged_streams_do_not_panic_or_balloon() {

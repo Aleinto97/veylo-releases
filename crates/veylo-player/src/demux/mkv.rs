@@ -34,7 +34,7 @@ use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use super::{
-    avcc_nal_length_size, dovi_profile, flac_streaminfo, h273_matrix, h273_transfer,
+    avcc_nal_length_size, capped_len, dovi_profile, flac_streaminfo, h273_matrix, h273_transfer,
     hvcc_nal_length_size, make_aac_config, reduce_ratio,
 };
 use crate::{
@@ -128,13 +128,6 @@ const CHAPTER_FLAG_HIDDEN: u32 = 0x98;
 const CHAPTER_FLAG_ENABLED: u32 = 0x4598;
 const CHAPTER_DISPLAY: u32 = 0x80;
 const CHAP_STRING: u32 = 0x85;
-const ATTACHMENTS: u32 = 0x1941_A469;
-const ATTACHED_FILE: u32 = 0x61A7;
-const FILE_DESCRIPTION: u32 = 0x467E;
-const FILE_NAME: u32 = 0x466E;
-const FILE_MIME_TYPE: u32 = 0x4660;
-const FILE_DATA: u32 = 0x465C;
-const FILE_UID: u32 = 0x46AE;
 const CLUSTER: u32 = 0x1F43_B675;
 const CLUSTER_TIMESTAMP: u32 = 0xE7;
 const SIMPLE_BLOCK: u32 = 0xA3;
@@ -147,12 +140,6 @@ const REFERENCE_BLOCK: u32 = 0xFB;
 const MAX_HEADER_ELEMENT: u64 = 64 << 20;
 /// Upper bound on a Chapters element; real ones are a few KiB.
 const MAX_CHAPTERS: u64 = 4 << 20;
-/// Upper bound on an Attachments element loaded into memory.
-const MAX_ATTACHMENTS_ELEMENT: u64 = 64 << 20;
-/// Maximum number of attachments kept from one Attachments element.
-const MAX_ATTACHMENTS: usize = 256;
-/// Maximum size of a single attached file payload.
-const MAX_ATTACHMENT_SIZE: usize = 16 << 20;
 /// Largest block we are willing to read.
 const MAX_BLOCK: u64 = 256 << 20;
 /// Largest zlib-inflated frame (or CodecPrivate): guards against zip bombs.
@@ -413,9 +400,20 @@ impl Reader {
     }
 
     fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
-        self.r.read_exact(buf)?;
-        self.pos += buf.len() as u64;
-        Ok(())
+        match self.r.read_exact(buf) {
+            Ok(()) => {
+                self.pos += buf.len() as u64;
+                Ok(())
+            }
+            Err(e) => Err(self.failed(e)),
+        }
+    }
+
+    /// A read that failed part way leaves the source somewhere further on:
+    /// the position has to follow, or the next relative seek lands off.
+    fn failed(&mut self, e: std::io::Error) -> PlayerError {
+        self.pos = self.r.stream_position().unwrap_or(self.pos);
+        e.into()
     }
 
     fn read_vec(&mut self, n: u64) -> Result<Vec<u8>> {
@@ -425,7 +423,10 @@ impl Reader {
         // Read into spare capacity: no zero-filling of bytes about to be
         // overwritten. A short read is still an error.
         let mut buf = Vec::with_capacity(n as usize);
-        let got = (&mut self.r).take(n).read_to_end(&mut buf)?;
+        let got = match (&mut self.r).take(n).read_to_end(&mut buf) {
+            Ok(got) => got,
+            Err(e) => return Err(self.failed(e)),
+        };
         self.pos += got as u64;
         if got as u64 != n {
             return Err(PlayerError::Io(ErrorKind::UnexpectedEof.into()));
@@ -479,7 +480,7 @@ impl Reader {
         let found = (|| {
             while pos + 4 <= self.len {
                 self.seek(pos)?;
-                let n = ((self.len - pos) as usize).min(buf.len());
+                let n = capped_len(self.len - pos, buf.len());
                 self.read_exact(&mut buf[..n])?;
                 if let Some(i) = buf[..n].windows(4).position(|w| w == magic) {
                     return Ok(Some(pos + i as u64));
@@ -501,6 +502,16 @@ fn is_eof(e: &PlayerError) -> bool {
 /// resyncing past a network error would silently drop media.
 fn is_io(e: &PlayerError) -> bool {
     matches!(e, PlayerError::Io(_)) && !is_eof(e)
+}
+
+/// `None` for an element that cannot be read (damage, the end of the file);
+/// I/O failures stay errors.
+fn readable<T>(r: Result<T>) -> Result<Option<T>> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if is_io(&e) => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -916,74 +927,6 @@ fn parse_chapters(b: &[u8]) -> Vec<ChapterInfo> {
     chapters
 }
 
-/// One embedded file from a Matroska `Attachments` element (for example a
-/// font used by ASS/SSA subtitles).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Attachment {
-    pub name: String,
-    pub mime_type: String,
-    pub description: Option<String>,
-    pub uid: Option<u64>,
-    pub data: Vec<u8>,
-}
-
-/// Parses Matroska `Attachments` (`AttachedFile` children), enforcing
-/// [`MAX_ATTACHMENTS`] and [`MAX_ATTACHMENT_SIZE`].
-fn parse_attachments(b: &[u8]) -> Vec<Attachment> {
-    let mut attachments = Vec::new();
-    for (id, file) in element_iter(b) {
-        if id != ATTACHED_FILE {
-            continue;
-        }
-        if attachments.len() >= MAX_ATTACHMENTS {
-            log::warn!(
-                "mkv: attachment count exceeds {MAX_ATTACHMENTS}, ignoring remaining entries"
-            );
-            break;
-        }
-        let mut name: Option<String> = None;
-        let mut mime_type: Option<String> = None;
-        let mut description: Option<String> = None;
-        let mut uid: Option<u64> = None;
-        let mut data: Option<&[u8]> = None;
-        let mut oversized = false;
-        for (id, body) in element_iter(file) {
-            match id {
-                FILE_NAME => name = Some(read_string(body)),
-                FILE_MIME_TYPE => mime_type = Some(read_string(body)),
-                FILE_DESCRIPTION => description = Some(read_string(body)),
-                FILE_UID => uid = Some(read_uint(body)),
-                FILE_DATA => {
-                    if body.len() > MAX_ATTACHMENT_SIZE {
-                        oversized = true;
-                        break;
-                    }
-                    data = Some(body);
-                }
-                _ => {}
-            }
-        }
-        if oversized {
-            log::warn!("mkv: skipping attachment larger than {MAX_ATTACHMENT_SIZE} bytes");
-            continue;
-        }
-        let (Some(name), Some(mime_type), Some(data)) = (name, mime_type, data) else {
-            continue;
-        };
-        if name.is_empty() || mime_type.is_empty() || data.is_empty() {
-            continue;
-        }
-        attachments.push(Attachment {
-            name,
-            mime_type,
-            description: description.filter(|d| !d.is_empty()),
-            uid,
-            data: data.to_vec(),
-        });
-    }
-    attachments
-}
-
 fn parse_cues(b: &[u8], segment_start: u64) -> Vec<CueEntry> {
     let mut cues = Vec::new();
     // Reused by every cue point.
@@ -1196,12 +1139,13 @@ pub struct MkvDemuxer {
     /// Offset of the next element header to read.
     pos: u64,
     cluster_ts: i64,
+    /// End of the cluster being read (of the segment outside one, or when
+    /// its size is unknown): no element in it can reach further.
+    parent_end: u64,
     pending: VecDeque<Packet>,
     gate: Option<Gate>,
     /// Decompressor of zlib-compressed frames, reused between frames.
     inflater: Inflater,
-    /// Embedded files parsed from the container's `Attachments` element.
-    attachments: Vec<Attachment>,
 }
 
 /// A raw block before lacing and timestamp resolution.
@@ -1269,7 +1213,6 @@ impl MkvDemuxer {
         let mut tracks_body: Option<Vec<u8>> = None;
         let mut cues_body: Option<Vec<u8>> = None;
         let mut chapters_body: Option<Vec<u8>> = None;
-        let mut attachments_body: Option<Vec<u8>> = None;
         let mut seeks: Vec<(u32, u64)> = Vec::new();
         let mut first_cluster = None;
 
@@ -1291,12 +1234,10 @@ impl MkvDemuxer {
                 TRACKS => Some(&mut tracks_body),
                 CUES => Some(&mut cues_body),
                 CHAPTERS => Some(&mut chapters_body),
-                ATTACHMENTS => Some(&mut attachments_body),
                 _ => None,
             };
             let limit = match h.id {
                 CHAPTERS => MAX_CHAPTERS,
-                ATTACHMENTS => MAX_ATTACHMENTS_ELEMENT,
                 _ => MAX_HEADER_ELEMENT,
             };
             if let Some(slot) = slot {
@@ -1316,12 +1257,10 @@ impl MkvDemuxer {
                 TRACKS => &mut tracks_body,
                 CUES => &mut cues_body,
                 CHAPTERS => &mut chapters_body,
-                ATTACHMENTS => &mut attachments_body,
                 _ => continue,
             };
             let limit = match id {
                 CHAPTERS => MAX_CHAPTERS,
-                ATTACHMENTS => MAX_ATTACHMENTS_ELEMENT,
                 _ => MAX_HEADER_ELEMENT,
             };
             if slot.is_some() || at >= segment_end {
@@ -1458,9 +1397,6 @@ impl MkvDemuxer {
         info.chapters = chapters_body
             .map(|b| parse_chapters(&b))
             .unwrap_or_default();
-        let attachments = attachments_body
-            .map(|b| parse_attachments(&b))
-            .unwrap_or_default();
         let cues = cues_body
             .map(|b| parse_cues(&b, segment_start))
             .unwrap_or_default();
@@ -1482,17 +1418,11 @@ impl MkvDemuxer {
             exact_scan_max: EXACT_SCAN_MAX,
             pos: first_cluster,
             cluster_ts: 0,
+            parent_end: segment_end,
             pending: VecDeque::new(),
             gate: None,
             inflater: Inflater::new(),
-            attachments,
         })
-    }
-
-    /// Embedded files parsed from the container's `Attachments` element
-    /// (for example fonts referenced by ASS/SSA subtitles).
-    pub fn attachments(&self) -> &[Attachment] {
-        &self.attachments
     }
 
     fn selected(&self, track: u64) -> Option<&Selected> {
@@ -1556,10 +1486,10 @@ impl MkvDemuxer {
     }
 
     /// Turns a raw block into packets on the pending queue.
-    fn emit(&mut self, block: RawBlock, keyframe: bool, duration_ticks: Option<u64>) -> Result<()> {
+    fn emit(&mut self, block: RawBlock, keyframe: bool, duration_ticks: Option<u64>) {
         let start = self.ticks_to_secs(self.cluster_ts.saturating_add(i64::from(block.rel_ts)));
         let Some(sel) = Self::pick(&self.video, &self.audio, &self.subtitle, block.track) else {
-            return Ok(());
+            return;
         };
         let drop_frame = |sel: &Selected| {
             log::warn!(
@@ -1576,7 +1506,7 @@ impl MkvDemuxer {
             };
             let Some(data) = decode_frame(&mut self.inflater, &sel.encodings, block.payload) else {
                 drop_frame(sel);
-                return Ok(());
+                return;
             };
             self.pending.push_back(Packet {
                 track_id: sel.number as u32,
@@ -1587,10 +1517,12 @@ impl MkvDemuxer {
                 is_keyframe: keyframe,
                 data,
             });
-            return Ok(());
+            return;
         }
         let Some(Lacing::Laced(frames)) = split_lacing(block.flags, &block.payload) else {
-            return Err(err("malformed block lacing"));
+            // Damage inside this block: the elements after it are intact.
+            log::warn!("mkv: dropping a block with malformed lacing");
+            return;
         };
         let n = frames.len() as f64;
         let frame_secs = match duration_ticks {
@@ -1614,7 +1546,6 @@ impl MkvDemuxer {
                 data,
             });
         }
-        Ok(())
     }
 
     /// Walks the children of a BlockGroup one by one, so what is not wanted
@@ -1689,6 +1620,9 @@ impl MkvDemuxer {
         if self.pos >= self.segment_end {
             return Ok(false);
         }
+        if self.pos >= self.parent_end {
+            self.parent_end = self.segment_end;
+        }
         self.rd.seek(self.pos)?;
         let h = match self.rd.read_header() {
             Ok(h) => h,
@@ -1696,13 +1630,19 @@ impl MkvDemuxer {
             Err(e) if is_io(&e) => return Err(e),
             Err(_) => return self.resync(),
         };
+        let end = h.size.map(|size| h.data.saturating_add(size));
         match (h.id, h.size) {
             (CLUSTER | SEGMENT, _) => {
                 if h.id == CLUSTER {
                     self.cluster_ts = 0;
+                    self.parent_end = end.map_or(self.segment_end, |e| e.min(self.segment_end));
                 }
                 self.pos = h.data;
             }
+            // A damaged size: following it would skip good media, or all of
+            // the rest. (The last element of a cut-off file ends here too;
+            // with no cluster after it that is a clean end.)
+            _ if end.is_some_and(|e| e > self.parent_end) => return self.resync(),
             (CLUSTER_TIMESTAMP, Some(size)) if size <= 8 => {
                 let b = self.rd.read_vec(size)?;
                 self.cluster_ts = i64::try_from(read_uint(&b)).unwrap_or(i64::MAX);
@@ -1711,7 +1651,7 @@ impl MkvDemuxer {
             (SIMPLE_BLOCK, Some(size)) => match self.read_simple_block(h, size) {
                 Ok(Some(block)) => {
                     let keyframe = block.flags & 0x80 != 0;
-                    self.emit(block, keyframe, None)?;
+                    self.emit(block, keyframe, None);
                 }
                 Ok(None) => {}
                 Err(e) if is_eof(&e) => return Ok(false),
@@ -1726,7 +1666,7 @@ impl MkvDemuxer {
                 };
                 self.pos = h.data + size;
                 if let Some((block, keyframe, duration)) = group {
-                    self.emit(block, keyframe, duration)?;
+                    self.emit(block, keyframe, duration);
                 }
             }
             (_, Some(size)) if h.id != SIMPLE_BLOCK && h.id != BLOCK_GROUP => {
@@ -1780,7 +1720,9 @@ impl MkvDemuxer {
     }
 
     /// Walks block headers from the cluster at `start` up to byte `end`,
-    /// stopping at the first cluster timestamped after `max_ts` ticks.
+    /// stopping at the first cluster timestamped after `max_ts` ticks. An
+    /// I/O failure is an error: an index that ends where the connection
+    /// dropped would send every later seek there.
     fn scan_blocks(&mut self, start: u64, end: u64, max_ts: i64) -> Result<ScanIndex> {
         let video_track = self.video.as_ref().map(|v| v.number);
         let mut index = ScanIndex::default();
@@ -1788,7 +1730,9 @@ impl MkvDemuxer {
         let mut cluster = (0i64, start);
         while pos < end.min(self.segment_end) {
             self.rd.seek(pos)?;
-            let Ok(h) = self.rd.read_header() else { break };
+            let Some(h) = readable(self.rd.read_header())? else {
+                break;
+            };
             match (h.id, h.size) {
                 (CLUSTER, _) => {
                     cluster = (0, pos);
@@ -1807,11 +1751,11 @@ impl MkvDemuxer {
                     pos = h.data + size;
                 }
                 (SIMPLE_BLOCK, Some(size)) => {
-                    let Ok((track, _)) = self.rd.read_vint(false) else {
+                    let Some((track, _)) = readable(self.rd.read_vint(false))? else {
                         break;
                     };
                     let mut hdr = [0u8; 3];
-                    if self.rd.read_exact(&mut hdr).is_err() {
+                    if readable(self.rd.read_exact(&mut hdr))?.is_none() {
                         break;
                     }
                     if Some(track) == video_track && hdr[2] & 0x80 != 0 {
@@ -1821,7 +1765,7 @@ impl MkvDemuxer {
                     pos = h.data + size;
                 }
                 (BLOCK_GROUP, Some(size)) if size <= MAX_BLOCK => {
-                    let Ok(group) = self.walk_group(h, size, false) else {
+                    let Some(group) = readable(self.walk_group(h, size, false))? else {
                         break;
                     };
                     if let Some((block, true, _)) = group {
@@ -1843,29 +1787,29 @@ impl MkvDemuxer {
     }
 
     /// Timestamp (ticks) of a plausible Cluster starting at `pos`.
-    fn cluster_at(&mut self, pos: u64) -> Option<i64> {
-        self.rd.seek(pos).ok()?;
-        let h = self.rd.read_header().ok()?;
+    fn cluster_at(&mut self, pos: u64) -> Result<Option<i64>> {
+        self.rd.seek(pos)?;
+        let h = self.rd.read_header()?;
         if h.id != CLUSTER
             || h.size
                 .is_some_and(|n| h.data.saturating_add(n) > self.segment_end)
         {
-            return None;
+            return Ok(None);
         }
         // The Timestamp comes first, after an optional CRC-32 / Void.
         for _ in 0..3 {
-            let c = self.rd.read_header().ok()?;
+            let c = self.rd.read_header()?;
             match (c.id, c.size) {
                 (CLUSTER_TIMESTAMP, Some(n)) if n <= 8 => {
-                    return Some(read_uint(&self.rd.read_vec(n).ok()?) as i64);
+                    return Ok(Some(read_uint(&self.rd.read_vec(n)?) as i64));
                 }
                 (CRC32 | VOID, Some(n)) if n <= 1 << 20 => {
-                    self.rd.seek(c.data + n).ok()?;
+                    self.rd.seek(c.data + n)?;
                 }
-                _ => return None,
+                _ => return Ok(None),
             }
         }
-        None
+        Ok(None)
     }
 
     /// First valid cluster (offset, timestamp) starting in `[from, limit)`.
@@ -1878,7 +1822,7 @@ impl MkvDemuxer {
             if pos >= limit {
                 return Ok(None);
             }
-            if let Some(ts) = self.cluster_at(pos) {
+            if let Some(ts) = readable(self.cluster_at(pos))?.flatten() {
                 return Ok(Some((pos, ts)));
             }
             from = pos + 1;
@@ -2116,6 +2060,7 @@ impl Demuxer for MkvDemuxer {
         self.pending.clear();
         self.pos = cluster;
         self.cluster_ts = 0;
+        self.parent_end = self.segment_end;
         self.gate = Some(Gate {
             floor,
             video_open: self.video.is_none(),
@@ -2162,8 +2107,10 @@ impl Demuxer for MkvDemuxer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::demux::test_util::{ffmpeg_sample, h264_aac_args, remove};
+    use crate::demux::test_util::{counting_reader, ffmpeg_sample, h264_aac_args, remove};
     use crate::{ColorSpace, TransferFunction};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
 
     #[test]
     fn subtitle_codec_ids() {
@@ -3063,7 +3010,7 @@ mod tests {
                 (demux.ticks_to_secs(ts) - key).abs() < 1e-3,
                 "{target} -> {ts}"
             );
-            assert!(demux.cluster_at(cluster).is_some_and(|c| c <= ts));
+            assert!(demux.cluster_at(cluster).unwrap().is_some_and(|c| c <= ts));
         }
         remove(&path);
     }
@@ -3131,182 +3078,176 @@ mod tests {
         remove(&path);
     }
 
-    fn attached_file(
-        name: Option<&str>,
-        mime: Option<&str>,
-        desc: Option<&str>,
-        uid: Option<u64>,
-        data: Option<&[u8]>,
-    ) -> Vec<u8> {
-        let mut parts = Vec::new();
-        if let Some(d) = desc {
-            parts.push(text(FILE_DESCRIPTION, d));
+    /// Damaged files play on to their end, as they do in other players: a
+    /// destroyed element costs its cluster at most, never the rest.
+    #[test]
+    fn damage_does_not_end_playback_early() {
+        const SECS: u8 = 60;
+        let tracks = el(TRACKS, &pcm_track(1, "A_PCM/INT/LIT", 16));
+        let mut head = cat(&[el(INFO, &uint(TIMESTAMP_SCALE, 1_000_000)), tracks]);
+        let intact = head.len();
+        for s in 0..SECS {
+            let mut c = uint(CLUSTER_TIMESTAMP, u64::from(s) * 1000);
+            for i in 0..20i16 {
+                // Every other block is laced (Xiph, two frames).
+                let mut b = simple_block(1, i * 50, &[1, 60]);
+                b.extend([s; 200]);
+                b[3] |= if i % 2 == 0 { 0 } else { 0x02 };
+                c.extend(el(SIMPLE_BLOCK, &b));
+            }
+            head.extend(el(CLUSTER, &c));
         }
-        if let Some(n) = name {
-            parts.push(text(FILE_NAME, n));
+        let ebml = el(EBML, &text(DOC_TYPE, "matroska"));
+        let segment = el(SEGMENT, &head);
+        let from = ebml.len() + (segment.len() - head.len()) + intact;
+        let file = cat(&[ebml, segment]);
+
+        let mut rng = crate::robust::Rng(0x5EED);
+        let mut short = Vec::new();
+        for trial in 0..300 {
+            let mut bytes = file.clone();
+            for _ in 0..64 {
+                let at = from + rng.below(bytes.len() - from);
+                bytes[at] = rng.next() as u8;
+            }
+            let mut demux = open_bytes(bytes);
+            let mut last = 0u8;
+            let end = loop {
+                match demux.next_packet() {
+                    // The payload says which second it belongs to.
+                    Ok(Some(p)) => {
+                        if let [.., a, b] = p.data[..] {
+                            last = if a == b && a < SECS { a } else { last };
+                        }
+                    }
+                    Ok(None) => break None,
+                    Err(e) => break Some(e.to_string()),
+                }
+            };
+            if end.is_some() || last < SECS - 5 {
+                short.push((trial, last, end));
+            }
         }
-        if let Some(m) = mime {
-            parts.push(text(FILE_MIME_TYPE, m));
-        }
-        if let Some(u) = uid {
-            parts.push(uint(FILE_UID, u));
-        }
-        if let Some(b) = data {
-            parts.push(el(FILE_DATA, b));
-        }
-        el(ATTACHED_FILE, &cat(&parts))
+        assert!(short.is_empty(), "{} of 300: {short:?}", short.len());
     }
 
+    /// Fails one read, once, at or after `at`, then works again.
+    struct FailsOnce {
+        inner: std::io::Cursor<Vec<u8>>,
+        at: Arc<AtomicU64>,
+    }
+
+    impl Read for FailsOnce {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.inner.position() >= self.at.load(Ordering::Relaxed) {
+                self.at.store(u64::MAX, Ordering::Relaxed);
+                return Err(std::io::Error::other("connection lost"));
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    impl Seek for FailsOnce {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(to)
+        }
+    }
+
+    /// `secs` one-second clusters of a keyframe and a PCM packet, no Cues.
+    /// Every video payload is its second, then `size` filler bytes.
+    fn uncued_file(secs: u8, size: usize) -> Vec<u8> {
+        let info = el(
+            INFO,
+            &cat(&[
+                uint(TIMESTAMP_SCALE, 1_000_000),
+                el(DURATION, &(f64::from(secs) * 1000.0).to_be_bytes()),
+            ]),
+        );
+        let tracks = el(
+            TRACKS,
+            &cat(&[
+                hdr_video_track(None, None),
+                pcm_track(2, "A_PCM/INT/LIT", 16),
+            ]),
+        );
+        let mut segment = cat(&[info, tracks]);
+        for s in 0..secs {
+            let mut c = uint(CLUSTER_TIMESTAMP, u64::from(s) * 1000);
+            let mut payload = vec![0x55; size];
+            payload[0] = s;
+            c.extend(el(SIMPLE_BLOCK, &simple_block(1, 0, &payload)));
+            c.extend(el(SIMPLE_BLOCK, &simple_block(2, 0, &[7; 64])));
+            segment.extend(el(CLUSTER, &c));
+        }
+        cat(&[el(EBML, &text(DOC_TYPE, "matroska")), el(SEGMENT, &segment)])
+    }
+
+    /// The connection drops while the first seek indexes an uncued file:
+    /// that seek fails, and the next one still reaches the end.
     #[test]
-    fn attachments_valid_font_before_cluster_and_via_seek_head() {
-        let font_bytes = b"\x00\x01\x00\x00FAKE_TTF_DATA".to_vec();
+    fn index_cut_short_by_a_network_error_is_not_kept() {
+        let at = Arc::new(AtomicU64::new(u64::MAX));
+        let reader = FailsOnce {
+            inner: std::io::Cursor::new(uncued_file(40, 100_000)),
+            at: at.clone(),
+        };
+        let mut demux = MkvDemuxer::open_reader(Box::new(reader)).unwrap();
+        assert!(demux.cues.is_empty());
+        at.store(2_000_000, Ordering::Relaxed);
+        let e = demux.seek(38.0).expect_err("the network error is reported");
+        assert!(is_io(&e), "{e}");
+        demux.seek(38.0).unwrap();
+        let p = demux.next_packet().unwrap().unwrap();
+        assert_eq!((p.kind, p.data[0]), (TrackKind::Video, 38));
+    }
+
+    /// Embedded fonts and cover art are of no use to the player: opening
+    /// must not fetch them, wherever the file keeps them.
+    #[test]
+    fn attachments_are_not_read_on_open() {
+        const ATTACHMENTS: u32 = 0x1941_A469;
+        const ATTACHED_FILE: u32 = 0x61A7;
+        const FILE_DATA: u32 = 0x465C;
         let attachments = el(
             ATTACHMENTS,
-            &attached_file(
-                Some("Roboto-Regular.ttf"),
-                Some("application/x-truetype-font"),
-                Some("Subtitle font"),
-                Some(0x1234_5678),
-                Some(&font_bytes),
-            ),
+            &el(ATTACHED_FILE, &el(FILE_DATA, &vec![7; 20 << 20])),
         );
-        let ebml = el(EBML, &text(DOC_TYPE, "matroska"));
         let info = el(INFO, &uint(TIMESTAMP_SCALE, 1_000_000));
         let tracks = el(TRACKS, &pcm_track(1, "A_PCM/INT/LIT", 16));
-        let cluster = el(
-            CLUSTER,
-            &cat(&[uint(CLUSTER_TIMESTAMP, 0), simple_block(1, 0, &[0; 4])]),
-        );
-
-        for at_end in [false, true] {
-            let body = if at_end {
-                let seek = |pos: u64| {
-                    el(
-                        SEEK,
-                        &cat(&[
-                            el(SEEK_ID, &ATTACHMENTS.to_be_bytes()),
-                            uint(SEEK_POSITION, pos),
-                        ]),
-                    )
-                };
-                let head_len = el(SEEK_HEAD, &seek(0)).len();
-                let at = (head_len + info.len() + tracks.len() + cluster.len()) as u64;
-                cat(&[
-                    el(SEEK_HEAD, &seek(at)),
-                    info.clone(),
-                    tracks.clone(),
-                    cluster.clone(),
-                    attachments.clone(),
-                ])
-            } else {
-                cat(&[
-                    info.clone(),
-                    tracks.clone(),
-                    attachments.clone(),
-                    cluster.clone(),
-                ])
-            };
-            let demux = open_bytes(cat(&[ebml.clone(), el(SEGMENT, &body)]));
-            assert_eq!(
-                demux.attachments(),
-                &[Attachment {
-                    name: "Roboto-Regular.ttf".to_string(),
-                    mime_type: "application/x-truetype-font".to_string(),
-                    description: Some("Subtitle font".to_string()),
-                    uid: Some(0x1234_5678),
-                    data: font_bytes.clone(),
-                }],
-                "at_end={at_end}"
-            );
+        let mut cluster = uint(CLUSTER_TIMESTAMP, 0);
+        cluster.extend(el(SIMPLE_BLOCK, &simple_block(1, 0, &[1; 64])));
+        let cluster = el(CLUSTER, &cluster);
+        let seek_head = |at: usize| {
+            el(
+                SEEK_HEAD,
+                &el(
+                    SEEK,
+                    &cat(&[
+                        el(SEEK_ID, &ATTACHMENTS.to_be_bytes()),
+                        el(SEEK_POSITION, &(at as u64).to_be_bytes()),
+                    ]),
+                ),
+            )
+        };
+        let at = seek_head(0).len() + info.len() + tracks.len() + cluster.len();
+        for body in [
+            cat(&[
+                info.clone(),
+                tracks.clone(),
+                attachments.clone(),
+                cluster.clone(),
+            ]),
+            cat(&[seek_head(at), info, tracks, cluster, attachments]),
+        ] {
+            let bytes = cat(&[el(EBML, &text(DOC_TYPE, "matroska")), el(SEGMENT, &body)]);
+            let (reader, read) = counting_reader(bytes);
+            let mut demux = MkvDemuxer::open_reader(Box::new(reader)).unwrap();
+            let opened = read.load(Ordering::Relaxed);
+            assert!(opened < 1 << 20, "{opened} bytes read by open()");
+            assert_eq!(demux.next_packet().unwrap().unwrap().data, [1; 64]);
         }
     }
 
-    #[test]
-    fn attachments_missing_fields_and_empty_optional_fields() {
-        let valid_minimal = attached_file(
-            Some("Noto.otf"),
-            Some("font/otf"),
-            Some(""),
-            None,
-            Some(b"OTTO"),
-        );
-        let raw = cat(&[
-            // Missing name
-            attached_file(None, Some("font/ttf"), None, Some(1), Some(b"data")),
-            // Empty name
-            attached_file(Some(""), Some("font/ttf"), None, Some(2), Some(b"data")),
-            // Missing mime
-            attached_file(Some("a.ttf"), None, None, Some(3), Some(b"data")),
-            // Empty mime
-            attached_file(Some("b.ttf"), Some(""), None, Some(4), Some(b"data")),
-            // Missing data
-            attached_file(Some("c.ttf"), Some("font/ttf"), None, Some(5), None),
-            // Empty data
-            attached_file(Some("d.ttf"), Some("font/ttf"), None, Some(6), Some(b"")),
-            // Unrelated element ignored
-            el(VOID, &[0u8; 8]),
-            valid_minimal,
-        ]);
-        let parsed = parse_attachments(&raw);
-        assert_eq!(
-            parsed,
-            vec![Attachment {
-                name: "Noto.otf".to_string(),
-                mime_type: "font/otf".to_string(),
-                description: None,
-                uid: None,
-                data: b"OTTO".to_vec(),
-            }]
-        );
-    }
-
-    #[test]
-    fn attachments_oversized_count_cap_and_truncated_input() {
-        // Single oversized attachment is skipped while a valid sibling is kept.
-        let oversized = vec![0u8; MAX_ATTACHMENT_SIZE + 1];
-        let mixed = cat(&[
-            attached_file(
-                Some("huge.ttf"),
-                Some("font/ttf"),
-                None,
-                Some(1),
-                Some(&oversized),
-            ),
-            attached_file(Some("ok.ttf"), Some("font/ttf"), None, Some(2), Some(b"OK")),
-        ]);
-        let parsed = parse_attachments(&mixed);
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].name, "ok.ttf");
-
-        // Attachment count is capped at MAX_ATTACHMENTS.
-        let mut many = Vec::new();
-        for i in 0..(MAX_ATTACHMENTS + 10) {
-            many.extend(attached_file(
-                Some(&format!("f{i}.ttf")),
-                Some("font/ttf"),
-                None,
-                Some(i as u64 + 1),
-                Some(b"x"),
-            ));
-        }
-        assert_eq!(parse_attachments(&many).len(), MAX_ATTACHMENTS);
-
-        // Truncated EBML input never panics and keeps complete preceding entries.
-        let good = attached_file(
-            Some("good.ttf"),
-            Some("font/ttf"),
-            None,
-            Some(9),
-            Some(b"GOOD"),
-        );
-        let mut truncated = good.clone();
-        truncated.extend_from_slice(&good[..good.len() / 2]);
-        let parsed = parse_attachments(&truncated);
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].name, "good.ttf");
-        assert!(parse_attachments(&[0x61, 0xA7, 0x01, 0xFF]).is_empty());
-        assert!(parse_attachments(&[0x00]).is_empty());
-    }
     /// Video, PCM audio (some frames laced) and a PGS track, in two
     /// clusters with a cue index.
     fn rich_file() -> Vec<u8> {

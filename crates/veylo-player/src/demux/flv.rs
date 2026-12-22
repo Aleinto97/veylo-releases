@@ -26,6 +26,7 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use super::capped_len;
 use crate::{
     AudioCodec, AudioTrackInfo, Demuxer, HdrMetadata, MediaInfo, Packet, PlayerError, ReadSeek,
     Result, TrackKind, VideoCodec, VideoTrackInfo,
@@ -562,7 +563,7 @@ impl FlvDemuxer {
         let mut at = from.max(self.data_start);
         while at.saturating_add(TAG_HEADER_SIZE as u64) <= limit {
             self.reader.seek(SeekFrom::Start(at))?;
-            let want = chunk.len().min((limit - at) as usize);
+            let want = capped_len(limit - at, chunk.len());
             let got = read_full(&mut self.reader, &mut chunk[..want])?;
             if got < TAG_HEADER_SIZE {
                 break;
