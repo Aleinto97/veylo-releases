@@ -1110,6 +1110,8 @@ impl Session {
             && !stillborn
             && !self.in_pip
             && !fatal_error(s.error.as_deref());
+        // The end was reached with an episode to go on to: OK and Play take that one.
+        let go_next = s.ended && next_episode.is_some() && !self.up_next_dismissed;
         let mut tv_outs = vec![];
         if tv_live {
             let presses = ctx.input_mut(|i| tv::take_presses(&mut i.events));
@@ -1119,6 +1121,7 @@ impl Session {
                 position: self.pending_seek.map_or(s.position_secs, |p| p.0),
                 duration: s.duration_secs,
                 time,
+                next: go_next,
             };
             for p in presses {
                 tv_outs.extend(self.remote.press(p, now));
@@ -1158,7 +1161,22 @@ impl Session {
         if gate.pause && key(Key::Space) {
             toggle(&mut seek_abs)
         }
-        let mut tv_prompt = false;
+        let mut tv_prompt = None;
+        // The Play/Pause key pauses and plays whatever has the other keys: a panel, a button.
+        // (With the TV controls it is among their presses.) Held down it counts once.
+        let media_play = ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(e, egui::Event::Key { key, pressed: true, repeat: false, .. }
+                    if *key == crate::MEDIA_PLAY)
+            })
+        });
+        if media_play && !stillborn && !(s.ended && self.busy.is_some()) {
+            if go_next {
+                tv_prompt = Some(tv::Prompt::Next);
+            } else {
+                toggle(&mut seek_abs);
+            }
+        }
         for o in tv_outs {
             match o {
                 tv::Out::Show => {
@@ -1176,7 +1194,7 @@ impl Session {
                         self.menu_focus_row = true;
                     }
                 }
-                tv::Out::Prompt => tv_prompt = true,
+                tv::Out::Prompt(p) => tv_prompt = Some(p),
             }
         }
         if gate.seek {
@@ -1439,14 +1457,23 @@ impl Session {
                 || (!self.tap_hidden && (s.paused || s.ended || self.last_input.elapsed() < idle)));
         let esc = key(Key::Escape);
         let mut close = esc && self.menu.is_none();
-        // A television's Back puts the controls away before it leaves.
-        if tv_live && close && controls {
-            close = false;
-            self.remote.cancel();
-            self.tap_hidden = true;
-            controls = false;
+        // A television's Back puts the controls and Up Next away before it leaves.
+        if tv_live && close {
+            let back = self.remote.back(controls, s.ended);
+            close = back == tv::Back::default();
+            if back.hide {
+                self.tap_hidden = true;
+                controls = false;
+            }
+            if back.dismiss {
+                self.up_next = None;
+                self.up_next_dismissed = true;
+            }
         }
         self.visible = controls;
+        if !controls {
+            self.remote.lit = None;
+        }
         if esc {
             if let Some(m) = self.menu.take() {
                 if self.menu_keyboard && !tv {
@@ -2439,7 +2466,17 @@ impl Session {
         let now = Instant::now();
         let live = !self.in_pip && self.seen && !dead && self.busy.is_none() && action.is_none();
         let unfocused = focused.is_none() && plain && !blind;
-        let enter = (unfocused && self.menu.is_none() && key(Key::Enter)) || tv_prompt;
+        let enter = unfocused && self.menu.is_none() && key(Key::Enter);
+        // On a television the prompts belong to the remote (see `tv`): the button OK would
+        // take is lit like its other controls, pearl with black ink.
+        let lit = tv_live.then(|| self.remote.ok_takes(controls)).flatten();
+        let lit_hud = Hud {
+            light: PEARL,
+            ..hud
+        };
+        let mut prompts = vec![];
+        let look = |p: tv::Prompt| if lit == Some(p) { &lit_hud } else { &hud };
+        let asked = |p: tv::Prompt| tv_prompt == Some(p);
         let right = safe.right() - if hud.compact { 12. } else { 24. * u };
         let mut bottom = plan
             .as_ref()
@@ -2476,10 +2513,14 @@ impl Session {
                 egui::pos2(right - w, bottom - 40. * u),
                 egui::pos2(right, bottom),
             );
-            let pressed = pill_button(ui, id("skip"), r, icon, label, false, true, &hud).clicked()
+            let on = lit == Some(tv::Prompt::Skip);
+            let hud = look(tv::Prompt::Skip);
+            let pressed = pill_button(ui, id("skip"), r, icon, label, on, true, hud).clicked()
                 || (gate.letters && key(Key::S))
-                || enter;
+                || enter
+                || asked(tv::Prompt::Skip);
             skip_enter = true;
+            prompts.push(tv::Prompt::Skip);
             if pressed {
                 if let Some((back, _)) = self.skip_undo.take() {
                     seek_abs = Some(back);
@@ -2531,7 +2572,6 @@ impl Session {
         }) {
             prewarm_episode(&mut self.prewarmed, self.source.as_ref(), next);
         }
-        self.remote.prompt = pill.is_some() || self.up_next.is_some();
         if let Some(c) = self.up_next.as_ref() {
             let card_w = (rect.width() - 48. * u).min(336. * u).max(200.);
             let (pad_x, pad_y) = (16. * u, 14. * u);
@@ -2591,7 +2631,7 @@ impl Session {
                 "Play now",
                 true,
                 false,
-                &hud,
+                look(tv::Prompt::Next),
             );
             // The countdown runs along the bottom of Play now.
             let done = if auto {
@@ -2611,15 +2651,16 @@ impl Session {
                 dismiss_r,
                 &icons::CLOSE,
                 "Dismiss",
+                lit == Some(tv::Prompt::Dismiss),
                 false,
-                false,
-                &hud,
+                look(tv::Prompt::Dismiss),
             );
+            prompts.extend([tv::Prompt::Next, tv::Prompt::Dismiss]);
             let choice = c.choice.clone();
-            if dismiss.clicked() {
+            if dismiss.clicked() || asked(tv::Prompt::Dismiss) {
                 self.up_next = None;
                 self.up_next_dismissed = true;
-            } else if play.clicked() || (enter && !skip_enter) {
+            } else if play.clicked() || (enter && !skip_enter) || asked(tv::Prompt::Next) {
                 action = Some((
                     PlayerAction::PlayEpisode(choice),
                     "Opening the next episode…",
@@ -2633,8 +2674,12 @@ impl Session {
             }
         } else if live && !self.resume_done && self.lineup.resumed_from.is_some() {
             // Resume: playback already picked up where it stopped; this offers the start.
-            let until = *self.resume_until.get_or_insert(now + RESUME_PROMPT);
-            if now >= until {
+            let until = self.resume_until.get_or_insert(now + RESUME_PROMPT);
+            if lit == Some(tv::Prompt::StartOver) {
+                // It does not go from under the remote.
+                *until = (*until).max(now + Duration::from_secs(1));
+            }
+            if now >= *until {
                 self.resume_done = true;
             } else {
                 let sw = pill_width(ui, "Start over", &hud);
@@ -2648,22 +2693,27 @@ impl Session {
                     card.min + egui::vec2(pad, pad),
                     egui::vec2(sw, 36. * u),
                 );
+                prompts.push(tv::Prompt::StartOver);
                 if pill_button(
                     ui,
                     id("start-over"),
                     sr,
                     &icons::UNDO,
                     "Start over",
+                    lit == Some(tv::Prompt::StartOver),
                     false,
-                    false,
-                    &hud,
+                    look(tv::Prompt::StartOver),
                 )
                 .clicked()
+                    || asked(tv::Prompt::StartOver)
                 {
                     self.resume_done = true;
                     seek_abs = Some(0.);
                 }
             }
+        }
+        if self.remote.offer(prompts, s.ended) {
+            ctx.request_repaint();
         }
         if live && gate.letters && key(Key::N) {
             if let Some(ep) = next_episode.clone() {
@@ -3487,6 +3537,60 @@ mod tests {
                 std::thread::sleep(super::Duration::from_millis(5));
             }
         }
+    }
+
+    /// Regression: Play/Pause arrived as OK. It opened the lit button's panel, picked the lit
+    /// row of an open one, and with the controls down only showed them.
+    #[test]
+    fn the_remotes_play_pause_only_pauses_and_plays() {
+        use super::*;
+        let mut tv = Sofa::new(10.);
+        assert!(!tv.state().paused);
+        // The controls are down.
+        tv.session.tap_hidden = true;
+        tv.press(&[]);
+        assert!(!tv.session.visible);
+        tv.press(&[crate::MEDIA_PLAY]);
+        tv.until("paused", |t| t.state().paused);
+        // A button is lit.
+        tv.press(&[Key::ArrowDown]);
+        assert_eq!(tv.session.remote.orb, Some(0));
+        tv.press(&[crate::MEDIA_PLAY]);
+        tv.until("playing", |t| !t.state().paused);
+        assert!(tv.session.menu.is_none());
+        // Its panel is open, on the episode playing.
+        tv.press(&[Key::Enter]);
+        assert_eq!(tv.session.menu, Some(Menu::Episodes));
+        tv.press(&[]);
+        assert!(tv.press(&[crate::MEDIA_PLAY]).is_none());
+        tv.until("paused under the panel", |t| t.state().paused);
+        assert_eq!(tv.session.menu, Some(Menu::Episodes));
+    }
+
+    /// Regression: with auto next off, OK at the end of an episode started it over, though the
+    /// Up Next card offered the next one; and the card could not be put away.
+    #[test]
+    fn at_the_end_ok_goes_on_to_the_next_episode() {
+        use super::*;
+        let mut tv = Sofa::new(177.);
+        tv.until("the end", |t| t.state().ended);
+        let Some(PlayerAction::PlayEpisode(next)) = tv.press(&[Key::Enter]) else {
+            panic!("OK plays the next episode");
+        };
+        assert_eq!(next.video_id, "e3");
+
+        drop(tv);
+        let mut tv = Sofa::new(170.);
+        tv.session.tap_hidden = true;
+        tv.press(&[]);
+        assert!(tv.session.up_next.is_some());
+        // Back puts the card away and stays in the player; the next Back leaves.
+        assert!(tv.press(&[Key::Escape]).is_none());
+        assert!(tv.session.up_next.is_none() && tv.session.up_next_dismissed);
+        tv.press(&[]);
+        assert!(tv.session.up_next.is_none());
+        let left = tv.press(&[Key::Escape]);
+        assert!(matches!(left, Some(PlayerAction::Close)));
     }
 
     /// Regression: a file that ended without one picture left Retry and Close out of the remote's

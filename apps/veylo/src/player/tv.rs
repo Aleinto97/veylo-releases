@@ -4,8 +4,10 @@
 //! seek bar has the remote: Left/Right scrub (the steps grow while a key is held, and the
 //! bar previews the place until the remote rests), OK plays or pauses, Down goes to a row of
 //! orbs (Audio, Subtitles, Sources, Speed, Picture) that each open their panel at the right,
-//! and Up hides the controls. Play/Pause works at any time. Back hides the panel, then the
-//! controls, then leaves (see `Session::show`).
+//! and Up goes to a prompt over the bar (Skip intro, Up Next, Start over) or, with none,
+//! hides the controls. With the controls down OK takes the prompt and Back puts Up Next away.
+//! Play/Pause works at any time. Back hides the panel, then the controls, then leaves (see
+//! `Session::show`).
 use super::*;
 use std::time::Duration;
 
@@ -37,8 +39,28 @@ pub(super) enum Out {
     Seek(f64),
     /// Open the panel of orb `n`.
     Open(usize),
-    /// OK on a prompt (Skip intro, Up Next) while the controls are down.
-    Prompt,
+    /// Take this prompt.
+    Prompt(Prompt),
+}
+/// A button of a prompt over the picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Prompt {
+    /// Skip intro or recap, or Undo skip.
+    Skip,
+    /// Up Next's Play now.
+    Next,
+    /// Up Next's Dismiss.
+    Dismiss,
+    /// Resume's Start over.
+    StartOver,
+}
+/// What Back does while no panel is open; it leaves the player when neither is set.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Back {
+    /// Put the controls away.
+    pub hide: bool,
+    /// Put Up Next away: the next episode does not play by itself.
+    pub dismiss: bool,
 }
 /// A scrub on its way: the place the bar previews.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,8 +80,12 @@ pub(super) struct Remote {
     pub scrub: Option<Scrub>,
     /// The orbs drawn last frame, and where.
     pub orbs: Vec<(Menu, egui::Rect)>,
-    /// A Skip or Up Next prompt was on screen last frame.
-    pub prompt: bool,
+    /// The prompts' buttons on screen last frame, first the one OK takes.
+    pub prompts: Vec<Prompt>,
+    /// The prompt's button with the remote (`orb` is `None` then).
+    pub lit: Option<Prompt>,
+    /// The film had ended last frame.
+    ended: bool,
 }
 /// What the player was doing when a press came.
 #[derive(Clone, Copy)]
@@ -69,6 +95,9 @@ pub(super) struct Now {
     pub duration: f64,
     /// Seconds (egui's clock).
     pub time: f64,
+    /// The film ended and the episode after it is on offer: OK and Play go on to it, never
+    /// back to the start of this one.
+    pub next: bool,
 }
 /// Seconds one step moves once the key has been held this long.
 fn step_secs(held: f64) -> f64 {
@@ -111,18 +140,49 @@ pub(super) fn orbs(a: &Avail) -> Vec<Menu> {
 impl Remote {
     /// One press. Pure: the caller applies what comes out.
     pub fn press(&mut self, p: Press, n: Now) -> Vec<Out> {
+        let go_on = if n.next {
+            Out::Prompt(Prompt::Next)
+        } else {
+            Out::Toggle
+        };
         if p == Press::Play {
-            return vec![Out::Toggle, Out::Show];
+            return vec![go_on, Out::Show];
         }
         if !n.visible {
-            // The press that wakes the controls only shows them, on the bar.
             self.orb = None;
             self.scrub = None;
-            return vec![if p == Press::Ok && self.prompt {
-                Out::Prompt
-            } else {
-                Out::Show
-            }];
+            let next = n.next.then_some(Prompt::Next);
+            if let Some(q) = self.ok_takes(false).or(next).filter(|_| p == Press::Ok) {
+                return vec![Out::Prompt(q)];
+            }
+            // The press that wakes the controls only shows them, on the bar, or with Up on the
+            // prompt over it.
+            let first = self.prompts.first().copied();
+            self.lit = next.or(first.filter(|_| p == Press::Up));
+            return vec![Out::Show];
+        }
+        if let Some(q) = self.lit {
+            let at = self.prompts.iter().position(|x| *x == q).unwrap_or(0);
+            let to = match p {
+                Press::Left { .. } => at.saturating_sub(1),
+                Press::Right { .. } => at + 1,
+                Press::Down => {
+                    self.lit = None;
+                    return vec![Out::Show];
+                }
+                Press::Up => {
+                    self.lit = None;
+                    return vec![Out::Hide];
+                }
+                Press::Ok | Press::Play => {
+                    self.lit = None;
+                    // Up Next put away at the end: a second OK must not start the film over.
+                    let end = q == Prompt::Dismiss && n.next;
+                    return vec![Out::Prompt(q), if end { Out::Hide } else { Out::Show }];
+                }
+            };
+            self.lit = self.prompts.get(to).copied().or(Some(q));
+            return vec![Out::Show];
         }
         let count = self.orbs.len();
         match (self.orb, p) {
@@ -137,7 +197,7 @@ impl Remote {
             }
             (None, Press::Ok) => match self.scrub.take() {
                 Some(s) => vec![Out::Seek(s.target), Out::Show],
-                None => vec![Out::Toggle, Out::Show],
+                None => vec![go_on, Out::Show],
             },
             (None, Press::Down) => {
                 let mut out = self.land();
@@ -149,7 +209,12 @@ impl Remote {
             }
             (None, Press::Up) => {
                 let mut out = self.land();
-                out.push(Out::Hide);
+                self.lit = self.prompts.first().copied();
+                out.push(if self.lit.is_some() {
+                    Out::Show
+                } else {
+                    Out::Hide
+                });
                 out
             }
             (Some(i), Press::Left { .. }) => {
@@ -213,6 +278,47 @@ impl Remote {
     pub fn cancel(&mut self) {
         self.scrub = None;
         self.orb = None;
+        self.lit = None;
+    }
+    /// The prompt OK takes now: the lit one, or with the controls down the first. Start over is
+    /// only taken lit: an OK meant for the controls would lose the viewer's place.
+    pub fn ok_takes(&self, visible: bool) -> Option<Prompt> {
+        if visible {
+            self.lit
+        } else {
+            let first = self.prompts.first().copied();
+            first.filter(|q| *q != Prompt::StartOver)
+        }
+    }
+    /// The prompts drawn this frame. A film that ends with Up Next up puts the remote on it.
+    /// Returns whether the remote's place changed.
+    pub fn offer(&mut self, prompts: Vec<Prompt>, ended: bool) -> bool {
+        let was = self.lit;
+        self.lit = self.lit.filter(|q| prompts.contains(q));
+        if ended
+            && !self.ended
+            && self.orb.is_none()
+            && self.scrub.is_none()
+            && prompts.contains(&Prompt::Next)
+        {
+            self.lit = Some(Prompt::Next);
+        }
+        self.ended = ended;
+        self.prompts = prompts;
+        self.lit != was
+    }
+    /// Back, with no panel open.
+    pub fn back(&mut self, visible: bool, ended: bool) -> Back {
+        let next = self.prompts.contains(&Prompt::Dismiss);
+        let back = Back {
+            hide: visible,
+            // At the end there is nothing left to watch under the card: one press for both.
+            dismiss: next && (!visible || ended),
+        };
+        if visible {
+            self.cancel();
+        }
+        back
     }
 }
 /// The presses of this frame, taken out of egui's input so nothing else reads them.
@@ -339,7 +445,7 @@ pub(super) fn paint(ui: &egui::Ui, rect: egui::Rect, r: &mut Remote, v: &Show) -
         );
     }
     // ---- The seek bar and the times.
-    let on_bar = v.keys && r.orb.is_none();
+    let on_bar = v.keys && r.orb.is_none() && r.lit.is_none();
     let x0 = at(96., 0.).x;
     let x1 = at(1920. - 96., 0.).x;
     let bar_y = at(0., 880.).y;
@@ -482,6 +588,7 @@ mod tests {
             position: 100.,
             duration: 1000.,
             time,
+            next: false,
         }
     }
     fn remote(orbs: usize) -> Remote {
@@ -502,8 +609,9 @@ mod tests {
         );
         assert!(r.scrub.is_none());
         // A prompt on screen takes the OK instead.
-        r.prompt = true;
-        assert_eq!(r.press(Press::Ok, now(false, 0.)), vec![Out::Prompt]);
+        r.offer(vec![Prompt::Skip], false);
+        let skip = vec![Out::Prompt(Prompt::Skip)];
+        assert_eq!(r.press(Press::Ok, now(false, 0.)), skip);
         // Play/Pause works with the controls down.
         assert_eq!(r.press(Press::Play, now(false, 0.))[0], Out::Toggle);
     }
@@ -554,6 +662,72 @@ mod tests {
         r.press(Press::Up, now(true, 0.));
         assert_eq!(r.orb, None);
         assert_eq!(r.press(Press::Up, now(true, 0.)), vec![Out::Hide]);
+    }
+    #[test]
+    fn up_reaches_the_prompt_and_every_button_of_it() {
+        let mut r = remote(3);
+        // Start over is never taken blind: that OK shows the controls.
+        r.offer(vec![Prompt::StartOver], false);
+        assert_eq!(r.press(Press::Ok, now(false, 0.)), vec![Out::Show]);
+        assert_eq!(r.press(Press::Up, now(false, 0.)), vec![Out::Show]);
+        let taken = r.press(Press::Ok, now(true, 0.));
+        assert_eq!(taken[0], Out::Prompt(Prompt::StartOver));
+        // From the bar, along Up Next's two buttons and back down.
+        r.offer(vec![Prompt::Next, Prompt::Dismiss], false);
+        r.press(Press::Up, now(true, 0.));
+        r.press(Press::Right { repeat: false }, now(true, 0.));
+        r.press(Press::Right { repeat: false }, now(true, 0.));
+        assert_eq!(r.lit, Some(Prompt::Dismiss));
+        r.press(Press::Down, now(true, 0.));
+        assert_eq!(r.press(Press::Ok, now(true, 0.))[0], Out::Toggle);
+        r.press(Press::Up, now(true, 0.));
+        assert_eq!(r.press(Press::Up, now(true, 0.)), vec![Out::Hide]);
+        // A prompt that goes gives the remote back to the bar.
+        r.press(Press::Up, now(true, 0.));
+        assert!(r.offer(vec![], false) && r.lit.is_none());
+    }
+    #[test]
+    fn at_the_end_ok_and_play_go_on_and_never_start_over() {
+        let end = |visible| Now {
+            next: true,
+            ..now(visible, 0.)
+        };
+        let up_next = || vec![Prompt::Next, Prompt::Dismiss];
+        let next = Out::Prompt(Prompt::Next);
+        for visible in [true, false] {
+            for p in [Press::Ok, Press::Play] {
+                // Also on the frame the film ends, before the card is up.
+                assert_eq!(remote(3).press(p, end(visible))[0], next);
+                let mut r = remote(3);
+                r.offer(up_next(), true);
+                assert_eq!(r.lit, Some(Prompt::Next));
+                assert_eq!(r.press(p, end(visible))[0], next);
+            }
+        }
+        // Put away, the controls go too: a second OK only shows them.
+        let mut r = remote(3);
+        r.offer(up_next(), true);
+        r.press(Press::Right { repeat: false }, end(true));
+        let away = vec![Out::Prompt(Prompt::Dismiss), Out::Hide];
+        assert_eq!(r.press(Press::Ok, end(true)), away);
+        // A scrub under way still lands where it was taken.
+        let mut r = remote(3);
+        r.offer(up_next(), false);
+        r.press(Press::Left { repeat: false }, now(true, 0.));
+        r.offer(up_next(), true);
+        assert_eq!(r.press(Press::Ok, end(true))[0], Out::Seek(90.));
+    }
+    #[test]
+    fn back_puts_the_controls_then_up_next_away_then_leaves() {
+        let mut r = remote(3);
+        r.offer(vec![Prompt::Next, Prompt::Dismiss], false);
+        let (hide, dismiss) = (true, true);
+        let only = |hide, dismiss| Back { hide, dismiss };
+        assert_eq!(r.back(true, false), only(hide, false));
+        assert_eq!(r.back(false, false), only(false, dismiss));
+        assert_eq!(r.back(true, true), only(hide, dismiss));
+        r.offer(vec![Prompt::Skip], false);
+        assert_eq!(r.back(false, false), Back::default());
     }
     #[test]
     fn the_orbs_follow_what_the_stream_has() {

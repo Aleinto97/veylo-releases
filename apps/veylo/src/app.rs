@@ -2193,25 +2193,17 @@ impl eframe::App for App {
                 }
             }
         }
-        if self.player.is_some() {
-            self.wheel.reset();
-            self.touch.reset(ctx, &mut raw_input.events);
-            // The remote's Play/Pause pauses and plays, like Space.
-            for e in &mut raw_input.events {
-                if let Event::Key { key, .. } = e {
-                    if *key == crate::MEDIA_PLAY {
-                        *key = Key::Space;
-                    }
-                }
-            }
-        } else {
-            // The wheel first, so the touch scroller's own wheel deltas are not boosted.
         if crate::is_tv() {
             // One press of Back is one step: held a moment long it must not walk out of the
             // player, the page and the app.
             let now = raw_input.time.unwrap_or_else(|| ctx.input(|i| i.time));
             self.tv.back.hook(now, &mut raw_input.events);
         }
+        if self.player.is_some() {
+            self.wheel.reset();
+            self.touch.reset(ctx, &mut raw_input.events);
+        } else {
+            // The wheel first, so the touch scroller's own wheel deltas are not boosted.
             let now = raw_input.time.unwrap_or_else(|| ctx.input(|i| i.time));
             self.wheel.hook(raw_input, now, self.reduce_motion);
             self.touch.hook(ctx, raw_input);
