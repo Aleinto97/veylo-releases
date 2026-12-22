@@ -52,7 +52,7 @@ use libloading::Library;
 use super::{
     below_seek_floor, decode_error, decoder_threads_for_track, library_error, load_library,
     make_frame, pack, pack_semi_planar_raw, packet_nals, planar_from_raw, pts_to_us, resolve_color,
-    us_to_pts, Chroma,
+    us_to_pts, Chroma, SignalLog,
 };
 use crate::bitstream::{self, av1, hevc, AuScan, AvccConfig, ColorSignal, NalCodec, PreRollGate};
 use crate::{
@@ -556,6 +556,8 @@ pub struct LibavcodecDecoder {
     signal: ColorSignal,
     /// Static HDR metadata of the latest SEI messages (HEVC).
     sei_hdr: HdrMetadata,
+    /// [`Self::signal`] and [`Self::sei_hdr`] at each packet sent.
+    signals: SignalLog,
     /// True once static CTA-861.3 `content_light_level_info` provided `max_cll`.
     has_static_max_cll: bool,
     seek_floor: Option<f64>,
@@ -616,6 +618,7 @@ impl LibavcodecDecoder {
             config_pending: false,
             signal: ColorSignal::default(),
             sei_hdr: HdrMetadata::default(),
+            signals: SignalLog::default(),
             has_static_max_cll: false,
             seek_floor: None,
             draining: false,
@@ -979,6 +982,11 @@ impl LibavcodecDecoder {
             fill(std::slice::from_raw_parts_mut((*head).data, len));
             std::ptr::addr_of_mut!((*head).pts).write(pts_us);
         }
+        let in_force = ColorSignal {
+            hdr_metadata: self.sei_hdr,
+            ..self.signal
+        };
+        self.signals.note(pts_us, in_force);
         self.send_packet(self.pkt, out)
     }
 
@@ -1127,8 +1135,13 @@ impl LibavcodecDecoder {
                 }
             }
         };
+        let now = ColorSignal {
+            hdr_metadata: self.sei_hdr,
+            ..self.signal
+        };
+        let sent = self.signals.take(raw_pts).unwrap_or(now);
         let mut signal = if self.kind.is_nal_based() {
-            self.signal
+            sent
         } else {
             let key = (head.width, head.height, head.format);
             match self.ctx_signal {
@@ -1141,7 +1154,7 @@ impl LibavcodecDecoder {
                 }
             }
         };
-        signal.hdr_metadata = self.sei_hdr;
+        signal.hdr_metadata = sent.hdr_metadata;
         if full_range && signal.color_range.is_none() {
             signal.color_range = Some(ColorRange::Full);
         }
@@ -1305,6 +1318,7 @@ impl VideoDecoder for LibavcodecDecoder {
         self.config_pending = !self.config.is_empty();
         self.seek_floor = None;
         self.last_pts = None;
+        self.signals.clear();
         self.ctx_signal = None;
         self.ctx_signal_refresh = 0;
         self.keyframe_seen = false;

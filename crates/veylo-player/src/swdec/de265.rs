@@ -12,7 +12,7 @@ use libloading::Library;
 
 use super::{
     below_seek_floor, decoder_threads, library_error, load_library, make_frame, pack, packet_nals,
-    planar_from_raw, pts_to_us, resolve_color, symbol, us_to_pts, Chroma,
+    planar_from_raw, pts_to_us, resolve_color, symbol, us_to_pts, Chroma, SignalLog,
 };
 use crate::bitstream::hevc::{self, HvccConfig};
 use crate::bitstream::{self, AuScan, ColorSignal, NalCodec, PreRollGate};
@@ -123,6 +123,8 @@ pub struct De265Decoder {
     signal: ColorSignal,
     /// Static HDR metadata of the latest SEI messages.
     sei_hdr: HdrMetadata,
+    /// [`Self::signal`] and [`Self::sei_hdr`] at each packet pushed.
+    signals: SignalLog,
     /// True once static CTA-861.3 `content_light_level_info` provided `max_cll`.
     has_static_max_cll: bool,
     seek_floor: Option<f64>,
@@ -171,6 +173,7 @@ impl De265Decoder {
             config_pending: true,
             signal: ColorSignal::default(),
             sei_hdr: HdrMetadata::default(),
+            signals: SignalLog::default(),
             has_static_max_cll: false,
             seek_floor: None,
             flushed: false,
@@ -230,6 +233,13 @@ impl De265Decoder {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn current_signal(&self) -> ColorSignal {
+        ColorSignal {
+            hdr_metadata: self.sei_hdr,
+            ..self.signal
         }
     }
 
@@ -317,11 +327,12 @@ impl De265Decoder {
         }
     }
 
-    fn convert(&self, img: *const Image) -> Result<Option<VideoFrame>> {
+    fn convert(&mut self, img: *const Image) -> Result<Option<VideoFrame>> {
         let api = self.api;
         // SAFETY: `img` is the live head of the output queue.
         unsafe {
-            let pts = us_to_pts((api.get_image_pts)(img));
+            let pts_us = (api.get_image_pts)(img);
+            let pts = us_to_pts(pts_us);
             if below_seek_floor(self.seek_floor, pts) {
                 return Ok(None);
             }
@@ -345,8 +356,7 @@ impl De265Decoder {
             // Chroma deeper than luma is not expected; pack at luma depth.
             let planar = planar_from_raw(width, height, bit_depth, chroma, ptrs, strides)?;
             let packed = pack(&planar);
-            let mut signal = self.signal;
-            signal.hdr_metadata = self.sei_hdr;
+            let signal = self.signals.take(pts_us).unwrap_or(self.current_signal());
             let color = resolve_color(&signal, &self.track, height as u32);
             Ok(Some(make_frame(
                 packed,
@@ -412,6 +422,7 @@ impl VideoDecoder for De265Decoder {
         for nal in nals {
             self.push(nal, pts_us)?;
         }
+        self.signals.note(pts_us, self.current_signal());
         // No de265_push_end_of_frame: it flushes the reorder buffer, which
         // would hand out B-pictures in decode order. A picture completes
         // when the next one starts (or at flush).
@@ -447,6 +458,7 @@ impl VideoDecoder for De265Decoder {
             unsafe { (self.api.reset)(self.ctx) };
         }
         self.config_pending = true;
+        self.signals.clear();
         self.seek_floor = None;
         self.keyframe_seen = false;
         Ok(())
