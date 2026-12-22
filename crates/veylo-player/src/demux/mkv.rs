@@ -1046,7 +1046,7 @@ fn audio_codec(id: &str) -> AudioCodec {
         _ if id.starts_with("A_AAC") => AudioCodec::Aac,
         "A_OPUS" => AudioCodec::Opus,
         "A_FLAC" => AudioCodec::Flac,
-        "A_MPEG/L3" => AudioCodec::Mp3,
+        "A_MPEG/L3" | "A_MPEG/L2" => AudioCodec::Mp3,
         "A_VORBIS" => AudioCodec::Vorbis,
         "A_EAC3" => AudioCodec::Eac3,
         _ if id.starts_with("A_AC3") => AudioCodec::Ac3,

@@ -36,7 +36,7 @@ use std::time::Instant;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use symphonia::core::audio::{Channels, Position};
 use symphonia::core::codecs::audio::well_known::{
-    CODEC_ID_AAC, CODEC_ID_FLAC, CODEC_ID_MP3, CODEC_ID_VORBIS,
+    CODEC_ID_AAC, CODEC_ID_FLAC, CODEC_ID_MP2, CODEC_ID_MP3, CODEC_ID_VORBIS,
 };
 use symphonia::core::codecs::audio::{
     AudioCodecId, AudioCodecParameters, AudioDecoder as SymDecoder, AudioDecoderOptions,
@@ -191,6 +191,43 @@ fn codec_type(codec: &AudioCodec) -> Result<AudioCodecId> {
 struct SymphoniaBackend {
     decoder: Box<dyn SymDecoder>,
     params: AudioCodecParameters,
+    /// MPEG audio: layer, rate and channels of the frames `decoder` is for
+    /// (`None` before the first).
+    mpeg: Option<(AudioCodecId, u32, u16)>,
+}
+
+impl SymphoniaBackend {
+    fn recreate(&mut self) -> std::result::Result<(), SymError> {
+        self.decoder = symphonia::default::get_codecs()
+            .make_audio_decoder(&self.params, &symphonia_options())?;
+        Ok(())
+    }
+
+    /// The containers do not tell MPEG Layer II from III reliably, and a
+    /// joined stream may change rate or channels; one symphonia decoder
+    /// takes one format only. So the frame's own header decides: another
+    /// format gets a new decoder. Returns the rate and channels.
+    fn follow_mpeg(&mut self, data: &[u8]) -> std::result::Result<Option<(u32, u16)>, SymError> {
+        let Some(h) = crate::demux::ts::parse_mpeg_audio_header(data) else {
+            return Ok(None); // the decoder says what is wrong
+        };
+        let layer = match data[1] >> 1 & 3 {
+            2 => CODEC_ID_MP2,
+            _ => CODEC_ID_MP3,
+        };
+        let format = (layer, h.sample_rate, h.channels);
+        if self.mpeg != Some(format) {
+            if self.mpeg.is_some() || layer != CODEC_ID_MP3 {
+                self.params.for_codec(layer).with_sample_rate(h.sample_rate);
+                if let Some(ch) = channels_for_count(h.channels) {
+                    self.params.with_channels(ch);
+                }
+                self.recreate()?;
+            }
+            self.mpeg = Some(format);
+        }
+        Ok(Some((h.sample_rate, h.channels)))
+    }
 }
 
 /// Decoder options: no gapless trimming, since packet timestamps come from our
@@ -201,7 +238,7 @@ fn symphonia_options() -> AudioDecoderOptions {
 
 /// The pure-Rust decoder behind an [`AudioDecoder`].
 enum AudioBackend {
-    /// AAC, MP3, FLAC, Vorbis.
+    /// AAC, MPEG audio Layer II and III, FLAC, Vorbis.
     Symphonia(SymphoniaBackend),
     /// Raw PCM in any [`crate::PcmFormat`].
     Pcm(pcm::PcmDecoder),
@@ -358,7 +395,11 @@ impl AudioDecoder {
                 other => audio_err("creating decoder", other),
             })?;
 
-        Ok(SymphoniaBackend { decoder, params })
+        Ok(SymphoniaBackend {
+            decoder,
+            params,
+            mpeg: None,
+        })
     }
 
     pub fn codec(&self) -> &AudioCodec {
@@ -386,6 +427,14 @@ impl AudioDecoder {
     }
 
     fn decode_slice(&mut self, data: &[u8], pts: f64, dur: f64) -> Result<Option<AudioFrame>> {
+        if let (AudioCodec::Mp3, AudioBackend::Symphonia(sym)) = (&self.codec, &mut self.backend) {
+            let format = sym
+                .follow_mpeg(data)
+                .map_err(|e| audio_err("recreating decoder", e))?;
+            if let Some((rate, channels)) = format {
+                (self.sample_rate, self.channels) = (rate, channels);
+            }
+        }
         let rate = f64::from(self.sample_rate.max(1));
         let ts = if pts.is_finite() && pts > 0.0 {
             (pts * rate).round() as i64
@@ -423,8 +472,7 @@ impl AudioDecoder {
             Err(SymError::IoError(e)) => return Ok(silence("truncated", &e)),
             Err(SymError::ResetRequired) => {
                 log::warn!("audio: decoder reset required at {pts:.3}s; recreating");
-                sym.decoder = symphonia::default::get_codecs()
-                    .make_audio_decoder(&sym.params, &symphonia_options())
+                sym.recreate()
                     .map_err(|e| audio_err("recreating decoder", e))?;
                 return Ok(None);
             }
@@ -3808,6 +3856,139 @@ mod tests {
         out.clear();
         assert_eq!(out.buffered_secs(), 0.0);
     }
+
+    // -- whole files through the demuxers ------------------------------------
+
+    /// A file ffmpeg makes from `args`, decoded: the frames and the decoder.
+    /// `None` without ffmpeg or the encoder.
+    fn decode_file(name: &str, args: &[&str]) -> Option<(Vec<AudioFrame>, AudioDecoder)> {
+        let path = crate::demux::test_util::ffmpeg_sample(name, args)?;
+        let mut demux = crate::demux::open_file(&path).unwrap();
+        let track = demux.info().audio.clone().expect("audio track");
+        let mut dec = AudioDecoder::new(&track).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let mut frames = Vec::new();
+        while let Some(p) = demux.next_packet().unwrap() {
+            if p.kind == TrackKind::Audio {
+                frames.extend(dec.decode(&p).unwrap());
+            }
+        }
+        std::fs::remove_file(&path).ok();
+        Some((frames, dec))
+    }
+
+    /// 1.5 s of `layout` with a tone of its own (300 Hz, 500, 700, ...) at
+    /// 0.2 in every channel; the LFE's stays low.
+    fn tones(layout: &str, channels: usize) -> String {
+        let voices: Vec<String> = (0..channels)
+            .map(|c| format!("0.2*sin(2*PI*{}*t)", tone_hz(c, channels)))
+            .collect();
+        format!("aevalsrc={}:c={layout}:s=48000:d=1.5", voices.join("|"))
+    }
+
+    fn tone_hz(c: usize, channels: usize) -> f64 {
+        if c == 3 && channels >= 6 {
+            60.0
+        } else {
+            300.0 + 200.0 * c as f64
+        }
+    }
+
+    /// Amplitude of `hz` in channel `c` over the middle of `frames`.
+    fn amplitude(frames: &[AudioFrame], c: usize, hz: f64) -> f64 {
+        let ch = usize::from(frames[0].channels);
+        let rate = f64::from(frames[0].sample_rate);
+        let samples: Vec<f64> = frames
+            .iter()
+            .flat_map(|f| f.samples.iter().skip(c).step_by(ch))
+            .map(|&s| f64::from(s))
+            .collect();
+        let middle = &samples[samples.len() / 4..samples.len() * 3 / 4];
+        let (mut re, mut im, mut sum) = (0.0, 0.0, 0.0);
+        for (i, s) in middle.iter().enumerate() {
+            // Hann window: the neighbours' tones leak nothing.
+            let t = i as f64 / middle.len() as f64;
+            let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * t).cos();
+            let a = 2.0 * std::f64::consts::PI * hz * i as f64 / rate;
+            re += s * w * a.cos();
+            im += s * w * a.sin();
+            sum += w;
+        }
+        2.0 * re.hypot(im) / sum
+    }
+
+    /// Every channel carries its own tone and no other's.
+    fn assert_tones(what: &str, frames: &[AudioFrame], channels: usize) {
+        assert!(!frames.is_empty(), "{what}: no sound");
+        assert!(
+            frames.iter().all(|f| usize::from(f.channels) == channels),
+            "{what}: {} channels",
+            frames[0].channels
+        );
+        for c in 0..channels {
+            for t in 0..channels {
+                let a = amplitude(frames, c, tone_hz(t, channels));
+                let want = if c == t { 0.17..0.25 } else { -1.0..0.01 };
+                assert!(want.contains(&a), "{what}: channel {c}, tone {t}: {a:.4}");
+            }
+        }
+    }
+
+    #[test]
+    fn mpeg_layer_two_plays() {
+        for name in ["mp2.ts", "mp2.mkv"] {
+            let src = tones("stereo", 2);
+            let args = ["-f", "lavfi", "-i", &src, "-c:a", "mp2", "-b:a", "256k"];
+            let Some((frames, _)) = decode_file(name, &args) else {
+                return;
+            };
+            assert_tones(name, &frames, 2);
+            }
+    }
+
+    #[test]
+    fn mp3_goes_on_after_a_change_of_format() {
+        let encode = |name: &str, layout: &str, channels, rate: &str| {
+            let src = tones(layout, channels);
+            let path = crate::demux::test_util::ffmpeg_sample(
+                name,
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &src,
+                    "-ar",
+                    rate,
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "192k",
+                    "-write_xing",
+                    "0",
+                    "-id3v2_version",
+                    "0",
+                ],
+            )?;
+            let data = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).ok();
+            Some(data)
+        };
+        let Some(mono) = encode("a.mp3", "mono", 1, "44100") else {
+            return;
+        };
+        let stereo = encode("b.mp3", "stereo", 2, "48000").unwrap();
+        let mut dec = AudioDecoder::new(&track(AudioCodec::Mp3, 44_100, 1, vec![])).unwrap();
+        for (data, rate, channels) in [(mono, 44_100, 1), (stereo, 48_000, 2)] {
+            let (mut frames, mut at) = (Vec::new(), 0);
+            while let Some(h) = crate::demux::ts::parse_mpeg_audio_header(&data[at..]) {
+                let end = (at + h.frame_len).min(data.len());
+                frames.extend(dec.decode(&packet(0.0, data[at..end].to_vec())).unwrap());
+                at = end;
+            }
+            assert!(frames.iter().all(|f| f.sample_rate == rate));
+            assert_tones("joined", &frames, channels);
+        }
+    }
+
 
     // -- PCM ------------------------------------------------------------------
 
