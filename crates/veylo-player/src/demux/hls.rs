@@ -2749,7 +2749,11 @@ impl HlsDemuxer {
         let audio = now.and_then(|i| i.audio_tracks.get(self.main.audio_index?));
         let same_audio = !self.main.pass_audio
             || match (&self.info.audio, audio) {
-                (Some(a), Some(b)) => a.codec == b.codec,
+                // Another rate needs another decoder set-up, which a switch
+                // does not make: the sound would be lost.
+                (Some(a), Some(b)) => {
+                    a.codec == b.codec && (declared || a.sample_rate == b.sample_rate)
+                }
                 _ => true,
             };
         if same_video && same_audio {
