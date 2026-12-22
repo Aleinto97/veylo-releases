@@ -2205,7 +2205,7 @@ impl App {
             ui,
             "diagnostics-opt-in",
             "Opt-in diagnostics",
-            "Share redacted crash and performance diagnostics to help improve Veylo. Add-on links, tokens and watch history are never sent.",
+            "Share redacted crash, playback and performance diagnostics to help improve Veylo. Add-on links, tokens and watch history are never sent.",
             cfg.telemetry_enabled,
             ["On", "Off"],
         ) {

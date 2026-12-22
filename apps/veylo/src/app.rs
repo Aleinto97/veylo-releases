@@ -1759,7 +1759,10 @@ impl App {
         match self.theatre.as_mut().filter(|_| self.player.is_none()) {
             Some(t) => match t.after_failure() {
                 Some(next) => self.open_theatre_clip(next),
-                None => t.phase = TheatrePhase::Failed(why),
+                None => {
+                    backend::report_playback_failure("trailer_unavailable");
+                    t.phase = TheatrePhase::Failed(why);
+                }
             },
             None => self.in_player_failure(&why),
         }
@@ -1998,7 +2001,10 @@ impl App {
                         }
                         // A trailer that never reached the player: the theatre's error card.
                         Err(e) => match self.theatre.as_mut().filter(|_| self.player.is_none()) {
-                            Some(t) => t.phase = TheatrePhase::Failed(e),
+                            Some(t) => {
+                                backend::report_playback_failure("trailer_not_opened");
+                                t.phase = TheatrePhase::Failed(e);
+                            }
                             None => self.in_player_failure(&e),
                         },
                     }

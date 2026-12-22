@@ -1567,9 +1567,12 @@ impl Session {
             buttons.push(NoticeButton::Close);
             Notice::new(ui, safe, &hud, &hint, &buttons)
         });
-        if notice.is_some() && !self.notice_shown && tv {
-            // A remote lands on Retry; a press never acts blind.
-            self.want_focus = Some(hid.with(NoticeButton::Retry.key()));
+        if notice.is_some() && !self.notice_shown {
+            backend::report_playback_failure(kind.code());
+            if tv {
+                // A remote lands on Retry; a press never acts blind.
+                self.want_focus = Some(hid.with(NoticeButton::Retry.key()));
+            }
         }
         self.notice_shown = notice.is_some();
         let (notice_y, centre_y) = match &notice {

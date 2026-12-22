@@ -1,5 +1,6 @@
 //! Diagnostics to Firebase, strictly opt-in (off by default in Settings): crashes
-//! (`last-panic.txt`) and finding something to play taking long. Always redacted: never URLs, API
+//! (`last-panic.txt`), a film or trailer that would not play (a fixed code, nothing else) and
+//! finding something to play taking long. Always redacted: never URLs, API
 //! keys, tokens, emails, hostnames, home paths or what was watched.
 //!
 //! Signed-in devices write to `users/{uid}/diagnostics/{id}`. Signed-out devices submit
@@ -125,6 +126,17 @@ pub fn report_issue_bg(kind: &'static str, summary: impl Into<String>, details: 
     });
 }
 
+/// Tell that a film or a trailer would not play: `code` alone, the fixed word for the coarse
+/// reason. It is `&'static str` so that no title, link or message of the player can get in. Each
+/// one goes once per session.
+pub fn report_playback_failure(code: &'static str) {
+    report_issue_bg("playback", playback_failure(code), "");
+}
+
+fn playback_failure(code: &'static str) -> String {
+    format!("Playback failed: {code}")
+}
+
 static PANIC_UPLOAD_STARTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -181,6 +193,21 @@ mod tests {
         );
         assert!(!s.contains("SECRET") && !s.contains("abc123"), "{s}");
         assert!(s.contains("[URL]") && s.contains("[REDACTED]"), "{s}");
+    }
+
+    /// The whole report of a film that would not play: nothing says which film or from where.
+    #[test]
+    fn a_playback_failure_tells_only_its_code() {
+        let error = "network error: https://host.invalid/The.Film.2020.mkv?key=SECRET timed out";
+        let code = crate::playback::classify_error(error).code();
+        let fields = build_fields("playback", &playback_failure(code), "", 1);
+        assert_eq!(fields["kind"]["stringValue"], "playback");
+        assert_eq!(fields["summary"]["stringValue"], "Playback failed: network");
+        assert_eq!(fields["details"]["stringValue"], "");
+        let all = fields.to_string();
+        for private in ["Film", "host.invalid", "SECRET", "mkv", "http"] {
+            assert!(!all.contains(private), "{private} in {all}");
+        }
     }
 
     #[test]

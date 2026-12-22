@@ -64,7 +64,9 @@ Firestore; Google LLC / Google Ireland Ltd.):
 - a **crash report** the next time Veylo starts after a crash: the error message and stack trace. If
   a crash was already recorded on the device when you turned diagnostics on, that one is sent too;
 - a **performance report** when finding something to play took 8 seconds or more: how long it took,
-  how many sources there were, film or series, and whether one was chosen, never the title.
+  how many sources there were, film or series, and whether one was chosen, never the title;
+- a **playback report** when a film, episode or trailer would not play: that it failed and one fixed
+  word for why (such as "network"), never the title, the source or its address.
 
 Each report carries the app version, the operating system (or "Android TV"), the CPU architecture,
 the HDR formats of the screen and the time, and at most 15 are sent per session. Web addresses,
