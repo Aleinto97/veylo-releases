@@ -118,6 +118,10 @@ impl Demuxer for DoviProbe {
         Ok(())
     }
 
+    fn is_live(&self) -> bool {
+        self.inner.is_live()
+    }
+
     fn select_subtitle_track(&mut self, track_id: Option<u32>) -> Result<()> {
         self.inner.select_subtitle_track(track_id)
     }

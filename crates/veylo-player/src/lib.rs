@@ -596,6 +596,10 @@ pub trait Demuxer: Send {
     fn next_packet(&mut self) -> Result<Option<Packet>>;
     /// Seek to the keyframe at or before `time_secs`.
     fn seek(&mut self, time_secs: f64) -> Result<()>;
+    /// A live stream still going on: opened again, its times start anew.
+    fn is_live(&self) -> bool {
+        false
+    }
     /// Switch audio output to the track with this id (from
     /// [`MediaInfo::audio_tracks`]). Default: no-op for single-track demuxers.
     fn select_audio_track(&mut self, _track_id: u32) -> Result<()> {

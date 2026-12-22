@@ -3653,10 +3653,17 @@ impl Worker {
                 }
                 self.reconnect = None;
                 self.restore_tracks();
-                let read_to = self.outage.map(|o| o.read_to);
-                // Restart decoding at the position being watched; seeking
-                // keeps the clock stopped (buffering) until data is back.
-                self.seek_to(self.position());
+                let mut read_to = self.outage.map(|o| o.read_to);
+                if self.demuxer.is_live() {
+                    // A live stream opened again starts a new timeline: its
+                    // pictures would all lie before the old position.
+                    self.land(0.0, None);
+                    read_to = None;
+                } else {
+                    // Restart decoding at the position being watched; seeking
+                    // keeps the clock stopped (buffering) until data is back.
+                    self.seek_to(self.position());
+                }
                 self.outage = Some(Outage {
                     attempts: attempt,
                     read_to: read_to.unwrap_or_else(|| self.position()),
@@ -5822,6 +5829,7 @@ mod tests {
         seek_fail: Option<SeekFail>,
         /// What selecting this track teaches about it (HLS, DASH).
         learns: Option<AudioTrackInfo>,
+        live: bool,
     }
 
     /// How [`FakeDemuxer::seek`] fails.
@@ -5923,6 +5931,7 @@ mod tests {
                 fail_after: None,
                 seek_fail: None,
                 learns: None,
+                live: false,
             }
         }
 
@@ -6022,6 +6031,10 @@ mod tests {
                 }
             }
             Ok(())
+        }
+
+        fn is_live(&self) -> bool {
+            self.live
         }
 
         fn select_subtitle_track(&mut self, track_id: Option<u32>) -> Result<()> {
@@ -6765,6 +6778,30 @@ mod tests {
         w.connection_lost(&lost);
         assert_eq!(w.reconnect.expect("the last attempt").attempts, 2);
         assert_eq!(w.state.error, None);
+    }
+
+    /// Regression: a live channel opened again starts at 0, and everything
+    /// before the old position (an hour in: an hour) was not shown.
+    #[test]
+    fn a_live_stream_goes_on_from_its_new_start_after_a_reconnect() {
+        let live = |d: &mut FakeDemuxer| {
+            d.live = true;
+            d.info.duration_secs = 0.0;
+        };
+        let mut demuxer = FakeDemuxer::new(10.0, Arc::default());
+        live(&mut demuxer);
+        demuxer.fail_after = Some(40);
+        let decoder = Some(fake_decoder() as Box<dyn VideoDecoder>);
+        let mut b = build_worker(plain_config(), Box::new(demuxer), decoder, None).expect("build");
+        let w = &mut b.worker;
+        reopen_as(w, live);
+        pump_until(w, "playback", |w| !w.buffering);
+        // An hour into the channel.
+        w.clock.set_time(3600.0);
+        pump_reconnecting(w, "the new connection", |w| w.position() < 1.0);
+        pump_until(w, "a picture", |w| w.last_delivered_pts.is_some());
+        assert!(w.last_delivered_pts.unwrap() < 1.0);
+        assert!(!w.buffering);
     }
 
     /// Regression: HLS and DASH tell a track's real format only once it is

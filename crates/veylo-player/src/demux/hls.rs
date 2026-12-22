@@ -2850,6 +2850,10 @@ impl Demuxer for HlsDemuxer {
         Ok(())
     }
 
+    fn is_live(&self) -> bool {
+        !self.main.playlist.ended
+    }
+
     fn select_audio_track(&mut self, track_id: u32) -> Result<()> {
         let idx = self
             .info
