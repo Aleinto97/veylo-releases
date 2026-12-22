@@ -17,6 +17,7 @@ import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.widget.FrameLayout;
 import java.lang.ref.WeakReference;
 
@@ -57,6 +58,8 @@ public final class VeyloVideoLayer implements SurfaceHolder.Callback, DisplayMan
     private final DisplayManager displays;
     private float frameRate;
     private boolean tv;
+    /** The rectangle {@link #place} last asked for, in window pixels (no size: the whole window). */
+    private int left, top, width, height;
 
     /** A SurfaceView that never tells the window to skip drawing over it (see the class note). */
     private static final class LayerView extends SurfaceView {
@@ -124,31 +127,46 @@ public final class VeyloVideoLayer implements SurfaceHolder.Callback, DisplayMan
                 if (layer == null) {
                     return;
                 }
-                FrameLayout.LayoutParams p = (FrameLayout.LayoutParams) layer.view.getLayoutParams();
-                int w = width > 0 && height > 0 ? Math.min(width, View.MEASURED_SIZE_MASK) : ViewGroup.LayoutParams.MATCH_PARENT;
-                int h = width > 0 && height > 0 ? Math.min(height, View.MEASURED_SIZE_MASK) : ViewGroup.LayoutParams.MATCH_PARENT;
-                int l = 0;
-                int t = 0;
-                if (width > 0 && height > 0) {
-                    // Window pixels to the parent's: the content view need not start at the
-                    // window's corner (a cutout, bars that are not hidden).
-                    int[] origin = new int[2];
-                    Object parent = layer.view.getParent();
-                    if (parent instanceof View) {
-                        ((View) parent).getLocationInWindow(origin);
-                    }
-                    l = left - origin[0];
-                    t = top - origin[1];
-                }
-                if (p.width != w || p.height != h || p.leftMargin != l || p.topMargin != t) {
-                    p.width = w;
-                    p.height = h;
-                    p.leftMargin = l;
-                    p.topMargin = t;
-                    layer.view.setLayoutParams(p);
-                }
+                layer.left = left;
+                layer.top = top;
+                layer.width = width;
+                layer.height = height;
+                layer.arrange();
             }
         });
+    }
+
+    /**
+     * Puts the view where {@link #place} last asked. Runs again after every layout pass: hiding
+     * the system bars moves the content view a moment after the player opened, and a margin
+     * worked out from its old corner leaves the picture a status bar too low (its top black,
+     * its bottom cut). Changes nothing once the view is in place, so the passes end.
+     */
+    private void arrange() {
+        FrameLayout.LayoutParams p = (FrameLayout.LayoutParams) view.getLayoutParams();
+        boolean sized = width > 0 && height > 0;
+        int w = sized ? Math.min(width, View.MEASURED_SIZE_MASK) : ViewGroup.LayoutParams.MATCH_PARENT;
+        int h = sized ? Math.min(height, View.MEASURED_SIZE_MASK) : ViewGroup.LayoutParams.MATCH_PARENT;
+        int l = 0;
+        int t = 0;
+        if (sized) {
+            // Window pixels to the parent's: the content view need not start at the
+            // window's corner (a cutout, bars that are not hidden).
+            int[] origin = new int[2];
+            Object parent = view.getParent();
+            if (parent instanceof View) {
+                ((View) parent).getLocationInWindow(origin);
+            }
+            l = left - origin[0];
+            t = top - origin[1];
+        }
+        if (p.width != w || p.height != h || p.leftMargin != l || p.topMargin != t) {
+            p.width = w;
+            p.height = h;
+            p.leftMargin = l;
+            p.topMargin = t;
+            view.setLayoutParams(p);
+        }
     }
 
     /** The film's frame rate (0 clears it), so the display can pick a matching refresh rate. */
@@ -193,6 +211,16 @@ public final class VeyloVideoLayer implements SurfaceHolder.Callback, DisplayMan
             // Index 0: behind NativeActivity's own content view in the hierarchy as well.
             content.addView(layer.view, 0, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.TOP | Gravity.LEFT));
+            final VeyloVideoLayer placed = layer;
+            content.getViewTreeObserver().addOnGlobalLayoutListener(new ViewTreeObserver.OnGlobalLayoutListener() {
+                @Override
+                public void onGlobalLayout() {
+                    // While hidden there is nothing to place; showing it lays the window out again.
+                    if (current == placed && placed.view.getVisibility() == View.VISIBLE) {
+                        placed.arrange();
+                    }
+                }
+            });
             layer.displays.registerDisplayListener(layer, MAIN);
             current = layer;
             return layer;
