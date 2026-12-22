@@ -1872,6 +1872,7 @@ impl App {
                             // picture and captions keep the viewer's look.
                             if let Some(old) = self.player.take() {
                                 p.light = old.light;
+                                p.carry_over(&old);
                                 self.look = old.appearance();
                             } else {
                                 p.light = self.accent;

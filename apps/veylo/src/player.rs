@@ -723,6 +723,35 @@ impl Session {
         self.appearance
     }
 
+    /// What the viewer set in `old`, the session this one takes over from (the next episode,
+    /// another source, a retry), after [`Session::activate`]. The sound and picture choices
+    /// made for the title stay with it; the audio and subtitle delays belong to one file.
+    pub fn carry_over(&mut self, old: &Session) {
+        self.sleep = old.sleep;
+        // Android: the new session is immersive already.
+        if !cfg!(target_os = "android") {
+            self.fullscreen = old.fullscreen;
+        }
+        let same_title = match (&self.source, &old.source) {
+            (Some((a, _)), Some((b, _))) => a.key() == b.key(),
+            (None, None) => self.title == old.title,
+            _ => false,
+        };
+        if same_title {
+            self.fit = old.fit;
+        }
+        let (Some(new), Some(old)) = (&self.handle, &old.handle) else {
+            return;
+        };
+        let was = old.state_arc();
+        let _ = new.send(Cmd::SetVolume(was.volume));
+        let _ = new.send(Cmd::SetMuted(was.muted));
+        if same_title {
+            let _ = new.send(Cmd::SetSpeed(was.speed));
+            let _ = new.send(Cmd::SetAudioDsp(was.audio_dsp));
+        }
+    }
+
     pub fn lineup(&self) -> &Lineup {
         &self.lineup
     }
@@ -3568,6 +3597,58 @@ mod tests {
         let mut session = playing(None);
         assert!(drawn_past_the_end(&mut session, true).is_none());
         assert!(session.up_next.is_some(), "the card is offered");
+    }
+
+    /// Regression: the next episode began without the sleep timer, at full volume, and with
+    /// the player thinking it was in a window.
+    #[test]
+    fn the_next_session_keeps_what_the_viewer_set() {
+        use super::*;
+        let _one = one_session();
+        let series = |id: &str| {
+            let v = serde_json::json!({"id": id, "type": "series", "name": "Bars"});
+            Arc::new(Media::from_json(&v, "https://catalog.invalid").unwrap())
+        };
+        let mut old = playing(Some((series("tt1"), "tt1:1:1".into())));
+        let timer = SleepTimer::Until(Instant::now() + Duration::from_secs(900), 15);
+        old.sleep = Some(timer);
+        old.fullscreen = true;
+        old.fit = FitMode::Fill;
+        let night = AudioDspSettings {
+            night_mode: true,
+            ..Default::default()
+        };
+        let h = old.handle.as_ref().unwrap();
+        for cmd in [
+            Cmd::SetVolume(0.25),
+            Cmd::SetMuted(true),
+            Cmd::SetSpeed(1.5),
+            Cmd::SetAudioDsp(night),
+            Cmd::SetAudioDelay(0.2),
+        ] {
+            h.send(cmd).unwrap();
+        }
+        until(&old, "set", |s| s.audio_delay_secs == 0.2);
+        let mut next = playing(Some((series("tt1"), "tt1:1:2".into())));
+        next.carry_over(&old);
+        assert_eq!(next.sleep, Some(timer));
+        assert!(next.fullscreen && next.fit == FitMode::Fill);
+        until(&next, "carried", |s| {
+            s.volume == 0.25 && s.muted && s.speed == 1.5 && s.audio_dsp == night
+        });
+        // The delay was for that one file.
+        assert_eq!(
+            next.handle.as_ref().unwrap().state_arc().audio_delay_secs,
+            0.
+        );
+        // Another title: the room stays as it is, what was set for the title does not.
+        let mut other = playing(Some((series("tt2"), "tt2:1:1".into())));
+        other.carry_over(&old);
+        assert_eq!(other.sleep, Some(timer));
+        assert!(other.fullscreen && other.fit == FitMode::Fit);
+        until(&other, "carried", |s| s.volume == 0.25 && s.muted);
+        let s = other.handle.as_ref().unwrap().state_arc();
+        assert!(s.speed == 1. && s.audio_dsp != night);
     }
 
     /// Regression: a player left paused wrote its place every few seconds, each time as the
