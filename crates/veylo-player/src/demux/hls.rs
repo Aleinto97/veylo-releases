@@ -25,9 +25,11 @@
 //!   below 1.15x the variant's `BANDWIDTH` (or a download was retried or
 //!   slower than real time), and up only after two boundaries in a row with
 //!   room for 1.6x a higher rung. Only variants with the video codec the
-//!   decoder runs are candidates; the switch lands on the next segment by
-//!   time (VOD) or sequence number (live), on the same timeline. fMP4
-//!   variants get their parameter sets in-band so the decoder keeps going.
+//!   decoder runs are candidates (without `CODECS`, the first segment
+//!   tells); the switch lands on the next segment by time (VOD) or sequence
+//!   number (live), on the same timeline, or on the one after when the next
+//!   is downloaded already. fMP4 variants get their parameter sets in-band
+//!   so the decoder keeps going.
 //! - A media playlist lists segments (`#EXTINF`, `#EXT-X-BYTERANGE`,
 //!   `#EXT-X-DISCONTINUITY`, `#EXT-X-MEDIA-SEQUENCE`, `#EXT-X-MAP`). Each
 //!   segment is fetched whole and demuxed from memory: MPEG-TS with
@@ -54,7 +56,7 @@
 //! Privacy: playlist, segment and key URLs (paths, queries, tokens), header
 //! values and key bytes are never logged or put into errors; only the host is.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -800,13 +802,23 @@ impl Fetcher {
 
     /// Fetches and parses a playlist; relative URIs in it resolve against
     /// where it was found (the final URL after redirects).
-    fn load_playlist(&mut self, loc: &Location, what: &str) -> Result<Playlist> {
-        let (text, base) = self.fetch_text(loc, what)?;
+    fn load_playlist(
+        &mut self,
+        loc: &Location,
+        what: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Playlist> {
+        let (text, base) = self.fetch_text(loc, what, cancel)?;
         parse_playlist(&text, &base)
     }
 
-    fn fetch_text(&mut self, loc: &Location, what: &str) -> Result<(String, Location)> {
-        let (bytes, base) = self.fetch_at(loc, None, what, MAX_PLAYLIST_BYTES, None)?;
+    fn fetch_text(
+        &mut self,
+        loc: &Location,
+        what: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(String, Location)> {
+        let (bytes, base) = self.fetch_at(loc, None, what, MAX_PLAYLIST_BYTES, cancel)?;
         let text =
             String::from_utf8(bytes).map_err(|_| err(format!("HLS {what} is not UTF-8 text")))?;
         Ok((text, base))
@@ -817,14 +829,15 @@ impl Fetcher {
 // Prefetch
 // ---------------------------------------------------------------------------
 
-/// A download on its own thread (a key or an init section fetched while
-/// the segment downloads), waited for until the presentation is cancelled.
-struct BackgroundFetch {
-    rx: std::sync::mpsc::Receiver<Result<Vec<u8>>>,
+/// Work on its own thread (a key or an init section fetched while the
+/// segment downloads, a quality change being prepared), waited for until the
+/// presentation is cancelled.
+struct BackgroundFetch<T> {
+    rx: std::sync::mpsc::Receiver<Result<T>>,
     what: &'static str,
 }
 
-impl BackgroundFetch {
+impl BackgroundFetch<Vec<u8>> {
     fn start(
         mut fetcher: Fetcher,
         loc: Location,
@@ -832,9 +845,15 @@ impl BackgroundFetch {
         what: &'static str,
         limit: u64,
     ) -> Self {
+        Self::run(what, move || fetcher.fetch(&loc, range, what, limit, None))
+    }
+}
+
+impl<T: Send + 'static> BackgroundFetch<T> {
+    fn run(what: &'static str, work: impl FnOnce() -> Result<T> + Send + 'static) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let job = move || {
-            let _ = tx.send(fetcher.fetch(&loc, range, what, limit, None));
+            let _ = tx.send(work());
         };
         if let Err(e) = std::thread::Builder::new()
             .name("veylo-hls-fetch".into())
@@ -845,7 +864,7 @@ impl BackgroundFetch {
         Self { rx, what }
     }
 
-    fn wait(self, cancel: Option<&CancelToken>) -> Result<Vec<u8>> {
+    fn wait(&self, cancel: Option<&CancelToken>) -> Result<T> {
         loop {
             match self.rx.recv_timeout(crate::io::net::POLL) {
                 Ok(r) => return r,
@@ -1089,6 +1108,14 @@ impl Prefetcher {
         self.shared.cond.notify_all();
     }
 
+    /// Whether segment `index` is downloaded.
+    fn is_ready(&self, index: usize, sequence: u64) -> bool {
+        matches!(
+            &self.shared.lock().slot,
+            Slot::Ready { index: i, sequence: q, result: Ok(_) } if *i == index && *q == sequence
+        )
+    }
+
     /// The prefetched bytes of segment `index`, waiting for a download of it
     /// that is under way. `None` (and the slot cleared) when the slot holds
     /// another segment or nothing.
@@ -1290,6 +1317,144 @@ impl Abr {
     }
 }
 
+/// The place in the running stream where another variant takes over.
+struct SwitchPoint {
+    /// Playlist time and media sequence number of the segment there.
+    start: f64,
+    sequence: u64,
+    /// The running stream is VOD.
+    ended: bool,
+    /// Whether its segments are fMP4, when known.
+    fmp4: Option<bool>,
+}
+
+impl SwitchPoint {
+    /// The segment of `pl` (another variant's playlist) that starts here,
+    /// with a live playlist moved onto the running timeline; `None` when a
+    /// live one does not list it.
+    fn place(&self, pl: &mut MediaPlaylist) -> Result<Option<usize>> {
+        if pl.segments.is_empty() {
+            return Err(err("HLS variant playlist has no segments"));
+        }
+        let index = if self.ended {
+            if !pl.ended {
+                return Err(err("variant playlist is live while the stream is VOD"));
+            }
+            vod_index_at(pl, self.start)
+        } else {
+            let (i, matched) = rebase_live(pl, Some((self.sequence, self.start)));
+            if !matched {
+                return Ok(None);
+            }
+            i
+        };
+        let Some(seg) = pl.segments.get(index) else {
+            return Err(err("variant playlist ends before the next segment"));
+        };
+        if self.fmp4.is_some_and(|f| f != seg.init.is_some()) {
+            return Err(err("variant uses another segment container"));
+        }
+        Ok(Some(index))
+    }
+}
+
+/// A segment downloaded with what it needs to open.
+struct PreparedSegment {
+    segment: Fetched,
+    /// Its AES-128 key (URI, bytes), when not known yet.
+    key: Option<(Location, Vec<u8>)>,
+    /// Its init section as downloaded.
+    init: Option<Vec<u8>>,
+}
+
+/// Another variant, ready to take over.
+struct PreparedVariant {
+    playlist: MediaPlaylist,
+    index: usize,
+    segment: PreparedSegment,
+}
+
+/// A quality change prepared in the background while the active variant
+/// plays its last segment. Dropping it stops the downloads.
+struct PendingSwitch {
+    /// Ladder rung to change to.
+    to: usize,
+    /// Media sequence number (of the active variant) of the first segment
+    /// the new one plays.
+    sequence: u64,
+    cancel: Arc<AtomicBool>,
+    /// `None`: a live variant that does not list that segment yet.
+    job: BackgroundFetch<Option<PreparedVariant>>,
+}
+
+impl Drop for PendingSwitch {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+/// Downloads the playlist at `loc` and its segment at `point`, with the
+/// init section and the key (unless in `known_keys`) that one needs.
+fn prepare_switch(
+    fetcher: &mut Fetcher,
+    loc: &Location,
+    point: &SwitchPoint,
+    known_keys: &HashSet<Location>,
+    cancel: &AtomicBool,
+) -> Result<Option<PreparedVariant>> {
+    let Playlist::Media(mut playlist) =
+        fetcher.load_playlist(loc, "variant playlist", Some(cancel))?
+    else {
+        return Err(err("nested HLS master playlists"));
+    };
+    let Some(index) = point.place(&mut playlist)? else {
+        return Ok(None);
+    };
+    let seg = &playlist.segments[index];
+    let key = match seg.key.as_deref() {
+        Some(k) if !known_keys.contains(&k.uri) => {
+            let bytes = fetcher.fetch(&k.uri, None, "key", MAX_KEY_BYTES, Some(cancel))?;
+            Some((k.uri.clone(), bytes))
+        }
+        _ => None,
+    };
+    let init = match seg.init.as_deref() {
+        Some(m) => Some(fetcher.fetch(
+            &m.location,
+            m.byte_range,
+            "init section",
+            MAX_INIT_BYTES,
+            Some(cancel),
+        )?),
+        None => None,
+    };
+    let what = format!("segment {}", seg.sequence);
+    let started = Instant::now();
+    let bytes = fetcher.fetch(
+        &seg.location,
+        seg.byte_range,
+        &what,
+        MAX_SEGMENT_BYTES,
+        Some(cancel),
+    )?;
+    let segment = PreparedSegment {
+        segment: Fetched {
+            wire_bytes: bytes.len(),
+            bytes,
+            decrypted: false,
+            secs: started.elapsed().as_secs_f64(),
+            retries: fetcher.last_retries,
+        },
+        key,
+        init,
+    };
+    Ok(Some(PreparedVariant {
+        playlist,
+        index,
+        segment,
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // Demuxer
 // ---------------------------------------------------------------------------
@@ -1418,6 +1583,10 @@ struct Stream {
     prefetch_hits: u64,
     /// Started with the first prefetch; stopped and joined on drop.
     prefetcher: Option<Prefetcher>,
+    /// Another variant is about to take over: nothing more is prefetched here.
+    hold_prefetch: bool,
+    /// A segment of this playlist downloaded elsewhere (a quality change).
+    prepared: Option<(usize, PreparedSegment)>,
     /// The last HTTP segment download, until ABR consumes it.
     last_stat: Option<FetchStat>,
     /// Live: the segment where playback jumped ahead (fell out of the live
@@ -1453,6 +1622,8 @@ impl Stream {
             segments_fetched: 0,
             prefetch_hits: 0,
             prefetcher: None,
+            hold_prefetch: false,
+            prepared: None,
             last_stat: None,
             reanchor_at: None,
         }
@@ -1473,6 +1644,9 @@ impl Stream {
 
     /// Starts downloading segment `i` in the background, if it exists.
     fn prefetch(&mut self, sh: &mut Shared, i: usize) {
+        if self.hold_prefetch {
+            return;
+        }
         let Some(seg) = self.playlist.segments.get(i) else {
             return;
         };
@@ -1523,7 +1697,20 @@ impl Stream {
             )
         };
         let what = format!("segment {sequence}");
-        let prefetched = match self.prefetcher.as_ref().and_then(|p| p.take(i, sequence)) {
+        // An init section downloaded together with the segment.
+        let mut raw_init: Option<Vec<u8>> = None;
+        let prepared = self.prepared.take().filter(|(at, _)| *at == i);
+        let ready = match prepared {
+            Some((_, p)) => {
+                if let Some((uri, bytes)) = &p.key {
+                    sh.insert_key(uri, bytes)?;
+                }
+                raw_init = p.init;
+                Some(Ok(p.segment))
+            }
+            None => self.prefetcher.as_ref().and_then(|p| p.take(i, sequence)),
+        };
+        let prefetched = match ready {
             Some(Ok(f)) => Some(f),
             Some(Err(e)) => {
                 log::debug!(
@@ -1534,8 +1721,6 @@ impl Stream {
             }
             None => None,
         };
-        // An init section downloaded together with the segment.
-        let mut raw_init: Option<Vec<u8>> = None;
         let fetched = match prefetched {
             Some(f) => {
                 self.prefetch_hits += 1;
@@ -1892,7 +2077,7 @@ impl Stream {
     /// segments (a fresh timeline anchor there).
     fn reanchor_live(&mut self, sh: &mut Shared) -> Result<()> {
         let media = self.media.clone();
-        let Playlist::Media(fresh) = sh.fetcher.load_playlist(&media, self.what())? else {
+        let Playlist::Media(fresh) = sh.fetcher.load_playlist(&media, self.what(), None)? else {
             return Err(err("HLS media playlist turned into a master playlist"));
         };
         self.merge_live(fresh);
@@ -1966,21 +2151,38 @@ impl Stream {
         Ok(())
     }
 
-    /// Plays `playlist` from segment `next_index` on (an ABR switch).
-    fn replace_playlist(&mut self, media: Location, playlist: MediaPlaylist, next_index: usize) {
+    /// Whether segment `i` is already downloaded.
+    fn prefetched(&self, i: usize) -> bool {
+        self.playlist
+            .segments
+            .get(i)
+            .zip(self.prefetcher.as_ref())
+            .is_some_and(|(s, p)| p.is_ready(i, s.sequence))
+    }
+
+    /// Plays `playlist` from segment `next_index` on (an ABR switch);
+    /// returns the one played so far.
+    fn replace_playlist(
+        &mut self,
+        media: Location,
+        playlist: MediaPlaylist,
+        next_index: usize,
+    ) -> MediaPlaylist {
         if let Some(p) = &self.prefetcher {
             // Its slot indexes the old playlist.
             p.discard();
         }
         self.label = media.label();
         self.media = media;
-        self.playlist = playlist;
+        let old = std::mem::replace(&mut self.playlist, playlist);
+        self.prepared = None;
         self.current = None;
         self.current_index = None;
         self.next_index = next_index;
         self.clock = None;
         self.last_stat = None;
         self.reanchor_at = None;
+        old
     }
 
     /// Reloads a live playlist until it lists new segments; `false` when
@@ -1990,7 +2192,8 @@ impl Stream {
         let deadline = Instant::now() + Duration::from_secs_f64((target * 3.0).max(10.0));
         loop {
             let media = self.media.clone();
-            let Playlist::Media(fresh) = sh.fetcher.load_playlist(&media, self.what())? else {
+            let Playlist::Media(fresh) = sh.fetcher.load_playlist(&media, self.what(), None)?
+            else {
                 return Err(err("HLS media playlist turned into a master playlist"));
             };
             let ended = fresh.ended;
@@ -2257,6 +2460,8 @@ pub struct HlsDemuxer {
     variant: Option<usize>,
     /// Rungs a switch to failed (not tried again).
     blocked: Vec<bool>,
+    /// The quality change being prepared, if any.
+    pending: Option<PendingSwitch>,
     abr: Abr,
     variant_switches: u64,
     info: MediaInfo,
@@ -2331,7 +2536,7 @@ impl HlsDemuxer {
     }
 
     fn open_location(loc: Location, mut fetcher: Fetcher) -> Result<Self> {
-        let (text, base) = fetcher.fetch_text(&loc, "playlist")?;
+        let (text, base) = fetcher.fetch_text(&loc, "playlist", None)?;
         Self::open_text(loc, &base, fetcher, &text)
     }
 
@@ -2353,7 +2558,10 @@ impl HlsDemuxer {
                     v.codecs
                 );
                 let (ladder, rung) = abr_ladder(&variants, &v);
-                match sh.fetcher.load_playlist(&v.location, "variant playlist")? {
+                match sh
+                    .fetcher
+                    .load_playlist(&v.location, "variant playlist", None)?
+                {
                     Playlist::Media(m) => (v.location.clone(), m, Some(v), ladder, Some(rung)),
                     Playlist::Master(_) => return Err(err("nested HLS master playlists")),
                 }
@@ -2423,6 +2631,7 @@ impl HlsDemuxer {
             ladder,
             variant: rung,
             blocked,
+            pending: None,
             abr: Abr::default(),
             variant_switches: 0,
             info,
@@ -2511,7 +2720,11 @@ impl HlsDemuxer {
             .location
             .clone()
             .ok_or_else(|| err("HLS audio rendition has no playlist"))?;
-        let Playlist::Media(mut pl) = self.sh.fetcher.load_playlist(&loc, "audio playlist")? else {
+        let Playlist::Media(mut pl) =
+            self.sh
+                .fetcher
+                .load_playlist(&loc, "audio playlist", None)?
+        else {
             return Err(err("HLS audio rendition is a master playlist"));
         };
         if pl.segments.is_empty() {
@@ -2576,6 +2789,14 @@ impl HlsDemuxer {
                 p.wait_settled();
             }
         }
+        // The job holds the other handle until it is done.
+        while self
+            .pending
+            .as_ref()
+            .is_some_and(|p| Arc::strong_count(&p.cancel) > 1)
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// Tests: decide ABR switches on this throughput instead of the measured one.
@@ -2591,6 +2812,9 @@ impl HlsDemuxer {
                 return Ok(Some(p));
             }
             self.adapt();
+            if self.main.current.is_some() {
+                continue; // the first segment of another variant
+            }
             if !self.main.advance(&mut self.sh)? {
                 return Ok(None);
             }
@@ -2599,11 +2823,21 @@ impl HlsDemuxer {
 
     /// ABR at a segment boundary: feeds the last download into the
     /// throughput average and switches variants when [`Abr::decide`] says so.
+    /// When the next segment is here already it still plays, and the new
+    /// variant takes over after it: its playlist and first segment download
+    /// meanwhile, so the change does not stop the picture.
     fn adapt(&mut self) {
-        let Some(stat) = self.main.last_stat.take() else {
+        let stat = self.main.last_stat.take();
+        if let Some(stat) = &stat {
+            self.abr.record(stat.bytes, stat.secs);
+        }
+        if let Some(pending) = self.pending.take() {
+            self.finish_switch(&pending);
+            return;
+        }
+        let Some(stat) = stat else {
             return;
         };
-        self.abr.record(stat.bytes, stat.secs);
         let at_end =
             self.main.playlist.ended && self.main.next_index >= self.main.playlist.segments.len();
         let (Some(cur), Some(codec)) = (self.variant, self.info.video.as_ref().map(|v| &v.codec))
@@ -2613,6 +2847,10 @@ impl HlsDemuxer {
         if self.ladder.len() < 2 || at_end {
             return;
         }
+        // Masters without `CODECS` are common: such rungs are taken to be
+        // alike, and the first segment tells (see `check_formats`).
+        let undeclared = |v: &Variant| v.codecs.trim().is_empty();
+        let active = &self.ladder[cur];
         let choices: Vec<AbrChoice> = self
             .ladder
             .iter()
@@ -2623,8 +2861,11 @@ impl HlsDemuxer {
                 // decoder and the picture path were set up for them.
                 compatible: i == cur
                     || (!self.blocked[i]
-                        && v.video_codec().as_ref() == Some(codec)
-                        && v.dolby_vision_profile() == self.ladder[cur].dolby_vision_profile()),
+                        && (v.video_codec().as_ref() == Some(codec)
+                            || (undeclared(v)
+                                && undeclared(active)
+                                && v.resolution.is_some() == active.resolution.is_some()))
+                        && v.dolby_vision_profile() == active.dolby_vision_profile()),
             })
             .collect();
         let slow = stat.retries > 0 || stat.secs > stat.media_secs.max(0.5);
@@ -2634,7 +2875,22 @@ impl HlsDemuxer {
         if to == cur {
             return;
         }
-        if let Err(e) = self.switch_variant(to) {
+        let next = self.main.next_index;
+        let r = if !self.main.prefetched(next) {
+            self.switch_variant(to)
+        } else if next + 1 < self.main.playlist.segments.len() {
+            self.start_switch(to, next + 1)
+        } else if self.main.playlist.ended {
+            return; // the last segment is here: nothing left to change
+        } else {
+            self.switch_variant(to)
+        };
+        self.switched(to, r);
+    }
+
+    /// Notes a quality change to rung `to` that failed, so it is not tried again.
+    fn switched(&mut self, to: usize, result: Result<()>) {
+        if let Err(e) = result {
             log::warn!(
                 "hls: switching to the {} bit/s variant on {} failed ({e}); staying",
                 self.ladder[to].bandwidth,
@@ -2646,20 +2902,75 @@ impl HlsDemuxer {
 
     /// Continues playback on ladder rung `to` from the next segment boundary.
     fn switch_variant(&mut self, to: usize) -> Result<()> {
-        let v = self.ladder[to].clone();
-        let Playlist::Media(mut pl) = self
-            .sh
-            .fetcher
-            .load_playlist(&v.location, "variant playlist")?
+        let point = self.switch_point(self.main.next_index)?;
+        let loc = self.ladder[to].location.clone();
+        let Playlist::Media(mut pl) =
+            self.sh
+                .fetcher
+                .load_playlist(&loc, "variant playlist", None)?
         else {
             return Err(err("nested HLS master playlists"));
         };
-        if pl.segments.is_empty() {
-            return Err(err("HLS variant playlist has no segments"));
+        let index = point
+            .place(&mut pl)?
+            .ok_or_else(|| err("variant playlist does not list the next segment"))?;
+        self.enter_variant(to, pl, index, None)
+    }
+
+    /// Prepares the change to ladder rung `to` in the background: segment
+    /// `at` comes from it, the one before still from the active variant.
+    fn start_switch(&mut self, to: usize, at: usize) -> Result<()> {
+        let point = self.switch_point(at)?;
+        let sequence = point.sequence;
+        let loc = self.ladder[to].location.clone();
+        let mut fetcher = self.sh.fetcher.worker_copy();
+        let keys: HashSet<Location> = self.sh.keys.keys().cloned().collect();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job_cancel = Arc::clone(&cancel);
+        let job = BackgroundFetch::run("variant", move || {
+            prepare_switch(&mut fetcher, &loc, &point, &keys, &job_cancel)
+        });
+        // Its bandwidth goes to the new variant's segment, not to the old one's.
+        self.main.hold_prefetch = true;
+        self.pending = Some(PendingSwitch {
+            to,
+            sequence,
+            cancel,
+            job,
+        });
+        Ok(())
+    }
+
+    /// Takes the prepared quality change at the boundary it was made for.
+    fn finish_switch(&mut self, pending: &PendingSwitch) {
+        self.main.hold_prefetch = false;
+        let next = self.main.playlist.segments.get(self.main.next_index);
+        if next.map(|s| s.sequence) != Some(pending.sequence) {
+            return; // playback jumped elsewhere meanwhile
         }
+        let cancel = self.sh.fetcher.cancel().cloned();
+        match pending.job.wait(cancel.as_ref()) {
+            Ok(Some(s)) => {
+                let r = self.enter_variant(pending.to, s.playlist, s.index, Some(s.segment));
+                self.switched(pending.to, r);
+            }
+            // A live variant a moment behind: the next boundary decides again.
+            Ok(None) => log::debug!("hls: the variant does not list the next segment yet"),
+            Err(e) => self.switched(pending.to, Err(e)),
+        }
+    }
+
+    /// Forgets a quality change under way (playback goes elsewhere).
+    fn drop_pending_switch(&mut self) {
+        self.pending = None;
+        self.main.hold_prefetch = false;
+    }
+
+    /// Where segment `at` of the active variant starts, for another variant
+    /// to take over there.
+    fn switch_point(&self, at: usize) -> Result<SwitchPoint> {
         let old = &self.main.playlist;
-        let next = self.main.next_index;
-        let (t, seq) = match old.segments.get(next) {
+        let (start, sequence) = match old.segments.get(at) {
             Some(s) => (s.start, s.sequence),
             None => {
                 let l = old
@@ -2669,38 +2980,84 @@ impl HlsDemuxer {
                 (l.start + l.duration, l.sequence + 1)
             }
         };
-        let was_fmp4 = next
+        let fmp4 = at
             .checked_sub(1)
             .and_then(|i| old.segments.get(i))
             .map(|s| s.init.is_some());
-        let index = if old.ended {
-            if !pl.ended {
-                return Err(err("variant playlist is live while the stream is VOD"));
-            }
-            vod_index_at(&pl, t)
-        } else {
-            let (i, matched) = rebase_live(&mut pl, Some((seq, t)));
-            if !matched {
-                return Err(err("variant playlist does not list the next segment"));
-            }
-            i
-        };
-        let is_fmp4 = pl.segments.get(index).map(|s| s.init.is_some());
-        if let (Some(a), Some(b)) = (was_fmp4, is_fmp4) {
-            if a != b {
-                return Err(err("variant uses another segment container"));
-            }
+        Ok(SwitchPoint {
+            start,
+            sequence,
+            ended: old.ended,
+            fmp4,
+        })
+    }
+
+    /// Plays ladder rung `to` from segment `index` of its playlist `pl` on
+    /// (`segment`: that segment, when it is already downloaded). When it does
+    /// not open, or holds what the running decoders do not play, everything
+    /// stays on the active variant.
+    fn enter_variant(
+        &mut self,
+        to: usize,
+        pl: MediaPlaylist,
+        index: usize,
+        segment: Option<PreparedSegment>,
+    ) -> Result<()> {
+        let v = self.ladder[to].clone();
+        let start = pl.segments[index].start;
+        let (media, next, clock) = (
+            self.main.media.clone(),
+            self.main.next_index,
+            self.main.clock,
+        );
+        let old = self
+            .main
+            .replace_playlist(v.location.clone(), pl, index + 1);
+        self.main.prepared = segment.map(|s| (index, s));
+        let opened = self
+            .main
+            .load_segment(&mut self.sh, index, None)
+            .and_then(|()| self.check_formats(&v));
+        if let Err(e) = opened {
+            self.main.replace_playlist(media, old, next);
+            self.main.clock = clock;
+            return Err(e);
         }
-        self.main.replace_playlist(v.location.clone(), pl, index);
         self.variant = Some(to);
         self.variant_switches += 1;
         log::info!(
-            "hls: switched to the {} bit/s variant {:?} on {} at {t:.2} s",
+            "hls: switched to the {} bit/s variant {:?} on {} at {start:.2} s",
             v.bandwidth,
             v.resolution,
             self.main.label
         );
         Ok(())
+    }
+
+    /// Whether the segment just loaded from variant `v` suits the running
+    /// decoders: a playlist without `CODECS` does not say so beforehand.
+    fn check_formats(&self, v: &Variant) -> Result<()> {
+        let declared = !v.codecs.trim().is_empty();
+        let now = self.main.current.as_ref().map(SegmentDemuxer::info);
+        let video = now.and_then(|i| i.video.as_ref());
+        let same_video = match (&self.info.video, video) {
+            (Some(a), Some(b)) => {
+                a.codec == b.codec && (declared || a.dolby_vision_profile == b.dolby_vision_profile)
+            }
+            // An audio-only variant.
+            _ => declared,
+        };
+        let audio = now.and_then(|i| i.audio_tracks.get(self.main.audio_index?));
+        let same_audio = !self.main.pass_audio
+            || match (&self.info.audio, audio) {
+                (Some(a), Some(b)) => a.codec == b.codec,
+                _ => true,
+            };
+        if same_video && same_audio {
+            Ok(())
+        } else {
+            Err(err("variant uses other codecs"))
+        }
     }
 
     /// Where a new audio rendition picks up: the end of the last audio
@@ -2859,6 +3216,9 @@ impl Demuxer for HlsDemuxer {
             if !a.holds(i) {
                 a.prefetch(&mut self.sh, i);
             }
+        }
+        if !self.main.holds(self.main.playlist.segment_at(time_secs)) {
+            self.drop_pending_switch();
         }
         self.main.seek(&mut self.sh, time_secs)?;
         self.main_peek = None;
@@ -4448,17 +4808,42 @@ mod tests {
         assert_eq!(d.variant_switches(), 0);
         check_continuous(&fast, 150);
 
-        // Throughput below 1.15 x 900k: down to 300k at the first boundary.
+        // Throughput below 1.15 x 900k: down to 300k. Segment 1 is here
+        // already when the first ends, so it still plays; the low variant
+        // follows with its playlist and first segment downloaded meanwhile.
         let mut d = HlsDemuxer::open_url(&url, &[]).unwrap();
         d.pin_throughput(Some(500_000.0));
-        let all = collect(&mut d);
+        d.wait_prefetch_settled();
+        let from = server.state.seen().len();
+        let mut all = Vec::new();
+        while d.current_segment() != Some(1) {
+            all.push(d.next_packet().unwrap().expect("more segments"));
+        }
+        assert_eq!(d.variant_bandwidth(), Some(900_000));
+        d.wait_prefetch_settled();
+        // A server that no longer answers does not matter at the boundary.
+        server.state.hang.store(true, Ordering::SeqCst);
+        let crossing = Instant::now();
+        while d.current_segment() != Some(2) {
+            all.push(d.next_packet().unwrap().expect("more segments"));
+        }
+        assert!(crossing.elapsed() < Duration::from_secs(5));
+        assert_eq!(d.variant_bandwidth(), Some(300_000));
+        server.state.hang.store(false, Ordering::SeqCst);
+        all.extend(collect(&mut d));
+        assert!(
+            !server.state.seen()[from..]
+                .iter()
+                .any(|q| q.path.starts_with("/a/hi/")),
+            "nothing more of the high variant is downloaded"
+        );
         assert_eq!(
             (d.variant_switches(), d.variant_bandwidth()),
             (1, Some(300_000))
         );
         check_continuous(&all, 150);
         // From the switch on, the very packets of the low variant.
-        let t = lo_pl.segments[1].start;
+        let t = lo_pl.segments[2].start;
         let tail = |ps: &[Packet]| -> Vec<Packet> {
             ps.iter()
                 .filter(|p| p.kind == TrackKind::Video && p.dts_secs >= t)
@@ -4474,15 +4859,16 @@ mod tests {
         let mut all = Vec::new();
         let pull_until = |d: &mut HlsDemuxer, seg: usize, all: &mut Vec<Packet>| {
             while d.current_segment() != Some(seg) {
+                d.wait_prefetch_settled();
                 all.push(d.next_packet().unwrap().expect("more segments"));
             }
         };
-        pull_until(&mut d, 1, &mut all);
+        pull_until(&mut d, 2, &mut all);
         assert_eq!(d.variant_bandwidth(), Some(300_000));
         d.pin_throughput(Some(10_000_000.0));
-        pull_until(&mut d, 2, &mut all);
+        pull_until(&mut d, 4, &mut all);
         assert_eq!(d.variant_bandwidth(), Some(300_000), "hysteresis");
-        pull_until(&mut d, 3, &mut all);
+        pull_until(&mut d, 5, &mut all);
         assert_eq!(d.variant_bandwidth(), Some(900_000));
         assert_eq!(d.variant_switches(), 2);
         all.extend(collect(&mut d));
@@ -4492,6 +4878,171 @@ mod tests {
         d.seek(2.5).unwrap();
         let first = d.next_packet().unwrap().unwrap();
         assert!(fast.contains(&first), "same packets as the 900k variant");
+
+        // The next segment not being here yet, the change does not wait for it.
+        let mut d = HlsDemuxer::open_url(&url, &[]).unwrap();
+        d.pin_throughput(Some(500_000.0));
+        d.wait_prefetch_settled();
+        d.main.prefetcher.as_ref().unwrap().discard();
+        let all = collect(&mut d);
+        assert_eq!(d.variant_switches(), 1);
+        check_continuous(&all, 150);
+        assert_eq!(
+            tail(&all),
+            tail(&lo_only),
+            "the low variant from segment 1 or 2 on"
+        );
+
+        // A seek away drops a change under way; playback goes on and adapts.
+        let mut d = HlsDemuxer::open_url(&url, &[]).unwrap();
+        d.pin_throughput(Some(500_000.0));
+        let mut skipped = Vec::new();
+        pull_until(&mut d, 1, &mut skipped);
+        assert!(d.pending.is_some());
+        d.seek(3.5).unwrap();
+        assert!(d.pending.is_none());
+        let rest = collect(&mut d);
+        assert_eq!(d.variant_bandwidth(), Some(300_000));
+        assert!(rest
+            .windows(2)
+            .all(|w| w[0].kind != w[1].kind || w[1].dts_secs > w[0].dts_secs));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The init section and the key of the other variant are part of what
+    /// a change downloads ahead.
+    #[test]
+    fn hls_abr_changes_encrypted_fmp4_variants_without_a_wait() {
+        let key = [7u8; 16];
+        let mut files = Vec::new();
+        for (sub, size) in [("lo", "80x60"), ("hi", "160x120")] {
+            let Some((dir, text)) = hls_sample_with(
+                &format!("abrfmp4{sub}"),
+                &[
+                    "-hls_segment_type",
+                    "fmp4",
+                    "-hls_fmp4_init_filename",
+                    "init.mp4",
+                ],
+                "seg%d.m4s",
+                |a| {
+                    a.replace("duration=2", "duration=6")
+                        .replace("size=160x120", &format!("size={size}"))
+                },
+            ) else {
+                return;
+            };
+            let text = text.replacen(
+                "#EXTINF",
+                "#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x00000000000000000000000000000000\n#EXTINF",
+                1,
+            );
+            for (path, data) in routes(&dir, &format!("/e/{sub}/")) {
+                files.push(if path.ends_with(".m4s") {
+                    (path, aes128::cbc_encrypt(&key, &[0; 16], &data))
+                } else if path.ends_with(".m3u8") {
+                    (path, text.clone().into_bytes())
+                } else {
+                    (path, data)
+                });
+            }
+            files.push((format!("/e/{sub}/key.bin"), key.to_vec()));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let master = "#EXTM3U\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=300000,RESOLUTION=80x60\n\
+            lo/media.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=160x120\n\
+            hi/media.m3u8\n";
+        files.push(("/e/master.m3u8".into(), master.as_bytes().to_vec()));
+        let server = TestServer::start(
+            files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect(),
+            ServerOptions::default(),
+        );
+        let mut d = HlsDemuxer::open_url(&server.url("/e/master.m3u8"), &[]).unwrap();
+        d.pin_throughput(Some(500_000.0));
+        let mut all = Vec::new();
+        for segment in [1, 2] {
+            // Everything the boundary needs is here before it.
+            d.wait_prefetch_settled();
+            server.state.hang.store(true, Ordering::SeqCst);
+            let crossing = Instant::now();
+            while d.current_segment() != Some(segment) {
+                all.push(d.next_packet().unwrap().expect("more segments"));
+            }
+            assert!(crossing.elapsed() < Duration::from_secs(5));
+            server.state.hang.store(false, Ordering::SeqCst);
+        }
+        assert_eq!(d.variant_bandwidth(), Some(300_000));
+        all.extend(collect(&mut d));
+        check_continuous(&all, 150);
+    }
+
+    #[test]
+    fn hls_abr_without_codecs_goes_by_the_first_segment() {
+        let Some((dir, master)) = abr_sample("abrnocodecs") else {
+            return;
+        };
+        // The rung in between is another codec, which only its segments tell.
+        let hevc = dir.join("hevc");
+        std::fs::create_dir_all(&hevc).unwrap();
+        let made = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=25:duration=6",
+            ])
+            .args([
+                "-c:v",
+                "libx265",
+                "-x265-params",
+                "log-level=none:keyint=25",
+            ])
+            .args(["-f", "hls", "-hls_time", "1", "-hls_playlist_type", "vod"])
+            .arg("-hls_segment_filename")
+            .arg(hevc.join("seg%d.ts"))
+            .arg(hevc.join("media.m3u8"))
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            eprintln!("ffmpeg could not make HEVC; skipping");
+            return;
+        }
+        let master: String = master
+            .lines()
+            .map(|l| l.split(",CODECS=").next().unwrap().to_string() + "\n")
+            .collect();
+        assert!(!master.contains("CODECS"));
+        let mut files = Vec::new();
+        for sub in ["lo", "hi", "hevc"] {
+            files.extend(routes(&dir.join(sub), &format!("/n/{sub}/")));
+        }
+        files.push(("/n/master.m3u8".into(), master.into_bytes()));
+        let server = TestServer::start(
+            files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect(),
+            ServerOptions::default(),
+        );
+        // Room for the 600k HEVC rung only: refused, and never tried again;
+        // the 300k one follows.
+        let mut d = HlsDemuxer::open_url(&server.url("/n/master.m3u8"), &[]).unwrap();
+        d.pin_throughput(Some(800_000.0));
+        let all = collect(&mut d);
+        check_continuous(&all, 150);
+        assert_eq!(d.blocked, [false, true, false]);
+        assert_eq!(
+            (d.variant_switches(), d.variant_bandwidth()),
+            (1, Some(300_000))
+        );
+        let asked = server.state.seen();
+        assert_eq!(
+            asked
+                .iter()
+                .filter(|q| q.path == "/n/hevc/media.m3u8")
+                .count(),
+            1
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4541,6 +5092,21 @@ mod tests {
             text.push_str(&format!("#EXTINF:2,\ns{i}.ts\n"));
         }
         media(parse_playlist(&text, &url("https://h.example/live.m3u8")).unwrap())
+    }
+
+    #[test]
+    fn another_live_variant_takes_over_by_sequence_number() {
+        let point = |sequence| SwitchPoint {
+            start: 40.0,
+            sequence,
+            ended: false,
+            fmp4: Some(false),
+        };
+        let mut pl = live_list(100, 6);
+        assert_eq!(point(103).place(&mut pl).unwrap(), Some(3));
+        assert_eq!(pl.segments[3].start, 40.0);
+        // Not listed yet: no failure, just not now.
+        assert_eq!(point(106).place(&mut live_list(100, 6)).unwrap(), None);
     }
 
     #[test]
