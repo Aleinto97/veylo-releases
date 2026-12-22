@@ -188,6 +188,14 @@ impl App {
                     self.tv.spine.resume = true;
                     self.tv_spine_close(ctx);
                 }
+                Key::Enter if self.detail.is_some() => {
+                    // OK on the section already lit, from a title's page: that section.
+                    if let Some((page, _, _)) = SECTIONS.get(self.tv.spine.at) {
+                        self.nav(*page);
+                    }
+                    self.tv.spine.back_to = None;
+                    self.tv_spine_close(ctx);
+                }
                 Key::ArrowRight | Key::Escape | Key::Enter => self.tv_spine_close(ctx),
                 _ => {}
             }
