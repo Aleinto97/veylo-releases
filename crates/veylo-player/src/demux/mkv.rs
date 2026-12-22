@@ -3131,28 +3131,6 @@ mod tests {
         assert!(short.is_empty(), "{} of 300: {short:?}", short.len());
     }
 
-    /// Fails one read, once, at or after `at`, then works again.
-    struct FailsOnce {
-        inner: std::io::Cursor<Vec<u8>>,
-        at: Arc<AtomicU64>,
-    }
-
-    impl Read for FailsOnce {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if self.inner.position() >= self.at.load(Ordering::Relaxed) {
-                self.at.store(u64::MAX, Ordering::Relaxed);
-                return Err(std::io::Error::other("connection lost"));
-            }
-            self.inner.read(buf)
-        }
-    }
-
-    impl Seek for FailsOnce {
-        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
-            self.inner.seek(to)
-        }
-    }
-
     /// `secs` one-second clusters of a keyframe and a PCM packet, no Cues.
     /// Every video payload is its second, then `size` filler bytes.
     fn uncued_file(secs: u8, size: usize) -> Vec<u8> {
@@ -3187,10 +3165,7 @@ mod tests {
     #[test]
     fn index_cut_short_by_a_network_error_is_not_kept() {
         let at = Arc::new(AtomicU64::new(u64::MAX));
-        let reader = FailsOnce {
-            inner: std::io::Cursor::new(uncued_file(40, 100_000)),
-            at: at.clone(),
-        };
+        let reader = crate::demux::test_util::FailsOnce::new(uncued_file(40, 100_000), at.clone());
         let mut demux = MkvDemuxer::open_reader(Box::new(reader)).unwrap();
         assert!(demux.cues.is_empty());
         at.store(2_000_000, Ordering::Relaxed);

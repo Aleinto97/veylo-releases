@@ -564,11 +564,105 @@ pub(crate) fn make_aac_config(object_type: u8, sample_rate: u32, channels: u16) 
 
 #[cfg(test)]
 pub(crate) mod test_util {
+    use super::{Demuxer, ReadSeek};
+    use crate::{Result, TrackKind};
     use std::io::{Cursor, Read, Seek, SeekFrom};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
+
+    /// Bytes of which one read, once, at or after `at` fails; then it works
+    /// again. They come in small pieces, as from a network.
+    pub(crate) struct FailsOnce {
+        inner: Cursor<Vec<u8>>,
+        at: Arc<AtomicU64>,
+    }
+
+    impl FailsOnce {
+        pub fn new(bytes: Vec<u8>, at: Arc<AtomicU64>) -> Self {
+            let inner = Cursor::new(bytes);
+            Self { inner, at }
+        }
+    }
+
+    impl Read for FailsOnce {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.inner.position() >= self.at.load(Ordering::Relaxed) {
+                self.at.store(u64::MAX, Ordering::Relaxed);
+                return Err(std::io::Error::other("connection lost"));
+            }
+            let n = buf.len().min(188);
+            self.inner.read(&mut buf[..n])
+        }
+    }
+
+    impl Seek for FailsOnce {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(to)
+        }
+    }
+
+    /// A read that gives way to a command fails once, and the same demuxer is
+    /// then asked to seek and go on: wherever that happens in `bytes` (all
+    /// over them, and at each of `cuts`), no picture may be missing from
+    /// there to the end.
+    pub(crate) fn goes_on_after_a_failed_read<D: Demuxer>(
+        bytes: &[u8],
+        cuts: &[u64],
+        open: impl Fn(Box<dyn ReadSeek>) -> Result<D>,
+    ) {
+        let start = |at: &Arc<AtomicU64>| {
+            open(Box::new(FailsOnce::new(bytes.to_vec(), at.clone()))).unwrap()
+        };
+        let video = |d: &mut D| -> Result<Option<f64>> {
+            loop {
+                match d.next_packet()? {
+                    Some(p) if p.kind == TrackKind::Video => return Ok(Some(p.pts_secs)),
+                    Some(_) => {}
+                    None => return Ok(None),
+                }
+            }
+        };
+        let never = Arc::new(AtomicU64::new(u64::MAX));
+        let mut d = start(&never);
+        let mut all = Vec::new();
+        while let Some(t) = video(&mut d).unwrap() {
+            all.push(t);
+        }
+        assert!(all.len() > 20);
+        let mut failed = 0;
+        let spread = (1..60).map(|i| bytes.len() as u64 * i / 60);
+        for cut in spread.chain(cuts.iter().copied()) {
+            let at = never.clone();
+            let mut d = start(&at);
+            at.store(cut, Ordering::Relaxed);
+            let mut last = all[0];
+            loop {
+                match video(&mut d) {
+                    Ok(Some(t)) => last = t,
+                    Ok(None) => break,
+                    Err(_) => {
+                        failed += 1;
+                        d.seek(last).unwrap();
+                        let mut rest = Vec::new();
+                        while let Some(t) = video(&mut d).unwrap() {
+                            rest.push(t);
+                        }
+                        for t in all.iter().filter(|t| **t >= last) {
+                            assert!(
+                                rest.contains(t),
+                                "cut at {cut}: {t} after {last} is missing"
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
+            at.store(u64::MAX, Ordering::Relaxed);
+        }
+        assert!(failed > 10, "{failed} reads failed");
+    }
 
     /// Creates `name` (unique per test) in a per-process temp directory with
     /// ffmpeg, or returns `None` when ffmpeg (or the needed encoder) is

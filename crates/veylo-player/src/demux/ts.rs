@@ -1866,19 +1866,32 @@ impl TsDemuxer {
     /// are given back, so the result is exactly that of one packet at a time.
     fn read_more(&mut self) -> Result<bool> {
         let mut done = Vec::new();
+        let mut batch = std::mem::take(&mut self.batch);
+        // The buffer goes back whatever happens: a read that gave way to a
+        // command is followed by a seek and more reads on this demuxer.
+        let more = self.fill(&mut batch, &mut done);
+        self.batch = batch;
+        let more = more?;
+        for (pid, pes) in done {
+            self.finish_pes(pid, pes);
+        }
+        Ok(more)
+    }
+
+    /// The reading loop of [`Self::read_more`], through `batch`.
+    fn fill(&mut self, batch: &mut [u8], done: &mut Vec<(u16, PesPacket)>) -> Result<bool> {
         let size = self.reader.size;
         let prefix = self.reader.prefix;
-        let mut batch = std::mem::take(&mut self.batch);
-        let more = loop {
-            let n = self.reader.batch(&mut batch)?;
+        loop {
+            let n = self.reader.batch(batch)?;
             if n == 0 {
-                break self.read_one(&mut done)?;
+                return self.read_one(done);
             }
             let mut used = 0;
             while used < n {
                 let at = used * size + prefix;
                 used += 1;
-                self.packet_in(&batch[at..at + TS_PACKET_SIZE], &mut done);
+                self.packet_in(&batch[at..at + TS_PACKET_SIZE], done);
                 if !done.is_empty() || !self.queue.is_empty() {
                     break;
                 }
@@ -1887,14 +1900,9 @@ impl TsDemuxer {
                 self.reader.unread(n - used)?;
             }
             if !done.is_empty() || !self.queue.is_empty() {
-                break true;
+                return Ok(true);
             }
-        };
-        self.batch = batch;
-        for (pid, pes) in done {
-            self.finish_pes(pid, pes);
         }
-        Ok(more)
     }
 
     /// The one-packet path: lost sync, refill boundaries, the end.
@@ -3969,6 +3977,32 @@ mod tests {
         let read = read.load(Ordering::Relaxed);
         assert!(read < 3 << 20, "{read} bytes read by open()");
         remove(&path);
+    }
+
+    /// Regression: the read buffer was lost with a failed read, and the next
+    /// read after a seek panicked.
+    #[test]
+    fn a_failed_read_is_not_the_end_of_the_stream() {
+        let args = [
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x180:rate=25:duration=6",
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-b:v",
+            "2M",
+            "-f",
+            "mpegts",
+        ];
+        let Some(path) = ffmpeg_sample("failed_read.ts", &args) else {
+            return;
+        };
+        let bytes = std::fs::read(&path).unwrap();
+        remove(&path);
+        crate::demux::test_util::goes_on_after_a_failed_read(&bytes, &[], TsDemuxer::open_reader);
     }
 
     #[test]

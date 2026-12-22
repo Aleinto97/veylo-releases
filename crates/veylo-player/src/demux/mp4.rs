@@ -2402,7 +2402,11 @@ impl Mp4Demuxer {
                     log::warn!("mp4: unreadable fragment at {at}: {m}");
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    // A read cut short: the fragment is still to come.
+                    self.frag.as_mut().expect("fragmented").next_box = at;
+                    return Err(e);
+                }
             };
             for (id, samples, end_dts) in trafs {
                 if let Some(t) = self.tracks.iter_mut().find(|t| t.id == id) {
@@ -2819,7 +2823,9 @@ impl Demuxer for Mp4Demuxer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::demux::test_util::{ffmpeg_sample, h264_aac_args, remove};
+    use crate::demux::test_util::{
+        ffmpeg_sample, goes_on_after_a_failed_read, h264_aac_args, remove,
+    };
     use crate::{ColorRange, ColorSpace, PcmFormat, TransferFunction};
 
     #[test]
@@ -3677,6 +3683,36 @@ mod tests {
         d.seek(1.25).unwrap();
         assert_eq!(d.tracks[0].samples.len(), 10, "jumped through tfra");
         assert_eq!(d.next_packet().unwrap().unwrap().data, [1, 3, 0]);
+    }
+
+    /// Regression: a read cut short inside a `moof` lost that fragment.
+    #[test]
+    fn a_failed_read_loses_no_fragment() {
+        for name in ["frag.mp4", "plain.mp4"] {
+            let mut args = h264_aac_args();
+            if name.starts_with("frag") {
+                args.extend([
+                    "-g",
+                    "10",
+                    "-movflags",
+                    "frag_keyframe+empty_moov+default_base_moof",
+                ]);
+            }
+            let Some(path) = ffmpeg_sample(&format!("failed_read_{name}"), &args) else {
+                return;
+            };
+            let bytes = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).ok();
+            // Past the box's header, which is read on its own.
+            let moofs: Vec<u64> = bytes
+                .windows(4)
+                .enumerate()
+                .filter(|(_, w)| w == b"moof")
+                .map(|(i, _)| i as u64 + 40)
+                .collect();
+            assert_eq!(moofs.len() > 1, name == "frag.mp4");
+            goes_on_after_a_failed_read(&bytes, &moofs, Mp4Demuxer::open_reader);
+        }
     }
 
     #[test]
