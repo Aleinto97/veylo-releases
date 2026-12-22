@@ -899,7 +899,8 @@ impl Session {
         }
         // The sleep timer pauses once, then is gone.
         match self.sleep {
-            Some(SleepTimer::Until(at, _)) if Instant::now() >= at => {
+            // One that runs out while the next session opens is left for that one to act on.
+            Some(SleepTimer::Until(at, _)) if self.busy.is_none() && Instant::now() >= at => {
                 self.sleep = None;
                 if !s.paused {
                     let _ = handle.send(Cmd::Pause);
@@ -907,6 +908,9 @@ impl Session {
             }
             Some(SleepTimer::EndOfVideo) if s.ended => {
                 self.sleep = None;
+                // The timer is gone from here on: this is what keeps the next episode from
+                // playing by itself.
+                self.up_next_dismissed = true;
             }
             _ => {}
         }
@@ -2527,7 +2531,8 @@ impl Session {
                             c.left,
                             c.last.elapsed().as_secs_f64(),
                             !s.paused && !s.buffering,
-                            s.ended,
+                            // Paused and moved to the end, the film did not play out.
+                            s.ended && !s.paused,
                             self.next_gate.auto(self.auto_next),
                         );
                         c.last = now;
@@ -3062,7 +3067,7 @@ fn auto_skip(enabled: bool, entered: &mut Vec<i64>, skip: Option<Segment>) -> Op
 }
 
 /// The Up Next seconds left after `dt` seconds: counted only while playing, at most one second
-/// per frame, zero once the film ended. Without auto next it never counts.
+/// per frame, zero once the film played to its end. Without auto next it never counts.
 fn up_next_left(left: f64, dt: f64, playing: bool, ended: bool, auto: bool) -> f64 {
     if !auto {
         left
@@ -3495,6 +3500,75 @@ mod tests {
             std::thread::sleep(super::Duration::from_millis(5));
         }
     }
+    /// Draws the player until its picture shows, moves to the end (`paused` or playing) and
+    /// draws on a while: what the player asked the app for.
+    fn drawn_past_the_end(
+        session: &mut super::Session,
+        paused: bool,
+    ) -> Option<super::PlayerAction> {
+        use super::*;
+        let ctx = egui::Context::default();
+        crate::app::setup_fonts_for_tests(&ctx);
+        let presenter = session.presenter.clone();
+        let started = Instant::now();
+        let (mut moved, mut after) = (false, 0);
+        while after < 10 {
+            assert!(started.elapsed() < Duration::from_secs(20), "no end");
+            let mut asked = None;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280., 800.),
+                )),
+                ..Default::default()
+            };
+            crate::run_headless(&ctx, input, |ui| {
+                asked = asked.take().or(session.show(ui, &presenter, true));
+            });
+            if asked.is_some() {
+                return asked;
+            }
+            let h = session.handle.as_ref().unwrap();
+            if session.seen && !std::mem::replace(&mut moved, session.seen) {
+                if paused {
+                    h.send(Cmd::Pause).unwrap();
+                }
+                h.send(Cmd::SeekAbsolute(h.state_arc().duration_secs))
+                    .unwrap();
+            }
+            if h.state_arc().ended {
+                after += 1;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
+    }
+
+    /// Regression: the timer was cleared on the frame the film ended, and Up Next played the
+    /// next episode all the same.
+    #[test]
+    fn the_end_of_video_sleep_timer_stops_the_next_episode() {
+        use super::*;
+        let _one = one_session();
+        let mut session = playing(None);
+        assert!(matches!(
+            drawn_past_the_end(&mut session, false),
+            Some(PlayerAction::PlayEpisode(_))
+        ));
+        let mut session = playing(None);
+        session.sleep = Some(SleepTimer::EndOfVideo);
+        assert!(drawn_past_the_end(&mut session, false).is_none());
+        assert!(session.sleep.is_none(), "the timer is spent");
+    }
+
+    /// Regression: dragging the bar of a paused film to its end opened the next episode.
+    #[test]
+    fn a_paused_film_moved_to_its_end_stays() {
+        let _one = one_session();
+        let mut session = playing(None);
+        assert!(drawn_past_the_end(&mut session, true).is_none());
+        assert!(session.up_next.is_some(), "the card is offered");
+    }
 
     /// Regression: a player left paused wrote its place every few seconds, each time as the
     /// newest, so it undid what was watched on another device meanwhile. Closing it did too.
@@ -3745,7 +3819,7 @@ mod tests {
         // Paused or buffering: holds.
         assert_eq!(up_next_left(10., 0.5, false, false, true), 10.);
         // The end plays it at once.
-        assert_eq!(up_next_left(10., 0.5, false, true, true), 0.);
+        assert_eq!(up_next_left(10., 0.5, true, true, true), 0.);
         assert!(up_next_fires(0., true));
         assert!(!up_next_fires(0.5, true));
         // Auto next off: never counts, never plays by itself, even at the end.

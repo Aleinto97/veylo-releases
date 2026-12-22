@@ -346,6 +346,11 @@ fn play_video_ahead(f: &Media) -> Option<String> {
         .then(|| f.last_video_id.clone())
         .flatten()
 }
+/// The app's fonts and style, for a test that draws outside this module.
+#[cfg(test)]
+pub(crate) fn setup_fonts_for_tests(ctx: &egui::Context) {
+    view::setup(ctx);
+}
 fn is_episodic(kind: &str) -> bool {
     kind == "series" || kind == "anime"
 }
