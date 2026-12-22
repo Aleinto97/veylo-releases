@@ -387,6 +387,9 @@ pub fn decode_text(bytes: &[u8]) -> String {
     if let Ok(text) = std::str::from_utf8(bytes) {
         return text.to_owned();
     }
+    if let Some(text) = charset::damaged_utf8(bytes) {
+        return text;
+    }
     if let Some(encoding) = charset::legacy_encoding(bytes) {
         return encoding.decode_without_bom_handling(bytes).0.into_owned();
     }

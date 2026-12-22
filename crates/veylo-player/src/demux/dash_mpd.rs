@@ -609,6 +609,28 @@ fn format_numeric_token(token: &str, name: &str, value: u64) -> Option<String> {
     }
 }
 
+/// Gives every `Period` without `@duration` the one its surroundings imply:
+/// up to the next period's `@start`, or to the end of the presentation for
+/// the last. Its segments are counted from that; the length of the whole
+/// presentation would list segments that do not exist.
+pub fn fill_period_durations(manifest: &mut DashManifest) {
+    let total = manifest.media_presentation_duration;
+    // Start of the period at hand, while it is known.
+    let mut start = Some(0.0);
+    for i in 0..manifest.periods.len() {
+        let end = match manifest.periods.get(i + 1) {
+            Some(next) => next.start,
+            None => total,
+        };
+        let period = &mut manifest.periods[i];
+        start = period.start.or(start);
+        if period.duration.is_none() {
+            period.duration = start.zip(end).map(|(s, e)| e - s).filter(|d| *d > 0.0);
+        }
+        start = start.zip(period.duration).map(|(s, d)| s + d);
+    }
+}
+
 /// Expands a representation's effective [`DashSegmentTemplate`] into a list of
 /// concrete [`DashSegment`] entries.
 ///
@@ -699,9 +721,11 @@ pub fn expand_segments_relative(
     if !template.timeline.is_empty() {
         let mut cursor_time: u64 = 0;
         let mut seg_num = start_number;
-        let end_time_units = total_duration.map(|secs| (secs * timescale).round().max(0.0) as u64);
+        // `S@t` is media time, which starts at presentationTimeOffset.
+        let period_end = total_duration
+            .map(|secs| ((secs * timescale).round().max(0.0) as u64).saturating_add(pto));
 
-        for entry in &template.timeline {
+        for (i, entry) in template.timeline.iter().enumerate() {
             if let Some(t) = entry.t {
                 cursor_time = t;
             }
@@ -711,7 +735,13 @@ pub fn expand_segments_relative(
 
             let repeat_count: usize = if entry.r >= 0 {
                 entry.r.saturating_add(1) as usize
-            } else if let Some(end_u) = end_time_units {
+            } else if let Some(end_u) = template
+                .timeline
+                .get(i + 1)
+                .and_then(|next| next.t)
+                .or(period_end)
+            {
+                // Repeats up to the next entry, or to the end of the period.
                 if cursor_time >= end_u {
                     0
                 } else {
@@ -1651,6 +1681,45 @@ mod tests {
         let mpd = parse_mpd(xml).unwrap();
         assert_eq!(mpd.base_urls, vec!["https://cdn.example.com/a&b/"]);
         assert_eq!(mpd.periods.len(), 1);
+    }
+
+    #[test]
+    fn a_period_without_duration_ends_where_the_next_begins() {
+        let set = r#"<AdaptationSet contentType="video">
+            <SegmentTemplate media="$Number$.m4s" initialization="i.mp4" duration="2"/>
+            <Representation id="v" bandwidth="1" codecs="avc1.4d401e"/></AdaptationSet>"#;
+        let timeline = r#"<AdaptationSet contentType="video">
+            <SegmentTemplate media="$Time$.m4s" initialization="i.mp4" timescale="10" presentationTimeOffset="1000">
+            <SegmentTimeline><S t="1000" d="20" r="-1"/><S t="1080" d="40" r="-1"/></SegmentTimeline></SegmentTemplate>
+            <Representation id="v" bandwidth="1" codecs="avc1.4d401e"/></AdaptationSet>"#;
+        let xml = format!(
+            r#"<MPD type="static" mediaPresentationDuration="PT60S">
+            <Period start="PT0S">{set}</Period>
+            <Period start="PT10S">{set}</Period>
+            <Period start="PT40S">{timeline}</Period></MPD>"#
+        );
+        let mut m = parse_mpd(&xml).unwrap();
+        fill_period_durations(&mut m);
+        let durations: Vec<_> = m.periods.iter().map(|p| p.duration).collect();
+        assert_eq!(durations, [Some(10.0), Some(30.0), Some(20.0)]);
+        let segments = |i: usize| {
+            let p = &m.periods[i];
+            let a = &p.adaptation_sets[0];
+            expand_segments_relative(&m, p, a, &a.representations[0])
+        };
+        assert_eq!(segments(0).len(), 5);
+        assert_eq!(segments(1).len(), 15);
+        // 4 segments of 2 s up to the second entry, then 3 of 4 s to the end.
+        let last = segments(2);
+        assert_eq!(last.len(), 7);
+        assert_eq!((last[4].time, last[4].start_secs), (1080, 8.0));
+        let end = last[6].start_secs + last[6].duration_secs;
+        assert!((end - 20.0).abs() < 1e-9, "{end}");
+
+        // Nothing to go by: left as it is.
+        let mut m = parse_mpd("<MPD type=\"static\"><Period/><Period/></MPD>").unwrap();
+        fill_period_durations(&mut m);
+        assert!(m.periods.iter().all(|p| p.duration.is_none()));
     }
 
     #[test]

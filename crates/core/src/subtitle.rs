@@ -187,10 +187,10 @@ pub(crate) fn decode_bytes_for_lang(bytes: &[u8], lang: Option<&str>) -> String 
         let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
         match std::str::from_utf8(bytes) {
             Ok(valid) => valid.to_string(),
-            Err(_) => {
+            Err(_) => damaged_utf8(bytes).unwrap_or_else(|| {
                 let page = legacy_page(bytes, lang);
                 bytes.iter().map(|&byte| page.decode(byte)).collect()
-            }
+            }),
         }
     };
     if text.contains('\u{feff}') {
@@ -200,6 +200,34 @@ pub(crate) fn decode_bytes_for_lang(bytes: &[u8], lang: Option<&str>) -> String 
         text = text.replace("\r\n", "\n").replace('\r', "\n");
     }
     text
+}
+
+/// `bytes` as UTF-8 when nearly all of it is: a few stray bytes (a Latin-1
+/// credit line in a merged file, a file cut short) must not turn every other
+/// accent into rubbish. A stray byte reads as Windows-1252. The
+/// player's own file loader (its `subs::charset`) has the same rule. `None` when the
+/// text beyond ASCII is not clearly UTF-8.
+fn damaged_utf8(bytes: &[u8]) -> Option<String> {
+    let (mut good, mut bad) = (0usize, 0usize);
+    let mut text = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        good += chunk.valid().chars().filter(|c| !c.is_ascii()).count();
+        text.push_str(chunk.valid());
+        match chunk.invalid() {
+            [] => {}
+            [byte] => {
+                bad += 1;
+                text.push(cp1252(*byte));
+            }
+            // The start of a character that was cut off.
+            _ => {
+                bad += 1;
+                text.push('\u{FFFD}');
+            }
+        }
+    }
+    // Legacy text only hits upon a valid sequence now and then.
+    (good >= 4 * bad).then_some(text)
 }
 
 fn utf16(bytes: &[u8], big_endian: bool) -> String {
@@ -802,6 +830,25 @@ mod tests {
         let oversized = vec![b'x'; LIMIT + 1];
         let error = parse(&oversized).expect_err("oversized rejected");
         assert_eq!(error.to_string(), "subtitle too large");
+    }
+
+    #[test]
+    fn a_stray_byte_does_not_garble_a_utf8_document() {
+        let mut bytes =
+            "1\n00:00:01,000 --> 00:00:02,000\nPerché è così\n\n2\n00:00:03,000 --> 00:00:04,000\n"
+                .as_bytes()
+                .to_vec();
+        bytes.extend(b"Tradotto da Nicol\xF2\n\n");
+        bytes.extend("3\n00:00:05,000 --> 00:00:06,000\nPiù su\n".as_bytes());
+        for lang in [None, Some("ita"), Some("pol")] {
+            let cues = parse_for_lang(&bytes, lang).unwrap();
+            let texts: Vec<&str> = cues.iter().map(|c| c.text.as_str()).collect();
+            assert_eq!(
+                texts,
+                ["Perché è così", "Tradotto da Nicolò", "Più su"],
+                "{lang:?}"
+            );
+        }
     }
 
     #[test]

@@ -34,6 +34,33 @@ pub(super) fn utf16_without_bom(bytes: &[u8]) -> Option<bool> {
     }
 }
 
+/// `bytes` as UTF-8 when nearly all of it is: a few stray bytes (a Latin-1
+/// credit line in a merged file, a file cut short) must not turn every other
+/// accent into rubbish. A stray byte reads as Windows-1252. `None` when the
+/// text beyond ASCII is not clearly UTF-8.
+pub(super) fn damaged_utf8(bytes: &[u8]) -> Option<String> {
+    let (mut good, mut bad) = (0usize, 0usize);
+    let mut text = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        good += chunk.valid().chars().filter(|c| !c.is_ascii()).count();
+        text.push_str(chunk.valid());
+        match chunk.invalid() {
+            [] => {}
+            [byte] => {
+                bad += 1;
+                text.push(super::windows_1252(*byte));
+            }
+            // The start of a character that was cut off.
+            _ => {
+                bad += 1;
+                text.push('\u{FFFD}');
+            }
+        }
+    }
+    // Legacy text only hits upon a valid sequence now and then.
+    (good >= 4 * bad).then_some(text)
+}
+
 /// Letters that are frequent in a code page's languages and tell it apart
 /// from the other pages reading the same bytes (detection only).
 fn telltale(encoding: &'static Encoding) -> &'static str {
@@ -261,6 +288,19 @@ mod tests {
             assert!(std::str::from_utf8(&bytes).is_err() || file.is_ascii());
             assert_eq!(decode_text(&bytes), file, "{}", encoding.name());
         }
+    }
+
+    #[test]
+    fn a_stray_byte_does_not_garble_a_utf8_file() {
+        let line = "Perché è così, più o meno";
+        let mut bytes = srt(line).into_bytes();
+        bytes.extend(b"\n3\n00:00:07,000 --> 00:00:08,000\nTradotto da Nicol\xF2\n");
+        // Cut in the middle of a character.
+        bytes.extend(b"\n4\n00:00:09,000 --> 00:00:10,000\nFin\xE2\x80");
+        let text = decode_text(&bytes);
+        assert_eq!(text.matches(line).count(), 2, "{text}");
+        assert!(text.contains("Tradotto da Nicolò\n"), "{text}");
+        assert!(text.ends_with("Fin\u{FFFD}"), "{text}");
     }
 
     #[test]

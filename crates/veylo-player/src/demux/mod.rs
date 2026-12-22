@@ -33,6 +33,7 @@ pub mod hls;
 pub mod mkv;
 pub mod mp4;
 mod packed;
+mod prefetch;
 pub mod ts;
 pub mod wav;
 
@@ -285,6 +286,9 @@ pub(crate) fn open_http(
         let d = dash::DashDemuxer::open_url_with(url, &headers, cancel)?;
         return Ok((Box::new(d), None));
     }
+    // Configured credentials stay scoped to the link they were given for,
+    // wherever its redirects lead.
+    let origin = url::Url::parse(url).map_err(|_| PlayerError::Network("invalid URL".into()))?;
     match open_http_source(url, config)? {
         HttpSource::Ranged(mut reader) => {
             let stats = reader.stats_handle();
@@ -294,10 +298,10 @@ pub(crate) fn open_http(
                 ContainerFormat::Hls | ContainerFormat::Dash => {
                     // A manifest is small: read it from the reader.
                     let text = read_manifest(&mut reader, &label)?;
+                    // Relative URIs resolve against where the redirects led.
+                    let base = reader.final_url();
                     drop(reader);
-                    let base = url::Url::parse(url)
-                        .map_err(|_| PlayerError::Network("invalid URL".into()))?;
-                    open_manifest(format, base, &headers, cancel, &text)
+                    open_manifest(format, base, &origin, &headers, cancel, &text)
                 }
                 _ => Ok((open_format(Box::new(reader), format)?, Some(stats))),
             }
@@ -313,10 +317,9 @@ pub(crate) fn open_http(
             match format {
                 ContainerFormat::Hls | ContainerFormat::Dash => {
                     let text = read_manifest(&mut reader, &label)?;
-                    // Relative URIs resolve against where the redirects led.
                     let base = reader.final_url();
                     drop(reader);
-                    open_manifest(format, base, &headers, cancel, &text)
+                    open_manifest(format, base, &origin, &headers, cancel, &text)
                 }
                 _ => Ok((open_format(Box::new(reader), format)?, None)),
             }
@@ -343,19 +346,23 @@ fn read_manifest(reader: &mut dyn ReadSeek, label: &str) -> Result<String> {
         .map_err(|_| PlayerError::Demux(format!("manifest from {label} is not UTF-8 text")))
 }
 
-/// Opens an HLS playlist or DASH manifest already downloaded from `base`.
+/// Opens an HLS playlist or DASH manifest already downloaded from `base`,
+/// where the redirects of the link on `origin` ended.
 fn open_manifest(
     format: ContainerFormat,
     base: url::Url,
+    origin: &url::Url,
     headers: &[(String, String)],
     cancel: Option<CancelToken>,
     text: &str,
 ) -> Result<(Box<dyn Demuxer>, Option<HttpStatsHandle>)> {
     let d: Box<dyn Demuxer> = if format == ContainerFormat::Hls {
-        Box::new(hls::HlsDemuxer::open_url_text(base, headers, cancel, text)?)
+        Box::new(hls::HlsDemuxer::open_url_text(
+            base, origin, headers, cancel, text,
+        )?)
     } else {
         Box::new(dash::DashDemuxer::open_url_text(
-            base, headers, cancel, text,
+            base, origin, headers, cancel, text,
         )?)
     };
     Ok((d, None))
