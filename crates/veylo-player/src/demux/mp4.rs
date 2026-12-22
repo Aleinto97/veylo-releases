@@ -28,8 +28,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use super::{
-    aac_config_rate_channels, avcc_nal_length_size, dovi_profile, flac_streaminfo, h273_matrix,
-    h273_transfer, hvcc_nal_length_size, reduce_ratio,
+    aac_config_rate_channels, avcc_nal_length_size, capped_len, dovi_profile, flac_streaminfo,
+    h273_matrix, h273_transfer, hvcc_nal_length_size, reduce_ratio,
 };
 use crate::{
     AudioCodec, AudioTrackInfo, ChapterInfo, ColorRange, ColorSpace, Demuxer, HdrMetadata,
@@ -1771,7 +1771,7 @@ impl WindowReader {
     /// stream that can hand over what it already holds (HTTP blocks in the
     /// cache) is not made to wait for the rest of the window.
     fn fill(&mut self, slot: usize, at: u64, needed: usize) -> io::Result<()> {
-        let want = WINDOW.min(self.len.saturating_sub(at) as usize);
+        let want = capped_len(self.len.saturating_sub(at), WINDOW);
         self.windows[slot].start = at;
         let mut data = std::mem::take(&mut self.windows[slot].data);
         if want == 0 {
@@ -1868,7 +1868,7 @@ impl WindowReader {
 
 impl Read for WindowReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = buf.len().min(self.len.saturating_sub(self.pos) as usize);
+        let n = capped_len(self.len.saturating_sub(self.pos), buf.len());
         if n == 0 {
             return Ok(0);
         }

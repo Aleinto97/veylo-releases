@@ -46,6 +46,25 @@ use crate::io::http::{open_http_source, HttpSource};
 use crate::io::{CancelToken, HttpConfig, HttpStatsHandle};
 use crate::{ColorSpace, Demuxer, PlayerError, ReadSeek, Result, TransferFunction};
 
+/// `remaining` bytes of a source, at most `cap`. The minimum is taken in
+/// 64 bits: a `remaining as usize` first would lose everything above 4 GiB
+/// on a 32-bit device.
+pub(crate) const fn capped_len(remaining: u64, cap: usize) -> usize {
+    if remaining < cap as u64 {
+        remaining as usize
+    } else {
+        cap
+    }
+}
+
+// Checked by the compiler for the target it builds, so the 32-bit Android
+// build proves it too (a test only runs on 64-bit hosts).
+const _: () = {
+    assert!(capped_len(1 << 32, 100) == 100);
+    assert!(capped_len((1 << 32) + 5, 100) == 100);
+    assert!(capped_len(7, 100) == 7);
+};
+
 /// Container formats recognised by [`open_file`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContainerFormat {

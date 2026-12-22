@@ -34,7 +34,7 @@ use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use super::{
-    avcc_nal_length_size, dovi_profile, flac_streaminfo, h273_matrix, h273_transfer,
+    avcc_nal_length_size, capped_len, dovi_profile, flac_streaminfo, h273_matrix, h273_transfer,
     hvcc_nal_length_size, make_aac_config, reduce_ratio,
 };
 use crate::{
@@ -479,7 +479,7 @@ impl Reader {
         let found = (|| {
             while pos + 4 <= self.len {
                 self.seek(pos)?;
-                let n = ((self.len - pos) as usize).min(buf.len());
+                let n = capped_len(self.len - pos, buf.len());
                 self.read_exact(&mut buf[..n])?;
                 if let Some(i) = buf[..n].windows(4).position(|w| w == magic) {
                     return Ok(Some(pos + i as u64));

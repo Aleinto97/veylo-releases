@@ -40,6 +40,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use super::capped_len;
 use crate::bitstream::{self, BitReader};
 use crate::{
     AudioCodec, AudioTrackInfo, Demuxer, MediaInfo, Packet, PlayerError, ReadSeek, Result,
@@ -1358,7 +1359,7 @@ impl TsDemuxer {
     fn open_reader_with(mut reader: Box<dyn ReadSeek>, with_duration: bool) -> Result<Self> {
         let len = reader.seek(SeekFrom::End(0))?;
         reader.seek(SeekFrom::Start(0))?;
-        let mut head = vec![0u8; (len as usize).min(SYNC_SEARCH)];
+        let mut head = vec![0u8; capped_len(len, SYNC_SEARCH)];
         let mut n = 0;
         while n < head.len() {
             let got = reader.read(&mut head[n..])?;
