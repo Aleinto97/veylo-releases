@@ -877,6 +877,10 @@ impl Default for Duel {
     }
 }
 impl Duel {
+    /// Back on an open Mood or Filters sheet: it closes. `false` when none is open.
+    pub(super) fn close_sheet(&mut self) -> bool {
+        self.slot.take().is_some()
+    }
     pub fn with_hide_watched(hide_watched: bool) -> Self {
         Self {
             browse: false,

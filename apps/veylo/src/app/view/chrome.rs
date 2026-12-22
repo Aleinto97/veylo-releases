@@ -651,6 +651,12 @@ impl App {
                 // A card's actions close and the card keeps the remote.
             } else if self.tv.choice.take().is_some() {
                 // A setting's choices close and the row keeps the remote.
+            } else if self.page == Page::Picks
+                && self.detail.is_none()
+                && self.sources.is_none()
+                && self.duel.close_sheet()
+            {
+                // The Mood or Filters sheet closes and Picks stays.
             } else if crate::is_tv()
                 && self.page == Page::Settings
                 && self.detail.is_none()
