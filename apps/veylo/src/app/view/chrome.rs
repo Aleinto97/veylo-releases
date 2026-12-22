@@ -147,7 +147,7 @@ pub(super) fn last_played_line(m: &Media) -> String {
         let ep = (m.kind != "movie")
             .then(|| m.last_video_id.as_deref().and_then(backend::episode_label))
             .flatten();
-        let left = remaining_minutes_label(m);
+        let left = backend::remaining_label(m);
         let parts: Vec<String> = [ep, left].into_iter().flatten().collect();
         if !parts.is_empty() {
             return parts.join(", ");
@@ -165,19 +165,6 @@ pub(super) fn last_played_line(m: &Media) -> String {
     } else {
         "Resume".to_owned()
     }
-}
-
-fn remaining_minutes_label(m: &Media) -> Option<String> {
-    let left = m.duration_ms - m.position_ms;
-    if m.duration_ms <= 0 || left <= 0 {
-        return None;
-    }
-    let minutes = (left + 30_000) / 60_000;
-    Some(if minutes >= 60 {
-        format!("{} h {} min left", minutes / 60, minutes % 60)
-    } else {
-        format!("{minutes} min left")
-    })
 }
 
 /// Flutter's `_LastPlayedPill`: glass capsule right beside the Search orb showing the
@@ -1760,6 +1747,13 @@ mod tests {
         movie.position_ms = 60 * 60_000;
         movie.duration_ms = 120 * 60_000;
         assert_eq!(last_played_line(&movie), "1 h 0 min left");
+        // In the last seconds without counting as watched: never "0 min left".
+        movie.position_ms = movie.duration_ms - 10_000;
+        assert!(!last_played_line(&movie).contains("0 min"));
+        assert_eq!(
+            super::super::discovery::continue_subtitle(&movie),
+            "Continue"
+        );
         movie.watched = true;
         assert_eq!(last_played_line(&movie), "Watch again");
 

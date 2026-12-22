@@ -869,7 +869,7 @@ impl App {
         let f = self.known(stage);
         let (rating, mut rest) = fact_line(stage);
         if left_in_facts && backend::in_progress(&f) {
-            if let Some(left) = discovery::minutes_left(&f) {
+            if let Some(left) = backend::remaining_label(&f) {
                 rest.push(left);
             }
         }

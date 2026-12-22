@@ -308,7 +308,7 @@ impl App {
         let row_y = y + 34. * u;
         let mut label = cta.clone();
         if backend::in_progress(&f) {
-            if let Some(left) = discovery::minutes_left(&f) {
+            if let Some(left) = backend::remaining_label(&f) {
                 label = format!("{label} · {left}");
             }
         }

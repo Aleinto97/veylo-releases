@@ -815,12 +815,17 @@ pub fn progress_fraction(m: &Media) -> f64 {
     }
 }
 
-fn remaining_label(m: &Media) -> Option<String> {
+/// "23 min left", "1 h 12 min left": how much is left to watch, in words. None when that is
+/// unknown or under half a minute.
+pub fn remaining_label(m: &Media) -> Option<String> {
     let left = m.duration_ms - m.position_ms;
-    if m.duration_ms <= 0 || left <= 0 {
+    if m.duration_ms <= 0 {
         return None;
     }
     let minutes = (left + 30_000) / 60_000;
+    if minutes <= 0 {
+        return None;
+    }
     Some(if minutes >= 60 {
         format!("{} h {} min left", minutes / 60, minutes % 60)
     } else {

@@ -618,15 +618,7 @@ fn week_card_subtitle(seen: &backend::Seen, now: i64) -> String {
         parts.push(ep.to_owned());
     }
     if backend::in_progress(&seen.media) {
-        let left = seen.media.duration_ms - seen.media.position_ms;
-        if seen.media.duration_ms > 0 && left > 0 {
-            let mins = (left + 30_000) / 60_000;
-            if mins >= 60 {
-                parts.push(format!("{} h {} min left", mins / 60, mins % 60));
-            } else {
-                parts.push(format!("{mins} min left"));
-            }
-        }
+        parts.extend(backend::remaining_label(&seen.media));
     }
     if seen.at > 0 {
         parts.push(backend::when_label(seen.at, now));
