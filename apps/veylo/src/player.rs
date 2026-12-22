@@ -1204,16 +1204,23 @@ impl Session {
             if key(Key::ArrowRight) {
                 nudge += KEY_SEEK;
             }
-            // Chapter keys (and the remote's page keys): previous / next chapter.
-            for (k, forward) in [(Key::PageUp, false), (Key::PageDown, true)] {
-                if key(k) {
-                    if let Some(v) = chapter_step(&s.chapters, s.position_secs, forward) {
-                        seek_abs = Some(v);
-                    }
-                }
-            }
             if key(Key::Home) {
                 seek_abs = Some(0.);
+            }
+        }
+        // Previous / next chapter: Page Up / Page Down, and a remote's CH- / CH+ (CH+ arrives as
+        // Page Up, and counts chapters up). From a jump still on its way, the next press goes on.
+        if gate.seek || (tv_live && plain) {
+            for (k, forward) in [(Key::PageUp, tv), (Key::PageDown, !tv)] {
+                if key(k) {
+                    let from = self.pending_seek.map_or(s.position_secs, |p| p.0);
+                    if let Some(v) = chapter_step(&s.chapters, from, forward) {
+                        seek_abs = Some(v);
+                        // The bar shows where it went.
+                        self.last_input = Instant::now();
+                        self.tap_hidden = false;
+                    }
+                }
             }
         }
         let mut full = false;
