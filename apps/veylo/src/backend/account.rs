@@ -90,6 +90,8 @@ static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// under an earlier one must not write its progress or take anything in afterwards.
 static SESSION_GEN: AtomicU64 = AtomicU64::new(0);
 static FORGOTTEN: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+/// Counts the syncs that changed something here (see `library_revision`).
+static LIBRARY_REVISION: AtomicU64 = AtomicU64::new(0);
 
 fn session_path() -> PathBuf {
     backend().data_dir.join("account.json")
@@ -319,6 +321,7 @@ pub async fn set_sync_recovery_code(code: &str) -> Result<(usize, usize)> {
     st.taken_doc = None;
     st.keys_hash.clear();
     st.keys_updated = 0;
+    st.keys_addons = None;
     st.key_verified = false;
     anyhow::ensure!(
         save_state_checked(&state_path(), gen, &st),
@@ -839,12 +842,51 @@ pub fn sign_out() {
     forget_session();
 }
 
+/// How long ago (seconds) the sign-in behind an ID token was made, None when it doesn't say.
+/// `expires` is when this device renews the token (a minute before its end). The service's
+/// times and this device's are each compared only with their own, so a wrong clock here is no
+/// matter.
+fn sign_in_age(id_token: &str, expires: i64, now: i64) -> Option<i64> {
+    let part = id_token.split('.').nth(1)?.trim_end_matches('=');
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(part)
+        .ok()?;
+    let claims: Value = serde_json::from_slice(&claims).ok()?;
+    let at = |k: &str| claims[k].as_i64();
+    let (signed_in, issued, ends) = (at("auth_time")?, at("iat")?, at("exp")?);
+    let received = expires + 60 - (ends - issued);
+    Some((issued - signed_in) + (now - received).max(0))
+}
+
+/// Firebase deletes an account only within five minutes of a sign-in; clearing the account's
+/// data first takes some of them.
+const DELETE_WITHIN_SECS: i64 = 240;
+
 /// Delete the account and everything synced to it, then sign out. This device's library stays.
 /// Waits for a sync in progress first, so nothing is written to the account while it is deleted;
 /// this is also the only place the Sync Key is deleted.
 pub async fn delete_account() -> Result<()> {
     let _one = SYNCING.lock().await;
+    let gen = SESSION_GEN.load(Acquire);
     let (token, uid) = id_token().await?;
+    // Asked before anything is deleted: refused at the end, the account would stay, emptied.
+    let expires = SESSION
+        .lock()
+        .ok()
+        .and_then(|s| s.as_ref().map(|x| x.expires))
+        .unwrap_or(0);
+    anyhow::ensure!(
+        sign_in_age(&token, expires, now_secs()).is_none_or(|age| age <= DELETE_WITHIN_SECS),
+        "For security, sign out and sign in again, then delete the account within a few minutes. Nothing was deleted."
+    );
+    // Whatever stops this half way (no connection, the app closed), the next sync puts this
+    // device's library back in the account: it is still there, and other devices count on it.
+    let mut st = state_for(&uid);
+    st.send_all_again();
+    anyhow::ensure!(
+        save_state_checked(&state_path(), gen, &st),
+        "You were signed out."
+    );
     // The synced titles first: a deleted account can't reach them any more.
     loop {
         let docs = list_items(&token, &uid, None, None, 300).await?;
@@ -1147,6 +1189,11 @@ struct State {
     last: i64,
     keys_hash: String,
     keys_updated: i64,
+    /// The add-ons (`addons::link_tag`) in the last keys & add-ons snapshot synced; None when
+    /// an earlier version synced it.
+    keys_addons: Option<Vec<String>>,
+    /// Add-ons of the account this device could not install yet.
+    addons_pending: Vec<String>,
     key_verified: bool,
 }
 
@@ -1162,6 +1209,33 @@ impl State {
         }
         self.uid = uid.to_owned();
         self
+    }
+
+    /// `snapshot` is now both here and in the account, saved at `updated`.
+    fn keys_synced(&mut self, snapshot: &Value, updated: i64) {
+        self.keys_hash = keys_digest(snapshot);
+        self.keys_updated = updated;
+        self.keys_addons = Some(
+            snapshot["addons"]["urls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|u| u.as_str().map(crate::addons::link_tag))
+                .collect(),
+        );
+    }
+
+    /// Everything here is to be sent (again): the account's copy of it is going.
+    fn send_all_again(&mut self) {
+        self.sent_until = 0;
+        self.media_sent_until = 0;
+        self.playback_sent_until = 0;
+        self.taken_until = None;
+        self.taken_doc = None;
+        self.seen.clear();
+        self.keys_hash.clear();
+        self.keys_updated = 0;
+        self.keys_addons = None;
     }
 }
 
@@ -1189,6 +1263,13 @@ fn parse_state(v: &Value, now: i64) -> State {
         v["playback_sent_until"].as_i64().unwrap_or(0).min(now)
     } else {
         0
+    };
+    let texts = |k: &str| -> Vec<String> {
+        v[k].as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(str::to_owned))
+            .collect()
     };
     State {
         uid: s(v, "uid"),
@@ -1218,6 +1299,8 @@ fn parse_state(v: &Value, now: i64) -> State {
         key_verified: v["key_verified"].as_bool().unwrap_or(!keys_hash.is_empty()),
         keys_hash,
         keys_updated: v["keys_updated"].as_i64().unwrap_or(0),
+        keys_addons: v["keys_addons"].is_array().then(|| texts("keys_addons")),
+        addons_pending: texts("addons_pending"),
     }
 }
 
@@ -1261,6 +1344,8 @@ fn state_json(st: &State, forgotten: &[Value]) -> Value {
         "last": st.last,
         "keys_hash": st.keys_hash,
         "keys_updated": st.keys_updated,
+        "keys_addons": st.keys_addons,
+        "addons_pending": st.addons_pending,
         "key_verified": st.key_verified,
     })
 }
@@ -1375,7 +1460,17 @@ pub fn last_synced() -> i64 {
     }
 }
 
-/// Take the other devices' changes, then send this one's. Returns how many rows came and went.
+/// Goes up when a sync brought something here: only then is there anything to load again.
+pub fn library_revision() -> u64 {
+    LIBRARY_REVISION.load(Acquire)
+}
+
+fn library_changed() {
+    LIBRARY_REVISION.fetch_add(1, AcqRel);
+}
+
+/// Take the other devices' changes, then send this one's. Returns how many rows changed something
+/// here, and how many went.
 pub async fn sync_now() -> Result<(usize, usize)> {
     let _one = SYNCING.lock().await;
     sync_now_locked().await
@@ -1385,8 +1480,16 @@ pub async fn sync_now() -> Result<(usize, usize)> {
 const MAX_REMOTE_SKEW_SECS: i64 = 300;
 
 /// Apply the same clock-skew clamp that SQLite uses on pulled rows before recording `st.seen`
-/// so a far-future remote stamp never causes endless re-pushes.
-fn record_pulled_row(key: &str, row: &mut Value, legacy: bool, horizon: i64, st: &mut State) {
+/// so a far-future remote stamp never causes endless re-pushes. False for a row already
+/// exchanged, such as this device's own last upload coming back: it holds nothing new, and what
+/// it says may have been undone here since.
+fn record_pulled_row(
+    key: &str,
+    row: &mut Value,
+    legacy: bool,
+    horizon: i64,
+    st: &mut State,
+) -> bool {
     if row["deleted"] == true {
         st.known.remove(key);
     } else {
@@ -1400,9 +1503,39 @@ fn record_pulled_row(key: &str, row: &mut Value, legacy: bool, horizon: i64, st:
             row["updated"] = json!(clamped);
         }
         if !legacy {
-            st.seen.insert(key.to_owned(), clamped);
+            return st.seen.insert(key.to_owned(), clamped) != Some(clamped);
         }
     }
+    true
+}
+
+/// A changed row as it is sent: its key, its time and its content; None when it was exchanged
+/// already, or when it is a cleared title the account never had.
+fn row_to_send(row: &Value, st: &State) -> Option<(String, i64, Value)> {
+    let key = row_key(row);
+    let updated = row["updated"].as_i64().unwrap_or(0);
+    if st.seen.get(&key) == Some(&updated) || (row["history"] == false && !st.known.contains(&key))
+    {
+        return None;
+    }
+    let mut data = row.clone();
+    if let Some(o) = data.as_object_mut() {
+        o.remove("key");
+        o.remove("history");
+    }
+    data["t"] = json!(if key.starts_with("p|") { "p" } else { "m" });
+    if row.get("meta").is_some() {
+        data["meta"] = slim_meta(&row["meta"]);
+    }
+    Some((key, updated, data))
+}
+
+/// Where sending goes on next time. A second's changes may still be coming, so that second is
+/// looked at again. And never past the moment the changes were read (`read_at`): a row stamped
+/// by a clock that was ahead would otherwise move the cursor past what changed here while the
+/// upload ran, and that would never be sent.
+fn next_cursor(previous: i64, newest: i64, read_at: i64) -> i64 {
+    (newest - 1).max(previous).min(read_at - 1)
 }
 
 async fn sync_now_locked() -> Result<(usize, usize)> {
@@ -1454,7 +1587,9 @@ async fn sync_now_locked() -> Result<(usize, usize)> {
                 ItemOpen::Empty => continue,
             };
             let key = row_key(&row);
-            record_pulled_row(&key, &mut row, legacy, horizon, &mut st);
+            if !record_pulled_row(&key, &mut row, legacy, horizon, &mut st) {
+                continue;
+            }
             if key.starts_with("p|") {
                 playback.push(row)
             } else {
@@ -1465,9 +1600,15 @@ async fn sync_now_locked() -> Result<(usize, usize)> {
             SYNC_KEY_NEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
             anyhow::bail!("Your synced data is encrypted with another device's Recovery Key. Enter it under Settings › Account.");
         }
-        taken += docs.len();
         still_signed_in(gen)?;
-        exec(json!({"op":"sync_apply","media":media,"playback":playback})).await?;
+        if !media.is_empty() || !playback.is_empty() {
+            let done = exec(json!({"op":"sync_apply","media":media,"playback":playback})).await?;
+            let applied = done["applied"].as_u64().unwrap_or(0) as usize;
+            if applied > 0 {
+                taken += applied;
+                library_changed();
+            }
+        }
         if let Some((last_name, last_fields)) = docs.last() {
             if let Some(ts) = last_fields["synced"]["timestampValue"].as_str() {
                 st.taken_until = Some(ts.to_owned());
@@ -1504,6 +1645,7 @@ async fn sync_now_locked() -> Result<(usize, usize)> {
     let mut newest_media = st.media_sent_until;
     let mut newest_playback = st.playback_sent_until;
     let mut first_page = true;
+    let mut read_at = None;
     loop {
         let mut req = json!({
             "op": "sync_changes",
@@ -1522,6 +1664,7 @@ async fn sync_now_locked() -> Result<(usize, usize)> {
             }
         }
         let changes = exec(req).await?;
+        read_at = read_at.or(changes["now"].as_i64());
         let media_rows = changes["media"].as_array().cloned().unwrap_or_default();
         let playback_rows = changes["playback"].as_array().cloned().unwrap_or_default();
         let media_more = changes["media_more"].as_bool().unwrap_or(false);
@@ -1566,21 +1709,9 @@ async fn sync_now_locked() -> Result<(usize, usize)> {
                     continue;
                 }
             }
-            if st.seen.get(&key) == Some(&updated) {
+            let Some((key, updated, data)) = row_to_send(row, &st) else {
                 continue;
-            }
-            if row["history"] == false && !st.known.contains(&key) {
-                continue;
-            }
-            let mut data = row.clone();
-            if let Some(o) = data.as_object_mut() {
-                o.remove("key");
-                o.remove("history");
-            }
-            data["t"] = json!("m");
-            if data.get("meta").is_some() {
-                data["meta"] = slim_meta(&row["meta"]);
-            }
+            };
             // A row too big for the rules to accept is left out (and said so, without its name),
             // never allowed to fail the whole commit it would travel in.
             let Some(write) = fitting_item_write(&base, &uid, &doc_id(&key), &data, &sync_key)?
@@ -1593,18 +1724,10 @@ async fn sync_now_locked() -> Result<(usize, usize)> {
             st.known.insert(key);
         }
         for row in &playback_rows {
-            let key = row_key(row);
-            let updated = row["updated"].as_i64().unwrap_or(0);
-            newest_playback = newest_playback.max(updated);
-            if st.seen.get(&key) == Some(&updated) {
+            newest_playback = newest_playback.max(row["updated"].as_i64().unwrap_or(0));
+            let Some((key, updated, data)) = row_to_send(row, &st) else {
                 continue;
-            }
-            let mut data = row.clone();
-            if let Some(o) = data.as_object_mut() {
-                o.remove("key");
-                o.remove("history");
-            }
-            data["t"] = json!("p");
+            };
             let Some(write) = fitting_item_write(&base, &uid, &doc_id(&key), &data, &sync_key)?
             else {
                 dev_log("sync: an episode record was too large to sync and was left out");
@@ -1669,12 +1792,10 @@ async fn sync_now_locked() -> Result<(usize, usize)> {
             break;
         }
     }
-    // A second's changes may still be coming: the next sync looks at that second again. Never
-    // past now: a row stamped by a clock that was ahead would otherwise move the cursor past every
-    // later change and freeze sending.
     let now = now_secs();
-    st.media_sent_until = (newest_media - 1).max(st.media_sent_until).min(now);
-    st.playback_sent_until = (newest_playback - 1).max(st.playback_sent_until).min(now);
+    let read_at = read_at.unwrap_or(now);
+    st.media_sent_until = next_cursor(st.media_sent_until, newest_media, read_at);
+    st.playback_sent_until = next_cursor(st.playback_sent_until, newest_playback, read_at);
     st.sent_until = st.media_sent_until.min(st.playback_sent_until);
     st.last = now;
     if keys_synced || saw_v3 {
@@ -1688,10 +1809,23 @@ async fn sync_now_locked() -> Result<(usize, usize)> {
     Ok((taken, total_sent))
 }
 
-/// A title forgotten here is forgotten on the other devices too.
-pub fn sync_forgotten(media: &Media) {
+/// Send again what this device has that the account may not: after an import, whose rows keep
+/// their own (old) times and would lie behind the cursors.
+pub(super) async fn resend_library() {
     let Some(me) = account() else { return };
-    let entry = json!({"t":"m","type":media.kind,"id":media.id,"addon_url":media.addon_url,"updated":now_secs(),"deleted":true});
+    let _one = SYNCING.lock().await;
+    let gen = SESSION_GEN.load(Acquire);
+    let mut st = state_for(&me.uid);
+    st.media_sent_until = 0;
+    st.playback_sent_until = 0;
+    save_state_checked(&state_path(), gen, &st);
+    sync_soon();
+}
+
+/// A title forgotten here (at `at`, the core's time for it) is forgotten on the other devices too.
+pub fn sync_forgotten(media: &Media, at: i64) {
+    let Some(me) = account() else { return };
+    let entry = json!({"t":"m","type":media.kind,"id":media.id,"addon_url":media.addon_url,"updated":at,"deleted":true});
     if let Ok(mut queued) = FORGOTTEN.lock() {
         queued.push(entry);
     }
@@ -1941,7 +2075,8 @@ fn decide_keys_sync(i: &KeysSyncInput<'_>) -> KeysSyncAction {
 
 /// What both devices saved, combined: this device's own settings win where both have one;
 /// add-ons and per-title track choices from either are kept.
-fn merge_keys(local: &Value, remote: &Value) -> Value {
+/// (`synced_addons`: those in the last snapshot both had, to tell a removed one from a new one.)
+fn merge_keys(local: &Value, remote: &Value, synced_addons: Option<&[String]>) -> Value {
     let mut out = remote.clone();
     if !local["stream_language"].is_null() {
         out["stream_language"] = local["stream_language"].clone();
@@ -1955,22 +2090,8 @@ fn merge_keys(local: &Value, remote: &Value) -> Value {
     };
     out["prefs"] = overlay(&remote["prefs"], &local["prefs"]);
     out["track_prefs"] = overlay(&remote["track_prefs"], &local["track_prefs"]);
-    let mut addons = remote["addons"].as_object().cloned().unwrap_or_default();
-    for list in ["urls", "others"] {
-        let mut union: Vec<Value> = remote["addons"][list]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        for u in local["addons"][list].as_array().into_iter().flatten() {
-            if !union.contains(u) {
-                union.push(u.clone());
-            }
-        }
-        if !union.is_empty() {
-            addons.insert(list.to_owned(), Value::Array(union));
-        }
-    }
-    out["addons"] = Value::Object(addons);
+    out["addons"] =
+        crate::addons::merge_handoffs(&local["addons"], &remote["addons"], synced_addons);
     out
 }
 
@@ -2045,11 +2166,11 @@ fn open_keys_payload(
 }
 
 /// This device's settings, add-ons and track choices as they are synced.
-async fn keys_snapshot() -> Value {
+async fn keys_snapshot(pending: &[String]) -> Value {
     let settings = load_settings();
     json!({
         "stream_language": settings.stream_language,
-        "addons": crate::addons::for_handoff().await,
+        "addons": crate::addons::for_handoff(pending).await,
         "prefs": {
             "better_posters": settings.better_posters,
             "picks_hide_watched": settings.picks_hide_watched,
@@ -2132,6 +2253,46 @@ async fn push_keys(
         .ok_or_else(|| anyhow!("Unexpected precondition failure updating keys"))
 }
 
+/// The account's add-ons still to be installed here: those that just failed, and earlier ones
+/// the account's list lacks without saying they were removed.
+fn still_pending(before: &[String], failed: Vec<String>, adopted: &Value) -> Vec<String> {
+    let listed = |list: &str, x: &str| {
+        adopted["addons"][list]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == x))
+    };
+    let mut out = failed;
+    for url in before {
+        if !listed("urls", url)
+            && !listed("removed", &crate::addons::link_tag(url))
+            && !out.contains(url)
+        {
+            out.push(url.clone());
+        }
+    }
+    out
+}
+
+/// Try the account's add-ons that could not be installed again, now and then: a server that
+/// was slow or down when this device signed in is no reason to go without it.
+async fn retry_pending_addons(st: &mut State) {
+    static TRIED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if st.addons_pending.is_empty() {
+        return;
+    }
+    if let Ok(mut tried) = TRIED.lock() {
+        if tried.is_some_and(|t| t.elapsed() < Duration::from_secs(600)) {
+            return;
+        }
+        *tried = Some(std::time::Instant::now());
+    }
+    let left = crate::addons::install_pending(&st.addons_pending).await;
+    if left.len() < st.addons_pending.len() {
+        library_changed();
+    }
+    st.addons_pending = left;
+}
+
 /// Automatically sync audio language, preferences and add-ons through
 /// `users/{uid}/config/keys` using real zero-knowledge v3 AES-256-GCM encryption.
 async fn sync_keys(
@@ -2146,8 +2307,9 @@ async fn sync_keys(
     let project = config().map(|c| c.project).unwrap_or_default();
     let doc_path = format!("{base}/users/{uid}/config/keys");
 
+    retry_pending_addons(st).await;
     for attempt in 0..2 {
-        let local = keys_snapshot().await;
+        let local = keys_snapshot(&st.addons_pending).await;
         let local_hash = keys_digest(&local);
         let local_has_keys = has_any_sync_config(&local);
 
@@ -2201,23 +2363,23 @@ async fn sync_keys(
                 );
                 continue;
             };
-            st.keys_updated = updated;
-            st.keys_hash = local_hash;
+            st.keys_synced(&local, updated);
             return Ok(());
         }
 
         match action {
             KeysSyncAction::Adopt => {
                 if let Some(remote) = remote_data {
-                    adopt_keys(&remote).await;
+                    let failed = adopt_keys(&remote).await;
                     still_signed_in(gen)?;
-                    let adopted = keys_snapshot().await;
-                    st.keys_hash = keys_digest(&adopted);
-                    st.keys_updated = if remote_is_legacy {
+                    st.addons_pending = still_pending(&st.addons_pending, failed, &remote);
+                    let adopted = keys_snapshot(&st.addons_pending).await;
+                    let updated = if remote_is_legacy {
                         push_keys(token, &doc_path, sync_key, &adopted, remote_updated).await?
                     } else {
                         remote_updated
                     };
+                    st.keys_synced(&adopted, updated);
                     if has_any_sync_config(&remote) {
                         if let Ok(mut a) = ARRIVED.lock() {
                             *a = Some(remote_device);
@@ -2244,25 +2406,26 @@ async fn sync_keys(
                     );
                     continue;
                 };
-                st.keys_updated = updated;
-                st.keys_hash = local_hash;
+                st.keys_synced(&local, updated);
                 dev_log("keys: saved (E2EE v3) to account");
             }
             KeysSyncAction::Merge => {
                 if let Some(remote) = remote_data {
                     // Both sides have something the other lacks: nothing of either is thrown away.
-                    adopt_keys(&merge_keys(&local, &remote)).await;
+                    let merged = merge_keys(&local, &remote, st.keys_addons.as_deref());
+                    let failed = adopt_keys(&merged).await;
                     still_signed_in(gen)?;
-                    let merged = keys_snapshot().await;
-                    st.keys_updated =
+                    st.addons_pending = still_pending(&st.addons_pending, failed, &merged);
+                    let merged = keys_snapshot(&st.addons_pending).await;
+                    let updated =
                         push_keys(token, &doc_path, sync_key, &merged, remote_updated).await?;
-                    st.keys_hash = keys_digest(&merged);
+                    st.keys_synced(&merged, updated);
+                    library_changed();
                     dev_log("keys: merged with the account's newer settings");
                 }
             }
             KeysSyncAction::KeepSynced => {
-                st.keys_hash = local_hash;
-                st.keys_updated = remote_updated;
+                st.keys_synced(&local, remote_updated);
             }
             KeysSyncAction::Noop => {}
         }
@@ -2277,7 +2440,8 @@ fn valid_sub_color(c: &str) -> bool {
 }
 
 /// Settings and add-ons from your account or another device: saved here, then add-ons adopted.
-async fn adopt_keys(v: &Value) {
+/// Returns the add-ons that could not be installed.
+async fn adopt_keys(v: &Value) -> Vec<String> {
     let text = |k: &str| {
         v[k].as_str()
             .map(str::trim)
@@ -2328,7 +2492,7 @@ async fn adopt_keys(v: &Value) {
     if let Some(tp) = v.get("track_prefs") {
         merge_track_prefs_value(tp);
     }
-    crate::addons::adopt(&v["addons"]).await;
+    crate::addons::adopt(&v["addons"]).await
 }
 
 // ---------------------------------------------------------------- linking a computer
@@ -2571,8 +2735,13 @@ pub async fn take_link(offer: &LinkOffer) -> Result<Option<Account>> {
             SYNC_KEY_NEEDED.store(false, std::sync::atomic::Ordering::Relaxed);
         }
     }
-    if v["keys"].is_object() {
-        adopt_keys(&v["keys"]).await;
+    if let Some(mut keys) = v.get("keys").filter(|k| k.is_object()).cloned() {
+        // A device being linked keeps its own add-ons, whatever was once removed on the other.
+        if let Some(addons) = keys["addons"].as_object_mut() {
+            addons.remove("removed");
+        }
+        // One that can't be installed now comes with the account's own list at the first sync.
+        adopt_keys(&keys).await;
     }
     let account = set_session(session);
     // The link has been used up either way: a refresh that only fails for now is not the code's fault.
@@ -2603,7 +2772,7 @@ pub async fn answer_link(code: &str) -> Result<()> {
     let a = &session.account;
     // Your settings, add-ons and E2EE Sync Key travel inside the ephemeral encrypted QR handshake.
     let mut keys = keys_here();
-    keys["addons"] = crate::addons::for_handoff().await;
+    keys["addons"] = crate::addons::for_handoff(&[]).await;
     let plain = json!({
         "uid": a.uid, "email": a.email, "name": a.name, "provider": a.provider,
         "refresh": session.refresh,
@@ -3377,7 +3546,7 @@ mod tests {
             "prefs": {"auto_next": false, "sub_scale": 1.2}, "track_prefs": {"tt1": {"audio": "ita"}}});
         let remote = json!({"stream_language": "english", "addons": {"urls": ["https://b.example/m.json", "https://a.example/m.json"]},
             "prefs": {"auto_next": true, "sub_bg": true}, "track_prefs": {"tt2": {"audio": "eng"}}});
-        let merged = merge_keys(&local, &remote);
+        let merged = merge_keys(&local, &remote, None);
         assert_eq!(merged["stream_language"], "italian");
         assert_eq!(
             merged["addons"]["urls"],
@@ -3475,5 +3644,291 @@ mod tests {
             is_transient(&hiccup.context("while waiting")),
             "still found under context"
         );
+    }
+
+    /// A device in a test: its own store and progress, and the account's documents, sealed.
+    struct Device {
+        core: Core,
+        st: State,
+        taken: usize,
+    }
+    const KEY: [u8; 32] = [7; 32];
+    type Cloud = Vec<Value>;
+
+    impl Device {
+        fn new(dir: &Path, name: &str) -> Self {
+            Self {
+                core: Core::open(dir.join(name)).unwrap(),
+                st: State::default(),
+                taken: 0,
+            }
+        }
+        async fn run(&self, op: Value) -> Value {
+            self.core.execute(op).await.unwrap()
+        }
+        async fn film(&self, op: &str, saved: bool) -> Value {
+            self.run(
+                json!({"op":op,"type":"movie","id":"tt1","addon_url":CINEMETA,"saved":saved,
+                "position_ms":1000,"duration_ms":9000,"meta":{"name":"Film"}}),
+            )
+            .await
+        }
+        async fn saved(&self) -> bool {
+            let v = self
+                .run(json!({"op":"item","type":"movie","id":"tt1","addon_url":CINEMETA}))
+                .await;
+            v["item"]["library"] == true
+        }
+        /// As `sync_now` takes and then sends; how many rows changed something here.
+        async fn sync(&mut self, cloud: &mut Cloud) -> u64 {
+            let horizon = now_secs() + MAX_REMOTE_SKEW_SECS;
+            let (mut media, mut playback) = (Vec::new(), Vec::new());
+            for fields in &cloud[self.taken..] {
+                let ItemOpen::Ok(mut row) = open_item_fields(fields, &KEY) else {
+                    panic!("unreadable")
+                };
+                let key = row_key(&row);
+                if record_pulled_row(&key, &mut row, false, horizon, &mut self.st) {
+                    if key.starts_with("p|") {
+                        playback.push(row)
+                    } else {
+                        media.push(row)
+                    }
+                }
+            }
+            self.taken = cloud.len();
+            let done = self
+                .run(json!({"op":"sync_apply","media":media,"playback":playback}))
+                .await;
+            self.send(cloud, || {}).await;
+            done["applied"].as_u64().unwrap()
+        }
+        async fn send(&mut self, cloud: &mut Cloud, meanwhile: impl FnOnce()) {
+            let changes = self
+                .run(
+                    json!({"op":"sync_changes","media_since":self.st.media_sent_until,
+                    "playback_since":self.st.playback_sent_until}),
+                )
+                .await;
+            meanwhile();
+            let read_at = changes["now"].as_i64().unwrap();
+            for (list, since) in [
+                ("media", &mut self.st.media_sent_until),
+                ("playback", &mut self.st.playback_sent_until),
+            ] {
+                let rows = changes[list].as_array().unwrap();
+                let newest = rows.iter().filter_map(|r| r["updated"].as_i64()).max();
+                *since = next_cursor(*since, newest.unwrap_or(0), read_at);
+            }
+            for list in ["media", "playback"] {
+                for row in changes[list].as_array().unwrap() {
+                    let Some((key, updated, data)) = row_to_send(row, &self.st) else {
+                        continue;
+                    };
+                    let write = fitting_item_write("b", "u", &doc_id(&key), &data, &KEY)
+                        .unwrap()
+                        .unwrap();
+                    cloud.push(write["update"]["fields"].clone());
+                    self.st.seen.insert(key.clone(), updated);
+                    self.st.known.insert(key);
+                }
+            }
+        }
+    }
+
+    fn in_two_stores(tag: &str, test: impl AsyncFnOnce(&mut Device, &mut Device, &mut Cloud)) {
+        let dir = temp_dir(tag);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (mut a, mut b) = (Device::new(&dir, "a"), Device::new(&dir, "b"));
+            test(&mut a, &mut b, &mut Vec::new()).await;
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_title_taken_out_of_the_library_stays_out() {
+        in_two_stores("sync-unsave", async |a, b, cloud| {
+            a.film("set_library", true).await;
+            a.sync(cloud).await;
+            b.sync(cloud).await;
+            assert!(b.saved().await);
+            a.film("set_library", false).await;
+            assert_eq!(a.sync(cloud).await, 0, "its own upload brings nothing");
+            assert!(!a.saved().await);
+            assert_eq!(b.sync(cloud).await, 1);
+            assert!(!b.saved().await, "the removal reached the other device");
+            assert_eq!(a.sync(cloud).await + b.sync(cloud).await, 0, "settled");
+            let sent = cloud.len();
+            a.sync(cloud).await;
+            b.sync(cloud).await;
+            assert_eq!(cloud.len(), sent, "and nothing goes round and round");
+        });
+    }
+
+    #[test]
+    fn rows_of_an_earlier_version_are_taken_and_ours_are_the_ones_it_reads() {
+        in_two_stores("sync-old", async |a, b, cloud| {
+            // Exactly what 0.17 sends: no field added since.
+            let now = now_secs() - 60;
+            for row in [
+                json!({"t":"m","type":"movie","id":"tt1","addon_url":CINEMETA,"meta":{"name":"Film"},"saved":true,"watched":false,
+                    "position_ms":0,"duration_ms":0,"watched_ms":0,"liked":1,"video_id":null,"updated":now}),
+                json!({"t":"p","type":"series","id":"tt5","addon_url":CINEMETA,"video_id":"tt5:1:1","position_ms":0,"duration_ms":0,
+                    "watched_ms":0,"watched":true,"updated":now}),
+            ] {
+                let write = fitting_item_write("b", "u", "d", &row, &KEY)
+                    .unwrap()
+                    .unwrap();
+                cloud.push(write["update"]["fields"].clone());
+            }
+            assert_eq!(a.sync(cloud).await, 2);
+            assert!(a.saved().await);
+            assert_eq!(cloud.len(), 2, "nothing to send back");
+            // A title marked by episode only: 0.17 reads the fields it knows, and a newer
+            // device gets the name with them.
+            a.run(
+                json!({"op":"mark_videos","type":"series","id":"tt6","addon_url":CINEMETA,
+                "video_ids":["tt6:1:1"],"watched":true,"meta":{"name":"Show"}}),
+            )
+            .await;
+            a.film("set_library", false).await;
+            a.run(
+                json!({"op":"feedback","type":"movie","id":"tt1","addon_url":CINEMETA,"value":0}),
+            )
+            .await;
+            a.sync(cloud).await;
+            let rows: Vec<Value> = cloud[2..]
+                .iter()
+                .map(|f| match open_item_fields(f, &KEY) {
+                    ItemOpen::Ok(v) => v,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(rows.len(), 2);
+            for field in [
+                "type",
+                "id",
+                "addon_url",
+                "updated",
+                "watched_ms",
+                "position_ms",
+            ] {
+                assert!(rows.iter().all(|r| !r[field].is_null()), "{field}");
+            }
+            assert_eq!(rows[0]["saved"], json!(false));
+            b.sync(cloud).await;
+            let history = b.run(json!({"op":"history"})).await;
+            assert!(history["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["id"] == "tt6" && i["name"] == "Show"));
+        });
+    }
+
+    #[test]
+    fn a_change_made_while_uploading_is_sent_next_time() {
+        // A row stamped ahead of this clock is in the page: what changed after the page was read
+        // is still later than the cursor.
+        assert_eq!(next_cursor(0, 1_200, 1_000), 999);
+        assert_eq!(next_cursor(0, 900, 1_000), 899);
+        assert_eq!(next_cursor(950, 0, 1_000), 950);
+        in_two_stores("sync-during", async |a, _, cloud| {
+            a.run(json!({"op":"sync_apply","playback":[],"media":[{"type":"movie","id":"tt7","addon_url":CINEMETA,
+                "saved":true,"updated":now_secs() + 200}]}))
+                .await;
+            a.st.known.insert(format!("m|movie|tt7|{CINEMETA}"));
+            a.send(cloud, || {}).await;
+            a.film("set_library", true).await;
+            a.send(cloud, || {}).await;
+            assert_eq!(cloud.len(), 2);
+        });
+    }
+
+    #[test]
+    fn a_failed_account_deletion_sends_everything_again() {
+        in_two_stores("sync-delete", async |a, b, cloud| {
+            a.film("set_library", true).await;
+            a.film("progress", true).await;
+            a.sync(cloud).await;
+            // The account's documents went, and then the connection.
+            cloud.clear();
+            a.taken = 0;
+            a.sync(cloud).await;
+            assert!(cloud.is_empty(), "nothing would go back by itself");
+            a.st.send_all_again();
+            a.sync(cloud).await;
+            b.sync(cloud).await;
+            assert!(b.saved().await);
+        });
+        let mut st = State {
+            keys_hash: "h".into(),
+            keys_updated: 5,
+            key_verified: true,
+            ..State::default()
+        };
+        st.send_all_again();
+        assert!(st.keys_hash.is_empty() && st.keys_updated == 0 && st.key_verified);
+    }
+
+    #[test]
+    fn deleting_an_account_asks_for_a_fresh_sign_in_first() {
+        let token = |auth: i64, iat: i64| {
+            let claims = json!({"auth_time": auth, "iat": iat, "exp": iat + 3600}).to_string();
+            format!(
+                "h.{}.s",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims)
+            )
+        };
+        // This device's clock is a day ahead of the service's.
+        let now = 1_000_000 + 86_400;
+        let expires = now + 3600 - 60;
+        assert_eq!(
+            sign_in_age(&token(1_000_000, 1_000_000), expires, now),
+            Some(0)
+        );
+        assert_eq!(
+            sign_in_age(&token(1_000_000, 1_000_000), expires, now + 500),
+            Some(500)
+        );
+        assert_eq!(
+            sign_in_age(&token(900_000, 1_000_000), expires, now),
+            Some(100_000),
+            "a renewed token still says when you signed in"
+        );
+        assert_eq!(sign_in_age("not a token", expires, now), None);
+    }
+
+    #[test]
+    fn add_ons_that_failed_to_install_stay_in_the_account() {
+        let urls = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+        let (x, y) = (
+            "https://x.example/manifest.json",
+            "https://y.example/manifest.json",
+        );
+        let adopted = json!({"addons": {"urls": [x], "removed": []}});
+        assert_eq!(still_pending(&[], urls(&[x]), &adopted), [x]);
+        assert_eq!(
+            still_pending(&urls(&[x, y]), Vec::new(), &adopted),
+            [y],
+            "installed now, and one a device from before this left out"
+        );
+        let removed = json!({"addons": {"urls": [], "removed": [crate::addons::link_tag(y)]}});
+        assert!(still_pending(&urls(&[y]), Vec::new(), &removed).is_empty());
+        // Kept with the sync progress; a file from before has neither.
+        let mut st = State {
+            addons_pending: urls(&[x]),
+            ..State::default()
+        };
+        st.keys_synced(&json!({"addons": {"urls": [x, y]}}), 9);
+        let back = parse_state(&state_json(&st, &[]), now_secs());
+        assert_eq!((back.addons_pending, back.keys_updated), (urls(&[x]), 9));
+        assert_eq!(back.keys_addons.map(|a| a.len()), Some(2));
+        let old = parse_state(&json!({"last": 7, "keys_hash": "h"}), now_secs());
+        assert!(old.keys_addons.is_none() && old.addons_pending.is_empty());
     }
 }

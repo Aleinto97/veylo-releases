@@ -618,15 +618,7 @@ fn week_card_subtitle(seen: &backend::Seen, now: i64) -> String {
         parts.push(ep.to_owned());
     }
     if backend::in_progress(&seen.media) {
-        let left = seen.media.duration_ms - seen.media.position_ms;
-        if seen.media.duration_ms > 0 && left > 0 {
-            let mins = (left + 30_000) / 60_000;
-            if mins >= 60 {
-                parts.push(format!("{} h {} min left", mins / 60, mins % 60));
-            } else {
-                parts.push(format!("{mins} min left"));
-            }
-        }
+        parts.extend(backend::remaining_label(&seen.media));
     }
     if seen.at > 0 {
         parts.push(backend::when_label(seen.at, now));
@@ -1647,17 +1639,6 @@ impl App {
         rule(ui);
         if let Some(on) = switch_row(
             ui,
-            "hdmi-passthrough",
-            "HDMI audio passthrough",
-            "Send AC3, EAC3, DTS and TrueHD bitstreams directly to an AVR or soundbar.",
-            cfg.audio_passthrough,
-            ["On", "Off"],
-        ) {
-            backend::update_settings(|s| s.audio_passthrough = on);
-        }
-        rule(ui);
-        if let Some(on) = switch_row(
-            ui,
             "night-mode",
             "Night mode",
             "Compress loud scenes so dialogue stays clear at low speaker volume.",
@@ -2132,7 +2113,7 @@ impl App {
             ui,
             "watch-history-portability",
             "Watch history export & import",
-            "Export your history as JSON, or import from Veylo JSON, Trakt JSON or Letterboxd CSV.",
+            "Export your history as JSON, or import from Veylo JSON, Trakt JSON or IMDb CSV.",
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.;
                 if activate(pill(ui, MIST, small("Export", &icons::UPLOAD))) {
@@ -2157,7 +2138,7 @@ impl App {
             drawer(ui, |ui| {
                 ui.label(
                     RichText::new(
-                        "Paste a Veylo JSON export, Trakt watched JSON, or Letterboxd watched.csv:",
+                        "Paste a Veylo JSON export, Trakt watched JSON, or an IMDb ratings CSV:",
                     )
                     .size(13.)
                     .color(GREY),

@@ -777,26 +777,13 @@ pub(super) fn continue_subtitle(m: &Media) -> String {
     } else {
         None
     };
-    let left = minutes_left(m);
+    let left = backend::remaining_label(m);
     match (ep, left) {
         (Some(e), Some(l)) => format!("{e} · {l}"),
         (Some(e), None) => e,
         (None, Some(l)) => l,
         (None, None) => "Continue".to_owned(),
     }
-}
-/// How much of a film is left to watch, in words.
-pub(super) fn minutes_left(m: &Media) -> Option<String> {
-    let left = m.duration_ms - m.position_ms;
-    if m.duration_ms <= 0 || left <= 0 {
-        return None;
-    }
-    let minutes = (left + 30_000) / 60_000;
-    Some(if minutes >= 60 {
-        format!("{} h {} min left", minutes / 60, minutes % 60)
-    } else {
-        format!("{minutes} min left")
-    })
 }
 
 /// Space the duel keeps under its cards for the Skip / Neither row and the margin.

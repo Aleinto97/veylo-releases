@@ -26,7 +26,8 @@ pub struct Settings {
     pub sub_color: String,
     /// Dynamic range compression / dialogue boost for quiet 5.1/7.1 tracks on speakers.
     pub audio_night_mode: bool,
-    /// HDMI bitstream audio passthrough (AC3/EAC3/DTS/TrueHD) for AVRs and soundbars.
+    /// The HDMI passthrough switch of earlier versions, kept so settings files and synced
+    /// preferences written by them round-trip; the player decodes all audio itself.
     pub audio_passthrough: bool,
     /// Desktop hardware decoding mode: "auto", "copy", or "no".
     pub hwdec_mode: String,
@@ -848,180 +849,357 @@ pub fn diagnostic_report() -> String {
 
 // ---------------------------------------------------------------- watch-history import & export (Trakt / IMDb / Veylo)
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One video of an imported title: an episode, or the film itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportedVideo {
+    pub id: String,
+    pub watched: bool,
+    pub position_ms: i64,
+    pub duration_ms: i64,
+    pub watched_ms: i64,
+    /// When (unix seconds), if the file says.
+    pub at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImportedTitle {
     pub id: String,
     pub kind: String,
+    /// Empty when the file doesn't say: a title already here keeps its own.
     pub name: String,
     pub year: String,
     pub watched: bool,
     pub saved: bool,
     pub liked: i64,
+    pub position_ms: i64,
+    pub duration_ms: i64,
+    pub watched_ms: i64,
+    pub video_id: String,
+    /// When (unix seconds), if the file says.
+    pub at: Option<i64>,
+    pub videos: Vec<ImportedVideo>,
 }
 
-/// Parse a Trakt watched JSON export (`[{"movie":{...}}]` / `[{"show":{...}}]`), a Veylo JSON
-/// export (`{"veylo_export":1,"items":[...]}`), or an IMDb CSV / plain list of `tt...` IDs.
-pub fn parse_watch_history_import(raw: &str) -> Vec<ImportedTitle> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    fn push_item(out: &mut Vec<ImportedTitle>, seen: &mut HashSet<String>, item: ImportedTitle) {
-        if item.id.is_empty() {
-            return;
-        }
-        let k = format!("{}|{}", item.kind, item.id);
-        if seen.insert(k) {
-            out.push(item);
+impl ImportedTitle {
+    /// As the core's `import_history` takes it.
+    fn request(&self) -> Value {
+        let videos: Vec<Value> = self
+            .videos
+            .iter()
+            .map(|v| {
+                json!({"id": v.id, "watched": v.watched, "position_ms": v.position_ms,
+                    "duration_ms": v.duration_ms, "watched_ms": v.watched_ms, "updated": v.at})
+            })
+            .collect();
+        json!({"id": self.id, "type": self.kind, "name": self.name, "year": self.year,
+            "watched": self.watched, "saved": self.saved, "liked": self.liked,
+            "position_ms": self.position_ms, "duration_ms": self.duration_ms,
+            "watched_ms": self.watched_ms,
+            "video_id": Some(&self.video_id).filter(|v| !v.is_empty()),
+            "updated": self.at, "videos": videos})
+    }
+}
+
+/// Unix seconds of "2024-01-31" or "2024-01-31T20:15:00.000Z".
+fn seconds_of(date: &str) -> Option<i64> {
+    let number = |from: usize, to: usize| date.get(from..to)?.parse::<i64>().ok();
+    let (y, m, d) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Days from the civil calendar (years starting in March).
+    let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = y / 400;
+    let year = y - era * 400;
+    let days = era * 146_097 + year * 365 + year / 4 - year / 100 + (153 * m + 2) / 5 + d - 1;
+    let time = number(11, 13).unwrap_or(0) * 3600
+        + number(14, 16).unwrap_or(0) * 60
+        + number(17, 19).unwrap_or(0);
+    Some((days - 719_468) * 86_400 + time)
+}
+
+/// One line of a CSV file as its fields: quoted ones may hold commas, and "" for a quote.
+fn csv_fields(line: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut quoted = false;
+    let mut chars = line.trim_end_matches(['\r', '\n']).chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                out.last_mut().unwrap().push('"');
+            }
+            '"' => quoted = !quoted,
+            ',' if !quoted => out.push(String::new()),
+            c => out.last_mut().unwrap().push(c),
         }
     }
+    out
+}
+
+/// A title named more than once (Trakt's history has an entry per episode) is one title.
+fn one_per_title(found: Vec<ImportedTitle>) -> Vec<ImportedTitle> {
+    let mut out: Vec<ImportedTitle> = Vec::new();
+    let mut places: HashMap<(String, String), usize> = HashMap::new();
+    for item in found.into_iter().filter(|i| !i.id.is_empty()) {
+        let place = *places
+            .entry((item.kind.clone(), item.id.clone()))
+            .or_insert(out.len());
+        let Some(first) = out.get_mut(place) else {
+            out.push(item);
+            continue;
+        };
+        first.watched |= item.watched;
+        first.saved |= item.saved;
+        first.at = first.at.max(item.at);
+        if first.liked == 0 {
+            first.liked = item.liked;
+        }
+        for v in item.videos {
+            if !first.videos.iter().any(|x| x.id == v.id) {
+                first.videos.push(v);
+            }
+        }
+    }
+    out
+}
+
+/// Parse a Trakt JSON export (`[{"movie":{...}}]` / `[{"show":{...}}]`), a Veylo JSON export
+/// (`{"veylo_export":1,"items":[...]}`), or an IMDb CSV / plain list of `tt...` IDs.
+pub fn parse_watch_history_import(raw: &str) -> Vec<ImportedTitle> {
+    let mut found: Vec<ImportedTitle> = Vec::new();
+    let number = |v: &Value, k: &str| v[k].as_i64().unwrap_or(0).max(0);
 
     if let Ok(v) = serde_json::from_str::<Value>(raw.trim()) {
         // Veylo JSON export
         if let Some(items) = v.get("items").and_then(Value::as_array) {
             for e in items {
-                let id = s(e, "id");
-                let kind = Some(s(e, "type"))
-                    .filter(|k| !k.is_empty())
-                    .unwrap_or_else(|| "movie".into());
-                let name = Some(s(e, "name"))
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or_else(|| id.clone());
-                let year = s(e, "year");
-                let watched = e["watched"].as_bool().unwrap_or(true);
-                let saved = e["saved"].as_bool().unwrap_or(false);
-                let liked = e["liked"].as_i64().unwrap_or(0).clamp(-1, 1);
-                push_item(
-                    &mut out,
-                    &mut seen,
-                    ImportedTitle {
-                        id,
-                        kind,
-                        name,
-                        year,
-                        watched,
-                        saved,
-                        liked,
-                    },
-                );
+                found.push(ImportedTitle {
+                    id: s(e, "id"),
+                    kind: Some(s(e, "type"))
+                        .filter(|k| !k.is_empty())
+                        .unwrap_or_else(|| "movie".into()),
+                    name: s(e, "name"),
+                    year: s(e, "year"),
+                    watched: e["watched"].as_bool().unwrap_or(true),
+                    saved: e["saved"].as_bool().unwrap_or(false),
+                    liked: e["liked"].as_i64().unwrap_or(0).clamp(-1, 1),
+                    position_ms: number(e, "position_ms"),
+                    duration_ms: number(e, "duration_ms"),
+                    watched_ms: number(e, "watched_ms"),
+                    video_id: s(e, "video_id"),
+                    at: e["updated"].as_i64(),
+                    videos: e["videos"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|v| ImportedVideo {
+                            id: s(v, "id"),
+                            watched: v["watched"] == true,
+                            position_ms: number(v, "position_ms"),
+                            duration_ms: number(v, "duration_ms"),
+                            watched_ms: number(v, "watched_ms"),
+                            at: v["updated"].as_i64(),
+                        })
+                        .collect(),
+                });
             }
-            return out;
+            return one_per_title(found);
         }
         // Trakt watched / history / watchlist JSON array
         if let Some(arr) = v.as_array() {
             for e in arr {
-                if let Some(m) = e.get("movie") {
-                    let id = s(&m["ids"], "imdb");
-                    let name = Some(s(m, "title"))
-                        .filter(|n| !n.is_empty())
-                        .unwrap_or_else(|| id.clone());
-                    let year = m["year"]
-                        .as_i64()
-                        .map(|y| y.to_string())
-                        .unwrap_or_default();
-                    let saved = e.get("listed_at").is_some();
-                    push_item(
-                        &mut out,
-                        &mut seen,
-                        ImportedTitle {
-                            id,
-                            kind: "movie".into(),
-                            name,
-                            year,
-                            watched: !saved,
-                            saved,
-                            liked: 0,
-                        },
-                    );
-                } else if let Some(sh) = e.get("show") {
-                    let id = s(&sh["ids"], "imdb");
-                    let name = Some(s(sh, "title"))
-                        .filter(|n| !n.is_empty())
-                        .unwrap_or_else(|| id.clone());
-                    let year = sh["year"]
-                        .as_i64()
-                        .map(|y| y.to_string())
-                        .unwrap_or_default();
-                    let saved = e.get("listed_at").is_some();
-                    push_item(
-                        &mut out,
-                        &mut seen,
-                        ImportedTitle {
-                            id,
-                            kind: "series".into(),
-                            name,
-                            year,
-                            watched: !saved,
-                            saved,
-                            liked: 0,
-                        },
-                    );
+                let (kind, title) = if e["movie"].is_object() {
+                    ("movie", &e["movie"])
+                } else if e["show"].is_object() {
+                    ("series", &e["show"])
+                } else {
+                    continue;
+                };
+                let id = s(&title["ids"], "imdb");
+                let date = |v: &Value| {
+                    ["last_watched_at", "watched_at", "listed_at"]
+                        .iter()
+                        .find_map(|k| seconds_of(v[*k].as_str()?))
+                };
+                let episode = |season: &Value, e: &Value, at: Option<i64>| {
+                    Some(ImportedVideo {
+                        id: format!("{id}:{}:{}", season.as_i64()?, e["number"].as_i64()?),
+                        watched: true,
+                        at,
+                        ..ImportedVideo::default()
+                    })
+                };
+                // The episodes seen, when the file names them (each season's, or this entry's one).
+                let mut videos: Vec<ImportedVideo> = Vec::new();
+                for season in e["seasons"].as_array().into_iter().flatten() {
+                    for ep in season["episodes"].as_array().into_iter().flatten() {
+                        videos.extend(episode(&season["number"], ep, date(ep).or(date(e))));
+                    }
                 }
+                let one = &e["episode"];
+                videos.extend(episode(&one["season"], one, date(e)));
+                let saved = e.get("listed_at").is_some();
+                found.push(ImportedTitle {
+                    kind: kind.into(),
+                    name: s(title, "title"),
+                    year: title["year"]
+                        .as_i64()
+                        .map(|y| y.to_string())
+                        .unwrap_or_default(),
+                    // A series is watched whole only when nothing says which episodes were.
+                    watched: !saved && videos.is_empty(),
+                    saved,
+                    at: date(e),
+                    videos: if saved { Vec::new() } else { videos },
+                    id,
+                    ..ImportedTitle::default()
+                });
             }
-            if !out.is_empty() {
-                return out;
+            if !found.is_empty() {
+                return one_per_title(found);
             }
         }
     }
 
-    // Fallback: IMDb CSV export or plain text containing `tt1234567` IDs.
+    // Fallback: IMDb CSV export or plain text containing `tt1234567` IDs. A CSV says in its first
+    // line which column is which; they differ between IMDb's exports and over the years.
     static_re!(imdb_re, r"\b(tt\d{7,9})\b");
+    let header: Vec<String> = raw
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .next()
+        .map(csv_fields)
+        .unwrap_or_default()
+        .iter()
+        .map(|h| h.trim().to_lowercase())
+        .collect();
+    let known = header.iter().any(|h| h == "const");
     for line in raw.lines() {
         let Some(caps) = imdb_re().captures(line) else {
             continue;
         };
-        let id = caps[1].to_owned();
-        let lower = line.to_lowercase();
-        let kind =
-            if lower.contains("tv series") || lower.contains("tv mini") || lower.contains("series")
-            {
-                "series"
+        let fields = if known { csv_fields(line) } else { Vec::new() };
+        let column = |name: &str| {
+            header
+                .iter()
+                .position(|h| h == name)
+                .and_then(|i| fields.get(i))
+                .map(|v| v.trim().to_owned())
+                .unwrap_or_default()
+        };
+        let kind = match column("title type") {
+            t if t.is_empty() => line.to_lowercase(),
+            t => t.to_lowercase(),
+        };
+        // An episode's own id says neither its series nor its number.
+        if known && kind.contains("episode") {
+            continue;
+        }
+        found.push(ImportedTitle {
+            id: Some(column("const"))
+                .filter(|c| imdb_re().is_match(c))
+                .unwrap_or_else(|| caps[1].to_owned()),
+            kind: if kind.contains("series") {
+                "series".into()
             } else {
-                "movie"
-            }
-            .to_owned();
-        // Best-effort title from CSV if present (column after id or quoted title).
-        let name = line
-            .split(',')
-            .nth(5)
-            .map(|c| c.trim().trim_matches('"').to_owned())
-            .filter(|n| !n.is_empty() && !n.starts_with("http"))
-            .unwrap_or_else(|| id.clone());
-        push_item(
-            &mut out,
-            &mut seen,
-            ImportedTitle {
-                id,
-                kind,
-                name,
-                year: String::new(),
-                watched: true,
-                saved: false,
-                liked: 0,
+                "movie".into()
             },
-        );
+            name: column("title"),
+            year: column("year"),
+            watched: true,
+            at: seconds_of(&column("date rated")),
+            ..ImportedTitle::default()
+        });
     }
-    out
+    one_per_title(found)
 }
 
-/// Export watched, saved, and liked titles as a portable JSON backup (zero keys or addon secrets).
-pub async fn export_watch_history() -> Result<String> {
-    let items = library().await?;
-    let rows: Vec<Value> = items
-        .into_iter()
-        .filter(|m| m.watched || m.saved || m.liked != 0 || m.position_ms > 0)
-        .map(|m| {
-            json!({
-                "id": m.id,
-                "type": m.kind,
-                "name": m.name,
-                "year": m.year,
-                "watched": m.watched,
-                "saved": m.saved,
-                "liked": m.liked,
-            })
-        })
+/// The export of these rows (as the core's `sync_changes` lists them).
+fn export_json(media: &[Value], playback: &[Value], now: i64) -> Value {
+    let key = |v: &Value| v["key"].as_str().unwrap_or_default().to_owned();
+    let mut items: Vec<Value> = Vec::new();
+    let mut places: HashMap<String, usize> = HashMap::new();
+    let mut item = |row: &Value| -> usize {
+        let place = *places.entry(key(row)).or_insert(items.len());
+        if place == items.len() {
+            items.push(json!({
+                "id": row["id"],
+                "type": row["type"],
+                "name": s(&row["meta"], "name"),
+                "year": s(&row["meta"], "releaseInfo"),
+                "watched": row["watched"] == true && row.get("history").is_some(),
+                "saved": row["saved"] == true,
+                "liked": row["liked"].as_i64().unwrap_or(0),
+            }));
+        }
+        place
+    };
+    // (Not the add-on a title came from: its link can carry a token.)
+    let titles: Vec<(usize, &Value)> = media
+        .iter()
+        .filter(|m| m["history"] == true)
+        .map(|m| (item(m), m))
         .collect();
-    let payload = json!({"veylo_export": 1, "exported_at": now_secs(), "items": rows});
-    let text = serde_json::to_string_pretty(&payload)?;
+    let videos: Vec<(usize, &Value)> = playback
+        .iter()
+        .filter(|p| {
+            p["watched"] == true
+                || p["position_ms"].as_i64() > Some(0)
+                || p["watched_ms"].as_i64() > Some(0)
+        })
+        .map(|p| (item(p), p))
+        .collect();
+    let copy = |to: &mut Value, from: &Value, fields: &[&str]| {
+        for f in fields.iter().filter(|f| !from[**f].is_null()) {
+            to[*f] = from[*f].clone();
+        }
+    };
+    const PLACE: [&str; 4] = ["position_ms", "duration_ms", "watched_ms", "updated"];
+    for (place, m) in titles {
+        copy(&mut items[place], m, &PLACE);
+        copy(&mut items[place], m, &["video_id"]);
+    }
+    for (place, p) in videos {
+        let mut video = json!({"id": p["video_id"], "watched": p["watched"]});
+        copy(&mut video, p, &PLACE);
+        match items[place]["videos"].as_array_mut() {
+            Some(list) => list.push(video),
+            None => items[place]["videos"] = json!([video]),
+        }
+    }
+    json!({"veylo_export": 1, "exported_at": now, "items": items})
+}
+
+/// Export your history as a portable JSON backup (zero keys or add-on secrets): saved, liked and
+/// watched titles, where you are in them, and the episodes seen.
+pub async fn export_watch_history() -> Result<String> {
+    let (mut media, mut playback) = (Vec::new(), Vec::new());
+    let mut req = json!({"op": "sync_changes", "since": 0});
+    loop {
+        let page = exec(req.clone()).await?;
+        let rows = |k: &str| page[k].as_array().cloned().unwrap_or_default();
+        let (titles, videos) = (rows("media"), rows("playback"));
+        // Past the end of a table that has no more pages.
+        const DONE: i64 = i64::MAX - 1;
+        req["media_since"] = json!(DONE);
+        req["playback_since"] = json!(DONE);
+        if let Some(last) = titles.last().filter(|_| page["media_more"] == true) {
+            req["media_since"] = last["updated"].clone();
+            req["media_after_key"] = last["key"].clone();
+        }
+        if let Some(last) = videos.last().filter(|_| page["playback_more"] == true) {
+            req["playback_since"] = last["updated"].clone();
+            req["playback_after_media"] = last["key"].clone();
+            req["playback_after_video"] = last["video_id"].clone();
+        }
+        media.extend(titles);
+        playback.extend(videos);
+        if page["media_more"] != true && page["playback_more"] != true {
+            break;
+        }
+    }
+    let text = serde_json::to_string_pretty(&export_json(&media, &playback, now_secs()))?;
     let _ = write_private_file(
         &backend().data_dir.join("veylo-history-export.json"),
         text.as_bytes(),
@@ -1030,43 +1208,20 @@ pub async fn export_watch_history() -> Result<String> {
 }
 
 /// Import titles from Trakt JSON, Veylo JSON, or IMDb CSV into the local library & Picks taste.
+/// Returns how many changed something here.
 pub async fn import_watch_history(raw: &str) -> Result<usize> {
     let parsed = parse_watch_history_import(raw);
     anyhow::ensure!(
         !parsed.is_empty(),
         "No titles found. Paste a Trakt watched JSON, Veylo export JSON, or IMDb CSV."
     );
-    let mut count = 0usize;
-    let mut failed = 0usize;
-    for item in parsed {
-        let meta = json!({
-            "id": item.id,
-            "type": item.kind,
-            "name": item.name,
-            "releaseInfo": item.year,
-        });
-        let Some(media) = Media::from_json(&meta, CINEMETA) else {
-            continue;
-        };
-        let mut ok = true;
-        if item.watched && set_watched(&media, true).await.is_err() {
-            ok = false;
-        }
-        if item.saved && set_saved(&media, true).await.is_err() {
-            ok = false;
-        }
-        if item.liked != 0 && feedback(&media, item.liked).await.is_err() {
-            ok = false;
-        }
-        if ok {
-            count += 1;
-        } else {
-            failed += 1;
-        }
-    }
-    sync_soon();
-    if count == 0 && failed > 0 {
-        anyhow::bail!("Couldn't save the imported titles to your local library.");
+    let items: Vec<Value> = parsed.iter().map(ImportedTitle::request).collect();
+    let done = exec(json!({"op": "import_history", "addon_url": CINEMETA, "items": items}))
+        .await
+        .context("Couldn't save the imported titles to your local library.")?;
+    let count = done["imported"].as_u64().unwrap_or(0) as usize;
+    if count > 0 {
+        resend_library().await;
     }
     Ok(count)
 }
@@ -1768,5 +1923,119 @@ mod tests {
             (c[1].id.as_str(), c[1].kind.as_str(), c[1].name.as_str()),
             ("tt0903747", "series", "Breaking Bad")
         );
+    }
+
+    #[test]
+    fn imports_keep_dates_episodes_and_quoted_titles() {
+        assert_eq!(seconds_of("1970-01-02"), Some(86_400));
+        assert_eq!(seconds_of("2024-02-29T01:02:03.000Z"), Some(1_709_168_523));
+        assert_eq!((seconds_of("soon"), seconds_of("2024-13-01")), (None, None));
+        for secs in [951_782_400, 1_735_603_200, 4_102_444_800] {
+            let (y, m, d, _) = civil(secs);
+            assert_eq!(seconds_of(&format!("{y:04}-{m:02}-{d:02}")), Some(secs));
+        }
+        // IMDb's own column order, a comma inside a title, and an episode's rating.
+        let csv = "Const,Your Rating,Date Rated,Title,Original Title,URL,Title Type,IMDb Rating,Runtime (mins),Year,Genres\r\n\
+            tt0060196,9,2023-05-01,\"The Good, the Bad and the Ugly\",\"Il buono, il brutto, il cattivo\",https://www.imdb.com/title/tt0060196,Movie,8.8,161,1966,Western\r\n\
+            tt0959621,9,2023-05-02,Breaking Bad: Pilot,Pilot,https://www.imdb.com/title/tt0959621,TV Episode,9,58,2008,Drama\r\n";
+        let c = parse_watch_history_import(csv);
+        assert_eq!(c.len(), 1);
+        assert_eq!(
+            (c[0].name.as_str(), c[0].year.as_str(), c[0].at),
+            (
+                "The Good, the Bad and the Ugly",
+                "1966",
+                seconds_of("2023-05-01")
+            )
+        );
+        // A plain list names nothing, so nothing is made up.
+        let plain = parse_watch_history_import("tt0468569, one, two, three, four, Not A Title");
+        assert_eq!((plain[0].name.as_str(), plain[0].watched), ("", true));
+        // Trakt: one episode seen is one episode, not the series.
+        let trakt = r#"[
+            {"plays":2,"last_watched_at":"2024-01-02T00:00:00.000Z","show":{"title":"Severance","year":2022,"ids":{"imdb":"tt11280740"}},
+             "seasons":[{"number":1,"episodes":[{"number":1,"plays":1,"last_watched_at":"2024-01-01T00:00:00.000Z"}]}]},
+            {"watched_at":"2024-01-03T00:00:00.000Z","episode":{"season":1,"number":2},"show":{"title":"Severance","ids":{"imdb":"tt11280740"}}},
+            {"listed_at":"2024-01-04T00:00:00.000Z","movie":{"title":"Dune","ids":{"imdb":"tt1160419"}}}
+        ]"#;
+        let t = parse_watch_history_import(trakt);
+        assert_eq!(t.len(), 2);
+        assert!(!t[0].watched && t[1].saved && !t[1].watched);
+        let seen: Vec<(&str, Option<i64>)> =
+            t[0].videos.iter().map(|v| (v.id.as_str(), v.at)).collect();
+        assert_eq!(
+            seen,
+            [
+                ("tt11280740:1:1", seconds_of("2024-01-01")),
+                ("tt11280740:1:2", seconds_of("2024-01-03"))
+            ]
+        );
+    }
+
+    #[test]
+    fn an_exported_history_comes_back_whole_in_an_empty_store() {
+        let dir = std::env::temp_dir().join(format!("veylo-store-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let from = Core::open(dir.join("a")).unwrap();
+            let to = Core::open(dir.join("b")).unwrap();
+            for op in [
+                json!({"op":"set_library","type":"movie","id":"tt1","addon_url":CINEMETA,"saved":true,"meta":{"name":"Saved","releaseInfo":"1999"}}),
+                json!({"op":"feedback","type":"movie","id":"tt1","addon_url":CINEMETA,"value":-1}),
+                json!({"op":"progress","type":"movie","id":"tt2","addon_url":CINEMETA,"position_ms":900_000,"duration_ms":6_000_000,"watched_add_ms":800_000,"meta":{"name":"Half seen"}}),
+                json!({"op":"mark_videos","type":"series","id":"tt3","addon_url":CINEMETA,"video_ids":["tt3:1:1","tt3:1:2"],"watched":true,"meta":{"name":"By episode"}}),
+                json!({"op":"progress","type":"series","id":"tt3","addon_url":CINEMETA,"video_id":"tt3:1:3","position_ms":60_000,"duration_ms":3_000_000}),
+            ] {
+                from.execute(op).await.unwrap();
+            }
+            let all = |core: Core| async move {
+                let v = core
+                    .execute(json!({"op":"sync_changes","since":0}))
+                    .await
+                    .unwrap();
+                (
+                    v["media"].as_array().unwrap().clone(),
+                    v["playback"].as_array().unwrap().clone(),
+                )
+            };
+            let (media, playback) = all(from.clone()).await;
+            let text = export_json(&media, &playback, 5).to_string();
+            assert!(!text.contains("strem.io"), "no add-on's link");
+            let items: Vec<Value> = parse_watch_history_import(&text)
+                .iter()
+                .map(ImportedTitle::request)
+                .collect();
+            let done = to
+                .execute(json!({"op":"import_history","addon_url":CINEMETA,"items":items}))
+                .await
+                .unwrap();
+            assert_eq!(done["imported"], json!(3));
+            let (media2, playback2) = all(to.clone()).await;
+            assert_eq!(playback2, playback);
+            assert_eq!(media2, media);
+            for core in [&from, &to] {
+                let seen = core
+                    .execute(json!({"op":"watched_videos","type":"series","id":"tt3"}))
+                    .await
+                    .unwrap();
+                assert_eq!(seen["video_ids"], json!(["tt3:1:1", "tt3:1:2"]));
+            }
+            // An export of an earlier version (no places, dates or episodes) still reads.
+            let old = r#"{"veylo_export":1,"exported_at":1,"items":[{"id":"tt9","type":"movie","name":"Old","year":"2001","watched":true,"saved":false,"liked":1}]}"#;
+            let items: Vec<Value> = parse_watch_history_import(old)
+                .iter()
+                .map(ImportedTitle::request)
+                .collect();
+            let done = to
+                .execute(json!({"op":"import_history","addon_url":CINEMETA,"items":items}))
+                .await
+                .unwrap();
+            assert_eq!(done["imported"], json!(1));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

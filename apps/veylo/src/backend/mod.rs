@@ -815,12 +815,17 @@ pub fn progress_fraction(m: &Media) -> f64 {
     }
 }
 
-fn remaining_label(m: &Media) -> Option<String> {
+/// "23 min left", "1 h 12 min left": how much is left to watch, in words. None when that is
+/// unknown or under half a minute.
+pub fn remaining_label(m: &Media) -> Option<String> {
     let left = m.duration_ms - m.position_ms;
-    if m.duration_ms <= 0 || left <= 0 {
+    if m.duration_ms <= 0 {
         return None;
     }
     let minutes = (left + 30_000) / 60_000;
+    if minutes <= 0 {
+        return None;
+    }
     Some(if minutes >= 60 {
         format!("{} h {} min left", minutes / 60, minutes % 60)
     } else {
@@ -862,7 +867,8 @@ pub fn resume_context(m: &Media) -> String {
 }
 
 enum ProgressWrite {
-    Update(Value),
+    /// The report, and whether your other devices should hear of it at once.
+    Update(Value, bool),
     Barrier(tokio::sync::oneshot::Sender<()>),
 }
 static PROGRESS: OnceLock<tokio::sync::mpsc::UnboundedSender<ProgressWrite>> = OnceLock::new();
@@ -881,6 +887,8 @@ pub(crate) async fn flush_progress() {
 /// the core marks a film or episode watched from that (80% played and 90% reached), never from
 /// a seek. Reports are written one after another, in order, on the core runtime. `with_meta`
 /// sends the title's metadata (the player's first and last report); the others only merge.
+/// `sync` for a moment that matters (paused, closed, handed over): the reports in between go
+/// with the regular sync, which runs every two minutes anyway.
 pub fn record_progress(
     media: Media,
     video_id: Option<String>,
@@ -888,6 +896,7 @@ pub fn record_progress(
     duration_ms: i64,
     watched_ms: i64,
     with_meta: bool,
+    sync: bool,
 ) {
     let Some(runtime) = RUNTIME.get() else { return };
     if duration_ms <= 0 {
@@ -898,8 +907,8 @@ pub fn record_progress(
         runtime.spawn(async move {
             while let Some(write) = rx.recv().await {
                 match write {
-                    ProgressWrite::Update(req) => {
-                        if backend().core.execute(req).await.is_ok() {
+                    ProgressWrite::Update(req, sync) => {
+                        if backend().core.execute(req).await.is_ok() && sync {
                             sync_soon();
                         }
                     }
@@ -917,7 +926,7 @@ pub fn record_progress(
     if let Some(v) = &video_id {
         req["video_id"] = json!(v);
     }
-    let _ = queue.send(ProgressWrite::Update(req));
+    let _ = queue.send(ProgressWrite::Update(req, sync));
 }
 
 /// Mark episodes watched or not (without moving where you are in the series).
@@ -947,7 +956,7 @@ pub async fn forget(media: &Media) -> Result<()> {
         // off your other devices.
         sync_soon();
     } else {
-        sync_forgotten(media);
+        sync_forgotten(media, done["updated"].as_i64().unwrap_or_else(now_secs));
     }
     Ok(())
 }
