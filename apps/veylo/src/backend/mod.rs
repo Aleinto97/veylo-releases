@@ -138,7 +138,7 @@ fn data_dir() -> PathBuf {
 }
 
 #[cfg(not(target_os = "android"))]
-fn data_dir() -> PathBuf {
+pub(crate) fn data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("VEYLO_DX_DATA") {
         return PathBuf::from(dir);
     }

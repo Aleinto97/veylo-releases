@@ -2338,6 +2338,27 @@ impl eframe::App for App {
             view::swallow_vertical(ctx, raw_input);
         }
     }
+    /// Also called while the window is hidden, unlike `ui`.
+    #[cfg(any(windows, target_os = "linux"))]
+    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        use crate::instance::{self, Request};
+        // Veylo was started again: this copy opens what that one was given, in front.
+        if let Some(request) = instance::take(ctx) {
+            match request {
+                Request::Show => {}
+                Request::Link(raw) => {
+                    if let Some(url) = addons::parse_deep_link(&raw) {
+                        crate::keep_launch_link(url);
+                    }
+                }
+                Request::File(path) => self.local(path.to_string_lossy().into_owned()),
+            }
+            instance::raise(ctx);
+        }
+        if self.addon_link.is_none() {
+            self.addon_link = crate::take_launch_link().map(view::addon_link::AddonLink::new);
+        }
+    }
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &root.ctx().clone();
         let start = self.profile.as_ref().map(|_| Instant::now());
@@ -2436,6 +2457,8 @@ impl eframe::App for App {
         [0., 0., 0., 1.]
     }
     fn on_exit(&mut self, _gl: Option<&egui_glow::glow::Context>) {
+        #[cfg(any(windows, target_os = "linux"))]
+        crate::instance::close();
         self.player = None;
         // The GL renderer goes while eframe's context is still current.
         self.presenter.destroy_gl();
