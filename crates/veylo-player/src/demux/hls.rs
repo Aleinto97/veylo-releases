@@ -43,7 +43,7 @@
 //! - VOD (`#EXT-X-ENDLIST`) reports the summed `#EXTINF` duration and seeks
 //!   by jumping straight to the segment holding the target. Live playlists
 //!   are reloaded when the known segments run out.
-//! - While segment `i` plays, one background `veylo-hls-prefetch` thread
+//! - While segment `i` plays, one background `veylo-prefetch` thread
 //!   downloads segment `i + 1`, so segment boundaries do not wait on the
 //!   network. A seek to another segment discards (and cancels) that prefetch.
 //! - `#EXT-X-KEY:METHOD=AES-128` segments (MPEG-TS and fMP4, and `#EXT-X-MAP`
@@ -61,14 +61,14 @@ use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::thread::JoinHandle;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use url::Url;
 
 use super::mp4::Mp4Demuxer;
 use super::packed::PackedAudio;
+use super::prefetch::{Fetched, Prefetcher};
 use super::ts::{TsClock, TsDemuxer};
 use crate::io::net::HttpGetter;
 use crate::io::CancelToken;
@@ -884,350 +884,46 @@ impl<T: Send + 'static> BackgroundFetch<T> {
     }
 }
 
-/// A downloaded segment and how long the download took.
-struct Fetched {
-    /// The segment (already decrypted when `decrypted`).
-    bytes: Vec<u8>,
-    /// Bytes on the wire (what ABR measures).
-    wire_bytes: usize,
-    /// The prefetch thread already applied the segment's AES-128 key.
-    decrypted: bool,
-    secs: f64,
-    retries: u32,
-}
-
-/// One segment download for the prefetch thread.
-struct PrefetchJob {
-    index: usize,
-    sequence: u64,
+/// What the prefetch thread needs to download one segment.
+struct SegmentJob {
     location: Location,
     range: Option<ByteRange>,
     /// Key and IV to decrypt the download with on the prefetch thread.
     decrypt: Option<([u8; 16], [u8; 16])>,
-    /// Set when the job is discarded, so its download stops early.
-    cancel: Arc<AtomicBool>,
+    what: String,
 }
 
-/// The single prefetch slot.
-enum Slot {
-    Idle,
-    /// Waiting for the thread to pick it up.
-    Queued(PrefetchJob),
-    /// Being downloaded.
-    Fetching {
-        index: usize,
-        sequence: u64,
-        cancel: Arc<AtomicBool>,
-    },
-    /// Downloaded (or failed), waiting for `load_segment`.
-    Ready {
-        index: usize,
-        sequence: u64,
-        result: Result<Fetched>,
-    },
-}
-
-impl Slot {
-    /// Drops the slot's job, stopping its download if one is running.
-    fn discard(&mut self) {
-        match std::mem::replace(self, Slot::Idle) {
-            Slot::Queued(job) => job.cancel.store(true, Ordering::Release),
-            Slot::Fetching { cancel, .. } => cancel.store(true, Ordering::Release),
-            Slot::Idle | Slot::Ready { .. } => {}
-        }
-    }
-}
-
-struct PrefetchState {
-    slot: Slot,
-    shutdown: bool,
-    /// The thread left its loop.
-    exited: bool,
-}
-
-/// Longest a dropped prefetcher waits for its thread; one stuck in a
-/// stalled read is left to finish alone (it only holds its own state).
-const PREFETCH_JOIN_WAIT: Duration = Duration::from_millis(500);
-
-/// Marks the prefetch thread as gone, however it leaves.
-struct PrefetchExit<'a>(&'a PrefetchShared);
-
-impl Drop for PrefetchExit<'_> {
-    fn drop(&mut self) {
-        self.0.lock().exited = true;
-        self.0.cond.notify_all();
-    }
-}
-
-struct PrefetchShared {
-    state: Mutex<PrefetchState>,
-    cond: Condvar,
-}
-
-impl PrefetchShared {
-    fn lock(&self) -> MutexGuard<'_, PrefetchState> {
-        // A panic while holding the lock cannot leave the slot half-written.
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-/// A reusable background thread that downloads one segment ahead.
-struct Prefetcher {
-    shared: Arc<PrefetchShared>,
-    thread: Option<JoinHandle<()>>,
-    /// The presentation's cancel token: waits for the thread give up on it.
-    cancel: Option<CancelToken>,
-}
-
-impl Prefetcher {
-    fn spawn(fetcher: Fetcher, label: String) -> std::io::Result<Self> {
-        let shared = Arc::new(PrefetchShared {
-            state: Mutex::new(PrefetchState {
-                slot: Slot::Idle,
-                shutdown: false,
-                exited: false,
-            }),
-            cond: Condvar::new(),
-        });
-        let cancel = fetcher.cancel().cloned();
-        let worker = Arc::clone(&shared);
-        let thread = std::thread::Builder::new()
-            .name("veylo-hls-prefetch".into())
-            .spawn(move || Self::run(&worker, fetcher, &label))?;
-        Ok(Self {
-            shared,
-            thread: Some(thread),
-            cancel,
-        })
-    }
-
-    fn run(shared: &PrefetchShared, mut fetcher: Fetcher, label: &str) {
-        let _exit = PrefetchExit(shared);
-        loop {
-            let job = {
-                let mut st = shared.lock();
-                loop {
-                    if st.shutdown {
-                        return;
-                    }
-                    if matches!(st.slot, Slot::Queued(_)) {
-                        let Slot::Queued(job) = std::mem::replace(&mut st.slot, Slot::Idle) else {
-                            unreachable!()
-                        };
-                        st.slot = Slot::Fetching {
-                            index: job.index,
-                            sequence: job.sequence,
-                            cancel: Arc::clone(&job.cancel),
-                        };
-                        break job;
-                    }
-                    st = shared.cond.wait(st).unwrap_or_else(|e| e.into_inner());
-                }
-            };
-            let what = format!("segment {}", job.sequence);
-            let started = Instant::now();
-            let result = fetcher
-                .fetch(
-                    &job.location,
-                    job.range,
-                    &what,
-                    MAX_SEGMENT_BYTES,
-                    Some(&job.cancel),
-                )
-                .and_then(|bytes| {
-                    // The download's own time: decryption is not network.
-                    let secs = started.elapsed().as_secs_f64();
-                    let retries = fetcher.last_retries;
-                    let wire_bytes = bytes.len();
-                    match job.decrypt {
-                        Some((secret, iv)) => aes128::cbc_decrypt(&secret, &iv, bytes)
-                            .map(|bytes| Fetched {
-                                bytes,
-                                wire_bytes,
-                                decrypted: true,
-                                secs,
-                                retries,
-                            })
-                            .map_err(|e| {
-                                err(format!("HLS {what}: AES-128 decryption failed: {e}"))
-                            }),
-                        None => Ok(Fetched {
-                            bytes,
-                            wire_bytes,
-                            decrypted: false,
-                            secs,
-                            retries,
-                        }),
-                    }
-                });
-            let mut st = shared.lock();
-            let current = matches!(
-                &st.slot,
-                Slot::Fetching { cancel, .. } if Arc::ptr_eq(cancel, &job.cancel)
-            );
-            if current && !job.cancel.load(Ordering::Acquire) {
-                if let Err(e) = &result {
-                    // Errors name the host only, never the URL.
-                    log::debug!("hls: prefetch of {what} from {label} failed: {e}");
-                }
-                st.slot = Slot::Ready {
-                    index: job.index,
-                    sequence: job.sequence,
-                    result,
-                };
-            } else if current {
-                st.slot = Slot::Idle;
-            }
-            drop(st);
-            shared.cond.notify_all();
-        }
-    }
-
-    /// Replaces whatever is in the slot with a download of `job`.
-    fn request(&self, job: PrefetchJob) {
-        let mut st = self.shared.lock();
-        if st.shutdown {
-            return;
-        }
-        let already = match &st.slot {
-            Slot::Queued(j) => j.index == job.index && j.sequence == job.sequence,
-            Slot::Fetching {
-                index, sequence, ..
-            }
-            | Slot::Ready {
-                index, sequence, ..
-            } => *index == job.index && *sequence == job.sequence,
-            Slot::Idle => false,
-        };
-        if already {
-            return;
-        }
-        st.slot.discard();
-        st.slot = Slot::Queued(job);
-        drop(st);
-        self.shared.cond.notify_all();
-    }
-
-    /// Whether segment `index` is downloaded.
-    fn is_ready(&self, index: usize, sequence: u64) -> bool {
-        matches!(
-            &self.shared.lock().slot,
-            Slot::Ready { index: i, sequence: q, result: Ok(_) } if *i == index && *q == sequence
-        )
-    }
-
-    /// The prefetched bytes of segment `index`, waiting for a download of it
-    /// that is under way. `None` (and the slot cleared) when the slot holds
-    /// another segment or nothing.
-    fn take(&self, index: usize, sequence: u64) -> Option<Result<Fetched>> {
-        let mut st = self.shared.lock();
-        loop {
-            if st.shutdown {
-                return None;
-            }
-            let wait = match &st.slot {
-                Slot::Ready {
-                    index: i,
-                    sequence: q,
-                    ..
-                } if *i == index && *q == sequence => {
-                    let Slot::Ready { result, .. } = std::mem::replace(&mut st.slot, Slot::Idle)
-                    else {
-                        unreachable!()
-                    };
-                    return Some(result);
-                }
-                Slot::Queued(j) => j.index == index && j.sequence == sequence,
-                Slot::Fetching {
-                    index: i,
-                    sequence: q,
-                    ..
-                } => *i == index && *q == sequence,
-                Slot::Idle | Slot::Ready { .. } => false,
-            };
-            if !wait || crate::io::net::is_cancelled(self.cancel.as_ref()) {
-                st.slot.discard();
-                return None;
-            }
-            st = self
-                .shared
-                .cond
-                .wait_timeout(st, crate::io::net::POLL)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
-    }
-
-    /// The playlist dropped its first `k` segments: renumber the slot.
-    fn shift(&self, k: usize) {
-        let mut st = self.shared.lock();
-        let gone = match &mut st.slot {
-            Slot::Queued(PrefetchJob { index, .. })
-            | Slot::Fetching { index, .. }
-            | Slot::Ready { index, .. } => match index.checked_sub(k) {
-                Some(i) => {
-                    *index = i;
-                    false
-                }
-                None => true,
-            },
-            Slot::Idle => false,
-        };
-        if gone {
-            st.slot.discard();
-        }
-    }
-
-    /// Drops the queued, running or finished download (the playlist it
-    /// indexes was replaced).
-    fn discard(&self) {
-        let mut st = self.shared.lock();
-        st.slot.discard();
-        drop(st);
-        self.shared.cond.notify_all();
-    }
-
-    /// Blocks until no download is queued or running.
-    #[cfg(test)]
-    fn wait_settled(&self) {
-        let mut st = self.shared.lock();
-        while matches!(st.slot, Slot::Queued(_) | Slot::Fetching { .. }) {
-            st = self.shared.cond.wait(st).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-}
-
-impl Drop for Prefetcher {
-    fn drop(&mut self) {
-        let deadline = Instant::now() + PREFETCH_JOIN_WAIT;
-        let mut st = self.shared.lock();
-        st.shutdown = true;
-        st.slot.discard();
-        self.shared.cond.notify_all();
-        // The discarded job's cancel flag stops its download between body
-        // chunks; a read stalled on the socket is not waited out.
-        while !st.exited {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            st = self
-                .shared
-                .cond
-                .wait_timeout(st, deadline - now)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
-        let exited = st.exited;
-        drop(st);
-        if let Some(t) = self.thread.take() {
-            if exited {
-                let _ = t.join();
-            } else {
-                log::debug!("hls: prefetch thread still in a read; detached");
-            }
-        }
-    }
+/// Runs `job` on the prefetch thread.
+fn prefetch_segment(
+    fetcher: &mut Fetcher,
+    job: SegmentJob,
+    cancel: &AtomicBool,
+) -> Result<Fetched> {
+    let what = &job.what;
+    let started = Instant::now();
+    let bytes = fetcher.fetch(
+        &job.location,
+        job.range,
+        what,
+        MAX_SEGMENT_BYTES,
+        Some(cancel),
+    )?;
+    // The download's own time: decryption is not network.
+    let secs = started.elapsed().as_secs_f64();
+    let wire_bytes = bytes.len();
+    let decrypted = job.decrypt.is_some();
+    let bytes = match job.decrypt {
+        Some((secret, iv)) => aes128::cbc_decrypt(&secret, &iv, bytes)
+            .map_err(|e| err(format!("HLS {what}: AES-128 decryption failed: {e}")))?,
+        None => bytes,
+    };
+    Ok(Fetched {
+        bytes,
+        wire_bytes,
+        decrypted,
+        secs,
+        retries: fetcher.last_retries,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1582,7 +1278,7 @@ struct Stream {
     /// Segments taken from the prefetch thread instead of a direct fetch.
     prefetch_hits: u64,
     /// Started with the first prefetch; stopped and joined on drop.
-    prefetcher: Option<Prefetcher>,
+    prefetcher: Option<Prefetcher<SegmentJob>>,
     /// Another variant is about to take over: nothing more is prefetched here.
     hold_prefetch: bool,
     /// A segment of this playlist downloaded elsewhere (a quality change).
@@ -1661,7 +1357,10 @@ impl Stream {
         // leaves the segment encrypted: the main thread reports it.
         let decrypt = key.and_then(|k| sh.key(&k.uri).ok().map(|secret| (secret, k.iv)));
         if self.prefetcher.is_none() {
-            match Prefetcher::spawn(sh.fetcher.worker_copy(), self.label.clone()) {
+            let mut fetcher = sh.fetcher.worker_copy();
+            let cancel = fetcher.cancel().cloned();
+            let download = move |job, stop: &AtomicBool| prefetch_segment(&mut fetcher, job, stop);
+            match Prefetcher::spawn(download, cancel, self.label.clone()) {
                 Ok(p) => self.prefetcher = Some(p),
                 Err(e) => {
                     log::warn!("hls: no prefetch thread ({e}); segments load on demand");
@@ -1670,14 +1369,14 @@ impl Stream {
             }
         }
         if let Some(p) = &self.prefetcher {
-            p.request(PrefetchJob {
-                index: i,
-                sequence,
+            let what = format!("segment {sequence}");
+            let job = SegmentJob {
                 location,
                 range,
                 decrypt,
-                cancel: Arc::new(AtomicBool::new(false)),
-            });
+                what,
+            };
+            p.request(i, sequence, job);
         }
     }
 

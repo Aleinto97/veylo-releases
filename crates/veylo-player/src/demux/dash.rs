@@ -20,6 +20,8 @@
 //! - Demuxes fMP4 media segments with [`Mp4Demuxer::open_segment`], interleaves
 //!   video and audio packets in DTS order, reports duration from the MPD, and
 //!   seeks by jumping directly to the target segment.
+//! - While a segment plays, the next one of the stream downloads in the
+//!   background, so segment boundaries do not wait on the network.
 //! - Enforces strict size bounds (MPD 4 MiB, init 16 MiB, segment 64 MiB) and
 //!   never panics on malformed, empty, or truncated manifests or missing segments.
 //!
@@ -31,8 +33,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use url::Url;
 
@@ -42,6 +45,7 @@ use super::dash_mpd::{
     DashSegmentBase, MAX_EXPANDED_SEGMENTS, MAX_MPD_BYTES as MPD_BYTE_LIMIT,
 };
 use super::mp4::Mp4Demuxer;
+use super::prefetch::{Fetched, Prefetcher};
 use crate::io::net::HttpGetter;
 use crate::io::CancelToken;
 use crate::{
@@ -158,6 +162,7 @@ fn host_label(url: &Url) -> String {
 /// Loads manifests, segments and segment indexes from HTTP(S) (see
 /// [`HttpGetter`]: headers scoped to the manifest's origin, retries within
 /// a time budget, cancellation) or local files.
+#[derive(Clone)]
 struct Fetcher {
     http: HttpGetter,
 }
@@ -174,13 +179,15 @@ impl Fetcher {
     }
 
     /// The whole resource at `loc`, or `range` (`(offset, length)`) of it;
-    /// also where it was found (the final URL after redirects).
+    /// also where it was found (the final URL after redirects). `stop`: the
+    /// flag of a background download (on its own thread already).
     fn fetch_at(
         &mut self,
         loc: &Location,
         range: Option<(u64, u64)>,
         what: &str,
         limit: u64,
+        stop: Option<&AtomicBool>,
     ) -> Result<(Vec<u8>, Location)> {
         match loc {
             Location::Path(p) => {
@@ -211,9 +218,11 @@ impl Fetcher {
                 Ok((buf, loc.clone()))
             }
             Location::Url(url) => {
-                let (bytes, final_url) =
-                    self.http
-                        .get_interruptible(url, range, limit, &format!("DASH {what}"))?;
+                let what = format!("DASH {what}");
+                let (bytes, final_url) = match stop {
+                    Some(_) => self.http.get(url, range, limit, &what, stop)?,
+                    None => self.http.get_interruptible(url, range, limit, &what)?,
+                };
                 Ok((bytes, Location::Url(final_url)))
             }
         }
@@ -228,13 +237,16 @@ impl Fetcher {
         range: Option<(u64, u64)>,
         what: &str,
         limit: u64,
+        stop: Option<&AtomicBool>,
     ) -> Result<Vec<u8>> {
         let mut last_err = None;
         for (i, base) in bases.iter().enumerate() {
             let loc = join_ref(base, media)?;
-            match self.fetch_at(&loc, range, what, limit) {
+            match self.fetch_at(&loc, range, what, limit, stop) {
                 Ok((bytes, _)) => return Ok(bytes),
-                Err(e) if self.cancelled() => return Err(e),
+                Err(e) if self.cancelled() || stop.is_some_and(|s| s.load(Ordering::Acquire)) => {
+                    return Err(e)
+                }
                 Err(e) => {
                     if i + 1 < bases.len() {
                         log::warn!(
@@ -250,7 +262,7 @@ impl Fetcher {
     }
 
     fn fetch_text(&mut self, loc: &Location, what: &str) -> Result<(String, Location)> {
-        let (bytes, base) = self.fetch_at(loc, None, what, MAX_MPD_BYTES)?;
+        let (bytes, base) = self.fetch_at(loc, None, what, MAX_MPD_BYTES, None)?;
         let text =
             String::from_utf8(bytes).map_err(|_| err(format!("DASH {what} is not UTF-8 text")))?;
         Ok((text, base))
@@ -718,6 +730,7 @@ fn index_segments(
         Some((index_at, index_len)),
         "segment index",
         MAX_INDEX_BYTES,
+        None,
     )?;
     let index = parse_sidx(&data, index_at)?;
     let ts = f64::from(index.timescale);
@@ -792,6 +805,7 @@ impl InitCache {
             init.range,
             "init segment",
             MAX_INIT_BYTES,
+            None,
         )?;
         let arc = Arc::new(bytes);
         self.entries.insert(key, Arc::clone(&arc));
@@ -814,6 +828,28 @@ struct SegmentStream {
     /// tracks (`None`: its first).
     audio_index: Option<usize>,
     segments_fetched: u64,
+    /// Segments taken from the prefetch thread instead of a direct fetch.
+    prefetch_hits: u64,
+    /// Started with the first prefetch; stopped on drop.
+    prefetcher: Option<Prefetcher<ResolvedSegment>>,
+}
+
+/// Downloads the media of `seg`. `stop`: see [`Fetcher::fetch_at`].
+fn fetch_segment(
+    fetcher: &mut Fetcher,
+    kind: &str,
+    seg: &ResolvedSegment,
+    stop: Option<&AtomicBool>,
+) -> Result<Vec<u8>> {
+    let what = format!("{kind} segment {}", seg.number);
+    fetcher.fetch_ref(
+        &seg.bases,
+        &seg.media.media,
+        seg.media.range,
+        &what,
+        MAX_SEGMENT_BYTES,
+        stop,
+    )
 }
 
 impl SegmentStream {
@@ -828,6 +864,41 @@ impl SegmentStream {
             next_index: 0,
             audio_index: None,
             segments_fetched: 0,
+            prefetch_hits: 0,
+            prefetcher: None,
+        }
+    }
+
+    /// Starts downloading segment `index` in the background, if it exists.
+    fn prefetch(&mut self, fetcher: &Fetcher, index: usize) {
+        let Some(seg) = self.segments.get(index) else {
+            return;
+        };
+        if self.prefetcher.is_none() {
+            let mut worker = fetcher.clone();
+            let cancel = worker.http.cancel_token().cloned();
+            let kind = self.what_prefix;
+            let download = move |seg: ResolvedSegment, stop: &AtomicBool| {
+                let started = Instant::now();
+                let bytes = fetch_segment(&mut worker, kind, &seg, Some(stop))?;
+                Ok(Fetched {
+                    wire_bytes: bytes.len(),
+                    bytes,
+                    decrypted: false,
+                    secs: started.elapsed().as_secs_f64(),
+                    retries: worker.http.last_retries,
+                })
+            };
+            match Prefetcher::spawn(download, cancel, self.label.clone()) {
+                Ok(p) => self.prefetcher = Some(p),
+                Err(e) => {
+                    log::warn!("dash: no prefetch thread ({e}); segments load on demand");
+                    return;
+                }
+            }
+        }
+        if let Some(p) = &self.prefetcher {
+            p.request(index, seg.number, seg.clone());
         }
     }
 
@@ -868,15 +939,20 @@ impl SegmentStream {
             ))
         })?;
         let init_bytes = init_cache.get_or_fetch(fetcher, &seg.bases, init)?;
-        let what = format!("{} segment {}", self.what_prefix, seg.number);
-        let seg_bytes = fetcher.fetch_ref(
-            &seg.bases,
-            &seg.media.media,
-            seg.media.range,
-            &what,
-            MAX_SEGMENT_BYTES,
-        )?;
-        let mut demux = Mp4Demuxer::open_segment(&init_bytes, &seg_bytes)?;
+        let prefetched = self
+            .prefetcher
+            .as_ref()
+            .and_then(|p| p.take(index, seg.number));
+        let seg_bytes = match prefetched {
+            Some(Ok(f)) => {
+                self.prefetch_hits += 1;
+                f.bytes
+            }
+            // Failed in the background: once more here, where it is reported.
+            Some(Err(_)) | None => fetch_segment(fetcher, self.what_prefix, &seg, None)?,
+        };
+        self.prefetch(fetcher, index + 1);
+        let mut demux = Mp4Demuxer::open_segment_owned(&init_bytes, seg_bytes)?;
         self.segments_fetched += 1;
         let audio = self
             .audio_index
@@ -1934,6 +2010,41 @@ mod tests {
         assert_eq!(http_pkts.len(), local_pkts.len());
         assert_eq!(http_pkts, local_pkts);
         assert_eq!(http.init_fetches(), 2);
+
+        // The next segments download while the first ones play: at the
+        // boundary nothing waits for the server, which no longer answers.
+        let from = server.state.seen().len();
+        let mut ahead = DashDemuxer::open_url(&url, &headers).unwrap();
+        for s in [Some(&ahead.video), ahead.audio.as_ref()] {
+            s.unwrap().prefetcher.as_ref().unwrap().wait_settled();
+        }
+        server
+            .state
+            .hang
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let started = Instant::now();
+        let mut pkts = Vec::new();
+        while ahead.video.current_index != Some(1)
+            || ahead.audio.as_ref().unwrap().current_index != Some(1)
+        {
+            pkts.push(ahead.next_packet().unwrap().expect("two segments"));
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+        server
+            .state
+            .hang
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        pkts.extend(collect_packets(&mut ahead));
+        assert_eq!(pkts, local_pkts);
+        assert_eq!(ahead.video.prefetch_hits + 1, ahead.video.segments_fetched);
+        let mut paths: Vec<String> = server.state.seen()[from..]
+            .iter()
+            .map(|q| q.path.clone())
+            .collect();
+        let requests = paths.len();
+        paths.sort();
+        paths.dedup();
+        assert_eq!(paths.len(), requests, "each URL once: {paths:?}");
 
         // Debug never exposes query strings.
         let dbg = format!("{http:?}");

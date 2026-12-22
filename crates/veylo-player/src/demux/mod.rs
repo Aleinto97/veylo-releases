@@ -33,6 +33,7 @@ pub mod hls;
 pub mod mkv;
 pub mod mp4;
 mod packed;
+mod prefetch;
 pub mod ts;
 pub mod wav;
 
