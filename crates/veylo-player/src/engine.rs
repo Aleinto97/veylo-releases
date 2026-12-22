@@ -1421,7 +1421,7 @@ fn build_worker_with(
     http_stats: Option<HttpStatsHandle>,
 ) -> Result<BuiltWorker> {
     let info = demuxer.info().clone();
-    let audio_tracks = all_audio_tracks(&info);
+    let mut audio_tracks = all_audio_tracks(&info);
     if video_dec.is_none() && audio_tracks.is_empty() {
         return Err(PlayerError::Demux(
             "no playable video or audio track".into(),
@@ -1439,7 +1439,7 @@ fn build_worker_with(
         });
     let opened = if config.enable_audio_output {
         open_audio(
-            &audio_tracks,
+            &mut audio_tracks,
             default_audio,
             demuxer.as_mut(),
             &clock,
@@ -1625,7 +1625,7 @@ struct OpenedAudio {
 }
 
 fn open_audio(
-    tracks: &[AudioTrackInfo],
+    tracks: &mut [AudioTrackInfo],
     preferred: Option<usize>,
     demuxer: &mut dyn Demuxer,
     clock: &Arc<MasterClock>,
@@ -1637,7 +1637,7 @@ fn open_audio(
         index,
         error: Some(error),
     };
-    let Some((index, dec)) = pick_audio_decoder(tracks, preferred)? else {
+    let Some((index, mut dec)) = pick_audio_decoder(tracks, preferred)? else {
         if tracks.is_empty() {
             return Ok(OpenedAudio {
                 dec: None,
@@ -1648,19 +1648,26 @@ fn open_audio(
         }
         return Ok(muted(preferred, "no audio decoder could be opened".into()));
     };
-    let track = &tracks[index];
     if Some(index) != preferred {
-        if let Err(e) = demuxer.select_audio_track(track.track_id) {
-            log::warn!(
-                "selecting audio track {} failed ({e}); video only",
-                track.track_id
-            );
-            return Ok(muted(
-                preferred,
-                format!("selecting audio track {} failed: {e}", track.track_id),
-            ));
+        let id = tracks[index].track_id;
+        match select_demuxer_audio(demuxer, &mut tracks[index]) {
+            Ok(false) => {}
+            Ok(true) => match AudioDecoder::new(&tracks[index]) {
+                Ok(fresh) => dec = fresh,
+                Err(e) => {
+                    log::warn!("audio track {id} not decoded ({e}); video only");
+                    let error = format!("audio track {id} cannot be decoded: {e}");
+                    return Ok(muted(Some(index), error));
+                }
+            },
+            Err(e) => {
+                log::warn!("selecting audio track {id} failed ({e}); video only");
+                let error = format!("selecting audio track {id} failed: {e}");
+                return Ok(muted(preferred, error));
+            }
         }
     }
+    let track = &tracks[index];
     match AudioOutput::new_with_config(track.sample_rate, track.channels, Arc::clone(clock), output)
     {
         Ok(out) => Ok(OpenedAudio {
@@ -1718,6 +1725,27 @@ fn pick_audio_decoder(
         "no decodable audio track ({})",
         unsupported.join(", ")
     )))
+}
+
+/// Has `demuxer` deliver `track`. HLS and DASH learn a track's real codec,
+/// rate and channels only then: `track` takes them over (`true` when that
+/// changed it), or its decoder would be built for another format.
+fn select_demuxer_audio(demuxer: &mut dyn Demuxer, track: &mut AudioTrackInfo) -> Result<bool> {
+    let id = track.track_id;
+    let listed = |d: &dyn Demuxer| {
+        let mut tracks = all_audio_tracks(d.info()).into_iter();
+        tracks.find(|t| t.track_id == id)
+    };
+    let before = listed(demuxer);
+    demuxer.select_audio_track(id)?;
+    let after = listed(demuxer);
+    match after {
+        Some(learned) if Some(&learned) != before.as_ref() && learned != *track => {
+            *track = learned;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Every audio track, falling back to the selected one for demuxers that
@@ -3667,10 +3695,14 @@ impl Worker {
 
     /// Selects the audio and subtitle tracks in use on a re-opened demuxer.
     fn restore_tracks(&mut self) {
-        if let Some(track) = self.audio_index.and_then(|i| self.audio_tracks.get(i)) {
-            let id = track.track_id;
-            if let Err(e) = self.demuxer.select_audio_track(id) {
-                self.record_warning(format!("selecting audio track {id} after reconnect: {e}"));
+        if let Some(index) = self.audio_index.filter(|&i| i < self.audio_tracks.len()) {
+            match self.select_demuxer_audio(index) {
+                Ok(true) if self.audio_output_enabled => self.open_audio_decoder(index),
+                Ok(_) => {}
+                Err(e) => {
+                    let id = self.audio_tracks[index].track_id;
+                    self.record_warning(format!("selecting audio track {id} after reconnect: {e}"));
+                }
             }
         }
         let subtitle_id = match self.subtitle_source {
@@ -3783,41 +3815,60 @@ impl Worker {
         true
     }
 
+    /// Has the demuxer deliver track `index`, which may teach us its real
+    /// format (see [`select_demuxer_audio`]).
+    fn select_demuxer_audio(&mut self, index: usize) -> Result<bool> {
+        let learned = select_demuxer_audio(self.demuxer.as_mut(), &mut self.audio_tracks[index])?;
+        if learned {
+            self.state.audio_tracks.clone_from(&self.audio_tracks);
+            self.dirty = true;
+        }
+        Ok(learned)
+    }
+
+    /// Opens the decoder of track `index`. Without one playback goes on
+    /// silently (the picture keeps the clock); `audio_error` tells the host
+    /// why there is no sound.
+    fn open_audio_decoder(&mut self, index: usize) {
+        self.audio_decode_errors = 0;
+        self.state.audio_error = None;
+        let track = &self.audio_tracks[index];
+        self.audio_dec = match AudioDecoder::new(track) {
+            Ok(dec) => Some(dec),
+            Err(e) => {
+                let error = format!(
+                    "audio track {} ({:?}) cannot be decoded: {e}",
+                    track.track_id, track.codec
+                );
+                self.record_audio_error(error);
+                None
+            }
+        };
+    }
+
     fn select_audio_index(&mut self, index: usize) {
         if self.audio_index == Some(index) {
             return;
         }
-        let Some(track) = self.audio_tracks.get(index).cloned() else {
+        let Some(id) = self.audio_tracks.get(index).map(|t| t.track_id) else {
             return;
         };
-        if let Err(e) = self.demuxer.select_audio_track(track.track_id) {
-            self.record_warning(format!("selecting audio track {}: {e}", track.track_id));
+        if let Err(e) = self.select_demuxer_audio(index) {
+            self.record_warning(format!("selecting audio track {id}: {e}"));
             return;
         }
         self.audio_index = Some(index);
         // The host sees the new track right away, not at the next tick.
-        self.state.selected_audio_id = Some(track.track_id);
+        self.state.selected_audio_id = Some(id);
         self.dirty = true;
         if !self.audio_output_enabled {
             return;
         }
-        self.audio_decode_errors = 0;
-        self.state.audio_error = None;
-        self.audio_dec = match AudioDecoder::new(&track) {
-            Ok(dec) => Some(dec),
-            Err(e) => {
-                // Playback goes on silently (the picture keeps the clock);
-                // the error tells the host why there is no sound.
-                self.record_audio_error(format!(
-                    "audio track {} ({:?}) cannot be decoded: {e}",
-                    track.track_id, track.codec
-                ));
-                None
-            }
-        };
+        self.open_audio_decoder(index);
         // A newly chosen track gets fresh stall-reopen chances.
         self.audio_stall_drops = 0;
         if self.audio_dec.is_some() && self.audio_out.is_none() {
+            let track = self.audio_tracks[index].clone();
             if let Err(e) = self.open_audio_output(&track) {
                 self.record_audio_error(format!("no audio output: {e}"));
             }
@@ -5708,6 +5759,8 @@ mod tests {
         fail_after: Option<usize>,
         /// Every seek fails like this.
         seek_fail: Option<SeekFail>,
+        /// What selecting this track teaches about it (HLS, DASH).
+        learns: Option<AudioTrackInfo>,
     }
 
     /// How [`FakeDemuxer::seek`] fails.
@@ -5808,6 +5861,7 @@ mod tests {
                 delivered_audio: Arc::default(),
                 fail_after: None,
                 seek_fail: None,
+                learns: None,
             }
         }
 
@@ -5900,6 +5954,12 @@ mod tests {
         fn select_audio_track(&mut self, track_id: u32) -> Result<()> {
             self.audio_selects.fetch_add(1, Ordering::SeqCst);
             self.audio = track_id;
+            if let Some(learned) = self.learns.clone().filter(|t| t.track_id == track_id) {
+                let tracks = self.info.audio_tracks.iter_mut();
+                for t in tracks.filter(|t| t.track_id == track_id) {
+                    t.clone_from(&learned);
+                }
+            }
             Ok(())
         }
 
@@ -6547,6 +6607,65 @@ mod tests {
         assert!(error.contains("reconnect attempts failed"), "{error}");
         w.update_buffering();
         assert!(!w.buffering, "what is left plays out");
+    }
+
+    /// Regression: HLS and DASH tell a track's real format only once it is
+    /// selected; its decoder was built from the guess in the list: silence.
+    #[test]
+    fn a_track_whose_format_is_learned_on_selection_is_heard() {
+        let guess = AudioTrackInfo {
+            sample_rate: 0,
+            channels: 0,
+            ..audio_track(4, AudioCodec::Aac)
+        };
+        let real = audio_track(4, AudioCodec::Pcm);
+        let teach = {
+            let (guess, real) = (guess.clone(), real.clone());
+            move |d: &mut FakeDemuxer| {
+                d.info.audio_tracks[1] = guess.clone();
+                d.learns = Some(real.clone());
+            }
+        };
+        let mut demuxer = FakeDemuxer::new(10.0, Arc::default());
+        teach(&mut demuxer);
+        // As the engine sees an HEVC stream.
+        let demuxer = crate::demux::dovi_probe::DoviProbe::around(Box::new(demuxer));
+        let decoder = Some(fake_decoder() as Box<dyn VideoDecoder>);
+        let mut b = build_worker(plain_config(), demuxer, decoder, None).expect("build");
+        let w = &mut b.worker;
+        w.audio_output_enabled = true;
+        #[cfg(not(target_os = "android"))]
+        {
+            w.test_deviceless_audio = true;
+        }
+        assert_eq!(w.audio_tracks[1], guess);
+        w.select_audio_index(1);
+        assert!(w.audio_dec.is_some(), "{:?}", w.state.audio_error);
+        assert_eq!(w.audio_tracks[1], real);
+        assert_eq!(w.state.audio_tracks[1], real, "the host sees it too");
+
+        // The other host of a reconnect may have it in another format.
+        let other = AudioTrackInfo {
+            channels: 1,
+            ..real.clone()
+        };
+        let mut again = FakeDemuxer::new(10.0, Arc::default());
+        teach(&mut again);
+        again.learns = Some(other.clone());
+        w.demuxer = Box::new(again);
+        w.restore_tracks();
+        assert_eq!(w.audio_tracks[1], other);
+        assert!(w.audio_dec.is_some());
+
+        // Chosen at the start because the default track has no decoder.
+        let mut demuxer = FakeDemuxer::new(10.0, Arc::default());
+        demuxer.learns = Some(real.clone());
+        let mut tracks = [undecodable(2), audio_track(4, AudioCodec::Aac)];
+        let clock = Arc::new(MasterClock::new());
+        let output = AudioOutputConfig::default();
+        let opened = open_audio(&mut tracks, Some(0), &mut demuxer, &clock, output).unwrap();
+        assert_eq!(opened.index, Some(1));
+        assert_eq!(tracks[1], real);
     }
 
     /// Regression: Pause while a title opened left the spinner until Play.

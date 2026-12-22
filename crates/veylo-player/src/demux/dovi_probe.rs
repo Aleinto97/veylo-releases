@@ -110,7 +110,12 @@ impl Demuxer for DoviProbe {
     fn select_audio_track(&mut self, track_id: u32) -> Result<()> {
         // Buffered packets of the previous track are skipped by the
         // player, as any read ahead of a switch.
-        self.inner.select_audio_track(track_id)
+        self.inner.select_audio_track(track_id)?;
+        // The inner demuxer may know the track's real format only now.
+        let info = self.inner.info();
+        self.info.audio.clone_from(&info.audio);
+        self.info.audio_tracks.clone_from(&info.audio_tracks);
+        Ok(())
     }
 
     fn select_subtitle_track(&mut self, track_id: Option<u32>) -> Result<()> {
@@ -140,6 +145,18 @@ mod tests {
         fn seek(&mut self, _: f64) -> Result<()> {
             self.seeks += 1;
             Ok(())
+        }
+    }
+
+    /// A probe wrapped around `inner` whatever its video is.
+    impl DoviProbe {
+        pub(crate) fn around(inner: Box<dyn Demuxer>) -> Box<dyn Demuxer> {
+            Box::new(Self {
+                info: inner.info().clone(),
+                inner,
+                buffered: VecDeque::new(),
+                error: None,
+            })
         }
     }
 
