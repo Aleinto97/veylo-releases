@@ -46,7 +46,8 @@ use crate::diag::{
 };
 use crate::io::{CancelToken, DiskCache, HttpConfig, HttpStats, HttpStatsHandle};
 use crate::render::deinterlace::{
-    deinterlace_in_place, interlace_hint, DeinterlaceMode, FieldOrder,
+    deinterlace_in_place, interlace_hint, interlace_hint_in_band, CombMeter, DeinterlaceMode,
+    FieldOrder,
 };
 use crate::subs::SubtitleEngine;
 use crate::sync::{AvSync, MasterClock, SyncAction};
@@ -617,7 +618,7 @@ impl Default for EngineState {
             buffered_ahead_secs: 0.0,
             audio_error: None,
             ab_loop: None,
-            deinterlace: DeinterlaceMode::Off,
+            deinterlace: DeinterlaceMode::Auto,
             error: None,
             warning: None,
         }
@@ -1646,8 +1647,9 @@ fn build_worker_with(
         pending_captures: Vec::new(),
         capture_stamps: VecDeque::new(),
         ab_loop: None,
-        deinterlace: DeinterlaceMode::Off,
+        deinterlace: DeinterlaceMode::Auto,
         interlace: None,
+        comb: CombMeter::default(),
         diag: EngineDiag::new(),
         diag_shared: Arc::clone(&diagnostics),
         trace,
@@ -2704,6 +2706,8 @@ struct Worker {
     /// The video track's interlacing ([`interlace_hint`]), by track id:
     /// read once per track.
     interlace: Option<(u32, Option<FieldOrder>)>,
+    /// Which pictures of such a track are interlaced ([`DeinterlaceMode::Auto`]).
+    comb: CombMeter,
     /// Start of the current audio-clock stall check: when, and the clock.
     clock_watch: Option<(Instant, f64)>,
     /// Audio outputs dropped for a stalled clock since the track was chosen
@@ -4668,6 +4672,15 @@ impl Worker {
             // this very call.
             dovi.push_packet(packet);
         }
+        // MPEG-TS has no configuration record: the first SPS tells.
+        if let Some(track) = self.video_track.as_ref().filter(|t| {
+            t.codec == VideoCodec::H264
+                && t.extra_data.is_empty()
+                && self.interlace.is_none_or(|(id, _)| id != t.track_id)
+        }) {
+            self.interlace =
+                interlace_hint_in_band(&packet.data).map(|hint| (track.track_id, hint));
+        }
         let started = Instant::now();
         let result = decode_frames(dec.as_mut(), packet, self.prefer_dmabuf);
         if matches!(&result, Err(e) if is_would_block(e)) {
@@ -5422,13 +5435,16 @@ impl Worker {
     /// The field order to deinterlace with now, `None` to leave pictures
     /// as they are: the stream's own order when it is known interlaced,
     /// top field first when forced on a stream that does not say, nothing
-    /// for [`DeinterlaceMode::Auto`] on a progressive or unknown stream.
+    /// for [`DeinterlaceMode::Auto`] on a progressive or unknown stream
+    /// (`deliver` then asks each picture as well).
     fn deinterlace_order(&mut self) -> Option<FieldOrder> {
         if self.deinterlace == DeinterlaceMode::Off {
             return None;
         }
         let hint = match (&self.interlace, &self.video_track) {
             (Some((id, hint)), Some(track)) if *id == track.track_id => *hint,
+            // Not told yet, see `decode_video`.
+            (_, Some(track)) if track.extra_data.is_empty() => None,
             (_, Some(track)) => {
                 let hint = interlace_hint(track);
                 self.interlace = Some((track.track_id, hint));
@@ -5444,15 +5460,20 @@ impl Worker {
 
     fn deliver(&mut self, frame: EngineFrame) {
         let order = self.deinterlace_order();
+        let auto = self.deinterlace == DeinterlaceMode::Auto;
         let frame = match (frame, order) {
             // Filtered in the picture's own planes: no copy.
             (EngineFrame::Cpu(mut f), Some(order)) => {
-                deinterlace_in_place(&mut f, self.deinterlace, order);
+                if !auto || self.comb.interlaced(&f) {
+                    deinterlace_in_place(&mut f, self.deinterlace, order);
+                }
                 EngineFrame::Cpu(f)
             }
-            // The renderer rebuilds the fields on the GPU, at field rate.
+            // The renderer rebuilds the fields on the GPU, at field rate. A
+            // picture there cannot be measured, and a film in an interlaced
+            // stream would lose half its detail: never by itself.
             (EngineFrame::ZeroCopy(mut zf), order) => {
-                zf.deinterlace = order;
+                zf.deinterlace = order.filter(|_| !auto);
                 EngineFrame::ZeroCopy(zf)
             }
             (other, None) => other,
@@ -11328,8 +11349,8 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
     fn set_deinterlace_command_updates_state() {
         let mut built = playing_worker(10.0);
         let w = &mut built.worker;
-        assert_eq!(w.deinterlace, DeinterlaceMode::Off);
-        assert_eq!(w.state.deinterlace, DeinterlaceMode::Off);
+        assert_eq!(w.deinterlace, DeinterlaceMode::Auto);
+        assert_eq!(w.state.deinterlace, DeinterlaceMode::Auto);
 
         w.handle_command(EngineCommand::SetDeinterlace(DeinterlaceMode::Blend));
         w.refresh_state();
@@ -11379,6 +11400,9 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
             }
         };
 
+        built
+            .worker
+            .handle_command(EngineCommand::SetDeinterlace(DeinterlaceMode::Off));
         let original = make_combed();
         built.worker.deliver(EngineFrame::Cpu(original.clone()));
         let received_off = match built.frame_rx.recv().unwrap() {

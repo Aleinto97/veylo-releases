@@ -9,25 +9,17 @@
 //! (Oklab or desaturating clip), picture controls, debanding and CAS,
 //! Catmull-Rom scaling when enlarging, rotation / SAR / fit / zoom / pan /
 //! aspect override ([`super::uv_transform_view`]) and black letterbox bars.
-//! No ANGLE: the presenter owns its D3D11 device (on the adapter Flutter
-//! renders on when its LUID is given, WARP when nothing else works).
+//! No ANGLE: the presenter draws on the device it shares with the hardware
+//! decoder ([`d3d11_windows::shared_device`]).
 //!
-//! Three targets:
-//! * a window ([`D3d11Renderer::new_for_hwnd`]): a flip-model swap chain,
-//!   through DirectComposition when `dcomp.dll` works, else
-//!   `CreateSwapChainForHwnd`. On an HDR display it switches to an HDR10
-//!   (`R10G10B10A2`, ST 2084 / BT.2020) swap chain on request
-//!   ([`D3d11Renderer::set_hdr_output`]): PQ goes out untouched, HLG
-//!   through the BT.2100 OOTF, SDR at the BT.2408 reference white.
-//! * a shared texture ([`D3d11Renderer::new_for_shared_texture`]): the
-//!   picture is drawn into an internal BGRA8 target and copied into a
-//!   `D3D11_RESOURCE_MISC_SHARED` texture whose handle Flutter samples
-//!   (`kFlutterDesktopGpuSurfaceTypeDxgiSharedHandle`).
-//! * offscreen ([`D3d11Renderer::new`]): the internal target only, for
-//!   tests and probing.
+//! The target ([`D3d11Renderer::new_under_ui`]) is a flip-model swap chain
+//! in the picture layer under the app's interface ([`dcomp_windows`]). On an
+//! HDR display it switches to an HDR10 (`R10G10B10A2`, ST 2084 / BT.2020)
+//! swap chain on request ([`D3d11Renderer::set_hdr_output`]): PQ goes out
+//! untouched, HLG through the BT.2100 OOTF, SDR at the BT.2408 reference
+//! white.
 //!
-//! `d3dcompiler_47.dll` (`D3DCompile`) and `dcomp.dll`
-//! (`DCompositionCreateDevice`) are loaded at run time from System32;
+//! `d3dcompiler_47.dll` (`D3DCompile`) is loaded at run time from System32;
 //! only `d3d11.dll` / `dxgi.dll` are imported statically.
 
 use std::ffi::{c_void, CStr};
@@ -35,49 +27,40 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use libloading::os::windows::{Library, LOAD_LIBRARY_SEARCH_SYSTEM32};
-use windows::core::{Interface, BOOL, GUID, HRESULT, PCSTR};
+use windows::core::{Interface, BOOL, HRESULT, PCSTR};
 use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
     DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
 };
-use windows::Win32::Foundation::{
-    CloseHandle, DXGI_STATUS_OCCLUDED, HANDLE, HMODULE, HWND, LUID, RECT,
-};
+use windows::Win32::Foundation::{CloseHandle, DXGI_STATUS_OCCLUDED, HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{
-    ID3DBlob, D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
-    D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
-    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SHADER_MACRO, D3D_SRV_DIMENSION_TEXTURE2DARRAY,
+    ID3DBlob, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+    D3D_SHADER_MACRO, D3D_SRV_DIMENSION_TEXTURE2DARRAY,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Buffer, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext,
-    ID3D11InputLayout, ID3D11Multithread, ID3D11PixelShader, ID3D11Query, ID3D11RasterizerState,
-    ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
-    ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE, D3D11_FEATURE_D3D11_OPTIONS2,
+    ID3D11Buffer, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext, ID3D11InputLayout,
+    ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
+    D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_FEATURE_D3D11_OPTIONS2,
     D3D11_FEATURE_DATA_D3D11_OPTIONS2, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_QUERY_DESC,
-    D3D11_QUERY_EVENT, D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_SHARED, D3D11_SAMPLER_DESC,
-    D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_RASTERIZER_DESC,
+    D3D11_SAMPLER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
     D3D11_TEX2D_ARRAY_SRV, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
     D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
 };
-use windows::Win32::Graphics::DirectComposition::{
-    IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
-};
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_UNSPECIFIED,
-    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-    DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
-    DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16_UNORM,
+    DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8_UNORM,
+    DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory2, IDXGIFactory4,
-    IDXGIOutput, IDXGIOutput5_Vtbl, IDXGIOutput6, IDXGIResource, IDXGISwapChain1, IDXGISwapChain2,
-    IDXGISwapChain3, IDXGISwapChain4, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_DEVICE_HUNG,
+    IDXGIDevice, IDXGIFactory1, IDXGIFactory2, IDXGIOutput, IDXGIOutput5_Vtbl, IDXGIOutput6,
+    IDXGISwapChain1, IDXGISwapChain2, IDXGISwapChain3, IDXGISwapChain4, DXGI_ERROR_DEVICE_HUNG,
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
     DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10, DXGI_MWA_NO_ALT_ENTER,
     DXGI_MWA_NO_WINDOW_CHANGES, DXGI_PRESENT, DXGI_PRESENT_TEST, DXGI_SCALING_STRETCH,
@@ -92,8 +75,9 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
 use super::hdr_policy::{self, DisplayHdr, HdrDeclined, HdrOutput, HdrPref};
 use super::{
     dcomp_windows, effective_transfer, picture_scissor, source_peak_nits, tone_mapping_metadata,
-    DmaBufImportPath, DrawInfo, DrawPath, HdrToneMapMode, OutputGamut, RenderParams,
-    UploadIdentity, VideoRenderSettings, PQ_DEFAULT_PEAK_NITS, SDR_REFERENCE_WHITE_NITS,
+    unmeasured_peak_nits, DmaBufImportPath, DrawInfo, DrawPath, HdrToneMapMode, OutputGamut,
+    RenderParams, UploadIdentity, VideoRenderSettings, PQ_DEFAULT_PEAK_NITS,
+    SDR_REFERENCE_WHITE_NITS,
 };
 use crate::hwdec::d3d11_windows::{self, D3d11Picture, SharedDevice};
 use crate::{
@@ -104,19 +88,6 @@ use crate::{
 fn render_err(what: &str, e: windows::core::Error) -> PlayerError {
     PlayerError::Render(format!("D3D11: {what} failed: {e}"))
 }
-
-/// How long [`D3d11Renderer::present`] waits for the GPU before handing a
-/// shared texture to Flutter.
-const SHARED_SYNC_TIMEOUT: Duration = Duration::from_millis(250);
-
-/// Busy polls (with `yield_now`) of the shared-texture event query before
-/// [`present`](D3d11Renderer::present) starts sleeping between polls.
-const SHARED_SYNC_SPINS: u32 = 8;
-
-/// Sleep between later polls: the copy usually finishes within a few
-/// hundred microseconds, and a sleeping raster thread leaves its CPU core
-/// alone instead of spinning on it.
-const SHARED_SYNC_SLEEP: Duration = Duration::from_micros(250);
 
 /// Longest wait on the swap chain's frame-latency object before drawing a
 /// window frame anyway (a stalled compositor must not stall playback).
@@ -137,7 +108,7 @@ fn is_device_lost(hr: HRESULT) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Run-time loaded d3dcompiler_47.dll and dcomp.dll
+// Run-time loaded d3dcompiler_47.dll
 // ---------------------------------------------------------------------------
 
 type D3dCompileFn = unsafe extern "system" fn(
@@ -153,8 +124,6 @@ type D3dCompileFn = unsafe extern "system" fn(
     *mut *mut c_void,
     *mut *mut c_void,
 ) -> HRESULT;
-type DCompositionCreateDeviceFn =
-    unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
 
 /// A System32 DLL kept loaded for the process lifetime plus one entry point.
 struct Loaded<T> {
@@ -174,8 +143,6 @@ fn load_system<T: Copy>(dll: &str, symbol: &[u8]) -> std::result::Result<Loaded<
 }
 
 static COMPILER: OnceLock<std::result::Result<Loaded<D3dCompileFn>, String>> = OnceLock::new();
-static DCOMP: OnceLock<std::result::Result<Loaded<DCompositionCreateDeviceFn>, String>> =
-    OnceLock::new();
 /// Compiled shader bytecode per target profile (`vs_5_0`, `ps_4_0`, ...)
 /// and pixel-shader specialisation ([`PsFeatures`]).
 static BYTECODE: Mutex<Vec<(BytecodeKey, Vec<u8>)>> = Mutex::new(Vec::new());
@@ -554,142 +521,6 @@ impl DeviceBundle {
     }
 }
 
-const FEATURE_LEVELS: [D3D_FEATURE_LEVEL; 4] = [
-    D3D_FEATURE_LEVEL_11_1,
-    D3D_FEATURE_LEVEL_11_0,
-    D3D_FEATURE_LEVEL_10_1,
-    D3D_FEATURE_LEVEL_10_0,
-];
-
-fn luid_of(value: u64) -> LUID {
-    LUID {
-        LowPart: value as u32,
-        HighPart: (value >> 32) as i32,
-    }
-}
-
-fn luid_value(luid: LUID) -> u64 {
-    (u64::from(luid.HighPart as u32) << 32) | u64::from(luid.LowPart)
-}
-
-/// The adapter with `luid` (Flutter's), or `None` for the default one.
-fn find_adapter(factory: &IDXGIFactory1, luid: u64) -> Option<IDXGIAdapter1> {
-    // SAFETY: plain DXGI enumeration.
-    unsafe {
-        if let Ok(f4) = factory.cast::<IDXGIFactory4>() {
-            if let Ok(adapter) = f4.EnumAdapterByLuid::<IDXGIAdapter1>(luid_of(luid)) {
-                return Some(adapter);
-            }
-        }
-        let mut i = 0;
-        while let Ok(adapter) = factory.EnumAdapters1(i) {
-            i += 1;
-            if adapter
-                .GetDesc1()
-                .is_ok_and(|d| luid_value(d.AdapterLuid) == luid)
-            {
-                return Some(adapter);
-            }
-        }
-    }
-    None
-}
-
-fn create_device_on(
-    adapter: Option<&IDXGIAdapter>,
-    driver: D3D_DRIVER_TYPE,
-) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
-    let mut device = None;
-    let mut context = None;
-    for levels in [&FEATURE_LEVELS[..], &FEATURE_LEVELS[1..]] {
-        // SAFETY: plain device creation with owned out values.
-        let made = unsafe {
-            D3D11CreateDevice(
-                adapter,
-                driver,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-        };
-        if made.is_ok() {
-            if let (Some(d), Some(c)) = (device.take(), context.take()) {
-                return Some((d, c));
-            }
-        }
-    }
-    None
-}
-
-fn create_device(adapter_luid: Option<u64>) -> Result<DeviceBundle> {
-    // SAFETY: DXGI / D3D11 creation and queries with owned results.
-    unsafe {
-        let factory: IDXGIFactory1 = windows::Win32::Graphics::Dxgi::CreateDXGIFactory1()
-            .map_err(|e| render_err("CreateDXGIFactory1", e))?;
-        let adapter = adapter_luid
-            .filter(|&l| l != 0)
-            .and_then(|l| find_adapter(&factory, l))
-            .or_else(|| factory.EnumAdapters1(0).ok());
-        let force_warp = std::env::var("VEYLO_D3D11_WARP").is_ok_and(|v| v == "1");
-        let mut made = None;
-        if !force_warp {
-            if let Some(adapter) = &adapter {
-                let base: IDXGIAdapter =
-                    adapter.cast().map_err(|e| render_err("IDXGIAdapter", e))?;
-                made = create_device_on(Some(&base), D3D_DRIVER_TYPE_UNKNOWN);
-            }
-        }
-        // No usable GPU (or a GPU-less server): WARP renders on the CPU.
-        let (device, context) = match made {
-            Some(pair) => pair,
-            None => create_device_on(None, D3D_DRIVER_TYPE_WARP)
-                .ok_or_else(|| PlayerError::Render("D3D11: no hardware or WARP device".into()))?,
-        };
-        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-            let _ = mt.SetMultithreadProtected(true);
-        }
-        let dxgi_device: IDXGIDevice = device.cast().map_err(|e| render_err("IDXGIDevice", e))?;
-        let device_adapter = dxgi_device
-            .GetAdapter()
-            .map_err(|e| render_err("IDXGIDevice::GetAdapter", e))?;
-        let desc = device_adapter
-            .GetDesc()
-            .map_err(|e| render_err("IDXGIAdapter::GetDesc", e))?;
-        let end = desc
-            .Description
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(desc.Description.len());
-        let adapter_name = String::from_utf16_lossy(&desc.Description[..end]);
-        let software = device_adapter
-            .cast::<IDXGIAdapter1>()
-            .ok()
-            .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
-        // Microsoft Basic Render Driver.
-        let warp = software || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c);
-        // Swap chains must come from the device's own factory.
-        let factory: IDXGIFactory2 = device_adapter
-            .GetParent()
-            .map_err(|e| render_err("IDXGIAdapter::GetParent", e))?;
-        let feature_level = device.GetFeatureLevel();
-        let uma = unified_memory(&device);
-        Ok(DeviceBundle {
-            device,
-            context,
-            factory,
-            adapter_name,
-            warp,
-            feature_level,
-            uma,
-        })
-    }
-}
-
 /// The device shared with the hardware decoder, as a presenter's bundle.
 fn shared_bundle(shared: &SharedDevice) -> Result<DeviceBundle> {
     // SAFETY: DXGI queries on a live device with owned results.
@@ -831,12 +662,6 @@ struct Planes {
 struct WindowTarget {
     hwnd: HWND,
     swapchain: IDXGISwapChain1,
-    /// Keeps the DirectComposition tree alive (when used).
-    _composition: Option<(
-        IDCompositionDevice,
-        IDCompositionTarget,
-        IDCompositionVisual,
-    )>,
     hdr_allowed: bool,
     format: DXGI_FORMAT,
     /// Last HDR10 metadata handed to DXGI.
@@ -857,16 +682,11 @@ struct WindowTarget {
     probed_at: Instant,
     /// The last draw was skipped (occluded): its present shows nothing.
     skipped_draw: bool,
-    /// The swap chain is the picture layer under the app's interface
-    /// ([`dcomp_windows`]), not a window of its own.
-    under_ui: bool,
 }
 
 impl Drop for WindowTarget {
     fn drop(&mut self) {
-        if self.under_ui {
-            let _ = dcomp_windows::set_video(self.hwnd.0 as isize, None);
-        }
+        let _ = dcomp_windows::set_video(self.hwnd.0 as isize, None);
         if let Some(handle) = self.latency.take() {
             // SAFETY: the handle came from GetFrameLatencyWaitableObject and
             // is closed exactly once.
@@ -877,17 +697,10 @@ impl Drop for WindowTarget {
     }
 }
 
-struct SharedTarget {
-    texture: ID3D11Texture2D,
-    handle: HANDLE,
-    query: ID3D11Query,
-    ready: bool,
-}
-
 enum Target {
-    Offscreen,
+    /// No swap chain: not attached yet, or lost with the device.
+    Detached,
     Window(WindowTarget),
-    Shared(Option<SharedTarget>),
 }
 
 /// The D3D11 presenter.
@@ -923,9 +736,8 @@ pub struct D3d11Renderer {
     /// `rasterizer` with the scissor test on (letterboxed pictures).
     rasterizer_scissor: ID3D11RasterizerState,
     target: Target,
-    /// Render target: the back buffer (window) or the internal texture.
+    /// Render target: the swap chain's back buffer.
     rtv: Option<ID3D11RenderTargetView>,
-    internal: Option<ID3D11Texture2D>,
     width: u32,
     height: u32,
     planes: Option<Planes>,
@@ -936,8 +748,6 @@ pub struct D3d11Renderer {
     output_pq: bool,
     draw_info: DrawInfo,
     frames_presented: u64,
-    /// The adapter asked for, picked again for a recreated device.
-    adapter_luid: Option<u64>,
     /// The last [`set_hdr_output`](Self::set_hdr_output) request, applied
     /// again to a recreated swap chain.
     hdr_request: Option<(bool, TransferFunction)>,
@@ -951,9 +761,7 @@ pub struct D3d11Renderer {
     redraw_requested: bool,
     /// The device is the one shared with the hardware decoder
     /// ([`d3d11_windows::shared_device`]), so its textures can be drawn.
-    shared: Option<Arc<SharedDevice>>,
-    /// The window target is the layer under the app's interface.
-    under_ui: bool,
+    shared: Arc<SharedDevice>,
     /// Views of decoder texture slices drawn lately.
     texture_views: Vec<TextureViews>,
     /// The decoder texture slice the next draw samples (instead of
@@ -1191,35 +999,6 @@ fn nits_to_pq(nits: f32) -> f32 {
 }
 
 impl D3d11Renderer {
-    /// An offscreen presenter on the default adapter (tests, probing).
-    pub fn new() -> Result<Self> {
-        Self::with_target(None, Target::Offscreen)
-    }
-
-    /// A presenter drawing into `hwnd` through a flip-model swap chain on
-    /// the adapter with `adapter_luid` (`HighPart << 32 | LowPart`; WARP
-    /// when no GPU works). `hdr_allowed` lets
-    /// [`set_hdr_output`](Self::set_hdr_output) switch to HDR10.
-    pub fn new_for_hwnd(
-        hwnd: *mut c_void,
-        adapter_luid: Option<u64>,
-        hdr_allowed: bool,
-    ) -> Result<Self> {
-        if hwnd.is_null() {
-            return Err(PlayerError::Render("D3D11: no window".into()));
-        }
-        let mut renderer = Self::with_target(adapter_luid, Target::Offscreen)?;
-        renderer.attach_window(HWND(hwnd), hdr_allowed)?;
-        Ok(renderer)
-    }
-
-    /// A presenter drawing into a shared BGRA8 texture for Flutter
-    /// ([`shared_handle`](Self::shared_handle)), on the adapter Flutter
-    /// renders on.
-    pub fn new_for_shared_texture(adapter_luid: Option<u64>) -> Result<Self> {
-        Self::with_target(adapter_luid, Target::Shared(None))
-    }
-
     /// A presenter for the picture layer under the app's interface in
     /// `hwnd` (the window must be shown through [`dcomp_windows`]), on
     /// the device shared with the hardware decoder, whose textures it
@@ -1237,35 +1016,13 @@ impl D3d11Renderer {
         }
         let shared = d3d11_windows::shared_device()
             .map_err(|e| PlayerError::Render(format!("D3D11: {e}")))?;
-        let bundle = shared_bundle(&shared)?;
-        let mut renderer = Self::with_bundle(bundle, None, Target::Offscreen)?;
-        renderer.shared = Some(shared);
-        renderer.under_ui = true;
+        let mut renderer = Self::on_device(shared)?;
         renderer.attach_window(HWND(hwnd), hdr_allowed)?;
         Ok(renderer)
     }
 
-    /// An offscreen presenter on the device shared with the hardware
-    /// decoder (tests: draws decoder textures into the internal target).
-    pub fn new_shared_offscreen() -> Result<Self> {
-        let shared = d3d11_windows::shared_device()
-            .map_err(|e| PlayerError::Render(format!("D3D11: {e}")))?;
+    fn on_device(shared: Arc<SharedDevice>) -> Result<Self> {
         let bundle = shared_bundle(&shared)?;
-        let mut renderer = Self::with_bundle(bundle, None, Target::Offscreen)?;
-        renderer.shared = Some(shared);
-        Ok(renderer)
-    }
-
-    fn with_target(adapter_luid: Option<u64>, target: Target) -> Result<Self> {
-        let bundle = create_device(adapter_luid)?;
-        Self::with_bundle(bundle, adapter_luid, target)
-    }
-
-    fn with_bundle(
-        bundle: DeviceBundle,
-        adapter_luid: Option<u64>,
-        target: Target,
-    ) -> Result<Self> {
         let pipeline = create_pipeline(&bundle)?;
         if bundle.warp {
             log::info!("d3d11: WARP ({}): heavy passes off", bundle.adapter_name);
@@ -1299,9 +1056,8 @@ impl D3d11Renderer {
             sampler: pipeline.sampler,
             rasterizer: pipeline.rasterizer,
             rasterizer_scissor: pipeline.rasterizer_scissor,
-            target,
+            target: Target::Detached,
             rtv: None,
-            internal: None,
             width: 0,
             height: 0,
             planes: None,
@@ -1311,13 +1067,11 @@ impl D3d11Renderer {
             output_pq: false,
             draw_info: DrawInfo::default(),
             frames_presented: 0,
-            adapter_luid,
             hdr_request: None,
             device_lost: None,
             reattach: None,
             redraw_requested: false,
-            shared: None,
-            under_ui: false,
+            shared,
             texture_views: Vec::new(),
             bound_texture: None,
             hdr_pref: HdrPref::from_env(),
@@ -1328,8 +1082,8 @@ impl D3d11Renderer {
         })
     }
 
-    /// Creates the swap chain for `hwnd`: DirectComposition first (unless
-    /// `VEYLO_D3D11_NO_DCOMP=1`), else a plain HWND flip swap chain.
+    /// Creates the swap chain for the picture layer of `hwnd` and hands it to
+    /// the window's composition tree.
     fn attach_window(&mut self, hwnd: HWND, hdr_allowed: bool) -> Result<()> {
         let mut client = RECT::default();
         // SAFETY: user32 query of a window this process owns.
@@ -1337,30 +1091,15 @@ impl D3d11Renderer {
         let width = (client.right - client.left).max(1) as u32;
         let height = (client.bottom - client.top).max(1) as u32;
         let format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        let no_dcomp = std::env::var("VEYLO_D3D11_NO_DCOMP").is_ok_and(|v| v == "1");
-        let ((swapchain, flags), composition) = if self.under_ui {
-            // The layer under the app's interface: a composition swap
-            // chain handed to the window's tree. Nothing else will do
-            // (a window swap chain would cover the interface).
-            let made = self
-                .composition_swapchain_only(width, height, format)
-                .ok_or_else(|| {
-                    PlayerError::Render("D3D11: no composition swap chain for the picture".into())
-                })?;
-            dcomp_windows::set_video(hwnd.0 as isize, Some(&made.0))
-                .map_err(|e| PlayerError::Render(format!("D3D11: picture layer: {e}")))?;
-            (made, None)
-        } else {
-            let composed = if no_dcomp {
-                None
-            } else {
-                self.composition_swapchain(hwnd, width, height, format)
-            };
-            match composed {
-                Some((swapchain, tree)) => (swapchain, Some(tree)),
-                None => (self.hwnd_swapchain(hwnd, width, height, format)?, None),
-            }
-        };
+        // A composition swap chain: a window swap chain would cover the
+        // interface.
+        let (swapchain, flags) = self
+            .composition_swapchain(width, height, format)
+            .ok_or_else(|| {
+                PlayerError::Render("D3D11: no composition swap chain for the picture".into())
+            })?;
+        dcomp_windows::set_video(hwnd.0 as isize, Some(&swapchain))
+            .map_err(|e| PlayerError::Render(format!("D3D11: picture layer: {e}")))?;
         let latency = Self::latency_object(&swapchain, flags);
         // SAFETY: DXGI calls on live objects.
         unsafe {
@@ -1376,7 +1115,6 @@ impl D3d11Renderer {
         self.target = Target::Window(WindowTarget {
             hwnd,
             swapchain,
-            _composition: composition,
             hdr_allowed,
             format,
             hdr_metadata: None,
@@ -1386,7 +1124,6 @@ impl D3d11Renderer {
             occluded: false,
             probed_at: Instant::now(),
             skipped_draw: false,
-            under_ui: self.under_ui,
         });
         self.width = width;
         self.height = height;
@@ -1396,7 +1133,7 @@ impl D3d11Renderer {
 
     /// A composition swap chain on this device and the flags it was made
     /// with (the caller gives it to a visual).
-    fn composition_swapchain_only(
+    fn composition_swapchain(
         &self,
         width: u32,
         height: u32,
@@ -1407,7 +1144,7 @@ impl D3d11Renderer {
             DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
         ] {
             for flags in Self::SWAP_FLAGS {
-                let desc = Self::swapchain_desc(width, height, format, effect, true, flags);
+                let desc = Self::swapchain_desc(width, height, format, effect, flags);
                 // SAFETY: swap chain creation on a live device and factory.
                 let made = unsafe {
                     self.factory.CreateSwapChainForComposition(
@@ -1453,7 +1190,6 @@ impl D3d11Renderer {
         height: u32,
         format: DXGI_FORMAT,
         effect: DXGI_SWAP_EFFECT,
-        composition: bool,
         flags: u32,
     ) -> DXGI_SWAP_CHAIN_DESC1 {
         DXGI_SWAP_CHAIN_DESC1 {
@@ -1469,111 +1205,9 @@ impl D3d11Renderer {
             BufferCount: 2,
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: effect,
-            AlphaMode: if composition {
-                DXGI_ALPHA_MODE_IGNORE
-            } else {
-                DXGI_ALPHA_MODE_UNSPECIFIED
-            },
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
             Flags: flags,
         }
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn composition_swapchain(
-        &self,
-        hwnd: HWND,
-        width: u32,
-        height: u32,
-        format: DXGI_FORMAT,
-    ) -> Option<(
-        (IDXGISwapChain1, u32),
-        (
-            IDCompositionDevice,
-            IDCompositionTarget,
-            IDCompositionVisual,
-        ),
-    )> {
-        let create = DCOMP
-            .get_or_init(|| {
-                load_system::<DCompositionCreateDeviceFn>(
-                    "dcomp.dll",
-                    b"DCompositionCreateDevice\0",
-                )
-            })
-            .as_ref()
-            .ok()?;
-        // SAFETY: DirectComposition / DXGI calls with owned results.
-        unsafe {
-            let dxgi_device: IDXGIDevice = self.device.cast().ok()?;
-            let mut raw = std::ptr::null_mut();
-            (create.func)(dxgi_device.as_raw(), &IDCompositionDevice::IID, &mut raw)
-                .ok()
-                .ok()?;
-            if raw.is_null() {
-                return None;
-            }
-            let dcomp = IDCompositionDevice::from_raw(raw);
-            let target = dcomp.CreateTargetForHwnd(hwnd, true).ok()?;
-            let visual = dcomp.CreateVisual().ok()?;
-            let mut swapchain = None;
-            'create: for effect in [
-                DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-            ] {
-                for flags in Self::SWAP_FLAGS {
-                    let desc = Self::swapchain_desc(width, height, format, effect, true, flags);
-                    if let Ok(sc) = self.factory.CreateSwapChainForComposition(
-                        &self.device,
-                        &desc,
-                        None::<&IDXGIOutput>,
-                    ) {
-                        swapchain = Some((sc, flags));
-                        break 'create;
-                    }
-                }
-            }
-            let (swapchain, flags) = swapchain?;
-            visual.SetContent(&swapchain).ok()?;
-            target.SetRoot(&visual).ok()?;
-            dcomp.Commit().ok()?;
-            Some(((swapchain, flags), (dcomp, target, visual)))
-        }
-    }
-
-    /// A flip-model swap chain for `hwnd` and the flags it was made with.
-    fn hwnd_swapchain(
-        &self,
-        hwnd: HWND,
-        width: u32,
-        height: u32,
-        format: DXGI_FORMAT,
-    ) -> Result<(IDXGISwapChain1, u32)> {
-        let mut last = None;
-        for effect in [
-            DXGI_SWAP_EFFECT_FLIP_DISCARD,
-            DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-        ] {
-            for flags in Self::SWAP_FLAGS {
-                let desc = Self::swapchain_desc(width, height, format, effect, false, flags);
-                // SAFETY: swap chain creation for a window of this process.
-                match unsafe {
-                    self.factory.CreateSwapChainForHwnd(
-                        &self.device,
-                        hwnd,
-                        &desc,
-                        None,
-                        None::<&IDXGIOutput>,
-                    )
-                } {
-                    Ok(sc) => return Ok((sc, flags)),
-                    Err(e) => last = Some(e),
-                }
-            }
-        }
-        Err(render_err(
-            "CreateSwapChainForHwnd",
-            last.unwrap_or_else(windows::core::Error::empty),
-        ))
     }
 
     fn create_back_buffer_view(&mut self) -> Result<()> {
@@ -1595,8 +1229,8 @@ impl D3d11Renderer {
         Ok(())
     }
 
-    /// Resizes the swap chain (window) or the internal and shared textures
-    /// to `width` x `height` physical pixels. A lost device is recreated.
+    /// Resizes the swap chain to `width` x `height` physical pixels. A lost
+    /// device is recreated.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
         self.resize_inner(width, height, true)
     }
@@ -1630,11 +1264,7 @@ impl D3d11Renderer {
                 self.height = height;
                 self.create_back_buffer_view()
             }
-            Target::Offscreen | Target::Shared(_) => {
-                self.width = width;
-                self.height = height;
-                self.create_internal_target()
-            }
+            Target::Detached => Err(PlayerError::Render("D3D11: no swap chain".into())),
         }
     }
 
@@ -1645,76 +1275,6 @@ impl D3d11Renderer {
             self.context.ClearState();
             self.context.Flush();
         }
-    }
-
-    /// The internal BGRA8 target (and the shared texture in texture mode).
-    fn create_internal_target(&mut self) -> Result<()> {
-        // SAFETY: resource creation on a live device.
-        unsafe {
-            let mut internal = None;
-            self.device
-                .CreateTexture2D(
-                    &texture_desc(
-                        self.width,
-                        self.height,
-                        DXGI_FORMAT_B8G8R8A8_UNORM,
-                        (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-                        0,
-                    ),
-                    None,
-                    Some(&mut internal),
-                )
-                .map_err(|e| render_err("CreateTexture2D (target)", e))?;
-            let internal: ID3D11Texture2D =
-                internal.ok_or_else(|| PlayerError::Render("D3D11: no target texture".into()))?;
-            let mut rtv = None;
-            self.device
-                .CreateRenderTargetView(&internal, None, Some(&mut rtv))
-                .map_err(|e| render_err("CreateRenderTargetView", e))?;
-            self.rtv = rtv;
-            self.internal = Some(internal);
-            if let Target::Shared(shared) = &mut self.target {
-                let mut texture = None;
-                self.device
-                    .CreateTexture2D(
-                        &texture_desc(
-                            self.width,
-                            self.height,
-                            DXGI_FORMAT_B8G8R8A8_UNORM,
-                            (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-                            D3D11_RESOURCE_MISC_SHARED.0 as u32,
-                        ),
-                        None,
-                        Some(&mut texture),
-                    )
-                    .map_err(|e| render_err("CreateTexture2D (shared)", e))?;
-                let texture: ID3D11Texture2D = texture
-                    .ok_or_else(|| PlayerError::Render("D3D11: no shared texture".into()))?;
-                let handle = texture
-                    .cast::<IDXGIResource>()
-                    .and_then(|r| r.GetSharedHandle())
-                    .map_err(|e| render_err("IDXGIResource::GetSharedHandle", e))?;
-                let mut query = None;
-                self.device
-                    .CreateQuery(
-                        &D3D11_QUERY_DESC {
-                            Query: D3D11_QUERY_EVENT,
-                            MiscFlags: 0,
-                        },
-                        Some(&mut query),
-                    )
-                    .map_err(|e| render_err("CreateQuery", e))?;
-                let query =
-                    query.ok_or_else(|| PlayerError::Render("D3D11: no event query".into()))?;
-                *shared = Some(SharedTarget {
-                    texture,
-                    handle,
-                    query,
-                    ready: false,
-                });
-            }
-        }
-        Ok(())
     }
 
     /// Picture controls, HDR mapping and scaling from the next draw on
@@ -1784,12 +1344,6 @@ impl D3d11Renderer {
             .map_or((0.0, 0.0), |d| (d.sdr_white_nits, d.peak_nits))
     }
 
-    /// The decoder's textures can be drawn without a copy: the presenter
-    /// is on the shared device.
-    pub fn draws_decoder_textures(&self) -> bool {
-        self.shared.is_some()
-    }
-
     /// Looks at the display under the window again (at most twice a
     /// second): after the window moved to another display, or the
     /// display's HDR mode or SDR white level changed, the HDR output is
@@ -1836,16 +1390,15 @@ impl D3d11Renderer {
                 };
                 display_for_window(&factory, w.hwnd)
             }
-            _ => None,
+            Target::Detached => None,
         }
     }
 
-    /// Switches a window surface between HDR10 (`R10G10B10A2`, ST 2084 /
+    /// Switches the surface between HDR10 (`R10G10B10A2`, ST 2084 /
     /// BT.2020) and SDR (`B8G8R8A8`, sRGB / BT.709). HDR10 needs `hdr`,
     /// the window's `hdr_allowed`, Windows HDR on for the display and the
     /// swap chain's support; otherwise the surface is SDR. `transfer` is
     /// the content's (HLG is converted to PQ on an HDR10 surface).
-    /// Shared and offscreen targets are always SDR.
     pub fn set_hdr_output(&mut self, hdr: bool, transfer: TransferFunction) -> HdrSurfaceState {
         self.hdr_request = Some((hdr, transfer));
         let found = self.display();
@@ -2230,9 +1783,7 @@ impl D3d11Renderer {
 
     /// Draws a hardware decoder's picture straight from its Direct3D 11
     /// texture (no copy to system memory, no upload), like
-    /// [`render_frame`](Self::render_frame). Needs a presenter on the
-    /// device shared with the decoder
-    /// ([`draws_decoder_textures`](Self::draws_decoder_textures)).
+    /// [`render_frame`](Self::render_frame).
     pub fn render_texture_frame(
         &mut self,
         frame: &ZeroCopyFrame,
@@ -2309,7 +1860,11 @@ impl D3d11Renderer {
         let static_metadata = frame.dovi.map_or(*frame.hdr_metadata, |d| {
             frame.hdr_metadata.merge_fallback(&d.hdr_metadata())
         });
-        let peak = source_peak_nits(transfer, &tone_metadata, self.forced_peak);
+        let peak = if self.output_pq {
+            source_peak_nits(transfer, &tone_metadata, self.forced_peak)
+        } else {
+            unmeasured_peak_nits(transfer, &tone_metadata, self.forced_peak)
+        };
         let static_peak = source_peak_nits(transfer, &static_metadata, self.forced_peak);
         let dovi_on = dovi.is_some_and(|d| self.upload_dovi(d));
         let surface = (self.width, self.height);
@@ -2423,11 +1978,7 @@ impl D3d11Renderer {
     /// mapping from picture UV to its texture UV (scale.xy, offset.zw).
     /// The views of a slice are kept: decoders cycle through a small pool.
     fn bind_texture(&mut self, picture: &D3d11Picture, meta: PictureMeta<'_>) -> Result<[f32; 4]> {
-        let on_this_device = self
-            .shared
-            .as_ref()
-            .is_some_and(|shared| Arc::ptr_eq(shared, picture.device()));
-        if !on_this_device {
+        if !Arc::ptr_eq(&self.shared, picture.device()) {
             return Err(PlayerError::Render(
                 "D3D11: the picture's texture is on another device".into(),
             ));
@@ -2640,15 +2191,14 @@ impl D3d11Renderer {
         true
     }
 
-    /// Before a draw: notices a device removed since the last frame (also
-    /// where nothing presents, like the shared texture), recreates a lost
-    /// one, and attaches the window again if that failed before.
+    /// Before a draw: notices a device removed since the last frame, recreates
+    /// a lost one, and attaches the window again if that failed before.
     fn ensure_device(&mut self) -> Result<()> {
         if self.device_lost.is_none() {
             // SAFETY: plain query; S_OK while the device works.
             if let Err(e) = unsafe { self.device.GetDeviceRemovedReason() } {
                 self.device_lost = Some(e.code());
-            } else if self.shared.as_ref().is_some_and(|s| s.is_lost()) {
+            } else if self.shared.is_lost() {
                 // The decoder found the shared device gone first.
                 self.device_lost = Some(DXGI_ERROR_DEVICE_REMOVED);
             }
@@ -2663,10 +2213,9 @@ impl D3d11Renderer {
     }
 
     /// Recreates the device after a loss (driver update or crash, TDR,
-    /// GPU removed), then everything made on it: the pipeline, the
-    /// window's swap chain with its HDR mode (or the internal and shared
-    /// textures). Shaders and planes follow on the next draw, which
-    /// uploads the picture again. If no new device can be made yet, the
+    /// GPU removed), then everything made on it: the pipeline and the swap
+    /// chain with its HDR mode. Shaders and planes follow on the next draw,
+    /// which uploads the picture again. If no new device can be made yet, the
     /// loss stays noted and the next draw tries again.
     fn recover_device(&mut self) -> Result<()> {
         let lost = self.device_lost.unwrap_or(DXGI_ERROR_DEVICE_REMOVED);
@@ -2680,31 +2229,16 @@ impl D3d11Renderer {
             lost.0 as u32,
             reason.0 as u32
         );
-        let bundle = match self.shared.take() {
-            // The shared device: whoever notices the loss first marks it,
-            // and decoder and presenter meet again on the next one.
-            Some(old) => {
-                old.mark_lost();
-                let fresh = d3d11_windows::shared_device()
-                    .map_err(|e| PlayerError::Render(format!("D3D11: {e}")));
-                match fresh {
-                    Ok(fresh) => {
-                        let bundle = shared_bundle(&fresh);
-                        self.shared = Some(fresh);
-                        bundle?
-                    }
-                    Err(e) => {
-                        self.shared = Some(old);
-                        return Err(e);
-                    }
-                }
-            }
-            None => create_device(self.adapter_luid)?,
-        };
+        // The shared device: whoever notices the loss first marks it, and
+        // decoder and presenter meet again on the next one.
+        self.shared.mark_lost();
+        self.shared = d3d11_windows::shared_device()
+            .map_err(|e| PlayerError::Render(format!("D3D11: {e}")))?;
+        let bundle = shared_bundle(&self.shared)?;
         let pipeline = create_pipeline(&bundle)?;
         let window = match &self.target {
             Target::Window(w) => Some((w.hwnd, w.hdr_allowed)),
-            _ => self.reattach.take(),
+            Target::Detached => self.reattach.take(),
         };
         self.texture_views.clear();
         self.bound_texture = None;
@@ -2713,7 +2247,6 @@ impl D3d11Renderer {
         // window takes one flip-model swap chain at a time, and D3D11 only
         // lets go of the back buffers once the context is cleared.
         self.rtv = None;
-        self.internal = None;
         self.planes = None;
         self.last_upload = None;
         self.ps = None;
@@ -2723,10 +2256,7 @@ impl D3d11Renderer {
             self.context.ClearState();
             self.context.Flush();
         }
-        self.target = match self.target {
-            Target::Shared(_) => Target::Shared(None),
-            Target::Window(_) | Target::Offscreen => Target::Offscreen,
-        };
+        self.target = Target::Detached;
         self.output_pq = false;
         self.dynamic_planes = bundle.dynamic_planes();
         self.device = bundle.device;
@@ -2749,7 +2279,6 @@ impl D3d11Renderer {
         log::info!("d3d11: device recreated on {}", self.adapter_name);
         match window {
             Some((hwnd, hdr_allowed)) => self.attach_after_recovery(hwnd, hdr_allowed),
-            None if self.width > 0 && self.height > 0 => self.create_internal_target(),
             None => Ok(()),
         }
     }
@@ -2758,7 +2287,7 @@ impl D3d11Renderer {
     /// mode asked for last; on failure tried again before the next draw.
     fn attach_after_recovery(&mut self, hwnd: HWND, hdr_allowed: bool) -> Result<()> {
         if let Err(e) = self.attach_window(hwnd, hdr_allowed) {
-            self.target = Target::Offscreen;
+            self.target = Target::Detached;
             self.rtv = None;
             self.reattach = Some((hwnd, hdr_allowed));
             return Err(e);
@@ -2952,10 +2481,8 @@ impl D3d11Renderer {
         Ok(())
     }
 
-    /// Shows what was drawn: `Present(1, 0)` on a window; on a shared
-    /// texture copies the picture over and waits (bounded) for the GPU so
-    /// Flutter never samples a half-written frame. A lost device is
-    /// recreated (the picture is lost: an error, and
+    /// Shows what was drawn: `Present(1, 0)`. A lost device is recreated (the
+    /// picture is lost: an error, and
     /// [`take_redraw_request`](Self::take_redraw_request) asks for it again).
     pub fn present(&mut self) -> Result<()> {
         if let Target::Window(window) = &mut self.target {
@@ -2992,74 +2519,12 @@ impl D3d11Renderer {
                     return Err(render_err("IDXGISwapChain::Present", hr.into()));
                 }
             }
-            Target::Shared(Some(shared)) => {
-                let Some(internal) = &self.internal else {
-                    return Err(PlayerError::Render("D3D11: nothing drawn".into()));
-                };
-                // SAFETY: copy between same-size BGRA8 textures and an
-                // event query polled until the GPU passed it.
-                let mut lost = None;
-                unsafe {
-                    self.context.CopyResource(&shared.texture, internal);
-                    self.context.End(&shared.query);
-                    self.context.Flush();
-                    let deadline = Instant::now() + SHARED_SYNC_TIMEOUT;
-                    let mut polls = 0u32;
-                    loop {
-                        let mut done = BOOL(0);
-                        let polled = self.context.GetData(
-                            &shared.query,
-                            Some((&mut done as *mut BOOL).cast()),
-                            std::mem::size_of::<BOOL>() as u32,
-                            0,
-                        );
-                        if let Err(e) = &polled {
-                            lost = Some(e.code()).filter(|&hr| is_device_lost(hr));
-                        }
-                        if polled.is_err() || done.as_bool() || Instant::now() >= deadline {
-                            break;
-                        }
-                        // A few quick polls catch an almost finished copy;
-                        // then sleep, so the raster thread never spins a
-                        // core at 100% while the GPU works.
-                        polls += 1;
-                        if polls <= SHARED_SYNC_SPINS {
-                            std::thread::yield_now();
-                        } else {
-                            std::thread::sleep(SHARED_SYNC_SLEEP);
-                        }
-                    }
-                }
-                if let Some(hr) = lost {
-                    // Flutter must not sample the dead texture; the next
-                    // draw recreates the device and a new shared texture.
-                    shared.ready = false;
-                    self.device_lost = Some(hr);
-                    return Err(render_err("ID3D11DeviceContext::GetData", hr.into()));
-                }
-                shared.ready = true;
-            }
-            Target::Shared(None) => {
-                return Err(PlayerError::Render("D3D11: no shared texture yet".into()));
-            }
-            Target::Offscreen => {
-                // SAFETY: plain flush.
-                unsafe { self.context.Flush() };
+            Target::Detached => {
+                return Err(PlayerError::Render("D3D11: no swap chain".into()));
             }
         }
         self.frames_presented += 1;
         Ok(())
-    }
-
-    /// The shared texture's DXGI handle and size, once a picture was
-    /// presented into it (texture mode only).
-    pub fn shared_handle(&self) -> Option<(*mut c_void, u32, u32)> {
-        match &self.target {
-            Target::Shared(Some(shared)) if shared.ready => {
-                Some((shared.handle.0, self.width, self.height))
-            }
-            _ => None,
-        }
     }
 }
 

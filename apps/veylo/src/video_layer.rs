@@ -213,9 +213,44 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// A picture the GPU drew on the layer and lost with the layer's Surface (Home, screen off).
+/// The interface may see the picture go, and draw more frames, before the new Surface is there:
+/// the loss is remembered until then. Paused, nothing else would bring the picture back.
+#[derive(Debug, Default)]
+pub struct LostPicture(bool);
+
+impl LostPicture {
+    /// Once per interface frame, with whether a picture went just now. Returns whether the
+    /// stream should show its picture again.
+    pub fn ask_again(&mut self, lost: bool, has_surface: bool, paused: bool) -> bool {
+        self.0 |= lost;
+        // While playing the next picture finds the new Surface by itself.
+        has_surface && std::mem::take(&mut self.0) && paused
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: a paused HDR film drawn by the GPU stayed black after Home when an interface
+    /// frame ran before the new Surface was there.
+    #[test]
+    fn a_lost_picture_is_asked_for_once_there_is_a_surface() {
+        let mut lost = LostPicture::default();
+        assert!(!lost.ask_again(false, true, true), "nothing lost");
+        // Home: the picture goes, more frames follow without a Surface.
+        assert!(!lost.ask_again(true, false, true));
+        assert!(!lost.ask_again(false, false, true));
+        // Back: asked for with the first frame that has one, and only once.
+        assert!(lost.ask_again(false, true, true));
+        assert!(!lost.ask_again(false, true, true));
+        // The Surface was replaced between two frames.
+        assert!(lost.ask_again(true, true, true));
+        // Playing: the next picture comes anyway, and the loss is not kept for a later pause.
+        assert!(!lost.ask_again(true, true, false));
+        assert!(!lost.ask_again(false, true, true));
+    }
 
     fn neutral() -> VideoRenderSettings {
         VideoRenderSettings::default()

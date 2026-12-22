@@ -71,8 +71,10 @@ struct Core {
     dirty: bool,
     /// The layer failed in this session: the interface draws.
     failed: bool,
-    /// A picture of this session was presented on the layer.
+    /// A picture was presented on this output.
     shown: bool,
+    /// Counts sessions: a window that arrives for one that ended meanwhile goes back.
+    session: u64,
     info: DrawInfo,
 }
 
@@ -83,7 +85,7 @@ unsafe impl Send for Core {}
 /// What became of a picture handed to the layer.
 #[allow(clippy::large_enum_variant)] // the picture comes back as it was handed over
 pub enum Shown {
-    /// On the layer. `first`: the first of this session (the interface looks again, to open
+    /// On the layer. `first`: the first on this window (the interface looks again, to open
     /// its window onto the layer).
     Drawn { first: bool, zero_copy: bool },
     /// Not for the layer: the interface's renderer draws it.
@@ -124,15 +126,24 @@ impl HdrLayer {
             .as_ref()
             .is_some_and(|t| !provider.valid(t.token))
             || core.output.as_ref().is_some_and(|o| o.0.signal() != signal);
-        let mut old = if stale { release(&mut core) } else { None };
+        let old = if stale { release(&mut core) } else { None };
         if core.output.is_none() {
+            // `take` waits for the Surface and for an older decoder to let go of it, seconds at
+            // worst: without the lock, which the interface takes every frame.
+            let session = core.session;
+            drop(core);
+            drop(old);
             let (w, h) = display_size(&frame);
             let Some(taken) = provider.take(w, h) else {
                 // No Surface (yet): the interface draws, and the next picture asks again.
-                drop(core);
-                drop(old);
                 return Shown::Refused(frame);
             };
+            core = self.core();
+            if core.session != session || core.output.is_some() {
+                drop(core);
+                provider.give_back(taken.token, taken.window);
+                return Shown::Refused(frame);
+            }
             // SAFETY: the window `take` acquired for us; nothing else renders into it until it
             // is given back (the provider's hand-over).
             match unsafe { EglWindowOutput::new(taken.window, signal) } {
@@ -150,8 +161,6 @@ impl HdrLayer {
                     eprintln!("veylo: the video layer cannot show HDR from the GPU: {e}");
                     provider.give_back(taken.token, taken.window);
                     core.failed = true;
-                    drop(core);
-                    drop(old);
                     return Shown::Refused(frame);
                 }
             }
@@ -172,7 +181,6 @@ impl HdrLayer {
                 let replaced = core.frame.replace(frame);
                 drop(core);
                 drop(replaced);
-                drop(old.take());
                 Shown::Drawn { first, zero_copy }
             }
             Err(e) => {
@@ -181,15 +189,15 @@ impl HdrLayer {
                 let gone = release(&mut core);
                 drop(core);
                 drop(gone);
-                drop(old);
                 Shown::Refused(frame)
             }
         }
     }
 
     /// Once per interface frame: lets the window go as soon as a decoder or Android wants it
-    /// back, and draws the held picture again when the settings changed (paused).
-    pub fn tick(&self) {
+    /// back, and draws the held picture again when the settings changed (paused). Returns whether
+    /// a picture went with the window.
+    pub fn tick(&self) -> bool {
         let mut core = self.core();
         let revoked = core
             .taken
@@ -198,8 +206,7 @@ impl HdrLayer {
         if revoked {
             let old = release(&mut core);
             drop(core);
-            drop(old);
-            return;
+            return old.is_some();
         }
         if core.dirty {
             core.dirty = false;
@@ -211,6 +218,7 @@ impl HdrLayer {
                 }
             }
         }
+        false
     }
 
     pub fn set_settings(&self, settings: VideoRenderSettings) {
@@ -227,7 +235,7 @@ impl HdrLayer {
         let mut core = self.core();
         let old = release(&mut core);
         core.failed = false;
-        core.shown = false;
+        core.session += 1;
         drop(core);
         drop(old);
     }
@@ -249,6 +257,7 @@ impl HdrLayer {
 fn release(core: &mut Core) -> Option<EngineFrame> {
     // The surface goes before the window is handed on.
     core.output = None;
+    core.shown = false;
     if let Some(t) = core.taken.take() {
         if let Some(p) = policy::display_surface() {
             p.give_back(t.token, t.window);
