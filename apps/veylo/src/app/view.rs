@@ -30,6 +30,8 @@ pub(in crate::app) struct Tv {
     pub hinted: bool,
     /// The remote, for a page that moves its own focus (see `tv_kit::Keys`).
     pub keys: tv_kit::Keys,
+    /// Back's own presses, without a held key's repeats.
+    pub back: tv_kit::BackKey,
     /// The place on the open title page.
     pub title: tv_title::TitleNav,
     pub search: tv_search::SearchNav,

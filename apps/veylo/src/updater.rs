@@ -400,16 +400,17 @@ pub async fn watch(tell: impl Fn(Release)) {
 
 /// A release `found` while the app runs, for the update pill: a version not offered yet comes
 /// forward, also after Later; the one already offered changes nothing on screen. An update being
-/// installed is left alone.
-pub fn offer_found(offered: &mut Option<Release>, step: &mut Step, found: Release) {
+/// installed is left alone. Whether this version is a new one.
+pub fn offer_found(offered: &mut Option<Release>, step: &mut Step, found: Release) -> bool {
     if *step == Step::Working {
-        return;
+        return false;
     }
     let new = offered.as_ref().is_none_or(|r| r.version != found.version);
     if new && *step != Step::Permission {
         *step = Step::Offer;
     }
     *offered = Some(found);
+    new
 }
 
 /// One release check: `Ok(Some)` a newer release with a verified checksum, `Ok(None)` up to date or

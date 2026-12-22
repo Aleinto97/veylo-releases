@@ -1579,6 +1579,26 @@ impl Notice {
             rows,
         }
     }
+    /// The remote stays on the buttons: the button an arrow leads to, or the first when none has
+    /// the focus. The controls behind the panel show no focus of their own on a television.
+    pub(super) fn travel(&self, ctx: &egui::Context, hid: egui::Id) -> Option<egui::Id> {
+        let ids: Vec<_> = self
+            .buttons
+            .iter()
+            .map(|(b, _)| hid.with(b.key()))
+            .collect();
+        let focused = ctx.memory(|m| m.focused());
+        let at = focused.and_then(|f| ids.iter().position(|i| *i == f));
+        let step = ctx.input(|i| {
+            let n = |k| i.num_presses(k) as i32;
+            n(Key::ArrowRight) + n(Key::ArrowDown) - n(Key::ArrowLeft) - n(Key::ArrowUp)
+        });
+        ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        let to = at.map_or(0, |at| {
+            (at as i32 + step).clamp(0, ids.len() as i32 - 1) as usize
+        });
+        (at != Some(to)).then(|| ids[to])
+    }
     /// Paints the panel and its buttons; returns the one pressed.
     pub(super) fn show(
         &self,

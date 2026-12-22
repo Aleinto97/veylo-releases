@@ -675,6 +675,7 @@ impl App {
         if let Some(step) = preview {
             a.update = Some(crate::updater::Release::preview("9.9.9"));
             a.update_step = step;
+            a.tell_update();
         } else if crate::updater::enabled() {
             let jobs = a.jobs.clone();
             if let Ok(runtime) = backend::runtime() {
@@ -958,6 +959,17 @@ impl App {
             if let Some(error) = crate::android::update_error() {
                 self.update_step = Step::Failed(error);
             }
+        }
+    }
+    /// A television has no update pill (its buttons would be out of the remote's reach): it is
+    /// told once where the update is, and Settings wears a dot.
+    fn tell_update(&mut self) {
+        if let Some(release) = self.update.as_ref().filter(|_| crate::is_tv()) {
+            let line = format!(
+                "Veylo {} is available in Settings, Privacy & About",
+                release.version
+            );
+            self.notify(line);
         }
     }
     /// Update pressed (the pill, or Settings): download, verify and install the offered release.
@@ -1964,7 +1976,10 @@ impl App {
                     }
                 }
                 Msg::Update(release) => {
-                    crate::updater::offer_found(&mut self.update, &mut self.update_step, release);
+                    if crate::updater::offer_found(&mut self.update, &mut self.update_step, release)
+                    {
+                        self.tell_update();
+                    }
                 }
                 Msg::UpdateDone(result) => {
                     self.update_step = crate::updater::Step::after(result);
@@ -2373,17 +2388,15 @@ impl eframe::App for App {
                 }
             }
         }
+        if crate::is_tv() {
+            // One press of Back is one step: held a moment long it must not walk out of the
+            // player, the page and the app.
+            let now = raw_input.time.unwrap_or_else(|| ctx.input(|i| i.time));
+            self.tv.back.hook(now, &mut raw_input.events);
+        }
         if self.player.is_some() {
             self.wheel.reset();
             self.touch.reset(ctx, &mut raw_input.events);
-            // The remote's Play/Pause pauses and plays, like Space.
-            for e in &mut raw_input.events {
-                if let Event::Key { key, .. } = e {
-                    if *key == crate::MEDIA_PLAY {
-                        *key = Key::Space;
-                    }
-                }
-            }
         } else {
             // The wheel first, so the touch scroller's own wheel deltas are not boosted.
             let now = raw_input.time.unwrap_or_else(|| ctx.input(|i| i.time));

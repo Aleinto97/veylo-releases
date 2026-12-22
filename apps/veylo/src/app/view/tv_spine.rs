@@ -188,6 +188,14 @@ impl App {
                     self.tv.spine.resume = true;
                     self.tv_spine_close(ctx);
                 }
+                Key::Enter if self.detail.is_some() => {
+                    // OK on the section already lit, from a title's page: that section.
+                    if let Some((page, _, _)) = SECTIONS.get(self.tv.spine.at) {
+                        self.nav(*page);
+                    }
+                    self.tv.spine.back_to = None;
+                    self.tv_spine_close(ctx);
+                }
                 Key::ArrowRight | Key::Escape | Key::Enter => self.tv_spine_close(ctx),
                 _ => {}
             }
@@ -202,7 +210,10 @@ impl App {
         // The focus arrived on an entry from the page (Up from its top row): open.
         if let Some(f) = focused {
             if is_entry(f) {
-                if !self.tv.spine.open {
+                // Left from Settings' rows goes to its categories first, also from a row with
+                // none of them beside it.
+                let left = self.tv.spine.left_from.is_some();
+                if !self.tv.spine.open && !(left && self.tv_settings_left(ctx, f)) {
                     let back = self.tv.spine.page_focus;
                     self.tv_spine_open(ctx, back);
                 }

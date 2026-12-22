@@ -47,6 +47,51 @@ fn step(nav: &mut SettingsNav, key: TvKey) -> Ask {
     }
     Ask::None
 }
+fn cat_id(i: usize) -> Id {
+    Id::unique(("tv-settings-cat", i))
+}
+impl SettingsNav {
+    /// Keep the remote on a control of the rows, or give it back to the categories.
+    fn follow(&mut self, ctx: &Context, keys: bool) {
+        let stops = tvnav::stops(ctx);
+        match ctx.memory(|m| m.focused()) {
+            // Left from a row: egui's own travel went on to a category's name.
+            Some(f) if (0..CATS.len()).any(|i| cat_id(i) == f) => {
+                self.inside = false;
+                ctx.memory_mut(|m| m.surrender_focus(f));
+                ctx.request_repaint();
+            }
+            Some(f) => {
+                let Some(s) = stops.iter().find(|s| s.id == f) else {
+                    return;
+                };
+                self.at = Some(s.rect.center());
+                // From the left end of its row Left goes back. egui would look in the rows above
+                // and below as well, and light a control there.
+                let left = keys
+                    && !ctx.text_edit_focused()
+                    && ctx.input(|i| i.key_pressed(Key::ArrowLeft));
+                let beside = |r: &Rect| {
+                    r.center().x < s.rect.left() && r.y_range().contains(s.rect.center().y)
+                };
+                if left && !stops.iter().any(|o| beside(&o.rect)) {
+                    self.inside = false;
+                    ctx.memory_mut(|m| {
+                        m.surrender_focus(f);
+                        m.move_focus(egui::FocusDirection::None);
+                    });
+                    ctx.request_repaint();
+                }
+            }
+            // A row whose value changed can come back as a new control: the remote stays on
+            // whatever now stands where it was. With nothing there, the list has it again.
+            None => match self.at.and_then(|p| tvnav::at(&stops, p)) {
+                Some(id) => ctx.memory_mut(|m| m.request_focus(id)),
+                None => self.inside = false,
+            },
+        }
+    }
+}
 impl App {
     /// The category list at the left of Settings. The rows at the right are the page body.
     pub(super) fn tv_settings_list(&mut self, ui: &mut Ui, screen: Rect, keys: bool) {
@@ -61,21 +106,8 @@ impl App {
                 None => self.tv.settings.inside = false,
             }
         }
-        // A row whose value changed can come back as a new control: the remote stays on
-        // whatever now stands where it was. With nothing there, the list has it again.
         if self.tv.settings.inside {
-            let stops = tvnav::stops(&ctx);
-            match ctx.memory(|m| m.focused()) {
-                Some(f) => {
-                    if let Some(s) = stops.iter().find(|s| s.id == f) {
-                        self.tv.settings.at = Some(s.rect.center());
-                    }
-                }
-                None => match self.tv.settings.at.and_then(|p| tvnav::at(&stops, p)) {
-                    Some(id) => ctx.memory_mut(|m| m.request_focus(id)),
-                    None => self.tv.settings.inside = false,
-                },
-            }
+            self.tv.settings.follow(&ctx, keys);
         } else {
             self.tv.settings.at = None;
             // While the list has the remote no row wears a focus ring (one the spine handed
@@ -124,7 +156,7 @@ impl App {
         let width = PANE - 40. - LEFT;
         for (i, (name, icon)) in CATS.iter().enumerate() {
             let r = Rect::from_min_size(at(LEFT, 210. + i as f32 * 86.), vec2(width, 74.) * u);
-            let resp = ui.interact(r, Id::unique(("tv-settings-cat", i)), Sense::click());
+            let resp = ui.interact(r, cat_id(i), Sense::click());
             let chosen = self.tv.settings.cat == i;
             let on = chosen && keys && !inside && !self.tv.pointer.on;
             let lit = f32::from(u8::from(on || (self.tv.pointer.on && resp.hovered())));
@@ -228,5 +260,74 @@ mod tests {
         assert_eq!(step(&mut nav, TvKey::Left), Ask::Spine);
         step(&mut nav, TvKey::Right);
         assert!(nav.inside && nav.enter);
+    }
+    /// Regression: egui's own Left landed on a category's name, which the page did not know:
+    /// nothing was lit and Up, Down and OK did nothing.
+    #[test]
+    fn left_from_a_row_goes_back_to_the_categories() {
+        let ctx = Context::default();
+        let mut nav = SettingsNav {
+            inside: true,
+            ..Default::default()
+        };
+        // A field that has just opened is no stop yet: it keeps the remote.
+        let field = Id::unique("field");
+        ctx.memory_mut(|m| m.request_focus(field));
+        nav.follow(&ctx, true);
+        assert!(nav.inside);
+        ctx.memory_mut(|m| m.request_focus(cat_id(3)));
+        nav.follow(&ctx, true);
+        assert!(!nav.inside && ctx.memory(|m| m.focused()).is_none());
+        step(&mut nav, TvKey::Down);
+        assert_eq!(nav.cat, 1);
+    }
+    /// Regression: Left from a row with nothing beside it lit a control two rows down.
+    #[test]
+    fn left_goes_back_from_the_left_end_of_any_row() {
+        crate::TEST_TV.set(true);
+        let ctx = Context::default();
+        let mut nav = SettingsNav {
+            inside: true,
+            ..Default::default()
+        };
+        // A choice at the right edge, and under it a row of two buttons.
+        let at = [(500., 0.), (300., 60.), (420., 60.)];
+        let id = |i: usize| Id::unique(("stop", i));
+        let frame = |nav: &mut SettingsNav, key: Option<Key>| {
+            let press = |key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            let input = egui::RawInput {
+                events: key.map(press).into_iter().collect(),
+                ..Default::default()
+            };
+            let _ = crate::run_headless(&ctx, input, |ui| {
+                tvnav::page_layer(ui.ctx(), ui.layer_id());
+                nav.follow(ui.ctx(), true);
+                for (i, (x, y)) in at.into_iter().enumerate() {
+                    let r = Rect::from_min_size(pos2(x, y), vec2(90., 40.));
+                    tvnav::note(&ui.interact(r, id(i), Sense::click()));
+                }
+                tvnav::close_frame(ui.ctx());
+            });
+        };
+        let focused = || ctx.memory(|m| m.focused());
+        ctx.memory_mut(|m| m.request_focus(id(2)));
+        frame(&mut nav, None);
+        frame(&mut nav, None);
+        frame(&mut nav, Some(Key::ArrowLeft));
+        assert_eq!((nav.inside, focused()), (true, Some(id(1))));
+        for from in [1, 0] {
+            nav.inside = true;
+            ctx.memory_mut(|m| m.request_focus(id(from)));
+            frame(&mut nav, None);
+            frame(&mut nav, Some(Key::ArrowLeft));
+            assert_eq!((nav.inside, focused()), (false, None), "from {from}");
+        }
+        crate::TEST_TV.set(false);
     }
 }

@@ -136,10 +136,69 @@ pub(in crate::app) fn step(ctx: &Context, bar: Id) -> Option<Id> {
         return None;
     }
     let focused = ctx.memory(|m| m.focused())?;
+    if turn_page(ctx, focused, &want.presses) {
+        return None;
+    }
     let target = walk(&last(ctx), focused, &want.presses, bar)?;
     ctx.memory_mut(|m| m.request_focus(target));
     ctx.request_repaint();
     Some(target)
+}
+/// Whether a reading box can still turn up and down.
+#[derive(Clone, Copy)]
+struct Pages {
+    up: bool,
+    down: bool,
+}
+/// Up and Down on a reading box turn its pages while it has more that way.
+fn turn_page(ctx: &Context, focused: Id, presses: &[bool]) -> bool {
+    let (Some(pages), Some(&up)) = (ctx.data(|d| d.get_temp::<Pages>(focused)), presses.first())
+    else {
+        return false;
+    };
+    let turns = if up { pages.up } else { pages.down };
+    if turns {
+        ctx.data_mut(|d| d.insert_temp(focused, if up { 1.0_f32 } else { -1. }));
+        ctx.request_repaint();
+    }
+    turns
+}
+/// A long text in a scroller of its own, up to `height` tall. A television has no other control
+/// in it to scroll to, so there the box is one: Up and Down turn its pages, then go on.
+pub(in crate::app) fn reading_box(
+    ui: &mut egui::Ui,
+    name: &str,
+    height: f32,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    let id = Id::unique(name);
+    let turn = ui.data_mut(|d| d.remove_temp::<f32>(id)).unwrap_or(0.);
+    let area = egui::ScrollArea::vertical();
+    let area = if crate::is_tv() {
+        crate::glass::scroller(ui, area)
+    } else {
+        area
+    };
+    let out = area.id_salt(id).max_height(height).show(ui, |ui| {
+        if turn != 0. {
+            ui.scroll_with_delta(egui::vec2(0., turn * height * 0.85));
+        }
+        add(ui);
+    });
+    if !crate::is_tv() {
+        return;
+    }
+    let resp = ui.interact(out.inner_rect, id, egui::Sense::focusable_noninteractive());
+    note(&resp);
+    let y = out.state.clamped_offset().y;
+    let pages = Pages {
+        up: y > 1.,
+        down: y + out.inner_rect.height() < out.content_size.y - 1.,
+    };
+    ui.data_mut(|d| d.insert_temp(id, pages));
+    if resp.has_focus() {
+        crate::glass::ring(ui.painter(), out.inner_rect.expand(6.), 10.);
+    }
 }
 /// Where `presses` (true for Up) lead from `from`, one row each. Up from the top-most row
 /// goes to `bar` and ends the walk there (the bar is egui's); Down from the last row stays.
@@ -337,6 +396,58 @@ mod tests {
         );
         // Down then Up is back where it began: no move.
         assert_eq!(walk(&s, Id::unique(21u32), &[false, true], bar), None);
+    }
+    /// Regression: only the first page of the licences could be read with a remote.
+    #[test]
+    fn up_and_down_turn_a_reading_box_and_go_on_past_its_ends() {
+        crate::TEST_TV.set(true);
+        let ctx = Context::default();
+        let layer = LayerId::background();
+        let below = Id::unique("below");
+        let offset = std::cell::Cell::new(0.);
+        // One frame, with the vertical presses `swallow` took for it.
+        let frame = |presses: &[bool]| {
+            let _ = crate::run_headless(&ctx, RawInput::default(), |ui| {
+                let ctx = &ui.ctx().clone();
+                page_layer(ctx, layer);
+                if !presses.is_empty() {
+                    let want = Want {
+                        pass: ctx.cumulative_pass_nr(),
+                        presses: presses.to_vec(),
+                    };
+                    ctx.data_mut(|d| d.insert_temp(Id::unique(WANT), want));
+                    step(ctx, Id::unique("bar"));
+                }
+                egui::CentralPanel::default().show(ui, |ui| {
+                    reading_box(ui, "box", 200., |ui| {
+                        offset.set(ui.clip_rect().top() - ui.min_rect().top());
+                        ui.allocate_space(vec2(100., 500.));
+                    });
+                    let r = Rect::from_min_size(pos2(10., 400.), vec2(80., 30.));
+                    note(&ui.interact(r, below, egui::Sense::click()));
+                });
+                close_frame(ctx);
+            });
+        };
+        frame(&[]);
+        ctx.memory_mut(|m| m.request_focus(Id::unique("box")));
+        let press = |up: bool| {
+            frame(&[up]);
+            // The turn glides.
+            for _ in 0..60 {
+                frame(&[]);
+            }
+            (offset.get(), ctx.memory(|m| m.focused()))
+        };
+        let on_box = Some(Id::unique("box"));
+        let (one, at) = press(false);
+        assert!(one > 100. && at == on_box, "{one}");
+        let (two, at) = press(false);
+        assert!(two > one && at == on_box, "{two}");
+        assert_eq!(press(false), (two, Some(below)));
+        ctx.memory_mut(|m| m.request_focus(Id::unique("box")));
+        assert!(press(true).0 < two);
+        crate::TEST_TV.set(false);
     }
     /// Regression: a press taken in a frame that never acted on it (the player opened, a
     /// sheet took the keys) was replayed whenever the page next stepped.

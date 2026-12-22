@@ -216,6 +216,10 @@ pub(crate) const MEDIA_PLAY: egui::Key = egui::Key::MediaPlayPause;
 pub(crate) const MENU_KEY: egui::Key = egui::Key::Menu;
 /// Whether to lay the app out for a television and its remote (`VEYLO_TV` forces it anywhere).
 fn is_tv() -> bool {
+    #[cfg(test)]
+    if TEST_TV.get() {
+        return true;
+    }
     static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let forced = *FORCED.get_or_init(|| std::env::var_os("VEYLO_TV").is_some());
     // Android asks the activity once and keeps the answer (android.rs).
@@ -223,6 +227,11 @@ fn is_tv() -> bool {
     return forced || android::is_tv();
     #[cfg(not(target_os = "android"))]
     forced
+}
+#[cfg(test)]
+thread_local! {
+    /// The test on this thread runs as a television.
+    pub(crate) static TEST_TV: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 fn launch(mut opts: eframe::NativeOptions) {
     if backend::init().is_err() {

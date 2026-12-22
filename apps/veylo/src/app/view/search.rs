@@ -161,6 +161,7 @@ impl App {
         self.search_failed_addons.clear();
         self.search_short = false;
         self.search_films = false;
+        self.tv.search.restart();
     }
     /// Switch between title and vibe, keeping the typed text. A search that was already
     /// submitted is repeated in the new mode; one that was only typed waits for debounce or Enter.
@@ -189,6 +190,7 @@ impl App {
         }
         self.search_id += 1;
         self.searching = false;
+        self.tv.search.restart();
         let trimmed = self.query.trim().to_owned();
         if trimmed.is_empty() {
             self.clear_search();
@@ -199,6 +201,7 @@ impl App {
     /// Run `text` as a search in the current mode.
     pub(super) fn run(&mut self, text: &str) {
         self.query = text.to_owned();
+        self.tv.search.restart();
         self.search();
     }
     /// The results after the local refinements, and how many were hidden for lacking a runtime.
