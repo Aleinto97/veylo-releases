@@ -130,6 +130,16 @@ impl SourceChoices {
         self.choice(self.current.map_or(0, |i| i + 1))
     }
 
+    /// The first source after row `index` that `want`s.
+    pub fn next_after(&self, index: usize, want: impl Fn(&Source) -> bool) -> Option<usize> {
+        (index + 1..self.list.len()).find(|i| want(&self.list[*i]))
+    }
+
+    /// Row `index` is the one being opened.
+    pub fn set_current(&mut self, index: usize) {
+        self.current = (index < self.list.len()).then_some(index);
+    }
+
     /// Row `index` to open, without marking it: the new session marks the link it opened.
     pub fn get(&self, index: usize) -> Option<SourceChoice> {
         self.choice(index)
@@ -588,6 +598,7 @@ mod tests {
             audio_tracks_count: None,
             extra_audio_tracks: vec![],
             video_codec: None,
+            in_language: None,
         }
     }
 

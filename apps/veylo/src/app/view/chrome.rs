@@ -1211,10 +1211,11 @@ impl App {
         let toast = if theatre {
             None
         } else if self.opening {
-            Some(if tv {
-                "Opening source…      Back to cancel"
-            } else {
-                "Opening source…      Cancel"
+            Some(match (self.opening_next, tv) {
+                (false, true) => "Opening source…      Back to cancel",
+                (false, false) => "Opening source…      Cancel",
+                (true, true) => "Trying another source…      Back to cancel",
+                (true, false) => "Trying another source…      Cancel",
             })
         } else {
             self.toast

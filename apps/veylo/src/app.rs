@@ -3,9 +3,11 @@ use crate::{
     backend::{self, Media, TitleMeta},
     brain,
     picks_rules::Style,
+    playback::OpenTicket,
     player::{
         appearance::Appearance,
         choices::{ClipChoices, EpisodeChoices, SourceChoices},
+        opening::{self, Effort},
         Lineup, PlayerAction, Session,
     },
 };
@@ -61,6 +63,8 @@ enum Msg {
     Depth(String, Box<Depth>),
     Similar(String, Films),
     Sources(u64, Vec<backend::Source>),
+    /// The source being opened did not play and the title's next one is tried.
+    OpeningNext(u64),
     Playing(u64, Result<(Box<Session>, Launch), String>),
     Changed(Film, bool),
     Forgotten(bool),
@@ -91,6 +95,74 @@ struct Launch {
     headers: Vec<(String, String)>,
     title: String,
     source: Option<(Film, String)>,
+}
+/// What an open needs off the UI thread.
+struct Opener {
+    id: u64,
+    ticket: OpenTicket,
+    hardware: bool,
+    presenter: crate::presenter::VideoPresenter,
+    jobs: Jobs,
+}
+impl Opener {
+    /// Opens `launch` at `start`, and with `others` the lineup's next sources when it does not
+    /// open. The launch and the lineup handed back name the source that did.
+    async fn open(
+        self,
+        launch: Launch,
+        start: f64,
+        mut lineup: Lineup,
+        others: Option<Effort>,
+        failed: &'static str,
+    ) -> Msg {
+        let id = self.id;
+        let opened = tokio::task::spawn_blocking(move || {
+            let mut launch = launch;
+            let mut tried_others = false;
+            let session = |l: &Launch, cancel| {
+                Session::open(
+                    l.url.clone(),
+                    l.headers.clone(),
+                    l.title.clone(),
+                    l.source.clone(),
+                    start,
+                    self.hardware,
+                    &self.presenter,
+                    self.jobs.1.clone(),
+                    cancel,
+                )
+            };
+            let opened = match others.filter(|_| lineup.sources.current().is_some()) {
+                Some(effort) => opening::open_first(
+                    &mut lineup.sources,
+                    &effort,
+                    &self.ticket,
+                    |source, cancel| {
+                        launch.url = source.url.clone();
+                        launch.headers = source.headers.clone();
+                        session(&launch, cancel)
+                    },
+                    Session::audio_tracks,
+                    || {
+                        tried_others = true;
+                        self.jobs.post(Msg::OpeningNext(id));
+                    },
+                ),
+                None => self.ticket.open(|cancel| session(&launch, cancel)),
+            };
+            match opened {
+                Ok(mut p) => {
+                    p.set_lineup(lineup);
+                    Ok((Box::new(p), launch))
+                }
+                Err(_) if tried_others => Err("None of the sources tried could be opened."),
+                Err(_) => Err(failed),
+            }
+        })
+        .await
+        .unwrap_or(Err(failed));
+        Msg::Playing(id, opened.map_err(Into::into))
+    }
 }
 /// One YouTube trailer or clip of a title, as the film page lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -376,7 +448,11 @@ pub struct App {
     /// The in-app trailer theatre, while a title's trailers are loading, failed or playing.
     theatre: Option<Theatre>,
     opening: bool,
+    /// What Play chose did not open: the title's next source is being tried.
+    opening_next: bool,
     play_job: Option<tokio::task::JoinHandle<()>>,
+    /// Ends the open under way: aborting `play_job` does not stop the thread it waits for.
+    open_ticket: OpenTicket,
     source_id: u64,
     sources: Option<(String, Option<Vec<backend::Source>>)>,
     play_id: u64,
@@ -497,7 +573,9 @@ impl App {
             look: Appearance::default(),
             theatre: None,
             opening: false,
+            opening_next: false,
             play_job: None,
+            open_ticket: OpenTicket::default(),
             source_id: 0,
             sources: None,
             play_id: 0,
@@ -1073,8 +1151,10 @@ impl App {
         if let Some(job) = self.play_job.take() {
             job.abort();
         }
+        std::mem::take(&mut self.open_ticket).cancel();
         self.play_id += 1;
         self.opening = false;
+        self.opening_next = false;
         // A trailer still loading (or its error card) goes with it; a playing one keeps its clips.
         if self.player.is_none() {
             self.theatre = None;
@@ -1155,6 +1235,7 @@ impl App {
         let hardware = self.hardware;
         let ctx_ui = self.jobs.1.clone();
         let presenter = self.presenter.clone();
+        let ticket = self.open_ticket.clone();
         self.begin_open(async move {
             let resolved = match crate::youtube::resolve(&clip.id).await {
                 Ok(r) => r,
@@ -1174,10 +1255,14 @@ impl App {
                 };
                 let l = launch.clone();
                 let (presenter, ctx_ui) = (presenter.clone(), ctx_ui.clone());
+                let ticket = ticket.clone();
                 let session = tokio::task::spawn_blocking(move || {
-                    Session::open(
-                        l.url, l.headers, l.title, None, 0., hardware, &presenter, ctx_ui,
-                    )
+                    ticket.open(|cancel| {
+                        Session::open(
+                            l.url, l.headers, l.title, None, 0., hardware, &presenter, ctx_ui,
+                            cancel,
+                        )
+                    })
                 })
                 .await
                 .ok()
@@ -1189,6 +1274,15 @@ impl App {
             }
             Msg::Playing(id, Err("This trailer could not be played.".into()))
         });
+    }
+    fn opener(&self) -> Opener {
+        Opener {
+            id: self.play_id,
+            ticket: self.open_ticket.clone(),
+            hardware: self.hardware,
+            presenter: self.presenter.clone(),
+            jobs: self.jobs.clone(),
+        }
     }
     fn begin_open(&mut self, job: impl std::future::Future<Output = Msg> + Send + 'static) {
         let jobs = self.jobs.clone();
@@ -1250,38 +1344,25 @@ impl App {
                 clips,
                 ..Lineup::default()
             },
+            None,
             "Unable to play this file.",
         );
     }
     /// Opens `launch` at `start` with its lineup, off the UI thread. The new session replaces
-    /// the one on screen when it is ready; a failure leaves that one and says so.
-    fn start_session(&mut self, launch: Launch, start: f64, lineup: Lineup, failed: &'static str) {
+    /// the one on screen when it is ready; a failure leaves that one and says so. `others`: how to
+    /// go on with the title's next sources when this one does not open, if at all.
+    fn start_session(
+        &mut self,
+        launch: Launch,
+        start: f64,
+        lineup: Lineup,
+        others: Option<Effort>,
+        failed: &'static str,
+    ) {
         self.cancel_open();
-        let id = self.play_id;
+        let opener = self.opener();
         self.opening = true;
-        let hardware = self.hardware;
-        let ctx_ui = self.jobs.1.clone();
-        let presenter = self.presenter.clone();
-        self.begin_open(async move {
-            let l = launch.clone();
-            let session = tokio::task::spawn_blocking(move || {
-                Session::open(
-                    l.url, l.headers, l.title, l.source, start, hardware, &presenter, ctx_ui,
-                )
-            })
-            .await
-            .ok()
-            .and_then(Result::ok);
-            Msg::Playing(
-                id,
-                session
-                    .map(|mut p| {
-                        p.set_lineup(lineup);
-                        (Box::new(p), launch)
-                    })
-                    .ok_or(failed.into()),
-            )
-        });
+        self.begin_open(opener.open(launch, start, lineup, others, failed));
     }
     fn play(&mut self, m: &Film, episode: Option<String>, download: bool) {
         self.play_source(m, episode, download, None);
@@ -1329,11 +1410,9 @@ impl App {
             (on_page && !meta.episodes.is_empty())
                 .then(|| EpisodeChoices::new(&meta.episodes, &video))
         });
-        let hardware = self.hardware;
-        let ctx_ui = self.jobs.1.clone();
-        let presenter = self.presenter.clone();
         self.cancel_open();
         let id = self.play_id;
+        let opener = self.opener();
         self.opening = true;
         self.begin_open(async move {
             let mut episodes = match known_episodes {
@@ -1364,6 +1443,8 @@ impl App {
                 return Msg::Playing(id, Err("Already available in Downloads.".into()));
             }
             let mut sources = SourceChoices::default();
+            let mut why = backend::no_source_message(None);
+            let mut others = None;
             let (path, headers) = if let Some(d) = local.filter(|_| selected.is_none()) {
                 (d.path.to_string_lossy().to_string(), vec![])
             } else {
@@ -1376,13 +1457,21 @@ impl App {
                     let ctx = backend::autoplay_context_for_media(&m, &video, None);
                     let pick = backend::autoplay_for(&m.kind, &video, ctx).await;
                     sources = SourceChoices::from_pick(&pick);
-                    pick.best
+                    why = backend::no_source_message(pick.debrid.as_deref());
+                    others = Some(Effort {
+                        language: backend::stream_language(),
+                        unchecked: pick.best.is_none(),
+                    });
+                    // Nothing could be checked in time: opening the sources tells which one works.
+                    pick.best.or_else(|| {
+                        sources
+                            .get(0)
+                            .filter(|_| !download)
+                            .map(|first| first.source)
+                    })
                 };
                 let Some(src) = source.filter(|s| s.kind == backend::SourceKind::Direct) else {
-                    return Msg::Playing(
-                        id,
-                        Err("No playable source. Add a provider in Settings.".into()),
-                    );
+                    return Msg::Playing(id, Err(why.into()));
                 };
                 if download {
                     let result = backend::start_download(
@@ -1407,16 +1496,15 @@ impl App {
                 sources.mark_current(&src.url);
                 (src.url, src.headers)
             };
-            let (resume, duration) = if episodic {
-                let (p, d, _) = backend::single_episode_playback(&m, &video).await;
-                (p, d)
+            let (resume, duration, watched) = if episodic {
+                backend::single_episode_playback(&m, &video).await
             } else {
-                (m.position_ms, m.duration_ms)
+                (m.position_ms, m.duration_ms, m.watched)
             };
-            let start = if m.watched && !episodic {
+            let start = if watched && !episodic {
                 0.
             } else {
-                resume.max(0) as f64 / 1000.
+                crate::player::start_position(resume, duration, watched)
             };
             let episodes = match episodes {
                 Some(mut e) => {
@@ -1442,24 +1530,15 @@ impl App {
                 title: m.name.clone(),
                 source: Some((m, video)),
             };
-            let l = launch.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                Session::open(
-                    l.url, l.headers, l.title, l.source, start, hardware, &presenter, ctx_ui,
+            opener
+                .open(
+                    launch,
+                    start,
+                    lineup,
+                    others,
+                    "This source could not be opened.",
                 )
-            })
-            .await
-            .ok()
-            .and_then(Result::ok);
-            Msg::Playing(
-                id,
-                result
-                    .map(|mut p| {
-                        p.set_lineup(lineup);
-                        (Box::new(p), launch)
-                    })
-                    .ok_or("This source could not be opened.".into()),
-            )
+                .await
         });
     }
     /// Carries out what the viewer asked for inside the player.
@@ -1486,9 +1565,9 @@ impl App {
                     resumed_from: None,
                     ..p.lineup().clone()
                 };
-                self.start_session(launch, at, lineup, "This source could not be opened.");
+                self.start_session(launch, at, lineup, None, "This source could not be opened.");
             }
-            PlayerAction::SwitchSource { choice, at } => {
+            PlayerAction::SwitchSource { choice, at, others } => {
                 let (Some(launch), Some(p)) = (self.launch.clone(), self.player.as_ref()) else {
                     return;
                 };
@@ -1502,7 +1581,17 @@ impl App {
                     headers: choice.source.headers,
                     ..launch
                 };
-                self.start_session(launch, at, lineup, "This source could not be opened.");
+                let others = others.then(|| Effort {
+                    language: backend::stream_language(),
+                    unchecked: false,
+                });
+                self.start_session(
+                    launch,
+                    at,
+                    lineup,
+                    others,
+                    "This source could not be opened.",
+                );
             }
             PlayerAction::PlayEpisode(ep) => {
                 let Some(p) = self.player.as_ref() else {
@@ -1548,7 +1637,7 @@ impl App {
                     title: format!("{base} · {}", clip.label),
                     source: None,
                 };
-                self.start_session(launch, 0., lineup, "This clip could not be opened.");
+                self.start_session(launch, 0., lineup, None, "This clip could not be opened.");
             }
         }
     }
@@ -1756,9 +1845,22 @@ impl App {
                         *items = Some(list);
                     }
                 }
+                Msg::OpeningNext(id) if id == self.play_id && self.opening => {
+                    self.opening_next = true;
+                    if let Some(p) = self.player.as_mut() {
+                        p.trying_another();
+                    }
+                }
                 Msg::Playing(id, r) if id == self.play_id => {
                     self.play_job = None;
                     self.opening = false;
+                    self.opening_next = false;
+                    // The new session takes the screen before the old one goes, so that one
+                    // leaves the presenter and the window alone.
+                    let r = r.and_then(|(mut p, launch)| match p.activate() {
+                        Ok(()) => Ok((p, launch)),
+                        Err(_) => Err("This source could not be opened.".into()),
+                    });
                     match r {
                         Ok((mut p, launch)) => {
                             // The room keeps the colour of the film being watched, and the

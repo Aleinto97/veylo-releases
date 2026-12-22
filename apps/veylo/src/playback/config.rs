@@ -81,11 +81,11 @@ pub struct PlaybackConfig {
     pub parallel_http: bool,
     /// Play 5.1 / 7.1 as discrete channels instead of a stereo downmix.
     pub prefer_multichannel: bool,
-    /// Output device id from [`crate::playback::list_audio_devices`]; `None` is the default.
+    /// Output device id from [`veylo_player::audio::list_output_devices`]; `None` is the default.
     pub audio_device: Option<String>,
     /// A separate audio stream played with the picture. Never logged.
     pub audio_url: Option<String>,
-    /// A local external subtitle file (see [`crate::playback::fetch_subtitle`]).
+    /// A local external subtitle file.
     pub external_sub: Option<PathBuf>,
     /// Request headers for HTTP sources. Never logged.
     pub headers: Vec<(String, String)>,

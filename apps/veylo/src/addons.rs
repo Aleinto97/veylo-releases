@@ -84,6 +84,13 @@ impl Language {
     }
 }
 
+/// Whether a word of a release name is a language tag ("ITA", "iTALiAN"), whatever the language.
+pub fn is_language_word(word: &str) -> bool {
+    LANGUAGES
+        .iter()
+        .any(|l| l.tags.iter().any(|t| word.eq_ignore_ascii_case(t)))
+}
+
 macro_rules! lang { ($key:expr, $label:expr, $flag:expr, [$($tag:expr),*], [$($code:expr),*]) => {
     Language { key: $key, label: $label, flag: $flag, tags: &[$($tag),*], codes: &[$($code),*] }
 }; }

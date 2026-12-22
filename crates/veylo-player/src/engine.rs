@@ -1142,12 +1142,23 @@ impl PlayerEngine {
     /// player instead of playing muted). A missing audio device only
     /// mutes playback; a bad external subtitle file is reported in
     /// [`EngineState::error`].
-    pub fn start(mut config: EngineConfig) -> Result<EngineParts> {
+    pub fn start(config: EngineConfig) -> Result<EngineParts> {
         // Its own token: a config reused for another start must not come
         // with the previous playback's (cancelled) one.
-        config.cancel = CancelToken::new();
+        Self::start_cancellable(config, CancelToken::new())
+    }
+
+    /// [`Self::start`] that the host can give up on while the source is still
+    /// being opened: once `cancel` is cancelled the network waits end and no
+    /// decoder (nor its output window) is opened any more. The token then
+    /// belongs to the playback: cancelling it later stops that.
+    pub fn start_cancellable(mut config: EngineConfig, cancel: CancelToken) -> Result<EngineParts> {
+        config.cancel = cancel;
         config.cancel.limit_answers(Some(OPEN_ANSWER_LIMIT));
         let (demuxer, http_stats) = open_source(&config)?;
+        if config.cancel.is_cancelled() {
+            return Err(PlayerError::Network("open: cancelled".into()));
+        }
         // An HEVC stream may say it is Dolby Vision only in its RPUs: the
         // profile must be known before the decoder and output are chosen.
         let demuxer = crate::demux::dovi_probe::DoviProbe::wrap(demuxer);

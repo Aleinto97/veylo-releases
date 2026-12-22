@@ -1,6 +1,7 @@
 //! Sources: what the add-ons offer for a video, the Play order (quality, HDR, size, your audio
 //! language), the probe that checks the best candidates, and the lists fetched ahead of Play.
 use super::*;
+use rustmedia_media_proxy::is_public_header;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SourceKind {
@@ -43,6 +44,9 @@ pub struct Source {
     pub extra_audio_tracks: Vec<usize>,
     /// Video codec read from the container header ("av1", "hevc", "avc"), when available.
     pub video_codec: Option<&'static str>,
+    /// Whether the file's own tracks have the audio language asked for; None while they are
+    /// unread or untagged (its label is then all there is to go by).
+    pub in_language: Option<bool>,
 }
 
 /// A source's `url` and request `headers` carry add-on and debrid credentials: `{:?}` (panic
@@ -237,7 +241,7 @@ static_re!(
 );
 static_re!(
     season_pack,
-    r"(?i)\bS\d{1,2}\b|\bSEASONS?[ ._-]?\d|\bCOMPLETE\b"
+    r"(?i)\bS\d{1,2}\b|\b(?:SEASONS?|STAGION[EI])[ ._-]?\d|\bCOMPLETE\b"
 );
 // "The.Matrix.Complete.Edition.1999": a film's edition name, not a complete-series pack.
 static_re!(
@@ -512,6 +516,7 @@ pub(super) fn source_of(addon: &str, v: &Value) -> Source {
         audio_tracks_count: None,
         extra_audio_tracks: Vec::new(),
         video_codec: None,
+        in_language: None,
     }
 }
 
@@ -549,16 +554,56 @@ async fn on_source_runtime<T: Send + 'static>(
 
 /// How long Play waits for the slower add-ons once one has answered with sources it can play.
 pub(super) const ADDON_GRACE: Duration = Duration::from_secs(6);
+/// The same once a file that hardly anything can beat was found (`settles_the_search`): the
+/// add-ons that answer promptly still count.
+pub(super) const ADDON_GRACE_SETTLED: Duration = Duration::from_millis(2500);
+/// The same when only add-ons are missing that lately missed the whole wait, twice in a row.
+pub(super) const ADDON_GRACE_DOWN: Duration = Duration::from_secs(1);
+const DOWN_AFTER: u8 = 2;
+/// How long an add-on counts as down after it last kept Play waiting.
+const DOWN_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// Add-ons that kept Play waiting for nothing, by link (memory only): how often in a row, and when.
+static MISSED: Mutex<Option<HashMap<String, (u8, std::time::Instant)>>> = Mutex::new(None);
+
+fn addon_is_down(url: &str) -> bool {
+    MISSED.lock().is_ok_and(|m| {
+        m.as_ref()
+            .and_then(|m| m.get(url))
+            .is_some_and(|(n, at)| *n >= DOWN_AFTER && at.elapsed() < DOWN_FOR)
+    })
+}
+
+fn note_addon(url: &str, answered: bool) {
+    let Ok(mut guard) = MISSED.lock() else { return };
+    let missed = guard.get_or_insert_default();
+    if answered {
+        missed.remove(url);
+        return;
+    }
+    missed.retain(|_, (_, at)| at.elapsed() < DOWN_FOR);
+    let entry = missed
+        .entry(url.to_owned())
+        .or_insert((0, std::time::Instant::now()));
+    *entry = (entry.0.saturating_add(1), std::time::Instant::now());
+}
+
+/// What Play and the add-ons it is waiting for tell each other.
+pub(super) struct Early {
+    /// Each add-on's sources as they come, while others are still answering.
+    pub sources: tokio::sync::mpsc::UnboundedSender<Vec<Source>>,
+    /// Play already checked a file that `settles_the_search`.
+    pub settled: std::sync::Arc<tokio::sync::Notify>,
+}
 
 /// `sources`, but with `grace` the answer comes that long after the first add-on with a playable
 /// source, without waiting for an add-on that is slow or down (the core waits up to 30 s each).
-/// `early` gets each add-on's sources as they come, while others are still answering.
 /// The flag says whether every add-on asked answered (false when `grace` left slower ones out).
 pub(super) async fn sources_within(
     kind: &str,
     video_id: &str,
     grace: Option<Duration>,
-    early: Option<tokio::sync::mpsc::UnboundedSender<Vec<Source>>>,
+    early: Option<Early>,
 ) -> Result<(Vec<Source>, Vec<String>, bool)> {
     let request = json!({"op":"streams_targets","type":kind,"id":video_id});
     let targets = on_source_runtime(async move { backend().core.execute(request).await }).await??;
@@ -568,18 +613,20 @@ pub(super) async fn sources_within(
     Ok((out, failed, complete))
 }
 
-/// One round of `sources_within`: these add-ons' sources (2D only), the ones that failed, and
+/// One round of `sources_within`: these add-ons' sources, the ones that failed, and
 /// whether all of them answered.
 pub(super) async fn ask_addons(
     kind: &str,
     video_id: &str,
     targets: Vec<Value>,
     grace: Option<Duration>,
-    early: Option<tokio::sync::mpsc::UnboundedSender<Vec<Source>>>,
+    early: Option<Early>,
 ) -> Result<(Vec<Source>, Vec<String>, bool)> {
     let (kind, id) = (kind.to_owned(), video_id.to_owned());
     let (groups, complete) = on_source_runtime(async move {
         let mut jobs = tokio::task::JoinSet::new();
+        let urls: Vec<String> = targets.iter().map(|t| s(t, "addon_url")).collect();
+        let mut waiting: HashSet<usize> = (0..urls.len()).collect();
         for (i, t) in targets.into_iter().enumerate() {
             let request = json!({"op":"streams","type":kind,"id":id,"addon_url":t["addon_url"]});
             jobs.spawn(async move {
@@ -591,23 +638,37 @@ pub(super) async fn ask_addons(
             });
         }
         let mut groups: Vec<(usize, Value)> = Vec::new();
-        let mut deadline: Option<tokio::time::Instant> = None;
+        let mut first_answer: Option<tokio::time::Instant> = None;
+        let mut settled = false;
         let mut complete = true;
+        let found = early.as_ref().map(|e| e.settled.clone());
         loop {
-            let next = match deadline {
-                Some(at) => match tokio::time::timeout_at(at, jobs.join_next()).await {
-                    Ok(n) => n,
-                    Err(_) => {
-                        complete = jobs.is_empty();
-                        break;
-                    }
-                },
-                None => jobs.join_next().await,
+            let wait = if waiting.iter().all(|i| addon_is_down(&urls[*i])) {
+                ADDON_GRACE_DOWN
+            } else if settled {
+                ADDON_GRACE_SETTLED
+            } else {
+                ADDON_GRACE
+            };
+            let deadline = first_answer.zip(grace).map(|(at, g)| at + g.min(wait));
+            let next = tokio::select! {
+                biased;
+                next = jobs.join_next() => next,
+                _ = async { found.as_ref().unwrap().notified().await }, if found.is_some() && !settled => {
+                    settled = true;
+                    continue;
+                }
+                _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
+                    complete = false;
+                    break;
+                }
             };
             let Some(done) = next else { break };
             let Ok((i, name, answer)) = done else {
                 continue;
             };
+            waiting.remove(&i);
+            note_addon(&urls[i], true);
             match answer {
                 Ok(v) => {
                     for g in v["groups"].as_array().into_iter().flatten() {
@@ -616,18 +677,19 @@ pub(super) async fn ask_addons(
                             .into_iter()
                             .flatten()
                             .any(|st| s(st, "url").starts_with("http"));
-                        if let (Some(grace), None, true) = (grace, deadline, playable) {
-                            deadline = Some(tokio::time::Instant::now() + grace);
+                        if playable {
+                            first_answer.get_or_insert_with(tokio::time::Instant::now);
                         }
-                        if let Some(tx) = early.as_ref().filter(|_| playable && !jobs.is_empty()) {
+                        if let Some(early) =
+                            early.as_ref().filter(|_| playable && !jobs.is_empty())
+                        {
                             let addon = s(g, "addon_name");
-                            let _ = tx.send(
+                            let _ = early.sources.send(
                                 g["streams"]
                                     .as_array()
                                     .into_iter()
                                     .flatten()
                                     .map(|st| source_of(&addon, st))
-                                    .filter(|s| !is_3d(&s.label))
                                     .collect(),
                             );
                         }
@@ -640,7 +702,24 @@ pub(super) async fn ask_addons(
                 )),
             }
         }
-        // Add-ons still answering are left out (dropping the set cancels them).
+        // Add-ons still answering are left out. They may go on for a little longer: one that is
+        // only slow is not down, and the core keeps its answer for the next time.
+        if !complete {
+            for i in &waiting {
+                note_addon(&urls[*i], false);
+            }
+            tokio::spawn(tokio::time::timeout(ADDON_GRACE, async move {
+                while let Some(done) = jobs.join_next().await {
+                    let Ok((i, _, Ok(v))) = done else { continue };
+                    let failed = v["groups"]
+                        .as_array()
+                        .is_none_or(|g| g.iter().any(|g| g.get("error").is_some()));
+                    if !failed {
+                        note_addon(&urls[i], true);
+                    }
+                }
+            }));
+        }
         groups.sort_by_key(|(i, _)| *i);
         (
             groups.into_iter().map(|(_, g)| g).collect::<Vec<Value>>(),
@@ -660,8 +739,7 @@ pub(super) async fn ask_addons(
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|st| source_of(&addon, st))
-                .filter(|s| !is_3d(&s.label)),
+                .map(|st| source_of(&addon, st)),
         );
     }
     Ok((out, failed, complete))
@@ -1394,18 +1472,13 @@ pub(super) fn other_language_only(label: &str, key: &str) -> bool {
 }
 
 /// The automatic choice: the source that plays, the others to try next ("Another source"),
-/// and why nothing played when nothing did.
-/// `audio_known`: the chosen file's own tracks said whether it has your language (the player
-/// need not check again).
+/// and why nothing played when nothing did. Without a `best`, `rest` holds what could not be
+/// checked in time: worth opening all the same.
 #[derive(Clone, Debug, Default)]
 pub struct Pick {
     pub best: Option<Source>,
     pub rest: Vec<Source>,
-    /// The prefix of rest that passed probing, in the same order as playback.
-    #[allow(dead_code)] // playback goes through the full list
-    pub verified_rest: usize,
     pub debrid: Option<String>,
-    pub audio_known: bool,
     /// The chosen file has the audio language asked for: its tracks say so, or its label while
     /// they are unread. True when no language was asked for.
     pub in_language: bool,
@@ -1423,6 +1496,9 @@ pub(super) const PROBE_EMPTY_BUDGET: Duration = Duration::from_secs(7);
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(7);
 pub(super) const PROBE_GRACE_HIGH: Duration = Duration::from_millis(2000);
 pub(super) const PROBE_GRACE_SAME: Duration = Duration::from_millis(700);
+/// A link silent for this long no longer keeps others from being checked: while nothing works
+/// more of them are asked beside it, and it gives up its turn at its add-on.
+pub(super) const PROBE_PATIENCE: Duration = Duration::from_millis(1500);
 /// Maximum mirrors tried sequentially inside a single wave task when mirror #1 fails.
 pub(super) const MAX_MIRRORS_PER_GROUP: usize = 3;
 /// Cap for the one-time cold-start CDN throughput burst on the already-open header response.
@@ -1468,6 +1544,11 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
     // While slower add-ons answer, gently pre-warm only the top 3 exact-title files (never a
     // full burst) so their probes are already cached when the final list arrives.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Source>>();
+    let settled = std::sync::Arc::new(tokio::sync::Notify::new());
+    let tell = Early {
+        sources: tx,
+        settled: settled.clone(),
+    };
     let early_ctx = ctx.clone();
     let early = async move {
         let mut warmed: HashSet<String> = HashSet::new();
@@ -1483,15 +1564,19 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
                 dev_log(&format!("autoplay: pre-warming {} top sources", top.len()));
                 let mut set = tokio::task::JoinSet::new();
                 for s in top {
+                    let (ctx, settled) = (early_ctx.clone(), settled.clone());
                     set.spawn(async move {
-                        let _ = probe_one(s, false).await;
+                        let found = probe_one(s.clone(), false).await;
+                        if found.is_some_and(|f| settles_the_search(s, &f, &ctx)) {
+                            settled.notify_one();
+                        }
                     });
                 }
                 while set.join_next().await.is_some() {}
             }
         }
     };
-    let fetch = play_sources(kind, video_id, Some(tx));
+    let fetch = play_sources(kind, video_id, Some(tell));
     tokio::pin!(fetch, early);
     let mut list =
         tokio::select! { biased; res = &mut fetch => res, _ = &mut early => fetch.await };
@@ -1510,12 +1595,23 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
     classify_sources(&mut list, &ctx);
     let order = play_order_with_ctx(&list, &ctx);
     let listed = started.elapsed().as_millis();
-    // Direct links exist but none is 1080p or better (or all were cinema copies / extras).
-    if order.is_empty()
-        && list
-            .iter()
-            .any(|s| s.kind == SourceKind::Direct && !is_3d(&s.label))
+    if !list
+        .iter()
+        .any(|s| s.kind == SourceKind::Direct && !is_3d(&s.label))
     {
+        let reason = if has_stream_addon(kind, video_id).await {
+            NO_SOURCES
+        } else {
+            NO_PROVIDER
+        };
+        dev_log(&format!("autoplay: nothing to play ({reason})"));
+        return Pick {
+            debrid: Some(reason.into()),
+            ..Default::default()
+        };
+    }
+    // Direct links exist but none is 1080p or better (or all were cinema copies / extras).
+    if order.is_empty() {
         dev_log(&format!(
             "autoplay: {} sources, none 1080p or better",
             list.len()
@@ -1550,7 +1646,6 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
         return Pick {
             best: Some(best),
             rest: exact,
-            audio_known: true,
             in_language: true,
             ..Default::default()
         };
@@ -1564,7 +1659,6 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
         return Pick {
             best: None,
             rest: off_title,
-            verified_rest: 0,
             debrid: Some(NO_MATCHING_TITLE.into()),
             ..Default::default()
         };
@@ -1575,10 +1669,8 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
         if let Some(best) = confirmed_same_film(unnamed, &ctx).await {
             if let Some(other) = pick.best.replace(best) {
                 pick.rest.insert(0, other);
-                pick.verified_rest += 1;
             }
             pick.debrid = None;
-            pick.audio_known = true;
             pick.in_language = true;
         }
     }
@@ -1601,6 +1693,42 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
         pick.rest.extend(off_title);
     }
     pick
+}
+
+/// A checked file that is worth playing without waiting for the slowest add-ons: 4K, HDR, within
+/// the connection's reach and, by its own tracks, in the language asked for.
+fn settles_the_search(src: Source, found: &ProbeOutcome, ctx: &AutoplayContext) -> bool {
+    let Some(picture) = found.picture.filter(|_| found.ok) else {
+        return false;
+    };
+    if is_stand_in(&src, found.bytes)
+        || !duration_plausible(&picture, ctx.expected_seconds, ctx.episode_code.is_some())
+    {
+        return false;
+    }
+    let speaks = ctx.preferred_language.as_deref().is_none_or(|l| {
+        found
+            .tracks
+            .as_ref()
+            .is_some_and(|t| crate::tracks::in_language(t, l) == Some(true))
+    });
+    let src = with_picture(src, picture);
+    let size = found
+        .bytes
+        .or_else(|| episode_size(&src, ctx.pack_episodes))
+        .unwrap_or(0);
+    speaks
+        && picture_class(&src, size) == 5 - quality_rank(Some("4K"))
+        && verified_hdr_tier(&src) >= 2
+        && !upscaled().is_match(&src.label)
+        && !exceeds_budget(&src, size, ctx.expected_seconds, BandwidthBudget::current())
+}
+
+/// Whether any installed add-on offers streams for such a video.
+async fn has_stream_addon(kind: &str, video_id: &str) -> bool {
+    exec(json!({"op":"streams_targets","type":kind,"id":video_id}))
+        .await
+        .is_ok_and(|v| v["targets"].as_array().is_some_and(|t| !t.is_empty()))
 }
 
 /// The source's label names the language asked for (flag, name or release tag).
@@ -1660,8 +1788,9 @@ async fn confirmed_same_film(candidates: Vec<Source>, ctx: &AutoplayContext) -> 
     let mut wave = group_releases(&candidates, ctx.pack_episodes);
     wave.truncate(PROBE_FIRST);
     let dv_screen = screen_supports_dv();
-    let (mut found, _, _) = probe_wave(
+    let mut found = probe_wave(
         wave,
+        PROBE_FIRST,
         Some(lang),
         ctx.original_language.as_deref(),
         ctx,
@@ -1669,7 +1798,8 @@ async fn confirmed_same_film(candidates: Vec<Source>, ctx: &AutoplayContext) -> 
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         dv_screen,
     )
-    .await;
+    .await
+    .working;
     found.retain(|f| is_same_film(f, ctx.expected_seconds));
     let mut best = rank_verified(
         found,
@@ -1691,9 +1821,110 @@ pub(super) fn classify_sources(list: &mut Vec<Source>, ctx: &AutoplayContext) {
     if !ctx.titles.is_empty() {
         list.retain(|s| !is_extra_clip_for(s, &ctx.titles, ctx.episode_title.as_deref()));
     }
+    take_titles_out(list, ctx);
     for s in list.iter_mut() {
         s.off_title = !fits_request(s, ctx);
     }
+}
+
+/// Takes the title's own words out of the labels: what is left are the release's tags, so "The
+/// Italian Job" is not Italian for its name, "Cam" no camera copy and "Jackass 3D" not in 3D.
+/// The rows shown to the viewer use the name, description and file name, which stay whole.
+fn take_titles_out(list: &mut [Source], ctx: &AutoplayContext) {
+    let mut titles: Vec<Vec<String>> = ctx
+        .titles
+        .iter()
+        .chain(&ctx.episode_title)
+        .map(|t| label_words(t).into_iter().map(|(w, _)| w).collect())
+        .map(|mut t: Vec<String>| {
+            // A release may leave the article out.
+            if t.len() > 1 && t[0] == "the" {
+                t.remove(0);
+            }
+            t
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    titles.sort_by_key(|t| std::cmp::Reverse(t.len()));
+    for s in list {
+        for title in &titles {
+            s.label = without_title(s, title);
+        }
+    }
+}
+
+/// The words of `text` as titles are compared (no case, accents or apostrophes, "&" is "and"),
+/// each with where it stands in `text`.
+fn label_words(text: &str) -> Vec<(String, std::ops::Range<usize>)> {
+    let mut out: Vec<(String, std::ops::Range<usize>)> = Vec::new();
+    let mut joined = false;
+    for (at, c) in text.char_indices() {
+        let range = at..at + c.len_utf8();
+        if c == '&' {
+            out.push(("and".into(), range));
+            joined = false;
+        } else if c.is_alphanumeric() || (joined && is_combining_mark(c)) {
+            let folded = c
+                .to_lowercase()
+                .flat_map(|l| l.to_string().nfd().collect::<Vec<char>>())
+                .filter(|l| !is_combining_mark(*l));
+            match out.last_mut().filter(|_| joined) {
+                Some((word, r)) => {
+                    word.extend(folded);
+                    r.end = range.end;
+                }
+                None => out.push((folded.collect(), range)),
+            }
+            joined = true;
+        } else if !matches!(c, '\'' | '\u{2019}' | '`') {
+            joined = false;
+        }
+    }
+    out
+}
+
+/// `s.label` without `title`. A title of several words goes wherever it stands; a single word
+/// ("Cam") only where a name starts, so the same word among the release tags still counts.
+fn without_title(s: &Source, title: &[String]) -> String {
+    let label = &s.label;
+    let words = label_words(label);
+    // Where `source_of` put the add-on's title or description, and the file name.
+    let file_at = label.len().saturating_sub(s.filename.len());
+    let parts = [
+        s.name.len() + 1,
+        s.name.len() + 2,
+        file_at.saturating_sub(1 + s.description.len()),
+        file_at,
+    ];
+    let starts_part = |i: usize| {
+        let at = words[i].1.start;
+        let before = &label[if i == 0 { 0 } else { words[i - 1].1.end }..at];
+        i == 0
+            || parts.contains(&at)
+            || before.contains(['\n', '/', '\\', ']'])
+            || before.contains(" - ")
+            // An emoji or another mark in front of the name.
+            || before.chars().any(|c| !c.is_ascii() && !c.is_alphanumeric())
+    };
+    let starts_name = |i: usize| starts_part(i) || (words[i - 1].0 == "the" && starts_part(i - 1));
+    let mut out = String::with_capacity(label.len());
+    let mut kept = 0;
+    let mut i = 0;
+    while i + title.len() <= words.len() {
+        let here = words[i..i + title.len()]
+            .iter()
+            .zip(title)
+            .all(|((w, _), t)| w == t);
+        if here && (title.len() > 1 || starts_name(i)) {
+            out.push_str(&label[kept..words[i].1.start]);
+            kept = words[i + title.len() - 1].1.end;
+            i += title.len();
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&label[kept..]);
+    out
 }
 
 /// Whether a source is the requested title and, for a series, the requested episode.
@@ -1749,7 +1980,10 @@ fn looks_like_film(s: &Source) -> bool {
 /// Classify and sort sources for the manual Source Chooser using `ctx`: on-title direct sources
 /// always come first, while loose add-on matches for another film (e.g. "Judy" returned under
 /// "Digger") are flagged `off_title` and pushed to the bottom.
-pub(super) fn classify_manual_sources_with(list: &mut [Source], ctx: &AutoplayContext) {
+pub(super) fn classify_manual_sources_with(list: &mut Vec<Source>, ctx: &AutoplayContext) {
+    take_titles_out(list, ctx);
+    // No screen here shows 3D.
+    list.retain(|s| !is_3d(&s.label));
     for s in list.iter_mut() {
         s.off_title = !fits_request(s, ctx);
     }
@@ -1763,7 +1997,7 @@ pub(super) fn classify_manual_sources_with(list: &mut [Source], ctx: &AutoplayCo
 }
 
 /// Classify and sort sources for the manual Source Chooser.
-pub fn classify_manual_sources(list: &mut [Source], media: &Media, video_id: &str) {
+pub fn classify_manual_sources(list: &mut Vec<Source>, media: &Media, video_id: &str) {
     let ctx = autoplay_context_for_media(media, video_id, None);
     classify_manual_sources_with(list, &ctx);
 }
@@ -1819,13 +2053,12 @@ pub fn forget_sources() {
     if let Some(Ok(mut map)) = PROBED.get().map(|m| m.lock()) {
         map.clear();
     }
+    if let Ok(mut missed) = MISSED.lock() {
+        *missed = None;
+    }
 }
 
-pub(super) async fn play_sources(
-    kind: &str,
-    video_id: &str,
-    early: Option<tokio::sync::mpsc::UnboundedSender<Vec<Source>>>,
-) -> Vec<Source> {
+pub(super) async fn play_sources(kind: &str, video_id: &str, early: Option<Early>) -> Vec<Source> {
     let cell = {
         let Ok(mut map) = AHEAD.get_or_init(Default::default).lock() else {
             return Vec::new();
@@ -1968,32 +2201,6 @@ pub(super) fn probe_key(src: &Source) -> String {
         h.update(v.as_bytes());
     }
     crate::hex(&h.finalize())
-}
-
-/// Extra (commentary / audio-description) 0-based container audio track indices cached from a
-/// prior header probe of `src`, used when starting playback from the manual Source Chooser.
-pub fn cached_extra_audio_tracks(src: &Source) -> Vec<usize> {
-    let key = probe_key(src);
-    let Ok(map) = PROBED.get_or_init(Default::default).lock() else {
-        return Vec::new();
-    };
-    let Some((at, cell)) = map.get(&key) else {
-        return Vec::new();
-    };
-    if at.elapsed() >= PROBED_TTL {
-        return Vec::new();
-    }
-    let Some(outcome) = cell.get() else {
-        return Vec::new();
-    };
-    outcome
-        .tracks
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .enumerate()
-        .filter_map(|(i, t)| t.extra().then_some(i))
-        .collect()
 }
 
 pub(super) fn group_releases(
@@ -2145,7 +2352,8 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
     let orig_lang = ctx.original_language.as_deref();
     let started = std::time::Instant::now();
     let mut groups = group_releases(&candidates, ctx.pack_episodes);
-    let mut probed_urls: HashSet<String> = HashSet::new();
+    // Links that answered, well or badly: every other one is still worth a try later.
+    let mut settled: HashSet<String> = HashSet::new();
     let mut working: Vec<VerifiedSource> = Vec::new();
     let mut debrid = None;
     let mut cursor = 0usize;
@@ -2167,15 +2375,8 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
         if take == 0 || cursor >= groups.len() {
             break;
         }
-        let end = (cursor + take).min(groups.len());
-        let wave: Vec<ReleaseGroup> = groups[cursor..end].to_vec();
-        cursor = end;
-        probed_groups += wave.len();
-        for g in &wave {
-            for m in g.mirrors.iter().take(MAX_MIRRORS_PER_GROUP) {
-                probed_urls.insert(m.url.clone());
-            }
-        }
+        // `take` of them at once; the ones behind take the place of those that fail.
+        let end = (cursor + PROBE_MAX - probed_groups).min(groups.len());
         let cap = if !working.is_empty() {
             Some(tokio::time::Instant::from_std(
                 (started + PROBE_BUDGET).min(std::time::Instant::now() + PROBE_GRACE_HIGH),
@@ -2183,8 +2384,9 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
         } else {
             Some(tokio::time::Instant::from_std(started + PROBE_EMPTY_BUDGET))
         };
-        let (found, status, wave_stats) = probe_wave(
-            wave,
+        let wave = probe_wave(
+            groups[cursor..end].to_vec(),
+            take,
             lang,
             orig_lang,
             ctx,
@@ -2193,11 +2395,14 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
             dv_screen,
         )
         .await;
-        stats.add(wave_stats);
-        if status.is_some() {
-            debrid = status;
+        cursor += wave.started;
+        probed_groups += wave.started;
+        settled.extend(wave.settled);
+        stats.add(wave.stats);
+        if wave.debrid.is_some() {
+            debrid = wave.debrid;
         }
-        working.extend(found);
+        working.extend(wave.working);
         // If Wave 1's cold-start burst measured a real connection speed, re-rank remaining unprobed
         // groups under the new BandwidthBudget so fitting encodes move ahead of OverBudget remuxes.
         let budget = BandwidthBudget::current();
@@ -2269,10 +2474,17 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
             debrid,
             started.elapsed().as_millis()
         ));
+        // What nobody asked yet first, then the links that never answered.
+        let (asked, unasked) = groups.split_at(cursor);
         return Pick {
             best: None,
-            rest: Vec::new(),
-            verified_rest: 0,
+            rest: unasked
+                .iter()
+                .chain(asked)
+                .flat_map(|g| &g.mirrors)
+                .filter(|c| !settled.contains(&probe_key(c)))
+                .cloned()
+                .collect(),
             debrid,
             ..Default::default()
         };
@@ -2306,25 +2518,30 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
             .collect::<Vec<_>>()
             .join(" | ")
     ));
-    let audio_known = ranked[0].audio.is_some();
     let in_language = lang.is_none_or(|l| match ranked[0].audio {
         Some((has, _)) => has,
         None => l.matches(&ranked[0].source.label),
     });
-    let mut ordered: Vec<Source> = ranked.into_iter().map(|w| w.source).collect();
-    let mut rest = ordered.split_off(1);
-    let verified_rest = rest.len();
+    let mut ranked = ranked.into_iter();
+    let best = ranked.next().map(|w| w.source);
+    // The files that work, then everything not known to fail; your language before the others.
+    let mut rest: Vec<(u8, Source)> = ranked
+        .map(|w| {
+            let tier = lang_tier(lang, w.audio, w.has_original_lang, &w.source.label);
+            (tier, w.source)
+        })
+        .collect();
     rest.extend(
         candidates
             .into_iter()
-            .filter(|c| !probed_urls.contains(&c.url)),
+            .filter(|c| !settled.contains(&probe_key(c)))
+            .map(|c| (lang_tier(lang, None, false, &c.label), c)),
     );
+    rest.sort_by_key(|(tier, _)| *tier);
     Pick {
-        best: ordered.pop(),
-        rest,
-        verified_rest,
+        best,
+        rest: rest.into_iter().map(|(_, s)| s).collect(),
         debrid: None,
-        audio_known,
         in_language,
     }
 }
@@ -2566,13 +2783,26 @@ pub(super) async fn probe_one(src: Source, allow_speed_burst: bool) -> Option<Pr
                 let (url, headers) = (src.url.clone(), headers.clone());
                 tokio::time::timeout(
                     PROBE_TIMEOUT,
-                    on_relay(async move { backend().proxy.probe(&url, &headers, false).await }),
+                    // A plain http link (a server at home) is asked as it is; an https one never
+                    // turns into http.
+                    on_relay(async move {
+                        let plain = url.starts_with("http://");
+                        backend().proxy.probe(&url, &headers, plain).await
+                    }),
                 )
             };
             let mut probe = {
-                let _turn = gate.clone().acquire_owned().await.map_err(|_| None)?;
-                check()
-                    .await
+                let turn = gate.clone().acquire_owned().await.map_err(|_| None)?;
+                let mut asked = std::pin::pin!(check());
+                let answer = match tokio::time::timeout(PROBE_PATIENCE, &mut asked).await {
+                    Ok(answer) => answer,
+                    // A silent link does not hold back its add-on's others.
+                    Err(_) => {
+                        drop(turn);
+                        asked.await
+                    }
+                };
+                answer
                     .map_err(|_| None)?
                     .map_err(|_| None)?
                     .map_err(|_| None)?
@@ -2599,7 +2829,7 @@ pub(super) async fn probe_one(src: Source, allow_speed_burst: bool) -> Option<Pr
             let playlist = probe["playlist"] == true;
             let probe_resolved = probe["resolved_url"]
                 .as_str()
-                .filter(|u| u.starts_with("https://"))
+                .filter(|u| keeps_scheme(&src.url, u))
                 .map(str::to_owned);
             // Header reads hit the CDN, not the add-on: run outside the per-addon semaphore gate.
             let mut header_timed_out = false;
@@ -2645,6 +2875,22 @@ pub(super) async fn probe_one(src: Source, allow_speed_burst: bool) -> Option<Pr
         Ok(found) => Some(found.clone()),
         Err(answer) => answer,
     }
+}
+
+/// Whether a link may stand in for the one the add-on gave: never plain http for https.
+fn keeps_scheme(given: &str, resolved: &str) -> bool {
+    resolved.starts_with("https://")
+        || (given.starts_with("http://") && resolved.starts_with("http://"))
+}
+
+/// The source's headers for a request to `target`: all of them at the origin the add-on named,
+/// only those without credentials elsewhere (never leak to redirected CDNs).
+fn headers_for<'a>(src: &'a Source, target: &str) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let all = same_origin(&src.url, target);
+    src.headers
+        .iter()
+        .filter(move |(k, _)| all || is_public_header(k))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
 }
 
 fn same_origin(a: &str, b: &str) -> bool {
@@ -2721,11 +2967,8 @@ pub(super) async fn file_header_with_client_full(
     let mut req = http
         .get(target)
         .header("range", format!("bytes=0-{range_end}"));
-    // Forward origin-scoped headers only when fetching the original origin (never leak to redirected CDNs).
-    if same_origin(&src.url, target) {
-        for (k, v) in &src.headers {
-            req = req.header(k.as_str(), v.as_str());
-        }
+    for (k, v) in headers_for(&src, target) {
+        req = req.header(k, v);
     }
     let Ok(mut response) = req.send().await else {
         return (None, None, None, probe_resolved, None);
@@ -2734,7 +2977,7 @@ pub(super) async fn file_header_with_client_full(
         return (None, None, None, probe_resolved, None);
     }
     let resolved = Some(response.url().to_string())
-        .filter(|u| u.starts_with("https://") && *u != src.url)
+        .filter(|u| keeps_scheme(&src.url, u) && *u != src.url)
         .or(probe_resolved);
     let read_started = std::time::Instant::now();
     // Skip the first 128 KiB (TCP slow-start ramp) when timing throughput so fast connections
@@ -2788,6 +3031,12 @@ pub(super) async fn file_header_with_client_full(
             // Non-fast-start MP4 (`ftyp` + `mdat` with no `moov` in head) or MKV with SeekHead
             // pointing Tracks past HEAD_BYTES: don't waste bandwidth reading 1 MiB of video data!
             if crate::tracks::mp4_moov_at_end(&head) {
+                break;
+            }
+            // A long film's MP4 index doesn't fit in the head either: it is walked below.
+            if crate::tracks::mp4_index(&head).is_some_and(|(at, size)| {
+                at.saturating_add(size) > crate::tracks::HEAD_BYTES as u64
+            }) {
                 break;
             }
             if let Some((Some(toff), _)) = crate::tracks::matroska_seek_offsets(&head) {
@@ -2858,10 +3107,8 @@ pub(super) async fn file_header_with_client_full(
             let mut sreq = http
                 .get(seek_target)
                 .header("range", format!("bytes={tracks_off}-{end_byte}"));
-            if same_origin(&src.url, seek_target) {
-                for (k, v) in &src.headers {
-                    sreq = sreq.header(k.as_str(), v.as_str());
-                }
+            for (k, v) in headers_for(&src, seek_target) {
+                sreq = sreq.header(k, v);
             }
             if let Ok(Ok(mut resp)) =
                 tokio::time::timeout(Duration::from_millis(600), sreq.send()).await
@@ -2892,15 +3139,18 @@ pub(super) async fn file_header_with_client_full(
 
     // Non-fast-start MP4 fallback: read the last 1 MiB from the resolved URL to parse tail `moov`.
     const TAIL_CAP: usize = 1_048_576;
-    if crate::tracks::mp4_moov_at_end(&head) && total_bytes.is_some_and(|b| b > TAIL_CAP as u64) {
+    let in_tail = |total: u64| {
+        total > TAIL_CAP as u64
+            && crate::tracks::mp4_index(&head)
+                .is_none_or(|(at, _)| at.saturating_add(TAIL_CAP as u64) >= total)
+    };
+    if crate::tracks::mp4_moov_at_end(&head) && total_bytes.is_some_and(in_tail) {
         let tail_target = resolved.as_deref().unwrap_or(&src.url);
         let mut treq = http
             .get(tail_target)
             .header("range", format!("bytes=-{TAIL_CAP}"));
-        if same_origin(&src.url, tail_target) {
-            for (k, v) in &src.headers {
-                treq = treq.header(k.as_str(), v.as_str());
-            }
+        for (k, v) in headers_for(&src, tail_target) {
+            treq = treq.header(k, v);
         }
         if let Ok(Ok(mut resp)) =
             tokio::time::timeout(Duration::from_millis(600), treq.send()).await
@@ -2950,13 +3200,110 @@ pub(super) async fn file_header_with_client_full(
                 }
                 if ok && tail.len() as u64 == expected_len {
                     let (t_tracks, t_pic, t_codec) = crate::tracks::parse_mp4_tail(&tail);
-                    return (t_tracks, t_pic, t_codec.or(codec), resolved, speed_sample);
+                    if t_tracks.is_some() || t_pic.is_some() {
+                        return (t_tracks, t_pic, t_codec.or(codec), resolved, speed_sample);
+                    }
                 }
             }
         }
     }
 
+    // A long film's index is larger than either read, nearly all of it sample tables.
+    if let Some((index, _)) = crate::tracks::mp4_index(&head) {
+        let target = resolved.as_deref().unwrap_or(&src.url);
+        if let Some(moov) = walk_mp4_index(http, &src, target, &head, index).await {
+            return (
+                crate::tracks::audio_tracks(&moov),
+                crate::tracks::picture(&moov),
+                crate::tracks::video_codec(&moov),
+                resolved,
+                speed_sample,
+            );
+        }
+    }
+
     (None, None, codec, resolved, speed_sample)
+}
+
+/// Reads the MP4 index at `at` box by box, skipping its sample tables: a small MP4 with the same
+/// tracks, or None when it cannot be read to its end.
+async fn walk_mp4_index(
+    http: &reqwest::Client,
+    src: &Source,
+    target: &str,
+    head: &[u8],
+    at: u64,
+) -> Option<Vec<u8>> {
+    /// A track's own description comes first and is a few KB.
+    const PART: u64 = 16 * 1024;
+    /// Requests for one index: a film has a handful of tracks.
+    const MOST_READS: usize = 12;
+    let mut reads = 0;
+    // The bytes at hand and where they start.
+    let mut window = (0u64, head.to_vec());
+    let mut out = crate::tracks::IndexParts::default();
+    let mut at = at;
+    let mut end = at + 8;
+    while at < end {
+        let have = window
+            .0
+            .checked_add(window.1.len() as u64)
+            .filter(|_| at >= window.0)
+            .map_or(0, |to| to.saturating_sub(at));
+        let from = |w: &(u64, Vec<u8>)| w.1.get((at - w.0) as usize..).map(<[u8]>::to_vec);
+        let mut part = (have > 0)
+            .then(|| from(&window))
+            .flatten()
+            .unwrap_or_default();
+        if !out.enough(&part, PART as usize) {
+            reads += 1;
+            if reads > MOST_READS {
+                return None;
+            }
+            let bytes = read_range(http, src, target, at, PART).await?;
+            window = (at, bytes);
+            part = from(&window)?;
+        }
+        let step = out.take(&part, PART as usize)?;
+        if let Some(index_end) = step.index_size {
+            end = at.checked_add(index_end)?;
+        }
+        at = at.checked_add(step.skip)?;
+    }
+    Some(out.finish())
+}
+
+/// `len` bytes of a file from `start` (fewer at its end); None when the server does not send them.
+async fn read_range(
+    http: &reqwest::Client,
+    src: &Source,
+    target: &str,
+    start: u64,
+    len: u64,
+) -> Option<Vec<u8>> {
+    let mut request = http
+        .get(target)
+        .header("range", format!("bytes={start}-{}", start + len - 1));
+    for (k, v) in headers_for(src, target) {
+        request = request.header(k, v);
+    }
+    let mut response = request.send().await.ok()?;
+    let starts_there = response
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with(&format!("bytes {start}-")));
+    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT || !starts_there {
+        return None;
+    }
+    let mut out = Vec::with_capacity(len as usize);
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if out.len() + chunk.len() > len as usize {
+            return None;
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Some(out)
 }
 
 /// A working file as its header declares it: its resolution and HDR replace the label's (the
@@ -3032,27 +3379,44 @@ pub(super) fn duration_plausible(
     true
 }
 
-/// Probe a wave of `ReleaseGroup`s concurrently. Within each group task, if mirror #1 fails
-/// (e.g. uncached debrid status clip), immediately fail over to mirror #2/#3. Stops as soon as no
-/// pending group's optimistic key can beat the best verified working candidate, or on a tier-aware
-/// grace deadline.
+/// What one round of link checks found.
+#[derive(Default)]
+pub(super) struct Wave {
+    pub working: Vec<VerifiedSource>,
+    pub debrid: Option<String>,
+    pub stats: ProbeStats,
+    /// `probe_key` of every link that gave a final answer: it works, or it failed.
+    pub settled: HashSet<String>,
+    /// How many groups, from the first, were checked.
+    pub started: usize,
+}
+
+/// Probe `ReleaseGroup`s concurrently, `width` at once. Within each group task, if mirror #1 fails
+/// (e.g. uncached debrid status clip), immediately fail over to mirror #2/#3. While nothing works
+/// the next group starts as soon as one fails, and a few more when nobody answers for a while, so
+/// a silent link never keeps good ones behind it unchecked. Stops as soon as no pending group's
+/// optimistic key can beat the best verified working candidate, or on a tier-aware grace deadline.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn probe_wave(
     wave: Vec<ReleaseGroup>,
+    width: usize,
     lang: Option<&'static crate::addons::Language>,
     orig_lang: Option<&str>,
     ctx: &AutoplayContext,
     cap: Option<tokio::time::Instant>,
     speed_token: std::sync::Arc<std::sync::atomic::AtomicBool>,
     dv_screen: bool,
-) -> (Vec<VerifiedSource>, Option<String>, ProbeStats) {
+) -> Wave {
     let pack_episodes = ctx.pack_episodes;
     let expected_seconds = ctx.expected_seconds;
     let is_episode = ctx.episode_code.is_some() || pack_episodes.is_some();
     let orig_key = orig_lang.map(str::to_owned);
     on_source_runtime(async move {
         let mut jobs = tokio::task::JoinSet::new();
-        for (i, group) in wave.iter().enumerate() {
-            let mirrors: Vec<Source> = group
+        let settled = std::sync::Arc::new(Mutex::new(HashSet::<String>::new()));
+        let start = |jobs: &mut tokio::task::JoinSet<_>, i: usize| {
+            let settled = settled.clone();
+            let mirrors: Vec<Source> = wave[i]
                 .mirrors
                 .iter()
                 .take(MAX_MIRRORS_PER_GROUP)
@@ -3073,6 +3437,12 @@ pub(super) async fn probe_wave(
                     let burst = wants_burst.then(|| BurstToken(speed_token.clone()));
                     let outcome = probe_one(mirror.clone(), wants_burst).await;
                     drop(burst);
+                    // "Too many requests" says nothing about the file.
+                    if outcome.as_ref().is_none_or(|r| r.ok || r.status != 429) {
+                        if let Ok(mut s) = settled.lock() {
+                            s.insert(probe_key(&mirror));
+                        }
+                    }
                     let Some(result) = outcome else {
                         st.timeout += 1;
                         continue;
@@ -3115,6 +3485,7 @@ pub(super) async fn probe_wave(
                         .zip(result.tracks.as_ref())
                         .is_some_and(|(o, t)| crate::tracks::in_language(t, o) == Some(true));
                     let mut src = mirror;
+                    src.in_language = audio.map(|(has, _)| has);
                     if let Some(picture) = result.picture {
                         src = with_picture(src, picture);
                     }
@@ -3139,7 +3510,7 @@ pub(super) async fn probe_wave(
                     if let Some(url) = result.resolved {
                         // Never carry origin-scoped auth headers onto a redirected third-party CDN URL.
                         if !same_origin(&src.url, &url) {
-                            src.headers.clear();
+                            src.headers.retain(|(k, _)| is_public_header(k));
                         }
                         src.url = url;
                     }
@@ -3164,8 +3535,13 @@ pub(super) async fn probe_wave(
                 }
                 (i, None, last_status, last_http_429, st)
             });
+        };
+        let mut next_group = width.min(wave.len());
+        for i in 0..next_group {
+            start(&mut jobs, i);
         }
-        let mut pending: HashSet<usize> = (0..wave.len()).collect();
+        let mut pending: HashSet<usize> = (0..next_group).collect();
+        let mut widen_at = tokio::time::Instant::now() + PROBE_PATIENCE;
         let mut working: Vec<VerifiedSource> = Vec::new();
         let mut debrid = None;
         let mut wave_stats = ProbeStats::default();
@@ -3174,9 +3550,22 @@ pub(super) async fn probe_wave(
         let started = std::time::Instant::now();
         let trace = std::env::var_os("VEYLO_PROBE_TRACE").is_some();
         while !pending.is_empty() {
-            let next = match deadline {
+            let waiting_groups = working.is_empty() && next_group < wave.len();
+            let widen = waiting_groups.then_some(widen_at);
+            let until = deadline.into_iter().chain(widen).min();
+            let next = match until {
                 Some(at) => match tokio::time::timeout_at(at, jobs.join_next()).await {
                     Ok(n) => n,
+                    Err(_) if widen == until && widen != deadline => {
+                        let end = (next_group + PROBE_NEXT).min(wave.len());
+                        for i in next_group..end {
+                            start(&mut jobs, i);
+                            pending.insert(i);
+                        }
+                        next_group = end;
+                        widen_at += PROBE_PATIENCE;
+                        continue;
+                    }
                     Err(_) => break,
                 },
                 None => jobs.join_next().await,
@@ -3215,6 +3604,11 @@ pub(super) async fn probe_wave(
                         debrid = status;
                     } else if hit_429 && debrid.is_none() {
                         debrid = Some("busy".into());
+                    }
+                    if working.is_empty() && next_group < wave.len() {
+                        start(&mut jobs, next_group);
+                        pending.insert(next_group);
+                        next_group += 1;
                     }
                     continue;
                 }
@@ -3276,7 +3670,15 @@ pub(super) async fn probe_wave(
             let target = first + grace;
             deadline = Some(cap.map_or(target, |c| c.min(target)));
         }
-        (working, debrid, wave_stats)
+        drop(jobs);
+        let settled = settled.lock().map(|s| s.clone()).unwrap_or_default();
+        Wave {
+            working,
+            debrid,
+            stats: wave_stats,
+            settled,
+            started: next_group,
+        }
     })
     .await
     .unwrap_or_default()
@@ -3298,10 +3700,16 @@ impl Drop for BurstToken {
 pub(super) const BELOW_1080P: &str = "below-1080p";
 /// `Pick::debrid` when no playable source matched the requested title (strict title safety).
 pub(super) const NO_MATCHING_TITLE: &str = "no-matching-title";
+/// `Pick::debrid` when no installed add-on offers streams.
+pub(super) const NO_PROVIDER: &str = "no-provider";
+/// `Pick::debrid` when the add-ons answered with nothing that can be opened.
+pub(super) const NO_SOURCES: &str = "no-sources";
 
-/// What to say when no checked source worked (the Android app's wording).
-pub fn no_source_message(debrid: Option<&str>) -> &'static str {
-    match debrid {
+/// Why Play could not choose a source (`reason`: `Pick::debrid`).
+pub fn no_source_message(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some(NO_PROVIDER) => "No playable source. Add a provider in Settings.",
+        Some(NO_SOURCES) => "Your providers have nothing to play for this title right now. Try again later.",
         Some("downloading") => "This source is still preparing the file. Try again later or choose another source.",
         Some("failed") => "This source could not provide the file. Choose another source.",
         Some("busy") => "Your sources are refusing requests for a moment (too many at once). Try again in a minute.",
@@ -4613,5 +5021,596 @@ mod audit {
                 );
             }
         }
+    }
+}
+
+/// Play's choice against a loopback server that fails the ways real links do.
+#[cfg(test)]
+mod play_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn el(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut v = id.to_vec();
+        v.push(0x01);
+        v.extend(&(payload.len() as u64).to_be_bytes()[1..]);
+        v.extend(payload);
+        v
+    }
+
+    /// The start of a 4K Matroska file with one audio track.
+    fn mkv(lang: &str) -> Vec<u8> {
+        let mut size = el(&[0xB0], &[0x0F, 0x00]);
+        size.extend(el(&[0xBA], &[0x08, 0x70]));
+        let mut video = el(&[0x83], &[1]);
+        video.extend(el(&[0xE0], &size));
+        let mut audio = el(&[0x83], &[2]);
+        audio.extend(el(&[0x22, 0xB5, 0x9C], lang.as_bytes()));
+        let mut tracks = el(&[0xAE], &video);
+        tracks.extend(el(&[0xAE], &audio));
+        let mut segment = el(&[0x16, 0x54, 0xAE, 0x6B], &tracks);
+        segment.extend(el(&[0x1F, 0x43, 0xB6, 0x75], &[0; 40_000]));
+        let mut file = el(&[0x1A, 0x45, 0xDF, 0xA3], b"hdr");
+        file.extend([
+            0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
+        file.extend(segment);
+        file
+    }
+
+    /// Answers `/<delay ms>/<what>/<name>`: `404`, or a film whose audio is in that language.
+    fn server() -> u16 {
+        serve(std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+    }
+
+    fn serve(listener: std::net::TcpListener) -> u16 {
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                    let path = request.split(' ').nth(1).unwrap_or("").to_owned();
+                    let parts: Vec<&str> = path.split('/').collect();
+                    std::thread::sleep(Duration::from_millis(parts[1].parse().unwrap()));
+                    if parts[2] == "404" {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        return;
+                    }
+                    let body = if request.contains("bytes=0-0\r") {
+                        vec![0x1A]
+                    } else {
+                        mkv(parts[2])
+                    };
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\nContent-Range: bytes 0-{}/20000000000\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len() - 1,
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&body);
+                });
+            }
+        });
+        port
+    }
+
+    fn film(port: u16, path: &str, name: &str, gb: u64) -> Source {
+        source_of(
+            // One add-on per server: the turns at an add-on are shared by every test.
+            &format!("addon {port}"),
+            &json!({
+                "title": name,
+                "url": format!("http://127.0.0.1:{port}{path}"),
+                "behaviorHints": {"filename": name, "videoSize": gb * 1_000_000_000}
+            }),
+        )
+    }
+
+    fn run<T>(work: impl Future<Output = T>) -> T {
+        crate::init_test_backend();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(work)
+    }
+
+    fn in_italian() -> AutoplayContext {
+        AutoplayContext {
+            preferred_language: Some("italian".into()),
+            original_language: Some("english".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sources_that_had_not_answered_yet_stay_in_the_list() {
+        let port = server();
+        let list: Vec<Source> = (0..6u64)
+            .map(|i| {
+                let delay = if i == 0 { 0 } else { 900 };
+                film(
+                    port,
+                    &format!("/{delay}/eng/{i}.mkv"),
+                    &format!("Film.2020.2160p.WEB-DL.HDR.HEVC-G{i}.mkv"),
+                    20 - i,
+                )
+            })
+            .collect();
+        let pick = run(pick_source_with(list, &AutoplayContext::default()));
+        assert!(pick.best.unwrap().filename.contains("-G0"));
+        let rest: Vec<&str> = pick.rest.iter().map(|s| &s.filename[..]).collect();
+        assert_eq!(rest.len(), 5, "{rest:?}");
+        assert!(rest[0].contains("-G1") && rest[4].contains("-G5"));
+    }
+
+    #[test]
+    fn links_that_failed_are_not_offered_again() {
+        let port = server();
+        let mut list = vec![film(
+            port,
+            "/0/404/a.mkv",
+            "Film.2020.2160p.WEB-DL-A.mkv",
+            20,
+        )];
+        list.push(film(
+            port,
+            "/0/eng/b.mkv",
+            "Film.2020.2160p.WEB-DL-B.mkv",
+            10,
+        ));
+        // The same release elsewhere: asked only if the first link fails.
+        list.push(film(
+            port,
+            "/0/eng/b2.mkv",
+            "Film.2020.2160p.WEB-DL-B.mkv",
+            10,
+        ));
+        let pick = run(pick_source_with(list, &AutoplayContext::default()));
+        assert!(pick.best.unwrap().url.ends_with("/b.mkv"));
+        assert_eq!(pick.rest.len(), 1);
+        assert!(pick.rest[0].url.ends_with("/b2.mkv"));
+    }
+
+    #[test]
+    fn a_silent_link_does_not_end_play_while_good_ones_wait_behind_it() {
+        let port = server();
+        let bad = |i: u64, path: &str| {
+            let name = format!("Film.2020.2160p.WEB-DL.HDR.HEVC-B{i}.mkv");
+            film(port, &format!("{path}b{i}.mkv"), &name, 40 - i)
+        };
+        let good = |i: u64| bad(i, "/0/eng/");
+        let ctx = AutoplayContext::default();
+        // Five dead links and one that never answers.
+        let mut list: Vec<Source> = (0..5).map(|i| bad(i, "/0/404/")).collect();
+        list.push(bad(5, "/60000/eng/"));
+        list.extend((6..12).map(good));
+        let started = std::time::Instant::now();
+        let pick = run(pick_source_with(list, &ctx));
+        assert!(pick.best.unwrap().url.contains("/0/eng/"));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // Six that never answer.
+        let mut list: Vec<Source> = (20..26).map(|i| bad(i, "/60000/eng/")).collect();
+        list.extend((26..30).map(good));
+        let started = std::time::Instant::now();
+        let pick = run(pick_source_with(list, &ctx));
+        assert!(pick.best.unwrap().url.contains("/0/eng/"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn with_nothing_checked_in_time_the_unasked_sources_are_handed_on() {
+        let port = server();
+        let mut list = vec![film(
+            port,
+            "/60000/eng/s.mkv",
+            "Film.2020.2160p.WEB-DL-S.mkv",
+            50,
+        )];
+        list.extend((0..18u64).map(|i| {
+            let name = format!("Film.2020.2160p.WEB-DL-D{i}.mkv");
+            film(port, &format!("/0/404/d{i}.mkv"), &name, 40 - i)
+        }));
+        let pick = run(pick_source_with(list, &AutoplayContext::default()));
+        assert!(pick.best.is_none());
+        let rest: Vec<&str> = pick.rest.iter().map(|s| &s.filename[..]).collect();
+        // The seventeenth to nineteenth were never asked; the silent one comes after them.
+        assert_eq!(rest.len(), 4, "{rest:?}");
+        assert!(rest[0].contains("-D15") && rest[3].contains("-S"));
+    }
+
+    #[test]
+    fn the_next_source_is_in_your_language_too() {
+        let port = server();
+        let list = vec![
+            film(
+                port,
+                "/0/ita/a.mkv",
+                "Film.2020.iTA.ENG.2160p.WEB-DL-A.mkv",
+                30,
+            ),
+            film(port, "/0/eng/b.mkv", "Film.2020.2160p.WEB-DL-B.mkv", 28),
+            film(
+                port,
+                "/900/ita/c.mkv",
+                "Film.2020.iTA.ENG.2160p.WEB-DL-C.mkv",
+                20,
+            ),
+        ];
+        let pick = run(pick_source_with(list, &in_italian()));
+        let best = pick.best.unwrap();
+        assert!(best.filename.contains("-A") && pick.in_language);
+        assert_eq!(best.in_language, Some(true));
+        assert!(pick.rest[0].filename.contains("-C"), "Italian first");
+        assert!(pick.rest[1].filename.contains("-B"));
+    }
+
+    fn titled(title: &str, year: i32) -> AutoplayContext {
+        AutoplayContext {
+            titles: vec![title.into()],
+            year: Some(year),
+            strict_title: true,
+            ..in_italian()
+        }
+    }
+
+    fn named(name: &str, gb: u64) -> Source {
+        source_of(
+            "A",
+            &json!({"title": name, "url": format!("https://x.invalid/{name}"),
+                "behaviorHints": {"filename": name, "videoSize": gb * 1_000_000_000}}),
+        )
+    }
+
+    /// What Play would try for `title`, in order.
+    fn order(title: &str, year: i32, names: &[&str]) -> Vec<String> {
+        let ctx = titled(title, year);
+        let mut list: Vec<Source> = names.iter().map(|n| named(n, 9)).collect();
+        classify_sources(&mut list, &ctx);
+        play_order_with_ctx(&list, &ctx)
+            .into_iter()
+            .filter(|s| !s.off_title)
+            .map(|s| s.filename)
+            .collect()
+    }
+
+    #[test]
+    fn a_title_that_names_a_language_is_not_in_it() {
+        let english = "The.Italian.Job.2003.2160p.WEB-DL.HDR.HEVC-EN.mkv";
+        let italian = "The.Italian.Job.2003.iTA.ENG.1080p.BluRay.x264-IT.mkv";
+        assert_eq!(
+            order("The Italian Job", 2003, &[english, italian]),
+            [italian, english]
+        );
+        let film = "Shang-Chi.and.the.Legend.of.the.Ten.Rings.2021.2160p.WEB-DL.mkv";
+        let ctx = titled("Shang-Chi and the Legend of the Ten Rings", 2021);
+        let mut list = vec![named(film, 9)];
+        classify_sources(&mut list, &ctx);
+        assert!(!other_language_only(&list[0].label, "italian"));
+        assert_eq!(list[0].filename, film, "what the viewer reads is whole");
+    }
+
+    #[test]
+    fn a_title_that_reads_like_a_tag_still_plays() {
+        for (title, year, name) in [
+            ("Cam", 2018, "Cam.2018.1080p.NF.WEB-DL.x264.mkv"),
+            ("Jackass 3D", 2010, "Jackass.3D.2010.1080p.BluRay.x264.mkv"),
+            (
+                "Step Up 3D",
+                2010,
+                "Step.Up.3D.2010.iTA.ENG.1080p.BluRay.mkv",
+            ),
+            ("TS", 2019, "[site] TS.2019.1080p.WEB-DL.mkv"),
+        ] {
+            assert_eq!(order(title, year, &[name]), [name]);
+        }
+        // The same words among the release's own tags still count.
+        for (title, name) in [
+            ("Film", "Film.2018.1080p.HDCAM.x264.mkv"),
+            ("Film", "Film.2018.3D.HSBS.1080p.BluRay.mkv"),
+            ("Cam", "Cam.2018.1080p.CAM.x264.mkv"),
+            ("Jackass 3D", "Jackass.3D.2018.1080p.3D.HSBS.BluRay.mkv"),
+        ] {
+            assert_eq!(order(title, 2018, &[name]), [""; 0], "{name}");
+        }
+        // The chooser lists the film, not its 3D release.
+        let mut list = vec![
+            named("Jackass.3D.2010.1080p.BluRay.x264.mkv", 9),
+            named("Jackass.3D.2010.3D.HSBS.1080p.mkv", 9),
+        ];
+        classify_manual_sources_with(&mut list, &titled("Jackass 3D", 2010));
+        assert_eq!(list.len(), 1);
+    }
+
+    #[test]
+    fn a_language_straight_after_the_title_is_a_release_tag() {
+        let ctx = titled("Interstellar", 2014);
+        for name in [
+            "Interstellar.iTALiAN.1080p.BluRay.mkv",
+            "Interstellar.iTALiAN.ENGLiSH.AC3.1080p.mkv",
+            "Interstellar.Italiano.2014.1080p.mkv",
+        ] {
+            assert!(fits_request(&named(name, 9), &ctx), "{name}");
+        }
+        assert!(!fits_request(
+            &named("Interstellar.Italian.Cooking.1080p.mkv", 9),
+            &ctx
+        ));
+        assert!(!fits_request(
+            &named("Interstellar.iTALiAN.1998.1080p.mkv", 9),
+            &ctx
+        ));
+        let series = AutoplayContext {
+            episode_code: Some((1, 2)),
+            ..titled("Suburra", 2017)
+        };
+        assert!(fits_request(
+            &named("Suburra.Stagione.1.iTA.1080p.WEB-DL", 9),
+            &series
+        ));
+    }
+
+    /// This computer's address on its network, if it has one: a plain http link that is not
+    /// loopback. Nothing is sent.
+    fn lan_address() -> Option<std::net::IpAddr> {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        socket.connect("192.0.2.1:9").ok()?;
+        let ip = socket.local_addr().ok()?.ip();
+        (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+    }
+
+    #[test]
+    fn a_plain_http_link_from_a_home_server_plays() {
+        let Some(ip) = lan_address() else { return };
+        let listener = std::net::TcpListener::bind((ip, 0)).unwrap();
+        let port = serve(listener);
+        let mut source = film(port, "/0/ita/home.mkv", "Film.2020.2160p.WEB-DL.mkv", 9);
+        source.url = source.url.replace("127.0.0.1", &ip.to_string());
+        let pick = run(pick_source_with(vec![source], &in_italian()));
+        assert!(pick.in_language);
+        assert!(pick.best.unwrap().url.starts_with("http://"));
+    }
+
+    #[test]
+    fn only_headers_without_credentials_follow_a_redirect() {
+        let mut src = named("Film.2020.1080p.mkv", 9);
+        src.headers = [
+            ("Authorization", "a"),
+            ("Referer", "b"),
+            ("Cookie", "c"),
+            ("User-Agent", "d"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .to_vec();
+        let names = |to: &str| headers_for(&src, to).map(|(k, _)| k).collect::<Vec<_>>();
+        assert_eq!(names("https://x.invalid/other").len(), 4);
+        assert_eq!(names("https://cdn.invalid/film"), ["Referer", "User-Agent"]);
+        assert!(keeps_scheme("http://a.invalid/", "http://b.invalid/"));
+        assert!(!keeps_scheme("https://a.invalid/", "http://b.invalid/"));
+    }
+
+    /// An add-on that offers one film of type `kind`, answering its streams after `delay`.
+    fn addon(kind: &'static str, delay: Duration) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let body = if request.contains("manifest.json") {
+                        json!({"id": format!("test.{port}"), "version": "1.0.0", "name": format!("Test {port}"),
+                            "resources": ["stream"], "types": [kind], "catalogs": []})
+                    } else {
+                        std::thread::sleep(delay);
+                        json!({"streams": [{"title": "Film.2020.1080p.mkv", "url": "https://x.invalid/film"}]})
+                    }
+                    .to_string();
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}/manifest.json")
+    }
+
+    /// How long Play waits for the sources of `id`.
+    async fn ask(kind: &str, id: &str, early: Option<Early>) -> (Duration, usize) {
+        let started = std::time::Instant::now();
+        let (list, _, _) = sources_within(kind, id, Some(ADDON_GRACE), early)
+            .await
+            .unwrap();
+        (started.elapsed(), list.len())
+    }
+
+    async fn install(url: &str) {
+        exec(json!({"op":"install_addon","url":url})).await.unwrap();
+    }
+
+    #[test]
+    fn an_add_on_that_is_down_stops_delaying_play() {
+        run(async {
+            // A type of its own, so no other test meets these add-ons.
+            install(&addon("probe-down", Duration::ZERO)).await;
+            install(&addon("probe-down", Duration::from_secs(60))).await;
+            for id in ["one", "two"] {
+                let (took, found) = ask("probe-down", id, None).await;
+                assert_eq!(found, 1);
+                assert!(took >= ADDON_GRACE, "it may only be slow: {took:?}");
+            }
+            let (took, found) = ask("probe-down", "three", None).await;
+            assert_eq!(found, 1);
+            assert!(took < Duration::from_secs(3), "{took:?}");
+        });
+    }
+
+    #[test]
+    fn a_top_file_in_your_language_shortens_the_wait() {
+        run(async {
+            install(&addon("probe-top", Duration::ZERO)).await;
+            install(&addon("probe-top", Duration::from_secs(60))).await;
+            let (sources, _keep) = tokio::sync::mpsc::unbounded_channel();
+            let settled = std::sync::Arc::new(tokio::sync::Notify::new());
+            settled.notify_one();
+            let (took, found) = ask("probe-top", "one", Some(Early { sources, settled })).await;
+            assert_eq!(found, 1);
+            assert!(took < Duration::from_secs(5), "{took:?}");
+        });
+        let port = server();
+        let settles = |lang: &str, name: &str| {
+            let src = film(port, &format!("/0/{lang}/{name}"), name, 20);
+            run(async {
+                let found = probe_one(src.clone(), false).await.unwrap();
+                settles_the_search(src, &found, &in_italian())
+            })
+        };
+        assert!(settles("ita", "Film.2020.2160p.WEB-DL.HDR.mkv"));
+        assert!(!settles("eng", "Film.2020.iTA.2160p.WEB-DL.HDR.mkv"));
+        assert!(!settles("ita", "Film.2020.2160p.WEB-DL.mkv"), "SDR");
+    }
+
+    #[test]
+    fn play_says_why_it_found_nothing() {
+        run(async {
+            let ctx = AutoplayContext::default();
+            let pick = autoplay_for("probe-none", "x", ctx.clone()).await;
+            assert_eq!(
+                no_source_message(pick.debrid.as_deref()),
+                "No playable source. Add a provider in Settings."
+            );
+            install(&addon("probe-low", Duration::ZERO)).await;
+            let ctx = AutoplayContext {
+                titles: vec!["Another".into()],
+                strict_title: true,
+                ..ctx
+            };
+            let pick = autoplay_for("probe-low", "x", ctx).await;
+            assert!(no_source_message(pick.debrid.as_deref()).contains("matched this title"));
+        });
+        let said: HashSet<&str> = [
+            Some(NO_PROVIDER),
+            Some(NO_SOURCES),
+            Some(NO_MATCHING_TITLE),
+            Some(BELOW_1080P),
+            Some("downloading"),
+            Some("busy"),
+            None,
+        ]
+        .map(no_source_message)
+        .into();
+        assert_eq!(said.len(), 7, "each reason has its own words");
+    }
+
+    /// A two-hour film's MP4: an index far larger than the head, or after the media data.
+    fn long_mp4(index_first: bool) -> Vec<u8> {
+        fn atom(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut v = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+            v.extend(kind);
+            v.extend(payload);
+            v
+        }
+        let track = |handler: &[u8; 4], lang: &[u8; 3], entry: &[u8], table: usize| {
+            let mut hdlr = vec![0u8; 8];
+            hdlr.extend(handler);
+            hdlr.extend([0; 13]);
+            let code = lang.iter().fold(0u16, |n, c| n << 5 | u16::from(c - 0x60));
+            let mut mdhd = vec![0u8; 20];
+            mdhd.extend(code.to_be_bytes());
+            mdhd.extend([0; 2]);
+            let mut stsd = vec![0, 0, 0, 0, 0, 0, 0, 1];
+            stsd.extend(entry);
+            let mut stbl = atom(b"stsd", &stsd);
+            stbl.extend(atom(b"stsz", &vec![0; table]));
+            let mut mdia = atom(b"mdhd", &mdhd);
+            mdia.extend(atom(b"hdlr", &hdlr));
+            mdia.extend(atom(b"minf", &atom(b"stbl", &stbl)));
+            atom(b"trak", &atom(b"mdia", &mdia))
+        };
+        let mut picture = vec![0u8; 78];
+        picture[24..28].copy_from_slice(&[0x0F, 0x00, 0x08, 0x70]);
+        let mut mvhd = vec![0u8; 12];
+        mvhd.extend(1000u32.to_be_bytes());
+        mvhd.extend(7_200_000u32.to_be_bytes());
+        mvhd.extend([0; 80]);
+        let mut moov = atom(b"mvhd", &mvhd);
+        moov.extend(track(b"vide", b"und", &atom(b"hvc1", &picture), 1_400_000));
+        moov.extend(track(b"soun", b"eng", &atom(b"mp4a", &[0; 28]), 700_000));
+        moov.extend(track(b"soun", b"ita", &atom(b"mp4a", &[0; 28]), 700_000));
+        let mut file = atom(b"ftyp", b"isom0000");
+        let media = atom(b"mdat", &[0; 3_000_000]);
+        let moov = atom(b"moov", &moov);
+        for part in if index_first {
+            [moov, media]
+        } else {
+            [media, moov]
+        } {
+            file.extend(part);
+        }
+        file
+    }
+
+    #[test]
+    fn the_language_of_a_long_mp4_is_read() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        run(async {
+            for index_first in [true, false] {
+                let file = std::sync::Arc::new(long_mp4(index_first));
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let served = file.clone();
+                let server = tokio::spawn(async move {
+                    loop {
+                        let (mut sock, _) = listener.accept().await.unwrap();
+                        let file = served.clone();
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 2048];
+                            let n = sock.read(&mut buf).await.unwrap_or(0);
+                            let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                            let range = request.split("bytes=").nth(1).unwrap();
+                            let (a, b) = range.lines().next().unwrap().split_once('-').unwrap();
+                            let a: usize = a.parse().unwrap();
+                            let b = b.trim().parse::<usize>().unwrap().min(file.len() - 1);
+                            let head = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                file.len(), b + 1 - a
+                            );
+                            let _ = sock.write_all(head.as_bytes()).await;
+                            for part in file[a..=b].chunks(16 * 1024) {
+                                if sock.write_all(part).await.is_err() {
+                                    return;
+                                }
+                            }
+                        });
+                    }
+                });
+                let src = source_of(
+                    "A",
+                    &json!({"title": "Film 2160p", "url": format!("http://127.0.0.1:{port}/film.mp4")}),
+                );
+                let client = veylo_http::client().build().unwrap();
+                let total = Some(file.len() as u64);
+                let (tracks, picture, codec, ..) =
+                    file_header_with_client_full(&client, src, None, total, false).await;
+                server.abort();
+                let langs: Vec<String> = tracks.unwrap().into_iter().map(|t| t.lang).collect();
+                assert_eq!(langs, ["eng", "ita"]);
+                let picture = picture.unwrap();
+                assert_eq!((picture.width, picture.height), (3840, 2160));
+                assert_eq!(picture.seconds, Some(7200.0));
+                assert_eq!(codec, Some("hevc"));
+            }
+        });
     }
 }
