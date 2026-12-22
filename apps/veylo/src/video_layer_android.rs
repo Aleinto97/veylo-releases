@@ -435,6 +435,12 @@ fn retire_window<'a>(
     if let Some(h) = st.holder.as_mut() {
         h.revoked = true;
         h.shown_from_ns = 0;
+        // A paused HDR picture is let go by the interface's next frame, which nothing else asks
+        // for: without it this wait always runs out.
+        let ctx = st.ctx.clone();
+        drop(st);
+        wake_ui(ctx);
+        st = LAYER.0.lock().unwrap_or_else(|e| e.into_inner());
     }
     let deadline = Instant::now() + GONE_WAIT;
     while st.holder.is_some() {
