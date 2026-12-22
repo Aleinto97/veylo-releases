@@ -96,8 +96,15 @@ if [ "$os" = Darwin ]; then
 
     # A running Veylo from this folder holds its files: close it first (whatever its executable's name).
     pkill -f "$app/Contents/MacOS/" 2>/dev/null && sleep 1 || true
-    rm -rf "$app"
-    mv "$work/unpacked/Veylo.app" "$app"
+    # The old copy steps aside and comes back if the new one can't take its place.
+    old="$app.old.$$"
+    if [ -e "$app" ]; then mv "$app" "$old"; fi
+    if ! mv "$work/unpacked/Veylo.app" "$app"; then
+        rm -rf "$app"
+        if [ -e "$old" ]; then mv "$old" "$app"; fi
+        fail "Failed to install Veylo into $dest."
+    fi
+    rm -rf "$old"
     xattr -dr com.apple.quarantine "$app" 2>/dev/null || true
 
     version=$(defaults read "$app/Contents/Info.plist" CFBundleShortVersionString 2>/dev/null || echo "")
@@ -108,16 +115,29 @@ if [ "$os" = Darwin ]; then
     fi
 else
     command -v tar >/dev/null 2>&1 || fail "tar is required to install Veylo on Linux."
-    mkdir -p "$work/unpacked"
-    tar -xzf "$work/$asset" -C "$work/unpacked"
-    [ -x "$work/unpacked/veylo/veylo" ] && [ -f "$work/unpacked/veylo/.veylo-bundle" ] \
+    dest=${VEYLO_INSTALL_DIR:-$HOME/.local/lib/veylo}
+    dest=${dest%/}
+    bin_dir=${VEYLO_BIN_DIR:-$HOME/.local/bin}
+    data_home=${XDG_DATA_HOME:-$HOME/.local/share}
+    # The whole folder is replaced, so it must be Veylo's own.
+    if [ -e "$dest" ] && [ ! -f "$dest/.veylo-bundle" ] && [ ! -f "$dest/veylo" ] && [ -n "$(ls -A "$dest")" ]; then
+        fail "Refusing to install: $dest holds other files. Choose a folder of its own, for example VEYLO_INSTALL_DIR=$dest/veylo."
+    fi
+    # Unpacked beside the target: the swap below is then a rename, which can't stop half-way.
+    # Whatever ends this script, a copy moved aside comes back.
+    stage="$dest.new.$$" backup="$dest.old.$$"
+    trap '[ -e "$dest" ] || [ ! -e "$backup" ] || mv "$backup" "$dest"; rm -rf "$work" "$stage"' EXIT
+    trap 'exit 1' HUP INT TERM
+    mkdir -p "$stage"
+    tar -xzf "$work/$asset" -C "$stage"
+    [ -x "$stage/veylo/veylo" ] && [ -f "$stage/veylo/.veylo-bundle" ] \
         || fail "The download isn't a Veylo Linux bundle."
 
     if command -v ldd >/dev/null 2>&1; then
         # Verify system shared libraries BEFORE touching an existing installation so a missing
         # dependency never leaves the user without their working copy. (Veylo itself links only
         # glibc and ALSA; a bundle with a lib/ folder brings its own libraries.)
-        staged="$work/unpacked/veylo"
+        staged="$stage/veylo"
         missing=$(for f in "$staged/veylo" "$staged"/lib/*.so*; do [ -f "$f" ] && ldd "$f" 2>/dev/null; done \
             | awk '/=> not found/{print $1}' | sort -u | while read -r lib; do [ -e "$staged/lib/$lib" ] || echo "$lib"; done)
         if [ -n "$missing" ]; then
@@ -142,6 +162,9 @@ else
             exit 1
         fi
     fi
+    # ldd says nothing useful about a system whose C library is too old: the program has to start.
+    "$stage/veylo/veylo" --version >/dev/null 2>&1 \
+        || fail "This Veylo can't start here: it needs glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40, Arch). Nothing was changed."
     # Veylo draws with OpenGL (EGL or GLX) and reads the keyboard through xkbcommon; both are opened
     # at run time, so ldd can't see them. Warn (don't stop): most desktops have them.
     if command -v ldconfig >/dev/null 2>&1; then
@@ -152,29 +175,25 @@ else
         fi
     fi
 
-    dest=${VEYLO_INSTALL_DIR:-$HOME/.local/lib/veylo}
-    bin_dir=${VEYLO_BIN_DIR:-$HOME/.local/bin}
-    data_home=${XDG_DATA_HOME:-$HOME/.local/share}
-
-    # A running Veylo from this folder holds its files: close it first.
-    pkill -f "$dest/veylo" 2>/dev/null && sleep 1 || true
+    # A running Veylo from this folder would stay open as the old version: close it first. By its
+    # program file, not its command line: it is started through $bin_dir/veylo.
+    exe=$(readlink -f "$dest/veylo" 2>/dev/null || true)
+    closed=
+    for p in /proc/[0-9]*; do
+        if [ -n "$exe" ] && [ "$(readlink "$p/exe" 2>/dev/null)" = "$exe" ] && kill "${p#/proc/}" 2>/dev/null; then closed=1; fi
+    done
+    if [ -n "$closed" ]; then sleep 1; fi
 
     mkdir -p "$(dirname "$dest")" "$bin_dir" "$data_home/applications" \
         "$data_home/icons/hicolor/512x512/apps" "$data_home/icons/hicolor/scalable/apps"
 
-    backup="$dest.old.$$"
     if [ -d "$dest.old" ] && [ -f "$dest.old/.veylo-bundle" ]; then
         rm -rf "$dest.old"
     fi
     if [ -e "$dest" ]; then
         mv "$dest" "$backup"
     fi
-    if ! mv "$work/unpacked/veylo" "$dest"; then
-        if [ -e "$backup" ] && [ ! -e "$dest" ]; then
-            mv "$backup" "$dest" || true
-        fi
-        fail "Failed to install Veylo into $dest."
-    fi
+    mv "$stage/veylo" "$dest" || fail "Failed to install Veylo into $dest."
     rm -rf "$backup"
 
     ln -sfn "$dest/veylo" "$bin_dir/veylo"
