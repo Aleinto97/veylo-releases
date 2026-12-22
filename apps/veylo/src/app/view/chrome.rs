@@ -1600,6 +1600,11 @@ impl App {
             // The download moves the line and the bar on its own.
             ctx.request_repaint_after(Duration::from_millis(250));
         }
+        if crate::is_tv() {
+            // The pages move the remote themselves and never onto this pill: Settings offers
+            // the update there (see `tell_update`).
+            return;
+        }
         let lamp = self.accent;
         let mut update = false;
         let mut later = false;

@@ -628,6 +628,7 @@ impl App {
         if let Some(step) = preview {
             a.update = Some(crate::updater::Release::preview("9.9.9"));
             a.update_step = step;
+            a.tell_update();
         } else if crate::updater::enabled() {
             a.jobs
                 .run(async { Msg::Update(crate::updater::check().await) });
@@ -865,6 +866,17 @@ impl App {
             if let Some(error) = crate::android::update_error() {
                 self.update_step = Step::Failed(error);
             }
+        }
+    }
+    /// A television has no update pill (its buttons would be out of the remote's reach): it is
+    /// told once where the update is, and Settings wears a dot.
+    fn tell_update(&mut self) {
+        if let Some(release) = self.update.as_ref().filter(|_| crate::is_tv()) {
+            let line = format!(
+                "Veylo {} is available in Settings, Privacy & About",
+                release.version
+            );
+            self.notify(line);
         }
     }
     /// Update pressed (the pill, or Settings): download, verify and install the offered release.
@@ -1776,6 +1788,7 @@ impl App {
                 }
                 Msg::Update(release) => {
                     self.update = release;
+                    self.tell_update();
                 }
                 Msg::UpdateDone(result) => {
                     self.update_step = crate::updater::Step::after(result);
