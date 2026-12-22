@@ -104,7 +104,7 @@ Veylo checks the latest GitHub release at launch, verifies downloads against `SH
 | `apps/veylo/` | The app: the egui interface (`src/app/`), the player screen (`src/player.rs`, `src/player/`), playback orchestration (`src/playback/`), the data backend (`src/backend/`: add-ons, sources, metadata, store, accounts, subtitles), Picks (`src/brain.rs`, `src/picks_*.rs`), the self-updater, and the Android manifest, resources and Java glue (`android/`) |
 | `crates/veylo-player/` | The player: demuxers, bitstream parsers, hardware decoders, audio decoders and outputs, subtitle rendering, and the GPU renderers |
 | `crates/core/` | Stremio add-on protocol, SQLite library / history / sync store, recommendations, subtitle parser & cache |
-| `crates/media-proxy/` | Token-scoped loopback media relay and header-safe stream prober |
+| `crates/media-proxy/` | Checks that a source delivers a film before Play opens it, without sending its secrets elsewhere |
 | `crates/http/` | The HTTP client builders every crate uses: rustls with ring and Mozilla's root certificates |
 | `crates/picture-check/` | The colour-bar picture test CI runs against a screenshot of the playing app |
 | `tools/` | `release.sh` and `native/` (packages for every platform), `picks-ai/fetch.py`, `licenses/`, `ci/` (launch checks, UI walk, privacy gate) |
