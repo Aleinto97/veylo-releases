@@ -311,6 +311,10 @@ pub struct AudioDecoder {
     track_id: u32,
     sample_rate: u32,
     channels: u16,
+    /// The last packet gave nothing but silence in place of its sound.
+    muted: bool,
+    /// Start of the first and of the last packet in a run of such packets.
+    failing: Option<(f64, f64)>,
 }
 
 impl std::fmt::Debug for AudioDecoder {
@@ -348,6 +352,8 @@ impl AudioDecoder {
             track_id: track.track_id,
             sample_rate,
             channels,
+            muted: false,
+            failing: None,
         })
     }
 
@@ -412,6 +418,25 @@ impl AudioDecoder {
         if packet.data.is_empty() {
             return Ok(Vec::new());
         }
+        self.muted = false;
+        let frames = self.decode_packet(packet)?;
+        self.failing = if frames.is_empty() || self.muted {
+            let first = self.failing.map_or(packet.pts_secs, |(first, _)| first);
+            Some((first, packet.pts_secs))
+        } else {
+            None
+        };
+        Ok(frames)
+    }
+
+    /// How long no packet has decoded, in media seconds (0 while they do):
+    /// damaged packets play as silence without an error, but a track of
+    /// nothing else deserves a word.
+    pub fn failing_secs(&self) -> f64 {
+        self.failing.map_or(0.0, |(first, last)| last - first)
+    }
+
+    fn decode_packet(&mut self, packet: &Packet) -> Result<Vec<AudioFrame>> {
         match &mut self.backend {
             AudioBackend::Ac3(d) => return d.decode(&packet.data, packet.pts_secs),
             AudioBackend::Mlp(d) => return d.decode(&packet.data, packet.pts_secs),
@@ -456,7 +481,9 @@ impl AudioDecoder {
         // duration (when the container says it), so everything after it
         // stays on the timeline instead of arriving early.
         let channels = self.channels;
-        let silence = |what: &str, e: &dyn std::fmt::Display| {
+        let muted = &mut self.muted;
+        let mut silence = |what: &str, e: &dyn std::fmt::Display| {
+            *muted = true;
             log::warn!("audio: {what} packet at {pts:.3}s muted: {e}");
             let frames = (dur_ts as usize).min(rate as usize);
             (frames > 0 && channels > 0).then(|| AudioFrame {
@@ -499,6 +526,7 @@ impl AudioDecoder {
 
     /// Drop decoder history (call after a seek).
     pub fn reset(&mut self) {
+        self.failing = None;
         match &mut self.backend {
             AudioBackend::Symphonia(sym) => sym.decoder.reset(),
             AudioBackend::Pcm(_) => {}
@@ -3938,11 +3966,12 @@ mod tests {
         for name in ["mp2.ts", "mp2.mkv"] {
             let src = tones("stereo", 2);
             let args = ["-f", "lavfi", "-i", &src, "-c:a", "mp2", "-b:a", "256k"];
-            let Some((frames, _)) = decode_file(name, &args) else {
+            let Some((frames, dec)) = decode_file(name, &args) else {
                 return;
             };
             assert_tones(name, &frames, 2);
-            }
+            assert_eq!(dec.failing_secs(), 0.0);
+        }
     }
 
     #[test]
@@ -3989,6 +4018,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_track_of_only_damaged_packets_is_noticed() {
+        let aac = track(AudioCodec::Aac, 48_000, 2, vec![0x11, 0x90]);
+        let mp3 = track(AudioCodec::Mp3, 48_000, 2, vec![]);
+        let dts = track(AudioCodec::Unknown("A_DTS".into()), 48_000, 6, vec![]);
+        for t in [aac, mp3, dts] {
+            let mut dec = AudioDecoder::new(&t).unwrap();
+            for i in 0..200 {
+                let mut p = packet(f64::from(i) * 0.024, vec![0xe5; 600]);
+                p.duration_secs = 0.024;
+                dec.decode(&p).unwrap();
+            }
+            assert!((dec.failing_secs() - 199.0 * 0.024).abs() < 1e-9, "{dec:?}");
+            dec.reset();
+            assert_eq!(dec.failing_secs(), 0.0);
+        }
+    }
 
     // -- PCM ------------------------------------------------------------------
 
