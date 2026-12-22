@@ -841,12 +841,51 @@ pub fn sign_out() {
     forget_session();
 }
 
+/// How long ago (seconds) the sign-in behind an ID token was made, None when it doesn't say.
+/// `expires` is when this device renews the token (a minute before its end). The service's
+/// times and this device's are each compared only with their own, so a wrong clock here is no
+/// matter.
+fn sign_in_age(id_token: &str, expires: i64, now: i64) -> Option<i64> {
+    let part = id_token.split('.').nth(1)?.trim_end_matches('=');
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(part)
+        .ok()?;
+    let claims: Value = serde_json::from_slice(&claims).ok()?;
+    let at = |k: &str| claims[k].as_i64();
+    let (signed_in, issued, ends) = (at("auth_time")?, at("iat")?, at("exp")?);
+    let received = expires + 60 - (ends - issued);
+    Some((issued - signed_in) + (now - received).max(0))
+}
+
+/// Firebase deletes an account only within five minutes of a sign-in; clearing the account's
+/// data first takes some of them.
+const DELETE_WITHIN_SECS: i64 = 240;
+
 /// Delete the account and everything synced to it, then sign out. This device's library stays.
 /// Waits for a sync in progress first, so nothing is written to the account while it is deleted;
 /// this is also the only place the Sync Key is deleted.
 pub async fn delete_account() -> Result<()> {
     let _one = SYNCING.lock().await;
+    let gen = SESSION_GEN.load(Acquire);
     let (token, uid) = id_token().await?;
+    // Asked before anything is deleted: refused at the end, the account would stay, emptied.
+    let expires = SESSION
+        .lock()
+        .ok()
+        .and_then(|s| s.as_ref().map(|x| x.expires))
+        .unwrap_or(0);
+    anyhow::ensure!(
+        sign_in_age(&token, expires, now_secs()).is_none_or(|age| age <= DELETE_WITHIN_SECS),
+        "For security, sign out and sign in again, then delete the account within a few minutes. Nothing was deleted."
+    );
+    // Whatever stops this half way (no connection, the app closed), the next sync puts this
+    // device's library back in the account: it is still there, and other devices count on it.
+    let mut st = state_for(&uid);
+    st.send_all_again();
+    anyhow::ensure!(
+        save_state_checked(&state_path(), gen, &st),
+        "You were signed out."
+    );
     // The synced titles first: a deleted account can't reach them any more.
     loop {
         let docs = list_items(&token, &uid, None, None, 300).await?;
@@ -1164,6 +1203,18 @@ impl State {
         }
         self.uid = uid.to_owned();
         self
+    }
+
+    /// Everything here is to be sent (again): the account's copy of it is going.
+    fn send_all_again(&mut self) {
+        self.sent_until = 0;
+        self.media_sent_until = 0;
+        self.playback_sent_until = 0;
+        self.taken_until = None;
+        self.taken_doc = None;
+        self.seen.clear();
+        self.keys_hash.clear();
+        self.keys_updated = 0;
     }
 }
 
@@ -3716,5 +3767,59 @@ mod tests {
             a.send(cloud, || {}).await;
             assert_eq!(cloud.len(), 2);
         });
+    }
+
+    #[test]
+    fn a_failed_account_deletion_sends_everything_again() {
+        in_two_stores("sync-delete", async |a, b, cloud| {
+            a.film("set_library", true).await;
+            a.film("progress", true).await;
+            a.sync(cloud).await;
+            // The account's documents went, and then the connection.
+            cloud.clear();
+            a.taken = 0;
+            a.sync(cloud).await;
+            assert!(cloud.is_empty(), "nothing would go back by itself");
+            a.st.send_all_again();
+            a.sync(cloud).await;
+            b.sync(cloud).await;
+            assert!(b.saved().await);
+        });
+        let mut st = State {
+            keys_hash: "h".into(),
+            keys_updated: 5,
+            key_verified: true,
+            ..State::default()
+        };
+        st.send_all_again();
+        assert!(st.keys_hash.is_empty() && st.keys_updated == 0 && st.key_verified);
+    }
+
+    #[test]
+    fn deleting_an_account_asks_for_a_fresh_sign_in_first() {
+        let token = |auth: i64, iat: i64| {
+            let claims = json!({"auth_time": auth, "iat": iat, "exp": iat + 3600}).to_string();
+            format!(
+                "h.{}.s",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims)
+            )
+        };
+        // This device's clock is a day ahead of the service's.
+        let now = 1_000_000 + 86_400;
+        let expires = now + 3600 - 60;
+        assert_eq!(
+            sign_in_age(&token(1_000_000, 1_000_000), expires, now),
+            Some(0)
+        );
+        assert_eq!(
+            sign_in_age(&token(1_000_000, 1_000_000), expires, now + 500),
+            Some(500)
+        );
+        assert_eq!(
+            sign_in_age(&token(900_000, 1_000_000), expires, now),
+            Some(100_000),
+            "a renewed token still says when you signed in"
+        );
+        assert_eq!(sign_in_age("not a token", expires, now), None);
     }
 }
