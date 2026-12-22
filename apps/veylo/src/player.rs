@@ -19,6 +19,7 @@ mod layer_android;
 pub use layer_android::apply_preference as apply_video_output;
 mod controls;
 mod online;
+pub mod opening;
 mod profile;
 mod sheets;
 mod stats_hud;
@@ -67,7 +68,7 @@ use veylo_player::{
     engine::{EngineCommand as Cmd, EngineFrame, EngineState, PlayerEngine, PlayerHandle},
     io::CancelToken,
     render::DrawPath,
-    AudioCodec, ChapterInfo, FitMode, SubtitleCodec, TransferFunction,
+    AudioCodec, AudioTrackInfo, ChapterInfo, FitMode, SubtitleCodec, TransferFunction,
 };
 
 /// The newest session: a session being dropped resets the shared presenter
@@ -93,8 +94,13 @@ struct Fallback {
 pub enum PlayerAction {
     /// Leave the player.
     Close,
-    /// Open another source of the same video, at this position.
-    SwitchSource { choice: Box<SourceChoice>, at: f64 },
+    /// Open another source of the same video, at this position. `others`: the ones after it too
+    /// when it does not open (not when the viewer picked it from the list).
+    SwitchSource {
+        choice: Box<SourceChoice>,
+        at: f64,
+        others: bool,
+    },
     /// Open another episode of the series (its own source and resume point).
     PlayEpisode(EpisodeChoice),
     /// Open another trailer or clip of the title.
@@ -711,6 +717,21 @@ impl Session {
         self.busy = None;
         self.next_gate.failed();
         self.flash = Some((playback::redact_message(message), Instant::now() + FLASH));
+    }
+
+    /// The source asked for did not open and the next one is tried.
+    pub fn trying_another(&mut self) {
+        if self.busy.is_some() {
+            self.busy = Some("Trying another source…");
+        }
+    }
+
+    /// The audio tracks of the file (known as soon as it opened).
+    pub fn audio_tracks(&self) -> Vec<AudioTrackInfo> {
+        self.handle
+            .as_ref()
+            .map(|h| h.state_arc().audio_tracks.clone())
+            .unwrap_or_default()
     }
 
     /// Hands `action` to the app: playback pauses and the player waits for the new session.
@@ -1506,6 +1527,7 @@ impl Session {
                     PlayerAction::SwitchSource {
                         choice: Box::new(choice),
                         at: self.start,
+                        others: true,
                     },
                     "Trying the next source…",
                 ));
@@ -1636,6 +1658,7 @@ impl Session {
                             PlayerAction::SwitchSource {
                                 choice: Box::new(choice),
                                 at: if self.seen { shown_pos } else { self.start },
+                                others: true,
                             },
                             "Switching source…",
                         ))
@@ -2336,6 +2359,7 @@ impl Session {
                                         PlayerAction::SwitchSource {
                                             choice: Box::new(choice),
                                             at: shown_pos,
+                                            others: false,
                                         },
                                         "Switching source…",
                                     ));
