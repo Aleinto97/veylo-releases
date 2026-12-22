@@ -879,7 +879,7 @@ pub(crate) fn keyframe_verdict(codec: &VideoCodec, data: &[u8], complete: bool) 
                 VideoCodec::Unknown(_) => return Some(false),
                 _ if t == 5 => return Some(true),
                 _ if t == 6 && following.is_none() && !complete => return None,
-                _ if t == 6 && sei_first_payload_type(&nal[1..]) == Some(6) => return Some(true),
+                _ if t == 6 && sei_has_recovery_point(&nal[1..]) => return Some(true),
                 // A non-IDR slice (or slice data partition).
                 _ if (1..=4).contains(&t) => return Some(false),
                 _ => {}
@@ -890,15 +890,35 @@ pub(crate) fn keyframe_verdict(codec: &VideoCodec, data: &[u8], complete: bool) 
     complete.then_some(false)
 }
 
-fn sei_first_payload_type(b: &[u8]) -> Option<u32> {
-    let mut t = 0u32;
-    for &x in b {
-        t = t.saturating_add(u32::from(x));
-        if x != 0xFF {
-            return Some(t);
+/// Whether an H.264 SEI NAL unit (after its header byte) holds a recovery
+/// point message (payload type 6). Encoders may put it behind others, such
+/// as the buffering period, in one NAL unit.
+fn sei_has_recovery_point(ebsp: &[u8]) -> bool {
+    /// A payload type or size: a run of 0xFF bytes and the first other one.
+    fn number(b: &[u8], at: &mut usize) -> Option<usize> {
+        let mut v = 0usize;
+        loop {
+            let x = *b.get(*at)?;
+            *at += 1;
+            v = v.saturating_add(usize::from(x));
+            if x != 0xFF {
+                return Some(v);
+            }
         }
     }
-    None
+    // Sizes count the bytes before emulation prevention was added.
+    let b = bitstream::rbsp_from_ebsp(ebsp);
+    let mut at = 0;
+    while let Some(kind) = number(&b, &mut at) {
+        if kind == 6 {
+            return true;
+        }
+        let Some(size) = number(&b, &mut at) else {
+            break;
+        };
+        at = at.saturating_add(size);
+    }
+    false
 }
 
 /// Display size from the first SPS of an Annex-B access unit.
@@ -3120,6 +3140,22 @@ mod tests {
             &VideoCodec::H264,
             &au(&[&[0x06, 0x06, 1, 0x80], &[0x41, 1]])
         ));
+        // The same behind a buffering period (0) and picture timing (1), the
+        // first with an emulation prevention byte its size does not count.
+        let sei = |last: u8| {
+            let mut n = vec![0x06, 0, 4, 0, 0, 3, 1, 9, 1, 2, 6, 6];
+            n.extend([last, 1, 0x84, 0x80]);
+            n
+        };
+        assert!(is_keyframe(
+            &VideoCodec::H264,
+            &au(&[&[0x67, 1, 2], &sei(6), &[0x41, 1]])
+        ));
+        // The bytes of other messages are not taken for a type.
+        assert!(!is_keyframe(
+            &VideoCodec::H264,
+            &au(&[&[0x67, 1, 2], &sei(5), &[0x41, 1]])
+        ));
         // HEVC: IDR_W_RADL (19) is a keyframe, TRAIL_R (1) is not.
         assert!(is_keyframe(
             &VideoCodec::Hevc,
@@ -3814,11 +3850,11 @@ mod tests {
         clock.expect_near(f64::NEG_INFINITY);
         clock.expect_near(f64::NAN);
 
-        // Long 0xFF run must saturate instead of panicking or wrapping to 6 (recovery point SEI).
+        // A long 0xFF run is one large number, not a wrapped 6 (recovery point SEI).
         let mut sei = vec![0xFFu8; 20_000];
         sei.push(0x00);
-        assert_eq!(sei_first_payload_type(&sei), Some(20_000 * 255));
-        assert_eq!(sei_first_payload_type(&[6]), Some(6));
+        assert!(!sei_has_recovery_point(&sei));
+        assert!(sei_has_recovery_point(&[6]));
     }
     #[test]
     fn damaged_streams_do_not_panic_or_balloon() {
