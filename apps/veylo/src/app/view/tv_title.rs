@@ -696,7 +696,7 @@ impl App {
             Act::Save => self.change(f, Change::Saved),
             Act::Trailer => {
                 if !page.clips.is_empty() {
-                    self.play_trailer(
+                    self.play_any_trailer(
                         f.name.clone(),
                         page.clips.clone(),
                         lead_trailer(&page.clips),

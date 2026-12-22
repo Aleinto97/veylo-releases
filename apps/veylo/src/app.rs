@@ -66,6 +66,8 @@ enum Msg {
     /// The source being opened did not play and the title's next one is tried.
     OpeningNext(u64),
     Playing(u64, Result<(Box<Session>, Launch), String>),
+    /// The theatre's clip can't be played, which says nothing about the title's other clips.
+    ClipUnavailable(u64, String),
     Changed(Film, bool),
     Forgotten(bool),
     /// Something to tell the viewer about work done in the background.
@@ -94,6 +96,8 @@ enum Msg {
 #[derive(Clone)]
 struct Launch {
     url: String,
+    /// The sound's own link, when `url` is the picture alone (a YouTube trailer's fallback).
+    audio_url: Option<String>,
     headers: Vec<(String, String)>,
     title: String,
     source: Option<(Film, String)>,
@@ -125,6 +129,7 @@ impl Opener {
             let session = |l: &Launch, cancel| {
                 Session::open(
                     l.url.clone(),
+                    l.audio_url.clone(),
                     l.headers.clone(),
                     l.title.clone(),
                     l.source.clone(),
@@ -142,6 +147,7 @@ impl Opener {
                     &self.ticket,
                     |source, cancel| {
                         launch.url = source.url.clone();
+                        launch.audio_url = None;
                         launch.headers = source.headers.clone();
                         session(&launch, cancel)
                     },
@@ -200,6 +206,21 @@ pub(crate) struct Theatre {
     /// The clip being opened or played.
     pub index: usize,
     pub phase: TheatrePhase,
+    /// The clips that would not play so far, while any clip will do (the Trailer button). `None`:
+    /// the viewer picked this very clip.
+    pub tried: Option<Vec<usize>>,
+}
+/// How many clips of a title the Trailer button tries before it says that none plays.
+const MAX_CLIPS_TRIED: usize = 4;
+/// The clip to try once those in `tried` would not play: the next trailer, else the next clip.
+fn next_clip_after_failure(clips: &[TrailerClip], tried: &[usize]) -> Option<usize> {
+    if tried.len() >= MAX_CLIPS_TRIED {
+        return None;
+    }
+    let left = || (0..clips.len()).filter(|i| !tried.contains(i));
+    left()
+        .find(|&i| clips[i].kind.eq_ignore_ascii_case("trailer"))
+        .or_else(|| left().next())
 }
 impl Theatre {
     /// `None` without clips; an index past the end opens the first clip.
@@ -217,7 +238,19 @@ impl Theatre {
             clips: clips.into(),
             index,
             phase: TheatrePhase::Loading,
+            tried: None,
         })
+    }
+    /// The clip on the card would not play: the next one to try, if any clip will do.
+    fn after_failure(&mut self) -> Option<usize> {
+        let tried = self.tried.as_mut()?;
+        tried.push(self.index);
+        let next = next_clip_after_failure(&self.clips, tried);
+        if next.is_none() {
+            // None of them played: the card is about the title's trailer again.
+            self.index = tried[0];
+        }
+        next
     }
     pub(crate) fn clip(&self) -> &TrailerClip {
         &self.clips[self.index]
@@ -1164,11 +1197,30 @@ impl App {
             self.theatre = None;
         }
     }
-    /// Opens the in-app trailer theatre on clip `index` of `clips` (the film page's Trailer
-    /// button and its Trailers & Clips cards).
+    /// The film page's Trailer button: clip `index` of `clips` in the in-app theatre, or the
+    /// title's next one when YouTube does not play that one here.
+    pub(crate) fn play_any_trailer(
+        &mut self,
+        title: String,
+        clips: Vec<TrailerClip>,
+        index: usize,
+    ) {
+        self.open_theatre(title, clips, index, Some(vec![]));
+    }
+    /// A Trailers & Clips card: that clip in the in-app theatre, and no other.
     pub(crate) fn play_trailer(&mut self, title: String, clips: Vec<TrailerClip>, index: usize) {
+        self.open_theatre(title, clips, index, None);
+    }
+    fn open_theatre(
+        &mut self,
+        title: String,
+        clips: Vec<TrailerClip>,
+        index: usize,
+        tried: Option<Vec<usize>>,
+    ) {
         match Theatre::new(title, clips, index) {
-            Some(t) => {
+            Some(mut t) => {
+                t.tried = tried;
                 let index = t.index;
                 self.theatre = Some(t);
                 self.open_theatre_clip(index);
@@ -1176,9 +1228,13 @@ impl App {
             None => self.notify("No playable trailer for this title."),
         }
     }
-    /// The theatre's error card: try the same clip again.
+    /// The theatre's error card: try again.
     pub(crate) fn retry_trailer(&mut self) {
-        if let Some(index) = self.theatre.as_ref().map(|t| t.index) {
+        if let Some(t) = self.theatre.as_mut() {
+            if let Some(tried) = &mut t.tried {
+                tried.clear();
+            }
+            let index = t.index;
             self.open_theatre_clip(index);
         }
     }
@@ -1243,16 +1299,17 @@ impl App {
         self.begin_open(async move {
             let resolved = match crate::youtube::resolve(&clip.id).await {
                 Ok(r) => r,
+                // Not when YouTube is out of reach: the other clips would fail alike.
+                Err(e) if e.is::<crate::youtube::Unavailable>() => {
+                    return Msg::ClipUnavailable(id, trailer_error(&e))
+                }
                 Err(e) => return Msg::Playing(id, Err(trailer_error(&e))),
             };
             // Best first; a stream that will not open hands over to the next one.
-            for stream in resolved
-                .streams
-                .into_iter()
-                .filter(|s| s.audio_url.is_none())
-            {
+            for stream in resolved.streams {
                 let launch = Launch {
                     url: stream.url,
+                    audio_url: stream.audio_url,
                     headers: stream.headers,
                     title: title.clone(),
                     source: None,
@@ -1263,7 +1320,15 @@ impl App {
                 let session = tokio::task::spawn_blocking(move || {
                     ticket.open(|cancel| {
                         Session::open(
-                            l.url, l.headers, l.title, None, 0., hardware, &presenter, ctx_ui,
+                            l.url,
+                            l.audio_url,
+                            l.headers,
+                            l.title,
+                            None,
+                            0.,
+                            hardware,
+                            &presenter,
+                            ctx_ui,
                             cancel,
                         )
                     })
@@ -1276,7 +1341,7 @@ impl App {
                     return Msg::Playing(id, Ok((Box::new(p), launch)));
                 }
             }
-            Msg::Playing(id, Err("This trailer could not be played.".into()))
+            Msg::ClipUnavailable(id, "This trailer could not be played.".into())
         });
     }
     fn opener(&self) -> Opener {
@@ -1337,6 +1402,7 @@ impl App {
         }
         let launch = Launch {
             url: path,
+            audio_url: None,
             headers: vec![],
             title,
             source: None,
@@ -1555,6 +1621,7 @@ impl App {
             };
             let launch = Launch {
                 url: path,
+                audio_url: None,
                 headers,
                 title: m.name.clone(),
                 source: Some((m, video)),
@@ -1607,6 +1674,7 @@ impl App {
                 lineup.sources.mark_current(&choice.source.url);
                 let launch = Launch {
                     url: choice.source.url,
+                    audio_url: None,
                     headers: choice.source.headers,
                     ..launch
                 };
@@ -1662,6 +1730,7 @@ impl App {
                     .to_owned();
                 let launch = Launch {
                     url: clip.url,
+                    audio_url: None,
                     headers: vec![],
                     title: format!("{base} · {}", clip.label),
                     source: None,
@@ -1675,6 +1744,19 @@ impl App {
         match self.player.as_mut() {
             Some(p) => p.open_failed(message),
             None => self.notify(message.to_owned()),
+        }
+    }
+    /// The theatre's clip would not open: the title's next one, or the error card (inside the
+    /// player, its notice).
+    fn clip_unavailable(&mut self, why: String) {
+        self.play_job = None;
+        self.opening = false;
+        match self.theatre.as_mut().filter(|_| self.player.is_none()) {
+            Some(t) => match t.after_failure() {
+                Some(next) => self.open_theatre_clip(next),
+                None => t.phase = TheatrePhase::Failed(why),
+            },
+            None => self.in_player_failure(&why),
         }
     }
     fn events(&mut self) {
@@ -1881,6 +1963,7 @@ impl App {
                         p.trying_another();
                     }
                 }
+                Msg::ClipUnavailable(id, why) if id == self.play_id => self.clip_unavailable(why),
                 Msg::Playing(id, r) if id == self.play_id => {
                     self.play_job = None;
                     self.opening = false;
@@ -2484,6 +2567,41 @@ mod tests {
         assert!(!t.overlay());
         assert_eq!(list.mark_current(&next.url), Some(1));
         assert_eq!(t.lineup_clips().current(), Some(1));
+    }
+
+    #[test]
+    fn a_clip_that_will_not_play_hands_over_to_the_next_trailer() {
+        let clip = |id: &str, kind: &str| TrailerClip {
+            id: id.into(),
+            name: String::new(),
+            kind: kind.into(),
+        };
+        let list = vec![
+            clip("aaaaaaaaaaa", "Clip"),
+            clip("bbbbbbbbbbb", "Trailer"),
+            clip("ccccccccccc", "Teaser"),
+            clip("ddddddddddd", "trailer"),
+            clip("eeeeeeeeeee", "Clip"),
+            clip("fffffffffff", "Clip"),
+        ];
+        let mut t = Theatre::new("Dune".into(), list, 1).unwrap();
+        // A clip picked by hand is the only one tried.
+        assert_eq!(t.after_failure(), None);
+        assert_eq!(t.index, 1);
+        // The Trailer button: the other trailer first, then the rest in their order, a few at most.
+        t.tried = Some(vec![]);
+        for next in [3, 0, 2] {
+            assert_eq!(t.after_failure(), Some(next));
+            t.index = next;
+        }
+        assert_eq!(t.after_failure(), None);
+        assert_eq!(t.index, 1, "the card names the title's trailer again");
+        // Every clip tried once, never twice.
+        let mut two = Theatre::new("Dune".into(), clips(), 0).unwrap();
+        two.tried = Some(vec![]);
+        assert_eq!(two.after_failure(), Some(1));
+        two.index = 1;
+        assert_eq!(two.after_failure(), None);
     }
 
     #[test]

@@ -497,6 +497,7 @@ impl Session {
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         url: String,
+        audio_url: Option<String>,
         headers: Vec<(String, String)>,
         title: String,
         source: Option<(Arc<Media>, String)>,
@@ -526,6 +527,7 @@ impl Session {
                 disk_cache: settings.rust_ssd_cache,
                 parallel_http: settings.rust_parallel_http,
                 headers,
+                audio_url,
                 start_secs: resume,
                 ..Default::default()
             },
@@ -3383,6 +3385,7 @@ mod tests {
         let open = |cancel: CancelToken| {
             Session::open(
                 clip.into(),
+                None,
                 vec![],
                 "Bars".into(),
                 None,
