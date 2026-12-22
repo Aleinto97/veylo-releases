@@ -165,7 +165,10 @@ pub fn resume_downloads() {
     runtime.spawn_blocking(|| {
         sweep_stale_parts();
         let text = std::fs::read_to_string(queue_path(&backend().data_dir)).unwrap_or_default();
-        for (spec, failed) in read_queue(&text) {
+        let mut queued = read_queue(&text);
+        // The failed ones first: starting a download writes the list as it then stands.
+        queued.sort_by_key(|(_, failed)| failed.is_none());
+        for (spec, failed) in queued {
             // It finished right before the app went: only the list was not written any more.
             if find_download(&spec.media.key(), &spec.video_id).is_some() {
                 continue;
@@ -1278,6 +1281,12 @@ async fn run_download_to(
             written == expected,
             "Download size mismatch ({written}/{expected} bytes)"
         );
+        // Counted on disk too: a second Veylo on this folder may have written to it as well.
+        let on_disk = std::fs::metadata(&part_path)?.len();
+        if on_disk != expected {
+            cleanup_part(&part_path);
+            anyhow::bail!("Download size mismatch ({on_disk}/{expected} bytes)");
+        }
     }
     if let Some(why) = not_a_video(&read_head(&part_path)?) {
         cleanup_part(&part_path);
