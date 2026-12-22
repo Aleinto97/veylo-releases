@@ -921,7 +921,8 @@ fn sei_has_recovery_point(ebsp: &[u8]) -> bool {
     false
 }
 
-/// Display size from the first SPS of an Annex-B access unit.
+/// Display size from the first SPS of an Annex-B access unit, or from its
+/// MPEG-2 sequence header.
 pub(crate) fn video_dimensions(codec: &VideoCodec, data: &[u8]) -> Option<(u32, u32)> {
     bitstream::split_annexb_nals(data)
         .into_iter()
@@ -936,8 +937,22 @@ pub(crate) fn video_dimensions(codec: &VideoCodec, data: &[u8]) -> Option<(u32, 
                     bitstream::hevc::Sps::parse(&bitstream::rbsp_from_ebsp(&nal[2..])).ok()?;
                 Some((sps.cropped_width(), sps.cropped_height()))
             }
+            VideoCodec::Unknown(id) if id == "mpeg2" && nal.len() >= 4 && nal[0] == 0xB3 => {
+                let (w, h) = (be16(nal, 1) >> 4, be16(nal, 2) & 0x0FFF);
+                (w > 0 && h > 0).then_some((u32::from(w), u32::from(h)))
+            }
             _ => None,
         })
+}
+
+/// Whether [`video_dimensions`] can find the size in `codec`'s stream (else
+/// the probe must not wait for it).
+fn states_dimensions(codec: &VideoCodec) -> bool {
+    match codec {
+        VideoCodec::H264 | VideoCodec::Hevc => true,
+        VideoCodec::Unknown(id) => id == "mpeg2",
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1663,6 +1678,7 @@ impl TsDemuxer {
             kinds.insert(a.pid, EsKind::Audio(a.codec.clone()));
         }
         let video_pid = self.video.as_ref().map(|(p, _)| *p);
+        let sized = (self.video.as_ref()).is_some_and(|(_, codec)| states_dimensions(codec));
         let first_audio = self.audio_streams.first().map(|a| a.pid);
         let mut asm = PesAssembler::default();
         let mut done = Vec::new();
@@ -1730,7 +1746,7 @@ impl TsDemuxer {
                     probes.get(&pid).is_some_and(|p| {
                         p.first_ts.is_some()
                             && if video {
-                                p.video_size.is_some() && p.pts.len() >= FPS_SAMPLES
+                                (p.video_size.is_some() || !sized) && p.pts.len() >= FPS_SAMPLES
                             } else {
                                 p.audio.is_some()
                             }
@@ -2694,8 +2710,9 @@ pub(crate) mod test_mux {
 mod tests {
     use super::test_mux::*;
     use super::*;
-    use crate::demux::test_util::{ffmpeg_sample, h264_aac_args, remove};
+    use crate::demux::test_util::{counting_reader, ffmpeg_sample, h264_aac_args, remove};
     use std::io::Cursor;
+    use std::sync::atomic::Ordering;
 
     const VIDEO_PID: u16 = 0x100;
     const AUDIO_PID: u16 = 0x101;
@@ -3772,6 +3789,45 @@ mod tests {
         assert!(audio
             .iter()
             .all(|p| parse_mpeg_audio_header(&p.data).is_some()));
+        remove(&path);
+    }
+
+    /// Opening a DVB recording reads a normal stretch of it, not the whole
+    /// probe budget, and knows the size of its picture.
+    #[test]
+    fn ffmpeg_mpeg2_ts_opens_without_the_full_probe() {
+        let args = [
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=704x576:rate=25:duration=12,noise=alls=40:allf=t",
+            "-c:v",
+            "mpeg2video",
+            "-b:v",
+            "8M",
+            "-minrate",
+            "8M",
+            "-maxrate",
+            "8M",
+            "-bufsize",
+            "2M",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "mpegts",
+        ];
+        let Some(path) = ffmpeg_sample("mpeg2_probe.ts", &args) else {
+            return;
+        };
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.len() > 9 << 20, "{} bytes", bytes.len());
+        let (reader, read) = counting_reader(bytes);
+        let d = TsDemuxer::open_reader(Box::new(reader)).unwrap();
+        let v = d.info().video.clone().unwrap();
+        assert_eq!((v.width, v.height), (704, 576));
+        assert!((v.fps - 25.0).abs() < 0.01, "{}", v.fps);
+        let read = read.load(Ordering::Relaxed);
+        assert!(read < 3 << 20, "{read} bytes read by open()");
         remove(&path);
     }
 
