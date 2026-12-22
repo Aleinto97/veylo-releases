@@ -991,6 +991,35 @@ pub(crate) fn hand(ctx: &Context) -> Hand {
             Hand::Mouse
         })
 }
+/// A remote's arrows mean the keys are in hand. The television's own hooks take most arrows
+/// before the page sees them (see `tvnav::swallow`), so they say so here, before taking them:
+/// otherwise a mouse or an air mouse touched once would leave the page believing a mouse is
+/// in hand, and the page would stop following the focus off the screen.
+pub(crate) fn keys_taken(ctx: &Context, events: &[egui::Event]) {
+    if arrow_pressed(events) {
+        ctx.data_mut(|d| d.insert_temp(Id::unique(HAND), Hand::Keys));
+    }
+}
+/// An arrow or Tab press, without a touch in the same frame (a touch scroller's keys are not
+/// a remote).
+fn arrow_pressed(events: &[egui::Event]) -> bool {
+    use egui::{Event, Key};
+    !events.iter().any(|e| matches!(e, Event::Touch { .. }))
+        && events.iter().any(|e| {
+            matches!(
+                e,
+                Event::Key {
+                    key: Key::Tab
+                        | Key::ArrowDown
+                        | Key::ArrowUp
+                        | Key::ArrowLeft
+                        | Key::ArrowRight,
+                    pressed: true,
+                    ..
+                }
+            )
+        })
+}
 /// Every scroll area on a page goes through here (see [`Hand`]). None of them drags:
 /// a finger scrolls the pages through `touch`, which hands each swipe to the list along
 /// its axis (egui would give a vertical swipe over a shelf to the shelf).
@@ -2341,6 +2370,45 @@ pub(crate) fn orb_tip(ui: &egui::Ui, resp: &egui::Response, r: egui::Rect, tip: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(key: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Default::default(),
+        }
+    }
+
+    /// Regression: on a television the hooks take Up/Down before the page sees them, so once
+    /// a pointer event made the page think a mouse was in hand, the remote never set it back
+    /// and the page stopped following the focus (TV Settings walked off the screen).
+    #[test]
+    fn a_remote_press_taken_by_the_television_still_puts_keys_in_hand() {
+        let ctx = Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::unique(HAND), Hand::Mouse));
+        keys_taken(&ctx, &[key(egui::Key::ArrowLeft, false)]);
+        assert!(hand(&ctx) == Hand::Mouse, "a release alone says nothing");
+        keys_taken(&ctx, &[egui::Event::PointerMoved(Pos2::ZERO)]);
+        assert!(hand(&ctx) == Hand::Mouse);
+        keys_taken(&ctx, &[key(egui::Key::ArrowDown, true)]);
+        assert!(hand(&ctx) == Hand::Keys);
+    }
+
+    #[test]
+    fn a_touch_in_the_same_frame_is_not_a_remote() {
+        let touch = egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(0),
+            phase: egui::TouchPhase::Move,
+            pos: Pos2::ZERO,
+            force: None,
+        };
+        assert!(!arrow_pressed(&[touch, key(egui::Key::ArrowUp, true)]));
+        assert!(arrow_pressed(&[key(egui::Key::Tab, true)]));
+        assert!(!arrow_pressed(&[key(egui::Key::Enter, true)]));
+    }
 
     #[test]
     fn a_scoped_pill_wraps_instead_of_running_past_the_edge() {

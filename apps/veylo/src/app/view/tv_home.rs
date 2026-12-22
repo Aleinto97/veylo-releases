@@ -41,14 +41,18 @@ pub(in crate::app) enum Zone {
     /// Picks' Rate, right of Play: never where the remote starts.
     Rate,
 }
+/// What a page's shelves were built from: a programme's build (or the library's and history's
+/// revisions) and what else they depend on (see `tv_shelves`).
+type Stamp = (u64, u64);
 /// The Channels screen's own state, kept across frames and pages.
 #[derive(Default)]
 pub(in crate::app) struct Channels {
     /// The screen was on show last frame and owns the arrows (read by the input hook).
     pub active: bool,
     pub zone: Zone,
-    /// The shelf each page was left on, by name (shelves come and go as catalogs load).
-    shelf_of: HashMap<Page, String>,
+    /// The shelf each page was left on, by name (shelves come and go as catalogs load), and
+    /// where it stood, for when it is gone.
+    shelf_of: HashMap<Page, (String, usize)>,
     /// Pages the remote has moved on. Until then a page stands on its first shelf, whichever
     /// that is: Continue watching loads after the catalogs and goes above them.
     moved: HashSet<Page>,
@@ -67,7 +71,7 @@ pub(in crate::app) struct Channels {
     picture: Option<(egui::TextureHandle, f32)>,
     under: Option<(egui::TextureHandle, f32, f64)>,
     /// Shelves of the last frame, kept until the catalogs or the library change.
-    shelves: Option<(usize, Page, Arc<Vec<Shelf>>)>,
+    shelves: Option<(Stamp, Page, Arc<Vec<Shelf>>)>,
     /// Ask the spine to open (Left from the first card or from Play).
     pub open_spine: bool,
     /// The shelves' names down the right (see `tv_dial`).
@@ -235,7 +239,10 @@ impl Channels {
             self.zone = Zone::Cards;
             return true;
         }
-        let at_first = self.shelf_of.get(&Page::Home).is_none_or(|s| s == first)
+        let at_first = self
+            .shelf_of
+            .get(&Page::Home)
+            .is_none_or(|(s, _)| s == first)
             && self
                 .card_of
                 .get(&(Page::Home, first.to_owned()))
@@ -243,10 +250,20 @@ impl Channels {
         if at_first {
             return false;
         }
-        self.shelf_of.insert(Page::Home, first.to_owned());
+        self.shelf_of.insert(Page::Home, (first.to_owned(), 0));
         self.card_of.insert((Page::Home, first.to_owned()), 0);
         true
     }
+}
+/// The shelf the remote was left on: found by name, or, when that shelf is gone (a saved shelf
+/// no live one replaced, a Library shelf emptied), the one that now stands where it stood.
+fn remembered_shelf(shelves: &[Shelf], left: Option<&(String, usize)>) -> usize {
+    left.map_or(0, |(name, at)| {
+        shelves
+            .iter()
+            .position(|s| &s.name == name)
+            .unwrap_or_else(|| (*at).min(shelves.len().saturating_sub(1)))
+    })
 }
 /// The facts of a film on one line: the rating (drawn after an amber star), year, genre,
 /// runtime, and what is left when it is under way.
@@ -322,16 +339,15 @@ impl App {
         } else {
             None
         };
-        // Shelves are rebuilt only when what they are made of changes.
-        let stamp = programme.as_ref().map_or_else(
-            || {
-                self.library.as_ptr() as usize
-                    ^ self.library.len()
-                    ^ self.viewing_history.as_ptr() as usize
-                    ^ self.viewing_history.len().rotate_left(16)
-                    ^ self.tv.library.stamp().rotate_left(40)
-            },
-            |p| Arc::as_ptr(p) as usize ^ self.duel.shortlist.len().rotate_left(48),
+        // Shelves are rebuilt only when what they are made of changes: a new programme (each
+        // build is numbered), the library or the history, the shortlist or the Library's options.
+        let stamp = programme.as_ref().map_or(
+            (
+                self.library.revision() ^ self.viewing_history.revision().rotate_left(32),
+                // A download that finished or was removed changes the Downloads shelf.
+                self.tv.library.stamp() as u64 ^ backend::downloads_revision() << 8,
+            ),
+            |p| (p.build, self.duel.shortlist.len() as u64),
         );
         if let Some((was, page, shelves)) = &self.tv.channels.shelves {
             if *was == stamp && *page == self.page {
@@ -434,14 +450,13 @@ impl App {
         let still = self.reduce_motion || self.software_ui;
         let pointer = self.tv.pointer.on;
         // Where the remote was left on this page.
-        let mut shelf = self
+        let left = self
             .tv
             .channels
             .shelf_of
             .get(&page)
-            .filter(|_| self.tv.channels.moved.contains(&page))
-            .and_then(|name| shelves.iter().position(|s| &s.name == name))
-            .unwrap_or(0);
+            .filter(|_| self.tv.channels.moved.contains(&page));
+        let mut shelf = remembered_shelf(shelves, left);
         let card_at = |c: &Channels, s: usize| {
             c.card_of
                 .get(&(page, shelves[s].name.clone()))
@@ -776,7 +791,8 @@ impl App {
         // Remember where the remote is.
         let c = &mut self.tv.channels;
         c.zone = zone;
-        c.shelf_of.insert(page, shelves[shelf].name.clone());
+        c.shelf_of
+            .insert(page, (shelves[shelf].name.clone(), shelf));
         c.card_of.insert((page, shelves[shelf].name.clone()), card);
         if let Some(m) = play_card {
             let f = self.known(&m);
@@ -1214,6 +1230,23 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+    #[test]
+    fn a_shelf_that_is_gone_leaves_the_remote_where_it_stood() {
+        let shelf = |name: &str| Shelf {
+            name: name.into(),
+            films: vec![film(1)],
+            wide: false,
+        };
+        let shelves = [shelf("Picks for you"), shelf("Trending"), shelf("New")];
+        let left = |name: &str, at: usize| (name.to_owned(), at);
+        assert_eq!(remembered_shelf(&shelves, None), 0);
+        // Found by name, wherever it moved.
+        assert_eq!(remembered_shelf(&shelves, Some(&left("New", 0))), 2);
+        // A saved shelf no live one replaced: the shelf now in its place, not the first.
+        assert_eq!(remembered_shelf(&shelves, Some(&left("Old saved", 1))), 1);
+        assert_eq!(remembered_shelf(&shelves, Some(&left("Old saved", 7))), 2);
+        assert_eq!(remembered_shelf(&[], Some(&left("Old saved", 3))), 0);
     }
     #[test]
     fn picks_already_shown_keep_their_place_and_new_ones_join_at_the_end() {

@@ -292,6 +292,33 @@ struct UpNext {
     last: Instant,
 }
 
+/// Whether Up Next may still play by itself. Once what it played failed to open it waits for
+/// the viewer: the card comes back as soon as the player is free, already at its end, and
+/// would fire again at once, after every failure, for as long as the player stays open.
+#[derive(Default)]
+struct NextGate {
+    /// Up Next fired, and its episode is opening.
+    fired: bool,
+    /// An episode Up Next fired failed to open.
+    held: bool,
+}
+
+impl NextGate {
+    fn fired(&mut self) {
+        self.fired = true;
+    }
+    /// The new session asked for could not be opened.
+    fn failed(&mut self) {
+        if std::mem::take(&mut self.fired) {
+            self.held = true;
+        }
+    }
+    /// Whether Up Next counts down and plays by itself, with the viewer's auto next `setting`.
+    fn auto(&self, setting: bool) -> bool {
+        setting && !self.held
+    }
+}
+
 pub struct Session {
     handle: Option<PlayerHandle>,
     /// Draws the picture (shared with the app and the present thread).
@@ -313,6 +340,8 @@ pub struct Session {
     fit: FitMode,
     last_input: Instant,
     last_save: Instant,
+    /// A progress report with the title's metadata was written (see `save`).
+    meta_sent: bool,
     previous_position: Option<f64>,
     watched: f64,
     /// Playback figures printed under `VEYLO_PROFILE`, `None` otherwise.
@@ -377,6 +406,8 @@ pub struct Session {
     up_next: Option<UpNext>,
     /// Dismissed by the viewer: no Up Next card and no auto-advance this session.
     up_next_dismissed: bool,
+    /// Whether Up Next may still play by itself (see [`NextGate`]).
+    next_gate: NextGate,
     /// The resume prompt's deadline, once the picture shows; `None` once acted on or gone.
     resume_until: Option<Instant>,
     resume_done: bool,
@@ -542,6 +573,7 @@ impl Session {
             fit: FitMode::Fit,
             last_input: Instant::now(),
             last_save: Instant::now(),
+            meta_sent: false,
             previous_position: None,
             watched: 0.,
             profile: crate::profile_enabled().then(Profile::default),
@@ -581,6 +613,7 @@ impl Session {
             skip_undo: None,
             up_next: None,
             up_next_dismissed: false,
+            next_gate: NextGate::default(),
             resume_until: None,
             resume_done: false,
             busy: None,
@@ -637,6 +670,7 @@ impl Session {
     /// says so. `message` is the app's own fixed text; it is redacted all the same.
     pub fn open_failed(&mut self, message: &str) {
         self.busy = None;
+        self.next_gate.failed();
         self.flash = Some((playback::redact_message(message), Instant::now() + FLASH));
     }
 
@@ -645,7 +679,7 @@ impl Session {
         // What was played is written before the next session (episode, source) reads or
         // overwrites the history.
         if self.seen {
-            self.save();
+            self.save(true);
         }
         if let Some(h) = &self.handle {
             if !h.state_arc().paused {
@@ -709,7 +743,10 @@ impl Session {
         });
     }
 
-    fn save(&mut self) {
+    /// Write where playback is. `last` for the session's final report (it is closing or
+    /// handing over): that one and the first carry the title's metadata, the ones between only
+    /// merge, as `record_progress` asks.
+    fn save(&mut self, last: bool) {
         if let (Some((media, id)), Some(handle)) = (&self.source, &self.handle) {
             let s = handle.state_arc();
             if s.position_secs > 0.0 && s.duration_secs > 0.0 {
@@ -719,8 +756,9 @@ impl Session {
                     (s.position_secs * 1000.) as i64,
                     (s.duration_secs * 1000.) as i64,
                     (self.watched * 1000.) as i64,
-                    true,
+                    with_meta(self.meta_sent, last),
                 );
+                self.meta_sent = true;
             }
         }
         self.last_save = Instant::now();
@@ -738,7 +776,7 @@ impl Session {
             ui.style_mut().animation_time = 0.;
         }
         if self.last_save.elapsed().as_secs() >= 10 {
-            self.save();
+            self.save(false);
         }
         if !self.segments_asked {
             let dur = self
@@ -750,7 +788,7 @@ impl Session {
         // Pausing writes progress at once: an app killed while paused keeps its place.
         let paused_now = self.seen && self.handle.as_ref().is_some_and(|h| h.state_arc().paused);
         if pause_flush(self.was_paused, paused_now) {
-            self.save();
+            self.save(false);
         }
         self.was_paused = paused_now;
         let handle = self.handle.as_ref().unwrap();
@@ -2398,7 +2436,7 @@ impl Session {
                             c.last.elapsed().as_secs_f64(),
                             !s.paused && !s.buffering,
                             s.ended,
-                            self.auto_next,
+                            self.next_gate.auto(self.auto_next),
                         );
                         c.last = now;
                     }
@@ -2425,7 +2463,8 @@ impl Session {
             let mut job = egui::text::LayoutJob::default();
             let mut f = egui::TextFormat::simple(strong(12. * u), hud.light);
             f.extra_letter_spacing = 0.7 * u;
-            let eyebrow = if self.auto_next {
+            let auto = self.next_gate.auto(self.auto_next);
+            let eyebrow = if auto {
                 format!("UP NEXT · {secs}S")
             } else {
                 "UP NEXT".to_owned()
@@ -2479,7 +2518,7 @@ impl Session {
                 &hud,
             );
             // The countdown runs along the bottom of Play now.
-            let done = if self.auto_next {
+            let done = if auto {
                 (c.left / UP_NEXT).clamp(0., 1.) as f32
             } else {
                 0.
@@ -2504,10 +2543,13 @@ impl Session {
             if dismiss.clicked() {
                 self.up_next = None;
                 self.up_next_dismissed = true;
-            } else if play.clicked()
-                || (enter && !skip_enter)
-                || up_next_fires(c.left, self.auto_next)
-            {
+            } else if play.clicked() || (enter && !skip_enter) {
+                action = Some((
+                    PlayerAction::PlayEpisode(choice),
+                    "Opening the next episode…",
+                ));
+            } else if up_next_fires(c.left, auto) {
+                self.next_gate.fired();
                 action = Some((
                     PlayerAction::PlayEpisode(choice),
                     "Opening the next episode…",
@@ -2697,7 +2739,7 @@ impl Session {
         {
             wait = wait.min(until(at));
         }
-        if self.up_next.is_some() && self.auto_next && !s.paused && !s.ended {
+        if self.up_next.is_some() && self.next_gate.auto(self.auto_next) && !s.paused && !s.ended {
             wait = wait.min(250);
         }
         ctx.request_repaint_after(Duration::from_millis(wait));
@@ -2807,7 +2849,7 @@ fn enter_pip(w: i32, h: i32) -> bool {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.save();
+        self.save(true);
         self.present_alive.store(false, Relaxed);
         let handle = self.handle.take();
         if let Some(h) = &handle {
@@ -3132,6 +3174,11 @@ fn key_gate(focused: bool, menu: bool, plain: bool, tv: bool, blind: bool) -> Ke
     }
 }
 
+/// Whether a progress report carries the title's metadata: the session's first and last do,
+/// the ones every ten seconds between them only merge where playback is.
+fn with_meta(sent: bool, last: bool) -> bool {
+    !sent || last
+}
 /// The C key: `(enable, next)`. Turning disabled subtitles back on shows the
 /// selected track before cycling to another one.
 fn subtitle_key(enabled: bool, has_source: bool) -> (bool, bool) {
@@ -3397,6 +3444,20 @@ mod tests {
         assert_eq!(off.len(), 1);
         // Turning it on later does not skip a segment already entered.
         assert!(auto_skip(true, &mut off, active_skip(&segs, 60.)).is_none());
+    }
+
+    /// Regression: an episode Up Next played by itself that failed to open (no source yet)
+    /// was asked for again as soon as the player was free, and again after every failure.
+    #[test]
+    fn up_next_that_failed_to_open_waits_for_the_viewer() {
+        let mut gate = super::NextGate::default();
+        // A source switch that fails leaves Up Next as it was.
+        gate.failed();
+        assert!(gate.auto(true));
+        gate.fired();
+        gate.failed();
+        assert!(!gate.auto(true));
+        assert!(!gate.auto(false));
     }
 
     #[test]
@@ -4613,6 +4674,16 @@ mod tests {
         assert!(!pause_flush(true, true));
         assert!(!pause_flush(true, false));
         assert!(!pause_flush(false, false));
+    }
+
+    /// The title's metadata went with every ten-second report; only the first and the last
+    /// carry it now.
+    #[test]
+    fn only_the_first_and_last_progress_report_carry_the_metadata() {
+        use super::with_meta;
+        assert!(with_meta(false, false), "the first");
+        assert!(!with_meta(true, false), "the ones between");
+        assert!(with_meta(true, true), "the last");
     }
 
     #[test]

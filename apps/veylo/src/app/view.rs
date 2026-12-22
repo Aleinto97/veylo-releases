@@ -1,6 +1,6 @@
 pub(super) mod addon_link;
 mod chrome;
-mod collection;
+pub(super) mod collection;
 mod details;
 pub(super) mod discovery;
 mod search;
@@ -101,6 +101,9 @@ pub(super) fn setup(ctx: &Context) {
         s.visuals.panel_fill = BLACK;
         s.animation_time = 0.155;
         s.visuals.text_cursor.stroke = Stroke::new(1.7_f32, MIST);
+        // A blinking cursor asks for a frame twice a second for as long as a field has focus
+        // (Search sat on it): a steady one lets the screen go idle.
+        s.visuals.text_cursor.blink = false;
         s.visuals.faint_bg_color = C::from_rgb(18, 23, 29);
         s.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, C::from_white_alpha(30));
         s.visuals.window_corner_radius = 6.into();
@@ -705,6 +708,36 @@ impl App {
 #[cfg(test)]
 mod poster_tests {
     use super::*;
+    /// Regression: Search with its field focused repainted about 2.4 times a second, forever,
+    /// for the cursor's blink.
+    #[test]
+    fn a_focused_field_lets_the_screen_go_idle() {
+        let ctx = Context::default();
+        setup(&ctx);
+        let mut text = String::from("dune");
+        let field = Id::unique("field");
+        let mut frame = |at: f64| {
+            crate::run_headless(
+                &ctx,
+                egui::RawInput {
+                    time: Some(at),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.add(egui::TextEdit::singleline(&mut text).id(field));
+                    });
+                    ui.memory_mut(|m| m.request_focus(field));
+                },
+            )
+        };
+        frame(0.);
+        frame(0.1);
+        let out = frame(2.);
+        assert!(ctx.memory(|m| m.has_focus(field)));
+        let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(delay > std::time::Duration::from_secs(60), "{delay:?}");
+    }
     fn media(v: serde_json::Value) -> Media {
         Media::from_json(&v, "https://example.invalid").unwrap()
     }
