@@ -187,9 +187,12 @@ pub(crate) fn recommend(
                 0.0,
                 "Discover from your cached catalogs; add history to personalize".into(),
             ));
-        for &seed in &negatives {
-            score -= score_for(seed) * 0.45;
-        }
+        // Like the positive part, only the closest match counts: summed over every dislike, a few
+        // dozen of them would push out exactly what the viewer likes.
+        score -= negatives
+            .iter()
+            .map(|&seed| score_for(seed) * 0.45)
+            .fold(0.0, f64::max);
         if c.liked > 0 {
             score += 3.0;
         }
@@ -326,6 +329,44 @@ mod tests {
         assert_eq!(metas.len(), 2);
         assert_eq!(metas[0]["id"], "cand1");
         assert!(metas.iter().all(|m| m["id"] != "liked1"));
+    }
+
+    #[test]
+    fn many_dislikes_do_not_push_out_what_is_most_like_a_liked_title() {
+        let liked = ["Sci-Fi", "Drama", "Thriller"];
+        let mixed: [&[&str]; 5] = [
+            &["Drama", "Romance"],
+            &["Thriller", "Horror"],
+            &["Sci-Fi", "Comedy"],
+            &["Comedy"],
+            &["Western"],
+        ];
+        for dislikes in [0, 1, 5, 30, 200] {
+            let mut all = vec![
+                mk("liked", "Liked", &liked, 1),
+                mk("same", "Same genres", &liked, 0),
+                mk("western", "Western", &["Western"], 0),
+                mk("bare", "No genres", &[], 0),
+            ];
+            for i in 0..dislikes {
+                let key = format!("no{i}");
+                all.push(mk(&key, &key, mixed[i % mixed.len()], -1));
+            }
+            let v = recommend(&all, None, 10, true);
+            assert_eq!(v["metas"][0]["id"], "same", "{dislikes} dislikes");
+        }
+        // A dislike still counts against what is like it.
+        let v = recommend(
+            &[
+                mk("western", "A Western", &["Western"], 0),
+                mk("comedy", "Comedy", &["Comedy"], 0),
+                mk("no", "Disliked", &["Western"], -1),
+            ],
+            None,
+            10,
+            true,
+        );
+        assert_eq!(v["metas"][0]["id"], "comedy");
     }
 
     #[test]
