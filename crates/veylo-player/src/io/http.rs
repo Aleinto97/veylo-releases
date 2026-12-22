@@ -62,7 +62,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
@@ -485,6 +485,10 @@ struct Fetcher {
     max_retries: u32,
     /// Cancels waits, retries and blocking fetches (see [`HttpConfig::cancel`]).
     cancel: Option<CancelToken>,
+    /// Since when a server owes the latest request its answer.
+    unanswered: net::Unanswered,
+    /// The open gave up on a silent server: no more tries.
+    given_up: AtomicBool,
     requests: AtomicU64,
     /// Failed attempts tried again (diagnostics).
     retries: AtomicU64,
@@ -522,7 +526,13 @@ impl Fetcher {
     }
 
     fn cancelled(&self) -> bool {
-        net::is_cancelled(self.cancel.as_ref())
+        self.given_up.load(Ordering::Acquire) || net::is_cancelled(self.cancel.as_ref())
+    }
+
+    /// The error to fail with once the server has kept silent for longer
+    /// than the open allows.
+    fn silent(&self) -> Option<PlayerError> {
+        self.unanswered.too_long(self.cancel.as_ref(), &self.label)
     }
 
     /// Waits out a backoff; false when cancelled meanwhile.
@@ -560,6 +570,7 @@ impl Fetcher {
             &self.origin,
             &self.spec.headers,
             extra,
+            &self.unanswered,
         )
         .map_err(|e| match e {
             SendError::Transport(e) => send_failure(e),
@@ -2051,6 +2062,8 @@ fn new_fetcher(url: &str, config: &HttpConfig) -> Result<Fetcher> {
         label,
         max_retries: config.max_retries,
         cancel: config.cancel.clone(),
+        unanswered: net::Unanswered::default(),
+        given_up: AtomicBool::new(false),
         requests: AtomicU64::new(0),
         retries: AtomicU64::new(0),
         failed_requests: AtomicU64::new(0),
@@ -2239,9 +2252,14 @@ impl HttpRangeReader {
             }
             None => {
                 let probe_fetcher = Arc::clone(&fetcher);
-                let probed = net::interruptible(config.cancel.as_ref(), &label, move || {
-                    probe(&probe_fetcher, probe_blocks * block_size)
-                })?;
+                let give_up = || {
+                    let e = fetcher.silent()?;
+                    fetcher.given_up.store(true, Ordering::Release);
+                    Some(e)
+                };
+                let job = move || probe(&probe_fetcher, probe_blocks * block_size);
+                let probed =
+                    net::interruptible_until(config.cancel.as_ref(), &label, give_up, job)?;
                 match probed {
                     Probed::Ranged(len, first) => (len, first),
                     Probed::NoRanges(resp) => {
@@ -2643,7 +2661,10 @@ impl HttpRangeReader {
             {
                 return Ok(None);
             }
-            stall.since.get_or_insert_with(Instant::now);
+            let since = *stall.since.get_or_insert_with(Instant::now);
+            if let Some(e) = self.gives_way(since) {
+                return Err(io::Error::other(e));
+            }
             st = if self.shared.fetcher.cancel.is_some() {
                 // Wakes up now and then to look at the cancel token.
                 self.shared
@@ -2655,6 +2676,20 @@ impl HttpRangeReader {
                 self.shared.wait_ready(st)
             };
         }
+    }
+
+    /// The error a wait for data that began at `since` ends with when a
+    /// command waits for this thread, or the server never answered an open.
+    /// Nothing is lost: the block still arrives, for a later read.
+    fn gives_way(&self, since: Instant) -> Option<PlayerError> {
+        let fetcher = &self.shared.fetcher;
+        if fetcher.cancel.as_ref().is_some_and(|c| c.gives_way(since)) {
+            return Some(PlayerError::Network(format!(
+                "{}: read interrupted",
+                self.label
+            )));
+        }
+        fetcher.silent()
     }
 
     /// Fetches block `first` (not cached), plus following uncached blocks up
@@ -2698,12 +2733,18 @@ impl HttpRangeReader {
         let worker = Arc::clone(&shared);
         // With a cancel token, on a helper thread: a stalled read then
         // cannot hold up a stop.
-        let blocks = net::interruptible(shared.fetcher.cancel.as_ref(), &self.label, move || {
+        let job = move || {
             let fetcher = &worker.fetcher;
             fetcher.with_retries("GET", &mut |d| fetcher.sleep(d), |f| {
                 f.try_blocks(start, end, bs, &|size| worker.take_buf(size))
             })
-        })?;
+        };
+        let blocks = net::interruptible_until(
+            shared.fetcher.cancel.as_ref(),
+            &self.label,
+            || self.gives_way(t),
+            job,
+        )?;
         let fetched: u64 = blocks.iter().map(|b| b.len() as u64).sum();
         let mut meter = Meter::new(&shared);
         meter.add(fetched, t.elapsed());
@@ -4495,6 +4536,45 @@ mod tests {
         assert!(r.unwrap_err().to_string().contains("cancelled"));
         assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
         server.state.hang.store(false, Ordering::SeqCst);
+    }
+
+    /// Regression: a link that took the connection and never answered held
+    /// the opening screen for a minute.
+    #[test]
+    fn an_open_gives_up_on_a_silent_server_but_not_on_a_slow_one() {
+        let server = TestServer::start(vec![("/v.bin", pattern(10_000))], ServerOptions::default());
+        let cancel = CancelToken::new();
+        cancel.limit_answers(Some(Duration::from_millis(600)));
+        let cfg = || HttpConfig {
+            cancel: Some(cancel.clone()),
+            ..small_blocks()
+        };
+        let state = &server.state;
+        state.hang.store(true, Ordering::SeqCst);
+        for path in ["/v.bin", "/v.m3u8", "/v.mpd"] {
+            let started = Instant::now();
+            let e = crate::demux::open_http(&server.url(path), cfg());
+            let e = e.err().expect("silent");
+            assert!(matches!(e, PlayerError::Network(_)), "{e}");
+            assert!(e.to_string().contains("no answer"), "{e}");
+            assert!(started.elapsed() < Duration::from_secs(2));
+        }
+        // Slow, but it answers within the limit.
+        let late = Arc::clone(state);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            late.hang.store(false, Ordering::SeqCst);
+        });
+        assert!(HttpRangeReader::open(&server.url("/v.bin"), cfg()).is_ok());
+        // Without a limit (once playback started) it is waited for.
+        cancel.limit_answers(None);
+        let late = Arc::clone(state);
+        late.hang.store(true, Ordering::SeqCst);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1200));
+            late.hang.store(false, Ordering::SeqCst);
+        });
+        assert!(HttpRangeReader::open(&server.url("/v.bin"), cfg()).is_ok());
     }
 
     /// Regression: after a short outage the read-ahead started again only

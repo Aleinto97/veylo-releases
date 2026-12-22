@@ -293,6 +293,9 @@ fn respond(
     w.write_all(first)?;
     w.flush()?;
     state.body_bytes.fetch_add(first.len(), Ordering::SeqCst);
+    if first.len() == body.len() {
+        return Ok(());
+    }
     let pause = match state.stall_secs.load(Ordering::SeqCst) {
         0 => 3,
         n => n,

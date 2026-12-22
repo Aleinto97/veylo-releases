@@ -202,6 +202,9 @@ const RECONNECT_BACKOFF: [Duration; 3] = [
 /// Media seconds read past the point where the connection was lost before a
 /// new loss counts as another one, with its own attempts.
 const RECONNECT_PROGRESS_SECS: f64 = 1.0;
+/// Longest a server may leave a request unanswered until playback starts:
+/// slow debrid links take 5 to 8 s, a dead one must not hold the screen.
+const OPEN_ANSWER_LIMIT: Duration = Duration::from_secs(10);
 /// Audio decode errors in a row that mean the track cannot be played.
 const MAX_AUDIO_DECODE_ERRORS: u32 = 8;
 /// Media seconds of packets needed before the stream's byte rate is
@@ -817,6 +820,8 @@ pub struct PlayerHandle {
     /// Bumped when the static media description changes.
     meta_rev: Arc<AtomicU64>,
     stopped: Arc<AtomicBool>,
+    /// The source's cancel token: knows of a read that keeps the worker.
+    cancel: CancelToken,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -855,7 +860,26 @@ impl PlayerHandle {
             // unfreezes it again).
             self.clock.set_paused(true);
         }
-        self.cmd_tx.send(cmd).map_err(|_| stopped_error())
+        let urgent = matches!(
+            cmd,
+            EngineCommand::Play
+                | EngineCommand::Pause
+                | EngineCommand::TogglePause
+                | EngineCommand::SeekAbsolute(_)
+                | EngineCommand::SeekRelative(_)
+                | EngineCommand::SelectAudio(_)
+                | EngineCommand::NextAudioTrack
+                | EngineCommand::SelectSubtitle(_)
+                | EngineCommand::NextSubtitleTrack
+                | EngineCommand::StepFrame
+                | EngineCommand::StepFrameBackward
+        );
+        self.cmd_tx.send(cmd).map_err(|_| stopped_error())?;
+        if urgent {
+            // A read stuck on a silent server gives way to it.
+            self.cancel.interrupt();
+        }
+        Ok(())
     }
 
     /// Pause or resume. A pause freezes the clock at once on the calling
@@ -897,8 +921,10 @@ impl PlayerHandle {
 
     /// The latest published state without copying it: the engine publishes
     /// an immutable snapshot, so this is one lock and a reference count.
+    /// Except while the engine thread hangs in a network read and cannot
+    /// publish: then a copy that says `buffering`.
     pub fn state_arc(&self) -> Arc<EngineState> {
-        Arc::clone(&lock_state(&self.state))
+        read_state(&self.state, &self.cancel)
     }
 
     /// The latest playback-quality diagnostics, published with the state
@@ -913,6 +939,7 @@ impl PlayerHandle {
         StateWatch {
             state: Arc::clone(&self.state),
             rev: Arc::clone(&self.state_rev),
+            cancel: self.cancel.clone(),
         }
     }
 
@@ -1019,6 +1046,7 @@ impl Drop for PlayerHandle {
 pub struct StateWatch {
     state: SharedState,
     rev: Arc<AtomicU64>,
+    cancel: CancelToken,
 }
 
 impl fmt::Debug for StateWatch {
@@ -1037,8 +1065,18 @@ impl StateWatch {
 
     /// The same as [`PlayerHandle::state_arc`].
     pub fn state_arc(&self) -> Arc<EngineState> {
-        Arc::clone(&lock_state(&self.state))
+        read_state(&self.state, &self.cancel)
     }
+}
+
+/// The published state; says `buffering` while the engine thread hangs in a
+/// read.
+fn read_state(state: &SharedState, cancel: &CancelToken) -> Arc<EngineState> {
+    let mut st = Arc::clone(&lock_state(state));
+    if st.loaded && !st.buffering && !st.ended && st.error.is_none() && cancel.read_stalled() {
+        Arc::make_mut(&mut st).buffering = true;
+    }
+    st
 }
 
 /// Copies `src` into `dst`, reusing `dst`'s plane buffers when it holds a
@@ -1105,6 +1143,7 @@ impl PlayerEngine {
         // Its own token: a config reused for another start must not come
         // with the previous playback's (cancelled) one.
         config.cancel = CancelToken::new();
+        config.cancel.limit_answers(Some(OPEN_ANSWER_LIMIT));
         let (demuxer, http_stats) = open_source(&config)?;
         // An HEVC stream may say it is Dolby Vision only in its RPUs: the
         // profile must be known before the decoder and output are chosen.
@@ -1352,6 +1391,7 @@ fn launch_with(
         state_rev: built.state_rev,
         meta_rev: built.meta_rev,
         stopped: built.stopped,
+        cancel: built.cancel,
         worker: Some(thread),
     };
     Ok((handle, built.frame_rx, built.state_rx))
@@ -1401,6 +1441,7 @@ struct BuiltWorker {
     state_rev: Arc<AtomicU64>,
     meta_rev: Arc<AtomicU64>,
     stopped: Arc<AtomicBool>,
+    cancel: CancelToken,
     frame_rx: Receiver<EngineFrame>,
     state_rx: Receiver<EngineState>,
 }
@@ -1508,6 +1549,7 @@ fn build_worker_with(
         clock,
         cmd_rx,
         stopped: Arc::clone(&stopped),
+        cancel: config.cancel.clone(),
         frame_tx,
         frame_drain: frame_rx.clone(),
         state_out: StateOutlet::new(state_tx, state_rx.clone()),
@@ -1572,6 +1614,7 @@ fn build_worker_with(
         outage: None,
         cut_short: false,
         halted: false,
+        resume_seek: None,
         audio_decode_errors: 0,
         clock_watch: None,
         audio_stall_drops: 0,
@@ -1610,6 +1653,7 @@ fn build_worker_with(
         state_rev,
         meta_rev,
         stopped,
+        cancel: config.cancel,
         frame_rx,
         state_rx,
     })
@@ -2429,6 +2473,8 @@ struct Worker {
     sync: AvSync,
     cmd_rx: Receiver<EngineCommand>,
     stopped: Arc<AtomicBool>,
+    /// The source's cancel token, told about the reads made here.
+    cancel: CancelToken,
     frame_tx: Sender<EngineFrame>,
     /// Our end of the frame channel, to drop stale frames.
     frame_drain: Receiver<EngineFrame>,
@@ -2554,6 +2600,9 @@ struct Worker {
     /// `cut_short`, and everything read before it was played: the clock
     /// waits there.
     halted: bool,
+    /// A read (or seek) was given up for a command: the demuxer goes back
+    /// to this time before the next read.
+    resume_seek: Option<f64>,
     /// Audio decode errors in a row.
     audio_decode_errors: u32,
     /// Active A-B loop range `(start_secs, end_secs)`, clamped to `duration` when known.
@@ -3562,6 +3611,8 @@ impl Worker {
             self.diag.last_deliver = None;
             self.buffering = false;
             self.rebuffering = false;
+            // Playback starts: from now on a slow answer is waited for.
+            self.cancel.limit_answers(None);
             self.apply_clock();
             self.dirty = true;
         }
@@ -3793,7 +3844,16 @@ impl Worker {
     fn seek_with(&mut self, target: f64, back_step: Option<BackStep>) -> bool {
         let target = self.clamp_seek(target);
         log::debug!("seek to {target:.3} s");
-        if let Err(e) = self.demuxer.seek(target) {
+        self.cancel.begin_read(self.cmd_rx.is_empty());
+        let sought = self.demuxer.seek(target);
+        if self.cancel.end_read() {
+            // The next command waits behind this seek: made again after it
+            // (unless it is another seek).
+            self.land(target, back_step);
+            self.resume_seek = Some(target);
+            return true;
+        }
+        if let Err(e) = sought {
             if self.reopen.is_some() && is_network_error(&e) {
                 log::warn!("seek: {e}; reconnecting");
                 self.reconnect_to(target);
@@ -3810,6 +3870,7 @@ impl Worker {
     /// was just positioned.
     fn land(&mut self, target: f64, back_step: Option<BackStep>) {
         self.outage = None;
+        self.resume_seek = None;
         self.halted = false;
         if std::mem::take(&mut self.cut_short) {
             // Away from where the stream broke off: it goes on.
@@ -4258,7 +4319,23 @@ impl Worker {
     }
 
     fn read_packet(&mut self) {
-        let packet = match self.demuxer.next_packet() {
+        if let Some(target) = self.resume_seek.take() {
+            self.seek_to(target);
+            return;
+        }
+        let began = Instant::now();
+        let clock_was = self.clock.current_time();
+        self.cancel.begin_read(self.cmd_rx.is_empty());
+        let read = self.demuxer.next_packet();
+        let given_up = self.cancel.end_read();
+        if began.elapsed() >= crate::io::net::READ_STALL {
+            self.take_back_clock(clock_was);
+        }
+        if given_up {
+            self.resume_seek = Some(self.position());
+            return;
+        }
+        let packet = match read {
             Ok(Some(packet)) => packet,
             Ok(None) => {
                 log::debug!("end of stream");
@@ -4310,6 +4387,28 @@ impl Worker {
                     }
                 }
             }
+        }
+    }
+
+    /// A read kept this thread for long, and with it the picture: the clock
+    /// ran on without anything to show or hear since `clock_was`. It goes
+    /// back to there (or to the end of the sound that still played).
+    fn take_back_clock(&mut self, clock_was: f64) {
+        if self.clock_frozen() {
+            return;
+        }
+        let stood_at = match (&self.audio_out, &self.audio_dec) {
+            (Some(out), Some(_)) => {
+                if out.buffered_secs() > AUDIO_DRAINED_SECS || !self.audio_keeps_up() {
+                    return;
+                }
+                self.clock.audio_position()
+            }
+            _ => clock_was,
+        };
+        if self.clock.current_time() > stood_at {
+            self.clock.set_time(stood_at);
+            self.dirty = true;
         }
     }
 
@@ -6893,6 +6992,83 @@ mod tests {
         assert!(take(&seeks).is_empty());
     }
 
+    /// The fake clip with each packet's bytes read from a server first, the
+    /// way a container demuxer does.
+    struct NetDemuxer {
+        clip: FakeDemuxer,
+        net: crate::io::http::HttpRangeReader,
+    }
+
+    /// Bytes per packet of [`NetDemuxer`].
+    const NET_PACKET: usize = 4096;
+
+    impl Demuxer for NetDemuxer {
+        fn info(&self) -> &MediaInfo {
+            self.clip.info()
+        }
+        fn next_packet(&mut self) -> Result<Option<Packet>> {
+            let at = (self.clip.pos * NET_PACKET) as u64;
+            // Past the sample whatever comes of it, like the MP4 demuxer.
+            let packet = self.clip.next_packet()?;
+            std::io::Seek::seek(&mut self.net, std::io::SeekFrom::Start(at))?;
+            std::io::Read::read_exact(&mut self.net, &mut [0; NET_PACKET])?;
+            Ok(packet)
+        }
+        fn seek(&mut self, time_secs: f64) -> Result<()> {
+            self.clip.seek(time_secs)
+        }
+    }
+
+    /// Regression: while a read hung, seek and pause were ignored for up to
+    /// a minute and nothing said that playback was waiting.
+    #[test]
+    fn a_silent_server_shows_buffering_and_leaves_the_controls_working() {
+        use crate::io::test_server::{ServerOptions, TestServer};
+        let clip = FakeDemuxer::new(10.0, Arc::default());
+        let bytes = vec![0; clip.packets.len() * NET_PACKET];
+        let server = TestServer::start(vec![("/v", bytes)], ServerOptions::default());
+        // Every answer stops after 2 s of film, for longer than the test.
+        let state = &server.state;
+        state.stall_after.store(50 * NET_PACKET, Ordering::SeqCst);
+        state.stall_secs.store(60, Ordering::SeqCst);
+        let config = plain_config();
+        let http = crate::io::http::HttpConfig {
+            block_size: NET_PACKET,
+            cancel: Some(config.cancel.clone()),
+            ..Default::default()
+        };
+        let net = crate::io::http::HttpRangeReader::open(&server.url("/v"), http).unwrap();
+        let demuxer = Box::new(NetDemuxer { clip, net });
+        let (handle, frames, _states) =
+            launch(config, demuxer, Some(fake_decoder()), None).expect("launch");
+        frame_where(&frames, "the first picture", |_| true);
+        let st = wait_for(&handle, "buffering", |s| s.buffering);
+        assert_eq!(st.error, None);
+
+        // What is loaded can still be watched.
+        let asked = Instant::now();
+        handle.send(EngineCommand::SeekAbsolute(0.4)).unwrap();
+        frame_where(&frames, "the seek", |f| (0.39..0.6).contains(&f.pts_secs()));
+        assert!(
+            asked.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            asked.elapsed()
+        );
+        // Again in the silence: pause, then back once more.
+        wait_for(&handle, "buffering again", |s| s.buffering);
+        thread::sleep(Duration::from_millis(800));
+        let asked = Instant::now();
+        handle.set_paused(true).unwrap();
+        let st = wait_for(&handle, "the pause", |s| s.paused);
+        assert!(asked.elapsed() < Duration::from_secs(1));
+        // The clock did not run on in the silence.
+        assert!((0.4..1.0).contains(&st.position_secs), "{st:?}");
+        assert_eq!((st.error, st.warning), (None, None));
+        let asked = Instant::now();
+        drop(handle);
+        assert!(asked.elapsed() < Duration::from_secs(1));
+    }
+
     #[test]
     fn local_demux_errors_still_end_the_stream() {
         let (mut b, _, _, _) = manual_worker(2.0);
@@ -7254,6 +7430,7 @@ mod tests {
             state_rev: Arc::clone(&b.state_rev),
             meta_rev: Arc::clone(&b.meta_rev),
             stopped: Arc::new(AtomicBool::new(false)),
+            cancel: CancelToken::new(),
             worker: None,
         };
         assert!(!handle.state_arc().paused);
