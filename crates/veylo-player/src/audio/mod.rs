@@ -4,6 +4,7 @@
 //! on Linux; cpal (CoreAudio, WASAPI) on macOS and Windows; AAudio, else
 //! OpenSL ES on Android.
 
+pub mod aac;
 #[cfg(target_os = "android")]
 mod aaudio;
 pub mod ac3;
@@ -36,7 +37,7 @@ use std::time::Instant;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use symphonia::core::audio::{Channels, Position};
 use symphonia::core::codecs::audio::well_known::{
-    CODEC_ID_AAC, CODEC_ID_FLAC, CODEC_ID_MP2, CODEC_ID_MP3, CODEC_ID_VORBIS,
+    CODEC_ID_FLAC, CODEC_ID_MP2, CODEC_ID_MP3, CODEC_ID_VORBIS,
 };
 use symphonia::core::codecs::audio::{
     AudioCodecId, AudioCodecParameters, AudioDecoder as SymDecoder, AudioDecoderOptions,
@@ -179,7 +180,6 @@ fn vorbis_headers(extra: &[u8]) -> Vec<u8> {
 
 fn codec_type(codec: &AudioCodec) -> Result<AudioCodecId> {
     Ok(match codec {
-        AudioCodec::Aac => CODEC_ID_AAC,
         AudioCodec::Mp3 => CODEC_ID_MP3,
         AudioCodec::Flac => CODEC_ID_FLAC,
         AudioCodec::Vorbis => CODEC_ID_VORBIS,
@@ -238,12 +238,14 @@ fn symphonia_options() -> AudioDecoderOptions {
 
 /// The pure-Rust decoder behind an [`AudioDecoder`].
 enum AudioBackend {
-    /// AAC, MPEG audio Layer II and III, FLAC, Vorbis.
+    /// MPEG audio Layer II and III, FLAC, Vorbis.
     Symphonia(SymphoniaBackend),
     /// Raw PCM in any [`crate::PcmFormat`].
     Pcm(pcm::PcmDecoder),
     /// Opus through the system libopus.
     Opus(Box<opus::OpusDecoder>),
+    /// AAC-LC, and the AAC-LC core of HE-AAC.
+    Aac(Box<aac::AacDecoder>),
     /// AC-3 and E-AC-3.
     Ac3(Box<ac3::Ac3Decoder>),
     /// Dolby TrueHD and MLP.
@@ -295,7 +297,10 @@ pub(crate) fn probe_format(codec: &AudioCodec, data: &[u8]) -> Option<(u32, u16)
         AudioBackend::Ac3(d) => d.decode(data, 0.0),
         AudioBackend::Mlp(d) => d.decode(data, 0.0),
         AudioBackend::Dts(d) => d.decode(data, 0.0),
-        AudioBackend::Symphonia(_) | AudioBackend::Pcm(_) | AudioBackend::Opus(_) => return None,
+        AudioBackend::Symphonia(_)
+        | AudioBackend::Pcm(_)
+        | AudioBackend::Opus(_)
+        | AudioBackend::Aac(_) => return None,
     };
     let f = frames
         .ok()?
@@ -330,6 +335,7 @@ impl std::fmt::Debug for AudioDecoder {
                     AudioBackend::Symphonia(_) => "symphonia",
                     AudioBackend::Pcm(_) => "pcm",
                     AudioBackend::Opus(_) => "opus",
+                    AudioBackend::Aac(_) => "aac",
                     AudioBackend::Ac3(_) => "ac3",
                     AudioBackend::Mlp(_) => "mlp",
                     AudioBackend::Dts(_) => "dts",
@@ -367,6 +373,10 @@ impl AudioDecoder {
                 track.channels,
                 track.sample_rate,
             ))),
+            AudioCodec::Aac => {
+                aac::AacDecoder::new(&track.extra_data, track.sample_rate, track.channels)
+                    .map(|d| AudioBackend::Aac(Box::new(d)))
+            }
             AudioCodec::Opus => opus::OpusDecoder::new(&track.extra_data, track.channels)
                 .map(|d| AudioBackend::Opus(Box::new(d))),
             _ => Self::make_symphonia(track).map(AudioBackend::Symphonia),
@@ -389,7 +399,6 @@ impl AudioDecoder {
             _ => track.extra_data.clone(),
         };
         if !extra.is_empty() {
-            // AAC: the AudioSpecificConfig. Without it symphonia assumes ADTS/LC.
             params.with_extra_data(extra.into_boxed_slice());
         }
         let decoder = symphonia::default::get_codecs()
@@ -438,6 +447,11 @@ impl AudioDecoder {
 
     fn decode_packet(&mut self, packet: &Packet) -> Result<Vec<AudioFrame>> {
         match &mut self.backend {
+            AudioBackend::Aac(d) => {
+                let frames = d.decode(&packet.data, packet.pts_secs)?;
+                self.muted = d.concealed();
+                return Ok(frames);
+            }
             AudioBackend::Ac3(d) => return d.decode(&packet.data, packet.pts_secs),
             AudioBackend::Mlp(d) => return d.decode(&packet.data, packet.pts_secs),
             AudioBackend::Dts(d) => return d.decode(&packet.data, packet.pts_secs),
@@ -531,6 +545,7 @@ impl AudioDecoder {
             AudioBackend::Symphonia(sym) => sym.decoder.reset(),
             AudioBackend::Pcm(_) => {}
             AudioBackend::Opus(d) => d.reset(),
+            AudioBackend::Aac(d) => d.reset(),
             AudioBackend::Ac3(d) => d.reset(),
             AudioBackend::Mlp(d) => d.reset(),
             AudioBackend::Dts(d) => d.reset(),
@@ -2930,6 +2945,7 @@ mod tests {
                 AudioBackend::Ac3(_) => "ac3",
                 AudioBackend::Mlp(_) => "mlp",
                 AudioBackend::Dts(_) => "dts",
+                AudioBackend::Aac(_) => "aac",
             }
         };
         let unknown = |s: &str| AudioCodec::Unknown(s.into());
@@ -3959,6 +3975,25 @@ mod tests {
                 assert!(want.contains(&a), "{what}: channel {c}, tone {t}: {a:.4}");
             }
         }
+    }
+
+    #[test]
+    fn surround_aac_plays_from_every_container() {
+        for name in ["aac51.mkv", "aac51.mp4", "aac51.ts"] {
+            let src = tones("5.1", 6);
+            let args = ["-f", "lavfi", "-i", &src, "-c:a", "aac", "-b:a", "448k"];
+            let Some((frames, _)) = decode_file(name, &args) else {
+                return;
+            };
+            assert_tones(name, &frames, 6);
+            let end = frames.last().unwrap().pts_secs;
+            assert!((1.4..1.6).contains(&end), "{name}: ends at {end}");
+        }
+        // 7.1 is a program config element in the AudioSpecificConfig.
+        let src = tones("7.1", 8);
+        let args = ["-f", "lavfi", "-i", &src, "-c:a", "aac", "-b:a", "640k"];
+        let (frames, _) = decode_file("aac71.mkv", &args).unwrap();
+        assert_tones("7.1", &frames, 8);
     }
 
     #[test]

@@ -294,7 +294,7 @@ struct Cpx {
     im: f32,
 }
 
-struct Imdct {
+pub(super) struct Imdct {
     n: usize,
     tcos: Vec<f32>,
     tsin: Vec<f32>,
@@ -305,7 +305,7 @@ struct Imdct {
 }
 
 impl Imdct {
-    fn new(n: usize) -> Self {
+    pub(super) fn new(n: usize) -> Self {
         let n4 = n / 4;
         let bits = n4.trailing_zeros();
         let mut tcos = Vec::with_capacity(n4);
@@ -369,7 +369,7 @@ impl Imdct {
 
     /// Middle half (n/2 samples) of the n-point IMDCT of `input` (n/2
     /// coefficients): `out[i] = -sum_k X[k] cos(2pi/n (i + n/4 + 1/2 + n/4)(k + 1/2))`.
-    fn half(&mut self, input: &[f32], out: &mut [f32]) {
+    pub(super) fn half(&mut self, input: &[f32], out: &mut [f32]) {
         let n2 = self.n / 2;
         let n4 = self.n / 4;
         let n8 = self.n / 8;
