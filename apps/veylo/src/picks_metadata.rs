@@ -68,7 +68,7 @@ fn title_lock(key: &str) -> Option<Arc<tokio::sync::Mutex<()>>> {
     Some(lock)
 }
 impl Entry {
-    /// TMDB answers with a key, Wikidata without one, so there is always a source to ask.
+    /// Wikidata answers without a key, so there is always a source to ask.
     fn needs_keywords(&self, now: i64) -> bool {
         now >= self.keywords_due
     }

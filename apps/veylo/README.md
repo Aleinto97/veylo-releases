@@ -16,7 +16,7 @@ Open a local film by dropping it onto the window, entering a path in Settings, o
 cargo run --release --locked -- assets/colour-bars.mp4
 ```
 
-On Linux the build needs the ALSA development headers, pkg-config, and a working X11 or Wayland session. The renderer needs a graphics driver with Vulkan, Direct3D 12, Metal or OpenGL 3 (see Rendering). On Linux, VA-API and an accessible render node enable hardware decoding. Install compatible codec libraries such as libavcodec for software fallback. The build fetches the pinned Picks model and ONNX Runtime with `tools/picks-ai/fetch.py`. Keep the generated picks-ai directory beside the binary. The application keeps the earlier clients' data format and location (the `veylo-dx` folders). Set VEYLO_DX_DATA to a new directory before launch for a separate library.
+On Linux the build needs the ALSA development headers, pkg-config, and a working X11 or Wayland session. The renderer needs a graphics driver with Vulkan, Direct3D 12, Metal or OpenGL 3 (see Rendering). On Linux, VA-API and an accessible render node enable hardware decoding. Install compatible codec libraries such as libavcodec for software fallback. Fetch the pinned Picks model and ONNX Runtime first with `tools/picks-ai/fetch.py <target>` (the build only warns when they are missing). Keep the generated picks-ai directory beside the binary. The application keeps the earlier clients' data format and location (the `veylo-dx` folders). Set VEYLO_DX_DATA to a new directory before launch for a separate library.
 
 ## Find a film
 
@@ -27,7 +27,7 @@ The [programme design notes](PROGRAMME.md) describe the look (it follows the Flu
 - Picks learns from likes, dislikes and watch history. Use More like to explore genres shared with a liked film. Filter with the pills under the picture: known runtimes under two hours, films before 2000, or picks outside the top ten of each catalog.
 - Search accepts a title or a description in Vibe mode. Mood cards run an on-device semantic search against catalog descriptions. Free text ranks by meaning. The runtime control in Picks applies a strict filter.
 - A film page shows the film's own title logo, cast portraits with character names, crew, critics' scores (IMDb, Tomatometer, Metascore), certificate, trailers and its collection. This comes from keyless public sources (BetterPosters, TVmaze, ElfHosted's TMDB mirror, Wikidata, Metahub); no API key or sign-in is needed.
-- Save, like, dismiss or mark titles watched. Revisit those decisions in Library. Trailers are offered for direct HTTPS video files supported by the native player. A title's Sources menu lists matching direct streams from installed providers. No streaming credentials are bundled. Add a provider in Settings to use online playback or downloads.
+- Save, like, dismiss or mark titles watched. Revisit those decisions in Library. Trailers and clips from YouTube play inside the app (`src/youtube.rs`), with the browser as the way out when one will not. A title's Sources menu lists matching direct streams from installed providers. No streaming credentials are bundled. Add a provider in Settings to use online playback or downloads.
 
 ## Playback
 

@@ -12,7 +12,7 @@ Veylo is one all-Rust app (`apps/veylo`: egui + eframe, a single window, no web 
 ## Change rules
 
 1. Preserve pre-existing changes. Keep library/history migrations and provider URLs compatible. Use isolated temporary stores for tests, never the owner's database.
-2. Never log or commit a configured addon URL, API key (TMDB key lives only in settings.json), token or full authenticated request.
+2. Never log or commit a configured addon URL, API key, token or full authenticated request.
 3. UI copy is English; provider strings stay verbatim. Credentials are masked by default.
 4. Delete files only after tracing their references. Preserve licences and reproducible build inputs.
 5. The installed identity never changes: release file names, Android package `dev.veylo.dx` with its launcher alias and signing key, `veylo-dx.exe`, the `veylo-dx` data folders. Installed copies update in place only while these stay the same.

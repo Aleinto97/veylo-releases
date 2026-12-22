@@ -39,8 +39,8 @@ curl -fsSL https://raw.githubusercontent.com/Aleinto97/veylo-releases/main/insta
 ```
 
 * **What it installs:** self-contained bundle in `~/.local/lib/veylo` (including the Picks AI model and ONNX Runtime), CLI symlink at `~/.local/bin/veylo`, desktop launcher entry + icons, and `stremio://` / `veylo://` protocol handlers.
-* **Runtime libraries:** only what a desktop already has: ALSA (`libasound2`) and a graphics driver (the installer tells you if one is missing). Video is decoded by your GPU through VA-API; a format the GPU cannot decode plays only if the system's own codec library for it is installed (for example `libavcodec`). Veylo ships no codec libraries.
-* **Update / Uninstall:** use the in-app **Update** button or re-run the command above. To uninstall: `rm -rf ~/.local/lib/veylo ~/.local/bin/veylo ~/.local/share/applications/veylo.desktop` (your library & settings stay in `~/.local/share/veylo-dx`).
+* **Runtime libraries:** glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40, Arch) and otherwise only what a desktop already has: ALSA (`libasound2`) and a graphics driver (the installer tells you if one is missing). Video is decoded by your GPU through VA-API; a format the GPU cannot decode plays only if the system's own codec library for it is installed (for example `libavcodec`). Veylo ships no codec libraries.
+* **Update / Uninstall:** use the in-app **Update** button or re-run the command above. To uninstall: `rm -rf ~/.local/lib/veylo ~/.local/bin/veylo ~/.local/share/applications/veylo.desktop ~/.local/share/icons/hicolor/*/apps/veylo.*` (your library & settings stay in `~/.local/share/veylo-dx`).
 
 ### macOS (Apple Silicon — M1 or later)
 
@@ -132,7 +132,7 @@ cd apps/veylo && cargo run --release --locked
 
 ### Android (`arm64-v8a` / `armeabi-v7a`)
 
-Requires the Android SDK (platform 36, build-tools 36), NDK 28 and JDK 17. There is no Gradle project: `tools/native/apk.sh` compiles the Rust library, the three Java classes and the resources, and assembles the APK.
+Requires the Android SDK (platform 36, build-tools 36), NDK 28 and JDK 17. There is no Gradle project: `tools/native/apk.sh` compiles the Rust library, the Java classes and the resources, and assembles the APK.
 
 ```sh
 VEYLO_PUBLISH=0 VEYLO_SIGN=0 VEYLO_TARGET=android-arm64 tools/release.sh   # unsigned APK into dist/
@@ -165,8 +165,8 @@ Every push to `main` that raises `version` in `apps/veylo/Cargo.toml` (`tools/bu
 <details>
 <summary><strong>How on-device Picks AI works</strong></summary>
 
-* **Local inference**: Runs entirely on the CPU in Rust via ONNX Runtime 1.22.0 with the pinned INT8 `bge-small-en-v1.5` model (MIT, ~34 MB bundled in releases — no Python or runtime downloads).
-* **Enrichment & caching**: Synopses are enriched in the background with TMDB keywords (when configured) or Wikidata/TVmaze metadata, cached in bounded local files (`picks-metadata-v1.json`, `picks-embeddings-v1.json`, max 1,024 entries; zero API keys or URLs written).
+* **Local inference**: Runs entirely on the CPU in Rust via ONNX Runtime 1.32.0 with the pinned INT8 `bge-small-en-v1.5` model (MIT, ~34 MB bundled in releases — no Python or runtime downloads).
+* **Enrichment & caching**: Titles are enriched in the background with their Wikidata subjects and genres (no key needed), cached in bounded local files (`picks-metadata-v1.json`, `picks-embeddings-v1.json`, max 1,024 entries; zero API keys or URLs written).
 * **Bayesian taste model (`apps/veylo/src/brain.rs`)**: Projects 384-dim embeddings onto catalog PCA directions combined with genre, type, style, decade, and rating. Online Bayesian logistic regression tracks both lasting taste (likes, finishes, saves, plays) and tonight's session mood, using Thompson sampling so duels balance likely favorites with unexplored directions.
 * **Controls**: `←` / `→` keep a card, `S` skips a pair, `N` resets tonight's direction, `?` opens page-specific shortcuts, and **Settings → Learned taste → Start over** resets learned preferences while keeping the model cache.
 
