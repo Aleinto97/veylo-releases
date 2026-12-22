@@ -4,6 +4,7 @@
 //! on Linux; cpal (CoreAudio, WASAPI) on macOS and Windows; AAudio, else
 //! OpenSL ES on Android.
 
+pub mod aac;
 #[cfg(target_os = "android")]
 mod aaudio;
 pub mod ac3;
@@ -36,7 +37,7 @@ use std::time::Instant;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use symphonia::core::audio::{Channels, Position};
 use symphonia::core::codecs::audio::well_known::{
-    CODEC_ID_AAC, CODEC_ID_FLAC, CODEC_ID_MP3, CODEC_ID_VORBIS,
+    CODEC_ID_FLAC, CODEC_ID_MP2, CODEC_ID_MP3, CODEC_ID_VORBIS,
 };
 use symphonia::core::codecs::audio::{
     AudioCodecId, AudioCodecParameters, AudioDecoder as SymDecoder, AudioDecoderOptions,
@@ -179,7 +180,6 @@ fn vorbis_headers(extra: &[u8]) -> Vec<u8> {
 
 fn codec_type(codec: &AudioCodec) -> Result<AudioCodecId> {
     Ok(match codec {
-        AudioCodec::Aac => CODEC_ID_AAC,
         AudioCodec::Mp3 => CODEC_ID_MP3,
         AudioCodec::Flac => CODEC_ID_FLAC,
         AudioCodec::Vorbis => CODEC_ID_VORBIS,
@@ -191,6 +191,43 @@ fn codec_type(codec: &AudioCodec) -> Result<AudioCodecId> {
 struct SymphoniaBackend {
     decoder: Box<dyn SymDecoder>,
     params: AudioCodecParameters,
+    /// MPEG audio: layer, rate and channels of the frames `decoder` is for
+    /// (`None` before the first).
+    mpeg: Option<(AudioCodecId, u32, u16)>,
+}
+
+impl SymphoniaBackend {
+    fn recreate(&mut self) -> std::result::Result<(), SymError> {
+        self.decoder = symphonia::default::get_codecs()
+            .make_audio_decoder(&self.params, &symphonia_options())?;
+        Ok(())
+    }
+
+    /// The containers do not tell MPEG Layer II from III reliably, and a
+    /// joined stream may change rate or channels; one symphonia decoder
+    /// takes one format only. So the frame's own header decides: another
+    /// format gets a new decoder. Returns the rate and channels.
+    fn follow_mpeg(&mut self, data: &[u8]) -> std::result::Result<Option<(u32, u16)>, SymError> {
+        let Some(h) = crate::demux::ts::parse_mpeg_audio_header(data) else {
+            return Ok(None); // the decoder says what is wrong
+        };
+        let layer = match data[1] >> 1 & 3 {
+            2 => CODEC_ID_MP2,
+            _ => CODEC_ID_MP3,
+        };
+        let format = (layer, h.sample_rate, h.channels);
+        if self.mpeg != Some(format) {
+            if self.mpeg.is_some() || layer != CODEC_ID_MP3 {
+                self.params.for_codec(layer).with_sample_rate(h.sample_rate);
+                if let Some(ch) = channels_for_count(h.channels) {
+                    self.params.with_channels(ch);
+                }
+                self.recreate()?;
+            }
+            self.mpeg = Some(format);
+        }
+        Ok(Some((h.sample_rate, h.channels)))
+    }
 }
 
 /// Decoder options: no gapless trimming, since packet timestamps come from our
@@ -201,12 +238,14 @@ fn symphonia_options() -> AudioDecoderOptions {
 
 /// The pure-Rust decoder behind an [`AudioDecoder`].
 enum AudioBackend {
-    /// AAC, MP3, FLAC, Vorbis.
+    /// MPEG audio Layer II and III, FLAC, Vorbis.
     Symphonia(SymphoniaBackend),
     /// Raw PCM in any [`crate::PcmFormat`].
     Pcm(pcm::PcmDecoder),
     /// Opus through the system libopus.
     Opus(Box<opus::OpusDecoder>),
+    /// AAC-LC, and the AAC-LC core of HE-AAC.
+    Aac(Box<aac::AacDecoder>),
     /// AC-3 and E-AC-3.
     Ac3(Box<ac3::Ac3Decoder>),
     /// Dolby TrueHD and MLP.
@@ -258,7 +297,10 @@ pub(crate) fn probe_format(codec: &AudioCodec, data: &[u8]) -> Option<(u32, u16)
         AudioBackend::Ac3(d) => d.decode(data, 0.0),
         AudioBackend::Mlp(d) => d.decode(data, 0.0),
         AudioBackend::Dts(d) => d.decode(data, 0.0),
-        AudioBackend::Symphonia(_) | AudioBackend::Pcm(_) | AudioBackend::Opus(_) => return None,
+        AudioBackend::Symphonia(_)
+        | AudioBackend::Pcm(_)
+        | AudioBackend::Opus(_)
+        | AudioBackend::Aac(_) => return None,
     };
     let f = frames
         .ok()?
@@ -274,6 +316,10 @@ pub struct AudioDecoder {
     track_id: u32,
     sample_rate: u32,
     channels: u16,
+    /// The last packet gave nothing but silence in place of its sound.
+    muted: bool,
+    /// Start of the first and of the last packet in a run of such packets.
+    failing: Option<(f64, f64)>,
 }
 
 impl std::fmt::Debug for AudioDecoder {
@@ -289,6 +335,7 @@ impl std::fmt::Debug for AudioDecoder {
                     AudioBackend::Symphonia(_) => "symphonia",
                     AudioBackend::Pcm(_) => "pcm",
                     AudioBackend::Opus(_) => "opus",
+                    AudioBackend::Aac(_) => "aac",
                     AudioBackend::Ac3(_) => "ac3",
                     AudioBackend::Mlp(_) => "mlp",
                     AudioBackend::Dts(_) => "dts",
@@ -311,6 +358,8 @@ impl AudioDecoder {
             track_id: track.track_id,
             sample_rate,
             channels,
+            muted: false,
+            failing: None,
         })
     }
 
@@ -324,6 +373,10 @@ impl AudioDecoder {
                 track.channels,
                 track.sample_rate,
             ))),
+            AudioCodec::Aac => {
+                aac::AacDecoder::new(&track.extra_data, track.sample_rate, track.channels)
+                    .map(|d| AudioBackend::Aac(Box::new(d)))
+            }
             AudioCodec::Opus => opus::OpusDecoder::new(&track.extra_data, track.channels)
                 .map(|d| AudioBackend::Opus(Box::new(d))),
             _ => Self::make_symphonia(track).map(AudioBackend::Symphonia),
@@ -346,7 +399,6 @@ impl AudioDecoder {
             _ => track.extra_data.clone(),
         };
         if !extra.is_empty() {
-            // AAC: the AudioSpecificConfig. Without it symphonia assumes ADTS/LC.
             params.with_extra_data(extra.into_boxed_slice());
         }
         let decoder = symphonia::default::get_codecs()
@@ -358,7 +410,11 @@ impl AudioDecoder {
                 other => audio_err("creating decoder", other),
             })?;
 
-        Ok(SymphoniaBackend { decoder, params })
+        Ok(SymphoniaBackend {
+            decoder,
+            params,
+            mpeg: None,
+        })
     }
 
     pub fn codec(&self) -> &AudioCodec {
@@ -371,7 +427,31 @@ impl AudioDecoder {
         if packet.data.is_empty() {
             return Ok(Vec::new());
         }
+        self.muted = false;
+        let frames = self.decode_packet(packet)?;
+        self.failing = if frames.is_empty() || self.muted {
+            let first = self.failing.map_or(packet.pts_secs, |(first, _)| first);
+            Some((first, packet.pts_secs))
+        } else {
+            None
+        };
+        Ok(frames)
+    }
+
+    /// How long no packet has decoded, in media seconds (0 while they do):
+    /// damaged packets play as silence without an error, but a track of
+    /// nothing else deserves a word.
+    pub fn failing_secs(&self) -> f64 {
+        self.failing.map_or(0.0, |(first, last)| last - first)
+    }
+
+    fn decode_packet(&mut self, packet: &Packet) -> Result<Vec<AudioFrame>> {
         match &mut self.backend {
+            AudioBackend::Aac(d) => {
+                let frames = d.decode(&packet.data, packet.pts_secs)?;
+                self.muted = d.concealed();
+                return Ok(frames);
+            }
             AudioBackend::Ac3(d) => return d.decode(&packet.data, packet.pts_secs),
             AudioBackend::Mlp(d) => return d.decode(&packet.data, packet.pts_secs),
             AudioBackend::Dts(d) => return d.decode(&packet.data, packet.pts_secs),
@@ -386,6 +466,14 @@ impl AudioDecoder {
     }
 
     fn decode_slice(&mut self, data: &[u8], pts: f64, dur: f64) -> Result<Option<AudioFrame>> {
+        if let (AudioCodec::Mp3, AudioBackend::Symphonia(sym)) = (&self.codec, &mut self.backend) {
+            let format = sym
+                .follow_mpeg(data)
+                .map_err(|e| audio_err("recreating decoder", e))?;
+            if let Some((rate, channels)) = format {
+                (self.sample_rate, self.channels) = (rate, channels);
+            }
+        }
         let rate = f64::from(self.sample_rate.max(1));
         let ts = if pts.is_finite() && pts > 0.0 {
             (pts * rate).round() as i64
@@ -407,7 +495,9 @@ impl AudioDecoder {
         // duration (when the container says it), so everything after it
         // stays on the timeline instead of arriving early.
         let channels = self.channels;
-        let silence = |what: &str, e: &dyn std::fmt::Display| {
+        let muted = &mut self.muted;
+        let mut silence = |what: &str, e: &dyn std::fmt::Display| {
+            *muted = true;
             log::warn!("audio: {what} packet at {pts:.3}s muted: {e}");
             let frames = (dur_ts as usize).min(rate as usize);
             (frames > 0 && channels > 0).then(|| AudioFrame {
@@ -423,8 +513,7 @@ impl AudioDecoder {
             Err(SymError::IoError(e)) => return Ok(silence("truncated", &e)),
             Err(SymError::ResetRequired) => {
                 log::warn!("audio: decoder reset required at {pts:.3}s; recreating");
-                sym.decoder = symphonia::default::get_codecs()
-                    .make_audio_decoder(&sym.params, &symphonia_options())
+                sym.recreate()
                     .map_err(|e| audio_err("recreating decoder", e))?;
                 return Ok(None);
             }
@@ -451,10 +540,12 @@ impl AudioDecoder {
 
     /// Drop decoder history (call after a seek).
     pub fn reset(&mut self) {
+        self.failing = None;
         match &mut self.backend {
             AudioBackend::Symphonia(sym) => sym.decoder.reset(),
             AudioBackend::Pcm(_) => {}
             AudioBackend::Opus(d) => d.reset(),
+            AudioBackend::Aac(d) => d.reset(),
             AudioBackend::Ac3(d) => d.reset(),
             AudioBackend::Mlp(d) => d.reset(),
             AudioBackend::Dts(d) => d.reset(),
@@ -471,7 +562,7 @@ const DRIFT_FIX_SECS: f64 = 0.02;
 /// packet, an encoder's rounding).
 const GAP_FILL_MIN_SECS: f64 = 0.1;
 /// Overlaps up to this long are trimmed; a bigger step backwards is a
-/// discontinuity (left alone, like a gap above [`GAP_FILL_MAX_SECS`]).
+/// discontinuity (left alone, like a gap above [`HOLE_FILL_MAX_SECS`]).
 const OVERLAP_TRIM_MAX_SECS: f64 = 0.5;
 
 /// Loudest output volume: 150% (linear gain 1.5). `1.0` is unity gain.
@@ -482,9 +573,14 @@ pub fn clamp_volume(volume: f64) -> Option<f64> {
     volume.is_finite().then(|| volume.clamp(0.0, MAX_VOLUME))
 }
 
-/// Gaps up to this long are filled with silence; bigger ones are
-/// discontinuities to ignore.
+/// Gaps up to this long are filled with silence at once.
 const GAP_FILL_MAX_SECS: f64 = 5.0;
+/// A longer gap may be one bad timestamp: it is filled only after this much
+/// audio in a row says the same ...
+const HOLE_CONFIRM_SECS: f64 = 0.15;
+/// ... and up to this length (the silence is queued as samples: 23 MB of
+/// stereo); beyond it is a discontinuity to ignore.
+const HOLE_FILL_MAX_SECS: f64 = 60.0;
 
 /// Largest audio delay either way, in seconds (see [`AudioOutput::set_delay`]).
 pub const MAX_AUDIO_DELAY_SECS: f64 = 5.0;
@@ -500,6 +596,11 @@ pub fn clamp_audio_delay(delay: f64) -> Option<f64> {
 /// The clock's audio position may drift this far from the queue head before
 /// the output re-anchors it.
 const RESYNC_TOLERANCE_SECS: f64 = 0.005;
+
+/// No callback for this long: the output device was gone.
+const OUTAGE_MIN: std::time::Duration = std::time::Duration::from_millis(500);
+/// Audio overdue by less than this after an outage plays anyway.
+const CATCH_UP_MIN_SECS: f64 = 0.04;
 
 /// Seconds of queue capacity kept when a seek clears it (see `Inner::clear`).
 const QUEUE_KEEP_SECS: usize = 4;
@@ -672,8 +773,11 @@ fn list_cpal_output_devices() -> Vec<AudioDeviceInfo> {
 
 /// Minimum spacing of cpal stream reopen attempts.
 const REOPEN_INTERVAL_MS: u64 = 500;
-/// Reopen attempts after a stream error before giving up (~1 min).
-const MAX_REOPEN_ATTEMPTS: u32 = 120;
+/// Reopen attempts after a stream error at that pace (~1 min); then one
+/// every [`SLOW_REOPEN_INTERVAL_MS`] for as long as it takes: a TV that was
+/// off comes back as the only output.
+const FAST_REOPEN_ATTEMPTS: u32 = 120;
+const SLOW_REOPEN_INTERVAL_MS: u64 = 5_000;
 /// `last_attempt_ms` before the first attempt.
 const NEVER: u64 = u64::MAX;
 
@@ -686,7 +790,7 @@ fn now_ms() -> u64 {
 /// Stream-error recovery bookkeeping for the cpal backend: the error
 /// callback raises `needs_reopen`; [`try_begin`](Self::try_begin) lets one
 /// caller at a time rebuild the stream, at most every
-/// [`REOPEN_INTERVAL_MS`] and [`MAX_REOPEN_ATTEMPTS`] times in a row.
+/// [`REOPEN_INTERVAL_MS`], and less often once it has long failed.
 #[derive(Debug)]
 struct ReopenState {
     needs_reopen: AtomicBool,
@@ -720,14 +824,19 @@ impl ReopenState {
     }
 
     /// `true` when the caller should rebuild the stream now: a reopen is
-    /// pending, the retry budget is not spent and the last attempt is at
-    /// least [`REOPEN_INTERVAL_MS`] old. Claims the attempt atomically.
+    /// pending and the last attempt is old enough. Claims the attempt
+    /// atomically.
     fn try_begin(&self, now_ms: u64) -> bool {
-        if !self.needs_reopen() || self.attempts.load(Ordering::Acquire) >= MAX_REOPEN_ATTEMPTS {
+        if !self.needs_reopen() {
             return false;
         }
+        let interval = if self.attempts.load(Ordering::Acquire) < FAST_REOPEN_ATTEMPTS {
+            REOPEN_INTERVAL_MS
+        } else {
+            SLOW_REOPEN_INTERVAL_MS
+        };
         let last = self.last_attempt_ms.load(Ordering::Acquire);
-        if last != NEVER && now_ms.saturating_sub(last) < REOPEN_INTERVAL_MS {
+        if last != NEVER && now_ms.saturating_sub(last) < interval {
             return false;
         }
         if self
@@ -737,11 +846,14 @@ impl ReopenState {
         {
             return false;
         }
-        self.attempts.fetch_add(1, Ordering::AcqRel);
+        // Saturating: the count only picks the pace.
+        let attempts = self.attempts.load(Ordering::Acquire);
+        self.attempts
+            .store(attempts.saturating_add(1), Ordering::Release);
         true
     }
 
-    /// The stream was rebuilt: clear the flag and the retry budget.
+    /// The stream was rebuilt: clear the flag and the attempt count.
     #[cfg_attr(target_os = "android", allow(dead_code))]
     fn succeeded(&self) {
         self.needs_reopen.store(false, Ordering::Release);
@@ -750,10 +862,10 @@ impl ReopenState {
         self.last_attempt_ms.store(NEVER, Ordering::Release);
     }
 
-    /// The retry budget is spent: no more attempts until the next error.
+    /// Attempts since the stream broke.
     #[cfg_attr(target_os = "android", allow(dead_code))]
-    fn exhausted(&self) -> bool {
-        self.needs_reopen() && self.attempts.load(Ordering::Acquire) >= MAX_REOPEN_ATTEMPTS
+    fn attempts(&self) -> u32 {
+        self.attempts.load(Ordering::Acquire)
     }
 }
 
@@ -904,6 +1016,9 @@ struct PushState {
     base_pts: f64,
     /// Frames queued (ring and pending) since `base_pts`.
     pushed: u64,
+    /// Seconds of audio in a row whose timestamps say there is a gap above
+    /// [`GAP_FILL_MAX_SECS`] before it.
+    hole_secs: f64,
 }
 
 impl PushState {
@@ -985,6 +1100,9 @@ struct Inner {
     night_mode: AtomicBool,
     /// Re-anchor the clock at the next callback (a reopened stream).
     force_sync: AtomicBool,
+    /// The clock may have run past the queue: drop what is overdue instead
+    /// of playing it late (see [`Inner::drop_overdue`]).
+    catch_up: AtomicBool,
     /// Wall ms between unpaused device callbacks (diagnostics); the
     /// callback skips a sample rather than wait for a reader.
     callback_ring: Mutex<Ring>,
@@ -1124,6 +1242,7 @@ impl Inner {
                 empty_timeline: true,
                 base_pts: 0.0,
                 pushed: 0,
+                hole_secs: 0.0,
             }),
             ring: SampleRing::new(
                 (stream_rate as usize)
@@ -1139,6 +1258,7 @@ impl Inner {
             render_gen: AtomicU64::new(0),
             night_mode: AtomicBool::new(false),
             force_sync: AtomicBool::new(false),
+            catch_up: AtomicBool::new(false),
             callback_ring: Mutex::new(Ring::new()),
             last_callback_ms: AtomicU64::new(NEVER),
             paused: AtomicBool::new(false),
@@ -1221,9 +1341,11 @@ impl Inner {
         rs.needs_sync = true;
     }
 
-    /// Re-anchor the clock at the next callback (the device changed).
+    /// Re-anchor the clock at the next callback (the device changed), after
+    /// dropping what fell due while no device played.
     #[cfg_attr(target_os = "android", allow(dead_code))]
     fn request_sync(&self) {
+        self.catch_up.store(true, Ordering::Release);
         self.force_sync.store(true, Ordering::Release);
     }
 
@@ -1339,13 +1461,23 @@ impl Inner {
             // nothing is done until the drift adds up to `DRIFT_FIX_SECS`;
             // then a gap is filled with silence and an overlap trimmed, so
             // the audio stays on the media timeline. Bigger jumps either
-            // way are discontinuities, left alone.
+            // way are discontinuities, left alone; a bigger gap that stays
+            // is a hole in the track.
             let tail = ps.base_pts + ps.pushed as f64 / f64::from(rate);
             let drift = frame.pts_secs - tail;
-            if (DRIFT_FIX_SECS..=GAP_FILL_MAX_SECS).contains(&drift) {
+            let hole = drift > GAP_FILL_MAX_SECS && drift <= HOLE_FILL_MAX_SECS;
+            let confirmed = hole && ps.hole_secs >= HOLE_CONFIRM_SECS;
+            ps.hole_secs = if hole && !confirmed {
+                ps.hole_secs + (mixed.len() / out_ch) as f64 / f64::from(rate)
+            } else {
+                0.0
+            };
+            if confirmed || (DRIFT_FIX_SECS..=GAP_FILL_MAX_SECS).contains(&drift) {
                 let frames = (drift * f64::from(rate)).round() as usize;
                 if drift >= GAP_FILL_MIN_SECS {
                     log::debug!("audio: filling {drift:.3}s gap with silence");
+                    // Part of it may be over already.
+                    self.catch_up.store(true, Ordering::Release);
                 }
                 ps.enqueue_silence(&self.ring, frames * out_ch);
                 ps.pushed += frames as u64;
@@ -1408,6 +1540,7 @@ impl Inner {
         ps.pending.shrink_to(keep);
         ps.empty_timeline = true;
         ps.pushed = 0;
+        ps.hole_secs = 0.0;
         self.publish_pending(&ps);
         self.clear_upto
             .store(self.ring.write_pos(), Ordering::Release);
@@ -1502,6 +1635,45 @@ impl Inner {
         self.clear_gen.load(Ordering::Acquire) == gen
     }
 
+    /// Without callbacks (no output device) the clock runs on wall time and
+    /// the queue waits. Playing it from where it stopped would pull the
+    /// clock and the picture back by the whole outage, so what fell due
+    /// meanwhile is dropped. Real-time safe like [`Inner::render`]. Returns
+    /// whether anything was dropped.
+    fn drop_overdue(&self, rs: &mut RenderState, speed: f64, device_latency: f64) -> bool {
+        // In step, the clock is behind the queue head by all the latency
+        // there is; never past it.
+        let late = self.clock.current_time() - self.delay() - rs.head_pts();
+        if !late.is_finite() || late < CATCH_UP_MIN_SECS {
+            return false;
+        }
+        // The head is heard `device_latency` from now.
+        let late = late + device_latency.max(0.0) * speed;
+        let ch = self.device_channels;
+        let mut frames = (late * f64::from(rs.stream_rate)) as usize;
+        let mut dropped = 0;
+        rs.resampler.reset();
+        rs.stretch.reset();
+        rs.stretched.clear();
+        rs.stretched_media = 0.0;
+        let n = frames.min(rs.queue.len() / ch);
+        rs.queue.drain(..n * ch);
+        (frames, dropped) = (frames - n, dropped + n);
+        let n = frames.min(self.ring.len_after(0) / ch);
+        self.ring.skip_to(self.ring.read_pos() + (n * ch) as u64);
+        (frames, dropped) = (frames - n, dropped + n);
+        if frames > 0 {
+            if let Ok(mut ps) = self.push_state.try_lock() {
+                let n = frames.min(ps.pending.len() / ch);
+                ps.pending.drain(..n * ch);
+                dropped += n;
+                self.publish_pending(&ps);
+            }
+        }
+        rs.consumed += dropped as u64;
+        dropped > 0
+    }
+
     /// Publish what the callback holds, for [`Inner::buffered_secs`].
     fn publish_held(&self, rs: &RenderState) {
         let secs = rs.held_secs(self.device_channels);
@@ -1550,6 +1722,10 @@ impl Inner {
             self.device_latency_bits
                 .store(device_latency.to_bits(), Ordering::Relaxed);
         }
+        if rs.last_callback.is_some_and(|t| t.elapsed() >= OUTAGE_MIN) {
+            // The device was gone (every backend reopens it by itself).
+            self.catch_up.store(true, Ordering::Release);
+        }
         self.note_callback_time(rs);
         if self.force_sync.swap(false, Ordering::AcqRel) {
             rs.needs_sync = true;
@@ -1561,7 +1737,15 @@ impl Inner {
         }
         let ch = self.device_channels;
         let frames_out = out.len() / ch;
-        let clean = self.take_from_ring(rs);
+        let mut clean = self.take_from_ring(rs);
+        if clean
+            && !rs.empty_timeline
+            && self.catch_up.load(Ordering::Acquire)
+            && self.drop_overdue(rs, speed, device_latency)
+        {
+            rs.needs_sync = true;
+            clean = self.take_from_ring(rs);
+        }
         if rs.empty_timeline || !clean {
             self.publish_held(rs);
             return true;
@@ -1633,6 +1817,8 @@ impl Inner {
             // and starve the video presenter waiting for it.
             return true;
         }
+        // In step again.
+        self.catch_up.store(false, Ordering::Release);
 
         // The clock follows the audio shifted by the user's audio delay: a
         // positive delay makes the clock read `head + delay` while `head` is
@@ -2249,9 +2435,10 @@ fn own_cpal_stream(
                 next_default_poll = now_ms() + DEFAULT_DEVICE_POLL_MS;
             }
             Err(e) => {
-                log::warn!("audio output: reopening the cpal stream failed: {e}");
-                if inner.reopen.exhausted() {
-                    log::error!("audio output: giving up reopening the stream");
+                // One line per attempt only while they are news.
+                let attempts = inner.reopen.attempts();
+                if attempts <= FAST_REOPEN_ATTEMPTS || attempts.is_power_of_two() {
+                    log::warn!("audio output: reopening the stream failed ({attempts}): {e}");
                 }
             }
         }
@@ -2758,6 +2945,7 @@ mod tests {
                 AudioBackend::Ac3(_) => "ac3",
                 AudioBackend::Mlp(_) => "mlp",
                 AudioBackend::Dts(_) => "dts",
+                AudioBackend::Aac(_) => "aac",
             }
         };
         let unknown = |s: &str| AudioCodec::Unknown(s.into());
@@ -3064,6 +3252,67 @@ mod tests {
         assert_eq!(c.gap_fills, 1);
         assert_eq!(c.gap_fill_frames, 24_000);
         assert!((c.gap_fill_ms() - 500.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_long_hole_is_filled_once_it_is_certain() {
+        let inner = Inner::new(48_000, 48_000, 2, paused_clock());
+        let push = |pts: f64| inner.push(&frame(pts, 48_000, 2, 4_800, 0.1)).unwrap();
+        push(0.0);
+        // One wild timestamp is not a hole.
+        push(9.0);
+        push(0.2);
+        assert!((inner.buffered_secs() - 0.3).abs() < 1e-6);
+        // 6 s without audio: after a moment the sound is back in its place.
+        for i in 0..10 {
+            push(6.3 + f64::from(i) * 0.1);
+        }
+        assert!((inner.buffered_secs() - 7.3).abs() < 1e-6);
+        assert_eq!(inner.diag_counters().gap_fills, 1);
+        // A jump of minutes is no hole either.
+        for i in 0..10 {
+            push(500.0 + f64::from(i) * 0.1);
+        }
+        assert!((inner.buffered_secs() - 8.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn an_outage_drops_what_fell_due_instead_of_turning_the_clock_back() {
+        let clock = paused_clock();
+        clock.set_time(0.0);
+        clock.set_paused(false);
+        let inner = Inner::new(48_000, 48_000, 2, Arc::clone(&clock));
+        // 5 s queued: more than the ring holds, so some waits outside it.
+        for i in 0..50 {
+            inner
+                .push(&frame(f64::from(i) * 0.1, 48_000, 2, 4_800, 0.1))
+                .unwrap();
+        }
+        let mut out = vec![0.0f32; 1_024];
+        inner.render(&mut out, 0.0);
+        // The device is gone while the film goes on (3 s, told as a jump of
+        // the clock; the audio position stays behind).
+        std::thread::sleep(OUTAGE_MIN);
+        let before = clock.current_time();
+        assert!(before > 0.4);
+        for late in [false, true] {
+            if late {
+                // The other backends say so instead of leaving a gap.
+                let audio = clock.audio_position();
+                clock.set_time(3.0);
+                assert!(audio < 1.0);
+                inner.request_sync();
+            }
+            let before = clock.current_time();
+            let queued = inner.buffered_secs();
+            inner.render(&mut out, 0.02);
+            let after = clock.current_time();
+            assert!((after - before).abs() < 0.05, "{before} -> {after}");
+            assert!(inner.buffered_secs() < queued - 0.3);
+            assert!(out.iter().any(|&s| s != 0.0), "the sound goes on at once");
+            assert!((inner.lock_render().head_pts() - after).abs() < 0.05);
+        }
+        assert!((inner.buffered_secs() - 2.0).abs() < 0.1);
     }
 
     #[test]
@@ -3650,6 +3899,176 @@ mod tests {
         assert!(clock.current_time() > 0.0);
         out.clear();
         assert_eq!(out.buffered_secs(), 0.0);
+    }
+
+    // -- whole files through the demuxers ------------------------------------
+
+    /// A file ffmpeg makes from `args`, decoded: the frames and the decoder.
+    /// `None` without ffmpeg or the encoder.
+    fn decode_file(name: &str, args: &[&str]) -> Option<(Vec<AudioFrame>, AudioDecoder)> {
+        let path = crate::demux::test_util::ffmpeg_sample(name, args)?;
+        let mut demux = crate::demux::open_file(&path).unwrap();
+        let track = demux.info().audio.clone().expect("audio track");
+        let mut dec = AudioDecoder::new(&track).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let mut frames = Vec::new();
+        while let Some(p) = demux.next_packet().unwrap() {
+            if p.kind == TrackKind::Audio {
+                frames.extend(dec.decode(&p).unwrap());
+            }
+        }
+        std::fs::remove_file(&path).ok();
+        Some((frames, dec))
+    }
+
+    /// 1.5 s of `layout` with a tone of its own (300 Hz, 500, 700, ...) at
+    /// 0.2 in every channel; the LFE's stays low.
+    fn tones(layout: &str, channels: usize) -> String {
+        let voices: Vec<String> = (0..channels)
+            .map(|c| format!("0.2*sin(2*PI*{}*t)", tone_hz(c, channels)))
+            .collect();
+        format!("aevalsrc={}:c={layout}:s=48000:d=1.5", voices.join("|"))
+    }
+
+    fn tone_hz(c: usize, channels: usize) -> f64 {
+        if c == 3 && channels >= 6 {
+            60.0
+        } else {
+            300.0 + 200.0 * c as f64
+        }
+    }
+
+    /// Amplitude of `hz` in channel `c` over the middle of `frames`.
+    fn amplitude(frames: &[AudioFrame], c: usize, hz: f64) -> f64 {
+        let ch = usize::from(frames[0].channels);
+        let rate = f64::from(frames[0].sample_rate);
+        let samples: Vec<f64> = frames
+            .iter()
+            .flat_map(|f| f.samples.iter().skip(c).step_by(ch))
+            .map(|&s| f64::from(s))
+            .collect();
+        let middle = &samples[samples.len() / 4..samples.len() * 3 / 4];
+        let (mut re, mut im, mut sum) = (0.0, 0.0, 0.0);
+        for (i, s) in middle.iter().enumerate() {
+            // Hann window: the neighbours' tones leak nothing.
+            let t = i as f64 / middle.len() as f64;
+            let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * t).cos();
+            let a = 2.0 * std::f64::consts::PI * hz * i as f64 / rate;
+            re += s * w * a.cos();
+            im += s * w * a.sin();
+            sum += w;
+        }
+        2.0 * re.hypot(im) / sum
+    }
+
+    /// Every channel carries its own tone and no other's.
+    fn assert_tones(what: &str, frames: &[AudioFrame], channels: usize) {
+        assert!(!frames.is_empty(), "{what}: no sound");
+        assert!(
+            frames.iter().all(|f| usize::from(f.channels) == channels),
+            "{what}: {} channels",
+            frames[0].channels
+        );
+        for c in 0..channels {
+            for t in 0..channels {
+                let a = amplitude(frames, c, tone_hz(t, channels));
+                let want = if c == t { 0.17..0.25 } else { -1.0..0.01 };
+                assert!(want.contains(&a), "{what}: channel {c}, tone {t}: {a:.4}");
+            }
+        }
+    }
+
+    #[test]
+    fn surround_aac_plays_from_every_container() {
+        for name in ["aac51.mkv", "aac51.mp4", "aac51.ts"] {
+            let src = tones("5.1", 6);
+            let args = ["-f", "lavfi", "-i", &src, "-c:a", "aac", "-b:a", "448k"];
+            let Some((frames, _)) = decode_file(name, &args) else {
+                return;
+            };
+            assert_tones(name, &frames, 6);
+            let end = frames.last().unwrap().pts_secs;
+            assert!((1.4..1.6).contains(&end), "{name}: ends at {end}");
+        }
+        // 7.1 is a program config element in the AudioSpecificConfig.
+        let src = tones("7.1", 8);
+        let args = ["-f", "lavfi", "-i", &src, "-c:a", "aac", "-b:a", "640k"];
+        let (frames, _) = decode_file("aac71.mkv", &args).unwrap();
+        assert_tones("7.1", &frames, 8);
+    }
+
+    #[test]
+    fn mpeg_layer_two_plays() {
+        for name in ["mp2.ts", "mp2.mkv"] {
+            let src = tones("stereo", 2);
+            let args = ["-f", "lavfi", "-i", &src, "-c:a", "mp2", "-b:a", "256k"];
+            let Some((frames, dec)) = decode_file(name, &args) else {
+                return;
+            };
+            assert_tones(name, &frames, 2);
+            assert_eq!(dec.failing_secs(), 0.0);
+        }
+    }
+
+    #[test]
+    fn mp3_goes_on_after_a_change_of_format() {
+        let encode = |name: &str, layout: &str, channels, rate: &str| {
+            let src = tones(layout, channels);
+            let path = crate::demux::test_util::ffmpeg_sample(
+                name,
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &src,
+                    "-ar",
+                    rate,
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "192k",
+                    "-write_xing",
+                    "0",
+                    "-id3v2_version",
+                    "0",
+                ],
+            )?;
+            let data = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).ok();
+            Some(data)
+        };
+        let Some(mono) = encode("a.mp3", "mono", 1, "44100") else {
+            return;
+        };
+        let stereo = encode("b.mp3", "stereo", 2, "48000").unwrap();
+        let mut dec = AudioDecoder::new(&track(AudioCodec::Mp3, 44_100, 1, vec![])).unwrap();
+        for (data, rate, channels) in [(mono, 44_100, 1), (stereo, 48_000, 2)] {
+            let (mut frames, mut at) = (Vec::new(), 0);
+            while let Some(h) = crate::demux::ts::parse_mpeg_audio_header(&data[at..]) {
+                let end = (at + h.frame_len).min(data.len());
+                frames.extend(dec.decode(&packet(0.0, data[at..end].to_vec())).unwrap());
+                at = end;
+            }
+            assert!(frames.iter().all(|f| f.sample_rate == rate));
+            assert_tones("joined", &frames, channels);
+        }
+    }
+
+    #[test]
+    fn a_track_of_only_damaged_packets_is_noticed() {
+        let aac = track(AudioCodec::Aac, 48_000, 2, vec![0x11, 0x90]);
+        let mp3 = track(AudioCodec::Mp3, 48_000, 2, vec![]);
+        let dts = track(AudioCodec::Unknown("A_DTS".into()), 48_000, 6, vec![]);
+        for t in [aac, mp3, dts] {
+            let mut dec = AudioDecoder::new(&t).unwrap();
+            for i in 0..200 {
+                let mut p = packet(f64::from(i) * 0.024, vec![0xe5; 600]);
+                p.duration_secs = 0.024;
+                dec.decode(&p).unwrap();
+            }
+            assert!((dec.failing_secs() - 199.0 * 0.024).abs() < 1e-9, "{dec:?}");
+            dec.reset();
+            assert_eq!(dec.failing_secs(), 0.0);
+        }
     }
 
     // -- PCM ------------------------------------------------------------------
@@ -4335,7 +4754,7 @@ mod tests {
     }
 
     #[test]
-    fn reopen_state_is_flag_gated_rate_limited_and_bounded() {
+    fn reopen_state_is_flag_gated_rate_limited_and_never_gives_up() {
         let r = ReopenState::default();
         assert!(!r.needs_reopen());
         assert!(!r.try_begin(10_000), "no error, no reopen");
@@ -4349,23 +4768,23 @@ mod tests {
         );
         assert!(r.try_begin(10_000 + REOPEN_INTERVAL_MS));
         r.succeeded();
-        assert!(!r.needs_reopen() && !r.exhausted());
+        assert!(!r.needs_reopen() && r.attempts() == 0);
         assert!(!r.try_begin(20_000));
-        // A new error starts a fresh budget, which runs out.
+        // A device gone for an hour: quick attempts first, then a slow one
+        // now and then, never none.
         r.signal();
-        let mut t = 30_000;
-        let mut tries = 0;
-        while r.try_begin(t) {
-            tries += 1;
-            t += REOPEN_INTERVAL_MS;
-            assert!(tries <= MAX_REOPEN_ATTEMPTS);
+        let (mut quick, mut slow) = (0, 0);
+        for t in (30_000..30_000 + 3_600_000u64).step_by(REOPEN_INTERVAL_MS as usize) {
+            if r.try_begin(t) {
+                *if t < 90_000 { &mut quick } else { &mut slow } += 1;
+            }
         }
-        assert_eq!(tries, MAX_REOPEN_ATTEMPTS);
-        assert!(r.exhausted());
-        assert!(!r.try_begin(t + 60_000));
+        assert_eq!(quick, FAST_REOPEN_ATTEMPTS);
+        assert!((700..=710).contains(&slow), "{slow}");
+        assert!(r.needs_reopen());
         r.succeeded();
         r.signal();
-        assert!(r.try_begin(t + 60_000));
+        assert!(r.try_begin(4_000_000));
     }
 
     #[test]

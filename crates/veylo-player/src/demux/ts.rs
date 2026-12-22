@@ -1623,7 +1623,9 @@ impl TsDemuxer {
                     track_id: u32::from(a.pid),
                     codec: a.codec.clone(),
                     sample_rate: rate,
-                    channels,
+                    // AAC may leave its layout to the stream (0): the decoder
+                    // finds it, the output still needs a count to open.
+                    channels: if rate > 0 { channels.max(1) } else { channels },
                     extra_data,
                     duration_secs: duration,
                     lang: a.lang.clone(),

@@ -70,6 +70,7 @@ pub enum VideoCodec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioCodec {
     Aac,
+    /// MPEG audio, Layer II and III (the frames tell which).
     Mp3,
     Flac,
     Opus,

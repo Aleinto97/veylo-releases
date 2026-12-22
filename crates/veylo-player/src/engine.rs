@@ -207,6 +207,9 @@ const RECONNECT_PROGRESS_SECS: f64 = 1.0;
 const OPEN_ANSWER_LIMIT: Duration = Duration::from_secs(10);
 /// Audio decode errors in a row that mean the track cannot be played.
 const MAX_AUDIO_DECODE_ERRORS: u32 = 8;
+/// A track of which nothing decoded (muted, not failed) for this long is
+/// reported as well.
+const DEAD_AUDIO_SECS: f64 = 4.0;
 /// Media seconds of packets needed before the stream's byte rate is
 /// trusted for the HTTP read-ahead estimate.
 const MIN_BYTE_RATE_SPAN_SECS: f64 = 1.0;
@@ -5078,6 +5081,7 @@ impl Worker {
                 return;
             }
         };
+        let dead = (dec.failing_secs() >= DEAD_AUDIO_SECS).then(|| dec.codec().clone());
         let mut output_error = None;
         let mut reached_floor = false;
         for frame in frames {
@@ -5103,6 +5107,11 @@ impl Worker {
             if self.state.audio_error.is_none() {
                 self.record_audio_error(format!("audio output: {e}"));
             }
+        }
+        if let Some(codec) = dead.filter(|_| self.state.audio_error.is_none()) {
+            self.record_audio_error(format!(
+                "nothing in the {codec:?} audio track can be decoded"
+            ));
         }
     }
 
@@ -6707,6 +6716,31 @@ mod tests {
         w.select_audio_index(1);
         assert!(w.audio_dec.is_some() && w.audio_out.is_some());
         b
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn a_track_where_nothing_decodes_is_reported() {
+        let mut b = worker_with_audio(10.0);
+        let w = &mut b.worker;
+        w.audio_dec = Some(AudioDecoder::new(&audio_track(4, AudioCodec::Mp3)).unwrap());
+        for i in 0..200 {
+            w.play_audio_packet(&Packet {
+                track_id: 4,
+                kind: TrackKind::Audio,
+                pts_secs: f64::from(i) * 0.024,
+                dts_secs: f64::from(i) * 0.024,
+                duration_secs: 0.024,
+                is_keyframe: true,
+                data: vec![0xe5; 600],
+            });
+            if i == 100 {
+                assert_eq!(w.state.audio_error, None, "a rough patch is not");
+            }
+        }
+        let why = w.state.audio_error.clone().expect("audio error");
+        assert!(why.contains("can be decoded"), "{why}");
+        assert_eq!(w.state.error, None, "not fatal");
     }
 
     /// Runs the stall watchdog over a window in which the clock was pinned.
