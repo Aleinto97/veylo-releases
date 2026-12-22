@@ -371,6 +371,8 @@ pub struct Session {
     last_save: Instant,
     /// A progress report with the title's metadata was written (see `save`).
     meta_sent: bool,
+    /// The position the last progress report wrote, and whether the sync was asked since.
+    reported: Option<(f64, bool)>,
     previous_position: Option<f64>,
     watched: f64,
     /// Playback figures printed under `VEYLO_PROFILE`, `None` otherwise.
@@ -555,6 +557,7 @@ impl Session {
             last_input: Instant::now(),
             last_save: Instant::now(),
             meta_sent: false,
+            reported: None,
             previous_position: None,
             watched: 0.,
             profile: crate::profile_enabled().then(Profile::default),
@@ -822,6 +825,16 @@ impl Session {
     fn save(&mut self, last: bool, sync: bool) {
         if let (Some((media, id)), Some(handle)) = (&self.source, &self.handle) {
             let s = handle.state_arc();
+            if let Some((at, synced)) = self.reported {
+                if nothing_new(at, s.position_secs, self.watched, s.paused) {
+                    if sync && !synced {
+                        backend::sync_soon();
+                        self.reported = Some((at, true));
+                    }
+                    self.last_save = Instant::now();
+                    return;
+                }
+            }
             if s.position_secs > 0.0 && s.duration_secs > 0.0 {
                 backend::record_progress(
                     (**media).clone(),
@@ -833,6 +846,7 @@ impl Session {
                     sync,
                 );
                 self.meta_sent = true;
+                self.reported = Some((s.position_secs, sync));
             }
         }
         self.last_save = Instant::now();
@@ -862,6 +876,7 @@ impl Session {
         // Pausing writes progress at once: an app killed while paused keeps its place.
         let paused_now = self.seen && self.handle.as_ref().is_some_and(|h| h.state_arc().paused);
         if pause_flush(self.was_paused, paused_now) {
+            self.reported = None;
             self.save(false, true);
         }
         self.was_paused = paused_now;
@@ -3256,6 +3271,14 @@ fn key_gate(focused: bool, menu: bool, plain: bool, tv: bool, blind: bool) -> Ke
     }
 }
 
+/// Whether a progress report would only repeat the last one (written at `reported`). A report
+/// is newer than every other device's, so one from a player left paused would undo what was
+/// watched elsewhere meanwhile. Paused, the position still settles a little after the pause.
+fn nothing_new(reported: f64, position: f64, watched: f64, paused: bool) -> bool {
+    let slack = if paused { 2. } else { 0. };
+    (position - reported).abs() <= slack && watched <= slack
+}
+
 /// Whether a progress report carries the title's metadata: the session's first and last do,
 /// the ones every ten seconds between them only merge where playback is.
 fn with_meta(sent: bool, last: bool) -> bool {
@@ -3371,11 +3394,18 @@ fn warning_notice(warning: &str, seen: bool) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    /// One test at a time plays: which session is the newest is told for the whole program.
+    fn one_session() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// An open that was cancelled can still finish while another film plays: it must not reset
     /// the presenter, nor take the newest session's place.
     #[test]
     fn a_late_cancelled_open_leaves_the_playing_film_alone() {
         use super::*;
+        let _one = one_session();
         crate::init_test_backend();
         let presenter = VideoPresenter::new_unavailable();
         // A silent clip: no test may be heard.
@@ -3422,6 +3452,97 @@ mod tests {
         // The film's own end still resets.
         drop(playing);
         assert_eq!(presenter.counters().coalesced, 0);
+    }
+
+    /// A playing session of the silent clip, of `source`'s title, with an episode after it.
+    fn playing(source: Option<(super::Arc<super::Media>, String)>) -> super::Session {
+        use super::*;
+        crate::init_test_backend();
+        let presenter = VideoPresenter::new_unavailable();
+        let mut session = Session::open(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/assets/colour-bars.mp4").into(),
+            vec![],
+            "Bars".into(),
+            source,
+            0.,
+            false,
+            &presenter,
+            egui::Context::default(),
+            CancelToken::new(),
+        )
+        .unwrap();
+        session.activate().unwrap();
+        session.auto_next = true;
+        let episode = |number: i64| backend::Episode {
+            id: format!("e{number}"),
+            season: 1,
+            number,
+            title: String::new(),
+            thumbnail: String::new(),
+            overview: String::new(),
+            released: String::new(),
+        };
+        session.set_lineup(Lineup {
+            episodes: EpisodeChoices::new(&[episode(1), episode(2)], "e1"),
+            ..Lineup::default()
+        });
+        session
+    }
+    fn until(session: &super::Session, what: &str, done: impl Fn(&super::EngineState) -> bool) {
+        let until = super::Instant::now() + super::Duration::from_secs(20);
+        while !done(&session.handle.as_ref().unwrap().state_arc()) {
+            assert!(super::Instant::now() < until, "{what}");
+            std::thread::sleep(super::Duration::from_millis(5));
+        }
+    }
+
+    /// Regression: a player left paused wrote its place every few seconds, each time as the
+    /// newest, so it undid what was watched on another device meanwhile. Closing it did too.
+    #[test]
+    fn a_player_left_paused_does_not_undo_progress_made_elsewhere() {
+        use super::*;
+        let _one = one_session();
+        let v = serde_json::json!({"id": "tt-paused", "type": "movie", "name": "Bars"});
+        let film = Arc::new(Media::from_json(&v, "https://catalog.invalid").unwrap());
+        let mut here = playing(Some((film.clone(), film.id.clone())));
+        until(&here, "it opens", |s| s.loaded && s.duration_secs > 0.);
+        let h = here.handle.as_ref().unwrap();
+        h.send(Cmd::Pause).unwrap();
+        h.send(Cmd::SeekAbsolute(60.)).unwrap();
+        until(&here, "at 60 s", |s| {
+            s.paused && (s.position_secs - 60.).abs() < 1. && !s.buffering
+        });
+        let rt = backend::runtime().unwrap();
+        let stored = || {
+            rt.block_on(async {
+                backend::flush_progress().await;
+                backend::single_episode_playback(&film, &film.id).await.0
+            })
+        };
+        here.save(false, true);
+        assert!((59_000..=61_000).contains(&stored()));
+        // Watched on, on another device.
+        let elsewhere = |at: i64| {
+            backend::record_progress(
+                (*film).clone(),
+                Some(film.id.clone()),
+                at,
+                180_000,
+                0,
+                false,
+                false,
+            );
+        };
+        elsewhere(120_000);
+        here.save(false, false);
+        assert_eq!(stored(), 120_000, "the regular report");
+        drop(here);
+        assert_eq!(stored(), 120_000, "closing it");
+        // Played on or moved, it does report.
+        assert!(!nothing_new(60., 60.5, 0.5, false));
+        assert!(!nothing_new(60., 75., 0., true));
+        assert!(nothing_new(60., 60.3, 0.3, true));
+        assert!(nothing_new(180., 180., 0., false), "left at its end");
     }
 
     #[test]
