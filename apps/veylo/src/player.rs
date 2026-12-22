@@ -3371,6 +3371,133 @@ fn warning_notice(warning: &str, seen: bool) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    /// A context with the player's type faces (egui's own stand in for them).
+    fn context() -> egui::Context {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let prop = fonts.families[&egui::FontFamily::Proportional].clone();
+        for n in ["Strong", "Head"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(n.into()), prop.clone());
+        }
+        ctx.set_fonts(fonts);
+        ctx
+    }
+    /// A 1280 x 720 screen, with `keys` pressed and let go.
+    fn input(keys: &[egui::Key]) -> egui::RawInput {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 720.));
+        let event = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: keys
+                .iter()
+                .flat_map(|k| [event(*k, true), event(*k, false)])
+                .collect(),
+            ..Default::default()
+        }
+    }
+    /// Regression: a panel never followed the remote. The lit row walked off its bottom, a long
+    /// series opened at its first episode, and one panel opened where another was left.
+    #[test]
+    fn a_panel_keeps_the_lit_row_in_view() {
+        use super::*;
+        let ctx = context();
+        let hud = Hud::new(1280., false, true, LAMP);
+        let rows = |n: usize, on: usize| -> Vec<MenuRow> {
+            (0..n)
+                .map(|i| {
+                    let act = Act::Episode(i);
+                    MenuRow::pick(format!("Episode {i}"), Some("Line".into()), i == on, act)
+                })
+                .collect()
+        };
+        let (mut keyboard, mut focus_row) = (false, false);
+        let row = |i: usize| egui::Id::unique("veylo-hud-menu").with(("row", i));
+        // The rows wholly inside what the panel shows of them.
+        let whole = std::cell::RefCell::new(vec![]);
+        let mut show = |title: &str, rows: &[MenuRow], open: bool, keys: &[Key]| {
+            focus_row |= open;
+            let _ = crate::run_headless(&ctx, input(keys), |ui| {
+                // The controls the panel lies over.
+                for i in 0..12 {
+                    let at = egui::pos2(720. + 40. * i as f32, 60. * i as f32);
+                    let r = egui::Rect::from_min_size(at, egui::Vec2::splat(30.));
+                    ui.interact(r, egui::Id::unique(("orb", i)), egui::Sense::click());
+                }
+                sheet(
+                    ui.ctx(),
+                    &hud,
+                    title,
+                    rows,
+                    egui::pos2(1200., 700.),
+                    500.,
+                    600.,
+                    egui::Rect::NOTHING,
+                    &mut keyboard,
+                    &mut focus_row,
+                );
+                let drawn = |i: &usize| ui.ctx().read_response(row(*i));
+                let shown = |r: egui::Response| r.rect.is_positive() && r.interact_rect == r.rect;
+                *whole.borrow_mut() = (0..30).filter(|i| drawn(i).is_some_and(shown)).collect();
+            });
+        };
+        let in_view = |i: usize| {
+            let whole = whole.borrow();
+            assert!(whole.contains(&i), "{i} is not among {whole:?}");
+        };
+        let lit = |i: usize| {
+            assert_eq!(ctx.memory(|m| m.focused()), Some(row(i)));
+            in_view(i);
+        };
+        let _ = crate::run_headless(&ctx, input(&[]), |_| {});
+        let series = rows(30, 25);
+        show("Episodes", &series, true, &[]);
+        show("Episodes", &series, false, &[]);
+        lit(25);
+        // Every press, to both ends, also several in one frame.
+        for (key, last, step) in [(Key::ArrowDown, 29, 1), (Key::ArrowUp, 0, -1)] {
+            let mut at: usize = if step > 0 { 25 } else { 29 };
+            while at != last {
+                at = at.checked_add_signed(step).unwrap();
+                show("Episodes", &series, false, &[key]);
+                show("Episodes", &series, false, &[]);
+                lit(at);
+            }
+        }
+        // A press on every frame, as a held key gives on a slow television: the controls beside
+        // the panel never take the light.
+        for i in 1..12 {
+            show("Episodes", &series, false, &[Key::ArrowDown]);
+            assert_eq!(ctx.memory(|m| m.focused()), Some(row(i)));
+        }
+        for _ in 0..11 {
+            show("Episodes", &series, false, &[Key::ArrowUp]);
+        }
+        show("Episodes", &series, false, &[]);
+        lit(0);
+        show("Episodes", &series, false, &[Key::ArrowDown; 12]);
+        show("Episodes", &series, false, &[]);
+        lit(12);
+        // Closed and opened by a pointer: at the chosen row, with nothing lit.
+        let _ = crate::run_headless(&ctx, input(&[]), |_| {});
+        let _ = crate::run_headless(&ctx, input(&[]), |_| {});
+        ctx.memory_mut(|m| m.stop_text_input());
+        show("Episodes", &series, false, &[]);
+        show("Episodes", &series, false, &[]);
+        in_view(25);
+        // Another panel has a place of its own.
+        show("Audio", &rows(20, 40), false, &[]);
+        show("Audio", &rows(20, 40), false, &[]);
+        in_view(0);
+    }
+
     /// An open that was cancelled can still finish while another film plays: it must not reset
     /// the presenter, nor take the newest session's place.
     #[test]
