@@ -3894,6 +3894,10 @@ impl Worker {
     /// Switch the subtitle source. `reseek` re-reads from the current
     /// position so an embedded track shows cues that were already demuxed.
     fn set_subtitle_source(&mut self, source: SubtitleSource, reseek: bool) {
+        if matches!(source, SubtitleSource::Track(_)) && source == self.subtitle_source {
+            // Already on: the lines read so far stay.
+            return;
+        }
         let track_id = match source {
             SubtitleSource::Track(i) => self.subtitle_tracks.get(i).map(|t| t.track_id),
             SubtitleSource::Off | SubtitleSource::External => None,
@@ -6538,6 +6542,22 @@ mod tests {
         assert!(error.contains("reconnect attempts failed"), "{error}");
         w.update_buffering();
         assert!(!w.buffering, "what is left plays out");
+    }
+
+    /// Regression: choosing the subtitle track already on dropped the lines
+    /// read so far.
+    #[test]
+    fn choosing_the_same_subtitles_again_keeps_the_line_on_screen() {
+        let (mut b, seeks, _, _) = manual_worker(10.0);
+        let w = &mut b.worker;
+        assert_eq!(w.subtitle_source, SubtitleSource::Track(0));
+        pump_until(w, "the line", |w| {
+            w.active_subtitle_all(0.5).0.as_deref() == Some("Embedded line")
+        });
+        w.set_subtitle_source(SubtitleSource::Track(0), true);
+        let shown = w.active_subtitle_all(0.5).0;
+        assert_eq!(shown.as_deref(), Some("Embedded line"));
+        assert!(take(&seeks).is_empty());
     }
 
     #[test]
