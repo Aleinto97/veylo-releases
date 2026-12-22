@@ -679,7 +679,7 @@ impl Session {
         // What was played is written before the next session (episode, source) reads or
         // overwrites the history.
         if self.seen {
-            self.save(true);
+            self.save(true, true);
         }
         if let Some(h) = &self.handle {
             if !h.state_arc().paused {
@@ -745,8 +745,8 @@ impl Session {
 
     /// Write where playback is. `last` for the session's final report (it is closing or
     /// handing over): that one and the first carry the title's metadata, the ones between only
-    /// merge, as `record_progress` asks.
-    fn save(&mut self, last: bool) {
+    /// merge, as `record_progress` asks. `sync` when your other devices should know at once.
+    fn save(&mut self, last: bool, sync: bool) {
         if let (Some((media, id)), Some(handle)) = (&self.source, &self.handle) {
             let s = handle.state_arc();
             if s.position_secs > 0.0 && s.duration_secs > 0.0 {
@@ -757,6 +757,7 @@ impl Session {
                     (s.duration_secs * 1000.) as i64,
                     (self.watched * 1000.) as i64,
                     with_meta(self.meta_sent, last),
+                    sync,
                 );
                 self.meta_sent = true;
             }
@@ -776,7 +777,7 @@ impl Session {
             ui.style_mut().animation_time = 0.;
         }
         if self.last_save.elapsed().as_secs() >= 10 {
-            self.save(false);
+            self.save(false, false);
         }
         if !self.segments_asked {
             let dur = self
@@ -788,7 +789,7 @@ impl Session {
         // Pausing writes progress at once: an app killed while paused keeps its place.
         let paused_now = self.seen && self.handle.as_ref().is_some_and(|h| h.state_arc().paused);
         if pause_flush(self.was_paused, paused_now) {
-            self.save(false);
+            self.save(false, true);
         }
         self.was_paused = paused_now;
         let handle = self.handle.as_ref().unwrap();
@@ -2849,7 +2850,7 @@ fn enter_pip(w: i32, h: i32) -> bool {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.save(true);
+        self.save(true, true);
         self.present_alive.store(false, Relaxed);
         let handle = self.handle.take();
         if let Some(h) = &handle {

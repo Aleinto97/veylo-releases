@@ -234,6 +234,8 @@ pub struct Snapshot {
     /// The account's encrypted data needs another device's Recovery Key here.
     pub key_needed: bool,
     pub last_synced: i64,
+    /// Goes up when a sync brought something here.
+    pub revision: u64,
 }
 
 impl Snapshot {
@@ -248,6 +250,7 @@ impl Snapshot {
             } else {
                 0
             },
+            revision: backend::library_revision(),
             account,
         }
     }
@@ -535,11 +538,11 @@ impl AccountState {
         update
     }
 
-    /// Read the backend again. True when a sync finished since the last read.
+    /// Read the backend again. True when a sync brought something since the last read.
     fn reread(&mut self) -> bool {
         let next = self.source.map_or_else(|| self.snap.clone(), |read| read());
         self.read_at = Some(Instant::now());
-        let synced = next.last_synced > self.snap.last_synced;
+        let changed = next.revision != self.snap.revision;
         if next.account.as_ref().map(|a| &a.uid) != self.snap.account.as_ref().map(|a| &a.uid) {
             self.account_changed();
         }
@@ -547,7 +550,7 @@ impl AccountState {
             self.recovery = None;
         }
         self.snap = next;
-        synced
+        changed
     }
 
     /// Another account (or none): nothing typed or revealed for the last one stays.
@@ -1131,6 +1134,7 @@ mod tests {
             }),
             key_needed: false,
             last_synced: 100,
+            revision: 0,
         }
     }
 
@@ -1529,5 +1533,30 @@ mod tests {
                 "{bad_code:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_sync_that_brought_nothing_reloads_nothing() {
+        fn later() -> Snapshot {
+            Snapshot {
+                last_synced: 500,
+                ..signed_in("u1", "password")
+            }
+        }
+        fn with_news() -> Snapshot {
+            Snapshot {
+                revision: 1,
+                ..later()
+            }
+        }
+        let mut st = AccountState {
+            snap: signed_in("u1", "password"),
+            source: Some(later),
+            ..AccountState::default()
+        };
+        assert!(!st.reread());
+        st.source = Some(with_news);
+        assert!(st.reread());
+        assert!(!st.reread(), "once");
     }
 }
