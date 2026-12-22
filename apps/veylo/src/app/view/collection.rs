@@ -1912,32 +1912,36 @@ impl App {
             },
         );
         rule(ui);
-        if let Some(on) = switch_row(
-            ui,
-            "dynamic-peak",
-            "Dynamic peak detection",
-            "Follow each scene\u{2019}s measured peak brightness instead of static HDR metadata.",
-            cfg.rust_dynamic_peak,
-            ["On", "Off"],
-        ) {
-            backend::update_settings(|s| s.rust_dynamic_peak = on);
+        // Only the gl renderer measures the scene; on wgpu these two would do nothing (the
+        // player's Picture sheet leaves them out as well).
+        if crate::gpu::running() != Some(crate::gpu::Backend::Wgpu) {
+            if let Some(on) = switch_row(
+                ui,
+                "dynamic-peak",
+                "Dynamic peak detection",
+                "Follow each scene\u{2019}s measured peak brightness instead of static HDR metadata.",
+                cfg.rust_dynamic_peak,
+                ["On", "Off"],
+            ) {
+                backend::update_settings(|s| s.rust_dynamic_peak = on);
+            }
+            rule(ui);
+            let cr_labels: Vec<&str> = CONTRAST_STEPS.iter().map(|(_, n)| *n).collect();
+            let cr_idx = nearest_step(cfg.rust_contrast_recovery, &CONTRAST_STEPS);
+            row(
+                ui,
+                "contrast-recovery",
+                "HDR contrast recovery",
+                "Preserve local highlight contrast after tone-mapping.",
+                |ui| {
+                    if let Some(i) = segmented(ui, "contrast-recovery", &cr_labels, cr_idx, true) {
+                        let v = CONTRAST_STEPS[i].0;
+                        backend::update_settings(|s| s.rust_contrast_recovery = v);
+                    }
+                },
+            );
+            rule(ui);
         }
-        rule(ui);
-        let cr_labels: Vec<&str> = CONTRAST_STEPS.iter().map(|(_, n)| *n).collect();
-        let cr_idx = nearest_step(cfg.rust_contrast_recovery, &CONTRAST_STEPS);
-        row(
-            ui,
-            "contrast-recovery",
-            "HDR contrast recovery",
-            "Preserve local highlight contrast after tone-mapping.",
-            |ui| {
-                if let Some(i) = segmented(ui, "contrast-recovery", &cr_labels, cr_idx, true) {
-                    let v = CONTRAST_STEPS[i].0;
-                    backend::update_settings(|s| s.rust_contrast_recovery = v);
-                }
-            },
-        );
-        rule(ui);
         if let Some(on) = switch_row(
             ui,
             "oklab-gamut",

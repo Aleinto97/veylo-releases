@@ -92,8 +92,9 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
 use super::hdr_policy::{self, DisplayHdr, HdrDeclined, HdrOutput, HdrPref};
 use super::{
     dcomp_windows, effective_transfer, picture_scissor, source_peak_nits, tone_mapping_metadata,
-    DmaBufImportPath, DrawInfo, DrawPath, HdrToneMapMode, OutputGamut, RenderParams,
-    UploadIdentity, VideoRenderSettings, PQ_DEFAULT_PEAK_NITS, SDR_REFERENCE_WHITE_NITS,
+    unmeasured_peak_nits, DmaBufImportPath, DrawInfo, DrawPath, HdrToneMapMode, OutputGamut,
+    RenderParams, UploadIdentity, VideoRenderSettings, PQ_DEFAULT_PEAK_NITS,
+    SDR_REFERENCE_WHITE_NITS,
 };
 use crate::hwdec::d3d11_windows::{self, D3d11Picture, SharedDevice};
 use crate::{
@@ -2309,7 +2310,11 @@ impl D3d11Renderer {
         let static_metadata = frame.dovi.map_or(*frame.hdr_metadata, |d| {
             frame.hdr_metadata.merge_fallback(&d.hdr_metadata())
         });
-        let peak = source_peak_nits(transfer, &tone_metadata, self.forced_peak);
+        let peak = if self.output_pq {
+            source_peak_nits(transfer, &tone_metadata, self.forced_peak)
+        } else {
+            unmeasured_peak_nits(transfer, &tone_metadata, self.forced_peak)
+        };
         let static_peak = source_peak_nits(transfer, &static_metadata, self.forced_peak);
         let dovi_on = dovi.is_some_and(|d| self.upload_dovi(d));
         let surface = (self.width, self.height);
