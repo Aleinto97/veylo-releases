@@ -114,6 +114,9 @@ const PLAYING_AFTER_BLOCKS: u64 = 4;
 const METER_WINDOW: Duration = Duration::from_millis(100);
 /// Extra retries a connection failure gets on top of `max_retries`.
 const EXTRA_RECONNECTS: u32 = 2;
+/// Least time between two restarts of a failed stream while the reader still
+/// reads from the cache.
+const RESTART_EVERY: Duration = Duration::from_secs(2);
 /// Most block buffers kept for reuse (16 x 256 KiB = 4 MiB).
 const POOL_BUFFERS: usize = 16;
 /// TCP keep-alive interval of every connection, so a dead peer behind a NAT
@@ -1074,17 +1077,27 @@ impl State {
         }
     }
 
-    /// Bytes cached contiguously after the reader's block (`len` bytes in
-    /// blocks of `block_size`). Walks the cache only after the reader moved
-    /// somewhere unexpected; otherwise it is arithmetic.
-    fn ahead_bytes(&mut self, len: u64, block_size: u64) -> u64 {
+    /// The first block after the reader's that is not cached. Walks the
+    /// cache only after the reader moved somewhere unexpected.
+    fn first_missing(&mut self) -> u64 {
         if !self.ahead_valid {
             self.ahead_end = self.reader_block + 1;
             self.advance_ahead();
             self.ahead_valid = true;
         }
+        self.ahead_end
+    }
+
+    /// Whether the stream last wanted ended in a failure.
+    fn stream_failed(&self) -> bool {
+        self.target.is_none() && matches!(self.failed, Some((g, _)) if g == self.generation)
+    }
+
+    /// Bytes cached contiguously after the reader's block (`len` bytes in
+    /// blocks of `block_size`).
+    fn ahead_bytes(&mut self, len: u64, block_size: u64) -> u64 {
         let first = ((self.reader_block + 1) * block_size).min(len);
-        let end = (self.ahead_end * block_size).min(len);
+        let end = (self.first_missing() * block_size).min(len);
         end.saturating_sub(first)
     }
 
@@ -1912,6 +1925,8 @@ pub struct HttpRangeReader {
     far_probe: u8,
     worker: Option<JoinHandle<()>>,
     helpers: Vec<JoinHandle<()>>,
+    /// When a failed stream was last started again ahead of the reader.
+    restarted: Option<Instant>,
 }
 
 /// A few recently used blocks, least recently used replaced first.
@@ -2351,6 +2366,7 @@ impl HttpRangeReader {
             far_probe: 0,
             worker: None,
             helpers: Vec::new(),
+            restarted: None,
         };
         log::info!(
             "http: streaming {} bytes from {} ({} requests to open)",
@@ -2468,11 +2484,17 @@ impl HttpRangeReader {
             // Reading on through cached blocks outside any stream: start it
             // at the next missing block now, so its round trip overlaps the
             // decoding of what is cached instead of stalling there.
-            let stream_next = cached.is_some()
-                && !in_window
-                && streaming
-                && idx + 1 < self.shared.block_count()
-                && !self.shared.present(&st, idx + 1);
+            // After a stream that failed (a short outage), that is wherever
+            // the buffer ends: starting only there would drain it first.
+            let stream_next = if cached.is_none() || in_window || !streaming {
+                None
+            } else if st.stream_failed() {
+                let due = self.restarted.is_none_or(|t| t.elapsed() >= RESTART_EVERY);
+                due.then(|| st.first_missing())
+            } else {
+                (!self.shared.present(&st, idx + 1)).then_some(idx + 1)
+            }
+            .filter(|&b| b < self.shared.block_count());
             let spilled = st.take_spill();
             drop(st);
             self.shared.spill(spilled);
@@ -2486,8 +2508,9 @@ impl HttpRangeReader {
         let block = match cached {
             Some(b) => {
                 self.cache_hits += 1;
-                if stream_next {
-                    self.start_stream(idx + 1, idx);
+                if let Some(next) = stream_next {
+                    self.restarted = Some(Instant::now());
+                    self.start_stream(next, idx);
                 }
                 b
             }
@@ -2577,7 +2600,9 @@ impl HttpRangeReader {
         let mut st = self.shared.lock();
         st.generation += 1;
         st.target = Some(idx);
-        st.window_start = idx;
+        // From the reader on, so its reads up to `idx` count as following
+        // the stream (they let it run on).
+        st.window_start = consumer.min(idx);
         st.next = idx;
         st.consumer = consumer;
         st.failed = None;
@@ -4465,6 +4490,47 @@ mod tests {
         assert!(r.unwrap_err().to_string().contains("cancelled"));
         assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
         server.state.hang.store(false, Ordering::SeqCst);
+    }
+
+    /// Regression: after a short outage the read-ahead started again only
+    /// once the reader had drained the buffer.
+    #[test]
+    fn a_failed_stream_starts_again_while_the_buffer_lasts() {
+        let data = pattern(100 * 4096);
+        let server = TestServer::start(vec![("/b", data.clone())], ServerOptions::default());
+        let cfg = HttpConfig {
+            max_retries: 0,
+            ..blocks(4096, 64)
+        };
+        let mut r = HttpRangeReader::open(&server.url("/b"), cfg).unwrap();
+        // The stream breaks off after 20 blocks and every retry fails.
+        let state = &server.state;
+        state.cut_after.store(20 * 4096, Ordering::SeqCst);
+        state.cut_gets.store(1, Ordering::SeqCst);
+        state.fail_gets.store(0, Ordering::SeqCst);
+        let mut b = vec![0u8; 4096];
+        r.read_exact(&mut b).unwrap();
+        r.read_exact(&mut b).unwrap();
+        let shared = Arc::clone(&r.shared);
+        assert!(eventually(|| shared.lock().next >= 20));
+        state.fail_gets.store(1000, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !shared.lock().stream_failed() {
+            assert!(Instant::now() < deadline, "the stream never failed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The server is back; the reader is still inside what it has.
+        state.fail_gets.store(0, Ordering::SeqCst);
+        let gets = state.gets.load(Ordering::SeqCst);
+        let mut out = data[..2 * 4096].to_vec();
+        while state.gets.load(Ordering::SeqCst) == gets {
+            assert!(out.len() < 18 * 4096, "nothing asked for until it ran dry");
+            r.read_exact(&mut b).unwrap();
+            out.extend_from_slice(&b);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        out.extend(read_all(&mut r, 5000));
+        assert!(out == data, "data differs after the restart");
     }
 
     /// Regression: with the disk full, blocks sent there were lost and
