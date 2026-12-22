@@ -1011,7 +1011,10 @@ impl App {
                         "Saved",
                         Some(filtered_saved.len()),
                     );
-                    if filtered_saved.len() >= 2 {
+                    // As many as the duel would show: it leaves out what "Hide watched" hides.
+                    let hide = self.duel.hide_watched;
+                    let pickable = filtered_saved.iter().filter(|m| !hide || !m.watched);
+                    if pickable.count() >= 2 {
                         let pick_pill = Pill::new("Pick from Saved")
                             .icon(&icons::SPARKLES)
                             .size(Size::Small);
@@ -1139,8 +1142,9 @@ impl App {
         if pick_from_saved {
             self.nav(Page::Picks);
             self.picks_saved_only = true;
-            self.duel.reset();
-            self.programme = None;
+            // Every saved title takes part, with no mood left in the ranking either.
+            self.duel.clear_filters();
+            self.start_new_night();
         }
     }
     /// Finished downloads as rows: what it is, how big, Play (the local file, in the player)
