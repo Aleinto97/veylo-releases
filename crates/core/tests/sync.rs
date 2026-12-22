@@ -55,7 +55,16 @@ async fn a_second_device_takes_the_first_one_s_library_and_progress() {
         (json!(600000), json!("tt0903747:1:2"))
     );
     // Applied with the first device's times: nothing for the second to send back.
-    let back = changes(&b, sent["now"].as_i64().unwrap()).await;
+    // (Two changes to a title within one second are stamped a second apart, so the newest can be
+    // just past now.)
+    let newest = sent["media"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["updated"].as_i64())
+        .max()
+        .unwrap();
+    let back = changes(&b, newest.max(sent["now"].as_i64().unwrap())).await;
     assert!(
         back["media"].as_array().unwrap().is_empty()
             && back["playback"].as_array().unwrap().is_empty()
@@ -365,4 +374,234 @@ async fn unmarking_film_and_episode_syncs_and_hides_cleared_history() {
             .unwrap()["video_ids"],
         json!([])
     );
+}
+
+async fn apply(core: &Core, from: &Value) {
+    core.execute(json!({"op":"sync_apply","media":from["media"],"playback":from["playback"]}))
+        .await
+        .unwrap();
+}
+fn film(op: &str, extra: Value) -> Value {
+    let mut req = json!({"op":op,"type":"movie","id":"tt1","addon_url":CINEMETA});
+    for (k, v) in extra.as_object().unwrap() {
+        req[k.as_str()] = v.clone();
+    }
+    req
+}
+fn sql(data: &Data, statement: &str) {
+    rusqlite::Connection::open(data.0.join("core.sqlite3"))
+        .unwrap()
+        .execute_batch(statement)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_older_copy_never_brings_back_a_save_a_like_or_a_watched_mark() {
+    for (set, clear, field, off) in [
+        (
+            film("set_library", json!({"saved":true})),
+            film("set_library", json!({"saved":false})),
+            "library",
+            json!(false),
+        ),
+        (
+            film("feedback", json!({"value":1})),
+            film("feedback", json!({"value":0})),
+            "liked",
+            json!(0),
+        ),
+        (
+            film("mark_watched", json!({"watched":true})),
+            film("mark_watched", json!({"watched":false})),
+            "watched",
+            json!(false),
+        ),
+    ] {
+        let data = Data::new();
+        let core = data.core();
+        core.execute(set).await.unwrap();
+        let sent = changes(&core, 0).await;
+        core.execute(clear).await.unwrap();
+        // Its own last upload, and another device's older copy of the same.
+        apply(&core, &sent).await;
+        let mut older = sent.clone();
+        older["media"][0]["updated"] = json!(sent["media"][0]["updated"].as_i64().unwrap() - 60);
+        apply(&core, &older).await;
+        assert_eq!(item(&core, "movie", "tt1").await[field], off, "{field}");
+        // The clearing is a change like any other, later than what it clears.
+        let next = changes(&core, 0).await;
+        assert_eq!(next["media"].as_array().unwrap().len(), 1);
+        assert_eq!(next["media"][0]["history"], json!(false));
+        assert!(next["media"][0]["updated"].as_i64() > sent["media"][0]["updated"].as_i64());
+        // Another device takes it, and then refuses the older copy too.
+        let other_data = Data::new();
+        let other = other_data.core();
+        for page in [&sent, &next, &older] {
+            apply(&other, page).await;
+        }
+        assert_eq!(item(&other, "movie", "tt1").await[field], off, "{field}");
+    }
+}
+
+#[tokio::test]
+async fn a_removed_title_seen_in_a_catalogue_announces_nothing() {
+    let (a_data, b_data) = (Data::new(), Data::new());
+    let (a, b) = (a_data.core(), b_data.core());
+    a.execute(film(
+        "set_library",
+        json!({"saved":true,"meta":{"name":"Film"}}),
+    ))
+    .await
+    .unwrap();
+    a.execute(film("set_library", json!({"saved":false})))
+        .await
+        .unwrap();
+    // Two hours later the other device saves it, and this one's Home lists it again.
+    sql(
+        &a_data,
+        "UPDATE media SET updated=updated-7200; UPDATE cleared_media SET cleared_at=cleared_at-7200;",
+    );
+    b.execute(film("set_library", json!({"saved":true})))
+        .await
+        .unwrap();
+    sql(&b_data, "UPDATE media SET updated=updated-60;");
+    a.execute(json!({"op":"index_metas","type":"movie","addon_url":CINEMETA,
+        "metas":[{"id":"tt1","type":"movie","name":"Film (new poster)"},{"id":"tt2","type":"movie","name":"Other"}]}))
+        .await
+        .unwrap();
+    assert_eq!(
+        changes(&a, unix_now() - 3600).await["media"],
+        json!([]),
+        "a catalogue is no change"
+    );
+    apply(&b, &changes(&a, 0).await).await;
+    assert_eq!(item(&b, "movie", "tt1").await["library"], json!(true));
+}
+
+#[tokio::test]
+async fn a_change_beats_the_one_it_was_made_on_whatever_the_other_clock_says() {
+    for remove in ["set_library", "forget"] {
+        let (a_data, b_data) = (Data::new(), Data::new());
+        let (a, b) = (a_data.core(), b_data.core());
+        a.execute(film("set_library", json!({"saved":true})))
+            .await
+            .unwrap();
+        // The first device's clock is two minutes ahead.
+        sql(&a_data, "UPDATE media SET updated=updated+120;");
+        let saved = changes(&a, 0).await;
+        apply(&b, &saved).await;
+        let done = b
+            .execute(film(remove, json!({"saved":false})))
+            .await
+            .unwrap();
+        let back = if remove == "forget" {
+            let at = done["updated"].as_i64().unwrap();
+            assert!(at > saved["media"][0]["updated"].as_i64().unwrap());
+            json!({"media":[{"type":"movie","id":"tt1","addon_url":CINEMETA,"updated":at,"deleted":true}],"playback":[]})
+        } else {
+            changes(&b, 0).await
+        };
+        apply(&a, &back).await;
+        assert_ne!(
+            item(&a, "movie", "tt1").await["library"],
+            json!(true),
+            "{remove}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_far_future_clock_of_this_devices_own_is_not_followed() {
+    let data = Data::new();
+    let core = data.core();
+    core.execute(film("set_library", json!({"saved":true})))
+        .await
+        .unwrap();
+    sql(&data, "UPDATE media SET updated=updated+31536000;");
+    core.execute(film("feedback", json!({"value":1})))
+        .await
+        .unwrap();
+    let at = changes(&core, 0).await["media"][0]["updated"]
+        .as_i64()
+        .unwrap();
+    assert!(at <= unix_now() + 300, "{at}");
+}
+
+#[tokio::test]
+async fn a_series_marked_by_episode_brings_its_name() {
+    let (a_data, b_data) = (Data::new(), Data::new());
+    let (a, b) = (a_data.core(), b_data.core());
+    a.execute(json!({"op":"mark_videos","type":"series","id":"tt5","addon_url":CINEMETA,"video_ids":["tt5:1:1","tt5:1:2"],
+        "watched":true,"meta":{"name":"Show","poster":"https://img/s.jpg","videos":[{"id":"tt5:1:1"}]}}))
+        .await
+        .unwrap();
+    let sent = changes(&a, 0).await;
+    assert_eq!(
+        sent["media"],
+        json!([]),
+        "a title without marks of its own isn't announced: it could un-save it elsewhere"
+    );
+    assert_eq!(
+        sent["playback"][0]["meta"],
+        json!({"name":"Show","poster":"https://img/s.jpg"})
+    );
+    apply(&b, &sent).await;
+    let hist = b.execute(json!({"op":"history"})).await.unwrap();
+    assert_eq!(
+        (&hist["items"][0]["name"], &hist["items"][0]["poster"]),
+        (&json!("Show"), &json!("https://img/s.jpg"))
+    );
+    // A device from before this sends no name: the one known here stays.
+    let mut old = sent.clone();
+    old["playback"][0].as_object_mut().unwrap().remove("meta");
+    old["playback"][0]["updated"] = json!(unix_now() + 5);
+    apply(&b, &old).await;
+    let hist = b.execute(json!({"op":"history"})).await.unwrap();
+    assert_eq!(hist["items"][0]["name"], json!("Show"));
+}
+
+#[tokio::test]
+async fn a_deletion_leaves_the_episodes_marked_after_it() {
+    let data = Data::new();
+    let core = data.core();
+    core.execute(json!({"op":"mark_videos","type":"series","id":"tt5","addon_url":CINEMETA,"video_ids":["tt5:1:1"],"watched":true}))
+        .await
+        .unwrap();
+    sql(&data, "UPDATE playback SET updated=updated-7200;");
+    core.execute(json!({"op":"mark_videos","type":"series","id":"tt5","addon_url":CINEMETA,"video_ids":["tt5:1:2"],"watched":true}))
+        .await
+        .unwrap();
+    let gone = json!({"media":[{"type":"series","id":"tt5","addon_url":CINEMETA,"updated":unix_now() - 3600,"deleted":true}],"playback":[]});
+    apply(&core, &gone).await;
+    let watched = core
+        .execute(json!({"op":"watched_videos","type":"series","id":"tt5"}))
+        .await
+        .unwrap();
+    assert_eq!(watched["video_ids"], json!(["tt5:1:2"]));
+}
+
+#[tokio::test]
+async fn a_store_from_before_the_clearing_times_opens_and_syncs() {
+    let data = Data::new();
+    {
+        let core = data.core();
+        core.execute(film(
+            "set_library",
+            json!({"saved":true,"meta":{"name":"Film"}}),
+        ))
+        .await
+        .unwrap();
+    }
+    // As an earlier version left it, and as it would find it again.
+    sql(&data, "DROP TABLE cleared_media;");
+    let core = data.core();
+    assert_eq!(
+        changes(&core, 0).await["media"][0]["meta"]["name"],
+        json!("Film")
+    );
+    let conn = rusqlite::Connection::open(data.0.join("core.sqlite3")).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 3, "an earlier version refuses a higher one");
 }

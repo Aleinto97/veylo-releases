@@ -1141,7 +1141,8 @@ impl Core {
             let deleted_at: Option<i64> = tx
                 .query_row("SELECT deleted_at FROM deleted_media WHERE key=?1", [&key], |r| r.get(0))
                 .optional()?;
-            let ts = db::now().max(deleted_at.map_or(0, |t| t.saturating_add(1)));
+            let had_history=db::title_state(&tx,&key)?.0;
+            let ts = db::change_time(db::last_change(&tx,&key)?).max(deleted_at.map_or(0, |t| t.saturating_add(1)));
             let mut kept=false;
             match op {
                 "set_library"=>{
@@ -1187,10 +1188,6 @@ impl Core {
                     // marks go. The cleared rows are newer than what they replace, so sync_changes
                     // carries the clearing to other devices.
                     kept=true;
-                    let last:i64=tx.query_row(
-                        "SELECT MAX(m.updated,COALESCE((SELECT MAX(updated) FROM playback WHERE media_key=?1),0)) FROM media m WHERE m.key=?1",
-                        [&key],|r|r.get(0))?;
-                    let ts=ts.max(last.saturating_add(1));
                     tx.execute("UPDATE playback SET position_ms=0,duration_ms=0,watched_ms=0,watched=0,updated=?2 WHERE media_key=?1",params![key,ts])?;
                     tx.execute(
                         "UPDATE media SET watched=0,position_ms=0,duration_ms=0,watched_ms=0,video_id=NULL,updated=?2 WHERE key=?1",
@@ -1199,11 +1196,10 @@ impl Core {
                 },
                 "forget"=>{
                     // Stop tracking a title: record a tombstone so older playback from another device cannot resurrect it.
-                    let now=db::now();
                     tx.execute(
                         "INSERT INTO deleted_media(key,deleted_at) VALUES(?1,?2)
                          ON CONFLICT(key) DO UPDATE SET deleted_at=MAX(deleted_media.deleted_at,excluded.deleted_at)",
-                        params![key,now],
+                        params![key,ts],
                     )?;
                     tx.execute("DELETE FROM playback WHERE media_key=?1",params![key])?;
                     tx.execute("DELETE FROM media WHERE key=?1",params![key])?;
@@ -1257,8 +1253,11 @@ impl Core {
                 },
                 _=>unreachable!(),
             }
+            if op!="forget" && had_history && !db::title_state(&tx,&key)?.0 {
+                db::record_cleared(&tx,&key,ts)?;
+            }
             tx.commit()?;
-            if op=="forget" { return Ok(json!({"forgotten":key,"kept":kept})); }
+            if op=="forget" { return Ok(json!({"forgotten":key,"kept":kept,"updated":ts})); }
             let item=db::media_item(db,&key)?.context("History item missing")?;
             Ok(json!({"item":item.value()}))
         })

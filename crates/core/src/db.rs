@@ -2,6 +2,7 @@ use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -17,6 +18,10 @@ const RECENCY_REFRESH_SECS: i64 = 3600;
 
 /// How far ahead of this clock a remote device's change time may be before it is clamped.
 const MAX_REMOTE_SKEW_SECS: i64 = 300;
+
+/// A title with state of its own (saved, watched, liked, started). The same text as the
+/// `media_in_library` index, so queries can use it.
+const HISTORY: &str = "(saved<>0 OR watched<>0 OR position_ms>0 OR liked<>0 OR watched_ms>0)";
 
 pub(crate) fn now() -> i64 {
     SystemTime::now()
@@ -118,7 +123,10 @@ pub(crate) fn open(path: &Path) -> Result<Connection> {
          CREATE INDEX IF NOT EXISTS playback_updated ON playback(updated);",
     )?;
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS deleted_media(key TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL);",
+        // cleared_media: when a title lost its last mark (un-saved, un-liked, unmarked) while its
+        // row stayed. `media.updated` can't say it: without history it is only cache recency.
+        "CREATE TABLE IF NOT EXISTS deleted_media(key TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS cleared_media(key TEXT PRIMARY KEY, cleared_at INTEGER NOT NULL);",
     )?;
     // SQLite's recommended open-time form: refreshes only drifted statistics, with a bounded
     // analysis, so even a large store opens quickly. A failure is harmless.
@@ -400,9 +408,66 @@ fn upsert_meta_with(
     )?;
     Ok(key)
 }
-/// Sync between devices: titles changed after `since` (seconds) and the per-video records changed
-/// Every row changed after the caller's per-table cursors, oldest first, so the app can upload
-/// independently paged batches without a newer playback row skipping unread media rows.
+/// Whether the title has state of its own, and when that last changed: 0 for a title only the
+/// catalogue wrote. (A clearing is remembered even once the cache has dropped the title's row.)
+pub(crate) fn title_state(db: &Connection, key: &str) -> Result<(bool, i64)> {
+    let row: Option<(bool, i64)> = db
+        .prepare_cached(&format!("SELECT {HISTORY},updated FROM media WHERE key=?1"))?
+        .query_row([key], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    if let Some((true, updated)) = row {
+        return Ok((true, updated));
+    }
+    let cleared = db
+        .prepare_cached("SELECT cleared_at FROM cleared_media WHERE key=?1")?
+        .query_row([key], |r| r.get(0))
+        .optional()?;
+    Ok((false, cleared.unwrap_or(0)))
+}
+
+/// When the title or one of its videos last changed: a new change is stamped after it.
+pub(crate) fn last_change(db: &Connection, key: &str) -> Result<i64> {
+    let videos: i64 = db.query_row(
+        "SELECT COALESCE(MAX(updated),0) FROM playback WHERE media_key=?1",
+        [key],
+        |r| r.get(0),
+    )?;
+    Ok(title_state(db, key)?.1.max(videos))
+}
+
+/// The time for a change made here. Always after the title's last one: a row taken from a device
+/// whose clock is a little ahead would otherwise beat it. A last change beyond the allowed skew
+/// is a broken clock's, and is not followed.
+pub(crate) fn change_time(last: i64) -> i64 {
+    let now = now();
+    now.max(last.saturating_add(1).min(now + MAX_REMOTE_SKEW_SECS))
+}
+
+/// Remember when a title lost its last mark, so an older copy of it can't bring the mark back.
+pub(crate) fn record_cleared(db: &Connection, key: &str, at: i64) -> Result<()> {
+    db.execute(
+        "INSERT INTO cleared_media(key,cleared_at) VALUES(?1,?2)
+         ON CONFLICT(key) DO UPDATE SET cleared_at=excluded.cleared_at",
+        params![key, at],
+    )?;
+    Ok(())
+}
+
+fn deleted_at(db: &Connection, key: &str) -> Result<Option<i64>> {
+    Ok(db
+        .query_row(
+            "SELECT deleted_at FROM deleted_media WHERE key=?1",
+            [key],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Sync between devices: the titles and per-video records changed after the caller's per-table
+/// cursors (seconds), oldest first, so the app can upload independently paged batches without a
+/// newer playback row skipping unread media rows. A title without history is listed only when it
+/// lost its marks, with that time: its row's own is when a catalogue last showed it, which is no
+/// change of yours.
 pub(crate) fn sync_changes(db: &Connection, req: &Value) -> Result<Value> {
     let since = req["since"].as_i64().unwrap_or(0);
     let media_since = req["media_since"].as_i64().unwrap_or(since);
@@ -411,6 +476,8 @@ pub(crate) fn sync_changes(db: &Connection, req: &Value) -> Result<Value> {
     let playback_after_media = req["playback_after_media"].as_str();
     let playback_after_video = req["playback_after_video"].as_str();
 
+    // What names a title on another device.
+    const TITLE_FIELDS: [&str; 3] = ["name", "poster", "releaseInfo"];
     const MEDIA_LIMIT: usize = 5000;
     const PLAYBACK_LIMIT: usize = 20000;
 
@@ -428,27 +495,18 @@ pub(crate) fn sync_changes(db: &Connection, req: &Value) -> Result<Value> {
             "video_id":r.get::<_,Option<String>>(11)?,"updated":r.get::<_,i64>(12)?,"history":history}),
         )
     };
-    let media = if let Some(after_key) = media_after_key {
-        let mut stmt = db.prepare_cached(
-            "SELECT key,type,raw_id,addon_url,meta,saved,watched,position_ms,duration_ms,watched_ms,liked,video_id,updated,
-               (saved<>0 OR watched<>0 OR position_ms>0 OR liked<>0 OR watched_ms>0)
-             FROM media WHERE updated>?1 OR (updated=?1 AND key>?2) ORDER BY updated,key LIMIT 5000",
-        )?;
-        let rows = stmt
-            .query_map(params![media_since, after_key], map_media)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
-    } else {
-        let mut stmt = db.prepare_cached(
-            "SELECT key,type,raw_id,addon_url,meta,saved,watched,position_ms,duration_ms,watched_ms,liked,video_id,updated,
-               (saved<>0 OR watched<>0 OR position_ms>0 OR liked<>0 OR watched_ms>0)
-             FROM media WHERE updated>?1 ORDER BY updated,key LIMIT 5000",
-        )?;
-        let rows = stmt
-            .query_map([media_since], map_media)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
-    };
+    let columns = "m.key,m.type,m.raw_id,m.addon_url,m.meta,m.saved,m.watched,m.position_ms,m.duration_ms,m.watched_ms,m.liked,m.video_id";
+    let mut stmt = db.prepare_cached(&format!(
+        "SELECT {columns},m.updated AS at,1 FROM media m
+         WHERE {HISTORY} AND m.updated>=?1 AND (m.updated>?1 OR m.key>?2)
+         UNION ALL
+         SELECT {columns},c.cleared_at AS at,0 FROM cleared_media c JOIN media m ON m.key=c.key
+         WHERE NOT {HISTORY} AND c.cleared_at>=?1 AND (c.cleared_at>?1 OR c.key>?2)
+         ORDER BY at,1 LIMIT 5000"
+    ))?;
+    let media = stmt
+        .query_map(params![media_since, media_after_key], map_media)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let map_playback = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
         Ok(
@@ -457,7 +515,7 @@ pub(crate) fn sync_changes(db: &Connection, req: &Value) -> Result<Value> {
             "watched_ms":r.get::<_,i64>(7)?,"watched":r.get::<_,bool>(8)?,"updated":r.get::<_,i64>(9)?}),
         )
     };
-    let playback = if let (Some(after_m), Some(after_v)) =
+    let mut playback = if let (Some(after_m), Some(after_v)) =
         (playback_after_media, playback_after_video)
     {
         let mut stmt = db.prepare_cached(
@@ -481,6 +539,33 @@ pub(crate) fn sync_changes(db: &Connection, req: &Value) -> Result<Value> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
+
+    // The title of episodes marked on their own isn't listed itself: its name and poster travel
+    // with them, or another device would show an "Untitled".
+    let mut titles: HashMap<String, Value> = HashMap::new();
+    let mut unlisted = db.prepare_cached(&format!(
+        "SELECT CASE WHEN {HISTORY} THEN NULL ELSE meta END FROM media WHERE key=?1"
+    ))?;
+    for row in &mut playback {
+        let key = row["key"].as_str().unwrap_or_default();
+        if !titles.contains_key(key) {
+            let stored: Option<String> = unlisted.query_row([key], |r| r.get(0))?;
+            let stored: Value = stored
+                .and_then(|m| serde_json::from_str(&m).ok())
+                .unwrap_or_default();
+            let named: serde_json::Map<String, Value> = TITLE_FIELDS
+                .iter()
+                .filter_map(|k| Some(((*k).to_owned(), stored.get(*k)?.clone())))
+                .collect();
+            titles.insert(key.to_owned(), Value::Object(named));
+        }
+        if let Some(meta) = titles
+            .get(key)
+            .filter(|m| m["name"].as_str().is_some_and(|n| !n.is_empty()))
+        {
+            row["meta"] = meta.clone();
+        }
+    }
 
     let media_more = media.len() == MEDIA_LIMIT;
     let playback_more = playback.len() == PLAYBACK_LIMIT;
@@ -520,21 +605,8 @@ pub(crate) fn sync_apply(db: &mut Connection, request: &Value) -> Result<Value> 
             continue;
         };
         let key = identity(&kind, &id, &addon);
-        let deleted_at: Option<i64> = tx
-            .query_row(
-                "SELECT deleted_at FROM deleted_media WHERE key=?1",
-                [&key],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let local: Option<(i64, bool)> = tx
-            .query_row(
-                "SELECT updated,(saved<>0 OR watched<>0 OR position_ms>0 OR liked<>0 OR watched_ms>0) FROM media WHERE key=?1",
-                [&key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if local.is_some_and(|(at, history)| history && at >= updated) {
+        let (history, changed) = title_state(&tx, &key)?;
+        if history && changed >= updated {
             continue;
         }
         if m["deleted"] == true {
@@ -543,12 +615,32 @@ pub(crate) fn sync_apply(db: &mut Connection, request: &Value) -> Result<Value> 
                  ON CONFLICT(key) DO UPDATE SET deleted_at=MAX(deleted_media.deleted_at,excluded.deleted_at)",
                 params![key, updated],
             )?;
-            tx.execute("DELETE FROM playback WHERE media_key=?1", [&key])?;
-            tx.execute("DELETE FROM media WHERE key=?1", [&key])?;
+            tx.execute(
+                "DELETE FROM playback WHERE media_key=?1 AND updated<=?2",
+                params![key, updated],
+            )?;
+            // Episodes watched or marked after the deletion stay, and with them their title's row.
+            let later: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM playback WHERE media_key=?1 AND (watched<>0 OR position_ms>0 OR watched_ms>0))",
+                [&key],
+                |r| r.get(0),
+            )?;
+            if later {
+                tx.execute(
+                    "UPDATE media SET saved=0,watched=0,position_ms=0,duration_ms=0,watched_ms=0,liked=0,video_id=NULL WHERE key=?1",
+                    [&key],
+                )?;
+                record_cleared(&tx, &key, updated)?;
+            } else {
+                tx.execute("DELETE FROM playback WHERE media_key=?1", [&key])?;
+                tx.execute("DELETE FROM media WHERE key=?1", [&key])?;
+            }
             applied += 1;
             continue;
         }
-        if deleted_at.is_some_and(|t| t >= updated) {
+        // An older copy (this device's own last upload, or another device's) never undoes an
+        // un-save, un-like or unmark made here since.
+        if changed >= updated || deleted_at(&tx, &key)?.is_some_and(|t| t >= updated) {
             continue;
         }
         let meta = if m["meta"].is_object() {
@@ -563,6 +655,9 @@ pub(crate) fn sync_apply(db: &mut Connection, request: &Value) -> Result<Value> 
                 m["duration_ms"].as_i64().unwrap_or(0).max(0), m["watched_ms"].as_i64().unwrap_or(0).max(0),
                 m["liked"].as_i64().unwrap_or(0).clamp(-1, 1), m["video_id"].as_str(), updated],
         )?;
+        if !title_state(&tx, &key)?.0 {
+            record_cleared(&tx, &key, updated)?;
+        }
         applied += 1;
     }
     for p in request["playback"].as_array().into_iter().flatten() {
@@ -578,17 +673,19 @@ pub(crate) fn sync_apply(db: &mut Connection, request: &Value) -> Result<Value> 
             continue;
         };
         let key = identity(&kind, &id, &addon);
-        let deleted_at: Option<i64> = tx
-            .query_row(
-                "SELECT deleted_at FROM deleted_media WHERE key=?1",
-                [&key],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if deleted_at.is_some_and(|t| t >= updated) {
+        if deleted_at(&tx, &key)?.is_some_and(|t| t >= updated) {
             continue;
         }
-        let key = upsert_meta(&tx, &kind, &id, &addon, &json!({}))?;
+        // The title's name comes with episodes marked on their own; one already known here stays.
+        let unnamed = p["meta"].is_object()
+            && media_item(&tx, &key)?
+                .is_none_or(|m| m.meta["name"].as_str().unwrap_or("").is_empty());
+        let meta = if unnamed {
+            p["meta"].clone()
+        } else {
+            json!({})
+        };
+        let key = upsert_meta(&tx, &kind, &id, &addon, &meta)?;
         applied += tx.execute(
             "INSERT INTO playback(media_key,video_id,position_ms,duration_ms,watched_ms,watched,updated) VALUES(?1,?2,?3,?4,?5,?6,?7)
              ON CONFLICT(media_key,video_id) DO UPDATE SET position_ms=excluded.position_ms,duration_ms=excluded.duration_ms,
