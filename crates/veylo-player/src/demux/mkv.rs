@@ -1139,6 +1139,9 @@ pub struct MkvDemuxer {
     /// Offset of the next element header to read.
     pos: u64,
     cluster_ts: i64,
+    /// End of the cluster being read (of the segment outside one, or when
+    /// its size is unknown): no element in it can reach further.
+    parent_end: u64,
     pending: VecDeque<Packet>,
     gate: Option<Gate>,
     /// Decompressor of zlib-compressed frames, reused between frames.
@@ -1415,6 +1418,7 @@ impl MkvDemuxer {
             exact_scan_max: EXACT_SCAN_MAX,
             pos: first_cluster,
             cluster_ts: 0,
+            parent_end: segment_end,
             pending: VecDeque::new(),
             gate: None,
             inflater: Inflater::new(),
@@ -1482,10 +1486,10 @@ impl MkvDemuxer {
     }
 
     /// Turns a raw block into packets on the pending queue.
-    fn emit(&mut self, block: RawBlock, keyframe: bool, duration_ticks: Option<u64>) -> Result<()> {
+    fn emit(&mut self, block: RawBlock, keyframe: bool, duration_ticks: Option<u64>) {
         let start = self.ticks_to_secs(self.cluster_ts.saturating_add(i64::from(block.rel_ts)));
         let Some(sel) = Self::pick(&self.video, &self.audio, &self.subtitle, block.track) else {
-            return Ok(());
+            return;
         };
         let drop_frame = |sel: &Selected| {
             log::warn!(
@@ -1502,7 +1506,7 @@ impl MkvDemuxer {
             };
             let Some(data) = decode_frame(&mut self.inflater, &sel.encodings, block.payload) else {
                 drop_frame(sel);
-                return Ok(());
+                return;
             };
             self.pending.push_back(Packet {
                 track_id: sel.number as u32,
@@ -1513,10 +1517,12 @@ impl MkvDemuxer {
                 is_keyframe: keyframe,
                 data,
             });
-            return Ok(());
+            return;
         }
         let Some(Lacing::Laced(frames)) = split_lacing(block.flags, &block.payload) else {
-            return Err(err("malformed block lacing"));
+            // Damage inside this block: the elements after it are intact.
+            log::warn!("mkv: dropping a block with malformed lacing");
+            return;
         };
         let n = frames.len() as f64;
         let frame_secs = match duration_ticks {
@@ -1540,7 +1546,6 @@ impl MkvDemuxer {
                 data,
             });
         }
-        Ok(())
     }
 
     /// Walks the children of a BlockGroup one by one, so what is not wanted
@@ -1615,6 +1620,9 @@ impl MkvDemuxer {
         if self.pos >= self.segment_end {
             return Ok(false);
         }
+        if self.pos >= self.parent_end {
+            self.parent_end = self.segment_end;
+        }
         self.rd.seek(self.pos)?;
         let h = match self.rd.read_header() {
             Ok(h) => h,
@@ -1622,13 +1630,19 @@ impl MkvDemuxer {
             Err(e) if is_io(&e) => return Err(e),
             Err(_) => return self.resync(),
         };
+        let end = h.size.map(|size| h.data.saturating_add(size));
         match (h.id, h.size) {
             (CLUSTER | SEGMENT, _) => {
                 if h.id == CLUSTER {
                     self.cluster_ts = 0;
+                    self.parent_end = end.map_or(self.segment_end, |e| e.min(self.segment_end));
                 }
                 self.pos = h.data;
             }
+            // A damaged size: following it would skip good media, or all of
+            // the rest. (The last element of a cut-off file ends here too;
+            // with no cluster after it that is a clean end.)
+            _ if end.is_some_and(|e| e > self.parent_end) => return self.resync(),
             (CLUSTER_TIMESTAMP, Some(size)) if size <= 8 => {
                 let b = self.rd.read_vec(size)?;
                 self.cluster_ts = i64::try_from(read_uint(&b)).unwrap_or(i64::MAX);
@@ -1637,7 +1651,7 @@ impl MkvDemuxer {
             (SIMPLE_BLOCK, Some(size)) => match self.read_simple_block(h, size) {
                 Ok(Some(block)) => {
                     let keyframe = block.flags & 0x80 != 0;
-                    self.emit(block, keyframe, None)?;
+                    self.emit(block, keyframe, None);
                 }
                 Ok(None) => {}
                 Err(e) if is_eof(&e) => return Ok(false),
@@ -1652,7 +1666,7 @@ impl MkvDemuxer {
                 };
                 self.pos = h.data + size;
                 if let Some((block, keyframe, duration)) = group {
-                    self.emit(block, keyframe, duration)?;
+                    self.emit(block, keyframe, duration);
                 }
             }
             (_, Some(size)) if h.id != SIMPLE_BLOCK && h.id != BLOCK_GROUP => {
@@ -2046,6 +2060,7 @@ impl Demuxer for MkvDemuxer {
         self.pending.clear();
         self.pos = cluster;
         self.cluster_ts = 0;
+        self.parent_end = self.segment_end;
         self.gate = Some(Gate {
             floor,
             video_open: self.video.is_none(),
@@ -3061,6 +3076,59 @@ mod tests {
         let p = demux.next_packet().unwrap().unwrap();
         assert_eq!(&p.data[..2], &[0xFF, 0xF8], "FLAC frame sync");
         remove(&path);
+    }
+
+    /// Damaged files play on to their end, as they do in other players: a
+    /// destroyed element costs its cluster at most, never the rest.
+    #[test]
+    fn damage_does_not_end_playback_early() {
+        const SECS: u8 = 60;
+        let tracks = el(TRACKS, &pcm_track(1, "A_PCM/INT/LIT", 16));
+        let mut head = cat(&[el(INFO, &uint(TIMESTAMP_SCALE, 1_000_000)), tracks]);
+        let intact = head.len();
+        for s in 0..SECS {
+            let mut c = uint(CLUSTER_TIMESTAMP, u64::from(s) * 1000);
+            for i in 0..20i16 {
+                // Every other block is laced (Xiph, two frames).
+                let mut b = simple_block(1, i * 50, &[1, 60]);
+                b.extend([s; 200]);
+                b[3] |= if i % 2 == 0 { 0 } else { 0x02 };
+                c.extend(el(SIMPLE_BLOCK, &b));
+            }
+            head.extend(el(CLUSTER, &c));
+        }
+        let ebml = el(EBML, &text(DOC_TYPE, "matroska"));
+        let segment = el(SEGMENT, &head);
+        let from = ebml.len() + (segment.len() - head.len()) + intact;
+        let file = cat(&[ebml, segment]);
+
+        let mut rng = crate::robust::Rng(0x5EED);
+        let mut short = Vec::new();
+        for trial in 0..300 {
+            let mut bytes = file.clone();
+            for _ in 0..64 {
+                let at = from + rng.below(bytes.len() - from);
+                bytes[at] = rng.next() as u8;
+            }
+            let mut demux = open_bytes(bytes);
+            let mut last = 0u8;
+            let end = loop {
+                match demux.next_packet() {
+                    // The payload says which second it belongs to.
+                    Ok(Some(p)) => {
+                        if let [.., a, b] = p.data[..] {
+                            last = if a == b && a < SECS { a } else { last };
+                        }
+                    }
+                    Ok(None) => break None,
+                    Err(e) => break Some(e.to_string()),
+                }
+            };
+            if end.is_some() || last < SECS - 5 {
+                short.push((trial, last, end));
+            }
+        }
+        assert!(short.is_empty(), "{} of 300: {short:?}", short.len());
     }
 
     /// Fails one read, once, at or after `at`, then works again.
