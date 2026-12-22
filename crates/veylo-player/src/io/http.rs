@@ -1304,6 +1304,16 @@ impl Shared {
         }
     }
 
+    /// Blocks the stream may run ahead of the reader now: without a disk
+    /// that takes them, only what fits in RAM.
+    fn reach(&self, st: &State) -> u64 {
+        if st.spill.is_some() {
+            self.stream_ahead
+        } else {
+            self.ahead
+        }
+    }
+
     fn block_count(&self) -> u64 {
         self.len.div_ceil(self.block_size)
     }
@@ -1339,6 +1349,7 @@ impl Shared {
             return;
         }
         let mut evicted: Vec<u64> = Vec::new();
+        let mut failed = false;
         if let Some(disk) = self.disk() {
             for (idx, block, consumer) in &blocks {
                 // The disk evicts blocks to make room: none of them can have
@@ -1348,6 +1359,7 @@ impl Shared {
                     evicted.push(victim);
                 }
             }
+            failed = disk.write_failed();
         }
         let mut done: Vec<u64> = blocks.iter().map(|(i, ..)| *i).collect();
         done.sort_unstable();
@@ -1376,6 +1388,15 @@ impl Shared {
             for (_, block, _) in finished {
                 st.recycle(block);
             }
+        }
+        if failed && st.spill.is_some() {
+            // Storage full, say: blocks sent past the RAM window would be
+            // lost and downloaded again. No more go to disk and the stream
+            // stays inside RAM; what was written is still read.
+            log::warn!("http: disk cache cannot write; buffering in memory only");
+            st.spill = None;
+            st.spill_taken = 0;
+            st.ahead_valid = false;
         }
         // What is neither in RAM nor on disk now (the disk declined it or
         // evicted it) leaves the reader's look-ahead.
@@ -1607,7 +1628,7 @@ fn run_stream(shared: &Shared, generation: u64, mut blk: u64) {
                     shared.wake_all();
                     return;
                 }
-                if blk <= st.consumer + shared.stream_ahead {
+                if blk <= st.consumer + shared.reach(&st) {
                     break;
                 }
                 st = shared.wait(st);
@@ -1705,7 +1726,7 @@ fn run_stream(shared: &Shared, generation: u64, mut blk: u64) {
                 }
             }
             // Backpressure: stop reading the socket until the reader nears.
-            while blk > st.consumer + shared.stream_ahead {
+            while blk > st.consumer + shared.reach(&st) {
                 st = shared.wait(st);
                 if st.cancelled(generation) {
                     return;
@@ -4444,6 +4465,34 @@ mod tests {
         assert!(r.unwrap_err().to_string().contains("cancelled"));
         assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
         server.state.hang.store(false, Ordering::SeqCst);
+    }
+
+    /// Regression: with the disk full, blocks sent there were lost and
+    /// downloaded again and again.
+    #[test]
+    fn a_disk_cache_that_cannot_write_does_not_multiply_the_download() {
+        let dir = TestDir::new("http-full");
+        let data = pattern(600 * 4096);
+        let server = TestServer::start(vec![("/b", data.clone())], ServerOptions::default());
+        let cfg = with_disk(&dir, 4096, 16, 256);
+        let mut r = HttpRangeReader::open(&server.url("/b"), cfg).unwrap();
+        let full = DiskCache::new(&dir.0, 4096, 256 * 4096).unwrap();
+        let full = Arc::new(full.refusing_writes());
+        r.shared.lock().disk = Some(Arc::clone(&full));
+        *r.shared.disk.write().unwrap() = Some(full);
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let n = r.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(out == data);
+        let sent = r.http_requests();
+        assert!(sent <= 6, "{sent} requests for one pass");
     }
 
     #[test]
