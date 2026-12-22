@@ -614,6 +614,12 @@ fn normal() -> f64 {
 
 // ---------------------------------------------------------------- events
 
+/// A name for a new night, unlike any night's in the log. Every launch and every "New night"
+/// begins one: what was said before then counts as an earlier night.
+pub fn new_night() -> u64 {
+    crate::backend::rand_u64()
+}
+
 /// Something you did in Picks. Likes, plays outside Picks and finishes come from the library.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Signal {
@@ -1924,6 +1930,47 @@ mod tests {
         );
         assert!(next.lasting(&a) > next.lasting(&b));
         assert_eq!(next.votes_tonight(), 0);
+    }
+
+    /// Regression: every launch was night 0, so the moods and votes of any earlier day came
+    /// back as tonight's.
+    #[test]
+    fn a_later_launch_is_another_night_and_forgets_nothing_lasting() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let (kept, lost, near) = (
+            embedded("night kept", 0, 9),
+            embedded("night lost", 1, 9),
+            embedded("night near", 0, 12),
+        );
+        std::fs::write(dir.join(SPACE_FILE), space().encode().to_string()).unwrap();
+        // What an installed version left behind, all of it under night 0.
+        let mut before = load_from(dir, 0);
+        let events = [
+            before.keep(&kept, &lost),
+            before.neither(&near, &lost),
+            before.set_mood("Scary", Some(axis(3, 9, 0.1))),
+        ];
+        assert_eq!((before.moods().len(), before.votes_tonight()), (1, 1));
+        for e in &events {
+            append_event(dir, e);
+        }
+        std::fs::write(
+            dir.join(ITEMS_FILE),
+            items_value(&before.items, &before.events, &[]).to_string(),
+        )
+        .unwrap();
+        let after = load_from(dir, new_night());
+        assert_eq!(after.events, events, "the log is kept whole");
+        assert!(after.moods().is_empty());
+        assert_eq!(after.votes_tonight(), 0);
+        for m in [&kept, &lost, &near] {
+            assert!((after.lasting(m) - before.lasting(m)).abs() < 1e-3);
+            // Tonight starts from the lasting taste, without the mood and the Neither.
+            assert!((after.score(m) - after.lasting(m)).abs() < 1e-9);
+        }
+        assert!(after.score(&kept) > after.score(&lost));
+        assert_ne!(new_night(), new_night());
     }
 
     #[test]

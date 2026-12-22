@@ -406,6 +406,7 @@ pub struct App {
     duel: view::discovery::Duel,
     /// Learned Picks taste model (kept in sync with votes, moods, and New night).
     brain: Option<brain::Brain>,
+    /// Tonight, as the taste's log names it (`brain::new_night`).
     picks_session: u64,
     results: Films,
     /// Shared with the film page's frame (see `view::details`), never copied per frame.
@@ -542,7 +543,7 @@ impl App {
                 backend::load_settings().picks_hide_watched,
             ),
             brain: None,
-            picks_session: 0,
+            picks_session: brain::new_night(),
             results: vec![],
             similar: Default::default(),
             detail: None,

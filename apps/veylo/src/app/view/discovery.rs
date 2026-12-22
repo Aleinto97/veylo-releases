@@ -1494,7 +1494,7 @@ impl App {
         self.programme = None;
     }
     fn start_new_night(&mut self) {
-        self.picks_session = self.picks_session.saturating_add(1);
+        self.picks_session = brain::new_night();
         if let Some(b) = self.brain.as_mut() {
             for ev in b.clear_moods() {
                 brain::persist(b, Some(&ev));
