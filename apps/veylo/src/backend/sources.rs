@@ -2203,32 +2203,6 @@ pub(super) fn probe_key(src: &Source) -> String {
     crate::hex(&h.finalize())
 }
 
-/// Extra (commentary / audio-description) 0-based container audio track indices cached from a
-/// prior header probe of `src`, used when starting playback from the manual Source Chooser.
-pub fn cached_extra_audio_tracks(src: &Source) -> Vec<usize> {
-    let key = probe_key(src);
-    let Ok(map) = PROBED.get_or_init(Default::default).lock() else {
-        return Vec::new();
-    };
-    let Some((at, cell)) = map.get(&key) else {
-        return Vec::new();
-    };
-    if at.elapsed() >= PROBED_TTL {
-        return Vec::new();
-    }
-    let Some(outcome) = cell.get() else {
-        return Vec::new();
-    };
-    outcome
-        .tracks
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .enumerate()
-        .filter_map(|(i, t)| t.extra().then_some(i))
-        .collect()
-}
-
 pub(super) fn group_releases(
     candidates: &[Source],
     pack_episodes: Option<usize>,

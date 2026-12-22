@@ -3,19 +3,14 @@
 //! - [`OpenTicket`]: ends an open that was cancelled or superseded while it was starting.
 //! - [`DeferredTrim`]: hands pooled plane buffers and free allocator arenas back to the OS shortly
 //!   after a session ends, unless a new session opens first and can reuse them.
-//! - [`StillWatch`]: whether the picture holds still (paused, ended, no session), which decides
-//!   whether a zero-copy frame is kept for redraws or released to the decoder after presenting.
-//! - [`TempSubCleanup`]: downloaded subtitle files that are removed when the session ends.
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use veylo_player::engine::{EngineFrame, StateWatch};
 use veylo_player::io::CancelToken;
 
-// ------------------------------------------------------------------ OpenEpoch
+// ------------------------------------------------------------------ OpenTicket
 
 /// One open in progress, shared by the interface (which cancels it) and the thread that opens.
 /// Aborting the task that waits for the open does not stop the thread: the ticket does. It ends
@@ -160,169 +155,6 @@ impl DeferredTrim {
     }
 }
 
-// ------------------------------------------------------------------ StillWatch
-
-/// How a presented frame holds its pixels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FrameKind {
-    /// Pixels in system memory: cheap to keep for redraws.
-    Cpu,
-    /// A decoder surface (VA-API, MediaCodec, ...) exported as a DMA-BUF: holding it keeps a
-    /// surface from the decoder's small pool.
-    ZeroCopy,
-}
-
-pub fn frame_kind(frame: &EngineFrame) -> FrameKind {
-    match frame {
-        EngineFrame::Cpu(_) => FrameKind::Cpu,
-        EngineFrame::ZeroCopy(_) => FrameKind::ZeroCopy,
-    }
-}
-
-/// Whether a presented frame of `kind` must be kept for redraws. While playing a zero-copy
-/// frame is released right after it was presented so its surface returns to the decoder (the
-/// next one is coming anyway); a still picture (paused, ended) keeps it so the view can be
-/// redrawn (resize, expose). CPU frames are always kept.
-pub fn retain_after_present(kind: FrameKind, still: bool) -> bool {
-    match kind {
-        FrameKind::Cpu => true,
-        FrameKind::ZeroCopy => still,
-    }
-}
-
-/// The frame pump's view of the engine's published state: follows the state revision (one
-/// atomic load per check; the state itself is shared, never copied) and keeps a shared still
-/// flag the render side reads with [`StillWatch::still_flag`].
-///
-/// Without a session the picture counts as still, so whatever is on screen is kept.
-#[derive(Debug)]
-pub struct StillWatch {
-    watch: Option<StateWatch>,
-    rev: Option<u64>,
-    still: Arc<AtomicBool>,
-}
-
-impl StillWatch {
-    /// How often a frame pump without new frames should call [`StillWatch::check`], so a pause,
-    /// the end or a resume is followed within this long.
-    pub const INTERVAL: Duration = Duration::from_millis(40);
-
-    pub fn new(watch: StateWatch) -> Self {
-        Self {
-            watch: Some(watch),
-            rev: None,
-            still: Arc::new(AtomicBool::new(true)),
-        }
-    }
-
-    /// A watch fed only through [`StillWatch::set_still`].
-    pub fn detached() -> Self {
-        Self {
-            watch: None,
-            rev: None,
-            still: Arc::new(AtomicBool::new(true)),
-        }
-    }
-
-    /// Re-reads the engine's state when its revision moved. `true` when stillness changed: a
-    /// picture that went still must be redrawn and kept, so the caller should wake the presenter.
-    pub fn check(&mut self) -> bool {
-        let Some(watch) = &self.watch else {
-            return false;
-        };
-        let rev = watch.rev();
-        if self.rev == Some(rev) {
-            return false;
-        }
-        self.rev = Some(rev);
-        let st = watch.state_arc();
-        self.set_still(st.paused || st.ended)
-    }
-
-    /// Sets stillness directly; `true` when it changed.
-    pub fn set_still(&self, still: bool) -> bool {
-        self.still.swap(still, Ordering::AcqRel) != still
-    }
-
-    pub fn is_still(&self) -> bool {
-        self.still.load(Ordering::Acquire)
-    }
-
-    /// The flag for the render thread (it never clones the engine's state).
-    pub fn still_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.still)
-    }
-
-    /// Whether a presented frame of `kind` is kept for redraws now.
-    pub fn retain(&self, kind: FrameKind) -> bool {
-        retain_after_present(kind, self.is_still())
-    }
-
-    /// After `frame` was presented: gives it back to keep for redraws, or drops it (returning a
-    /// zero-copy surface to the decoder) while playing.
-    pub fn after_present(&self, frame: EngineFrame) -> Option<EngineFrame> {
-        self.retain(frame_kind(&frame)).then_some(frame)
-    }
-}
-
-// ------------------------------------------------------------------ TempSubCleanup
-
-/// Subtitle files downloaded for a session; removed when this is dropped (session closed, open
-/// superseded or failed). Removal errors are ignored and nothing is logged.
-#[derive(Debug, Default)]
-pub struct TempSubCleanup {
-    paths: Vec<PathBuf>,
-}
-
-impl TempSubCleanup {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn push(&mut self, path: PathBuf) {
-        self.paths.push(path);
-    }
-
-    /// Adds the temporary file of a fetched subtitle, if it has one.
-    pub fn track(&mut self, temp: Option<PathBuf>) {
-        self.paths.extend(temp);
-    }
-
-    pub fn paths(&self) -> &[PathBuf] {
-        &self.paths
-    }
-
-    pub fn len(&self) -> usize {
-        self.paths.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.paths.is_empty()
-    }
-
-    /// Moves every tracked file into another cleanup (from an open into its session).
-    pub fn absorb(&mut self, mut other: TempSubCleanup) {
-        self.paths.append(&mut other.paths);
-    }
-
-    /// Removes the tracked files now.
-    pub fn clean(&mut self) {
-        for path in self.paths.drain(..) {
-            remove_quietly(&path);
-        }
-    }
-}
-
-impl Drop for TempSubCleanup {
-    fn drop(&mut self) {
-        self.clean();
-    }
-}
-
-fn remove_quietly(path: &Path) {
-    let _ = std::fs::remove_file(path);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,83 +237,5 @@ mod tests {
     fn default_delay_is_250_ms() {
         assert_eq!(TEARDOWN_TRIM_DELAY, Duration::from_millis(250));
         assert_eq!(DeferredTrim::new().delay, TEARDOWN_TRIM_DELAY);
-    }
-
-    #[test]
-    fn zero_copy_released_while_playing_kept_while_still() {
-        assert!(!retain_after_present(FrameKind::ZeroCopy, false));
-        assert!(retain_after_present(FrameKind::ZeroCopy, true));
-        assert!(retain_after_present(FrameKind::Cpu, false));
-        assert!(retain_after_present(FrameKind::Cpu, true));
-    }
-
-    #[test]
-    fn still_watch_follows_pause_and_resume() {
-        let watch = StillWatch::detached();
-        // No session yet: still, so whatever is on screen is kept.
-        assert!(watch.is_still());
-        assert!(watch.retain(FrameKind::ZeroCopy));
-        assert!(watch.set_still(false));
-        assert!(!watch.set_still(false), "no change, no wake");
-        assert!(!watch.retain(FrameKind::ZeroCopy));
-        assert!(watch.retain(FrameKind::Cpu));
-        let flag = watch.still_flag();
-        assert!(watch.set_still(true));
-        assert!(flag.load(Ordering::Acquire));
-        assert!(watch.retain(FrameKind::ZeroCopy));
-    }
-
-    #[test]
-    fn detached_watch_check_is_a_no_op() {
-        let mut watch = StillWatch::detached();
-        assert!(!watch.check());
-        assert!(watch.is_still());
-    }
-
-    fn temp_dir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "veylo-playback-lifecycle-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn temp_subtitles_removed_on_drop() {
-        let dir = temp_dir();
-        let a = dir.join("a.srt");
-        let b = dir.join("b.vtt");
-        std::fs::write(&a, "1").unwrap();
-        std::fs::write(&b, "2").unwrap();
-        {
-            let mut cleanup = TempSubCleanup::new();
-            cleanup.track(Some(a.clone()));
-            cleanup.track(None);
-            cleanup.push(b.clone());
-            // A file that is already gone is no error.
-            cleanup.push(dir.join("missing.srt"));
-            assert_eq!(cleanup.len(), 3);
-        }
-        assert!(!a.exists() && !b.exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn absorbed_files_follow_the_new_owner() {
-        let dir = temp_dir();
-        let a = dir.join("c.ass");
-        std::fs::write(&a, "x").unwrap();
-        let mut session = TempSubCleanup::new();
-        let mut open = TempSubCleanup::new();
-        open.push(a.clone());
-        session.absorb(open);
-        assert!(a.exists(), "the drained open must not remove it");
-        assert_eq!(session.paths(), std::slice::from_ref(&a));
-        session.clean();
-        assert!(!a.exists());
-        assert!(session.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
