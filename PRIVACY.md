@@ -116,9 +116,9 @@ players); never your account, history or settings.
 - **Stremio import:** if you choose to import your add-ons from a Stremio account, the email and
   password you type are sent once to Stremio's API (`api.strem.io`) to fetch your add-on list, then
   Veylo logs that session out. Nothing is stored.
-- **Update checks:** at launch, Veylo asks GitHub's API (`api.github.com`) for the latest release,
-  and downloads updates only from GitHub (`github.com` and its release servers), refusing any file
-  whose SHA-256 checksum doesn't match.
+- **Update checks:** at launch and every few hours while it is open, Veylo asks GitHub's API
+  (`api.github.com`) for the latest release, and downloads updates only from GitHub (`github.com`
+  and its release servers), refusing any file whose SHA-256 checksum doesn't match.
 
 **Legal basis:** these requests are what you ask the app to do, made by your device; the Veylo
 maintainer does not receive or store them.

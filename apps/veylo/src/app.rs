@@ -51,7 +51,8 @@ enum Msg {
     Picks(u64, Films, Box<brain::Brain>),
     MoodApplied(String, Option<Vec<f32>>),
     Results(u64, Result<(Films, Vec<String>), ()>),
-    Update(Option<crate::updater::Release>),
+    /// A newer release was found.
+    Update(crate::updater::Release),
     /// Install answered (the desktop app quits instead when the helper took over).
     UpdateDone(Result<crate::updater::Outcome, String>),
     /// A `stremio://` or `veylo://` add-on link's manifest, read for the confirmation dialog.
@@ -666,8 +667,12 @@ impl App {
             a.update = Some(crate::updater::Release::preview("9.9.9"));
             a.update_step = step;
         } else if crate::updater::enabled() {
-            a.jobs
-                .run(async { Msg::Update(crate::updater::check().await) });
+            let jobs = a.jobs.clone();
+            if let Ok(runtime) = backend::runtime() {
+                runtime.spawn(crate::updater::watch(move |release| {
+                    jobs.post(Msg::Update(release))
+                }));
+            }
         }
         a
     }
@@ -1887,7 +1892,7 @@ impl App {
                     }
                 }
                 Msg::Update(release) => {
-                    self.update = release;
+                    crate::updater::offer_found(&mut self.update, &mut self.update_step, release);
                 }
                 Msg::UpdateDone(result) => {
                     self.update_step = crate::updater::Step::after(result);
