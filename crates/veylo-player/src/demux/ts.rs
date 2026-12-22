@@ -822,23 +822,6 @@ fn acmod_channels(acmod: u32) -> u16 {
     [2, 1, 2, 3, 3, 4, 4, 5][(acmod & 7) as usize]
 }
 
-/// MPEG audio Layer II (most DVB sound) shares its stream types with MP3 but
-/// needs another decoder; the first whole frame in `data` tells them apart.
-fn is_layer_2(data: &[u8]) -> bool {
-    let layer_2 = |i: usize| (data[i + 1] >> 1) & 0x03 == 2;
-    (0..data.len().saturating_sub(3))
-        .find(|&i| {
-            // Followed by another frame, or by the end: not a chance match.
-            parse_mpeg_audio_header(&data[i..])
-                .and_then(|h| data.get(i + h.frame_len..))
-                .is_some_and(|next| next.len() < 2 || next[..2] == data[i..i + 2])
-        })
-        .is_some_and(layer_2)
-}
-
-/// Codec name of MPEG audio Layer II tracks.
-const MP2: &str = "mp2";
-
 /// Finds the first complete-looking frame header of `codec` in `data`.
 fn first_audio_header(codec: &AudioCodec, data: &[u8]) -> Option<AudioFrameHeader> {
     (0..data.len().saturating_sub(3)).find_map(|i| split_header(codec, &data[i..]))
@@ -848,7 +831,6 @@ fn split_header(codec: &AudioCodec, b: &[u8]) -> Option<AudioFrameHeader> {
     match codec {
         AudioCodec::Aac => parse_adts_header(b),
         AudioCodec::Mp3 => parse_mpeg_audio_header(b),
-        AudioCodec::Unknown(id) if id == MP2 => parse_mpeg_audio_header(b),
         _ => None,
     }
 }
@@ -1343,7 +1325,6 @@ struct StreamProbe {
     video_size: Option<(u32, u32)>,
     pts: Vec<u64>,
     audio: Option<(u32, u16, u8)>,
-    layer_2: bool,
 }
 
 /// MPEG-2 Transport Stream demuxer.
@@ -1555,11 +1536,6 @@ impl TsDemuxer {
             }
             sound
         });
-        for a in &mut d.audio_streams {
-            if probes.get(&a.pid).is_some_and(|p| p.layer_2) {
-                a.codec = AudioCodec::Unknown(MP2.into());
-            }
-        }
         d.audio = (!d.audio_streams.is_empty()).then_some(0);
         if d.video.is_none() && d.audio.is_none() {
             return Err(nothing_to_play());
@@ -1802,11 +1778,6 @@ impl TsDemuxer {
                                     crate::audio::probe_format(codec, &payload)
                                         .map(|(r, c)| (r, c, 0))
                                 }
-                                AudioCodec::Mp3 => {
-                                    p.layer_2 = is_layer_2(&payload);
-                                    first_audio_header(codec, &payload)
-                                        .map(|h| (h.sample_rate, h.channels.max(1), 0))
-                                }
                                 _ => first_audio_header(codec, &payload)
                                     .map(|h| (h.sample_rate, h.channels.max(1), h.object_type)),
                             };
@@ -2022,12 +1993,7 @@ impl TsDemuxer {
             is_keyframe: true,
             data,
         };
-        let split = match &codec {
-            AudioCodec::Aac | AudioCodec::Mp3 => true,
-            AudioCodec::Unknown(id) => id == MP2,
-            _ => false,
-        };
-        if !split {
+        if !matches!(codec, AudioCodec::Aac | AudioCodec::Mp3) {
             let pts = pes_secs.or(self.splitter.next_secs).unwrap_or(0.0);
             self.queue.push_back(packet(pts, 0.0, payload));
             return;
@@ -4003,39 +3969,6 @@ mod tests {
         let read = read.load(Ordering::Relaxed);
         assert!(read < 3 << 20, "{read} bytes read by open()");
         remove(&path);
-    }
-
-    #[test]
-    fn ffmpeg_mp2_is_told_from_mp3() {
-        for (encoder, codec) in [
-            ("mp2", AudioCodec::Unknown("mp2".into())),
-            ("libmp3lame", AudioCodec::Mp3),
-        ] {
-            let args = [
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:sample_rate=48000:duration=1",
-                "-c:a",
-                encoder,
-                "-f",
-                "mpegts",
-            ];
-            let Some(path) = ffmpeg_sample(&format!("layer_{encoder}.ts"), &args) else {
-                continue;
-            };
-            let mut d = TsDemuxer::open(&path).unwrap();
-            let a = d.info().audio.clone().unwrap();
-            assert_eq!((a.codec, a.sample_rate), (codec, 48_000));
-            // Whole frames of 24 ms, one per packet.
-            let all = collect(&mut d);
-            assert!(all.len() >= 41, "{encoder}: {} packets", all.len());
-            assert!(all.iter().all(|p| {
-                parse_mpeg_audio_header(&p.data).is_some_and(|h| h.frame_len == p.data.len())
-                    && (p.duration_secs - 0.024).abs() < 1e-9
-            }));
-            remove(&path);
-        }
     }
 
     #[test]
