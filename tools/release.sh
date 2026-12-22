@@ -40,10 +40,8 @@
 #   VEYLO_KEYSTORE_PASS       its password, or VEYLO_KEYSTORE_PASS_FILE (default ~/.config/veylo/release.pass)
 #   VEYLO_SIGN=0              leave APKs as unsigned-<asset> (CI signs them in a separate job)
 # Built in (option_env!): VEYLO_FIREBASE_API_KEY / VEYLO_FIREBASE_PROJECT / VEYLO_GOOGLE_WEB_CLIENT
-# (accounts) and VEYLO_SENTRY_DSN, from the environment or ~/.config/veylo/{firebase.env,sentry-dsn};
-# VEYLO_RELEASE_BUILD=1 marks a release build (the app offers updates only then).
-# Debug files: VEYLO_SYMBOLS_DIR collects the unstripped binaries for a later upload step (CI);
-# without it they go to Sentry when the sentry CLI is signed in (VEYLO_SENTRY_UPLOAD=0 skips that).
+# (accounts), from the environment or ~/.config/veylo/firebase.env; VEYLO_RELEASE_BUILD=1 marks a
+# release build (the app offers updates only then).
 set -euo pipefail
 . "$(dirname "$0")/native/common.sh"
 REPO=${VEYLO_REPO:-Aleinto97/veylo-releases}
@@ -96,41 +94,15 @@ stage="$work/stage"
 trap 'rm -rf -- "${work:?}"' EXIT
 mkdir -p "$stage" "$out_dir"
 
-# Accounts and crash reports are compiled in from the owner's local config when the environment
-# doesn't carry them (CI passes secrets); without them the build just lacks those. Never printed.
+# Accounts are compiled in from the owner's local config when the environment doesn't carry them
+# (CI passes secrets); without it the build just has no Account section. Never printed.
 if [ -z "${VEYLO_FIREBASE_API_KEY:-}" ] && [ -r "$HOME/.config/veylo/firebase.env" ]; then
     set -a; . "$HOME/.config/veylo/firebase.env"; set +a
 fi
-if [ -z "${VEYLO_SENTRY_DSN:-}" ] && [ -r "$HOME/.config/veylo/sentry-dsn" ]; then
-    VEYLO_SENTRY_DSN=$(tr -d '[:space:]' < "$HOME/.config/veylo/sentry-dsn")
-fi
-export VEYLO_SENTRY_DSN=${VEYLO_SENTRY_DSN:-}
 export VEYLO_RELEASE_BUILD=1
 if [ "$target_mode" != publish ]; then
     [ -n "${VEYLO_FIREBASE_API_KEY:-}" ] || echo "note: no Firebase config; sign-in will be unavailable in this build" >&2
 fi
-
-# Debug files (symbols) go to Sentry so crashes can be symbolicated; skipped without a signed-in CLI.
-# With VEYLO_SYMBOLS_DIR they are only collected there (CI uploads them in a step of its own).
-upload_symbols() {
-    if [ "${VEYLO_SENTRY_UPLOAD:-1}" = 0 ]; then echo "note: debug file upload skipped (VEYLO_SENTRY_UPLOAD=0)" >&2; return 0; fi
-    if [ -n "${VEYLO_SYMBOLS_DIR:-}" ]; then
-        local f n
-        mkdir -p "$VEYLO_SYMBOLS_DIR"
-        for f in "$@"; do
-            n=$(find "$VEYLO_SYMBOLS_DIR" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')
-            mkdir -p "$VEYLO_SYMBOLS_DIR/$n"
-            cp -R "$f" "$VEYLO_SYMBOLS_DIR/$n/"
-        done
-        return 0
-    fi
-    if command -v sentry >/dev/null && { [ -n "${SENTRY_AUTH_TOKEN:-}" ] || sentry auth status >/dev/null 2>&1; }; then
-        SENTRY_ORG="${SENTRY_ORG:-veylo-sza}" SENTRY_PROJECT="${SENTRY_PROJECT:-veylo-flutter}" \
-            sentry debug-files upload "$@" || echo "warning: debug file upload to Sentry failed" >&2
-    else
-        echo "note: debug files not uploaded (sentry CLI not signed in)" >&2
-    fi
-}
 
 picks() { "$py" "$root/tools/picks-ai/fetch.py" "$@" >/dev/null; }
 
@@ -180,7 +152,6 @@ build_linux() {   # $1 x64|arm64
     picks "$picks_target"
     cargo_app -- build --release --locked --bin veylo
     local bin="$target_dir/release/veylo"
-    upload_symbols "$bin"
     local bundle="$work/linux/veylo"
     rm -rf "$work/linux"
     mkdir -p "$bundle/icons"
@@ -214,9 +185,6 @@ build_windows() {
     # CARGO_ENCODED_RUSTFLAGS replaces apps/veylo/.cargo/config.toml's flags: keep the static CRT here.
     cargo_app -C target-feature=+crt-static -- build --release --locked --bin veylo
     local rel="$target_dir/release"
-    local syms=("$rel/veylo.exe")
-    [ -f "$rel/veylo.pdb" ] && syms+=("$rel/veylo.pdb")
-    upload_symbols "${syms[@]}"
     local win="$work/win"
     rm -rf "$win"
     mkdir -p "$win"
@@ -255,8 +223,6 @@ build_macos() {
     picks macos-arm64
     MACOSX_DEPLOYMENT_TARGET=$MIN_MACOS cargo_app -- build --release --locked --bin veylo
     local bin="$target_dir/release/veylo"
-    dsymutil "$bin" -o "$work/veylo.dSYM"
-    upload_symbols "$bin" "$work/veylo.dSYM"
     local bundle="$work/mac/Veylo.app"
     rm -rf "$work/mac"
     local c="$bundle/Contents"
@@ -346,9 +312,8 @@ sign_apk() {   # $1 unsigned, $2 out, $3 keystore, $4 alias, $5 password file
 build_android() {   # variants: arm64 armv7 x86_64-test
     android_tools
     local v asset
-    rm -rf "$work/apk" "$work/apk-symbols"
-    VEYLO_APK_SYMBOLS="$work/apk-symbols" "$root/tools/native/apk.sh" "$work/apk" "$@"
-    for v in "$work"/apk-symbols/*/libveylo.so; do [ -f "$v" ] && upload_symbols "$v"; done
+    rm -rf "$work/apk"
+    "$root/tools/native/apk.sh" "$work/apk" "$@"
     built_assets=()
     for v in "$@"; do
         case "$v" in

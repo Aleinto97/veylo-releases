@@ -18,8 +18,7 @@
 #   build-tools  BUILD_TOOLS_VERSION (default: the newest installed; release.yml installs 36.0.0)
 #   platforms    ANDROID_PLATFORM    (default: the newest installed android-NN, at least 34)
 #   NDK          ANDROID_NDK_HOME, else ndk/NDK_VERSION, else the newest installed
-# VEYLO_CARGO / CARGO_TARGET_DIR as in tools/native/common.sh; VEYLO_APK_SYMBOLS=<dir> keeps each
-# unstripped libveylo.so there (<dir>/<abi>/libveylo.so) for crash symbolication.
+# VEYLO_CARGO / CARGO_TARGET_DIR as in tools/native/common.sh.
 # Every APK is checked before it is written (tools/native/check.py apk): identity, launcher alias,
 # permissions, TV entry, link filters, exactly one ABI, stored and 16 KB aligned libveylo.so, no
 # libraries it does not ship, licences, and the classes the Rust side calls.
@@ -128,7 +127,6 @@ assemble() {   # $1 variant, $2 abi, $3 rust target, $4 clang prefix, $5 asset n
     local variant=$1 abi=$2 t=$3 clang=$4 asset=$5 kind=$6 so
     so=$(build_so "$t" "$clang" "$kind")
     [ -f "$so" ] || { echo "cargo made no $so" >&2; exit 1; }
-    if [ -n "${VEYLO_APK_SYMBOLS:-}" ]; then mkdir -p "$VEYLO_APK_SYMBOLS/$abi"; cp "$so" "$VEYLO_APK_SYMBOLS/$abi/libveylo.so"; fi
     "$ndk_bin/llvm-strip" --strip-debug -o "$work/libveylo-$abi.so" "$so"
     [ -f "$work/base-$kind.apk" ] || link_base "$kind"
     "$py" - "$work/base-$kind.apk" "$work/dex/classes.dex" "$work/libveylo-$abi.so" "$abi" "$work/unaligned-$abi.apk" <<'PY'
