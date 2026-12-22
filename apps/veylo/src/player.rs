@@ -449,8 +449,6 @@ pub struct Session {
     last_warning: Option<String>,
     /// The automatic switch to the next source after a failed open was made.
     fallback_tried: bool,
-    /// The error panel was up last frame (its first frame focuses Retry on a TV).
-    notice_shown: bool,
     /// Touch gestures on the picture.
     gestures: Gestures,
     /// Whether the HUD showed before the last single tap (a double tap puts it back).
@@ -601,7 +599,6 @@ impl Session {
             flash: None,
             last_warning: None,
             fallback_tried: false,
-            notice_shown: false,
             gestures: Gestures::default(),
             hud_before_tap: None,
             tap_hidden: false,
@@ -1104,11 +1101,13 @@ impl Session {
         let tv = crate::is_tv();
         let focused = ctx.memory(|m| m.focused());
         // A television's remote drives the player's own TV controls (see `tv`), unless a
-        // panel, a wait or an error has the screen.
+        // panel, a wait or an error (also an end without one picture) has the screen.
+        let stillborn = s.ended && !self.seen;
         let tv_live = tv
             && self.menu.is_none()
             && self.busy.is_none()
             && !self.failed
+            && !stillborn
             && !self.in_pip
             && !fatal_error(s.error.as_deref());
         let mut tv_outs = vec![];
@@ -1430,6 +1429,7 @@ impl Session {
         }
         let forced = self.failed
             || fatal
+            || stillborn
             || self.busy.is_some()
             || self.menu.is_some()
             || self.remote.scrub.is_some();
@@ -1506,7 +1506,7 @@ impl Session {
         } else {
             None
         };
-        let dead = self.failed || fatal || s.ended && !self.seen;
+        let dead = self.failed || fatal || stillborn;
         // Why it failed, in fixed English: never the engine's own text (it can carry a link).
         let kind = if fatal {
             playback::classify_error(s.error.as_deref().unwrap_or_default())
@@ -1565,11 +1565,10 @@ impl Session {
             buttons.push(NoticeButton::Close);
             Notice::new(ui, safe, &hud, &hint, &buttons)
         });
-        if notice.is_some() && !self.notice_shown && tv {
+        if let Some(n) = notice.as_ref().filter(|_| tv && self.menu.is_none()) {
             // A remote lands on Retry; a press never acts blind.
-            self.want_focus = Some(hid.with(NoticeButton::Retry.key()));
+            self.want_focus = n.travel(&ctx, hid).or(self.want_focus);
         }
-        self.notice_shown = notice.is_some();
         let (notice_y, centre_y) = match &notice {
             Some(n) => {
                 let top = (safe.center().y - (n.size.y + 108. * hud.u) / 2.)
@@ -3371,6 +3370,9 @@ fn warning_notice(warning: &str, seen: bool) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    /// Tests that put a session on screen take turns: its number is the app's (`SESSION`).
+    static ON_SCREEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A context with the player's type faces (egui's own stand in for them).
     fn context() -> egui::Context {
         let ctx = egui::Context::default();
@@ -3403,6 +3405,115 @@ mod tests {
             ..Default::default()
         }
     }
+    /// A film on a television, driven by the remote.
+    struct Sofa {
+        ctx: egui::Context,
+        presenter: super::VideoPresenter,
+        session: super::Session,
+        _turn: std::sync::MutexGuard<'static, ()>,
+    }
+    impl Drop for Sofa {
+        fn drop(&mut self) {
+            crate::TEST_TV.set(false);
+        }
+    }
+    impl Sofa {
+        /// The second of three episodes (180 silent seconds), from `at`, with auto next off.
+        fn new(at: f64) -> Self {
+            use super::*;
+            let turn = ON_SCREEN.lock().unwrap_or_else(|e| e.into_inner());
+            crate::init_test_backend();
+            crate::TEST_TV.set(true);
+            let ctx = context();
+            let presenter = VideoPresenter::new_unavailable();
+            let mut session = Session::open(
+                concat!(env!("CARGO_MANIFEST_DIR"), "/assets/colour-bars.mp4").into(),
+                vec![],
+                "Bars".into(),
+                None,
+                at,
+                false,
+                &presenter,
+                ctx.clone(),
+                CancelToken::new(),
+            )
+            .unwrap();
+            let episodes: Vec<_> = (1..=3)
+                .map(|n| backend::Episode {
+                    id: format!("e{n}"),
+                    season: 1,
+                    number: n,
+                    title: String::new(),
+                    thumbnail: String::new(),
+                    overview: String::new(),
+                    released: String::new(),
+                })
+                .collect();
+            session.set_lineup(Lineup {
+                episodes: EpisodeChoices::new(&episodes, "e2"),
+                ..Default::default()
+            });
+            session.auto_next = false;
+            session.activate().unwrap();
+            let mut sofa = Self {
+                ctx,
+                presenter,
+                session,
+                _turn: turn,
+            };
+            sofa.until("the picture shows", |s| s.session.seen);
+            sofa
+        }
+        fn state(&self) -> std::sync::Arc<super::EngineState> {
+            self.session.handle.as_ref().unwrap().state_arc()
+        }
+        fn press(&mut self, keys: &[egui::Key]) -> Option<super::PlayerAction> {
+            let mut out = None;
+            let (session, presenter) = (&mut self.session, &self.presenter);
+            let _ = crate::run_headless(&self.ctx, input(keys), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    if let Some(a) = session.show(ui, presenter, true) {
+                        out = Some(a);
+                    }
+                });
+            });
+            out
+        }
+        fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+            let start = super::Instant::now();
+            while !done(self) {
+                assert!(start.elapsed().as_secs() < 20, "{what}");
+                assert!(self.press(&[]).is_none(), "{what}: nothing was pressed");
+                std::thread::sleep(super::Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// Regression: a file that ended without one picture left Retry and Close out of the remote's
+    /// reach, and a press towards the controls behind them lost it for good.
+    #[test]
+    fn the_remote_stays_on_retry_and_close() {
+        use super::*;
+        let mut tv = Sofa::new(177.);
+        tv.until("the end", |t| t.state().ended);
+        // As if no picture had come.
+        tv.presenter = VideoPresenter::new_unavailable();
+        tv.session.fallback = None;
+        tv.session.seen = false;
+        tv.press(&[]);
+        let lit = tv.ctx.memory(|m| m.focused());
+        assert!(lit.is_some());
+        for key in [Key::ArrowLeft, Key::ArrowUp] {
+            assert!(tv.press(&[key]).is_none());
+            assert_eq!(tv.ctx.memory(|m| m.focused()), lit);
+        }
+        for key in [Key::ArrowDown, Key::ArrowRight, Key::ArrowDown] {
+            assert!(tv.press(&[key]).is_none());
+        }
+        let left = tv.press(&[Key::Enter]);
+        assert!(matches!(left, Some(PlayerAction::Close)));
+    }
+
     /// Regression: a panel never followed the remote. The lit row walked off its bottom, a long
     /// series opened at its first episode, and one panel opened where another was left.
     #[test]
@@ -3503,6 +3614,7 @@ mod tests {
     #[test]
     fn a_late_cancelled_open_leaves_the_playing_film_alone() {
         use super::*;
+        let _turn = ON_SCREEN.lock().unwrap_or_else(|e| e.into_inner());
         crate::init_test_backend();
         let presenter = VideoPresenter::new_unavailable();
         // A silent clip: no test may be heard.
