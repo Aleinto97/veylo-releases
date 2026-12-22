@@ -578,9 +578,14 @@ const GAP_FILL_MAX_SECS: f64 = 5.0;
 /// A longer gap may be one bad timestamp: it is filled only after this much
 /// audio in a row says the same ...
 const HOLE_CONFIRM_SECS: f64 = 0.15;
-/// ... and up to this length (the silence is queued as samples: 23 MB of
-/// stereo); beyond it is a discontinuity to ignore.
+/// ... and up to this length in stereo; beyond it is a discontinuity to
+/// ignore. The silence is queued as samples (23 MB), so more channels fill
+/// proportionally less: a 32-bit television has little memory to spare.
 const HOLE_FILL_MAX_SECS: f64 = 60.0;
+
+fn hole_fill_max_secs(channels: usize) -> f64 {
+    (HOLE_FILL_MAX_SECS * 2.0 / channels.max(2) as f64).max(GAP_FILL_MAX_SECS)
+}
 
 /// Largest audio delay either way, in seconds (see [`AudioOutput::set_delay`]).
 pub const MAX_AUDIO_DELAY_SECS: f64 = 5.0;
@@ -1108,6 +1113,9 @@ struct Inner {
     callback_ring: Mutex<Ring>,
     /// [`now_ms`] of the last unpaused callback (stall watchdog).
     last_callback_ms: AtomicU64,
+    /// Paused since the last callback: some backends stop calling while
+    /// paused, which is no outage.
+    was_paused: AtomicBool,
     paused: AtomicBool,
     /// Linear output volume as `f64` bits (`1.0` = 100%).
     volume: AtomicU64,
@@ -1261,6 +1269,7 @@ impl Inner {
             catch_up: AtomicBool::new(false),
             callback_ring: Mutex::new(Ring::new()),
             last_callback_ms: AtomicU64::new(NEVER),
+            was_paused: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             volume: AtomicU64::new(1.0f64.to_bits()),
             muted: AtomicBool::new(false),
@@ -1279,6 +1288,13 @@ impl Inner {
             gap_fills: AtomicU64::new(0),
             gap_fill_frames: AtomicU64::new(0),
             device_latency_bits: AtomicU64::new(0.0f64.to_bits()),
+        }
+    }
+
+    fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+        if paused {
+            self.was_paused.store(true, Ordering::Release);
         }
     }
 
@@ -1465,7 +1481,7 @@ impl Inner {
             // is a hole in the track.
             let tail = ps.base_pts + ps.pushed as f64 / f64::from(rate);
             let drift = frame.pts_secs - tail;
-            let hole = drift > GAP_FILL_MAX_SECS && drift <= HOLE_FILL_MAX_SECS;
+            let hole = drift > GAP_FILL_MAX_SECS && drift <= hole_fill_max_secs(out_ch);
             let confirmed = hole && ps.hole_secs >= HOLE_CONFIRM_SECS;
             ps.hole_secs = if hole && !confirmed {
                 ps.hole_secs + (mixed.len() / out_ch) as f64 / f64::from(rate)
@@ -1721,6 +1737,9 @@ impl Inner {
         if device_latency.is_finite() {
             self.device_latency_bits
                 .store(device_latency.to_bits(), Ordering::Relaxed);
+        }
+        if self.was_paused.swap(false, Ordering::AcqRel) {
+            rs.last_callback = None;
         }
         if rs.last_callback.is_some_and(|t| t.elapsed() >= OUTAGE_MIN) {
             // The device was gone (every backend reopens it by itself).
@@ -2716,7 +2735,7 @@ impl AudioOutput {
     /// Output silence and stop consuming while paused. The clock is paused
     /// separately via [`MasterClock::set_paused`].
     pub fn set_paused(&self, paused: bool) {
-        self.inner.paused.store(paused, Ordering::Release);
+        self.inner.set_paused(paused);
         #[cfg(target_os = "linux")]
         if let OutputBackend::Pulse(p) = &self.backend {
             p.set_paused(paused);
@@ -3313,6 +3332,38 @@ mod tests {
             assert!((inner.lock_render().head_pts() - after).abs() < 0.05);
         }
         assert!((inner.buffered_secs() - 2.0).abs() < 0.1);
+    }
+
+    /// Regression: a backend that makes no callbacks while paused looked like one whose device
+    /// was gone, and sound was dropped when the device was slow to start again.
+    #[test]
+    fn a_pause_without_callbacks_loses_no_sound() {
+        let clock = paused_clock();
+        clock.set_time(0.0);
+        clock.set_paused(false);
+        let inner = Inner::new(48_000, 48_000, 2, Arc::clone(&clock));
+        for i in 0..30 {
+            inner
+                .push(&frame(f64::from(i) * 0.1, 48_000, 2, 4_800, 0.1))
+                .unwrap();
+        }
+        let mut out = vec![0.0f32; 1_024];
+        inner.render(&mut out, 0.02);
+        clock.set_paused(true);
+        inner.set_paused(true);
+        std::thread::sleep(OUTAGE_MIN);
+        let queued = inner.buffered_secs();
+        inner.set_paused(false);
+        clock.set_paused(false);
+        // The device takes its time.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        inner.render(&mut out, 0.02);
+        let played = queued - inner.buffered_secs();
+        assert!(played < 0.05, "{played} s went");
+        // An outage right after it is still one.
+        std::thread::sleep(OUTAGE_MIN);
+        inner.render(&mut out, 0.02);
+        assert!(queued - inner.buffered_secs() > 0.4);
     }
 
     #[test]
