@@ -1,5 +1,5 @@
-//! What the app keeps in its own folder besides the library: settings.json, tonight's Picks duel
-//! (picks-duel.json) and the search history (search-history.json).
+//! What the app keeps in its own folder besides the library: settings.json and the search history
+//! (search-history.json).
 use super::*;
 
 // ---------------------------------------------------------------- settings
@@ -1340,34 +1340,8 @@ pub async fn genre_candidates(genre: &str) -> Vec<Media> {
     .unwrap_or_default()
 }
 
-pub(super) fn duel_state_path() -> PathBuf {
-    backend().data_dir.join("picks-duel.json")
-}
-
-/// Tonight in Picks, kept across tabs and restarts: the filters, the night it belongs to, the
-/// cards on screen and what you kept and starred.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct DuelState {
-    pub kind: Option<String>,
-    pub style: String,
-    pub genres: Vec<String>,
-    pub from: String,
-    pub to: String,
-    /// The night (the brain's session) and when it was last played.
-    pub night: u64,
-    pub last: i64,
-    pub round: u32,
-    pub streak: u32,
-    pub shown: Vec<String>,
-    pub left: Option<Media>,
-    pub right: Option<Media>,
-    /// Titles kept at least once tonight, and the ones that won their way onto the shortlist.
-    pub kept: Vec<Media>,
-    pub starred: Vec<Media>,
-}
-
 /// A title as JSON that `Media::from_json` reads back unchanged, without a series' episode list
-/// (hundreds of entries the duel never reads back: its cards load the title's metadata).
+/// (hundreds of entries nothing reads back from here).
 pub(super) fn media_json(m: &Media) -> Value {
     let mut o: serde_json::Map<String, Value> = m
         .raw
@@ -1426,85 +1400,6 @@ pub fn flush_writes() {
     for (path, text) in batch {
         let _ = write_private_file(&path, text.as_bytes());
     }
-}
-
-pub fn save_duel(d: &DuelState) {
-    let m = |x: &Option<Media>| x.as_ref().map(media_json).unwrap_or(Value::Null);
-    let list = |l: &[Media]| l.iter().map(media_json).collect::<Vec<_>>();
-    write_soon(duel_state_path(), json!({"version": 3, "kind": d.kind, "style": d.style, "genres": d.genres, "genre": d.genres.first(), "from": d.from, "to": d.to,
-        "night": d.night.to_string(), "last": d.last, "round": d.round, "streak": d.streak, "shown": d.shown,
-        "left": m(&d.left), "right": m(&d.right), "kept": list(&d.kept), "starred": list(&d.starred)}).to_string());
-}
-
-pub fn load_duel() -> Option<DuelState> {
-    flush_writes();
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(duel_state_path()).ok()?).ok()?;
-    let m = |k: &str| {
-        (!v[k].is_null())
-            .then(|| Media::from_json(&v[k], ""))
-            .flatten()
-    };
-    let list = |k: &str| {
-        v[k].as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|x| Media::from_json(x, ""))
-            .collect::<Vec<_>>()
-    };
-    // An earlier duel's suggested pick carries on as the card you kept.
-    let winner = m("winner");
-    let genres: Vec<String> = v["genres"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .filter(|g| !g.is_empty())
-        .or_else(|| v["genre"].as_str().map(|g| vec![g.to_owned()]))
-        .unwrap_or_default();
-    Some(DuelState {
-        // "anime" was a type before Style existed: it is the Animation style now.
-        kind: v["kind"]
-            .as_str()
-            .filter(|k| *k != "anime")
-            .map(str::to_owned),
-        style: if v["kind"] == "anime" {
-            "animation".into()
-        } else {
-            v["style"].as_str().unwrap_or("live").to_owned()
-        },
-        genres,
-        from: s(&v, "from"),
-        to: s(&v, "to"),
-        night: v["night"]
-            .as_str()
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(0),
-        last: v["last"].as_i64().unwrap_or(0),
-        round: v["round"].as_u64().unwrap_or(0) as u32,
-        streak: v["streak"].as_u64().unwrap_or(0) as u32,
-        shown: v["shown"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect(),
-        left: m("left").or_else(|| winner.clone()),
-        right: m("right"),
-        kept: {
-            let mut k = list("kept");
-            if let Some(w) = winner {
-                if !k.iter().any(|x| x.key() == w.key()) {
-                    k.push(w);
-                }
-            }
-            k
-        },
-        starred: list("starred"),
-    })
 }
 
 // ---------------------------------------------------------------- search history

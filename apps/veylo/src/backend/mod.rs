@@ -6,7 +6,7 @@
 //!
 //! This file holds core access, catalogues, the title page, Picks, Search and viewing history;
 //! `sources` (Play's choice), `subtitles` (online subtitles, skip times), `metadata` (posters,
-//! BetterPosters, TMDB, TVmaze) and `store` (settings, tonight's duel, search history) hold the
+//! BetterPosters, TMDB, TVmaze) and `store` (settings, search history) hold the
 //! rest, all re-exported here as `crate::backend::*`.
 
 use crate::picks_rules::Style;

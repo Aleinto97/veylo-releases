@@ -1,9 +1,8 @@
-//! Local title embeddings (bge-small-en-v1.5). Optional public metadata is fetched separately in
-//! the background; inference never calls an AI service or exposes provider URLs or credentials.
-//! One bounded CPU session is shared by background checks on every platform.
+//! Local title embeddings (bge-small-en-v1.5). Inference never calls an AI service or exposes
+//! provider URLs or credentials. One bounded CPU session is shared by background checks on every platform.
 use crate::{
     backend::{self, Media},
-    picks_metadata,
+    picks_metadata::clean,
 };
 use anyhow::{anyhow, ensure, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -28,7 +27,6 @@ pub const SPACE_VERSION: &str = "bge-small-en-v1.5-v1";
 pub const DIM: usize = 384;
 const MAX_TOKENS: usize = 256;
 const HEAD_TOKENS: usize = 32;
-const KEYWORD_TOKENS: usize = 64;
 const MAX_ENTRIES: usize = 4096;
 /// Typed queries kept beside the pinned mood anchors.
 const MAX_QUERIES: usize = 256;
@@ -190,11 +188,6 @@ fn cache() -> &'static RwLock<Cache> {
     CACHE.get_or_init(Default::default)
 }
 
-/// Number of embeddings currently loaded in the local cache.
-pub fn embedding_count() -> usize {
-    cache().read().map(|c| c.map.len()).unwrap_or(0)
-}
-
 /// The saved embeddings, read once, before the model is first needed: Picks reads vectors (the
 /// brain's projection, similarity) long before anything new is embedded.
 fn ensure_cache() {
@@ -244,89 +237,65 @@ pub fn all_embeddings() -> Vec<Vec<f32>> {
 }
 
 /// The text a title is embedded from. No genres: they are separate taste features, and leaving
-/// them out lets synopsis and keywords decide the similarity on their own.
+/// them out lets the synopsis decide the similarity on its own.
 struct Parts {
     head: String,
     synopsis: String,
-    keywords: String,
 }
 impl Parts {
-    fn new(m: &Media, extra: &picks_metadata::Extra) -> Option<Self> {
-        let synopsis = picks_metadata::clean(&m.description, 4000);
-        if synopsis.chars().count() < 30 && extra.keywords.is_empty() {
+    fn new(m: &Media) -> Option<Self> {
+        let synopsis = clean(&m.description, 4000);
+        if synopsis.chars().count() < 30 {
             return None;
         }
-        let name = picks_metadata::clean(&m.name, 256);
-        let year = picks_metadata::clean(&m.year, 64);
+        let name = clean(&m.name, 256);
+        let year = clean(&m.year, 64);
         let head = if year.is_empty() {
             format!("{name}.")
         } else {
             format!("{name} ({year}).")
         };
-        let keywords = if extra.keywords.is_empty() {
-            String::new()
-        } else {
-            format!("Keywords: {}.", extra.keywords.join(", "))
-        };
-        Some(Self {
-            head,
-            synopsis,
-            keywords,
-        })
+        Some(Self { head, synopsis })
     }
     /// Hash only inference input; never put a provider URL, token or raw metadata in this cache.
+    /// The line left empty held keywords once: saved embeddings are found by this very text.
     fn key(&self) -> String {
-        let input = format!("{}\n{}\n{}", self.head, self.synopsis, self.keywords);
+        let input = format!("{}\n{}\n", self.head, self.synopsis);
         format!(
             "{MODEL_VERSION}-{}",
             crate::hex(&Sha256::digest(input.as_bytes()))
         )
     }
 }
-fn parts(m: &Media) -> Option<Parts> {
-    Parts::new(m, &picks_metadata::cached(m))
-}
 
-/// The title's embedding, if computed. While refreshed enrichment is still being embedded, the
-/// vector from the unenriched text keeps serving.
+/// The title's embedding, if computed.
 pub fn embedding(m: &Media) -> Option<Vec<f32>> {
     ensure_cache();
-    let (full, base) = text_keys(m)?;
-    let cache = cache().read().ok()?;
-    cache
-        .get(&full)
-        .cloned()
-        .or_else(|| base.and_then(|base| cache.get(&base).cloned()))
+    let key = text_key(m)?;
+    cache().read().ok()?.get(&key).cloned()
 }
 
-/// A title's cache keys (its text with and without enrichment), found by a fast hash of exactly
-/// what goes into them: Picks looks titles up all the time, and cleaning and hashing a synopsis
-/// with SHA-256 each time cost more than the lookup itself. None when there is too little text.
-fn text_keys(m: &Media) -> Option<(String, Option<String>)> {
+/// A title's cache key, found by a fast hash of exactly what goes into it: Picks looks titles up
+/// all the time, and cleaning and hashing a synopsis with SHA-256 each time cost more than the
+/// lookup itself. None when there is too little text.
+fn text_key(m: &Media) -> Option<String> {
     use std::hash::{Hash, Hasher};
-    type Keys = Option<(String, Option<String>)>;
-    static KNOWN: OnceLock<Mutex<std::collections::HashMap<u64, Keys>>> = OnceLock::new();
-    let extra = picks_metadata::cached(m);
+    static KNOWN: OnceLock<Mutex<std::collections::HashMap<u64, Option<String>>>> = OnceLock::new();
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (&m.name, &m.year, &m.description, &extra.keywords).hash(&mut h);
+    (&m.name, &m.year, &m.description).hash(&mut h);
     let print = h.finish();
     let known = KNOWN.get_or_init(Default::default);
-    if let Some(keys) = known.lock().ok().and_then(|k| k.get(&print).cloned()) {
-        return keys;
+    if let Some(key) = known.lock().ok().and_then(|k| k.get(&print).cloned()) {
+        return key;
     }
-    let keys = Parts::new(m, &extra).map(|full| {
-        (
-            full.key(),
-            Parts::new(m, &picks_metadata::Extra::default()).map(|b| b.key()),
-        )
-    });
+    let key = Parts::new(m).map(|p| p.key());
     if let Ok(mut k) = known.lock() {
         if k.len() > 20_000 {
             k.clear();
         }
-        k.insert(print, keys.clone());
+        k.insert(print, key.clone());
     }
-    keys
+    key
 }
 /// Both vectors are unit length, so the dot product is the cosine.
 pub fn cosine(a: &[f32], b: &[f32]) -> f64 {
@@ -341,7 +310,7 @@ pub(crate) fn cache_test_embedding(media: &Media, vector: Vec<f32>) {
     cache()
         .write()
         .unwrap()
-        .insert(parts(media).unwrap().key(), vector);
+        .insert(Parts::new(media).unwrap().key(), vector);
 }
 
 pub fn failed() -> bool {
@@ -503,18 +472,15 @@ impl Embedder {
             .map(|e| e.ids().iter().map(|id| i64::from(*id)).collect())
             .unwrap_or_default())
     }
-    /// The name and keywords keep a reserved share, so a long synopsis never crowds them out.
+    /// The name keeps its place, and a long synopsis is cut to what the model takes.
     fn input_ids(&self, parts: &Parts) -> Result<Vec<i64>> {
         let head = self.encode(&parts.head)?;
-        let keywords = self.encode(&parts.keywords)?;
         let synopsis = self.encode(&parts.synopsis)?;
         let head = &head[..head.len().min(HEAD_TOKENS)];
-        let keywords = &keywords[..keywords.len().min(KEYWORD_TOKENS)];
-        let room = (MAX_TOKENS - 2).saturating_sub(head.len() + keywords.len());
+        let room = (MAX_TOKENS - 2).saturating_sub(head.len());
         let mut ids = vec![self.cls];
         ids.extend(head);
         ids.extend(&synopsis[..synopsis.len().min(room)]);
-        ids.extend(keywords);
         ids.push(self.sep);
         Ok(ids)
     }
@@ -653,8 +619,11 @@ async fn with_embedder<T: Send + 'static>(
             let mut state = EMBEDDER.lock().map_err(|_| anyhow!("Embedder lock"))?;
             let dir = backend::backend_data_dir();
             if state.is_none() {
-                // The earlier classifier's score cache is of no further use.
-                let _ = std::fs::remove_file(dir.join("picks-traits-v1.json"));
+                // The earlier classifier's score cache and the keywords once fetched for titles
+                // are of no further use.
+                for old in ["picks-traits-v1.json", "picks-metadata-v1.json"] {
+                    let _ = std::fs::remove_file(dir.join(old));
+                }
                 ensure_cache();
                 *state = Some(
                     paths()
@@ -682,8 +651,9 @@ async fn with_embedder<T: Send + 'static>(
 
 /// Embed a title (from verification and prefetch); cached titles never rerun.
 pub async fn embed(m: &Media) -> Result<()> {
-    picks_metadata::load().await;
-    let Some(parts) = parts(m) else { return Ok(()) };
+    let Some(parts) = Parts::new(m) else {
+        return Ok(());
+    };
     let id = parts.key();
     ensure_cache();
     if cache().read().ok().is_some_and(|c| c.contains_key(&id)) {
@@ -718,7 +688,7 @@ pub fn missing<'a>(
     titles
         .into_iter()
         .filter(|m| {
-            text_keys(m).is_some_and(|(key, _)| {
+            text_key(m).is_some_and(|key| {
                 !cache().read().is_ok_and(|c| c.contains_key(&key)) && asked.insert(key)
             })
         })
@@ -738,7 +708,6 @@ pub fn hold(on: bool) {
 pub async fn warm(titles: Vec<Arc<Media>>) {
     let most = if crate::is_tv() { 32 } else { 240 };
     tokio::time::sleep(Duration::from_secs(3)).await;
-    picks_metadata::load().await;
     let titles = tokio::task::spawn_blocking(move || missing(&titles, most)).await;
     for m in titles.unwrap_or_default() {
         while HOLD.load(Ordering::Relaxed) {
@@ -758,7 +727,7 @@ pub async fn embed_query(text: &str) -> Result<Vec<f32>> {
     if let Some(v) = query_embedding(text) {
         return Ok(v);
     }
-    let clean = picks_metadata::clean(text, 300);
+    let clean = clean(text, 300);
     ensure!(!clean.is_empty(), "Nothing to embed");
     let id = query_key(text);
     with_embedder(move |embedder, cache_path| {
@@ -780,12 +749,6 @@ pub async fn embed_query(text: &str) -> Result<Vec<f32>> {
     .await
 }
 
-/// Metadata requests stay outside verification/playback; inference itself remains local.
-pub async fn enrich_and_embed(m: &Media) -> Result<()> {
-    picks_metadata::enrich(m).await;
-    embed(m).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -796,11 +759,7 @@ mod tests {
     fn bundled_model_places_similar_titles_closer() {
         let (dir, runtime) = paths().unwrap();
         let mut embedder = Embedder::open(&dir, &runtime).unwrap();
-        let mut embed = |m: &Media| {
-            embedder
-                .embed(&Parts::new(m, &picks_metadata::Extra::default()).unwrap())
-                .unwrap()
-        };
+        let mut embed = |m: &Media| embedder.embed(&Parts::new(m).unwrap()).unwrap();
         let dark = embed(&fixture("Love, Death & Robots", "2019–2025", "Terrifying creatures, wicked surprises and dark comedy converge in this NSFW anthology of animated stories presented by Tim Miller and David Fincher."));
         let similar = embed(&fixture("Castlevania", "2017–2021", "A vampire hunter fights to save a besieged city from an army of otherworldly creatures controlled by Dracula."));
         let light = embed(&fixture("Bob's Burgers", "2011–", "Bob follows a third-generation restaurateur as he runs Bob's Burgers with the help of his wife and their three kids. Bob and his quirky family have big ideas about burgers, but fall short on service and sophistication."));
@@ -817,7 +776,7 @@ mod tests {
         assert!(cosine(&party, &comedy) > cosine(&party, &politics));
     }
     #[test]
-    fn long_synopses_keep_name_and_keywords_within_the_token_budget() {
+    fn long_synopses_keep_the_name_within_the_token_budget() {
         let (dir, runtime) = paths().unwrap();
         let mut embedder = Embedder::open(&dir, &runtime).unwrap();
         let m = fixture(
@@ -825,10 +784,7 @@ mod tests {
             "2020",
             &"Long synopsis. ".repeat(2000),
         );
-        let extra = picks_metadata::Extra {
-            keywords: vec!["psychological horror".into(), "dystopia".into()],
-        };
-        let parts = Parts::new(&m, &extra).unwrap();
+        let parts = Parts::new(&m).unwrap();
         let ids = embedder.input_ids(&parts).unwrap();
         assert!(ids.len() <= MAX_TOKENS);
         let decoded = embedder
@@ -838,17 +794,11 @@ mod tests {
                 &tokenizers::DecodeOptions::keep_specials(),
             )
             .unwrap();
-        assert!(
-            decoded.contains("psychological horror") && decoded.contains("input budget fixture")
-        );
+        assert!(decoded.contains("input budget fixture"));
         assert_eq!(embedder.embed(&parts).unwrap().len(), DIM);
         let mut empty = m.clone();
         empty.description.clear();
-        assert!(
-            Parts::new(&empty, &extra).is_some(),
-            "Keywords can stand in for a missing synopsis"
-        );
-        assert!(Parts::new(&empty, &picks_metadata::Extra::default()).is_none());
+        assert!(Parts::new(&empty).is_none());
     }
     /// Regression: only the first 32 catalogue titles were ever embedded, so a mood moved
     /// those and left the rest where they were.
@@ -965,9 +915,8 @@ mod tests {
     }
     #[test]
     fn cache_key_depends_on_model_and_input() {
-        let extra = picks_metadata::Extra::default();
         let key = |synopsis: &str| {
-            Parts::new(&fixture("Same", "2020", synopsis), &extra)
+            Parts::new(&fixture("Same", "2020", synopsis))
                 .unwrap()
                 .key()
         };
@@ -975,6 +924,15 @@ mod tests {
             key("one synopsis that is long enough"),
             key("another synopsis that is long enough")
         );
-        assert!(key("one synopsis that is long enough").starts_with(MODEL_VERSION));
+        // What installed versions saved is found again under the same key.
+        assert_eq!(
+            key("one synopsis that is long enough"),
+            format!(
+                "{MODEL_VERSION}-{}",
+                crate::hex(&Sha256::digest(
+                    b"Same (2020).\none synopsis that is long enough\n"
+                ))
+            )
+        );
     }
 }

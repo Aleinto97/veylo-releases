@@ -1055,9 +1055,3 @@ pub async fn season_stills(m: &Media, season: i64) -> HashMap<i64, String> {
     }
     out
 }
-
-/// Keyless Picks keywords from Wikidata's subjects, finer genres and settings.
-/// A successful empty list is distinct from a network failure, which enrichment retries later.
-pub(crate) async fn picks_keywords(m: &Media) -> Option<Vec<String>> {
-    wikidata_keywords(m).await
-}

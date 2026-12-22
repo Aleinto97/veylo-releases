@@ -9,7 +9,8 @@
 //! - Two time scales. Lasting taste comes from likes, plays and finishes, and lightly from duels.
 //!   Tonight starts from lasting taste with room to move; duel votes and moods steer it, and
 //!   older votes fade.
-//! - Pairs are chosen by Thompson sampling: draw one plausible taste, show its favourite.
+//! - The pool is ranked by tonight's best guess: the film you keep stays, and the best one not
+//!   shown yet stands against it.
 //! - Everything is replayed from a local event log, so a new projection or embedding model never
 //!   loses what was learned.
 //!
@@ -131,17 +132,6 @@ pub const MOODS: [(&str, &str); 10] = [
 /// A title's identity across sources: its IMDb id, else name and year.
 pub fn id(m: &Media) -> String {
     rules::imdb(m).unwrap_or_else(|| format!("t:{}", rules::title_key(m)))
-}
-
-/// Every name a title goes by: its entry, its IMDb id (or name and year) and its name and year.
-/// A title already shown under any of them counts as shown, whichever source lists it again.
-pub fn identities(m: &Media) -> [String; 3] {
-    [m.key(), id(m), format!("t:{}", rules::title_key(m))]
-}
-
-/// Whether any of a title's names is in `exclude`.
-pub fn excluded(m: &Media, exclude: &HashSet<&str>) -> bool {
-    identities(m).iter().any(|i| exclude.contains(i.as_str()))
 }
 
 /// What the model knows about a title (or a mood): enough to rebuild its features later.
@@ -564,18 +554,6 @@ impl Belief {
             *v += q.min((MAX_VAR - *v).max(0.0));
         }
     }
-    /// One plausible taste drawn from the belief.
-    fn sample(&self) -> Vec<f64> {
-        let z: Vec<f64> = (0..D).map(|_| normal()).collect();
-        match cholesky(&self.cov) {
-            Some(l) => (0..D)
-                .map(|i| self.mu[i] + (0..=i).map(|j| l[i * D + j] * z[j]).sum::<f64>())
-                .collect(),
-            None => (0..D)
-                .map(|i| self.mu[i] + self.cov[i * D + i].max(0.0).sqrt() * z[i])
-                .collect(),
-        }
-    }
 }
 
 /// The probit-moderated chance that a score with this mean and variance is above zero.
@@ -584,32 +562,6 @@ fn prob(mean: f64, var: f64) -> f64 {
 }
 fn sigmoid(x: f64) -> f64 {
     1.0 / (1.0 + (-x.clamp(-40.0, 40.0)).exp())
-}
-
-fn cholesky(a: &[f64]) -> Option<Vec<f64>> {
-    let mut l = vec![0.0; D * D];
-    for i in 0..D {
-        for j in 0..=i {
-            let s: f64 = (0..j).map(|k| l[i * D + k] * l[j * D + k]).sum();
-            if i == j {
-                let d = a[i * D + i] + 1e-9 - s;
-                if d <= 0.0 || !d.is_finite() {
-                    return None;
-                }
-                l[i * D + i] = d.sqrt();
-            } else {
-                l[i * D + j] = (a[i * D + j] - s) / l[j * D + j];
-            }
-        }
-    }
-    Some(l)
-}
-
-fn uniform() -> f64 {
-    ((crate::backend::rand_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-}
-fn normal() -> f64 {
-    (-2.0 * uniform().ln()).sqrt() * (std::f64::consts::TAU * uniform()).cos()
 }
 
 // ---------------------------------------------------------------- events
@@ -702,18 +654,6 @@ pub enum Why {
     Mood(String),
     Explore,
     Fits,
-}
-
-impl Why {
-    pub fn text(&self) -> String {
-        match self {
-            Why::Kept(n) => format!("Close to {n}, which you kept"),
-            Why::Liked(n) => format!("Close to {n}, which you liked"),
-            Why::Mood(m) => format!("Fits tonight's {} mood", m.to_lowercase()),
-            Why::Explore => "Something different, to test your taste".into(),
-            Why::Fits => "Fits your taste so far".into(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1140,45 +1080,6 @@ impl Brain {
             .iter()
             .filter(|e| e.session == self.session && matches!(e.signal, Signal::Keep { .. }))
             .count()
-    }
-
-    // ------------------------------------------------------------ choosing
-
-    /// Thompson sampling: the favourite of one plausible taste, away from `exclude` and from
-    /// near-copies of `against` (a vote between near-copies teaches nothing).
-    fn draw(&self, pool: &[Media], exclude: &[String], against: Option<&Media>) -> Option<Media> {
-        let w = self.tonight.sample();
-        let a_emb = against.and_then(picks_ai::embedding);
-        let mut skip: HashSet<&str> = exclude.iter().map(String::as_str).collect();
-        let a_names = against.map(identities);
-        if let Some(names) = &a_names {
-            skip.extend(names.iter().map(String::as_str));
-        }
-        pool.iter()
-            .filter(|m| !excluded(m, &skip))
-            .filter(|m| match (&a_emb, picks_ai::embedding(m)) {
-                (Some(a), Some(b)) => picks_ai::cosine(a, &b) < 0.97,
-                _ => true,
-            })
-            .map(|m| (dot(&w, &self.features(m)) + 1e-9 * uniform(), m))
-            .max_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, m)| m.clone())
-    }
-    /// Two cards, each the favourite of its own plausible taste.
-    pub fn opening_pair(
-        &self,
-        pool: &[Media],
-        exclude: &[String],
-    ) -> (Option<Media>, Option<Media>) {
-        let first = self.draw(pool, exclude, None);
-        let second = first
-            .as_ref()
-            .and_then(|a| self.draw(pool, exclude, Some(a)));
-        (first, second)
-    }
-    /// The strongest plausible rival for the card you kept.
-    pub fn challenger(&self, pool: &[Media], exclude: &[String], kept: &Media) -> Option<Media> {
-        self.draw(pool, exclude, Some(kept))
     }
 
     // ------------------------------------------------------------ reading the model
@@ -1802,12 +1703,6 @@ impl Brain {
             .filter_map(|i| i.emb.as_deref().map(<[f32]>::to_vec))
             .collect()
     }
-    pub fn item_embedding_count(&self) -> usize {
-        self.items
-            .values()
-            .filter(|i| !i.mood && i.emb.is_some())
-            .count()
-    }
 }
 
 /// Mood words embedded by the local model (once; cached with the titles' embeddings).
@@ -1847,6 +1742,26 @@ pub fn reset() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a valid covariance has one.
+    fn cholesky(a: &[f64]) -> Option<Vec<f64>> {
+        let mut l = vec![0.0; D * D];
+        for i in 0..D {
+            for j in 0..=i {
+                let s: f64 = (0..j).map(|k| l[i * D + k] * l[j * D + k]).sum();
+                if i == j {
+                    let d = a[i * D + i] + 1e-9 - s;
+                    if d <= 0.0 || !d.is_finite() {
+                        return None;
+                    }
+                    l[i * D + i] = d.sqrt();
+                } else {
+                    l[i * D + j] = (a[i * D + j] - s) / l[j * D + j];
+                }
+            }
+        }
+        Some(l)
+    }
 
     fn media(name: &str, kind: &str, year: &str, genres: &[&str]) -> Media {
         rules::tidy(Media::from_json(&json!({"id": format!("brain-test:{name}"), "type": kind, "name": name, "releaseInfo": year, "genres": genres,
@@ -1935,14 +1850,6 @@ mod tests {
         let pool = vec![fresh_dark.clone(), fresh_light.clone()];
         let reference = brain.reference(&pool);
         assert!(brain.match_of(&fresh_dark, &reference) > 0.6);
-        // Thompson sampling mostly follows the votes, yet still explores.
-        let kept = embedded("steer kept", 0, 9);
-        let wins = (0..200)
-            .filter(|_| {
-                brain.challenger(&pool, &[], &kept).map(|m| m.id) == Some(fresh_dark.id.clone())
-            })
-            .count();
-        assert!(wins > 140, "dark challenger {wins}/200");
         assert!(brain.learning(&pool, &reference) > 0.05);
         // Duels count lightly for lasting taste, fully for tonight.
         assert!(
@@ -2222,56 +2129,17 @@ mod tests {
     }
 
     #[test]
-    fn a_title_shown_from_one_source_is_not_drawn_again_from_another() {
-        let brain = Brain::default();
+    fn a_title_listed_by_several_sources_is_in_the_pool_once() {
         let from = |addon: &str, year: &str| {
             Media::from_json(&json!({"id": "tt0111161", "type": "movie", "name": "Same Film", "releaseInfo": year}), addon).unwrap()
         };
-        let (shown, other_source, other_year) = (
-            from("https://a.invalid/manifest.json", "1994"),
+        let mut pool = vec![from("https://a.invalid/manifest.json", "1994")];
+        let others = vec![
             from("https://b.invalid/manifest.json", "1994"),
             from("https://c.invalid/manifest.json", "1995"),
-        );
-        let fresh = media("fresh film", "movie", "2001", &["Drama"]);
-        let exclude: Vec<String> = identities(&shown).to_vec();
-        for _ in 0..20 {
-            let (a, b) = brain.opening_pair(
-                &[other_source.clone(), other_year.clone(), fresh.clone()],
-                &exclude,
-            );
-            assert_eq!(a.map(|m| m.id), Some(fresh.id.clone()));
-            assert!(
-                b.is_none(),
-                "the same IMDb title under another key or year counts as shown"
-            );
-        }
-        let mut pool = vec![shown.clone()];
-        rules::merge(&mut pool, vec![other_source, other_year]);
+        ];
+        rules::merge(&mut pool, others);
         assert_eq!(pool.len(), 1, "one entry per IMDb title");
-    }
-
-    #[test]
-    fn opening_pair_avoids_copies_and_exclusions() {
-        let brain = Brain::default();
-        let a = embedded("pair a", 0, 9);
-        let copy = media("pair a", "series", "2020", &["Drama"]);
-        let b = embedded("pair b", 1, 9);
-        for _ in 0..30 {
-            let (x, y) = brain.opening_pair(&[a.clone(), copy.clone(), b.clone()], &[]);
-            let (x, y) = (x.unwrap(), y.unwrap());
-            assert_ne!(rules::title_key(&x), rules::title_key(&y));
-        }
-        assert_eq!(
-            brain
-                .opening_pair(&[a.clone(), b.clone()], &[a.key()])
-                .0
-                .map(|m| m.id),
-            Some(b.id.clone())
-        );
-        assert!(brain
-            .opening_pair(std::slice::from_ref(&a), &[])
-            .1
-            .is_none());
     }
 
     #[test]

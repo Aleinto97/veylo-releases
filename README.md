@@ -166,9 +166,9 @@ Every push to `main` that raises `version` in `apps/veylo/Cargo.toml` (`tools/bu
 <summary><strong>How on-device Picks AI works</strong></summary>
 
 * **Local inference**: Runs entirely on the CPU in Rust via ONNX Runtime 1.32.0 with the pinned INT8 `bge-small-en-v1.5` model (MIT, ~34 MB bundled in releases — no Python or runtime downloads).
-* **Enrichment & caching**: Titles are enriched in the background with their Wikidata subjects and genres (no key needed), cached in bounded local files (`picks-metadata-v1.json`, `picks-embeddings-v1.json`, max 1,024 entries; zero API keys or URLs written).
-* **Bayesian taste model (`apps/veylo/src/brain.rs`)**: Projects 384-dim embeddings onto catalog PCA directions combined with genre, type, style, decade, and rating. Online Bayesian logistic regression tracks both lasting taste (likes, finishes, saves, plays) and tonight's session mood, using Thompson sampling so duels balance likely favorites with unexplored directions.
-* **Controls**: `←` / `→` keep a card, `S` skips a pair, `N` resets tonight's direction, `?` opens page-specific shortcuts, and **Settings → Learned taste → Start over** resets learned preferences while keeping the model cache.
+* **Embedding & caching**: Titles are embedded from their name, year and synopsis, a few at a time in the background (never while something plays), and kept in one bounded local file (`picks-embeddings-v1.json`, at most 4,096 titles; no API keys or URLs written). Nothing is looked up online for this.
+* **Bayesian taste model (`apps/veylo/src/brain.rs`)**: Projects 384-dim embeddings onto catalog PCA directions combined with genre, type, style, decade, and rating. Online Bayesian logistic regression tracks both lasting taste (likes, finishes, saves, plays) and tonight's moods and votes; every launch and every **New night** starts a fresh night from the lasting taste. The pool is ranked again after each vote: the film you keep stays, and the best one not shown yet stands against it.
+* **Controls**: `←` / `→` keep a card, `S` skips a pair, `N` drops both, `?` opens page-specific shortcuts, and **Settings → Learned taste → Start over** resets learned preferences while keeping the model cache.
 
 </details>
 
