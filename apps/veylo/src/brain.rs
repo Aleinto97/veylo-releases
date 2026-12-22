@@ -836,7 +836,10 @@ impl Brain {
                 base.observe(&x, true, LIKED);
             }
             if f.liked < 0 {
+                // The verdict on a title is the dislike alone: having finished or saved it before
+                // is no yes, and as one it would cancel what the dislike says.
                 base.observe(&x, false, LIKED);
+                continue;
             }
             if f.finished {
                 base.observe(&x, true, FINISHED);
@@ -2023,6 +2026,25 @@ mod tests {
             brain.score(&near_liked) > brain.score(&near_disliked),
             "tonight starts from lasting taste"
         );
+    }
+
+    #[test]
+    fn a_dislike_counts_in_full_for_a_title_that_was_finished_or_saved() {
+        let near = embedded("dislike near", 5, 11);
+        let taught = |finished: bool, saved: bool, watched_ms: i64| {
+            let mut f = Fact::of(&embedded("disliked in full", 5, 10));
+            (f.liked, f.finished, f.saved, f.watched_ms) = (-1, finished, saved, watched_ms);
+            let mut brain = Brain {
+                space: Some(space()),
+                ..Brain::default()
+            };
+            brain.set_facts(vec![f]);
+            brain.lasting(&near)
+        };
+        let alone = taught(false, false, 0);
+        assert!(alone < -0.5, "{alone}");
+        assert_eq!(taught(true, true, 0), alone);
+        assert_eq!(taught(false, true, 900_000), alone);
     }
 
     #[test]
