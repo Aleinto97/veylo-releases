@@ -487,6 +487,12 @@ impl App {
                 .position(|m| card_id(shelf, m) == f)
             {
                 zone = Zone::Cards;
+                if i != card {
+                    // The shelf changed under the remote (one that arrived later took a film
+                    // this one listed too): the row stands where its film is, without a slide.
+                    let row = Id::unique(("tv-row", page, &shelves[shelf].name));
+                    glide(&ctx, row, i as f32, 0.);
+                }
                 card = i;
             }
         }

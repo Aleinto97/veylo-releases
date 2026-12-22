@@ -509,6 +509,8 @@ pub struct CatalogRow {
 const NEW_EPISODES_ROW: &str = "tvmaze|new-episodes";
 /// Home's "New digital releases" shelf (official TMDB Digital/Physical releases or BetterPosters/Cinemeta).
 const NEW_DIGITAL_RELEASES_ROW: &str = "releases|new-digital";
+/// The shelf of films out digitally, by the name Home shows (and finds) it under.
+pub(crate) const NEW_DIGITAL_RELEASES: &str = "New digital releases";
 
 struct RawRow {
     key: String,
@@ -624,7 +626,7 @@ pub async fn home_rows() -> Result<Vec<CatalogRow>> {
         at,
         RawRow {
             key: NEW_DIGITAL_RELEASES_ROW.into(),
-            title: "New digital releases".into(),
+            title: NEW_DIGITAL_RELEASES.into(),
             addon_id: "releases".into(),
             addon_name: "BetterPosters".into(),
             addon_url: CINEMETA.into(),

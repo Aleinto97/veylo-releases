@@ -1,6 +1,7 @@
 //! Home's "New digital releases" shelf and Home movie quality filter, powered by keyless
 //! BetterPosters (`btttr.cc`) quality-badge availability (4K, 1080p, Dolby Vision, Atmos),
-//! probed cleanly via zero-body `HEAD` requests and cached for 6 hours.
+//! probed cleanly via zero-body `HEAD` requests. A verdict is asked for again after 6 hours and
+//! stands until the new answer is in.
 use super::*;
 
 const FEED_TTL: Duration = Duration::from_secs(45 * 60);
@@ -79,22 +80,17 @@ pub(crate) fn bp_etag_has_quality(
     None
 }
 
-fn load_quality_disk() -> HashMap<String, (i64, bool)> {
-    let path = backend().data_dir.join(QUALITY_CACHE_FILE);
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return HashMap::new();
-    };
-    let Ok(map) = serde_json::from_str::<HashMap<String, (i64, bool)>>(&text) else {
-        return HashMap::new();
-    };
-    let now = now_secs();
-    map.into_iter()
-        .filter(|(_, (at, _))| now - *at < QUALITY_TTL_SECS)
-        .collect()
+/// Every verdict kept, however old: an old one still says more about a film than nothing does.
+fn read_quality(path: &std::path::Path) -> HashMap<String, (i64, bool)> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
 }
 
 fn quality_cache() -> &'static Mutex<HashMap<String, (i64, bool)>> {
-    QUALITY_MEM.get_or_init(|| Mutex::new(load_quality_disk()))
+    QUALITY_MEM
+        .get_or_init(|| Mutex::new(read_quality(&backend().data_dir.join(QUALITY_CACHE_FILE))))
 }
 
 async fn head_etag(http: &reqwest::Client, url: String) -> Option<String> {
@@ -181,17 +177,15 @@ fn schedule_quality_probe(runtime: &Runtime, imdb: String) -> QualityProbe {
 
 const QUALITY_WAIT: Duration = Duration::from_millis(800);
 const QUALITY_WAIT_LIMIT: usize = 12;
+/// How long "New digital releases" waits for its proof. It loads on its own: no other shelf
+/// waits for it.
+const RELEASES_WAIT: Duration = Duration::from_secs(8);
 
 async fn wait_for_quality(
     known: &mut HashMap<String, bool>,
     probes: &mut [(String, QualityProbe)],
-    budget: Duration,
+    deadline: tokio::time::Instant,
 ) {
-    // A fully cold list passes through immediately. Only a partially cached list can wait.
-    if known.is_empty() {
-        return;
-    }
-    let deadline = tokio::time::Instant::now() + budget;
     for (_, probe) in probes.iter_mut() {
         if tokio::time::timeout_at(deadline, probe.changed())
             .await
@@ -208,59 +202,98 @@ async fn wait_for_quality(
     );
 }
 
+/// Whether a shelf lists films nobody could vouch for.
+#[derive(Clone, Copy, PartialEq)]
+enum Unproven {
+    /// The charts: only a film known to lack a digital release is hidden, and the shelf hardly
+    /// waits for the answers.
+    Shown,
+    /// "New digital releases": the shelf says the films are out, so it waits for the proof and
+    /// leaves out what has none.
+    Hidden,
+}
+
 /// Hide recent movies known to lack a digital HD/4K release. Unknown titles pass through
 /// while BetterPosters verdicts are collected for the next request.
 pub async fn filter_home_quality(items: Vec<Media>) -> Vec<Media> {
+    let deadline = tokio::time::Instant::now() + QUALITY_WAIT;
+    filter_quality(items, Unproven::Shown, deadline).await
+}
+
+async fn filter_quality(
+    items: Vec<Media>,
+    unproven: Unproven,
+    deadline: tokio::time::Instant,
+) -> Vec<Media> {
     if !better_posters_on() || items.is_empty() {
         return items;
     }
-    let year = current_year();
-    let now = now_secs();
+    filter_with(
+        items,
+        (current_year(), now_secs()),
+        unproven,
+        deadline,
+        |id| quality_cache().lock().ok()?.get(id).copied(),
+        |id| Some(schedule_quality_probe(RUNTIME.get()?, id)),
+    )
+    .await
+}
+
+/// [`filter_quality`] by the verdicts `cached` knows and `probe` asks for.
+async fn filter_with(
+    items: Vec<Media>,
+    (year, now): (i32, i64),
+    unproven: Unproven,
+    deadline: tokio::time::Instant,
+    cached: impl Fn(&str) -> Option<(i64, bool)>,
+    probe: impl Fn(String) -> Option<QualityProbe>,
+) -> Vec<Media> {
+    let strict = unproven == Unproven::Hidden;
     let candidates: Vec<_> = items
         .iter()
         .map(|m| needs_quality_check(m, year).then(|| imdb_of(m)).flatten())
         .collect();
-    let mut to_check = Vec::new();
-    let mut seen = HashSet::new();
     let mut known = HashMap::new();
-    if let Ok(cache) = quality_cache().lock() {
-        for id in candidates.iter().flatten() {
-            if let Some(&(_, verdict)) =
-                cache.get(id).filter(|(at, _)| now - *at < QUALITY_TTL_SECS)
-            {
-                known.insert(id.clone(), verdict);
-            } else if to_check.len() < 40 && seen.insert(id) {
-                to_check.push(id.clone());
-            }
+    let mut probes = Vec::new();
+    let mut asked = HashSet::new();
+    for id in candidates.iter().flatten() {
+        let verdict = cached(id);
+        if let Some((_, verdict)) = verdict {
+            // An old verdict stands until its film is checked again.
+            known.insert(id.clone(), verdict);
+        }
+        if verdict.is_some_and(|(at, _)| now - at < QUALITY_TTL_SECS)
+            || asked.len() >= 40
+            || !asked.insert(id)
+        {
+            continue;
+        }
+        let Some(probe) = probe(id.clone()) else {
+            continue;
+        };
+        if strict || (verdict.is_none() && probes.len() < QUALITY_WAIT_LIMIT) {
+            probes.push((id.clone(), probe));
         }
     }
-    if let Some(runtime) = RUNTIME.get() {
-        let mut probes = Vec::new();
-        for id in to_check {
-            let probe = schedule_quality_probe(runtime, id.clone());
-            if probes.len() < QUALITY_WAIT_LIMIT {
-                probes.push((id, probe));
-            }
-        }
-        wait_for_quality(&mut known, &mut probes, QUALITY_WAIT).await;
+    // A chart nothing is known about passes through at once.
+    if strict || !known.is_empty() {
+        wait_for_quality(&mut known, &mut probes, deadline).await;
     }
     items
         .into_iter()
         .zip(candidates)
         .filter_map(|(item, id)| {
-            id.as_ref()
-                .and_then(|id| known.get(id))
-                .copied()
-                .unwrap_or(true)
+            id.is_none_or(|id| known.get(&id).copied().unwrap_or(!strict))
                 .then_some(item)
         })
         .collect()
 }
 
-fn read_disk_feed() -> Option<Vec<Media>> {
+/// The feed as it last loaded, if it is younger than `max_age`.
+fn read_disk_feed(max_age: Duration) -> Option<Vec<Media>> {
     let path = backend().data_dir.join(FEED_CACHE_FILE);
     let meta = std::fs::metadata(&path).ok()?;
-    if meta.modified().ok()?.elapsed().ok()? >= FEED_TTL {
+    if meta.modified().ok()?.elapsed().ok()? >= max_age {
         return None;
     }
     let v: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
@@ -294,15 +327,32 @@ pub(crate) fn filter_recent_movies(items: Vec<Media>, year: i32, limit: usize) -
         .collect()
 }
 
+/// Keep this feed for the launches (and reloads) of the next while.
+fn remember_feed(items: Vec<Media>) {
+    write_disk_feed(&items);
+    if let Ok(mut guard) = FEED_MEM
+        .get_or_init(|| Mutex::new((std::time::Instant::now(), Vec::new())))
+        .lock()
+    {
+        *guard = (std::time::Instant::now(), items);
+    }
+}
+
 /// Home's "New digital releases" shelf: recent HD/4K movies from BetterPosters / Cinemeta,
-/// verified against digital quality badges. Cached for 45 minutes.
+/// each with a digital quality badge to prove it. The feed is cached for 45 minutes.
 pub async fn new_digital_releases() -> Vec<Media> {
+    let deadline = tokio::time::Instant::now() + RELEASES_WAIT;
+    let proven = |items: Vec<Media>| async move {
+        let mut shelf = filter_quality(items, Unproven::Hidden, deadline).await;
+        shelf.truncate(20);
+        shelf
+    };
     let cached = FEED_MEM.get().and_then(|lock| {
         let guard = lock.lock().ok()?;
         (guard.0.elapsed() < FEED_TTL && !guard.1.is_empty()).then(|| guard.1.clone())
     });
     if let Some(items) = cached.or_else(|| {
-        let disk = read_disk_feed()?;
+        let disk = read_disk_feed(FEED_TTL)?;
         if let Ok(mut guard) = FEED_MEM
             .get_or_init(|| Mutex::new((std::time::Instant::now(), Vec::new())))
             .lock()
@@ -311,74 +361,146 @@ pub async fn new_digital_releases() -> Vec<Media> {
         }
         Some(disk)
     }) {
-        return filter_home_quality(items)
-            .await
-            .into_iter()
-            .take(20)
-            .collect();
+        return proven(items).await;
     }
 
     let year = current_year();
-    let mut items = Vec::new();
     if better_posters_on() {
         if let Some(v) = bp_get("catalog/movie/trakt-trending.json".into()).await {
-            items = filter_recent_movies(bp_titles(&v, CINEMETA), year, 30);
+            let items = filter_recent_movies(bp_titles(&v, CINEMETA), year, 30);
+            let shelf = proven(items.clone()).await;
+            if !shelf.is_empty() {
+                remember_feed(items);
+                return shelf;
+            }
+        }
+        // BetterPosters can't be reached: the last feed, by what is known of its films.
+        let shelf = proven(read_disk_feed(Duration::MAX).unwrap_or_default()).await;
+        if !shelf.is_empty() {
+            return shelf;
         }
     }
-    if items.is_empty() {
-        if let Ok(v) =
-            exec(json!({"op":"catalog","addon_url":CINEMETA,"type":"movie","id":"top"})).await
-        {
-            items = filter_recent_movies(metas(&v, CINEMETA), year, 30);
-        }
+    let Ok(v) = exec(json!({"op":"catalog","addon_url":CINEMETA,"type":"movie","id":"top"})).await
+    else {
+        return Vec::new();
+    };
+    let items = filter_recent_movies(metas(&v, CINEMETA), year, 30);
+    let shelf = proven(items.clone()).await;
+    if !shelf.is_empty() {
+        remember_feed(items);
     }
-    let filtered: Vec<_> = filter_home_quality(items.clone())
-        .await
-        .into_iter()
-        .take(20)
-        .collect();
-    if !filtered.is_empty() {
-        write_disk_feed(&items);
-        if let Ok(mut guard) = FEED_MEM
-            .get_or_init(|| Mutex::new((std::time::Instant::now(), Vec::new())))
-            .lock()
-        {
-            *guard = (std::time::Instant::now(), items.clone());
-        }
-    }
-    filtered
+    shelf
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn cold_probes_return_immediately_and_warm_probes_share_a_deadline() {
-        let (_pending, pending_rx) = tokio::sync::watch::channel(None);
-        let (ready, ready_rx) = tokio::sync::watch::channel(None);
-        ready.send_replace(Some(false));
-        let mut probes = [("slow".into(), pending_rx), ("ready".into(), ready_rx)];
-        let mut known = HashMap::new();
-        tokio::time::timeout(
-            Duration::from_millis(20),
-            wait_for_quality(&mut known, &mut probes, QUALITY_WAIT),
+    const YEAR: i32 = 2026;
+    const NOW: i64 = 1_000_000;
+    fn movie(id: &str) -> Media {
+        Media::from_json(
+            &json!({"id": id, "type": "movie", "name": id, "releaseInfo": YEAR.to_string()}),
+            CINEMETA,
+        )
+        .unwrap()
+    }
+    /// A probe that answers `verdict` after `delay` (never, without one).
+    fn answers(verdict: bool, delay: Option<Duration>) -> QualityProbe {
+        let (sender, probe) = tokio::sync::watch::channel(None);
+        tokio::spawn(async move {
+            match delay {
+                Some(delay) => tokio::time::sleep(delay).await,
+                None => std::future::pending().await,
+            }
+            sender.send_replace(Some(verdict));
+        });
+        probe
+    }
+    async fn shelf(
+        ids: &[&str],
+        unproven: Unproven,
+        wait: Duration,
+        cached: &[(&str, (i64, bool))],
+        probe: impl Fn(&str) -> QualityProbe,
+    ) -> Vec<String> {
+        let cached: HashMap<&str, (i64, bool)> = cached.iter().copied().collect();
+        filter_with(
+            ids.iter().map(|id| movie(id)).collect(),
+            (YEAR, NOW),
+            unproven,
+            tokio::time::Instant::now() + wait,
+            |id| cached.get(id).copied(),
+            |id| Some(probe(&id)),
         )
         .await
-        .expect("cold shelf must not wait for a probe");
-        assert!(known.is_empty());
+        .into_iter()
+        .map(|m| m.id)
+        .collect()
+    }
 
-        known.insert("cached".into(), true);
-        tokio::time::timeout(
-            Duration::from_millis(150),
-            wait_for_quality(&mut known, &mut probes, Duration::from_millis(15)),
+    #[tokio::test]
+    async fn new_digital_releases_waits_for_proof_and_a_cold_chart_does_not() {
+        let (cinema, out) = ("tt1000001", "tt1000002");
+        let probe = |id: &str| answers(id == out, Some(Duration::from_millis(50)));
+        let long = Duration::from_secs(20);
+        let strict = shelf(&[cinema, out], Unproven::Hidden, long, &[], probe).await;
+        assert_eq!(strict, [out], "nothing known yet: the shelf waits");
+        let slow = |_: &str| answers(true, None);
+        let chart = tokio::time::timeout(
+            Duration::from_millis(500),
+            shelf(&[cinema, out], Unproven::Shown, long, &[], slow),
         )
         .await
-        .expect("warm shelf must respect its deadline");
-        assert_eq!(
-            known,
-            HashMap::from([("cached".into(), true), ("ready".into(), false)])
-        );
+        .expect("a cold chart must not wait for a probe");
+        assert_eq!(chart, [cinema, out]);
+        // No answer in time is no proof.
+        let late = Duration::from_millis(15);
+        let none = shelf(&[cinema], Unproven::Hidden, late, &[], slow).await;
+        assert!(none.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_old_verdict_stands_until_the_film_is_checked_again() {
+        let (cinema, out, new) = ("tt1000001", "tt1000002", "tt1000003");
+        let old = NOW - 3 * QUALITY_TTL_SECS;
+        let cached = [(cinema, (old, false)), (out, (old, true))];
+        let asked = Mutex::new(Vec::new());
+        let silent = |id: &str| {
+            asked.lock().unwrap().push(id.to_owned());
+            answers(true, None)
+        };
+        let late = Duration::from_millis(15);
+        for unproven in [Unproven::Shown, Unproven::Hidden] {
+            let got = shelf(&[cinema, out], unproven, late, &cached, silent).await;
+            assert_eq!(got, [out]);
+        }
+        assert_eq!(*asked.lock().unwrap(), [cinema, out, cinema, out]);
+        // The new answer replaces the old one: the film came out since.
+        let now_out = |_: &str| answers(true, Some(Duration::from_millis(5)));
+        let long = Duration::from_secs(20);
+        let got = shelf(&[cinema, out], Unproven::Hidden, long, &cached, now_out).await;
+        assert_eq!(got, [cinema, out]);
+        // A chart waits for the films it knows nothing of, within its short deadline.
+        let quick = |id: &str| answers(false, (id == new).then_some(Duration::from_millis(5)));
+        let short = Duration::from_millis(200);
+        let got = shelf(&[out, new], Unproven::Shown, short, &cached, quick).await;
+        assert_eq!(got, [out]);
+        // Checked recently: not asked again.
+        asked.lock().unwrap().clear();
+        let fresh = [(out, (NOW - 60, true))];
+        let got = shelf(&[out], Unproven::Hidden, late, &fresh, silent).await;
+        assert!(got == [out] && asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn verdicts_from_an_earlier_day_are_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(QUALITY_CACHE_FILE);
+        std::fs::write(&path, r#"{"tt1000001":[1000,false]}"#).unwrap();
+        assert_eq!(read_quality(&path)["tt1000001"], (1000, false));
+        std::fs::write(&path, "not json").unwrap();
+        assert!(read_quality(&path).is_empty());
     }
 
     #[test]

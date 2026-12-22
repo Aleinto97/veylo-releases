@@ -222,7 +222,7 @@ impl App {
             let mut rows: Vec<_> = self.rows.iter().collect();
             rows.sort_by_key(|(id, (name, _))| {
                 let place = match name.as_str() {
-                    "New digital releases" => 0,
+                    backend::NEW_DIGITAL_RELEASES => 0,
                     "Popular movies" => 1,
                     "From the archive" => 2,
                     "Trending movies" => 3,

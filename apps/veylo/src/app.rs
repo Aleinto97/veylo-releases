@@ -706,10 +706,17 @@ impl App {
                 let j = jobs.clone();
                 let guard = cap.clone();
                 shelves.spawn(async move {
-                    let Ok(_permit) = guard.acquire().await else {
-                        return;
-                    };
                     let name = row.title.clone();
+                    // New digital releases waits for proof that its films are out (`releases`):
+                    // it takes no turn from the other shelves.
+                    let _permit = if name == backend::NEW_DIGITAL_RELEASES {
+                        None
+                    } else {
+                        let Ok(permit) = guard.acquire().await else {
+                            return;
+                        };
+                        Some(permit)
+                    };
                     if let Ok(mut items) = backend::catalog(row).await {
                         items.truncate(50);
                         if !items.is_empty() {
@@ -1655,11 +1662,12 @@ impl App {
                 Msg::Row(generation, i, name, items) if generation == self.catalog_id => {
                     self.programme = None;
                     if !items.is_empty() {
+                        let from_store = name == backend::NEW_DIGITAL_RELEASES;
                         self.rows.insert(i, (name, items));
                         self.saved_rows.remove(&i);
-                        // The archive shelf can come from the local store: only a catalogue
-                        // shelf proves the network answers.
-                        if i != ARCHIVE_ROW {
+                        // The archive shelf and the digital releases can come from the local
+                        // store: only another shelf proves the network answers.
+                        if i != ARCHIVE_ROW && !from_store {
                             self.live_rows += 1;
                         }
                         self.rank_at = Some(Instant::now());
