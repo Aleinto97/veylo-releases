@@ -37,9 +37,9 @@ use std::time::Duration;
 use url::Url;
 
 use super::dash_mpd::{
-    base_url_layers, expand_segments_relative, parse_byte_range, parse_mpd, DashAdaptationSet,
-    DashManifest, DashManifestType, DashPeriod, DashRepresentation, DashSegmentBase,
-    MAX_EXPANDED_SEGMENTS, MAX_MPD_BYTES as MPD_BYTE_LIMIT,
+    base_url_layers, expand_segments_relative, fill_period_durations, parse_byte_range, parse_mpd,
+    DashAdaptationSet, DashManifest, DashManifestType, DashPeriod, DashRepresentation,
+    DashSegmentBase, MAX_EXPANDED_SEGMENTS, MAX_MPD_BYTES as MPD_BYTE_LIMIT,
 };
 use super::mp4::Mp4Demuxer;
 use crate::io::net::HttpGetter;
@@ -810,6 +810,9 @@ struct SegmentStream {
     /// Zero for standard CMAF/DASH segments with absolute `tfdt`.
     current_offset: f64,
     next_index: usize,
+    /// Muxed audio: index of the chosen track among a segment's audio
+    /// tracks (`None`: its first).
+    audio_index: Option<usize>,
     segments_fetched: u64,
 }
 
@@ -823,6 +826,7 @@ impl SegmentStream {
             current_index: None,
             current_offset: 0.0,
             next_index: 0,
+            audio_index: None,
             segments_fetched: 0,
         }
     }
@@ -874,6 +878,13 @@ impl SegmentStream {
         )?;
         let mut demux = Mp4Demuxer::open_segment(&init_bytes, &seg_bytes)?;
         self.segments_fetched += 1;
+        let audio = self
+            .audio_index
+            .and_then(|i| demux.info().audio_tracks.get(i))
+            .map(|a| a.track_id);
+        if let Some(id) = audio {
+            demux.select_audio_track(id)?;
+        }
 
         // Container times plus the period start minus presentationTimeOffset
         // are presentation times. A segment whose own times restart at 0
@@ -1065,7 +1076,8 @@ impl DashDemuxer {
     /// another, each with its own representations.
     fn open_xml(loc: Location, mut fetcher: Fetcher, xml: &str) -> Result<Self> {
         let label = loc.label();
-        let manifest = parse_mpd(xml)?;
+        let mut manifest = parse_mpd(xml)?;
+        fill_period_durations(&mut manifest);
         if manifest.manifest_type == DashManifestType::Dynamic {
             return Err(err("live (dynamic) DASH manifests are not supported"));
         }
@@ -1413,24 +1425,20 @@ impl Demuxer for DashDemuxer {
 
     fn select_audio_track(&mut self, track_id: u32) -> Result<()> {
         if self.pass_muxed_audio {
-            if !self
-                .info
-                .audio_tracks
-                .iter()
-                .any(|t| t.track_id == track_id)
-            {
+            let tracks = &self.info.audio_tracks;
+            let Some(idx) = tracks.iter().position(|t| t.track_id == track_id) else {
                 return Err(err(format!("unknown DASH audio track id {track_id}")));
-            }
+            };
             if let Some(d) = self.video.current.as_mut() {
-                d.select_audio_track(track_id)?;
+                let id = d.info().audio_tracks.get(idx).map(|a| a.track_id);
+                if let Some(id) = id {
+                    d.select_audio_track(id)?;
+                }
             }
+            self.info.audio = Some(tracks[idx].clone());
+            // The segments that follow play it too.
+            self.video.audio_index = Some(idx);
             self.active_audio_track_id = Some(track_id);
-            self.info.audio = self
-                .info
-                .audio_tracks
-                .iter()
-                .find(|t| t.track_id == track_id)
-                .cloned();
             if self
                 .video_peek
                 .as_ref()
@@ -2170,6 +2178,56 @@ mod tests {
         );
         let mut http = DashDemuxer::open_url(&server.url("/d/manifest.mpd"), &[]).unwrap();
         assert_eq!(collect_packets(&mut http), local_pkts);
+    }
+
+    #[test]
+    fn a_chosen_muxed_audio_track_stays_chosen() {
+        let Some(dir) = TempDir::new("muxed") else {
+            return;
+        };
+        let mut args: Vec<&str> = VIDEO_IN.to_vec();
+        args.extend(["-f", "lavfi", "-i", "sine=frequency=440:duration=4"]);
+        args.extend(["-f", "lavfi", "-i", "sine=frequency=880:duration=4"]);
+        args.extend(["-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:a", "aac"]);
+        args.extend(H264);
+        args.extend(["-f", "hls", "-hls_time", "1", "-hls_playlist_type", "vod"]);
+        args.extend(["-hls_segment_type", "fmp4", "-hls_segment_filename"]);
+        args.extend(["s%d.m4s", "v.m3u8"]);
+        if !ffmpeg_ok(dir.path(), &args) {
+            return;
+        }
+        let count = (0..)
+            .take_while(|i| dir.path().join(format!("s{i}.m4s")).exists())
+            .count();
+        assert!(count >= 2);
+        let xml = format!(
+            r#"<MPD type="static" mediaPresentationDuration="PT4S"><Period>
+              <AdaptationSet contentType="video" mimeType="video/mp4">
+              <SegmentTemplate initialization="init.mp4" media="s$Number$.m4s" startNumber="0" duration="{}" timescale="1000"/>
+              <Representation id="v" bandwidth="1" codecs="avc1.64000b" width="160" height="120"/>
+              </AdaptationSet></Period></MPD>"#,
+            4000 / count
+        );
+        let mpd = dir.path().join("m.mpd");
+        std::fs::write(&mpd, &xml).unwrap();
+        let audio = |d: &mut dyn Demuxer, track: usize| -> Vec<Vec<u8>> {
+            let id = d.info().audio_tracks[track].track_id;
+            d.select_audio_track(id).unwrap();
+            collect_packets(d)
+                .into_iter()
+                .filter(|p| p.kind == TrackKind::Audio)
+                .inspect(|p| assert_eq!(p.track_id, id))
+                .map(|p| p.data)
+                .collect()
+        };
+        let list = dir.path().join("v.m3u8");
+        for track in [1, 0] {
+            let mut hls = crate::demux::hls::HlsDemuxer::open_file(&list).unwrap();
+            let mut dash = DashDemuxer::open_file(&mpd).unwrap();
+            let want = audio(&mut hls, track);
+            assert!(want.len() > 100);
+            assert_eq!(audio(&mut dash, track), want, "track {track}");
+        }
     }
 
     #[test]
