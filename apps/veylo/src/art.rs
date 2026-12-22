@@ -61,6 +61,15 @@ pub const MAX_ENTRIES: usize = 160;
 pub const IN_USE: Duration = Duration::from_secs(2);
 /// A failure is remembered this long before the picture is asked for again.
 const RETRY: Duration = Duration::from_secs(120);
+/// Pictures one image server is asked for at once, and pictures that may wait for it. Each
+/// server has its own, so one that never answers holds up only its own pictures.
+const HOST_FETCHES: usize = 5;
+const HOST_PENDING: usize = 28;
+/// The same for all servers together (a page of channel logos can name a hundred of them).
+const FETCHES: usize = 16;
+const PENDING: usize = 96;
+/// Pictures decoded at once: a large one takes tens of megabytes while it is.
+const DECODES: usize = 5;
 
 /// The pixel box to fetch a poster at for this display: posters are drawn about 156
 /// points wide (lifted 1.048 under the hand), so 300 px is sharp at 1x and 440 at 2x.
@@ -106,13 +115,24 @@ pub fn evictions(slots: &[Slot], budget: usize, max: usize) -> Vec<usize> {
 
 /// The sizes one address is cached at (almost always one).
 type Sizes = Vec<(u32, Entry)>;
+/// One image server while pictures of it are being fetched.
+struct Host {
+    pending: usize,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+/// The server (and port) an address names.
+fn host_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    rest.split(['/', '?', '#']).next().unwrap_or(rest)
+}
 pub struct Cache {
     /// By address, then size: a frame looks its pictures up by `&str`, with no key to build.
     items: HashMap<String, Sizes>,
     /// Entries in `items`, all sizes counted.
     count: usize,
-    /// Entries in `items` still being fetched.
+    /// Entries in `items` still being fetched, and the same by server.
     pending: usize,
+    hosts: HashMap<String, Host>,
     /// RGBA bytes held by `items`.
     bytes: usize,
     /// The last eviction left the cache over its budget (everything was in use).
@@ -122,6 +142,7 @@ pub struct Cache {
     rx: crossbeam_channel::Receiver<Done>,
     http: reqwest::Client,
     slots: Arc<tokio::sync::Semaphore>,
+    decodes: Arc<tokio::sync::Semaphore>,
     /// The disk cache's folder (none before the backend starts, as in unit tests).
     disk: Option<Arc<PathBuf>>,
 }
@@ -137,6 +158,7 @@ impl Default for Cache {
             items: HashMap::new(),
             count: 0,
             pending: 0,
+            hosts: HashMap::new(),
             bytes: 0,
             over: false,
             scenes: HashMap::new(),
@@ -150,10 +172,12 @@ impl Default for Cache {
                     env!("CARGO_PKG_VERSION"),
                     " (+https://github.com/Aleinto97/veylo-releases)"
                 ))
+                .connect_timeout(Duration::from_secs(6))
                 .timeout(Duration::from_secs(12))
                 .build()
                 .unwrap(),
-            slots: Arc::new(tokio::sync::Semaphore::new(5)),
+            slots: Arc::new(tokio::sync::Semaphore::new(FETCHES)),
+            decodes: Arc::new(tokio::sync::Semaphore::new(DECODES)),
             disk,
         }
     }
@@ -173,14 +197,42 @@ impl Cache {
             .find(|(s, _)| *s == size)
             .map(|(_, e)| e)
     }
+    /// A picture of `url` is being fetched.
+    fn started(&mut self, url: &str) {
+        self.pending += 1;
+        let host = host_of(url);
+        match self.hosts.get_mut(host) {
+            Some(h) => h.pending += 1,
+            None => {
+                let slots = Arc::new(tokio::sync::Semaphore::new(HOST_FETCHES));
+                self.hosts
+                    .insert(host.to_owned(), Host { pending: 1, slots });
+            }
+        }
+    }
+    /// A picture of `url` is no longer being fetched; its server is forgotten with its last one.
+    fn finished(&mut self, url: &str) {
+        self.pending -= 1;
+        let host = host_of(url);
+        if let Some(h) = self.hosts.get_mut(host) {
+            h.pending -= 1;
+            if h.pending == 0 {
+                self.hosts.remove(host);
+            }
+        }
+    }
     /// Puts `e` in the place of `(url, size)`, which may already hold an entry.
     fn insert(&mut self, url: &str, size: u32, e: Entry) {
-        self.pending += usize::from(e.pending);
+        if e.pending {
+            self.started(url);
+        }
         match self.entry_mut(url, size) {
             Some(old) => {
                 let was = old.pending;
                 *old = e;
-                self.pending -= usize::from(was);
+                if was {
+                    self.finished(url);
+                }
             }
             None => {
                 self.items
@@ -199,7 +251,9 @@ impl Cache {
             self.items.remove(url);
         }
         self.count -= 1;
-        self.pending -= usize::from(e.pending);
+        if e.pending {
+            self.finished(url);
+        }
         Some(e)
     }
     /// Entries cached, all sizes counted.
@@ -218,7 +272,9 @@ impl Cache {
                 let was = std::mem::replace(&mut e.pending, false);
                 e.at = Instant::now();
                 e.used = e.at;
-                self.pending -= usize::from(was);
+                if was {
+                    self.finished(&url);
+                }
                 if let Some((old, _)) = old {
                     self.scenes.remove(&old.id());
                     self.bytes = self.bytes.saturating_sub(old.byte_size());
@@ -282,7 +338,8 @@ impl Cache {
                 return e.art.clone();
             }
         }
-        if self.pending >= 28 {
+        let waiting = self.hosts.get(host_of(url)).map_or(0, |h| h.pending);
+        if waiting >= HOST_PENDING || self.pending >= PENDING {
             return None;
         }
         let key = (url.to_owned(), size);
@@ -296,20 +353,18 @@ impl Cache {
                 pending: true,
             },
         );
-        let (http, slots, tx, ctx, disk) = (
-            self.http.clone(),
-            self.slots.clone(),
-            self.tx.clone(),
-            ctx.clone(),
-            self.disk.clone(),
-        );
+        let source = Source {
+            http: self.http.clone(),
+            host: self.hosts[host_of(url)].slots.clone(),
+            slots: self.slots.clone(),
+            decodes: self.decodes.clone(),
+            disk: self.disk.clone(),
+        };
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
         // A picture wider than the GPU's texture limit would upload as a blank or broken
         // texture (some older TVs stop at 2048), so it is scaled down to fit first.
         let max_side = ctx.input(|i| i.max_texture_side).max(1) as u32;
         backend::runtime().unwrap().spawn(async move {
-            let Ok(_permit) = slots.acquire().await else {
-                return;
-            };
             // Logos keep their own size: their transparent margins are trimmed before scaling.
             let side = fit_side(size, max_side);
             let from = if size == LOGO_SIZE {
@@ -317,7 +372,7 @@ impl Cache {
             } else {
                 sized_url(&key.0, side)
             };
-            let art = fetch(http, disk, &from, size, max_side)
+            let art = fetch(source, &from, size, max_side)
                 .await
                 .map(|(img, c, scene)| {
                     ((ctx.load_texture("art", img, Default::default()), c), scene)
@@ -373,16 +428,19 @@ fn fit_side(size: u32, max_side: u32) -> u32 {
     size.min(max_side.max(1))
 }
 type Decoded = (ColorImage, C, Scene);
-/// The picture at `url`: from the disk cache when it has it, else downloaded (and saved there
-/// once it decodes).
-async fn fetch(
+/// Where a picture comes from, and whose turn it waits for on the way.
+struct Source {
     http: reqwest::Client,
+    host: Arc<tokio::sync::Semaphore>,
+    slots: Arc<tokio::sync::Semaphore>,
+    decodes: Arc<tokio::sync::Semaphore>,
     disk: Option<Arc<PathBuf>>,
-    url: &str,
-    size: u32,
-    max_side: u32,
-) -> Option<Decoded> {
-    if let Some(dir) = disk.clone() {
+}
+/// The picture at `url`: from the disk cache when it has it, else downloaded (and saved there
+/// once it decodes). A saved picture never waits for a download's turn.
+async fn fetch(from: Source, url: &str, size: u32, max_side: u32) -> Option<Decoded> {
+    if let Some(dir) = from.disk.clone() {
+        let _turn = from.decodes.acquire().await.ok()?;
         let url = url.to_owned();
         let saved = tokio::task::spawn_blocking(move || {
             let bytes = crate::art_disk::read(&dir, &url)?;
@@ -399,8 +457,12 @@ async fn fetch(
             return saved;
         }
     }
-    let bytes = download(&http, url).await?;
-    let url = url.to_owned();
+    // The server's turn first: waiting for a slow one holds none of the shared places.
+    let _host = from.host.acquire().await.ok()?;
+    let _slot = from.slots.acquire().await.ok()?;
+    let bytes = download(&from.http, url).await?;
+    let _turn = from.decodes.acquire().await.ok()?;
+    let (url, disk) = (url.to_owned(), from.disk);
     tokio::task::spawn_blocking(move || {
         let picture = decode(&bytes, size, max_side)?;
         if let Some(dir) = disk {
@@ -1092,6 +1154,88 @@ mod tests {
         cache.trim();
         assert!(cache.entry(shown, 300).is_some(), "on screen: not evicted");
         assert_eq!(cache.entries(), MAX_ENTRIES);
+    }
+
+    /// Answers every request with `body`; without one it takes connections and never answers.
+    fn image_server(body: Option<Vec<u8>>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for mut stream in listener.incoming().flatten() {
+                let Some(body) = &body else {
+                    held.push(stream);
+                    continue;
+                };
+                let _ = stream.read(&mut [0; 4096]);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+        base
+    }
+
+    /// Regression: every server shared five places and one queue of 28, and a saved picture
+    /// waited in it too, so one server that never answered left all artwork blank for a minute.
+    #[test]
+    fn a_server_that_hangs_holds_up_only_its_own_pictures() {
+        let mut png = Vec::new();
+        DynamicImage::ImageRgba8(RgbaImage::from_pixel(8, 8, Rgba([200, 40, 40, 255])))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("veylo-art-hang-{}", std::process::id()));
+        let (dead, good) = (image_server(None), image_server(Some(png.clone())));
+        // A picture of the dead server that was saved while it still answered.
+        let saved = format!("{dead}/saved.png");
+        crate::art_disk::write(&dir, &saved, &png);
+        let ctx = Context::default();
+        let mut cache = Cache {
+            disk: Some(Arc::new(dir.clone())),
+            ..Cache::default()
+        };
+        // Twice what may wait for one server is on the page before anything else.
+        let mut wanted: Vec<String> = (0..2 * HOST_PENDING)
+            .map(|i| format!("{dead}/{i}.png"))
+            .collect();
+        wanted.insert(HOST_PENDING - 1, saved.clone());
+        wanted.extend((0..10).map(|i| format!("{good}/{i}.png")));
+        let started = Instant::now();
+        loop {
+            // A frame of the page: asks for everything it shows.
+            cache.collect();
+            let shown = wanted
+                .iter()
+                .filter(|url| cache.get(&ctx, url, 300).is_some())
+                .count();
+            if shown == 11 {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(4),
+                "{shown} of the 11 pictures that can be had arrived"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(cache.get(&ctx, &saved, 300).is_some());
+        assert_eq!(
+            cache.hosts.len(),
+            1,
+            "a server is forgotten when it is done"
+        );
+        assert_eq!(cache.pending, HOST_PENDING);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_address_names_its_server_and_port() {
+        assert_eq!(host_of("https://a.example/t/p/w500/x.jpg"), "a.example");
+        assert_eq!(host_of("http://127.0.0.1:81?x=/y"), "127.0.0.1:81");
+        assert_eq!(host_of("https://a.example"), "a.example");
     }
 
     /// One address at two sizes is two pictures: each is found, counted and evicted alone,
