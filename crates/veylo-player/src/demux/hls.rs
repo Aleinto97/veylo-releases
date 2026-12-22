@@ -1925,13 +1925,44 @@ impl Stream {
         }
     }
 
+    /// Whether segment `i` is the one being demuxed.
+    fn holds(&self, i: usize) -> bool {
+        self.current.is_some() && self.current_index == Some(i)
+    }
+
     fn seek(&mut self, sh: &mut Shared, time_secs: f64) -> Result<()> {
         let i = self.playlist.segment_at(time_secs);
+        if self.holds(i) {
+            // Already in memory (a new audio track, a short step): neither
+            // it nor the prefetched one after it is downloaded again.
+            return self.seek_in_current(time_secs);
+        }
         self.current = None;
         self.current_index = None;
         self.clock = None;
         self.load_segment(sh, i, Some(time_secs))?;
         self.next_index = i + 1;
+        Ok(())
+    }
+
+    /// Moves inside the loaded segment.
+    fn seek_in_current(&mut self, time_secs: f64) -> Result<()> {
+        self.clock = None;
+        let video = match self.current.as_mut() {
+            Some(SegmentDemuxer::Ts(ts)) => return ts.seek(time_secs),
+            Some(SegmentDemuxer::Packed(p)) => {
+                p.seek(time_secs);
+                return Ok(());
+            }
+            Some(SegmentDemuxer::Mp4 { demux, offset }) => {
+                demux.seek(time_secs - *offset)?;
+                demux.info().video.clone()
+            }
+            None => return Ok(()),
+        };
+        // The decoder starts over: another variant's parameter sets go
+        // in front of its next keyframe again.
+        self.adapt_video(video.as_ref());
         Ok(())
     }
 
@@ -2825,7 +2856,9 @@ impl Demuxer for HlsDemuxer {
             // keyframe's time or earlier, nearly always inside the same
             // segment; a different one just discards this download.
             let i = a.playlist.segment_at(time_secs);
-            a.prefetch(&mut self.sh, i);
+            if !a.holds(i) {
+                a.prefetch(&mut self.sh, i);
+            }
         }
         self.main.seek(&mut self.sh, time_secs)?;
         self.main_peek = None;
@@ -3672,6 +3705,20 @@ mod tests {
             first.pts_secs
         );
         assert!(all.contains(first), "same packet as linear playback");
+        // A step inside the loaded segment gives what loading it anew gives.
+        for at in [0.0, 0.9] {
+            http.seek(2.9).unwrap();
+            http.seek(at).unwrap();
+            let anew = collect(&mut http);
+            http.seek(0.0).unwrap();
+            for _ in 0..40 {
+                http.next_packet().unwrap().unwrap();
+            }
+            let fetched = http.segments_fetched();
+            http.seek(at).unwrap();
+            assert_eq!(http.segments_fetched(), fetched);
+            assert_eq!(collect(&mut http), anew, "at {at}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4283,6 +4330,49 @@ mod tests {
             75,
             "video unaffected by the switch"
         );
+
+        // Choosing Italian right after opening, as the app does (the engine
+        // then seeks to where it is): nothing is downloaded twice.
+        let from = server.state.seen().len();
+        let mut fresh =
+            HlsDemuxer::open_url(&server.url("/r/master.m3u8?token=PRIVATE"), &headers).unwrap();
+        fresh.wait_prefetch_settled();
+        fresh.select_audio_track(t1.track_id).unwrap();
+        fresh.wait_prefetch_settled();
+        fresh.seek(0.0).unwrap();
+        fresh.wait_prefetch_settled();
+        let mut paths: Vec<String> = server.state.seen()[from..]
+            .iter()
+            .map(|q| q.path.clone())
+            .collect();
+        let requests = paths.len();
+        paths.sort();
+        paths.dedup();
+        assert_eq!(paths.len(), requests, "each URL once: {paths:?}");
+        let started = collect(&mut fresh);
+        check_continuous(&started, 75);
+        assert_eq!(
+            started
+                .iter()
+                .filter(|p| p.kind == TrackKind::Audio)
+                .map(|p| p.data.clone())
+                .collect::<Vec<_>>(),
+            ita
+        );
+        // A step back inside the segment gives what a fresh seek gives.
+        for at in [0.0, 0.5, 0.9] {
+            fresh.seek(0.0).unwrap();
+            for _ in 0..30 {
+                fresh.next_packet().unwrap().unwrap();
+            }
+            fresh.seek(at).unwrap();
+            let mut other = HlsDemuxer::open_url(&server.url("/r/master.m3u8"), &headers).unwrap();
+            other.select_audio_track(t1.track_id).unwrap();
+            // Away and back: the segment is loaded anew.
+            other.seek(2.9).unwrap();
+            other.seek(at).unwrap();
+            assert_eq!(collect(&mut fresh), collect(&mut other), "at {at}");
+        }
 
         // Same track again is a no-op; unknown ids are rejected.
         d.select_audio_track(t1.track_id).unwrap();
