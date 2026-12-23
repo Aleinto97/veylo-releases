@@ -112,14 +112,16 @@ impl Seen {
                 kind::LEAVE => Self::PointerGone,
                 _ => Self::Nothing,
             },
+            // LG's keyboard and text events name the device first, as the mouse's do: all that
+            // follows is four bytes further than in SDL's own headers.
             k @ (kind::KEY_DOWN | kind::KEY_UP) => Self::Key {
                 down: k == kind::KEY_DOWN,
-                repeat: b[13] != 0,
-                scancode: int(16),
-                modifiers: u16::from_ne_bytes([b[24], b[25]]),
+                repeat: b[17] != 0,
+                scancode: int(20),
+                modifiers: u16::from_ne_bytes([b[28], b[29]]),
             },
             kind::TEXT_INPUT => {
-                let text = &b[12..44];
+                let text = &b[16..48];
                 let end = text.iter().position(|c| *c == 0).unwrap_or(text.len());
                 Self::Text(String::from_utf8_lossy(&text[..end]).into_owned())
             }
@@ -369,8 +371,8 @@ fn key(scancode: i32) -> Option<egui::Key> {
     Some(match scancode {
         4..=29 => LETTERS[(scancode - 4) as usize],
         30..=39 => DIGITS[(scancode - 30) as usize],
-        // Enter, the keypad's and Select: the remote's OK.
-        40 | 88 | 119 => K::Enter,
+        // Enter, the keypad's and Select: the remote's OK, which LG also has codes of its own for.
+        40 | 88 | 119 | 388 | 389 => K::Enter,
         41 => K::Escape,
         42 => K::Backspace,
         43 => K::Tab,
@@ -386,13 +388,14 @@ fn key(scancode: i32) -> Option<egui::Key> {
         82 => K::ArrowUp,
         // The keyboard's menu key.
         101 | 118 => K::Menu,
-        // Next, previous, stop, play; rewind and fast forward.
+        // Next, previous; stop; play and pause, with the remote's own two.
         258 => K::MediaTrackNext,
         259 => K::MediaTrackPrevious,
-        260 => K::MediaStop,
-        261 => K::MediaPlayPause,
-        285 => K::MediaTrackPrevious,
-        286 => K::MediaTrackNext,
+        260 | 120 => K::MediaStop,
+        261 | 450 | 72 => K::MediaPlayPause,
+        // Fast forward and rewind move as the arrows do.
+        286 | 451 => K::ArrowRight,
+        285 | 452 => K::ArrowLeft,
         // The remote's channel rocker and Back; the browser's Back key.
         480 => K::PageUp,
         481 => K::PageDown,
@@ -810,6 +813,10 @@ pub fn run(
         // SAFETY: SDL fills in at most 56 of the 64 bytes.
         while unsafe { (sdl.poll)(&mut raw_event) } != 0 {
             let seen = Seen::read(&raw_event);
+            #[cfg(feature = "webos-dev")]
+            if matches!(seen, Seen::Key { .. } | Seen::Button { .. }) {
+                log_line(&format!("remote: {seen:?}"));
+            }
             match seen {
                 Seen::Quit => break 'app,
                 Seen::Background if !away() => {
@@ -1037,8 +1044,12 @@ mod tests {
     #[test]
     fn events_are_read_where_sdl_puts_them() {
         let pressed = event(kind::KEY_DOWN, |b| {
-            b[13] = 1;
-            b[16..20].copy_from_slice(&482i32.to_ne_bytes());
+            b[16] = 1;
+            b[17] = 1;
+            // What SDL leaves between them is not cleared.
+            b[18..20].copy_from_slice(&[0xe6, 0xff]);
+            b[20..24].copy_from_slice(&482i32.to_ne_bytes());
+            b[28] = 1;
         });
         assert_eq!(
             pressed,
@@ -1046,7 +1057,7 @@ mod tests {
                 down: true,
                 repeat: true,
                 scancode: 482,
-                modifiers: 0
+                modifiers: 1
             }
         );
         let moved = event(kind::MOUSE_MOTION, |b| {
@@ -1055,7 +1066,7 @@ mod tests {
         });
         assert_eq!(moved, Seen::Pointer(960., 540.));
         let typed = event(kind::TEXT_INPUT, |b| {
-            b[12..15].copy_from_slice(
+            b[16..19].copy_from_slice(
                 "è".as_bytes()
                     .iter()
                     .chain(&[0])
@@ -1082,6 +1093,9 @@ mod tests {
         assert_eq!(key(480), Some(egui::Key::PageUp));
         assert_eq!(key(82), Some(egui::Key::ArrowUp));
         assert_eq!(key(40), Some(egui::Key::Enter));
+        assert_eq!(key(450), Some(egui::Key::MediaPlayPause));
+        assert_eq!(key(72), Some(egui::Key::MediaPlayPause));
+        assert_eq!(key(451), Some(egui::Key::ArrowRight));
         assert_eq!(key(29), Some(egui::Key::Z));
         assert_eq!(key(39), Some(egui::Key::Num0));
         assert_eq!(key(483), None);
