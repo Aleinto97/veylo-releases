@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex, OnceLock,
     },
 };
@@ -271,13 +271,22 @@ pub fn launch_link() -> Option<String> {
 
 /// The UI that a link reaching the running app wakes (see `wake_on_links`).
 static LINK_WAKE: OnceLock<egui::Context> = OnceLock::new();
+/// A link reached the running app and was not looked for yet.
+static LINK_ARRIVED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a link reached the running app since the last call. The frame it woke must take it
+/// even right after another look: an idle app may draw no other.
+pub fn link_arrived() -> bool {
+    LINK_ARRIVED.swap(false, Ordering::AcqRel)
+}
 
 /// Lets a link that reaches the running app wake the UI. An idle app draws no frames, and the
 /// link is only taken on a frame (app.rs `poll_android`), so until something else moved it sat
 /// unread. VeyloActivity calls its `linkArrived` once it keeps a link; this registers it, and
 /// `saveNow` (see `save_now`) with it.
 pub fn wake_on_links(ctx: &egui::Context) {
-    extern "system" fn link_arrived(_env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void) {
+    extern "system" fn wake(_env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void) {
+        LINK_ARRIVED.store(true, Ordering::Release);
         if let Some(ctx) = LINK_WAKE.get() {
             ctx.request_repaint();
         }
@@ -294,7 +303,7 @@ pub fn wake_on_links(ctx: &egui::Context) {
                 jni::NativeMethod::from_raw_parts(
                     jni_str!("linkArrived"),
                     jni_str!("()V"),
-                    link_arrived as *mut std::ffi::c_void,
+                    wake as *mut std::ffi::c_void,
                 ),
                 jni::NativeMethod::from_raw_parts(
                     jni_str!("saveNow"),

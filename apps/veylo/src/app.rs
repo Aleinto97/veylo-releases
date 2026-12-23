@@ -945,7 +945,8 @@ impl App {
                 .any(|e| matches!(e, Event::WindowFocused(true)))
         });
         let Ok(mut last) = LAST.lock() else { return };
-        if !focused && last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+        let link = crate::android::link_arrived();
+        if !focused && !link && last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
             return;
         }
         *last = Some(Instant::now());
