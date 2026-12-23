@@ -178,11 +178,6 @@ pub fn feed(data: &[u8], pts_ns: i64, audio: bool) -> String {
     )
 }
 
-/// The message for `setTimeToDecode`.
-pub fn time_to_decode(pts_ns: i64) -> String {
-    format!("{{\"position\":{}}}", pts_ns.max(0))
-}
-
 /// The message for `setHdrInfo`: what the television is told of an HDR10 or
 /// HLG stream (`None` for SDR).
 pub fn hdr_info(transfer: TransferFunction, meta: &HdrMetadata) -> Option<String> {

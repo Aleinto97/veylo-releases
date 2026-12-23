@@ -151,6 +151,16 @@ pub fn should_try_next_source(kind: ErrorKind) -> bool {
     )
 }
 
+/// Whether the server itself turned the link away (401, 403, 404, 410): trying it again will not
+/// help, unlike with a network that is down.
+pub fn link_refused(error: Option<&str>) -> bool {
+    error.is_some_and(|e| {
+        ["HTTP 401", "HTTP 403", "HTTP 404", "HTTP 410"]
+            .iter()
+            .any(|status| e.contains(status))
+    })
+}
+
 /// `msg` without anything that could identify a stream or account: links (any scheme with
 /// `://`), query strings, `Bearer` / `Basic` credentials, `key=value` secrets and long
 /// token-like runs. Every link becomes `<link>`.
@@ -189,6 +199,16 @@ pub fn redact_message(msg: &str) -> String {
 mod tests {
     use super::*;
     use veylo_player::PlayerError;
+
+    #[test]
+    fn a_link_turned_away_is_told_from_a_network_that_is_down() {
+        let lost = "connection lost; 3 reconnect attempts failed: network error: a GET: ";
+        assert!(link_refused(Some(&format!("{lost}HTTP 403 Forbidden"))));
+        assert!(link_refused(Some(&format!("{lost}HTTP 410 Gone"))));
+        assert!(!link_refused(Some(&format!("{lost}HTTP 503 Busy"))));
+        assert!(!link_refused(Some(&format!("{lost}timed out"))));
+        assert!(!link_refused(None));
+    }
 
     #[test]
     fn classifies_player_error_prefixes() {

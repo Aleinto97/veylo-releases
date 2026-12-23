@@ -13,6 +13,8 @@ pub mod stats;
 
 pub use config::{build_engine_config, PlaybackConfig, DISK_CACHE_BYTES, PARALLEL_CONNECTIONS};
 pub use extras::{prewarm_blocking, prewarm_next, PREWARM_BYTES};
-pub use fallback::{classify_error, redact_message, should_try_next_source, ErrorKind};
+pub use fallback::{
+    classify_error, link_refused, redact_message, should_try_next_source, ErrorKind,
+};
 pub use lifecycle::{DeferredTrim, OpenTicket, TEARDOWN_TRIM_DELAY};
 pub use stats::{HostCounters, VideoOutput};

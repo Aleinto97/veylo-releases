@@ -205,6 +205,11 @@ const RECONNECT_BACKOFF: [Duration; 3] = [
     Duration::from_millis(750),
     Duration::from_millis(1500),
 ];
+/// With no server to be reached at all (the network is down, or coming back
+/// after a sleep) reconnecting goes on for this long ...
+const OFFLINE_PATIENCE: Duration = Duration::from_secs(120);
+/// ... with this much between two tries.
+const OFFLINE_RETRY: Duration = Duration::from_secs(2);
 /// Media seconds read past the point where the connection was lost before a
 /// new loss counts as another one, with its own attempts.
 const RECONNECT_PROGRESS_SECS: f64 = 1.0;
@@ -223,6 +228,19 @@ const MIN_BYTE_RATE_SPAN_SECS: f64 = 1.0;
 /// could otherwise start: a network slower than the bitrate plays (and
 /// re-buffers) instead of holding the first picture indefinitely.
 pub const START_LEAD_MAX_WAIT: Duration = Duration::from_millis(2500);
+/// A film the network stopped goes on with this much loaded ahead (seconds of
+/// media), waited for this long at most: more each time it stops again within
+/// [`STALL_MEMORY`], so a line slower than the film gives a few longer waits
+/// rather than one every few seconds. A fast one is there in no time.
+const STALL_REFILL: [(f64, Duration); 3] = [
+    (4.0, Duration::from_secs(8)),
+    (10.0, Duration::from_secs(15)),
+    (20.0, Duration::from_secs(25)),
+];
+/// A wait for that is told ([`EngineState::refill`]) from here on.
+const REFILL_SHOWN_AFTER: Duration = Duration::from_secs(1);
+/// Playing on for this long, the network counts as recovered.
+const STALL_MEMORY: Duration = Duration::from_secs(300);
 /// Share of the stream's look-ahead capacity the start lead may ask for
 /// (the stream parks at its cap, so the full capacity is never reached).
 const START_LEAD_CAPACITY_SHARE: f64 = 0.75;
@@ -557,6 +575,12 @@ pub struct EngineState {
     /// Waiting for data with the clock stopped: after a start or seek, or
     /// mid-stream when the network falls behind (also while reconnecting).
     pub buffering: bool,
+    /// The network is gone (no server answers): playback waits for it and
+    /// goes on by itself.
+    pub offline: bool,
+    /// A line slower than the film stopped it: how much (0 to 1) of what it
+    /// goes on with is loaded, once that takes a while.
+    pub refill: Option<f64>,
     /// Seconds of media ready ahead of the position: decoded pictures,
     /// queued audio and read-ahead packets, plus the HTTP read-ahead cache
     /// converted with the stream's measured byte rate.
@@ -620,6 +644,8 @@ impl Default for EngineState {
             dropped_frames: 0,
             zero_copy_active: false,
             buffering: false,
+            offline: false,
+            refill: None,
             buffered_ahead_secs: 0.0,
             audio_error: None,
             ab_loop: None,
@@ -1634,6 +1660,8 @@ fn build_worker_with(
         stream_span_secs: 0.0,
         start_lead_secs: config.start_lead_secs,
         lead_wait_since: None,
+        stalls: 0,
+        last_stall: None,
         reopen,
         reconnect: None,
         outage: None,
@@ -2697,6 +2725,9 @@ struct Worker {
     start_lead_secs: f64,
     /// When playback could have started but waited for the HTTP lead.
     lead_wait_since: Option<Instant>,
+    /// Times in a row the network stopped playback, and when it did last.
+    stalls: usize,
+    last_stall: Option<Instant>,
     /// Opens the source again (remote sources only).
     reopen: Option<Reopen>,
     /// A reconnect after a network error is under way.
@@ -2918,6 +2949,8 @@ struct Reconnect {
     attempts: usize,
     /// When the next attempt runs.
     next_at: Instant,
+    /// Since when no server answered.
+    offline_since: Option<Instant>,
 }
 
 /// A lost connection playback has not got past yet. The source may open and
@@ -2933,6 +2966,11 @@ struct Outage {
 /// Whether a demuxer error may be a dropped connection worth reconnecting.
 fn is_network_error(err: &PlayerError) -> bool {
     matches!(err, PlayerError::Network(_) | PlayerError::Io(_))
+}
+
+/// Whether a server answered, if only with an error: the network is there.
+fn server_answered(err: &PlayerError) -> bool {
+    !matches!(err, PlayerError::Network(m) if !m.contains("HTTP "))
 }
 
 /// `frame` with every property the decoder left at its default filled
@@ -3706,6 +3744,12 @@ impl Worker {
         self.buffering = true;
         self.rebuffering = true;
         self.lead_wait_since = None;
+        if cause != RebufferCause::Network && !self.video_held {
+            let again = self
+                .last_stall
+                .is_some_and(|at| at.elapsed() < STALL_MEMORY);
+            self.stalls = if again { self.stalls + 1 } else { 1 };
+        }
         // Pictures late from waiting on data are no decoder deadline misses.
         self.slow_hw.interrupt();
         self.begin_rebuffer(cause);
@@ -3760,11 +3804,13 @@ impl Worker {
         if done && self.start_lead_ready() {
             if self.rebuffering {
                 self.end_rebuffer();
+                self.last_stall = Some(Instant::now());
             }
             // The wait is no delivery interval.
             self.diag.last_deliver = None;
             self.buffering = false;
             self.rebuffering = false;
+            self.state.refill = None;
             // Playback starts: from now on a slow answer is waited for.
             self.cancel.limit_answers(None);
             self.apply_clock();
@@ -3889,7 +3935,21 @@ impl Worker {
                 }
                 self.dirty = true;
             }
-            Err(e) => self.reconnect_failed(attempt, &e),
+            Err(e) => {
+                let since = state.offline_since.unwrap_or_else(Instant::now);
+                if server_answered(&e) || since.elapsed() >= OFFLINE_PATIENCE {
+                    self.reconnect_failed(attempt, &e);
+                } else {
+                    // That says nothing against the source: no attempt spent.
+                    log::warn!("offline for {:?}: {e}", since.elapsed());
+                    self.reconnect = Some(Reconnect {
+                        next_at: Instant::now() + OFFLINE_RETRY,
+                        offline_since: Some(since),
+                        ..state
+                    });
+                    self.dirty = true;
+                }
+            }
         }
         true
     }
@@ -3935,6 +3995,7 @@ impl Worker {
                 self.reconnect = Some(Reconnect {
                     attempts,
                     next_at: Instant::now() + *wait,
+                    offline_since: None,
                 });
             }
             None => {
@@ -3956,6 +4017,7 @@ impl Worker {
         self.reconnect = Some(Reconnect {
             attempts: 0,
             next_at: Instant::now() + RECONNECT_BACKOFF[0],
+            offline_since: None,
         });
         self.rebuffering = true;
         self.begin_rebuffer(RebufferCause::Network);
@@ -4104,6 +4166,7 @@ impl Worker {
         self.preview_pending = self.paused && self.video_dec.is_some();
         self.buffering = true;
         self.rebuffering = false;
+        self.state.refill = None;
         self.lead_wait_since = None;
         self.last_delivered_pts = None;
         self.last_video_read_pts = None;
@@ -4516,9 +4579,8 @@ impl Worker {
         self.cancel.begin_read(self.cmd_rx.is_empty());
         let read = self.demuxer.next_packet();
         let given_up = self.cancel.end_read();
-        if began.elapsed() >= crate::io::net::READ_STALL {
-            self.take_back_clock(clock_was);
-        }
+        let stopped =
+            began.elapsed() >= crate::io::net::READ_STALL && self.take_back_clock(clock_was);
         if given_up {
             self.resume_seek = Some(self.position());
             return;
@@ -4541,6 +4603,15 @@ impl Worker {
                 return;
             }
         };
+        if stopped {
+            // Playback ran dry in that read: with the one packet it brought
+            // it would run dry again at once.
+            self.start_rebuffering(if self.video_dec.is_some() {
+                RebufferCause::VideoStarved
+            } else {
+                RebufferCause::AudioStarved
+            });
+        }
         self.note_packet_read(&packet);
         match packet.kind {
             TrackKind::Video => {
@@ -4580,15 +4651,16 @@ impl Worker {
 
     /// A read kept this thread for long, and with it the picture: the clock
     /// ran on without anything to show or hear since `clock_was`. It goes
-    /// back to there (or to the end of the sound that still played).
-    fn take_back_clock(&mut self, clock_was: f64) {
+    /// back to there (or to the end of the sound that still played). Whether
+    /// playback stood still.
+    fn take_back_clock(&mut self, clock_was: f64) -> bool {
         if self.clock_frozen() {
-            return;
+            return false;
         }
         let stood_at = match (&self.audio_out, &self.audio_dec) {
             (Some(out), Some(_)) => {
                 if out.buffered_secs() > AUDIO_DRAINED_SECS || !self.audio_keeps_up() {
-                    return;
+                    return false;
                 }
                 self.clock.audio_position()
             }
@@ -4598,6 +4670,7 @@ impl Worker {
             self.clock.set_time(stood_at);
             self.dirty = true;
         }
+        true
     }
 
     /// Read-ahead bookkeeping: newest timestamps per stream and the
@@ -4685,8 +4758,11 @@ impl Worker {
     /// Whether enough HTTP read-ahead is buffered to start the clock (see
     /// [`EngineConfig::start_lead_secs`]), called once the queues are ready.
     /// Always true for local sources, at the end of the stream, with the
-    /// lead off, and once [`START_LEAD_MAX_WAIT`] has passed.
+    /// lead off, and once [`START_LEAD_MAX_WAIT`] has passed. After the
+    /// network stopped playback [`STALL_REFILL`] applies.
     fn start_lead_ready(&mut self) -> bool {
+        let (lead_secs, max_wait) = self.wanted_lead();
+        let mut loaded = 1.0;
         let ready = self.eos
             || self.demux_eos
             || match &self.http_stats {
@@ -4696,14 +4772,19 @@ impl Worker {
                         && self.stream_bytes > 0)
                         .then(|| self.stream_bytes as f64 / self.stream_span_secs);
                     match start_lead_bytes(
-                        self.start_lead_secs - self.queued_ahead_secs(),
+                        lead_secs - self.queued_ahead_secs(),
                         measured,
                         h.content_length(),
                         self.duration,
                         h.stream_lead_capacity_bytes(),
                     ) {
                         None => true,
-                        Some(need) => h.stats().prefetch_ahead_bytes >= need,
+                        Some(need) => {
+                            let s = h.stats();
+                            let need = need.min(s.remaining_bytes).max(1);
+                            loaded = s.prefetch_ahead_bytes as f64 / need as f64;
+                            loaded >= 1.0 || s.remaining_bytes == 0
+                        }
                     }
                 }
             };
@@ -4712,11 +4793,27 @@ impl Worker {
             return true;
         }
         let since = *self.lead_wait_since.get_or_insert_with(Instant::now);
-        if since.elapsed() >= START_LEAD_MAX_WAIT {
+        if since.elapsed() >= max_wait {
             self.lead_wait_since = None;
             return true;
         }
+        if max_wait > START_LEAD_MAX_WAIT && since.elapsed() >= REFILL_SHOWN_AFTER {
+            self.state.refill = Some(loaded);
+        }
         false
+    }
+
+    /// The media seconds to load ahead before the clock starts, and the
+    /// longest wait for them.
+    fn wanted_lead(&self) -> (f64, Duration) {
+        let start = (self.start_lead_secs, START_LEAD_MAX_WAIT);
+        if !self.rebuffering || self.start_lead_secs <= 0.0 {
+            return start;
+        }
+        match self.stalls {
+            0 => start,
+            n => STALL_REFILL[n.min(STALL_REFILL.len()) - 1],
+        }
     }
 
     /// Media seconds of compressed pictures a decoder that shows them itself holds past the
@@ -5874,6 +5971,7 @@ impl Worker {
             st.buffering = self.buffering;
             self.dirty = true;
         }
+        self.state.offline = self.reconnect.is_some_and(|r| r.offline_since.is_some());
         let ahead = self.buffered_ahead(position, prefetch_bytes);
         self.state.buffered_ahead_secs = ahead;
     }
@@ -6263,6 +6361,8 @@ mod tests {
         delivered_audio: Arc<Mutex<Vec<u32>>>,
         /// Fail with a network error once this many packets were read.
         fail_after: Option<usize>,
+        /// The next read takes this long.
+        slow_read: Option<Duration>,
         /// Every seek fails like this.
         seek_fail: Option<SeekFail>,
         /// What selecting this track teaches about it (HLS, DASH).
@@ -6367,6 +6467,7 @@ mod tests {
                 audio: 2,
                 delivered_audio: Arc::default(),
                 fail_after: None,
+                slow_read: None,
                 seek_fail: None,
                 learns: None,
                 live: false,
@@ -6414,6 +6515,9 @@ mod tests {
         fn next_packet(&mut self) -> Result<Option<Packet>> {
             if self.fail_after.is_some_and(|n| self.pos >= n) {
                 return Err(PlayerError::Network("connection reset".into()));
+            }
+            if let Some(time) = self.slow_read.take() {
+                thread::sleep(time);
             }
             while let Some(p) = self.packets.get(self.pos) {
                 self.pos += 1;
@@ -7205,7 +7309,7 @@ mod tests {
                 attempts.fetch_add(1, Ordering::SeqCst);
                 if fail_reopens.load(Ordering::SeqCst) > 0 {
                     fail_reopens.fetch_sub(1, Ordering::SeqCst);
-                    return Err(PlayerError::Network("still offline".into()));
+                    return Err(PlayerError::Network("HTTP 404 Not Found".into()));
                 }
                 let d = FakeDemuxer::new(10.0, Arc::clone(&selects));
                 reopened.lock().unwrap().push(Arc::clone(&d.seeks));
@@ -7259,7 +7363,7 @@ mod tests {
         assert!(!w.buffering, "playback resumes after reconnecting");
         assert!(!w.queue.is_empty() || w.last_delivered_pts.is_some());
 
-        // A source that stays offline gives up after the last attempt.
+        // A source that is gone gives up after the last attempt.
         w.demuxer = {
             let mut d = FakeDemuxer::new(10.0, Arc::clone(&selects));
             d.fail_after = Some(0);
@@ -7291,6 +7395,75 @@ mod tests {
         w.refresh_state();
         assert!(!w.state.ended);
         assert!((w.state.position_secs - position).abs() < 0.5);
+    }
+
+    /// Regression: a network that was gone for a quarter of a minute ended
+    /// the film with an error.
+    #[test]
+    fn a_network_that_is_down_is_waited_for() {
+        let (mut b, _, _, _) = manual_worker(10.0);
+        let w = &mut b.worker;
+        w.reopen = Some(Box::new(|| {
+            Err(PlayerError::Network("connect: no route".into()))
+        }));
+        w.connection_lost(&PlayerError::Network("connection reset".into()));
+        let try_now = |w: &mut Worker| {
+            w.reconnect.as_mut().unwrap().next_at = Instant::now();
+            assert!(w.try_reconnect());
+        };
+        for _ in 0..RECONNECT_BACKOFF.len() * 3 {
+            try_now(w);
+            assert_eq!(w.reconnect.expect("goes on").attempts, 0);
+        }
+        assert!(w.buffering && w.state.error.is_none());
+        w.refresh_state();
+        assert!(w.state.offline, "the host can say so");
+        // Not for ever.
+        let long_ago = Instant::now().checked_sub(OFFLINE_PATIENCE);
+        for _ in 0..RECONNECT_BACKOFF.len() {
+            let r = w.reconnect.as_mut().unwrap();
+            r.offline_since = Some(long_ago.expect("up for two minutes"));
+            try_now(w);
+        }
+        assert!(w.reconnect.is_none() && w.state.error.is_some());
+        assert!(server_answered(&PlayerError::Network(
+            "a GET: HTTP 403 Forbidden".into()
+        )));
+        assert!(server_answered(&PlayerError::Demux("bad header".into())));
+    }
+
+    /// Regression: on a line slower than the film every block that came was
+    /// played at once, so the picture stopped every second or two.
+    #[test]
+    fn a_film_the_network_stopped_waits_for_more_each_time() {
+        let (mut b, _, _, _) = manual_worker(10.0);
+        let w = &mut b.worker;
+        w.start_lead_secs = 1.5;
+        let stop = |w: &mut Worker| {
+            w.buffering = false;
+            w.rebuffering = false;
+            w.apply_clock();
+            let mut demuxer = FakeDemuxer::new(10.0, Arc::default());
+            demuxer.slow_read = Some(crate::io::net::READ_STALL);
+            w.demuxer = Box::new(demuxer);
+            let at = w.position();
+            w.read_packet();
+            assert!(w.buffering && w.rebuffering && w.position() - at < 0.1);
+            w.last_stall = Some(Instant::now());
+            w.wanted_lead().0
+        };
+        assert_eq!(w.wanted_lead(), (1.5, START_LEAD_MAX_WAIT), "the start");
+        assert_eq!(
+            [stop(w), stop(w), stop(w), stop(w)],
+            [4.0, 10.0, 20.0, 20.0]
+        );
+        // A seek is no stop, and a long good stretch is forgiven.
+        w.seek_to(2.0);
+        assert_eq!(w.wanted_lead().0, 1.5);
+        w.last_stall = Instant::now().checked_sub(STALL_MEMORY);
+        w.buffering = false;
+        w.start_rebuffering(RebufferCause::VideoStarved);
+        assert_eq!(w.wanted_lead().0, 4.0);
     }
 
     /// Has every reopen of `w` deliver a fake 10 s clip changed by `with`;

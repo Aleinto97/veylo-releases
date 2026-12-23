@@ -1642,9 +1642,12 @@ impl Session {
             presenter.skip_dmabuf_once();
             action = Some((PlayerAction::Retry { at: self.start }, "Opening again…"));
         }
-        // A source that never showed a picture falls through to the next one once, by itself.
+        // A source that never showed a picture falls through to the next one once, by itself. So
+        // does one whose link stopped working on the way (it expired during a long pause): the
+        // next one goes on where this one stood.
+        let expired = fatal && self.seen && playback::link_refused(s.error.as_deref());
         if dead
-            && !self.seen
+            && (!self.seen || expired)
             && !self.fallback_tried
             && self.busy.is_none()
             && playback::should_try_next_source(kind)
@@ -1654,7 +1657,7 @@ impl Session {
                 action = Some((
                     PlayerAction::SwitchSource {
                         choice: Box::new(choice),
-                        at: self.start,
+                        at: if self.seen { shown_pos } else { self.start },
                         others: true,
                     },
                     "Trying the next source…",
@@ -1803,9 +1806,15 @@ impl Session {
         } else if waiting {
             let c = egui::pos2(safe.center().x, centre_y);
             spinner(ui.painter(), c, ctx.input(|i| i.time), &hud);
+            let refill = s.refill.map(|part| {
+                let percent = (part * 100.).clamp(0., 99.) as u32;
+                format!("Slow connection. Loading ahead… {percent}%")
+            });
             let text: Option<&str> = match (self.busy, action.as_ref()) {
                 (Some(b), _) => Some(b),
                 (None, Some((_, b))) => Some(b),
+                _ if s.offline => Some("No connection. Playback goes on when it is back."),
+                _ if refill.is_some() => refill.as_deref(),
                 _ => (!self.seen).then_some("Loading picture…"),
             };
             if let Some(text) = text {

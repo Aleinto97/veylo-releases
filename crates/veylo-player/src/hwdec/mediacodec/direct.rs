@@ -26,6 +26,7 @@ use super::{
     MediaCodecDecoder, OperatingRateRefused, Out, AMEDIA_OK, API_ALLOW_FRAME_DROP,
     BUFFER_FLAG_CODEC_CONFIG, BUFFER_FLAG_END_OF_STREAM, CATALOG, COLOR_FORMAT_SURFACE,
 };
+use crate::bitstream::dovi_rpu::SingleLayer;
 use crate::hwdec::direct_output::{
     self as policy, Decision, DirectFailure, DirectInputs, DirectSignal, DisplaySurface, DvTarget,
     LeaseBook, TakenWindow, VideoOutputPref,
@@ -232,6 +233,10 @@ pub(super) struct DirectState {
     decision: Option<Decision>,
     /// Direct output failed for this stream.
     refused: bool,
+    /// The keyframe the codec opens at carries Dolby Vision metadata.
+    pub(super) rpu: bool,
+    /// The codec takes one layer of a stream that has two.
+    pub(super) single_layer: Option<SingleLayer>,
     /// The host took its window back: packets are turned away until one is
     /// attached again, then the codec reopens at a keyframe.
     window_lost: bool,
@@ -328,7 +333,7 @@ impl MediaCodecDecoder {
             .into_iter()
             .filter(|d| !direct_refused_for(&d.name, self.uhd))
             .collect();
-        policy::dv_target(&decoders, profile, level)
+        policy::dv_target(&decoders, profile, level).filter(|t| !t.single_layer || self.direct.rpu)
     }
 
     /// [`policy::decide`]'s inputs for this stream as things stand.
@@ -556,6 +561,9 @@ impl MediaCodecDecoder {
                         release_at,
                     });
                     codec.direct = Some(Binding { shared, grant });
+                    self.direct.single_layer = target
+                        .is_some_and(|t| t.single_layer)
+                        .then(SingleLayer::default);
                     self.name = format!("mediacodec ({}, direct to display)", codec.name);
                     self.codec = Some(codec);
                     self.opened();

@@ -28,6 +28,42 @@ const P81_LIBDOVI: &str = concat!(
     "00030120c1f4000640bb8025806394038980",
 );
 
+/// A Blu-ray's two-layer RPU (profile 7) whose enhancement layer adds
+/// nothing, and the same one in dovi_tool's profile 8.1 (its test files).
+const P7_MEL: &str = concat!(
+    "7c011908090840613650af003ff801ffc00ffc001fffa000001000000d000003",
+    "0080000068000004000003000040000020000020000003000400000302000003",
+    "020000030000400000200000200000344acc00006bd44acdf3f9d6384acc8994",
+    "000003020000030010000003001000000300386c4486030c14bc611c0a280000",
+    "03034c7cb5fffe0000030000030000030000c0401f01c2a2003008004f930f01",
+    "0115f0ae448301f40000800000030000f91f77ee80",
+);
+
+/// See [`P7_MEL`].
+const P7_MEL_AS_81: &str = concat!(
+    "7c0119080908406136506f003ff801ffc00fffd0000008000006800000400000",
+    "340000030200000301a2566000035ea2566f9fceb1c256644ca0000010000003",
+    "0080000003008000000301c36224301860a5e308e0514000001a63e5affff000",
+    "000300000300000300060200f80e15103008004f930f010115f0ae448301f400",
+    "008000000300008cf420d580",
+);
+
+/// A profile 7 RPU with a full enhancement layer (dovi_tool's test file).
+const P7_FEL: &str = concat!(
+    "7c011908090840613650ae20002008020080200802007f801ffc00ffc001fffa",
+    "0000030100000300d0000008000006800000400000340000030200000301a000",
+    "001000000d0000030080000068000004000003034000002000000a86d9e67b2f",
+    "863efc189e6029e98c06b8c566a7cd5f8dffcb6d8c39e38a9981b86ca6790f40",
+    "5f434cb7d80e9e04c349fd3bb77ec2cd5de3a147d44c0a2e8062164a029b5d59",
+    "500ed38f58c46c4ec13a14582cff3023536d57bbb6e411483b92966413698fce",
+    "6bc31bd620fadd405bbef4643160b1f01bf2eefbf2a5e2f3ccb4abf3cc398377",
+    "9e7568311b004800004004004000004012000010010010000010048000040040",
+    "040000072566000035ea2566f9fceb1c256644ca000003010000030008000003",
+    "0008000003001c36224301860a5e308e051400000301a63e5affff0000030000",
+    "03000003000060200f80e1518030080059ca1200c028218df825800800614000",
+    "02022a512088050000030002281150120c07d000020d60015eb8f29d8280",
+);
+
 /// The libdovi Profile 5 RPU NAL unit (for other modules' tests).
 pub(crate) fn p5_rpu_nal() -> Vec<u8> {
     hex(P5_LIBDOVI)
@@ -227,47 +263,6 @@ fn crc_matches_the_mpeg2_check_value() {
 // ---------------------------------------------------------------------------
 // Writer
 // ---------------------------------------------------------------------------
-
-#[derive(Default)]
-struct BitWriter {
-    bytes: Vec<u8>,
-    bits: usize,
-}
-
-impl BitWriter {
-    fn bit(&mut self, b: bool) {
-        if self.bits.is_multiple_of(8) {
-            self.bytes.push(0);
-        }
-        if b {
-            *self.bytes.last_mut().unwrap() |= 0x80 >> (self.bits % 8);
-        }
-        self.bits += 1;
-    }
-    fn put(&mut self, v: u64, n: u32) {
-        for i in (0..n).rev() {
-            self.bit((v >> i) & 1 == 1);
-        }
-    }
-    fn ue(&mut self, v: u32) {
-        let x = u64::from(v) + 1;
-        let n = 64 - x.leading_zeros();
-        self.put(0, n - 1);
-        self.put(x, n);
-    }
-    fn se(&mut self, v: i32) {
-        self.ue(if v > 0 {
-            2 * v as u32 - 1
-        } else {
-            (-2 * v) as u32
-        });
-    }
-    fn align(&mut self) {
-        while !self.bits.is_multiple_of(8) {
-            self.bit(false);
-        }
-    }
-}
 
 const DENOM: u32 = 23;
 
@@ -1012,4 +1007,45 @@ fn tracker_pairs_rpus_with_reordered_frames() {
         tracker.push_packet(&packet(i as f64, access_unit(&rpu_for(100), false)));
     }
     assert_eq!(tracker.pending.len(), MAX_PENDING);
+}
+
+#[test]
+fn two_layer_rpus_become_single_layer_ones() {
+    let mut p = RpuParser::new();
+    // Byte for byte what dovi_tool writes.
+    assert_eq!(p.to_profile81(&hex(P7_MEL)).unwrap(), hex(P7_MEL_AS_81));
+
+    let fel = RpuParser::new().parse(&hex(P7_FEL)).unwrap();
+    assert_eq!(fel.header.guessed_profile(), 7);
+    let single = p.to_profile81(&hex(P7_FEL)).unwrap();
+    let single = RpuParser::new().parse(&single).unwrap();
+    assert_eq!(single.header.guessed_profile(), 8);
+    assert!(single.mapping.nlq.is_none());
+    // Its curves were made for the residual that is gone.
+    let reshape = single.reshape();
+    for x in [0.0, 0.3, 1.0] {
+        assert_eq!(reshape.apply([x; 3]), [x; 3]);
+    }
+    let (was, is) = (fel.dm.unwrap(), single.dm.unwrap());
+    let of_a_p81 = RpuParser::new().parse(&hex(P7_MEL_AS_81)).unwrap();
+    assert_eq!(is.ycc_to_rgb_coef, of_a_p81.dm.unwrap().ycc_to_rgb_coef);
+    assert_eq!(is.source_max_pq, was.source_max_pq);
+    assert_eq!(is.ext_block_levels, was.ext_block_levels);
+    assert_eq!((is.level1, is.level2), (was.level1, was.level2));
+    assert_eq!((is.level5, is.level6), (was.level5, was.level6));
+
+    // Others are left alone, and what is no RPU is refused.
+    assert_eq!(p.to_profile81(&p81_rpu_nal()).unwrap(), p81_rpu_nal());
+    assert!(p.to_profile81(&[0x7c, 1, 0x19, 9]).is_err());
+}
+
+#[test]
+fn a_two_layer_access_unit_loses_its_second_layer() {
+    let picture = [19 << 1, 1, 7];
+    let rpu = hex(P7_MEL);
+    let nals = [&picture[..], &[63 << 1, 1, 9, 9], &rpu, &[62 << 1, 1, 5]];
+    assert!(has_rpu(&nals) && !has_rpu(&nals[..2]));
+    // The broken one is left out.
+    let one = SingleLayer::default().access_unit(&nals);
+    assert_eq!(one, [picture.to_vec(), hex(P7_MEL_AS_81)]);
 }

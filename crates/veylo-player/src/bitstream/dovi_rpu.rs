@@ -20,10 +20,11 @@
 //! per-frame result the renderers upload ([`DoviReshape::gpu_data`]), and
 //! [`RpuTracker`] pairs the RPUs of the packets with the decoded frames.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use super::{err, rbsp_from_ebsp, BitReader};
+use super::{ebsp_from_rbsp, err, rbsp_from_ebsp, BitReader, BitWriter};
 use crate::{HdrMetadata, Packet, Result, VideoCodec, VideoTrackInfo};
 
 /// First byte of an RPU after its NAL header (`rpu_nal_prefix`).
@@ -149,6 +150,19 @@ pub struct NlqData {
     pub components: [NlqComponent; 3],
 }
 
+impl NlqData {
+    /// The enhancement layer adds nothing (a "minimal" one, MEL): the
+    /// curves alone make the picture.
+    fn adds_nothing(&self) -> bool {
+        self.components.iter().all(|c| {
+            c.offset == 0
+                && c.vdr_in_max == 1.0
+                && c.linear_deadzone_slope == 0.0
+                && c.linear_deadzone_threshold == 0.0
+        })
+    }
+}
+
 /// `vdr_rpu_data_payload()`: the reshaping of one `vdr_rpu_id`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RpuDataMapping {
@@ -261,6 +275,10 @@ impl DoviRpu {
 #[derive(Debug, Default, Clone)]
 pub struct RpuParser {
     seq: Option<RpuHeader>,
+    /// Where the last header read has its
+    /// `el_spatial_resampling_filter_flag` (then `disable_residual_flag`),
+    /// in bits.
+    residual_flags_at: Option<usize>,
     mappings: [Option<Arc<RpuDataMapping>>; MAX_RPU_ID as usize + 1],
 }
 
@@ -291,7 +309,7 @@ impl RpuParser {
                     ))
                 })?
         } else {
-            let mapping = Arc::new(parse_mapping(&mut r, &header)?);
+            let mapping = Arc::new(parse_mapping(&mut r, &header)?.0);
             self.mappings[usize::from(mapping.vdr_rpu_id)] = Some(Arc::clone(&mapping));
             mapping
         };
@@ -307,7 +325,87 @@ impl RpuParser {
         })
     }
 
+    /// The RPU of a Blu-ray's two layers (profile 7) as one for its base
+    /// layer alone (profile 8.1), a NAL unit with its header: televisions
+    /// and phones that show Dolby Vision mostly take the single layer only,
+    /// and would show such a film as plain HDR10. What dovi_tool's mode 2
+    /// makes: the residual's parameters go, the curves stay unless they
+    /// were made for a residual that is not there, and the colour matrices
+    /// are the base layer's. An RPU of another profile comes back as it is.
+    pub fn to_profile81(&mut self, nal: &[u8]) -> Result<Vec<u8>> {
+        let payload = rpu_payload(nal)?;
+        let mut r = BitReader::new(&payload);
+        let header = self.parse_header(&mut r)?;
+        if header.guessed_profile() != 7 {
+            return Ok(nal.to_vec());
+        }
+        let header_end = r.position();
+        let mut from = BitReader::new(&payload);
+        let mut w = BitWriter::default();
+        w.put(u64::from(RPU_PREFIX), 8);
+        if let Some(at) = self.residual_flags_at {
+            w.copy(&mut from, at)?;
+            from.skip_bits(2)?;
+            w.put(0b01, 2);
+        }
+        let rest = header_end - from.position();
+        w.copy(&mut from, rest)?;
+        if !header.use_prev_vdr_rpu {
+            let (mapping, marks) = parse_mapping(&mut r, &header)?;
+            let whole = mapping.nlq.as_ref().is_none_or(NlqData::adds_nothing);
+            if whole {
+                let pivots = marks.pivots_end - from.position();
+                w.copy(&mut from, pivots)?;
+            } else {
+                w.ue(u32::from(mapping.vdr_rpu_id));
+                w.ue(mapping.mapping_color_space);
+                w.ue(mapping.mapping_chroma_format_idc);
+                let bits = u32::from(mapping.bl_bit_depth);
+                for _ in 0..3 {
+                    // One piece from the first code to the last.
+                    w.ue(0);
+                    w.put(0, bits);
+                    w.put((1 << bits) - 1, bits);
+                }
+            }
+            w.ue(0);
+            w.ue(0);
+            if whole {
+                from.skip_bits(marks.curves_start - from.position())?;
+                w.copy(&mut from, marks.curves_end - marks.curves_start)?;
+            } else {
+                for _ in 0..3 {
+                    // A polynomial of order 1, 0 + 1 x: nothing changes.
+                    w.ue(0);
+                    w.ue(0);
+                    w.bit(false);
+                    for one in [0, 1] {
+                        if header.coefficient_data_type == 1 {
+                            w.put(u64::from((one as f32).to_bits()), 32);
+                        } else {
+                            w.se(one);
+                            w.put(0, header.coefficient_log2_denom);
+                        }
+                    }
+                }
+            }
+        }
+        if header.vdr_dm_metadata_present {
+            dm_to_profile81(&mut r, &mut w)?;
+        }
+        w.align();
+        let mut rpu = w.into_bytes();
+        // The prefix is not part of what is summed.
+        let crc = crc32_mpeg2(&rpu[1..]);
+        rpu.extend_from_slice(&crc.to_be_bytes());
+        rpu.push(0x80);
+        let mut out = vec![62 << 1, 1];
+        ebsp_from_rbsp(&rpu, &mut out);
+        Ok(out)
+    }
+
     fn parse_header(&mut self, r: &mut BitReader) -> Result<RpuHeader> {
+        self.residual_flags_at = None;
         let mut h = RpuHeader {
             rpu_type: r.read_bits(6)? as u8,
             ..Default::default()
@@ -353,6 +451,7 @@ impl RpuParser {
                 h.vdr_bit_depth = vdr as u8 + 8;
                 h.spatial_resampling_filter_flag = r.read_flag()?;
                 r.skip_bits(3)?; // reserved_zero_3bits
+                self.residual_flags_at = Some(r.position());
                 h.el_spatial_resampling_filter_flag = r.read_flag()?;
                 h.disable_residual_flag = r.read_flag()?;
             }
@@ -470,8 +569,15 @@ fn read_coef(r: &mut BitReader, h: &RpuHeader, signed: bool) -> Result<f64> {
     Ok(int as f64 + f64::from(frac) / (1u64 << h.coefficient_log2_denom) as f64)
 }
 
+/// Where the parts of a mapping are in its RPU, in bits.
+struct MappingMarks {
+    pivots_end: usize,
+    curves_start: usize,
+    curves_end: usize,
+}
+
 /// `rpu_data_header()`'s mapping part and `vdr_rpu_data_payload()`.
-fn parse_mapping(r: &mut BitReader, h: &RpuHeader) -> Result<RpuDataMapping> {
+fn parse_mapping(r: &mut BitReader, h: &RpuHeader) -> Result<(RpuDataMapping, MappingMarks)> {
     if !h.has_bit_depths() || h.bl_bit_depth == 0 {
         return Err(err("Dolby Vision RPU mapping without bit depths"));
     }
@@ -499,6 +605,7 @@ fn parse_mapping(r: &mut BitReader, h: &RpuHeader) -> Result<RpuDataMapping> {
             curve.pivots.push(pivot.min(u32::from(u16::MAX)) as u16);
         }
     }
+    let pivots_end = r.position();
     let mut nlq = None;
     if h.uses_nlq() {
         let method_idc = r.read_bits(3)? as u8;
@@ -521,6 +628,7 @@ fn parse_mapping(r: &mut BitReader, h: &RpuHeader) -> Result<RpuDataMapping> {
     }
     m.num_x_partitions = r.read_ue()?.saturating_add(1);
     m.num_y_partitions = r.read_ue()?.saturating_add(1);
+    let curves_start = r.position();
 
     for curve in &mut m.curves {
         let pieces = curve.pivots.len() - 1;
@@ -592,6 +700,11 @@ fn parse_mapping(r: &mut BitReader, h: &RpuHeader) -> Result<RpuDataMapping> {
         }
     }
 
+    let marks = MappingMarks {
+        pivots_end,
+        curves_start,
+        curves_end: r.position(),
+    };
     if let Some(nlq) = nlq.as_mut() {
         let el_bits = u32::from(h.el_bit_depth);
         for c in &mut nlq.components {
@@ -602,7 +715,58 @@ fn parse_mapping(r: &mut BitReader, h: &RpuHeader) -> Result<RpuDataMapping> {
         }
     }
     m.nlq = nlq;
-    Ok(m)
+    Ok((m, marks))
+}
+
+/// `vdr_dm_data_payload()` as it is but for the matrices, which become the
+/// ones of a profile 8.1 base layer (BT.2020 Y'CbCr, limited range).
+fn dm_to_profile81(r: &mut BitReader, w: &mut BitWriter) -> Result<()> {
+    const YCC_TO_RGB: [i16; 9] = [9574, 0, 13802, 9574, -1540, -5348, 9574, 17610, 0];
+    const OFFSETS: [u32; 3] = [1 << 24, 1 << 27, 1 << 27];
+    const RGB_TO_LMS: [i16; 9] = [7222, 8771, 390, 2654, 12430, 1300, 0, 422, 15962];
+    for _ in 0..3 {
+        // The metadata ids and the scene refresh flag.
+        w.ue(r.read_ue()?);
+    }
+    r.skip_bits(9 * 16 + 3 * 32 + 9 * 16)?;
+    for c in YCC_TO_RGB {
+        w.put(u64::from(c as u16), 16);
+    }
+    for o in OFFSETS {
+        w.put(u64::from(o), 32);
+    }
+    for c in RGB_TO_LMS {
+        w.put(u64::from(c as u16), 16);
+    }
+    // The transfer and the bit depth; the colour space; the rest.
+    w.copy(r, 16 + 16 + 16 + 32 + 5)?;
+    r.skip_bits(2)?;
+    w.put(0, 2);
+    w.copy(r, 2 + 2 + 12 + 12 + 10)?;
+    copy_ext_blocks(r, w)?;
+    if r.bits_left() >= 8 {
+        copy_ext_blocks(r, w)?;
+    }
+    Ok(())
+}
+
+/// One `ext_metadata_block` list as it is ([`parse_ext_blocks`]), aligned
+/// where it lands.
+fn copy_ext_blocks(r: &mut BitReader, w: &mut BitWriter) -> Result<()> {
+    let count = r.read_ue()?;
+    w.ue(count);
+    let misaligned = r.position() % 8;
+    if misaligned != 0 {
+        r.skip_bits(8 - misaligned)?;
+    }
+    w.align();
+    for _ in 0..count {
+        let length = r.read_ue()?;
+        w.ue(length);
+        // The level, then `length` bytes.
+        w.copy(r, 8 + length as usize * 8)?;
+    }
+    Ok(())
 }
 
 /// `vdr_dm_data_payload()` with its extension blocks (CM v2.9, then the
@@ -1002,6 +1166,48 @@ pub fn find_rpu_nal(data: &[u8], nal_length_size: u8) -> Option<&[u8]> {
         }
     });
     found
+}
+
+/// Whether an access unit carries an RPU.
+pub fn has_rpu(nals: &[&[u8]]) -> bool {
+    nals.iter().any(|n| nal_kind(n) == Some(62))
+}
+
+fn nal_kind(nal: &[u8]) -> Option<u8> {
+    (nal.len() > 2).then(|| (nal[0] >> 1) & 0x3f)
+}
+
+/// Makes the access units of a two-layer stream (profile 7, a Blu-ray's)
+/// single-layer ones (profile 8.1), for a decoder that takes only those.
+#[derive(Debug, Default)]
+pub struct SingleLayer {
+    parser: RpuParser,
+    failures: u64,
+}
+
+impl SingleLayer {
+    /// The access unit without its enhancement layer, its RPU made for the
+    /// base layer alone ([`RpuParser::to_profile81`]); one that cannot be
+    /// read is left out.
+    pub fn access_unit<'a>(&mut self, nals: &[&'a [u8]]) -> Vec<Cow<'a, [u8]>> {
+        let mut out = Vec::with_capacity(nals.len());
+        for &nal in nals {
+            match nal_kind(nal) {
+                Some(63) => {}
+                Some(62) => match self.parser.to_profile81(nal) {
+                    Ok(rpu) => out.push(Cow::Owned(rpu)),
+                    Err(e) => {
+                        self.failures += 1;
+                        if self.failures % 256 == 1 {
+                            log::warn!("Dolby Vision RPU left out: {e}");
+                        }
+                    }
+                },
+                _ => out.push(Cow::Borrowed(nal)),
+            }
+        }
+        out
+    }
 }
 
 /// Most RPUs waiting for their frame: decoders hold a few pictures for
