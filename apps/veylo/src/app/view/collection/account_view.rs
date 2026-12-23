@@ -401,7 +401,7 @@ impl App {
             ui,
             "account-send",
             "Sign in another device",
-            "On the other device choose Link from Veylo (or copy its sign-in link), then enter it here to transfer your account, Recovery Key and add-ons.",
+            "Transfers your account, Recovery Key and add-ons. On the other device choose Link from Veylo, then paste its code or sign-in link here (not the six digits: those only confirm the match).",
             |ui| {
                 if activate(pill(ui, MIST, small("Enter code", &icons::GRID).on(sending))) {
                     a.open(Panel::Sender);
