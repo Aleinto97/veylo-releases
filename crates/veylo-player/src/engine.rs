@@ -1602,7 +1602,7 @@ fn build_worker_with(
         late_drop_streak: 0,
         catch_up_floor: false,
         initial_hwdec_failures: 0,
-        silent_hw: SilentHwWatch::new(!cfg!(target_os = "android")),
+        silent_hw: SilentHwWatch::new(!cfg!(any(target_os = "android", feature = "webos"))),
         unsupported_hw_kept: false,
         video_held: false,
         mid_stream_hwdec_failures: 0,
@@ -3294,6 +3294,10 @@ impl Worker {
             EngineCommand::SetSpeed(speed) => {
                 if speed.is_finite() && speed > 0.0 {
                     self.clock.set_speed(speed);
+                    let speed = self.clock.speed();
+                    if self.video_dec.as_mut().is_some_and(|d| d.set_speed(speed)) {
+                        self.seek_to(self.position());
+                    }
                 }
             }
             EngineCommand::SetVolume(volume) => {
@@ -3407,8 +3411,11 @@ impl Worker {
     /// Freezing stops the device first, so no callback consumes audio
     /// against a frozen clock; running starts the clock first, so the
     /// device's first callback lands on a running timeline.
-    fn apply_clock(&self) {
+    fn apply_clock(&mut self) {
         let frozen = self.clock_frozen();
+        if let Some(dec) = self.video_dec.as_mut() {
+            dec.set_playing(!frozen);
+        }
         if frozen {
             if let Some(out) = &self.audio_out {
                 out.set_paused(true);
@@ -3541,7 +3548,8 @@ impl Worker {
         if self.eos || self.demux_eos {
             return true;
         }
-        let video_ready = self.video_dec.is_none() || !self.queue.is_empty();
+        let start = self.pictures_ahead().map_or(1, |n| (n / 3).max(1));
+        let video_ready = self.video_dec.is_none() || self.queue.len() >= start;
         let audio_ready = match (&self.audio_out, &self.audio_dec) {
             (Some(out), Some(_)) => out.buffered_secs() >= AUDIO_PREROLL_SECS,
             _ => true,
@@ -3556,6 +3564,9 @@ impl Worker {
     /// even with `prefer_dmabuf`, and those get the deeper queue). The
     /// zero-copy depth follows the surface size, see [`zero_copy_queue_limit`].
     fn max_video_queue(&self) -> usize {
+        if let Some(ahead) = self.pictures_ahead() {
+            return ahead;
+        }
         let zero_copy = self.prefer_dmabuf
             && self
                 .queue
@@ -3579,6 +3590,20 @@ impl Worker {
         }
     }
 
+    /// [`VideoDecoder::ahead_pictures`] of the stream's decoder.
+    fn pictures_ahead(&self) -> Option<usize> {
+        self.video_dec
+            .as_ref()
+            .and_then(|d| d.ahead_pictures())
+            .map(|n| n.max(MIN_ZERO_COPY_QUEUE))
+    }
+
+    /// The pictures waited for before playback goes on after running dry.
+    fn resume_pictures(&self) -> usize {
+        self.pictures_ahead()
+            .map_or(REBUFFER_VIDEO_WATERMARK_FRAMES, |n| n / 2)
+    }
+
     /// Mid-stream re-buffering is over: enough is queued again on every
     /// stream, the demuxer is done, or nothing more would be read (a
     /// full queue must end it or playback would never resume).
@@ -3590,7 +3615,7 @@ impl Worker {
             return true;
         }
         let video_ready = self.video_dec.is_none()
-            || self.queue.len() >= REBUFFER_VIDEO_WATERMARK_FRAMES.min(self.max_video_queue());
+            || self.queue.len() >= self.resume_pictures().min(self.max_video_queue());
         let audio_ready = match (&self.audio_out, &self.audio_dec) {
             (Some(out), Some(_)) => {
                 out.buffered_secs() >= REBUFFER_AUDIO_WATERMARK_SECS || !self.audio_keeps_up()
@@ -4368,7 +4393,7 @@ impl Worker {
             pending_bytes: self.pending_video.bytes(),
             audio_low,
             waiting_for_video: self.buffering
-                && self.queue.len() < REBUFFER_VIDEO_WATERMARK_FRAMES.min(max_queued),
+                && self.queue.len() < self.resume_pictures().min(max_queued),
         })
     }
 

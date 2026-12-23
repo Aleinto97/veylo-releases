@@ -38,6 +38,10 @@ wgpu-window = [
     "dep:env_logger",
 ]
 
+# LG televisions (webOS): picture and sound through the system's own media
+# pipeline, opened at run time. No cpal: the television has PulseAudio.
+webos = []
+
 [dependencies]
 thiserror = "2"
 # zlib inflate (e.g. MKV ContentCompression); default pure-Rust miniz_oxide backend.
@@ -65,7 +69,9 @@ env_logger = { version = "0.11", optional = true }
 
 # Android plays audio through AAudio / OpenSL ES (`audio::aaudio`,
 # `audio::opensles`), loaded at run time; cpal there would pull in oboe.
-[target.'cfg(not(target_os = "android"))'.dependencies]
+# LG televisions (the only 32-bit soft-float Linux this is built for) have the
+# media pipeline and PulseAudio; cpal there would need ALSA's headers.
+[target.'cfg(not(any(target_os = "android", all(target_os = "linux", target_abi = "eabi"))))'.dependencies]
 cpal = "0.18"
 
 [target.'cfg(windows)'.dependencies]

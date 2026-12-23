@@ -12,6 +12,11 @@
 //! -> [`AudioFrame`] -> audio output, with `sync` keeping video on the audio
 //! clock.
 
+// Off the television (its interface tried on a computer) the dependency is
+// there, and unused.
+#[cfg(all(feature = "webos", not(all(target_os = "linux", target_abi = "eabi"))))]
+use cpal as _;
+
 pub mod audio;
 pub mod bitstream;
 pub mod demux;
@@ -831,6 +836,20 @@ pub trait VideoDecoder: Send {
     /// few output buffers at once. `None`: no such limit.
     fn picture_queue_limit(&self) -> Option<usize> {
         None
+    }
+    /// How many pictures to hand over ahead of their time, for a backend
+    /// that shows them itself and whose pictures here are empty (LG's
+    /// pipeline): it sets the queue's depth, and a part of it is waited for
+    /// before playback starts. `None`: real pictures, the usual queue.
+    fn ahead_pictures(&self) -> Option<usize> {
+        None
+    }
+    /// The clock runs (`true`) or is held: a pause, buffering, the end.
+    fn set_playing(&mut self, _on: bool) {}
+    /// The playback speed. `true`: what was handed over was laid out for the
+    /// old one, and the stream has to start over from where it is.
+    fn set_speed(&mut self, _speed: f64) -> bool {
+        false
     }
     /// Whether this backend, on this stream, reads CPU frames back so
     /// slowly that software decoding would keep up better. Only a hint for
