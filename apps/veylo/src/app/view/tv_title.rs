@@ -392,6 +392,7 @@ impl App {
         // ---- The channel: its name (and the season selector), its neighbours, its row.
         let mut season_click: Option<i32> = None;
         let mut card_click: Option<usize> = None;
+        let mut chan_click: Option<usize> = None;
         if let Some((c, len)) = chan {
             let shift = glide(
                 &ctx,
@@ -451,6 +452,18 @@ impl App {
                     let g = p.layout_no_wrap(name.to_owned(), strong(22. * u), white(0.62));
                     let gx = right - g.size().x;
                     let cy = at(0., yy).y;
+                    // A pointer goes there by a click on the name.
+                    let hit = Rect::from_min_max(
+                        pos2(gx - 44. * u, cy - 30. * u),
+                        pos2(right + 20. * u, cy + 30. * u),
+                    );
+                    let id = Id::unique(("tv-title-channel", up));
+                    if ui
+                        .interact(hit, id, Sense::click())
+                        .clicked_by(PointerButton::Primary)
+                    {
+                        chan_click = Some(if up { ci - 1 } else { ci + 1 });
+                    }
                     p.galley(pos2(gx, cy - g.size().y / 2.), g, white(0.62));
                     super::tv_kit::chevron(
                         &p,
@@ -601,6 +614,11 @@ impl App {
         if let Some(d) = season_click {
             self.tv.title.spot = Spot::Season;
             ask.push(Ask::Season(d));
+        }
+        if let Some(i) = chan_click {
+            self.tv.title.spot = Spot::Cards;
+            self.tv.title.chan = i;
+            ctx.request_repaint();
         }
         if let Some(i) = card_click {
             self.tv.title.spot = Spot::Cards;

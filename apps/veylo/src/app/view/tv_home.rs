@@ -288,7 +288,17 @@ pub(super) fn fact_line(m: &Media) -> (Option<String>, Vec<String>) {
     }
     (rating, rest)
 }
+/// The key [`App::tv_back`] asks under.
+#[cfg(feature = "webos")]
+const LEAVING: &str = "leave";
 impl App {
+    /// Leaves the app once the card [`Self::tv_back`] opened says so.
+    #[cfg(feature = "webos")]
+    pub(super) fn tv_leave(&self, ctx: &Context) {
+        if tv_confirm::take_answer(ctx, LEAVING) == Some(true) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
     /// Something over the page has the remote: a menu, the sources sheet, the trailer
     /// theatre, the shortcuts or an add-on link's dialog.
     pub(in crate::app) fn tv_overlay(&self, ctx: &Context) -> bool {
@@ -318,9 +328,12 @@ impl App {
         if !stepped_back {
             crate::android::move_to_back();
         }
+        // An LG television shows its last input then, often a black one: it asks first, and the
+        // Backs that led here cannot answer.
         #[cfg(feature = "webos")]
         if !stepped_back {
-            self.jobs.1.send_viewport_cmd(egui::ViewportCommand::Close);
+            let ask = tv_confirm::Ask::new(LEAVING, "Leave Veylo?", "Leave").no("Stay");
+            tv_confirm::ask(&self.jobs.1, ask);
         }
         #[cfg(not(any(target_os = "android", feature = "webos")))]
         let _ = stepped_back;

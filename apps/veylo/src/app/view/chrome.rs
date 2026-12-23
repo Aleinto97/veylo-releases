@@ -1202,6 +1202,8 @@ impl App {
             self.tv_choice(&ctx);
             self.tv_menu(&ctx);
             self.tv_confirm(&ctx);
+            #[cfg(feature = "webos")]
+            self.tv_leave(&ctx);
         } else {
             self.show_sources(&ctx);
         }

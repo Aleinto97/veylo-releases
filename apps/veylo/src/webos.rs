@@ -792,13 +792,28 @@ impl Input {
                     modifiers: self.modifiers,
                 });
             }
-            Seen::Wheel(x, y) => self.events.push(E::MouseWheel {
-                unit: egui::MouseWheelUnit::Line,
-                delta: egui::vec2(*x, *y),
-                phase: egui::TouchPhase::Move,
-                source: egui::MouseWheelSource::Wheel,
-                modifiers: self.modifiers,
-            }),
+            // The pages move by the keys, a row at a time: a notch is an arrow.
+            Seen::Wheel(_, y) => {
+                let key = if *y > 0. {
+                    egui::Key::ArrowUp
+                } else {
+                    egui::Key::ArrowDown
+                };
+                for _ in 0..(y.abs().ceil() as usize).min(3) {
+                    for pressed in [true, false] {
+                        self.events.push(E::Key {
+                            key,
+                            physical_key: None,
+                            pressed,
+                            repeat: false,
+                            modifiers: self.modifiers,
+                        });
+                    }
+                }
+                if self.resting.is_none() {
+                    self.resting = Some(self.pointer);
+                }
+            }
             Seen::PointerGone => self.events.push(E::PointerGone),
             Seen::Focus(on) => self.events.push(E::WindowFocused(*on)),
             Seen::Quit | Seen::Background | Seen::Foreground | Seen::Nothing => {}
@@ -861,7 +876,10 @@ pub fn run(
         while unsafe { (sdl.poll)(&mut raw_event) } != 0 {
             let seen = Seen::read(&raw_event);
             #[cfg(feature = "webos-dev")]
-            if matches!(seen, Seen::Key { .. } | Seen::Button { .. }) {
+            if matches!(
+                seen,
+                Seen::Key { .. } | Seen::Button { .. } | Seen::Wheel(..)
+            ) {
                 log_line(&format!("remote: {seen:?}"));
             }
             match seen {
@@ -1175,6 +1193,18 @@ mod tests {
         assert_eq!(gone, [egui::Event::PointerGone]);
         let back = said(&[press(POINTER_UP), click(true), click(false)]);
         assert!(back.len() == 2 && back.iter().all(clicked));
+        // The wheel goes up and down as the arrows do, and OK then is for what it lit.
+        let turned = said(&[Seen::Wheel(0., -1.), click(true), click(false)]);
+        assert!(matches!(
+            turned[0],
+            egui::Event::Key {
+                key: egui::Key::ArrowDown,
+                pressed: true,
+                ..
+            }
+        ));
+        assert!(turned.len() == 4 && turned[2..].iter().all(enter));
+        assert_eq!(said(&[Seen::Wheel(0., 0.)]), []);
     }
 
     #[test]
