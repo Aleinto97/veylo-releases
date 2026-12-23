@@ -1806,9 +1806,15 @@ impl Session {
         } else if waiting {
             let c = egui::pos2(safe.center().x, centre_y);
             spinner(ui.painter(), c, ctx.input(|i| i.time), &hud);
+            let refill = s.refill.map(|part| {
+                let percent = (part * 100.).clamp(0., 99.) as u32;
+                format!("Slow connection. Loading ahead… {percent}%")
+            });
             let text: Option<&str> = match (self.busy, action.as_ref()) {
                 (Some(b), _) => Some(b),
                 (None, Some((_, b))) => Some(b),
+                _ if s.offline => Some("No connection. Playback goes on when it is back."),
+                _ if refill.is_some() => refill.as_deref(),
                 _ => (!self.seen).then_some("Loading picture…"),
             };
             if let Some(text) = text {

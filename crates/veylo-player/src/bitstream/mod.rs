@@ -657,6 +657,81 @@ impl<'a> BitReader<'a> {
     }
 }
 
+/// MSB-first bit writer for an RBSP (emulation prevention goes on after:
+/// [`ebsp_from_rbsp`]).
+#[derive(Debug, Clone, Default)]
+pub struct BitWriter {
+    bytes: Vec<u8>,
+    bits: usize,
+}
+
+impl BitWriter {
+    pub fn bit(&mut self, b: bool) {
+        if self.bits.is_multiple_of(8) {
+            self.bytes.push(0);
+        }
+        if let (true, Some(last)) = (b, self.bytes.last_mut()) {
+            *last |= 0x80 >> (self.bits % 8);
+        }
+        self.bits += 1;
+    }
+
+    /// The low `n` (0..=64) bits of `v`.
+    pub fn put(&mut self, v: u64, n: u32) {
+        for i in (0..n).rev() {
+            self.bit((v >> i) & 1 == 1);
+        }
+    }
+
+    /// Unsigned Exp-Golomb `ue(v)`.
+    pub fn ue(&mut self, v: u32) {
+        let x = u64::from(v) + 1;
+        let n = 64 - x.leading_zeros();
+        self.put(0, n - 1);
+        self.put(x, n);
+    }
+
+    /// Signed Exp-Golomb `se(v)`.
+    pub fn se(&mut self, v: i32) {
+        let k = v.unsigned_abs() * 2;
+        self.ue(if v > 0 { k - 1 } else { k });
+    }
+
+    /// Zero bits up to the next whole byte.
+    pub fn align(&mut self) {
+        self.bits = self.bytes.len() * 8;
+    }
+
+    /// The next `n` bits of `r`, as they are.
+    pub fn copy(&mut self, r: &mut BitReader, mut n: usize) -> Result<()> {
+        while n > 0 {
+            let part = n.min(32) as u32;
+            self.put(u64::from(r.read_bits(part)?), part);
+            n -= part as usize;
+        }
+        Ok(())
+    }
+
+    /// The bytes, the last one filled up with zero bits.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+/// Appends `rbsp` to `out` with its `emulation_prevention_three_byte`s: no
+/// `00 00 00..=03` is left to be taken for a start code.
+pub fn ebsp_from_rbsp(rbsp: &[u8], out: &mut Vec<u8>) {
+    let mut zeros = 0;
+    for &b in rbsp {
+        if zeros == 2 && b <= 3 {
+            out.push(3);
+            zeros = 0;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        out.push(b);
+    }
+}
+
 /// Remove `emulation_prevention_three_byte`s (`00 00 03` -> `00 00`),
 /// turning an encapsulated byte sequence payload into an RBSP.
 pub fn rbsp_from_ebsp(ebsp: &[u8]) -> Vec<u8> {

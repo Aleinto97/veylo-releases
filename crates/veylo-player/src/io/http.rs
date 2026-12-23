@@ -215,6 +215,8 @@ pub struct HttpStats {
     /// Bytes cached (in RAM or on disk) contiguously after the reader's
     /// block.
     pub prefetch_ahead_bytes: u64,
+    /// Bytes of the file after the reader's block: no more can be cached.
+    pub remaining_bytes: u64,
     pub disk_cached_bytes: u64,
     pub disk_capacity_bytes: u64,
     pub disk_hits: u64,
@@ -1500,6 +1502,8 @@ impl Shared {
         // the disk look-ahead): tracked incrementally, not walked per call.
         let mut st = self.lock();
         let prefetch_ahead_bytes = st.ahead_bytes(self.len, self.block_size);
+        let next = (st.reader_block + 1).saturating_mul(self.block_size);
+        let remaining_bytes = self.len.saturating_sub(next);
         let ram_cached_bytes = st.ram_bytes;
         let ram_capacity_bytes = st.max_cached as u64 * self.block_size;
         drop(st);
@@ -1511,6 +1515,7 @@ impl Shared {
             ram_cached_bytes,
             ram_capacity_bytes,
             prefetch_ahead_bytes,
+            remaining_bytes,
             disk_cached_bytes,
             disk_capacity_bytes,
             disk_hits,

@@ -264,15 +264,17 @@ pub struct DvTarget {
     pub name: String,
     pub profile_code: i32,
     pub level_code: i32,
+    /// The stream's two layers are to be made the single one of profile 8.1
+    /// ([`SingleLayer`](crate::bitstream::dovi_rpu::SingleLayer)).
+    pub single_layer: bool,
 }
 
 /// The first of `decoders` that lists `profile` at `level` or above. Only
 /// the HEVC-based profiles (4, 5, 7, 8) are offered: the stream's own
 /// decoder is HEVC, and its parameter sets are the Dolby Vision decoder's
 /// configuration. Profile 7's enhancement layer goes along only to a
-/// decoder that lists profile 7; elsewhere such a stream plays its HDR10
-/// base layer (an HEVC decoder ignores the RPU and enhancement-layer NAL
-/// units).
+/// decoder that lists profile 7; one that lists profile 8 gets the stream
+/// as that.
 pub fn dv_target(decoders: &[DolbyVisionDecoder], profile: u8, level: u8) -> Option<DvTarget> {
     if !matches!(profile, 4 | 5 | 7 | 8) {
         return None;
@@ -290,6 +292,14 @@ pub fn dv_target(decoders: &[DolbyVisionDecoder], profile: u8, level: u8) -> Opt
             name: d.name.clone(),
             profile_code,
             level_code,
+            single_layer: false,
+        })
+        .or_else(|| {
+            let single = (profile == 7).then(|| dv_target(decoders, 8, level))?;
+            single.map(|t| DvTarget {
+                single_layer: true,
+                ..t
+            })
         })
 }
 
@@ -1463,19 +1473,27 @@ mod tests {
                 name: "c2.vendor.dolby.hd".into(),
                 profile_code: 0x100,
                 level_code: 0x4,
+                single_layer: false,
             }
         );
         // 4K Profile 5: only the UHD one.
         let t = dv_target(&decoders, 5, dv_level_for(3840, 2160, 24.0)).unwrap();
         assert_eq!(t.name, "c2.vendor.dolby.uhd");
         assert_eq!((t.profile_code, t.level_code), (0x20, 0x20));
-        // Above every listed level, an unlisted profile 7, profiles that are
-        // not HEVC-based, and no decoders: none.
+        // A Blu-ray's two layers go as one where profile 7 is not listed.
+        let t = dv_target(&decoders, 7, 6).unwrap();
+        assert_eq!(
+            (t.name.as_str(), t.profile_code),
+            ("c2.vendor.dolby.uhd", 0x100)
+        );
+        assert!(t.single_layer);
+        assert_eq!(dv_target(&decoders[..1], 7, 6), None);
+        // Above every listed level, profiles that are not HEVC-based, and no
+        // decoders: none.
         assert_eq!(
             dv_target(&decoders, 8, dv_level_for(3840, 2160, 120.0)),
             None
         );
-        assert_eq!(dv_target(&decoders, 7, 6), None);
         assert_eq!(dv_target(&decoders, 9, 3), None);
         assert_eq!(dv_target(&decoders, 10, 3), None);
         assert_eq!(dv_target(&[], 8, 3), None);
@@ -1484,7 +1502,8 @@ mod tests {
             name: "OMX.vendor.dvhe.dtb".into(),
             profile_levels: vec![(0x80, 0x100)],
         }];
-        assert_eq!(dv_target(&p7, 7, 6).unwrap().profile_code, 0x80);
+        let t = dv_target(&p7, 7, 6).unwrap();
+        assert_eq!((t.profile_code, t.single_layer), (0x80, false));
     }
 
     #[test]

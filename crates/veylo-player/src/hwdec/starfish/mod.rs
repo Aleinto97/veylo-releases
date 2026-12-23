@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use self::api::Fed;
 use self::payload::{LoadParams, Sound};
 use self::timeline::{Reorder, Timeline};
+use crate::bitstream::dovi_rpu::{self, SingleLayer};
 use crate::bitstream::{self, hevc::HvccConfig, AvccConfig};
 use crate::hwdec::direct_output::{self as policy, DirectSignal};
 use crate::{
@@ -793,7 +794,7 @@ impl NalStream {
 }
 
 /// The Dolby Vision profile the television decodes itself: the single-layer
-/// ones. Profile 7 plays its HDR10 base layer.
+/// ones. Profile 7 is made one of them ([`StarfishDecoder::two_layers`]).
 fn dolby_profile(track: &VideoTrackInfo) -> Option<u8> {
     track
         .dolby_vision_profile
@@ -807,6 +808,8 @@ pub struct StarfishDecoder {
     codec: &'static str,
     nals: Option<NalStream>,
     dolby: Option<u8>,
+    /// A Blu-ray's two-layer Dolby Vision, made a single layer on its way.
+    two_layers: Option<SingleLayer>,
     hdr: HdrMetadata,
     reorder: Reorder,
     /// The access unit being handed over (kept for its memory).
@@ -895,6 +898,8 @@ impl StarfishDecoder {
             codec,
             nals,
             dolby,
+            two_layers: (track.codec == VideoCodec::Hevc && track.dolby_vision_profile == Some(7))
+                .then(SingleLayer::default),
             hdr: track.hdr_metadata,
             reorder: Reorder::default(),
             unit: Vec::new(),
@@ -991,6 +996,15 @@ impl StarfishDecoder {
             self.failures += 1;
             guard(&self.shared.inner).close();
             self.restart = true;
+            if self.two_layers.take().is_some() {
+                // Then as before: the HDR10 base layer alone.
+                log::warn!("starfish: no Dolby Vision for this two-layer stream");
+                self.failures = 0;
+                self.dolby = None;
+                if let Some(n) = self.nals.as_mut() {
+                    n.keep_dolby = false;
+                }
+            }
             // Said twice, the stream is not for this decoder: "internal
             // decoding error" makes the engine look for another one.
             let words = if self.failures >= 2 {
@@ -1039,6 +1053,11 @@ impl StarfishDecoder {
         if let Some(stream) = self.nals.as_mut() {
             let nals = stream.split(&packet.data)?;
             keyframe |= stream.random_access(&nals);
+            if self.restart && keyframe && self.two_layers.is_some() {
+                // On a disc the metadata may be in a stream of its own.
+                stream.keep_dolby = dovi_rpu::has_rpu(&nals);
+                self.dolby = stream.keep_dolby.then_some(8);
+            }
             if keyframe {
                 stream.adopt_sets(&nals);
                 if stream.hevc {
@@ -1074,7 +1093,14 @@ impl StarfishDecoder {
                     // Nobody sees it, and it would take a turn of the screen.
                     return Ok(false);
                 }
-                stream.access_unit(&nals, keyframe, unit);
+                match self.two_layers.as_mut().filter(|_| stream.keep_dolby) {
+                    Some(layers) => {
+                        let single = layers.access_unit(&nals);
+                        let single: Vec<&[u8]> = single.iter().map(AsRef::as_ref).collect();
+                        stream.access_unit(&single, keyframe, unit);
+                    }
+                    None => stream.access_unit(&nals, keyframe, unit),
+                }
                 unit
             }
             None => &packet.data,

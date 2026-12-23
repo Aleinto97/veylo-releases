@@ -65,6 +65,7 @@ pub mod direct;
 /// Zero-copy output bookkeeping (no FFI; tested on every host).
 pub(crate) mod surface_out;
 use crate::bitstream::av1::Av1Config;
+use crate::bitstream::dovi_rpu;
 use crate::bitstream::hevc::HvccConfig;
 use crate::bitstream::{self, AuScan, AvccConfig, ColorSignal, NalCodec, PreRollGate};
 use crate::{
@@ -2370,14 +2371,23 @@ impl MediaCodecDecoder {
                     }
                 }
             }
+            self.direct.rpu = self.kind == Kind::Hevc && dovi_rpu::has_rpu(&nals);
+            self.direct.single_layer = None;
             self.open_codec()?;
         }
+        let single = self.direct.single_layer.as_mut();
+        let single = single.map(|layers| layers.access_unit(&nals));
+        let nals: Vec<&[u8]> = match &single {
+            Some(units) => units.iter().map(AsRef::as_ref).collect(),
+            None => nals,
+        };
         let in_band = has_parameter_sets(self.kind, &nals);
         let prefix = (keyframe && self.resend_csd && !in_band)
             .then(|| self.csd.as_ref().map(|c| c.prefix.as_slice()))
             .flatten()
             .filter(|p| !p.is_empty());
         let single_copy = prefix.is_none()
+            && single.is_none()
             && self.nal_length_size == 4
             && bitstream::walk_avcc4(&packet.data, |_| {});
         let input = if single_copy {
