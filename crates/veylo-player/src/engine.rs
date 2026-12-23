@@ -147,6 +147,11 @@ const STATE_INTERVAL: Duration = Duration::from_millis(250);
 const STATE_HOST_IDLE_AFTER: Duration = Duration::from_secs(2);
 /// Frames this close before a seek target still count as "at" the target.
 const SEEK_FLOOR_TOLERANCE_SECS: f64 = 0.001;
+/// Shorter jumps go straight to their picture: no preview on the way.
+const SEEK_PREVIEW_MIN_JUMP_SECS: f64 = 20.0;
+/// A picture this close before the target is not worth a preview: the
+/// target's own is there about as soon.
+const SEEK_PREVIEW_MIN_GAP_SECS: f64 = 1.0;
 /// How often a subtitle file read in the background is looked for.
 const EXTERNAL_LOAD_POLL: Duration = Duration::from_millis(10);
 /// A frame step backward lets the decoder skip only pictures more than
@@ -1579,6 +1584,8 @@ fn build_worker_with(
         eos: false,
         ended: false,
         seek_floor: None,
+        seek_preview: None,
+        on_screen_pts: None,
         floor_holdback: None,
         back_step: false,
         eos_flush_stalled_since: None,
@@ -2590,6 +2597,12 @@ struct Worker {
     ended: bool,
     /// After a seek: media before this time is decoded but not shown.
     seek_floor: Option<f64>,
+    /// The first picture after a long jump (of so many seconds) is still to
+    /// come: it is shown at once ([`Self::preview_seek`]), and only then the
+    /// decoder hears of the floor.
+    seek_preview: Option<f64>,
+    /// The picture the host got last, which a seek leaves on the screen.
+    on_screen_pts: Option<f64>,
     /// Newest frame below the seek floor, shown if nothing reaches it.
     floor_holdback: Option<EngineFrame>,
     /// The seek is a frame step backward: once the floor is reached the
@@ -4032,6 +4045,15 @@ impl Worker {
         }
         let (floor, decoder_floor) =
             back_step.map_or((target, target), |b| (b.floor, b.decoder_floor));
+        // From the picture on screen: ten presses of +10 s are a long jump.
+        let jump = (target - self.on_screen_pts.unwrap_or_else(|| self.position())).abs();
+        let previews = back_step.is_none()
+            && jump >= SEEK_PREVIEW_MIN_JUMP_SECS
+            && !self.zc_allocation_tight
+            // Copying a hardware picture out can take as long as the seek.
+            && (self.prefer_dmabuf || !self.using_hwdec)
+            && self.video_dec.as_ref().is_some_and(|d| d.previews_seeks());
+        self.seek_preview = previews.then_some(jump);
         // The seek's floor replaces any catch-up floor.
         self.catch_up_floor = false;
         self.late_drop_streak = 0;
@@ -4045,7 +4067,7 @@ impl Worker {
         if let Some(dec) = self.video_dec.as_mut() {
             let reset = dec.reset();
             // Pictures before the target only rebuild references.
-            dec.set_seek_floor(Some(decoder_floor));
+            dec.set_seek_floor((!previews).then_some(decoder_floor));
             if let Err(e) = reset {
                 self.record_warning(format!("resetting video decoder: {e}"));
             }
@@ -5125,6 +5147,7 @@ impl Worker {
             // Software plays it from here, or playback stopped.
             return;
         }
+        self.seek_preview = None;
         // A seek past the last picture: show the last one there is.
         if self.seek_floor.take().is_some() {
             self.back_step = false;
@@ -5220,6 +5243,17 @@ impl Worker {
             if let Some(floor) = self.seek_floor {
                 // Frames before the seek target only rebuild references.
                 if frame.pts_secs() + SEEK_FLOOR_TOLERANCE_SECS < floor {
+                    if let Some(jump) = self.seek_preview.take() {
+                        if let Some(dec) = self.video_dec.as_mut() {
+                            dec.set_seek_floor(Some(floor));
+                        }
+                        let gap = floor - frame.pts_secs();
+                        // Clearly nearer to the target than what is on screen.
+                        if gap >= SEEK_PREVIEW_MIN_GAP_SECS && gap * 2.0 <= jump {
+                            self.preview_seek(frame);
+                            continue;
+                        }
+                    }
                     if self.zc_allocation_tight && matches!(frame, EngineFrame::ZeroCopy(_)) {
                         // Surfaces are short: holding one back could leave
                         // the decoder none for the pictures still to come.
@@ -5235,6 +5269,7 @@ impl Worker {
                     continue;
                 }
                 self.seek_floor = None;
+                self.seek_preview = None;
                 let held = self.floor_holdback.take();
                 if std::mem::take(&mut self.back_step) {
                     // A step backward shows the last picture before the
@@ -5249,6 +5284,25 @@ impl Worker {
             }
             self.queue.push_back(frame);
         }
+    }
+
+    /// Shows the first picture a long jump comes by (the keyframe before the
+    /// target) while the ones up to the target are decoded, which takes a
+    /// second or more in a film with few keyframes. The clock stands at the
+    /// target and nothing else takes notice: the target's own picture is
+    /// still the first one shown there.
+    fn preview_seek(&mut self, frame: EngineFrame) {
+        if self.capture_armed || !self.pending_captures.is_empty() {
+            // A capture wants the picture at the target.
+            self.diag.snap.drops.preroll_discarded += 1;
+            return;
+        }
+        let seek_at = self.diag.seek_at.take();
+        self.diag.deliver_late_ms = 0.0;
+        self.deliver(frame);
+        self.last_delivered_pts = None;
+        self.diag.last_deliver = None;
+        self.diag.seek_at = seek_at;
     }
 
     /// The seek target is reached: the decoder shows every picture again.
@@ -5552,6 +5606,7 @@ impl Worker {
             zf.mark_delivered();
         }
         self.last_delivered_pts = Some(frame.pts_secs());
+        self.on_screen_pts = self.last_delivered_pts;
         match &frame {
             EngineFrame::Cpu(f) => {
                 // Held once ended so a capture there answers at once. Not
@@ -6666,6 +6721,142 @@ mod tests {
         assert_eq!(w.seek_floor, None);
         assert_eq!(take(&floors), vec![None]);
         assert!((w.queue[0].pts_secs() - 1.96).abs() < 1e-9);
+    }
+
+    /// A decoder whose pictures may be shown on the way to a seek's target.
+    struct PreviewingDecoder(FakeDecoder);
+
+    impl VideoDecoder for PreviewingDecoder {
+        fn name(&self) -> &str {
+            "previewing"
+        }
+        fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>> {
+            self.0.decode(packet)
+        }
+        fn flush(&mut self) -> Result<Vec<VideoFrame>> {
+            self.0.flush()
+        }
+        fn reset(&mut self) -> Result<()> {
+            self.0.reset()
+        }
+        fn set_seek_floor(&mut self, floor_secs: Option<f64>) {
+            self.0.set_seek_floor(floor_secs);
+        }
+        fn previews_seeks(&self) -> bool {
+            true
+        }
+    }
+
+    /// A film with a keyframe every 8 s, on a decoder that previews seeks.
+    fn long_gop_worker() -> (BuiltWorker, Floors) {
+        let mut demuxer = FakeDemuxer::new(120.0, Arc::default());
+        for p in &mut demuxer.packets {
+            if p.kind == TrackKind::Video {
+                p.is_keyframe = (p.pts_secs / 8.0).fract() < 1e-9;
+            }
+        }
+        let floors: Floors = Arc::default();
+        let decoder = Box::new(PreviewingDecoder(FakeDecoder {
+            dmabuf: false,
+            fail: None,
+            fail_msg: "",
+            decodes: Arc::default(),
+            floors: Arc::clone(&floors),
+        }));
+        let config = EngineConfig {
+            source: "fake.mkv".into(),
+            enable_audio_output: false,
+            ..EngineConfig::default()
+        };
+        let built = build_worker(config, Box::new(demuxer), Some(decoder), None).expect("build");
+        (built, floors)
+    }
+
+    #[test]
+    fn a_long_jump_shows_its_keyframe_on_the_way() {
+        let (mut b, floors) = long_gop_worker();
+        let frames = b.frame_rx.clone();
+        let w = &mut b.worker;
+        w.seek_to(46.0);
+        // The decoder hears of the floor only once the preview came out.
+        assert_eq!(take(&floors), vec![None]);
+        while frames.is_empty() {
+            assert!(w.queue.is_empty());
+            w.read_packet();
+        }
+        assert!((frames.recv().unwrap().pts_secs() - 40.0).abs() < 1e-9);
+        assert_eq!(take(&floors), vec![Some(46.0)]);
+        // Nothing else notices: the target is still to come.
+        assert_eq!(w.seek_floor, Some(46.0));
+        assert_eq!(w.last_delivered_pts, None);
+        assert!((w.position() - 46.0).abs() < 1e-6);
+        while w.queue.is_empty() {
+            w.read_packet();
+        }
+        assert!(frames.is_empty(), "one preview only");
+        assert!((w.queue[0].pts_secs() - 46.0).abs() < 1e-9);
+        assert_eq!(take(&floors), vec![None]);
+    }
+
+    #[test]
+    fn short_jumps_and_near_keyframes_have_no_preview() {
+        let (mut b, floors) = long_gop_worker();
+        let frames = b.frame_rx.clone();
+        let w = &mut b.worker;
+        // Ten seconds on: the keyframe at 8 s could look like a step back.
+        w.seek_to(10.0);
+        assert_eq!(take(&floors), vec![Some(10.0)]);
+        while w.queue.is_empty() {
+            w.read_packet();
+        }
+        assert!(frames.is_empty());
+        take(&floors);
+        // A long jump to just after a keyframe: its own picture is as soon.
+        w.seek_to(48.4);
+        while w.queue.is_empty() {
+            w.read_packet();
+        }
+        assert!(frames.is_empty());
+        assert!((w.queue[0].pts_secs() - 48.4).abs() < 0.081);
+        assert_eq!(take(&floors), vec![None, Some(48.4), None]);
+        assert!(w.seek_preview.is_none());
+    }
+
+    #[test]
+    fn many_short_presses_are_one_long_jump() {
+        let (mut b, floors) = long_gop_worker();
+        let frames = b.frame_rx.clone();
+        let w = &mut b.worker;
+        w.on_screen_pts = Some(4.0);
+        // Each one overtakes the seek before: 4 s stays on the screen.
+        for target in [14.0, 24.0, 34.0, 44.0] {
+            w.seek_to(target);
+        }
+        assert_eq!(take(&floors), vec![Some(14.0), None, None, None]);
+        while frames.is_empty() {
+            w.read_packet();
+        }
+        assert!((frames.recv().unwrap().pts_secs() - 40.0).abs() < 1e-9);
+        // The preview is what the next press starts from.
+        take(&floors);
+        w.seek_to(54.0);
+        assert_eq!(take(&floors), vec![Some(54.0)]);
+    }
+
+    #[test]
+    fn a_keyframe_no_nearer_than_the_screen_is_not_shown() {
+        let (mut b, _) = long_gop_worker();
+        let frames = b.frame_rx.clone();
+        let w = &mut b.worker;
+        // One keyframe in the whole film: showing it would look like a
+        // jump back to the start.
+        w.on_screen_pts = Some(20.0);
+        w.seek_to(47.9);
+        w.seek_preview = Some(12.0);
+        while w.queue.is_empty() {
+            w.read_packet();
+        }
+        assert!(frames.is_empty());
     }
 
     // -- buffering, reconnect, audio errors, frame stepping -------------------

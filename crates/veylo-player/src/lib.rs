@@ -744,6 +744,8 @@ pub(crate) struct SurfaceLeaseInner {
     /// lease's `Weak` (an upgrade whose temporary turned out to be the
     /// last reference would run [`Drop`] and lock `notify` re-entrantly).
     delivered: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The turn of its delivery among all pictures (0: not delivered).
+    turn: std::sync::Arc<std::sync::atomic::AtomicU64>,
     notify: LeaseNotify,
 }
 
@@ -754,6 +756,7 @@ impl SurfaceLease {
     pub(crate) fn new(notify: LeaseNotify) -> Self {
         Self(std::sync::Arc::new(SurfaceLeaseInner {
             delivered: Default::default(),
+            turn: Default::default(),
             notify,
         }))
     }
@@ -773,9 +776,21 @@ impl SurfaceLease {
         )
     }
 
-    /// The frame was handed to the display side, which drops it within a
-    /// frame or two of drawing it.
+    /// When the frame was delivered, as a number that only grows from one
+    /// delivery to the next (0: not yet).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn watch_turn(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        std::sync::Arc::clone(&self.0.turn)
+    }
+
+    /// The frame was handed to the display side, which drops it once the
+    /// next one is there.
     pub fn mark_delivered(&self) {
+        static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        self.0.turn.store(
+            TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+            std::sync::atomic::Ordering::Release,
+        );
         self.0
             .delivered
             .store(true, std::sync::atomic::Ordering::Release);
@@ -824,6 +839,13 @@ pub trait VideoDecoder: Send {
     /// for a seek and will not be displayed. Backends may skip non-reference
     /// pictures and skip syncing/exporting pre-floor surfaces.
     fn set_seek_floor(&mut self, _floor_secs: Option<f64>) {}
+    /// Whether the first picture after a seek may be shown while the ones up
+    /// to the target are decoded: it then comes out like any other, the
+    /// floor being set only after it. Not for a backend that shows its
+    /// pictures itself or lends out few of them.
+    fn previews_seeks(&self) -> bool {
+        false
+    }
     /// After [`Self::decode`] / [`Self::decode_dmabuf`] turned a packet
     /// away (`WouldBlock`): `Some` when no picture can come before
     /// something outside the decoder changes (Android direct output whose

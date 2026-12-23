@@ -826,6 +826,11 @@ impl VideoDecoder for VaapiVp9Decoder {
         Ok(())
     }
 
+    /// Its pictures are shown like any other.
+    fn previews_seeks(&self) -> bool {
+        true
+    }
+
     fn set_seek_floor(&mut self, floor_secs: Option<f64>) {
         self.seek_floor = floor_secs;
     }

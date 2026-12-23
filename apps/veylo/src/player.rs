@@ -683,10 +683,13 @@ impl Session {
         let mut pump = {
             let handle = anyhow::Context::context(self.handle.as_ref(), "session closed")?;
             #[cfg(feature = "webos")]
-            let told_by = handle.state_watch();
+            {
+                video_link::DirectPump::new(handle.state_watch())
+            }
             #[cfg(not(feature = "webos"))]
-            let told_by = handle.clock();
-            video_link::DirectPump::new(told_by)
+            {
+                video_link::DirectPump::new(handle.clock(), handle.state_watch())
+            }
         };
         self.present_thread = Some(
             std::thread::Builder::new()
