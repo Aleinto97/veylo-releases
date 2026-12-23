@@ -79,7 +79,7 @@ pub(in crate::app) struct Channels {
     shelves: Option<(Stamp, Page, Arc<Vec<Shelf>>)>,
     /// Ask the spine to open (Left from the first card or from Play).
     pub open_spine: bool,
-    /// The shelves' names down the right (see `tv_dial`).
+    /// The rows' names at the upper right (see `tv_dial`).
     pub dial: super::tv_dial::Dial,
     /// The order "Picks for you" was shown in (see `steady`).
     picks_order: Vec<String>,
@@ -801,7 +801,14 @@ impl App {
             }
         }
         let names: Vec<&str> = shelves.iter().map(|s| s.name.as_str()).collect();
-        if let Some(to) = self.tv_dial(ui, screen, &names, shelf, still) {
+        if let Some(to) = self.tv_dial(
+            ui,
+            screen,
+            Id::unique(("tv-dial", page)),
+            &names,
+            shelf,
+            still,
+        ) {
             jump = Some(to);
             zone = Zone::Cards;
         }

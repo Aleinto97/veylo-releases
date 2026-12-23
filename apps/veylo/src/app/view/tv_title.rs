@@ -6,7 +6,7 @@
 //! Play has the remote when the page opens. Like and Not for me sit at the end of the action
 //! row, so they are reached only by walking to them.
 use super::details::{episode_progress_fraction, lead_trailer};
-use super::tv_home::{tv_pill, tv_pill_width, unit, LEFT, SAFE_X};
+use super::tv_home::{tv_pill, tv_pill_width, unit, LEFT};
 use super::tv_kit::{episode_card, orb, season_chip, TvKey, ORB};
 use super::*;
 use std::collections::HashMap;
@@ -281,6 +281,7 @@ impl App {
         let seasons = order.len() > 1;
         // ---- The remote.
         let mut ask = vec![];
+        let was = self.tv.title.chan;
         if keys && !self.tv.pointer.on {
             let early = now - self.tv.title.opened < OPEN_GUARD;
             for k in self.tv.keys.take(&ctx) {
@@ -293,6 +294,22 @@ impl App {
                 }
             }
             self.tv.keys.claim();
+            // A number key goes straight to its row, as on Home.
+            let row = ctx.input(|i| {
+                i.events.iter().rev().find_map(|e| match e {
+                    Event::Key {
+                        key, pressed: true, ..
+                    } => super::tv_dial::shelf_for(*key),
+                    _ => None,
+                })
+            });
+            if let Some(row) = row.filter(|r| *r < chans.len()) {
+                self.tv.title.spot = Spot::Cards;
+                self.tv.title.chan = row;
+            }
+        }
+        if self.tv.title.chan != was {
+            self.tv.channels.dial.show(now);
         }
         let nav = &mut self.tv.title;
         nav.act = nav.act.min(acts.len() - 1);
@@ -453,49 +470,32 @@ impl App {
                     season_click = Some(if right { 1 } else { -1 });
                 }
             }
-            // The channel above, named at the right edge, and the one below, under the row as
-            // on Home.
-            let names = |i: usize| chans.get(i).map(|c| c.0.name());
-            let right = at(1920. - SAFE_X, 0.).x;
+            // The channel below, named under the row as on Home.
             let ci = self.tv.title.chan;
-            for (name, up, yy) in [
-                (ci.checked_sub(1).and_then(names), true, NAME_Y),
-                (names(ci + 1), false, ROW_TOP + card_size(c).y + 46.),
-            ] {
-                if let Some(name) = name {
-                    let g = p.layout_no_wrap(name.to_owned(), strong(24. * u), white(0.7));
-                    let gx = if up {
-                        right - g.size().x
-                    } else {
-                        at(LEFT + 32., 0.).x
-                    };
-                    let end = gx + g.size().x;
-                    let cy = at(0., yy).y;
-                    // A pointer goes there by a click on the name.
-                    let hit = Rect::from_min_max(
-                        pos2(gx - 44. * u, cy - 30. * u),
-                        pos2(end + 20. * u, cy + 30. * u),
-                    );
-                    let id = Id::unique(("tv-title-channel", up));
-                    if ui
-                        .interact(hit, id, Sense::click())
-                        .clicked_by(PointerButton::Primary)
-                    {
-                        chan_click = Some(if up { ci - 1 } else { ci + 1 });
-                    }
-                    p.galley(pos2(gx, cy - g.size().y / 2.), g, white(0.7));
-                    super::tv_kit::chevron(
-                        &p,
-                        pos2(gx - 20. * u, cy),
-                        if up {
-                            -std::f32::consts::FRAC_PI_2
-                        } else {
-                            std::f32::consts::FRAC_PI_2
-                        },
-                        white(0.7),
-                        u,
-                    );
+            if let Some((next, _)) = chans.get(ci + 1) {
+                let g = p.layout_no_wrap(next.name().to_owned(), strong(24. * u), white(0.7));
+                let gx = at(LEFT + 32., 0.).x;
+                let cy = at(0., ROW_TOP + card_size(c).y + 46.).y;
+                // A pointer goes there by a click on the name.
+                let hit = Rect::from_min_max(
+                    pos2(gx - 44. * u, cy - 30. * u),
+                    pos2(gx + g.size().x + 20. * u, cy + 30. * u),
+                );
+                if ui
+                    .interact(hit, Id::unique("tv-title-channel"), Sense::click())
+                    .clicked_by(PointerButton::Primary)
+                {
+                    chan_click = Some(ci + 1);
                 }
+                p.galley(pos2(gx, cy - g.size().y / 2.), g, white(0.7));
+                let tip = pos2(gx - 20. * u, cy);
+                super::tv_kit::chevron(&p, tip, std::f32::consts::FRAC_PI_2, white(0.7), u);
+            }
+            // Every channel's name, always at the upper right.
+            let names: Vec<&str> = chans.iter().map(|c| c.0.name()).collect();
+            let of = Id::unique(("tv-dial", m.key()));
+            if let Some(i) = self.tv_dial(ui, screen, of, &names, ci, still) {
+                chan_click = Some(i);
             }
             // The row slides under a focus that keeps the first place.
             let size = card_size(c);
