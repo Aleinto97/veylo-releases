@@ -284,6 +284,39 @@ fn peek_header(b: &[u8]) -> Option<FrameHeader> {
     Some(h)
 }
 
+/// What a packet of AC-3 / E-AC-3 syncframes holds, told from the headers.
+#[cfg(feature = "webos")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PacketInfo {
+    pub eac3: bool,
+    pub sample_rate: u32,
+    /// How long it plays.
+    pub secs: f64,
+}
+
+/// `None` unless `data` is whole syncframes from its first byte to its last.
+#[cfg(feature = "webos")]
+pub(crate) fn packet_info(data: &[u8]) -> Option<PacketInfo> {
+    let first = peek_header(data)?;
+    let (mut at, mut blocks) = (0, 0);
+    while at < data.len() {
+        let h = peek_header(&data[at..])?;
+        if h.eac3 != first.eac3 || h.sample_rate != first.sample_rate {
+            return None;
+        }
+        // Dependent substreams and other programs play along with the first.
+        if h.strmtyp != 1 && h.substreamid == 0 {
+            blocks += h.num_blocks;
+        }
+        at += h.frame_size;
+    }
+    (at == data.len() && blocks > 0).then(|| PacketInfo {
+        eac3: first.eac3,
+        sample_rate: first.sample_rate,
+        secs: (blocks * 256) as f64 / f64::from(first.sample_rate),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // IMDCT (A/52 section 7.9.4) via an N/4-point complex FFT
 // ---------------------------------------------------------------------------

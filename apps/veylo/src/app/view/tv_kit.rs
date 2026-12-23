@@ -320,7 +320,7 @@ pub(in crate::app) struct TvPanel {
     pub rows: Vec<Row>,
     pub at: usize,
     /// When it opened, for the slide in.
-    since: Option<f64>,
+    pub since: Option<f64>,
     /// Waiting for its rows ("Checking your providers…").
     pub waiting: bool,
 }
@@ -555,6 +555,27 @@ pub(in crate::app) fn orb(
         p.galley(
             pos2(c.x - g.size().x / 2., r.bottom() + 14. * u),
             g,
+            white(0.92 * lit),
+        );
+    }
+}
+/// [`orb`] with its name at its right, where something stands right under it.
+pub(in crate::app) fn orb_beside(
+    p: &Painter,
+    c: Pos2,
+    icon: &'static icons::Icon,
+    label: &str,
+    lit: f32,
+    lamp: C,
+    u: f32,
+) {
+    orb(p, c, icon, "", lit, false, lamp, u);
+    if lit > 0.01 {
+        p.text(
+            c + vec2((ORB / 2. + 20.) * u, 0.),
+            Align2::LEFT_CENTER,
+            label,
+            strong(24. * u),
             white(0.92 * lit),
         );
     }

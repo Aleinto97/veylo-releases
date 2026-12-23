@@ -103,6 +103,10 @@ const MAX_HELPER_GAP: u64 = 24;
 /// follow in a row; shorter runs are read through on the open connection
 /// (a reconnect costs far more than a few duplicate blocks).
 const REOPEN_SKIP_BLOCKS: u64 = 8;
+/// A jump to where the stream would take longer than this to arrive reopens it there: a new
+/// request costs some 0.3 s, while ten seconds of a 4K remux take 6 s to come through at
+/// 100 Mbit/s.
+const REOPEN_AFTER_SECS: f64 = 1.0;
 /// Most bytes the open probe fetches (whole blocks, one or two).
 const PROBE_BYTES: u64 = 512 * 1024;
 /// Most blocks the stream runs past the RAM window onto the disk cache.
@@ -563,6 +567,7 @@ impl Fetcher {
         let url = self.url();
         let redirected = url != self.origin;
         let client = self.client()?;
+        let asked = Instant::now();
         let (resp, final_url) = net::send(
             &client,
             method,
@@ -576,6 +581,12 @@ impl Fetcher {
             SendError::Transport(e) => send_failure(e),
             SendError::Redirect(m) => Failure::Fatal(m),
         })?;
+        log::debug!(
+            "http: {} answered {} in {} ms",
+            self.label,
+            header_str(&resp, CONTENT_RANGE).unwrap_or("without a range"),
+            asked.elapsed().as_millis()
+        );
         if final_url != url && resp.status().is_success() {
             self.set_url(final_url);
         }
@@ -1274,6 +1285,8 @@ struct Shared {
     /// Reader waits on the stream, and their total length in µs.
     read_stalls: AtomicU64,
     read_stall_us: AtomicU64,
+    /// The next block read is where playback goes on ([`HttpStatsHandle::reads_on`]).
+    reads_on: AtomicBool,
 }
 
 impl Shared {
@@ -2020,6 +2033,14 @@ impl HttpStatsHandle {
         self.shared.len
     }
 
+    /// Says that the reader was just sent somewhere to read on from there (the demuxer's seek is
+    /// done, its probes are behind it): the stream moves there with the next read, instead of a
+    /// bounded request first and the stream only once the reads prove sequential. Saves a round
+    /// trip and a block per jump.
+    pub fn reads_on(&self) {
+        self.shared.reads_on.store(true, Ordering::Relaxed);
+    }
+
     /// The most bytes the background stream keeps ahead of the reader (RAM
     /// look-ahead plus disk look-ahead); 0 when no stream runs.
     pub fn stream_lead_capacity_bytes(&self) -> u64 {
@@ -2372,6 +2393,7 @@ impl HttpRangeReader {
             throughput_bps: AtomicU64::new(0),
             read_stalls: AtomicU64::new(0),
             read_stall_us: AtomicU64::new(0),
+            reads_on: AtomicBool::new(false),
         });
         // Prewarmed bytes were downloaded earlier, by another request.
         if first_len > 0 && !from_prewarm {
@@ -2479,13 +2501,15 @@ impl HttpRangeReader {
             self.cache_hits += 1;
             return Ok(b);
         }
-        let sequential =
-            idx > 0 && self.last_block == Some(idx - 1) || self.next_sequential == Some(idx);
+        let landing = self.shared.reads_on.swap(false, Ordering::Relaxed);
+        let sequential = landing
+            || idx > 0 && self.last_block == Some(idx - 1)
+            || self.next_sequential == Some(idx);
         let ahead = self.shared.ahead;
         let (cached, in_window, stream_next, streaming) = {
             let mut st = self.shared.lock();
             st.set_reader(idx);
-            let in_window = st.in_window(idx, ahead);
+            let in_window = st.in_window(idx, ahead) && !(landing && self.long_wait(&st, idx));
             // Still to come from the stream or a helper connection.
             let upcoming = idx >= st.next || st.claimed(idx);
             let cached = st.get_or_unspill(idx);
@@ -2502,6 +2526,8 @@ impl HttpRangeReader {
                 if idx >= st.window_start + PLAYING_AFTER_BLOCKS {
                     self.playing = true;
                 }
+                self.far_probe = 0;
+            } else if landing {
                 self.far_probe = 0;
             } else if self.playing && far && cached.is_none() {
                 // A miss far beyond the stream's reach: a container probe or
@@ -2590,6 +2616,17 @@ impl HttpRangeReader {
         self.last_block = Some(idx);
         self.current.put(idx, block.clone());
         Ok(block)
+    }
+
+    /// Whether the running stream has so much left before block `idx` that a new request there
+    /// is faster ([`REOPEN_AFTER_SECS`]).
+    fn long_wait(&self, st: &State, idx: u64) -> bool {
+        let before = idx.saturating_sub(st.next);
+        let per_sec = self.shared.throughput_bps.load(Ordering::Relaxed) as f64;
+        before > REOPEN_SKIP_BLOCKS
+            && !st.claimed(idx)
+            && !st.blocks.contains_key(&idx)
+            && (before * self.shared.block_size) as f64 > per_sec * REOPEN_AFTER_SECS
     }
 
     /// Whether block `idx` can be served right now without waiting for the
@@ -4037,6 +4074,52 @@ mod tests {
                 "open-ended after the probe: {ranges:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_seek_that_reads_on_costs_one_stream() {
+        let data = pattern(200 * 4096);
+        let server = TestServer::start(vec![("/b", data.clone())], ServerOptions::default());
+        let mut r = HttpRangeReader::open(&server.url("/b"), blocks(4096, 16)).unwrap();
+        let handle = r.stats_handle();
+        // The first jump comes before anything played (resuming a film), the others during it.
+        for at in [150 * 4096 + 5, 60 * 4096 + 4000, 120 * 4096] {
+            let before = server.state.ranges().len();
+            handle.reads_on();
+            r.seek(SeekFrom::Start(at as u64)).unwrap();
+            let mut got = vec![0u8; 6 * 4096];
+            for c in got.chunks_mut(1500) {
+                r.read_exact(c).unwrap();
+            }
+            assert!(got[..] == data[at..at + got.len()], "data at {at}");
+            let new = &server.state.ranges()[before..];
+            assert_eq!(new, [format!("bytes={}-", at / 4096 * 4096)]);
+        }
+        // The hint is spent: a far probe is a bounded request again.
+        let before = server.state.ranges().len();
+        r.seek(SeekFrom::Start(20 * 4096)).unwrap();
+        r.read_exact(&mut [0u8; 16]).unwrap();
+        assert!(!server.state.ranges()[before].ends_with('-'));
+    }
+
+    #[test]
+    fn a_jump_far_ahead_of_a_slow_stream_does_not_wait_for_it() {
+        let server = TestServer::start(vec![("/b", pattern(200 * 4096))], ServerOptions::default());
+        let r = HttpRangeReader::open(&server.url("/b"), blocks(4096, 16)).unwrap();
+        let mut st = r.shared.lock();
+        st.next = 10;
+        let speed = |blocks: u64| {
+            let bps = blocks * 4096;
+            r.shared.throughput_bps.store(bps, Ordering::Relaxed);
+        };
+        speed(20);
+        assert!(!r.long_wait(&st, 5), "behind the stream");
+        assert!(!r.long_wait(&st, 29), "here within a second");
+        assert!(r.long_wait(&st, 31), "more than a second away");
+        speed(2);
+        assert!(!r.long_wait(&st, 18), "a handful of blocks is read through");
+        st.insert(40, vec![0; 4096]);
+        assert!(!r.long_wait(&st, 40), "already here");
     }
 
     #[test]

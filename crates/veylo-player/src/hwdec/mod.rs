@@ -9,6 +9,8 @@
 //! * macOS: VideoToolbox ([`videotoolbox`]).
 //! * Windows: Media Foundation / D3D11 ([`mf`]).
 //! * Android: MediaCodec ([`mediacodec`]).
+//! * LG televisions (feature `webos`): the system's media pipeline
+//!   (`starfish`), picture and sound, on a layer under the interface.
 
 #[cfg(target_os = "linux")]
 mod dmabuf;
@@ -39,6 +41,9 @@ pub mod mf;
 /// Decoded `CVPixelBuffer`s handed on without a copy (macOS).
 #[cfg(target_os = "macos")]
 pub mod pixel_buffer_macos;
+/// LG televisions (webOS): the system's own pipeline decodes and shows the picture.
+#[cfg(feature = "webos")]
+pub mod starfish;
 /// How many decoder textures the display may hold (Windows D3D11 decode);
 /// no OS types, tested on every host.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -214,6 +219,17 @@ pub fn probe_vaapi_dmabuf_with(
 /// refused with [`PlayerError::UnsupportedCodec`] before any backend work.
 pub fn create_video_decoder(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     check_dolby_vision(track)?;
+    #[cfg(feature = "webos")]
+    if let Some(dec) = starfish::create_video_decoder(track).map_or_else(
+        // Off a television (the interface run on a computer) VA-API goes on.
+        |e| {
+            log::info!("{e}");
+            (cfg!(target_abi = "eabi")).then_some(Err(e))
+        },
+        |dec| Some(Ok(dec)),
+    ) {
+        return dec;
+    }
     #[cfg(target_os = "linux")]
     {
         match track.codec {

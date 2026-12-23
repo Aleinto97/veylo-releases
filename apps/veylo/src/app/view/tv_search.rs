@@ -147,6 +147,18 @@ enum Answer {
     /// A line instead (waiting, nothing found).
     Line(String, String),
 }
+const DIGITS: [Key; 10] = [
+    Key::Num0,
+    Key::Num1,
+    Key::Num2,
+    Key::Num3,
+    Key::Num4,
+    Key::Num5,
+    Key::Num6,
+    Key::Num7,
+    Key::Num8,
+    Key::Num9,
+];
 /// The right pane, 1080p pixels.
 const PANE: f32 = 760.;
 const KEY_W: f32 = 84.;
@@ -254,6 +266,34 @@ impl App {
                 }
             }
             self.tv.keys.claim();
+            // A keyboard, or the remote's number keys, types without the letters on screen.
+            let typed = ctx.input_mut(|i| {
+                let mut typed = String::new();
+                // An LG remote's number keys come without the text they stand for.
+                if !i.events.iter().any(|e| matches!(e, Event::Text(_))) {
+                    for (n, key) in DIGITS.into_iter().enumerate() {
+                        let times = i.count_and_consume_key(Modifiers::NONE, key);
+                        typed.push_str(&n.to_string().repeat(times));
+                    }
+                }
+                i.events.retain(|e| match e {
+                    Event::Text(t) => {
+                        typed.push_str(t);
+                        false
+                    }
+                    _ => true,
+                });
+                let back = i.count_and_consume_key(Modifiers::NONE, Key::Backspace);
+                (typed, back)
+            });
+            if !typed.0.is_empty() || typed.1 > 0 {
+                for _ in 0..typed.1 {
+                    self.query.pop();
+                }
+                self.query.push_str(&typed.0);
+                self.tv.search.zone = Zone::Keys;
+                self.query_edited();
+            }
         }
         let nav = &mut self.tv.search;
         if lens.is_empty() {

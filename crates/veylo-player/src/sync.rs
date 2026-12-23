@@ -17,6 +17,9 @@ struct ClockState {
     /// Wall-clock instant the anchor was taken.
     anchor_instant: Instant,
     paused: bool,
+    /// Running, but what shows the picture is not yet: see
+    /// [`MasterClock::hold`].
+    held: bool,
     speed: f64,
     /// Media time of the next sample the audio output will hand to the device.
     audio_pos: f64,
@@ -41,7 +44,7 @@ struct ClockState {
 
 impl ClockState {
     fn now_media(&self, now: Instant) -> f64 {
-        if self.paused {
+        if self.paused || self.held {
             self.anchor_media
         } else {
             let elapsed = now
@@ -158,6 +161,7 @@ impl MasterClock {
                 anchor_media: 0.0,
                 anchor_instant: Instant::now(),
                 paused: false,
+                held: false,
                 speed: 1.0,
                 audio_pos: 0.0,
                 output_latency: 0.0,
@@ -222,6 +226,19 @@ impl MasterClock {
     /// Current media time in seconds.
     pub fn current_time(&self) -> f64 {
         self.lock().now_media(Instant::now())
+    }
+
+    /// Keeps the time where it is while playback has begun but a pipeline that
+    /// takes picture and sound together still comes up. Unlike a pause, the
+    /// audio output goes on handing its sound over, and sets the time by it.
+    pub fn hold(&self, held: bool) {
+        let mut st = self.lock();
+        if st.held != held {
+            let now = Instant::now();
+            let time = st.now_media(now);
+            st.held = held;
+            st.anchor(time, now);
+        }
     }
 
     /// Freeze (`true`) or resume (`false`) the clock. Idempotent.
@@ -727,6 +744,7 @@ mod tests {
 
     fn running_state(media: f64, at: Instant) -> ClockState {
         ClockState {
+            held: false,
             anchor_media: media,
             anchor_instant: at,
             paused: false,

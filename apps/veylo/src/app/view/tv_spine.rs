@@ -50,6 +50,11 @@ fn entry_id(i: usize) -> Id {
 fn is_entry(id: Id) -> bool {
     (0..=SECTIONS.len()).any(|i| entry_id(i) == id)
 }
+/// The entry above or below `at` of `count`. The rail goes round: Search is two presses up from
+/// Home, not four down through pages nobody asked for.
+fn turn(at: usize, count: usize, up: bool) -> usize {
+    (at + if up { count - 1 } else { 1 }) % count.max(1)
+}
 /// Where an entry sits at 1080p: centred down the left edge.
 fn entry_y(i: usize, count: usize) -> f32 {
     let gap = if i >= SECTIONS.len() { 40. } else { 0. };
@@ -168,11 +173,7 @@ impl App {
             match key {
                 Key::ArrowUp | Key::ArrowDown => {
                     let at = self.tv.spine.at;
-                    let to = if key == Key::ArrowUp {
-                        at.saturating_sub(1)
-                    } else {
-                        (at + 1).min(count - 1)
-                    };
+                    let to = turn(at, count, key == Key::ArrowUp);
                     self.tv.spine.at = to;
                     // A section opens as soon as the remote is on it.
                     if let Some((page, _, _)) = SECTIONS.get(to) {
@@ -278,12 +279,14 @@ impl App {
                 // At rest a soft shade keeps the icons legible on a bright picture; open, the
                 // names stand on solid ground (nothing of the page shows through them) and the
                 // page steps back.
-                let rest = [(0., 0.5), (0.14, 0.)];
+                // It ends where the page begins: over it, it dimmed the first letters and the
+                // left edge of whatever was lit.
+                let rest = [(0., 0.6), (0.035, 0.45), (0.075, 0.)];
                 let scrim = [(0., 1.), (0.23, 1.), (0.36, 0.62), (0.8, 0.3), (1., 0.3)];
                 art::sheet(
                     p,
                     screen,
-                    &[0., 0.14, 0.23, 0.36, 0.8, 1.],
+                    &[0., 0.035, 0.075, 0.23, 0.36, 0.8, 1.],
                     &[0., 1.],
                     None,
                     |x, _| {
@@ -451,6 +454,13 @@ mod tests {
         }
         // The page starts a comfortable gap right of the closed rail's orbs.
         const { assert!(LEFT - (CX + ORB / 2.) >= 32.) };
+    }
+    #[test]
+    fn the_rail_goes_round() {
+        assert_eq!(turn(0, 6, true), 5);
+        assert_eq!(turn(5, 6, true), 4);
+        assert_eq!(turn(5, 6, false), 0);
+        assert_eq!(turn(1, 5, false), 2);
     }
     #[test]
     fn the_sections_keep_the_bars_focus_ids() {

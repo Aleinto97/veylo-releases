@@ -6,6 +6,7 @@
 //!
 //! Sizes are 1080p pixels (`u` points each), so the screen looks the same whatever density
 //! the set reports: the TCL this was made on runs 1080p at 2.5 pixels per point.
+use super::tv_kit::{orb_beside, ORB};
 use super::*;
 use std::collections::HashMap;
 
@@ -40,6 +41,8 @@ pub(in crate::app) enum Zone {
     Play,
     /// Picks' Rate, right of Play: never where the remote starts.
     Rate,
+    /// The card's actions, last in the row: what MENU opens, for the remotes without that key.
+    More,
 }
 /// What a page's shelves were built from: a programme's build (or the library's and history's
 /// revisions) and what else they depend on (see `tv_shelves`).
@@ -70,6 +73,8 @@ pub(in crate::app) struct Channels {
     /// The picture behind the room, and the one it is fading in over.
     picture: Option<(egui::TextureHandle, f32)>,
     under: Option<(egui::TextureHandle, f32, f64)>,
+    /// The picture the room asked for last, and when it was first asked for.
+    wanted: (String, f64),
     /// Shelves of the last frame, kept until the catalogs or the library change.
     shelves: Option<(Stamp, Page, Arc<Vec<Shelf>>)>,
     /// Ask the spine to open (Left from the first card or from Play).
@@ -84,6 +89,8 @@ pub(in crate::app) struct Channels {
 const SETTLE: f64 = 0.18;
 /// How long the room takes to cross-fade to a new picture.
 const FADE: f64 = 0.25;
+/// How long the last title's picture may stand behind the next one while its own arrives.
+const STALE: f64 = 1.;
 /// How long a shelf takes to change.
 const SWITCH: f64 = 0.2;
 /// How long the row takes to slide one card.
@@ -139,9 +146,11 @@ pub(in crate::app) fn step_on(
         (_, Press::Shelf(to)) if to < lens.len() => (to, card, Zone::Cards),
         (_, Press::Shelf(_)) => at,
         (Zone::Play, Press::Right) if rate => (shelf, card, Zone::Rate),
-        (Zone::Rate, Press::Left) => (shelf, card, Zone::Play),
-        (Zone::Rate, Press::Down) => (shelf, card, Zone::Cards),
-        (Zone::Rate, _) => at,
+        (Zone::Play | Zone::Rate, Press::Right) => (shelf, card, Zone::More),
+        (Zone::More, Press::Left) if rate => (shelf, card, Zone::Rate),
+        (Zone::Rate | Zone::More, Press::Left) => (shelf, card, Zone::Play),
+        (Zone::Rate | Zone::More, Press::Down) => (shelf, card, Zone::Cards),
+        (Zone::Rate | Zone::More, _) => at,
         (Zone::Play, Press::Down) => (shelf, card, Zone::Cards),
         (Zone::Play, Press::Left) => return None,
         (Zone::Play, _) => at,
@@ -267,28 +276,42 @@ fn remembered_shelf(shelves: &[Shelf], left: Option<&(String, usize)>) -> usize 
 }
 /// The facts of a film on one line: the rating (drawn after an amber star), year, genre,
 /// runtime, and what is left when it is under way.
-pub(super) fn fact_line(m: &Media) -> (Option<String>, Vec<String>) {
+/// `meta` fills in what the catalog's entry lacks (a search result knows little more than a year).
+pub(super) fn fact_line(m: &Media, meta: Option<&TitleMeta>) -> (Option<String>, Vec<String>) {
     let rating = m
         .raw
         .get("imdbRating")
         .and_then(|v| v.as_str())
+        .or(meta.map(|t| t.rating.as_str()))
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let mut rest = Vec::new();
     if let Some(y) = m.first_year() {
         rest.push(y.to_string());
     }
-    if let Some(g) = m.genres.first() {
+    if let Some(g) = m.genres.first().or(meta.and_then(|t| t.genres.first())) {
         rest.push(g.clone());
     }
-    if let Some(rt) = m.raw["runtime"].as_str().filter(|s| !s.is_empty()) {
+    let runtime = m.raw["runtime"].as_str().filter(|s| !s.is_empty());
+    let more = meta.map(|t| t.runtime.as_str()).filter(|s| !s.is_empty());
+    if let Some(rt) = runtime.or(more) {
         rest.push(rt.to_owned());
     } else if m.kind == "series" {
         rest.push("Series".to_owned());
     }
     (rating, rest)
 }
+/// The key [`App::tv_back`] asks under.
+#[cfg(feature = "webos")]
+const LEAVING: &str = "leave";
 impl App {
+    /// Leaves the app once the card [`Self::tv_back`] opened says so.
+    #[cfg(feature = "webos")]
+    pub(super) fn tv_leave(&self, ctx: &Context) {
+        if tv_confirm::take_answer(ctx, LEAVING) == Some(true) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
     /// Something over the page has the remote: a menu, the sources sheet, the trailer
     /// theatre, the shortcuts or an add-on link's dialog.
     pub(in crate::app) fn tv_overlay(&self, ctx: &Context) -> bool {
@@ -318,7 +341,14 @@ impl App {
         if !stepped_back {
             crate::android::move_to_back();
         }
-        #[cfg(not(target_os = "android"))]
+        // An LG television shows its last input then, often a black one: it asks first, and the
+        // Backs that led here cannot answer.
+        #[cfg(feature = "webos")]
+        if !stepped_back {
+            let ask = tv_confirm::Ask::new(LEAVING, "Leave Veylo?", "Leave").no("Stay");
+            tv_confirm::ask(&self.jobs.1, ask);
+        }
+        #[cfg(not(any(target_os = "android", feature = "webos")))]
         let _ = stepped_back;
     }
     /// The shelves the Channels screen shows for the page, or `None` when the page is not
@@ -472,6 +502,7 @@ impl App {
             zone = Zone::Play;
         }
         let rate_id = Id::unique(("tv-rate", page));
+        let more_id = Id::unique(("tv-more", page));
         let card_id =
             |s: usize, m: &Media| Id::unique(("tv-card", page, &shelves[s].name, m.key()));
         let play_id = Id::unique(("tv-play", page));
@@ -481,6 +512,8 @@ impl App {
                 zone = Zone::Play;
             } else if f == rate_id && rate_here {
                 zone = Zone::Rate;
+            } else if f == more_id {
+                zone = Zone::More;
             } else if let Some(i) = shelves[shelf]
                 .films
                 .iter()
@@ -547,8 +580,7 @@ impl App {
         card = card.min(films.len().saturating_sub(1));
         let focused = films[card].clone();
         if menu_now {
-            let film = (zone == Zone::Cards).then(|| focused.clone());
-            self.tv_menu_open(film, &shelves[shelf].name);
+            self.tv_menu_open(focused.clone(), &shelves[shelf].name);
         }
         // The room follows the remote once it rests.
         let key = focused.key();
@@ -607,6 +639,7 @@ impl App {
             zone = Zone::Play;
             self.play(&f, episode.clone(), false);
         }
+        let mut row_end = play_rect.right();
         // Picks: Rate, which opens the one-title-at-a-time rating (see `tv_picks`).
         if rate_here {
             let label = "Rate titles";
@@ -629,6 +662,18 @@ impl App {
                 zone = Zone::Rate;
                 self.tv_rate_open(&ctx);
             }
+            row_end = r.right();
+        }
+        // The card's own actions (and the Library's order).
+        let c = pos2(row_end + (24. + ORB / 2.) * u, play_rect.center().y);
+        let hit = Rect::from_center_size(c, Vec2::splat(ORB * u));
+        let more = ui.interact(hit, more_id, Sense::click());
+        more.widget_info(|| WidgetInfo::labeled(Role::Button, true, "More"));
+        let lit = f32::from(u8::from(more.has_focus() || more.hovered()));
+        orb_beside(&p, c, &icons::MORE, "More", lit, lamp, u);
+        if more.clicked() {
+            zone = Zone::More;
+            self.tv_menu_open(focused.clone(), &shelves[shelf].name);
         }
 
         // ---- The shelf: its name, its neighbours' names, the row.
@@ -788,6 +833,7 @@ impl App {
             let want = match zone {
                 Zone::Play => play_id,
                 Zone::Rate => rate_id,
+                Zone::More => more_id,
                 Zone::Cards => card_id(shelf, &shelves[shelf].films[card]),
             };
             if ctx.memory(|m| m.focused()) != Some(want) {
@@ -873,7 +919,7 @@ impl App {
         }
         y += 24. * u;
         let f = self.known(stage);
-        let (rating, mut rest) = fact_line(stage);
+        let (rating, mut rest) = fact_line(stage, meta);
         if left_in_facts && backend::in_progress(&f) {
             if let Some(left) = backend::remaining_label(&f) {
                 rest.push(left);
@@ -907,10 +953,14 @@ impl App {
             x += w;
         }
         y += 36. * u + 14. * u;
-        if !stage.description.is_empty() {
+        let synopsis = match (stage.description.trim(), meta) {
+            ("", Some(t)) => t.description.trim(),
+            (own, _) => own,
+        };
+        if !synopsis.is_empty() {
             let body = copy(
                 p,
-                &stage.description,
+                synopsis,
                 FontId::proportional(26. * u),
                 SYNOPSIS,
                 860. * u,
@@ -942,11 +992,24 @@ impl App {
             m.backdrop()
         };
         let c = &mut self.tv.channels;
+        if c.wanted.0 != url {
+            c.wanted = (url.to_owned(), now);
+        }
         if let Some((tex, _)) = self.art.get(ctx, url, wide) {
             if c.picture.as_ref().is_none_or(|(t, _)| t.id() != tex.id()) {
                 let focus = self.art.scene(&tex).focus.x;
                 let old = c.picture.replace((tex, focus));
                 c.under = old.filter(|_| !still).map(|(t, f)| (t, f, now));
+            }
+        } else if c.picture.is_some() {
+            // Never one title's picture behind another's name: with none of its own (or one
+            // that is slow to come) the room goes dark.
+            let waited = now - c.wanted.1;
+            if self.art.unavailable(url, wide) || waited >= STALE {
+                let old = c.picture.take();
+                c.under = old.filter(|_| !still).map(|(t, f)| (t, f, now));
+            } else {
+                ctx.request_repaint_after(Duration::from_secs_f64(STALE - waited));
             }
         }
         // A finished fade lets the old picture go.
@@ -976,6 +1039,11 @@ impl App {
                 ctx.request_repaint();
             }
             (Some((tex, focus)), None) => draw(p, tex, *focus, 1.),
+            (None, Some((old, old_focus, t0))) => {
+                let gone = ease_out(((now - t0) / FADE) as f32);
+                draw(p, old, *old_focus, 1. - gone);
+                ctx.request_repaint();
+            }
             _ => {}
         }
         let shade = |a: f32| C::from_black_alpha((a.clamp(0., 1.) * 255.).round() as u8);
@@ -1275,7 +1343,7 @@ mod tests {
         );
         assert_eq!(
             step_on(&lens, (0, 2, Zone::Play), Press::Right, false),
-            Some((0, 2, Zone::Play))
+            Some((0, 2, Zone::More))
         );
         assert_eq!(
             step_on(&lens, (0, 2, Zone::Rate), Press::Left, true),
@@ -1285,6 +1353,13 @@ mod tests {
             step_on(&lens, (0, 2, Zone::Rate), Press::Down, true),
             Some((0, 2, Zone::Cards))
         );
+        // More is last in the row on every page, and a step from Rate on Picks.
+        let from = |zone, press, rate| step_on(&lens, (0, 2, zone), press, rate).unwrap().2;
+        assert_eq!(from(Zone::Rate, Press::Right, true), Zone::More);
+        assert_eq!(from(Zone::More, Press::Right, true), Zone::More);
+        assert_eq!(from(Zone::More, Press::Left, true), Zone::Rate);
+        assert_eq!(from(Zone::More, Press::Left, false), Zone::Play);
+        assert_eq!(from(Zone::More, Press::Down, false), Zone::Cards);
         // No way onto Rate from the cards.
         for press in [
             Press::Up,
@@ -1351,7 +1426,7 @@ mod tests {
     #[test]
     fn a_number_key_goes_to_that_shelf_from_anywhere_and_never_past_the_last() {
         let lens = [2, 3, 4];
-        for zone in [Zone::Cards, Zone::Play, Zone::Rate] {
+        for zone in [Zone::Cards, Zone::Play, Zone::Rate, Zone::More] {
             assert_eq!(
                 step_on(&lens, (0, 1, zone), Press::Shelf(2), true),
                 Some((2, 1, Zone::Cards))

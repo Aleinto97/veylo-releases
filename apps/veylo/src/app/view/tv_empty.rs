@@ -11,6 +11,8 @@ pub(in crate::app) enum Fix {
     Providers,
     Retry,
     Home,
+    /// The Library again without its filter.
+    Everything,
 }
 impl Fix {
     fn label(self) -> &'static str {
@@ -18,6 +20,7 @@ impl Fix {
             Fix::Providers => "Open Providers",
             Fix::Retry => "Try again",
             Fix::Home => "Browse Home",
+            Fix::Everything => "Show everything",
         }
     }
     fn icon(self) -> &'static icons::Icon {
@@ -25,15 +28,23 @@ impl Fix {
             Fix::Providers => &icons::STACK,
             Fix::Retry => &icons::REFRESH,
             Fix::Home => &icons::HOUSE,
+            Fix::Everything => &icons::STACK,
         }
     }
 }
-/// What the empty `page` says and offers; `loading` while the catalogs are still arriving.
+/// What the empty `page` says and offers; `loading` while the catalogs are still arriving,
+/// `filtered` when the Library shows only films or only series.
 pub(in crate::app) fn copy(
     page: Page,
     loading: bool,
+    filtered: bool,
 ) -> (&'static str, &'static str, &'static [Fix]) {
     match page {
+        Page::Library if filtered => (
+            "Nothing here with this filter",
+            "Your Library shows only films or only series now.",
+            &[Fix::Everything, Fix::Home],
+        ),
         Page::Library => (
             "Your Library is empty",
             "Titles you save, like, watch or download gather here.",
@@ -57,12 +68,25 @@ pub(in crate::app) fn step(at: usize, n: usize, key: TvKey) -> Option<usize> {
     }
 }
 impl App {
+    /// Settings, on Providers.
+    pub(super) fn tv_open_providers(&mut self) {
+        self.nav(Page::Settings);
+        self.tv.settings.cat = tv_settings::CATS
+            .iter()
+            .position(|(name, _)| *name == "Providers")
+            .unwrap_or(0);
+        self.tv.settings.inside = false;
+    }
     /// Draw the empty page. `keys` is false while something else has the remote.
     pub(super) fn tv_empty(&mut self, ui: &mut Ui, screen: Rect, keys: bool) {
         let ctx = ui.ctx().clone();
         let u = unit(&ctx);
         let loading = self.loading_since.elapsed() < Duration::from_secs(12);
-        let (title, line, fixes) = copy(self.page, loading);
+        let (title, line, fixes) = copy(
+            self.page,
+            loading,
+            self.tv.library.kind != tv_library::Kind::All,
+        );
         if loading && self.page != Page::Library {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -125,16 +149,10 @@ impl App {
         }
         ctx.data_mut(|d| d.insert_temp(id, at));
         match go {
-            Some(Fix::Providers) => {
-                self.nav(Page::Settings);
-                self.tv.settings.cat = tv_settings::CATS
-                    .iter()
-                    .position(|(name, _)| *name == "Providers")
-                    .unwrap_or(0);
-                self.tv.settings.inside = false;
-            }
+            Some(Fix::Providers) => self.tv_open_providers(),
             Some(Fix::Retry) => self.refresh(),
             Some(Fix::Home) => self.nav(Page::Home),
+            Some(Fix::Everything) => self.tv.library.kind = tv_library::Kind::All,
             None => {}
         }
     }
@@ -144,12 +162,14 @@ mod tests {
     use super::*;
     #[test]
     fn an_empty_page_says_what_fixes_it_and_left_from_the_first_button_is_the_spine() {
-        let (_, line, fixes) = copy(Page::Home, false);
+        let (_, line, fixes) = copy(Page::Home, false, false);
         assert!(line.contains("Settings \u{203a} Providers"));
         assert_eq!(fixes[0], Fix::Providers);
         // While loading there is nothing to press.
-        assert!(copy(Page::Picks, true).2.is_empty());
-        assert_eq!(copy(Page::Library, true).2, &[Fix::Home]);
+        assert!(copy(Page::Picks, true, false).2.is_empty());
+        assert_eq!(copy(Page::Library, true, false).2, &[Fix::Home]);
+        // A filter that leaves nothing never locks the Library.
+        assert_eq!(copy(Page::Library, false, true).2[0], Fix::Everything);
         assert_eq!(step(0, 2, TvKey::Left), None);
         assert_eq!(step(0, 2, TvKey::Right), Some(1));
         assert_eq!(step(1, 2, TvKey::Right), Some(1));

@@ -1,9 +1,9 @@
 //! A card's actions on the television's Channels screens, and the Library's sort and filter.
 //!
-//! MENU on a card opens a panel at the right edge: Open, then what suits the title (Remove
+//! More beside Play, or MENU on a card, opens a panel at the right edge: Open, then what suits the title (Remove
 //! from Continue watching, Save or Remove from Saved, Mark watched, a download's Play and
 //! Delete), and on Library Sort and filter. What cannot be undone asks again first, with
-//! Keep focused. Neither long-pressed OK (the pointer) nor Play/Pause removes anything.
+//! Keep focused. Neither a held OK nor Play/Pause removes anything by itself.
 use super::tv_kit::{PanelOut, Row, RowEnd, TvPanel};
 use super::*;
 
@@ -190,15 +190,9 @@ fn sort_panel(o: Opts) -> TvPanel {
     TvPanel::new("Sort and filter", rows).at_current()
 }
 impl App {
-    /// MENU on a Channels screen: `film` is the focused card (`None` on Play), `shelf` its row.
-    pub(super) fn tv_menu_open(&mut self, film: Option<Film>, shelf: &str) {
+    /// More (or MENU) on a Channels screen: `film` is the row's card, `shelf` its row.
+    pub(super) fn tv_menu_open(&mut self, film: Film, shelf: &str) {
         let library = self.page == Page::Library;
-        let Some(film) = film else {
-            if library {
-                self.tv.menu = Some(Menu::Sort(sort_panel(self.tv.library)));
-            }
-            return;
-        };
         let film = self.known(&film);
         let download = (shelf == DOWNLOADS)
             .then(|| {
@@ -294,9 +288,11 @@ impl App {
             } else if let Some((k, _)) = KINDS.get(i - SORTS.len()) {
                 self.tv.library.kind = *k;
             }
-            self.tv.menu = Some(Menu::Sort(sort_panel(self.tv.library)));
             if let Some(Menu::Sort(p)) = self.tv.menu.as_mut() {
-                p.at = i;
+                // The same drawer with its checks moved: it does not slide in again.
+                let since = p.since;
+                *p = sort_panel(self.tv.library);
+                (p.at, p.since) = (i, since);
             }
         }
         if close {

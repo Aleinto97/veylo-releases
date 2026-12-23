@@ -668,6 +668,8 @@ impl App {
                 // Back from the system keyboard puts it away and goes no further (egui has
                 // already taken the words' focus for this Escape).
                 ctx.memory_mut(|m| m.surrender_focus(tv_search::field_id()));
+            } else if self.sources.is_none() && crate::is_tv() && self.tv_step_back() {
+                // A title (or a person) reached from a title's page goes back to that page.
             } else if self.sources.take().is_none() && self.detail.take().is_none() {
                 if self.tv.rate.take().is_some() {
                     // Rate closes on Picks, with Rate still under the remote.
@@ -1034,7 +1036,7 @@ impl App {
             if !self.tv.hinted {
                 self.tv.hinted = true;
                 if tv_pointer::hint_due() {
-                    self.notify("Hold OK to use a pointer");
+                    self.notify(tv_pointer::HINT);
                     tv_pointer::hint_shown();
                 }
             }
@@ -1202,6 +1204,8 @@ impl App {
             self.tv_choice(&ctx);
             self.tv_menu(&ctx);
             self.tv_confirm(&ctx);
+            #[cfg(feature = "webos")]
+            self.tv_leave(&ctx);
         } else {
             self.show_sources(&ctx);
         }

@@ -539,14 +539,16 @@ impl VideoPresenter {
         return self.lock().mac.under();
         #[cfg(target_os = "android")]
         return crate::video_layer_android::showing();
-        #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
+        #[cfg(feature = "webos")]
+        return crate::player::webos_layer_active();
+        #[cfg(not(any(windows, target_os = "macos", target_os = "android", feature = "webos")))]
         false
     }
 
     /// With [`Self::under_layer_active`], once per interface frame: the fit the layer draws
     /// with; a resized window, a new fit or new settings draw the held picture again. Returns
     /// whether to ask again on the next frame (the frame thread was drawing just then).
-    #[cfg_attr(target_os = "android", allow(dead_code))]
+    #[cfg_attr(any(target_os = "android", feature = "webos"), allow(dead_code))]
     pub fn under_layer_view(&self, fit: FitMode) -> bool {
         #[cfg(windows)]
         {
@@ -892,7 +894,7 @@ impl VideoPresenter {
 
     /// Drops the held picture and nothing else (the counters stay): the stream moved to the
     /// layer under the interface, so its last GPU picture goes back to the decoder.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", feature = "webos"))]
     pub fn drop_held_picture(&self) {
         let old = {
             let mut inner = self.lock();

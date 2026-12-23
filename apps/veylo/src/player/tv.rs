@@ -1,6 +1,7 @@
 //! The player on a television: a remote's model and its own controls.
 //!
-//! OK or any arrow shows the controls, which hide after [`IDLE`]. With the controls up the
+//! With the controls down one press is enough: OK pauses, Left and Right scrub at once, and
+//! each brings the controls up; Up and Down only show them. They hide after [`IDLE`]. Then the
 //! seek bar has the remote: Left/Right scrub (the steps grow while a key is held, and the
 //! bar previews the place until the remote rests), OK plays or pauses, Down goes to a row of
 //! orbs (Audio, Subtitles, Sources, Speed, Picture) that each open their panel at the right,
@@ -13,6 +14,8 @@ use std::time::Duration;
 
 /// How long the controls stay up after the last press.
 pub(super) const IDLE: Duration = Duration::from_secs(5);
+/// How long a moving pointer leaves the controls down once Back put them away.
+pub(super) const PUT_AWAY: Duration = Duration::from_secs(3);
 /// A scrub lands this long after its last step.
 const SETTLE: f64 = 0.9;
 /// Held-key repeats step at most this often.
@@ -155,8 +158,18 @@ impl Remote {
             if let Some(q) = self.ok_takes(false).or(next).filter(|_| p == Press::Ok) {
                 return vec![Out::Prompt(q)];
             }
-            // The press that wakes the controls only shows them, on the bar, or with Up on the
-            // prompt over it.
+            // A film paused or moved in one press, not two.
+            match p {
+                Press::Ok => return vec![Out::Toggle, Out::Show],
+                Press::Left { repeat } | Press::Right { repeat } => {
+                    let right = matches!(p, Press::Right { .. });
+                    self.lit = None;
+                    self.scrub_step(if right { 1. } else { -1. }, repeat, n);
+                    return vec![Out::Show];
+                }
+                _ => {}
+            }
+            // Down only shows them, on the bar, and Up on the prompt over it.
             let first = self.prompts.first().copied();
             self.lit = next.or(first.filter(|_| p == Press::Up));
             return vec![Out::Show];
@@ -496,30 +509,7 @@ pub(super) fn paint(ui: &egui::Ui, rect: egui::Rect, r: &mut Remote, v: &Show) -
     let long = v.duration >= 3600.;
     let times_y = at(0., 832.).y;
     let shown = r.scrub.map_or(v.position, |s| s.target);
-    let left = clipped(
-        ui,
-        &clock(v.position, long),
-        strong(30. * k),
-        ink,
-        400. * k,
-        0.,
-    );
-    p.galley(egui::pos2(x0, times_y - left.size().y / 2.), left, ink);
-    if v.duration > 0. {
-        let rest = format!("−{}", clock((v.duration - shown).max(0.), long));
-        let line = match ends_at(shown, v.duration, v.speed) {
-            Some(e) => format!("{rest}  ·  {e}"),
-            None => rest,
-        };
-        let g = clipped(ui, &line, strong(28. * k), soft, 900. * k, 0.);
-        p.galley(
-            egui::pos2(x1 - g.size().x, times_y - g.size().y / 2.),
-            g,
-            soft,
-        );
-    }
-    if let Some(s) = r.scrub {
-        // The bubble over the knob: where it lands, and how far that is.
+    let bubble = r.scrub.map(|s| {
         let d = s.target - s.from;
         let sign = if d < 0. { "−" } else { "+" };
         let text = format!(
@@ -531,7 +521,42 @@ pub(super) fn paint(ui: &egui::Ui, rect: egui::Rect, r: &mut Remote, v: &Show) -
         let size = g.size() + egui::vec2(36. * k, 18. * k);
         let cx = knob.x.clamp(x0 + size.x / 2., x1 - size.x / 2.);
         let b = egui::Rect::from_center_size(egui::pos2(cx, bar_y - 34. * k - size.y / 2.), size);
-        p.rect_filled(b, size.y / 2., tone(PEARL, t));
+        (g, b)
+    });
+    // A time the bubble would cover steps aside for it.
+    let covered = |from: f32, to: f32| {
+        let gap = 16. * k;
+        bubble
+            .as_ref()
+            .is_some_and(|(_, b)| b.left() < to + gap && b.right() > from - gap)
+    };
+    let left = clipped(
+        ui,
+        &clock(v.position, long),
+        strong(30. * k),
+        ink,
+        400. * k,
+        0.,
+    );
+    if !covered(x0, x0 + left.size().x) {
+        p.galley(egui::pos2(x0, times_y - left.size().y / 2.), left, ink);
+    }
+    // A panel stands over the right end of the bar.
+    if v.duration > 0. && v.keys {
+        let rest = format!("−{}", clock((v.duration - shown).max(0.), long));
+        let line = match ends_at(shown, v.duration, v.speed) {
+            Some(e) => format!("{rest}  ·  {e}"),
+            None => rest,
+        };
+        let g = clipped(ui, &line, strong(28. * k), soft, 900. * k, 0.);
+        let from = x1 - g.size().x;
+        if !covered(from, x1) {
+            p.galley(egui::pos2(from, times_y - g.size().y / 2.), g, soft);
+        }
+    }
+    if let Some((g, b)) = bubble {
+        // The bubble over the knob: where it lands, and how far that is.
+        p.rect_filled(b, b.height() / 2., tone(PEARL, t));
         p.galley(b.center() - g.size() / 2., g, C::BLACK);
     }
     let bar_hit = egui::Rect::from_min_max(
@@ -604,14 +629,19 @@ mod tests {
         }
     }
     #[test]
-    fn the_waking_press_only_shows_the_controls() {
+    fn one_press_pauses_or_scrubs_and_up_and_down_only_show_the_controls() {
         let mut r = remote(3);
-        assert_eq!(r.press(Press::Ok, now(false, 0.)), vec![Out::Show]);
         assert_eq!(
-            r.press(Press::Left { repeat: false }, now(false, 0.)),
-            vec![Out::Show]
+            r.press(Press::Ok, now(false, 0.)),
+            vec![Out::Toggle, Out::Show]
         );
-        assert!(r.scrub.is_none());
+        for p in [Press::Down, Press::Up] {
+            assert_eq!(r.press(p, now(false, 0.)), vec![Out::Show]);
+            assert!(r.scrub.is_none());
+        }
+        let back = Press::Left { repeat: false };
+        assert_eq!(r.press(back, now(false, 0.)), vec![Out::Show]);
+        assert_eq!(r.settle(2.), Some(90.));
         // A prompt on screen takes the OK instead.
         r.offer(vec![Prompt::Skip], false);
         let skip = vec![Out::Prompt(Prompt::Skip)];
@@ -670,9 +700,9 @@ mod tests {
     #[test]
     fn up_reaches_the_prompt_and_every_button_of_it() {
         let mut r = remote(3);
-        // Start over is never taken blind: that OK shows the controls.
+        // Start over is never taken blind: that OK pauses.
         r.offer(vec![Prompt::StartOver], false);
-        assert_eq!(r.press(Press::Ok, now(false, 0.)), vec![Out::Show]);
+        assert_eq!(r.press(Press::Ok, now(false, 0.))[0], Out::Toggle);
         assert_eq!(r.press(Press::Up, now(false, 0.)), vec![Out::Show]);
         let taken = r.press(Press::Ok, now(true, 0.));
         assert_eq!(taken[0], Out::Prompt(Prompt::StartOver));
