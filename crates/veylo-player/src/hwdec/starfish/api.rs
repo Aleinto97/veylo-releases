@@ -15,7 +15,6 @@ type WithText = unsafe extern "C" fn(*mut c_void, *const c_char) -> bool;
 type LoadFn = unsafe extern "C" fn(*mut c_void, *const c_char, Callback, *mut c_void) -> bool;
 /// Returns a `std::string` by value: its address comes first, then `this`.
 type FeedFn = unsafe extern "C" fn(*mut CxxString, *mut c_void, *const c_char);
-type TimeFn = unsafe extern "C" fn(*mut c_void) -> i64;
 
 /// libstdc++'s `std::string` (the C++11 one).
 #[repr(C)]
@@ -64,9 +63,10 @@ struct Api {
     pause: Plain,
     flush: Plain,
     feed: FeedFn,
-    time: TimeFn,
     time_to_decode: WithText,
     hdr_info: WithText,
+    foreground: Plain,
+    load_completed: Plain,
 }
 
 fn api() -> Result<&'static Api, String> {
@@ -91,9 +91,10 @@ fn api() -> Result<&'static Api, String> {
                 pause: sym!(b"_ZN17StarfishMediaAPIs5PauseEv\0"),
                 flush: sym!(b"_ZN17StarfishMediaAPIs5flushEv\0"),
                 feed: sym!(b"_ZN17StarfishMediaAPIs4FeedB5cxx11EPKc\0"),
-                time: sym!(b"_ZN17StarfishMediaAPIs18getCurrentPlaytimeEv\0"),
                 time_to_decode: sym!(b"_ZN17StarfishMediaAPIs15setTimeToDecodeEPKc\0"),
                 hdr_info: sym!(b"_ZN17StarfishMediaAPIs10setHdrInfoEPKc\0"),
+                foreground: sym!(b"_ZN17StarfishMediaAPIs16notifyForegroundEv\0"),
+                load_completed: sym!(b"_ZN17StarfishMediaAPIs15isLoadCompletedEv\0"),
             })
         }
     })
@@ -158,8 +159,18 @@ impl Player {
             return false;
         };
         self.loaded = true;
+        // The television's resources go to the app in front: it says so itself.
+        // SAFETY: a live object.
+        let front = unsafe { (self.api.foreground)(self.object) };
+        log::debug!("starfish: in front ok={front}");
         // SAFETY: a live object, a NUL-terminated message, the declared callback.
         unsafe { (self.api.load)(self.object, message.as_ptr(), callback, user) }
+    }
+
+    /// Whether the pipeline that was loaded takes data.
+    pub fn load_completed(&self) -> bool {
+        // SAFETY: a live object.
+        unsafe { (self.api.load_completed)(self.object) }
     }
 
     pub fn unload(&mut self) {
@@ -182,12 +193,6 @@ impl Player {
     pub fn flush(&mut self) -> bool {
         // SAFETY: see `play`.
         unsafe { (self.api.flush)(self.object) }
-    }
-
-    /// The pipeline's position, nanoseconds.
-    pub fn time_ns(&self) -> i64 {
-        // SAFETY: see `play`.
-        unsafe { (self.api.time)(self.object) }
     }
 
     pub fn set_time_to_decode(&mut self, message: &str) -> bool {

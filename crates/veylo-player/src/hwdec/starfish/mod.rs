@@ -39,8 +39,17 @@ use crate::{
 const TV_LAYER: u32 = 0;
 /// How far ahead of its time a picture is handed over.
 const LEAD_SECS: f64 = 1.2;
+/// The least silence that brings a paused pipeline up: little enough to be
+/// followed by the sound without a gap ([`timeline::audio_place`]).
+const PRIME_SECS: f64 = 0.03;
 /// A stream loads this long at most before it counts as refused.
 const LOAD_LIMIT: Duration = Duration::from_secs(10);
+/// A pipeline that plays says where it is far more often than this.
+const STUCK_LIMIT: Duration = Duration::from_secs(4);
+/// How long a pipeline takes to pause at most; one that has not is loaded anew.
+const PAUSE_LIMIT: Duration = Duration::from_millis(300);
+/// A place this far after its keyframe (seconds) is reached by a flush.
+const FLUSH_REACH: f64 = 1.0;
 /// How soon a stream whose pipeline is gone is asked about again.
 const LOST_RETRY: Duration = Duration::from_millis(250);
 /// The longest the position is carried on between two reports of the pipeline.
@@ -96,16 +105,30 @@ pub struct Showing {
 
 pub fn showing() -> Option<Showing> {
     let shared = active()?;
-    let inner = guard(&shared.inner);
+    let mut inner = guard(&shared.inner);
     if inner.retired {
         return None;
     }
-    let loaded = inner.player.is_some();
+    let visible = inner.settle();
+    // A pipeline that refused the stream, never came up with what it was
+    // given or stopped with pictures left starts over where playback is.
+    let still = if visible {
+        inner.position();
+        inner.playing
+            && inner.video_end > inner.reported + 0.5
+            && inner.reported_at.elapsed() > STUCK_LIMIT
+    } else {
+        inner.player.is_some() && inner.fed_at.elapsed() > LOAD_LIMIT
+    };
+    if still && !shared.events.lost.swap(true, Ordering::AcqRel) {
+        log::warn!("starfish: no movement at {:.3} s", inner.reported);
+    }
+    let failed = shared.events.failed.load(Ordering::Acquire);
     Some(Showing {
         width: inner.picture.0,
         height: inner.picture.1,
-        visible: loaded && shared.events.shown.load(Ordering::Acquire),
-        lost: shared.events.lost.load(Ordering::Acquire),
+        visible,
+        lost: failed || shared.events.lost.load(Ordering::Acquire),
         generation: GENERATION.load(Ordering::Relaxed),
     })
 }
@@ -121,24 +144,36 @@ pub fn release_for_background() {
 /// What the library reports, from its own threads.
 #[derive(Default)]
 struct Events {
-    loaded: AtomicBool,
-    shown: AtomicBool,
     failed: AtomicBool,
     lost: AtomicBool,
+    /// The pipeline's position (its own seconds) and when it said so, about
+    /// five times a second.
+    time: Mutex<Option<(f64, Instant)>>,
 }
 
 struct Inner {
-    /// Before `events`' owner goes the player does (its callbacks use them).
+    /// Goes before `events` does: its callbacks use them.
     player: Option<api::Player>,
+    events: Arc<Events>,
     timeline: Timeline,
     playing: bool,
+    /// The pipeline came up: it did so with its first pictures, not before.
+    loaded: bool,
+    /// It was told to pause last.
+    held: bool,
+    /// When it last took a picture, or began to load.
+    fed_at: Instant,
     /// The square-pixel size of the picture.
     picture: (u32, u32),
     /// The pipeline carries a PCM track.
     audio: bool,
     /// The end of what was handed over, pipeline seconds.
     video_end: f64,
+    /// Where the first picture since the last start is.
+    video_first: Option<f64>,
     audio_next: Option<f64>,
+    /// The end of all the sound the pipeline holds.
+    audio_end: Option<f64>,
     /// The position last reported, when, and whether it moved since playback
     /// (re)started.
     reported: f64,
@@ -152,26 +187,47 @@ impl Inner {
     fn close(&mut self) {
         // Stops the library's callbacks before anything else goes.
         self.player = None;
+        self.loaded = false;
+        self.held = false;
         self.moving = false;
+    }
+
+    /// Whether the pipeline is up. What it was told to do before that counts
+    /// from then on.
+    fn settle(&mut self) -> bool {
+        if !self.loaded
+            && self
+                .player
+                .as_ref()
+                .is_some_and(api::Player::load_completed)
+        {
+            self.loaded = true;
+            log::debug!("starfish: loaded, playing={}", self.playing);
+            // Neither was told yet.
+            self.held = self.playing;
+            self.set_playing(self.playing);
+        }
+        self.loaded
     }
 
     /// Where the pipeline is, in its own seconds.
     fn position(&mut self) -> f64 {
         let start = self.base();
-        let Some(player) = self.player.as_ref() else {
+        if !self.settle() {
             return start;
-        };
-        let raw = player.time_ns() as f64 / 1e9;
+        }
+        let said = *guard(&self.events.time);
+        let (raw, at) = said.unwrap_or((f64::NAN, Instant::now()));
         let end = self.video_end.max(self.audio_next.unwrap_or(start));
         // Before the first picture, and right after a flush, it still says
         // where it was before.
         if !(raw >= start - 0.05 && raw <= end + 0.5) {
             return self.reported.clamp(start, end.max(start));
         }
-        if (raw - self.reported).abs() > 1e-6 {
+        if at > self.reported_at {
             self.moving |= self.playing;
             self.reported = raw;
-            self.reported_at = Instant::now();
+            self.reported_at = at;
         }
         let carried = if self.playing && self.moving {
             self.reported_at.elapsed().as_secs_f64().min(CARRY_LIMIT)
@@ -181,14 +237,26 @@ impl Inner {
         (self.reported + carried).clamp(start, end.max(start))
     }
 
+    /// Silence on the pipeline's own clock; `false` when it takes none now.
+    fn feed_silence(&mut self, from: f64, to: f64) -> bool {
+        let frames = ((to - from) * f64::from(payload::PCM_RATE)) as usize;
+        let silence = vec![0_u8; frames * payload::PCM_CHANNELS * 2];
+        let message = payload::feed(&silence, (from * 1e9) as i64, true);
+        self.player
+            .as_mut()
+            .is_some_and(|p| p.feed(&message) == Fed::Taken)
+    }
+
     fn base(&self) -> f64 {
-        self.timeline.start_ns() as f64 / 1e9
+        self.timeline.start()
     }
 
     fn rebase(&mut self, timeline: Timeline) {
         self.timeline = timeline;
+        *guard(&self.events.time) = None;
         let start = self.base();
         self.video_end = start;
+        self.video_first = None;
         self.audio_next = None;
         self.reported = start;
         self.reported_at = Instant::now();
@@ -204,8 +272,11 @@ impl Inner {
         self.reported_at = Instant::now();
         self.moving = false;
         self.playing = on;
-        if let Some(player) = self.player.as_mut() {
+        // (Told twice to pause, it never says that it has.)
+        let told = self.held != on;
+        if let Some(player) = self.player.as_mut().filter(|_| self.loaded && !told) {
             let ok = if on { player.play() } else { player.pause() };
+            self.held = !on;
             log::debug!("starfish: {} ok={ok}", if on { "play" } else { "pause" });
         }
     }
@@ -213,8 +284,8 @@ impl Inner {
 
 struct Shared {
     inner: Mutex<Inner>,
-    /// Boxed by the `Arc`: the library's callbacks point here.
-    events: Events,
+    /// The library's callbacks point here.
+    events: Arc<Events>,
 }
 
 impl Drop for Shared {
@@ -223,10 +294,9 @@ impl Drop for Shared {
     }
 }
 
-/// Event numbers of the library's callback whose meaning its texts give away
-/// are matched by text; these two by number.
-const EVENT_FRAME_READY: c_int = 0;
-const EVENT_LOAD_COMPLETED: c_int = 0x1a;
+/// The callback that carries the position, in nanoseconds. (Asked for it, the
+/// library answers 0.)
+const EVENT_TIME: c_int = 0;
 
 /// # Safety
 /// `user` is the `Events` of the pipeline that is loaded; `text` is null or
@@ -238,19 +308,17 @@ unsafe extern "C" fn on_event(kind: c_int, value: i64, text: *const c_char, user
 }
 
 fn note_event(events: &Events, kind: c_int, value: i64, text: &str) {
-    if kind != EVENT_FRAME_READY {
-        log::info!(
-            "starfish: event {kind} value={value} {}",
-            text.chars().take(300).collect::<String>()
-        );
+    if kind == EVENT_TIME {
+        *guard(&events.time) = Some((value as f64 / 1e9, Instant::now()));
+        log::trace!("starfish: event 0 value={value}");
+        return;
     }
+    // Other numbers differ between versions of webOS: the texts tell.
+    log::debug!(
+        "starfish: event {kind} value={value} {}",
+        text.chars().take(300).collect::<String>()
+    );
     let said = |words: &str| text.contains(words);
-    if kind == EVENT_LOAD_COMPLETED || said("load_completed") || said("loadCompleted") {
-        events.loaded.store(true, Ordering::Release);
-    }
-    if kind == EVENT_FRAME_READY || said("\"playing\"") {
-        events.shown.store(true, Ordering::Release);
-    }
     if said("policy action") || said("esource released") {
         events.lost.store(true, Ordering::Release);
     } else if said("errorCode") || said("Not Supported") || said("Resource Allocation Error") {
@@ -339,6 +407,29 @@ impl AudioFeeder {
         guard(&shared.inner).audio_next = None;
     }
 
+    /// While paused no sound comes, and a pipeline that is to come up (to show
+    /// the picture playback stands at) waits for some: silence up to there.
+    pub(crate) fn prime(&self) {
+        if FEEDER.load(Ordering::Acquire) != self.token {
+            return;
+        }
+        let shared = self.shared();
+        let mut inner = guard(&shared.inner);
+        if inner.player.is_none() || !inner.audio || inner.audio_next.is_some() || inner.settle() {
+            return;
+        }
+        let Some(first) = inner.video_first else {
+            return;
+        };
+        let end = inner.base().max(first + PRIME_SECS);
+        let ok = inner.feed_silence(first, end);
+        log::debug!("starfish: primed {first:.3} to {end:.3}: {ok}");
+        if ok {
+            inner.audio_next = Some(end);
+            inner.audio_end = Some(end);
+        }
+    }
+
     /// `pcm` (16-bit stereo at [`payload::PCM_RATE`]) that belongs at `media`
     /// seconds of the stream (NaN: right after what came before).
     pub(crate) fn feed(&self, pcm: &[i16], media: f64) -> AudioFed {
@@ -347,13 +438,27 @@ impl AudioFeeder {
         }
         let shared = self.shared();
         let mut inner = guard(&shared.inner);
-        if inner.player.is_none() || !inner.audio || !shared.events.loaded.load(Ordering::Acquire) {
+        if inner.player.is_none() || !inner.audio {
             return AudioFed::Later;
         }
         let own = inner.timeline.pipe_secs(media);
         if inner.audio_next.is_none() && !own.is_finite() {
             // Silence before anything was heard has no place yet.
             return AudioFed::Taken;
+        }
+        if inner.audio_next.is_none() {
+            // The pipeline runs by its sound: it waits for ever where the
+            // pictures begin (at a keyframe, before the place sought) unless
+            // the sound begins there too.
+            let Some(first) = inner.video_first else {
+                return AudioFed::Later;
+            };
+            if first < own {
+                if !inner.feed_silence(first, own) {
+                    return AudioFed::Later;
+                }
+                inner.audio_next = Some(own);
+            }
         }
         let place = timeline::audio_place(inner.audio_next, own);
         // SAFETY: i16 has no padding; the library reads the bytes in place.
@@ -369,6 +474,7 @@ impl AudioFeeder {
             Fed::Taken => {
                 let frames = pcm.len() / payload::PCM_CHANNELS;
                 inner.audio_next = Some(place + frames as f64 / f64::from(payload::PCM_RATE));
+                inner.audio_end = inner.audio_next;
                 AudioFed::Taken
             }
             Fed::Later | Fed::Refused => AudioFed::Later,
@@ -389,6 +495,8 @@ struct NalStream {
     /// The parameter sets in Annex B, sent before a keyframe without its own.
     parameter_sets: Vec<u8>,
     ten_bit: bool,
+    /// The temporal layers an HEVC stream has.
+    layers: u8,
     transfer: Option<TransferFunction>,
     /// The Dolby Vision units go along (else the HDR10 base layer alone).
     keep_dolby: bool,
@@ -458,6 +566,7 @@ impl NalStream {
             return;
         };
         let signal = if self.hevc {
+            self.layers = sps.get(2).map_or(0, |b| ((b >> 1) & 7) + 1);
             bitstream::hevc::ParsedNal::new(sps)
                 .ok()
                 .and_then(|p| bitstream::hevc::Sps::parse(&p.rbsp).ok())
@@ -492,6 +601,33 @@ impl NalStream {
                 kind == 5
             }
         })
+    }
+
+    /// No other picture is made from this one.
+    fn disposable(&self, nals: &[&[u8]]) -> bool {
+        let mut slices = nals
+            .iter()
+            .filter(|n| {
+                let kind = self.kind(n);
+                if self.hevc {
+                    kind < 32
+                } else {
+                    (1..=5).contains(&kind)
+                }
+            })
+            .peekable();
+        slices.peek().is_some()
+            && slices.all(|n| {
+                if self.hevc {
+                    // The even numbers below 16 are used by no picture of
+                    // their own layer: by none at all in the highest one.
+                    let layer = n.get(1).map_or(0, |b| b & 7);
+                    let kind = self.kind(n);
+                    kind < 16 && kind.is_multiple_of(2) && layer == self.layers
+                } else {
+                    n[0] & 0x60 == 0
+                }
+            })
     }
 
     /// The access unit as the television takes it.
@@ -530,12 +666,13 @@ pub struct StarfishDecoder {
     /// The access unit being handed over (kept for its memory).
     unit: Vec<u8>,
     seek_floor: Option<f64>,
+    /// The keyframe the pipeline started at last.
+    first: f64,
     speed: f64,
     /// The pipeline starts over at the next keyframe.
     restart: bool,
     /// The colours were told to the pipeline that is loaded.
     hdr_told: bool,
-    loading_since: Option<Instant>,
     /// Loads in a row that ended in an error.
     failures: u32,
     /// What stands in for the picture's DMA-BUF.
@@ -583,21 +720,28 @@ impl StarfishDecoder {
             _ => None,
         };
         refuse_ten_bit_h264(track, nals.as_ref())?;
+        let events = Arc::new(Events::default());
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner {
                 player: None,
-                timeline: Timeline::new(0.0, 1.0),
+                events: Arc::clone(&events),
+                timeline: Timeline::new(0.0, 1.0, 0.0, false),
                 playing: false,
+                loaded: false,
+                held: false,
+                fed_at: Instant::now(),
                 picture: square_pixels(track),
                 audio: false,
                 video_end: 0.0,
+                video_first: None,
                 audio_next: None,
+                audio_end: None,
                 reported: 0.0,
                 reported_at: Instant::now(),
                 moving: false,
                 retired: false,
             }),
-            events: Events::default(),
+            events,
         });
         *guard(&ACTIVE) = Arc::downgrade(&shared);
         Ok(Self {
@@ -610,10 +754,10 @@ impl StarfishDecoder {
             reorder: Reorder::default(),
             unit: Vec::new(),
             seek_floor: None,
+            first: 0.0,
             speed: 1.0,
             restart: true,
             hdr_told: false,
-            loading_since: None,
             failures: 0,
             null: std::fs::File::open("/dev/null")?,
         })
@@ -634,20 +778,53 @@ impl StarfishDecoder {
 
     /// Starts the pipeline over at `media` seconds: a flush when one is
     /// loaded and well, else a new one.
-    fn start_at(&mut self, media: f64) -> Result<()> {
+    /// `first` is where its first picture, a keyframe, is.
+    fn start_at(&mut self, media: f64, first: f64) -> Result<()> {
         let events = &self.shared.events;
         let mut inner = guard(&self.shared.inner);
-        let timeline = Timeline::new(media, self.speed);
-        inner.rebase(timeline);
+        let sound_end = inner.audio_end.take();
         self.reorder.clear();
         let well = !events.lost.load(Ordering::Acquire)
             && !events.failed.load(Ordering::Acquire)
-            && events.loaded.load(Ordering::Acquire);
-        if well {
+            && inner.settle();
+        // A flushed pipeline shows every picture from the keyframe on, about
+        // as fast as the screen goes; a new one rushes to the place.
+        if well && media - first <= FLUSH_REACH {
+            inner.rebase(Timeline::new(media, self.speed, first, true));
+            let (playing, held) = (inner.playing, inner.held);
             if let Some(player) = inner.player.as_mut() {
-                let told = player.set_time_to_decode(&payload::time_to_decode(timeline.start_ns()));
-                let flushed = player.flush();
-                log::info!("starfish: starts over at {media:.3} s, flushed={flushed} told={told}");
+                // Where it goes on is only taken while the pipeline is paused,
+                // which it is a moment after it was told.
+                let at = payload::time_to_decode(0);
+                // (Told twice, it never says that it has.)
+                if !held {
+                    player.pause();
+                }
+                let asked = Instant::now();
+                let mut told = player.set_time_to_decode(&at);
+                while !told && asked.elapsed() < Duration::from_millis(12) {
+                    std::thread::sleep(Duration::from_millis(3));
+                    told = player.set_time_to_decode(&at);
+                }
+                if let (false, Some(end)) = (told, sound_end) {
+                    // It has when a piece of sound arrives that it holds back.
+                    let silence = [0_u8; 4 * 4800];
+                    let fed = player.feed(&payload::feed(&silence, (end * 1e9) as i64, true));
+                    log::debug!("starfish: silence at {end:.3}: {fed:?}");
+                }
+                while !told && asked.elapsed() < PAUSE_LIMIT {
+                    std::thread::sleep(Duration::from_millis(4));
+                    told = player.set_time_to_decode(&at);
+                }
+                let flushed = told && player.flush();
+                if flushed && playing {
+                    player.play();
+                }
+                inner.held = !playing;
+                log::debug!(
+                    "starfish: starts over at {media:.3} s, flushed={flushed} after {:?}",
+                    asked.elapsed()
+                );
                 if flushed {
                     self.restart = false;
                     return Ok(());
@@ -655,9 +832,9 @@ impl StarfishDecoder {
             }
         }
         inner.close();
+        let timeline = Timeline::new(media, self.speed, first, false);
+        inner.rebase(timeline);
         inner.audio = FEEDER.load(Ordering::Acquire) != 0;
-        events.loaded.store(false, Ordering::Release);
-        events.shown.store(false, Ordering::Release);
         events.failed.store(false, Ordering::Release);
         events.lost.store(false, Ordering::Release);
         let host = guard(&HOST)
@@ -671,12 +848,13 @@ impl StarfishDecoder {
             height: self.track.height,
             fps: self.track.fps,
             audio: inner.audio,
-            start_ns: timeline.start_ns(),
+            start_ns: (timeline.start() * 1e9) as i64,
             dolby_vision: self.dolby,
         });
+        log::trace!("starfish: {message}");
         let mut player =
             api::Player::new().map_err(|e| PlayerError::HwDec(format!("starfish: {e}")))?;
-        let user = std::ptr::from_ref(events).cast_mut().cast::<c_void>();
+        let user = Arc::as_ptr(events).cast_mut().cast::<c_void>();
         // `events` lives in the Arc whose drop closes the player first.
         let started = player.load(&message, on_event, user);
         log::info!(
@@ -690,9 +868,9 @@ impl StarfishDecoder {
         }
         GENERATION.fetch_add(1, Ordering::Relaxed);
         inner.player = Some(player);
+        inner.fed_at = Instant::now();
         self.hdr_told = false;
         self.restart = false;
-        self.loading_since = Some(Instant::now());
         let signal = match (self.dolby, self.transfer()) {
             (Some(_), _) => DirectSignal::DolbyVision,
             (_, TransferFunction::Pq) => DirectSignal::Hdr10,
@@ -707,7 +885,10 @@ impl StarfishDecoder {
     /// and when it refused the stream.
     fn ready(&mut self) -> Result<()> {
         let events = &self.shared.events;
-        let late = self.loading_since.is_some_and(|t| t.elapsed() > LOAD_LIMIT);
+        let late = {
+            let mut inner = guard(&self.shared.inner);
+            !inner.settle() && inner.player.is_some() && inner.fed_at.elapsed() > LOAD_LIMIT
+        };
         if events.failed.load(Ordering::Acquire) || late {
             self.failures += 1;
             guard(&self.shared.inner).close();
@@ -721,21 +902,21 @@ impl StarfishDecoder {
             };
             return Err(PlayerError::HwDec(format!("starfish: {words}")));
         }
-        if !events.loaded.load(Ordering::Acquire) {
-            return Err(would_block());
-        }
-        self.loading_since = None;
         if !self.hdr_told {
-            self.hdr_told = true;
             if self.dolby.is_none() {
                 if let Some(message) = payload::hdr_info(self.transfer(), &self.hdr) {
                     let mut inner = guard(&self.shared.inner);
                     if let Some(player) = inner.player.as_mut() {
                         let ok = player.set_hdr_info(&message);
-                        log::info!("starfish: HDR info told={ok}");
+                        log::debug!("starfish: HDR info told={ok}");
+                        if !ok {
+                            // Not while it still builds up: with the next picture.
+                            return Ok(());
+                        }
                     }
                 }
             }
+            self.hdr_told = true;
         }
         Ok(())
     }
@@ -778,12 +959,24 @@ impl StarfishDecoder {
             }
             // Before the seek's own place the decoder only prepares.
             let start = self.seek_floor.unwrap_or(packet.pts_secs);
-            self.start_at(start)?;
+            self.start_at(start, packet.pts_secs)?;
+            self.first = packet.pts_secs;
+        }
+        if packet.pts_secs < self.first {
+            // Pictures shown before the keyframe need ones from before the
+            // seek, and the pipeline stops at what lies before its start.
+            return Ok(false);
         }
         self.ready()?;
+        let before = self.seek_floor.is_some_and(|f| packet.pts_secs < f - 0.001);
         let data: &[u8] = match self.nals.as_ref() {
             Some(stream) => {
-                stream.access_unit(&stream.split(&packet.data)?, keyframe, unit);
+                let nals = stream.split(&packet.data)?;
+                if before && stream.disposable(&nals) {
+                    // Nobody sees it, and it would take a turn of the screen.
+                    return Ok(false);
+                }
+                stream.access_unit(&nals, keyframe, unit);
                 unit
             }
             None => &packet.data,
@@ -799,7 +992,12 @@ impl StarfishDecoder {
         match player.feed(&payload::feed(data, pts, false)) {
             Fed::Taken => {
                 inner.video_end = inner.video_end.max(pts as f64 / 1e9);
-                self.failures = 0;
+                let first = (pts as f64 / 1e9).max(inner.base());
+                inner.video_first.get_or_insert(first);
+                inner.fed_at = Instant::now();
+                if inner.loaded {
+                    self.failures = 0;
+                }
                 Ok(true)
             }
             Fed::Later => Err(would_block()),
@@ -934,6 +1132,17 @@ impl VideoDecoder for StarfishDecoder {
         self.lost().then_some(LOST_RETRY)
     }
 
+    fn holds_clock(&self) -> bool {
+        let mut inner = guard(&self.shared.inner);
+        inner.position();
+        !inner.moving
+    }
+
+    fn coming_up(&self) -> bool {
+        let mut inner = guard(&self.shared.inner);
+        inner.player.is_some() && !inner.settle() && !self.lost()
+    }
+
     fn ahead_pictures(&self) -> Option<usize> {
         let fps = if self.track.fps.is_finite() && self.track.fps > 1.0 {
             self.track.fps.min(120.0)
@@ -1024,10 +1233,24 @@ mod tests {
     }
 
     #[test]
+    fn pictures_nothing_is_made_from_are_told_apart() {
+        let mut s = NalStream::default();
+        assert!(s.disposable(&[&[0x01, 9]]), "H.264 with nal_ref_idc 0");
+        assert!(!s.disposable(&[&[0x41, 9]]));
+        assert!(!s.disposable(&[&[0x67, 9]]), "no picture in it");
+        s.hevc = true;
+        s.layers = 1;
+        assert!(s.disposable(&[&[0, 1, 9]]), "TRAIL_N in the only layer");
+        assert!(!s.disposable(&[&[1 << 1, 1, 9]]), "TRAIL_R");
+        s.layers = 2;
+        assert!(!s.disposable(&[&[0, 1, 9]]), "a higher layer may use it");
+        assert!(s.disposable(&[&[0, 2, 9]]));
+    }
+
+    #[test]
     fn events_are_read_by_their_words() {
         let e = Events::default();
-        note_event(&e, 7, 0, r#"{"state":"load_completed"}"#);
-        assert!(e.loaded.load(Ordering::Relaxed));
+        note_event(&e, 22, 0, "true");
         assert!(!e.failed.load(Ordering::Relaxed));
         note_event(&e, 9, 101, "Video Codec Not Supported");
         assert!(e.failed.load(Ordering::Relaxed) && !e.lost.load(Ordering::Relaxed));

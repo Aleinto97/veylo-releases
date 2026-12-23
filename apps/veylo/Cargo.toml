@@ -19,6 +19,9 @@ crate-type = ["rlib"]
 # (src/webos.rs). Runs on a computer with SDL2 too, without the video layer.
 webos = ["veylo-player/webos", "dep:libloading", "dep:log", "dep:egui_system_font_provider"]
 
+# Test builds of it only: a folder on the television takes key presses and gives screenshots.
+webos-dev = ["webos"]
+
 [dependencies]
 libloading = { version = "0.9", optional = true }
 # What eframe adds to its own window for `system_fonts`.
@@ -69,6 +72,12 @@ veylo-player = { path = "../../crates/veylo-player", default-features = false, f
 # The same wgpu eframe 0.38 is built on; named here for its backends (wgpu always builds Vulkan
 # and GLES on Linux and Windows).
 wgpu = { version = "30", default-features = false, features = ["dx12", "metal", "wgsl"] }
+# The system's clipboard, for Copy (the Recovery Key, a sign-in link, diagnostics) and Ctrl/Cmd+V:
+# without it eframe copies to itself only. Android has its own (src/android.rs), a television none.
+[target.'cfg(not(any(target_os = "android", all(target_os = "linux", target_abi = "eabi"))))'.dependencies.eframe]
+version = "0.38.1"
+default-features = false
+features = ["clipboard"]
 [target.'cfg(target_os = "android")'.dependencies]
 winit = { version = "0.30", features = ["android-native-activity"] }
 # Reads the window's system bar insets (edge to edge since Android 15).

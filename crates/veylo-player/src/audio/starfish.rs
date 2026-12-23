@@ -17,7 +17,7 @@ use crate::{PlayerError, Result};
 
 /// Sound handed over ahead of its time: volume and mute answer this late, and
 /// a busy moment of the television is covered by as much.
-const LEAD_SECS: f64 = 0.35;
+const LEAD_SECS: f64 = 0.8;
 /// With less than this left and nothing decoded, silence goes instead: the
 /// pipeline would hold the picture for its sound.
 const DRY_SECS: f64 = 0.10;
@@ -114,6 +114,7 @@ fn run(inner: &Inner, feeder: &AudioFeeder, control: &Control) {
             feeder.restart();
         }
         if inner.paused.load(Ordering::Acquire) {
+            feeder.prime();
             control.nap(Duration::from_millis(100));
             continue;
         }
@@ -155,7 +156,7 @@ mod tests {
     #[test]
     fn sound_goes_ahead_and_silence_only_when_it_runs_dry() {
         assert!(due(0.2, true));
-        assert!(!due(0.36, true));
+        assert!(!due(LEAD_SECS + 0.01, true));
         assert!(!due(0.2, false), "decoded sound may still come");
         assert!(due(0.05, false));
     }

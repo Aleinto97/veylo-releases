@@ -2486,6 +2486,10 @@ impl eframe::App for App {
             }
         }
         self.events();
+        #[cfg(feature = "webos-dev")]
+        if let Some(target) = crate::webos::take_open() {
+            self.open_video(target, "Test clip".into());
+        }
         crate::picks_ai::hold(self.player.is_some() || self.opening);
         #[cfg(target_os = "android")]
         self.poll_android(ctx);

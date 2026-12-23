@@ -28,7 +28,7 @@ CARGO_ENCODED_RUSTFLAGS=$(encode_rustflags "${flags[@]}")
 export CFLAGS_armv7_unknown_linux_gnueabi="-mfloat-abi=softfp -mfpu=neon-vfpv4"
 export CXXFLAGS_armv7_unknown_linux_gnueabi="$CFLAGS_armv7_unknown_linux_gnueabi"
 "${cargo_cmd[@]}" zigbuild --manifest-path "$app/Cargo.toml" --locked --release \
-    --features webos --bin veylo --target "$target.$glibc"
+    --features "${VEYLO_WEBOS_FEATURES:-webos}" --bin veylo --target "$target.$glibc"
 built="$target_dir/$target/release/veylo"
 
 bundle="$work/veylo"

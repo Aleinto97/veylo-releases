@@ -837,6 +837,17 @@ pub trait VideoDecoder: Send {
     fn picture_queue_limit(&self) -> Option<usize> {
         None
     }
+    /// Such a backend (see [`Self::ahead_pictures`]) does not show anything
+    /// yet: the time waits for it.
+    fn holds_clock(&self) -> bool {
+        false
+    }
+    /// Such a backend shows its first picture only once it holds several: it
+    /// gets them while paused too.
+    fn coming_up(&self) -> bool {
+        false
+    }
+
     /// How many pictures to hand over ahead of their time, for a backend
     /// that shows them itself and whose pictures here are empty (LG's
     /// pipeline): it sets the queue's depth, and a part of it is waited for

@@ -3039,6 +3039,7 @@ impl Worker {
             }
             self.poll_external_load();
             self.update_buffering();
+            self.hold_clock();
             self.check_audio_clock_stall();
             let wait = self.present_due();
             self.check_ab_loop();
@@ -3755,6 +3756,15 @@ impl Worker {
         }
     }
 
+    /// The time waits for a decoder that shows its pictures itself.
+    fn hold_clock(&mut self) {
+        let held = !self.clock_frozen() && self.video_dec.as_ref().is_some_and(|d| d.holds_clock());
+        self.clock.hold(held);
+        if held {
+            self.clock_watch = None;
+        }
+    }
+
     /// Wall-clock fallback for an audio output that stopped moving the clock.
     ///
     /// The audio device drives the master clock. A device that takes no
@@ -4374,6 +4384,11 @@ impl Worker {
 
     // -- decoding -------------------------------------------------------------
 
+    /// See [`VideoDecoder::coming_up`].
+    fn video_coming_up(&self) -> bool {
+        self.video_dec.as_ref().is_some_and(|d| d.coming_up())
+    }
+
     fn wants_packet(&self) -> bool {
         if self.eos || self.demux_eos || self.reconnect.is_some() {
             return false;
@@ -4385,7 +4400,7 @@ impl Worker {
         let max_queued = self.max_video_queue();
         read_decision(&ReadInputs {
             has_video: self.video_dec.is_some(),
-            paused: self.paused,
+            paused: self.paused && !self.video_coming_up(),
             preview_pending: self.preview_pending,
             queued: self.queue.len(),
             max_queued,
@@ -4405,7 +4420,9 @@ impl Worker {
         if self.video_dec.is_none() {
             self.pending_video.clear();
         }
-        let may_decode = !self.paused || (self.preview_pending && self.queue.is_empty());
+        let may_decode = !self.paused
+            || (self.preview_pending && self.queue.is_empty())
+            || self.video_coming_up();
         if may_decode && self.queue.len() < self.max_video_queue() && !self.video_input_waiting() {
             if let Some(packet) = self.pending_video.pop_front() {
                 if self.decode_video(&packet) {

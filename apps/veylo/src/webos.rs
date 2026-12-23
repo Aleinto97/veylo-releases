@@ -471,6 +471,7 @@ pub fn prepare() {
         return;
     }
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let dirs = (home.clone(), std::env::current_exe().ok());
     let writable = |dir: &std::path::Path| {
         std::fs::create_dir_all(dir).is_ok() && {
             let probe = dir.join(".veylo-write");
@@ -493,6 +494,10 @@ pub fn prepare() {
     let Some(data) = data else { return };
     log_to(&data.join("veylo.log"));
     log_line(&format!("Veylo {}", env!("CARGO_PKG_VERSION")));
+    log_line(&format!(
+        "data in {}, home and program {dirs:?}",
+        data.display()
+    ));
     if std::env::var_os("VEYLO_DX_DATA").is_none() {
         std::env::set_var("VEYLO_DX_DATA", data.join("veylo-dx"));
     }
@@ -515,7 +520,8 @@ fn log_to(path: &std::path::Path) {
         let fd = libc::open(
             c_path.as_ptr(),
             libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
-            0o600,
+            // The group is the television's developer login, which reads it over ssh.
+            0o640,
         );
         if fd >= 0 {
             libc::dup2(fd, 1);
@@ -523,20 +529,38 @@ fn log_to(path: &std::path::Path) {
             libc::close(fd);
         }
     }
-    log::set_max_level(log::LevelFilter::Info);
+    log::set_max_level(if cfg!(feature = "webos-dev") {
+        log::LevelFilter::Trace
+    } else {
+        log::LevelFilter::Info
+    });
     let _ = log::set_logger(&Stderr);
 }
+
+/// When the log began: its lines carry the seconds since.
+static STARTED: OnceLock<Instant> = OnceLock::new();
 
 /// The player's own notes, redacted, beside the app's.
 struct Stderr;
 impl log::Log for Stderr {
     fn enabled(&self, m: &log::Metadata<'_>) -> bool {
-        m.level() <= log::Level::Info && m.target().starts_with("veylo_player")
+        let most = if cfg!(feature = "webos-dev") {
+            log::Level::Trace
+        } else {
+            log::Level::Info
+        };
+        let own = m.target().starts_with("veylo_player::hwdec::starfish");
+        (m.level() <= log::Level::Info || (own && m.level() <= most))
+            && m.target().starts_with("veylo_player")
     }
     fn log(&self, record: &log::Record<'_>) {
         if self.enabled(record.metadata()) {
             let text = record.args().to_string();
-            eprintln!("player: {}", crate::backend::redact_diagnostic(&text));
+            eprintln!(
+                "{:9.3} player: {}",
+                STARTED.get_or_init(Instant::now).elapsed().as_secs_f64(),
+                crate::backend::redact_diagnostic(&text)
+            );
         }
     }
     fn flush(&self) {}
@@ -806,6 +830,10 @@ pub fn run(
                 due.after(Duration::ZERO);
             }
         }
+        #[cfg(feature = "webos-dev")]
+        if dev::commands(&mut input, &ctx) {
+            due.after(Duration::ZERO);
+        }
         if away() && !leaving {
             input.events.clear();
             due.wait(EVENTS_EVERY_AWAY);
@@ -862,6 +890,8 @@ pub fn run(
             &shapes,
             &mut out.textures_delta,
         );
+        #[cfg(feature = "webos-dev")]
+        dev::screenshot(&painter, size);
         if leaving {
             // Nobody sees this frame, and a hidden window's swap may never come back.
             starfish::release_for_background();
@@ -886,6 +916,111 @@ pub fn run(
     drop(window);
     Ok(())
 }
+
+/// Test builds: `cmd` in [`DIR`](dev::DIR), one command a line, taken and removed.
+///
+/// `key <scancode>` presses a key, `at <x> <y>` moves the pointer there, `click` presses it,
+/// `text <words>` types, `shot <name>` writes the interface (not the video) as `<name>.png`,
+/// `open <file or address>` plays it.
+#[cfg(feature = "webos-dev")]
+mod dev {
+    use super::*;
+
+    pub const DIR: &str = "/media/developer/temp/veylo-dev";
+    static SHOT: Mutex<Option<String>> = Mutex::new(None);
+    static OPEN: Mutex<Option<String>> = Mutex::new(None);
+
+    /// Whether anything came.
+    pub fn commands(input: &mut Input, ctx: &egui::Context) -> bool {
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+        if last.is_some_and(|t| t.elapsed() < Duration::from_millis(50)) {
+            return false;
+        }
+        *last = Some(Instant::now());
+        let path = std::path::Path::new(DIR).join("cmd");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return false;
+        };
+        let _ = std::fs::remove_file(&path);
+        let ppp = ctx.pixels_per_point();
+        for line in text.lines() {
+            let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+            match word {
+                "key" => {
+                    for down in [true, false] {
+                        let scancode = rest.trim().parse().unwrap_or(0);
+                        input.take(
+                            &Seen::Key {
+                                down,
+                                repeat: false,
+                                scancode,
+                                modifiers: 0,
+                            },
+                            1.0,
+                        );
+                    }
+                }
+                "at" => {
+                    let mut n = rest.split(' ').filter_map(|v| v.parse::<f32>().ok());
+                    if let (Some(x), Some(y)) = (n.next(), n.next()) {
+                        input.take(&Seen::Pointer(x, y), 1.0 / ppp);
+                    }
+                }
+                "click" => {
+                    let at = input.pointer;
+                    for down in [true, false] {
+                        let (x, y) = (at.x, at.y);
+                        input.take(
+                            &Seen::Button {
+                                down,
+                                button: 1,
+                                x,
+                                y,
+                            },
+                            1.0,
+                        );
+                    }
+                }
+                "text" => input.take(&Seen::Text(rest.into()), 1.0),
+                "shot" => *SHOT.lock().unwrap_or_else(|p| p.into_inner()) = Some(rest.into()),
+                "open" => *OPEN.lock().unwrap_or_else(|p| p.into_inner()) = Some(rest.into()),
+                "set" => {
+                    let (k, v) = rest.split_once(' ').unwrap_or((rest, ""));
+                    std::env::set_var(k, v);
+                }
+                _ => log_line("an unknown command"),
+            }
+        }
+        true
+    }
+
+    /// The stream to play, once.
+    pub fn take_open() -> Option<String> {
+        OPEN.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+
+    pub fn screenshot(painter: &egui_glow::Painter, size: [u32; 2]) {
+        let Some(name) = SHOT.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+            return;
+        };
+        let picture = painter.read_screen_rgba(size);
+        let bytes: Vec<u8> = picture.pixels().iter().flat_map(|c| c.to_array()).collect();
+        let path = std::path::Path::new(DIR).join(format!("{name}.png"));
+        std::thread::spawn(move || {
+            let saved = image::save_buffer(
+                &path,
+                &bytes,
+                size[0],
+                size[1],
+                image::ExtendedColorType::Rgba8,
+            );
+            log_line(&format!("shot {saved:?}"));
+        });
+    }
+}
+#[cfg(feature = "webos-dev")]
+pub use dev::take_open;
 
 #[cfg(test)]
 mod tests {

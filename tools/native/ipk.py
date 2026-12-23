@@ -12,13 +12,18 @@ import sys
 import tarfile
 
 
+# Every entry's time: a fixed one, so the same input makes the same bytes.
+TIME = 1577836800
+
+
 def tar(entries):
     """entries: (path, bytes or None for a folder, mode)."""
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.USTAR_FORMAT) as t:
         for name, data, mode in entries:
-            info = tarfile.TarInfo("./" + name)
-            info.mode = mode
+            # No "./" in front: the television refuses the package with it.
+            info = tarfile.TarInfo(name)
+            info.mode, info.mtime = mode, TIME
             if data is None:
                 info.type = tarfile.DIRTYPE
                 t.addfile(info)
@@ -44,7 +49,7 @@ def with_folders(files):
 def ar(members):
     out = [b"!<arch>\n"]
     for name, data in members:
-        out.append(f"{name:<16}{0:<12}{0:<6}{0:<6}{'100644':<8}{len(data):<10}`\n".encode())
+        out.append(f"{name:<16}{TIME:<12}{0:<6}{0:<6}{'100644':<8}{len(data):<10}`\n".encode())
         out.append(data + (b"\n" if len(data) % 2 else b""))
     return b"".join(out)
 
@@ -69,7 +74,7 @@ def pack(app: pathlib.Path) -> bytes:
     )
     control = (
         f"Package: {app_id}\nVersion: {version}\nSection: misc\nPriority: optional\n"
-        f"Architecture: arm\nInstalled-Size: {size}\nMaintainer: Veylo\n"
+        f"Architecture: arm\nInstalled-Size: {size}\nMaintainer: Veylo <nobody@example.com>\n"
         f"Description: {info['title']}\nwebOS-Package-Format-Version: 2\n"
         "webOS-Packager-Version: x.y.x\n"
     )

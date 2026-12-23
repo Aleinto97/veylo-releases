@@ -4,21 +4,40 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-/// Media seconds to the pipeline's nanoseconds. At normal speed the two are
-/// the same time; at another speed the pipeline still runs at its own pace
-/// and the stream is laid out on it closer together or further apart.
+/// Media seconds to the pipeline's own. The pipeline counts from 0 whenever it
+/// starts (after a load, a seek, a change of speed): its clock does, and it
+/// would wait for what lies further on. At another speed it still runs at its
+/// own pace and the stream is laid out on it closer together or further apart.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Timeline {
-    /// The media time and the pipeline time (seconds) that match.
+    /// The media time to show first.
     base: f64,
     speed: f64,
+    /// The media time of the first picture, a keyframe at or before `base`:
+    /// 0 of the pipeline.
+    first: f64,
+    /// A loaded pipeline starts at the place it was given, its decoder having
+    /// rushed there; one that was flushed shows everything it gets.
+    flushed: bool,
 }
 
+/// The pictures from a keyframe up to the place sought, which the decoder
+/// needs and nobody should wait for, take this long at most (seconds).
+const LEAD_IN_SECS: f64 = 0.1;
+
 impl Timeline {
-    /// A timeline starting (after a load, a seek or a change of speed) at `base`.
-    pub fn new(base: f64, speed: f64) -> Self {
+    /// A timeline starting (after a load, a seek or a change of speed) at
+    /// `base`, its first picture being at `first`.
+    pub fn new(base: f64, speed: f64, first: f64, flushed: bool) -> Self {
+        let base = if base.is_finite() { base.max(0.0) } else { 0.0 };
         Self {
-            base: if base.is_finite() { base.max(0.0) } else { 0.0 },
+            base,
+            flushed,
+            first: if first.is_finite() {
+                first.clamp(0.0, base)
+            } else {
+                base
+            },
             speed: if speed.is_finite() && speed > 0.0 {
                 speed
             } else {
@@ -27,8 +46,23 @@ impl Timeline {
         }
     }
 
-    pub fn start_ns(&self) -> i64 {
-        (self.base * 1e9) as i64
+    /// The pipeline's time of the pictures before `base`.
+    fn lead_in(&self) -> f64 {
+        let own = (self.base - self.first) / self.speed;
+        if self.flushed {
+            own.min(LEAD_IN_SECS)
+        } else {
+            own
+        }
+    }
+
+    /// Where the pipeline's clock starts.
+    pub fn start(&self) -> f64 {
+        if self.flushed {
+            0.0
+        } else {
+            self.lead_in()
+        }
     }
 
     pub fn speed(&self) -> f64 {
@@ -36,7 +70,13 @@ impl Timeline {
     }
 
     pub fn pipe_secs(&self, media: f64) -> f64 {
-        self.base + (media - self.base) / self.speed
+        let before = self.base - self.first;
+        let lead_in = self.lead_in();
+        if media < self.base && before > 0.0 {
+            // Hurried through, in their order.
+            return (media - self.first) / before * lead_in;
+        }
+        lead_in + (media - self.base) / self.speed
     }
 
     pub fn pipe_ns(&self, media: f64) -> i64 {
@@ -124,16 +164,36 @@ mod tests {
 
     #[test]
     fn a_timeline_is_media_time_at_normal_speed() {
-        let t = Timeline::new(61.5, 1.0);
-        assert_eq!(t.start_ns(), 61_500_000_000);
-        assert_eq!(t.pipe_secs(70.0), 70.0);
+        let t = Timeline::new(61.5, 1.0, 61.5, true);
+        assert_eq!(t.pipe_ns(61.5), 0);
+        assert_eq!(t.pipe_secs(70.0), 8.5);
         // Twice as fast: ten seconds of film take five.
-        let t = Timeline::new(100.0, 2.0);
-        assert_eq!(t.pipe_secs(110.0), 105.0);
-        assert_eq!(t.pipe_secs(100.0), 100.0);
+        let t = Timeline::new(100.0, 2.0, 100.0, true);
+        assert_eq!(t.pipe_secs(110.0), 5.0);
         // Nonsense never reaches the pipeline.
-        assert_eq!(Timeline::new(f64::NAN, 0.0), Timeline::new(0.0, 1.0));
-        assert_eq!(Timeline::new(-3.0, 1.0).start_ns(), 0);
+        assert_eq!(
+            Timeline::new(f64::NAN, 0.0, f64::NAN, true),
+            Timeline::new(0.0, 1.0, 0.0, true)
+        );
+        assert_eq!(Timeline::new(-3.0, 1.0, 9.0, true).pipe_ns(0.0), 0);
+    }
+
+    #[test]
+    fn pictures_before_the_place_sought_are_hurried_through() {
+        // Sought 20 s, the keyframe is at 15 s.
+        let t = Timeline::new(20.0, 1.0, 15.0, true);
+        assert_eq!(t.pipe_ns(15.0), 0);
+        assert!((t.pipe_secs(17.5) - 0.05).abs() < 1e-9);
+        assert_eq!(t.pipe_secs(20.0), 0.1);
+        assert_eq!(t.pipe_secs(21.0), 1.1);
+        assert_eq!(t.start(), 0.0);
+        // Loaded for it, the pipeline starts there by itself.
+        let t = Timeline::new(20.0, 2.0, 15.0, false);
+        assert_eq!((t.pipe_secs(15.0), t.pipe_secs(20.0)), (0.0, 2.5));
+        assert_eq!((t.start(), t.pipe_secs(21.0)), (2.5, 3.0));
+        // One that is close takes its own time.
+        let t = Timeline::new(20.0, 1.0, 19.95, true);
+        assert!((t.pipe_secs(20.0) - 0.05).abs() < 1e-9);
     }
 
     #[test]
