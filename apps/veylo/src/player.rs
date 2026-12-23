@@ -2333,7 +2333,7 @@ impl Session {
                 let k = rect.height() / 1080.;
                 let (pos, width, room) = if tv {
                     let pos = egui::pos2(rect.right() - 96. * k, rect.bottom() - 54. * k);
-                    (pos, 760. * k, rect.height() - 108. * k)
+                    (pos, 860. * k, rect.height() - 108. * k)
                 } else {
                     let pos = egui::pos2(safe.right() - hud.m, plan.top - 8. * u);
                     let ceiling = safe.top() + hud.m + hud.orb + 12. * u;
