@@ -205,6 +205,11 @@ const RECONNECT_BACKOFF: [Duration; 3] = [
     Duration::from_millis(750),
     Duration::from_millis(1500),
 ];
+/// With no server to be reached at all (the network is down, or coming back
+/// after a sleep) reconnecting goes on for this long ...
+const OFFLINE_PATIENCE: Duration = Duration::from_secs(120);
+/// ... with this much between two tries.
+const OFFLINE_RETRY: Duration = Duration::from_secs(2);
 /// Media seconds read past the point where the connection was lost before a
 /// new loss counts as another one, with its own attempts.
 const RECONNECT_PROGRESS_SECS: f64 = 1.0;
@@ -2918,6 +2923,8 @@ struct Reconnect {
     attempts: usize,
     /// When the next attempt runs.
     next_at: Instant,
+    /// Since when no server answered.
+    offline_since: Option<Instant>,
 }
 
 /// A lost connection playback has not got past yet. The source may open and
@@ -2933,6 +2940,11 @@ struct Outage {
 /// Whether a demuxer error may be a dropped connection worth reconnecting.
 fn is_network_error(err: &PlayerError) -> bool {
     matches!(err, PlayerError::Network(_) | PlayerError::Io(_))
+}
+
+/// Whether a server answered, if only with an error: the network is there.
+fn server_answered(err: &PlayerError) -> bool {
+    !matches!(err, PlayerError::Network(m) if !m.contains("HTTP "))
 }
 
 /// `frame` with every property the decoder left at its default filled
@@ -3889,7 +3901,20 @@ impl Worker {
                 }
                 self.dirty = true;
             }
-            Err(e) => self.reconnect_failed(attempt, &e),
+            Err(e) => {
+                let since = state.offline_since.unwrap_or_else(Instant::now);
+                if server_answered(&e) || since.elapsed() >= OFFLINE_PATIENCE {
+                    self.reconnect_failed(attempt, &e);
+                } else {
+                    // That says nothing against the source: no attempt spent.
+                    log::warn!("offline for {:?}: {e}", since.elapsed());
+                    self.reconnect = Some(Reconnect {
+                        next_at: Instant::now() + OFFLINE_RETRY,
+                        offline_since: Some(since),
+                        ..state
+                    });
+                }
+            }
         }
         true
     }
@@ -3935,6 +3960,7 @@ impl Worker {
                 self.reconnect = Some(Reconnect {
                     attempts,
                     next_at: Instant::now() + *wait,
+                    offline_since: None,
                 });
             }
             None => {
@@ -3956,6 +3982,7 @@ impl Worker {
         self.reconnect = Some(Reconnect {
             attempts: 0,
             next_at: Instant::now() + RECONNECT_BACKOFF[0],
+            offline_since: None,
         });
         self.rebuffering = true;
         self.begin_rebuffer(RebufferCause::Network);
@@ -7205,7 +7232,7 @@ mod tests {
                 attempts.fetch_add(1, Ordering::SeqCst);
                 if fail_reopens.load(Ordering::SeqCst) > 0 {
                     fail_reopens.fetch_sub(1, Ordering::SeqCst);
-                    return Err(PlayerError::Network("still offline".into()));
+                    return Err(PlayerError::Network("HTTP 404 Not Found".into()));
                 }
                 let d = FakeDemuxer::new(10.0, Arc::clone(&selects));
                 reopened.lock().unwrap().push(Arc::clone(&d.seeks));
@@ -7259,7 +7286,7 @@ mod tests {
         assert!(!w.buffering, "playback resumes after reconnecting");
         assert!(!w.queue.is_empty() || w.last_delivered_pts.is_some());
 
-        // A source that stays offline gives up after the last attempt.
+        // A source that is gone gives up after the last attempt.
         w.demuxer = {
             let mut d = FakeDemuxer::new(10.0, Arc::clone(&selects));
             d.fail_after = Some(0);
@@ -7291,6 +7318,39 @@ mod tests {
         w.refresh_state();
         assert!(!w.state.ended);
         assert!((w.state.position_secs - position).abs() < 0.5);
+    }
+
+    /// Regression: a network that was gone for a quarter of a minute ended
+    /// the film with an error.
+    #[test]
+    fn a_network_that_is_down_is_waited_for() {
+        let (mut b, _, _, _) = manual_worker(10.0);
+        let w = &mut b.worker;
+        w.reopen = Some(Box::new(|| {
+            Err(PlayerError::Network("connect: no route".into()))
+        }));
+        w.connection_lost(&PlayerError::Network("connection reset".into()));
+        let try_now = |w: &mut Worker| {
+            w.reconnect.as_mut().unwrap().next_at = Instant::now();
+            assert!(w.try_reconnect());
+        };
+        for _ in 0..RECONNECT_BACKOFF.len() * 3 {
+            try_now(w);
+            assert_eq!(w.reconnect.expect("goes on").attempts, 0);
+        }
+        assert!(w.buffering && w.state.error.is_none());
+        // Not for ever.
+        let long_ago = Instant::now().checked_sub(OFFLINE_PATIENCE);
+        for _ in 0..RECONNECT_BACKOFF.len() {
+            let r = w.reconnect.as_mut().unwrap();
+            r.offline_since = Some(long_ago.expect("up for two minutes"));
+            try_now(w);
+        }
+        assert!(w.reconnect.is_none() && w.state.error.is_some());
+        assert!(server_answered(&PlayerError::Network(
+            "a GET: HTTP 403 Forbidden".into()
+        )));
+        assert!(server_answered(&PlayerError::Demux("bad header".into())));
     }
 
     /// Has every reopen of `w` deliver a fake 10 s clip changed by `with`;

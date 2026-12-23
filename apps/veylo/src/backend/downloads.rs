@@ -1360,6 +1360,11 @@ mod tests {
                 let n = sock.read(&mut buf).unwrap_or(0);
                 let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
                 let _ = sock.write_all(&answer(&request));
+                // Closed at once, Windows may reset the connection and the answer is lost with
+                // it: wait until the other side has it all.
+                let _ = sock.shutdown(std::net::Shutdown::Write);
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                while matches!(sock.read(&mut buf), Ok(n) if n > 0) {}
                 asked.push(request);
             }
             asked

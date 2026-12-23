@@ -16,23 +16,15 @@ pub struct Timeline {
     /// The media time of the first picture, a keyframe at or before `base`:
     /// 0 of the pipeline.
     first: f64,
-    /// A loaded pipeline starts at the place it was given, its decoder having
-    /// rushed there; one that was flushed shows everything it gets.
-    flushed: bool,
 }
-
-/// The pictures from a keyframe up to the place sought, which the decoder
-/// needs and nobody should wait for, take this long at most (seconds).
-const LEAD_IN_SECS: f64 = 0.1;
 
 impl Timeline {
     /// A timeline starting (after a load, a seek or a change of speed) at
     /// `base`, its first picture being at `first`.
-    pub fn new(base: f64, speed: f64, first: f64, flushed: bool) -> Self {
+    pub fn new(base: f64, speed: f64, first: f64) -> Self {
         let base = if base.is_finite() { base.max(0.0) } else { 0.0 };
         Self {
             base,
-            flushed,
             first: if first.is_finite() {
                 first.clamp(0.0, base)
             } else {
@@ -46,23 +38,10 @@ impl Timeline {
         }
     }
 
-    /// The pipeline's time of the pictures before `base`.
-    fn lead_in(&self) -> f64 {
-        let own = (self.base - self.first) / self.speed;
-        if self.flushed {
-            own.min(LEAD_IN_SECS)
-        } else {
-            own
-        }
-    }
-
-    /// Where the pipeline's clock starts.
+    /// Where the pipeline's clock starts: at the place it was given, its
+    /// decoder having rushed there from the keyframe.
     pub fn start(&self) -> f64 {
-        if self.flushed {
-            0.0
-        } else {
-            self.lead_in()
-        }
+        (self.base - self.first) / self.speed
     }
 
     pub fn speed(&self) -> f64 {
@@ -70,19 +49,7 @@ impl Timeline {
     }
 
     pub fn pipe_secs(&self, media: f64) -> f64 {
-        let before = self.base - self.first;
-        let lead_in = self.lead_in();
-        if media < self.base && before > 0.0 {
-            // Hurried through, in their order.
-            return (media - self.first) / before * lead_in;
-        }
-        lead_in + (media - self.base) / self.speed
-    }
-
-    /// Where sound that belongs at `media` goes: always at its own pace, so
-    /// what lies before a flushed pipeline's start comes out negative.
-    pub fn sound_secs(&self, media: f64) -> f64 {
-        self.lead_in() + (media - self.base) / self.speed
+        (media - self.first) / self.speed
     }
 
     pub fn pipe_ns(&self, media: f64) -> i64 {
@@ -101,6 +68,17 @@ pub fn audio_place(next: Option<f64>, own: f64) -> f64 {
         Some(next) if (own - next).abs() <= JUMP_SECS || !own.is_finite() => next,
         Some(next) if own < next => next,
         _ => own,
+    }
+}
+
+/// How many frames of a run of sound that belongs at `own` are over by the
+/// time it is put at `place` (none within the slack of [`audio_place`]).
+pub fn overlap(place: f64, own: f64, rate: f64) -> usize {
+    let late = place - own;
+    if late > JUMP_SECS {
+        (late * rate).round() as usize
+    } else {
+        0
     }
 }
 
@@ -170,47 +148,37 @@ mod tests {
 
     #[test]
     fn a_timeline_is_media_time_at_normal_speed() {
-        let t = Timeline::new(61.5, 1.0, 61.5, true);
+        let t = Timeline::new(61.5, 1.0, 61.5);
         assert_eq!(t.pipe_ns(61.5), 0);
         assert_eq!(t.pipe_secs(70.0), 8.5);
         // Twice as fast: ten seconds of film take five.
-        let t = Timeline::new(100.0, 2.0, 100.0, true);
+        let t = Timeline::new(100.0, 2.0, 100.0);
         assert_eq!(t.pipe_secs(110.0), 5.0);
         // Nonsense never reaches the pipeline.
         assert_eq!(
-            Timeline::new(f64::NAN, 0.0, f64::NAN, true),
-            Timeline::new(0.0, 1.0, 0.0, true)
+            Timeline::new(f64::NAN, 0.0, f64::NAN),
+            Timeline::new(0.0, 1.0, 0.0)
         );
-        assert_eq!(Timeline::new(-3.0, 1.0, 9.0, true).pipe_ns(0.0), 0);
+        assert_eq!(Timeline::new(-3.0, 1.0, 9.0).pipe_ns(0.0), 0);
     }
 
     #[test]
-    fn sound_is_never_hurried() {
-        let t = Timeline::new(20.0, 1.0, 15.0, true);
-        assert!((t.sound_secs(20.0) - 0.1).abs() < 1e-9);
-        assert!((t.sound_secs(19.9)).abs() < 1e-9);
-        assert!((t.sound_secs(15.0) + 4.9).abs() < 1e-9);
-        let t = Timeline::new(20.0, 1.0, 15.0, false);
-        assert!((t.sound_secs(15.0)).abs() < 1e-9);
-        assert_eq!(t.sound_secs(21.0), 6.0);
-    }
-
-    #[test]
-    fn pictures_before_the_place_sought_are_hurried_through() {
-        // Sought 20 s, the keyframe is at 15 s.
-        let t = Timeline::new(20.0, 1.0, 15.0, true);
-        assert_eq!(t.pipe_ns(15.0), 0);
-        assert!((t.pipe_secs(17.5) - 0.05).abs() < 1e-9);
-        assert_eq!(t.pipe_secs(20.0), 0.1);
-        assert_eq!(t.pipe_secs(21.0), 1.1);
-        assert_eq!(t.start(), 0.0);
-        // Loaded for it, the pipeline starts there by itself.
-        let t = Timeline::new(20.0, 2.0, 15.0, false);
+    fn a_place_sought_is_where_the_clock_starts() {
+        // Sought 20 s, the keyframe is at 15 s: the pipeline rushes from there.
+        let t = Timeline::new(20.0, 2.0, 15.0);
         assert_eq!((t.pipe_secs(15.0), t.pipe_secs(20.0)), (0.0, 2.5));
         assert_eq!((t.start(), t.pipe_secs(21.0)), (2.5, 3.0));
-        // One that is close takes its own time.
-        let t = Timeline::new(20.0, 1.0, 19.95, true);
-        assert!((t.pipe_secs(20.0) - 0.05).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sound_whose_time_is_over_is_cut_off() {
+        // In its place, or a little late: all of it.
+        assert_eq!(overlap(5.0, 5.0, 48_000.0), 0);
+        assert_eq!(overlap(5.03, 5.0, 48_000.0), 0);
+        // Half a second of silence went instead of it.
+        assert_eq!(overlap(5.5, 5.0, 48_000.0), 24_000);
+        assert_eq!(overlap(5.5, 6.0, 48_000.0), 0, "a gap");
+        assert_eq!(overlap(5.5, f64::NAN, 48_000.0), 0);
     }
 
     #[test]

@@ -61,9 +61,7 @@ struct Api {
     unload: Plain,
     play: Plain,
     pause: Plain,
-    flush: Plain,
     feed: FeedFn,
-    time_to_decode: WithText,
     hdr_info: WithText,
     foreground: Plain,
     load_completed: Plain,
@@ -89,9 +87,7 @@ fn api() -> Result<&'static Api, String> {
                 unload: sym!(b"_ZN17StarfishMediaAPIs6UnloadEv\0"),
                 play: sym!(b"_ZN17StarfishMediaAPIs4PlayEv\0"),
                 pause: sym!(b"_ZN17StarfishMediaAPIs5PauseEv\0"),
-                flush: sym!(b"_ZN17StarfishMediaAPIs5flushEv\0"),
                 feed: sym!(b"_ZN17StarfishMediaAPIs4FeedB5cxx11EPKc\0"),
-                time_to_decode: sym!(b"_ZN17StarfishMediaAPIs15setTimeToDecodeEPKc\0"),
                 hdr_info: sym!(b"_ZN17StarfishMediaAPIs10setHdrInfoEPKc\0"),
                 foreground: sym!(b"_ZN17StarfishMediaAPIs16notifyForegroundEv\0"),
                 load_completed: sym!(b"_ZN17StarfishMediaAPIs15isLoadCompletedEv\0"),
@@ -188,15 +184,6 @@ impl Player {
     pub fn pause(&mut self) -> bool {
         // SAFETY: see `play`.
         unsafe { (self.api.pause)(self.object) }
-    }
-
-    pub fn flush(&mut self) -> bool {
-        // SAFETY: see `play`.
-        unsafe { (self.api.flush)(self.object) }
-    }
-
-    pub fn set_time_to_decode(&mut self, message: &str) -> bool {
-        self.with_text(self.api.time_to_decode, message)
     }
 
     pub fn set_hdr_info(&mut self, message: &str) -> bool {
