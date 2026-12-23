@@ -685,8 +685,18 @@ struct Input {
     events: Vec<egui::Event>,
     modifiers: egui::Modifiers,
     pointer: egui::Pos2,
+    /// The remote's keys are in hand: its pointer rests until it goes [`WAKES`] from here.
+    resting: Option<egui::Pos2>,
+    /// The press under way is the lit control's, not the pointer's.
+    ok: bool,
     unknown: std::collections::BTreeSet<i32>,
 }
+
+/// LG's own: its pointer came up, and went away.
+const POINTER_UP: i32 = 484;
+const POINTER_AWAY: i32 = 485;
+/// How far (1080p pixels) the hand moves the pointer by just pressing keys.
+const WAKES: f32 = 40.;
 
 impl Input {
     /// One event's part for egui; `scale` turns the window's units into points.
@@ -704,6 +714,18 @@ impl Input {
                     self.modifiers = held;
                     self.events.push(E::ModifiersChanged(held));
                 }
+                match *scancode {
+                    POINTER_UP => {
+                        self.resting = None;
+                        return;
+                    }
+                    POINTER_AWAY => {
+                        self.resting = Some(self.pointer);
+                        self.events.push(E::PointerGone);
+                        return;
+                    }
+                    _ => {}
+                }
                 let Some(key) = key(*scancode) else {
                     if *down && self.unknown.insert(*scancode) {
                         log_line(&format!(
@@ -712,6 +734,9 @@ impl Input {
                     }
                     return;
                 };
+                if *down && self.resting.is_none() {
+                    self.resting = Some(self.pointer);
+                }
                 self.events.push(E::Key {
                     key,
                     physical_key: None,
@@ -728,8 +753,30 @@ impl Input {
                 }
             }
             Seen::Pointer(x, y) => {
-                self.pointer = egui::pos2(x * scale, y * scale);
-                self.events.push(E::PointerMoved(self.pointer));
+                let to = egui::pos2(x * scale, y * scale);
+                if self
+                    .resting
+                    .is_some_and(|at| at.distance(to) < WAKES * scale)
+                {
+                    return;
+                }
+                self.resting = None;
+                self.pointer = to;
+                self.events.push(E::PointerMoved(to));
+            }
+            // OK clicks as long as the pointer shows, wherever it was left: after a key it is
+            // meant for what the keys lit.
+            Seen::Button {
+                down, button: 1, ..
+            } if self.ok || (*down && self.resting.is_some()) => {
+                self.ok = *down;
+                self.events.push(E::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: *down,
+                    repeat: false,
+                    modifiers: self.modifiers,
+                });
             }
             Seen::Button { down, button, x, y } => {
                 let button = match button {
@@ -1085,6 +1132,49 @@ mod tests {
             Seen::Foreground
         );
         assert_eq!(event(kind::QUIT, |_| {}), Seen::Quit);
+    }
+
+    /// Regression: OK clicked where the pointer had been left, not on what the arrows lit, and
+    /// the hand's tremble brought the player's controls back after every Back.
+    #[test]
+    fn ok_is_for_what_the_keys_lit_until_the_pointer_is_moved() {
+        let press = |scancode| Seen::Key {
+            down: true,
+            repeat: false,
+            scancode,
+            modifiers: 0,
+        };
+        let click = |down| Seen::Button {
+            down,
+            button: 1,
+            x: 505.,
+            y: 500.,
+        };
+        let mut input = Input::default();
+        let mut said = |seen: &[Seen]| {
+            seen.iter().for_each(|s| input.take(s, 1.));
+            std::mem::take(&mut input.events)
+        };
+        let enter = |e: &egui::Event| {
+            matches!(
+                e,
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    ..
+                }
+            )
+        };
+        let clicked = |e: &egui::Event| matches!(e, egui::Event::PointerButton { .. });
+        said(&[Seen::Pointer(500., 500.), press(81)]);
+        let ok = said(&[Seen::Pointer(505., 500.), click(true), click(false)]);
+        assert!(ok.len() == 2 && ok.iter().all(enter), "{ok:?}");
+        let aimed = said(&[Seen::Pointer(600., 500.), click(true), click(false)]);
+        assert!(aimed.len() == 3 && aimed[1..].iter().all(clicked));
+        // The pointer going away takes what it lit with it; called back, it clicks again.
+        let gone = said(&[press(POINTER_AWAY)]);
+        assert_eq!(gone, [egui::Event::PointerGone]);
+        let back = said(&[press(POINTER_UP), click(true), click(false)]);
+        assert!(back.len() == 2 && back.iter().all(clicked));
     }
 
     #[test]

@@ -13,6 +13,8 @@ use std::time::Duration;
 
 /// How long the controls stay up after the last press.
 pub(super) const IDLE: Duration = Duration::from_secs(5);
+/// How long a moving pointer leaves the controls down once Back put them away.
+pub(super) const PUT_AWAY: Duration = Duration::from_secs(3);
 /// A scrub lands this long after its last step.
 const SETTLE: f64 = 0.9;
 /// Held-key repeats step at most this often.

@@ -379,6 +379,8 @@ pub struct Session {
     pub source: Option<(Arc<Media>, String)>,
     fit: FitMode,
     last_input: Instant,
+    /// Back put the controls away: a remote's pointer does not bring them back before this.
+    put_away: Option<Instant>,
     last_save: Instant,
     /// A progress report with the title's metadata was written (see `save`).
     meta_sent: bool,
@@ -568,6 +570,7 @@ impl Session {
             source,
             fit: FitMode::Fit,
             last_input: Instant::now(),
+            put_away: None,
             last_save: Instant::now(),
             meta_sent: false,
             reported: None,
@@ -1508,9 +1511,11 @@ impl Session {
                 .is_some_and(|p| rect.contains(p) && hud.holds(rect, p));
         let engaged = self.visible
             && (pointer_in_hud || self.menu.is_some() || ctx.input(|i| i.pointer.any_down()));
+        // The hand that presses Back moves the pointer of a remote that has one.
+        let put_away = self.put_away.is_some_and(|until| Instant::now() < until);
         let (pointer_moved, key_input) = ctx.input(|i| {
             (
-                i.pointer.delta().length_sq() > 0.0 || i.pointer.any_pressed(),
+                (!put_away && i.pointer.delta().length_sq() > 0.0) || i.pointer.any_pressed(),
                 i.events
                     .iter()
                     .any(|e| matches!(e, egui::Event::Key { .. })),
@@ -1541,6 +1546,7 @@ impl Session {
             close = back == tv::Back::default();
             if back.hide {
                 self.tap_hidden = true;
+                self.put_away = Some(Instant::now() + tv::PUT_AWAY);
                 controls = false;
             }
             if back.dismiss {
@@ -3704,6 +3710,30 @@ mod tests {
         tv.session.last_input = Instant::now().checked_sub(tv::IDLE).unwrap();
         tv.press(&[]);
         assert!(!tv.session.visible, "at rest it does not hold them");
+    }
+
+    /// Regression: the hand's tremble brought the controls back after every Back, which then
+    /// only put them away again: leaving took six presses.
+    #[test]
+    fn two_backs_leave_with_a_pointer_in_the_hand() {
+        if no_video() {
+            return;
+        }
+        use super::*;
+        let mut tv = Sofa::new(10.);
+        let trembles = |tv: &mut Sofa, x: f32| {
+            let mut raw = input(&[]);
+            raw.events
+                .push(egui::Event::PointerMoved(egui::pos2(x, 300.)));
+            tv.frame(raw);
+        };
+        trembles(&mut tv, 600.);
+        assert!(tv.session.visible);
+        assert!(tv.press(&[Key::Escape]).is_none());
+        trembles(&mut tv, 660.);
+        assert!(!tv.session.visible);
+        let left = tv.press(&[Key::Escape]);
+        assert!(matches!(left, Some(PlayerAction::Close)));
     }
 
     /// Regression: with auto next off, OK at the end of an episode started it over, though the
