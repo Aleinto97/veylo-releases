@@ -549,7 +549,8 @@ impl log::Log for Stderr {
         } else {
             log::Level::Info
         };
-        let own = m.target().starts_with("veylo_player::hwdec::starfish");
+        let own = m.target().starts_with("veylo_player::hwdec::starfish")
+            || m.target().starts_with("veylo_player::io");
         (m.level() <= log::Level::Info || (own && m.level() <= most))
             && m.target().starts_with("veylo_player")
     }

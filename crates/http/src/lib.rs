@@ -32,7 +32,30 @@ fn install_provider() {
         // lacking post-quantum algorithms; it is otherwise current.
         // Err only when a provider is already installed, which is just as good.
         #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut provider = rustls::crypto::ring::default_provider();
+        if cfg!(target_arch = "arm") {
+            prefer_light_ciphers(&mut provider.cipher_suites);
+        }
+        let _ = provider.install_default();
+    });
+}
+
+/// Asks servers for ChaCha20 before AES, and AES-128 before AES-256.
+///
+/// ring has no hardware AES on 32-bit ARM (televisions): AES-GCM there costs a third of a core
+/// while a 4K film's read-ahead fills. Nothing is dropped, so a server that wants AES still
+/// gets it. The sort is stable and keeps TLS 1.3 first.
+fn prefer_light_ciphers(suites: &mut [rustls::SupportedCipherSuite]) {
+    suites.sort_by_key(|suite| {
+        let name = format!("{:?}", suite.suite());
+        let cost = if name.contains("CHACHA20") {
+            0
+        } else if name.contains("AES_128") {
+            1
+        } else {
+            2
+        };
+        (suite.tls13().is_none(), cost)
     });
 }
 
@@ -53,6 +76,21 @@ pub fn blocking_client() -> reqwest::blocking::ClientBuilder {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[allow(deprecated)]
+    fn light_ciphers_come_first_and_none_is_lost() {
+        let all = rustls::crypto::ring::default_provider().cipher_suites;
+        let mut sorted = all.clone();
+        super::prefer_light_ciphers(&mut sorted);
+        assert_eq!(sorted.len(), all.len());
+        assert!(all.iter().all(|s| sorted.contains(s)));
+        let names: Vec<String> = sorted.iter().map(|s| format!("{:?}", s.suite())).collect();
+        assert_eq!(names[0], "TLS13_CHACHA20_POLY1305_SHA256");
+        assert_eq!(names[1], "TLS13_AES_128_GCM_SHA256");
+        assert!(names[3].starts_with("TLS_ECDHE") && names[3].contains("CHACHA20"));
+        assert!(names[4].contains("CHACHA20"), "{names:?}");
+    }
+
     #[test]
     fn roots_load_and_a_client_builds() {
         assert!(super::roots().len() > 100);

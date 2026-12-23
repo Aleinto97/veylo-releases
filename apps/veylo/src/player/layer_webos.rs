@@ -6,12 +6,12 @@
 use crate::presenter::VideoPresenter;
 use crate::video_layer;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
-use veylo_player::engine::{EngineCommand as Cmd, EngineFrame, EngineState, PlayerHandle};
+use veylo_player::engine::{
+    EngineCommand as Cmd, EngineFrame, EngineState, PlayerHandle, StateWatch,
+};
 use veylo_player::hwdec::direct_output as policy;
 use veylo_player::hwdec::starfish;
-use veylo_player::sync::MasterClock;
 use veylo_player::FitMode;
 
 /// A stream is asked for again at most this often.
@@ -46,22 +46,43 @@ pub(super) enum Pumped {
     Gpu(EngineFrame),
 }
 
-pub(super) struct DirectPump;
+/// The interface looks at the time this often while the film runs; what changes sooner (a caption)
+/// wakes it at once. Drawing it for every picture would only cost the television.
+const LOOK_EVERY: Duration = Duration::from_millis(250);
+
+pub(super) struct DirectPump {
+    state: StateWatch,
+    /// The captions on the screen, told apart by their place in memory and number.
+    caption: u64,
+}
 
 impl DirectPump {
-    pub(super) fn new(_clock: Arc<MasterClock>) -> Self {
-        Self
+    pub(super) fn new(state: StateWatch) -> Self {
+        Self { state, caption: 0 }
     }
 
     pub(super) fn present(&mut self, frame: EngineFrame) -> Pumped {
         let on_layer = matches!(&frame, EngineFrame::ZeroCopy(z) if starfish::on_tv_layer(z));
-        ON_LAYER.store(on_layer, Ordering::Relaxed);
-        if on_layer {
-            Pumped::Layer(None)
-        } else {
-            Pumped::Gpu(frame)
+        let was = ON_LAYER.swap(on_layer, Ordering::Relaxed);
+        if !on_layer {
+            return Pumped::Gpu(frame);
         }
+        let caption = caption_of(&self.state.state_arc());
+        let same = was && std::mem::replace(&mut self.caption, caption) == caption;
+        Pumped::Layer(same.then_some(LOOK_EVERY))
     }
+}
+
+/// A number for the captions shown now.
+fn caption_of(s: &EngineState) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    s.subtitle_bitmap_id.hash(&mut h);
+    s.subtitle_text.hash(&mut h);
+    for region in &s.subtitle_regions {
+        region.text.hash(&mut h);
+    }
+    h.finish()
 }
 
 /// One player session's link to the layer.

@@ -79,6 +79,12 @@ impl Timeline {
         lead_in + (media - self.base) / self.speed
     }
 
+    /// Where sound that belongs at `media` goes: always at its own pace, so
+    /// what lies before a flushed pipeline's start comes out negative.
+    pub fn sound_secs(&self, media: f64) -> f64 {
+        self.lead_in() + (media - self.base) / self.speed
+    }
+
     pub fn pipe_ns(&self, media: f64) -> i64 {
         (self.pipe_secs(media) * 1e9) as i64
     }
@@ -176,6 +182,17 @@ mod tests {
             Timeline::new(0.0, 1.0, 0.0, true)
         );
         assert_eq!(Timeline::new(-3.0, 1.0, 9.0, true).pipe_ns(0.0), 0);
+    }
+
+    #[test]
+    fn sound_is_never_hurried() {
+        let t = Timeline::new(20.0, 1.0, 15.0, true);
+        assert!((t.sound_secs(20.0) - 0.1).abs() < 1e-9);
+        assert!((t.sound_secs(19.9)).abs() < 1e-9);
+        assert!((t.sound_secs(15.0) + 4.9).abs() < 1e-9);
+        let t = Timeline::new(20.0, 1.0, 15.0, false);
+        assert!((t.sound_secs(15.0)).abs() < 1e-9);
+        assert_eq!(t.sound_secs(21.0), 6.0);
     }
 
     #[test]

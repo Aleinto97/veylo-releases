@@ -2787,6 +2787,34 @@ impl AudioOutput {
         self.inner.push(frame)
     }
 
+    /// The track that is played from now on: an output that plays some codecs
+    /// as they are in the file gets to know this one.
+    pub(crate) fn set_track(&self, track: &AudioTrackInfo) {
+        #[cfg(feature = "webos")]
+        if let OutputBackend::Starfish(s) = &self.backend {
+            s.set_track(track);
+        }
+        let _ = track;
+    }
+
+    /// Whether [`Self::push_packet`] is of use.
+    pub(crate) fn takes_packets(&self) -> bool {
+        #[cfg(feature = "webos")]
+        if let OutputBackend::Starfish(_) = &self.backend {
+            return true;
+        }
+        false
+    }
+
+    /// The packet as it is in the file, before it is decoded.
+    pub(crate) fn push_packet(&self, packet: &Packet) {
+        #[cfg(feature = "webos")]
+        if let OutputBackend::Starfish(s) = &self.backend {
+            s.push_packet(packet);
+        }
+        let _ = packet;
+    }
+
     /// Output silence and stop consuming while paused. The clock is paused
     /// separately via [`MasterClock::set_paused`].
     pub fn set_paused(&self, paused: bool) {

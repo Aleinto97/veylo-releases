@@ -1741,12 +1741,15 @@ fn open_audio(
     let track = &tracks[index];
     match AudioOutput::new_with_config(track.sample_rate, track.channels, Arc::clone(clock), output)
     {
-        Ok(out) => Ok(OpenedAudio {
-            dec: Some(dec),
-            out: Some(out),
-            index: Some(index),
-            error: None,
-        }),
+        Ok(out) => {
+            out.set_track(track);
+            Ok(OpenedAudio {
+                dec: Some(dec),
+                out: Some(out),
+                index: Some(index),
+                error: None,
+            })
+        }
         Err(e) => {
             log::warn!("no audio output ({e}); video only");
             Ok(muted(Some(index), format!("no audio output: {e}")))
@@ -4016,6 +4019,10 @@ impl Worker {
     /// Restarts decoding, clock and queues at `target`, where the demuxer
     /// was just positioned.
     fn land(&mut self, target: f64, back_step: Option<BackStep>) {
+        // The demuxer reads on from here: one request for all that follows.
+        if let Some(http) = &self.http_stats {
+            http.reads_on();
+        }
         self.outage = None;
         self.resume_seek = None;
         self.halted = false;
@@ -4150,6 +4157,8 @@ impl Worker {
             if let Err(e) = self.open_audio_output(&track) {
                 self.record_audio_error(format!("no audio output: {e}"));
             }
+        } else if let Some(out) = &self.audio_out {
+            out.set_track(&self.audio_tracks[index]);
         }
         // Restart at the current position so the new track lines up with
         // the picture instead of the demuxer's read-ahead point.
@@ -4182,6 +4191,7 @@ impl Worker {
             self.audio_output_config.clone(),
         );
         let out = opened?;
+        out.set_track(track);
         out.set_paused(self.clock_frozen());
         self.audio_out = Some(out);
         self.apply_volume();
@@ -4664,7 +4674,7 @@ impl Worker {
                         && self.stream_bytes > 0)
                         .then(|| self.stream_bytes as f64 / self.stream_span_secs);
                     match start_lead_bytes(
-                        self.start_lead_secs,
+                        self.start_lead_secs - self.queued_ahead_secs(),
                         measured,
                         h.content_length(),
                         self.duration,
@@ -4685,6 +4695,19 @@ impl Worker {
             return true;
         }
         false
+    }
+
+    /// Media seconds of compressed pictures a decoder that shows them itself holds past the
+    /// position; 0 for the others, whose few decoded pictures are no reserve. They were read
+    /// from the network like the read-ahead and take from it while they fill, so the start lead
+    /// counts them.
+    fn queued_ahead_secs(&self) -> f64 {
+        if self.pictures_ahead().is_none() {
+            return 0.0;
+        }
+        self.queue
+            .back()
+            .map_or(0.0, |last| (last.pts_secs() - self.position()).max(0.0))
     }
 
     /// `prefetch_bytes` of HTTP read-ahead in media seconds at the
@@ -5118,16 +5141,19 @@ impl Worker {
     }
 
     fn play_audio_packet(&mut self, packet: &Packet) {
-        if skip_pre_floor_audio(packet.pts_secs, self.seek_floor) {
-            // Would be decoded only to be thrown away below the floor.
-            return;
-        }
         let current = self
             .audio_index
             .and_then(|i| self.audio_tracks.get(i))
             .map(|t| t.track_id);
         if current.is_some_and(|id| id != packet.track_id) {
             // Read ahead of a track switch.
+            return;
+        }
+        if let Some(out) = self.audio_out.as_ref().filter(|o| o.takes_packets()) {
+            out.push_packet(packet);
+        }
+        if skip_pre_floor_audio(packet.pts_secs, self.seek_floor) {
+            // Would be decoded only to be thrown away below the floor.
             return;
         }
         let (Some(dec), Some(out)) = (self.audio_dec.as_mut(), self.audio_out.as_ref()) else {

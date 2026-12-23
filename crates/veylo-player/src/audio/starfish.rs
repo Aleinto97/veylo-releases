@@ -1,19 +1,26 @@
-//! LG televisions: the mix goes, as PCM, to the pipeline that shows the
-//! picture (`hwdec::starfish`), which keeps the two together.
+//! LG televisions: the sound goes to the pipeline that shows the picture
+//! (`hwdec::starfish`), which keeps the two together.
+//!
+//! Dolby Digital (Plus) goes as it is in the file, so the television or its
+//! soundbar decodes it, surround and Atmos included. Veylo decodes it all the
+//! same: its own samples keep the time, and they are what is heard when the
+//! sound is changed on the way (another speed, volume or a sound effect), as
+//! for every other codec: a mix in PCM.
 //!
 //! A thread keeps a short run of sound in the pipeline. What a callback on a
 //! sound card learns from the card's latency it learns from the pipeline's own
 //! position, so the master clock follows what is heard there too.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use super::Inner;
-use crate::hwdec::starfish::payload::{PCM_CHANNELS, PCM_RATE};
+use super::{ac3, AudioDspSettings, Inner};
+use crate::hwdec::starfish::payload::{Sound, PCM_CHANNELS, PCM_RATE};
 use crate::hwdec::starfish::{AudioFed, AudioFeeder};
-use crate::{PlayerError, Result};
+use crate::{AudioCodec, AudioTrackInfo, Packet, PlayerError, Result};
 
 /// Sound handed over ahead of its time: volume and mute answer this late, and
 /// a busy moment of the television is covered by as much.
@@ -31,9 +38,40 @@ struct Control {
     restart: AtomicBool,
     lock: Mutex<()>,
     changed: Condvar,
+    /// The stream's own sound where the television decodes it.
+    own: Mutex<Own>,
+}
+
+#[derive(Default)]
+struct Own {
+    /// What the track is, when the television takes it.
+    sound: Option<Sound>,
+    /// Packets not handed over yet: when, how long and what.
+    packets: VecDeque<(f64, f64, Vec<u8>)>,
+}
+
+/// Packets kept at most, far more than are ever decoded ahead.
+const PACKETS_MAX: usize = 2048;
+
+/// What the television decodes of the stream's own sound.
+fn sound_of(track: &AudioTrackInfo) -> Option<Sound> {
+    if track.sample_rate != PCM_RATE {
+        return None;
+    }
+    match track.codec {
+        AudioCodec::Ac3 => Some(Sound::Ac3),
+        AudioCodec::Eac3 => Some(Sound::Eac3 {
+            channels: track.channels,
+        }),
+        _ => None,
+    }
 }
 
 impl Control {
+    fn own(&self) -> std::sync::MutexGuard<'_, Own> {
+        self.own.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn wake(&self) {
         let _held = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         self.changed.notify_all();
@@ -48,6 +86,8 @@ impl Control {
 }
 
 pub(super) struct StarfishStream {
+    inner: Arc<Inner>,
+    feeder: Arc<AudioFeeder>,
     control: Arc<Control>,
     thread: Option<JoinHandle<()>>,
 }
@@ -58,13 +98,20 @@ impl StarfishStream {
         let Some(feeder) = AudioFeeder::open() else {
             return Ok(None);
         };
+        let feeder = Arc::new(feeder);
         let control = Arc::new(Control::default());
-        let shared = Arc::clone(&control);
+        let (shared, mix, way) = (
+            Arc::clone(&control),
+            Arc::clone(&inner),
+            Arc::clone(&feeder),
+        );
         let thread = std::thread::Builder::new()
             .name("veylo-audio-out".into())
-            .spawn(move || run(&inner, &feeder, &shared))
+            .spawn(move || run(&mix, &way, &shared))
             .map_err(|e| PlayerError::Audio(format!("starfish: {e}")))?;
         Ok(Some(Self {
+            inner,
+            feeder,
             control,
             thread: Some(thread),
         }))
@@ -75,8 +122,35 @@ impl StarfishStream {
         self.control.wake();
     }
 
+    /// The track the sound is of.
+    pub(super) fn set_track(&self, track: &AudioTrackInfo) {
+        let mut own = self.control.own();
+        own.sound = sound_of(track);
+        own.packets.clear();
+        // At once: the pipeline is about to load for it.
+        self.feeder.set_sound(chosen(&self.inner, &own));
+        drop(own);
+        self.control.wake();
+    }
+
+    /// A packet of that track, on its way to Veylo's own decoder.
+    pub(super) fn push_packet(&self, packet: &Packet) {
+        let mut own = self.control.own();
+        if own.sound.is_none() || own.packets.len() >= PACKETS_MAX {
+            return;
+        }
+        match ac3::packet_info(&packet.data) {
+            Some(info) if packet.pts_secs.is_finite() && info.sample_rate == PCM_RATE => own
+                .packets
+                .push_back((packet.pts_secs, info.secs, packet.data.to_vec())),
+            // Cut or damaged: Veylo's decoder copes with that, a gap here.
+            _ => {}
+        }
+    }
+
     /// A seek: the next sound belongs elsewhere.
     pub(super) fn restart(&self) {
+        self.control.own().packets.clear();
         self.control.restart.store(true, Ordering::Release);
         self.control.wake();
     }
@@ -105,6 +179,45 @@ fn to_pcm(from: &[f32], to: &mut Vec<i16>) {
     );
 }
 
+/// Whether the sound is to be heard as it is in the file.
+fn untouched(inner: &Inner) -> bool {
+    !inner.is_muted()
+        && inner.volume() == 1.0
+        && inner.clock.speed() == 1.0
+        && inner.dsp() == AudioDspSettings::default()
+}
+
+/// What the sound goes as.
+fn chosen(inner: &Inner, own: &Own) -> Sound {
+    own.sound.filter(|_| untouched(inner)).unwrap_or_default()
+}
+
+/// Hands over what belongs before `until`; `false`: this output is done.
+fn hand_over(feeder: &AudioFeeder, control: &Control, until: f64, delay: f64) -> bool {
+    loop {
+        let mut own = control.own();
+        let Some((pts, secs, data)) = own.packets.front() else {
+            return true;
+        };
+        if pts + delay >= until {
+            return true;
+        }
+        match feeder.feed_packet(Some((data, pts + delay, *secs))) {
+            AudioFed::Taken => {
+                own.packets.pop_front();
+            }
+            AudioFed::Gone => return false,
+            AudioFed::Later => {
+                drop(own);
+                if control.stop.load(Ordering::Acquire) || control.restart.load(Ordering::Acquire) {
+                    return true;
+                }
+                control.nap(NAP);
+            }
+        }
+    }
+}
+
 fn run(inner: &Inner, feeder: &AudioFeeder, control: &Control) {
     let mut block = vec![0.0f32; BLOCK_FRAMES * PCM_CHANNELS];
     let mut pcm: Vec<i16> = Vec::with_capacity(block.len());
@@ -113,6 +226,12 @@ fn run(inner: &Inner, feeder: &AudioFeeder, control: &Control) {
         if control.restart.swap(false, Ordering::AcqRel) {
             feeder.restart();
         }
+        let sound = {
+            let own = control.own();
+            let sound = chosen(inner, &own);
+            feeder.set_sound(sound);
+            sound
+        };
         if inner.paused.load(Ordering::Acquire) {
             feeder.prime();
             control.nap(Duration::from_millis(100));
@@ -129,6 +248,24 @@ fn run(inner: &Inner, feeder: &AudioFeeder, control: &Control) {
             continue;
         }
         let media = f64::from_bits(inner.block_pts.load(Ordering::Relaxed));
+        if sound != Sound::Pcm {
+            let until = media + BLOCK_FRAMES as f64 / f64::from(PCM_RATE);
+            let going = if until.is_finite() {
+                hand_over(feeder, control, until, inner.delay())
+            } else {
+                feeder.feed_packet(None) != AudioFed::Gone
+            };
+            if !going {
+                log::info!("audio output: another one took over the pipeline");
+                return;
+            }
+            continue;
+        }
+        // (The packets of what goes as PCM.)
+        control
+            .own()
+            .packets
+            .retain(|p| media.is_nan() || p.0 + p.1 >= media);
         to_pcm(&block, &mut pcm);
         loop {
             match feeder.feed(&pcm, media) {
@@ -166,5 +303,48 @@ mod tests {
         let mut out = Vec::new();
         to_pcm(&[0.0, 1.0, -1.0, 2.0, 0.5], &mut out);
         assert_eq!(out, [0, 32767, -32767, 32767, 16384]);
+    }
+
+    #[test]
+    fn dolby_digital_goes_as_it_is() {
+        let mut t = AudioTrackInfo {
+            track_id: 1,
+            codec: AudioCodec::Eac3,
+            sample_rate: 48_000,
+            channels: 6,
+            extra_data: Vec::new(),
+            duration_secs: 0.0,
+            lang: String::new(),
+            title: String::new(),
+            default: true,
+            forced: false,
+            pcm_format: None,
+        };
+        assert_eq!(sound_of(&t), Some(Sound::Eac3 { channels: 6 }));
+        t.codec = AudioCodec::Ac3;
+        assert_eq!(sound_of(&t), Some(Sound::Ac3));
+        t.sample_rate = 44_100;
+        assert_eq!(sound_of(&t), None);
+        t.codec = AudioCodec::Aac;
+        t.sample_rate = 48_000;
+        assert_eq!(sound_of(&t), None, "goes as PCM");
+    }
+
+    #[test]
+    fn the_silent_frames_are_what_they_say() {
+        for (sound, eac3) in [(Sound::Ac3, false), (Sound::Eac3 { channels: 6 }, true)] {
+            let frame = sound.silence().unwrap();
+            let info = ac3::packet_info(frame).unwrap();
+            assert_eq!((info.eac3, info.sample_rate), (eac3, PCM_RATE));
+            assert!((info.secs - crate::hwdec::starfish::payload::SILENCE_SECS).abs() < 1e-9);
+            assert!(ac3::packet_info(&frame[..700]).is_none(), "cut");
+            let two = [frame, frame].concat();
+            assert!((ac3::packet_info(&two).unwrap().secs - 0.064).abs() < 1e-9);
+            let mut decoder = ac3::Ac3Decoder::new();
+            for f in decoder.decode(frame, 0.0).unwrap() {
+                assert!(f.samples.iter().all(|s| s.abs() < 1e-4));
+            }
+        }
+        assert!(Sound::Pcm.silence().is_none());
     }
 }

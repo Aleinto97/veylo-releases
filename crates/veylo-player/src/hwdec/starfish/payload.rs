@@ -7,6 +7,42 @@ use crate::{HdrMetadata, TransferFunction, VideoCodec};
 pub const PCM_RATE: u32 = 48_000;
 pub const PCM_CHANNELS: usize = 2;
 
+/// The sound the pipeline is loaded for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sound {
+    /// Veylo's own mix, [`PCM_RATE`] and [`PCM_CHANNELS`].
+    #[default]
+    Pcm,
+    /// Dolby Digital as it is in the file: the television decodes it, or its
+    /// soundbar does.
+    Ac3,
+    /// Dolby Digital Plus, Atmos included.
+    Eac3 { channels: u16 },
+}
+
+impl Sound {
+    /// The library's name of the codec.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Pcm => "PCM",
+            Self::Ac3 => "AC3",
+            Self::Eac3 { .. } => "AC3 PLUS",
+        }
+    }
+
+    /// 32 ms of silence (a 5.1 syncframe), for a stream that has none left.
+    pub fn silence(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Pcm => None,
+            Self::Ac3 => Some(include_bytes!("../../audio/silence.ac3")),
+            Self::Eac3 { .. } => Some(include_bytes!("../../audio/silence.eac3")),
+        }
+    }
+}
+
+/// How long [`Sound::silence`] plays.
+pub const SILENCE_SECS: f64 = 0.032;
+
 /// What the pipeline is loaded with.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadParams {
@@ -18,8 +54,8 @@ pub struct LoadParams {
     pub width: u32,
     pub height: u32,
     pub fps: f64,
-    /// A PCM track goes along with the picture.
-    pub audio: bool,
+    /// The sound that goes along with the picture.
+    pub audio: Option<Sound>,
     /// Where decoding starts to be shown, nanoseconds.
     pub start_ns: i64,
     /// The stream goes to the Dolby Vision decoder with this profile.
@@ -75,16 +111,21 @@ pub fn fps_fraction(fps: f64) -> (u32, u32) {
 /// The message for `Load`.
 pub fn load(p: &LoadParams) -> String {
     let (fps_value, fps_scale) = fps_fraction(p.fps);
-    let audio_codec = if p.audio { ",\"audio\":\"PCM\"" } else { "" };
-    let pcm = if p.audio {
-        format!(
+    let audio_codec = p
+        .audio
+        .map_or_else(String::new, |a| format!(",\"audio\":\"{}\"", a.name()));
+    let sound = match p.audio {
+        Some(Sound::Pcm) => format!(
             ",\"pcmInfo\":{{\"bitsPerSample\":16,\"sampleRate\":{},\"channelMode\":\"stereo\",\
              \"format\":\"S16LE\",\"layout\":\"interleaved\"}}",
             // Kilohertz.
             PCM_RATE / 1000
-        )
-    } else {
-        String::new()
+        ),
+        Some(Sound::Eac3 { channels }) => format!(
+            ",\"ac3PlusInfo\":{{\"channels\":{channels},\"frequency\":{}}}",
+            PCM_RATE / 1000
+        ),
+        Some(Sound::Ac3) | None => String::new(),
     };
     let dolby = p.dolby_vision.map_or_else(String::new, |profile| {
         format!(
@@ -102,7 +143,7 @@ pub fn load(p: &LoadParams) -> String {
          \"contents\":{{\"codec\":{{\"video\":\"{codec}\"{audio_codec}}},\"format\":\"RAW\",\
          \"esInfo\":{{\"ptsToDecode\":{start},\"pauseAtDecodeTime\":true,\"seperatedPTS\":true,\
          \"videoWidth\":{w},\"videoHeight\":{h},\"videoFpsValue\":{fps_value},\
-         \"videoFpsScale\":{fps_scale}}}{pcm}{dolby}}},\
+         \"videoFpsScale\":{fps_scale}}}{sound}{dolby}}},\
          \"bufferingCtrInfo\":{{\"preBufferByte\":0,\"bufferMinLevel\":0,\"bufferMaxLevel\":0,\
          \"qBufferLevelVideo\":{q_video},\"qBufferLevelAudio\":{q_audio},\
          \"srcBufferLevelVideo\":{{\"minimum\":1048576,\"maximum\":{src_video}}},\
@@ -110,7 +151,7 @@ pub fn load(p: &LoadParams) -> String {
          \"restartStreaming\":false,\"streamQualityInfo\":false}}}}}}]}}",
         app = quoted(&p.app_id),
         window = quoted(&p.window_id),
-        audio = p.audio,
+        audio = p.audio.is_some(),
         max_w = p.width.max(1920),
         max_h = p.height.max(1080),
         max_fps = p.fps.clamp(30.0, 120.0).ceil() as u32,
@@ -202,7 +243,7 @@ mod tests {
             width: 3840,
             height: 2160,
             fps: 23.976,
-            audio: true,
+            audio: Some(Sound::Pcm),
             start_ns: 1_500_000_000,
             dolby_vision: Some(8),
         }
@@ -244,7 +285,7 @@ mod tests {
             assert!(json.contains(part), "{part} in {json}");
         }
         let silent = load(&LoadParams {
-            audio: false,
+            audio: None,
             dolby_vision: None,
             fps: 0.0,
             ..params()
@@ -252,6 +293,17 @@ mod tests {
         well_formed(&silent);
         assert!(!silent.contains("PCM") && !silent.contains("Dolby"));
         assert!(silent.contains("\"needAudio\":false"));
+        for (sound, name) in [
+            (Sound::Ac3, "\"audio\":\"AC3\"}"),
+            (Sound::Eac3 { channels: 6 }, "\"audio\":\"AC3 PLUS\"}"),
+        ] {
+            let json = load(&LoadParams {
+                audio: Some(sound),
+                ..params()
+            });
+            well_formed(&json);
+            assert!(json.contains(name) && !json.contains("PCM"), "{json}");
+        }
     }
 
     #[test]

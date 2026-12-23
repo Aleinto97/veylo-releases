@@ -8,10 +8,11 @@
 //!   an empty [`ZeroCopyFrame`] per picture ([`on_tv_layer`]), so its queue,
 //!   buffering and statistics work as everywhere else. The host draws
 //!   nothing for such a frame.
-//! * The sound is Veylo's own mix as PCM on the same pipeline
-//!   (`audio::starfish`): the television keeps the two together, and every
-//!   codec Veylo decodes is heard, DTS and TrueHD (which LG's own decoders
-//!   do not take) included. The master clock follows [`AudioFeeder::lead`].
+//! * The sound goes along on the same pipeline (`audio::starfish`), which
+//!   keeps the two together: Dolby Digital (Plus, Atmos) as it is in the
+//!   file, for the television or its soundbar to decode, everything else
+//!   (DTS and TrueHD, which LG's own decoders do not take, included) as
+//!   Veylo's own mix in PCM. The master clock follows [`AudioFeeder::lead`].
 //!
 //! The pipeline's times are the media's own ([`timeline::Timeline`]), so
 //! picture and sound need not know of each other.
@@ -26,7 +27,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use self::api::Fed;
-use self::payload::LoadParams;
+use self::payload::{LoadParams, Sound};
 use self::timeline::{Reorder, Timeline};
 use crate::bitstream::{self, hevc::HvccConfig, AvccConfig};
 use crate::hwdec::direct_output::{self as policy, DirectSignal};
@@ -42,6 +43,8 @@ const LEAD_SECS: f64 = 1.2;
 /// The least silence that brings a paused pipeline up: little enough to be
 /// followed by the sound without a gap ([`timeline::audio_place`]).
 const PRIME_SECS: f64 = 0.03;
+/// A longer hole between two packets of sound is filled with silence.
+const GAP_SECS: f64 = 0.04;
 /// A stream loads this long at most before it counts as refused.
 const LOAD_LIMIT: Duration = Duration::from_secs(10);
 /// A pipeline that plays says where it is far more often than this.
@@ -76,6 +79,8 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// given out.
 static FEEDER: AtomicU64 = AtomicU64::new(0);
 static FEEDERS: AtomicU64 = AtomicU64::new(0);
+/// The sound that output gives.
+static SOUND: Mutex<Sound> = Mutex::new(Sound::Pcm);
 
 fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -165,8 +170,8 @@ struct Inner {
     fed_at: Instant,
     /// The square-pixel size of the picture.
     picture: (u32, u32),
-    /// The pipeline carries a PCM track.
-    audio: bool,
+    /// The sound the pipeline was loaded for.
+    audio: Option<Sound>,
     /// The end of what was handed over, pipeline seconds.
     video_end: f64,
     /// Where the first picture since the last start is.
@@ -237,14 +242,12 @@ impl Inner {
         (self.reported + carried).clamp(start, end.max(start))
     }
 
-    /// Silence on the pipeline's own clock; `false` when it takes none now.
-    fn feed_silence(&mut self, from: f64, to: f64) -> bool {
-        let frames = ((to - from) * f64::from(payload::PCM_RATE)) as usize;
-        let silence = vec![0_u8; frames * payload::PCM_CHANNELS * 2];
-        let message = payload::feed(&silence, (from * 1e9) as i64, true);
-        self.player
-            .as_mut()
-            .is_some_and(|p| p.feed(&message) == Fed::Taken)
+    /// Silence on the pipeline's own clock; `None` when it takes none now,
+    /// else where it ends.
+    fn feed_silence(&mut self, from: f64, to: f64) -> Option<f64> {
+        let sound = self.audio.unwrap_or_default();
+        let player = self.player.as_mut()?;
+        feed_silence(player, sound, from, to)
     }
 
     fn base(&self) -> f64 {
@@ -280,6 +283,25 @@ impl Inner {
             log::debug!("starfish: {} ok={ok}", if on { "play" } else { "pause" });
         }
     }
+}
+
+/// See [`Inner::feed_silence`].
+fn feed_silence(player: &mut api::Player, sound: Sound, from: f64, to: f64) -> Option<f64> {
+    let Some(frame) = sound.silence() else {
+        let frames = ((to - from) * f64::from(payload::PCM_RATE)) as usize;
+        let silence = vec![0_u8; frames * payload::PCM_CHANNELS * 2];
+        let message = payload::feed(&silence, (from * 1e9) as i64, true);
+        return (player.feed(&message) == Fed::Taken).then_some(to);
+    };
+    let mut at = from;
+    // Whole frames: a gap shorter than half of one is none.
+    while at + payload::SILENCE_SECS / 2.0 < to {
+        if player.feed(&payload::feed(frame, (at * 1e9) as i64, true)) != Fed::Taken {
+            break;
+        }
+        at += payload::SILENCE_SECS;
+    }
+    (at > from || to <= from).then_some(at)
 }
 
 struct Shared {
@@ -352,7 +374,7 @@ impl Drop for AudioFeeder {
             // A pipeline with a silent track would wait for its sound.
             let shared = self.shared();
             let inner = guard(&shared.inner);
-            if inner.player.is_some() && inner.audio && !inner.retired {
+            if inner.player.is_some() && inner.audio.is_some() && !inner.retired {
                 shared.events.lost.store(true, Ordering::Release);
             }
         }
@@ -369,7 +391,7 @@ impl AudioFeeder {
             if inner.retired {
                 return None;
             }
-            if inner.player.is_some() && !inner.audio {
+            if inner.player.is_some() && inner.audio.is_none() {
                 shared.events.lost.store(true, Ordering::Release);
             }
             inner.audio_next = None;
@@ -415,19 +437,99 @@ impl AudioFeeder {
         }
         let shared = self.shared();
         let mut inner = guard(&shared.inner);
-        if inner.player.is_none() || !inner.audio || inner.audio_next.is_some() || inner.settle() {
+        if inner.player.is_none()
+            || inner.audio.is_none()
+            || inner.audio_next.is_some()
+            || inner.settle()
+        {
             return;
         }
         let Some(first) = inner.video_first else {
             return;
         };
         let end = inner.base().max(first + PRIME_SECS);
-        let ok = inner.feed_silence(first, end);
-        log::debug!("starfish: primed {first:.3} to {end:.3}: {ok}");
-        if ok {
-            inner.audio_next = Some(end);
-            inner.audio_end = Some(end);
+        let fed = inner.feed_silence(first, end);
+        log::debug!("starfish: primed {first:.3} to {end:.3}: {fed:?}");
+        if fed.is_some() {
+            inner.audio_next = fed;
+            inner.audio_end = fed;
         }
+    }
+
+    /// What the sound comes as from now on: a pipeline loaded for another
+    /// kind has to load again.
+    pub(crate) fn set_sound(&self, sound: Sound) {
+        if FEEDER.load(Ordering::Acquire) != self.token {
+            return;
+        }
+        if std::mem::replace(&mut *guard(&SOUND), sound) == sound {
+            return;
+        }
+        log::info!("audio output: {sound:?}");
+        let shared = self.shared();
+        let inner = guard(&shared.inner);
+        if inner.player.is_some() && inner.audio.is_some_and(|a| a != sound) {
+            shared.events.lost.store(true, Ordering::Release);
+        }
+    }
+
+    /// One packet of the stream's own Dolby Digital, `secs` long, that belongs
+    /// at `media` seconds; `None`: the stream has none left, silence follows.
+    pub(crate) fn feed_packet(&self, packet: Option<(&[u8], f64, f64)>) -> AudioFed {
+        if FEEDER.load(Ordering::Acquire) != self.token {
+            return AudioFed::Gone;
+        }
+        if *guard(&SOUND) == Sound::Pcm {
+            // Changed since this one was picked: no pipeline will take it.
+            return AudioFed::Taken;
+        }
+        let shared = self.shared();
+        let mut inner = guard(&shared.inner);
+        if inner.player.is_none() || matches!(inner.audio, None | Some(Sound::Pcm)) {
+            return AudioFed::Later;
+        }
+        let Some((data, media, secs)) = packet else {
+            if let Some(next) = inner.audio_next {
+                match inner.feed_silence(next, next + payload::SILENCE_SECS) {
+                    Some(end) => inner.audio_next = Some(end),
+                    None => return AudioFed::Later,
+                }
+            }
+            return AudioFed::Taken;
+        };
+        let own = inner.timeline.sound_secs(media);
+        let Some(first) = inner.video_first else {
+            return AudioFed::Later;
+        };
+        // The pipeline runs by its sound: it begins where the pictures do.
+        let next = inner.audio_next.unwrap_or(first);
+        if own + secs / 2.0 < next {
+            // From before the start, or its place was filled already.
+            log::trace!("starfish: sound {own:.3} left out, {next:.3} is next");
+            return AudioFed::Taken;
+        }
+        if own - next > GAP_SECS {
+            match inner.feed_silence(next, own) {
+                Some(end) => inner.audio_next = Some(end),
+                None => return AudioFed::Later,
+            }
+            if inner.audio_next.is_some_and(|end| end + GAP_SECS < own) {
+                return AudioFed::Later;
+            }
+        }
+        let place = timeline::audio_place(inner.audio_next, own.max(first));
+        let message = payload::feed(data, (place * 1e9) as i64, true);
+        let fed = inner
+            .player
+            .as_mut()
+            .map_or(Fed::Refused, |p| p.feed(&message));
+        log::trace!("starfish: sound {own:.3} at {place:.3}: {fed:?}");
+        if fed != Fed::Taken {
+            return AudioFed::Later;
+        }
+        inner.audio_next = Some(place + secs);
+        inner.audio_end = inner.audio_next;
+        AudioFed::Taken
     }
 
     /// `pcm` (16-bit stereo at [`payload::PCM_RATE`]) that belongs at `media`
@@ -436,9 +538,14 @@ impl AudioFeeder {
         if FEEDER.load(Ordering::Acquire) != self.token {
             return AudioFed::Gone;
         }
+        if *guard(&SOUND) != Sound::Pcm {
+            // The track turned out to be Dolby Digital after this block was mixed: waiting for
+            // a pipeline that takes it would be waiting for ever.
+            return AudioFed::Taken;
+        }
         let shared = self.shared();
         let mut inner = guard(&shared.inner);
-        if inner.player.is_none() || !inner.audio {
+        if inner.player.is_none() || inner.audio != Some(Sound::Pcm) {
             return AudioFed::Later;
         }
         let own = inner.timeline.pipe_secs(media);
@@ -454,7 +561,7 @@ impl AudioFeeder {
                 return AudioFed::Later;
             };
             if first < own {
-                if !inner.feed_silence(first, own) {
+                if inner.feed_silence(first, own).is_none() {
                     return AudioFed::Later;
                 }
                 inner.audio_next = Some(own);
@@ -731,7 +838,7 @@ impl StarfishDecoder {
                 held: false,
                 fed_at: Instant::now(),
                 picture: square_pixels(track),
-                audio: false,
+                audio: None,
                 video_end: 0.0,
                 video_first: None,
                 audio_next: None,
@@ -792,6 +899,7 @@ impl StarfishDecoder {
         if well && media - first <= FLUSH_REACH {
             inner.rebase(Timeline::new(media, self.speed, first, true));
             let (playing, held) = (inner.playing, inner.held);
+            let sound = inner.audio.unwrap_or_default();
             if let Some(player) = inner.player.as_mut() {
                 // Where it goes on is only taken while the pipeline is paused,
                 // which it is a moment after it was told.
@@ -808,8 +916,7 @@ impl StarfishDecoder {
                 }
                 if let (false, Some(end)) = (told, sound_end) {
                     // It has when a piece of sound arrives that it holds back.
-                    let silence = [0_u8; 4 * 4800];
-                    let fed = player.feed(&payload::feed(&silence, (end * 1e9) as i64, true));
+                    let fed = feed_silence(player, sound, end, end + 0.1);
                     log::debug!("starfish: silence at {end:.3}: {fed:?}");
                 }
                 while !told && asked.elapsed() < PAUSE_LIMIT {
@@ -834,7 +941,7 @@ impl StarfishDecoder {
         inner.close();
         let timeline = Timeline::new(media, self.speed, first, false);
         inner.rebase(timeline);
-        inner.audio = FEEDER.load(Ordering::Acquire) != 0;
+        inner.audio = (FEEDER.load(Ordering::Acquire) != 0).then(|| *guard(&SOUND));
         events.failed.store(false, Ordering::Release);
         events.lost.store(false, Ordering::Release);
         let host = guard(&HOST)
@@ -858,7 +965,7 @@ impl StarfishDecoder {
         // `events` lives in the Arc whose drop closes the player first.
         let started = player.load(&message, on_event, user);
         log::info!(
-            "starfish: loads {} {}x{} {:.3} fps, sound={} dolby={:?} at {media:.3} s, started={started}",
+            "starfish: loads {} {}x{} {:.3} fps, sound={:?} dolby={:?} at {media:.3} s, started={started}",
             self.codec, self.track.width, self.track.height, self.track.fps, inner.audio, self.dolby
         );
         if !started {
@@ -992,6 +1099,7 @@ impl StarfishDecoder {
         match player.feed(&payload::feed(data, pts, false)) {
             Fed::Taken => {
                 inner.video_end = inner.video_end.max(pts as f64 / 1e9);
+                log::trace!("starfish: fed {:.3}, {} bytes", packet.pts_secs, data.len());
                 let first = (pts as f64 / 1e9).max(inner.base());
                 inner.video_first.get_or_insert(first);
                 inner.fed_at = Instant::now();
@@ -1000,7 +1108,10 @@ impl StarfishDecoder {
                 }
                 Ok(true)
             }
-            Fed::Later => Err(would_block()),
+            Fed::Later => {
+                log::trace!("starfish: no room for {:.3}", packet.pts_secs);
+                Err(would_block())
+            }
             Fed::Refused => Err(PlayerError::HwDec("starfish: a picture was refused".into())),
         }
     }

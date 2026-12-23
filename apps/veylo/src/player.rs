@@ -679,7 +679,11 @@ impl Session {
         #[cfg(any(target_os = "android", feature = "webos"))]
         let mut pump = {
             let handle = anyhow::Context::context(self.handle.as_ref(), "session closed")?;
-            video_link::DirectPump::new(handle.clock())
+            #[cfg(feature = "webos")]
+            let told_by = handle.state_watch();
+            #[cfg(not(feature = "webos"))]
+            let told_by = handle.clock();
+            video_link::DirectPump::new(told_by)
         };
         self.present_thread = Some(
             std::thread::Builder::new()
@@ -1495,7 +1499,10 @@ impl Session {
         }
         let fatal = fatal_error(s.error.as_deref());
         let hud = Hud::new(rect.width(), self.touch, tv, self.light);
+        // A television's pointer goes to sleep where it was left, often on a control just used:
+        // only its moves keep the controls up.
         let pointer_in_hud = !self.touch
+            && !tv
             && ctx
                 .input(|i| i.pointer.hover_pos())
                 .is_some_and(|p| rect.contains(p) && hud.holds(rect, p));
@@ -3624,9 +3631,12 @@ mod tests {
             self.session.handle.as_ref().unwrap().state_arc()
         }
         fn press(&mut self, keys: &[egui::Key]) -> Option<super::PlayerAction> {
+            self.frame(input(keys))
+        }
+        fn frame(&mut self, raw: egui::RawInput) -> Option<super::PlayerAction> {
             let mut out = None;
             let (session, presenter) = (&mut self.session, &self.presenter);
-            let _ = crate::run_headless(&self.ctx, input(keys), |ui| {
+            let _ = crate::run_headless(&self.ctx, raw, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     if let Some(a) = session.show(ui, presenter, true) {
                         out = Some(a);
@@ -3674,6 +3684,26 @@ mod tests {
         assert!(tv.press(&[crate::MEDIA_PLAY]).is_none());
         tv.until("paused under the panel", |t| t.state().paused);
         assert_eq!(tv.session.menu, Some(Menu::Episodes));
+    }
+
+    /// Regression: an LG remote's pointer left on the seek bar kept the controls up for good,
+    /// with the remote still on the button used last.
+    #[test]
+    fn a_resting_pointer_lets_the_controls_go() {
+        if no_video() {
+            return;
+        }
+        use super::*;
+        let mut tv = Sofa::new(10.);
+        let mut raw = input(&[]);
+        let bar = egui::pos2(900., 587.);
+        raw.events.push(egui::Event::PointerMoved(bar));
+        tv.frame(raw);
+        tv.press(&[]);
+        assert!(tv.session.visible, "its move shows them");
+        tv.session.last_input = Instant::now().checked_sub(tv::IDLE).unwrap();
+        tv.press(&[]);
+        assert!(!tv.session.visible, "at rest it does not hold them");
     }
 
     /// Regression: with auto next off, OK at the end of an episode started it over, though the
