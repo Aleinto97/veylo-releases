@@ -668,7 +668,7 @@ impl Session {
         #[cfg(target_os = "android")]
         let mut pump = {
             let handle = anyhow::Context::context(self.handle.as_ref(), "session closed")?;
-            layer_android::DirectPump::new(handle.clock())
+            layer_android::DirectPump::new(handle.clock(), handle.state_watch())
         };
         self.present_thread = Some(
             std::thread::Builder::new()
