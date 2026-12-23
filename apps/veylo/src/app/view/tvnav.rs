@@ -140,9 +140,20 @@ pub(in crate::app) fn step(ctx: &Context, bar: Id) -> Option<Id> {
         return None;
     }
     let target = walk(&last(ctx), focused, &want.presses, bar)?;
+    // A switch is entered on the word that is chosen, wherever it lies.
+    let target = ctx.data(|d| d.get_temp(lands(target))).unwrap_or(target);
     ctx.memory_mut(|m| m.request_focus(target));
     ctx.request_repaint();
     Some(target)
+}
+fn lands(word: Id) -> Id {
+    word.with("tv-lands")
+}
+/// Up and Down that reach `word`, one of a switch's, go to its `chosen` one instead.
+pub(crate) fn land_on(ctx: &Context, word: Id, chosen: Id) {
+    if crate::is_tv() {
+        ctx.data_mut(|d| d.insert_temp(lands(word), chosen));
+    }
 }
 /// Whether a reading box can still turn up and down.
 #[derive(Clone, Copy)]

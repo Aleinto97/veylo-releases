@@ -2047,7 +2047,10 @@ impl App {
                     self.meta = Some(Arc::from(meta))
                 }
                 Msg::Similar(k, list) if self.detail.as_ref().is_some_and(|m| m.key() == k) => {
-                    self.similar = Arc::new(list)
+                    // The remote may stand on this row: one Back brought back stays as it was.
+                    if !crate::is_tv() || self.similar.is_empty() {
+                        self.similar = Arc::new(list)
+                    }
                 }
                 Msg::Sources(id, list) if id == self.source_id => {
                     if let Some((_, items)) = &mut self.sources {
@@ -2348,6 +2351,7 @@ impl App {
         self.page = page;
         self.theatre = None;
         self.tv.rate = None;
+        self.tv.trail.clear();
         self.detail = None;
         // The film page's facts go with it (episode lists can be long).
         self.meta = None;
@@ -2413,6 +2417,7 @@ impl eframe::App for App {
             // Pointer mode first (it holds OK back to tell a long press from a click), then
             // the spine, then the Channels screen, then the pages' own Up/Down.
             let screen = ctx.content_rect();
+            self.tv.pointer.menu = cfg!(feature = "webos");
             if self
                 .tv
                 .pointer
@@ -2567,21 +2572,21 @@ impl eframe::App for App {
         backend::flush_writes();
     }
 }
-/// A television's zoom: one point for every 720th of the screen's height in physical pixels,
-/// over the device's own density, in eighths, never below 1.25 (so a set that already reports
-/// a high density keeps today's size) and never above 2.5.
+/// A television's zoom: the screen is 540 points high whatever its pixels and the density it
+/// reports (Google's own TV scale: 15-point type is 30 pixels at 1080p), in eighths. An LG
+/// reports a density of 1 and an Android TV 2: both show the same page at the same size.
 fn tv_zoom(height_px: f32, native_ppp: f32) -> f32 {
     let native = if native_ppp.is_finite() && native_ppp > 0. {
         native_ppp
     } else {
         1.
     };
-    let raw = height_px / 720. / native;
+    let raw = height_px / 540. / native;
     let eighths = (raw * 8.).round() / 8.;
     if eighths.is_finite() {
-        eighths.clamp(1.25, 2.5)
+        eighths.clamp(0.5, 4.)
     } else {
-        1.25
+        1.
     }
 }
 #[cfg(test)]
@@ -2590,23 +2595,18 @@ mod tests {
 
     #[test]
     fn a_television_zooms_with_its_height() {
-        // 1080p at a density of 1: 1.5, where it used to stay at 1.25.
-        assert_eq!(tv_zoom(1080., 1.), 1.5);
-        // 4K: twice that.
-        assert_eq!(tv_zoom(2160., 1.), 2.5);
-        assert_eq!(tv_zoom(1440., 1.), 2.);
-        // 720p and anything smaller keep the floor.
-        assert_eq!(tv_zoom(720., 1.), 1.25);
-        assert_eq!(tv_zoom(480., 1.), 1.25);
-        // A set that already reports a high density keeps today's size.
-        assert_eq!(tv_zoom(1080., 2.), 1.25);
-        assert_eq!(tv_zoom(2160., 2.), 1.5);
-        // In eighths: 1080 / 720 / 1.1 = 1.36, so 1.375.
-        assert_eq!(tv_zoom(1080., 1.1), 1.375);
-        // Nonsense from the platform falls back to the floor or a density of 1.
-        assert_eq!(tv_zoom(1080., 0.), 1.5);
-        assert_eq!(tv_zoom(f32::NAN, 1.), 1.25);
-        assert_eq!(tv_zoom(1.0e9, 1.), 2.5);
+        // The same 540 points high at 1080p, 4K and 720p, whatever density the set reports.
+        assert_eq!(tv_zoom(1080., 1.), 2.);
+        assert_eq!(tv_zoom(1080., 2.), 1.);
+        assert_eq!(tv_zoom(2160., 1.), 4.);
+        assert_eq!(tv_zoom(2160., 2.), 2.);
+        assert_eq!(tv_zoom(2160., 4.), 1.);
+        // In eighths: 720 / 540 = 1.33, so 1.375.
+        assert_eq!(tv_zoom(720., 1.), 1.375);
+        // Nonsense from the platform falls back to a density of 1, or to no zoom.
+        assert_eq!(tv_zoom(1080., 0.), 2.);
+        assert_eq!(tv_zoom(f32::NAN, 1.), 1.);
+        assert_eq!(tv_zoom(1.0e9, 1.), 4.);
     }
 
     /// Regression: a full artwork cache dropped every entry but the page's, including answers

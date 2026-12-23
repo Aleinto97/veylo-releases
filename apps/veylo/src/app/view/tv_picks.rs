@@ -339,7 +339,7 @@ impl App {
                 name,
                 WHITE,
             );
-            let (rating, rest) = fact_line(m);
+            let (rating, rest) = fact_line(m, None);
             let mut facts: Vec<String> = rating
                 .map(|r| format!("\u{2605} {r}"))
                 .into_iter()

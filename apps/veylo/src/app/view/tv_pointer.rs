@@ -42,6 +42,8 @@ const DIRS: [(Key, Vec2); 4] = [
 pub(in crate::app) struct Pointer {
     /// Pointer mode is on.
     pub on: bool,
+    /// Holding OK is the MENU key instead: the television has a pointer of its own.
+    pub menu: bool,
     pos: Pos2,
     /// OK went down at this time and is held back until it comes up (or turns long).
     ok_since: Option<f64>,
@@ -163,6 +165,19 @@ impl Pointer {
         if let Some(t) = self.ok_since {
             if !self.long_done && now - t >= LONG {
                 self.long_done = true;
+                if self.menu {
+                    out.extend([true, false].map(|pressed| Event::Key {
+                        key: crate::MENU_KEY,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }));
+                    ctx.request_repaint();
+                    raw.events = out;
+                    self.last_frame = now;
+                    return false;
+                }
                 switched = true;
                 if self.on {
                     self.off();
@@ -289,18 +304,24 @@ fn button(pos: Pos2, pressed: bool) -> Event {
         modifiers: Modifiers::NONE,
     }
 }
-/// The one-time "Hold OK to use a pointer" note: whether it is still to be shown, and
-/// the mark that says it was (a file beside the store, like Reduce motion's).
+/// The one-time note of what holding OK does.
+pub(in crate::app) const HINT: &str = if cfg!(feature = "webos") {
+    "Hold OK on a title for more"
+} else {
+    "Hold OK to use a pointer"
+};
+const HINT_MARK: &str = if cfg!(feature = "webos") {
+    "tv-hold-hint"
+} else {
+    "tv-pointer-hint"
+};
+/// Whether that note is still to be shown, and the mark that says it was (a file beside the
+/// store, like Reduce motion's).
 pub(in crate::app) fn hint_due() -> bool {
-    !crate::backend::backend_data_dir()
-        .join("tv-pointer-hint")
-        .exists()
+    !crate::backend::backend_data_dir().join(HINT_MARK).exists()
 }
 pub(in crate::app) fn hint_shown() {
-    let _ = std::fs::write(
-        crate::backend::backend_data_dir().join("tv-pointer-hint"),
-        b"1",
-    );
+    let _ = std::fs::write(crate::backend::backend_data_dir().join(HINT_MARK), b"1");
 }
 #[cfg(test)]
 mod tests {
@@ -324,6 +345,34 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920., 1080.));
         let switched = p.hook(ctx, &mut raw, screen, 1.);
         (switched, raw.events)
+    }
+    #[test]
+    fn a_held_ok_is_menu_where_the_television_has_its_own_pointer() {
+        let ctx = Context::default();
+        let mut p = Pointer {
+            menu: true,
+            ..Default::default()
+        };
+        assert!(frame(&mut p, &ctx, 0., vec![key(Key::Enter, true)])
+            .1
+            .is_empty());
+        let (switched, events) = frame(&mut p, &ctx, LONG + 0.1, vec![]);
+        assert!(!switched && !p.on);
+        assert_eq!(events.len(), 2);
+        assert!(
+            matches!(events[0], Event::Key { key: k, pressed: true, .. } if k == crate::MENU_KEY)
+        );
+        // Letting go does nothing more; a short press is still OK.
+        assert!(frame(&mut p, &ctx, 1.5, vec![key(Key::Enter, false)])
+            .1
+            .is_empty());
+        frame(&mut p, &ctx, 2., vec![key(Key::Enter, true)]);
+        assert_eq!(
+            frame(&mut p, &ctx, 2.1, vec![key(Key::Enter, false)])
+                .1
+                .len(),
+            2
+        );
     }
     #[test]
     fn a_short_ok_acts_on_release_and_a_long_one_only_switches() {

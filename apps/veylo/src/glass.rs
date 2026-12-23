@@ -717,6 +717,9 @@ pub(crate) fn segmented(
         x += widths[i];
         let resp = ui.interact(r, id.with(i), Sense::click());
         let on = i == chosen;
+        if chosen < words.len() {
+            crate::app::view::tvnav::land_on(ui.ctx(), resp.id, id.with(chosen));
+        }
         resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, ui.is_enabled(), on, *word));
         // A word reads black while the thumb is under it, so it never vanishes mid-slide.
         let ink = if thumb.is_some_and(|t| t.contains(r.center())) {
@@ -1898,6 +1901,27 @@ pub(crate) fn split(
 }
 /// One setting: its name and what it does on the left, its control on the right.
 pub(crate) fn row(ui: &mut Ui, key: &str, label: &str, about: &str, control: impl FnOnce(&mut Ui)) {
+    let back = ui.painter().add(Shape::Noop);
+    let top = ui.cursor().top();
+    row_words(ui, key, label, about, control);
+    if !crate::is_tv() {
+        return;
+    }
+    // From the sofa a ring on a small control is easy to lose: its whole row lights too.
+    let r = Rect::from_x_y_ranges(
+        ui.max_rect().x_range().expand(CARD_SIDE - 6.),
+        top + 5.0..=ui.min_rect().bottom() - 5.,
+    );
+    let here = ui
+        .memory(|m| m.focused())
+        .and_then(|id| ui.ctx().read_response(id))
+        .is_some_and(|f| r.contains(f.rect.center()));
+    if here {
+        let lit = egui::epaint::RectShape::filled(r, 12., white(0.09));
+        ui.painter().set(back, lit);
+    }
+}
+fn row_words(ui: &mut Ui, key: &str, label: &str, about: &str, control: impl FnOnce(&mut Ui)) {
     split(
         ui,
         key,

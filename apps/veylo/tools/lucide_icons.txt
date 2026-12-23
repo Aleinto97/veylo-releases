@@ -68,6 +68,7 @@
 #[component] pub fn Plus() -> Element { rsx! { Glyph { path { d: "M5 12h14m-7-7v14" } } } }
 #[component] pub fn Headphones() -> Element { rsx! { Glyph { path { d: "M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3" } } } }
 #[component] pub fn RotateScreen() -> Element { rsx! { Glyph { path { d: "M12 5H6a2 2 0 0 0-2 2v3" } path { d: "m9 8l3-3l-3-3M4 14v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2" } } } }
+#[component] pub fn More() -> Element { rsx! { Glyph { circle { cx: "5", cy: "12", r: "1" } circle { cx: "12", cy: "12", r: "1" } circle { cx: "19", cy: "12", r: "1" } } } }
 
 /// Icon-only control: the label is both the tooltip and what screen readers say.
 #[component]

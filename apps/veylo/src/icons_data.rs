@@ -68,3 +68,4 @@ pub const UPLOAD: Icon = Icon { prims: &[Prim::Path("M12 3v12m5-7l-5-5l-5 5m14 7
 pub const PLUS: Icon = Icon { prims: &[Prim::Path("M5 12h14m-7-7v14")], fillable: false };
 pub const HEADPHONES: Icon = Icon { prims: &[Prim::Path("M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3")], fillable: false };
 pub const ROTATE_SCREEN: Icon = Icon { prims: &[Prim::Path("M12 5H6a2 2 0 0 0-2 2v3"), Prim::Path("m9 8l3-3l-3-3M4 14v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2")], fillable: false };
+pub const MORE: Icon = Icon { prims: &[Prim::Circle(5.0, 12.0, 1.0), Prim::Circle(12.0, 12.0, 1.0), Prim::Circle(19.0, 12.0, 1.0)], fillable: false };
