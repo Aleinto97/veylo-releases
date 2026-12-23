@@ -2530,8 +2530,20 @@ fn link_sas(link: &str, key: &[u8]) -> String {
     format!("{:03}-{:03}", n / 1000, n % 1000)
 }
 
+/// The six digits both screens show, which people take for the code itself.
+fn is_check_code(text: &str) -> bool {
+    text.chars().filter(char::is_ascii_digit).count() == 6
+        && text
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '-' || c == ' ')
+}
+
 fn parse_link_code(code: &str) -> Result<(String, Vec<u8>)> {
     let trimmed = code.trim();
+    anyhow::ensure!(
+        !is_check_code(trimmed),
+        "Those six digits only confirm that both screens match. Scan the other device's QR code with your phone's camera and sign in there, or paste the link it opens here."
+    );
     let (link, key_b64): (String, String) =
         if let Some(rest) = trimmed.strip_prefix("veylo-link:1:") {
             let Some((link, key)) = rest.split_once(':') else {
@@ -3083,6 +3095,10 @@ mod tests {
             "https://proj.firebaseapp.com/other.html#link=abc&key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         ] {
             assert!(rt.block_on(answer_link(bad)).is_err(), "{bad}");
+        }
+        for digits in ["615726", "615-726", " 615 726 "] {
+            let said = parse_link_code(digits).unwrap_err().to_string();
+            assert!(said.contains("only confirm"), "{said}");
         }
         let key_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 32]);
         let code = format!("veylo-link:1:abc123:{key_b64}");

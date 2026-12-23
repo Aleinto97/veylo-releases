@@ -1671,9 +1671,11 @@ impl Session {
         // The bars anchor to the window (safe area) edges, as in the Flutter
         // client: over a letterboxed film they sit on the black bands.
         let mut plan = (t > 0.0).then(|| hud_plan(ui, safe, &hud, long, centre_y, avail));
-        let lift = plan
-            .as_ref()
-            .map_or(0., |p| (rect.bottom() - p.top + 14. - 35.).max(0.) * t);
+        let lift = plan.as_ref().map_or(0., |p| {
+            // A television's bar (see `tv`) stands higher than this plan's.
+            let top = if tv { tv::bar_top(rect) } else { p.top };
+            (rect.bottom() - top + 14. - 35.).max(0.) * t
+        });
         if let Some(p) = plan.as_mut() {
             p.ease(t, &hud);
         }
