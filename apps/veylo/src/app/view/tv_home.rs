@@ -318,7 +318,11 @@ impl App {
         if !stepped_back {
             crate::android::move_to_back();
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(feature = "webos")]
+        if !stepped_back {
+            self.jobs.1.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        #[cfg(not(any(target_os = "android", feature = "webos")))]
         let _ = stepped_back;
     }
     /// The shelves the Channels screen shows for the page, or `None` when the page is not

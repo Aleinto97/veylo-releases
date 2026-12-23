@@ -11,6 +11,7 @@ pub(crate) mod glass;
 // The open path uses the core of it; prewarming, audio outputs, subtitle fetches and source
 // fallback are wired in by the screens that need them.
 /// Which renderer (gl or wgpu) draws the window and the video; `VEYLO_RENDERER`.
+#[cfg_attr(feature = "webos", allow(dead_code))]
 mod gpu;
 #[cfg(windows)]
 mod gpu_windows;
@@ -21,13 +22,14 @@ mod picks_metadata;
 #[allow(dead_code)]
 mod picks_rules;
 /// `VEYLO_PICTURE_TEST`: the CI colour-bar check of what the renderer drew.
+#[cfg_attr(feature = "webos", allow(dead_code))]
 mod picture_test;
 #[allow(dead_code, unused_imports)]
 mod playback;
 mod player;
 mod presenter;
-/// Android: the interface's window onto the video layer under it.
-#[cfg(target_os = "android")]
+/// Android and LG televisions: the interface's window onto the video layer under it.
+#[cfg(any(target_os = "android", feature = "webos"))]
 mod presenter_android;
 #[allow(dead_code)]
 mod tracks;
@@ -48,7 +50,10 @@ mod display {
     pub fn screen() -> Option<Screen> {
         #[cfg(target_os = "android")]
         return crate::video_layer_android::screen().map(|dolby_vision| Screen { dolby_vision });
-        #[cfg(not(target_os = "android"))]
+        // Every television with this pipeline and an OLED or NanoCell panel shows it.
+        #[cfg(feature = "webos")]
+        return crate::webos::has_video_window().then_some(Screen { dolby_vision: true });
+        #[cfg(not(any(target_os = "android", feature = "webos")))]
         None
     }
     pub fn summary(_: Option<Screen>) -> (String, String) {
@@ -60,6 +65,13 @@ mod display {
         #[cfg(any(windows, target_os = "macos"))]
         if let Some(s) = crate::presenter::VideoPresenter::display_summary() {
             return s;
+        }
+        #[cfg(feature = "webos")]
+        if crate::webos::has_video_window() {
+            return (
+                "Dolby Vision, HDR10, HLG".into(),
+                "The television shows the picture itself.".into(),
+            );
         }
         ("SDR".into(), "HDR is tone-mapped for this surface.".into())
     }
@@ -76,12 +88,16 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 }
 /// Open an https page in the system browser (Android: an ACTION_VIEW intent).
 fn open_external(url: &str) {
+    #[cfg(not(feature = "webos"))]
     if !url.starts_with("https://") {
         return;
     }
+    #[cfg(feature = "webos")]
+    let _ = url;
     #[cfg(target_os = "android")]
     let _ = android::open_url(url);
-    #[cfg(not(target_os = "android"))]
+    // webOS: links are shown to be opened on a phone; the television's browser is a poor place.
+    #[cfg(not(any(target_os = "android", feature = "webos")))]
     let _ = open::that_detached(url);
 }
 /// The add-on manifest a `stremio://` or `veylo://` link opened Veylo with, once: from the
@@ -113,6 +129,9 @@ mod instance;
 mod light;
 mod probe;
 mod touch;
+/// LG televisions: the window, the remote and the event loop.
+#[cfg(feature = "webos")]
+mod webos;
 mod wheel;
 /// In-app trailers: YouTube clips resolved to streams the native player opens.
 mod youtube;
@@ -128,6 +147,9 @@ pub fn run() {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    // Before anything asks for the data folder.
+    #[cfg(feature = "webos")]
+    webos::prepare();
     // Frame-timing profile of one stream. The source arrives on stdin so it
     // never shows up in the process list; errors stay generic because they can
     // carry the source or its credentials.
@@ -226,13 +248,17 @@ fn is_tv() -> bool {
     #[cfg(target_os = "android")]
     return forced || android::is_tv();
     #[cfg(not(target_os = "android"))]
-    forced
+    return forced || cfg!(all(feature = "webos", not(test)));
 }
 #[cfg(test)]
 thread_local! {
     /// The test on this thread runs as a television.
     pub(crate) static TEST_TV: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+#[cfg_attr(
+    feature = "webos",
+    allow(unused_mut, unused_variables, unused_assignments)
+)]
 fn launch(mut opts: eframe::NativeOptions) {
     if backend::init().is_err() {
         eprintln!("Could not open the Veylo store");
@@ -250,6 +276,15 @@ fn launch(mut opts: eframe::NativeOptions) {
     {
         opts.viewport = opts.viewport.with_icon(icon);
     }
+    #[cfg(feature = "webos")]
+    if let Err(e) = webos::run(|cc| picture_test::wrap(app::App::new(cc))) {
+        start_failed("Veylo could not open its window.", Some(&e));
+    }
+    #[cfg(not(feature = "webos"))]
+    launch_eframe(opts);
+}
+#[cfg(not(feature = "webos"))]
+fn launch_eframe(mut opts: eframe::NativeOptions) {
     // The starting point only: gpu::run_native picks the renderer for this platform
     // (VEYLO_RENDERER overrides it) and falls back to the other one when the first cannot start.
     opts.renderer = eframe::Renderer::Glow;

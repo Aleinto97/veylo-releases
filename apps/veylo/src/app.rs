@@ -2544,10 +2544,10 @@ impl eframe::App for App {
             }
         }
     }
-    /// Android: the window's pixels carry alpha since the video layer sits under it (the
+    /// Android, webOS: the window's pixels carry alpha since the video layer sits under it (the
     /// interface is see-through only where the player screen opens it onto the picture), so a
     /// frame starts opaque instead of eframe's translucent default.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", feature = "webos"))]
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0., 0., 0., 1.]
     }

@@ -14,7 +14,16 @@ workspace = true
 [lib]
 crate-type = ["rlib"]
 
+[features]
+# LG televisions (webOS): the television's own SDL2 window and media pipeline, opened at run time
+# (src/webos.rs). Runs on a computer with SDL2 too, without the video layer.
+webos = ["veylo-player/webos", "dep:libloading", "dep:log", "dep:egui_system_font_provider"]
+
 [dependencies]
+libloading = { version = "0.9", optional = true }
+# What eframe adds to its own window for `system_fonts`.
+egui_system_font_provider = { version = "0.38.1", optional = true }
+log = { version = "0.4", optional = true }
 # `system_fonts`: characters the bundled fonts lack (Japanese, Korean, Chinese, Arabic, Hebrew,
 # Thai, Devanagari... in provider titles and searches) come from the system's own fonts, found on
 # demand through its font fallback (fontconfig, DirectWrite, Core Text, Android's fonts.xml).

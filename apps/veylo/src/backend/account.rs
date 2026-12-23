@@ -1940,6 +1940,9 @@ fn device_name() -> String {
     }
     #[cfg(all(not(target_os = "android"), not(windows), not(target_os = "macos")))]
     {
+        if cfg!(feature = "webos") {
+            return "LG TV".into();
+        }
         "Linux".into()
     }
 }
