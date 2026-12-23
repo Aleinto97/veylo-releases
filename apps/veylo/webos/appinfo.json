@@ -1,0 +1,14 @@
+{
+  "id": "dev.veylo.tv",
+  "version": "@VERSION@",
+  "vendor": "Veylo",
+  "type": "native",
+  "main": "veylo",
+  "title": "Veylo",
+  "icon": "icon.png",
+  "largeIcon": "largeIcon.png",
+  "bgColor": "#000000",
+  "iconColor": "#0b0b0d",
+  "resolution": "1920x1080",
+  "nativeLifeCycleInterfaceVersion": 2
+}
