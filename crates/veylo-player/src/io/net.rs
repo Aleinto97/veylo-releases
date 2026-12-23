@@ -17,7 +17,7 @@
 //! Privacy: nothing here logs a URL or a header value.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -39,10 +39,36 @@ pub(crate) const MAX_BACKOFF: Duration = Duration::from_secs(2);
 /// Longest `Retry-After` honoured.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
 
+/// Longest a read waits for data once the host's next command waits for the
+/// reader (see [`CancelToken::interrupt`]), and how long one takes before
+/// playback counts as buffering.
+pub(crate) const READ_STALL: Duration = Duration::from_millis(500);
+
 /// Stops the network work of one playback: waits return, retries give up,
 /// and blocking fetches stop being waited for. Clones share the flag.
+///
+/// It also carries what the engine and its source need to know of each
+/// other while a read blocks the engine thread: since when, whether a
+/// command waits for that thread, and (until playback starts) how long a
+/// server may stay silent.
 #[derive(Clone, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
+pub struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+    reads: Arc<Reads>,
+}
+
+/// The engine thread's blocking reads (see [`CancelToken`]).
+#[derive(Default)]
+struct Reads {
+    /// When the read under way began.
+    since: Mutex<Option<Instant>>,
+    /// A command waits for the engine thread.
+    wanted: AtomicBool,
+    /// The read under way was given up for that command.
+    given_up: AtomicBool,
+    /// Longest wait for a server's first answer, in ms (0: no limit).
+    answer_limit_ms: AtomicU64,
+}
 
 impl CancelToken {
     pub fn new() -> Self {
@@ -51,16 +77,75 @@ impl CancelToken {
 
     /// Cancels everything that uses this token (and its clones). Final.
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.cancelled.store(true, Ordering::Release);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.cancelled.load(Ordering::Acquire)
     }
 
     /// The shared flag (the engine's stop flag is the same one).
     pub(crate) fn flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.0)
+        Arc::clone(&self.cancelled)
+    }
+
+    /// The engine thread starts a blocking read. `idle`: no command waits
+    /// for it, so an [`Self::interrupt`] for one it already ran is dropped.
+    pub(crate) fn begin_read(&self, idle: bool) {
+        if idle {
+            self.reads.wanted.store(false, Ordering::Release);
+        }
+        self.reads.given_up.store(false, Ordering::Release);
+        *self.since() = Some(Instant::now());
+    }
+
+    /// The read is over; true when it was given up for a command: the
+    /// source must then be positioned (seek) again before the next read.
+    pub(crate) fn end_read(&self) -> bool {
+        *self.since() = None;
+        self.reads.given_up.swap(false, Ordering::AcqRel)
+    }
+
+    /// Whether the engine thread has sat in one read for [`READ_STALL`].
+    pub(crate) fn read_stalled(&self) -> bool {
+        self.since().is_some_and(|t| t.elapsed() >= READ_STALL)
+    }
+
+    fn since(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.reads.since.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A command waits for the engine thread: a read stuck waiting for data
+    /// gives up. Call it after the command was queued.
+    pub(crate) fn interrupt(&self) {
+        self.reads.wanted.store(true, Ordering::Release);
+    }
+
+    /// Whether a wait for data that began at `since` gives up now for a
+    /// waiting command. Only while the engine reads (not while it opens a
+    /// source), and never for a wait short of [`READ_STALL`].
+    pub(crate) fn gives_way(&self, since: Instant) -> bool {
+        let yes = self.reads.wanted.load(Ordering::Acquire)
+            && since.elapsed() >= READ_STALL
+            && self.since().is_some();
+        if yes {
+            self.reads.given_up.store(true, Ordering::Release);
+        }
+        yes
+    }
+
+    /// Limits how long a server may leave a request unanswered (`None`: only
+    /// the usual timeouts do).
+    pub(crate) fn limit_answers(&self, limit: Option<Duration>) {
+        let ms = limit.map_or(0, |l| u64::try_from(l.as_millis()).unwrap_or(u64::MAX));
+        self.reads.answer_limit_ms.store(ms, Ordering::Release);
+    }
+
+    fn answer_limit(&self) -> Option<Duration> {
+        match self.reads.answer_limit_ms.load(Ordering::Acquire) {
+            0 => None,
+            ms => Some(Duration::from_millis(ms)),
+        }
     }
 
     /// Sleeps for `wait`, in steps of [`POLL`]; false when cancelled.
@@ -72,6 +157,25 @@ impl CancelToken {
 impl fmt::Debug for CancelToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "CancelToken({})", self.is_cancelled())
+    }
+}
+
+/// When the request in flight went out, while its server says nothing.
+#[derive(Clone, Default)]
+pub(crate) struct Unanswered(Arc<Mutex<Option<Instant>>>);
+
+impl Unanswered {
+    fn set(&self, at: Option<Instant>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = at;
+    }
+
+    /// The error to give up with once the request has gone unanswered for
+    /// longer than `cancel` allows.
+    pub(crate) fn too_long(&self, cancel: Option<&CancelToken>, what: &str) -> Option<PlayerError> {
+        let limit = cancel?.answer_limit()?;
+        let since = (*self.0.lock().unwrap_or_else(|e| e.into_inner()))?;
+        (since.elapsed() >= limit)
+            .then(|| PlayerError::Network(format!("{what}: timed out, no answer in {limit:?}")))
     }
 }
 
@@ -108,6 +212,20 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
 {
+    interruptible_until(cancel, what, || None, f)
+}
+
+/// [`interruptible`], also given up on once `give_up` returns an error.
+pub(crate) fn interruptible_until<T, F>(
+    cancel: Option<&CancelToken>,
+    what: &str,
+    give_up: impl Fn() -> Option<PlayerError>,
+    f: F,
+) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
     let Some(cancel) = cancel else {
         return f();
     };
@@ -139,6 +257,9 @@ where
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if cancel.is_cancelled() {
                     return Err(cancelled(what));
+                }
+                if let Some(e) = give_up() {
+                    return Err(e);
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -205,8 +326,8 @@ pub(crate) enum SendError {
 
 /// Sends `method` to `url` with `headers` scoped to `origin` (see
 /// [`headers_for`]) plus `extra` (e.g. `Range`), following redirects by
-/// hand (the shared clients follow none). Returns the final response and
-/// its URL.
+/// hand (the shared clients follow none). `unanswered` knows since when each
+/// hop waits for its answer. Returns the final response and its URL.
 pub(crate) fn send(
     client: &Client,
     method: Method,
@@ -214,6 +335,7 @@ pub(crate) fn send(
     origin: &Url,
     headers: &HeaderMap,
     extra: &[(HeaderName, HeaderValue)],
+    unanswered: &Unanswered,
 ) -> std::result::Result<(Response, Url), SendError> {
     let mut url = url;
     let mut method = method;
@@ -224,7 +346,10 @@ pub(crate) fn send(
         for (name, value) in extra {
             req = req.header(name.clone(), value.clone());
         }
-        let resp = req.send().map_err(SendError::Transport)?;
+        unanswered.set(Some(Instant::now()));
+        let resp = req.send();
+        unanswered.set(None);
+        let resp = resp.map_err(SendError::Transport)?;
         let status = resp.status();
         let redirect = matches!(
             status,
@@ -506,6 +631,7 @@ pub(crate) struct HttpGetter {
     timeout: Duration,
     budget: Duration,
     cancel: Option<CancelToken>,
+    unanswered: Unanswered,
     /// Retries the last download needed (a slow-network hint).
     pub(crate) last_retries: u32,
 }
@@ -526,6 +652,7 @@ impl HttpGetter {
             timeout,
             budget: RETRY_BUDGET,
             cancel,
+            unanswered: Unanswered::default(),
             last_retries: 0,
         }
     }
@@ -599,12 +726,24 @@ impl HttpGetter {
         }
         self.client(url)?;
         let mut worker = self.clone();
+        worker.unanswered = Unanswered::default();
+        let unanswered = worker.unanswered.clone();
+        // Tells the download it was given up on, so it does not go on trying.
+        let job = Arc::new(AtomicBool::new(false));
+        let worker_job = Arc::clone(&job);
+        let give_up = || {
+            let e = unanswered.too_long(self.cancel.as_ref(), what)?;
+            job.store(true, Ordering::Release);
+            Some(e)
+        };
         let (url, what_owned) = (url.clone(), what.to_string());
         let token = self.cancel.clone();
-        let (bytes, final_url, retries) = interruptible(token.as_ref(), what, move || {
-            let r = worker.get(&url, range, limit, &what_owned, None);
+        let fetch = move || {
+            let r = worker.get(&url, range, limit, &what_owned, Some(&*worker_job));
             r.map(|(b, u)| (b, u, worker.last_retries))
-        })?;
+        };
+        let (bytes, final_url, retries) =
+            interruptible_until(token.as_ref(), what, give_up, fetch)?;
         self.last_retries = retries;
         Ok((bytes, final_url))
     }
@@ -629,11 +768,8 @@ impl HttpGetter {
                 return Err(cancelled(what));
             }
             let client = self.client(url)?;
-            let headers = self.headers.clone().unwrap_or_default();
-            let origin = self.origin.clone().unwrap_or_else(|| url.clone());
             let stop = || self.stopped(job);
-            let failure = match Self::try_get(&client, &headers, &origin, url, range, limit, &stop)
-            {
+            let failure = match self.try_get(&client, url, range, limit, &stop) {
                 Ok(r) => return Ok(r),
                 Err(f) => f,
             };
@@ -665,9 +801,8 @@ impl HttpGetter {
     }
 
     fn try_get(
+        &self,
         client: &Client,
-        headers: &HeaderMap,
-        origin: &Url,
         url: &Url,
         range: Option<(u64, u64)>,
         limit: u64,
@@ -692,11 +827,21 @@ impl HttpGetter {
             extra.push((reqwest::header::RANGE, value));
             wanted = Some((offset, length, last));
         }
-        let (mut resp, final_url) = send(client, Method::GET, url.clone(), origin, headers, &extra)
-            .map_err(|e| match e {
-                SendError::Transport(e) => describe(e),
-                SendError::Redirect(m) => GetFailure::Fatal(m),
-            })?;
+        let headers = self.headers.clone().unwrap_or_default();
+        let origin = self.origin.as_ref().unwrap_or(url);
+        let (mut resp, final_url) = send(
+            client,
+            Method::GET,
+            url.clone(),
+            origin,
+            &headers,
+            &extra,
+            &self.unanswered,
+        )
+        .map_err(|e| match e {
+            SendError::Transport(e) => describe(e),
+            SendError::Redirect(m) => GetFailure::Fatal(m),
+        })?;
         let status = resp.status();
         if status.is_server_error()
             || status == StatusCode::TOO_MANY_REQUESTS

@@ -222,15 +222,6 @@ public final class VeyloAccount {
         }
     }
 
-    public static boolean isInPip(final Activity activity) {
-        if (activity == null || Build.VERSION.SDK_INT < 26) return false;
-        try {
-            return activity.isInPictureInPictureMode();
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
     private static PictureInPictureParams buildPipParams(int num, int den, boolean autoEnter) {
         double ratio = (num > 0 && den > 0) ? ((double) num / (double) den) : (16.0 / 9.0);
         if (ratio < 0.42) ratio = 0.42;

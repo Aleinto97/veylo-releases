@@ -54,6 +54,26 @@ pub(in crate::app) struct SearchNav {
     cards: HashMap<&'static str, usize>,
     /// The system keyboard had the words at the end of the last frame.
     pub typing: bool,
+    /// A recent search was chosen: its first results take the remote.
+    follow: bool,
+}
+impl SearchNav {
+    /// The words changed: their results are read from the first card again.
+    pub(super) fn restart(&mut self) {
+        self.row = 0;
+        self.cards.clear();
+        self.follow = false;
+    }
+    /// The answer of this frame: `rows` of results, or `waiting` for them.
+    fn answered(&mut self, rows: bool, waiting: bool) {
+        if self.follow && !waiting {
+            self.follow = false;
+            if rows {
+                self.zone = Zone::Answer;
+                self.row = 0;
+            }
+        }
+    }
 }
 /// What a press asks beyond moving.
 #[derive(Debug, PartialEq)]
@@ -66,6 +86,11 @@ enum Ask {
 }
 /// One press on the keyboard and an answer of `rows` (each its length). Pure.
 fn step(nav: &mut SearchNav, rows: &[usize], key: TvKey) -> Ask {
+    if std::mem::take(&mut nav.follow) && key == TvKey::Ok {
+        // A second OK while the recent search is on its way is meant for its results.
+        nav.follow = true;
+        return Ask::None;
+    }
     let caps = caps();
     let cap = caps[nav.key.min(caps.len() - 1)];
     let (_, row, col, span) = cap;
@@ -193,6 +218,10 @@ impl App {
             Answer::Rows(r) => r.iter().map(|(_, f)| f.len()).collect(),
             _ => vec![],
         };
+        self.tv.search.answered(
+            matches!(answer, Answer::Rows(_)),
+            self.searching || self.search_debounce.is_some(),
+        );
         // ---- The remote, unless the system keyboard has the words.
         let typing = ctx.memory(|m| m.has_focus(field_id()));
         let mut asks = vec![];
@@ -541,8 +570,11 @@ impl App {
         if let Some(q) = run {
             self.run(&q);
             self.tv.search.zone = Zone::Keys;
+            self.tv.search.follow = true;
         }
         if let Some(f) = choose {
+            // Searches run as they are typed: the one that found something is worth keeping.
+            backend::remember_query(&mut self.history, self.query.trim());
             self.open(f);
         }
     }
@@ -574,6 +606,37 @@ mod tests {
         // Up keeps the column it came down.
         walk(&mut nav, &[], &[TvKey::Up]);
         assert_eq!(caps()[nav.key].0, Cap::Char('0'));
+    }
+    #[test]
+    fn a_chosen_recent_search_hands_the_remote_to_its_results() {
+        let mut nav = SearchNav {
+            follow: true,
+            ..Default::default()
+        };
+        // Still on its way: another OK types nothing.
+        nav.answered(false, true);
+        assert_eq!(walk(&mut nav, &[], &[TvKey::Ok]), vec![]);
+        nav.answered(true, false);
+        assert_eq!(nav.zone, Zone::Answer);
+        assert_eq!(walk(&mut nav, &[3], &[TvKey::Ok]), vec![Ask::Choose]);
+        // An arrow in the meantime keeps the remote where the viewer took it.
+        let mut nav = SearchNav {
+            follow: true,
+            ..Default::default()
+        };
+        walk(&mut nav, &[], &[TvKey::Down]);
+        nav.answered(true, false);
+        assert_eq!(nav.zone, Zone::Keys);
+    }
+    #[test]
+    fn new_words_start_at_the_first_card() {
+        let mut nav = SearchNav {
+            row: 1,
+            ..Default::default()
+        };
+        nav.cards.insert("Films", 6);
+        nav.restart();
+        assert!(nav.row == 0 && nav.cards.is_empty());
     }
     #[test]
     fn the_edges_lead_to_the_spine_and_the_answer() {

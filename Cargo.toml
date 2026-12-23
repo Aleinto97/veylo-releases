@@ -25,8 +25,8 @@ rust-version = "1.95"
 # rewriting ~140 of them to `as_chunks::<N>()` arrays changes no behaviour.
 chunks_exact_to_as_chunks = "allow"
 
-# Unwinding stays: the player catches a worker's panic. No `strip`: tools/release.sh hands the
-# symbol table to Sentry and strips debug info itself.
+# Unwinding stays: the player catches a worker's panic. No `strip`: tools/release.sh strips debug
+# info itself and keeps the symbol table, so last-panic.txt's backtrace names functions.
 [profile.release]
 lto = "thin"
 codegen-units = 1

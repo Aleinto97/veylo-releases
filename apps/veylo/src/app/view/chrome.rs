@@ -147,7 +147,7 @@ pub(super) fn last_played_line(m: &Media) -> String {
         let ep = (m.kind != "movie")
             .then(|| m.last_video_id.as_deref().and_then(backend::episode_label))
             .flatten();
-        let left = remaining_minutes_label(m);
+        let left = backend::remaining_label(m);
         let parts: Vec<String> = [ep, left].into_iter().flatten().collect();
         if !parts.is_empty() {
             return parts.join(", ");
@@ -165,19 +165,6 @@ pub(super) fn last_played_line(m: &Media) -> String {
     } else {
         "Resume".to_owned()
     }
-}
-
-fn remaining_minutes_label(m: &Media) -> Option<String> {
-    let left = m.duration_ms - m.position_ms;
-    if m.duration_ms <= 0 || left <= 0 {
-        return None;
-    }
-    let minutes = (left + 30_000) / 60_000;
-    Some(if minutes >= 60 {
-        format!("{} h {} min left", minutes / 60, minutes % 60)
-    } else {
-        format!("{minutes} min left")
-    })
 }
 
 /// Flutter's `_LastPlayedPill`: glass capsule right beside the Search orb showing the
@@ -664,6 +651,12 @@ impl App {
                 // A card's actions close and the card keeps the remote.
             } else if self.tv.choice.take().is_some() {
                 // A setting's choices close and the row keeps the remote.
+            } else if self.page == Page::Picks
+                && self.detail.is_none()
+                && self.sources.is_none()
+                && self.duel.close_sheet()
+            {
+                // The Mood or Filters sheet closes and Picks stays.
             } else if crate::is_tv()
                 && self.page == Page::Settings
                 && self.detail.is_none()
@@ -781,22 +774,19 @@ impl App {
                         Key::S => self.change(&f, Change::Saved),
                         Key::W => {
                             if is_episodic(&f.kind) {
-                                let regular: Vec<String> = meta
+                                let regular = meta
                                     .as_ref()
                                     .map(|t| {
-                                        t.episodes
-                                            .iter()
-                                            .filter(|e| e.season > 0)
-                                            .map(|e| e.id.clone())
-                                            .collect()
+                                        watched::Regular::new(&t.episodes, backend::now_secs())
                                     })
                                     .unwrap_or_default();
-                                if !regular.is_empty() {
-                                    let all = self
-                                        .seen
-                                        .of(&f.key())
-                                        .is_some_and(|s| regular.iter().all(|id| s.contains(id)));
-                                    self.mark_episodes(&f, regular, !all);
+                                if !regular.aired.is_empty() {
+                                    let all =
+                                        self.seen.of(&f.key()).is_some_and(|s| regular.all_in(s));
+                                    let (ids, watched) = regular.press(all);
+                                    self.mark_episodes(&f, ids, watched);
+                                } else if !regular.ahead.is_empty() {
+                                    self.notify(regular.nothing());
                                 } else {
                                     self.change(&f, Change::Watched);
                                 }
@@ -1224,10 +1214,11 @@ impl App {
         let toast = if theatre {
             None
         } else if self.opening {
-            Some(if tv {
-                "Opening source…      Back to cancel"
-            } else {
-                "Opening source…      Cancel"
+            Some(match (self.opening_next, tv) {
+                (false, true) => "Opening source…      Back to cancel",
+                (false, false) => "Opening source…      Cancel",
+                (true, true) => "Trying another source…      Back to cancel",
+                (true, false) => "Trying another source…      Cancel",
             })
         } else {
             self.toast
@@ -1612,6 +1603,11 @@ impl App {
             // The download moves the line and the bar on its own.
             ctx.request_repaint_after(Duration::from_millis(250));
         }
+        if crate::is_tv() {
+            // The pages move the remote themselves and never onto this pill: Settings offers
+            // the update there (see `tell_update`).
+            return;
+        }
         let lamp = self.accent;
         let mut update = false;
         let mut later = false;
@@ -1760,6 +1756,13 @@ mod tests {
         movie.position_ms = 60 * 60_000;
         movie.duration_ms = 120 * 60_000;
         assert_eq!(last_played_line(&movie), "1 h 0 min left");
+        // In the last seconds without counting as watched: never "0 min left".
+        movie.position_ms = movie.duration_ms - 10_000;
+        assert!(!last_played_line(&movie).contains("0 min"));
+        assert_eq!(
+            super::super::discovery::continue_subtitle(&movie),
+            "Continue"
+        );
         movie.watched = true;
         assert_eq!(last_played_line(&movie), "Watch again");
 

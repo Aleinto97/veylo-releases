@@ -33,7 +33,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -117,6 +117,8 @@ pub struct DiskCache {
     slots: usize,
     index: RwLock<Index>,
     hits: AtomicU64,
+    /// A block could not be written.
+    write_failed: AtomicBool,
     /// Serialises seek + read/write pairs where there is no positional I/O.
     #[cfg(not(any(unix, windows)))]
     io_lock: Mutex<()>,
@@ -284,6 +286,7 @@ impl DiskCache {
                 next_generation: 0,
             }),
             hits: AtomicU64::new(0),
+            write_failed: AtomicBool::new(false),
             #[cfg(not(any(unix, windows)))]
             io_lock: Mutex::new(()),
         })
@@ -316,6 +319,18 @@ impl DiskCache {
     /// Lookups served by [`DiskCache::get`].
     pub fn hits(&self) -> u64 {
         self.hits.load(Ordering::Relaxed)
+    }
+
+    /// This cache with every write failing, as on a full disk.
+    #[cfg(test)]
+    pub(crate) fn refusing_writes(mut self) -> Self {
+        self.file = None;
+        self
+    }
+
+    /// Whether a block could not be written (storage full, say).
+    pub fn write_failed(&self) -> bool {
+        self.write_failed.load(Ordering::Relaxed)
     }
 
     /// Number of block slots.
@@ -452,6 +467,7 @@ impl DiskCache {
             }
             Err(e) => {
                 log::debug!("disk cache: write failed ({})", e.kind());
+                self.write_failed.store(true, Ordering::Relaxed);
                 ix.free.push(slot);
             }
         }

@@ -34,8 +34,10 @@ pub const SEGMENT_END: u8 = 0x80;
 /// Largest object (and composed bitmap) accepted.
 pub const MAX_OBJECT_WIDTH: u32 = 4096;
 pub const MAX_OBJECT_HEIGHT: u32 = 2160;
-/// How long a display set stays up when no later one ends it.
-pub const FALLBACK_DISPLAY_SECS: f64 = 8.0;
+/// How long a display set stays up while no later one is known. A streamed
+/// track's next set is only read a few seconds ahead, so this must outlast
+/// the longest signs and songs.
+pub const FALLBACK_DISPLAY_SECS: f64 = 30.0;
 
 /// Display sets ending this long before the newest one are dropped.
 const KEEP_BEHIND_SECS: f64 = 30.0;
@@ -565,8 +567,8 @@ impl PgsDecoder {
         let next_start = self.events.get(at).map_or(f64::INFINITY, |e| e.start_secs);
         let end_secs = (pts + FALLBACK_DISPLAY_SECS).min(next_start);
         if at > 0 {
-            let prev = &mut self.events[at - 1];
-            prev.end_secs = prev.end_secs.min(pts);
+            // A display set stays until the next one, however late it comes.
+            self.events[at - 1].end_secs = pts;
         }
         self.events.insert(
             at,
@@ -772,8 +774,8 @@ impl SupTimeline {
         sets.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
         for i in 0..sets.len() {
             if let Some(next) = sets.get(i + 1).map(|s| s.start_secs) {
-                let set = &mut sets[i];
-                set.end_secs = set.end_secs.min(next);
+                // A display set stays until the next one, however long.
+                sets[i].end_secs = next;
             }
         }
         let cache = (0..sets.len())
@@ -1348,7 +1350,7 @@ pub(crate) mod tests {
                 (10.0, 12.0, true),
                 (12.0, 20.0, false),
                 (20.0, 22.0, true),
-                (22.0, 30.0, false)
+                (22.0, 52.0, false)
             ]
         );
         assert_eq!(timeline.cached_count(), 0);
@@ -1511,6 +1513,25 @@ pub(crate) mod tests {
         // No clear arrives: falls back after FALLBACK_DISPLAY_SECS.
         assert!(d.active_at(10.0 + FALLBACK_DISPLAY_SECS - 0.01).is_some());
         assert!(d.active_at(10.0 + FALLBACK_DISPLAY_SECS).is_none());
+    }
+
+    #[test]
+    fn a_long_display_set_stays_until_it_is_cleared() {
+        // Far past any fallback, and with the clear read only seconds ahead.
+        for clear_at in [25.0, 90.0] {
+            let mut d = PgsDecoder::new();
+            d.push_packet(&packet(10.0, white_display_set()));
+            assert!(d.active_at(20.0).is_some(), "the clear is not read yet");
+            d.push_packet(&packet(clear_at, clear_display_set()));
+            assert!(d.active_at(clear_at - 0.1).is_some());
+            assert!(d.active_at(clear_at).is_none());
+
+            let mut sup = sup_frame(&white_display_set(), 10.0);
+            sup.extend(sup_frame(&clear_display_set(), clear_at));
+            let sup = SupTimeline::parse(sup).unwrap();
+            assert!(sup.active_at(clear_at - 0.1).is_some());
+            assert!(sup.active_at(clear_at).is_none());
+        }
     }
 
     #[test]

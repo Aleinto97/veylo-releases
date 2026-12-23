@@ -18,6 +18,7 @@
 
 use std::ffi::{c_void, CString};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::{
     candidate_names, guess_color_space, hwdec, operating_rate, surface_out, surface_refused_for,
@@ -26,8 +27,8 @@ use super::{
     BUFFER_FLAG_CODEC_CONFIG, BUFFER_FLAG_END_OF_STREAM, CATALOG, COLOR_FORMAT_SURFACE,
 };
 use crate::hwdec::direct_output::{
-    self as policy, Decision, DirectInputs, DirectSignal, DisplaySurface, DvTarget, LeaseBook,
-    TakenWindow, VideoOutputPref,
+    self as policy, Decision, DirectFailure, DirectInputs, DirectSignal, DisplaySurface, DvTarget,
+    LeaseBook, TakenWindow, VideoOutputPref,
 };
 use crate::{
     ColorRange, ColorSpace, DmaBufExport, PixelFormat, PlayerError, Result, TransferFunction,
@@ -231,9 +232,13 @@ pub(super) struct DirectState {
     decision: Option<Decision>,
     /// Direct output failed for this stream.
     refused: bool,
-    /// The host took its window back: packets are dropped until one is
+    /// The host took its window back: packets are turned away until one is
     /// attached again, then the codec reopens at a keyframe.
     window_lost: bool,
+    /// The window went away while a codec was being opened on it.
+    window_died: bool,
+    /// When the codec was opened again after failing in mid-stream.
+    reopens: Vec<Instant>,
     /// [`policy::policy_epoch`] when `decision` was made.
     epoch: u64,
     /// The last attempt failed for want of a window, not of a decoder.
@@ -251,6 +256,9 @@ fn effective_pref() -> VideoOutputPref {
         .filter(|p| *p != VideoOutputPref::Auto)
         .unwrap_or_else(policy::video_output_pref)
 }
+
+/// How soon a packet turned away for want of a window is offered again.
+const WINDOW_RETRY: Duration = Duration::from_millis(150);
 
 impl MediaCodecDecoder {
     fn direct_binding(&self) -> Option<&Binding> {
@@ -456,6 +464,10 @@ impl MediaCodecDecoder {
             return;
         }
         policy::note_direct_lost("the decoder refused the display window");
+        if self.pictures_shown {
+            // It took the window before: this stream's trouble only.
+            return;
+        }
         let key = self
             .first_candidate()
             .unwrap_or_else(|| self.kind.mime().to_owned());
@@ -553,6 +565,12 @@ impl MediaCodecDecoder {
                     return Ok(());
                 }
                 Err(e) => {
+                    if !grant.provider.valid(grant.taken.token) {
+                        // Home was pressed while the codec opened: no fault
+                        // of the decoder's.
+                        self.direct.window_died = true;
+                        return Err(e);
+                    }
                     if let Some(t) = target {
                         // Not asked again in this process (`dv_target`).
                         log::warn!("mediacodec: Dolby Vision decoder refused: {e}");
@@ -748,21 +766,73 @@ impl MediaCodecDecoder {
         }))
     }
 
+    /// Closes the direct codec: its leases close and the window is handed
+    /// back. The next one opens with the next packet and starts at a
+    /// keyframe.
+    fn close_direct_codec(&mut self) {
+        self.codec = None;
+        self.ready.clear();
+        self.clear_surface_output();
+        self.free_input = None;
+        self.input_stall.clear();
+        self.need_keyframe = true;
+        self.resend_csd = true;
+        self.surface_errors = 0;
+    }
+
+    /// Whether opening the codec just failed because its window went away:
+    /// the stream then waits for the window ([`Self::direct_window_gone`]).
+    pub(super) fn window_died_while_opening(&mut self) -> bool {
+        if !std::mem::take(&mut self.direct.window_died) {
+            return false;
+        }
+        log::info!("mediacodec: the display window went away while the decoder opened");
+        self.direct.window_lost = true;
+        true
+    }
+
+    /// Direct output is on and has failed: the codec is opened again when
+    /// it worked before and did not fail too often lately
+    /// ([`policy::after_direct_failure`]). `false`: the caller leaves
+    /// direct output.
+    pub(super) fn reopen_direct(&mut self, reason: &str) -> bool {
+        if !self.direct_active() {
+            return false;
+        }
+        let now = Instant::now();
+        self.direct
+            .reopens
+            .retain(|&at| now.saturating_duration_since(at) < policy::REOPEN_WINDOW);
+        let next = policy::after_direct_failure(self.pictures_shown, self.direct.reopens.len());
+        if next != DirectFailure::Reopen {
+            return false;
+        }
+        log::warn!("mediacodec: direct output failed ({reason}); opening the decoder again");
+        self.direct.reopens.push(now);
+        self.close_direct_codec();
+        true
+    }
+
+    /// The codec now open replaced one that failed in mid-stream, and is
+    /// still to prove itself.
+    pub(super) fn direct_reopened(&self) -> bool {
+        self.direct_active() && !self.direct.reopens.is_empty()
+    }
+
+    /// Direct output waits for a window: how soon to ask again.
+    pub(super) fn window_retry(&self) -> Option<Duration> {
+        self.direct.window_lost.then_some(WINDOW_RETRY)
+    }
+
     /// Checks that a direct codec's window is still there. When the host
     /// took it back (the Surface went away), the codec closes at once and
     /// the stream waits for a window again; `true` while there is none
-    /// (the caller drops the packet; the codec reopens at a keyframe).
+    /// (the caller turns the packet away, so nothing is read on for a
+    /// screen nobody sees; the codec reopens at a keyframe).
     pub(super) fn direct_window_gone(&mut self) -> bool {
         if self.direct_binding().is_some_and(|b| !b.window_valid()) {
             log::info!("mediacodec: the display window went away; direct output waits for it");
-            // Leases close, the codec goes, the window is handed back.
-            self.codec = None;
-            self.ready.clear();
-            self.clear_surface_output();
-            self.free_input = None;
-            self.input_stall.clear();
-            self.need_keyframe = true;
-            self.resend_csd = true;
+            self.close_direct_codec();
             self.direct.window_lost = true;
         }
         if !self.direct.window_lost {
@@ -815,6 +885,8 @@ impl MediaCodecDecoder {
         self.direct.epoch = policy::policy_epoch();
         policy::note_decision(decision);
         if let Err(e) = self.open_codec() {
+            // A window that went away meanwhile is not the decoder's fault.
+            self.direct.no_window |= self.direct.window_lost;
             self.direct_refused(&e);
             return Ok(false);
         }
@@ -838,17 +910,21 @@ impl MediaCodecDecoder {
         Ok(true)
     }
 
-    /// Direct output failed before its first picture: the codec (by name)
-    /// is not asked for direct output again at this size. `true` when it
-    /// was direct output that failed.
+    /// Direct output failed for this stream. Before its first picture the
+    /// codec (by name) is not asked for direct output again at this size.
+    /// `true` when it was direct output that failed.
     pub(super) fn note_direct_failure(&mut self) -> bool {
         if !self.direct_active() {
             return false;
         }
         let key = self.codec_key().to_owned();
         self.direct.refused = true;
-        policy::note_direct_lost("direct output gave no picture");
-        refuse_direct(&key, self.uhd);
+        if self.pictures_shown {
+            policy::note_direct_lost("direct output kept failing");
+        } else {
+            policy::note_direct_lost("direct output gave no picture");
+            refuse_direct(&key, self.uhd);
+        }
         true
     }
 }

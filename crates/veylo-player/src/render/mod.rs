@@ -340,6 +340,11 @@ pub const SDR_REFERENCE_WHITE_NITS: f32 = 203.0;
 /// clips.
 pub const PQ_DEFAULT_PEAK_NITS: f32 = 10000.0;
 
+/// Source peak of a PQ picture without metadata for a renderer that does not
+/// measure the scene (wgpu, Direct3D 11): the usual mastering level. Room for
+/// 10000 nits would dim every such film, faces and whites included.
+pub const PQ_ASSUMED_PEAK_NITS: f32 = 1000.0;
+
 /// HLG nominal display peak used by the BT.2100 OOTF (and as source peak).
 pub const HLG_NOMINAL_PEAK_NITS: f32 = 1000.0;
 
@@ -1155,6 +1160,19 @@ pub fn source_peak_nits(
     }
 }
 
+/// [`source_peak_nits`] for a renderer that cannot measure the scene: a PQ
+/// picture without metadata counts as [`PQ_ASSUMED_PEAK_NITS`].
+pub fn unmeasured_peak_nits(
+    transfer: TransferFunction,
+    metadata: &HdrMetadata,
+    forced: Option<f32>,
+) -> f32 {
+    let assumed = (transfer == TransferFunction::Pq && metadata.peak_nits().is_none())
+        .then_some(PQ_ASSUMED_PEAK_NITS);
+    let forced = forced.filter(|n| n.is_finite() && *n > 0.0);
+    source_peak_nits(transfer, metadata, forced.or(assumed))
+}
+
 /// HDR metadata a renderer takes the tone-mapping peak from: for a Dolby
 /// Vision IPT-PQ-c2 picture with an RPU, the scene's maximum from L1 (as
 /// MaxCLL, so the curve follows the scene) over the L6 values and the
@@ -1942,8 +1960,9 @@ impl EmbeddedRenderer {
     /// The source peak the tone curve uses for the uploaded picture, in
     /// nits; `None` for SDR.
     pub fn source_peak_nits(&self) -> Option<f32> {
-        (self.0.transfer != TransferFunction::Sdr)
-            .then(|| source_peak_nits(self.0.transfer, &self.0.hdr_metadata, self.0.hdr_peak_nits))
+        (self.0.transfer != TransferFunction::Sdr).then(|| {
+            unmeasured_peak_nits(self.0.transfer, &self.0.hdr_metadata, self.0.hdr_peak_nits)
+        })
     }
 
     /// How this renderer uploads P010 frames.
@@ -2218,7 +2237,7 @@ impl RenderCore {
         let params = if self.transfer == TransferFunction::Sdr {
             params
         } else {
-            params.with_peak_nits(source_peak_nits(
+            params.with_peak_nits(unmeasured_peak_nits(
                 self.transfer,
                 &self.hdr_metadata,
                 self.hdr_peak_nits,
@@ -4431,6 +4450,19 @@ mod tests {
             source_peak_nits(TransferFunction::Pq, &wild, None),
             PQ_DEFAULT_PEAK_NITS
         );
+        // A renderer that measures nothing assumes the usual master, not the whole PQ range.
+        assert_eq!(
+            unmeasured_peak_nits(TransferFunction::Pq, &none, None),
+            PQ_ASSUMED_PEAK_NITS
+        );
+        assert_eq!(
+            unmeasured_peak_nits(TransferFunction::Pq, &mastering, None),
+            4000.0
+        );
+        assert_eq!(
+            unmeasured_peak_nits(TransferFunction::Pq, &none, Some(600.0)),
+            600.0
+        );
         // The host override wins.
         assert_eq!(
             source_peak_nits(TransferFunction::Pq, &cll, Some(600.0)),
@@ -5288,10 +5320,34 @@ mod tests {
         );
     }
 
+    /// Regression: a PQ film without HDR10 metadata was toned down as if it reached 10000 nits,
+    /// so 100 and 203 nits came out as 76 and 111 on Windows, macOS and X11.
+    #[test]
+    fn pq_without_metadata_is_not_dimmed() {
+        let (w, h) = (420, 240);
+        let Some(mut renderer) = offscreen(w, h, None) else {
+            return;
+        };
+        let mut frame = generate_test_p010_hdr10_frame(w, h, 0);
+        let mut greys = |frame: &VideoFrame| -> Vec<f64> {
+            let pixels = renderer.render(frame, FitMode::Stretch).expect("render");
+            (0..HDR10_TEST_LUMINANCE_NITS.len() as u32)
+                .map(|i| rgb_at(&pixels, w, 35 + 70 * i, 150)[1])
+                .collect()
+        };
+        let bare = greys(&frame);
+        frame.hdr_metadata.max_cll = Some(1000);
+        assert_eq!(bare, greys(&frame), "as a 1000-nit master");
+        // 100 nits of 203 is 0.725 in sRGB: under the curve's knee it keeps its level.
+        assert!((bare[1] - 0.725 * 255.0).abs() <= 3.0, "{bare:?}");
+    }
+
     /// Renders the HDR10 pattern and checks tone mapping on `path`.
     fn check_hdr10_render(path: Option<P010Path>) -> Option<Vec<u8>> {
         let (w, h) = (420, 240);
         let mut renderer = offscreen(w, h, path)?;
+        // The pattern reaches 4000 nits and more: leave it room.
+        renderer.set_hdr_peak_nits(Some(PQ_DEFAULT_PEAK_NITS));
         // Golden values of the legacy desaturating clip: the reference
         // mirrors it (Oklab mapping: `gpu_oklab_gamut_mapping_keeps_hue`).
         renderer.set_settings(VideoRenderSettings {
@@ -5331,8 +5387,8 @@ mod tests {
             "100 nits lands mid-SDR: {:?}",
             greys[1]
         );
-        // Without metadata the curve leaves room up to 10000 nits, so
-        // reference white sits a little under SDR white.
+        // The curve leaves room up to 10000 nits, so reference white
+        // sits a little under SDR white.
         assert!(
             level(2) > 0.75 * 255.0,
             "reference white is bright: {:?}",
@@ -5397,6 +5453,7 @@ mod tests {
         };
         let frame = generate_test_p010_hdr10_frame(w, h, 0);
         let grey = |pixels: &[u8], i: u32| rgb_at(pixels, w, 35 + 70 * i, 150)[1];
+        renderer.set_hdr_peak_nits(Some(PQ_DEFAULT_PEAK_NITS));
         let default = renderer.render(&frame, FitMode::Stretch).unwrap();
         // MaxCLL 1000: the curve only has to fit 1000 nits under SDR white.
         renderer.set_hdr_peak_nits(Some(1000.0));
@@ -6167,6 +6224,7 @@ mod tests {
             return;
         };
         let frame = generate_test_p010_hdr10_frame(w, h, 0);
+        renderer.set_hdr_peak_nits(Some(PQ_DEFAULT_PEAK_NITS));
         let mut by_mode = Vec::new();
         for mode in [HdrToneMapMode::Bt2390, HdrToneMapMode::Spline] {
             renderer.set_settings(VideoRenderSettings {
@@ -6423,6 +6481,8 @@ mod tests {
         let Some(mut renderer) = offscreen(w, h, None) else {
             return;
         };
+        // The greys reach 5900 nits.
+        renderer.set_hdr_peak_nits(Some(PQ_DEFAULT_PEAK_NITS));
         let greys: Vec<[f64; 3]> = (1..=9).map(|k| [f64::from(k) / 10.0, 0.0, 0.0]).collect();
         let dv = dv_ipt_bars_frame(w, h, &greys);
         let hdr10_codes: Vec<[u16; 3]> = greys

@@ -254,6 +254,98 @@ pub fn mp4_moov_at_end(head: &[u8]) -> bool {
     !has_moov && has_mdat
 }
 
+/// Where the `moov` index of an MP4 starts, and its size (0 while unknown), when `head` does not
+/// hold all of it: it starts in the head, or after the media data that begins there. None for a
+/// complete index or another format.
+pub fn mp4_index(head: &[u8]) -> Option<(u64, u64)> {
+    if head.get(4..8) != Some(b"ftyp") {
+        return None;
+    }
+    let mut at = 0u64;
+    loop {
+        let rest = usize::try_from(at).ok().and_then(|a| head.get(a..));
+        let Some((kind, _, size)) = rest.and_then(box_header) else {
+            // Past the head: only the media data hides what follows it.
+            return (rest.is_none_or(<[u8]>::is_empty) && at > 0).then_some((at, 0));
+        };
+        let whole = at.checked_add(size)? <= head.len() as u64;
+        if &kind == b"moov" {
+            return (!whole).then_some((at, size));
+        }
+        at = at.checked_add(size)?;
+    }
+}
+
+/// The box at the start of `b`: its type, its header's length and its whole size.
+fn box_header(b: &[u8]) -> Option<([u8; 4], usize, u64)> {
+    let size = u32::from_be_bytes(b.get(..4)?.try_into().unwrap()) as u64;
+    let kind = b.get(4..8)?.try_into().unwrap();
+    let (header, size) = match size {
+        1 => (16, u64::from_be_bytes(b.get(8..16)?.try_into().unwrap())),
+        n => (8, n),
+    };
+    (size >= header as u64).then_some((kind, header, size))
+}
+
+/// A long film's MP4 index read in parts: the start of every track (its language, codec and
+/// picture size) without the sample tables that make it megabytes long.
+#[derive(Default)]
+pub struct IndexParts {
+    moov: Vec<u8>,
+    inside: bool,
+}
+
+/// What one part of the index told: how far the next one is, and the size of the whole index
+/// when this was its header.
+pub struct IndexStep {
+    pub skip: u64,
+    pub index_size: Option<u64>,
+}
+
+impl IndexParts {
+    /// Whether `part` holds the next box's start, up to `most` bytes of it.
+    pub fn enough(&self, part: &[u8], most: usize) -> bool {
+        box_header(part).is_some_and(|(kind, _, size)| {
+            !matches!(&kind, b"trak" | b"mvhd") || part.len() as u64 >= size.min(most as u64)
+        })
+    }
+
+    /// Takes the box `part` starts with. None when it is not an index.
+    pub fn take(&mut self, part: &[u8], most: usize) -> Option<IndexStep> {
+        let (kind, header, size) = box_header(part)?;
+        if !self.inside {
+            self.inside = true;
+            return (&kind == b"moov").then_some(IndexStep {
+                skip: header as u64,
+                index_size: Some(size),
+            });
+        }
+        if matches!(&kind, b"trak" | b"mvhd") {
+            let end = part
+                .len()
+                .min(most)
+                .min(usize::try_from(size).unwrap_or(most));
+            let start = part.get(header..end)?;
+            self.moov.extend((start.len() as u32 + 8).to_be_bytes());
+            self.moov.extend(kind);
+            self.moov.extend(start);
+        }
+        Some(IndexStep {
+            skip: size,
+            index_size: None,
+        })
+    }
+
+    /// The parts as a small MP4 file.
+    pub fn finish(self) -> Vec<u8> {
+        let mut out = b"\0\0\0\x08ftyp".to_vec();
+        out.extend((self.moov.len() as u32 + 8).to_be_bytes());
+        out.extend(b"moov");
+        out.extend(self.moov);
+        out
+    }
+}
+
 /// Parse audio tracks, picture, and video codec from the tail bytes of a non-fast-start MP4 file.
 pub fn parse_mp4_tail(
     tail: &[u8],

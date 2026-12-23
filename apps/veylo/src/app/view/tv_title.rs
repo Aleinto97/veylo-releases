@@ -308,7 +308,7 @@ impl App {
         let row_y = y + 34. * u;
         let mut label = cta.clone();
         if backend::in_progress(&f) {
-            if let Some(left) = discovery::minutes_left(&f) {
+            if let Some(left) = backend::remaining_label(&f) {
                 label = format!("{label} · {left}");
             }
         }
@@ -677,11 +677,10 @@ impl App {
     }
     /// Whether every regular episode of a series is marked watched.
     fn series_watched(&self, f: &Film, page: &details::Sections) -> bool {
-        let ids = &page.regular;
         self.seen
             .of(&page.key)
-            .is_some_and(|s| !ids.is_empty() && ids.iter().all(|id| s.contains(id)))
-            || (ids.is_empty() && f.watched)
+            .is_some_and(|s| page.regular.all_in(s))
+            || (page.regular.aired.is_empty() && f.watched)
     }
     fn tv_title_act(
         &mut self,
@@ -696,7 +695,7 @@ impl App {
             Act::Save => self.change(f, Change::Saved),
             Act::Trailer => {
                 if !page.clips.is_empty() {
-                    self.play_trailer(
+                    self.play_any_trailer(
                         f.name.clone(),
                         page.clips.clone(),
                         lead_trailer(&page.clips),
@@ -706,11 +705,11 @@ impl App {
                 }
             }
             Act::Watched if is_episodic(&m.kind) => {
-                if page.regular.is_empty() {
-                    self.notify("Episodes are still loading.");
+                if page.regular.aired.is_empty() {
+                    self.notify(page.regular.nothing());
                 } else {
-                    let all = self.series_watched(f, page);
-                    self.mark_episodes(f, page.regular.clone(), !all);
+                    let (ids, watched) = page.regular.press(self.series_watched(f, page));
+                    self.mark_episodes(f, ids, watched);
                 }
             }
             Act::Watched => self.change(f, Change::Watched),

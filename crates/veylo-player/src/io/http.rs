@@ -62,7 +62,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
@@ -114,6 +114,9 @@ const PLAYING_AFTER_BLOCKS: u64 = 4;
 const METER_WINDOW: Duration = Duration::from_millis(100);
 /// Extra retries a connection failure gets on top of `max_retries`.
 const EXTRA_RECONNECTS: u32 = 2;
+/// Least time between two restarts of a failed stream while the reader still
+/// reads from the cache.
+const RESTART_EVERY: Duration = Duration::from_secs(2);
 /// Most block buffers kept for reuse (16 x 256 KiB = 4 MiB).
 const POOL_BUFFERS: usize = 16;
 /// TCP keep-alive interval of every connection, so a dead peer behind a NAT
@@ -482,6 +485,10 @@ struct Fetcher {
     max_retries: u32,
     /// Cancels waits, retries and blocking fetches (see [`HttpConfig::cancel`]).
     cancel: Option<CancelToken>,
+    /// Since when a server owes the latest request its answer.
+    unanswered: net::Unanswered,
+    /// The open gave up on a silent server: no more tries.
+    given_up: AtomicBool,
     requests: AtomicU64,
     /// Failed attempts tried again (diagnostics).
     retries: AtomicU64,
@@ -519,7 +526,13 @@ impl Fetcher {
     }
 
     fn cancelled(&self) -> bool {
-        net::is_cancelled(self.cancel.as_ref())
+        self.given_up.load(Ordering::Acquire) || net::is_cancelled(self.cancel.as_ref())
+    }
+
+    /// The error to fail with once the server has kept silent for longer
+    /// than the open allows.
+    fn silent(&self) -> Option<PlayerError> {
+        self.unanswered.too_long(self.cancel.as_ref(), &self.label)
     }
 
     /// Waits out a backoff; false when cancelled meanwhile.
@@ -557,6 +570,7 @@ impl Fetcher {
             &self.origin,
             &self.spec.headers,
             extra,
+            &self.unanswered,
         )
         .map_err(|e| match e {
             SendError::Transport(e) => send_failure(e),
@@ -1074,17 +1088,27 @@ impl State {
         }
     }
 
-    /// Bytes cached contiguously after the reader's block (`len` bytes in
-    /// blocks of `block_size`). Walks the cache only after the reader moved
-    /// somewhere unexpected; otherwise it is arithmetic.
-    fn ahead_bytes(&mut self, len: u64, block_size: u64) -> u64 {
+    /// The first block after the reader's that is not cached. Walks the
+    /// cache only after the reader moved somewhere unexpected.
+    fn first_missing(&mut self) -> u64 {
         if !self.ahead_valid {
             self.ahead_end = self.reader_block + 1;
             self.advance_ahead();
             self.ahead_valid = true;
         }
+        self.ahead_end
+    }
+
+    /// Whether the stream last wanted ended in a failure.
+    fn stream_failed(&self) -> bool {
+        self.target.is_none() && matches!(self.failed, Some((g, _)) if g == self.generation)
+    }
+
+    /// Bytes cached contiguously after the reader's block (`len` bytes in
+    /// blocks of `block_size`).
+    fn ahead_bytes(&mut self, len: u64, block_size: u64) -> u64 {
         let first = ((self.reader_block + 1) * block_size).min(len);
-        let end = (self.ahead_end * block_size).min(len);
+        let end = (self.first_missing() * block_size).min(len);
         end.saturating_sub(first)
     }
 
@@ -1304,6 +1328,16 @@ impl Shared {
         }
     }
 
+    /// Blocks the stream may run ahead of the reader now: without a disk
+    /// that takes them, only what fits in RAM.
+    fn reach(&self, st: &State) -> u64 {
+        if st.spill.is_some() {
+            self.stream_ahead
+        } else {
+            self.ahead
+        }
+    }
+
     fn block_count(&self) -> u64 {
         self.len.div_ceil(self.block_size)
     }
@@ -1339,6 +1373,7 @@ impl Shared {
             return;
         }
         let mut evicted: Vec<u64> = Vec::new();
+        let mut failed = false;
         if let Some(disk) = self.disk() {
             for (idx, block, consumer) in &blocks {
                 // The disk evicts blocks to make room: none of them can have
@@ -1348,6 +1383,7 @@ impl Shared {
                     evicted.push(victim);
                 }
             }
+            failed = disk.write_failed();
         }
         let mut done: Vec<u64> = blocks.iter().map(|(i, ..)| *i).collect();
         done.sort_unstable();
@@ -1376,6 +1412,15 @@ impl Shared {
             for (_, block, _) in finished {
                 st.recycle(block);
             }
+        }
+        if failed && st.spill.is_some() {
+            // Storage full, say: blocks sent past the RAM window would be
+            // lost and downloaded again. No more go to disk and the stream
+            // stays inside RAM; what was written is still read.
+            log::warn!("http: disk cache cannot write; buffering in memory only");
+            st.spill = None;
+            st.spill_taken = 0;
+            st.ahead_valid = false;
         }
         // What is neither in RAM nor on disk now (the disk declined it or
         // evicted it) leaves the reader's look-ahead.
@@ -1607,7 +1652,7 @@ fn run_stream(shared: &Shared, generation: u64, mut blk: u64) {
                     shared.wake_all();
                     return;
                 }
-                if blk <= st.consumer + shared.stream_ahead {
+                if blk <= st.consumer + shared.reach(&st) {
                     break;
                 }
                 st = shared.wait(st);
@@ -1705,7 +1750,7 @@ fn run_stream(shared: &Shared, generation: u64, mut blk: u64) {
                 }
             }
             // Backpressure: stop reading the socket until the reader nears.
-            while blk > st.consumer + shared.stream_ahead {
+            while blk > st.consumer + shared.reach(&st) {
                 st = shared.wait(st);
                 if st.cancelled(generation) {
                     return;
@@ -1891,6 +1936,10 @@ pub struct HttpRangeReader {
     far_probe: u8,
     worker: Option<JoinHandle<()>>,
     helpers: Vec<JoinHandle<()>>,
+    /// When a failed stream was last started again ahead of the reader.
+    restarted: Option<Instant>,
+    /// Where a prewarmed head was found, after redirects; never logged.
+    prewarmed_from: Option<Url>,
 }
 
 /// A few recently used blocks, least recently used replaced first.
@@ -2015,6 +2064,8 @@ fn new_fetcher(url: &str, config: &HttpConfig) -> Result<Fetcher> {
         label,
         max_retries: config.max_retries,
         cancel: config.cancel.clone(),
+        unanswered: net::Unanswered::default(),
+        given_up: AtomicBool::new(false),
         requests: AtomicU64::new(0),
         retries: AtomicU64::new(0),
         failed_requests: AtomicU64::new(0),
@@ -2028,6 +2079,8 @@ struct Prewarmed {
     total_len: Option<u64>,
     /// Bytes `0..data.len()` of the resource.
     data: Vec<u8>,
+    /// Where the redirects ended (see [`HttpRangeReader::final_url`]); never logged.
+    final_url: Url,
     stored_at: Instant,
 }
 
@@ -2133,6 +2186,7 @@ pub fn prewarm_head(url: &str, config: &HttpConfig, bytes: u64) -> Result<Vec<u8
                 Prewarmed {
                     total_len: Some(total),
                     data: data.clone(),
+                    final_url: fetcher.url(),
                     stored_at: Instant::now(),
                 },
                 Instant::now(),
@@ -2192,20 +2246,27 @@ impl HttpRangeReader {
         let probe_blocks = (PROBE_BYTES / block_size).clamp(1, 2);
         let prewarmed = prewarm_cache()
             .take(&prewarm_key(url, &config.headers), Instant::now())
-            .and_then(|p| Some((p.total_len?, p.data)));
+            .and_then(|p| Some((p.total_len?, p.data, p.final_url)));
         let from_prewarm = prewarmed.is_some();
+        let mut prewarmed_from = None;
         let probe_started = Instant::now();
         let (len, first) = match prewarmed {
-            Some((total, mut data)) => {
+            Some((total, mut data, final_url)) => {
+                prewarmed_from = Some(final_url);
                 log::debug!("http: {label} opening from a prewarmed head");
                 data.truncate(usize::try_from(total).unwrap_or(usize::MAX));
                 (total, data)
             }
             None => {
                 let probe_fetcher = Arc::clone(&fetcher);
-                let probed = net::interruptible(config.cancel.as_ref(), &label, move || {
-                    probe(&probe_fetcher, probe_blocks * block_size)
-                })?;
+                let give_up = || {
+                    let e = fetcher.silent()?;
+                    fetcher.given_up.store(true, Ordering::Release);
+                    Some(e)
+                };
+                let job = move || probe(&probe_fetcher, probe_blocks * block_size);
+                let probed =
+                    net::interruptible_until(config.cancel.as_ref(), &label, give_up, job)?;
                 match probed {
                     Probed::Ranged(len, first) => (len, first),
                     Probed::NoRanges(resp) => {
@@ -2330,6 +2391,8 @@ impl HttpRangeReader {
             far_probe: 0,
             worker: None,
             helpers: Vec::new(),
+            restarted: None,
+            prewarmed_from,
         };
         log::info!(
             "http: streaming {} bytes from {} ({} requests to open)",
@@ -2359,6 +2422,18 @@ impl HttpRangeReader {
     /// `host[:port]` of the source, safe to show or log.
     pub fn label(&self) -> &str {
         &self.label
+    }
+
+    /// Where the resource was found (the final URL after redirects); never log it.
+    pub(crate) fn final_url(&self) -> Url {
+        let fetcher = &self.shared.fetcher;
+        let url = fetcher.url();
+        match &self.prewarmed_from {
+            // Read from the prewarmed head alone: no request of this reader
+            // has met the redirects.
+            Some(found) if url == fetcher.origin => found.clone(),
+            _ => url,
+        }
     }
 
     /// Blocks currently held in the cache.
@@ -2447,11 +2522,17 @@ impl HttpRangeReader {
             // Reading on through cached blocks outside any stream: start it
             // at the next missing block now, so its round trip overlaps the
             // decoding of what is cached instead of stalling there.
-            let stream_next = cached.is_some()
-                && !in_window
-                && streaming
-                && idx + 1 < self.shared.block_count()
-                && !self.shared.present(&st, idx + 1);
+            // After a stream that failed (a short outage), that is wherever
+            // the buffer ends: starting only there would drain it first.
+            let stream_next = if cached.is_none() || in_window || !streaming {
+                None
+            } else if st.stream_failed() {
+                let due = self.restarted.is_none_or(|t| t.elapsed() >= RESTART_EVERY);
+                due.then(|| st.first_missing())
+            } else {
+                (!self.shared.present(&st, idx + 1)).then_some(idx + 1)
+            }
+            .filter(|&b| b < self.shared.block_count());
             let spilled = st.take_spill();
             drop(st);
             self.shared.spill(spilled);
@@ -2465,8 +2546,9 @@ impl HttpRangeReader {
         let block = match cached {
             Some(b) => {
                 self.cache_hits += 1;
-                if stream_next {
-                    self.start_stream(idx + 1, idx);
+                if let Some(next) = stream_next {
+                    self.restarted = Some(Instant::now());
+                    self.start_stream(next, idx);
                 }
                 b
             }
@@ -2556,7 +2638,9 @@ impl HttpRangeReader {
         let mut st = self.shared.lock();
         st.generation += 1;
         st.target = Some(idx);
-        st.window_start = idx;
+        // From the reader on, so its reads up to `idx` count as following
+        // the stream (they let it run on).
+        st.window_start = consumer.min(idx);
         st.next = idx;
         st.consumer = consumer;
         st.failed = None;
@@ -2597,7 +2681,10 @@ impl HttpRangeReader {
             {
                 return Ok(None);
             }
-            stall.since.get_or_insert_with(Instant::now);
+            let since = *stall.since.get_or_insert_with(Instant::now);
+            if let Some(e) = self.gives_way(since) {
+                return Err(io::Error::other(e));
+            }
             st = if self.shared.fetcher.cancel.is_some() {
                 // Wakes up now and then to look at the cancel token.
                 self.shared
@@ -2609,6 +2696,20 @@ impl HttpRangeReader {
                 self.shared.wait_ready(st)
             };
         }
+    }
+
+    /// The error a wait for data that began at `since` ends with when a
+    /// command waits for this thread, or the server never answered an open.
+    /// Nothing is lost: the block still arrives, for a later read.
+    fn gives_way(&self, since: Instant) -> Option<PlayerError> {
+        let fetcher = &self.shared.fetcher;
+        if fetcher.cancel.as_ref().is_some_and(|c| c.gives_way(since)) {
+            return Some(PlayerError::Network(format!(
+                "{}: read interrupted",
+                self.label
+            )));
+        }
+        fetcher.silent()
     }
 
     /// Fetches block `first` (not cached), plus following uncached blocks up
@@ -2652,12 +2753,18 @@ impl HttpRangeReader {
         let worker = Arc::clone(&shared);
         // With a cancel token, on a helper thread: a stalled read then
         // cannot hold up a stop.
-        let blocks = net::interruptible(shared.fetcher.cancel.as_ref(), &self.label, move || {
+        let job = move || {
             let fetcher = &worker.fetcher;
             fetcher.with_retries("GET", &mut |d| fetcher.sleep(d), |f| {
                 f.try_blocks(start, end, bs, &|size| worker.take_buf(size))
             })
-        })?;
+        };
+        let blocks = net::interruptible_until(
+            shared.fetcher.cancel.as_ref(),
+            &self.label,
+            || self.gives_way(t),
+            job,
+        )?;
         let fetched: u64 = blocks.iter().map(|b| b.len() as u64).sum();
         let mut meter = Meter::new(&shared);
         meter.add(fetched, t.elapsed());
@@ -3090,7 +3197,12 @@ impl Read for SequentialHttpReader {
             match self.read_stream(buf) {
                 Ok(n) => return Ok(n),
                 Err(e) if self.fetcher.cancelled() || reconnects >= SEQ_RECONNECTS => {
-                    return Err(e)
+                    // As a network error: a demuxer takes a bare "unexpected
+                    // end" for the end of the file, and the film for over.
+                    return Err(match e.get_ref() {
+                        Some(inner) if inner.is::<PlayerError>() => e,
+                        _ => io::Error::other(PlayerError::Network(format!("{}: {e}", self.label))),
+                    });
                 }
                 Err(e) => {
                     reconnects += 1;
@@ -4136,6 +4248,7 @@ mod tests {
         Prewarmed {
             total_len: Some(1 << 20),
             data: vec![7; len],
+            final_url: Url::parse("http://127.0.0.1/v").unwrap(),
             stored_at: at,
         }
     }
@@ -4444,6 +4557,138 @@ mod tests {
         assert!(r.unwrap_err().to_string().contains("cancelled"));
         assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
         server.state.hang.store(false, Ordering::SeqCst);
+    }
+
+    /// Regression: a link that took the connection and never answered held
+    /// the opening screen for a minute.
+    #[test]
+    fn an_open_gives_up_on_a_silent_server_but_not_on_a_slow_one() {
+        let server = TestServer::start(vec![("/v.bin", pattern(10_000))], ServerOptions::default());
+        let cancel = CancelToken::new();
+        cancel.limit_answers(Some(Duration::from_millis(600)));
+        let cfg = || HttpConfig {
+            cancel: Some(cancel.clone()),
+            ..small_blocks()
+        };
+        let state = &server.state;
+        state.hang.store(true, Ordering::SeqCst);
+        for path in ["/v.bin", "/v.m3u8", "/v.mpd"] {
+            let started = Instant::now();
+            let e = crate::demux::open_http(&server.url(path), cfg());
+            let e = e.err().expect("silent");
+            assert!(matches!(e, PlayerError::Network(_)), "{e}");
+            assert!(e.to_string().contains("no answer"), "{e}");
+            assert!(started.elapsed() < Duration::from_secs(2));
+        }
+        // Slow, but it answers within the limit.
+        let late = Arc::clone(state);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            late.hang.store(false, Ordering::SeqCst);
+        });
+        assert!(HttpRangeReader::open(&server.url("/v.bin"), cfg()).is_ok());
+        // Without a limit (once playback started) it is waited for.
+        cancel.limit_answers(None);
+        let late = Arc::clone(state);
+        late.hang.store(true, Ordering::SeqCst);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1200));
+            late.hang.store(false, Ordering::SeqCst);
+        });
+        assert!(HttpRangeReader::open(&server.url("/v.bin"), cfg()).is_ok());
+    }
+
+    /// Regression: after a short outage the read-ahead started again only
+    /// once the reader had drained the buffer.
+    #[test]
+    fn a_failed_stream_starts_again_while_the_buffer_lasts() {
+        let data = pattern(100 * 4096);
+        let server = TestServer::start(vec![("/b", data.clone())], ServerOptions::default());
+        let cfg = HttpConfig {
+            max_retries: 0,
+            ..blocks(4096, 64)
+        };
+        let mut r = HttpRangeReader::open(&server.url("/b"), cfg).unwrap();
+        // The stream breaks off after 20 blocks and every retry fails.
+        let state = &server.state;
+        state.cut_after.store(20 * 4096, Ordering::SeqCst);
+        state.cut_gets.store(1, Ordering::SeqCst);
+        state.fail_gets.store(0, Ordering::SeqCst);
+        let mut b = vec![0u8; 4096];
+        r.read_exact(&mut b).unwrap();
+        r.read_exact(&mut b).unwrap();
+        let shared = Arc::clone(&r.shared);
+        assert!(eventually(|| shared.lock().next >= 20));
+        state.fail_gets.store(1000, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !shared.lock().stream_failed() {
+            assert!(Instant::now() < deadline, "the stream never failed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The server is back; the reader is still inside what it has.
+        state.fail_gets.store(0, Ordering::SeqCst);
+        let gets = state.gets.load(Ordering::SeqCst);
+        let mut out = data[..2 * 4096].to_vec();
+        while state.gets.load(Ordering::SeqCst) == gets {
+            assert!(out.len() < 18 * 4096, "nothing asked for until it ran dry");
+            r.read_exact(&mut b).unwrap();
+            out.extend_from_slice(&b);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        out.extend(read_all(&mut r, 5000));
+        assert!(out == data, "data differs after the restart");
+    }
+
+    /// Regression: with the disk full, blocks sent there were lost and
+    /// downloaded again and again.
+    #[test]
+    fn a_disk_cache_that_cannot_write_does_not_multiply_the_download() {
+        let dir = TestDir::new("http-full");
+        let data = pattern(600 * 4096);
+        let server = TestServer::start(vec![("/b", data.clone())], ServerOptions::default());
+        let cfg = with_disk(&dir, 4096, 16, 256);
+        let mut r = HttpRangeReader::open(&server.url("/b"), cfg).unwrap();
+        let full = DiskCache::new(&dir.0, 4096, 256 * 4096).unwrap();
+        let full = Arc::new(full.refusing_writes());
+        r.shared.lock().disk = Some(Arc::clone(&full));
+        *r.shared.disk.write().unwrap() = Some(full);
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let n = r.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(out == data);
+        let sent = r.http_requests();
+        assert!(sent <= 6, "{sent} requests for one pass");
+    }
+
+    /// Regression: a connection cut half way read as "unexpected end", which
+    /// the MKV demuxer takes for the end of the film.
+    #[test]
+    fn a_cut_stream_without_ranges_is_a_network_error() {
+        let data = pattern(200_000);
+        let opts = ServerOptions {
+            ignore_ranges: true,
+            ..ServerOptions::default()
+        };
+        let server = TestServer::start(vec![("/v.bin", data.clone())], opts);
+        server.state.cut_after.store(100_000, Ordering::SeqCst);
+        server.state.cut_gets.store(100, Ordering::SeqCst);
+        let source = open_http_source(&server.url("/v.bin"), small_blocks()).unwrap();
+        let HttpSource::Sequential(mut r) = source else {
+            panic!("expected the sequential fallback");
+        };
+        let mut out = Vec::new();
+        let e = r.read_to_end(&mut out).unwrap_err();
+        assert!(out == data[..100_000]);
+        assert_ne!(e.kind(), io::ErrorKind::UnexpectedEof);
+        let inner = e.get_ref().and_then(|e| e.downcast_ref::<PlayerError>());
+        assert!(matches!(inner, Some(PlayerError::Network(_))), "{e}");
     }
 
     #[test]

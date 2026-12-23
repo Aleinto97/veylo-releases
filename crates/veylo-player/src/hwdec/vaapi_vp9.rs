@@ -233,16 +233,17 @@ impl VaapiVp9Decoder {
 
     /// Make the VA session fit `hdr`. A key frame of another size, or any
     /// frame the surfaces cannot hold, gets a new session; the reference
-    /// pool goes with the old surfaces. Returns `false` when the frame
-    /// cannot be decoded (an inter frame whose references were dropped).
-    fn ensure_session(&mut self, hdr: &Vp9FrameHeader) -> Result<bool> {
+    /// pool goes with the old surfaces, so an inter frame that needs one
+    /// cannot be decoded: [`PlayerError::UnsupportedCodec`] (software
+    /// scales references; here only the next key frame would do).
+    fn ensure_session(&mut self, hdr: &Vp9FrameHeader) -> Result<()> {
         let (profile, rt_format, fourcc) = self.choose_profile(hdr)?;
         if let Some(s) = &self.session {
             let same_format = s.profile == profile && s.bit_depth == hdr.color.bit_depth;
             let fits = hdr.width <= s.width && hdr.height <= s.height;
             let resize = hdr.is_keyframe() && (hdr.width, hdr.height) != (s.width, s.height);
             if same_format && fits && !resize {
-                return Ok(true);
+                return Ok(());
             }
         }
         self.destroy_session();
@@ -325,9 +326,11 @@ impl VaapiVp9Decoder {
         }
         if !hdr.is_intra() {
             self.need_keyframe = true;
-            return Ok(false);
+            return Err(PlayerError::UnsupportedCodec(format!(
+                "VP9 picture size changes to {w}x{h} between key frames"
+            )));
         }
-        Ok(true)
+        Ok(())
     }
 
     fn build_picture_params(&self, hdr: &Vp9FrameHeader) -> VADecPictureParameterBufferVP9 {
@@ -460,9 +463,7 @@ impl VaapiVp9Decoder {
         pts_secs: f64,
         out: &mut Vec<Decoded>,
     ) -> Result<()> {
-        if !self.ensure_session(hdr)? {
-            return Ok(());
-        }
+        self.ensure_session(hdr)?;
         if !self.pool.has_references(hdr) {
             log::warn!(
                 "VP9 frame references missing or incompatible slots {:?}; waiting for a key frame",

@@ -70,6 +70,7 @@ pub enum VideoCodec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioCodec {
     Aac,
+    /// MPEG audio, Layer II and III (the frames tell which).
     Mp3,
     Flac,
     Opus,
@@ -596,6 +597,10 @@ pub trait Demuxer: Send {
     fn next_packet(&mut self) -> Result<Option<Packet>>;
     /// Seek to the keyframe at or before `time_secs`.
     fn seek(&mut self, time_secs: f64) -> Result<()>;
+    /// A live stream still going on: opened again, its times start anew.
+    fn is_live(&self) -> bool {
+        false
+    }
     /// Switch audio output to the track with this id (from
     /// [`MediaInfo::audio_tracks`]). Default: no-op for single-track demuxers.
     fn select_audio_track(&mut self, _track_id: u32) -> Result<()> {
@@ -814,6 +819,19 @@ pub trait VideoDecoder: Send {
     /// for a seek and will not be displayed. Backends may skip non-reference
     /// pictures and skip syncing/exporting pre-floor surfaces.
     fn set_seek_floor(&mut self, _floor_secs: Option<f64>) {}
+    /// After [`Self::decode`] / [`Self::decode_dmabuf`] turned a packet
+    /// away (`WouldBlock`): `Some` when no picture can come before
+    /// something outside the decoder changes (Android direct output whose
+    /// window is gone), and how long to wait before asking again. `None`:
+    /// it is only busy.
+    fn held_retry(&self) -> Option<std::time::Duration> {
+        None
+    }
+    /// The most pictures worth queueing when this backend lends out only a
+    /// few output buffers at once. `None`: no such limit.
+    fn picture_queue_limit(&self) -> Option<usize> {
+        None
+    }
     /// Whether this backend, on this stream, reads CPU frames back so
     /// slowly that software decoding would keep up better. Only a hint for
     /// the CPU-frame path ([`VideoDecoder::decode`] /

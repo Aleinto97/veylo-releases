@@ -1,6 +1,6 @@
 # Veylo Privacy Policy
 
-Last updated: 2026-11-29 (applies to Veylo 0.14.0 and later)
+Last updated: 2026-12-22 (applies to Veylo 0.17.6 and later)
 
 Veylo is a local-first media app for Android, Android TV, Windows, macOS and Linux. You can use it
 without an account, and nothing is sent to the Veylo maintainer unless you turn on diagnostics or
@@ -20,11 +20,12 @@ it.
 
 ## 2. Data that stays on your device
 
-Your library, watch progress and history, likes, search history, settings, Picks taste profile
-and installed add-on links are stored only in Veylo's app data folder (on Unix with owner-only
-permissions; user-only ACLs on Windows). Picks recommendations are computed on your device by a
-small bundled AI model (ONNX Runtime); your history and taste are never sent anywhere for them.
-Add-on links and credentials are masked in the interface and removed from logs and diagnostics.
+Your library, watch progress and history, likes, search history, settings, Picks taste profile,
+downloads (with the links of unfinished ones) and installed add-on links are stored only in Veylo's
+app data folder (on Unix with owner-only permissions; user-only ACLs on Windows). Picks
+recommendations are computed on your device by a small bundled AI model (ONNX Runtime); your
+history and taste are never sent anywhere for them. Add-on links and credentials are masked in the
+interface and removed from logs and diagnostics.
 
 **Retention:** until you delete them (Settings, or by removing Veylo's data folder; uninstalling
 the Android app removes it).
@@ -37,9 +38,12 @@ Ireland Ltd.):
 
 - **Account data** Firebase holds in readable form: your email address, a user id, sign-in
   timestamps, and the provider you used (with Google Sign-In, the Google account's id, name and
-  email that Google shares). **Google Sign-In** on Android goes through Google Play services
-  (Credential Manager); QR linking on Android uses the **Google Play services code scanner**, which
-  processes the camera image on the device.
+  email that Google shares). Your device talks to `identitytoolkit.googleapis.com`,
+  `securetoken.googleapis.com` and `firestore.googleapis.com`. **Google Sign-In** uses Android's own
+  account sheet (Credential Manager, Android 14 and later) or, like signing in by QR code, Veylo's
+  sign-in page on Firebase Hosting (`<project>.firebaseapp.com`) in your browser, which loads
+  Google's sign-in script from `accounts.google.com`. Veylo has no camera permission: you scan the
+  QR code with your phone's own camera app.
 - **Synced data** (history, progress, saved titles, likes, preferences, add-on links) is encrypted
   on your device with AES-256-GCM under a random 256-bit sync key before upload. The key never
   leaves your devices unencrypted (QR linking hands it over encrypted with a one-time key in the
@@ -53,30 +57,42 @@ Ireland Ltd.):
 
 ## 4. Optional diagnostics (off by default)
 
-Crash and error reporting is **off** until you turn on **Opt-in diagnostics** in Settings (or send a
-report yourself). While it is on, Veylo sends to **Sentry** (Functional Software, Inc., USA):
+Diagnostics are **off** until you turn on **Opt-in diagnostics** in Settings. While they are on,
+Veylo writes short reports to the same **Google Firebase** project as the optional account (Cloud
+Firestore; Google LLC / Google Ireland Ltd.):
 
-- crash reports and errors (stack traces, the name of the failing operation, the app version, OS
-  name and version, CPU architecture, display/HDR capability), with web addresses, add-on links,
-  API keys, tokens, email addresses and home-folder paths removed first;
-- short log lines about failed or slow operations, redacted the same way;
-- performance timings of about 10% of the app's internal operations (operation name, duration and
-  outcome; no content).
+- a **crash report** the next time Veylo starts after a crash: the error message and stack trace. If
+  a crash was already recorded on the device when you turned diagnostics on, that one is sent too;
+- a **performance report** when finding something to play took 8 seconds or more: how long it took,
+  how many sources there were, film or series, and whether one was chosen, never the title;
+- a **playback report** when a film, episode or trailer would not play: that it failed and one fixed
+  word for why (such as "network"), never the title, the source or its address.
 
-No account id, device name, computer name or serial number is sent. Sentry sees the IP address
-your device connects from, as any server does.
+Each report carries the app version, the operating system (or "Android TV"), the CPU architecture,
+the HDR formats of the screen and the time, and at most 15 are sent per session. Web addresses,
+add-on links, API keys, tokens, email addresses and home-folder paths are removed first. No device
+name, computer name or serial number is sent. Google sees the IP address your device connects from,
+as any server does.
+
+If you are signed in, the reports are stored **under your account** (your user id is part of where
+they are kept). If you are not, Veylo makes a temporary anonymous Firebase account to send the
+report and deletes that account straight away. The Veylo maintainer can read the reports.
 
 - **Legal basis:** your consent (Art. 6(1)(a) GDPR), which you withdraw by turning the setting off;
-  reports queued at that moment are dropped.
-- **Transfers:** Sentry processes data in the United States, under the EU-US Data Privacy
-  Framework and Standard Contractual Clauses.
-- **Retention:** Sentry keeps reports for up to 90 days.
+  nothing more is sent from then on.
+- **Transfers:** as in section 3.
+- **Retention:** reports sent while signed in are deleted with your account (**Settings → Account →
+  Delete account**). Reports sent while signed out carry no identifier and are kept until the
+  maintainer deletes them.
+
+"Copy report" in Settings only puts a redacted report on your clipboard; it sends nothing.
 
 ## 5. Services your device contacts directly
 
 To show and play what you browse, Veylo's own code connects from your device to the services
 below. They receive your IP address, the request (usually a film or series id, a title name or an
-image address) and a generic app user agent; never your account, history or settings.
+image address) and a generic app user agent (YouTube gets the user agent of one of its own
+players); never your account, history or settings.
 
 - **Catalog and metadata add-ons:** Cinemeta (`v3-cinemeta.strem.io`) and Kitsu
   (`anime-kitsu.strem.fun`), installed by default; ElfHosted's TMDB add-on (`tmdb.elfhosted.com`);
@@ -85,22 +101,26 @@ image address) and a generic app user agent; never your account, history or sett
   image server (`image.tmdb.org`), Metahub (`images.metahub.space`), TheTVDB artwork
   (`artworks.thetvdb.com`), TVmaze (`api.tvmaze.com`, `static.tvmaze.com`), Wikidata and Wikimedia
   Commons (`www.wikidata.org`, `query.wikidata.org`, `commons.wikimedia.org`,
-  `upload.wikimedia.org`), Wikipedia (`en.wikipedia.org`), AniList (`graphql.anilist.co`), and the
-  anime id maps `arm.haglund.dev` and `api.ani.zip`.
+  `upload.wikimedia.org`), Wikipedia (`en.wikipedia.org`), AniList (`graphql.anilist.co`, images
+  from `s4.anilist.co`), and the anime id maps `arm.haglund.dev` and `api.ani.zip`. Add-ons and
+  these services can name pictures on other servers, which are then loaded from there.
 - **During playback:** the stream addresses your add-ons return; subtitles from the OpenSubtitles
   add-on (`opensubtitles-v3.strem.io`); intro/credits markers from IntroDB (`api.introdb.app`),
   AniSkip (`api.aniskip.com`) and Kitsu (`kitsu.app`).
-- **YouTube:** title pages show trailer thumbnails from `i.ytimg.com`. A trailer itself is never
-  played inside Veylo: it opens on YouTube (`www.youtube.com`, in the YouTube app or your browser)
-  only when you choose to watch it, under YouTube's terms and Google's privacy policy.
-- **Stream add-ons:** Veylo ships none. Add-ons you install are contacted only when you press Play
-  (or, if you enable it in Settings, while browsing), under their own policies.
+- **YouTube:** title pages show trailer thumbnails from `i.ytimg.com`. When you choose to watch a
+  trailer or clip it plays inside Veylo: Veylo asks `www.youtube.com` for the video and streams it
+  from YouTube's video servers (`googlevideo.com`). If it will not play you can open it on YouTube in
+  your browser instead. Google's privacy policy applies to these requests.
+- **Stream add-ons:** Veylo ships none. The ones you install are asked for streams only when you
+  press Play or Download, open a title's Sources, or go on to the next episode (or, if you enable it
+  in Settings, while browsing), and again when a download's link has expired. An add-on that also offers catalogs, details, search or subtitles is
+  asked for those as you browse and play. Their own policies apply.
 - **Stremio import:** if you choose to import your add-ons from a Stremio account, the email and
   password you type are sent once to Stremio's API (`api.strem.io`) to fetch your add-on list, then
   Veylo logs that session out. Nothing is stored.
-- **Update checks:** at launch, Veylo asks GitHub's API (`api.github.com`) for the latest release,
-  and downloads updates only from GitHub (`github.com` and its release servers), refusing any file
-  whose SHA-256 checksum doesn't match.
+- **Update checks:** at launch and every few hours while it is open, Veylo asks GitHub's API
+  (`api.github.com`) for the latest release, and downloads updates only from GitHub (`github.com`
+  and its release servers), refusing any file whose SHA-256 checksum doesn't match.
 
 **Legal basis:** these requests are what you ask the app to do, made by your device; the Veylo
 maintainer does not receive or store them.

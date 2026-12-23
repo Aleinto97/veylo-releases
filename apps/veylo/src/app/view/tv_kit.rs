@@ -137,6 +137,35 @@ impl Keys {
     }
 }
 
+/// Drops the repeats of a held Back (as Escape). egui-winit sends them as new presses.
+#[derive(Default)]
+pub(in crate::app) struct BackKey {
+    /// Back is down, and when it last said so.
+    down: Option<f64>,
+}
+impl BackKey {
+    /// A repeat comes sooner than this after the one before (Android's first after 400 ms,
+    /// X11's after 660). Later, the release was lost on the way and it is a new press.
+    const REPEAT: f64 = 0.9;
+    /// Runs in `raw_input_hook`, before anything reads the keys.
+    pub fn hook(&mut self, now: f64, events: &mut Vec<Event>) {
+        events.retain(|e| match e {
+            Event::Key {
+                key: Key::Escape,
+                pressed,
+                ..
+            } => {
+                let was = self.down.take();
+                if *pressed {
+                    self.down = Some(now);
+                }
+                !(*pressed && was.is_some_and(|t| now - t < Self::REPEAT))
+            }
+            _ => true,
+        });
+    }
+}
+
 /// What a big row ends with.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::app) enum RowEnd {
@@ -744,6 +773,34 @@ mod tests {
         assert_eq!(raw.events.len(), 1);
         assert_eq!(k.take(&ctx), vec![TvKey::Down]);
         assert!(k.take(&ctx).is_empty());
+    }
+    #[test]
+    fn a_held_back_is_one_press() {
+        let key = |pressed| Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let mut back = BackKey::default();
+        let mut presses = |at: f64, events: &[bool]| {
+            let mut events: Vec<Event> = events.iter().map(|p| key(*p)).collect();
+            back.hook(at, &mut events);
+            let down = |e: &&Event| matches!(e, Event::Key { pressed: true, .. });
+            events.iter().filter(down).count()
+        };
+        // Held for two seconds, let go, and pressed twice more, quickly.
+        assert_eq!(presses(0., &[true]), 1);
+        let held: usize = (0..32)
+            .map(|i| presses(0.4 + f64::from(i) * 0.05, &[true]))
+            .sum();
+        assert_eq!(held, 0);
+        assert_eq!(presses(2., &[false, true]), 1);
+        assert_eq!(presses(2.1, &[false]), 0);
+        assert_eq!(presses(2.15, &[true, false, true]), 2);
+        // A release that never came (the window lost the keys) costs no press.
+        assert_eq!(presses(4., &[true]), 1);
     }
     #[test]
     fn a_held_key_repeats_are_left_out_of_fresh_presses() {

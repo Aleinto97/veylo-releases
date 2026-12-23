@@ -6,7 +6,7 @@
 //!
 //! This file holds core access, catalogues, the title page, Picks, Search and viewing history;
 //! `sources` (Play's choice), `subtitles` (online subtitles, skip times), `metadata` (posters,
-//! BetterPosters, TMDB, TVmaze) and `store` (settings, tonight's duel, search history) hold the
+//! BetterPosters, TMDB, TVmaze) and `store` (settings, search history) hold the
 //! rest, all re-exported here as `crate::backend::*`.
 
 use crate::picks_rules::Style;
@@ -138,7 +138,7 @@ fn data_dir() -> PathBuf {
 }
 
 #[cfg(not(target_os = "android"))]
-fn data_dir() -> PathBuf {
+pub(crate) fn data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("VEYLO_DX_DATA") {
         return PathBuf::from(dir);
     }
@@ -162,7 +162,7 @@ fn data_dir() -> PathBuf {
 }
 
 pub fn init() -> Result<()> {
-    // Android can launch the UI again in the same process (activity recreated): keep the backend.
+    // Once per process: the tests ask for it many times.
     if BACKEND.get().is_some() {
         return Ok(());
     }
@@ -229,10 +229,6 @@ pub fn init() -> Result<()> {
             accents: OnceLock::new(),
         })
         .map_err(|_| anyhow!("Backend already started"))?;
-    // Half-finished downloads nobody will resume (a week old) are swept, off the startup path.
-    if let Some(runtime) = RUNTIME.get() {
-        runtime.spawn_blocking(downloads::sweep_stale_parts);
-    }
     // Signed in: your devices' changes come in, and this one's go out, from launch on.
     start_sync();
     upload_pending_panic();
@@ -509,6 +505,8 @@ pub struct CatalogRow {
 const NEW_EPISODES_ROW: &str = "tvmaze|new-episodes";
 /// Home's "New digital releases" shelf (official TMDB Digital/Physical releases or BetterPosters/Cinemeta).
 const NEW_DIGITAL_RELEASES_ROW: &str = "releases|new-digital";
+/// The shelf of films out digitally, by the name Home shows (and finds) it under.
+pub(crate) const NEW_DIGITAL_RELEASES: &str = "New digital releases";
 
 struct RawRow {
     key: String,
@@ -624,7 +622,7 @@ pub async fn home_rows() -> Result<Vec<CatalogRow>> {
         at,
         RawRow {
             key: NEW_DIGITAL_RELEASES_ROW.into(),
-            title: "New digital releases".into(),
+            title: NEW_DIGITAL_RELEASES.into(),
             addon_id: "releases".into(),
             addon_name: "BetterPosters".into(),
             addon_url: CINEMETA.into(),
@@ -815,12 +813,17 @@ pub fn progress_fraction(m: &Media) -> f64 {
     }
 }
 
-fn remaining_label(m: &Media) -> Option<String> {
+/// "23 min left", "1 h 12 min left": how much is left to watch, in words. None when that is
+/// unknown or under half a minute.
+pub fn remaining_label(m: &Media) -> Option<String> {
     let left = m.duration_ms - m.position_ms;
-    if m.duration_ms <= 0 || left <= 0 {
+    if m.duration_ms <= 0 {
         return None;
     }
     let minutes = (left + 30_000) / 60_000;
+    if minutes <= 0 {
+        return None;
+    }
     Some(if minutes >= 60 {
         format!("{} h {} min left", minutes / 60, minutes % 60)
     } else {
@@ -862,7 +865,8 @@ pub fn resume_context(m: &Media) -> String {
 }
 
 enum ProgressWrite {
-    Update(Value),
+    /// The report, and whether your other devices should hear of it at once.
+    Update(Value, bool),
     Barrier(tokio::sync::oneshot::Sender<()>),
 }
 static PROGRESS: OnceLock<tokio::sync::mpsc::UnboundedSender<ProgressWrite>> = OnceLock::new();
@@ -881,6 +885,8 @@ pub(crate) async fn flush_progress() {
 /// the core marks a film or episode watched from that (80% played and 90% reached), never from
 /// a seek. Reports are written one after another, in order, on the core runtime. `with_meta`
 /// sends the title's metadata (the player's first and last report); the others only merge.
+/// `sync` for a moment that matters (paused, closed, handed over): the reports in between go
+/// with the regular sync, which runs every two minutes anyway.
 pub fn record_progress(
     media: Media,
     video_id: Option<String>,
@@ -888,6 +894,7 @@ pub fn record_progress(
     duration_ms: i64,
     watched_ms: i64,
     with_meta: bool,
+    sync: bool,
 ) {
     let Some(runtime) = RUNTIME.get() else { return };
     if duration_ms <= 0 {
@@ -898,8 +905,8 @@ pub fn record_progress(
         runtime.spawn(async move {
             while let Some(write) = rx.recv().await {
                 match write {
-                    ProgressWrite::Update(req) => {
-                        if backend().core.execute(req).await.is_ok() {
+                    ProgressWrite::Update(req, sync) => {
+                        if backend().core.execute(req).await.is_ok() && sync {
                             sync_soon();
                         }
                     }
@@ -917,7 +924,7 @@ pub fn record_progress(
     if let Some(v) = &video_id {
         req["video_id"] = json!(v);
     }
-    let _ = queue.send(ProgressWrite::Update(req));
+    let _ = queue.send(ProgressWrite::Update(req, sync));
 }
 
 /// Mark episodes watched or not (without moving where you are in the series).
@@ -947,7 +954,7 @@ pub async fn forget(media: &Media) -> Result<()> {
         // off your other devices.
         sync_soon();
     } else {
-        sync_forgotten(media);
+        sync_forgotten(media, done["updated"].as_i64().unwrap_or_else(now_secs));
     }
     Ok(())
 }
@@ -1109,6 +1116,16 @@ fn episodes_from_meta(meta: &Value) -> Vec<Episode> {
     episodes
 }
 
+/// The episodes a title's page lists. A film an add-on lists with itself as its one video
+/// (Kitsu does this for every anime film) is a film: no "Season 1" of one "Episode 1".
+fn title_episodes(kind: &str, id: &str, meta: &Value) -> Vec<Episode> {
+    let episodes = episodes_from_meta(meta);
+    match episodes.as_slice() {
+        [only] if kind == "movie" && only.id == id => Vec::new(),
+        _ => episodes,
+    }
+}
+
 /// Title details kept this long: a catalog's metadata (ratings, new episodes) moves on.
 const TITLE_META_TTL: Duration = Duration::from_secs(30 * 60);
 static TITLE_META_CACHE: OnceLock<Mutex<HashMap<String, (std::time::Instant, TitleMeta)>>> =
@@ -1176,7 +1193,7 @@ pub async fn title_meta(media: &Media) -> Result<TitleMeta> {
         (Err(e), None) => return Err(e),
     };
     let meta = &meta;
-    let episodes = episodes_from_meta(meta);
+    let episodes = title_episodes(&media.kind, &media.id, meta);
     let mut trailers: Vec<Trailer> = Vec::new();
     for t in meta["trailerStreams"].as_array().into_iter().flatten() {
         trailers.push(Trailer {
@@ -1376,29 +1393,41 @@ pub async fn similar_titles(m: &Media) -> Vec<Media> {
     }
     let target_emb = crate::picks_ai::embedding(&target);
     let list = combined.clone();
+    let library = library().await.unwrap_or_default();
     on_runtime(async move {
         tokio::task::spawn_blocking(move || {
-            let taste = crate::brain::load(0);
-            let mut scored: Vec<(f64, Media)> = list
-                .into_iter()
-                .enumerate()
-                .map(|(i, item)| {
-                    let sim = match (&target_emb, crate::picks_ai::embedding(&item)) {
-                        (Some(a), Some(b)) => crate::picks_ai::cosine(a, &b) * 2.0,
-                        _ => 0.0,
-                    };
-                    let score = sim + taste.lasting(&item) * 0.15 - (i as f64) * 0.015;
-                    (score, item)
-                })
-                .collect();
-            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-            scored.into_iter().map(|(_, item)| item).take(16).collect()
+            rank_similar(list, target_emb, crate::brain::load(0), &library)
         })
         .await
         .unwrap_or(combined)
     })
     .await
     .unwrap_or_default()
+}
+
+/// "More like this" in order: how close each title is, a little of the viewer's lasting taste
+/// (their library's likes, dislikes and finishes with it), and the order it came in.
+fn rank_similar(
+    list: Vec<Media>,
+    target_emb: Option<Vec<f32>>,
+    mut taste: crate::brain::Brain,
+    library: &[Media],
+) -> Vec<Media> {
+    taste.set_facts(crate::brain::facts(library));
+    let mut scored: Vec<(f64, Media)> = list
+        .into_iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let sim = match (&target_emb, crate::picks_ai::embedding(&item)) {
+                (Some(a), Some(b)) => crate::picks_ai::cosine(a, &b) * 2.0,
+                _ => 0.0,
+            };
+            let score = sim + taste.lasting(&item) * 0.15 - (i as f64) * 0.015;
+            (score, item)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored.into_iter().map(|(_, item)| item).take(16).collect()
 }
 
 /// On-device semantic / "Vibe" search using `bge-small-en-v1.5` query embeddings against the
@@ -1409,10 +1438,11 @@ pub async fn semantic_search(query: String) -> Result<Vec<Media>> {
     }
     let q_emb = crate::picks_ai::embed_query(&query).await?;
     let (lib_res, picks_res, seeds) = tokio::join!(library(), picks(), seed_catalogs());
+    let library = lib_res.unwrap_or_default();
     let mut pool = Vec::new();
     let mut seen = HashSet::new();
-    for m in lib_res
-        .unwrap_or_default()
+    for m in library
+        .clone()
         .into_iter()
         .chain(picks_res.map(|p| p.items).unwrap_or_default())
         .chain(seeds)
@@ -1436,31 +1466,38 @@ pub async fn semantic_search(query: String) -> Result<Vec<Media>> {
     }
     let ranked = on_runtime(async move {
         tokio::task::spawn_blocking(move || {
-            let taste = crate::brain::load(0);
-            let mut scored: Vec<(f64, Media)> = pool
-                .into_iter()
-                .filter_map(|m| {
-                    let emb = crate::picks_ai::embedding(&m)?;
-                    let sim = crate::picks_ai::cosine(&q_emb, &emb);
-                    if sim < 0.30 {
-                        return None;
-                    }
-                    let score = sim + taste.lasting(&m) * 0.04;
-                    Some((score, m))
-                })
-                .collect();
-            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-            scored
-                .into_iter()
-                .map(|(_, m)| m)
-                .take(24)
-                .collect::<Vec<_>>()
+            rank_vibe(pool, &q_emb, crate::brain::load(0), &library)
         })
         .await
         .unwrap_or_default()
     })
     .await?;
     Ok(ranked)
+}
+
+/// The titles whose synopsis fits the words `q_emb` stands for, best first, leaning a little to
+/// the viewer's lasting taste (their library's likes, dislikes and finishes with it).
+fn rank_vibe(
+    pool: Vec<Media>,
+    q_emb: &[f32],
+    mut taste: crate::brain::Brain,
+    library: &[Media],
+) -> Vec<Media> {
+    taste.set_facts(crate::brain::facts(library));
+    let mut scored: Vec<(f64, Media)> = pool
+        .into_iter()
+        .filter_map(|m| {
+            let emb = crate::picks_ai::embedding(&m)?;
+            let sim = crate::picks_ai::cosine(q_emb, &emb);
+            if sim < 0.30 {
+                return None;
+            }
+            let score = sim + taste.lasting(&m) * 0.04;
+            Some((score, m))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored.into_iter().map(|(_, m)| m).take(24).collect()
 }
 
 /// Mark a film watched or not: the core's own mutation.
@@ -1513,30 +1550,6 @@ pub async fn earlier_part(m: &Media, watched: &HashSet<String>) -> Option<Media>
         return Some(part);
     }
     None
-}
-
-/// The trailers to play for a Picks card: curated artwork trailers first when available, the
-/// add-on's YouTube trailers after them as alternatives; the add-on's own list only when empty.
-pub fn official_first(tmdb: &[String], addon: &[Trailer]) -> Vec<Trailer> {
-    if tmdb.is_empty() {
-        return addon.to_vec();
-    }
-    let mut out: Vec<Trailer> = tmdb
-        .iter()
-        .map(|k| Trailer {
-            youtube: Some(k.clone()),
-            url: None,
-        })
-        .collect();
-    for t in addon {
-        if t.youtube.is_some() && !out.iter().any(|o| o.youtube == t.youtube) {
-            out.push(Trailer {
-                youtube: t.youtube.clone(),
-                url: None,
-            });
-        }
-    }
-    out
 }
 
 /// Whether a title can stand in a duel: a poster to show and a trailer to watch.
@@ -1898,8 +1911,30 @@ fn names_title_inner(
             Some(got) => {
                 w.len() > wanted.len() + 1 && year.is_none_or(|want| year_fits(want, got, series))
             }
-            None => !require_year && release_word().is_match(next),
+            None => {
+                !require_year
+                    && (release_word().is_match(next)
+                        || language_then_release(&w[wanted.len()..], year, series))
+            }
         }
+    }
+    /// "iTALiAN.1080p": a language straight after the title belongs to the release only when
+    /// release info follows ("The Italian Job" is not a film called "The").
+    fn language_then_release(after: &[String], year: Option<i32>, series: bool) -> bool {
+        static_re!(
+            audio_or_file_word,
+            r"^(?:ac3|eac3|aac|dts|dtshd|ddp?\d*|truehd|atmos|dvdrip|hdrip|hdtvrip|md|ld|sub|subs|mkv|mp4|m4v|avi|ts)$"
+        );
+        let mut rest = after
+            .iter()
+            .skip_while(|t| crate::addons::is_language_word(t));
+        crate::addons::is_language_word(&after[0])
+            && rest.next().is_none_or(|t| {
+                match t.parse::<i32>().ok().filter(|y| (1900..2100).contains(y)) {
+                    Some(got) => year.is_none_or(|want| year_fits(want, got, series)),
+                    None => release_word().is_match(t) || audio_or_file_word().is_match(t),
+                }
+            })
     }
     fn segment_matches(
         line: &str,
@@ -1990,7 +2025,7 @@ fn is_episode_word(word: &str) -> bool {
 }
 static_re!(
     release_word,
-    r"^(?:s\d{1,2}(?:e\d{1,3})?|e\d{1,3}|\d{1,2}x\d{2,3}|season|series|complete|\d{3,4}p|4k|8k|uhd|fhd|hd|sdr|hdr\d*|hdr10plus|dv|dovi|bluray|blu|bdrip|brrip|bdremux|remux|web|webdl|webrip|dl|hdtv|imax|extended|unrated|uncut|remastered|theatrical|directors|criterion|proper|repack|hybrid|multi|dual|x264|x265|h264|h265|hevc|avc|av1|10bit|ita|eng|fre|french|ger|german|spa|spanish|latino|rus|jpn|kor|us|uk)$"
+    r"^(?:s\d{1,2}(?:e\d{1,3})?|e\d{1,3}|\d{1,2}x\d{2,3}|season|stagione|stagioni|series|complete|\d{3,4}p|4k|8k|uhd|fhd|hd|sdr|hdr\d*|hdr10plus|dv|dovi|bluray|blu|bdrip|brrip|bdremux|remux|web|webdl|webrip|dl|hdtv|imax|extended|unrated|uncut|remastered|theatrical|directors|criterion|proper|repack|hybrid|multi|dual|x264|x265|h264|h265|hevc|avc|av1|10bit|ita|eng|fre|french|ger|german|spa|spanish|latino|rus|jpn|kor|us|uk)$"
 );
 
 fn search_words(text: &str) -> Vec<String> {
@@ -2688,6 +2723,38 @@ mod subtitle_tests {
 mod tests {
     use super::*;
 
+    /// Regression: both lists were ordered by a taste that never saw the library, so a like, a
+    /// dislike or a finished film changed neither.
+    #[test]
+    fn similar_titles_and_vibe_search_follow_the_library() {
+        let film = |name: &str, genre: &str| {
+            let raw = json!({"id": format!("library-taste:{name}"), "type": "movie", "name": name,
+                "releaseInfo": "2020", "genres": [genre],
+                "description": format!("A synopsis long enough to be embedded, of {name}.")});
+            Media::from_json(&raw, "fixture").unwrap()
+        };
+        let list = vec![film("Near a", "Horror"), film("Near b", "Comedy")];
+        let mut embedding = vec![0f32; crate::picks_ai::DIM];
+        embedding[0] = 1.;
+        for m in &list {
+            crate::picks_ai::cache_test_embedding(m, embedding.clone());
+        }
+        let names = |v: Vec<Media>| v.into_iter().map(|m| m.name).collect::<Vec<_>>();
+        let taste = crate::brain::Brain::default;
+        let similar = |lib: &[Media]| names(rank_similar(list.clone(), None, taste(), lib));
+        let vibe = |lib: &[Media]| names(rank_vibe(list.clone(), &embedding, taste(), lib));
+        assert_eq!(similar(&[]), ["Near a", "Near b"]);
+        assert_eq!(vibe(&[]), ["Near a", "Near b"]);
+        let mut disliked = film("Disliked", "Horror");
+        disliked.liked = -1;
+        let mut finished = film("Finished", "Comedy");
+        finished.watched = true;
+        for library in [[disliked], [finished]] {
+            assert_eq!(similar(&library), ["Near b", "Near a"]);
+            assert_eq!(vibe(&library), ["Near b", "Near a"]);
+        }
+    }
+
     #[test]
     fn keyless_elfhosted_artwork_and_wikidata_collections_parse() {
         let meta = json!({
@@ -2776,6 +2843,21 @@ mod tests {
             "keyed like the same title from Cinemeta"
         );
         assert_eq!(titles[0].raw["runtime"], "173 min");
+    }
+
+    /// Regression: Kitsu's anime films (Spirited Away, …) list themselves as their one video,
+    /// and their pages showed a "Season 1" strip with a lone "Episode 1" card.
+    #[test]
+    fn a_film_listed_as_its_own_one_video_has_no_episodes() {
+        let film = json!({"id": "kitsu:12785", "type": "movie", "videos": [
+            {"id": "kitsu:12785", "season": 1, "episode": 1, "title": "Episode 1"}]});
+        assert!(title_episodes("movie", "kitsu:12785", &film).is_empty());
+        // A series of one episode keeps it, and so does a film with parts of its own.
+        assert_eq!(title_episodes("series", "kitsu:12785", &film).len(), 1);
+        let parts = json!({"videos": [{"id": "yt:1", "title": "Part 1"}, {"id": "yt:2", "title": "Part 2"}]});
+        assert_eq!(title_episodes("movie", "yt:film", &parts).len(), 2);
+        let other = json!({"videos": [{"id": "yt:1", "title": "Part 1"}]});
+        assert_eq!(title_episodes("movie", "yt:film", &other).len(), 1);
     }
 
     #[test]
@@ -3641,33 +3723,6 @@ mod tests {
             play_order_for(std::slice::from_ref(&sdr), None, None),
             [sdr]
         );
-    }
-
-    #[test]
-    fn picks_trailers_are_tmdb_s_official_ones_first() {
-        let addon = vec![
-            Trailer {
-                youtube: None,
-                url: Some("https://x.invalid/trailer.mp4".into()),
-            },
-            Trailer {
-                youtube: Some("fan".into()),
-                url: None,
-            },
-        ];
-        let tmdb = vec!["official".to_owned(), "teaser".to_owned()];
-        let list = official_first(&tmdb, &addon);
-        assert_eq!(
-            list.iter()
-                .map(|t| t.youtube.clone().unwrap())
-                .collect::<Vec<_>>(),
-            ["official", "teaser", "fan"]
-        );
-        assert!(
-            list.iter().all(|t| t.url.is_none()),
-            "an add-on link must not jump ahead of TMDB's trailers"
-        );
-        assert_eq!(official_first(&[], &addon), addon);
     }
 
     #[test]

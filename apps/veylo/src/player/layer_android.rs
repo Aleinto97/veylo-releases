@@ -144,6 +144,8 @@ pub(super) struct LayerLink {
     cleared_gpu_picture: bool,
     /// Direct output's process-wide counters when this session began.
     base: policy::DirectStats,
+    /// The HDR picture the GPU drew went with the layer's Surface.
+    lost_picture: video_layer::LostPicture,
     /// [`hdr_surface`] as the presenter's settings last had it.
     hdr_surface: bool,
 }
@@ -171,6 +173,7 @@ impl LayerLink {
             logged: None,
             cleared_gpu_picture: false,
             base: policy::direct_stats(),
+            lost_picture: Default::default(),
             hdr_surface: false,
         }
     }
@@ -225,8 +228,6 @@ impl LayerLink {
             if layer::has_surface() {
                 match policy::last_decision() {
                     Some(d) if d.direct => self.reseek = true,
-                    // The HDR picture the GPU drew on the old Surface comes back on the new one.
-                    _ if presenter.hdr_layer_holds_picture() => self.reseek = true,
                     Some(d) if d.reason == "no display window to hand over" => {
                         policy::policy_changed();
                         self.reseek = true;
@@ -259,7 +260,17 @@ impl LayerLink {
                 false,
             ));
         }
-        presenter.hdr_layer_tick();
+        // The HDR picture the GPU drew on the old Surface comes back on the new one. (A window
+        // that went to a direct decoder is no loss: that decoder shows the picture.)
+        let direct = policy::last_decision().is_some_and(|d| d.direct);
+        let lost = presenter.hdr_layer_tick() && !direct;
+        if self
+            .lost_picture
+            .ask_again(lost, layer::has_surface(), s.paused)
+        {
+            self.reseek = true;
+            ctx.request_repaint();
+        }
         if !layer::held() {
             self.cleared_gpu_picture = false;
             return false;

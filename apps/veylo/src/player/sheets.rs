@@ -1017,7 +1017,8 @@ pub(super) fn width_of(ctx: &egui::Context, s: &str, font: &egui::FontId) -> f32
 /// The one dense glass sheet: a title with Close, then rows that scroll.
 /// Focus is trapped inside while it is open: Up/Down walk Close and the
 /// rows, Tab cycles them, Left/Right step a focused stepper, and when focus
-/// cannot move further the arrows scroll the body.
+/// cannot move further the arrows scroll the body. It opens at the chosen row, and the row
+/// with the keys never leaves the view.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sheet(
     ctx: &egui::Context,
@@ -1053,11 +1054,18 @@ pub(super) fn sheet(
     // sheet cannot also pick its first row.
     let mut focus_to = None;
     let mut scroll = 0;
+    // A sheet that was not on screen the pass before is opening.
+    let pass = ctx.cumulative_pass_nr();
+    let opening = ctx.data_mut(|d| {
+        let was = d.get_temp::<(String, u64)>(menu_id);
+        d.insert_temp(menu_id, (title.to_owned(), pass));
+        was.is_none_or(|(t, p)| t != title || p + 1 < pass)
+    });
+    let chosen = rows.iter().position(MenuRow::chosen);
     if std::mem::take(focus_row) || entering {
         *keyboard = true;
         focus_to = Some(
-            rows.iter()
-                .position(MenuRow::chosen)
+            chosen
                 .or_else(|| rows.iter().position(MenuRow::focusable))
                 .map_or(close_id, row_id),
         );
@@ -1073,7 +1081,9 @@ pub(super) fn sheet(
                     tab: true,
                     ..Default::default()
                 },
-            )
+            );
+            // A press right after a move comes before the new row holds that lock.
+            m.move_focus(egui::FocusDirection::None);
         });
         let steps = ctx
             .input(|i| i.num_presses(Key::ArrowDown) as i32 - i.num_presses(Key::ArrowUp) as i32);
@@ -1093,6 +1103,9 @@ pub(super) fn sheet(
             scroll = steps;
         }
     }
+    // The row to bring into view, on the pass before it wears the focus: egui's `gained_focus`
+    // never fires for a focus given after the rows were drawn.
+    let reveal = focus_to.or_else(|| chosen.filter(|_| opening).map(row_id));
 
     let label_font = strong(15. * u);
     let small = strong(14. * u);
@@ -1177,17 +1190,28 @@ pub(super) fn sheet(
                         egui::Stroke::new(1.0_f32, divider()),
                     );
                     egui::ScrollArea::vertical()
-                        .id_salt(menu_id.with("body"))
+                        // Each panel keeps a place of its own.
+                        .id_salt(menu_id.with(("body", title)))
                         .max_height(body_h)
+                        // A held key would outrun a glide.
+                        .animated(false)
                         .show(ui, |ui| {
                             if scroll != 0 {
                                 ui.scroll_with_delta(egui::vec2(0., -48. * u * scroll as f32));
                             }
                             ui.add_space(8. * u);
                             for (i, row) in rows.iter().enumerate() {
+                                let top = ui.cursor().min;
                                 if let Some(a) = sheet_row(ui, hud, row, row_id(i), sheet_w) {
                                     close |= a.closes();
                                     acts.push(a);
+                                }
+                                if reveal == Some(row_id(i)) {
+                                    // With what is next to it: a heading, or half a row.
+                                    let room = egui::vec2(0., 40. * u);
+                                    let r = egui::Rect::from_min_max(top, ui.cursor().min);
+                                    let align = opening.then_some(egui::Align::Center);
+                                    ui.scroll_to_rect(r.expand2(room), align);
                                 }
                             }
                             ui.add_space(8. * u);
@@ -1344,9 +1368,6 @@ pub(super) fn sheet_row(
             resp.widget_info(|| {
                 egui::WidgetInfo::selected(egui::Role::RadioButton, true, *on, &row.label)
             });
-            if resp.gained_focus() {
-                resp.scroll_to_me(None);
-            }
             let p = ui.painter();
             let round = 16. * u;
             if *on {
@@ -1411,9 +1432,6 @@ pub(super) fn sheet_row(
                     format!("{}: {value}", row.label),
                 )
             });
-            if resp.gained_focus() {
-                resp.scroll_to_me(None);
-            }
             let cy = r.center().y;
             let plus = egui::Rect::from_center_size(
                 egui::pos2(r.right() - 12. * u - 18. * u, cy),
@@ -1503,9 +1521,6 @@ pub(super) fn sheet_row(
             resp.widget_info(|| {
                 egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, &row.label)
             });
-            if resp.gained_focus() {
-                resp.scroll_to_me(None);
-            }
             let p = ui.painter();
             let round = 16. * u;
             let hot = resp.hovered() || resp.has_focus();
@@ -1554,9 +1569,6 @@ pub(super) fn sheet_row(
                     format!("{}: {}", row.label, selected.label()),
                 )
             });
-            if resp.gained_focus() {
-                resp.scroll_to_me(None);
-            }
             let round = 16. * u;
             ui.painter()
                 .rect_filled(r, round, white(if resp.has_focus() { 0.08 } else { 0.04 }));

@@ -664,16 +664,22 @@ pub(crate) fn segmented(
     } else {
         (40., 16., 14.)
     };
-    let widths: Vec<f32> = words
+    let mut size = size;
+    let mut widths: Vec<f32> = words
         .iter()
-        .map(|w| {
-            ui.painter()
-                .layout_no_wrap((*w).to_owned(), strong(size), WHITE)
-                .size()
-                .x
-                + pad * 2.
-        })
+        .map(|w| text_width(ui, w, strong(size)) + pad * 2.)
         .collect();
+    // A row that wraps is as wide as it gets: on a narrow phone many words sit closer
+    // together there, then smaller, rather than leave the screen.
+    let room = ui.max_rect().width().floor() - 8.;
+    let over = widths.iter().sum::<f32>() - room;
+    if ui.layout().main_wrap() && over > 0. && !words.is_empty() {
+        let less = (over / words.len() as f32).min(2. * (pad - 5.));
+        widths.iter_mut().for_each(|w| *w -= less);
+        let f = (room / widths.iter().sum::<f32>()).min(1.);
+        widths.iter_mut().for_each(|w| *w *= f);
+        size *= f;
+    }
     let (track, _) = ui.allocate_exact_size(
         vec2(widths.iter().sum::<f32>() + 8., h + 8.),
         Sense::hover(),
@@ -989,6 +995,35 @@ pub(crate) fn hand(ctx: &Context) -> Hand {
             Hand::Touch
         } else {
             Hand::Mouse
+        })
+}
+/// A remote's arrows mean the keys are in hand. The television's own hooks take most arrows
+/// before the page sees them (see `tvnav::swallow`), so they say so here, before taking them:
+/// otherwise a mouse or an air mouse touched once would leave the page believing a mouse is
+/// in hand, and the page would stop following the focus off the screen.
+pub(crate) fn keys_taken(ctx: &Context, events: &[egui::Event]) {
+    if arrow_pressed(events) {
+        ctx.data_mut(|d| d.insert_temp(Id::unique(HAND), Hand::Keys));
+    }
+}
+/// An arrow or Tab press, without a touch in the same frame (a touch scroller's keys are not
+/// a remote).
+fn arrow_pressed(events: &[egui::Event]) -> bool {
+    use egui::{Event, Key};
+    !events.iter().any(|e| matches!(e, Event::Touch { .. }))
+        && events.iter().any(|e| {
+            matches!(
+                e,
+                Event::Key {
+                    key: Key::Tab
+                        | Key::ArrowDown
+                        | Key::ArrowUp
+                        | Key::ArrowLeft
+                        | Key::ArrowRight,
+                    pressed: true,
+                    ..
+                }
+            )
         })
 }
 /// Every scroll area on a page goes through here (see [`Hand`]). None of them drags:
@@ -1819,7 +1854,7 @@ pub(crate) fn split(
             .scope(|ui| {
                 // So a row with no controls takes no room for them.
                 ui.spacing_mut().interact_size.y = 0.;
-                ui.horizontal(|ui| control(ui));
+                ui.horizontal_wrapped(|ui| control(ui));
             })
             .response
             .rect;
@@ -2341,6 +2376,85 @@ pub(crate) fn orb_tip(ui: &egui::Ui, resp: &egui::Response, r: egui::Rect, tip: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(key: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Default::default(),
+        }
+    }
+
+    /// Regression: on a television the hooks take Up/Down before the page sees them, so once
+    /// a pointer event made the page think a mouse was in hand, the remote never set it back
+    /// and the page stopped following the focus (TV Settings walked off the screen).
+    #[test]
+    fn a_remote_press_taken_by_the_television_still_puts_keys_in_hand() {
+        let ctx = Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::unique(HAND), Hand::Mouse));
+        keys_taken(&ctx, &[key(egui::Key::ArrowLeft, false)]);
+        assert!(hand(&ctx) == Hand::Mouse, "a release alone says nothing");
+        keys_taken(&ctx, &[egui::Event::PointerMoved(Pos2::ZERO)]);
+        assert!(hand(&ctx) == Hand::Mouse);
+        keys_taken(&ctx, &[key(egui::Key::ArrowDown, true)]);
+        assert!(hand(&ctx) == Hand::Keys);
+    }
+
+    #[test]
+    fn a_touch_in_the_same_frame_is_not_a_remote() {
+        let touch = egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(0),
+            phase: egui::TouchPhase::Move,
+            pos: Pos2::ZERO,
+            force: None,
+        };
+        assert!(!arrow_pressed(&[touch, key(egui::Key::ArrowUp, true)]));
+        assert!(arrow_pressed(&[key(egui::Key::Tab, true)]));
+        assert!(!arrow_pressed(&[key(egui::Key::Enter, true)]));
+    }
+
+    /// Regression: on a phone, three buttons or a five-word switch on a settings row ran past
+    /// the right edge and took the whole card with them.
+    #[test]
+    fn settings_rows_stay_inside_a_phone() {
+        let ctx = Context::default();
+        crate::app::setup_fonts_for_tests(&ctx);
+        frame(&ctx, 0., |_| {});
+        // The room inside a card at 390, 360 and 320 points, and in a narrow window.
+        for w in [326., 296., 256., 530.] {
+            let mut at = (0., 0.);
+            // Twice: a wide row is laid out by the sizes of the frame before.
+            for t in [0.1, 0.2, 0.3] {
+                frame(&ctx, t, |ui| {
+                    let room = Rect::from_min_size(ui.max_rect().min, vec2(w, 600.));
+                    let mut ui = ui.new_child(UiBuilder::new().max_rect(room));
+                    let ui = &mut ui;
+                    split(
+                        ui,
+                        "provider",
+                        14.,
+                        |ui| drop(ui.label("Add-on")),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.;
+                            for word in ["Configure", "Update 12.10.3", "Remove"] {
+                                let it = Pill::new(word).icon(&icons::TRASH).size(Size::Small);
+                                pill(ui, MIST, it);
+                            }
+                        },
+                    );
+                    row(ui, "boost", "Dialogue boost", "", |ui| {
+                        let words = ["Off", "+3 dB", "+6 dB", "+9 dB", "+12 dB"];
+                        segmented(ui, "boost", &words, 2, true);
+                    });
+                    at = (ui.min_rect().right(), room.right());
+                });
+            }
+            assert!(at.0 <= at.1 + 0.5, "{w}: {} past {}", at.0, at.1);
+        }
+    }
 
     #[test]
     fn a_scoped_pill_wraps_instead_of_running_past_the_edge() {

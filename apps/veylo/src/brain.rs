@@ -9,7 +9,8 @@
 //! - Two time scales. Lasting taste comes from likes, plays and finishes, and lightly from duels.
 //!   Tonight starts from lasting taste with room to move; duel votes and moods steer it, and
 //!   older votes fade.
-//! - Pairs are chosen by Thompson sampling: draw one plausible taste, show its favourite.
+//! - The pool is ranked by tonight's best guess: the film you keep stays, and the best one not
+//!   shown yet stands against it.
 //! - Everything is replayed from a local event log, so a new projection or embedding model never
 //!   loses what was learned.
 //!
@@ -17,11 +18,11 @@
 use crate::{backend::Media, picks_ai, picks_rules as rules};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{hash_map::Entry, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc, Mutex, OnceLock,
+        mpsc, Arc, Mutex, OnceLock,
     },
 };
 
@@ -131,17 +132,6 @@ pub const MOODS: [(&str, &str); 10] = [
 /// A title's identity across sources: its IMDb id, else name and year.
 pub fn id(m: &Media) -> String {
     rules::imdb(m).unwrap_or_else(|| format!("t:{}", rules::title_key(m)))
-}
-
-/// Every name a title goes by: its entry, its IMDb id (or name and year) and its name and year.
-/// A title already shown under any of them counts as shown, whichever source lists it again.
-pub fn identities(m: &Media) -> [String; 3] {
-    [m.key(), id(m), format!("t:{}", rules::title_key(m))]
-}
-
-/// Whether any of a title's names is in `exclude`.
-pub fn excluded(m: &Media, exclude: &HashSet<&str>) -> bool {
-    identities(m).iter().any(|i| exclude.contains(i.as_str()))
 }
 
 /// What the model knows about a title (or a mood): enough to rebuild its features later.
@@ -306,7 +296,7 @@ fn same_title(fact: &Fact, id: &str, title: &str) -> bool {
 
 /// The main directions titles differ along in embedding space, from the titles embedded so far.
 /// Whitening gives every direction the same prior weight.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Space {
     mean: Vec<f32>,
     basis: Vec<Vec<f32>>,
@@ -564,18 +554,6 @@ impl Belief {
             *v += q.min((MAX_VAR - *v).max(0.0));
         }
     }
-    /// One plausible taste drawn from the belief.
-    fn sample(&self) -> Vec<f64> {
-        let z: Vec<f64> = (0..D).map(|_| normal()).collect();
-        match cholesky(&self.cov) {
-            Some(l) => (0..D)
-                .map(|i| self.mu[i] + (0..=i).map(|j| l[i * D + j] * z[j]).sum::<f64>())
-                .collect(),
-            None => (0..D)
-                .map(|i| self.mu[i] + self.cov[i * D + i].max(0.0).sqrt() * z[i])
-                .collect(),
-        }
-    }
 }
 
 /// The probit-moderated chance that a score with this mean and variance is above zero.
@@ -586,33 +564,13 @@ fn sigmoid(x: f64) -> f64 {
     1.0 / (1.0 + (-x.clamp(-40.0, 40.0)).exp())
 }
 
-fn cholesky(a: &[f64]) -> Option<Vec<f64>> {
-    let mut l = vec![0.0; D * D];
-    for i in 0..D {
-        for j in 0..=i {
-            let s: f64 = (0..j).map(|k| l[i * D + k] * l[j * D + k]).sum();
-            if i == j {
-                let d = a[i * D + i] + 1e-9 - s;
-                if d <= 0.0 || !d.is_finite() {
-                    return None;
-                }
-                l[i * D + i] = d.sqrt();
-            } else {
-                l[i * D + j] = (a[i * D + j] - s) / l[j * D + j];
-            }
-        }
-    }
-    Some(l)
-}
-
-fn uniform() -> f64 {
-    ((crate::backend::rand_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-}
-fn normal() -> f64 {
-    (-2.0 * uniform().ln()).sqrt() * (std::f64::consts::TAU * uniform()).cos()
-}
-
 // ---------------------------------------------------------------- events
+
+/// A name for a new night, unlike any night's in the log. Every launch and every "New night"
+/// begins one: what was said before then counts as an earlier night.
+pub fn new_night() -> u64 {
+    crate::backend::rand_u64()
+}
 
 /// Something you did in Picks. Likes, plays outside Picks and finishes come from the library.
 #[derive(Clone, Debug, PartialEq)]
@@ -675,6 +633,17 @@ impl Event {
     }
 }
 
+/// Something said in Picks, as the app hands it to the taste ([`Brain::take`]).
+#[derive(Clone, Debug)]
+pub enum Lesson {
+    /// Kept the first over the second.
+    Keep(Arc<Media>, Arc<Media>),
+    Neither(Arc<Media>, Arc<Media>),
+    Play(Arc<Media>),
+    /// A mood on (with its words' embedding) or off.
+    Mood(String, Option<Vec<f32>>),
+}
+
 // ---------------------------------------------------------------- the brain
 
 /// Why a card is on screen, in words Picks can show.
@@ -685,18 +654,6 @@ pub enum Why {
     Mood(String),
     Explore,
     Fits,
-}
-
-impl Why {
-    pub fn text(&self) -> String {
-        match self {
-            Why::Kept(n) => format!("Close to {n}, which you kept"),
-            Why::Liked(n) => format!("Close to {n}, which you liked"),
-            Why::Mood(m) => format!("Fits tonight's {} mood", m.to_lowercase()),
-            Why::Explore => "Something different, to test your taste".into(),
-            Why::Fits => "Fits your taste so far".into(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -836,7 +793,10 @@ impl Brain {
                 base.observe(&x, true, LIKED);
             }
             if f.liked < 0 {
+                // The verdict on a title is the dislike alone: having finished or saved it before
+                // is no yes, and as one it would cancel what the dislike says.
                 base.observe(&x, false, LIKED);
+                continue;
             }
             if f.finished {
                 base.observe(&x, true, FINISHED);
@@ -925,6 +885,41 @@ impl Brain {
         let x = self.remember(m);
         self.learn(Signal::Play(x))
     }
+    /// Learn one [`Lesson`]; the event is returned for the log.
+    pub fn take(&mut self, lesson: &Lesson) -> Event {
+        match lesson {
+            Lesson::Keep(won, lost) => self.keep(won, lost),
+            Lesson::Neither(a, b) => self.neither(a, b),
+            Lesson::Play(m) => self.play(m),
+            Lesson::Mood(words, emb) => self.set_mood(words, emb.clone()),
+        }
+    }
+    /// Take over from the taste in use while this one was being made. This one read the log
+    /// before the latest votes, so the other's log and night stand, and every title it knows
+    /// comes along: the next save writes this one's titles over the file.
+    pub fn carry_on(&mut self, old: Brain) {
+        let mut changed = self.session != old.session || self.events != old.events;
+        self.session = old.session;
+        self.events = old.events;
+        self.dirty |= old.dirty;
+        for (key, item) in old.items {
+            match self.items.entry(key) {
+                Entry::Vacant(e) => {
+                    e.insert(item);
+                    changed = true;
+                }
+                Entry::Occupied(mut e) => {
+                    if e.get().emb.is_none() && item.emb.is_some() {
+                        e.get_mut().emb = item.emb;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.rebuild();
+        }
+    }
     fn push_event(&mut self, e: Event) {
         self.events.push(e);
         if self.events.len() > MAX_EVENTS {
@@ -990,6 +985,15 @@ impl Brain {
         self.rebuild();
         out
     }
+    /// Whether tonight's taste leans to this mood.
+    pub fn has_mood(&self, words: &str) -> bool {
+        let tonight: Vec<&Event> = self
+            .events
+            .iter()
+            .filter(|e| e.session == self.session)
+            .collect();
+        active_moods(&tonight).contains(&mood_id(words))
+    }
     /// Moods on tonight, as their words.
     pub fn moods(&self) -> Vec<String> {
         let tonight: Vec<&Event> = self
@@ -1053,7 +1057,7 @@ impl Brain {
         }
     }
     /// Fill in embeddings computed since a title was remembered.
-    pub fn refresh_items(&mut self, pool: &[Media]) {
+    pub fn refresh_items<'a>(&mut self, pool: impl IntoIterator<Item = &'a Media>) {
         let mut changed = false;
         for m in pool {
             let key = id(m);
@@ -1076,45 +1080,6 @@ impl Brain {
             .iter()
             .filter(|e| e.session == self.session && matches!(e.signal, Signal::Keep { .. }))
             .count()
-    }
-
-    // ------------------------------------------------------------ choosing
-
-    /// Thompson sampling: the favourite of one plausible taste, away from `exclude` and from
-    /// near-copies of `against` (a vote between near-copies teaches nothing).
-    fn draw(&self, pool: &[Media], exclude: &[String], against: Option<&Media>) -> Option<Media> {
-        let w = self.tonight.sample();
-        let a_emb = against.and_then(picks_ai::embedding);
-        let mut skip: HashSet<&str> = exclude.iter().map(String::as_str).collect();
-        let a_names = against.map(identities);
-        if let Some(names) = &a_names {
-            skip.extend(names.iter().map(String::as_str));
-        }
-        pool.iter()
-            .filter(|m| !excluded(m, &skip))
-            .filter(|m| match (&a_emb, picks_ai::embedding(m)) {
-                (Some(a), Some(b)) => picks_ai::cosine(a, &b) < 0.97,
-                _ => true,
-            })
-            .map(|m| (dot(&w, &self.features(m)) + 1e-9 * uniform(), m))
-            .max_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, m)| m.clone())
-    }
-    /// Two cards, each the favourite of its own plausible taste.
-    pub fn opening_pair(
-        &self,
-        pool: &[Media],
-        exclude: &[String],
-    ) -> (Option<Media>, Option<Media>) {
-        let first = self.draw(pool, exclude, None);
-        let second = first
-            .as_ref()
-            .and_then(|a| self.draw(pool, exclude, Some(a)));
-        (first, second)
-    }
-    /// The strongest plausible rival for the card you kept.
-    pub fn challenger(&self, pool: &[Media], exclude: &[String], kept: &Media) -> Option<Media> {
-        self.draw(pool, exclude, Some(kept))
     }
 
     // ------------------------------------------------------------ reading the model
@@ -1738,12 +1703,6 @@ impl Brain {
             .filter_map(|i| i.emb.as_deref().map(<[f32]>::to_vec))
             .collect()
     }
-    pub fn item_embedding_count(&self) -> usize {
-        self.items
-            .values()
-            .filter(|i| !i.mood && i.emb.is_some())
-            .count()
-    }
 }
 
 /// Mood words embedded by the local model (once; cached with the titles' embeddings).
@@ -1783,6 +1742,26 @@ pub fn reset() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a valid covariance has one.
+    fn cholesky(a: &[f64]) -> Option<Vec<f64>> {
+        let mut l = vec![0.0; D * D];
+        for i in 0..D {
+            for j in 0..=i {
+                let s: f64 = (0..j).map(|k| l[i * D + k] * l[j * D + k]).sum();
+                if i == j {
+                    let d = a[i * D + i] + 1e-9 - s;
+                    if d <= 0.0 || !d.is_finite() {
+                        return None;
+                    }
+                    l[i * D + i] = d.sqrt();
+                } else {
+                    l[i * D + j] = (a[i * D + j] - s) / l[j * D + j];
+                }
+            }
+        }
+        Some(l)
+    }
 
     fn media(name: &str, kind: &str, year: &str, genres: &[&str]) -> Media {
         rules::tidy(Media::from_json(&json!({"id": format!("brain-test:{name}"), "type": kind, "name": name, "releaseInfo": year, "genres": genres,
@@ -1871,20 +1850,30 @@ mod tests {
         let pool = vec![fresh_dark.clone(), fresh_light.clone()];
         let reference = brain.reference(&pool);
         assert!(brain.match_of(&fresh_dark, &reference) > 0.6);
-        // Thompson sampling mostly follows the votes, yet still explores.
-        let kept = embedded("steer kept", 0, 9);
-        let wins = (0..200)
-            .filter(|_| {
-                brain.challenger(&pool, &[], &kept).map(|m| m.id) == Some(fresh_dark.id.clone())
-            })
-            .count();
-        assert!(wins > 140, "dark challenger {wins}/200");
         assert!(brain.learning(&pool, &reference) > 0.05);
         // Duels count lightly for lasting taste, fully for tonight.
         assert!(
             brain.score(&fresh_dark) - brain.score(&fresh_light)
                 > brain.lasting(&fresh_dark) - brain.lasting(&fresh_light)
         );
+    }
+
+    #[test]
+    fn a_vote_gains_its_titles_embeddings_once_they_are_computed() {
+        let plain = |name: &str| media(name, "series", "2020", &["Drama"]);
+        let mut brain = Brain {
+            space: Some(space()),
+            ..Brain::default()
+        };
+        brain.keep(&plain("late a"), &plain("late b"));
+        let (a, b) = (
+            embedded("late near a", 2, 11),
+            embedded("late near b", 3, 11),
+        );
+        assert!((brain.score(&a) - brain.score(&b)).abs() < 1e-9);
+        let titles = [embedded("late a", 2, 9), embedded("late b", 3, 9)];
+        brain.refresh_items(&titles);
+        assert!(brain.score(&a) > brain.score(&b) + 0.1);
     }
 
     #[test]
@@ -1921,6 +1910,47 @@ mod tests {
         );
         assert!(next.lasting(&a) > next.lasting(&b));
         assert_eq!(next.votes_tonight(), 0);
+    }
+
+    /// Regression: every launch was night 0, so the moods and votes of any earlier day came
+    /// back as tonight's.
+    #[test]
+    fn a_later_launch_is_another_night_and_forgets_nothing_lasting() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let (kept, lost, near) = (
+            embedded("night kept", 0, 9),
+            embedded("night lost", 1, 9),
+            embedded("night near", 0, 12),
+        );
+        std::fs::write(dir.join(SPACE_FILE), space().encode().to_string()).unwrap();
+        // What an installed version left behind, all of it under night 0.
+        let mut before = load_from(dir, 0);
+        let events = [
+            before.keep(&kept, &lost),
+            before.neither(&near, &lost),
+            before.set_mood("Scary", Some(axis(3, 9, 0.1))),
+        ];
+        assert_eq!((before.moods().len(), before.votes_tonight()), (1, 1));
+        for e in &events {
+            append_event(dir, e);
+        }
+        std::fs::write(
+            dir.join(ITEMS_FILE),
+            items_value(&before.items, &before.events, &[]).to_string(),
+        )
+        .unwrap();
+        let after = load_from(dir, new_night());
+        assert_eq!(after.events, events, "the log is kept whole");
+        assert!(after.moods().is_empty());
+        assert_eq!(after.votes_tonight(), 0);
+        for m in [&kept, &lost, &near] {
+            assert!((after.lasting(m) - before.lasting(m)).abs() < 1e-3);
+            // Tonight starts from the lasting taste, without the mood and the Neither.
+            assert!((after.score(m) - after.lasting(m)).abs() < 1e-9);
+        }
+        assert!(after.score(&kept) > after.score(&lost));
+        assert_ne!(new_night(), new_night());
     }
 
     #[test]
@@ -2026,6 +2056,25 @@ mod tests {
     }
 
     #[test]
+    fn a_dislike_counts_in_full_for_a_title_that_was_finished_or_saved() {
+        let near = embedded("dislike near", 5, 11);
+        let taught = |finished: bool, saved: bool, watched_ms: i64| {
+            let mut f = Fact::of(&embedded("disliked in full", 5, 10));
+            (f.liked, f.finished, f.saved, f.watched_ms) = (-1, finished, saved, watched_ms);
+            let mut brain = Brain {
+                space: Some(space()),
+                ..Brain::default()
+            };
+            brain.set_facts(vec![f]);
+            brain.lasting(&near)
+        };
+        let alone = taught(false, false, 0);
+        assert!(alone < -0.5, "{alone}");
+        assert_eq!(taught(true, true, 0), alone);
+        assert_eq!(taught(false, true, 900_000), alone);
+    }
+
+    #[test]
     fn moods_steer_tonight_and_can_be_turned_off() {
         let s = space();
         let anchors = vec![
@@ -2080,56 +2129,17 @@ mod tests {
     }
 
     #[test]
-    fn a_title_shown_from_one_source_is_not_drawn_again_from_another() {
-        let brain = Brain::default();
+    fn a_title_listed_by_several_sources_is_in_the_pool_once() {
         let from = |addon: &str, year: &str| {
             Media::from_json(&json!({"id": "tt0111161", "type": "movie", "name": "Same Film", "releaseInfo": year}), addon).unwrap()
         };
-        let (shown, other_source, other_year) = (
-            from("https://a.invalid/manifest.json", "1994"),
+        let mut pool = vec![from("https://a.invalid/manifest.json", "1994")];
+        let others = vec![
             from("https://b.invalid/manifest.json", "1994"),
             from("https://c.invalid/manifest.json", "1995"),
-        );
-        let fresh = media("fresh film", "movie", "2001", &["Drama"]);
-        let exclude: Vec<String> = identities(&shown).to_vec();
-        for _ in 0..20 {
-            let (a, b) = brain.opening_pair(
-                &[other_source.clone(), other_year.clone(), fresh.clone()],
-                &exclude,
-            );
-            assert_eq!(a.map(|m| m.id), Some(fresh.id.clone()));
-            assert!(
-                b.is_none(),
-                "the same IMDb title under another key or year counts as shown"
-            );
-        }
-        let mut pool = vec![shown.clone()];
-        rules::merge(&mut pool, vec![other_source, other_year]);
+        ];
+        rules::merge(&mut pool, others);
         assert_eq!(pool.len(), 1, "one entry per IMDb title");
-    }
-
-    #[test]
-    fn opening_pair_avoids_copies_and_exclusions() {
-        let brain = Brain::default();
-        let a = embedded("pair a", 0, 9);
-        let copy = media("pair a", "series", "2020", &["Drama"]);
-        let b = embedded("pair b", 1, 9);
-        for _ in 0..30 {
-            let (x, y) = brain.opening_pair(&[a.clone(), copy.clone(), b.clone()], &[]);
-            let (x, y) = (x.unwrap(), y.unwrap());
-            assert_ne!(rules::title_key(&x), rules::title_key(&y));
-        }
-        assert_eq!(
-            brain
-                .opening_pair(&[a.clone(), b.clone()], &[a.key()])
-                .0
-                .map(|m| m.id),
-            Some(b.id.clone())
-        );
-        assert!(brain
-            .opening_pair(std::slice::from_ref(&a), &[])
-            .1
-            .is_none());
     }
 
     #[test]
@@ -2248,6 +2258,50 @@ mod tests {
         }
         assert!(dir.join("keep.json").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Regression: a ranking loads its own copy of the taste and then replaces the one in use.
+    /// A vote made meanwhile was missing from it, and the next vote wrote that copy's titles
+    /// over the file: the first vote stayed in the log without its titles, never read again.
+    #[test]
+    fn votes_made_while_another_taste_is_made_are_kept_with_their_titles() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        std::fs::write(dir.join(SPACE_FILE), space().encode().to_string()).unwrap();
+        let film = |n: usize| Arc::new(embedded(&format!("meanwhile {n}"), n % 4, 9));
+        let films: Vec<Arc<Media>> = (0..4).map(film).collect();
+        let vote = |brain: &mut Brain, lesson: Lesson| {
+            let event = brain.take(&lesson);
+            let mut pending = Pending::default();
+            let items = (brain.items.clone(), Vec::new(), Vec::new());
+            let gen = RESET_GEN.load(Ordering::Acquire);
+            pending.accept(gen, dir.to_path_buf(), Some(event), Some(items));
+            assert!(pending.flush());
+        };
+        let mut in_use = load_from(dir, 7);
+        let mut ranked = load_from(dir, 7);
+        vote(
+            &mut in_use,
+            Lesson::Keep(films[0].clone(), films[1].clone()),
+        );
+        vote(
+            &mut in_use,
+            Lesson::Mood("Dark".into(), Some(axis(0, 9, 0.1))),
+        );
+        let score = in_use.score(&films[0]);
+        ranked.carry_on(in_use);
+        assert!((ranked.score(&films[0]) - score).abs() < 1e-9);
+        assert!(ranked.has_mood("dark"));
+        vote(
+            &mut ranked,
+            Lesson::Keep(films[2].clone(), films[3].clone()),
+        );
+        let again = load_from(dir, 7);
+        assert_eq!(again.events.len(), 3);
+        for m in &films {
+            assert!(again.items.contains_key(&id(m)), "{} is gone", m.name);
+        }
+        assert!((again.score(&films[0]) - ranked.score(&films[0])).abs() < 1e-3);
     }
 
     #[test]

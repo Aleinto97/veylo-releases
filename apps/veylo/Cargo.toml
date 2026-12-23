@@ -1,6 +1,6 @@
 [package]
 name = "veylo"
-version = "0.17.5"
+version = "0.17.6"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT"
@@ -37,7 +37,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 reqwest = { version = "0.13", default-features = false, features = ["form", "query"] }
 veylo-http = { path = "../../crates/http" }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "net", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "net", "io-util", "fs"] }
 unicode-normalization = "0.1"
 # CPU inference on Linux, Windows and Android; runtime shipped beside the app.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
@@ -66,7 +66,7 @@ winit = { version = "0.30", features = ["android-native-activity"] }
 jni = "0.22"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
 # eframe's own egui-wgpu, with the interface presented into a DirectComposition visual above the
 # window's content (premultiplied alpha): the player's picture goes in a visual underneath
 # (src/gpu_windows.rs).

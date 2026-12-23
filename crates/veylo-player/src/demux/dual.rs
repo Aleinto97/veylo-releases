@@ -65,6 +65,11 @@ fn order_key(p: &Packet) -> f64 {
     }
 }
 
+fn listed_track(info: &MediaInfo, track_id: u32) -> Option<AudioTrackInfo> {
+    let mut tracks = info.audio_tracks.iter().chain(&info.audio);
+    tracks.find(|t| t.track_id == track_id).cloned()
+}
+
 fn remap(track: &AudioTrackInfo) -> AudioTrackInfo {
     AudioTrackInfo {
         track_id: track.track_id.wrapping_add(AUDIO_TRACK_OFFSET),
@@ -148,6 +153,19 @@ impl DualSourceDemuxer {
         self.audio_failed = true;
         self.audio.peeked = None;
         self.audio.eof = true;
+    }
+
+    /// Makes the listed track `track_id` the selected one, with what its
+    /// demuxer knows of it now (`fresh`: HLS and DASH learn a track's real
+    /// format only once it is selected).
+    fn select_listed(&mut self, track_id: u32, fresh: Option<AudioTrackInfo>) {
+        let mut listed = self.info.audio_tracks.iter_mut();
+        self.info.audio = listed.find(|t| t.track_id == track_id).map(|t| {
+            if let Some(fresh) = fresh {
+                *t = fresh;
+            }
+            t.clone()
+        });
     }
 
     /// The playing audio comes from the separate audio source.
@@ -248,12 +266,8 @@ impl Demuxer for DualSourceDemuxer {
                 .select_audio_track(track_id - AUDIO_TRACK_OFFSET)?;
             let was_external = self.external;
             self.external = true;
-            self.info.audio = self
-                .info
-                .audio_tracks
-                .iter()
-                .find(|t| t.track_id == track_id)
-                .cloned();
+            let fresh = listed_track(self.audio.demuxer.info(), track_id - AUDIO_TRACK_OFFSET);
+            self.select_listed(track_id, fresh.as_ref().map(remap));
             // Embedded audio already peeked from the video source is no longer wanted.
             if self
                 .video
@@ -277,12 +291,8 @@ impl Demuxer for DualSourceDemuxer {
             self.external = false;
             self.audio.peeked = None;
             self.audio_skip_before = None;
-            self.info.audio = self
-                .info
-                .audio_tracks
-                .iter()
-                .find(|t| t.track_id == track_id)
-                .cloned();
+            let fresh = listed_track(self.video.demuxer.info(), track_id);
+            self.select_listed(track_id, fresh);
         }
         Ok(())
     }

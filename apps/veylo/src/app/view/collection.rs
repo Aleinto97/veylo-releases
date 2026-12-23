@@ -407,6 +407,187 @@ fn taste(lib: &[Film]) -> (usize, usize, usize, Option<String>) {
         top,
     )
 }
+/// What Library's lists were built from (see [`LibraryLists`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::app) struct ListsKey {
+    library: u64,
+    history: u64,
+    downloads: (u64, i64),
+    filter: usize,
+    order: usize,
+    query: String,
+    hour: i64,
+}
+/// Library's lists as the page shows them. Built once per change, not every frame: the page
+/// used to copy the whole history several times and check every download on disk each frame.
+pub(in crate::app) struct LibraryLists {
+    key: ListsKey,
+    /// The line under the page's title.
+    header: String,
+    /// How many titles each filter pill holds.
+    counts: [usize; 7],
+    /// The finished downloads, saved titles and history the filter and the words keep, in the
+    /// chosen order; the history split into this week's and the months before.
+    downloads: Vec<backend::DownloadEntry>,
+    saved: Films,
+    history: Vec<backend::Seen>,
+    week: Vec<(backend::Seen, Film)>,
+    months: Vec<(String, Films)>,
+}
+impl LibraryLists {
+    fn build(
+        key: ListsKey,
+        library: &[Film],
+        history_all: &[backend::Seen],
+        downloads: Vec<backend::DownloadEntry>,
+        now: i64,
+    ) -> Self {
+        let header = library_subtitle(library, history_all, &downloads);
+        let saved_all: Films = library.iter().filter(|m| m.saved).cloned().collect();
+        let unique = |keep: &dyn Fn(&Media) -> bool| {
+            let mut keys: HashSet<String> = saved_all
+                .iter()
+                .filter(|m| keep(m))
+                .map(|m| m.key())
+                .collect();
+            keys.extend(
+                history_all
+                    .iter()
+                    .filter(|s| keep(&s.media))
+                    .map(|s| s.media.key()),
+            );
+            keys.len()
+        };
+        let counts = [
+            unique(&|_| true),
+            unique(&|m| m.kind == "movie"),
+            unique(&|m| m.kind != "movie"),
+            history_all
+                .iter()
+                .filter(|s| backend::in_progress(&s.media))
+                .count(),
+            history_all.iter().filter(|s| s.media.watched).count(),
+            saved_all.len(),
+            downloads.len(),
+        ];
+        let (f, order) = (key.filter, key.order);
+        let words: Vec<&str> = key.query.split_whitespace().collect();
+        let fits = |hay: String| {
+            let hay = hay.to_lowercase();
+            words.iter().all(|w| hay.contains(w))
+        };
+        let text_match = |m: &Media| {
+            words.is_empty() || fits(format!("{} {} {}", m.name, m.year, m.genres.join(" ")))
+        };
+        let mut dl: Vec<backend::DownloadEntry> = downloads
+            .into_iter()
+            .filter(|d| {
+                words.is_empty()
+                    || fits(format!(
+                        "{} {} {} {}",
+                        d.title,
+                        d.subtitle,
+                        d.media.year,
+                        d.media.genres.join(" ")
+                    ))
+            })
+            .collect();
+        sort_by_order(&mut dl, order, |d| &d.media);
+        let mut saved: Films = saved_all
+            .into_iter()
+            .filter(|m| lib_matches(m, f) && text_match(m))
+            .collect();
+        sort_by_order(&mut saved, order, |m| m);
+        let history: Vec<backend::Seen> = history_all
+            .iter()
+            .filter(|s| lib_matches(&s.media, f) && text_match(&s.media))
+            .cloned()
+            .collect();
+        let mut week = Vec::new();
+        let mut months: Vec<(String, Films)> = Vec::new();
+        for s in &history {
+            if is_this_week(s.at, now) {
+                week.push((s.clone(), Arc::new(s.media.clone())));
+                continue;
+            }
+            let label = month_group_label(s.at);
+            let arc = Arc::new(s.media.clone());
+            match months.iter_mut().find(|(l, _)| *l == label) {
+                Some((_, list)) => list.push(arc),
+                None => months.push((label, vec![arc])),
+            }
+        }
+        if order != 0 {
+            for (_, items) in &mut months {
+                sort_by_order(items, order, |m| m);
+            }
+        }
+        Self {
+            key,
+            header,
+            counts,
+            downloads: dl,
+            saved,
+            history,
+            week,
+            months,
+        }
+    }
+}
+/// The line under Library's title: what was watched, is under way, kept and downloaded, or,
+/// with none of that yet, what the likes say.
+fn library_subtitle(
+    library: &[Film],
+    history: &[backend::Seen],
+    downloads: &[backend::DownloadEntry],
+) -> String {
+    let wm = history
+        .iter()
+        .filter(|s| s.media.kind == "movie" && s.media.watched)
+        .count();
+    let ws = history
+        .iter()
+        .filter(|s| s.media.kind != "movie" && s.media.watched)
+        .count();
+    let ip = history
+        .iter()
+        .filter(|s| backend::in_progress(&s.media))
+        .count();
+    let saved = library.iter().filter(|m| m.saved).count();
+    let dl_bytes: u64 = downloads.iter().map(|d| d.bytes).sum();
+    let mut parts = vec![];
+    if wm > 0 {
+        parts.push(format!("{} watched", film_count(wm)));
+    }
+    if ws > 0 {
+        parts.push(format!("{ws} series finished"));
+    }
+    if ip > 0 {
+        parts.push(format!("{ip} in progress"));
+    }
+    if saved > 0 {
+        parts.push(format!("{saved} saved"));
+    }
+    if dl_bytes > 0 {
+        let sz = size_label(dl_bytes);
+        if !sz.is_empty() {
+            parts.push(format!("{sz} offline"));
+        }
+    }
+    if parts.is_empty() {
+        let (liked, watched, _, top) = taste(library);
+        if liked > 0 {
+            parts.push(format!("{liked} liked"));
+        }
+        if watched > 0 {
+            parts.push(format!("{watched} watched"));
+        }
+        if let Some(genre) = top.filter(|_| !parts.is_empty()) {
+            parts.push(format!("Your taste leans {genre}"));
+        }
+    }
+    parts.join(" · ")
+}
 fn lib_matches(m: &Media, tab: usize) -> bool {
     match tab {
         0 => true,
@@ -437,15 +618,7 @@ fn week_card_subtitle(seen: &backend::Seen, now: i64) -> String {
         parts.push(ep.to_owned());
     }
     if backend::in_progress(&seen.media) {
-        let left = seen.media.duration_ms - seen.media.position_ms;
-        if seen.media.duration_ms > 0 && left > 0 {
-            let mins = (left + 30_000) / 60_000;
-            if mins >= 60 {
-                parts.push(format!("{} h {} min left", mins / 60, mins % 60));
-            } else {
-                parts.push(format!("{mins} min left"));
-            }
-        }
+        parts.extend(backend::remaining_label(&seen.media));
     }
     if seen.at > 0 {
         parts.push(backend::when_label(seen.at, now));
@@ -471,57 +644,32 @@ fn work(ctx: &Context) -> Shared {
     })
 }
 impl App {
-    fn library_header(&mut self, ui: &mut Ui, downloads: &[backend::DownloadEntry]) {
-        ui.add_space(TOP);
-        let wm = self
-            .viewing_history
-            .iter()
-            .filter(|s| s.media.kind == "movie" && s.media.watched)
-            .count();
-        let ws = self
-            .viewing_history
-            .iter()
-            .filter(|s| s.media.kind != "movie" && s.media.watched)
-            .count();
-        let ip = self
-            .viewing_history
-            .iter()
-            .filter(|s| backend::in_progress(&s.media))
-            .count();
-        let saved = self.library.iter().filter(|m| m.saved).count();
-        let dl_bytes: u64 = downloads.iter().map(|d| d.bytes).sum();
-        let mut parts = vec![];
-        if wm > 0 {
-            parts.push(format!("{} watched", film_count(wm)));
+    /// Library's lists for the filter `f`, the order and the words, from the cache while the
+    /// library, the history, the downloads and the hour stay the same.
+    fn library_lists(&mut self, f: usize, order: usize, query: &str) -> Arc<LibraryLists> {
+        let now = backend::now_secs();
+        let key = ListsKey {
+            library: self.library.revision(),
+            history: self.viewing_history.revision(),
+            // A file removed behind the app's back is noticed within a few seconds.
+            downloads: (backend::downloads_revision(), now / 5),
+            filter: f,
+            order,
+            query: query.to_owned(),
+            hour: now / 3600,
+        };
+        if let Some(lists) = self.library_lists.as_ref().filter(|l| l.key == key) {
+            return lists.clone();
         }
-        if ws > 0 {
-            parts.push(format!("{ws} series finished"));
-        }
-        if ip > 0 {
-            parts.push(format!("{ip} in progress"));
-        }
-        if saved > 0 {
-            parts.push(format!("{saved} saved"));
-        }
-        if dl_bytes > 0 {
-            let sz = size_label(dl_bytes);
-            if !sz.is_empty() {
-                parts.push(format!("{sz} offline"));
-            }
-        }
-        if parts.is_empty() {
-            let (liked, watched, _, top) = taste(&self.library);
-            if liked > 0 {
-                parts.push(format!("{liked} liked"));
-            }
-            if watched > 0 {
-                parts.push(format!("{watched} watched"));
-            }
-            if let Some(genre) = top.filter(|_| !parts.is_empty()) {
-                parts.push(format!("Your taste leans {genre}"));
-            }
-        }
-        page_head(ui, "Library", &parts.join(" · "), false);
+        let lists = Arc::new(LibraryLists::build(
+            key,
+            &self.library,
+            &self.viewing_history,
+            backend::list_downloads(),
+            now,
+        ));
+        self.library_lists = Some(lists.clone());
+        lists
     }
     /// The filter pills and, at the far end of their line (under them when narrow),
     /// the field that narrows the chosen list.
@@ -580,11 +728,12 @@ impl App {
         &mut self,
         ui: &mut Ui,
         seen: &backend::Seen,
+        film: &Film,
         size: Vec2,
         now: i64,
         armed: &mut Option<String>,
     ) -> bool {
-        let f = Arc::new(seen.media.clone());
+        let f = film.clone();
         let card_id = format!("week-{}", f.key());
         let (outer, resp) = ui.allocate_exact_size(size, Sense::click());
         if !ui.is_rect_visible(outer.expand(24.)) {
@@ -787,97 +936,29 @@ impl App {
 
         inset(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.;
-            let downloads = backend::list_downloads();
             let active_jobs = backend::active_downloads();
-            self.library_header(ui, &downloads);
+            let f = self.filter.min(TABS.len() - 1);
+            let order = self.library_order.min(ORDERS.len() - 1);
+            let query = self.library_query.trim().to_lowercase();
+            let mut lists = self.library_lists(f, order, &query);
+            ui.add_space(TOP);
+            page_head(ui, "Library", &lists.header, false);
             ui.add_space(15.);
 
-            let saved_all: Films = self.library.iter().filter(|m| m.saved).cloned().collect();
-            let history_all: Vec<backend::Seen> = self.viewing_history.clone();
-            let mut counts = [0usize; 7];
-            counts[0] = {
-                let mut keys: HashSet<String> = saved_all.iter().map(|m| m.key()).collect();
-                for s in &history_all {
-                    keys.insert(s.media.key());
-                }
-                keys.len()
-            };
-            counts[1] = {
-                let mut keys: HashSet<String> = saved_all
-                    .iter()
-                    .filter(|m| m.kind == "movie")
-                    .map(|m| m.key())
-                    .collect();
-                for s in history_all.iter().filter(|s| s.media.kind == "movie") {
-                    keys.insert(s.media.key());
-                }
-                keys.len()
-            };
-            counts[2] = {
-                let mut keys: HashSet<String> = saved_all
-                    .iter()
-                    .filter(|m| m.kind != "movie")
-                    .map(|m| m.key())
-                    .collect();
-                for s in history_all.iter().filter(|s| s.media.kind != "movie") {
-                    keys.insert(s.media.key());
-                }
-                keys.len()
-            };
-            counts[3] = history_all
-                .iter()
-                .filter(|s| backend::in_progress(&s.media))
-                .count();
-            counts[4] = history_all.iter().filter(|s| s.media.watched).count();
-            counts[5] = saved_all.len();
-            counts[6] = downloads.len();
-
-            let f = self.filter.min(TABS.len() - 1);
             let prev_f = f;
-            self.library_toolbar(ui, &counts, f);
+            self.library_toolbar(ui, &lists.counts, f);
             if self.filter != prev_f {
                 armed = None;
             }
             let f = self.filter.min(TABS.len() - 1);
-            let mut order = self.library_order.min(ORDERS.len() - 1);
-
+            let mut order = order;
             let query = self.library_query.trim().to_lowercase();
-            let words: Vec<&str> = query.split_whitespace().collect();
-            let text_match = |m: &Media| {
-                if words.is_empty() {
-                    return true;
-                }
-                let hay = format!("{} {} {}", m.name, m.year, m.genres.join(" ")).to_lowercase();
-                words.iter().all(|w| hay.contains(w))
-            };
-
-            let mut dl_entries: Vec<backend::DownloadEntry> = downloads
-                .into_iter()
-                .filter(|d| {
-                    if words.is_empty() {
-                        return true;
-                    }
-                    let hay = format!(
-                        "{} {} {} {}",
-                        d.title,
-                        d.subtitle,
-                        d.media.year,
-                        d.media.genres.join(" ")
-                    )
-                    .to_lowercase();
-                    words.iter().all(|w| hay.contains(w))
-                })
-                .collect();
-            let mut filtered_saved: Films = saved_all
-                .iter()
-                .filter(|m| lib_matches(m, f) && text_match(m))
-                .cloned()
-                .collect();
-            let filtered_history: Vec<backend::Seen> = history_all
-                .iter()
-                .filter(|s| lib_matches(&s.media, f) && text_match(&s.media))
-                .cloned()
-                .collect();
+            if f != prev_f || query != lists.key.query {
+                lists = self.library_lists(f, order, &query);
+            }
+            let dl_entries = &lists.downloads;
+            let filtered_saved = &lists.saved;
+            let filtered_history = &lists.history;
 
             let show_downloads =
                 f == 6 || (f == 0 && (!dl_entries.is_empty() || !active_jobs.is_empty()));
@@ -905,7 +986,6 @@ impl App {
                 }
                 if !dl_entries.is_empty() {
                     anything_shown = true;
-                    sort_by_order(&mut dl_entries, order, |d| &d.media);
                     ui.add_space(22.);
                     group(
                         ui,
@@ -914,14 +994,13 @@ impl App {
                         Some(dl_entries.len()),
                     );
                     ui.add_space(10.);
-                    self.finished_downloads(ui, &dl_entries);
+                    self.finished_downloads(ui, dl_entries);
                 }
             }
 
             // Saved section with "Pick from Saved" and card-level two-step Unsave
             if show_saved && !filtered_saved.is_empty() {
                 anything_shown = true;
-                sort_by_order(&mut filtered_saved, order, |m| m);
                 let beside = ui.available_width() >= 680.;
                 ui.add_space(22.);
                 ui.horizontal_wrapped(|ui| {
@@ -932,7 +1011,10 @@ impl App {
                         "Saved",
                         Some(filtered_saved.len()),
                     );
-                    if filtered_saved.len() >= 2 {
+                    // As many as the duel would show: it leaves out what "Hide watched" hides.
+                    let hide = self.duel.hide_watched;
+                    let pickable = filtered_saved.iter().filter(|m| !hide || !m.watched);
+                    if pickable.count() >= 2 {
                         let pick_pill = Pill::new("Pick from Saved")
                             .icon(&icons::SPARKLES)
                             .size(Size::Small);
@@ -948,7 +1030,7 @@ impl App {
                 });
                 ui.add_space(6.);
                 if let Some(m) =
-                    self.removable_grid(ui, "saved", &filtered_saved, "Unsave", &mut armed)
+                    self.removable_grid(ui, "saved", filtered_saved, "Unsave", &mut armed)
                 {
                     to_unsave = Some(m);
                 }
@@ -958,20 +1040,7 @@ impl App {
             if show_history && !filtered_history.is_empty() {
                 anything_shown = true;
                 let now = backend::now_secs();
-                let week: Vec<&backend::Seen> = filtered_history
-                    .iter()
-                    .filter(|s| is_this_week(s.at, now))
-                    .collect();
-                let mut months: Vec<(String, Films)> = Vec::new();
-                for s in filtered_history.iter().filter(|s| !is_this_week(s.at, now)) {
-                    let label = month_group_label(s.at);
-                    let arc = Arc::new(s.media.clone());
-                    if let Some((_, list)) = months.iter_mut().find(|(l, _)| *l == label) {
-                        list.push(arc);
-                    } else {
-                        months.push((label, vec![arc]));
-                    }
-                }
+                let week = &lists.week;
                 if !week.is_empty() {
                     ui.add_space(24.);
                     group(ui, Some(&icons::CLOCK), "This week", Some(week.len()));
@@ -988,26 +1057,28 @@ impl App {
                         ui.push_id(("week-row", ri), |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = gap;
-                                for s in row {
-                                    if self.week_card(ui, s, vec2(card_w, card_h), now, &mut armed)
-                                    {
-                                        to_forget = Some(Arc::new(s.media.clone()));
+                                for (s, film) in row {
+                                    if self.week_card(
+                                        ui,
+                                        s,
+                                        film,
+                                        vec2(card_w, card_h),
+                                        now,
+                                        &mut armed,
+                                    ) {
+                                        to_forget = Some(film.clone());
                                     }
                                 }
                             });
                         });
                     }
                 }
-                for (mi, (month_label, mut items)) in months.into_iter().enumerate() {
-                    if order != 0 {
-                        sort_by_order(&mut items, order, |m| m);
-                    }
+                for (mi, (month_label, items)) in lists.months.iter().enumerate() {
                     ui.add_space(26.);
-                    group(ui, Some(&icons::CALENDAR), &month_label, Some(items.len()));
+                    group(ui, Some(&icons::CALENDAR), month_label, Some(items.len()));
                     ui.add_space(6.);
                     let prefix = format!("hist-{mi}");
-                    if let Some(m) = self.removable_grid(ui, &prefix, &items, "Remove", &mut armed)
-                    {
+                    if let Some(m) = self.removable_grid(ui, &prefix, items, "Remove", &mut armed) {
                         to_forget = Some(m);
                     }
                 }
@@ -1071,8 +1142,9 @@ impl App {
         if pick_from_saved {
             self.nav(Page::Picks);
             self.picks_saved_only = true;
-            self.duel.reset();
-            self.programme = None;
+            // Every saved title takes part, with no mood left in the ranking either.
+            self.duel.clear_filters();
+            self.start_new_night();
         }
     }
     /// Finished downloads as rows: what it is, how big, Play (the local file, in the player)
@@ -1243,9 +1315,7 @@ impl App {
                             (backend::DownloadState::Running, None) => {
                                 line13(ui, "Downloading", GREY)
                             }
-                            (backend::DownloadState::Failed(_), _) => {
-                                line13(ui, "Download failed", AMBER)
-                            }
+                            (backend::DownloadState::Failed(why), _) => line13(ui, why, AMBER),
                         }
                     },
                     |ui| {
@@ -1571,17 +1641,6 @@ impl App {
         rule(ui);
         if let Some(on) = switch_row(
             ui,
-            "hdmi-passthrough",
-            "HDMI audio passthrough",
-            "Send AC3, EAC3, DTS and TrueHD bitstreams directly to an AVR or soundbar.",
-            cfg.audio_passthrough,
-            ["On", "Off"],
-        ) {
-            backend::update_settings(|s| s.audio_passthrough = on);
-        }
-        rule(ui);
-        if let Some(on) = switch_row(
-            ui,
             "night-mode",
             "Night mode",
             "Compress loud scenes so dialogue stays clear at low speaker volume.",
@@ -1855,32 +1914,36 @@ impl App {
             },
         );
         rule(ui);
-        if let Some(on) = switch_row(
-            ui,
-            "dynamic-peak",
-            "Dynamic peak detection",
-            "Follow each scene\u{2019}s measured peak brightness instead of static HDR metadata.",
-            cfg.rust_dynamic_peak,
-            ["On", "Off"],
-        ) {
-            backend::update_settings(|s| s.rust_dynamic_peak = on);
+        // Only the gl renderer measures the scene; on wgpu these two would do nothing (the
+        // player's Picture sheet leaves them out as well).
+        if crate::gpu::running() != Some(crate::gpu::Backend::Wgpu) {
+            if let Some(on) = switch_row(
+                ui,
+                "dynamic-peak",
+                "Dynamic peak detection",
+                "Follow each scene\u{2019}s measured peak brightness instead of static HDR metadata.",
+                cfg.rust_dynamic_peak,
+                ["On", "Off"],
+            ) {
+                backend::update_settings(|s| s.rust_dynamic_peak = on);
+            }
+            rule(ui);
+            let cr_labels: Vec<&str> = CONTRAST_STEPS.iter().map(|(_, n)| *n).collect();
+            let cr_idx = nearest_step(cfg.rust_contrast_recovery, &CONTRAST_STEPS);
+            row(
+                ui,
+                "contrast-recovery",
+                "HDR contrast recovery",
+                "Preserve local highlight contrast after tone-mapping.",
+                |ui| {
+                    if let Some(i) = segmented(ui, "contrast-recovery", &cr_labels, cr_idx, true) {
+                        let v = CONTRAST_STEPS[i].0;
+                        backend::update_settings(|s| s.rust_contrast_recovery = v);
+                    }
+                },
+            );
+            rule(ui);
         }
-        rule(ui);
-        let cr_labels: Vec<&str> = CONTRAST_STEPS.iter().map(|(_, n)| *n).collect();
-        let cr_idx = nearest_step(cfg.rust_contrast_recovery, &CONTRAST_STEPS);
-        row(
-            ui,
-            "contrast-recovery",
-            "HDR contrast recovery",
-            "Preserve local highlight contrast after tone-mapping.",
-            |ui| {
-                if let Some(i) = segmented(ui, "contrast-recovery", &cr_labels, cr_idx, true) {
-                    let v = CONTRAST_STEPS[i].0;
-                    backend::update_settings(|s| s.rust_contrast_recovery = v);
-                }
-            },
-        );
-        rule(ui);
         if let Some(on) = switch_row(
             ui,
             "oklab-gamut",
@@ -2006,6 +2069,7 @@ impl App {
         if do_reset {
             crate::brain::reset();
             self.brain = None;
+            self.untaught.clear();
             self.duel.reset();
             self.programme = None;
             self.rank();
@@ -2056,7 +2120,7 @@ impl App {
             ui,
             "watch-history-portability",
             "Watch history export & import",
-            "Export your history as JSON, or import from Veylo JSON, Trakt JSON or Letterboxd CSV.",
+            "Export your history as JSON, or import from Veylo JSON, Trakt JSON or IMDb CSV.",
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.;
                 if activate(pill(ui, MIST, small("Export", &icons::UPLOAD))) {
@@ -2081,7 +2145,7 @@ impl App {
             drawer(ui, |ui| {
                 ui.label(
                     RichText::new(
-                        "Paste a Veylo JSON export, Trakt watched JSON, or Letterboxd watched.csv:",
+                        "Paste a Veylo JSON export, Trakt watched JSON, or an IMDb ratings CSV:",
                     )
                     .size(13.)
                     .color(GREY),
@@ -2150,7 +2214,7 @@ impl App {
             ui,
             "diagnostics-opt-in",
             "Opt-in diagnostics",
-            "Share redacted crash and performance diagnostics to help improve Veylo. Add-on links, tokens and watch history are never sent.",
+            "Share redacted crash, playback and performance diagnostics to help improve Veylo. Add-on links, tokens and watch history are never sent.",
             cfg.telemetry_enabled,
             ["On", "Off"],
         ) {
@@ -2188,19 +2252,16 @@ impl App {
         if diag_open {
             drawer(ui, |ui| {
                 let report = backend::diagnostic_report();
-                ScrollArea::vertical()
-                    .id_salt("veylo-diag-scroll")
-                    .max_height(220.)
-                    .show(ui, |ui| {
-                        ui.add(
-                            Label::new(
-                                RichText::new(report)
-                                    .font(FontId::monospace(11.5))
-                                    .color(SYNOPSIS),
-                            )
-                            .wrap(),
-                        );
-                    });
+                tvnav::reading_box(ui, "veylo-diag-scroll", 220., |ui| {
+                    ui.add(
+                        Label::new(
+                            RichText::new(report)
+                                .font(FontId::monospace(11.5))
+                                .color(SYNOPSIS),
+                        )
+                        .wrap(),
+                    );
+                });
             });
         }
         ui.data_mut(|d| d.insert_temp(diag_open_id, diag_open));
@@ -2234,40 +2295,37 @@ impl App {
         );
         if lic_open {
             drawer(ui, |ui| {
-                ScrollArea::vertical()
-                    .id_salt("veylo-licences-scroll")
-                    .max_height(280.)
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("Veylo License")
-                                .font(strong(14.))
-                                .color(WHITE),
-                        );
-                        ui.add_space(4.);
-                        ui.add(
-                            Label::new(
-                                RichText::new(VEYLO_LICENSE)
-                                    .font(FontId::monospace(11.5))
-                                    .color(SYNOPSIS),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(12.);
-                        ui.label(
-                            RichText::new("Third-Party Notices")
-                                .font(strong(14.))
-                                .color(WHITE),
-                        );
-                        ui.add_space(4.);
-                        ui.add(
-                            Label::new(
-                                RichText::new(THIRD_PARTY_LICENSES)
-                                    .font(FontId::monospace(11.5))
-                                    .color(SYNOPSIS),
-                            )
-                            .wrap(),
-                        );
-                    });
+                tvnav::reading_box(ui, "veylo-licences-scroll", 280., |ui| {
+                    ui.label(
+                        RichText::new("Veylo License")
+                            .font(strong(14.))
+                            .color(WHITE),
+                    );
+                    ui.add_space(4.);
+                    ui.add(
+                        Label::new(
+                            RichText::new(VEYLO_LICENSE)
+                                .font(FontId::monospace(11.5))
+                                .color(SYNOPSIS),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(12.);
+                    ui.label(
+                        RichText::new("Third-Party Notices")
+                            .font(strong(14.))
+                            .color(WHITE),
+                    );
+                    ui.add_space(4.);
+                    ui.add(
+                        Label::new(
+                            RichText::new(THIRD_PARTY_LICENSES)
+                                .font(FontId::monospace(11.5))
+                                .color(SYNOPSIS),
+                        )
+                        .wrap(),
+                    );
+                });
             });
         }
         ui.data_mut(|d| d.insert_temp(lic_open_id, lic_open));
@@ -2319,7 +2377,8 @@ impl App {
                 rule(ui);
             }
             // A television asked in the middle of the screen (see `tv_confirm`).
-            let ask_key = format!("remove-provider:{}", row.name);
+            let row_key = row.key();
+            let ask_key = format!("remove-provider:{row_key}");
             if tv_confirm::take_answer(ui.ctx(), &ask_key) == Some(true) {
                 start = Some((row.clone(), true));
             }
@@ -2348,12 +2407,12 @@ impl App {
                     },
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 8.;
-                        let seated = seat.as_deref() == Some(row.name.as_str());
-                        if busy.as_deref() == Some(row.name.as_str()) {
+                        let seated = seat.as_deref() == Some(row_key.as_str());
+                        if busy.as_deref() == Some(row_key.as_str()) {
                             ui.add_enabled_ui(false, |ui| {
                                 pill(ui, MIST, small("Working…", &icons::REFRESH))
                             });
-                        } else if confirming.as_deref() == Some(row.name.as_str()) {
+                        } else if confirming.as_deref() == Some(row_key.as_str()) {
                             ui.spacing_mut().item_spacing.x = 6.;
                             let yes = confirm(ui, "Remove");
                             if seated {
@@ -2371,7 +2430,7 @@ impl App {
                                 confirming = None;
                             } else if activate(no) {
                                 confirming = None;
-                                seat = keyed.then(|| row.name.clone());
+                                seat = keyed.then(|| row_key.clone());
                             }
                         } else {
                             ui.add_enabled_ui(busy.is_none(), |ui| {
@@ -2409,8 +2468,8 @@ impl App {
                                                 .no("Keep"),
                                             );
                                         } else {
-                                            confirming = Some(row.name.clone());
-                                            seat = keyed.then(|| row.name.clone());
+                                            confirming = Some(row_key.clone());
+                                            seat = keyed.then(|| row_key.clone());
                                         }
                                     }
                                 }
@@ -2422,16 +2481,16 @@ impl App {
         }
         ui.data_mut(|d| {
             match &confirming {
-                Some(name) => {
-                    d.insert_temp(confirm_id, name.clone());
+                Some(key) => {
+                    d.insert_temp(confirm_id, key.clone());
                 }
                 None => {
                     d.remove::<String>(confirm_id);
                 }
             }
             match &seat {
-                Some(name) => {
-                    d.insert_temp(seat_id, name.clone());
+                Some(key) => {
+                    d.insert_temp(seat_id, key.clone());
                 }
                 None => {
                     d.remove::<String>(seat_id);
@@ -2440,7 +2499,7 @@ impl App {
         });
         if let Some((row, remove)) = start {
             if let Ok(mut w) = shared.lock() {
-                w.busy = Some(row.name.clone());
+                w.busy = Some(row.key());
             }
             let shared = shared.clone();
             let generation = self.catalog_id;
@@ -2834,6 +2893,60 @@ mod tests {
         )
         .unwrap()
     }
+    fn key(filter: usize, order: usize, query: &str) -> ListsKey {
+        ListsKey {
+            library: 1,
+            history: 1,
+            downloads: (0, 0),
+            filter,
+            order,
+            query: query.into(),
+            hour: 0,
+        }
+    }
+    /// Library's lists are built once per change; what they hold is what the page showed when
+    /// it rebuilt them every frame.
+    #[test]
+    fn library_lists_filter_count_and_split_the_history() {
+        let now = 1_800_000_000;
+        let saved = |id: &str, name: &str, year: &str| {
+            let mut m = film(id, name, year);
+            m.saved = true;
+            Arc::new(m)
+        };
+        let library = vec![
+            saved("tt1", "Zodiac", "2007"),
+            saved("tt2", "Arrival", "2016"),
+        ];
+        let seen = |id: &str, name: &str, at: i64| backend::Seen {
+            media: film(id, name, "1999"),
+            at,
+            episode: None,
+        };
+        let history = vec![
+            seen("tt1", "Zodiac", now - 3_600),
+            seen("tt3", "Heat", now - 40 * 86_400),
+            seen("tt4", "Ronin", now - 41 * 86_400),
+        ];
+        let l = LibraryLists::build(key(0, 1, ""), &library, &history, vec![], now);
+        // Zodiac is both saved and watched: counted once under All.
+        assert_eq!(l.counts[0], 4);
+        assert_eq!(l.counts[5], 2);
+        let names = |v: &Films| v.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&l.saved), ["Arrival", "Zodiac"], "A–Z");
+        assert_eq!(l.week.len(), 1);
+        assert_eq!(l.week[0].1.name, "Zodiac");
+        assert_eq!(l.months.len(), 1);
+        assert_eq!(names(&l.months[0].1), ["Heat", "Ronin"]);
+        // The words narrow every list; Saved shows only what was kept.
+        let l = LibraryLists::build(key(0, 0, "heat"), &library, &history, vec![], now);
+        assert!(l.saved.is_empty() && l.week.is_empty());
+        assert_eq!(l.history.len(), 1);
+        let l = LibraryLists::build(key(5, 0, ""), &library, &history, vec![], now);
+        assert_eq!(l.saved.len(), 2);
+        assert!(l.history.is_empty());
+        assert_eq!(l.header, "2 saved");
+    }
     fn entry(
         name: &str,
         subtitle: &str,
@@ -2985,6 +3098,7 @@ mod tests {
     #[test]
     fn a_finished_download_lists_plays_and_deletes() {
         let dir = store();
+        let _turn = backend::downloads_test_turn();
         let files = dir.join("downloads");
         std::fs::create_dir_all(&files).unwrap();
         std::fs::write(files.join("a.mkv"), vec![7u8; 2048]).unwrap();

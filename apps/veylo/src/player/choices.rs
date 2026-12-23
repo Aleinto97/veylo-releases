@@ -74,6 +74,14 @@ impl SourceChoices {
         }
     }
 
+    /// The first source with a file to keep offline: a playlist plays, but there is none.
+    pub fn first_file(&self) -> Option<Source> {
+        self.list
+            .iter()
+            .find(|s| !backend::streams_only(&s.url))
+            .cloned()
+    }
+
     /// Mark the entry with this link as playing (the session's opened link); None when absent.
     pub fn mark_current(&mut self, url: &str) -> Option<usize> {
         let key = link_key(url);
@@ -128,6 +136,16 @@ impl SourceChoices {
     /// The source after the current one, to fall back to when it fails; nothing is marked.
     pub fn next(&self) -> Option<SourceChoice> {
         self.choice(self.current.map_or(0, |i| i + 1))
+    }
+
+    /// The first source after row `index` that `want`s.
+    pub fn next_after(&self, index: usize, want: impl Fn(&Source) -> bool) -> Option<usize> {
+        (index + 1..self.list.len()).find(|i| want(&self.list[*i]))
+    }
+
+    /// Row `index` is the one being opened.
+    pub fn set_current(&mut self, index: usize) {
+        self.current = (index < self.list.len()).then_some(index);
     }
 
     /// Row `index` to open, without marking it: the new session marks the link it opened.
@@ -566,6 +584,19 @@ fn clip_format(raw: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_download_takes_the_first_source_that_is_a_file() {
+        let list = SourceChoices::from_sources([
+            src("https://a.invalid/film.M3U8?token=x", ""),
+            src("https://a.invalid/film.mpd", ""),
+            src("https://a.invalid/get/film.m3u8/film.mkv", "Film.mkv"),
+        ]);
+        let file = list.first_file().unwrap();
+        assert_eq!(file.filename, "Film.mkv");
+        let streams = SourceChoices::from_sources([src("https://a.invalid/film.m3u8", "")]);
+        assert!(streams.first_file().is_none());
+    }
+
     fn src(url: &str, filename: &str) -> Source {
         Source {
             addon: "Provider".into(),
@@ -588,6 +619,7 @@ mod tests {
             audio_tracks_count: None,
             extra_audio_tracks: vec![],
             video_codec: None,
+            in_language: None,
         }
     }
 

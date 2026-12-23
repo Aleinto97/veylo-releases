@@ -441,6 +441,34 @@ fn resolve_color(bitstream: &ColorSignal, track: &VideoTrackInfo, height: u32) -
     color
 }
 
+/// The colour and HDR metadata in force at each packet, by its time: a
+/// picture comes out of a library packets later, when the stream may have
+/// moved on to another scene's (or another segment's) values.
+#[derive(Debug, Default)]
+struct SignalLog(std::collections::VecDeque<(i64, ColorSignal)>);
+
+impl SignalLog {
+    /// More pictures than a decoder holds back (reordering and threads).
+    const MAX: usize = 64;
+
+    fn note(&mut self, pts_us: i64, signal: ColorSignal) {
+        if self.0.len() >= Self::MAX {
+            self.0.pop_front();
+        }
+        self.0.push_back((pts_us, signal));
+    }
+
+    /// What was in force at the packet of the picture at `pts_us`.
+    fn take(&mut self, pts_us: i64) -> Option<ColorSignal> {
+        let i = self.0.iter().position(|&(pts, _)| pts == pts_us)?;
+        self.0.remove(i).map(|(_, signal)| signal)
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Planar YUV -> NV12 / P010 packing
 // ---------------------------------------------------------------------------
@@ -2096,6 +2124,77 @@ mod tests {
             return;
         };
         check_clip(&clip, open_de265, "sw-hevc (libde265)", PixelFormat::P010);
+    }
+
+    /// A new MaxCLL in mid-stream belongs to the pictures decoded from
+    /// there on, not to the earlier ones still waiting to come out.
+    #[test]
+    fn live_hevc_hdr_metadata_stays_with_its_picture() {
+        if !have_encoder("libx265") {
+            skip("no libx265");
+            return;
+        }
+        let mut files = TempFiles(Vec::new());
+        let mut clip = make_clip(
+            &[
+                "-c:v",
+                "libx265",
+                "-x265-params",
+                "log-level=error:bframes=4:b-adapt=0:keyint=60",
+            ],
+            "yuv420p",
+            1.0,
+            &mut files,
+        )
+        .expect("encode HEVC");
+        assert_eq!(clip.track.nal_length_size, 4);
+        let mut max_cll_from = |packet: usize, nits: u16| {
+            // Prefix SEI, content_light_level_info.
+            let mut sei = vec![0x4e, 0x01, 144, 4];
+            sei.extend(nits.to_be_bytes());
+            sei.extend([0, 100, 0x80]);
+            let mut data = (sei.len() as u32).to_be_bytes().to_vec();
+            data.extend(sei);
+            data.append(&mut clip.packets[packet].data);
+            clip.packets[packet].data = data;
+        };
+        max_cll_from(0, 300);
+        max_cll_from(12, 1000);
+        let first: Vec<f64> = clip.packets[..12].iter().map(|p| p.pts_secs).collect();
+
+        let mut decoders = Vec::new();
+        for (what, there, open) in [
+            (
+                "libavcodec",
+                libavcodec::supports(&VideoCodec::Hevc),
+                open_libavcodec as Opener,
+            ),
+            ("libde265", de265::available(), open_de265),
+        ] {
+            if there {
+                decoders.push(open(&clip.track).expect("open"));
+            } else {
+                skip(&format!("{what} not installed"));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(dec) = crate::hwdec::create_video_decoder(&clip.track) {
+            decoders.push(dec);
+        }
+        for dec in &mut decoders {
+            let frames = decode_all(dec.as_mut(), &clip.packets);
+            assert_eq!(frames.len(), clip.packets.len(), "{}", dec.name());
+            for f in &frames {
+                let early = first.iter().any(|t| (t - f.pts_secs).abs() < 1e-4);
+                assert_eq!(
+                    f.hdr_metadata.max_cll,
+                    Some(if early { 300 } else { 1000 }),
+                    "{} at {:.3} s",
+                    dec.name(),
+                    f.pts_secs
+                );
+            }
+        }
     }
 
     #[test]

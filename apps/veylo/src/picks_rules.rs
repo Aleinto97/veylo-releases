@@ -296,9 +296,8 @@ pub fn merge(pool: &mut Vec<Media>, more: Vec<Media>) {
     }
 }
 
-/// Narrow the pool without reordering it. Formats never pass; kids' titles only when Kids is
-/// among the chosen genres; unknown years never match a bound; a series matches if it aired in
-/// the range; multiple genres combine with AND (a title must carry every chosen genre).
+/// Narrow the pool to what the filters ask for ([`matches_filters`]), without reordering it.
+/// Formats never pass; kids' titles only when Kids is among the chosen genres.
 pub fn filter_picks(
     items: &[Media],
     kind: Option<&str>,
@@ -312,30 +311,40 @@ pub fn filter_picks(
     items
         .iter()
         .filter(|m| {
-            let kind_ok = kind.is_none_or(|k| {
-                if k == "series" {
-                    m.kind == "series" || m.kind == "anime"
-                } else {
-                    m.kind == k
-                }
-            });
-            let style_ok = style_matches(m, style);
-            let years_ok = if from.is_none() && to.is_none() {
-                true
-            } else {
-                year_range(m, this_year)
-                    .is_some_and(|(a, b)| from.is_none_or(|f| b >= f) && to.is_none_or(|t| a <= t))
-            };
-            let genres_ok = genres.iter().all(|g| has_genre(m, g));
-            kind_ok
-                && style_ok
-                && years_ok
+            matches_filters(m, kind, style, genres, from, to, this_year)
                 && !is_format(m)
                 && (wants_kids || !is_kids(m))
-                && genres_ok
         })
         .cloned()
         .collect()
+}
+
+/// Whether a title is what the filters ask for: unknown years never match a bound; a series
+/// matches if it aired in the range; multiple genres combine with AND (a title must carry every
+/// chosen genre).
+pub fn matches_filters(
+    m: &Media,
+    kind: Option<&str>,
+    style: Style,
+    genres: &[String],
+    from: Option<i32>,
+    to: Option<i32>,
+    this_year: i32,
+) -> bool {
+    let kind_ok = kind.is_none_or(|k| {
+        if k == "series" {
+            m.kind == "series" || m.kind == "anime"
+        } else {
+            m.kind == k
+        }
+    });
+    let years_ok = if from.is_none() && to.is_none() {
+        true
+    } else {
+        year_range(m, this_year)
+            .is_some_and(|(a, b)| from.is_none_or(|f| b >= f) && to.is_none_or(|t| a <= t))
+    };
+    kind_ok && style_matches(m, style) && years_ok && genres.iter().all(|g| has_genre(m, g))
 }
 
 /// Whether an episode's release date allows playing it on `today` ("YYYY-MM-DD"). No date at all
@@ -366,6 +375,12 @@ fn released_by(released: &str, today: &str) -> bool {
                 || word.starts_with("unannounced"))
         }
     }
+}
+
+/// Whether an episode is out (see [`released_by`]).
+pub fn aired(e: &crate::backend::Episode, now: i64) -> bool {
+    let (y, m, d, _) = crate::backend::civil(now);
+    released_by(&e.released, &format!("{y:04}-{m:02}-{d:02}"))
 }
 
 /// Normal released episodes only; specials must not become a new viewer's first episode.
@@ -467,6 +482,19 @@ mod tests {
         v.into_iter().map(|m| m.id).collect()
     }
 
+    /// What is saved is wanted: "Saved only" asks for the chosen filters alone, while the pool of
+    /// suggestions also leaves out what nobody asked for.
+    #[test]
+    fn a_saved_kids_title_passes_the_filters_it_matches() {
+        let v = serde_json::json!({"id": "tt1", "type": "movie", "name": "Little Ones",
+            "releaseInfo": "2019", "genres": ["Kids", "Comedy"]});
+        let m = Media::from_json(&v, "https://catalog.invalid").unwrap();
+        let comedy = ["Comedy".to_owned()];
+        let one = std::slice::from_ref(&m);
+        assert!(filter_picks(one, None, Style::Both, &comedy, None, None, 2026).is_empty());
+        let fits = |kind| matches_filters(&m, kind, Style::Both, &comedy, Some(2018), None, 2026);
+        assert!(fits(None) && fits(Some("movie")) && !fits(Some("series")));
+    }
     #[test]
     fn tmdb_settles_a_catalogue_s_wrong_animation_tag() {
         // Cinemeta lists this live-action film as Animation, Comedy, Crime.

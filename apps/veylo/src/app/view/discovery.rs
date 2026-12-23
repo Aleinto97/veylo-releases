@@ -47,7 +47,12 @@ pub(in crate::app) struct Programme {
     pub(super) resume: Films,
     pub(super) shelves: Vec<(String, Films)>,
     has_taste: bool,
+    /// Which build this is: every build gets a new number, so what is made from a programme
+    /// (the TV shelves) can tell a rebuilt one from the one it was made from.
+    pub(super) build: u64,
 }
+/// The number the next programme gets (see `Programme::build`).
+static PROGRAMME_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 fn current_calendar_year() -> i32 {
     let secs = backend::now_secs();
     1970 + (secs / 31_557_600) as i32
@@ -61,6 +66,7 @@ impl App {
                 self.library
                     .iter()
                     .filter(|m| m.saved && m.liked >= 0)
+                    .filter(|m| !(self.duel.hide_watched && m.watched))
                     .map(|m| (**m).clone())
                     .collect()
             } else {
@@ -99,7 +105,20 @@ impl App {
 
             let (from_y, to_y) = self.duel.parsed_years();
             let filtered = if self.picks_saved_only {
-                raw_pool
+                // What was saved is wanted: only the filters chosen here narrow it.
+                let mut saved = raw_pool;
+                saved.retain(|m| {
+                    crate::picks_rules::matches_filters(
+                        m,
+                        self.duel.kind.as_deref(),
+                        self.duel.style,
+                        &self.duel.genres,
+                        from_y,
+                        to_y,
+                        current_calendar_year(),
+                    )
+                });
+                saved
             } else {
                 crate::picks_rules::filter_picks(
                     &raw_pool,
@@ -117,12 +136,11 @@ impl App {
                 filtered
             };
             let mut out: Films = ordered.into_iter().map(Arc::new).collect();
-            // Lightweight lexical boost for active moods when embeddings aren't yet warmed.
-            if !self.duel.moods.is_empty() && self.brain.as_ref().is_none_or(|b| b.space.is_none())
-            {
-                let terms: Vec<String> = self
-                    .duel
-                    .moods
+            // Lightweight lexical boost for the moods the taste cannot rank by: it is not
+            // loaded, embeddings aren't yet warmed, or the mood's words could not be embedded.
+            let unread = self.duel.moods_unread(self.brain.as_ref());
+            if !unread.is_empty() {
+                let terms: Vec<String> = unread
                     .iter()
                     .flat_map(|(l, p)| {
                         l.split_whitespace()
@@ -217,7 +235,7 @@ impl App {
             let mut rows: Vec<_> = self.rows.iter().collect();
             rows.sort_by_key(|(id, (name, _))| {
                 let place = match name.as_str() {
-                    "New digital releases" => 0,
+                    backend::NEW_DIGITAL_RELEASES => 0,
                     "Popular movies" => 1,
                     "From the archive" => 2,
                     "Trending movies" => 3,
@@ -247,6 +265,7 @@ impl App {
             resume,
             shelves,
             has_taste,
+            build: PROGRAMME_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
     fn choose(&mut self, channel: Option<usize>) {
@@ -276,13 +295,17 @@ impl App {
             resume,
             shelves,
             has_taste,
+            build,
         } = &*programme;
         if picks && !self.duel.browse {
+            self.reading
+                .refresh(*build, self.brain.as_ref(), &self.duel, pool);
             if let Some(pair) = self.duel_pair(pool) {
-                self.duel_view(ui, pair, pool, available_genres);
+                self.duel_view(ui, pair, available_genres);
                 return;
             }
-            if self.duel.has_active_filters()
+            if self.duel.is_over(pool)
+                || self.duel.has_active_filters()
                 || self.picks_saved_only
                 || !self.duel.moods.is_empty()
             {
@@ -465,8 +488,10 @@ impl App {
                     ui,
                     "That is tonight\u{2019}s duel. Start a new night for fresh pairs.",
                 );
+                // The same new night as the header's: the moods go from the taste too, not
+                // only from the chips.
                 if tab(ui, "New night", false) {
-                    self.duel.reset();
+                    self.start_new_night();
                 }
             }
             if self.anchor.is_some() || self.library.iter().any(|f| f.liked > 0) {
@@ -768,26 +793,13 @@ pub(super) fn continue_subtitle(m: &Media) -> String {
     } else {
         None
     };
-    let left = minutes_left(m);
+    let left = backend::remaining_label(m);
     match (ep, left) {
         (Some(e), Some(l)) => format!("{e} · {l}"),
         (Some(e), None) => e,
         (None, Some(l)) => l,
         (None, None) => "Continue".to_owned(),
     }
-}
-/// How much of a film is left to watch, in words.
-pub(super) fn minutes_left(m: &Media) -> Option<String> {
-    let left = m.duration_ms - m.position_ms;
-    if m.duration_ms <= 0 || left <= 0 {
-        return None;
-    }
-    let minutes = (left + 30_000) / 60_000;
-    Some(if minutes >= 60 {
-        format!("{} h {} min left", minutes / 60, minutes % 60)
-    } else {
-        format!("{minutes} min left")
-    })
 }
 
 /// Space the duel keeps under its cards for the Skip / Neither row and the margin.
@@ -865,6 +877,10 @@ impl Default for Duel {
     }
 }
 impl Duel {
+    /// Back on an open Mood or Filters sheet: it closes. `false` when none is open.
+    pub(super) fn close_sheet(&mut self) -> bool {
+        self.slot.take().is_some()
+    }
     pub fn with_hide_watched(hide_watched: bool) -> Self {
         Self {
             browse: false,
@@ -976,6 +992,13 @@ impl Duel {
         let mut it = order.into_iter();
         Some((it.next()?.clone(), it.next()?.clone()))
     }
+    /// Whether a night with no pair left is one that played out, rather than filters that leave
+    /// too little to choose from: the pool has a pair, but every title in it had its turn (or
+    /// titles left it since the votes).
+    pub fn is_over(&self, pool: &[Film]) -> bool {
+        self.pair(pool).is_none()
+            && (pool.len() >= 2 || (self.votes > 0 && !self.has_active_filters()))
+    }
     /// The winner stays and joins the shortlist; the loser is out for tonight.
     pub fn keep(&mut self, winner: &Film, loser: &Film) {
         self.votes += 1;
@@ -1005,6 +1028,26 @@ impl Duel {
     }
     pub fn wins(&self, m: &Film) -> u32 {
         self.wins.get(&m.key()).copied().unwrap_or(0)
+    }
+    /// Where the mood `label` stands among tonight's, if it is on (case aside, as the chips).
+    pub fn mood_at(&self, label: &str) -> Option<usize> {
+        self.moods
+            .iter()
+            .position(|(l, _)| l.eq_ignore_ascii_case(label))
+    }
+    /// Tonight's moods that `taste` cannot rank by.
+    fn moods_unread(&self, taste: Option<&brain::Brain>) -> Vec<&(String, String)> {
+        self.moods
+            .iter()
+            .filter(|(l, _)| taste.is_none_or(|b| b.space.is_none() || !b.has_mood(l)))
+            .collect()
+    }
+    /// Fresh pairs from a pool that changed (a reload), the same night: the votes go, the
+    /// moods stay on, as they do in the taste the pool is ranked by.
+    pub fn restart(&mut self) {
+        let moods = std::mem::take(&mut self.moods);
+        self.reset();
+        self.moods = moods;
     }
     /// A new night: forget every vote, shortlist and active moods, keeping filters & view choice.
     pub fn reset(&mut self) {
@@ -1333,6 +1376,11 @@ fn fit_genres_label(ui: &Ui, genres: &[String], max_w: f32) -> Option<String> {
         Some(genres[0].clone())
     }
 }
+/// The buttons at the foot of a popover, from the right: one row, not the height that is left.
+fn popover_foot(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let row = vec2(ui.available_width(), 38.);
+    ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), add);
+}
 /// Empty Shortlist card sized identically in height (`60 px`) to filled `shortlist_card`
 /// entries so the page never jumps when the first title is kept.
 fn shortlist_empty_card(ui: &mut Ui, lamp: C) {
@@ -1446,6 +1494,111 @@ fn why_text(why: brain::Why) -> String {
         brain::Why::Fits => "Fits your taste tonight".into(),
     }
 }
+/// What the duel shows of the taste, worked out when something changes it and not on every
+/// frame: a card's words alone compare the title with everything liked.
+#[derive(Default)]
+pub(in crate::app) struct Reading {
+    /// What it was made from: the programme (built anew whenever the taste or the pool changes),
+    /// the votes and skips, and the size of the shortlist.
+    of: Option<(u64, u32, usize)>,
+    /// How many of the five taste lamps are lit.
+    lamps: usize,
+    leaning: Vec<String>,
+    /// The typical title of the pool, which a match is measured against.
+    reference: Vec<f64>,
+    /// Each title's match in percent, and what a card says it feels like and why it is there.
+    matches: std::collections::HashMap<String, u32>,
+    words: std::collections::HashMap<String, (Vec<String>, String)>,
+    #[cfg(test)]
+    made: usize,
+}
+impl Reading {
+    fn refresh(&mut self, build: u64, taste: Option<&brain::Brain>, duel: &Duel, pool: &[Film]) {
+        let of = Some((build, duel.vote_spin, duel.shortlist.len()));
+        if self.of == of {
+            return;
+        }
+        self.of = of;
+        self.matches.clear();
+        self.words.clear();
+        #[cfg(test)]
+        {
+            self.made += 1;
+        }
+        let pool_media: Vec<Media> = pool.iter().take(80).map(|m| (**m).clone()).collect();
+        self.reference = taste.map(|b| b.reference(&pool_media)).unwrap_or_default();
+        self.lamps = if let Some(b) = taste {
+            let learned = (b.learning(&pool_media, &self.reference) * 5.0).round() as usize;
+            learned.max(duel.votes as usize).min(5)
+        } else {
+            (duel.votes as usize).min(5)
+        };
+        self.leaning = taste
+            .map(|b| b.leaning().into_iter().map(|(l, _)| l).collect())
+            .unwrap_or_default();
+        if self.leaning.is_empty() && !duel.shortlist.is_empty() {
+            let mut gcounts: std::collections::HashMap<String, usize> = Default::default();
+            for m in &duel.shortlist {
+                for g in crate::picks_rules::genre_choices(m) {
+                    *gcounts.entry(g).or_default() += 1;
+                }
+            }
+            let mut gvec: Vec<(String, usize)> = gcounts.into_iter().collect();
+            gvec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            self.leaning = gvec.into_iter().take(2).map(|(g, _)| g).collect();
+        }
+    }
+    fn match_pct(&mut self, taste: Option<&brain::Brain>, duel: &Duel, m: &Film) -> u32 {
+        if let Some(pct) = self.matches.get(&m.key()) {
+            return *pct;
+        }
+        #[cfg(test)]
+        {
+            self.made += 1;
+        }
+        let pct = match taste.filter(|_| !self.reference.is_empty()) {
+            Some(b) => {
+                let p = b.match_of(m, &self.reference);
+                (p * 100.0).round().clamp(52.0, 99.0) as u32
+            }
+            None => (72 + (duel.wins(m) * 5).min(24)).min(98),
+        };
+        self.matches.insert(m.key(), pct);
+        pct
+    }
+    /// What the title feels like, and why it is on a card.
+    fn words(
+        &mut self,
+        taste: Option<&brain::Brain>,
+        duel: &Duel,
+        m: &Film,
+    ) -> (Vec<String>, String) {
+        if let Some(words) = self.words.get(&m.key()) {
+            return words.clone();
+        }
+        #[cfg(test)]
+        {
+            self.made += 1;
+        }
+        let mut feels = taste.map(|b| b.feels(m)).unwrap_or_default();
+        if feels.is_empty() {
+            feels = crate::picks_rules::genre_choices(m)
+                .into_iter()
+                .take(2)
+                .collect();
+        }
+        let kept: Vec<Media> = duel.shortlist.iter().map(|k| (**k).clone()).collect();
+        let why = if let Some(w) = taste.and_then(|b| b.why(m, &kept)) {
+            why_text(w)
+        } else if !m.reason.is_empty() && !m.reason.contains("cached catalogs") {
+            m.reason.clone()
+        } else {
+            "Selected for you".into()
+        };
+        self.words.insert(m.key(), (feels.clone(), why.clone()));
+        (feels, why)
+    }
+}
 impl App {
     /// Whether the duel is what Picks shows now, and with which two films.
     fn duel_pair(&self, pool: &[Film]) -> Option<(Film, Film)> {
@@ -1455,21 +1608,12 @@ impl App {
         self.duel.pair(pool)
     }
     fn toggle_picks_mood(&mut self, label: String, phrase: String) {
-        if let Some(i) = self
-            .duel
-            .moods
-            .iter()
-            .position(|(l, _)| l.eq_ignore_ascii_case(&label))
-        {
+        if let Some(i) = self.duel.mood_at(&label) {
             self.duel.moods.remove(i);
-            if let Some(b) = self.brain.as_mut() {
-                let ev = b.set_mood(&label, None);
-                brain::persist(b, Some(&ev));
-            }
-            self.programme = None;
+            self.teach(brain::Lesson::Mood(label, None));
         } else {
+            // The films follow once the words are embedded (`Msg::MoodApplied`).
             self.duel.moods.push((label.clone(), phrase.clone()));
-            self.programme = None;
             self.jobs.run(async move {
                 let emb = if crate::picks_ai::failed() {
                     None
@@ -1481,88 +1625,25 @@ impl App {
         }
     }
     fn clear_picks_moods(&mut self) {
-        self.duel.moods.clear();
+        let moods = std::mem::take(&mut self.duel.moods);
         if let Some(b) = self.brain.as_mut() {
             for ev in b.clear_moods() {
                 brain::persist(b, Some(&ev));
+            }
+        } else {
+            for (label, _) in moods {
+                self.teach(brain::Lesson::Mood(label, None));
             }
         }
         self.programme = None;
     }
-    fn start_new_night(&mut self) {
-        self.picks_session = self.picks_session.saturating_add(1);
+    pub(super) fn start_new_night(&mut self) {
+        self.picks_session = brain::new_night();
         if let Some(b) = self.brain.as_mut() {
-            for ev in b.clear_moods() {
-                brain::persist(b, Some(&ev));
-            }
             b.set_session(self.picks_session);
         }
         self.duel.reset();
         self.programme = None;
-    }
-    fn compute_picks_signals(&self, pool: &[Film]) -> (usize, Vec<String>, Vec<f64>) {
-        let pool_media: Vec<Media> = pool.iter().take(80).map(|m| (**m).clone()).collect();
-        let reference = self
-            .brain
-            .as_ref()
-            .map(|b| b.reference(&pool_media))
-            .unwrap_or_default();
-        let lamps = if let Some(b) = self.brain.as_ref() {
-            let learned = (b.learning(&pool_media, &reference) * 5.0).round() as usize;
-            learned.max(self.duel.votes as usize).min(5)
-        } else {
-            (self.duel.votes as usize).min(5)
-        };
-        let mut leaning: Vec<String> = self
-            .brain
-            .as_ref()
-            .map(|b| b.leaning().into_iter().map(|(l, _)| l).collect())
-            .unwrap_or_default();
-        if leaning.is_empty() && !self.duel.shortlist.is_empty() {
-            let mut gcounts: std::collections::HashMap<String, usize> = Default::default();
-            for m in &self.duel.shortlist {
-                for g in crate::picks_rules::genre_choices(m) {
-                    *gcounts.entry(g).or_default() += 1;
-                }
-            }
-            let mut gvec: Vec<(String, usize)> = gcounts.into_iter().collect();
-            gvec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            leaning = gvec.into_iter().take(2).map(|(g, _)| g).collect();
-        }
-        (lamps, leaning, reference)
-    }
-    fn card_match_pct(&self, m: &Film, reference: &[f64]) -> u32 {
-        if let Some(b) = self.brain.as_ref() {
-            if !reference.is_empty() {
-                let p = b.match_of(m, reference);
-                return (p * 100.0).round().clamp(52.0, 99.0) as u32;
-            }
-        }
-        let wins = self.duel.wins(m);
-        (72 + (wins * 5).min(24)).min(98)
-    }
-    fn card_feels(&self, m: &Film) -> Vec<String> {
-        let mut feels = self.brain.as_ref().map(|b| b.feels(m)).unwrap_or_default();
-        if feels.is_empty() {
-            feels = crate::picks_rules::genre_choices(m)
-                .into_iter()
-                .take(2)
-                .collect();
-        }
-        feels
-    }
-    fn card_why(&self, m: &Film) -> String {
-        if let Some(b) = self.brain.as_ref() {
-            let kept: Vec<Media> = self.duel.shortlist.iter().map(|k| (**k).clone()).collect();
-            if let Some(w) = b.why(m, &kept) {
-                return why_text(w);
-            }
-        }
-        if !m.reason.is_empty() && !m.reason.contains("cached catalogs") {
-            m.reason.clone()
-        } else {
-            "Selected for you".into()
-        }
     }
     fn picks_header(
         &mut self,
@@ -1623,6 +1704,17 @@ impl App {
                 orb_tip(ui, &cap_resp, cap_resp.rect, &meter_tip);
             });
             ui.add_space(6.);
+            let hint = if votes == 0 {
+                "Keep the one you\u{2019}d rather watch. Picks learns as you go."
+            } else {
+                "Getting to know tonight\u{2026}"
+            };
+            let hint = RichText::new(hint).size(14.).color(GREY);
+            // Alone, the hint wraps on a narrow phone; in the row it would run off the screen.
+            if leaning.is_empty() && moods.is_empty() {
+                ui.label(hint);
+                return;
+            }
             scroller(ui, ScrollArea::horizontal())
                 .id_salt("picks-leaning-row")
                 .show(ui, |ui| {
@@ -1634,12 +1726,7 @@ impl App {
                                 mood_tag(ui, tag_word);
                             }
                         } else {
-                            let hint = if votes == 0 {
-                                "Keep the one you\u{2019}d rather watch. Picks learns as you go."
-                            } else {
-                                "Getting to know tonight\u{2026}"
-                            };
-                            ui.label(RichText::new(hint).size(14.).color(GREY));
+                            ui.label(hint);
                         }
                         for (label, _) in &moods {
                             let p_chip = Pill::new(label)
@@ -1694,25 +1781,23 @@ impl App {
                         Some(PicksSlot::Mood)
                     };
                 }
-                if !saved_only {
-                    let flabel = if compact {
-                        "Filters"
+                let flabel = if compact {
+                    "Filters"
+                } else {
+                    filter_label.as_str()
+                };
+                let flt_on = slot == Some(PicksSlot::Filters) || has_filters;
+                let flt_p = Pill::new(flabel)
+                    .icon(&icons::SLIDERS)
+                    .size(size)
+                    .on(flt_on);
+                if activate(pill(ui, lamp, flt_p)) {
+                    *next_arm = false;
+                    *next_slot = if slot == Some(PicksSlot::Filters) {
+                        None
                     } else {
-                        filter_label.as_str()
+                        Some(PicksSlot::Filters)
                     };
-                    let flt_on = slot == Some(PicksSlot::Filters) || has_filters;
-                    let flt_p = Pill::new(flabel)
-                        .icon(&icons::SLIDERS)
-                        .size(size)
-                        .on(flt_on);
-                    if activate(pill(ui, lamp, flt_p)) {
-                        *next_arm = false;
-                        *next_slot = if slot == Some(PicksSlot::Filters) {
-                            None
-                        } else {
-                            Some(PicksSlot::Filters)
-                        };
-                    }
                 }
                 if *next_arm {
                     let reset = Pill::new("Reset tonight")
@@ -1817,7 +1902,11 @@ impl App {
                 let scrim = ui.interact(screen, Id::unique("picks-pop-scrim"), Sense::click());
                 let w = (screen.width() - 32.).min(580.);
                 let top = (anchor_bottom + 8.).min(screen.bottom() - 260.).max(72.);
+                // As tall as what it held on the frame before, up to the room there is.
                 let max_h = (screen.bottom() - top - 18.).clamp(220., 520.);
+                let tall_id = Id::unique(("picks-popover-tall", slot == PicksSlot::Mood));
+                let tall = ui.data(|d| d.get_temp::<f32>(tall_id));
+                let max_h = tall.map_or(max_h, |h| (h + 36.).min(max_h));
                 let right_x = (screen.right() - 24.).max(screen.left() + w + 16.);
                 let card = Rect::from_min_max(pos2(right_x - w, top), pos2(right_x, top + max_h));
                 if scrim.clicked()
@@ -1836,7 +1925,7 @@ impl App {
                 rim(p, card, 22., edge(), sheen(), 1.);
 
                 let mut inner = ui.new_child(UiBuilder::new().max_rect(card.shrink(18.)));
-                ScrollArea::vertical()
+                let held = ScrollArea::vertical()
                     .id_salt("picks-popover-scroll")
                     .auto_shrink([false, false])
                     .show(&mut inner, |ui| {
@@ -1895,7 +1984,7 @@ impl App {
                                         toggle_mood = Some((text.clone(), text));
                                     }
                                 });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                popover_foot(ui, |ui| {
                                     ui.spacing_mut().item_spacing.x = 8.;
                                     if activate(pill(
                                         ui,
@@ -2052,7 +2141,7 @@ impl App {
                                         }
                                     }
                                 });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                popover_foot(ui, |ui| {
                                     ui.spacing_mut().item_spacing.x = 8.;
                                     if activate(pill(
                                         ui,
@@ -2081,6 +2170,11 @@ impl App {
                             }
                         }
                     });
+                let h = held.content_size.y.ceil();
+                if tall != Some(h) {
+                    ui.data_mut(|d| d.insert_temp(tall_id, h));
+                    ui.ctx().request_discard("the Picks popover was measured");
+                }
             });
 
         if close {
@@ -2108,7 +2202,8 @@ impl App {
     }
     fn duel_empty_view(&mut self, ui: &mut Ui, pool: &[Film], available_genres: &[String]) {
         self.accent = MIST;
-        let (lamps, leaning, _) = self.compute_picks_signals(pool);
+        let (lamps, leaning) = (self.reading.lamps, self.reading.leaning.clone());
+        let over = self.duel.is_over(pool);
         let mut hdr_bottom = 140.;
         inset(ui, |ui| {
             let compact = ui.available_width() < 700.;
@@ -2116,20 +2211,24 @@ impl App {
             hdr_bottom = self.picks_header(ui, lamps, &leaning, compact).bottom();
             ui.add_space(48.);
             ui.vertical_centered(|ui| {
-                ui.label(heading("Nothing matches these filters", head(22.), WHITE));
+                let (says, more, act) = if over {
+                    (
+                        "That is tonight\u{2019}s duel",
+                        "Every title here had its turn. Start a new night for fresh pairs.",
+                        Pill::new("New night").icon(&icons::MOON),
+                    )
+                } else {
+                    (
+                        "Nothing matches these filters",
+                        "Loosen a filter or clear tonight\u{2019}s moods to see fresh pairs.",
+                        Pill::new("Clear filters").icon(&icons::UNDO),
+                    )
+                };
+                ui.label(heading(says, head(22.), WHITE));
                 ui.add_space(8.);
-                line(
-                    ui,
-                    "Loosen a filter or clear tonight\u{2019}s moods to see fresh pairs.",
-                );
+                line(ui, more);
                 ui.add_space(16.);
-                let clear_resp = pill(
-                    ui,
-                    MIST,
-                    Pill::new("Clear filters")
-                        .icon(&icons::UNDO)
-                        .look(Look::Accent),
-                );
+                let clear_resp = pill(ui, MIST, act.look(Look::Accent));
                 if ui
                     .ctx()
                     .data_mut(|d| d.remove_temp::<bool>(Id::unique(SEED)))
@@ -2138,21 +2237,24 @@ impl App {
                     clear_resp.request_focus();
                 }
                 if activate(clear_resp) {
-                    self.duel.clear_filters();
-                    self.picks_saved_only = false;
-                    self.clear_picks_moods();
+                    if over {
+                        self.start_new_night();
+                    } else {
+                        self.duel.clear_filters();
+                        self.picks_saved_only = false;
+                        self.clear_picks_moods();
+                    }
                 }
             });
+            if !self.duel.shortlist.is_empty() {
+                ui.add_space(28.);
+                self.duel_shortlist(ui);
+                ui.add_space(20.);
+            }
         });
         self.picks_popovers(ui.ctx(), hdr_bottom, available_genres);
     }
-    fn duel_view(
-        &mut self,
-        ui: &mut Ui,
-        pair: (Film, Film),
-        pool: &[Film],
-        available_genres: &[String],
-    ) {
+    fn duel_view(&mut self, ui: &mut Ui, pair: (Film, Film), available_genres: &[String]) {
         let (a, b) = pair;
         self.selection = None;
         // Tint the room and each card from the backdrops (left, else right, else default lamp),
@@ -2176,13 +2278,10 @@ impl App {
             self.wash = Some((scene.wash, 0.72));
         }
 
-        let (lamps, leaning, reference) = self.compute_picks_signals(pool);
+        let (lamps, leaning) = (self.reading.lamps, self.reading.leaning.clone());
         let mut verdict: Option<(usize, Verdict)> = None;
         let mut pass: Option<bool> = None;
         let mut hdr_bottom = 140.;
-        let mut short_open: Option<Film> = None;
-        let mut short_play: Option<Film> = None;
-        let mut short_remove: Option<String> = None;
 
         inset(ui, |ui| {
             let w = ui.available_width();
@@ -2210,8 +2309,7 @@ impl App {
                     let second =
                         Rect::from_min_size(pos2(row.right() - cw, row.top()), vec2(cw, ch));
 
-                    if let Some(v) = self.duel_card(ui, 0, first, &a, &reference, left_lamp, false)
-                    {
+                    if let Some(v) = self.duel_card(ui, 0, first, &a, left_lamp, false) {
                         verdict = Some((0, v));
                     }
                     // VS glass medallion with 180° flip pulse on vote.
@@ -2237,9 +2335,7 @@ impl App {
                         );
                         p.text(r.center(), Align2::CENTER_CENTER, "VS", display(15.), WHITE);
                     }
-                    if let Some(v) =
-                        self.duel_card(ui, 1, second, &b, &reference, right_lamp, false)
-                    {
+                    if let Some(v) = self.duel_card(ui, 1, second, &b, right_lamp, false) {
                         verdict = Some((1, v));
                     }
                 });
@@ -2254,9 +2350,7 @@ impl App {
                     } else {
                         (&b, right_lamp)
                     };
-                    if let Some(v) =
-                        self.duel_card(ui, side, card_rect, film, &reference, lamp, true)
-                    {
+                    if let Some(v) = self.duel_card(ui, side, card_rect, film, lamp, true) {
                         verdict = Some((side, v));
                     }
                 });
@@ -2309,44 +2403,7 @@ impl App {
                 });
             });
 
-            // Rich Shortlist bar (empty glass card sized like filled cards, or filled cards).
-            ui.add_space(6.);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 7.;
-                let (ir, _) = ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
-                icons::paint(ui.painter(), ir, &icons::TROPHY, AMBER, false);
-                ui.label(RichText::new("Shortlist").font(strong(15.)).color(GREY));
-            });
-            if self.duel.shortlist.is_empty() {
-                shortlist_empty_card(ui, self.accent);
-            } else {
-                let mut list = self.duel.shortlist.clone();
-                list.sort_by_key(|x| std::cmp::Reverse(self.duel.wins(x)));
-                let best_wins = list.first().map(|m| self.duel.wins(m)).unwrap_or(0);
-                let lamp = self.accent;
-                scroller(ui, ScrollArea::horizontal())
-                    .id_salt("duel-shortlist-rich")
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.;
-                            for m in &list {
-                                let pct = self.card_match_pct(m, &reference);
-                                let star = best_wins >= 2 && self.duel.wins(m) == best_wins;
-                                let (open_m, play_m, rm_m) =
-                                    self.shortlist_card(ui, m, pct, star, lamp);
-                                if open_m {
-                                    short_open = Some(m.clone());
-                                }
-                                if play_m {
-                                    short_play = Some(m.clone());
-                                }
-                                if rm_m {
-                                    short_remove = Some(m.key());
-                                }
-                            }
-                        });
-                    });
-            }
+            self.duel_shortlist(ui);
             ui.add_space(20.);
         });
 
@@ -2372,33 +2429,15 @@ impl App {
             });
         }
 
-        if let Some(m) = short_open {
-            self.open(m);
-        } else if let Some(m) = short_play {
-            if let Some(b) = self.brain.as_mut() {
-                let ev = b.play(&m);
-                brain::persist(b, Some(&ev));
-            }
-            self.play(&m, None, false);
-        } else if let Some(key) = short_remove {
-            self.duel.remove_from_shortlist(&key);
-        }
-
         match (verdict, pass) {
             (Some((side, Verdict::Keep)), _) => {
                 let (win, lose) = if side == 0 { (&a, &b) } else { (&b, &a) };
                 self.duel.keep(win, lose);
-                if let Some(b) = self.brain.as_mut() {
-                    let ev = b.keep(win, lose);
-                    brain::persist(b, Some(&ev));
-                }
+                self.teach(brain::Lesson::Keep(win.clone(), lose.clone()));
             }
             (Some((side, Verdict::Play)), _) => {
                 let m = if side == 0 { a } else { b };
-                if let Some(b) = self.brain.as_mut() {
-                    let ev = b.play(&m);
-                    brain::persist(b, Some(&ev));
-                }
+                self.teach(brain::Lesson::Play(m.clone()));
                 self.play(&m, None, false);
             }
             (Some((side, Verdict::Details)), _) => self.open(if side == 0 { a } else { b }),
@@ -2406,7 +2445,7 @@ impl App {
                 let m = if side == 0 { &a } else { &b };
                 let clips = card_trailers(self.extra(m));
                 if !clips.is_empty() {
-                    self.play_trailer(m.name.clone(), clips, 0);
+                    self.play_any_trailer(m.name.clone(), clips, 0);
                 }
             }
             (Some((side, Verdict::Save)), _) => {
@@ -2425,13 +2464,61 @@ impl App {
             (None, Some(neither)) => {
                 self.duel.pass(&a, &b, neither);
                 if neither {
-                    if let Some(b_brain) = self.brain.as_mut() {
-                        let ev = b_brain.neither(&a, &b);
-                        brain::persist(b_brain, Some(&ev));
-                    }
+                    self.teach(brain::Lesson::Neither(a, b));
                 }
             }
             (None, None) => {}
+        }
+    }
+    /// Tonight's Shortlist, best first (an empty glass card, as tall as a filled one, before
+    /// the first vote).
+    fn duel_shortlist(&mut self, ui: &mut Ui) {
+        ui.add_space(6.);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 7.;
+            let (ir, _) = ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
+            icons::paint(ui.painter(), ir, &icons::TROPHY, AMBER, false);
+            ui.label(RichText::new("Shortlist").font(strong(15.)).color(GREY));
+        });
+        if self.duel.shortlist.is_empty() {
+            shortlist_empty_card(ui, self.accent);
+            return;
+        }
+        let mut list = self.duel.shortlist.clone();
+        list.sort_by_key(|x| std::cmp::Reverse(self.duel.wins(x)));
+        let best_wins = list.first().map(|m| self.duel.wins(m)).unwrap_or(0);
+        let lamp = self.accent;
+        let mut open: Option<Film> = None;
+        let mut play: Option<Film> = None;
+        let mut remove: Option<String> = None;
+        scroller(ui, ScrollArea::horizontal())
+            .id_salt("duel-shortlist-rich")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.;
+                    for m in &list {
+                        let pct = self.reading.match_pct(self.brain.as_ref(), &self.duel, m);
+                        let star = best_wins >= 2 && self.duel.wins(m) == best_wins;
+                        let (open_m, play_m, rm_m) = self.shortlist_card(ui, m, pct, star, lamp);
+                        if open_m {
+                            open = Some(m.clone());
+                        }
+                        if play_m {
+                            play = Some(m.clone());
+                        }
+                        if rm_m {
+                            remove = Some(m.key());
+                        }
+                    }
+                });
+            });
+        if let Some(m) = open {
+            self.open(m);
+        } else if let Some(m) = play {
+            self.teach(brain::Lesson::Play(m.clone()));
+            self.play(&m, None, false);
+        } else if let Some(key) = remove {
+            self.duel.remove_from_shortlist(&key);
         }
     }
     /// One rich Shortlist card: 84×48 landscape thumbnail + 3px lamp match bar, title, Play & Remove orbs.
@@ -2547,7 +2634,6 @@ impl App {
         side: usize,
         r: Rect,
         m: &Film,
-        reference: &[f64],
         card_lamp: C,
         compact: bool,
     ) -> Option<Verdict> {
@@ -2613,9 +2699,9 @@ impl App {
             .map(|(tex, _)| tex);
         let clips = card_trailers(extra.as_deref());
         let director = card_director(extra.as_deref());
-        let match_pct = self.card_match_pct(m, reference);
-        let feels = self.card_feels(m);
-        let why = self.card_why(m);
+        let taste = self.brain.as_ref();
+        let match_pct = self.reading.match_pct(taste, &self.duel, m);
+        let (feels, why) = self.reading.words(taste, &self.duel, m);
         let wins = self.duel.wins(m);
 
         let p = ui.painter();
@@ -3100,6 +3186,65 @@ mod tests {
         assert_eq!(h(352., 100.), 316.8);
         assert_eq!(h(200., 50.), 300.);
     }
+    /// Regression: a reload (an add-on installed, an account sync) took the mood chips away
+    /// while the taste kept ranking by the moods; a mood turned off before its embedding
+    /// answered came back on in the taste.
+    #[test]
+    fn a_reload_keeps_tonights_moods_and_a_new_night_drops_them() {
+        let pool: Films = (1..=3).map(film).collect();
+        let mut duel = Duel::default();
+        duel.moods.push(("Cozy".into(), "warm and gentle".into()));
+        duel.keep(&pool[0], &pool[1]);
+        duel.restart();
+        assert_eq!(duel.votes, 0);
+        assert_eq!(duel.mood_at("cozy"), Some(0));
+        duel.reset();
+        assert_eq!(duel.mood_at("Cozy"), None);
+    }
+    /// Regression: with a fitted taste a mood whose words could not be embedded did nothing at
+    /// all, while its chip stayed lit.
+    #[test]
+    fn a_mood_the_taste_does_not_have_falls_back_to_its_words() {
+        let mut duel = Duel::default();
+        duel.moods.push(("Cosy".into(), "warm and gentle".into()));
+        duel.moods.push(("Dark".into(), "grim".into()));
+        let unread = |b: Option<&brain::Brain>| {
+            let of = duel.moods_unread(b);
+            of.iter().map(|(l, _)| l.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(unread(None), ["Cosy", "Dark"]);
+        let mut taste = brain::Brain::default();
+        taste.set_mood("dark", Some(vec![0.; crate::picks_ai::DIM]));
+        assert_eq!(unread(Some(&taste)), ["Cosy", "Dark"], "nothing fitted yet");
+        taste.space = Some(brain::Space::default());
+        assert_eq!(unread(Some(&taste)), ["Cosy"]);
+    }
+    /// Regression: the whole reading (140 feature vectors, and every liked title for each card)
+    /// was made again on every frame.
+    #[test]
+    fn the_taste_is_read_once_until_something_changes() {
+        let pool: Films = (1..=4).map(film).collect();
+        let taste = brain::Brain::default();
+        let mut duel = Duel::default();
+        let mut reading = Reading::default();
+        let mut frame = |build: u64, duel: &Duel| {
+            reading.refresh(build, Some(&taste), duel, &pool);
+            for m in &pool[..2] {
+                assert!((52..=99).contains(&reading.match_pct(Some(&taste), duel, m)));
+                assert!(!reading.words(Some(&taste), duel, m).1.is_empty());
+            }
+            reading.made
+        };
+        let once = frame(1, &duel);
+        assert_eq!(frame(1, &duel), once);
+        // A vote, a new programme and a changed shortlist are each read again.
+        duel.keep(&pool[0], &pool[1]);
+        assert_eq!(frame(1, &duel), 2 * once);
+        assert_eq!(frame(2, &duel), 3 * once);
+        duel.remove_from_shortlist(&pool[0].key());
+        assert_eq!(frame(2, &duel), 4 * once);
+        assert_eq!(frame(2, &duel), 4 * once);
+    }
     #[test]
     fn duel_pairs_the_first_two_and_needs_two() {
         let pool: Films = (1..=3).map(film).collect();
@@ -3154,6 +3299,24 @@ mod tests {
         assert!(duel.browse, "the viewer's choice of view stays");
         assert_eq!((duel.votes, duel.shortlist.len()), (0, 0));
         assert_eq!(names(duel.pair(&pool)), pair("Film 1", "Film 2"));
+    }
+    /// Regression: with "Saved only", a filter or a mood on, the last vote ended on "Nothing
+    /// matches these filters" and the winner was nowhere.
+    #[test]
+    fn a_duel_voted_to_its_end_is_over_not_filtered_away() {
+        let pool: Films = [1, 2, 3].map(film).to_vec();
+        let mut duel = Duel::default();
+        assert!(!duel.is_over(&pool), "a pair is left");
+        duel.keep(&pool[0], &pool[1]);
+        assert!(!duel.is_over(&pool));
+        duel.keep(&pool[0], &pool[2]);
+        assert!(duel.pair(&pool).is_none() && duel.is_over(&pool));
+        // The loser was unsaved since: still over. A filter that hides the rest is a filter.
+        assert!(duel.is_over(&pool[..1]));
+        duel.kind = Some("series".into());
+        assert!(!duel.is_over(&[]));
+        // No vote and fewer than two titles: the filters left too little.
+        assert!(!Duel::default().is_over(&pool[..1]));
     }
     #[test]
     fn a_film_that_leaves_the_pool_is_not_paired() {

@@ -156,6 +156,12 @@ impl<'a> Bits<'a> {
     }
 }
 
+/// Bits of one block's start position in `blkstrtinfo` (E2.3.2.27):
+/// 4 + ceil(log2(words per frame)).
+fn block_start_bits(frame_words: usize) -> usize {
+    4 + frame_words.max(1).next_power_of_two().trailing_zeros() as usize
+}
+
 // ---------------------------------------------------------------------------
 // CRC-16 (x^16 + x^15 + x^2 + 1), as used by crc1 / crc2.
 // ---------------------------------------------------------------------------
@@ -288,7 +294,7 @@ struct Cpx {
     im: f32,
 }
 
-struct Imdct {
+pub(super) struct Imdct {
     n: usize,
     tcos: Vec<f32>,
     tsin: Vec<f32>,
@@ -299,7 +305,7 @@ struct Imdct {
 }
 
 impl Imdct {
-    fn new(n: usize) -> Self {
+    pub(super) fn new(n: usize) -> Self {
         let n4 = n / 4;
         let bits = n4.trailing_zeros();
         let mut tcos = Vec::with_capacity(n4);
@@ -363,7 +369,7 @@ impl Imdct {
 
     /// Middle half (n/2 samples) of the n-point IMDCT of `input` (n/2
     /// coefficients): `out[i] = -sum_k X[k] cos(2pi/n (i + n/4 + 1/2 + n/4)(k + 1/2))`.
-    fn half(&mut self, input: &[f32], out: &mut [f32]) {
+    pub(super) fn half(&mut self, input: &[f32], out: &mut [f32]) {
         let n2 = self.n / 2;
         let n4 = self.n / 4;
         let n8 = self.n / 8;
@@ -1038,10 +1044,7 @@ impl Core {
             };
         }
         if nblocks > 1 && br.get1() {
-            // blkstrtinfo: (nblks - 1) * (4 + ceil(log2(frame words)))
-            let words = self.frame_words.saturating_sub(2).max(1);
-            let log2 = (usize::BITS - 1 - words.leading_zeros()) as usize;
-            br.skip((nblocks - 1) * (4 + log2));
+            br.skip((nblocks - 1) * block_start_bits(self.frame_words));
         }
         for ch in 1..=self.fbw {
             self.first_spx_coords[ch] = true;
@@ -2668,6 +2671,20 @@ fn window_overlap(out: &mut [f32], delay: &[f32; 128], cur: &[f32], win: &[f32; 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_start_info_width_follows_the_standard() {
+        for (words, bits) in [
+            (256, 8),
+            (257, 9),
+            (384, 9),
+            (512, 9),
+            (768, 10),
+            (1024, 10),
+        ] {
+            assert_eq!(block_start_bits(words), 4 + bits, "{words} words");
+        }
+    }
 
     #[test]
     fn table_crc16_matches_the_bitwise_definition() {

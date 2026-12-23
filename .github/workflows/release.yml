@@ -7,13 +7,14 @@
 # package was installed with the real installer and started from its installed place, the signed
 # APKs install over the published ones (same package and key, higher versionCode), and the privacy
 # check finds no key, secret or local path in any file.
-# Run manually from Actions with "publish" off to only build (saved as an artifact).
+# Run manually from Actions to only build: any branch never publishes; main with "publish" off does
+# not either. The packages are the run's release-* artifacts (90 days, open to any signed-in GitHub
+# user: the repository is public), the APKs signed with the release key.
 # Secrets: ANDROID_KEYSTORE_B64 (the release keystore, base64) and ANDROID_KEYSTORE_PASSWORD, seen
 # only by the signing job; for accounts VEYLO_FIREBASE_API_KEY, VEYLO_FIREBASE_PROJECT and
 # VEYLO_GOOGLE_WEB_CLIENT (apps/veylo/firebase), seen only by the build steps, which compile them in
-# (apps/veylo/build.rs reads them; nothing prints them); VEYLO_SENTRY_DSN likewise; SENTRY_AUTH_TOKEN
-# only by the debug-symbol upload steps (and the privacy check, which makes sure it is in no release
-# file). A build without the Firebase ones has no Account section.
+# (apps/veylo/build.rs reads them; nothing prints them). A build without the Firebase ones has no
+# Account section.
 # Third-party actions are pinned to full commit SHAs (the tag they were taken from in a comment).
 name: release
 on:
@@ -34,6 +35,10 @@ on:
       - "THIRD_PARTY_LICENSES.md"
       - "install.sh"
       - "install.ps1"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - ".github/scripts/**"
       - ".github/workflows/release.yml"
       - ".github/workflows/ci.yml"
   workflow_dispatch:
@@ -51,11 +56,6 @@ env:
   NDK_VERSION: 28.2.13676358
   BUILD_TOOLS_VERSION: 36.0.0
   ANDROID_PLATFORM: android-36
-  SENTRY_CLI_VERSION: 0.51.0
-  # Whether the token exists; the token itself reaches only the upload steps.
-  HAS_SENTRY_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN != '' }}
-  SENTRY_ORG: veylo-sza
-  SENTRY_PROJECT: veylo-flutter
   VEYLO_PUBLISH: "0"
   CARGO_TERM_COLOR: never
 jobs:
@@ -155,19 +155,10 @@ jobs:
         env:
           VEYLO_TARGET: android-${{ matrix.abi }}
           VEYLO_SIGN: "0"
-          VEYLO_SYMBOLS_DIR: ${{ runner.temp }}/symbols
           VEYLO_FIREBASE_API_KEY: ${{ secrets.VEYLO_FIREBASE_API_KEY }}
           VEYLO_FIREBASE_PROJECT: ${{ secrets.VEYLO_FIREBASE_PROJECT }}
           VEYLO_GOOGLE_WEB_CLIENT: ${{ secrets.VEYLO_GOOGLE_WEB_CLIENT }}
-          VEYLO_SENTRY_DSN: ${{ secrets.VEYLO_SENTRY_DSN }}
         run: tools/release.sh
-      - name: Upload debug symbols to Sentry
-        if: env.HAS_SENTRY_TOKEN == 'true'
-        env:
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-        run: |
-          npm install -g "sentry@$SENTRY_CLI_VERSION" >/dev/null
-          sentry debug-files upload "$RUNNER_TEMP/symbols" || echo "::warning::debug symbol upload failed"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: android-unsigned-${{ matrix.abi }}
@@ -310,11 +301,9 @@ jobs:
       - name: Build the Linux package
         env:
           VEYLO_TARGET: linux-${{ matrix.arch }}
-          VEYLO_SYMBOLS_DIR: ${{ runner.temp }}/symbols
           VEYLO_FIREBASE_API_KEY: ${{ secrets.VEYLO_FIREBASE_API_KEY }}
           VEYLO_FIREBASE_PROJECT: ${{ secrets.VEYLO_FIREBASE_PROJECT }}
           VEYLO_GOOGLE_WEB_CLIENT: ${{ secrets.VEYLO_GOOGLE_WEB_CLIENT }}
-          VEYLO_SENTRY_DSN: ${{ secrets.VEYLO_SENTRY_DSN }}
         run: tools/release.sh
       - name: Install with install.sh and launch the installed copy
         env:
@@ -345,13 +334,6 @@ jobs:
           if [ -e "$RUNNER_TEMP/veylo-data/last-panic.txt" ]; then
             echo "::error::Veylo panicked"; exit 1
           fi
-      - name: Upload debug symbols to Sentry
-        if: env.HAS_SENTRY_TOKEN == 'true'
-        env:
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-        run: |
-          npm install -g "sentry@$SENTRY_CLI_VERSION" >/dev/null
-          sentry debug-files upload "$RUNNER_TEMP/symbols" || echo "::warning::debug symbol upload failed"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-linux-${{ matrix.arch }}
@@ -384,11 +366,9 @@ jobs:
       - name: Build the Windows zip
         env:
           VEYLO_TARGET: windows-x64
-          VEYLO_SYMBOLS_DIR: ${{ runner.temp }}/symbols
           VEYLO_FIREBASE_API_KEY: ${{ secrets.VEYLO_FIREBASE_API_KEY }}
           VEYLO_FIREBASE_PROJECT: ${{ secrets.VEYLO_FIREBASE_PROJECT }}
           VEYLO_GOOGLE_WEB_CLIENT: ${{ secrets.VEYLO_GOOGLE_WEB_CLIENT }}
-          VEYLO_SENTRY_DSN: ${{ secrets.VEYLO_SENTRY_DSN }}
         run: tools/release.sh
       - name: Install with install.ps1 and launch the installed copy
         shell: pwsh
@@ -432,13 +412,6 @@ jobs:
           $log = (Get-Content $out, $err -Raw -ErrorAction SilentlyContinue) -join "`n"
           if ($log -match 'panicked|Could not create the native GPU window|Could not open the Veylo store') { throw 'Veylo started with errors' }
           if (Test-Path (Join-Path $env:VEYLO_DX_DATA 'last-panic.txt')) { throw 'Veylo panicked' }
-      - name: Upload debug symbols to Sentry
-        if: env.HAS_SENTRY_TOKEN == 'true'
-        env:
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-        run: |
-          npm install -g "sentry@$SENTRY_CLI_VERSION" >/dev/null
-          sentry debug-files upload "$RUNNER_TEMP/symbols" || echo "::warning::debug symbol upload failed"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-windows
@@ -468,11 +441,9 @@ jobs:
       - name: Build Veylo.app
         env:
           VEYLO_TARGET: macos-arm64
-          VEYLO_SYMBOLS_DIR: ${{ runner.temp }}/symbols
           VEYLO_FIREBASE_API_KEY: ${{ secrets.VEYLO_FIREBASE_API_KEY }}
           VEYLO_FIREBASE_PROJECT: ${{ secrets.VEYLO_FIREBASE_PROJECT }}
           VEYLO_GOOGLE_WEB_CLIENT: ${{ secrets.VEYLO_GOOGLE_WEB_CLIENT }}
-          VEYLO_SENTRY_DSN: ${{ secrets.VEYLO_SENTRY_DSN }}
         run: tools/release.sh
       - name: Install with install.sh and launch the installed copy
         env:
@@ -502,13 +473,6 @@ jobs:
           if [ -e "$RUNNER_TEMP/veylo-data/last-panic.txt" ]; then
             echo "::error::Veylo panicked"; exit 1
           fi
-      - name: Upload debug symbols to Sentry
-        if: env.HAS_SENTRY_TOKEN == 'true'
-        env:
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-        run: |
-          npm install -g "sentry@$SENTRY_CLI_VERSION" >/dev/null
-          sentry debug-files upload "$RUNNER_TEMP/symbols" || echo "::warning::debug symbol upload failed"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-macos
@@ -546,7 +510,6 @@ jobs:
       - name: Privacy check
         env:
           GH_TOKEN: ${{ github.token }}
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           VEYLO_PRIVACY_REQUIRE_NEEDLES: "1"
           VEYLO_TARGET: publish

@@ -1,8 +1,7 @@
-//! Small extras around playback: warming the next stream's head and listing audio outputs.
+//! Warming the next stream's head.
 
 use std::thread::JoinHandle;
 
-use veylo_player::audio::AudioDeviceInfo;
 use veylo_player::io::HttpConfig;
 
 use super::fallback::redact_message;
@@ -45,12 +44,6 @@ pub fn prewarm_blocking(
         .map_err(|e| redact_message(&e.to_string()))
 }
 
-/// The audio outputs for the device picker (`id` goes into
-/// [`super::config::PlaybackConfig::audio_device`]). Device names are not personal.
-pub fn list_audio_devices() -> Vec<AudioDeviceInfo> {
-    veylo_player::audio::list_output_devices()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,13 +80,5 @@ mod tests {
     fn prewarm_next_runs_in_the_background() {
         let handle = prewarm_next("http://127.0.0.1:9/x.mkv".into(), Vec::new()).expect("thread");
         handle.join().expect("prewarm thread must not panic");
-    }
-
-    #[test]
-    fn listing_devices_does_not_panic() {
-        // CI hosts may have no audio at all; the list is then just empty.
-        for d in list_audio_devices() {
-            assert!(!d.id.is_empty() || !d.name.is_empty());
-        }
     }
 }

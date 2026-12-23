@@ -1082,37 +1082,6 @@ pub(super) async fn wikidata_collection_parts(m: &Media) -> Option<CollectionShe
     parse_wikidata_collection(&rows, &today)
 }
 
-/// Picks keywords: Wikidata's subjects, finer genres and settings
-/// ("dream world", "heist", "Paris"). None when Wikidata can't be reached (asked again later).
-pub(crate) async fn wikidata_keywords(m: &Media) -> Option<Vec<String>> {
-    let Some(imdb) = checked_imdb(m) else {
-        return Some(Vec::new());
-    };
-    let rows = sparql(format!(
-        r#"SELECT DISTINCT ?vLabel WHERE {{ ?f wdt:P345 "{imdb}". ?f wdt:P921|wdt:P136|wdt:P840 ?v.
-  SERVICE wikibase:label {{ bd:serviceParam wikibase:language "en,mul". }} }} LIMIT 40"#
-    ))
-    .await?;
-    let mut out: Vec<String> = Vec::new();
-    for r in rows.as_array().into_iter().flatten() {
-        let Some(l) = label(r, "vLabel") else {
-            continue;
-        };
-        let l = l.to_lowercase();
-        let k = [" television series", " tv series", " film", " series"]
-            .iter()
-            .find_map(|x| l.strip_suffix(x))
-            .unwrap_or(&l)
-            .trim();
-        let k = crate::picks_metadata::clean(k, 80);
-        if !k.is_empty() && !out.contains(&k) {
-            out.push(k);
-        }
-    }
-    out.truncate(24);
-    Some(out)
-}
-
 fn has_artwork(art: &Artwork) -> bool {
     art.backdrop.is_some()
         || art.logo.is_some()
@@ -2063,7 +2032,6 @@ mod tests {
                 f.language
             );
             println!("  scores {:?}", review_scores(&film).await);
-            println!("  keywords {:?}", wikidata_keywords(&film).await);
             let t = std::time::Instant::now();
             let s = open_production(&series).await.unwrap();
             println!(

@@ -39,8 +39,8 @@ curl -fsSL https://raw.githubusercontent.com/Aleinto97/veylo-releases/main/insta
 ```
 
 * **What it installs:** self-contained bundle in `~/.local/lib/veylo` (including the Picks AI model and ONNX Runtime), CLI symlink at `~/.local/bin/veylo`, desktop launcher entry + icons, and `stremio://` / `veylo://` protocol handlers.
-* **Runtime libraries:** only what a desktop already has: ALSA (`libasound2`) and a graphics driver (the installer tells you if one is missing). Video is decoded by your GPU through VA-API; a format the GPU cannot decode plays only if the system's own codec library for it is installed (for example `libavcodec`). Veylo ships no codec libraries.
-* **Update / Uninstall:** use the in-app **Update** button or re-run the command above. To uninstall: `rm -rf ~/.local/lib/veylo ~/.local/bin/veylo ~/.local/share/applications/veylo.desktop` (your library & settings stay in `~/.local/share/veylo-dx`).
+* **Runtime libraries:** glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40, Arch) and otherwise only what a desktop already has: ALSA (`libasound2`) and a graphics driver (the installer tells you if one is missing). Video is decoded by your GPU through VA-API; a format the GPU cannot decode plays only if the system's own codec library for it is installed (for example `libavcodec`). Veylo ships no codec libraries.
+* **Update / Uninstall:** use the in-app **Update** button or re-run the command above. To uninstall: `rm -rf ~/.local/lib/veylo ~/.local/bin/veylo ~/.local/share/applications/veylo.desktop ~/.local/share/icons/hicolor/*/apps/veylo.*` (your library & settings stay in `~/.local/share/veylo-dx`).
 
 ### macOS (Apple Silicon — M1 or later)
 
@@ -79,7 +79,7 @@ Veylo 0.15 is the native Rust app. It replaces the earlier Flutter app (0.14) an
 
 ### In-App Updates
 
-Veylo checks the latest GitHub release at launch, verifies downloads against `SHA256SUMS.txt` (failing closed if verification fails), and offers a one-click **Update** button on Linux, macOS, Windows, and Android. On Android, the first in-app update asks for "Install unknown apps" permission once.
+Veylo checks the latest GitHub release at launch and every few hours while it is open, verifies downloads against `SHA256SUMS.txt` (failing closed if verification fails), and offers a one-click **Update** button on Linux, macOS, Windows, and Android. On Android, the first in-app update asks for "Install unknown apps" permission once.
 
 ---
 
@@ -91,7 +91,7 @@ Veylo checks the latest GitHub release at launch, verifies downloads against `SH
 | **Smart Autoplay** | Queries add-ons in parallel, inspects container headers (real resolution, HDR tier, codec, duration, main vs. commentary tracks), rejects broken, sample and non-video links, respects what your screen and decoder can show, and fails over to the next source when one won't play. |
 | **Android, Tablet & TV** | One APK layout for phones, tablets and Android TV (`arm64` + 32-bit `armv7`): remote-first D-pad navigation with a visible focus ring and a Leanback banner, touch gestures in the player (double-tap seek, brightness and volume swipes), and Picture-in-Picture. |
 | **Local AI Picks** | An endless two-card taste duel powered by an on-device INT8 `bge-small-en-v1.5` embedding model (ONNX Runtime, no cloud inference) and online Bayesian preference learning with moods, match reasons, and a live shortlist. Search has a **Vibe** mode that ranks catalog descriptions by meaning. |
-| **Library & Offline Downloads** | History, saved titles, in-progress and watched filters, per-episode watched state, offline downloads, and watch-history import / export (Veylo JSON, Trakt JSON, Letterboxd CSV). |
+| **Library & Offline Downloads** | History, saved titles, in-progress and watched filters, per-episode watched state, offline downloads, and watch-history import / export (Veylo JSON, Trakt JSON, IMDb CSV). |
 | **End-to-End Encrypted Sync** | Optional account (email, Google, or QR-code pairing between devices) that encrypts watch progress, library, likes, preferences and add-ons on the device with AES-256-GCM under a 256-bit Sync Key that only you hold. |
 | **Neutral Add-ons & Privacy** | Ships with no streaming add-ons. Supports one-tap `stremio://` and `veylo://` links, portable add-on bundles, and one-time Stremio collection import. Credentials are masked and never logged. See [PRIVACY.md](PRIVACY.md). |
 
@@ -104,7 +104,7 @@ Veylo checks the latest GitHub release at launch, verifies downloads against `SH
 | `apps/veylo/` | The app: the egui interface (`src/app/`), the player screen (`src/player.rs`, `src/player/`), playback orchestration (`src/playback/`), the data backend (`src/backend/`: add-ons, sources, metadata, store, accounts, subtitles), Picks (`src/brain.rs`, `src/picks_*.rs`), the self-updater, and the Android manifest, resources and Java glue (`android/`) |
 | `crates/veylo-player/` | The player: demuxers, bitstream parsers, hardware decoders, audio decoders and outputs, subtitle rendering, and the GPU renderers |
 | `crates/core/` | Stremio add-on protocol, SQLite library / history / sync store, recommendations, subtitle parser & cache |
-| `crates/media-proxy/` | Token-scoped loopback media relay and header-safe stream prober |
+| `crates/media-proxy/` | Checks that a source delivers a film before Play opens it, without sending its secrets elsewhere |
 | `crates/http/` | The HTTP client builders every crate uses: rustls with ring and Mozilla's root certificates |
 | `crates/picture-check/` | The colour-bar picture test CI runs against a screenshot of the playing app |
 | `tools/` | `release.sh` and `native/` (packages for every platform), `picks-ai/fetch.py`, `licenses/`, `ci/` (launch checks, UI walk, privacy gate) |
@@ -132,7 +132,7 @@ cd apps/veylo && cargo run --release --locked
 
 ### Android (`arm64-v8a` / `armeabi-v7a`)
 
-Requires the Android SDK (platform 36, build-tools 36), NDK 28 and JDK 17. There is no Gradle project: `tools/native/apk.sh` compiles the Rust library, the three Java classes and the resources, and assembles the APK.
+Requires the Android SDK (platform 36, build-tools 36), NDK 28 and JDK 17. There is no Gradle project: `tools/native/apk.sh` compiles the Rust library, the Java classes and the resources, and assembles the APK.
 
 ```sh
 VEYLO_PUBLISH=0 VEYLO_SIGN=0 VEYLO_TARGET=android-arm64 tools/release.sh   # unsigned APK into dist/
@@ -165,10 +165,10 @@ Every push to `main` that raises `version` in `apps/veylo/Cargo.toml` (`tools/bu
 <details>
 <summary><strong>How on-device Picks AI works</strong></summary>
 
-* **Local inference**: Runs entirely on the CPU in Rust via ONNX Runtime 1.22.0 with the pinned INT8 `bge-small-en-v1.5` model (MIT, ~34 MB bundled in releases — no Python or runtime downloads).
-* **Enrichment & caching**: Synopses are enriched in the background with TMDB keywords (when configured) or Wikidata/TVmaze metadata, cached in bounded local files (`picks-metadata-v1.json`, `picks-embeddings-v1.json`, max 1,024 entries; zero API keys or URLs written).
-* **Bayesian taste model (`apps/veylo/src/brain.rs`)**: Projects 384-dim embeddings onto catalog PCA directions combined with genre, type, style, decade, and rating. Online Bayesian logistic regression tracks both lasting taste (likes, finishes, saves, plays) and tonight's session mood, using Thompson sampling so duels balance likely favorites with unexplored directions.
-* **Controls**: `←` / `→` keep a card, `S` skips a pair, `N` resets tonight's direction, `?` opens page-specific shortcuts, and **Settings → Learned taste → Start over** resets learned preferences while keeping the model cache.
+* **Local inference**: Runs entirely on the CPU in Rust via ONNX Runtime 1.32.0 with the pinned INT8 `bge-small-en-v1.5` model (MIT, ~34 MB bundled in releases — no Python or runtime downloads).
+* **Embedding & caching**: Titles are embedded from their name, year and synopsis, a few at a time in the background (never while something plays), and kept in one bounded local file (`picks-embeddings-v1.json`, at most 4,096 titles; no API keys or URLs written). Nothing is looked up online for this.
+* **Bayesian taste model (`apps/veylo/src/brain.rs`)**: Projects 384-dim embeddings onto catalog PCA directions combined with genre, type, style, decade, and rating. Online Bayesian logistic regression tracks both lasting taste (likes, finishes, saves, plays) and tonight's moods and votes; every launch and every **New night** starts a fresh night from the lasting taste. The pool is ranked again after each vote: the film you keep stays, and the best one not shown yet stands against it.
+* **Controls**: `←` / `→` keep a card, `S` skips a pair, `N` drops both, `?` opens page-specific shortcuts, and **Settings → Learned taste → Start over** resets learned preferences while keeping the model cache.
 
 </details>
 

@@ -255,6 +255,9 @@ pub struct VaapiHevcDecoder {
     /// Static HDR metadata from prefix / suffix SEI (MDCV, CLL), newest
     /// message per field.
     sei_hdr: HdrMetadata,
+    /// [`Self::sei_hdr`] when the picture in each surface was decoded: it
+    /// is output later, when the next scene's peak may be in force.
+    picture_hdr: HashMap<VASurfaceID, HdrMetadata>,
     /// True once static CTA-861.3 `content_light_level_info` provided `max_cll`,
     /// so per-scene HDR10+ peaks only populate `max_cll` when static CLL is absent.
     has_static_max_cll: bool,
@@ -327,6 +330,7 @@ impl VaapiHevcDecoder {
             track_signal: ColorSignal::from_track(track),
             dolby_vision_ipt: track.dolby_vision_profile == Some(5),
             sei_hdr: HdrMetadata::default(),
+            picture_hdr: HashMap::new(),
             has_static_max_cll: false,
             is_apple_avd,
             buffer_scratch: Vec::new(),
@@ -760,6 +764,7 @@ impl VaapiHevcDecoder {
             self.seek_held = None;
         }
         self.submit(&pic, &cur, surface)?;
+        self.picture_hdr.insert(surface, self.sei_hdr);
         let out = self.dpb.end_picture(cur, surface, pic.pts_secs);
         for p in out {
             self.output(p, frames)?;
@@ -1138,7 +1143,7 @@ impl VaapiHevcDecoder {
                 display_height: s.height,
                 pts_secs: pic.pts_secs,
                 format: s.pixel_format(),
-                color: self.picture_color(s),
+                color: self.picture_color(s, pic.id),
                 crop_origin: (s.crop_left, s.crop_top),
                 chroma_location: crate::ChromaLocation::default(),
             };
@@ -1245,7 +1250,7 @@ impl VaapiHevcDecoder {
             return None;
         }
         let frame = if image.format.fourcc == fourcc {
-            match self.copy_image(&image, pts_secs) {
+            match self.copy_image(&image, surface, pts_secs) {
                 Ok(frame) => Some(frame),
                 Err(e) => {
                     log::info!("vaDeriveImage readback failed ({e}), using vaGetImage");
@@ -1306,10 +1311,15 @@ impl VaapiHevcDecoder {
             );
             self.display.check(status, "vaGetImage")?;
         }
-        self.copy_image(&image, pts_secs)
+        self.copy_image(&image, surface, pts_secs)
     }
 
-    fn copy_image(&self, image: &VAImage, pts_secs: f64) -> Result<VideoFrame> {
+    fn copy_image(
+        &self,
+        image: &VAImage,
+        surface: VASurfaceID,
+        pts_secs: f64,
+    ) -> Result<VideoFrame> {
         let s = self
             .session
             .as_ref()
@@ -1362,7 +1372,7 @@ impl VaapiHevcDecoder {
             s.height,
             pts_secs,
             s.pixel_format(),
-            &self.picture_color(s),
+            &self.picture_color(s, surface),
             y_plane,
             y_row as u32,
             uv_plane,
@@ -1370,11 +1380,15 @@ impl VaapiHevcDecoder {
         ))
     }
 
-    /// Colour description of pictures decoded in session `s`: the SPS's
-    /// VUI and SEI HDR metadata over the track's values.
-    fn picture_color(&self, s: &Session) -> PictureColor {
+    /// Colour description of the picture decoded into `surface` in session
+    /// `s`: the SPS's VUI and SEI HDR metadata over the track's values.
+    fn picture_color(&self, s: &Session, surface: VASurfaceID) -> PictureColor {
         let color = ColorSignal {
-            hdr_metadata: self.sei_hdr,
+            hdr_metadata: self
+                .picture_hdr
+                .get(&surface)
+                .copied()
+                .unwrap_or(self.sei_hdr),
             ..s.signal
         }
         .or(&self.track_signal)

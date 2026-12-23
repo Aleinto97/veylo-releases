@@ -15,9 +15,15 @@
 //!
 //! Zero-copy (GPU) frames are deinterlaced by the renderer instead: the
 //! engine marks them ([`crate::ZeroCopyFrame::deinterlace`]) and the GL
-//! renderer rebuilds each field at field rate. [`interlace_hint`] tells
-//! interlaced streams apart for [`DeinterlaceMode::Auto`].
+//! renderer rebuilds each field at field rate.
+//!
+//! [`DeinterlaceMode::Auto`] asks two questions. [`interlace_hint`]: may the
+//! stream be interlaced at all (nothing is measured on one that may not)?
+//! Then, as films are sent in interlaced streams too, [`CombMeter`]: does
+//! this picture show the comb lines of two moments woven together?
 
+use crate::bitstream::h264::{ParsedNal, Sps};
+use crate::bitstream::AvccConfig;
 use crate::{PixelFormat, VideoCodec, VideoFrame, VideoTrackInfo};
 
 /// Spatial deinterlacing mode.
@@ -30,8 +36,9 @@ pub enum DeinterlaceMode {
     Blend,
     /// Extract one field (top or bottom) and linearly interpolate missing lines.
     Bob,
-    /// [`Bob`](Self::Bob), only on streams known to be interlaced (see
-    /// [`interlace_hint`]); progressive and unknown streams pass through.
+    /// [`Bob`](Self::Bob), only on pictures seen to be interlaced (see
+    /// [`interlace_hint`] and [`CombMeter`]). Zero-copy pictures cannot be
+    /// looked at and pass through.
     Auto,
 }
 
@@ -41,19 +48,125 @@ pub enum DeinterlaceMode {
 /// timing SEI, so top field first, the broadcast HD default, is assumed.
 /// `None` for progressive streams and whatever cannot be told.
 pub fn interlace_hint(track: &VideoTrackInfo) -> Option<FieldOrder> {
-    use crate::bitstream::h264::{ParsedNal, Sps};
-    use crate::bitstream::AvccConfig;
     if track.codec != VideoCodec::H264 || track.extra_data.is_empty() {
         return None;
     }
     let config = AvccConfig::parse(&track.extra_data).ok()?;
-    let interlaced = config.sps.iter().any(|nal| {
-        ParsedNal::new(nal)
-            .ok()
-            .and_then(|nal| Sps::parse(&nal.rbsp).ok())
-            .is_some_and(|sps| !sps.frame_mbs_only_flag)
-    });
+    let interlaced = config.sps.iter().any(|nal| codes_fields(nal) == Some(true));
     interlaced.then_some(FieldOrder::TopFieldFirst)
+}
+
+/// [`interlace_hint`] from an Annex-B H.264 access unit, for streams without
+/// a configuration record (MPEG-TS). `None`: it carries no SPS.
+pub fn interlace_hint_in_band(access_unit: &[u8]) -> Option<Option<FieldOrder>> {
+    let mut hint = None;
+    crate::bitstream::for_each_annexb_nal(access_unit, |nal| {
+        if hint.is_none() && nal.first().is_some_and(|b| b & 0x1f == 7) {
+            hint = codes_fields(nal).map(|fields| fields.then_some(FieldOrder::TopFieldFirst));
+        }
+    });
+    hint
+}
+
+/// Whether an H.264 SPS lets pictures be coded as fields.
+fn codes_fields(sps: &[u8]) -> Option<bool> {
+    let nal = ParsedNal::new(sps).ok()?;
+    Some(!Sps::parse(&nal.rbsp).ok()?.frame_mbs_only_flag)
+}
+
+/// Tells pictures that weave two moments together (interlaced video) from
+/// progressive ones, whatever the stream says: where something moved, rows
+/// alternate between the two moments. Progressive pictures do not alternate
+/// row by row over a whole block, not even noise or fine patterns, which
+/// alternate as much at twice the distance.
+#[derive(Debug, Default)]
+pub struct CombMeter {
+    /// Pictures still taken as interlaced since the last one that showed it:
+    /// a moment without movement does not switch the filter off and on.
+    hold: u32,
+}
+
+impl CombMeter {
+    /// Side of a block: samples across, and rows looked at (one in three, so
+    /// both fields take turns).
+    const BLOCK: usize = 32;
+    const ROWS: usize = 16;
+    /// By how much a row must differ from both of its neighbours.
+    const STEP: u8 = 24;
+    /// Combed blocks that make an interlaced picture.
+    const BLOCKS: usize = 5;
+    const HOLD: u32 = 50;
+
+    /// Whether `frame`, the next picture of the stream, is interlaced. 8-bit
+    /// pictures only (interlaced video is).
+    pub fn interlaced(&mut self, frame: &VideoFrame) -> bool {
+        if frame.format == PixelFormat::Nv12 && Self::combed_blocks(frame) >= Self::BLOCKS {
+            self.hold = Self::HOLD;
+        } else {
+            self.hold = self.hold.saturating_sub(1);
+        }
+        self.hold > 0
+    }
+
+    fn combed_blocks(frame: &VideoFrame) -> usize {
+        let width = frame.width as usize;
+        let stride = match frame.y_stride as usize {
+            0 => width,
+            stride => stride,
+        };
+        let rows = available_rows(frame.y_plane.len(), stride, frame.height as usize);
+        let across = width / Self::BLOCK;
+        if across == 0 || stride < width {
+            return 0;
+        }
+        let row = |y: usize| frame.y_plane.get(y * stride..).unwrap_or_default();
+        let mut woven = vec![0u32; across];
+        let mut in_field = vec![0u32; across];
+        let (mut combed, mut seen) = (0, 0);
+        // The last rows may be cut short: the first missing one ends it.
+        for y in (4..rows.saturating_sub(5)).step_by(3) {
+            let near = [row(y - 2), row(y - 1), row(y), row(y + 1), row(y + 2)];
+            let far = [row(y - 4), row(y - 2), row(y), row(y + 2), row(y + 4)];
+            Self::count_alternating(near, &mut woven);
+            Self::count_alternating(far, &mut in_field);
+            seen += 1;
+            if seen == Self::ROWS {
+                let samples = (Self::ROWS * Self::BLOCK) as u32;
+                combed += woven
+                    .iter()
+                    .zip(&in_field)
+                    .filter(|&(&w, &f)| w * 5 >= samples && w > 4 * f)
+                    .count();
+                woven.fill(0);
+                in_field.fill(0);
+                seen = 0;
+            }
+        }
+        combed
+    }
+
+    /// Adds, per block, the samples of the middle row where rows 1, 3 and 5
+    /// all lie above or all below rows 2 and 4.
+    fn count_alternating(rows: [&[u8]; 5], blocks: &mut [u32]) {
+        let mut chunks = rows.map(|r| r.chunks_exact(Self::BLOCK));
+        for count in blocks {
+            let [Some(a), Some(b), Some(c), Some(d), Some(e)] =
+                chunks.each_mut().map(Iterator::next)
+            else {
+                return;
+            };
+            let mut n = 0u8;
+            for x in 0..Self::BLOCK {
+                let (low, high) = (a[x].min(c[x]).min(e[x]), a[x].max(c[x]).max(e[x]));
+                let (other_low, other_high) = (b[x].min(d[x]), b[x].max(d[x]));
+                n += u8::from(
+                    (low > other_high.saturating_add(Self::STEP))
+                        | (other_low > high.saturating_add(Self::STEP)),
+                );
+            }
+            *count += u32::from(n);
+        }
+    }
 }
 
 /// Which field is kept by [`DeinterlaceMode::Bob`].
@@ -582,6 +695,53 @@ mod tests {
         }
     }
 
+    /// A 640x480 picture of a textured backdrop moving right 12 samples a
+    /// frame: its odd rows `woven` half a frame later, as a camera does, or
+    /// all rows of the same moment.
+    fn moving(frame: usize, woven: bool) -> VideoFrame {
+        let (w, h) = (640usize, 480usize);
+        let mut picture = make_nv12(w as u32, h as u32, w as u32, w as u32);
+        for (y, row) in picture.y_plane.chunks_exact_mut(w).enumerate() {
+            let moved = 12 * frame + if woven && y % 2 == 1 { 6 } else { 0 };
+            for (x, p) in row.iter_mut().enumerate() {
+                let (u, v) = ((x + 4096 - moved) / 9, y / 11);
+                *p = 40 + ((u * 37 + v * 91) % 160) as u8;
+            }
+        }
+        picture
+    }
+
+    #[test]
+    fn comb_lines_tell_interlaced_pictures_from_progressive_ones() {
+        let mut meter = CombMeter::default();
+        for i in 0..5 {
+            assert!(!meter.interlaced(&moving(i, false)), "progressive {i}");
+        }
+        assert!(meter.interlaced(&moving(5, true)), "two moments woven");
+        // A still moment of the same programme stays with the filter for a while.
+        assert!(meter.interlaced(&moving(6, false)));
+        for i in 0..CombMeter::HOLD as usize {
+            meter.interlaced(&moving(i, false));
+        }
+        assert!(!meter.interlaced(&moving(0, false)), "a film again");
+
+        // Noise alternates too, but as much within a field.
+        let mut noisy = moving(0, false);
+        let mut seed = 1u32;
+        for p in &mut noisy.y_plane {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *p = p.saturating_add((seed >> 26) as u8);
+        }
+        assert!(!CombMeter::default().interlaced(&noisy), "noise");
+        // Nothing to measure: no panic, no filter.
+        for (w, h) in [(0, 0), (16, 480), (640, 4), (640, 480)] {
+            let mut odd = moving(0, true);
+            (odd.width, odd.height) = (w, h);
+            odd.y_plane.truncate(640 * 8 + 3);
+            assert!(!CombMeter::default().interlaced(&odd));
+        }
+    }
+
     /// An avcC record around one Baseline SPS (32x16, POC type 2) whose
     /// `frame_mbs_only_flag` is `progressive`.
     fn avcc(progressive: bool) -> Vec<u8> {
@@ -625,6 +785,15 @@ mod tests {
         assert_eq!(interlace_hint(&track), None);
         track.extra_data.clear();
         assert_eq!(interlace_hint(&track), None);
+        // MPEG-TS: the SPS is in the first access unit.
+        for (progressive, want) in [(true, None), (false, Some(FieldOrder::TopFieldFirst))] {
+            let record = avcc(progressive);
+            let mut unit = vec![0, 0, 0, 1, 9, 0x10, 0, 0, 0, 1];
+            unit.extend_from_slice(&record[8..15]);
+            unit.extend_from_slice(&[0, 0, 1, 0x65, 0x88]);
+            assert_eq!(interlace_hint_in_band(&unit), Some(want));
+        }
+        assert_eq!(interlace_hint_in_band(&[0, 0, 0, 1, 0x65, 0x88]), None);
         track.codec = VideoCodec::Hevc;
         assert_eq!(interlace_hint(&track), None);
     }

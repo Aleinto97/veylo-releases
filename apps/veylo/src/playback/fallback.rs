@@ -4,7 +4,6 @@
 use std::sync::OnceLock;
 
 use regex::Regex;
-use veylo_player::PlayerError;
 
 /// What went wrong, coarsely, for the fallback decision and the message shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -44,22 +43,6 @@ impl ErrorKind {
             Self::HardwareDecoder => "hwdec",
             Self::OpenFailed => "open_failed",
             Self::Other => "other",
-        }
-    }
-}
-
-/// The kind of a [`PlayerError`], exact where the classifier on text would have to guess.
-pub fn classify_player_error(e: &PlayerError) -> ErrorKind {
-    match e {
-        PlayerError::Network(_) => ErrorKind::Network,
-        PlayerError::UnsupportedCodec(_) => ErrorKind::UnsupportedCodec,
-        PlayerError::Audio(_) => ErrorKind::AudioUnavailable,
-        PlayerError::HwDec(_) => ErrorKind::HardwareDecoder,
-        PlayerError::Demux(_) | PlayerError::Io(_) | PlayerError::Bitstream(_) => {
-            ErrorKind::OpenFailed
-        }
-        PlayerError::Render(_) | PlayerError::Subtitle(_) | PlayerError::EndOfStream => {
-            ErrorKind::Other
         }
     }
 }
@@ -205,6 +188,7 @@ pub fn redact_message(msg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use veylo_player::PlayerError;
 
     #[test]
     fn classifies_player_error_prefixes() {
@@ -263,45 +247,19 @@ mod tests {
     }
 
     #[test]
-    fn classifies_player_errors_exactly() {
-        assert_eq!(
-            classify_player_error(&PlayerError::Network("x".into())),
-            ErrorKind::Network
-        );
-        assert_eq!(
-            classify_player_error(&PlayerError::UnsupportedCodec("x".into())),
-            ErrorKind::UnsupportedCodec
-        );
-        assert_eq!(
-            classify_player_error(&PlayerError::Audio("x".into())),
-            ErrorKind::AudioUnavailable
-        );
-        assert_eq!(
-            classify_player_error(&PlayerError::HwDec("x".into())),
-            ErrorKind::HardwareDecoder
-        );
-        assert_eq!(
-            classify_player_error(&PlayerError::Demux("x".into())),
-            ErrorKind::OpenFailed
-        );
-        assert_eq!(
-            classify_player_error(&PlayerError::EndOfStream),
-            ErrorKind::Other
-        );
-        // Text and type agree for every Display prefix.
-        for e in [
-            PlayerError::Network("a".into()),
-            PlayerError::UnsupportedCodec("a".into()),
-            PlayerError::Audio("a".into()),
-            PlayerError::HwDec("a".into()),
-            PlayerError::Demux("a".into()),
-            PlayerError::Bitstream("a".into()),
+    fn the_players_own_errors_are_recognised() {
+        for (e, kind) in [
+            (PlayerError::Network("a".into()), ErrorKind::Network),
+            (
+                PlayerError::UnsupportedCodec("a".into()),
+                ErrorKind::UnsupportedCodec,
+            ),
+            (PlayerError::Audio("a".into()), ErrorKind::AudioUnavailable),
+            (PlayerError::HwDec("a".into()), ErrorKind::HardwareDecoder),
+            (PlayerError::Demux("a".into()), ErrorKind::OpenFailed),
+            (PlayerError::Bitstream("a".into()), ErrorKind::OpenFailed),
         ] {
-            assert_eq!(
-                classify_error(&e.to_string()),
-                classify_player_error(&e),
-                "{e}"
-            );
+            assert_eq!(classify_error(&e.to_string()), kind, "{e}");
         }
     }
 

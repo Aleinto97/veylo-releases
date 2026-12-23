@@ -472,9 +472,13 @@ impl Sps {
             vui_parameters_present_flag,
             vui,
         };
+        // Saturating: offsets of a malformed SPS must not wrap round to a
+        // crop that looks harmless.
         let (cw, ch) = (
-            sps.crop_unit_x() * (crop_l + crop_r),
-            sps.crop_unit_y() * (crop_t + crop_b),
+            sps.crop_unit_x()
+                .saturating_mul(crop_l.saturating_add(crop_r)),
+            sps.crop_unit_y()
+                .saturating_mul(crop_t.saturating_add(crop_b)),
         );
         if cw >= sps.coded_width() || ch >= sps.coded_height() {
             return Err(err("frame cropping removes the whole picture"));
@@ -1480,6 +1484,18 @@ pub(crate) mod tests {
         assert_eq!(sps.color_space(), ColorSpace::Bt601);
         // level 3.0: 8100 / 300 MBs = 27 -> clamped to 16
         assert_eq!(sps.dpb_frames(), 16);
+    }
+
+    #[test]
+    fn a_crop_that_wraps_round_is_refused() {
+        let mut w = BitWriter::new();
+        w.u(8, 66).u(8, 0b1100_0000).u(8, 30).ue(0);
+        w.ue(0).ue(2).ue(2).f(false).ue(19).ue(14); // 320x240
+        w.f(true).f(true);
+        // left + right wraps to 0 in 32 bits.
+        w.f(true).ue(u32::MAX - 1).ue(2).ue(0).ue(0);
+        w.f(false);
+        assert!(Sps::parse(&w.trailing()).is_err());
     }
 
     #[test]

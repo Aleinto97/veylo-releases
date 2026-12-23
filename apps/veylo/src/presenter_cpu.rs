@@ -8,7 +8,7 @@
 //! Not here: dynamic peak, contrast recovery, the Oklab gamut search and bicubic scaling.
 //! Pictures wider than the caller's limit are subsampled, which the presenter logs.
 
-use veylo_player::render::{source_peak_nits, HdrToneMapMode, VideoRenderSettings};
+use veylo_player::render::{unmeasured_peak_nits, HdrToneMapMode, VideoRenderSettings};
 use veylo_player::{ColorRange, ColorSpace, PixelFormat, TransferFunction, VideoFrame};
 
 use std::rc::Rc;
@@ -147,7 +147,7 @@ impl Converter {
         };
         let wide = signal.map(|signal| {
             let target = settings.clamped().hdr_target_nits;
-            let peak = source_peak_nits(transfer, &frame.hdr_metadata, None).max(target);
+            let peak = unmeasured_peak_nits(transfer, &frame.hdr_metadata, None).max(target);
             let mode = settings.hdr_tone_map;
             Wide {
                 signal,
@@ -510,12 +510,12 @@ mod tests {
 
     #[test]
     fn pq_greys_follow_the_curve_and_black_is_black() {
-        // No metadata: the 10000-nit default peak, whose BT.2390 knee sits under 203 nits.
+        // No metadata: taken as a 1000-nit master, whose BT.2390 knee sits under 203 nits.
         let white = one(&p010(4, 2, pq_code(203.0), 512, 512, TransferFunction::Pq));
         assert!(
-            near(white, graded(203.0, 10000.0)),
+            near(white, graded(203.0, 1000.0)),
             "{white:?} vs {}",
-            graded(203.0, 10000.0)
+            graded(203.0, 1000.0)
         );
         let black = one(&p010(4, 2, 64, 512, 512, TransferFunction::Pq));
         assert_eq!(black, [0, 0, 0]);

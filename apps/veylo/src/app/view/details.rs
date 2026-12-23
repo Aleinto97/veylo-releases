@@ -362,7 +362,7 @@ pub(super) struct Sections {
     /// The line under the stage's actions.
     reason: String,
     /// A series' regular episodes (what "Mark series watched" marks).
-    pub(super) regular: Vec<String>,
+    pub(super) regular: watched::Regular,
     pub(super) trailer: Option<String>,
     /// The YouTube trailers and clips the in-app theatre plays, in the page's order.
     pub(super) clips: Vec<TrailerClip>,
@@ -470,7 +470,7 @@ impl Sections {
             art: art.cloned(),
             key: m.key(),
             reason,
-            regular: watched::regular(t.episodes.iter().map(|e| (e.season, e.id.as_str()))),
+            regular: watched::Regular::new(&t.episodes, backend::now_secs()),
             trailer: trailer_link(&t.trailers),
             clips,
             seasons,
@@ -520,12 +520,9 @@ impl App {
         let page = self.detail.clone().map(|d| self.sections(ui.ctx(), &d));
         if is_episodic(&f.kind) {
             // A series is watched when its episodes are: one press marks or clears them all.
-            let ids: &[String] = page.as_ref().map_or(&[], |s| &s.regular);
+            let regular = page.as_ref().map(|s| s.regular.clone()).unwrap_or_default();
             let key = page.as_ref().map_or_else(|| f.key(), |s| s.key.clone());
-            let all = self
-                .seen
-                .of(&key)
-                .is_some_and(|s| !ids.is_empty() && ids.iter().all(|id| s.contains(id)));
+            let all = self.seen.of(&key).is_some_and(|s| regular.all_in(s));
             let label = if all {
                 "Series watched"
             } else {
@@ -537,10 +534,11 @@ impl App {
                 accent,
                 Pill::new(label).icon(&icons::CHECK).look(look).on(all),
             )) {
-                if ids.is_empty() {
-                    self.notify("Episodes are still loading.");
+                if regular.aired.is_empty() {
+                    self.notify(regular.nothing());
                 } else {
-                    self.mark_episodes(f, ids.to_vec(), !all);
+                    let (ids, watched) = regular.press(all);
+                    self.mark_episodes(f, ids, watched);
                 }
             }
         } else {
@@ -582,7 +580,7 @@ impl App {
         let clips: &[TrailerClip] = page.as_ref().map_or(&[], |s| &s.clips);
         if !clips.is_empty() {
             if action(ui, "Trailer", false, accent, false) {
-                self.play_trailer(f.name.clone(), clips.to_vec(), lead_trailer(clips));
+                self.play_any_trailer(f.name.clone(), clips.to_vec(), lead_trailer(clips));
             }
         } else if let Some(link) = page.as_ref().and_then(|s| s.trailer.as_ref()) {
             if action(ui, "Trailer", false, accent, false) {
@@ -2189,7 +2187,7 @@ mod tests {
         assert_eq!(page.reason, "Directed by Vince Gilligan");
         // Specials after the seasons proper; the regular episodes only.
         assert_eq!(page.seasons, [1, 2, 0]);
-        assert_eq!(page.regular, ["s1e1", "s1e2", "s2e1"]);
+        assert_eq!(page.regular.aired, ["s1e1", "s1e2", "s2e1"]);
         // Portraits from the free sources (blank names out, only https photos kept).
         assert_eq!(page.people.len(), 2);
         assert_eq!(
@@ -2228,7 +2226,7 @@ mod tests {
         // Still loading: the kind of title stands in for the director.
         let loading = Sections::new(&m, None, None);
         assert_eq!(loading.reason, backend::type_label("series"));
-        assert!(loading.seasons.is_empty() && loading.regular.is_empty());
+        assert!(loading.seasons.is_empty() && loading.regular.aired.is_empty());
     }
     #[test]
     fn sections_are_rebuilt_only_when_a_source_changes() {

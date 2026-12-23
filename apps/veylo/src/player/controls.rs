@@ -1579,6 +1579,26 @@ impl Notice {
             rows,
         }
     }
+    /// The remote stays on the buttons: the button an arrow leads to, or the first when none has
+    /// the focus. The controls behind the panel show no focus of their own on a television.
+    pub(super) fn travel(&self, ctx: &egui::Context, hid: egui::Id) -> Option<egui::Id> {
+        let ids: Vec<_> = self
+            .buttons
+            .iter()
+            .map(|(b, _)| hid.with(b.key()))
+            .collect();
+        let focused = ctx.memory(|m| m.focused());
+        let at = focused.and_then(|f| ids.iter().position(|i| *i == f));
+        let step = ctx.input(|i| {
+            let n = |k| i.num_presses(k) as i32;
+            n(Key::ArrowRight) + n(Key::ArrowDown) - n(Key::ArrowLeft) - n(Key::ArrowUp)
+        });
+        ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        let to = at.map_or(0, |at| {
+            (at as i32 + step).clamp(0, ids.len() as i32 - 1) as usize
+        });
+        (at != Some(to)).then(|| ids[to])
+    }
     /// Paints the panel and its buttons; returns the one pressed.
     pub(super) fn show(
         &self,
@@ -1652,14 +1672,30 @@ pub(super) fn spinner(p: &egui::Painter, c: egui::Pos2, time: f64, hud: &Hud) {
     p.add(egui::Shape::line(arc, egui::Stroke::new(2.5 * u, PEARL)));
 }
 
-/// A short status line in a small glass pill, centred on `at`.
-pub(super) fn note(p: &egui::Painter, at: egui::Pos2, text: &str, hud: &Hud) {
+/// A short status line in a small glass pill, centred on `at`. One too long for the screen
+/// goes on below. Returns where the pill is.
+pub(super) fn note(p: &egui::Painter, at: egui::Pos2, text: &str, hud: &Hud) -> egui::Rect {
     let u = hud.u;
-    let g = p.layout_no_wrap(text.to_owned(), strong(13. * u), PEARL);
-    let r = egui::Rect::from_center_size(at, g.size() + egui::vec2(28., 14.) * u);
-    p.rect_filled(r, r.height() / 2., dense());
-    rim(p, r, r.height() / 2., 1.);
-    p.galley(r.center() - g.size() / 2., g, PEARL);
+    let screen = p.clip_rect();
+    let side = (at.x - screen.left()).min(screen.right() - at.x);
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_owned(),
+        strong(13. * u),
+        PEARL,
+        (2. * (side - hud.m) - 28. * u).max(120.),
+    );
+    job.halign = egui::Align::Center;
+    let g = p.layout_job(job);
+    let line = g.rows.first().map_or(0., |row| row.height());
+    let r = egui::Rect::from_min_size(
+        egui::pos2(at.x - g.size().x / 2. - 14. * u, at.y - line / 2. - 7. * u),
+        g.size() + egui::vec2(28., 14.) * u,
+    );
+    let round = (line / 2. + 7. * u).min(r.height() / 2.);
+    p.rect_filled(r, round, dense());
+    rim(p, r, round, 1.);
+    p.galley(egui::pos2(at.x, r.top() + 7. * u), g, PEARL);
+    r
 }
 
 /// Metadata shown on the second line under the player title (Flutter parity):

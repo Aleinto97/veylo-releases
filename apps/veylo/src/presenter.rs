@@ -878,9 +878,10 @@ impl VideoPresenter {
 
     /// Android, once per interface frame: the HDR video layer lets its window go when a
     /// decoder or Android wants it back, and draws its picture again after a settings change.
+    /// Returns whether a picture went with the window.
     #[cfg(target_os = "android")]
-    pub fn hdr_layer_tick(&self) {
-        self.hdr_layer.tick();
+    pub fn hdr_layer_tick(&self) -> bool {
+        self.hdr_layer.tick()
     }
 
     /// Android: the HDR video layer holds a picture of this session.
