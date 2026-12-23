@@ -3435,10 +3435,13 @@ pub(super) async fn probe_wave(
                     // Hands the token back if this probe doesn't measure a speed: also when the
                     // wave aborts (deadline) and drops this task mid-probe.
                     let burst = wants_burst.then(|| BurstToken(speed_token.clone()));
+                    let asked = std::time::Instant::now();
                     let outcome = probe_one(mirror.clone(), wants_burst).await;
+                    // Silent to the end is no answer, whichever limit was reached first.
+                    let silent = outcome.is_none() && asked.elapsed() >= PROBE_TIMEOUT;
                     drop(burst);
                     // "Too many requests" says nothing about the file.
-                    if outcome.as_ref().is_none_or(|r| r.ok || r.status != 429) {
+                    if !silent && outcome.as_ref().is_none_or(|r| r.ok || r.status != 429) {
                         if let Ok(mut s) = settled.lock() {
                             s.insert(probe_key(&mirror));
                         }
@@ -3713,8 +3716,8 @@ pub fn no_source_message(reason: Option<&str>) -> &'static str {
         Some("downloading") => "This source is still preparing the file. Try again later or choose another source.",
         Some("failed") => "This source could not provide the file. Choose another source.",
         Some("busy") => "Your sources are refusing requests for a moment (too many at once). Try again in a minute.",
-        Some(BELOW_1080P) => "No source is 1080p or better, so Play didn't choose one. Pick one from the list.",
-        Some(NO_MATCHING_TITLE) => "No source matched this title, so Play didn't start the wrong one. Pick one from the list.",
+        Some(BELOW_1080P) => "No source is 1080p or better, so Play didn't choose one. Use \"Choose a source\" on its page.",
+        Some(NO_MATCHING_TITLE) => "No source matched this title, so Play didn't start the wrong one. Use \"Choose a source\" on its page.",
         _ => "No source responded. Try again or choose another source.",
     }
 }
@@ -5201,6 +5204,24 @@ mod play_tests {
         let pick = run(pick_source_with(list, &ctx));
         assert!(pick.best.unwrap().url.contains("/0/eng/"));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Regression: a link silent until its own limit was taken for one that had failed, and never
+    /// tried again; which limit came first, its own or Play's, was a matter of chance.
+    #[test]
+    fn a_link_that_never_answers_has_not_failed() {
+        let port = server();
+        let silent = film(port, "/60000/eng/n.mkv", "Film.2020.2160p-N.mkv", 50);
+        let dead = film(port, "/0/404/m.mkv", "Film.2020.2160p-M.mkv", 40);
+        let groups = group_releases(&[silent.clone(), dead.clone()], None);
+        let wave = run(async move {
+            let ctx = AutoplayContext::default();
+            let burst = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            probe_wave(groups, 2, None, None, &ctx, None, burst, false).await
+        });
+        assert_eq!(wave.stats.timeout, 1);
+        assert!(!wave.settled.contains(&probe_key(&silent)));
+        assert!(wave.settled.contains(&probe_key(&dead)));
     }
 
     #[test]
