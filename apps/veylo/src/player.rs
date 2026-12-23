@@ -16,7 +16,15 @@ mod gestures;
 #[cfg(target_os = "android")]
 mod layer_android;
 #[cfg(target_os = "android")]
+use layer_android as video_link;
+#[cfg(target_os = "android")]
 pub use layer_android::apply_preference as apply_video_output;
+#[cfg(feature = "webos")]
+mod layer_webos;
+#[cfg(feature = "webos")]
+use layer_webos as video_link;
+#[cfg(feature = "webos")]
+pub use layer_webos::active as webos_layer_active;
 mod controls;
 mod online;
 pub mod opening;
@@ -299,11 +307,14 @@ impl RenderPrefs {
 /// while a direct codec renders HDR into the video layer. The GPU renderer draws into the
 /// interface's SDR surface everywhere.
 fn hdr_surface() -> bool {
-    #[cfg(target_os = "android")]
-    return layer_android::hdr_surface();
-    #[cfg(not(target_os = "android"))]
+    #[cfg(any(target_os = "android", feature = "webos"))]
+    return video_link::hdr_surface();
+    #[cfg(not(any(target_os = "android", feature = "webos")))]
     false
 }
+
+/// The app has the whole screen by itself: there is no window to put the player back into.
+const ALWAYS_FULL: bool = cfg!(any(target_os = "android", feature = "webos"));
 
 /// The Up Next card on screen: what plays next and the seconds left, counted only while playing.
 struct UpNext {
@@ -358,8 +369,8 @@ pub struct Session {
     present_alive: Arc<AtomicBool>,
     present_thread: Option<std::thread::JoinHandle<()>>,
     /// Android: the video layer under the interface, kept up while this session lives.
-    #[cfg(target_os = "android")]
-    layer: layer_android::LayerLink,
+    #[cfg(any(target_os = "android", feature = "webos"))]
+    layer: video_link::LayerLink,
     /// The RGBA fallback picture, without the GL presenter.
     fallback: Option<Fallback>,
     /// Shader programs for the stream's transfer were asked for.
@@ -368,6 +379,8 @@ pub struct Session {
     pub source: Option<(Arc<Media>, String)>,
     fit: FitMode,
     last_input: Instant,
+    /// Back put the controls away: a remote's pointer does not bring them back before this.
+    put_away: Option<Instant>,
     last_save: Instant,
     /// A progress report with the title's metadata was written (see `save`).
     meta_sent: bool,
@@ -516,9 +529,9 @@ impl Session {
         let dmabuf = presenter.supports_dmabuf_import() && !presenter.take_dmabuf_skip();
         // Android: where the presenter cannot import the decoder's buffers, the decoder is
         // still asked, for direct output alone (it then lends pictures only to the display).
-        #[cfg(target_os = "android")]
-        let direct_only = layer_android::direct_only(presenter);
-        #[cfg(not(target_os = "android"))]
+        #[cfg(any(target_os = "android", feature = "webos"))]
+        let direct_only = video_link::direct_only(presenter);
+        #[cfg(not(any(target_os = "android", feature = "webos")))]
         let direct_only = false;
         let cfg = playback::build_engine_config(
             url,
@@ -536,8 +549,8 @@ impl Session {
         );
         // Android: the layer a stream may decode straight into, up before the stream chooses
         // its output (it goes again with this value if the open fails).
-        #[cfg(target_os = "android")]
-        let layer = layer_android::LayerLink::new(presenter, &settings);
+        #[cfg(any(target_os = "android", feature = "webos"))]
+        let layer = video_link::LayerLink::new(presenter, &settings);
         let (handle, frames, _) = PlayerEngine::start_cancellable(cfg, cancel)?;
         let dsp = playback::config::audio_dsp(&settings);
         if dsp != AudioDspSettings::default() {
@@ -549,7 +562,7 @@ impl Session {
             id: 0,
             present_alive: Arc::new(AtomicBool::new(true)),
             present_thread: None,
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", feature = "webos"))]
             layer,
             fallback: None,
             warmed: false,
@@ -557,6 +570,7 @@ impl Session {
             source,
             fit: FitMode::Fit,
             last_input: Instant::now(),
+            put_away: None,
             last_save: Instant::now(),
             meta_sent: false,
             reported: None,
@@ -565,7 +579,7 @@ impl Session {
             profile: crate::profile_enabled().then(Profile::default),
             seen: false,
             failed: false,
-            fullscreen: cfg!(target_os = "android"),
+            fullscreen: ALWAYS_FULL,
             stats: StatsHud::default(),
             bitmap: None,
             visible: false,
@@ -665,10 +679,17 @@ impl Session {
         // surface back to the decoder at once.
         let alive = self.present_alive.clone();
         let target = presenter.clone();
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", feature = "webos"))]
         let mut pump = {
             let handle = anyhow::Context::context(self.handle.as_ref(), "session closed")?;
-            layer_android::DirectPump::new(handle.clock())
+            #[cfg(feature = "webos")]
+            {
+                video_link::DirectPump::new(handle.state_watch())
+            }
+            #[cfg(not(feature = "webos"))]
+            {
+                video_link::DirectPump::new(handle.clock(), handle.state_watch())
+            }
         };
         self.present_thread = Some(
             std::thread::Builder::new()
@@ -681,15 +702,15 @@ impl Session {
                             }
                             // A direct picture goes to the display at its time; the interface
                             // only hears that one did (captions and the position follow it).
-                            #[cfg(target_os = "android")]
+                            #[cfg(any(target_os = "android", feature = "webos"))]
                             let frame = match pump.present(frame) {
-                                layer_android::Pumped::Layer(wake) => {
+                                video_link::Pumped::Layer(wake) => {
                                     ctx.request_repaint_after(
                                         wake.unwrap_or(Duration::from_micros(1)),
                                     );
                                     continue;
                                 }
-                                layer_android::Pumped::Gpu(frame) => frame,
+                                video_link::Pumped::Gpu(frame) => frame,
                             };
                             if target.submit_frame(frame) {
                                 // Not `request_repaint()`: egui runs two passes for each of
@@ -731,7 +752,7 @@ impl Session {
     pub fn carry_over(&mut self, old: &Session) {
         self.sleep = old.sleep;
         // Android: the new session is immersive already.
-        if !cfg!(target_os = "android") {
+        if !ALWAYS_FULL {
             self.fullscreen = old.fullscreen;
         }
         let same_title = match (&self.source, &old.source) {
@@ -1083,11 +1104,11 @@ impl Session {
         // repaint, black until the first picture arrives.
         // Android: while the decoder renders into the layer under the window, the picture's
         // rectangle is left transparent instead (`VideoPresenter::under_layer_active`).
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", feature = "webos"))]
         let under_layer = self.layer.frame(&ctx, presenter, handle, s, self.fit);
         if under_layer {
             // Nothing to draw: the display composes the picture itself.
-            #[cfg(not(target_os = "android"))]
+            #[cfg(not(any(target_os = "android", feature = "webos")))]
             if presenter.under_layer_view(self.fit) {
                 ctx.request_repaint();
             }
@@ -1484,15 +1505,20 @@ impl Session {
         }
         let fatal = fatal_error(s.error.as_deref());
         let hud = Hud::new(rect.width(), self.touch, tv, self.light);
+        // A television's pointer goes to sleep where it was left, often on a control just used:
+        // only its moves keep the controls up.
         let pointer_in_hud = !self.touch
+            && !tv
             && ctx
                 .input(|i| i.pointer.hover_pos())
                 .is_some_and(|p| rect.contains(p) && hud.holds(rect, p));
         let engaged = self.visible
             && (pointer_in_hud || self.menu.is_some() || ctx.input(|i| i.pointer.any_down()));
+        // The hand that presses Back moves the pointer of a remote that has one.
+        let put_away = self.put_away.is_some_and(|until| Instant::now() < until);
         let (pointer_moved, key_input) = ctx.input(|i| {
             (
-                i.pointer.delta().length_sq() > 0.0 || i.pointer.any_pressed(),
+                (!put_away && i.pointer.delta().length_sq() > 0.0) || i.pointer.any_pressed(),
                 i.events
                     .iter()
                     .any(|e| matches!(e, egui::Event::Key { .. })),
@@ -1523,6 +1549,7 @@ impl Session {
             close = back == tv::Back::default();
             if back.hide {
                 self.tap_hidden = true;
+                self.put_away = Some(Instant::now() + tv::PUT_AWAY);
                 controls = false;
             }
             if back.dismiss {
@@ -2285,6 +2312,11 @@ impl Session {
                             ];
                             rows.retain(|r| !GLES_ONLY.contains(&r.label.as_str()));
                         }
+                        if cfg!(feature = "webos") {
+                            // The television itself shows the picture, with its own settings.
+                            let streaming = rows.iter().position(|r| r.label == "Streaming");
+                            rows.drain(..streaming.unwrap_or(0));
+                        }
                         rows
                     }
                     Menu::Chapters => chapter_rows(&s.chapters, shown_pos, long),
@@ -2304,7 +2336,7 @@ impl Session {
                 let k = rect.height() / 1080.;
                 let (pos, width, room) = if tv {
                     let pos = egui::pos2(rect.right() - 96. * k, rect.bottom() - 54. * k);
-                    (pos, 760. * k, rect.height() - 108. * k)
+                    (pos, 860. * k, rect.height() - 108. * k)
                 } else {
                     let pos = egui::pos2(safe.right() - hud.m, plan.top - 8. * u);
                     let ceiling = safe.top() + hud.m + hud.orb + 12. * u;
@@ -2836,9 +2868,9 @@ impl Session {
                 drawn: counters.drawn,
                 coalesced: counters.coalesced,
                 dynamic_peak_nits: presenter.dynamic_peak_nits(),
-                #[cfg(target_os = "android")]
+                #[cfg(any(target_os = "android", feature = "webos"))]
                 video_output: self.layer.output(s),
-                #[cfg(not(target_os = "android"))]
+                #[cfg(not(any(target_os = "android", feature = "webos")))]
                 video_output: None,
             };
             let diag = handle.diagnostics();
@@ -2862,11 +2894,11 @@ impl Session {
             self.flash = Some((fit_label_str(self.fit).to_owned(), Instant::now() + OSD));
             ctx.request_repaint();
         }
-        if !cfg!(target_os = "android") && close && self.fullscreen && key(Key::Escape) {
+        if !ALWAYS_FULL && close && self.fullscreen && key(Key::Escape) {
             close = false;
             full = true;
         }
-        if full || (!cfg!(target_os = "android") && close && self.fullscreen) {
+        if full || (!ALWAYS_FULL && close && self.fullscreen) {
             self.fullscreen = !self.fullscreen;
             apply_fullscreen(&ctx, self.fullscreen);
             if full {
@@ -2881,9 +2913,9 @@ impl Session {
         }
         if let Some(p) = self.profile.as_mut() {
             if !(s.paused || s.ended || dead) {
-                #[cfg(target_os = "android")]
+                #[cfg(any(target_os = "android", feature = "webos"))]
                 let output = self.layer.output(s);
-                #[cfg(not(target_os = "android"))]
+                #[cfg(not(any(target_os = "android", feature = "webos")))]
                 let output = None;
                 if let Some(line) = p.tick(handle, s, presenter, output) {
                     eprintln!("{line}");
@@ -3608,9 +3640,12 @@ mod tests {
             self.session.handle.as_ref().unwrap().state_arc()
         }
         fn press(&mut self, keys: &[egui::Key]) -> Option<super::PlayerAction> {
+            self.frame(input(keys))
+        }
+        fn frame(&mut self, raw: egui::RawInput) -> Option<super::PlayerAction> {
             let mut out = None;
             let (session, presenter) = (&mut self.session, &self.presenter);
-            let _ = crate::run_headless(&self.ctx, input(keys), |ui| {
+            let _ = crate::run_headless(&self.ctx, raw, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     if let Some(a) = session.show(ui, presenter, true) {
                         out = Some(a);
@@ -3658,6 +3693,50 @@ mod tests {
         assert!(tv.press(&[crate::MEDIA_PLAY]).is_none());
         tv.until("paused under the panel", |t| t.state().paused);
         assert_eq!(tv.session.menu, Some(Menu::Episodes));
+    }
+
+    /// Regression: an LG remote's pointer left on the seek bar kept the controls up for good,
+    /// with the remote still on the button used last.
+    #[test]
+    fn a_resting_pointer_lets_the_controls_go() {
+        if no_video() {
+            return;
+        }
+        use super::*;
+        let mut tv = Sofa::new(10.);
+        let mut raw = input(&[]);
+        let bar = egui::pos2(900., 587.);
+        raw.events.push(egui::Event::PointerMoved(bar));
+        tv.frame(raw);
+        tv.press(&[]);
+        assert!(tv.session.visible, "its move shows them");
+        tv.session.last_input = Instant::now().checked_sub(tv::IDLE).unwrap();
+        tv.press(&[]);
+        assert!(!tv.session.visible, "at rest it does not hold them");
+    }
+
+    /// Regression: the hand's tremble brought the controls back after every Back, which then
+    /// only put them away again: leaving took six presses.
+    #[test]
+    fn two_backs_leave_with_a_pointer_in_the_hand() {
+        if no_video() {
+            return;
+        }
+        use super::*;
+        let mut tv = Sofa::new(10.);
+        let trembles = |tv: &mut Sofa, x: f32| {
+            let mut raw = input(&[]);
+            raw.events
+                .push(egui::Event::PointerMoved(egui::pos2(x, 300.)));
+            tv.frame(raw);
+        };
+        trembles(&mut tv, 600.);
+        assert!(tv.session.visible);
+        assert!(tv.press(&[Key::Escape]).is_none());
+        trembles(&mut tv, 660.);
+        assert!(!tv.session.visible);
+        let left = tv.press(&[Key::Escape]);
+        assert!(matches!(left, Some(PlayerAction::Close)));
     }
 
     /// Regression: with auto next off, OK at the end of an episode started it over, though the

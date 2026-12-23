@@ -542,7 +542,12 @@ pub(super) fn subtitle_rows(s: &EngineState, online: Option<&OnlineView>) -> Vec
             rows.push(MenuRow::note(st));
         }
         for (i, label, on) in &o.results {
-            rows.push(MenuRow::option(label.clone(), *on, Act::Online(*i)));
+            // From the sofa the release, which tells them apart, has a line of its own.
+            let (name, release) = match label.split_once(" · ") {
+                Some((l, r)) if crate::is_tv() => (l.to_owned(), Some(r.to_owned())),
+                _ => (label.clone(), None),
+            };
+            rows.push(MenuRow::pick(name, release, *on, Act::Online(*i)));
         }
     }
     rows

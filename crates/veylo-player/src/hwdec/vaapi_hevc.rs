@@ -1547,6 +1547,11 @@ impl VideoDecoder for VaapiHevcDecoder {
         Ok(())
     }
 
+    /// Its pictures are shown like any other.
+    fn previews_seeks(&self) -> bool {
+        true
+    }
+
     fn set_seek_floor(&mut self, floor_secs: Option<f64>) {
         self.seek.set(floor_secs);
         if floor_secs.is_none() {

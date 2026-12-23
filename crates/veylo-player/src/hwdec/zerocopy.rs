@@ -3,7 +3,7 @@
 //! surface, and the leases that keep a decoder from reusing a surface
 //! whose exported frame is still alive (queued, pending or on screen).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -138,6 +138,8 @@ struct LeaseWatch {
     lease: Weak<SurfaceLeaseInner>,
     /// Whether the frame went to the display side.
     delivered: Arc<AtomicBool>,
+    /// Which delivery it was (0: none yet), see [`SurfaceLease::watch_turn`].
+    turn: Arc<AtomicU64>,
 }
 
 /// Zero-copy state each decoder carries.
@@ -220,6 +222,7 @@ impl ZeroCopy {
             surface,
             lease: weak,
             delivered,
+            turn: lease.watch_turn(),
         });
         lease
     }
@@ -246,6 +249,19 @@ impl ZeroCopy {
     fn is_only_delivered_leased(&self, surface: VASurfaceID) -> bool {
         let mut live = self.live_leases(surface).peekable();
         live.peek().is_some() && live.all(|l| l.delivered.load(Ordering::Acquire))
+    }
+
+    /// The surface of the picture delivered last. The display side shows it
+    /// until the next one is delivered, and the thread that decodes is the
+    /// one that delivers: it never comes back while the decoder waits.
+    fn on_screen(&self) -> Option<VASurfaceID> {
+        self.leases
+            .iter()
+            .filter(|l| l.lease.strong_count() > 0)
+            .map(|l| (l.turn.load(Ordering::Acquire), l.surface))
+            .filter(|&(turn, _)| turn > 0)
+            .max()
+            .map(|(_, surface)| surface)
     }
 
     /// Wait for `surface` and export it as one DMA-BUF.
@@ -306,9 +322,9 @@ impl ZeroCopy {
     /// a CAPTURE buffer from contiguous CMA memory (~49 MiB for 4K P010),
     /// which can run out. So, in order:
     /// 1. the lowest free surface that was exported before;
-    /// 2. if none, but one is held only by a frame the display side is
-    ///    drawing, wait up to [`DISPLAY_LEASE_WAIT`] for it to come back
-    ///    (a few ms) rather than touch a new surface;
+    /// 2. if none, but one is held only by a frame the display side had
+    ///    before the one on screen, wait up to [`DISPLAY_LEASE_WAIT`] for it
+    ///    to come back (a few ms) rather than touch a new surface;
     /// 3. the lowest free surface of the whole pool.
     pub fn pick_free(
         &mut self,
@@ -321,9 +337,14 @@ impl ZeroCopy {
                 .copied()
                 .find(|&s| zc.allocated.contains(&s) && !in_use(s) && !zc.is_leased(s))
         };
+        let on_screen = self.on_screen();
         let displaying = |zc: &Self| {
-            pool.iter()
-                .any(|&s| zc.allocated.contains(&s) && !in_use(s) && zc.is_only_delivered_leased(s))
+            pool.iter().any(|&s| {
+                zc.allocated.contains(&s)
+                    && !in_use(s)
+                    && Some(s) != on_screen
+                    && zc.is_only_delivered_leased(s)
+            })
         };
 
         // Step 1: an already allocated surface is free.
@@ -500,6 +521,9 @@ mod tests {
         let pool: Vec<VASurfaceID> = (0..10).collect();
         let shown = dpb_full_with_displayed_frame(&mut zc);
         shown.mark_delivered();
+        // The next picture is on its way to the screen and replaces it.
+        let next = zc.lease(9);
+        next.mark_delivered();
         let renderer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(5));
             drop(shown);
@@ -508,7 +532,24 @@ mod tests {
         assert_eq!(zc.pick_free(&pool, |s| s < 4), Some(4));
         assert!(start.elapsed() < DISPLAY_LEASE_WAIT);
         renderer.join().unwrap();
+        drop(next);
+        zc.prune_leases();
         assert!(zc.leases.is_empty());
+    }
+
+    /// The start of every film: the display keeps the only picture it has
+    /// until the decoder's thread brings the next one. Waiting for it cost
+    /// 50 ms per new surface, a stall of up to 170 ms in the first pictures.
+    #[test]
+    fn the_picture_on_screen_is_not_waited_for() {
+        let mut zc = ZeroCopy::new();
+        let pool: Vec<VASurfaceID> = (0..10).collect();
+        let on_screen = dpb_full_with_displayed_frame(&mut zc);
+        on_screen.mark_delivered();
+        let start = Instant::now();
+        assert_eq!(zc.pick_free(&pool, |s| s < 4), Some(5));
+        assert!(start.elapsed() < Duration::from_millis(10));
+        drop(on_screen);
     }
 
     #[test]
@@ -537,6 +578,8 @@ mod tests {
         let pool: Vec<VASurfaceID> = (0..10).collect();
         let paused = dpb_full_with_displayed_frame(&mut zc);
         paused.mark_delivered();
+        let newer = zc.lease(9);
+        newer.mark_delivered();
         let start = Instant::now();
         assert_eq!(zc.pick_free(&pool, |s| s < 4), Some(5));
         let waited = start.elapsed();
@@ -546,7 +589,7 @@ mod tests {
         let start = Instant::now();
         assert_eq!(zc.pick_free(&pool, |s| s < 4), Some(5));
         assert!(start.elapsed() < Duration::from_millis(10));
-        drop(paused);
+        drop((paused, newer));
     }
 
     #[test]

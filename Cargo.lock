@@ -4690,7 +4690,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "veylo"
-version = "0.17.7"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4699,11 +4699,14 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui_glow",
+ "egui_system_font_provider",
  "embed-resource",
  "getrandom 0.4.4",
  "image",
  "jni",
  "libc",
+ "libloading 0.9.1",
+ "log",
  "open",
  "ort",
  "qrcode",

@@ -36,7 +36,11 @@ pub const PARALLEL_CONNECTIONS: usize = MAX_PARALLEL_CONNECTIONS;
 /// with 0.00 s of HTTP lead every time, and the TrueHD/Atmos audio starved 0.0–2.8 s in
 /// (`first_rebuffer_cause=audio`, up to 3.7 s of read stalls in 12 s), although the network
 /// sustained several times the bitrate. 1.5 s covers ~26 MB at a 137 Mbit/s peak.
-pub const START_LEAD_SECS: f64 = 1.5;
+///
+/// On webOS the pictures handed to the television's pipeline count towards it (they are
+/// compressed, over a second of them): at 100 Mbit/s, a television's network port, 1.5 s on top
+/// of those held a 4K film's first picture back by more than a second.
+pub const START_LEAD_SECS: f64 = if cfg!(feature = "webos") { 0.75 } else { 1.5 };
 
 // The value must stay one the engine accepts (it clamps silently otherwise).
 const _: () =
@@ -560,7 +564,7 @@ mod tests {
         let need = START_LEAD_SECS * 137e6 / 8.;
         assert!(need < 0.75 * stream_lead_bytes(false) as f64, "{need}");
         // Long enough to matter, short enough that a fast link hardly adds start-up time.
-        assert!((1.0..=2.0).contains(&START_LEAD_SECS));
+        assert!((0.75..=2.0).contains(&START_LEAD_SECS));
         assert!(veylo_player::engine::START_LEAD_MAX_WAIT <= std::time::Duration::from_secs(3));
         // Every open asks for it, local files included (the engine ignores it there).
         let c = build_engine_config(

@@ -15,6 +15,8 @@ pub fn platform_tag() -> String {
         } else {
             "android".into()
         }
+    } else if cfg!(feature = "webos") {
+        "webos-tv".into()
     } else {
         std::env::consts::OS.to_owned()
     }

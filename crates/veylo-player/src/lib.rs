@@ -12,6 +12,11 @@
 //! -> [`AudioFrame`] -> audio output, with `sync` keeping video on the audio
 //! clock.
 
+// Off the television (its interface tried on a computer) the dependency is
+// there, and unused.
+#[cfg(all(feature = "webos", not(all(target_os = "linux", target_abi = "eabi"))))]
+use cpal as _;
+
 pub mod audio;
 pub mod bitstream;
 pub mod demux;
@@ -739,6 +744,8 @@ pub(crate) struct SurfaceLeaseInner {
     /// lease's `Weak` (an upgrade whose temporary turned out to be the
     /// last reference would run [`Drop`] and lock `notify` re-entrantly).
     delivered: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The turn of its delivery among all pictures (0: not delivered).
+    turn: std::sync::Arc<std::sync::atomic::AtomicU64>,
     notify: LeaseNotify,
 }
 
@@ -749,6 +756,7 @@ impl SurfaceLease {
     pub(crate) fn new(notify: LeaseNotify) -> Self {
         Self(std::sync::Arc::new(SurfaceLeaseInner {
             delivered: Default::default(),
+            turn: Default::default(),
             notify,
         }))
     }
@@ -768,9 +776,21 @@ impl SurfaceLease {
         )
     }
 
-    /// The frame was handed to the display side, which drops it within a
-    /// frame or two of drawing it.
+    /// When the frame was delivered, as a number that only grows from one
+    /// delivery to the next (0: not yet).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn watch_turn(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        std::sync::Arc::clone(&self.0.turn)
+    }
+
+    /// The frame was handed to the display side, which drops it once the
+    /// next one is there.
     pub fn mark_delivered(&self) {
+        static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        self.0.turn.store(
+            TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+            std::sync::atomic::Ordering::Release,
+        );
         self.0
             .delivered
             .store(true, std::sync::atomic::Ordering::Release);
@@ -819,6 +839,13 @@ pub trait VideoDecoder: Send {
     /// for a seek and will not be displayed. Backends may skip non-reference
     /// pictures and skip syncing/exporting pre-floor surfaces.
     fn set_seek_floor(&mut self, _floor_secs: Option<f64>) {}
+    /// Whether the first picture after a seek may be shown while the ones up
+    /// to the target are decoded: it then comes out like any other, the
+    /// floor being set only after it. Not for a backend that shows its
+    /// pictures itself or lends out few of them.
+    fn previews_seeks(&self) -> bool {
+        false
+    }
     /// After [`Self::decode`] / [`Self::decode_dmabuf`] turned a packet
     /// away (`WouldBlock`): `Some` when no picture can come before
     /// something outside the decoder changes (Android direct output whose
@@ -831,6 +858,31 @@ pub trait VideoDecoder: Send {
     /// few output buffers at once. `None`: no such limit.
     fn picture_queue_limit(&self) -> Option<usize> {
         None
+    }
+    /// Such a backend (see [`Self::ahead_pictures`]) does not show anything
+    /// yet: the time waits for it.
+    fn holds_clock(&self) -> bool {
+        false
+    }
+    /// Such a backend shows its first picture only once it holds several: it
+    /// gets them while paused too.
+    fn coming_up(&self) -> bool {
+        false
+    }
+
+    /// How many pictures to hand over ahead of their time, for a backend
+    /// that shows them itself and whose pictures here are empty (LG's
+    /// pipeline): it sets the queue's depth, and a part of it is waited for
+    /// before playback starts. `None`: real pictures, the usual queue.
+    fn ahead_pictures(&self) -> Option<usize> {
+        None
+    }
+    /// The clock runs (`true`) or is held: a pause, buffering, the end.
+    fn set_playing(&mut self, _on: bool) {}
+    /// The playback speed. `true`: what was handed over was laid out for the
+    /// old one, and the stream has to start over from where it is.
+    fn set_speed(&mut self, _speed: f64) -> bool {
+        false
     }
     /// Whether this backend, on this stream, reads CPU frames back so
     /// slowly that software decoding would keep up better. Only a hint for

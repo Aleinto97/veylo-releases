@@ -1,0 +1,63 @@
+# Veylo for LG televisions (webOS): builds the .ipk and keeps it as an artifact. Nothing here
+# publishes: a television takes the package through its Developer Mode.
+name: webos
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [webos-tv]
+    paths:
+      - "apps/veylo/**"
+      - "crates/**"
+      - "Cargo.*"
+      - "tools/native/**"
+      - ".github/workflows/webos.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: webos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # A test package need not wait for whole-program optimisation; a manual run makes the real one.
+      CARGO_PROFILE_RELEASE_LTO: ${{ github.event_name == 'push' && 'off' || 'thin' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ github.event_name == 'push' && '16' || '1' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          targets: armv7-unknown-linux-gnueabi
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: . -> target
+          shared-key: webos-${{ github.event_name == 'push' && 'quick' || 'full' }}
+          cache-on-failure: true
+      - name: Zig and cargo-zigbuild
+        run: |
+          pipx install cargo-zigbuild==0.25.1
+          pipx inject cargo-zigbuild ziglang==0.17.1
+          echo "ZIG_PYTHON=$(pipx environment --value PIPX_LOCAL_VENVS)/cargo-zigbuild/bin/python" >> "$GITHUB_ENV"
+          command -v llvm-strip || sudo ln -s "$(ls /usr/bin/llvm-strip-* | sort -V | tail -1)" /usr/local/bin/llvm-strip
+      - name: Build the package
+        env:
+          VEYLO_FIREBASE_API_KEY: ${{ secrets.VEYLO_FIREBASE_API_KEY }}
+          VEYLO_FIREBASE_PROJECT: ${{ secrets.VEYLO_FIREBASE_PROJECT }}
+          VEYLO_GOOGLE_WEB_CLIENT: ${{ secrets.VEYLO_GOOGLE_WEB_CLIENT }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          printf '#!/bin/sh\nexec "%s" -m ziglang "$@"\n' "$ZIG_PYTHON" > "$RUNNER_TEMP/bin/zig"
+          chmod +x "$RUNNER_TEMP/bin/zig"
+          export CARGO_ZIGBUILD_ZIG_PATH="$RUNNER_TEMP/bin/zig"
+          tools/native/ipk.sh dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: veylo-webos
+          path: dist/veylo-webos.ipk
+          if-no-files-found: error

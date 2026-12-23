@@ -34,6 +34,8 @@ pub(in crate::app) struct Tv {
     pub back: tv_kit::BackKey,
     /// The place on the open title page.
     pub title: tv_title::TitleNav,
+    /// The title pages Back returns through.
+    pub trail: Vec<tv_title::Step>,
     pub search: tv_search::SearchNav,
     pub settings: tv_settings::SettingsNav,
     /// A card's actions, or the Library's sort and filter, open at the right edge.

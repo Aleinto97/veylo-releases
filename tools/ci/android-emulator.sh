@@ -178,6 +178,15 @@ if [ -n "$previous" ]; then
     r=$(adb install "$previous" 2>&1 || true); has Success "$r" || fail "the previous test APK did not install: $r"
     start_app
     sleep 20
+    # The phone image still switches its theme overlays just after its first boot. Android then
+    # destroys the activity whatever the manifest says, and Veylo ends with it (VeyloActivity).
+    # The published build is only here to leave its data behind: it may be started once more. The
+    # new build below gets no second try.
+    if [ -z "$(adb shell pidof "$pkg" | tr -d '\r' || true)" ]; then
+        echo "::notice::Android $profile: the previous build closed while the emulator settled; started again"
+        start_app
+        sleep 20
+    fi
     check_running "previous build"
     # One string: adb joins its arguments with spaces, so a redirection passed as separate
     # arguments would be done by the device's own shell (in /, as "shell"), not inside run-as.

@@ -1547,6 +1547,10 @@ impl App {
         ui.horizontal(|ui| {
             group(ui, Some(&icons::STACK), "Providers", None);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Room for the remote's ring.
+                if crate::is_tv() {
+                    ui.add_space(8.);
+                }
                 let lbl = if checking {
                     "Checking\u{2026}"
                 } else {
@@ -1707,7 +1711,12 @@ impl App {
             ui,
             "hardware",
             "Hardware video decoding",
-            "Auto uses zero-copy GPU decoding; Copy reads frames back to memory; Off uses software decoding. Press I during playback to inspect.",
+            if crate::is_tv() {
+                // No I key on a remote.
+                "Auto uses zero-copy GPU decoding; Copy reads frames back to memory; Off uses software decoding."
+            } else {
+                "Auto uses zero-copy GPU decoding; Copy reads frames back to memory; Off uses software decoding. Press I during playback to inspect."
+            },
             |ui| {
                 if let Some(i) = segmented(ui, "hardware", &hw_labels, hw_idx, true) {
                     let mode = HWDEC_MODES[i].0;

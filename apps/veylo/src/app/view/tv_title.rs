@@ -6,7 +6,7 @@
 //! Play has the remote when the page opens. Like and Not for me sit at the end of the action
 //! row, so they are reached only by walking to them.
 use super::details::{episode_progress_fraction, lead_trailer};
-use super::tv_home::{tv_pill, tv_pill_width, unit, LEFT, SAFE_X};
+use super::tv_home::{tv_pill, tv_pill_width, unit, LEFT};
 use super::tv_kit::{episode_card, orb, season_chip, TvKey, ORB};
 use super::*;
 use std::collections::HashMap;
@@ -66,6 +66,19 @@ pub(in crate::app) struct TitleNav {
     /// arriving twice, never a choice.
     opened: f64,
 }
+/// A title page the viewer went on from (to a title like it, or to a person's), kept as it was:
+/// Back returns to it, one page at a time, instead of dropping the whole way there.
+pub(in crate::app) struct Step {
+    page: Page,
+    film: Film,
+    nav: TitleNav,
+    meta: Option<Arc<TitleMeta>>,
+    similar: Arc<Films>,
+    /// The search it went on to; `None` for another title's page.
+    search: Option<String>,
+}
+/// The most pages Back returns through.
+const TRAIL: usize = 20;
 impl TitleNav {
     /// Nothing has been remembered yet (no title page since the last one closed).
     pub fn is_fresh(&self) -> bool {
@@ -170,9 +183,9 @@ fn step(
 /// Channel sizes on the title page, 1080p pixels: shorter than Home's so the actions fit.
 const ROW_TOP: f32 = 676.;
 const NAME_Y: f32 = 628.;
-const EPISODE: Vec2 = vec2(352., 198.);
-const PERSON: Vec2 = vec2(168., 236.);
-const POSTER: Vec2 = vec2(176., 264.);
+const EPISODE: Vec2 = vec2(416., 234.);
+const PERSON: Vec2 = vec2(192., 270.);
+const POSTER: Vec2 = vec2(188., 282.);
 const GAP: f32 = 28.;
 /// Seconds after a title page opens in which OK and Play are not taken.
 const OPEN_GUARD: f64 = 0.4;
@@ -268,6 +281,7 @@ impl App {
         let seasons = order.len() > 1;
         // ---- The remote.
         let mut ask = vec![];
+        let was = self.tv.title.chan;
         if keys && !self.tv.pointer.on {
             let early = now - self.tv.title.opened < OPEN_GUARD;
             for k in self.tv.keys.take(&ctx) {
@@ -280,6 +294,22 @@ impl App {
                 }
             }
             self.tv.keys.claim();
+            // A number key goes straight to its row, as on Home.
+            let row = ctx.input(|i| {
+                i.events.iter().rev().find_map(|e| match e {
+                    Event::Key {
+                        key, pressed: true, ..
+                    } => super::tv_dial::shelf_for(*key),
+                    _ => None,
+                })
+            });
+            if let Some(row) = row.filter(|r| *r < chans.len()) {
+                self.tv.title.spot = Spot::Cards;
+                self.tv.title.chan = row;
+            }
+        }
+        if self.tv.title.chan != was {
+            self.tv.channels.dial.show(now);
         }
         let nav = &mut self.tv.title;
         nav.act = nav.act.min(acts.len() - 1);
@@ -392,6 +422,7 @@ impl App {
         // ---- The channel: its name (and the season selector), its neighbours, its row.
         let mut season_click: Option<i32> = None;
         let mut card_click: Option<usize> = None;
+        let mut chan_click: Option<usize> = None;
         if let Some((c, len)) = chan {
             let shift = glide(
                 &ctx,
@@ -439,31 +470,32 @@ impl App {
                     season_click = Some(if right { 1 } else { -1 });
                 }
             }
-            // The channels above and below, named at the right edge.
-            let names = |i: usize| chans.get(i).map(|c| c.0.name());
-            let right = at(1920. - SAFE_X, 0.).x;
+            // The channel below, named under the row as on Home.
             let ci = self.tv.title.chan;
-            for (name, up, yy) in [
-                (ci.checked_sub(1).and_then(names), true, NAME_Y),
-                (names(ci + 1), false, ROW_TOP + card_size(c).y + 36.),
-            ] {
-                if let Some(name) = name {
-                    let g = p.layout_no_wrap(name.to_owned(), strong(22. * u), white(0.62));
-                    let gx = right - g.size().x;
-                    let cy = at(0., yy).y;
-                    p.galley(pos2(gx, cy - g.size().y / 2.), g, white(0.62));
-                    super::tv_kit::chevron(
-                        &p,
-                        pos2(gx - 20. * u, cy),
-                        if up {
-                            -std::f32::consts::FRAC_PI_2
-                        } else {
-                            std::f32::consts::FRAC_PI_2
-                        },
-                        white(0.62),
-                        u,
-                    );
+            if let Some((next, _)) = chans.get(ci + 1) {
+                let g = p.layout_no_wrap(next.name().to_owned(), strong(24. * u), white(0.7));
+                let gx = at(LEFT + 32., 0.).x;
+                let cy = at(0., ROW_TOP + card_size(c).y + 46.).y;
+                // A pointer goes there by a click on the name.
+                let hit = Rect::from_min_max(
+                    pos2(gx - 44. * u, cy - 30. * u),
+                    pos2(gx + g.size().x + 20. * u, cy + 30. * u),
+                );
+                if ui
+                    .interact(hit, Id::unique("tv-title-channel"), Sense::click())
+                    .clicked_by(PointerButton::Primary)
+                {
+                    chan_click = Some(ci + 1);
                 }
+                p.galley(pos2(gx, cy - g.size().y / 2.), g, white(0.7));
+                let tip = pos2(gx - 20. * u, cy);
+                super::tv_kit::chevron(&p, tip, std::f32::consts::FRAC_PI_2, white(0.7), u);
+            }
+            // Every channel's name, always at the upper right.
+            let names: Vec<&str> = chans.iter().map(|c| c.0.name()).collect();
+            let of = Id::unique(("tv-dial", m.key()));
+            if let Some(i) = self.tv_dial(ui, screen, of, &names, ci, still) {
+                chan_click = Some(i);
             }
             // The row slides under a focus that keeps the first place.
             let size = card_size(c);
@@ -544,7 +576,7 @@ impl App {
                     }
                     Chan::Trailers => {
                         let clip = page.clips.get(i);
-                        let name = clip.map_or("Trailer", |c| c.name.as_str()).to_owned();
+                        let name = clip_name(&page.clips, i);
                         resp.widget_info(|| {
                             WidgetInfo::labeled(Role::Button, true, format!("Play {name}"))
                         });
@@ -554,7 +586,7 @@ impl App {
                         // The kind only when the name does not already say it.
                         let kind = clip
                             .map(|c| c.kind.as_str())
-                            .filter(|k| !k.eq_ignore_ascii_case(&name))
+                            .filter(|k| !name.to_lowercase().starts_with(&k.to_lowercase()))
                             .unwrap_or("");
                         episode_card(
                             &cp,
@@ -601,6 +633,11 @@ impl App {
         if let Some(d) = season_click {
             self.tv.title.spot = Spot::Season;
             ask.push(Ask::Season(d));
+        }
+        if let Some(i) = chan_click {
+            self.tv.title.spot = Spot::Cards;
+            self.tv.title.chan = i;
+            ctx.request_repaint();
         }
         if let Some(i) = card_click {
             self.tv.title.spot = Spot::Cards;
@@ -661,12 +698,19 @@ impl App {
                         Some(Chan::Cast) => {
                             if let Some((name, _, _)) = page.people.get(card) {
                                 let name = name.clone();
+                                let step = self.tv_step(m);
+                                // Going to Search is still the same way on.
+                                let trail = std::mem::take(&mut self.tv.trail);
                                 self.find_person(&name);
+                                self.tv.trail = trail;
+                                self.tv_went_on(step, Some(self.query.clone()));
                             }
                         }
                         Some(Chan::Similar) => {
                             if let Some(s) = similar.get(card) {
+                                let step = self.tv_step(m);
                                 self.open(s.clone());
+                                self.tv_went_on(step, None);
                             }
                         }
                         None => {}
@@ -674,6 +718,51 @@ impl App {
                 },
             }
         }
+    }
+    /// This title's page as it stands, to come back to.
+    fn tv_step(&mut self, m: &Film) -> Step {
+        Step {
+            page: self.page,
+            film: m.clone(),
+            nav: std::mem::take(&mut self.tv.title),
+            meta: self.meta.clone(),
+            similar: self.similar.clone(),
+            search: None,
+        }
+    }
+    fn tv_went_on(&mut self, step: Step, search: Option<String>) {
+        if self.tv.trail.len() >= TRAIL {
+            self.tv.trail.remove(0);
+        }
+        self.tv.trail.push(Step { search, ..step });
+    }
+    /// Back to the title page this one (or this person's search) was reached from. `false`
+    /// when it was not reached from one.
+    pub(super) fn tv_step_back(&mut self) -> bool {
+        let here = self.detail.is_some();
+        let from_title = self.tv.trail.last().is_some_and(|s| match &s.search {
+            None => here,
+            // Another search typed since is a place of its own.
+            Some(q) => !here && self.page == Page::Search && *q == self.query,
+        });
+        if !from_title {
+            return false;
+        }
+        let mut trail = std::mem::take(&mut self.tv.trail);
+        let Some(step) = trail.pop() else {
+            return false;
+        };
+        if step.search.is_some() {
+            self.clear_search();
+            self.nav(step.page);
+        }
+        self.open(step.film);
+        // Its facts are here already: the page stands as it was left.
+        self.meta = step.meta;
+        self.similar = step.similar;
+        self.tv.title = step.nav;
+        self.tv.trail = trail;
+        true
     }
     /// Whether every regular episode of a series is marked watched.
     fn series_watched(&self, f: &Film, page: &details::Sections) -> bool {
@@ -728,6 +817,27 @@ impl App {
             Act::Dislike => self.change(f, Change::Dislike),
         }
     }
+}
+/// A clip's name; the ones that share theirs ("Trailer", again and again) are numbered.
+fn clip_name(clips: &[TrailerClip], i: usize) -> String {
+    // A bare "1" says nothing: such a clip goes by its kind.
+    fn called(c: &TrailerClip) -> &str {
+        if c.name.chars().any(char::is_alphabetic) {
+            &c.name
+        } else if c.kind.is_empty() {
+            "Trailer"
+        } else {
+            &c.kind
+        }
+    }
+    let Some(name) = clips.get(i).map(called) else {
+        return "Trailer".to_owned();
+    };
+    let same = |c: &&TrailerClip| called(c) == name;
+    if clips.iter().filter(same).count() < 2 {
+        return name.to_owned();
+    }
+    format!("{name} {}", clips[..=i].iter().filter(same).count())
 }
 /// A cast card: the portrait (or initials), the name and the part over a shade at its foot.
 fn person_card(
@@ -810,7 +920,7 @@ impl App {
             .as_ref()
             .and_then(|t| t.episodes.iter().find(|e| &e.id == video))
             .map(|e| e.label());
-        let rows: Vec<super::tv_kit::Row> = items
+        let mut rows: Vec<super::tv_kit::Row> = items
             .iter()
             .flatten()
             .map(|s| {
@@ -862,10 +972,16 @@ impl App {
         let note = if waiting {
             String::new()
         } else if count == 0 {
-            "No matching direct streams. Check your providers in Settings.".to_owned()
+            "None of your providers has a stream for this title now.".to_owned()
         } else {
             format!("{count} {}", if count == 1 { "source" } else { "sources" })
         };
+        // Nothing found is no dead end.
+        if !waiting && count == 0 {
+            rows = ["Try again", "Open Providers"]
+                .map(super::tv_kit::Row::new)
+                .into();
+        }
         let panel = self
             .tv
             .sources
@@ -887,6 +1003,11 @@ impl App {
                 self.play_source(&media, Some(video), false, Some(source));
                 self.sources = None;
                 self.tv.sources = None;
+            } else if i == 0 {
+                self.tv.sources = None;
+                self.choose_source(media, video);
+            } else {
+                self.tv_open_providers();
             }
         }
     }
@@ -955,5 +1076,20 @@ mod tests {
             walk(&mut nav, &chans, false, &[TvKey::Left]),
             vec![Ask::Spine]
         );
+    }
+    #[test]
+    fn clips_that_share_a_name_or_have_none_are_numbered() {
+        let clip = |name: &str, kind: &str| TrailerClip {
+            id: String::new(),
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+        };
+        let clips = [
+            clip("Trailer", "Trailer"),
+            clip("Making of", "Featurette"),
+            clip("1", "Trailer"),
+        ];
+        let names: Vec<_> = (0..4).map(|i| clip_name(&clips, i)).collect();
+        assert_eq!(names, ["Trailer 1", "Making of", "Trailer 2", "Trailer"]);
     }
 }

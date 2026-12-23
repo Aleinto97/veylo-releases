@@ -8,13 +8,19 @@ use crate::video_layer::{self, FrameInterval};
 use crate::video_layer_android as layer;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use veylo_player::engine::{EngineCommand as Cmd, EngineFrame, EngineState, PlayerHandle};
+use veylo_player::engine::{
+    EngineCommand as Cmd, EngineFrame, EngineState, PlayerHandle, StateWatch,
+};
 use veylo_player::hwdec::direct_output::{self as policy, DirectSignal, Release, VideoOutputPref};
 use veylo_player::sync::MasterClock;
 use veylo_player::{ColorSpace, FitMode, TransferFunction};
 
 /// A stream chooses its output again at most this often.
 const RESEEK_EVERY: Duration = Duration::from_millis(1500);
+
+/// While the display shows the pictures, the interface looks at the time this often; what changes
+/// sooner (a caption) wakes it at once. Drawing it for every picture would only cost the device.
+const LOOK_EVERY: Duration = Duration::from_millis(250);
 
 /// The "Video output" setting (`VEYLO_VIDEO_OUTPUT` overrides it; on a device,
 /// `setprop debug.veylo.video_output` does, see the player crate).
@@ -60,15 +66,27 @@ pub(super) struct DirectPump {
     clock: Arc<MasterClock>,
     interval: FrameInterval,
     lead: f64,
+    state: StateWatch,
+    /// The captions the interface last heard of; `None` while the GPU draws the pictures.
+    caption: Option<u64>,
 }
 
 impl DirectPump {
-    pub(super) fn new(clock: Arc<MasterClock>) -> Self {
+    pub(super) fn new(clock: Arc<MasterClock>, state: StateWatch) -> Self {
         Self {
             clock,
             interval: FrameInterval::default(),
             lead: 0.0,
+            state,
+            caption: None,
         }
+    }
+
+    /// When the interface looks again after a picture on the layer: at once (`None`) for the
+    /// first one and when the captions changed, else at the next [`LOOK_EVERY`].
+    fn next_look(&mut self) -> Option<Duration> {
+        let caption = caption_of(&self.state.state_arc());
+        (self.caption.replace(caption) == Some(caption)).then_some(LOOK_EVERY)
     }
 
     fn set_lead(&mut self, lead: f64) {
@@ -86,6 +104,7 @@ impl DirectPump {
         let Some(lease) = lease else {
             // The GPU presenter shows a picture when it gets it.
             self.set_lead(0.0);
+            self.caption = None;
             return Pumped::Gpu(frame);
         };
         drop(frame);
@@ -116,17 +135,28 @@ impl DirectPump {
             // Dropping the lease releases the buffer unrendered.
             Release::Drop => {
                 policy::note_late();
-                Pumped::Layer(None)
+                Pumped::Layer(self.next_look())
             }
             Release::At(at) => {
-                if lease.present_at(at) {
-                    Pumped::Layer(layer::presented(at))
-                } else {
-                    Pumped::Layer(None)
-                }
+                let opens = lease.present_at(at).then(|| layer::presented(at)).flatten();
+                // Asked either way: it keeps track of the captions.
+                let look = self.next_look();
+                Pumped::Layer(opens.or(look))
             }
         }
     }
+}
+
+/// A number for the captions shown now.
+fn caption_of(s: &EngineState) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    s.subtitle_bitmap_id.hash(&mut h);
+    s.subtitle_text.hash(&mut h);
+    for region in &s.subtitle_regions {
+        region.text.hash(&mut h);
+    }
+    h.finish()
 }
 
 /// One player session's link to the layer.

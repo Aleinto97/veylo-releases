@@ -201,6 +201,16 @@ pub fn gl_presenter_unavailable(ctx: &egui::Context) -> bool {
     true
 }
 
+/// The window is not eframe's (`webos.rs`): it draws with OpenGL ES, and nothing else can.
+#[cfg(feature = "webos")]
+pub fn on_gl(ctx: &egui::Context) {
+    started();
+    FORCED.store(true, Ordering::Relaxed);
+    RUNNING.store(code(Backend::Gl), Ordering::Relaxed);
+    *CONTEXT.lock().unwrap_or_else(|p| p.into_inner()) = Some(ctx.clone());
+    profile::install(ctx);
+}
+
 /// Whether a failed `run_native` is the renderer's own failure (worth trying the other one),
 /// not the app's or the windowing system's.
 fn renderer_failed(e: &eframe::Error) -> bool {
