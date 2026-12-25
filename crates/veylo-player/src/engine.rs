@@ -998,6 +998,8 @@ impl PlayerHandle {
             state: Arc::clone(&self.state),
             rev: Arc::clone(&self.state_rev),
             cancel: self.cancel.clone(),
+            cmd_tx: self.cmd_tx.clone(),
+            clock: Arc::clone(&self.clock),
         }
     }
 
@@ -1105,6 +1107,8 @@ pub struct StateWatch {
     state: SharedState,
     rev: Arc<AtomicU64>,
     cancel: CancelToken,
+    cmd_tx: Sender<EngineCommand>,
+    clock: Arc<MasterClock>,
 }
 
 impl fmt::Debug for StateWatch {
@@ -1124,6 +1128,20 @@ impl StateWatch {
     /// The same as [`PlayerHandle::state_arc`].
     pub fn state_arc(&self) -> Arc<EngineState> {
         read_state(&self.state, &self.cancel)
+    }
+
+    /// The same as [`PlayerHandle::set_paused`], for when the system asks and
+    /// the interface may not be there. (Nothing happens once it was stopped.)
+    pub fn set_paused(&self, paused: bool) {
+        let command = if paused {
+            self.clock.set_paused(true);
+            EngineCommand::Pause
+        } else {
+            EngineCommand::Play
+        };
+        if self.cmd_tx.send(command).is_ok() {
+            self.cancel.interrupt();
+        }
     }
 }
 
@@ -8379,6 +8397,15 @@ mod tests {
         assert!(matches!(b.worker.poll_commands(), Flow::Continue));
         assert!(!b.worker.paused);
         assert!(!b.clock.is_paused());
+        // The system asks too (headphones gone, a call), by way of the watch.
+        let watch = handle.state_watch();
+        watch.set_paused(true);
+        assert!(b.clock.is_paused(), "at once");
+        assert!(matches!(b.worker.poll_commands(), Flow::Continue));
+        assert!(b.worker.paused);
+        watch.set_paused(false);
+        assert!(matches!(b.worker.poll_commands(), Flow::Continue));
+        assert!(!b.worker.paused && !b.clock.is_paused());
     }
 
     /// Blocks in its first decode until released, then panics.

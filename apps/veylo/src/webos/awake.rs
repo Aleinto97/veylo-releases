@@ -55,6 +55,8 @@ fn helpers() -> Option<&'static Helpers> {
         .as_ref()
 }
 
+pub type Open = ();
+
 /// A film that plays.
 pub struct Hold(());
 

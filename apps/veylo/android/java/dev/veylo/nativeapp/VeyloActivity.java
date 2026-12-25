@@ -35,6 +35,13 @@ public class VeyloActivity extends NativeActivity {
         keep(intent);
     }
 
+    /** Off the screen (Home, another app, the screen switched off): a film does not go on unseen. */
+    @Override
+    protected void onStop() {
+        VeyloPlayback.left();
+        super.onStop();
+    }
+
     /**
      * The process ends with the activity. The Rust side cannot run a second time in one process
      * (its event loop is made once), and NativeActivity's own onDestroy waits for a Rust side that

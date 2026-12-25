@@ -168,11 +168,6 @@ public final class VeyloAccount {
             try {
                 Window window = activity.getWindow();
                 if (window == null) return;
-                if (on) {
-                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                } else {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                }
                 if (Build.VERSION.SDK_INT >= 28 && Build.VERSION.SDK_INT < 35) {
                     WindowManager.LayoutParams lp = window.getAttributes();
                     lp.layoutInDisplayCutoutMode = on

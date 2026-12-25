@@ -106,6 +106,12 @@ fn channels_for_count(count: u16) -> Option<Channels> {
     Some(Channels::Positioned(mask))
 }
 
+/// The bits of a sample, as a FLAC STREAMINFO block says.
+fn flac_bits(info: &[u8]) -> Option<u32> {
+    let (high, low) = (*info.get(12)?, *info.get(13)?);
+    Some((u32::from(high & 1) << 4 | u32::from(low) >> 4) + 1)
+}
+
 /// FLAC decoders want the bare 34-byte STREAMINFO body. Accept that, a
 /// Matroska `CodecPrivate` (`fLaC` + metadata blocks) or an MP4 `dfLa` body
 /// (version/flags + metadata blocks).
@@ -323,7 +329,13 @@ pub struct AudioDecoder {
     muted: bool,
     /// Start of the first and of the last packet in a run of such packets.
     failing: Option<(f64, f64)>,
+    /// To make the backend anew after a panic, and how many it had in a row.
+    track: AudioTrackInfo,
+    panics: u32,
 }
+
+/// Panics in a row after which a decoder is not asked any more.
+const MAX_DECODER_PANICS: u32 = 3;
 
 impl std::fmt::Debug for AudioDecoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -363,6 +375,8 @@ impl AudioDecoder {
             channels,
             muted: false,
             failing: None,
+            track: track.clone(),
+            panics: 0,
         })
     }
 
@@ -401,6 +415,11 @@ impl AudioDecoder {
             AudioCodec::Vorbis if !track.extra_data.is_empty() => vorbis_headers(&track.extra_data),
             _ => track.extra_data.clone(),
         };
+        // The difference of two channels of 32 bits takes 33: more than the
+        // decoder reads at once, and it panics.
+        if track.codec == AudioCodec::Flac && flac_bits(&extra).is_some_and(|bits| bits >= 32) {
+            return Err(PlayerError::UnsupportedCodec("FLAC of 32 bits".into()));
+        }
         if !extra.is_empty() {
             params.with_extra_data(extra.into_boxed_slice());
         }
@@ -431,7 +450,7 @@ impl AudioDecoder {
             return Ok(Vec::new());
         }
         self.muted = false;
-        let frames = self.decode_packet(packet)?;
+        let frames = self.decode_guarded(packet)?;
         self.failing = if frames.is_empty() || self.muted {
             let first = self.failing.map_or(packet.pts_secs, |(first, _)| first);
             Some((first, packet.pts_secs))
@@ -446,6 +465,30 @@ impl AudioDecoder {
     /// nothing else deserves a word.
     pub fn failing_secs(&self) -> f64 {
         self.failing.map_or(0.0, |(first, last)| last - first)
+    }
+
+    /// [`Self::decode_packet`], a panic of the decoder being one more packet
+    /// that cannot be decoded: on the engine's thread it would end the film.
+    fn decode_guarded(&mut self, packet: &Packet) -> Result<Vec<AudioFrame>> {
+        if self.panics >= MAX_DECODER_PANICS {
+            self.muted = true;
+            return Ok(Vec::new());
+        }
+        let decode = std::panic::AssertUnwindSafe(|| self.decode_packet(packet));
+        if let Ok(decoded) = std::panic::catch_unwind(decode) {
+            self.panics = 0;
+            return decoded;
+        }
+        self.panics += 1;
+        self.muted = true;
+        log::error!(
+            "audio: the {:?} decoder panicked at {:.3}s; starting it anew",
+            self.codec,
+            packet.pts_secs
+        );
+        // What it left behind is not to be trusted.
+        self.backend = Self::make_backend(&self.track)?;
+        Ok(Vec::new())
     }
 
     fn decode_packet(&mut self, packet: &Packet) -> Result<Vec<AudioFrame>> {
@@ -576,6 +619,8 @@ pub fn clamp_volume(volume: f64) -> Option<f64> {
     volume.is_finite().then(|| volume.clamp(0.0, MAX_VOLUME))
 }
 
+/// The most a codec puts before the start of the sound it encodes.
+const CODEC_START_SECS: f64 = 0.15;
 /// Gaps up to this long are filled with silence at once.
 const GAP_FILL_MAX_SECS: f64 = 5.0;
 /// A longer gap may be one bad timestamp: it is filled only after this much
@@ -1473,6 +1518,16 @@ impl Inner {
 
         let mut skip = 0;
         if ps.empty_timeline {
+            // A codec's first samples may belong before the start (what it
+            // takes to get going): played, all the rest would come late.
+            if (-CODEC_START_SECS..0.0).contains(&frame.pts_secs) {
+                skip = (-frame.pts_secs * f64::from(rate)).round() as usize;
+                if skip * out_ch >= mixed.len() {
+                    ps.scratch_mix = mixed;
+                    ps.scratch_rate = converted;
+                    return Ok(());
+                }
+            }
             let base = if frame.pts_secs.is_finite() {
                 frame.pts_secs.max(0.0)
             } else {
@@ -4131,6 +4186,74 @@ mod tests {
         }
         std::fs::remove_file(&path).ok();
         Some((frames, dec))
+    }
+
+    /// Regression: 32-bit FLAC made the decoder panic, and with it the film's
+    /// thread.
+    #[test]
+    fn a_decoder_that_panics_is_a_track_that_does_not_decode() {
+        let args = [
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=440:d=1",
+            "-ac",
+            "2",
+            "-sample_fmt",
+            "s32",
+            "-c:a",
+            "flac",
+            "-bits_per_raw_sample",
+            "32",
+            "-strict",
+            "-2",
+        ];
+        let Some(path) = crate::demux::test_util::ffmpeg_sample("flac-32.mkv", &args) else {
+            return;
+        };
+        let mut demux = crate::demux::open_file(&path).unwrap();
+        let mut track = demux.info().audio.clone().expect("audio track");
+        let info = flac_streaminfo(&track.extra_data);
+        if flac_bits(&info) != Some(32) {
+            // An ffmpeg that writes 24 whatever it is asked for.
+            std::fs::remove_file(&path).ok();
+            return;
+        }
+        let refused = AudioDecoder::new(&track);
+        assert!(matches!(refused, Err(PlayerError::UnsupportedCodec(_))));
+        // It says 24 bits, and has 32.
+        track.extra_data = info;
+        track.extra_data[13] = 0x70 | track.extra_data[13] & 0x0f;
+        assert_eq!(flac_bits(&track.extra_data), Some(24));
+        let mut dec = AudioDecoder::new(&track).unwrap();
+        while let Some(p) = demux.next_packet().unwrap() {
+            let _ = dec.decode(&p);
+        }
+        // (Whether it panics or refuses is its own business; nothing got out.)
+        assert!(dec.panics <= MAX_DECODER_PANICS);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_codec_that_starts_early_is_not_late_for_it() {
+        // 21.3 ms from before the start, then the sound: AAC in Matroska or MP4.
+        let early = 1024.0 / 48_000.0;
+        for (first, kept) in [(-early, 0), (-256.0 / 48_000.0, 768), (0.0, 1024)] {
+            let inner = Inner::new(48_000, 48_000, 2, paused_clock());
+            inner.push(&frame(first, 48_000, 2, 1024, 0.0)).unwrap();
+            let next = first + early;
+            inner.push(&frame(next, 48_000, 2, 1024, 0.5)).unwrap();
+            let base = f64::from_bits(inner.timeline_base.load(Ordering::Acquire));
+            assert_eq!(base, 0.0);
+            let queued = inner.queued_samples();
+            assert_eq!(queued.len() / 2, kept + 1024, "{first}");
+            assert!(queued[..kept * 2].iter().all(|s| *s == 0.0));
+            assert!(queued[kept * 2..].iter().all(|s| *s == 0.5));
+        }
+        // A time that makes no sense is no such start.
+        let inner = Inner::new(48_000, 48_000, 2, paused_clock());
+        inner.push(&frame(-9.0, 48_000, 2, 1024, 0.5)).unwrap();
+        assert_eq!(inner.queued_samples().len(), 2048);
     }
 
     /// 1.5 s of `layout` with a tone of its own (300 Hz, 500, 700, ...) at

@@ -10,6 +10,8 @@ use std::os::unix::net::{SocketAddr, UnixStream};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+pub type Open = ();
+
 /// The connection the request was made on, once it is there.
 pub struct Hold(#[allow(dead_code)] Arc<OnceLock<UnixStream>>);
 

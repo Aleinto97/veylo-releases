@@ -472,6 +472,8 @@ const EVENTS_EVERY_AWAY: Duration = Duration::from_millis(100);
 
 /// Where the app keeps what must survive: its own folder can be replaced by an update.
 pub fn prepare() {
+    // The set's own name service was seen stuck for minutes after a restart.
+    veylo_http::ask_the_router_too();
     if !cfg!(target_abi = "eabi") {
         return;
     }

@@ -702,7 +702,16 @@ impl Session {
                 .spawn(move || {
                     let mut film = crate::awake::Film::default();
                     loop {
-                        film.plays(plays(&watch.state_arc()));
+                        let state = watch.state_arc();
+                        film.plays(plays(&state));
+                        // The headphones are gone, a call came, the app was left; or the call is
+                        // over. (Not in `show`: a hidden interface draws nothing.)
+                        #[cfg(target_os = "android")]
+                        if let Some(play) = crate::android::film::wish() {
+                            if play == state.paused {
+                                watch.set_paused(!play);
+                            }
+                        }
                         match rx.recv_timeout(Duration::from_millis(100)) {
                             Ok(frame) => {
                                 if !alive.load(Relaxed) {

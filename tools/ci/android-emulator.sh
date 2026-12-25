@@ -21,7 +21,8 @@
 # SurfaceView under the window: src/video_layer_android.rs) and once forced to "gpu". Each time
 # the screenshot must show the bars, the controls must change the screen when they come up
 # (they are drawn over the picture), the app must say which output drew, and leaving the player
-# must take the video layer away and bring the interface back.
+# must take the video layer away and bring the interface back. While it plays the film must hold
+# the sound (audio focus) and the screen, and Home must pause it or make it a small window.
 set -euo pipefail
 profile=$1 apk=$2 out=$3 previous=${4:-}
 pkg=dev.veylo.dx alias=dev.dioxus.main.MainActivity
@@ -106,6 +107,38 @@ video_layers() {
     adb shell dumpsys SurfaceFlinger --list 2>/dev/null | tr -d '\r' | grep -a "SurfaceView\[$pkg" || true
 }
 
+# What a film asks of Android, and Android of the film (VeyloPlayback.java).
+check_manners() {
+    local focus held ours deadline
+    focus=$(adb shell dumpsys audio | tr -d '\r' || true)
+    grep -a -A8 'Audio Focus stack' <<<"$focus" | grep -a -q "$pkg" || fail "playback: the film did not ask for the sound"
+    held=$(adb shell dumpsys power | tr -d '\r' || true)
+    grep -a 'SCREEN_BRIGHT_WAKE_LOCK' <<<"$held" | grep -a -q WindowManager || fail "playback: the film does not hold the screen on"
+    adb logcat -c || true
+    adb shell input keyevent 3
+    deadline=$((SECONDS + 12))
+    while (( SECONDS < deadline )); do
+        ours=$(adb logcat -d -s veylo:* 2>/dev/null || true)
+        has 'wants the film to pause' "$ours" && { echo "playback: Home paused the film"; break; }
+        # (Two words for it, by Android's version.)
+        if adb shell dumpsys activity activities | tr -d '\r' | grep -a "$pkg" | grep -a -q -iE 'pinned|picture'; then
+            echo "playback: Home made the film a small window"; break
+        fi
+        sleep 1
+    done
+    (( SECONDS < deadline )) || fail "playback: Home neither paused the film nor made it a small window"
+    # Back to the film. Not at once: Android 14 gives a window called back while it still shrinks no
+    # focus, and ends the app five seconds after the next key ("does not have a focused window").
+    sleep 5
+    adb shell am start -W -a android.intent.action.MAIN -c "$category" -n "$pkg/$alias" >/dev/null 2>&1 || true
+    deadline=$((SECONDS + 20))
+    until has "mCurrentFocus=.*$pkg/" "$(adb shell dumpsys window 2>/dev/null | tr -d '\r' || true)"; do
+        (( SECONDS < deadline )) || fail "playback: Veylo has no focus after Home and back"
+        sleep 1
+    done
+    sleep 2
+}
+
 # play_clip <direct|gpu>: see the header.
 play_clip() {
     local mode=$1 ours line size w h layers n
@@ -145,6 +178,7 @@ play_clip() {
     python3 "$here/image-stats.py" "$out/android-$profile-play-$mode-hud.png" \
         --compare "$out/android-$profile-play-$mode.png" --min-changed 0.01 \
         || fail "playback ($mode): the controls did not show over the picture"
+    [ "$mode" = direct ] || check_manners
     # Leave the player: the video layer goes, the interface is back.
     for n in 1 2 3; do
         adb shell input keyevent 4
