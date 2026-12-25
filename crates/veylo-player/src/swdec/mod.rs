@@ -1848,8 +1848,10 @@ mod tests {
             return None;
         }
         let high = pix_fmt.contains("10");
+        // `unaligned`: a crop on the left to the column, whatever the version.
         assert!(run(Command::new("ffmpeg")
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(["-flags", "unaligned", "-i"])
             .arg(&mkv)
             .args([
                 "-fps_mode",
