@@ -127,8 +127,16 @@ check_manners() {
         sleep 1
     done
     (( SECONDS < deadline )) || fail "playback: Home neither paused the film nor made it a small window"
+    # Back to the film. Not at once: Android 14 gives a window called back while it still shrinks no
+    # focus, and ends the app five seconds after the next key ("does not have a focused window").
+    sleep 5
     adb shell am start -W -a android.intent.action.MAIN -c "$category" -n "$pkg/$alias" >/dev/null 2>&1 || true
-    sleep 3
+    deadline=$((SECONDS + 20))
+    until has "mCurrentFocus=.*$pkg/" "$(adb shell dumpsys window 2>/dev/null | tr -d '\r' || true)"; do
+        (( SECONDS < deadline )) || fail "playback: Veylo has no focus after Home and back"
+        sleep 1
+    done
+    sleep 2
 }
 
 # play_clip <direct|gpu>: see the header.
