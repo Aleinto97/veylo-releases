@@ -6,7 +6,7 @@
 //! Play has the remote when the page opens. Like and Not for me sit at the end of the action
 //! row, so they are reached only by walking to them.
 use super::details::{episode_progress_fraction, lead_trailer};
-use super::tv_home::{tv_pill, tv_pill_width, unit, LEFT};
+use super::tv_home::{tv_pill, tv_pill_width, unit, HEADLINE, LEFT};
 use super::tv_kit::{episode_card, orb, season_chip, TvKey, ORB};
 use super::*;
 use std::collections::HashMap;
@@ -319,7 +319,7 @@ impl App {
         });
         // ---- The room and the headline.
         let p = ui.painter_at(screen);
-        self.tv_room(&ctx, &p, screen, m, now, still);
+        self.tv_room(&ctx, &p, screen, m, now, still, &HEADLINE);
         let y = self.tv_headline(&ctx, &p, screen, m, t, 84., 3, false);
         // ---- The actions: Play, then the orbs.
         let row_y = y + 34. * u;

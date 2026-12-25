@@ -48,7 +48,9 @@ GPL or LGPL library is part of any release.
 - **TVmaze**: series metadata and air schedules, CC BY-SA 4.0. https://www.tvmaze.com/
 - **Wikidata & Wikimedia Commons**: open metadata and franchise links under CC0; images under
   their authors' licences. The search index inside the app (`apps/veylo/assets/atlas.bin`) is made
-  from Wikidata (CC0) and from Wikipedia's page views (CC0) and category names by `tools/atlas/`.
+  by `tools/atlas/` from Wikidata (CC0), Wikipedia's page views and clickstream (CC0), and what its
+  articles say of a film's genres, leading players and story: how near two stories are is worked
+  out once from their plots (CC BY-SA 4.0); no text of the articles is in the app.
   https://www.wikidata.org/
 - **Wikipedia**: person biographies via the Wikipedia REST API, CC BY-SA 4.0.
   https://www.wikipedia.org/

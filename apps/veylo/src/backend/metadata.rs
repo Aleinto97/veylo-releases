@@ -588,6 +588,100 @@ pub(super) async fn elfhosted_meta(kind: &str, imdb: &str) -> Option<Value> {
     .await
 }
 
+/// The most titles of a kind taken from one of TMDB's answers.
+const FOUND: usize = 10;
+/// The films and series TMDB has by these words, through the same keyless add-on: for what neither
+/// the index inside the app nor the catalogs know. Each is a title as Cinemeta tells it, by its
+/// IMDb number, so that it is saved, played and its sources are found like any other; what TMDB
+/// calls it in the interface's language is learned beside it.
+pub async fn tmdb_search(words: String) -> Vec<Media> {
+    if words.chars().count() < 3 {
+        return vec![];
+    }
+    let (films, series) = tokio::join!(tmdb_found("movie", &words), tmdb_found("series", &words));
+    let films = films.into_iter().map(|t| ("movie", t));
+    let titles = films.chain(series.into_iter().map(|t| ("series", t)));
+    let mut set = tokio::task::JoinSet::new();
+    for (place, (kind, (imdb, entry))) in titles.enumerate() {
+        set.spawn(async move { (place, tmdb_title(kind, imdb, entry).await) });
+    }
+    let mut found: Vec<(usize, Media)> = vec![];
+    while let Some(done) = set.join_next().await {
+        if let Ok((place, Some(m))) = done {
+            found.push((place, m));
+        }
+    }
+    found.sort_by_key(|(place, _)| *place);
+    found.into_iter().map(|(_, m)| m).collect()
+}
+async fn tmdb_title(kind: &'static str, imdb: String, mut entry: Value) -> Option<Media> {
+    if let Some(m) = crate::atlas::entry(&imdb) {
+        return Some(m);
+    }
+    let name = s(&entry, "name");
+    if crate::lang::italian() {
+        local::learn(&imdb, &name);
+    }
+    // Picks' model reads the stories of the titles somebody keeps, and TMDB's may not go into one.
+    // The title's page asks for its story by itself.
+    if let Some(entry) = entry.as_object_mut() {
+        entry.remove("description");
+    }
+    let ask = json!({"op":"meta","type":kind,"id":imdb,"addon_url":CINEMETA});
+    let known = match tokio::time::timeout(Duration::from_secs(4), exec(ask)).await {
+        Ok(Ok(v)) => v.get("meta").filter(|m| !s(m, "name").is_empty()).cloned(),
+        _ => None,
+    };
+    Media::from_json(
+        &with_both_names(known.unwrap_or(entry), kind, &imdb, &name),
+        CINEMETA,
+    )
+}
+/// An entry under its IMDb number, with TMDB's name for it kept beside its own: releases go by
+/// either.
+fn with_both_names(mut entry: Value, kind: &str, imdb: &str, name: &str) -> Value {
+    entry["id"] = json!(imdb);
+    entry["type"] = json!(kind);
+    if s(&entry, "original_title").is_empty() && s(&entry, "name") != name {
+        entry["original_title"] = json!(name);
+    }
+    entry
+}
+/// The IMDb numbers and entries of one kind of title that TMDB finds by these words.
+async fn tmdb_found(kind: &str, words: &str) -> Vec<(String, Value)> {
+    let option = if crate::lang::italian() {
+        ELFHOSTED_ITALIAN
+    } else {
+        ""
+    };
+    let words = people::in_address(words);
+    let url = format!("{ELFHOSTED_BASE}{option}/catalog/{kind}/tmdb.search/search={words}.json");
+    let answer = on_runtime(async move {
+        let request = backend().http.get(url).timeout(Duration::from_secs(9));
+        let response = request.send().await.ok()?.error_for_status().ok()?;
+        response.json::<Value>().await.ok()
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    found_titles(&answer)
+}
+fn found_titles(answer: &Value) -> Vec<(String, Value)> {
+    answer["metas"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let imdb = s(m, "imdb_id");
+            let known = valid_imdb(&imdb) && !s(m, "name").is_empty();
+            let left_out = imdb_number(&imdb).is_some_and(crate::atlas::left_out);
+            (known && !left_out).then(|| (imdb, m.clone()))
+        })
+        .take(FOUND)
+        .collect()
+}
+
 /// TMDB's Italian name of a genre in English, which the app's rules know; others as they are.
 fn tmdb_genre(name: &str) -> &str {
     match name {
@@ -942,4 +1036,52 @@ pub async fn season_stills(m: &Media, season: i64) -> HashMap<i64, String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tmdb_finds_titles_by_their_imdb_numbers() {
+        let answer = json!({"metas": [
+            {"id": "tmdb:110283", "imdb_id": "tt6864602", "name": "Mare Fuori", "type": "series"},
+            {"id": "tmdb:1", "name": "No number of its own"},
+            {"id": "tmdb:2", "imdb_id": "tt0000002; drop", "name": "Not a number"},
+            {"id": "tmdb:3", "imdb_id": "tt0076749", "name": "Left out"},
+        ]});
+        let found = found_titles(&answer);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "tt6864602");
+        assert!(found_titles(&Value::Null).is_empty());
+        // Cinemeta's name stays the title's own; TMDB's is one its releases may go by.
+        let known = json!({"id": "tt6864602", "name": "The Sea Beyond", "releaseInfo": "2020-"});
+        let both = with_both_names(known, "series", "tt6864602", "Mare Fuori");
+        let m = Media::from_json(&both, CINEMETA).unwrap();
+        assert_eq!((m.id.as_str(), m.kind.as_str()), ("tt6864602", "series"));
+        assert_eq!(m.name, "The Sea Beyond");
+        assert_eq!(m.raw["original_title"], "Mare Fuori");
+        // Unknown to Cinemeta, it is as TMDB tells it.
+        let alone = with_both_names(found[0].1.clone(), "series", "tt6864602", "Mare Fuori");
+        assert_eq!(alone["id"], "tt6864602");
+        assert!(alone["original_title"].is_null());
+    }
+    /// Asks the real service: `VEYLO_DX_DATA=$(mktemp -d) cargo test -p veylo live_tmdb -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_tmdb_in_italian() {
+        assert!(
+            std::env::var_os("VEYLO_DX_DATA").is_some(),
+            "point VEYLO_DX_DATA at an empty folder"
+        );
+        init().unwrap();
+        crate::lang::set(Some("it"));
+        for words in ["mare fuori", "harry poter", "checco zalone"] {
+            let since = std::time::Instant::now();
+            let found = runtime().unwrap().block_on(tmdb_search(words.into()));
+            let names: Vec<_> = found.iter().map(|m| (m.title(), m.id.as_str())).collect();
+            println!("{words} ({:?}): {names:?}", since.elapsed());
+            assert!(!found.is_empty(), "{words}");
+        }
+    }
 }

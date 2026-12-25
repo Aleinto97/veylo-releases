@@ -696,11 +696,19 @@ impl App {
     fn search_results(&mut self, ui: &mut Ui) {
         let page = self.shelves(ui);
         let answer = self.answer.clone();
-        // Somebody of that name first when the words are a name before they are a title.
+        // Somebody of that name first when the words are a name before they are a title; before
+        // them, what the ones asked for made together, or of the kind asked for.
+        let named = answer
+            .asked
+            .as_ref()
+            .is_some_and(|(b, _)| !b.people().is_empty());
+        if !self.vibe && named {
+            self.search_genres(ui, &answer);
+        }
         if !self.vibe && answer.person_first {
             self.search_people(ui, &answer);
         }
-        if !self.vibe {
+        if !self.vibe && !named {
             self.search_genres(ui, &answer);
         }
         if self.results.is_empty() {

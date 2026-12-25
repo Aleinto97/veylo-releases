@@ -2238,6 +2238,8 @@ Classics
 # Search, genres and people
 born in {y}
 = nato nel {y}
+born in {y}##woman
+= nata nel {y}
 As director
 = Da regista
 As actor
@@ -2262,6 +2264,8 @@ Directed by {name}
 = Diretti da {name}
 With {name}
 = Con {name}
+{others} and {last}
+= {others} e {last}
 Searching…
 = Sto cercando…
 Nothing found for “{}”

@@ -2,9 +2,14 @@
 """Make apps/veylo/assets/atlas.bin, the index inside the app (apps/veylo/src/atlas.rs), from the
 tables tools/atlas/fetch.py keeps in a folder. Wikidata (CC0) says who made what, when, where and
 of which genre; the page views of Wikipedia (CC0) say how well known it is, in the world and in
-Italy; the categories its English articles stand in say what a film is like.
+Italy, and its clickstream (CC0) which title its readers go on to; the categories its English articles stand in say what a film is like, the boxes on its pages
+which genres it is first and who plays the leads. How near two stories are is told by the model
+inside the app (bge-small, which Picks uses), run once here over the plots of the articles.
 
     tools/atlas/fetch.py ~/.cache/veylo-atlas        # hours: the services are asked politely
+    tools/atlas/build.py ~/.cache/veylo-atlas --stories      # writes stories.json for the model
+    VEYLO_STORIES=~/.cache/veylo-atlas VEYLO_PICKS_AI_TEST_ASSETS=<model.onnx, tokenizer.json, runtime> \\
+        cargo test --release -p veylo --lib stories_side -- --ignored --nocapture   # a quarter of an hour
     tools/atlas/build.py ~/.cache/veylo-atlas        # a few minutes
 
 Prints what went in; `--show "The Godfather"` prints what a title is like without writing."""
@@ -14,12 +19,13 @@ import math
 import re
 import struct
 import sys
+import unicodedata
 from pathlib import Path
 
 APP = Path(__file__).resolve().parents[2] / "apps/veylo"
 OUT = APP / "assets/atlas.bin"
-VERSION = 1
-TITLES, SERIES_TITLES, PEOPLE = 24000, 6000, 16000
+VERSION = 2
+TITLES, SERIES_TITLES, PEOPLE = 24000, 6600, 17000
 CAST, LIKE = 12, 14
 NONE = 0xFFFFFFFF
 SERIES, HIDDEN = 1, 2
@@ -57,7 +63,7 @@ GENRES = [
     ("Christmas", r"christmas"),
     ("Giallo", r"giallo"),
     ("Noir", r"film noir|neo-noir|noir fiction"),
-    ("Psychological thriller", r"psychological (thriller|horror|drama)"),
+    ("Psychological thriller", r"psychological (thriller|horror)"),
     ("Black comedy", r"black comedy"),
     ("Horror comedy", r"(comedy horror|zombie comedy|horror comedy)"),
     ("Zombies", r"zombie"),
@@ -70,6 +76,7 @@ GENRES = [
     ("Coming of age", r"coming-of-age|teen film|high school film"),
     ("Best Picture Oscar", None),
 ]
+PLAIN = 20
 # Said by a title's subjects and categories rather than by its genre.
 BY_WORDS = {
     "Gangsters and mafia": r"american mafia|sicilian mafia|\bmafia|camorra|yakuza|organized crime|gangsters|ndrangheta",
@@ -118,21 +125,57 @@ IN_CATEGORIES = {
 }
 # Categories do not always say these.
 ALSO_WIKIDATA = {"Animation", "Documentary", "Family"}
+# The genres in the box on an Italian article's page, the one that says most first.
+IN_BOXES = {
+    "drammatico": "Drama", "dramma": "Drama", "commedia": "Comedy", "comico": "Comedy",
+    "satirico": "Comedy", "satira": "Comedy", "parodistico": "Comedy", "parodia": "Comedy", "thriller": "Thriller",
+    "azione": "Action", "avventura": "Adventure", "fantascienza": "Sci-Fi", "horror": "Horror", "orrore": "Horror",
+    "sentimentale": "Romance", "romantico": "Romance", "fantastico": "Fantasy", "fantasy": "Fantasy", "fiabesco": "Fantasy",
+    "animazione": "Animation", "storico": "History", "in costume": "History", "epico": "History", "biblico": "History",
+    "biografico": "Biography", "musicale": "Musical", "musical": "Musical", "poliziesco": "Crime", "gangster": "Crime",
+    "crimine": "Crime", "noir": "Crime", "western": "Western", "guerra": "War", "bellico": "War", "giallo": "Mystery",
+    "documentario": "Documentary", "spionaggio": "Thriller", "sportivo": "Sport", "sport": "Sport", "famiglia": "Family",
+    "per ragazzi": "Family", "commedia drammatica": "Comedy", "commedia romantica": "Comedy", "dramma adolescenziale": "Drama",
+}
+# The genres a theme is at home in: a film of none of them has it by the way. Eyes Wide Shut is no
+# Christmas film for that, nor is Corpse Bride one about zombies.
+AT_HOME_IN = {
+    "Christmas": {"Family", "Comedy", "Animation", "Romance", "Musical", "Fantasy"},
+    "Zombies": {"Horror"}, "Ghosts": {"Horror", "Fantasy", "Mystery"}, "Vampires": {"Horror", "Fantasy", "Romance"},
+    "Psychological thriller": {"Thriller", "Horror", "Mystery"}, "Noir": {"Crime", "Thriller", "Mystery"},
+    "Gangsters and mafia": {"Crime"}, "Heists": {"Crime", "Comedy", "Thriller"}, "Superheroes": {"Action", "Sci-Fi", "Animation"},
+    "Spies": {"Action", "Thriller"}, "Time travel": {"Sci-Fi", "Fantasy", "Comedy"}, "Martial arts": {"Action"},
+    "End of the world": {"Sci-Fi", "Horror", "Action"}, "Disasters": {"Action", "Thriller", "Drama", "Adventure"},
+}
+# A Christmas film, not one that only happens at Christmas.
+SET_AT_CHRISTMAS = r"set (around|at|during|on) christmas"
+# What a category calls a film from a country.
+FROM = {
+    "Italy": "italian", "United States": "american", "United Kingdom": "british|english|scottish", "France": "french",
+    "Germany": "german", "Spain": "spanish", "Japan": "japanese", "South Korea": "south korean", "India": "indian",
+    "China": "chinese", "Hong Kong": "hong kong", "Canada": "canadian", "Australia": "australian", "Sweden": "swedish",
+    "Denmark": "danish", "Belgium": "belgian", "Austria": "austrian", "Switzerland": "swiss", "Poland": "polish",
+    "Mexico": "mexican", "Brazil": "brazilian", "Argentina": "argentine", "Ireland": "irish", "Netherlands": "dutch",
+    "Russia": "russian", "Soviet Union": "soviet", "Czechoslovakia": "czechoslovak", "Turkey": "turkish",
+}
 BEST_PICTURE = "Q102427"
 # Not for a shelf, and never like anything else: found by its whole name only. What says so in a
 # title's genres and categories, unless it is better known than the number beside it (many a famous
 # film is called erotic too); who made it; or its number (Cousins in Love, Bilitis, Laura, Pretty
-# Baby, Beau-pere, Nene, In the Realm of the Senses).
+# Baby, Beau-pere, Nene, In the Realm of the Senses, Salo).
 ADULT = [
     (r"commedia sexy|softcore|pink films?\b|hentai|unsimulated|pornographic", 9.0),
     (r"erotic(?! comedy film stubs)|sexploitation|nunsploitation|nazi exploitation|women in prison|\becchi\b|\bbdsm\b", 0.6),
     (r"erotic comedy film stubs", 0.5),
+    (r"nazi (antisemitic )?propaganda films", 9.0),
 ]
 ADULT_MAKERS = {
     "Tinto Brass", "Joe D'Amato", "Just Jaeckin", "Walerian Borowczyk", "David Hamilton", "Rocco Siffredi",
     "Gerard Damiano", "Russ Meyer", "Jesús Franco", "Radley Metzger", "Jean Rollin", "Andrew Blake",
 }
-BY_NAME_ONLY = {81614, 75753, 79449, 78111, 82054, 76445, 74102}
+BY_NAME_ONLY = {81614, 75753, 79449, 78111, 82054, 76445, 74102, 73650}
+# Nor is the Klan's praise (The Birth of a Nation), or what a category calls Nazi propaganda.
+BY_NAME_ONLY.add(4972)
 # Not in the index at all.
 OUT_ALTOGETHER = r"porn|hardcore"
 NEVER = {
@@ -140,6 +183,10 @@ NEVER = {
     for n in re.search(r"const NEVER: [^=]*= \[([\d, ]+)\]", (APP / "src/atlas.rs").read_text()).group(1).split(",")
 }
 FORMATS = r"talk show|reality|game show|quiz|news (program|broadcast)|newscast|variety show|sports (broadcast|television)|award|beauty pageant|song contest|music festival|telethon|late-night"
+# The same as the box on its Italian article says it. What is only called a television programme has
+# to be called a kind of story too.
+SHOWS = r"talent|reality|game show|talk|infotainment|rotocalco|varietà|contenitore|pubblicità|telegiornale|investigativo|dating|daiting|sportivo|divulga|musicale$"
+STORIES = r"dramm|drama|commedia|comed|comico|sitcom|poliziesc|giallo|thriller|fantas|animat|anime|avventura|crime|horror|soap|sceneggiato|storico"
 # "Part of the series" of a magazine's hundred best, or of everything a studio made.
 LISTS = r"greatest|best films|top \d+|\blist of|feature films?$|original movies"
 # A category's name without what says when, where and in which language: "2010s English-language
@@ -256,15 +303,21 @@ CALLED = {
 
 
 def homes(titles):
-    """Which country a film is from: of a co-production's, the ones whose language it speaks. An
-    American film with Italian money is no Italian film."""
+    """Which country a film is from: of a co-production's, the ones its article's categories put it
+    under, or else the ones whose language it speaks. An American film with Italian money is no
+    Italian film."""
     spoken = collections.defaultdict(collections.Counter)
     for t in titles.values():
         if len(t["country"]) == 1:
             spoken[t["country"][0]].update(t["lang"])
     own = {c: {l for l, n in counts.items() if n * 10 >= sum(counts.values())} for c, counts in spoken.items()}
     for t in titles.values():
-        if len(t["country"]) > 1 and t["lang"]:
+        # "1972 American films", "Italian crime drama films"; not "1972 Italian-language films".
+        said = "|".join(re.sub(r"^\d{4}s? ", "", c).lower() for c in t["categories"])
+        under = [c for c in t["country"] if c in FROM and re.search(rf"(^|\|)({FROM[c]}) ", said)]
+        if len(t["country"]) > 1 and under:
+            t["country"] = under
+        elif len(t["country"]) > 1 and t["lang"]:
             here = [c for c in t["country"] if own.get(c, set()) & set(t["lang"])]
             t["country"] = here or t["country"][:1]
 
@@ -294,6 +347,9 @@ def load_titles(raw, kind):
     minutes = {q: [number(v.strip('"')) for v in vs] for q, vs in raw.many(f"{kind}_minutes").items()}
     views_en, views_it = raw.json(f"views_{kind}_en"), raw.json(f"views_{kind}_it")
     cats = raw.json(f"cats_{kind}")
+    box_it, box_en = raw.json(f"box_{kind}_it"), raw.json(f"box_{kind}_en")
+    aka_it, aka_en = (raw.texts(f"{kind}_aka_{t}") for t in ("it", "en"))
+    boxed = lambda box, what: [v[2:] for v in box if v.startswith(what)]
     picked = set(raw.json(f"pick_{kind}") or ids)
     year = lambda vs: sorted(int(v[:4]) for v in vs if re.match(r"(18|19|20)\d\d-", v))
     out = {}
@@ -307,8 +363,12 @@ def load_titles(raw, kind):
             continue
         if re.search(r"short film|animated short|cartoon short", classes, re.I):
             continue
-        if kind == "tv" and re.search(FORMATS, genres + " | " + classes, re.I):
-            continue
+        box = [g.strip() for v in boxed(box_it.get(q, []), "g:") for g in v.split(",")]
+        if kind == "tv":
+            if re.search(FORMATS, genres + " | " + classes, re.I) or (box and re.search(SHOWS, box[0])):
+                continue
+            if classes == "television program" and not re.search(STORIES, genres + " | " + " | ".join(box), re.I):
+                continue
         english = tidy((en.get(q) or mul.get(q) or own.get(q) or [""])[0])
         if not english or len(english.encode()) > 200:
             continue
@@ -332,6 +392,12 @@ def load_titles(raw, kind):
             + (" | documentary" if re.search("documentar", classes, re.I) else ""),
             "words": words,
             "kinds": kinds(cats.get(q, [])),
+            "categories": cats.get(q, []),
+            # What the box on its page puts first.
+            "box": box,
+            "billed_it": boxed(box_it.get(q, []), "a:"),
+            "billed_en": boxed(box_en.get(q, []), "a:"),
+            "aka": aka_it.get(q, []) + aka_en.get(q, []),
             "country": list(dict.fromkeys(CALLED.get(name(c), name(c)) for c in country.get(q, []))),
             "lang": lang.get(q, []),
             # A series is its creator's before it is that of whoever directed an episode.
@@ -349,33 +415,76 @@ def load_titles(raw, kind):
 
 
 def facets(t):
+    """The bits of a title's genres and themes, of the ones that are the most of what it is, and how
+    much of it each is."""
     bit = {n: 1 << i for i, (n, _) in enumerate(GENRES)}
     said = lambda pattern, text: bool(pattern and re.search(pattern, text, re.I))
     by_genre = {n for n, pattern in GENRES if said(pattern, t["genres"])}
     by_words = {n for n, pattern in BY_WORDS.items() if said(pattern, t["words"])}
     kinds_text = " | ".join(t["kinds"])
     by_category = {n for n, pattern in IN_CATEGORIES.items() if said(pattern, kinds_text)}
+    by_box = list(dict.fromkeys(IN_BOXES[g] for g in t["box"] if g in IN_BOXES))
     plain = by_genre & set(IN_CATEGORIES)
     if by_category:
         # A comedy-drama is a comedy when it is called one elsewhere too.
         if "Comedy" in plain and said(r"comedy[- ]drama|satirical", kinds_text) and said(r"comedy(?! drama)|parody", t["genres"]):
             by_category.add("Comedy")
         plain = by_category | (plain & ALSO_WIKIDATA)
+    elif by_box:
+        plain = plain & ALSO_WIKIDATA
+    plain |= set(by_box)
+    # A documentary is called one by more than a slip in Wikidata.
+    if by_box and "Documentary" not in by_box and "Documentary" not in by_category:
+        plain.discard("Documentary")
     has = plain | by_words | (by_genre - set(IN_CATEGORIES))
     if t["oscar"]:
         has.add("Best Picture Oscar")
-    # A film that is a comedy and a romance is a romantic comedy, whoever forgot to say so.
-    if {"Comedy", "Romance"} <= has and not has & {"Horror", "Action"}:
-        has.add("Romantic comedy")
     if {"Comedy", "Horror"} <= has:
         has.add("Horror comedy")
+    # How much of it each genre is, by its place in the box and by how many categories name it; a
+    # comedy-drama is half a comedy.
+    named = {n: sum(said(pattern, k) for k in t["kinds"]) for n, pattern in IN_CATEGORIES.items()}
+    named["Comedy"] += 0.5 * sum(said(r"comedy[- ]drama", k) for k in t["kinds"])
+    most = max(named.values(), default=0)
+    share = {}
+    for n in plain:
+        told = []
+        if by_box:
+            told.append({0: 1.0, 1: 0.7, 2: 0.45}.get(by_box.index(n), 0.3) if n in by_box else 0.0)
+        if most:
+            told.append(named[n] / most)
+        share[n] = sum(told) / len(told) if told else (1.0 if len(plain) <= 2 else 0.5)
+    # A theme is what it is about when its genre says so, or more than one category does: Rocky is
+    # an "American Christmas film" too.
+    for n in has - set(IN_CATEGORIES):
+        times = sum(said(BY_WORDS[n], c) and not said(SET_AT_CHRISTMAS, c) for c in t["categories"]) if n in BY_WORDS else 0
+        at_home = n not in AT_HOME_IN or any(share.get(g, 0) >= 0.4 for g in AT_HOME_IN[n])
+        told = n not in BY_WORDS or times >= 2 or (n in by_genre and (times or not t["categories"]))
+        share[n] = 1.0 if told and at_home else 0.0
+    # A film that is as much a comedy as a romance is a romantic comedy, whoever forgot to say so.
+    if min(share.get("Comedy", 0), share.get("Romance", 0)) >= 0.5 and not has & {"Horror", "Action"}:
+        has.add("Romantic comedy")
+        share["Romantic comedy"] = 1.0
+    # Lady and the Tramp is called one too, but it is a cartoon to everybody.
+    if share.get("Animation", 0) >= 0.5:
+        share["Romantic comedy"] = 0.0
+    share["Horror comedy"] = max(share.get("Horror comedy", 0), min(share.get("Comedy", 0), share.get("Horror", 0)))
     # A theme brings its genre along.
     for theme, genre in (("Romantic comedy", "Comedy"), ("Romantic comedy", "Romance"), ("Black comedy", "Comedy"),
                          ("Horror comedy", "Horror"), ("Spaghetti western", "Western"), ("Giallo", "Thriller"),
                          ("Zombies", "Horror"), ("Psychological thriller", "Thriller")):
         if theme in has:
             has.add(genre)
-    return sum(b for n, b in bit.items() if n in has)
+    main = {n for n in has if share.get(n, 0) >= 0.5}
+    # Four steps for a genre, yes or no for a theme (atlas.rs `share`).
+    steps = 0
+    for i, (n, _) in enumerate(GENRES):
+        if n in has and i < PLAIN:
+            steps |= min(3, int(share.get(n, 0) * 4)) << (2 * i)
+        elif n in main:
+            steps |= 1 << (PLAIN + i)
+    bits = lambda names: sum(b for n, b in bit.items() if n in names)
+    return bits(has), bits(main), steps
 
 
 def adult(t, names):
@@ -403,10 +512,37 @@ def fame(titles):
         t["fame"], t["fame_it"] = world, italy
 
 
-def alike(titles, wanted=None):
+# How much a near story counts beside what two titles share, and from how near on it does; how much
+# it counts that readers went from the one title's article to the other's, and how many of them
+# make half of that.
+STORY, STORY_FROM = 0.55, 0.2
+READERS, HALF = 0.3, 60
+
+
+def paths(raw, titles):
+    """The titles readers went on to from each one's article, and came from, with how many did: in
+    the Italian Wikipedia a reader counts as three, there are that many fewer."""
+    taken = collections.defaultdict(collections.Counter)
+    names = {q: {spelled(n) for n in (t["en"], t["it"], t["own"]) if n} for q, t in titles.items()}
+    for wiki, weight in (("en", 1), ("it", 3)):
+        for came, went, count in raw.rows(f"clicks_{wiki}"):
+            if came == went or came not in titles or went not in titles:
+                continue
+            readers = weight * int(count)
+            # Who looks for Titanic and lands on Titanic II was not sent there by a likeness.
+            series = set(titles[came]["series"]) & set(titles[went]["series"])
+            if not series and any(a == b or a.startswith(b + " ") or b.startswith(a + " ") for a in names[came] for b in names[went]):
+                readers *= 0.15
+            taken[came][went] += readers
+            taken[went][came] += 0.5 * readers
+    return taken
+
+
+def alike(titles, stories, taken, wanted=None):
     """For each title (or the `wanted` ones) the ones most like it. A feature two titles share counts by how rare it is;
-    who made them, what they are about and their genres count most, then their years, their
-    country and, a little, how well known the other one is."""
+    who made them, what they are about, their genres, how near their stories are and whether readers
+    of the one go on to the other count most, then their years, their country and, a little, how
+    well known the other one is."""
     order = list(titles)
     features, having = {}, collections.defaultdict(list)
     for q in order:
@@ -446,6 +582,7 @@ def alike(titles, wanted=None):
     # A title of which little is known is not close to everything that shares it.
     size = {q: math.sqrt(80 + sum((w * rare[k]) ** 2 for k, w in f.items())) for q, f in features.items()}
     renown = {q: max(titles[q]["fame"], titles[q]["fame_it"]) for q in order}
+    plain = (1 << PLAIN) - 1
     out = {}
     for q in wanted or order:
         t, f = titles[q], features[q]
@@ -459,19 +596,33 @@ def alike(titles, wanted=None):
             gain = w * rare[k] ** 2
             for other in having[k]:
                 score[other] += gain * features[other][k]
+        told = {}
+        for pair in stories.get(q, "").split():
+            other, _, cosine = pair.partition(":")
+            if other in titles:
+                told[other] = float(cosine)
+                score.setdefault(other, 0.0)
+        for other in taken.get(q, ()):
+            score.setdefault(other, 0.0)
         ranked = []
         for other, s in score.items():
             o = titles[other]
             if other == q or o["hidden"] or o["tv"] != t["tv"]:
                 continue
-            near = s / (size[q] * size[other])
-            if near < 0.02:
-                continue
             apart = abs(t["year"] - o["year"]) if t["year"] and o["year"] else 15
             # Shared plain genres that are too common to count above still have to agree.
-            plain = (1 << 20) - 1
-            mine, theirs = t["mask"] & plain, o["mask"] & plain
-            both = bin(mine & theirs).count("1") / max(1, bin(mine | theirs).count("1"))
+            both = 0.0
+            for which in ("mask", "main"):
+                mine, theirs = t[which] & plain, o[which] & plain
+                both += 0.5 * bin(mine & theirs).count("1") / max(1, bin(mine | theirs).count("1"))
+            # A story about a shark is not like another one when the one is for children: how near
+            # it is, and where readers go, counts as far as the genres agree.
+            readers = taken[q][other] if q in taken else 0
+            near = s / (size[q] * size[other]) + (0.25 + 0.75 * both) * (
+                STORY * max(0.0, told.get(other, 0.0) - STORY_FROM) + READERS * readers / (readers + HALF)
+            )
+            if near < 0.02:
+                continue
             home = bool(set(t["country"]) & set(o["country"]))
             # Who watches an Italian (or a Korean) film looks for others from there more than who
             # watches an American one does.
@@ -501,11 +652,34 @@ def alike(titles, wanted=None):
     return out
 
 
+def billing(raw, titles):
+    """Put who plays in each title in the order its articles name them, the leads first; the ones
+    only Wikidata knows of come after them."""
+    who = raw.json("who_all")
+    by_article = {w: {d[w + "wiki"]: p for p, d in who.items() if d[w + "wiki"]} for w in ("en", "it")}
+    for t in titles.values():
+        cast = set(t["cast"])
+        by_name = {n: p for p in t["cast"] if p in who for n in (who[p]["en"], who[p]["it"]) if n}
+        places = collections.defaultdict(list)
+        for wiki in ("en", "it"):
+            for i, name in enumerate(t["billed_" + wiki]):
+                bare = re.sub(r"\s*\(.*\)$", "", name)
+                p = by_article[wiki].get(name) or by_name.get(bare)
+                if p:
+                    places[p].append(i)
+        lists = sum(1 for wiki in ("en", "it") if t["billed_" + wiki])
+        # Named by one of two articles, somebody is likely lower than there.
+        order = sorted(places, key=lambda p: (sum(places[p]) + 6 * (lists - len(places[p]))) / max(1, lists))
+        t["billing"] = order
+        t["cast"] = order + [p for p in t["cast"] if p not in places]
+
+
 def load_people(raw, titles):
     """Who directed or played in the titles, with a portrait's file name and their fame."""
     who = raw.json("who_all")
     links = {p: d["links"] for p, d in who.items()}
     ve, vi = raw.json("views_who_en"), raw.json("views_who_it")
+    others = raw.json("who_aka")
     decoded = lambda file: re.sub(r"(%[0-9A-Fa-f]{2})+", lambda m: bytes.fromhex(m.group(0).replace("%", "")).decode(errors="replace"), file)
     actor = {"Q33999", "Q10800557", "Q10798782", "Q2405480", "Q2259451", "Q245068", "Q948329", "Q11481802"}
     works = collections.defaultdict(lambda: [0.0, 0, 0])
@@ -539,9 +713,35 @@ def load_people(raw, titles):
             "fame": 0.35 * lw.get(p, 0) + 0.4 * le.get(p, 0) + 0.25 * min(1, weight / 12),
             "fame_it": 0.2 * lw.get(p, 0) + 0.55 * li.get(p, 0) + 0.25 * min(1, weight / 12),
             "works": weight,
+            "aka": others.get(p, []),
         }
     best = sorted(people, key=lambda p: -(max(people[p]["fame"], people[p]["fame_it"]) + 0.1 * min(1, people[p]["works"])))
     return {p: people[p] for p in best[:PEOPLE]}
+
+
+def spelled(name):
+    """As the app compares names (atlas/find.rs `fold`), about."""
+    bare = "".join(c for c in unicodedata.normalize("NFD", name) if not unicodedata.combining(c))
+    return re.sub(r"[^0-9a-z]+", " ", bare.lower()).strip()
+
+
+def also_called(names, others, most):
+    """Of what else something is called, what its own names do not answer to already."""
+    have = [spelled(n) for n in names if n]
+    out = []
+    for other in others:
+        if not 2 < len(other) <= 60 or re.search(r"[^\u0000-\u024F\u2010-\u2026]", other):
+            continue
+        s = spelled(tidy(other))
+        letters = s.replace(" ", "")
+        if len(letters) < 2:
+            continue
+        # "Leonardo Wilhelm DiCaprio" says no more than "Leonardo DiCaprio", nor does a part of it.
+        if any(set(h.split()) <= set(s.split()) or s in h or letters == h.replace(" ", "") for h in have):
+            continue
+        have.append(s)
+        out.append(tidy(other))
+    return out[:most]
 
 
 class Names:
@@ -579,6 +779,15 @@ def write(titles, people, like, path):
         behind.append(len(directors))
         sims += [place[o] for o in like[t["q"]] if o in place]
         like_at.append(len(sims))
+    akas = [
+        (i, names.put(n))
+        for i, t in enumerate(order)
+        if max(t["fame"], t["fame_it"]) >= 0.3 and not t["hidden"]
+        for n in also_called([t["en"], t["it"], t["own"]], t["aka"], 3)
+    ]
+    who_akas = [
+        (i, names.put(n)) for i, p in enumerate(people.values()) for n in also_called([p["name"]], p["aka"], 2)
+    ]
     pair = lambda t: [mark.get(c, 0) for c in (t["country"] + ["", ""])[:2]]
     # Italy is kept when it is one of a co-production's many countries.
     for t in order:
@@ -593,12 +802,14 @@ def write(titles, people, like, path):
         u16([share(t["fame"]) for t in order]),
         u16([share(t["fame_it"]) for t in order]),
         struct.pack(f"<{len(order)}Q", *(t["mask"] for t in order)),
+        struct.pack(f"<{len(order)}Q", *(t["share"] for t in order)),
         bytes(c for t in order for c in pair(t)),
         u32([names.put(t["en"]) for t in order]),
         u32([names.put(t["it"]) for t in order]),
         u32([names.put(t["own"]) for t in order]),
         u32(cast_at),
         bytes(behind),
+        bytes(t["billed"] for t in order),
         u32(like_at),
         u32([names.put(p["name"]) for p in people.values()]),
         u32([int(q[1:]) for q in people]),
@@ -609,13 +820,19 @@ def write(titles, people, like, path):
         u16([p["born"] for p in people.values()]),
         u16(cast),
         u16(sims),
+        u16([i for i, _ in akas]),
+        u32([n for _, n in akas]),
+        u16([i for i, _ in who_akas]),
+        u32([n for _, n in who_akas]),
         u32([names.put(n) for n, _ in GENRES]),
         u32([names.put(c) for c in countries]),
     ])
     head = [VERSION, len(order), len(people), len(cast), len(sims), len(GENRES), len(countries), len(names.data)]
+    head += [len(akas), len(who_akas)]
     path.write_bytes(b"VATL" + u32(head) + body + bytes(names.data))
     print(f"{path}: {path.stat().st_size / 1e6:.2f} MB, {len(order)} titles, {len(people)} people, "
-          f"{len(cast)} credits, {len(sims)} likenesses, {len(names.data) / 1e6:.2f} MB of names")
+          f"{len(cast)} credits, {len(sims)} likenesses, {len(akas)} + {len(who_akas)} other names, "
+          f"{len(names.data) / 1e6:.2f} MB of names")
 
 
 def main():
@@ -627,12 +844,18 @@ def main():
     titles.update({q: t for q, t in shows.items() if q not in titles})
     homes(titles)
     for t in titles.values():
-        t["mask"] = facets(t)
-        t["top"] = []
+        t["mask"], t["main"], t["share"] = facets(t)
+        t["top"], t["billed"] = [], 0
     fame(titles)
     names = raw.json("who_all")
     for t in titles.values():
         t["hidden"] = adult(t, names)
+    if "--stories" in sys.argv:
+        plots = {**raw.json("plot_film_en"), **raw.json("plot_tv_en")}
+        told = {q: plots[q][0] for q in titles if plots.get(q)}
+        (raw.dir / "stories.json").write_text(json.dumps(told, ensure_ascii=False))
+        print("stories.json", len(told))
+        return
     # One entry for each IMDb number: the better covered of two items.
     by_number = {}
     for t in sorted(titles.values(), key=lambda t: -t["links"]):
@@ -643,23 +866,30 @@ def main():
         some.sort(key=lambda t: -max(t["fame"], t["fame_it"]))
         kept += some[:most]
     titles = {t["q"]: t for t in kept}
+    billing(raw, titles)
     people = load_people(raw, titles)
     print("people", len(people))
     for t in titles.values():
-        known = [p for p in t["cast"] if p in people]
-        known.sort(key=lambda p: -max(people[p]["fame"], people[p]["fame_it"]))
-        t["top"] = known[:CAST]
+        billed = [p for p in t["billing"] if p in people][:CAST]
+        rest = [p for p in t["cast"] if p in people and p not in billed]
+        rest.sort(key=lambda p: -max(people[p]["fame"], people[p]["fame_it"]))
+        t["top"], t["billed"] = (billed + rest)[:CAST], len(billed)
+    near = raw.dir / "near.tsv"
+    if not near.exists():
+        print("missing near.tsv: no story is compared", file=sys.stderr)
+    # Kept as it is written until it is asked for: four million pairs.
+    stories = dict(line.rstrip("\n").split("\t") for line in open(near, encoding="utf-8")) if near.exists() else {}
     if "--show" in sys.argv:
         names = [n.lower() for n in sys.argv[sys.argv.index("--show") + 1 :]]
         shown = [q for q, t in titles.items() if {t["en"].lower(), t["it"].lower()} & set(names)]
-        like = alike(titles, shown)
+        like = alike(titles, stories, paths(raw, titles), shown)
         for q in shown:
             t = titles[q]
             print(f"\n{t['en']} | {t['it']} ({t['year']}) fame {t['fame']:.2f}/{t['fame_it']:.2f}",
                   [n for i, (n, _) in enumerate(GENRES) if t["mask"] >> i & 1], "HIDDEN" if t["hidden"] else "")
             print("   ", " | ".join(f"{titles[o]['en']} ({titles[o]['year']})" for o in like[q]))
         return
-    like = alike(titles)
+    like = alike(titles, stories, paths(raw, titles))
     write(titles, people, like, OUT)
 
 

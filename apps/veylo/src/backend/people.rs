@@ -73,9 +73,11 @@ fn item_number(q: &str) -> Option<u32> {
         .ok()
 }
 fn article(title: &str) -> String {
-    title
-        .trim()
-        .replace(' ', "_")
+    in_address(&title.trim().replace(' ', "_"))
+}
+/// Words as a part of an address.
+pub(super) fn in_address(words: &str) -> String {
+    words
         .bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {

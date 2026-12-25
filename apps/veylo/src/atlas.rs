@@ -9,8 +9,11 @@
 //! first search.
 mod browse;
 mod find;
+mod heard;
+mod who;
 pub(crate) use browse::{asked, themes, themes_for, Browse, Theme};
-pub(crate) use find::{fold, near_name, person_named, ready, search, warm, Role};
+pub(crate) use find::{fold, near_name, ready, search, warm, Found};
+pub(crate) use who::{person_named, Role};
 
 use crate::backend::{imdb_number, Media};
 use serde_json::json;
@@ -49,7 +52,7 @@ impl Column {
 }
 /// No name (an Italian name that is the English one, a person without a portrait).
 const NONE: u32 = u32::MAX;
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// IMDb numbers of films that show children in sexual scenes: neither the index nor anything
 /// Veylo lists by itself has them (`tools/atlas/build.py` reads them from here).
 const NEVER: [u32; 3] = [76749, 77682, 125845];
@@ -72,6 +75,8 @@ pub(crate) struct Atlas {
     fame: Column,
     fame_it: Column,
     genres: Column,
+    /// How much of the title each of them is: two bits for a plain genre, one for a theme.
+    share: Column,
     country: Column,
     name: Column,
     name_it: Column,
@@ -79,6 +84,8 @@ pub(crate) struct Atlas {
     /// Where a title's people start in `cast`, its directors first, and how many those are.
     cast_at: Column,
     directors: Column,
+    /// How many of its players its articles name, in the order of the credits: they come first.
+    billed: Column,
     /// Where the titles like it start in `like`.
     like_at: Column,
     who_name: Column,
@@ -91,6 +98,13 @@ pub(crate) struct Atlas {
     who_born: Column,
     cast: Column,
     like: Column,
+    /// What else titles and people are called: whose a name is, and the name.
+    akas: usize,
+    aka_of: Column,
+    aka: Column,
+    who_akas: usize,
+    who_aka_of: Column,
+    who_aka: Column,
     names: &'static [u8],
 }
 
@@ -136,7 +150,8 @@ impl Atlas {
         let count = |i: usize| head.u32(i) as usize;
         let (titles, people, cast, like) = (count(1), count(2), count(3), count(4));
         let (facets, countries, names) = (count(5), count(6), count(7));
-        let mut at = 4usize + 8 * 4;
+        let (akas, who_akas) = (count(8), count(9));
+        let mut at = 4usize + 10 * 4;
         let mut take = |len: usize| -> Option<Column> {
             let part = data.get(at..at.checked_add(len)?)?;
             at += len;
@@ -155,12 +170,14 @@ impl Atlas {
             fame: take(titles * 2)?,
             fame_it: take(titles * 2)?,
             genres: take(titles * 8)?,
+            share: take(titles * 8)?,
             country: take(titles * 2)?,
             name: take(titles * 4)?,
             name_it: take(titles * 4)?,
             name_own: take(titles * 4)?,
             cast_at: take((titles + 1) * 4)?,
             directors: take(titles)?,
+            billed: take(titles)?,
             like_at: take((titles + 1) * 4)?,
             who_name: take(people * 4)?,
             who_item: take(people * 4)?,
@@ -171,6 +188,12 @@ impl Atlas {
             who_born: take(people * 2)?,
             cast: take(cast * 2)?,
             like: take(like * 2)?,
+            akas,
+            aka_of: take(akas * 2)?,
+            aka: take(akas * 4)?,
+            who_akas,
+            who_aka_of: take(who_akas * 2)?,
+            who_aka: take(who_akas * 4)?,
             names: &[],
         };
         let facet_names = take(facets * 4)?;
@@ -233,6 +256,31 @@ impl Atlas {
     fn genres_of(&self, t: Title) -> u64 {
         self.genres.u64(t.0.into())
     }
+    /// Each of the plain genres among these is more than a trace in it.
+    fn has_some_of_each(&self, t: Title, mask: u64) -> bool {
+        let share = self.share.u64(t.0.into());
+        (0..browse::PLAIN_GENRES).all(|i| mask >> i & 1 == 0 || share >> (2 * i) & 3 != 0)
+    }
+    /// How much of the title these genres are, 0 to 1: Pulp Fiction is a comedy, but not first of
+    /// all.
+    fn share_of(&self, t: Title, mask: u64) -> f32 {
+        let share = self.share.u64(t.0.into());
+        let bits = (0..self.facets.len()).filter(|i| mask >> i & 1 == 1);
+        let (mut all, mut sum) = (0., 0.);
+        for i in bits {
+            all += 1.;
+            sum += if i < browse::PLAIN_GENRES {
+                (share >> (2 * i) & 3) as f32 / 3.
+            } else {
+                (share >> (browse::PLAIN_GENRES + i) & 1) as f32
+            };
+        }
+        if all > 0. {
+            sum / all
+        } else {
+            0.
+        }
+    }
     fn made_in(&self, t: Title, country: u8) -> bool {
         let i = usize::from(t.0) * 2;
         country != 0 && (self.country.byte(i) == country || self.country.byte(i + 1) == country)
@@ -288,6 +336,10 @@ pub(crate) fn italian_name(imdb: &str) -> Option<&'static str> {
             .unwrap_or_else(|| atlas.english(t)),
     )
 }
+/// The index's own entry for a title, when it has it.
+pub(crate) fn entry(imdb: &str) -> Option<Media> {
+    atlas().by_imdb(imdb_number(imdb)?)?.media()
+}
 /// The title an entry of a catalog is, when the index has it.
 pub(crate) fn title_of(m: &Media) -> Option<Title> {
     let id = m.id.split(':').next().unwrap_or(&m.id);
@@ -327,11 +379,14 @@ impl Title {
             (true, y, u) if u == y => y.to_string(),
             (true, y, u) => format!("{y}–{u}"),
         };
-        let genres: Vec<&str> = TELLING
+        // What it is most of all, then the rest.
+        let mut genres: Vec<&str> = TELLING
             .into_iter()
             .filter(|g| a.genres_of(self) & a.mask(&[g]) != 0)
-            .take(3)
             .collect();
+        let share = |g: &str| a.share_of(self, a.mask(&[g]));
+        genres.sort_by(|x, y| share(y).total_cmp(&share(x)));
+        genres.truncate(3);
         let runtime = match a.minutes.u16(self.0.into()) {
             0 => String::new(),
             m => format!("{m} min"),
@@ -366,6 +421,9 @@ impl Person {
         let file = a.text(a.who_image.u32(self.0.into()))?;
         Some(crate::backend::commons_file(file, width))
     }
+    pub(crate) fn woman(self) -> bool {
+        self.is(WOMAN)
+    }
     pub(crate) fn born(self) -> Option<u16> {
         Some(atlas().who_born.u16(self.0.into())).filter(|y| *y > 0)
     }
@@ -389,25 +447,45 @@ impl Person {
             _ => Role::Actor { woman },
         }
     }
-    /// The titles directed and the ones acted in, the best known first.
+    /// Every title they had a hand in, in the index's order.
+    fn titles(self) -> Vec<Title> {
+        let a = atlas();
+        let there = |t: &Title| a.people_of(*t).0.any(|p| p == self);
+        a.all().filter(there).collect()
+    }
+    /// The titles directed and the ones acted in, the best known first; a part among the leads
+    /// before one among the others.
     pub(crate) fn work(self) -> (Vec<Title>, Vec<Title>) {
         let a = atlas();
         let (mut directed, mut acted) = (vec![], vec![]);
         for t in a.all() {
             let (people, directors) = a.people_of(t);
+            let billed = usize::from(a.billed.byte(t.0.into()));
             // Who directs a film and acts in it stands in both parts of its list.
             for (i, _) in people.enumerate().filter(|(_, p)| *p == self) {
                 if i < directors {
-                    directed.push(t);
-                } else {
-                    acted.push(t);
+                    directed.push((a.known(t), t));
+                    continue;
                 }
+                let less = match i - directors {
+                    // Nobody says how large the part is; in a series it is a guest's as often as not.
+                    _ if billed == 0 && a.is(t, SERIES) => 0.25,
+                    _ if billed == 0 => 0.1,
+                    // Its articles name others: a moment on the screen.
+                    place if place >= billed => 0.35,
+                    0..=2 => 0.,
+                    3..=6 => 0.08,
+                    _ => 0.16,
+                };
+                acted.push((a.known(t) - less, t));
             }
         }
-        for list in [&mut directed, &mut acted] {
-            list.sort_by(|x, y| a.known(*y).total_cmp(&a.known(*x)));
-        }
-        (directed, acted)
+        [directed, acted]
+            .map(|mut list| {
+                list.sort_by(|x, y| y.0.total_cmp(&x.0));
+                list.into_iter().map(|(_, t)| t).collect()
+            })
+            .into()
     }
 }
 

@@ -8,7 +8,7 @@ Veylo is one all-Rust app (`apps/veylo`: egui + eframe, a single window, no web 
 - `apps/veylo/android/`: manifest template, resources and the Java classes (sign-in, in-app update, activity); `tools/native/apk.sh` builds the APK without Gradle. `apps/veylo/FLUTTER-SPEC.md` and `PROGRAMME.md` define the look.
 - `crates/veylo-player/`: demuxers, hardware and audio decoders, subtitles, renderers. `crates/core/`: addon protocol, SQLite/history, recommendations, subtitles. `crates/media-proxy/`: source checks before Play. `crates/http/`: every HTTP client (rustls, ring, Mozilla roots; clippy refuses others). `crates/picture-check/`: CI's colour-bar picture test.
 - `crates/lang/`: the `tr!` and `word!` macros.
-- `tools/`: `release.sh` and `native/` (packaging and package checks), `ci/` (launch checks, UI walk, privacy gate), `picks-ai/`, `licenses/`, `atlas/` (`fetch.py` and `build.py` make `apps/veylo/assets/atlas.bin`; run them now and then so new titles are in it). `licenses/`: the licence set every package carries. `branding/`: logo sources.
+- `tools/`: `release.sh` and `native/` (packaging and package checks), `ci/` (launch checks, UI walk, privacy gate), `picks-ai/`, `licenses/`, `atlas/` (`fetch.py`, the inside model over the plots and `build.py` make `apps/veylo/assets/atlas.bin`, see the head of `build.py`; run them now and then so new titles are in it). `licenses/`: the licence set every package carries. `branding/`: logo sources.
 
 ## Change rules
 

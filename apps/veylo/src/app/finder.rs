@@ -64,8 +64,19 @@ impl Answer {
     /// The index's answer. Takes a few milliseconds (the first one more), so it runs off the UI
     /// thread.
     pub fn to(query: &str) -> Self {
-        let found = atlas::search(query);
-        let asked = atlas::asked(query)
+        let (mut found, mut asked) = read(query);
+        if let Some(b) = asked.as_ref().filter(|b| !b.people().is_empty()) {
+            found = atlas::Found {
+                people: b.people().to_vec(),
+                person_first: true,
+                ..Default::default()
+            };
+            // "film con brad pitt" is what "brad pitt" is.
+            if b.only_a_person() {
+                asked = None;
+            }
+        }
+        let asked = asked
             .map(|b| {
                 let films = films_of(b.best());
                 (b, films)
@@ -83,7 +94,9 @@ impl Answer {
             named,
             read_as: found.read_as,
             people: found.people,
-            person_first: found.person_first && asked.is_none(),
+            // A genre comes before somebody of its name, not before the ones it was asked with.
+            person_first: found.person_first
+                && asked.as_ref().is_none_or(|(b, _)| !b.people().is_empty()),
             asked,
             themes: atlas::themes_for(query),
             titles: found
@@ -99,22 +112,40 @@ impl Answer {
             && self.asked.is_none()
             && self.themes.is_empty()
     }
-    fn words(&self) -> &str {
-        self.read_as.as_deref().unwrap_or(&self.query)
-    }
-    /// How near a catalog's title is to the words, by either of its names.
+    /// How near a catalog's title is to the words, by either of its names: as they were typed, or,
+    /// a little less, as they were read.
     fn near(&self, m: &Media) -> Option<f32> {
-        let of = |name: &str| atlas::near_name(name, self.words());
-        let own = of(&m.name);
         let said = m.title();
-        if said == m.name {
-            return own;
-        }
-        // Some name over none, then the nearer.
-        match (own, of(&said)) {
+        let of = |words: &str| {
+            let near = [m.name.as_str(), &said].map(|name| atlas::near_name(name, words));
+            near.into_iter().flatten().max_by(f32::total_cmp)
+        };
+        let read = self.read_as.as_deref().and_then(of).map(|near| near - 0.3);
+        match (of(&self.query), read) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         }
+    }
+    /// A title whose name begins with the words: the words are meant for it as much as for the
+    /// first one ("harry potter" is a series and eight films).
+    pub fn names(&self, m: &Media) -> bool {
+        self.near(m) >= Some(1.5)
+    }
+    /// The words were read as something else, and a catalog has a title called just that: they
+    /// were no mistake. But what everybody knows is likelier than an unknown film with a slip in
+    /// its name: "titanik" is Titanic, whatever else is called so.
+    fn mistaken(&self, online: &[Film]) -> bool {
+        let is = |name: &str| atlas::near_name(name, &self.query) >= Some(2.9);
+        let famous = self.person_first || self.titles.first().is_some_and(|t| t.0 >= 3.5);
+        self.read_as.is_some() && !famous && online.iter().any(|m| is(&m.name) || is(&m.title()))
+    }
+    /// The words were right as they were: what the index made of them goes after what is called so.
+    fn take_back(&mut self) {
+        self.read_as = None;
+        self.people.clear();
+        self.person_first = false;
+        self.named = None;
+        self.titles.iter_mut().for_each(|t| t.0 -= 1.5);
     }
     /// The catalogs' titles that still answer these words, of an answer to earlier ones.
     pub fn still(&self, online: &mut Films) {
@@ -163,6 +194,43 @@ impl Answer {
         all.into_iter().map(|(_, m)| m).collect()
     }
 }
+/// What the services online are asked for beside the words typed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Beyond {
+    /// How the index read the words, when it has nothing called what was typed.
+    pub read_as: Option<String>,
+    /// The index has no title and nobody of just this name, and the words ask for no genre: TMDB
+    /// may know what it is.
+    pub unsure: bool,
+}
+impl Beyond {
+    pub fn of(query: &str) -> Self {
+        let (found, asked) = read(query);
+        Self {
+            unsure: asked.is_none() && (!found.sure || found.read_as.is_some()),
+            read_as: found.read_as,
+        }
+    }
+}
+/// What the index makes of the words: the titles and people called so, and what they ask for.
+fn read(query: &str) -> (atlas::Found, Option<Browse>) {
+    // A title or a name that is just this is what was typed.
+    let found = atlas::search(query, false);
+    if found.sure {
+        return (found, atlas::asked(query, false));
+    }
+    // Words for a genre are no mistake; the others may be a name with one in it, and when they are
+    // not the whole of one, people are looked for among them.
+    if let Some(genre) = atlas::asked(query, false) {
+        return (found, Some(genre));
+    }
+    let heard = atlas::search(query, true);
+    if heard.sure {
+        return (heard, None);
+    }
+    let asked = atlas::asked(query, true);
+    (if asked.is_some() { found } else { heard }, asked)
+}
 impl App {
     /// Ask the index for the words typed.
     pub(super) fn look_up(&self) {
@@ -179,6 +247,7 @@ impl App {
     pub(super) fn forget_answers(&mut self) {
         self.results.clear();
         self.online.clear();
+        self.wider.clear();
         self.answer = Default::default();
         self.search_failed_addons.clear();
     }
@@ -189,9 +258,10 @@ impl App {
         }
         if self.submitted != answer.query {
             answer.still(&mut self.online);
+            answer.still(&mut self.wider);
         }
         self.answer = Arc::new(answer);
-        self.results = self.answer.joined(&self.online);
+        self.results = self.rejoined();
     }
     /// The catalogs answered the words `submitted`.
     pub(super) fn catalogs_answered(&mut self, list: Films) {
@@ -199,8 +269,23 @@ impl App {
             list
         } else {
             self.online = list;
-            self.answer.joined(&self.online)
+            self.rejoined()
         };
+    }
+    /// TMDB answered, before the catalogs or after them.
+    pub(super) fn tmdb_answered(&mut self, list: Films) {
+        self.wider = list;
+        self.results = self.rejoined();
+    }
+    /// Everybody's titles in one order: the index's, the catalogs' and TMDB's, each once.
+    fn rejoined(&mut self) -> Films {
+        let there: HashSet<&str> = self.online.iter().map(|m| m.id.as_str()).collect();
+        let more = self.wider.iter().filter(|m| !there.contains(m.id.as_str()));
+        let online: Films = self.online.iter().chain(more).cloned().collect();
+        if self.answer.mistaken(&online) {
+            Arc::make_mut(&mut self.answer).take_back();
+        }
+        self.answer.joined(&online)
     }
 }
 
@@ -250,6 +335,89 @@ mod tests {
         assert_eq!(names(&online), ["The Matrix Reloaded"]);
     }
     #[test]
+    fn a_catalog_that_has_what_was_typed_ends_the_guessing() {
+        // Nothing well known sounds like it, so a title of just this name is what was meant.
+        let mut answer = Answer::to("squid geim");
+        assert_eq!(answer.read_as.as_deref(), Some("squid"));
+        assert!(!answer.mistaken(&[film("tt10919420", "Squid Game")]));
+        let online = [film("tt99999991", "Squid Geim")];
+        assert!(answer.mistaken(&online));
+        answer.take_back();
+        assert_eq!(answer.joined(&online)[0].name, "Squid Geim");
+        // Everybody means Inception; the other one is still there.
+        let answer = Answer::to("inseption");
+        assert_eq!(answer.read_as.as_deref(), Some("inception"));
+        let online = [film("tt99999991", "Inseption")];
+        assert!(!answer.mistaken(&online));
+        let all = answer.joined(&online);
+        assert_eq!(names(&all)[0], "Inception");
+        assert!(names(&all).contains(&"Inseption"));
+    }
+    #[test]
+    fn people_are_found_beside_other_words() {
+        let names = |a: &Answer| a.people.iter().map(|p| p.name()).collect::<Vec<_>>();
+        for words in [
+            "film con brad pitt",
+            "brad pitt film",
+            "tutti i film di brad pitt",
+        ] {
+            let a = Answer::to(words);
+            assert_eq!(names(&a), ["Brad Pitt"], "{words}");
+            assert!(a.person_first && a.asked.is_none(), "{words}");
+        }
+        assert_eq!(
+            names(&Answer::to("film con di caprio")),
+            ["Leonardo DiCaprio"]
+        );
+        // Of a kind, or together: their films first.
+        let a = Answer::to("thriller con brad pitt");
+        let (page, films) = a.asked.as_ref().unwrap();
+        assert_eq!(page.name, "Thriller · Brad Pitt");
+        assert!(films.iter().any(|m| m.name == "Se7en" || m.name == "Seven"));
+        let a = Answer::to("bud spencer e terence hill");
+        assert_eq!(names(&a), ["Bud Spencer", "Terence Hill"]);
+        assert_eq!(
+            a.asked.as_ref().unwrap().0.name,
+            "Bud Spencer and Terence Hill"
+        );
+        assert!(a.asked.as_ref().unwrap().1.len() >= 10);
+        // One name with a slip in it is not two people's.
+        for (typed, who) in [
+            ("jhonny depp", "Johnny Depp"),
+            ("arnold svarzeneger", "Arnold Schwarzenegger"),
+            ("morgan friman", "Morgan Freeman"),
+        ] {
+            let a = Answer::to(typed);
+            assert_eq!(names(&a), [who], "{typed}");
+            assert!(a.asked.is_none() && a.read_as.is_some(), "{typed}");
+        }
+        // Titles with a genre or a name in them are titles.
+        for title in ["la famiglia addams", "guerra e pace", "the italian job"] {
+            assert!(Answer::to(title).asked.is_none(), "{title}");
+        }
+    }
+    #[test]
+    fn tmdb_is_asked_only_for_what_the_index_does_not_know() {
+        for known in [
+            "the godfather",
+            "brad pitt",
+            "commedia italiana",
+            "film anni 80",
+        ] {
+            assert!(!Beyond::of(known).unsure, "{known}");
+        }
+        assert_eq!(
+            Beyond::of("qwxz la vendetta"),
+            Beyond {
+                read_as: None,
+                unsure: true
+            }
+        );
+        let slip = Beyond::of("harry poter");
+        assert_eq!(slip.read_as.as_deref(), Some("harry potter"));
+        assert!(slip.unsure);
+    }
+    #[test]
     fn words_for_a_genre_answer_with_its_films() {
         let answer = Answer::to("commedia italiana");
         let (page, films) = answer.asked.as_ref().unwrap();
@@ -258,6 +426,42 @@ mod tests {
         assert!(!answer.person_first);
         assert!(Answer::to("the godfather").asked.is_none());
         assert!(Answer::to("xqzwkj").is_empty());
+    }
+    /// What Search answers in Italian to each line of the file `VEYLO_ASK`, for tuning it:
+    /// `VEYLO_ASK=words.txt cargo test -p veylo --lib what_search -- --ignored --nocapture`
+    /// (`VEYLO_ASK_MOST`, how many titles of each).
+    #[test]
+    #[ignore]
+    fn what_search_answers() {
+        crate::lang::TEST_LANG.set(Some(crate::lang::Lang::Italian));
+        let words = std::fs::read_to_string(std::env::var("VEYLO_ASK").unwrap()).unwrap();
+        let most = std::env::var("VEYLO_ASK_MOST").map_or(5, |n| n.parse().unwrap());
+        for line in words.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                println!("{line}");
+                continue;
+            }
+            let a = Answer::to(line);
+            let read = a.read_as.as_ref().map(|r| format!(" (read as {r})"));
+            println!("{line}{}", read.unwrap_or_default());
+            if let Some((page, films)) = &a.asked {
+                let best: Vec<_> = films.iter().take(most).map(|m| m.title()).collect();
+                println!("    page   {}: {}", page.name, best.join(" | "));
+            }
+            let who: Vec<_> = a.people.iter().take(4).map(|p| p.name()).collect();
+            if !who.is_empty() {
+                let first = if a.person_first { "PEOPLE" } else { "people" };
+                println!("    {first} {}", who.join(" | "));
+            }
+            let films: Vec<_> = a
+                .titles
+                .iter()
+                .take(most)
+                .map(|(s, m)| format!("{} {} {s:.1}", m.title(), m.year))
+                .collect();
+            println!("    titles {}", films.join(" | "));
+        }
+        crate::lang::TEST_LANG.set(None);
     }
     /// How long an answer takes: `cargo test -p veylo --lib how_long -- --ignored --nocapture`
     /// (a television's processor takes five to ten times a desktop's).
@@ -272,7 +476,11 @@ mod tests {
             "godf",
             "il padrino",
             "leonrado dicaprio",
+            "squid geim",
             "commedia italiana anni 80",
+            "bud spencer e terence hill",
+            "film con aldo giovanni e giacomo",
+            "una frase che non vuol dire niente",
         ] {
             let since = Instant::now();
             let answer = Answer::to(words);
